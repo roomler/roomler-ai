@@ -110,12 +110,12 @@
                  Components can use the file itself as KeyPath; no HKCU
                  dance needed because ProgramFiles is system-scoped. -->
             <Directory Id='ProgramFiles64Folder'>
-                <Directory Id='APPLICATIONFOLDER' Name='Roomler'>
+                <Directory Id='RoomlerFolder' Name='Roomler'>
                     <!-- P3d Slice B: the daemon EXE is now `roomlerd.exe`. File
-                         Id stays `roomler_agent_exe` so every <CustomAction
-                         FileKey='roomler_agent_exe'> (RegisterService,
-                         EnableSystemContext, cleanup, ...) still resolves to THIS
-                         real daemon file. Component Id + Guid unchanged for
+                         Id stays `roomler_agent_exe`, installer identity. Since
+                         FR-169 no custom action names it: each runs the launcher
+                         (`roomlerdw_exe`, below), which starts THIS file with the
+                         action's verb. Component Id + Guid unchanged for
                          stable identity across upgrade; perMachine keys off the
                          file itself (KeyPath='yes'), Win64='yes' like siblings. -->
                     <Component Id='AgentExe' Guid='6E4F5B23-7A3D-4F2C-8E5D-9F2C3E5F7A04' Win64='yes'>
@@ -134,7 +134,8 @@
                              service earlier in the sequence, so StartServices finds
                              it. Belt-and-suspenders next to the DisableSystemContext
                              restart. Wait='no' so a slow start never fails the
-                             install; stop/remove stay with the Unregister CA. -->
+                             install; the stop and the removal stay with
+                             StopServiceForUpgrade and UnregisterService. -->
                         <ServiceControl Id='StartRoomlerSvc' Name='Roomler'
                                         Start='install' Wait='no' />
                     </Component>
@@ -178,10 +179,34 @@
                         <Environment
                             Id='TunnelPathEnvPerMachine'
                             Name='PATH'
-                            Value='[APPLICATIONFOLDER]'
+                            Value='[RoomlerFolder]'
                             Part='last'
                             Action='set'
                             System='yes' />
+                    </Component>
+                    <!-- FR-169: what every custom action below runs. They ran
+                         roomlerd.exe before, which is a console program, so
+                         an update opened terminal windows on the person's
+                         screen; closing one ends its step and can roll the
+                         install back (EnableSystemContext is
+                         Return='check').
+                         roomlerdw.exe is a windows-subsystem
+                         program, so it gets no console; it starts its sibling
+                         roomlerd.exe with CREATE_NO_WINDOW and leaves with that
+                         step's exit code (agents/roomlerdw/src/ends.rs, wait_once),
+                         so EnableSystemContext's Return='check' still fails a step
+                         that fails. The per-user MSI has run its steps this way
+                         since #3292. The workflow builds target\release\roomlerdw.exe
+                         and signs it with the rest of the payload. A new Guid of its
+                         own (the per-user LauncherExe's names a per-user path); keyed
+                         off the file itself like its siblings. -->
+                    <Component Id='LauncherExe' Guid='B337185A-D35B-4B15-89DD-4FF1E2567389' Win64='yes'>
+                        <File
+                            Id='roomlerdw_exe'
+                            Name='roomlerdw.exe'
+                            DiskId='1'
+                            KeyPath='yes'
+                            Source='target\release\roomlerdw.exe' />
                     </Component>
                     <Component Id='LicenseTxt' Guid='7F506C34-8B4E-503D-9F6E-AF3D4F607B15' Win64='yes'>
                         <File
@@ -303,19 +328,21 @@
             -->
         </Directory>
 
+        <!-- #3331: a folder nobody can choose. RoomlerFolder is no public property (small letters), and no feature offers it: the daemon tells its package by its folder (updater.rs). -->
         <Feature
             Id='Complete'
             Title='Roomler (per-Machine)'
             Description='Roomler Daemon — keeps this device on your private Roomler mesh network and available for secure remote control (all-users install, auto-start service).'
             Display='expand'
             Level='1'
-            ConfigurableDirectory='APPLICATIONFOLDER'
             AllowAdvertise='no'
             InstallDefault='local'
             Absent='disallow'>
             <ComponentRef Id='AgentExe' />
             <!-- P4b: tunnel CLI + system-PATH append. -->
             <ComponentRef Id='TunnelExe' />
+            <!-- FR-169: the windowless launcher every custom action runs. -->
+            <ComponentRef Id='LauncherExe' />
             <ComponentRef Id='LicenseTxt' />
             <ComponentRef Id='ReadmeTxt' />
             <ComponentRef Id='WintunDll' />
@@ -327,6 +354,48 @@
         <Property Id='ARPURLINFOABOUT' Value='https://roomler.ai/' />
 
         <!--
+          #5122: an MSI run of ours ends what is ours, and nobody else's program.
+          With no property here Windows Installer hands every file in use to
+          Restart Manager, and in a silent run that shuts down whoever has one
+          of our files open: the `Roomler` service, and with it a scanner, an
+          inventory service, or the program that started the install. So the
+          product stops its own service in every run that replaces or removes
+          its files (StopServiceForUpgrade, UnregisterService), and Restart
+          Manager is off for this package.
+
+          "Disable" and not "DisableShutdown": both leave other programs alone,
+          but under the second an upgrade run by hand with a UI stops at a
+          dialog that asks the person to close the service (Cancel, Retry,
+          Ignore), and under the first it runs through (measured on a hosted
+          runner, docs/installation.md).
+
+          An upgrade opens one Restart Manager session for this product and one
+          for the removal of the old one, each by its own package's property,
+          and only the removal's shuts anything down (measured). So this counts
+          from the first update FROM a release that has it, and every such
+          release has StopServiceForUpgrade (#5110). An update from an older one
+          runs as it always did.
+        -->
+        <Property Id='MSIRESTARTMANAGERCONTROL' Value='Disable' />
+
+        <!--
+          #5122: a file another program holds is replaced beside it, and Windows
+          Installer then asks for a restart. A silent run that was told nothing
+          about restarts does not ask, it restarts Windows, and every program on
+          the machine goes. `msiexec /f` cannot even be told: it takes no
+          property (#3455). `/passive` is no better: it is `/qb!-` with
+          REBOOTPROMPT=S, which means restart and do not ask. So a run that
+          would ask nobody (UILevel 2, or any REBOOTPROMPT) and names no REBOOT
+          ends 3010 instead. In a repair the REBOOTPROMPT does not arrive either,
+          and `/fa /passive` looks like `/fa /qb` here (UILevel 3), so both end
+          3010 and neither asks. Any other run with a UI still asks the person,
+          and a REBOOT on the command line stands. An old product's removal
+          inside an upgrade leaves this to the run it is part of.
+        -->
+        <Property Id='REBOOTPROMPT' Secure='yes' />
+        <CustomAction Id='SilentRunNeverRestarts' Property='REBOOT' Value='ReallySuppress' />
+
+        <!--
           Postinstall hook: register the SCM service immediately
           after the EXE lands on disk. Runs deferred + non-
           impersonated (i.e. as LocalSystem since this is perMachine)
@@ -334,10 +403,11 @@
 
           #3115: it never deletes the service. An existing entry (a
           reinstall of the same version, a repair) is reconfigured in
-          place and keeps running; a missing one is created; one an
-          earlier delete still holds (1072: the old product's removal
-          in a major upgrade, whose binary waited 5 s for the stop) is
-          waited out first, within a bound derived from the host's own
+          place and keeps running, and so is the one an upgrade keeps
+          (StopServiceForUpgrade, #5110); a missing one is created; one
+          an earlier delete still holds (1072: the removal of an old
+          product from before #5110) is waited out first, within a
+          bound derived from the host's own
           shutdown (win_service/lifecycle.rs). Up to 0.4.189 it deleted
           and re-created the service after waiting at most 5 s for the
           stop, less than the worker's own 8 s graceful budget, and a
@@ -345,21 +415,34 @@
 
           Return="ignore", kept on purpose (reviewed in #3115). Under
           "check" a failure here rolls the whole transaction back, and
-          nothing in a rollback re-creates a service: neither this CA
-          nor UnregisterService has a rollback partner, and the service
+          nothing in a rollback re-creates a service: no CA has a
+          rollback partner that would, and the service
           is not in the ServiceInstall table. A major upgrade rolled
-          back after the old product's removal (which deletes the
-          service) restores the old files with NO service. With
+          back after the removal of an old product from before #5110
+          (which deletes the service) restores the old files with NO
+          service. With
           "ignore" the install goes on: the SystemContext action that
           follows restarts the service, StartRoomlerSvc starts it, and
           a failure here surfaces in EnableSystemContext ("check"),
           which names the missing service. The operator can also
           recover with `roomlerd service install as-service` from an
-          elevated shell (the flag takes two leading dashes).
+          elevated shell (the flag takes two leading dashes). After an
+          update the daemon's updater ran, the post-install watcher
+          registers a missing service again, after a success and after
+          a rollback (#5098, src/post_install/missing_service.rs).
+
+          FR-169: this and every other EXE custom action here runs the
+          launcher (FileKey roomlerdw_exe, the LauncherExe component),
+          which starts roomlerd.exe with the same arguments and no
+          window, and leaves with its exit code. The service it
+          registers still names roomlerd.exe: the step is that file, so
+          its current_exe is. installer-smoke reads the built MSI's
+          CustomAction table and fails on an EXE action of another
+          source.
         -->
         <CustomAction
             Id='RegisterService'
-            FileKey='roomler_agent_exe'
+            FileKey='roomlerdw_exe'
             ExeCommand='service install --as-service'
             Execute='deferred'
             Impersonate='no'
@@ -368,18 +451,81 @@
         <!--
           Symmetric uninstall hook: tear down the SCM service before
           the EXE is removed from disk (the action shells out to the
-          EXE itself, so it must still be present). Only fires during
-          full uninstall (REMOVE="ALL"), which includes this product's
-          removal by a later version's major upgrade; maintenance /
-          repair leaves the service registration alone. #3115: it waits
+          EXE itself, so it must still be present). Only fires during a
+          full uninstall; maintenance / repair leaves the service
+          registration alone, and since #5110 so does this product's
+          removal by a later version's major upgrade, which has
+          REMOVE="ALL" too and which UPGRADINGPRODUCTCODE tells apart:
+          StopServiceForUpgrade, below. #3115: it waits
           for the stop, and for the host process to exit, within a
           bound derived from the host's own shutdown before it deletes.
         -->
         <CustomAction
             Id='UnregisterService'
-            FileKey='roomler_agent_exe'
+            FileKey='roomlerdw_exe'
             ExeCommand='service uninstall --as-service'
             Execute='deferred'
+            Impersonate='no'
+            Return='ignore' />
+
+        <!--
+          #5110: this product's removal by a later version's major upgrade.
+          It stops the service, waits for its host process to exit within the
+          bound UnregisterService has, and leaves the service REGISTERED: the
+          new product's RegisterService rewrites the entry in place.
+
+          While the removal deleted the service, a program that held it open,
+          as an open Services window can, made Windows only mark it for
+          deletion. RegisterService then failed after 45 s, the install went
+          on without a service or rolled back without one, and once that
+          program let go the device had none and stayed offline. Now nothing
+          is deleted, so there is nothing to hold up, and an upgrade that fails
+          leaves the entry, its Environment and its start type where they were.
+
+          It is the OLD product's table that runs in an upgrade, so this counts
+          from the first update FROM a release that has it. RegisterService's
+          wait for a marked entry, the carry of the Environment below and the
+          watcher's registration stay for updates from older ones.
+
+          #5122: nothing else stops the service, since Restart Manager is off
+          for this package, and so a maintenance run (a repair, the same MSI
+          again) runs this too, before RemoveFiles and InstallFiles: a repair
+          that replaces files under the running service ended with a restart of
+          Windows (#3455). Every such run ends in a SystemContext action, which
+          starts the service again. A plain stop, as the delete's was, and as
+          that action's own restart is: FR-153 (P1b) gives it the mark that
+          keeps an ephemeral device's row.
+
+          It also waits, at most 30 s, for another program that has our files
+          open (`held_files.rs`): Restart Manager no longer ends one, and a file
+          held without share-delete makes the run end 3010 on the old file.
+        -->
+        <CustomAction
+            Id='StopServiceForUpgrade'
+            FileKey='roomlerdw_exe'
+            ExeCommand='service stop --as-service --for-upgrade'
+            Execute='deferred'
+            Impersonate='no'
+            Return='ignore' />
+
+        <!--
+          #5110: the upgrade that removed this product failed, and the service
+          has to run THIS product again. A rollback plays the script backwards,
+          and this sits right before StopServiceForUpgrade and so before
+          RemoveFiles: it runs once this product's files are back, the launcher
+          among them. The service is stopped by then, or runs the failed
+          product's roomlerd.exe under the name Windows Installer moved it to,
+          where RollbackSystemContext restarted it; so this is a restart, not a
+          start. #5122: a maintenance run that fails is the same, on this
+          product's own files.
+          The bound is a transition's: the steps before it may have used most of
+          the 10 min after which a self-update's watcher ends msiexec.
+        -->
+        <CustomAction
+            Id='RestartServiceOnRollback'
+            FileKey='roomlerdw_exe'
+            ExeCommand='restart-service --timeout-secs 60'
+            Execute='rollback'
             Impersonate='no'
             Return='ignore' />
 
@@ -402,7 +548,7 @@
         -->
         <CustomAction
             Id='CleanupLegacyPerUser'
-            FileKey='roomler_agent_exe'
+            FileKey='roomlerdw_exe'
             ExeCommand='cleanup-legacy-install --target-flavour perMachine'
             Execute='deferred'
             Impersonate='no'
@@ -442,10 +588,13 @@
           attempt.json on every invocation so the wizard can surface
           actionable errors). Return="check" so a CA failure surfaces
           as MSI failure → wizard's MsiExitDecoded::FatalError branch.
+          FR-169: the step runs through the launcher, which leaves with
+          the step's own exit code, or with a non-zero code of its own
+          when it cannot start the step, so "check" still sees a failure.
         -->
         <CustomAction
             Id='EnableSystemContext'
-            FileKey='roomler_agent_exe'
+            FileKey='roomlerdw_exe'
             ExeCommand='enable-system-context'
             Execute='deferred'
             Impersonate='no'
@@ -460,13 +609,51 @@
           system crashes), this CA runs and reverts the env-var write.
           Return="ignore" because a rollback failure shouldn't mask the
           original CA's error.
+
+          #5113: it puts back the mode from BEFORE this install, so its
+          verb comes from the private property RoomlerSystemContextUndo:
+          disable-system-context, unless CaptureSystemContext below found
+          SystemContext on, then enable-system-context. Up to #5113 it
+          always disabled: an upgrade that failed took a SystemContext host
+          out of the mode it ran in, live and in the product's own record,
+          and the next install went by both. Enabled again, and not left
+          alone, because the removal of an old product from before #5110
+          takes the switch with the service, and because the service has to
+          run again either way.
+
+          FR-169: it runs the launcher too, unlike the per-user MSI's
+          rollback actions, which run roomlerd.exe because they run once
+          the OLD product's files are back (wix/main.wxs). This one is
+          scheduled after InstallFiles, and a rollback plays the script
+          backwards, so it runs while THIS product's files, the launcher
+          among them, are still in place.
         -->
         <CustomAction
             Id='RollbackSystemContext'
-            FileKey='roomler_agent_exe'
-            ExeCommand='disable-system-context'
+            FileKey='roomlerdw_exe'
+            ExeCommand='[RoomlerSystemContextUndo]'
             Execute='rollback'
             Impersonate='no'
+            Return='ignore' />
+
+        <!--
+          #5113: CaptureSystemContext (immediate, before InstallInitialize, so
+          before anything of this install touches the service) reads the switch
+          in the live service's Environment, and writes enable-system-context
+          into the property when it is on. In the DLL for the reason the carry
+          below gives: no other action that runs this early can read it. It
+          runs where RollbackSystemContext is scheduled, a reinstall among
+          them. Return="ignore", and success after a logged miss: where it
+          cannot read the switch, or the DLL does not load, the rollback
+          disables, as it did before, and after a self-update the watcher
+          still puts the mode back (src/post_install/rolled_back_mode.rs).
+        -->
+        <Property Id='RoomlerSystemContextUndo' Value='disable-system-context' />
+        <CustomAction
+            Id='CaptureSystemContext'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='CaptureSystemContext'
+            Execute='immediate'
             Return='ignore' />
 
         <!--
@@ -482,7 +669,7 @@
         -->
         <CustomAction
             Id='DisableSystemContext'
-            FileKey='roomler_agent_exe'
+            FileKey='roomlerdw_exe'
             ExeCommand='disable-system-context'
             Execute='deferred'
             Impersonate='no'
@@ -494,9 +681,9 @@
           tell: the switch lives in the service's Environment, a
           REG_MULTI_SZ that AppSearch hands over with its NUL separators
           (a condition sees an empty string, measured), and by the time a
-          deferred action runs, a major upgrade's removal of the old
-          product has deleted the service with it (up to 0.4.189 every
-          RegisterService did too; since #3115 a reinstall keeps it). So
+          deferred action runs, a major upgrade's removal of an old
+          product from before #5110 has deleted the service with it (a
+          reinstall keeps it since #3115, an upgrade since #5110). So
           the freshly laid binary decides, from the product's own record
           of the last enable/disable in %PROGRAMDATA%\roomler, which no
           install touches. It then runs the matching enable or disable, so
@@ -506,14 +693,16 @@
         -->
         <CustomAction
             Id='KeepSystemContext'
-            FileKey='roomler_agent_exe'
+            FileKey='roomlerdw_exe'
             ExeCommand='keep-system-context'
             Execute='deferred'
             Impersonate='no'
             Return='ignore' />
 
         <!--
-          #3375: carry the service's Environment across a major upgrade.
+          #3375: carry the service's Environment across a major upgrade from
+          a release before #5110. (From one that has it the service is never
+          deleted: the restore then writes the same entries over themselves.)
           The old product's removal runs ITS UnregisterService, which deletes
           the service, and the Environment value goes with the key. The new
           RegisterService then creates an entry with none, and up to 0.4.199
@@ -608,14 +797,46 @@
             a later entry puts a file at that path (a replacement, which is what
             this install wants). Every other entry stays as it was.
 
-          Not on an uninstall, whose deletes are wanted. No rollback partner:
-          completed or rolled back, the file at a listed path is one that must
-          stay, so a delete of it is wrong either way. Both are
-          Return="ignore" and return success after logging a miss, like the
-          carry's: an action failing here would stop updates.
+          Not on an uninstall, whose deletes are wanted. A rollback takes the
+          removal's delete back itself, or, under a hold that outlasts it, puts
+          the old file in after it (both measured in #5113, docs/installation.md).
+          It has a partner of its own for the rest, below. Both are
+          Return="ignore": an action failing here would stop updates.
           SpareInstalledFiles sorts after RegisterService, so WiX numbers it
           after every action scheduled after InstallFiles and theirs stay as
           docs/installation.md records them.
+
+          #5113: a replacement an EARLIER install left for the boot is not this
+          install's, and it holds an older file: a failed upgrade's under a hold
+          that outlasted its rollback, or one that worked and still waits for its
+          restart (3010). The spare keeps it, as it keeps this install's own, and
+          the boot would put that file over the new one: product N+1 with the
+          roomlerd.exe of N. ListInstalledFiles runs before anything of this
+          install is scheduled, so what it finds there is older; where it finds
+          any it names them to two more actions, of which one runs:
+
+          - DropOlderReplacements (commit, LocalSystem) takes them out, with the
+            deletes they completed, and has the boot delete the older copies.
+            Commit, so only once the install has succeeded: after a rollback the
+            older one can still be what the installed product needs. Not in a
+            maintenance run: that may leave the file alone, and what is pending
+            is mostly the same product's (docs/installation.md has when not).
+            This install's own is not in the list, so it stays.
+          - DropFinishedReplacements (commit, LocalSystem) is the maintenance run's
+            (#5133). It asks the file: only where the one at the path is the copy
+            that waits, byte for byte, or that copy is gone, does it take the pair
+            out. The run that finishes a held update leaves it so, and the pair's
+            delete would cost the file at a boot after somebody removed the copy.
+
+          In every run that finds its files there, for the rollback:
+          - SpareInstalledFilesOnRollback (LocalSystem, right after
+            RemoveExistingProducts, so in a rollback after the new files are out
+            and right before that removal is undone). A program that has a new
+            file open while the rollback deletes it makes that a delete for the
+            boot, and the old file comes to the same path right after: no
+            roomlerd.exe after the boot (#5128). The action takes that delete out.
+            Where an older pair is pending it puts it in front instead: the undo
+            takes the FIRST delete of a path back, and that would be the pair's.
         -->
         <CustomAction
             Id='ListInstalledFiles'
@@ -630,15 +851,111 @@
             Execute='deferred'
             Impersonate='no'
             Return='ignore' />
+        <CustomAction
+            Id='SpareInstalledFilesOnRollback'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='SpareInstalledFilesOnRollback'
+            Execute='rollback'
+            Impersonate='no'
+            Return='ignore' />
+        <CustomAction
+            Id='DropOlderReplacements'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='DropOlderReplacements'
+            Execute='commit'
+            Impersonate='no'
+            Return='ignore' />
+        <CustomAction
+            Id='DropFinishedReplacements'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='DropFinishedReplacements'
+            Execute='commit'
+            Impersonate='no'
+            Return='ignore' />
+
+        <!--
+          #5196: our service is stopped before Windows Installer looks for files in
+          use. With Restart Manager off (#5122, above) it looks itself: InstallValidate
+          goes through every module of every process, once for this product and once
+          more for the removal of the old one. On a PC with 1351 processes one look
+          took 7.5 min, and the update ran into the 10 min after which the updater's
+          watcher ends an installer. It looks only where a file of ours, by its path,
+          is open; with the service stopped before both looks they were gone (0.1 s,
+          measured with 300 processes of 141 modules each).
+
+          - StopServiceFirst (immediate, right before InstallValidate, because the old
+            product's look is over before anything deferred runs) stops the service
+            through the service manager and waits for its host to be gone. In the DLL,
+            not through the launcher as StopServiceForUpgrade: a program of ours that
+            runs is a file of ours in use. It works from every release, whatever its
+            roomlerd.exe knows. Immediate, so with the rights of who runs the MSI: an
+            upgrade by hand that asks for the administrator only later has none, and
+            goes on as before.
+          - It stops the service only where that spares the look. A program of somebody
+            else's that has a file of ours open brings it back, and the service would be
+            down all through it, so the action watches first who has one open, for
+            3 s or until whoever came has passed, and asks once more when the service is
+            down. Whoever stays or comes again and again, and any error, leaves the
+            service to StopServiceForUpgrade (agents/roomler-msi-ca/src/stop_first.rs).
+          - StartServiceAfterError and StartServiceAfterCancel start it again as the
+            install ends, where StopServiceFirst stopped it and nothing else has: a run
+            that ends before InstallInitialize has no rollback, and an immediate action
+            no partner in one. They run after a rollback, when the old files are back.
+
+          Not in an uninstall: the stop of an ephemeral device takes its row, and a
+          person can still cancel at that point. The property is private, so no
+          command line sets it. All three are Return="ignore", and succeed after a
+          logged miss.
+        -->
+        <CustomAction
+            Id='StopServiceFirst'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='StopServiceFirst'
+            Execute='immediate'
+            Return='ignore' />
+        <CustomAction
+            Id='StartServiceAfterError'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='StartServiceAgain'
+            Execute='immediate'
+            Return='ignore' />
+        <CustomAction
+            Id='StartServiceAfterCancel'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='StartServiceAgain'
+            Execute='immediate'
+            Return='ignore' />
 
         <InstallExecuteSequence>
+            <!-- #5122: before anything can decide that a restart is needed. -->
+            <Custom Action='SilentRunNeverRestarts' Before='FindRelatedProducts'>
+                (UILevel=2 OR REBOOTPROMPT OR (UILevel=3 AND REINSTALL)) AND NOT REBOOT AND NOT UPGRADINGPRODUCTCODE
+            </Custom>
             <!--
               #3375: before InstallInitialize, so before the old product's
               removal (MajorUpgrade is afterInstallInitialize), which deletes
-              the service and its Environment.
+              the service and its Environment when that product is from before
+              #5110.
             -->
             <Custom Action='CaptureServiceEnvironment' Before='InstallInitialize'>
                 WIX_UPGRADE_DETECTED AND NOT (REMOVE="ALL")
+            </Custom>
+            <!-- #5113: the mode RollbackSystemContext puts back. -->
+            <Custom Action='CaptureSystemContext' Before='InstallInitialize'>
+                ENABLE_SYSTEM_CONTEXT="1" AND NOT (REMOVE="ALL")
+            </Custom>
+            <!--
+              #5196: right before the look for files in use, after everything else that
+              comes before it, and back up on both ways out.
+            -->
+            <Custom Action='StopServiceFirst' Before='InstallValidate'>
+                (WIX_UPGRADE_DETECTED OR Installed) AND NOT UPGRADINGPRODUCTCODE AND NOT (REMOVE="ALL")
+            </Custom>
+            <Custom Action='StartServiceAfterError' OnExit='error'>
+                RoomlerServiceStopped
+            </Custom>
+            <Custom Action='StartServiceAfterCancel' OnExit='cancel'>
+                RoomlerServiceStopped
             </Custom>
             <!-- #4196: the files that stay, then their boot-time deletes out. -->
             <Custom Action='ListInstalledFiles' After='InstallValidate'>
@@ -646,6 +963,17 @@
             </Custom>
             <Custom Action='SpareInstalledFiles' After='InstallFiles'>
                 NOT (REMOVE="ALL")
+            </Custom>
+            <!-- #5128: the property names the files a rollback puts back. -->
+            <Custom Action='SpareInstalledFilesOnRollback' After='RemoveExistingProducts'>
+                SpareInstalledFilesOnRollback AND NOT (REMOVE="ALL")
+            </Custom>
+            <!-- #5113, #5133: only where an earlier install left a replacement. -->
+            <Custom Action='DropOlderReplacements' After='SpareInstalledFiles'>
+                DropOlderReplacements AND NOT Installed AND NOT (REMOVE="ALL")
+            </Custom>
+            <Custom Action='DropFinishedReplacements' After='DropOlderReplacements'>
+                DropFinishedReplacements AND Installed AND NOT (REMOVE="ALL")
             </Custom>
             <Custom Action='RegisterService' After='InstallFiles'>
                 NOT (REMOVE="ALL")
@@ -696,9 +1024,56 @@
                 NOT ENABLE_SYSTEM_CONTEXT AND NOT (REMOVE="ALL")
             </Custom>
             <Custom Action='UnregisterService' Before='RemoveFiles'>
-                REMOVE="ALL"
+                REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE
+            </Custom>
+            <!--
+              #5110: an upgrade's removal of this product stops the service and
+              keeps it, and the rollback partner comes right before it. #5122:
+              and so does a maintenance run.
+            -->
+            <Custom Action='StopServiceForUpgrade' Before='UnregisterService'>
+                (REMOVE="ALL" AND UPGRADINGPRODUCTCODE) OR (Installed AND NOT (REMOVE="ALL"))
+            </Custom>
+            <Custom Action='RestartServiceOnRollback' Before='StopServiceForUpgrade'>
+                (REMOVE="ALL" AND UPGRADINGPRODUCTCODE) OR (Installed AND NOT (REMOVE="ALL"))
+            </Custom>
+            <!-- #5216: once nothing more can come that waits for the next boot. -->
+            <Custom Action='DropNeedlessRestart' After='InstallFinalize'>
+                NOT (REMOVE="ALL")
             </Custom>
         </InstallExecuteSequence>
+
+        <!--
+          #5216: a restart is asked for only where a file waits for it. Windows
+          Installer notes that Windows has to restart as it leaves the old
+          roomlerd.exe to the next boot, and keeps the note although
+          SpareInstalledFiles takes that delete out again: a run with windows asked
+          the person for a restart, and a silent one ended 3010, over a file that
+          somebody had open for a moment.
+
+          DropNeedlessRestart (immediate) takes the note back where nothing that waits
+          for the boot came during this run and no file of this package waits, whoever
+          left it. ListInstalledFiles keeps the lists from before in the property, as
+          numbers. What the step cannot place counts as waiting: a file moved to
+          C:\Config.Msi, which a program can still run from, and any other program's.
+          Then the note stays, and Windows asks in its own words or the run ends 3010.
+          So does everything else that asks for a restart: a REBOOT=Force on the
+          command line. This package has no other reason of its own: no ForceReboot,
+          no ScheduleReboot, no merge module, no service of the ServiceInstall table
+          (agents/roomlerd/src/app.rs holds that). One that is added needs a way
+          past this step.
+
+          Not in an uninstall, whose files wait for the boot because they are to go,
+          nor in the old product's removal inside an upgrade: the note goes up to the
+          run it is part of. Return="ignore", and success after a logged miss.
+        -->
+        <Property Id='RoomlerBootListBefore' Hidden='yes' />
+        <CustomAction
+            Id='DropNeedlessRestart'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='DropNeedlessRestart'
+            Execute='immediate'
+            Return='ignore' />
     </Product>
 </Wix>
 <!-- RETIRED-NAME-ANCHOR-END -->

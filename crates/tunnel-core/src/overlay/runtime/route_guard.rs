@@ -7,6 +7,7 @@
 //! defend our own `/32` against a full-tunnel VPN) is anchored here.
 
 use super::*;
+use crate::start::{Again, Step};
 
 /// The route-guard blind-tick cadence WITHOUT a live route-event
 /// subscription (rc.146; sole cadence until the P4 demotion). A full-tunnel
@@ -397,6 +398,11 @@ pub(super) fn exit_exemption_set(
         if let Some(a) = inst.public_direct_dst {
             set.insert(a.ip());
         }
+        // #5312 — and those of the relay link that is tried beside a `/derp` one.
+        if let Some((own, dst)) = inst.trying {
+            set.extend(own.map(|a| a.ip()));
+            set.insert(dst.ip());
+        }
     }
     // P7 — a DERP carrier's `relay_parts` hold SYNTHETIC `127.x.y.z`
     // placeholder addresses (pubkey-derived, non-routable); they must never
@@ -516,8 +522,10 @@ pub(super) fn exit_node_status(
         } else {
             None
         },
-        // S4b — DNS steered through the exit only while v4 egress is active.
+        // S4b — DNS steered through the exit only while v4 egress is active. A steer
+        // that outlives it is said on its own.
         dns_steered: state.split_default_installed && state.dns_steered,
+        dns_steer_stays: !state.split_default_installed && state.dns_steered,
         socks5_port: state.socks5_port,
     })
 }
@@ -636,16 +644,24 @@ pub(super) struct ExitRoutingState {
     /// with it on teardown.
     pub(super) v6_withheld_reason: Option<&'static str>,
     /// S4b — exit-node DNS steering context + state. `dns_magic_domain`: `Some` =
-    /// MagicDNS on (steer "." at the local resolver `dns_target` == self_v4, which
+    /// MagicDNS on (steer "." at the local resolver, `dns_target` on self_v4, which
     /// forwards to the network upstream via the exit); `None` = MagicDNS off (steer
     /// "." at `dns_target` == the public upstream directly). `dns_bound`: the local
-    /// resolver bound :53 (only gates the MagicDNS-on steer — steering at a dead
+    /// resolver bound (only gates the MagicDNS-on steer — steering at a dead
     /// resolver would blackhole ALL DNS). `dns_steered`: the "." catch-all steer is
-    /// currently installed (⇒ `split_default_installed`, locked by a debug-assert).
+    /// currently installed. It is set beside `split_default_installed` alone, and
+    /// outlives that where it could not be taken out yet.
     pub(super) dns_magic_domain: Option<String>,
-    pub(super) dns_target: Option<Ipv4Addr>,
+    pub(super) dns_target: Option<std::net::SocketAddrV4>,
     pub(super) dns_bound: bool,
     pub(super) dns_steered: bool,
+    /// A steer that is not in may have left a part of it: on Linux it is two programs.
+    pub(super) dns_part: bool,
+    /// The zone's own steer stands ([`dns::ZoneSteer`]): what is left of the link's DNS
+    /// once the exit's is taken out (Linux).
+    pub(super) dns_zone_stands: bool,
+    /// When a change of that steer that was not started is tried again.
+    pub(super) dns_again: Again,
     /// The node a NAME selector first resolved to, this process lifetime.
     /// Overlay names are RELEASED when a device is removed and can be taken by a
     /// different machine, so once we have routed our whole egress through one we
@@ -682,6 +698,59 @@ pub(super) fn warn_subnet_conflicts(
              revoke the stale approval (one live router per CIDR)"
         );
     }
+}
+
+impl ExitRoutingState {
+    /// The exit's DNS steer, or a part of one, is to be taken out as the exit goes.
+    fn dns_is_to_go(&self) -> bool {
+        self.dns_steered || self.dns_part
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// A test's stand-in for a DNS change that waits: it hears the target, no
+    /// program of the OS runs, and the change never ends.
+    pub(super) static HELD_STEER: mpsc::UnboundedSender<std::net::SocketAddrV4>;
+}
+
+/// The exit's DNS change. It runs programs of the OS, so it can take minutes on a
+/// busy host. Beside one of the start before (#3291) it is not started.
+async fn steer_dns(target: std::net::SocketAddrV4, magic_domain: Option<&str>) -> Step {
+    #[cfg(test)]
+    if let Ok(held) = HELD_STEER.try_with(Clone::clone) {
+        let _ = held.send(target);
+        return std::future::pending().await;
+    }
+    dns::steer_default_dns(target, magic_domain).await
+}
+
+/// Take the exit's DNS steer out. Where that was not started the steer is still
+/// there, so `dns_steered` stays, and [`OverlayRuntime::withdraw_exit_routing`] tries
+/// it again.
+async fn unsteer_dns(state: &mut ExitRoutingState) {
+    let zone = state.dns_magic_domain.as_deref();
+    let out = dns::unsteer_default_dns(zone.filter(|_| state.dns_zone_stands)).await;
+    if out.is_due() {
+        if note_dns_is_due(state, out) {
+            warn!("overlay exit-node: the DNS steer is still to be taken out; this is tried again");
+        }
+    } else {
+        (state.dns_steered, state.dns_part) = (false, false);
+        if state.dns_again.over() {
+            info!("overlay exit-node: the DNS steer is taken out now");
+        }
+    }
+}
+
+/// A change of the steer is still to be made. Beside a purge it has no time to wait:
+/// the loop hears the purge's end. Returns whether that is to be said.
+fn note_dns_is_due(state: &mut ExitRoutingState, step: Step) -> bool {
+    if !dns::changes_wait() {
+        let waits = step.dns_waits();
+        state.dns_again.not_started(Instant::now(), waits);
+    }
+    state.dns_again.first()
 }
 
 impl OverlayRuntime {
@@ -726,6 +795,37 @@ impl OverlayRuntime {
         }
     }
 
+    /// A promoted probe has to end with the subnet routes an install leaves. A
+    /// probe is promoted INTO the peer's crypto-routes, which hold them as long
+    /// as its old carrier does; but a carrier that died while the probe was out
+    /// (`remove_peer`) took them along, and the `/32` alone comes back with the
+    /// promotion. Then the OS still routes the CIDRs into the TUN and nothing
+    /// there owns them, until the next install.
+    ///
+    /// The routes are the netmap's of NOW, not of the probe's start, so one
+    /// revoked in between stays gone. Nothing is written when they already hold:
+    /// an exit peer keeps its split-default, which
+    /// [`install_subnets`](Self::install_subnets) would drop until the next
+    /// reconcile.
+    pub(super) async fn keep_subnets(
+        &self,
+        wg: &mut WgDevice,
+        tun: &Arc<dyn TunIo>,
+        node_id: ObjectId,
+        pubkey: [u8; 32],
+        current_peers: &HashMap<ObjectId, NetmapPeer>,
+    ) {
+        let approved = current_peers
+            .get(&node_id)
+            .and_then(peer_config_from_netmap)
+            .map(|c| installable_subnets(&c.subnets))
+            .unwrap_or_default();
+        if installable_subnets(&wg.peer_subnets(&pubkey)) != approved {
+            self.install_subnets(wg, tun, node_id, pubkey, &approved)
+                .await;
+        }
+    }
+
     /// P5 exit-node — reconcile default-route capture toward the chosen exit
     /// peer. No-op unless `exit_node` is configured. Idempotent + safe to call
     /// after every carrier change: it pins any newly-needed carrier exemptions
@@ -754,10 +854,8 @@ impl OverlayRuntime {
         {
             Ok(v) => v,
             Err(reason) => {
-                if state.split_default_installed {
-                    self.teardown_exit_routing(wg, tun, by_node, current_peers, state)
-                        .await;
-                }
+                self.withdraw_exit_routing(wg, tun, by_node, current_peers, state)
+                    .await;
                 note_withheld(state, selector, reason);
                 return;
             }
@@ -768,10 +866,8 @@ impl OverlayRuntime {
         // hand this host's whole internet egress to a machine the operator never
         // chose. Fail closed and say what to do about it.
         if exit_selector_drifted(state.pinned_exit, selector, exit_id) {
-            if state.split_default_installed {
-                self.teardown_exit_routing(wg, tun, by_node, current_peers, state)
-                    .await;
-            }
+            self.withdraw_exit_routing(wg, tun, by_node, current_peers, state)
+                .await;
             note_withheld(
                 state,
                 selector,
@@ -848,10 +944,8 @@ impl OverlayRuntime {
             .filter(|ip| ip.is_ipv4())
             .all(|ip| state.exemptions.contains(ip));
         if !v4_ok {
-            if state.split_default_installed {
-                self.teardown_exit_routing(wg, tun, by_node, current_peers, state)
-                    .await;
-            }
+            self.withdraw_exit_routing(wg, tun, by_node, current_peers, state)
+                .await;
             // FR-97 P1a — the device's own cause, not a guess at one.
             let reason = exemption_withheld_reason(&want, state);
             note_withheld(state, selector, &reason);
@@ -929,14 +1023,28 @@ impl OverlayRuntime {
         // ALL DNS. A not-bound resolver is left unsteered (working local DNS beats a
         // blackhole) and surfaced via `dns_steered=false` in `roomler status`.
         // FR-97 P0c-3 — and never from a netstack node ([`dns_steer_allowed`]).
+        // One that was not started is tried again: once the purge beside it has ended
+        // (the loop hears that), else less often each time.
         if dns_steer_allowed(state)
+            && state.dns_again.due(Instant::now())
             && let Some(target) = state.dns_target
         {
-            if dns::steer_default_dns(target, state.dns_magic_domain.as_deref()).await {
-                state.dns_steered = true;
-                info!(exit = %selector, "overlay exit-node: DNS now steers all queries through the exit (no DNS leak)");
-            } else {
-                debug!(exit = %selector, "overlay exit-node: DNS steer command failed (resolvectl/NRPT unavailable?) — DNS NOT steered");
+            let steer = steer_dns(target, state.dns_magic_domain.as_deref()).await;
+            state.dns_part = cfg!(target_os = "linux") && steer != Step::Done;
+            match steer {
+                Step::Done => {
+                    state.dns_steered = true;
+                    state.dns_again.over();
+                    info!(exit = %selector, "overlay exit-node: DNS now steers all queries through the exit (no DNS leak)");
+                }
+                Step::Refused => {
+                    debug!(exit = %selector, "overlay exit-node: DNS steer command failed (resolvectl/NRPT unavailable?) — DNS NOT steered");
+                }
+                due @ (Step::NotStarted | Step::CannotStart) => {
+                    if note_dns_is_due(state, due) {
+                        info!(exit = %selector, "overlay exit-node: DNS NOT steered yet, it is tried again");
+                    }
+                }
             }
         }
         debug_assert!(
@@ -945,6 +1053,24 @@ impl OverlayRuntime {
                     && (state.dns_magic_domain.is_none() || state.dns_bound)),
             "exit-node DNS steered without an active split-default + a live local resolver"
         );
+    }
+
+    /// The exit is not to be routed through now: tear down what is installed, or take
+    /// out the DNS steer that an earlier teardown could not.
+    async fn withdraw_exit_routing(
+        &self,
+        wg: &mut WgDevice,
+        tun: &Arc<dyn TunIo>,
+        by_node: &HashMap<ObjectId, Installed>,
+        current_peers: &HashMap<ObjectId, NetmapPeer>,
+        state: &mut ExitRoutingState,
+    ) {
+        if state.split_default_installed {
+            self.teardown_exit_routing(wg, tun, by_node, current_peers, state)
+                .await;
+        } else if state.dns_is_to_go() && state.dns_again.due(Instant::now()) {
+            unsteer_dns(state).await;
+        }
     }
 
     /// P5 exit-node — revert everything [`reconcile_exit_routing`] installed:
@@ -966,7 +1092,7 @@ impl OverlayRuntime {
         if !state.split_default_installed
             && state.exemptions.is_empty()
             && state.active_peer.is_none()
-            && !state.dns_steered
+            && !state.dns_is_to_go()
         {
             return;
         }
@@ -995,9 +1121,8 @@ impl OverlayRuntime {
         // S4b — revert DNS steering (drop the "." catch-all). With MagicDNS on the
         // P2 suffix rule stays, so overlay names keep resolving; otherwise the
         // physical resolver is restored.
-        if state.dns_steered {
-            dns::unsteer_default_dns(state.dns_magic_domain.as_deref()).await;
-            state.dns_steered = false;
+        if state.dns_is_to_go() {
+            unsteer_dns(state).await;
         }
         state.split_default_installed = false;
         state.active_peer = None;

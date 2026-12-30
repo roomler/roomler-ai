@@ -15,6 +15,7 @@ pub(crate) mod agent_internal;
 pub mod agent_selector;
 pub mod agent_stats;
 pub mod agent_transport;
+pub mod relay_report;
 
 use std::collections::HashMap;
 use std::future::Future;

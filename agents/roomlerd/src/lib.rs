@@ -3,6 +3,13 @@
 //! Library crate for `roomlerd`. The binary at `src/bin/roomlerd.rs` is one
 //! call into [`app::main`]; exposing the modules here lets integration
 //! tests drive the agent in-process against a `TestApp` server.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unchecked_time_subtraction,
+        reason = "tests take times apart and back-date on purpose (#4640)"
+    )
+)]
 
 // FR-123 P2 — the daemon's CLI and every subcommand, the former `src/main.rs`
 // (now `src/app.rs`, a pure rename). It lives in the lib so the daemon
@@ -38,6 +45,10 @@ pub mod artifact_version;
 pub mod audio;
 /// FR-97 P3c — what "computer audio" may open, and why it opened nothing.
 pub mod audio_source;
+/// FR-167 D23 — the crash guard of `rc_media_canary`: an entry whose session
+/// the daemon did not survive is held at the next start until the list stops
+/// naming it.
+pub mod canary_guard;
 pub mod capture;
 /// FR-148 P4 — the carrier rank inside a session: the candidate lines and
 /// the opening's wait for the move off a ranked-last pair.
@@ -71,6 +82,7 @@ pub mod encode;
 /// once: the signalling loop, the preflight and the self-view share it.
 pub(crate) mod error_chain;
 pub mod exec;
+// FR-168 — `roomler update push`: the daemon relays it and parks the caller.
 /// FR-94 — Fleet RPC as SYSTEM on Windows: the anchor, the doorbell between
 /// the worker and the SYSTEM service, and the service's runner. Compiled
 /// everywhere; off Windows it advertises nothing and refuses every ring.
@@ -106,9 +118,18 @@ pub(crate) mod handover;
 /// FR-67 P5 / #3332 — the last install's verdict and the crash ladder's state,
 /// read off the signalling loop for every caps announcement.
 pub mod health_words;
+/// #5122 — a file of ours that another program holds open while the per-Machine
+/// product is updated: the installer's wait for it, and what the updater does
+/// about a release that is installed while its `roomlerd.exe` is not in place.
+pub mod held_files;
+/// #5125, #3346 — the one release this device leaves alone: its install failed here
+/// twice, or this device rolled back from it.
+pub mod held_release;
 /// #3439 — a session asked for before the capability probe's first answer waits
 /// for it, in its connection.
 pub mod held_requests;
+/// #3471 — what the hello asks the operating system, on threads of its own.
+pub mod host_looks;
 /// FR-99 P4 — the host's speakers are muted while a privacy curtain is up, and
 /// restored after it, after a crash too; the controller keeps the audio.
 pub mod host_mute;
@@ -171,6 +192,9 @@ pub mod media_plan;
 /// FR-148 P0 step 4b — the open-time train's task beside a session, every way
 /// it ends, and its switch; under `open` the leader pump runs it (4b-8).
 pub mod media_probe;
+/// FR-135 R7 — the data-channel sink: the FFmpeg pump's send side without the
+/// `video-bytes` mutex on the encode path, behind `dc_sink`.
+pub mod media_sink;
 /// FR-148 P0 step 4a — the open-time train's reading, as a pure state
 /// machine over SCTP's acknowledgement clock and gauges, which that task steps.
 pub mod media_train;
@@ -187,6 +211,7 @@ mod peer_close_tests;
 pub mod power;
 pub mod remote_config;
 pub mod unenrolled;
+pub mod update_push;
 // P5 — crate-private: its surface leans on `peer::TargetResolution`
 // (pub(crate)) and nothing outside the agent consumes it. Compiled on
 // every build so its pure logic unit-tests on the default feature set
@@ -198,6 +223,8 @@ pub mod unenrolled;
 )]
 pub(crate) mod media_share;
 pub mod notify;
+#[cfg(target_os = "windows")]
+pub mod old_folder;
 /// #3796 — one blocking lookup of a kind in flight at a time, its answer shared
 /// by whoever asks while it runs: seat0's, accounts', the tray's start (#3858).
 #[cfg(any(unix, target_os = "windows", test))]
@@ -232,8 +259,8 @@ pub mod presence;
 pub mod privacy;
 /// FR-16 L4 — `roomlerd probe-target`: a corner window whose marker changes
 /// on real pointer moves, so a bench viewer times input to photon on a
-/// release build. The layout is pure and tested everywhere; the window is
-/// Windows-only.
+/// release build. The contract is pure and tested everywhere; the window is
+/// per OS: Windows, macOS, X11, and a stated refusal on Wayland (N17).
 pub mod probe_target;
 /// Pseudo-terminals for Roomler SSH interactive sessions (P4a, Unix only —
 /// the module gates itself, so the `cfg` here would be redundant).
@@ -243,8 +270,8 @@ pub mod rc_local_turn;
 /// default off), and the ICE filters that keep it off.
 pub mod rc_overlay;
 pub mod rc_sessions;
-/// FR-101 P1 — a remote-desktop session's transport hardening: GCM-only
-/// DTLS, with its switch back, and the SRTP/SRTCP replay windows pinned.
+/// FR-101 P1 — a remote-desktop session's transport hardening (GCM-only DTLS, replay windows
+/// pinned), and FR-167 D36's data-channel SCTP packet for the smallest relayed path (#5043).
 pub mod rc_transport;
 #[cfg(feature = "recording")]
 pub mod recording;
@@ -277,10 +304,14 @@ pub mod service;
 /// the overlay's own carrier under an overlay pair: DERP, an org relay),
 /// recorded once the session reaches Active. Record, never decide.
 pub mod session_carrier;
+/// #5345 — whether a session was given anything of this computer yet: until
+/// then the companion's banner leaves the screen to the desktop's own dialog.
+pub mod session_given;
 /// FR-101 P4b-2 — the idle limit, kept by the device: no input from the
 /// controller and no significant change on the screen for `idle_secs` ends
 /// the session.
 pub mod session_idle;
+pub mod session_notices;
 /// FR-101 P2b — the session policy for clipboard, files and audio, the
 /// device's half: the owner's floor, and the masking every grant goes through.
 pub mod session_policy;
@@ -299,6 +330,10 @@ pub mod sleep_notice;
 /// [`overlay`]: without an overlay there is no address to serve on.
 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
 pub mod ssh;
+/// How a Roomler SSH session ends: what it runs at once, its connection within a
+/// few seconds.
+#[cfg(feature = "ssh-server")]
+pub(crate) mod ssh_end;
 /// #3353 — the SSH host key a start mints, and what a start that cannot make
 /// or keep one does. Only a build with the SSH server mints.
 #[cfg(feature = "ssh-server")]
@@ -335,6 +370,9 @@ pub mod thread_dump;
 /// FR-103 — renewing each enrollment's agent token before it expires.
 pub mod token_renewal;
 pub mod tunnel;
+/// #5132 — why this device does not install a release now, told to a person's process
+/// that cannot find out by itself.
+pub mod update_holds;
 pub mod updater;
 pub mod version_sweep;
 pub mod virtual_desktop;
@@ -358,24 +396,25 @@ pub mod win_token;
 /// #2187 — the control WS and DERP dial the server's remembered address
 /// (`tunnel_core::ctl_dns`), so a dead exit DNS can never keep them offline.
 pub mod ws_connect;
+/// FR-93 P2b, #2029 — whether an Xwayland serves a display, asked without
+/// connecting to it, since the connection can be what starts one.
+pub(crate) mod xwayland;
 
 /// P5 exit-node crash-safety (A2) — synchronously purge what the overlay leaves
 /// in the host as a process ends: the split-default routes, the peer/subnet
 /// routes on a persisted TUN, the exit-DNS steer and the host ledger. A start
-/// runs the same purges through [`purge_exit_routes_at_start`], and the two
-/// watchdog exits through [`purge_exit_routes_before_restart`]. This one runs:
+/// runs the same purges through [`purge_exit_routes_at_start`], and an exit a
+/// replacement follows through [`purge_exit_routes_before_restart`]. This one
+/// runs:
 ///
 /// - in `app::purge_after_daemon`, once a process that ran the daemon has
-///   dropped its runtime: every end of the daemon, a plain stop and an
-///   update's exit included (FR-97 P0e);
+///   dropped its runtime: a plain stop, and an end with an error (FR-97 P0e);
 /// - immediately before each `std::process::exit` that skips the runtime's RAII
 ///   teardown with nothing to replace it: a fatal goodbye and a
 ///   duplicate-instance loser (`signaling`), and `roomlerd self-update` with no
 ///   daemon running ([`purge_exit_routes_unless_owned`]). Those paths run NO
 ///   destructors, so without this a Windows host keeps a stale `0.0.0.0/1`
-///   pointed at a dead Wintun adapter and blackholes all egress until reboot;
-/// - once more as a requested restart leaves, a belt after
-///   `app::purge_after_daemon`.
+///   pointed at a dead Wintun adapter and blackholes all egress until reboot.
 ///
 /// Lives at the crate root (always compiled), like its siblings, so the exit
 /// paths in `app`, `signaling` and `watchdog` can call them WITHOUT an
@@ -384,18 +423,41 @@ pub mod ws_connect;
 /// routes; the userspace netstack has none). Best-effort + scoped to the
 /// roomler NIC.
 pub fn purge_exit_routes() {
+    purge_at_exit(None, true);
+}
+
+/// [`purge_exit_routes`], which waits for the exit-DNS purge for `dns_wait` at
+/// most, or to its end. Returns `false` when it handed that purge over.
+///
+/// #5223 — each step's time goes into the line the exit ends with
+/// ([`runtime_exit::say`]). `say_look`: whether a purge with a bound logs what it
+/// found of our DNS rules; one without a bound always does.
+fn purge_at_exit(dns_wait: Option<std::time::Duration>, say_look: bool) -> bool {
     #[cfg(feature = "overlay-l3")]
     {
-        // Multi-org v2 — the purges are per-adapter now; this exit path
-        // heals the LEGACY/PRIMARY adapter (per-org adapters are Phase
-        // 2c, whose reconciler will walk the configured set).
+        // #5223 — an exit that skipped the run loop's stop says it here.
+        let late = tunnel_core::overlay::dns::note_stopping();
+        if dns_wait.is_none() || say_look {
+            say_late_dns_changes(&late);
+        }
+        // Multi-org v2 — the purges are per-adapter now; this exit path heals the LEGACY/PRIMARY
+        // adapter (per-org adapters are Phase 2c, whose reconciler will walk the configured set).
         tunnel_core::overlay::tun::purge_split_default(tunnel_core::overlay::tun::IF_NAME);
         purge_peer_routes_at_exit();
+        runtime_exit::ended("the routes");
+        clear_hosts_file_at_exit(dns_wait.is_none() || say_look);
         // S4b — also drop any leftover exit-node DNS steer. On Windows the `.`-root
         // NRPT rule is machine-global and PERSISTS across a crash/reboot, so a stale
         // rule pointing at a dead resolver would blackhole ALL DNS until removed —
         // this purge (and a start's) is the load-bearing cleanup for it.
-        tunnel_core::overlay::dns::purge_exit_dns();
+        let dns_ended = match dns_wait {
+            Some(wait) => tunnel_core::overlay::dns::purge_exit_dns_before_exit(wait, say_look),
+            None => {
+                tunnel_core::overlay::dns::purge_exit_dns();
+                true
+            }
+        };
+        runtime_exit::ended("the DNS rules");
         // FR-97 P0b-2b / P0e — and what the host ledger records: the IPv4
         // forwarding a Windows router turned on (its revert runs in `Drop`,
         // which these exits skip, #2077 defect 2), and every exit-client pin
@@ -403,6 +465,26 @@ pub fn purge_exit_routes() {
         // leftover pin on the server's address blocks the next start's
         // control WS after a network change). A no-op when it is empty.
         tunnel_core::overlay::host_ledger::purge();
+        runtime_exit::ended("the router and the pins");
+        dns_ended
+    }
+    #[cfg(not(feature = "overlay-l3"))]
+    {
+        let _ = (dns_wait, say_look);
+        true
+    }
+}
+
+/// #5236 — the DNS changes that still run as the daemon stops, by the pids of their
+/// programs. Never on a watchdog's way out, which may wait on no log line.
+#[cfg(feature = "overlay-l3")]
+fn say_late_dns_changes(pids: &[u32]) {
+    if !pids.is_empty() {
+        tracing::info!(
+            ?pids,
+            "exit: a DNS change still runs; a purge of its own waits for it and removes what it \
+             leaves (#5236)"
+        );
     }
 }
 
@@ -447,7 +529,8 @@ pub const START_DNS_PURGE_WAIT: std::time::Duration = std::time::Duration::from_
 /// typed calls into the IP helper, with no child process to wait on.
 ///
 /// #3440 — a purge an earlier exit handed over is counted first, so the start's
-/// DNS changes wait for it as they wait for the start's own.
+/// DNS changes wait for it as they wait for the start's own. So is a DNS change
+/// that outlived the start before (#5236), for a bound of its own.
 pub fn purge_exit_routes_at_start() {
     #[cfg(feature = "overlay-l3")]
     {
@@ -455,8 +538,8 @@ pub fn purge_exit_routes_at_start() {
         if !adopted.is_empty() {
             tracing::info!(
                 ?adopted,
-                "boot reconcile: an exit-DNS purge an earlier exit handed over is still running; \
-                 DNS changes wait for it too (#3440)"
+                "boot reconcile: an exit-DNS purge or a DNS change of the start before is still \
+                 running; DNS changes wait for it too (#3440, #5236)"
             );
         }
         tunnel_core::overlay::tun::purge_split_default(tunnel_core::overlay::tun::IF_NAME);
@@ -505,37 +588,50 @@ fn exit_dns_purge_wait_from(setting: Option<&str>) -> Option<std::time::Duration
 }
 
 /// #3440 — [`purge_exit_routes`] for an exit a replacement follows: the two
-/// watchdog exits, whose code the supervisor restarts. The same purges in the same order,
-/// but the exit waits for the exit-DNS purge for at most
-/// [`EXIT_DNS_PURGE_WAIT`] and hands one still running to the replacement
+/// watchdog exits, whose code the supervisor restarts, and since #5223 the end of
+/// a daemon that leaves for an update, a rollback or a requested restart
+/// (`app::purge_after_daemon`). The same purges in the same order, but the exit
+/// waits for the exit-DNS purge for at most [`EXIT_DNS_PURGE_WAIT`] and hands one
+/// still running to the replacement
 /// (`tunnel_core::overlay::dns::purge_exit_dns_before_exit`). Before the bound
 /// a stalled worker on a starved host waited for that purge as long as the
 /// load lasted, and the supervisor could not start the worker that replaces it.
 ///
 /// The exits nothing replaces keep [`purge_exit_routes`]: a plain stop, a fatal
 /// goodbye and a duplicate-instance loser. Nothing waits on them, and a purge
-/// they cut short would have no next start behind it. A requested restart
-/// keeps it too: `purge_after_daemon` has run the whole purge before it.
+/// they cut short would have no next start behind it.
 ///
 /// Returns `false` when it handed the DNS purge over.
 pub fn purge_exit_routes_before_restart() -> bool {
+    purge_before_restart(false)
+}
+
+/// [`purge_exit_routes_before_restart`], which logs what it found of our DNS rules
+/// if `say_look`: never for a watchdog, whose exit may wait on no log line.
+fn purge_before_restart(say_look: bool) -> bool {
     #[cfg(feature = "overlay-l3")]
-    {
-        tunnel_core::overlay::tun::purge_split_default(tunnel_core::overlay::tun::IF_NAME);
-        purge_peer_routes_at_exit();
-        let ended = match exit_dns_purge_wait() {
-            Some(wait) => tunnel_core::overlay::dns::purge_exit_dns_before_exit(wait),
-            None => {
-                tunnel_core::overlay::dns::purge_exit_dns();
-                true
-            }
-        };
-        tunnel_core::overlay::host_ledger::purge();
-        ended
-    }
+    let wait = exit_dns_purge_wait();
     #[cfg(not(feature = "overlay-l3"))]
-    {
-        true
+    let wait = None;
+    purge_at_exit(wait, say_look)
+}
+
+/// #5223 — the purge of a daemon that has ended (`app::purge_after_daemon`): the
+/// bounded one where a replacement follows ([`runtime_exit::leaves`]), else the
+/// whole. Then the exit's line, with its slow steps.
+pub fn purge_exit_routes_after_daemon() {
+    purge_after_daemon_by(purge_exit_routes, || purge_before_restart(true));
+    runtime_exit::say();
+}
+
+/// [`purge_exit_routes_after_daemon`]'s choice between the two purges.
+fn purge_after_daemon_by(whole: impl FnOnce(), bounded: impl FnOnce() -> bool) {
+    if !runtime_exit::is_replaced() {
+        whole();
+    } else if !bounded() {
+        tracing::info!(
+            "exit: the DNS purge still runs; the next start's DNS changes wait for it (#3440)"
+        );
     }
 }
 
@@ -564,15 +660,67 @@ pub fn purge_exit_routes_unless_owned(daemon_running: bool) -> bool {
 /// supervisor reads that exit as the stop's instead of a death to WARN about
 /// and respawn (`tunnel_core::overlay::netstate::note_stopping`). At the crate
 /// root, like its siblings, so the run loop calls it with no feature gate.
+///
+/// #5050 — and a Windows router's revert starts here, first and beside the rest
+/// of the stop (`tunnel_core::overlay::nat::note_stopping`): left to the
+/// overlay's task it ran as the runtime was let go, and its budget cut it off.
+///
+/// #5223 — and no DNS change starts on Windows any more: the exit's purge removes
+/// what there is (`tunnel_core::overlay::dns::note_stopping`). Only a build whose
+/// exit has that purge says so. The exit's clock starts here too. One that still runs
+/// gets a purge of its own behind it (#5236).
+///
+/// #4853 — and a lock that waits for a dropped session's controller is taken,
+/// a second at most: nobody is left to wait for them.
+///
+/// #5457 — and what the open SSH sessions run is asked to end, ahead of whatever here
+/// may take its time: their second runs beside it.
 pub fn note_stopping() {
+    runtime_exit::begin();
+    #[cfg(unix)]
+    session_stop::begin();
+    lock_on_end::note_stopping();
+    #[cfg(feature = "overlay-l3")]
+    say_late_dns_changes(&tunnel_core::overlay::dns::note_stopping());
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-    tunnel_core::overlay::netstate::note_stopping();
+    {
+        tunnel_core::overlay::netstate::note_stopping();
+        tunnel_core::overlay::nat::note_stopping();
+    }
+}
+
+/// #5247 — the names of the overlay's devices go out of the hosts file with the daemon
+/// (`tunnel_core::overlay::hosts::at_exit`), however it ends: here, for no end lets the
+/// overlay's own teardown run. Behind the routes, which a host needs back first, and
+/// ahead of the DNS purge, which can take longer than a service has. `say`: never for a
+/// watchdog, whose exit may wait on no log line.
+#[cfg(feature = "overlay-l3")]
+fn clear_hosts_file_at_exit(say: bool) {
+    use tunnel_core::overlay::hosts::{AtExit, at_exit};
+    match at_exit() {
+        AtExit::Cleared if say => {
+            tracing::info!("exit: the hosts file has none of our names any more (#5247)");
+        }
+        AtExit::Left(why) if say => {
+            tracing::warn!(
+                %why,
+                "exit: our names are still in the hosts file; the next start takes them out (#5247)"
+            );
+        }
+        _ => {}
+    }
+    runtime_exit::ended("the hosts file");
 }
 
 // Here, not in the list above, so that no line the docs anchor in this file moves.
 /// #3429 — what a restart would cut or wedge, now: the one model the periodic
 /// update check and the replaced-binary restart both read.
 pub mod busy;
+/// FR-167 — a test that skips says so on CI's run summary (outside the
+/// FR-135 ratchet's media path). Gated as its one caller is
+/// (`capture::wgc_backend`'s tests), so no other build compiles it unused.
+#[cfg(all(test, target_os = "windows", feature = "wgc-capture"))]
+pub(crate) mod ci_skip;
 /// FR-148 — each `enum:` config key read by a parser in this crate,
 /// pinned both ways against the values its registry entry declares.
 #[cfg(test)]
@@ -581,19 +729,34 @@ pub mod daemon_error;
 /// FR-133 P2c — the viewer's sentences, the CLI and LocalAPI output, `--help`.
 #[cfg(test)]
 mod daemon_text_tests;
+/// #5364 — a stop does not wait for a lookup that the system's resolver does not answer.
+#[cfg(all(test, feature = "overlay-l3", target_os = "linux"))]
+mod dns_check_stop_tests;
 /// FR-151 — the Mac's root update helper waits for live work: the pure
 /// decision its macOS arm (`updater::run_update_helper`) runs.
 pub mod helper_gate;
+/// #5247 — a daemon that ends leaves no block of ours in the hosts file, on a real host.
+#[cfg(all(test, feature = "overlay-l3", any(windows, target_os = "linux")))]
+mod hosts_stop_tests;
 /// FR-148 P4b-3 — the agent's half of the deadline-limited video channel:
 /// the pick per carrier class, the switch at a key frame, the drain rule, D.
 pub mod media_deadline;
 /// FR-133 — every needs-attention notice, rendered and read back whole.
 #[cfg(test)]
 mod notice_text_tests;
+/// #5050 — a stop undoes what a Windows router turned on, on a real host.
+#[cfg(all(test, target_os = "windows", feature = "overlay-l3"))]
+mod router_stop_tests;
 /// #4690 — a session's setup in the real signalling loop, across its control
 /// connections.
 #[cfg(test)]
 mod session_setup_cells;
+/// #5457 — a stop ends what the open SSH sessions run, on Linux and macOS.
+#[cfg(unix)]
+pub mod session_stop;
+/// #5457 — and that end, whole, in a copy of the test binary.
+#[cfg(all(test, unix))]
+mod session_stop_cells;
 /// #4500 — how this crate's tests bind: on loopback (docs/testing.md, "How
 /// tests bind"). Its switches into production code are the identity outside
 /// the lib's own tests.
@@ -607,6 +770,29 @@ mod tests {
     #[test]
     fn a_running_daemon_keeps_its_routes() {
         assert!(!super::purge_exit_routes_unless_owned(true));
+    }
+
+    /// #5223 — the bounded purge, which may hand its end over, runs only where the
+    /// daemon's end said that a replacement follows. The one test that says so in
+    /// this process.
+    #[test]
+    fn only_a_replaced_daemon_takes_the_bounded_purge() {
+        let taken = || {
+            let taken = std::cell::RefCell::new(Vec::new());
+            super::purge_after_daemon_by(
+                || taken.borrow_mut().push("whole"),
+                || {
+                    taken.borrow_mut().push("bounded");
+                    true
+                },
+            );
+            taken.into_inner()
+        };
+        assert_eq!(taken(), ["whole"], "an end that said nothing");
+        super::runtime_exit::leaves(true, false);
+        assert_eq!(taken(), ["bounded"], "an update, a requested restart");
+        super::runtime_exit::leaves(true, true);
+        assert_eq!(taken(), ["whole"], "an OS stop");
     }
 
     /// #3440 — an exit's wait for the DNS purge: 5 s, a number of seconds, or

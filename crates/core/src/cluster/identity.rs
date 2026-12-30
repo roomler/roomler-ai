@@ -43,6 +43,24 @@ impl PodIdentity {
     pub fn origin(&self) -> String {
         format!("{}/{}", self.pod_id, self.epoch)
     }
+
+    /// #5056 — an id for a socket this process holds: a UUID whose first
+    /// group is the process's epoch. A call session keeps the id of the
+    /// socket it is for, and the page's `call/join` may reach another pod, so
+    /// the id itself says which process has to be gone before the session is
+    /// ([`epoch_of`]). The rest is as random as it was (90 bits).
+    pub fn connection_id(&self) -> String {
+        let random = uuid::Uuid::new_v4().to_string();
+        format!("{}{}", self.epoch, &random[8..])
+    }
+}
+
+/// The epoch of the process that minted `connection_id`
+/// ([`PodIdentity::connection_id`]), or `None` for an id of another shape. An
+/// id from before #5056 yields eight digits that name no process.
+pub fn epoch_of(connection_id: &str) -> Option<&str> {
+    let (epoch, rest) = connection_id.split_once('-')?;
+    (epoch.len() == 8 && rest.len() == 27).then_some(epoch)
 }
 
 fn non_empty_env(key: &str) -> Option<String> {
@@ -59,6 +77,18 @@ mod tests {
         assert_eq!(id.pod_id, "pod-x");
         assert_eq!(id.epoch.len(), 8);
         assert_eq!(id.origin(), format!("pod-x/{}", id.epoch));
+    }
+
+    #[test]
+    fn a_connection_id_is_a_uuid_that_names_its_process() {
+        let id = PodIdentity::resolve(Some("pod-x".into()));
+        let (a, b) = (id.connection_id(), id.connection_id());
+        assert_ne!(a, b);
+        assert!(uuid::Uuid::parse_str(&a).is_ok(), "{a}");
+        assert_eq!(epoch_of(&a), Some(id.epoch.as_str()));
+        for other in ["", "dead-conn", "x", "no-such-connection", "12345678"] {
+            assert_eq!(epoch_of(other), None, "{other}");
+        }
     }
 
     #[test]

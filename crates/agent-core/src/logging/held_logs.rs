@@ -17,12 +17,13 @@
 //! | the prune (`prune_old_logs`) | `entries()`, the same name and age rule, `remove_file` |
 //! | the panic file | `write_file("panic-<pid>-<ts>.log")` |
 //! | stderr's file (#3292, #3438) | `append_file` of the day's log, twice; its length from the file itself |
-//! | the daemon's encoder caps cache (and `gpu-cross.json` beside it), install record, push record, wedged MSI log and update-attempt marker | `write_file`, `read_file` and `rename_file`, through [`held_file`] |
+//! | the daemon's encoder caps cache (and `gpu-cross.json` beside it), install record, push record, wedged MSI log and the markers `update-attempt` and `finish-attempt` | `write_file`, `read_file` and `rename_file`, through [`held_file`] |
 //! | the GPU clock pin's marker, and the rate-class cache through the caps cache's write (FR-145 P3b-2) | `write_file` and `remove_file`, through [`held_file`] |
 //!
 //! Every handle a writer keeps open appends and reads attributes, nothing
-//! more ([`for_appending`]), as tracing-appender's did: a reader that does not
-//! share deletion still opens the day's log. What the hold logs at the start
+//! more ([`Twice::for_appending`]), as tracing-appender's did: a reader that
+//! does not share deletion still opens the day's log. The writer of the day's
+//! log has two of them, and changes both together. What the hold logs at the start
 //! (the leaf policy's one WARN) is logged once the subscriber is up.
 //!
 //! A start whose hold is refused takes #3073's fallback, the reason logged
@@ -46,7 +47,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::machine_tree::held::Refusal;
-use crate::machine_tree::{HeldPath, Seal};
+use crate::machine_tree::{HeldPath, Seal, Why};
+use crate::no_wait::{Deadline, Twice};
 
 #[cfg(test)]
 mod tests;
@@ -60,14 +62,14 @@ static HELD: OnceLock<HeldLogDir> = OnceLock::new();
 /// alias): its WARN names it ([`switch_note`]).
 static SWITCHED_OFF: OnceLock<String> = OnceLock::new();
 
-/// The names the writers of `service-logs` use besides the logs and the
-/// panic files ([`super::is_pruned`]): the daemon's, and the crash
-/// recorder's ledger. After a seal in place, each one is sealed when it is a
-/// plain file of SYSTEM's or Administrators', and goes when it is not.
-const OTHER_NAMES: [&str; 6] = [
+/// The names the writers of `service-logs` use besides the logs and the panic
+/// files ([`super::is_pruned`]). After a seal in place, each one is sealed when
+/// it is a plain file of SYSTEM's or Administrators', and goes when it is not.
+const OTHER_NAMES: [&str; 7] = [
     "caps-cache.json",
     "last-install.json",
     "update-attempt",
+    "finish-attempt",
     "msi-wedged.log",
     "msi-wedged.prev.log",
     crate::crash_recorder::VERDICTS_FILE,
@@ -100,11 +102,16 @@ impl HeldLogDir {
 
     /// The file `name`, opened for appending below the folder: a link or a
     /// file of more than one name there is deleted as itself and the file
-    /// made again ([`HeldPath::append_file`]). The handle returned appends
-    /// and reads attributes, nothing more ([`for_appending`]).
-    pub fn append_file(&self, name: &str) -> io::Result<File> {
-        self.act(|held| held.append_file(name, Seal::Readable))
-            .map(for_appending)
+    /// made again ([`HeldPath::append_file`]). The two handles returned append
+    /// and read attributes, nothing more ([`Twice::for_appending`]): the ones
+    /// `HeldPath` gave hold `DELETE`, for what it finds at the name and
+    /// deletes. While a handle with `DELETE` is open, a reader that does not
+    /// share deletion (PowerShell's `Get-Content`, `type`) cannot open the
+    /// file, and a day's log is open all day. Where the file cannot be opened
+    /// that way, those go on: the log stays where it is.
+    pub fn append_file(&self, name: &str) -> io::Result<Twice> {
+        self.act(|held| held.append_file(name, Seal::Readable))?
+            .for_appending(Deadline::for_a_start())
     }
 
     /// The file `name`, at most `max_len` bytes of it, never through a link.
@@ -136,15 +143,24 @@ impl HeldLogDir {
         let Ok(entries) = self.act(HeldPath::entries) else {
             return;
         };
+        let Ok(pass) = self.act(HeldPath::for_one_pass) else {
+            return;
+        };
         for entry in entries {
             if !entry.is_dir
                 && !entry.is_link
                 && super::is_pruned(&entry.name)
                 && entry.modified_unix < cutoff
             {
-                let _ = self.act(|held| held.remove_file(&entry.name));
+                let _ = pass.remove_file(&entry.name);
             }
         }
+    }
+
+    /// [`Self::append_file`] for one who has the file open another time
+    /// itself: the first of the two handles.
+    pub(super) fn append_file_once(&self, name: &str) -> io::Result<File> {
+        self.append_file(name).map(Twice::into_first)
     }
 
     /// The length of the day's file `name`, from the file itself, opened as
@@ -161,6 +177,8 @@ impl HeldLogDir {
         let held = Arc::clone(&self.lock());
         let refused = match act(&held) {
             Ok(done) => return Ok(done),
+            // Another walk of the folder would only ask for as long again.
+            Err(refused) if matches!(refused.why, Why::Held) => return Err(refused.into()),
             Err(refused) => refused,
         };
         let Ok(again) = walk(&self.dir) else {
@@ -198,40 +216,6 @@ fn walk(dir: &Path) -> Result<HeldPath, Refusal> {
         }
     }
     Ok(held)
-}
-
-/// `file`, opened again by its own handle (`ReOpenFile`: the same file, no
-/// name looked up) to append and read attributes alone, and the handle
-/// [`HeldPath::append_file`] gave closed. That one holds `DELETE`, for what
-/// it finds at the name and deletes; while a handle with `DELETE` is open, a
-/// reader that does not share deletion (PowerShell's `Get-Content`, `type`)
-/// cannot open the file, and a day's log is open all day. tracing-appender's
-/// handle never held it. Should the reopen fail (the open before it passed
-/// the same checks), the handle `append_file` gave goes on: the log stays
-/// where it is, as P1's ledger keeps its own.
-fn for_appending(file: File) -> File {
-    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_APPEND_DATA, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, ReOpenFile,
-    };
-    const SYNCHRONIZE: u32 = 0x10_0000;
-    // SAFETY: `file`'s handle stays open for the call; the handle returned is
-    // a new one, owned below.
-    let handle = unsafe {
-        ReOpenFile(
-            file.as_raw_handle(),
-            FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            0,
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return file;
-    }
-    // SAFETY: a handle `ReOpenFile` just opened, which nothing else owns.
-    unsafe { File::from_raw_handle(handle) }
 }
 
 /// What the start's hold logged (the leaf policy's WARN, the scrub's), kept
@@ -407,7 +391,9 @@ pub struct HeldRollingWriter {
     now: fn() -> SystemTime,
     /// When the file in use stops being the day's.
     next_day: u64,
-    file: File,
+    /// Both of its handles go at the day's change: a file that is deleted the
+    /// old way keeps its name until the last of them is closed.
+    file: Twice,
 }
 
 impl HeldRollingWriter {

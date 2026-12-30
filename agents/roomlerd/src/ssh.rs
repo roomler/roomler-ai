@@ -549,6 +549,7 @@ mod sshd {
     use tracing::{info, warn};
 
     use super::{ActivitySink, Asker};
+    use crate::ssh_end::SessionEnd;
 
     /// Everything a session needs, resolved once when the overlay device is
     /// built rather than per connection.
@@ -602,8 +603,8 @@ mod sshd {
         /// FR-89 — `ssh_exec_streaming`: a one-shot command's output goes to
         /// the channel as it is produced, with no ceiling and no wall clock
         /// (the default), or — the kill switch — through the engine's
-        /// buffered path with its 1 MiB ceiling and 300 s limit, exactly as
-        /// before FR-89.
+        /// buffered path with its 1 MiB ceiling and 300 s limit. Either way a
+        /// client that leaves ends its command (#4612).
         pub exec_streaming: bool,
         /// FR-105 — the anchor's `ssh` ceiling, on the SYSTEM service's
         /// server; `None` on the worker's. The machine administrator's, in a
@@ -989,7 +990,7 @@ mod sshd {
                         "this device's administrator allows SSH through its SYSTEM service \
                          {allowed} (`roomlerd anchor ssh`), and this session asked to run as \
                          {}",
-                        run_as.label()
+                        run_as.in_words()
                     ));
                 }
             }
@@ -1111,9 +1112,9 @@ mod sshd {
         /// FR-89 — one abort per channel that runs a command, a shell (#3303)
         /// or `sftp` (#4620), fired when the client closes that channel
         /// ([`channel_close`](russh::server::Handler::channel_close)) or when the session
-        /// ends (`Drop`). A streamed command has no wall clock, so THIS is what ends
-        /// one whose reader has gone; a token cancels synchronously, which is what
-        /// `Drop` needs. Minted by the handler that accepts the request, before any
+        /// ends, for each is a part of `end`. A streamed command has no wall clock, so
+        /// THIS is what ends one whose reader has gone; a token cancels synchronously,
+        /// which is what `Drop` needs. Minted by the handler that accepts the request, before any
         /// wait on the person: the channel's task stops waiting on it, and nothing
         /// starts (#4620; the engine checks it again before spawning).
         exec_aborts: std::collections::HashMap<ChannelId, tokio_util::sync::CancellationToken>,
@@ -1144,10 +1145,32 @@ mod sshd {
         /// sessions ([`super::register_live`]). Taken when a granted session
         /// authenticates, and given back when the session ends (`Drop`).
         live: Option<u64>,
+        /// The session's end, which everything it runs hangs on: each
+        /// channel's abort, the watch over its deadline (#4642) and its
+        /// forwards (#4641). Its deadline and the end of its access fire it, and
+        /// so does the connection as it goes (`Drop`).
+        end: SessionEnd,
+    }
+
+    /// Serve the SSH protocol over `stream`. A connection gets its handler
+    /// here and nowhere else, because the transport under it ends with its
+    /// session ([`SessionEnd::transport`]).
+    pub(super) async fn start<S>(
+        ctx: Arc<Ctx>,
+        peer: std::net::SocketAddr,
+        stream: S,
+    ) -> Result<russh::server::RunningSession<Handler>, russh::Error>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let config = ctx.config.clone();
+        let handler = Handler::new(ctx, peer);
+        let stream = handler.end.transport(stream);
+        russh::server::run_stream(config, stream, handler).await
     }
 
     impl Handler {
-        pub fn new(ctx: Arc<Ctx>, peer: std::net::SocketAddr) -> Self {
+        fn new(ctx: Arc<Ctx>, peer: std::net::SocketAddr) -> Self {
             // Taken before `ctx` moves into the struct below.
             let awake = ctx
                 .services
@@ -1166,6 +1189,7 @@ mod sshd {
                 asker,
                 refused: std::collections::HashSet::new(),
                 live: None,
+                end: SessionEnd::default(),
             }
         }
 
@@ -1195,20 +1219,19 @@ mod sshd {
             );
         }
 
-        /// Start the one-per-session watchdog that ends the connection when
-        /// the granted lifetime runs out. Called when the session
+        /// Start the one-per-session watchdog that ends the session when the
+        /// granted lifetime runs out. Called when the session
         /// authenticates (`auth_succeeded`): a granted session's deadline runs
         /// from the moment it authenticates. A second call does nothing
         /// (`deadline_armed`), and a deadline already in the past fires at
         /// once.
         ///
-        /// Disconnecting is the whole enforcement: the pty pump's writes then
-        /// fail, which drops the terminal and kills its process group, and an
-        /// exec still in flight is cancelled by the handler's `Drop` (FR-89 —
-        /// a streamed command has no wall clock of its own; the buffered
-        /// kill-switch path is additionally bounded by the engine's).
-        /// Key-list sessions have no deadline (see
+        /// The watchdog ends each command, shell, file transfer and forward of
+        /// the session, tells the client why, and drops the connection a few
+        /// seconds later ([`SessionEnd::fire`]). Key-list sessions have no deadline (see
         /// [`ResolvedSessionPolicy::from_key_list`]) and never arm this.
+        ///
+        /// #4642 — a session that ends first ends the watch with it.
         fn arm_session_deadline(&mut self, session: &mut Session) {
             if self.deadline_armed {
                 return;
@@ -1220,19 +1243,23 @@ mod sshd {
             let caller = policy.caller.clone();
             self.deadline_armed = true;
             let handle = session.handle();
+            let end = self.end.clone();
             tokio::spawn(async move {
-                tokio::time::sleep_until(deadline).await;
+                tokio::select! {
+                    biased;
+                    () = end.ended() => return,
+                    () = tokio::time::sleep_until(deadline) => {}
+                }
                 warn!(
                     ?caller,
                     "ssh: session reached its granted time limit — disconnecting"
                 );
-                let _ = handle
-                    .disconnect(
-                        russh::Disconnect::ByApplication,
-                        "roomler-ssh: session time limit reached".to_string(),
-                        String::new(),
-                    )
-                    .await;
+                end.fire(handle.disconnect(
+                    russh::Disconnect::ByApplication,
+                    "roomler-ssh: session time limit reached".to_string(),
+                    String::new(),
+                ))
+                .await;
             });
         }
 
@@ -1289,7 +1316,7 @@ mod sshd {
             let state = self.channels.entry(channel).or_default();
             state.input = Some(tx);
             state.taken = true;
-            let abort = tokio_util::sync::CancellationToken::new();
+            let abort = self.end.part();
             self.exec_aborts.insert(channel, abort.clone());
             (rx, abort)
         }
@@ -1375,9 +1402,8 @@ mod sshd {
 
             session.channel_success(channel)?;
             let caller = policy.caller.clone();
-            // #4620 — the handler returns now. The person is asked here and
-            // the note leaves behind the answer; the wait, `apply_run_as`
-            // and the spawn are the channel's task's ([`serve_sftp`]).
+            // #4620 — the handler asks here and returns; the note leaves behind
+            // the answer. The wait and the spawn are the task's ([`serve_sftp`]).
             let asked = self.ask_now(session, channel, "transfer files over SFTP");
             let (input, abort) = self.accept_request(channel);
             tokio::spawn(serve_sftp(SftpStart {
@@ -1390,6 +1416,7 @@ mod sshd {
                 asked,
                 input,
                 abort,
+                end: self.end.clone(),
             }));
             Ok(())
         }
@@ -1458,9 +1485,203 @@ mod sshd {
                 input,
                 abort,
                 terminal,
+                end: self.end.clone(),
             }));
             Ok(())
         }
+    }
+
+    /// #4641 — how long a forward may take to reach its destination, the
+    /// lookup of its name included. A destination that drops what it is sent
+    /// answers nothing at all, and the OS goes on asking for up to two
+    /// minutes.
+    const FORWARD_DIAL_WITHIN: Duration = Duration::from_secs(10);
+
+    /// How long a forward outlives its connection: time for what the client
+    /// sent before it left to reach the destination.
+    const FORWARD_FLUSH_WITHIN: Duration = Duration::from_secs(5);
+
+    /// #4641 — what a forward's task starts from: one the device's allowlist
+    /// has let through already.
+    struct ForwardStart {
+        handle: russh::server::Handle,
+        channel: Channel<Msg>,
+        /// The answer the client's open waits for.
+        reply: russh::server::ChannelOpenHandle,
+        peer: std::net::SocketAddr,
+        caller: String,
+        host: String,
+        port: u16,
+        /// Where the forward's activity row goes, and its grant.
+        activity: Option<(ActivitySink, Option<String>)>,
+        /// The session's end.
+        end: SessionEnd,
+        /// The forward's place under the ceiling, and its channel's mark
+        /// ([`ChannelState::forward`]): both go as the task ends, the place
+        /// not before a lookup still running for it ([`resolve`]).
+        held: (Arc<tokio::sync::OwnedSemaphorePermit>, Arc<()>),
+    }
+
+    /// #4641 — a forward, from its dial to its end, in a task of its own. The
+    /// dial was awaited in the handler, and with it in the connection's read
+    /// loop, so one destination that answered nothing held every channel of
+    /// the connection until the OS gave up.
+    async fn serve_forward(start: ForwardStart) {
+        let ForwardStart {
+            handle,
+            channel,
+            reply,
+            peer,
+            caller,
+            host,
+            port,
+            activity,
+            end,
+            held,
+        } = start;
+        // Connect BEFORE accepting, so a dead destination is reported as
+        // `ConnectFailed` rather than an accepted channel that immediately
+        // hangs up — which the client can only present as a mystery.
+        let dialled = tokio::select! {
+            biased;
+            // Nobody is left to answer.
+            () = end.ended() => return,
+            dialled = dial_forward(&host, port, &held.0) => dialled,
+        };
+        let mut target = match dialled {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(%peer, ?caller, ?host, port, %e, "ssh: forward could not connect");
+                reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+                return;
+            }
+        };
+        let _ = target.set_nodelay(true);
+
+        reply.accept().await;
+        info!(%peer, ?caller, ?host, port, "ssh: forward opened");
+        if let Some((sink, grant_id)) = activity {
+            sink.report(
+                grant_id,
+                &caller,
+                SshActivityKind::Forward,
+                Some(format!("{host}:{port}")),
+                None,
+                true,
+            );
+        }
+
+        // The accept and the forward's bytes reach russh's loop by two queues.
+        // Its drain looks for an accept first and takes a message second, so
+        // bytes sent between the two looks would reach a channel it does not
+        // know yet, and be dropped. This answer, which is due to no request
+        // and so says nothing, goes ahead of the bytes: once the loop has
+        // taken it, the next look finds the accept. Polled first, it is first
+        // in the queue, and a full queue holds only what goes to the client.
+        let ahead = handle.channel_success(channel.id());
+        let mut stream = channel.into_stream();
+        // Bidirectional until either side closes — `copy_bidirectional`
+        // already half-closes correctly, which is the thing a hand-rolled
+        // select! gets wrong (see `sshcmd::pump`).
+        let splice = tokio::io::copy_bidirectional(&mut stream, &mut target);
+        // It waits for both ends, and a destination may take the end of the
+        // client's bytes and never say its own. That is a half-close while the
+        // connection lives, and a place held for nobody once it is gone.
+        let left_over = async {
+            end.ended().await;
+            tokio::time::sleep(FORWARD_FLUSH_WITHIN).await;
+        };
+        tokio::select! {
+            _ = futures::future::join(ahead, splice) => {}
+            () = left_over => {}
+            // Once the session's access is over it carries nothing more.
+            () = end.access_over() => {}
+        }
+    }
+
+    /// #4641 — connect to a forward's destination, within
+    /// [`FORWARD_DIAL_WITHIN`].
+    async fn dial_forward(
+        host: &str,
+        port: u16,
+        place: &Arc<tokio::sync::OwnedSemaphorePermit>,
+    ) -> std::io::Result<tokio::net::TcpStream> {
+        let until = tokio::time::Instant::now() + FORWARD_DIAL_WITHIN;
+        let addrs = tokio::time::timeout_at(until, resolve(host, port, place.clone()))
+            .await
+            .map_err(|_| std::io::Error::other("its name was not resolved in time"))??;
+        dial_first(&addrs, until).await
+    }
+
+    /// The addresses of a forward's destination. An address is its own.
+    ///
+    /// ⚠️ A name's lookup runs on one of the daemon's blocking threads, and
+    /// nothing stops it there: neither the dial's bound nor the end of its
+    /// connection. So it holds the forward's `place` under the ceiling until
+    /// the resolver has answered: no more lookups run at one time than
+    /// forwards are allowed.
+    async fn resolve(
+        host: &str,
+        port: u16,
+        place: Arc<tokio::sync::OwnedSemaphorePermit>,
+    ) -> LookedUp {
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+        }
+        let host = host.to_string();
+        tokio::task::spawn_blocking(move || {
+            let _place = place;
+            look_up(&host, port)
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    /// Test-only: what looks a destination's name up in place of the system's
+    /// resolver, for a lookup that hangs. `None` leaves it to the system's.
+    #[cfg(test)]
+    pub(super) static LOOK_UP: std::sync::Mutex<Option<StandIn>> = std::sync::Mutex::new(None);
+    #[cfg(test)]
+    type StandIn = fn(&str) -> Option<LookedUp>;
+
+    /// What a name's lookup came to.
+    pub(super) type LookedUp = std::io::Result<Vec<std::net::SocketAddr>>;
+
+    /// The addresses of `host`, from the system's resolver. It blocks, for as
+    /// long as the resolver takes.
+    fn look_up(host: &str, port: u16) -> LookedUp {
+        #[cfg(test)]
+        {
+            let seam = *LOOK_UP
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(found) = seam.and_then(|seam| seam(host)) {
+                return found;
+            }
+        }
+        std::net::ToSocketAddrs::to_socket_addrs(&(host, port)).map(Iterator::collect)
+    }
+
+    /// The first of `addrs` that connects, tried in their order. Each is given
+    /// an equal share of the time left, so an address that answers nothing
+    /// leaves the next one its turn.
+    pub(super) async fn dial_first(
+        addrs: &[std::net::SocketAddr],
+        until: tokio::time::Instant,
+    ) -> std::io::Result<tokio::net::TcpStream> {
+        let mut failed = std::io::Error::other("its name has no address");
+        for (tried, addr) in addrs.iter().enumerate() {
+            let left = until.saturating_duration_since(tokio::time::Instant::now());
+            let share = left / u32::try_from(addrs.len() - tried).unwrap_or(u32::MAX);
+            match tokio::time::timeout(share, tokio::net::TcpStream::connect(addr)).await {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(e)) => failed = e,
+                Err(_) => {
+                    failed = std::io::Error::new(std::io::ErrorKind::TimedOut, "no answer in time");
+                }
+            }
+        }
+        Err(failed)
     }
 
     /// #4620 — what an accepted `sftp` channel's task starts from.
@@ -1475,7 +1696,13 @@ mod sshd {
         asked: Option<futures::future::Shared<Asked>>,
         input: crate::exec::StdinFeed,
         abort: tokio_util::sync::CancellationToken,
+        /// The session's end.
+        end: SessionEnd,
     }
+
+    /// How long `sftp-server` has once its client has left: time for what that
+    /// client had sent to reach the disk.
+    const SFTP_FLUSH_WITHIN: Duration = Duration::from_secs(5);
 
     /// #4620 — an accepted `sftp` channel, served from a task of its own: the
     /// person's verdict, then `sftp-server` spliced to the channel. A send
@@ -1495,6 +1722,7 @@ mod sshd {
             asked,
             input: mut rx,
             abort,
+            end,
         } = start;
         match the_persons_verdict(asked, &abort, peer, &caller, "transfer files over SFTP").await {
             // The channel or its connection went: nobody is left to tell.
@@ -1533,7 +1761,7 @@ mod sshd {
         #[cfg(unix)]
         tunnel_core::child::inherit_only_stdio_async(&mut cmd);
 
-        let mut child = match cmd.spawn() {
+        let mut child = match crate::exec::start_kept(&mut cmd) {
             Ok(c) => c,
             Err(e) => {
                 drop(rx);
@@ -1569,22 +1797,42 @@ mod sshd {
         tokio::spawn(async move {
             use tokio::io::AsyncReadExt;
             let mut buf = vec![0u8; 32 * 1024];
-            loop {
-                match stdout.read(&mut buf).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if handle.data(channel, buf[..n].to_vec()).await.is_err() {
-                            break;
+            let served = async {
+                loop {
+                    match stdout.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if handle.data(channel, buf[..n].to_vec()).await.is_err() {
+                                break;
+                            }
                         }
+                        Err(_) => break,
                     }
-                    Err(_) => break,
                 }
-            }
+                // It closed its stdout because it is finishing.
+                tokio::time::timeout(Duration::from_secs(5), child.wait()).await
+            };
+            // Its end, whatever it is doing. Once the session's access is over it
+            // moves no more files. Where the client leaves, its input ends, and
+            // it has a while to finish what it was sent.
+            let over = async {
+                let left = async {
+                    abort.cancelled().await;
+                    tokio::time::sleep(SFTP_FLUSH_WITHIN).await;
+                };
+                tokio::select! {
+                    () = end.access_over() => {}
+                    () = left => {}
+                }
+            };
+            let finished = tokio::select! {
+                finished = served => finished.ok(),
+                () = over => None,
+            };
             // Reap before closing so the child cannot outlive the channel
             // as a zombie holding the user's files open — but WAIT for it
-            // first rather than killing it. It closed stdout because it is
-            // finishing, and a kill here would throw away the exit code the
-            // client is about to be told.
+            // first (above) rather than killing it: a kill would throw away
+            // the exit code the client is about to be told.
             //
             // ⚠️ That status is not a nicety: `scp` reads it as the verdict
             // on the whole transfer. Without an `exit-status` message
@@ -1597,19 +1845,18 @@ mod sshd {
             // worked. Every other channel path here — pty, exec, and each
             // refusal — sends it; the sftp subsystem was the one that did
             // not.
-            let status =
-                match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
-                    Ok(Ok(st)) => st.code().unwrap_or(0).max(0) as u32,
-                    Ok(Err(_)) => 1,
-                    Err(_) => {
-                        // Only now, and the status is the timeout's, not the
-                        // child's — a hung sftp-server must not hang the
-                        // channel too.
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
-                        1
-                    }
-                };
+            let status = match finished {
+                Some(Ok(st)) => st.code().unwrap_or(0).max(0) as u32,
+                Some(Err(_)) => 1,
+                None => {
+                    // Only now, and the status is the timeout's, not the
+                    // child's — a hung sftp-server must not hang the
+                    // channel too.
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    1
+                }
+            };
             let _ = handle.exit_status_request(channel, status).await;
             let _ = handle.eof(channel).await;
             let _ = handle.close(channel).await;
@@ -1677,7 +1924,11 @@ mod sshd {
             while let Some(chunk) = raw_rx.recv().await {
                 match chunk.stream {
                     crate::exec::OutStream::Stdout => {
-                        if pump_handle.data(channel, chunk.bytes).await.is_err() {
+                        let sent = tokio::select! {
+                            sent = pump_handle.data(channel, chunk.bytes) => sent.is_ok(),
+                            () = pump_abort.cancelled() => false,
+                        };
+                        if !sent {
                             pump_abort.cancel();
                             break;
                         }
@@ -1723,6 +1974,8 @@ mod sshd {
         input: crate::exec::StdinFeed,
         abort: tokio_util::sync::CancellationToken,
         terminal: Arc<std::sync::Mutex<TerminalSlot>>,
+        /// The session's end.
+        end: SessionEnd,
     }
 
     /// #4620 — an accepted shell on a terminal, served from a task of its
@@ -1742,6 +1995,7 @@ mod sshd {
             input: mut rx,
             abort,
             terminal,
+            end,
         } = start;
         match the_persons_verdict(asked, &abort, peer, &caller, "open an interactive shell").await {
             // The channel or its connection went: nobody is left to tell.
@@ -1797,9 +2051,14 @@ mod sshd {
         // holding a key down must not be able to grow the daemon's memory
         // faster than the shell drains it.
         let writer = pty.handle();
+        let writer_abort = abort.clone();
         tokio::spawn(async move {
             while let Some(chunk) = rx.recv().await {
-                if writer.write_all(&chunk).await.is_err() {
+                let written = tokio::select! {
+                    written = writer.write_all(&chunk) => written.is_ok(),
+                    () = writer_abort.cancelled() => false,
+                };
+                if !written {
                     break;
                 }
             }
@@ -1833,21 +2092,30 @@ mod sshd {
                 }
             }
         };
-        if client_gone {
+        // Where the client is there, no process holds the terminal any more, and
+        // its shell exits by itself, or with its session.
+        let status = if client_gone {
+            None
+        } else {
+            tokio::select! {
+                biased;
+                status = pty.wait() => Some(status),
+                () = abort.cancelled() => None,
+            }
+        };
+        let Some(status) = status else {
             // Nobody is left to tell how it ended, and waiting for that
-            // would keep a shell alive against a channel nobody reads:
-            // `pty` drops here, which ends the session.
+            // would keep a shell alive against a channel nobody reads.
             info!(
                 ?caller,
                 "ssh: interactive session ended: its client is gone"
             );
+            pty.end(end.access_is_over()).await;
             return;
-        }
-        let status = pty.wait().await;
+        };
         info!(?caller, status, "ssh: interactive session ended");
         let _ = handle.exit_status_request(channel, status).await;
         let _ = handle.close(channel).await;
-        // `pty` drops here, which kills anything still in the group.
     }
 
     /// A shell accepted and then refused, or whose terminal did not start:
@@ -1878,13 +2146,12 @@ mod sshd {
     /// reached its time limit) no longer has a channel the output could go
     /// to, and a streamed command has no wall clock that would end it
     /// otherwise. Cancelling a token is synchronous, so this needs no
-    /// runtime either.
+    /// runtime either. A session whose access ended has lost them already
+    /// ([`SessionEnd::fire`]).
     impl Drop for Handler {
         fn drop(&mut self) {
             self.report(SshActivityKind::SessionClose, None, None, true);
-            for (_, abort) in self.exec_aborts.drain() {
-                abort.cancel();
-            }
+            self.end.connection_gone();
             // FR-163 P2 — a session that ends gives its place in the
             // registry back, so a revoke walks live sessions only.
             if let Some(serial) = self.live.take() {
@@ -1976,7 +2243,8 @@ mod sshd {
             let Some(grant_id) = policy.grant_id.clone() else {
                 return Ok(());
             };
-            match super::register_live(&grant_id, &policy.caller, session.handle()) {
+            let (handle, end) = (session.handle(), self.end.clone());
+            match super::register_live(&grant_id, &policy.caller, handle, end) {
                 Ok(serial) => self.live = Some(serial),
                 Err(not_live) => {
                     warn!(
@@ -1988,6 +2256,8 @@ mod sshd {
                         not_live.to_client(),
                         "",
                     )?;
+                    // The goodbye is on its way already.
+                    tokio::spawn(self.end.clone().fire(std::future::ready(())));
                 }
             }
             Ok(())
@@ -2029,6 +2299,11 @@ mod sshd {
         /// given in advance, naming the destination, and default-deny until
         /// they write it. That is a more considered act than a prompt, not a
         /// weaker one.
+        ///
+        /// #4641 — everything that decides is decided here, before anything is
+        /// dialled. The dial, the answer to the open and the splice are a
+        /// task's ([`serve_forward`]), so a destination that answers nothing
+        /// holds no other channel of the connection.
         async fn channel_open_direct_tcpip(
             &mut self,
             channel: Channel<Msg>,
@@ -2089,7 +2364,8 @@ mod sshd {
                 return Ok(());
             }
 
-            // Held for the life of the splice, released when the task ends.
+            // Held for the life of the dial and the splice, released when the
+            // task ends.
             let Ok(permit) = self.ctx.forwards.clone().try_acquire_owned() else {
                 warn!(
                     peer = %self.peer, ?caller, ?host, port,
@@ -2100,42 +2376,28 @@ mod sshd {
                 return Ok(());
             };
 
-            // Connect BEFORE accepting, so a dead destination is reported as
-            // `ConnectFailed` rather than an accepted channel that immediately
-            // hangs up — which the client can only present as a mystery.
-            let target = match tokio::net::TcpStream::connect((host.as_str(), port)).await {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!(peer = %self.peer, ?host, port, %e, "ssh: forward could not connect");
-                    reply.reject(ChannelOpenFailure::ConnectFailed).await;
-                    return Ok(());
-                }
-            };
-            let _ = target.set_nodelay(true);
-
             // Marked before the answer goes out, so the first request on it
             // finds it: no session request runs on a forward.
-            let splicing = std::sync::Arc::new(());
-            self.channels.entry(channel.id()).or_default().forward =
-                Some(std::sync::Arc::downgrade(&splicing));
-            reply.accept().await;
-            info!(peer = %self.peer, ?caller, ?host, port, "ssh: forward opened");
-            self.report(
-                SshActivityKind::Forward,
-                Some(format!("{host}:{port}")),
-                None,
-                true,
-            );
-            tokio::spawn(async move {
-                let mut stream = channel.into_stream();
-                let mut target = target;
-                // Bidirectional until either side closes — `copy_bidirectional`
-                // already half-closes correctly, which is the thing a
-                // hand-rolled select! gets wrong (see `sshcmd::pump`).
-                let _ = tokio::io::copy_bidirectional(&mut stream, &mut target).await;
-                drop(permit);
-                drop(splicing);
-            });
+            let live = Arc::new(());
+            self.channels.entry(channel.id()).or_default().forward = Some(Arc::downgrade(&live));
+            let activity = self
+                .ctx
+                .services
+                .activity
+                .clone()
+                .map(|s| (s, policy.grant_id.clone()));
+            tokio::spawn(serve_forward(ForwardStart {
+                handle: session.handle(),
+                channel,
+                reply,
+                peer: self.peer,
+                caller,
+                host,
+                port,
+                activity,
+                end: self.end.clone(),
+                held: (Arc::new(permit), live),
+            }));
             Ok(())
         }
 
@@ -2349,7 +2611,11 @@ mod sshd {
                 return Ok(());
             }
             if let Some(tx) = self.channels.get(&channel).and_then(|c| c.input.as_ref()) {
-                let _ = tx.send(data.to_vec()).await;
+                // It ends with the session.
+                tokio::select! {
+                    _ = tx.send(data.to_vec()) => {}
+                    () = self.end.ended() => {}
+                }
             }
             Ok(())
         }
@@ -3023,20 +3289,22 @@ mod sshd {
             },
         };
         // FR-149 P1 — and read on the session panel's books after it.
-        let marker = match crate::indicator::session_panel::write_marker(
+        // #2029 — `over`: the question ended while its panel was coming up.
+        // It has no marker, and nothing more goes up for it.
+        let (marker, over) = match crate::indicator::session_panel::write_marker(
             broker, sentinel, &prompt, &on_screen,
         ) {
-            Ok(_) => true,
+            Ok(written) => (written, !written),
             Err(e) => {
                 warn!(?caller, %sentinel, %e, native, "ssh: could not write the .pending consent marker");
-                false
+                (false, !broker.is_asking(sentinel))
             }
         };
         let mut have_surface = native;
         let mut notified = false;
         // #4140 — why nothing showed it, if nothing does: the refusal's words.
         let mut why_not = crate::consent::NoSurface::NothingUp;
-        if !native {
+        if !native && !over {
             // Awaited, not spawned, and bounded: its verdict is what lets the
             // refusal below say "nobody could be asked" instead of "nobody
             // answered" — different fixes, and the caller cannot tell them
@@ -3052,7 +3320,7 @@ mod sshd {
             }
             if notified && marker {
                 prompt.surface = crate::consent::PromptSurface::Notification;
-                if let Err(e) = broker.write_prompt(sentinel, &prompt) {
+                if let Err(e) = broker.write_prompt_while_asking(sentinel, &prompt) {
                     warn!(?caller, %sentinel, %e, "ssh: could not mark the consent prompt as shown by a notification");
                 }
             }
@@ -3244,7 +3512,7 @@ mod sshd {
         let finished = if streaming {
             stream_to_channel(&handle, channel, req, stdin, abort).await
         } else {
-            buffer_to_channel(&handle, channel, req, stdin).await
+            buffer_to_channel(&handle, channel, req, stdin, abort).await
         };
 
         // A run that never reached a process still has to say so on stderr:
@@ -3323,12 +3591,18 @@ mod sshd {
             let mut delivered = 0u64;
             while let Some(chunk) = chunks.recv().await {
                 let n = chunk.bytes.len() as u64;
-                let sent = match chunk.stream {
-                    OutStream::Stdout => pump_handle.data(channel, chunk.bytes).await.is_ok(),
-                    OutStream::Stderr => pump_handle
-                        .extended_data(channel, 1, chunk.bytes)
-                        .await
-                        .is_ok(),
+                let send = async {
+                    match chunk.stream {
+                        OutStream::Stdout => pump_handle.data(channel, chunk.bytes).await,
+                        OutStream::Stderr => {
+                            pump_handle.extended_data(channel, 1, chunk.bytes).await
+                        }
+                    }
+                };
+                // An ended command's output ends with it, and its place is free.
+                let sent = tokio::select! {
+                    sent = send => sent.is_ok(),
+                    () = pump_abort.cancelled() => false,
                 };
                 if !sent {
                     // The SESSION is gone (a closed channel still accepts and
@@ -3355,19 +3629,21 @@ mod sshd {
         }
     }
 
-    /// The pre-FR-89 path, kept whole behind `ssh_exec_streaming = false`:
-    /// the engine's wall clock and ceiling, the output after the run, and a
-    /// notice when the ceiling cut it.
+    /// The pre-FR-89 path, kept behind `ssh_exec_streaming = false`: the
+    /// engine's wall clock and ceiling, the output after the run, and a notice
+    /// when the ceiling cut it. A client that leaves ends the run, as on the
+    /// streamed path (#4612): `abort` is the channel's.
     async fn buffer_to_channel(
         handle: &russh::server::Handle,
         channel: ChannelId,
         req: crate::exec::ExecRequest,
         stdin: crate::exec::StdinFeed,
+        abort: tokio_util::sync::CancellationToken,
     ) -> Finished {
         use roomler_ai_remote_control::models::exec_limits;
 
         let outcome = crate::exec::shared()
-            .run_fed(req, &crate::exec::redactor(), Some(stdin))
+            .run_fed(req, &crate::exec::redactor(), Some(stdin), Some(abort))
             .await;
 
         // The BYTES, not the text view: an SSH channel is a byte stream, and
@@ -3445,8 +3721,7 @@ async fn serve_stream<S>(
     use tracing::info;
 
     let stream = live.heard(stream);
-    let handler = sshd::Handler::new(ctx.clone(), peer);
-    match russh::server::run_stream(ctx.config.clone(), stream, handler).await {
+    match sshd::start(ctx, peer, stream).await {
         Ok(session) => match session.await {
             Ok(()) => info!(%peer, "ssh: session closed"),
             Err(e) => info!(%peer, %e, "ssh: session ended"),
@@ -3481,8 +3756,7 @@ pub async fn serve_for_service<S>(
     let Some(ctx) = sshd::Ctx::for_service(host_key_pem, ceiling, services) else {
         return;
     };
-    let handler = sshd::Handler::new(ctx.clone(), peer);
-    match russh::server::run_stream(ctx.config.clone(), stream, handler).await {
+    match sshd::start(ctx, peer, stream).await {
         Ok(session) => match session.await {
             Ok(()) => tracing::info!(%peer, "ssh-service: session closed"),
             Err(e) => tracing::info!(%peer, %e, "ssh-service: session ended"),
@@ -4005,8 +4279,10 @@ struct LiveSession {
     grant_id: String,
     /// Who the session acts for, for the line that ends it.
     caller: String,
-    /// What ends it: a disconnect, as at its deadline.
+    /// What tells its client why it ends.
     handle: russh::server::Handle,
+    /// What ends it, as at its deadline.
+    end: crate::ssh_end::SessionEnd,
 }
 
 /// FR-163 P2 — the live sessions server grants admitted, by the serial each
@@ -4080,6 +4356,7 @@ pub(crate) fn register_live(
     grant_id: &str,
     caller: &str,
     handle: russh::server::Handle,
+    end: crate::ssh_end::SessionEnd,
 ) -> Result<u64, NotLive> {
     #[cfg(test)]
     before_registration(grant_id);
@@ -4098,6 +4375,7 @@ pub(crate) fn register_live(
             grant_id: grant_id.to_string(),
             caller: caller.to_string(),
             handle,
+            end,
         },
     );
     Ok(serial)
@@ -4127,16 +4405,17 @@ pub(crate) struct Revoked {
 }
 
 /// FR-163 P2 — the server ended these grants' access to this device
-/// (`rc:ssh.revoke`). Every live session one of them admitted is disconnected,
-/// as at its deadline, with one INFO line each; one that no session redeemed
-/// yet is dropped. Each grant this process holds is remembered as
+/// (`rc:ssh.revoke`). Every live session one of them admitted ends, as at its
+/// deadline, with one INFO line each: what it runs at once, its connection
+/// within a few seconds ([`SessionEnd::fire`](crate::ssh_end::SessionEnd::fire)).
+/// One that no session redeemed yet is dropped. Each grant this process holds is remembered as
 /// [`GrantSeen::Revoked`] for [`GRANT_ID_HORIZON`], so a copy that arrives
 /// later is refused ([`record_grant`]) and a session that redeemed it a moment
 /// ago is ended as it registers ([`register_live`]). An id this process never
 /// held is not remembered, so a long list cannot push out the ids the memory
 /// keeps ([`MAX_REMEMBERED_GRANTS`]). Naming a grant again ends nothing more.
 ///
-/// The disconnects are spawned on the current tokio runtime.
+/// The ends are spawned on the current tokio runtime.
 #[cfg(feature = "ssh-server")]
 pub(crate) fn revoke_grants(grant_ids: &[String]) -> Revoked {
     use std::collections::HashSet;
@@ -4193,15 +4472,14 @@ pub(crate) fn revoke_grants(grant_ids: &[String]) -> Revoked {
             grant_id = %session.grant_id, caller = %session.caller,
             "ssh: access to this device ended — ending the session its grant admitted"
         );
-        let handle = session.handle;
+        let LiveSession { handle, end, .. } = session;
         tokio::spawn(async move {
-            let _ = handle
-                .disconnect(
-                    russh::Disconnect::ByApplication,
-                    NotLive::Revoked.to_client().to_string(),
-                    String::new(),
-                )
-                .await;
+            end.fire(handle.disconnect(
+                russh::Disconnect::ByApplication,
+                NotLive::Revoked.to_client().to_string(),
+                String::new(),
+            ))
+            .await;
         });
         out.ended += 1;
     }
@@ -4405,10 +4683,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.unwrap();
-            let handler = super::sshd::Handler::new(ctx.clone(), peer);
-            if let Ok(session) =
-                russh::server::run_stream(ctx.config.clone(), stream, handler).await
-            {
+            if let Ok(session) = super::sshd::start(ctx, peer, stream).await {
                 let _ = session.await;
             }
         });
@@ -4417,6 +4692,21 @@ mod tests {
 
     async fn serve_one(cfg: &crate::config::AgentConfig) -> std::net::SocketAddr {
         serve_one_with(cfg).await.0
+    }
+
+    /// [`serve_one`], for every connection that comes, all of them under one
+    /// server's ceilings.
+    #[cfg(target_os = "linux")]
+    async fn serve_every(cfg: &crate::config::AgentConfig) -> std::net::SocketAddr {
+        let ctx = super::sshd::Ctx::build(cfg, test_services()).expect("a usable host key");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, peer)) = listener.accept().await {
+                drop(super::sshd::start(ctx.clone(), peer, stream).await);
+            }
+        });
+        addr
     }
 
     async fn connect(
@@ -6229,7 +6519,7 @@ mod tests {
 
         let command = exec_in_background(&session, "echo command-ran").await;
         questions_once_up(&broker, 1).await;
-        let shell = session.channel_open_session().await.unwrap();
+        let mut shell = session.channel_open_session().await.unwrap();
         shell
             .request_pty(true, "xterm", 80, 24, 0, 0, &[])
             .await
@@ -6246,18 +6536,45 @@ mod tests {
             assert!(broker.record_decision(id, true), "{id} was not asking");
         }
 
-        let leave: &[u8] = if cfg!(windows) {
-            b"exit\r\n"
+        // #4146 — first an answer only a running shell gives, on a bound of
+        // its own: on a loaded runner a PowerShell's start has taken 20-30 s,
+        // and the 20 s below are for the shell's end alone.
+        let (ask, leave): (&[u8], &[u8]) = if cfg!(windows) {
+            (b"echo ('up-' + (6*7))\r\n", b"exit\r\n")
         } else {
-            b"exit 0\n"
+            (b"echo up-$((6*7))\n", b"exit 0\n")
         };
+        shell.data(ask).await.unwrap();
+        let (mut out, mut early) = (Vec::new(), Vec::new());
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            while !String::from_utf8_lossy(&out).contains("up-42") {
+                match shell.wait().await {
+                    Some(russh::ChannelMsg::Data { ref data }) => out.extend_from_slice(data),
+                    Some(russh::ChannelMsg::ExtendedData { ref data, .. }) => {
+                        early.extend_from_slice(data);
+                    }
+                    Some(_) => {}
+                    None => return false,
+                }
+            }
+            true
+        })
+        .await;
+        let early = String::from_utf8_lossy(&early).into_owned();
+        assert_eq!(
+            answered,
+            Ok(true),
+            "the shell never answered what was typed: stdout {:?}, stderr {early:?}",
+            String::from_utf8_lossy(&out)
+        );
         shell.data(leave).await.unwrap();
         let (_, err, _) = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             read_channel(shell, None),
         )
         .await
-        .expect("the shell leaves when told to");
+        .expect("a shell that answers leaves when told to, and its channel ends");
+        let err = early + &err;
         // Past the line that says it waits, the server says nothing on
         // stderr: a refusal would say why there.
         let refused = err
@@ -6542,6 +6859,74 @@ mod tests {
             );
         }
         drop(session);
+    }
+
+    /// #4146 — a shell's exit ends its channel, whatever the shell left
+    /// running. A program with no console of its own is told nothing as the
+    /// console closes, and it held the console's output pipe, which the shell
+    /// had been handed and passed on: the channel ended when the program did.
+    /// The program ends with its session.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_shells_exit_ends_its_channel_with_a_program_left_running() {
+        use std::time::Duration;
+
+        /// Whether no process has `file` open.
+        fn let_go(file: &std::path::Path) -> bool {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(file)
+                .is_ok()
+        }
+
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let (script, up) = (dir.path().join("stay.vbs"), dir.path().join("up"));
+        // It has `up` open for as long as it runs.
+        std::fs::write(
+            &script,
+            format!(
+                "Set held = CreateObject(\"Scripting.FileSystemObject\").CreateTextFile(\"{}\")\r\n\
+                 WScript.Sleep 90000\r\n",
+                up.display()
+            ),
+        )
+        .unwrap();
+        let (key, line) = client_key(88);
+        let addr = serve_one(&cfg_with_mode(vec![line], Some("daemon"))).await;
+        let session = connect(addr, key).await;
+        let shell = session.channel_open_session().await.unwrap();
+        shell
+            .request_pty(true, "xterm", 80, 24, 0, 0, &[])
+            .await
+            .unwrap();
+        shell.request_shell(true).await.unwrap();
+        // Windows' script host is a program of the windows subsystem, so the
+        // shell does not wait for it.
+        let typed = format!("wscript.exe //B '{}'\r\n", script.display());
+        shell.data(typed.as_bytes()).await.unwrap();
+        let started = tokio::time::timeout(Duration::from_secs(120), async {
+            while !up.exists() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        started.await.expect("the program the shell leaves started");
+        assert!(!let_go(&up), "the program has its file open while it runs");
+
+        shell.data(&b"exit\r\n"[..]).await.unwrap();
+        let (_, err, exit) =
+            tokio::time::timeout(Duration::from_secs(20), read_channel(shell, None))
+                .await
+                .expect("the channel waits for a program its shell left running");
+        assert_eq!(exit, Some(0), "stderr {err:?}");
+        let gone = tokio::time::timeout(Duration::from_secs(10), async {
+            while !let_go(&up) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        gone.await
+            .expect("the program its shell left running outlived the session");
     }
 
     /// A shell without a terminal is refused with a reason rather than handed
@@ -7020,6 +7405,44 @@ mod tests {
         assert!(err.contains("only as the signed-in user"), "stderr {err:?}");
         assert_eq!(exit, Some(1));
         assert!(asks.lock().unwrap().is_empty(), "nobody is asked");
+    }
+
+    /// #3929 — the ceiling's refusal is read by the person at the client, so
+    /// it says who the session asked to run as in words, never as the logs'
+    /// label, and an account's name in it is escaped.
+    #[test]
+    fn the_anchor_ceilings_refusal_names_an_account_in_words_and_escaped() {
+        use roomler_ai_remote_control::models::SshServiceCeiling;
+        let refusal = |mode: &str, account: Option<&str>, ceiling| {
+            let mut grant = test_grant(None, 0);
+            grant.account_mode = mode.into();
+            grant.account = account.map(Into::into);
+            super::sshd::ResolvedSessionPolicy::from_grant(grant, test_peer(), false)
+                .within_service_ceiling(ceiling)
+                .run_as
+                .expect_err("the ceiling permits it")
+        };
+
+        let named = refusal("named", Some("ca\u{1b}[2Jsey"), SshServiceCeiling::System);
+        assert!(!named.contains("named:"), "{named:?}");
+        assert!(
+            !named.contains(char::is_control),
+            "a control character as it came: {named:?}"
+        );
+        assert!(
+            named.ends_with(r#"asked to run as the local account "ca\u{1b}[2Jsey""#),
+            "{named:?}"
+        );
+        let daemon = refusal("daemon", None, SshServiceCeiling::ConsoleUser);
+        assert!(
+            daemon.ends_with("asked to run as the daemon identity"),
+            "{daemon:?}"
+        );
+        let person = refusal("console_user", None, SshServiceCeiling::Off);
+        assert!(
+            person.ends_with("asked to run as the signed-in user"),
+            "{person:?}"
+        );
     }
 
     /// FR-105 — nothing the signed-in user can write opens the service's
@@ -9268,7 +9691,11 @@ mod tests {
 
         /// Record a grant for `line` under `grant_id`, its session bounded to
         /// `session_secs` (0 is the ceiling).
-        fn grant(grant_id: &str, line: &str, session_secs: u64) -> Result<(), GrantRejected> {
+        pub(super) fn grant(
+            grant_id: &str,
+            line: &str,
+            session_secs: u64,
+        ) -> Result<(), GrantRejected> {
             super::super::record_grant(
                 grant_id.to_string(),
                 line.to_string(),
@@ -9423,10 +9850,10 @@ mod tests {
 
         /// A client that keeps what the server said as it disconnected.
         #[derive(Clone, Default)]
-        struct Hears(Arc<std::sync::Mutex<Option<String>>>);
+        pub(super) struct Hears(Arc<std::sync::Mutex<Option<String>>>);
 
         impl Hears {
-            fn said(&self) -> Option<String> {
+            pub(super) fn said(&self) -> Option<String> {
                 self.0.lock().unwrap().clone()
             }
         }
@@ -9456,7 +9883,7 @@ mod tests {
         /// Sign in to `addr` with `key` as a client that keeps what the server
         /// says as it disconnects (`hears`): whether the server took the key,
         /// and the session.
-        async fn sign_in_hearing(
+        pub(super) async fn sign_in_hearing(
             addr: std::net::SocketAddr,
             key: russh::keys::ssh_key::private::PrivateKey,
             hears: &Hears,
@@ -9601,12 +10028,11 @@ mod tests {
             let mut placed = Placed(Vec::new());
             {
                 let mut live = super::super::LIVE.lock().unwrap();
-                let handle = live
+                let first = live
                     .values()
                     .find(|s| s.grant_id == a)
-                    .expect("the first session's place")
-                    .handle
-                    .clone();
+                    .expect("the first session's place");
+                let (handle, end) = (first.handle.clone(), first.end.clone());
                 while live.len() < super::super::MAX_LIVE_GRANT_SESSIONS {
                     let serial = super::super::LIVE_SERIALS
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -9616,6 +10042,7 @@ mod tests {
                             grant_id: format!("g-registry-place-{serial}"),
                             caller: "a place".into(),
                             handle: handle.clone(),
+                            end: end.clone(),
                         },
                     );
                     placed.0.push(serial);
@@ -9806,6 +10233,948 @@ mod tests {
             assert_eq!(sizes, vec![MAX_REVOKE_IDS, MAX_REVOKE_IDS, 2]);
             for req in requests {
                 assert_eq!(ring(req).await, DoorbellReply::Cancelled { found: false });
+            }
+        }
+    }
+
+    /// A granted session ends at its set time and as its access ends, with
+    /// everything it runs, and so does one whose client leaves. The client is
+    /// told how its command ended, and why its session does.
+    ///
+    /// Each cell's server runs on the test's own thread, so its `sftp-server`
+    /// can be a stand-in, and nothing else runs on that test's runtime.
+    #[cfg(target_os = "linux")]
+    mod session_end_tests {
+        use std::path::{Path, PathBuf};
+        use std::time::{Duration, Instant};
+
+        use tokio::io::AsyncReadExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        use super::access_ends_tests::{Hears, grant, sign_in_hearing};
+        use super::connection_end_tests::tasks;
+        use super::{
+            PrivateKey, TestClient, acl_allowing, cfg_with, client_key, connect_with, exec_slot,
+            grant_test, serve_one,
+        };
+
+        /// How a session ends here.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub(super) enum Ending {
+            SetTime,
+            AccessEnds,
+            ClientLeaves,
+        }
+
+        impl Ending {
+            /// The length to grant a session that ends so: 0 is the ceiling.
+            pub(super) fn session_secs(self) -> u64 {
+                match self {
+                    Ending::SetTime => SESSION.as_secs(),
+                    Ending::AccessEnds | Ending::ClientLeaves => 0,
+                }
+            }
+
+            /// Bring it about for a session that `grant_id` admitted and that
+            /// had signed in by `signed_in`. Returns once it has ended.
+            pub(super) async fn come(
+                self,
+                signed_in: Instant,
+                grant_id: &str,
+                session: &russh::client::Handle<TestClient>,
+            ) {
+                match self {
+                    Ending::SetTime => {
+                        tokio::time::sleep(SESSION.saturating_sub(signed_in.elapsed())).await;
+                    }
+                    Ending::AccessEnds => {
+                        let out = super::super::revoke_grants(&[grant_id.to_string()]);
+                        assert_eq!(out.ended, 1);
+                    }
+                    Ending::ClientLeaves => session
+                        .disconnect(russh::Disconnect::ByApplication, "", "")
+                        .await
+                        .unwrap(),
+                }
+            }
+        }
+
+        /// A granted session's length where its set time ends it: time for all
+        /// a cell starts to run first.
+        const SESSION: Duration = Duration::from_secs(10);
+
+        /// How long a cell waits for what a session ran to be gone.
+        const GONE_WITHIN: Duration = Duration::from_secs(10);
+
+        /// How long a cell waits for what it starts.
+        const STARTS_WITHIN: Duration = Duration::from_secs(8);
+
+        /// The `sftp-server` the server on this thread starts, for the life of
+        /// the value: a shell, which runs what the client sends it.
+        pub(super) struct ShellForSftp;
+
+        impl ShellForSftp {
+            pub(super) fn here() -> Self {
+                let shell = Some(PathBuf::from("/bin/sh"));
+                super::super::sshd::STAND_IN_SFTP_SERVER.with(|s| *s.borrow_mut() = shell);
+                Self
+            }
+        }
+
+        impl Drop for ShellForSftp {
+            fn drop(&mut self) {
+                super::super::sshd::STAND_IN_SFTP_SERVER.with(|s| s.borrow_mut().take());
+            }
+        }
+
+        /// A loop that writes a line to `file` ten times a second, for a minute
+        /// at most, and says one each time.
+        pub(super) fn beats(file: &Path) -> String {
+            let file = file.display();
+            format!(
+                "i=0; while [ $i -lt 600 ]; do echo $i >> '{file}'; echo $i; i=$((i+1)); \
+                 sleep 0.1; done\n"
+            )
+        }
+
+        /// How long `file` is; 0 while there is none.
+        fn length(file: &Path) -> u64 {
+            std::fs::metadata(file).map_or(0, |m| m.len())
+        }
+
+        /// Wait for a loop to have written to `file`.
+        pub(super) async fn beating(file: &Path) {
+            let started = Instant::now();
+            while length(file) == 0 {
+                assert!(started.elapsed() < STARTS_WITHIN, "{file:?} never started");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        /// Whether the loop that writes to `file` has stopped by `until`.
+        pub(super) async fn stops_by(file: &Path, until: Instant) -> bool {
+            loop {
+                let was = length(file);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if length(file) == was {
+                    return true;
+                }
+                if Instant::now() > until {
+                    return false;
+                }
+            }
+        }
+
+        /// A server of its own, with a grant for one session on it.
+        pub(super) struct Granted {
+            pub(super) addr: std::net::SocketAddr,
+            pub(super) key: PrivateKey,
+            pub(super) grant_id: String,
+            /// Where the session's forward goes.
+            pub(super) destination: TcpListener,
+        }
+
+        impl Granted {
+            pub(super) async fn new(seed: u8, session_secs: u64) -> Self {
+                let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = destination.local_addr().unwrap().port();
+                let mut cfg = cfg_with(Vec::new());
+                cfg.forward_acl = acl_allowing("127.0.0.1", port, port);
+                let (key, line) = client_key(seed);
+                let grant_id = format!("g-end-{seed}");
+                grant(&grant_id, &line, session_secs).unwrap();
+                Self {
+                    addr: serve_one(&cfg).await,
+                    key,
+                    grant_id,
+                    destination,
+                }
+            }
+        }
+
+        /// A client for a cell, with room for all it is sent.
+        pub(super) async fn client(
+            addr: std::net::SocketAddr,
+            key: PrivateKey,
+        ) -> russh::client::Handle<TestClient> {
+            let config = russh::client::Config {
+                channel_buffer_size: 4096,
+                ..Default::default()
+            };
+            connect_with(addr, key, config).await
+        }
+
+        /// A session that runs one of each: a command, a shell, a file
+        /// transfer and a forward.
+        pub(super) struct Busy {
+            pub(super) grant_id: String,
+            pub(super) session: russh::client::Handle<TestClient>,
+            /// What each of the first three writes to for as long as it runs.
+            pub(super) files: [(&'static str, PathBuf); 3],
+            /// The forward's destination.
+            reached: TcpStream,
+            /// In the same order, and the forward's last.
+            pub(super) _channels: Vec<russh::Channel<russh::client::Msg>>,
+        }
+
+        impl Busy {
+            /// Start one of each in `session`, which `granted` admitted.
+            pub(super) async fn start(
+                granted: (String, TcpListener),
+                session: russh::client::Handle<TestClient>,
+                dir: &Path,
+            ) -> Self {
+                let (grant_id, destination) = granted;
+                let port = destination.local_addr().unwrap().port();
+                let files = ["a command", "a shell", "a file transfer"]
+                    .map(|what| (what, dir.join(format!("{grant_id} {what}"))));
+                let command = session.channel_open_session().await.unwrap();
+                command.exec(true, beats(&files[0].1)).await.unwrap();
+                let shell = a_shell(&session, &beats(&files[1].1)).await;
+                let sftp = a_transfer(&session, &beats(&files[2].1)).await;
+                let forward = session
+                    .channel_open_direct_tcpip("127.0.0.1", u32::from(port), "127.0.0.1", 5555)
+                    .await
+                    .expect("the allowlist names the destination");
+                let (reached, _) = destination.accept().await.unwrap();
+                for (_, file) in &files {
+                    beating(file).await;
+                }
+                Self {
+                    grant_id,
+                    session,
+                    files,
+                    reached,
+                    _channels: vec![command, shell, sftp, forward],
+                }
+            }
+
+            /// What of it still runs, once it has had [`GONE_WITHIN`].
+            pub(super) async fn left(&mut self) -> Vec<String> {
+                let until = Instant::now() + GONE_WITHIN;
+                let mut left = Vec::new();
+                for (what, file) in &self.files {
+                    if !stops_by(file, until).await {
+                        left.push(format!("{}: {what} runs", self.grant_id));
+                    }
+                }
+                let wait = until.saturating_duration_since(Instant::now());
+                let mut said = [0u8; 16];
+                let end = self.reached.read(&mut said);
+                if tokio::time::timeout(wait, end).await.is_err() {
+                    left.push(format!("{}: a forward is open", self.grant_id));
+                }
+                left
+            }
+        }
+
+        /// A shell on a terminal, `typed` at its prompt.
+        pub(super) async fn a_shell(
+            session: &russh::client::Handle<TestClient>,
+            typed: &str,
+        ) -> russh::Channel<russh::client::Msg> {
+            let shell = session.channel_open_session().await.unwrap();
+            shell
+                .request_pty(true, "xterm", 80, 24, 0, 0, &[])
+                .await
+                .unwrap();
+            shell.request_shell(true).await.unwrap();
+            shell.data(typed.as_bytes()).await.unwrap();
+            shell
+        }
+
+        /// A file transfer whose stand-in server ([`ShellForSftp`]) runs `sent`.
+        pub(super) async fn a_transfer(
+            session: &russh::client::Handle<TestClient>,
+            sent: &str,
+        ) -> russh::Channel<russh::client::Msg> {
+            let sftp = session.channel_open_session().await.unwrap();
+            sftp.request_subsystem(true, "sftp").await.unwrap();
+            sftp.data(sent.as_bytes()).await.unwrap();
+            sftp
+        }
+
+        /// Nothing of `busy`, whose sessions have just ended, is left: neither
+        /// what they ran, nor a task of the server's beyond the `before` there
+        /// were, so its connections are gone, and the commands' places with
+        /// them.
+        pub(super) async fn nothing_is_left(busy: &mut [Busy], before: usize) {
+            let until = Instant::now() + GONE_WITHIN;
+            let left = futures::future::join_all(busy.iter_mut().map(Busy::left)).await;
+            let mut left = left.concat();
+            while tasks() > before && Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if tasks() > before {
+                left.push(format!("{} task(s)", tasks() - before));
+            }
+            assert!(
+                left.is_empty(),
+                "{GONE_WITHIN:?} after the end, still there: {left:#?}"
+            );
+        }
+
+        /// A busy session ends by `ending`, and nothing of it is left.
+        async fn ends_with_everything_it_runs(ending: Ending, seed: u8) {
+            let _lock = grant_test().await;
+            let _slot = exec_slot().await;
+            let _sftp = ShellForSftp::here();
+            let dir = tempfile::tempdir().unwrap();
+            let before = tasks();
+            let granted = Granted::new(seed, ending.session_secs()).await;
+            let session = client(granted.addr, granted.key).await;
+            let signed_in = Instant::now();
+            let of = (granted.grant_id, granted.destination);
+            let mut busy = Busy::start(of, session, dir.path()).await;
+            ending.come(signed_in, &busy.grant_id, &busy.session).await;
+            nothing_is_left(std::slice::from_mut(&mut busy), before).await;
+        }
+
+        #[tokio::test]
+        async fn a_session_ends_at_its_set_time_with_everything_it_runs() {
+            ends_with_everything_it_runs(Ending::SetTime, 110).await;
+        }
+
+        #[tokio::test]
+        async fn a_session_ends_as_its_access_ends_with_everything_it_runs() {
+            ends_with_everything_it_runs(Ending::AccessEnds, 111).await;
+        }
+
+        #[tokio::test]
+        async fn a_session_ends_with_its_client_and_everything_it_runs() {
+            ends_with_everything_it_runs(Ending::ClientLeaves, 112).await;
+        }
+
+        /// One session's end is its own: another of the same account goes on,
+        /// with its command, its shell and its file transfer.
+        #[tokio::test]
+        async fn a_session_that_ends_takes_no_other_with_it() {
+            let _lock = grant_test().await;
+            let (_one, _two) = (exec_slot().await, exec_slot().await);
+            let _sftp = ShellForSftp::here();
+            let dir = tempfile::tempdir().unwrap();
+            let mut sessions = Vec::new();
+            for seed in [113, 114] {
+                let granted = Granted::new(seed, 0).await;
+                let session = client(granted.addr, granted.key).await;
+                let of = (granted.grant_id, granted.destination);
+                sessions.push(Busy::start(of, session, dir.path()).await);
+            }
+            let [ended, stays] = &mut sessions[..] else {
+                unreachable!("two were started");
+            };
+            super::super::revoke_grants(std::slice::from_ref(&ended.grant_id));
+            assert_eq!(ended.left().await, Vec::<String>::new());
+            for (what, file) in &stays.files {
+                assert!(!stops_by(file, Instant::now()).await, "{what} ended too");
+            }
+            assert!(!stays.session.is_closed());
+        }
+
+        /// A forward closes as its session's access ends, at once and whatever
+        /// its destination does.
+        #[tokio::test]
+        async fn a_forward_closes_as_its_sessions_access_ends() {
+            let _lock = grant_test().await;
+            let before = tasks();
+            let granted = Granted::new(115, 0).await;
+            let session = client(granted.addr, granted.key).await;
+            let port = granted.destination.local_addr().unwrap().port();
+            let _forward = session
+                .channel_open_direct_tcpip("127.0.0.1", u32::from(port), "127.0.0.1", 5555)
+                .await
+                .expect("the allowlist names the destination");
+            let _reached = granted.destination.accept().await.unwrap();
+            super::super::revoke_grants(&[granted.grant_id]);
+            let ended = Instant::now();
+            while tasks() > before {
+                assert!(
+                    ended.elapsed() < Duration::from_secs(3),
+                    "the forward is still there"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+
+        /// A file transfer whose client is there takes the time it needs, and
+        /// the client reads how it ended.
+        #[tokio::test]
+        async fn a_transfer_whose_client_is_there_ends_by_itself() {
+            let _lock = grant_test().await;
+            let _sftp = ShellForSftp::here();
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("all of it");
+            let granted = Granted::new(116, 0).await;
+            let session = client(granted.addr, granted.key).await;
+            let sent = format!("sleep 7; echo all > '{}'; exit 7\n", file.display());
+            let mut sftp = a_transfer(&session, &sent).await;
+            sftp.eof().await.unwrap();
+            let mut status = None;
+            while let Some(msg) = sftp.wait().await {
+                if let russh::ChannelMsg::ExitStatus { exit_status } = msg {
+                    status = Some(exit_status);
+                }
+            }
+            assert_eq!(status, Some(7));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "all\n");
+        }
+
+        /// A client reads its command's exit status, then why its session
+        /// ends, and the connection closes.
+        #[tokio::test]
+        async fn a_client_is_told_how_its_command_and_why_its_session_ended() {
+            let _lock = grant_test().await;
+            let _slot = exec_slot().await;
+            for (ending, seed, secs, why) in [
+                (
+                    Ending::SetTime,
+                    120,
+                    4,
+                    "roomler-ssh: session time limit reached",
+                ),
+                (
+                    Ending::AccessEnds,
+                    121,
+                    0,
+                    super::super::NotLive::Revoked.to_client(),
+                ),
+            ] {
+                let (key, line) = client_key(seed);
+                let id = format!("g-told-{seed}");
+                grant(&id, &line, secs).unwrap();
+                let hears = Hears::default();
+                let addr = serve_one(&cfg_with(Vec::new())).await;
+                let (took, session) = sign_in_hearing(addr, key, &hears).await;
+                assert!(took, "{ending:?}: the key signs in");
+
+                let mut command = session.channel_open_session().await.unwrap();
+                command.exec(true, "exit 7").await.unwrap();
+                let mut status = None;
+                while let Some(msg) = command.wait().await {
+                    if let russh::ChannelMsg::ExitStatus { exit_status } = msg {
+                        status = Some(exit_status);
+                    }
+                }
+                assert_eq!(status, Some(7), "{ending:?}: how the command ended");
+                assert_eq!(hears.said(), None, "{ending:?}: the session goes on");
+
+                if ending == Ending::AccessEnds {
+                    super::super::revoke_grants(&[id]);
+                }
+                let until = Instant::now() + GONE_WITHIN;
+                while !session.is_closed() && Instant::now() < until {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert_eq!(hears.said().as_deref(), Some(why), "{ending:?}");
+                assert!(session.is_closed(), "{ending:?}: the connection closed");
+            }
+        }
+    }
+
+    /// What a connection starts never holds the connection, and nothing it
+    /// started stays behind once it has ended: a forward that dials (#4641),
+    /// the watch over a granted session's deadline (#4642), and a command on
+    /// the buffered path (#4612).
+    ///
+    /// What is left behind is read as the tasks alive on the test's own
+    /// runtime, which nothing else runs on: `#[tokio::test]` gives each test
+    /// one of its own.
+    mod connection_end_tests {
+        use std::time::{Duration, Instant};
+
+        use super::{
+            TestClient, cfg_with, cfg_with_mode, client_key, connect, exec_slot, grant_for,
+            grant_test, serve_one,
+        };
+
+        /// How long a test waits for what the server does at once.
+        const SOON: Duration = Duration::from_secs(5);
+
+        /// How long a test waits for a command to start: long, because a
+        /// loaded runner starts PowerShell slowly.
+        const STARTS_WITHIN: Duration = Duration::from_secs(60);
+
+        /// The tasks alive on this test's runtime.
+        pub(super) fn tasks() -> usize {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        }
+
+        /// Whether `test` holds within `within`, polled.
+        async fn within(within: Duration, test: impl Fn() -> bool) -> bool {
+            let until = Instant::now() + within;
+            while Instant::now() < until {
+                if test() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            test()
+        }
+
+        /// A folder of the test's own, removed as the test ends.
+        struct Folder(std::path::PathBuf);
+
+        impl Folder {
+            fn new() -> Self {
+                let dir = std::env::temp_dir().join(format!(
+                    "roomlerd-ssh-end-{}-{:016x}",
+                    std::process::id(),
+                    rand::random::<u64>()
+                ));
+                std::fs::create_dir_all(&dir).unwrap();
+                Self(dir)
+            }
+        }
+
+        impl Drop for Folder {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        /// #4642 — a granted session's deadline is watched for as long as its
+        /// connection lives, and no longer. The watch slept on until the
+        /// deadline, twelve hours at most, with a handle to a session that was
+        /// gone.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn the_watch_over_a_deadline_ends_with_its_connection() {
+            let _lock = grant_test().await;
+            let (key, line) = client_key(90);
+            let before = tasks();
+            let addr = serve_one(&cfg_with(Vec::new())).await;
+            // No `session_secs`, so the ceiling: the deadline is hours away.
+            grant_for(&line, 30_000).unwrap();
+            let session = connect(addr, key).await;
+            let channel = session.channel_open_session().await.unwrap();
+            assert!(tasks() > before, "the connection is up");
+
+            drop(channel);
+            drop(session);
+            assert!(
+                within(SOON, || tasks() <= before).await,
+                "{SOON:?} after its connection ended, a granted session still has {} task(s)",
+                tasks() - before
+            );
+        }
+
+        /// A connection whose commands take the buffered path
+        /// (`ssh_exec_streaming = false`).
+        async fn a_buffered_connection(seed: u8) -> russh::client::Handle<TestClient> {
+            let (key, line) = client_key(seed);
+            let mut cfg = cfg_with_mode(vec![line], Some("daemon"));
+            cfg.ssh_exec_streaming = false;
+            connect(serve_one(&cfg).await, key).await
+        }
+
+        /// Run `command`, which writes `started` once it runs, on the buffered
+        /// path. Leave `settle` later. The run ends with its client.
+        async fn a_buffered_run_ends_with_its_client(
+            seed: u8,
+            command: String,
+            started: &std::path::Path,
+            settle: Duration,
+        ) {
+            let _slot = exec_slot().await;
+            let before = tasks();
+            let session = a_buffered_connection(seed).await;
+            let channel = session.channel_open_session().await.unwrap();
+            channel.exec(true, command).await.unwrap();
+            assert!(
+                within(STARTS_WITHIN, || started.exists()).await,
+                "the command never started"
+            );
+            tokio::time::sleep(settle).await;
+
+            drop(channel);
+            drop(session);
+            assert!(
+                within(Duration::from_secs(10), || tasks() <= before).await,
+                "10 s after its client left, a buffered command's run still has {} task(s)",
+                tasks() - before
+            );
+        }
+
+        /// #4612 — a client that leaves ends its command on the buffered path
+        /// too. The command ran on to its own end, or to 300 s.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_buffered_command_ends_with_its_client() {
+            /// How long the command runs, once it has written `started`,
+            /// before it writes `ran`.
+            const RUNS_FOR: Duration = Duration::from_secs(6);
+
+            let dir = Folder::new();
+            let (started, ran) = (dir.0.join("started"), dir.0.join("ran"));
+            let command = if cfg!(windows) {
+                format!(
+                    "Set-Content -LiteralPath '{}' -Value started; Start-Sleep -Seconds {}; \
+                     Set-Content -LiteralPath '{}' -Value ran",
+                    started.display(),
+                    RUNS_FOR.as_secs(),
+                    ran.display()
+                )
+            } else {
+                format!(
+                    ": > '{}'; sleep {}; : > '{}'",
+                    started.display(),
+                    RUNS_FOR.as_secs(),
+                    ran.display()
+                )
+            };
+            a_buffered_run_ends_with_its_client(91, command, &started, Duration::ZERO).await;
+            // Past the moment a command nobody ended would have written it.
+            assert!(
+                !within(RUNS_FOR + Duration::from_secs(2), || ran.exists()).await,
+                "the command ran on to its end"
+            );
+        }
+
+        /// #4612 — the same once the command itself has exited and something
+        /// it left in the background still holds its output: the run waited
+        /// for as long as that lived.
+        #[cfg(target_os = "linux")]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_buffered_commands_last_wait_ends_with_its_client() {
+            let dir = Folder::new();
+            let started = dir.0.join("started");
+            let command = format!("sleep 60 & : > '{}'", started.display());
+            // The shell exits right after it wrote the file; the client leaves
+            // two seconds later, with the run waiting on `sleep`'s output.
+            let settle = Duration::from_secs(2);
+            a_buffered_run_ends_with_its_client(92, command, &started, settle).await;
+        }
+
+        /// #4641 — a forward, against a destination that answers nothing, a
+        /// name whose lookup hangs and a destination that never says its end.
+        /// Linux only: a loopback listener whose queue is full drops what
+        /// comes to it there, and refuses it on Windows.
+        #[cfg(target_os = "linux")]
+        mod forward_dial_tests {
+            use tokio::net::{TcpListener, TcpStream};
+
+            use super::super::{
+                Read, acl_allowing, assert_refused_in_order, read_in_order, serve_every,
+            };
+            use super::*;
+
+            /// How soon a forward nothing answers is refused, with room for a
+            /// loaded runner: its dial is given 10 s.
+            const REFUSED_WITHIN: Duration = Duration::from_secs(15);
+
+            /// A loopback port that answers nothing: its queue holds all it
+            /// takes, and nobody accepts from it.
+            struct Silent {
+                port: u16,
+                _listener: TcpListener,
+                _queued: Vec<TcpStream>,
+            }
+
+            impl Silent {
+                async fn new() -> Self {
+                    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+                    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                    let listener = socket.listen(1).unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let mut queued = Vec::new();
+                    while let Ok(stream) =
+                        tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(addr))
+                            .await
+                    {
+                        queued.push(stream.unwrap());
+                        assert!(queued.len() < 16, "the queue never filled");
+                    }
+                    Self {
+                        port: addr.port(),
+                        _listener: listener,
+                        _queued: queued,
+                    }
+                }
+            }
+
+            /// A connection whose device forwards to `port` on loopback.
+            async fn a_connection_that_forwards(
+                seed: u8,
+                port: u16,
+            ) -> russh::client::Handle<TestClient> {
+                let (key, line) = client_key(seed);
+                let mut cfg = cfg_with_mode(vec![line], Some("daemon"));
+                cfg.forward_acl = acl_allowing("127.0.0.1", port, port);
+                connect(serve_one(&cfg).await, key).await
+            }
+
+            /// Ask for a forward to `port`.
+            async fn open(
+                session: &russh::client::Handle<TestClient>,
+                port: u16,
+            ) -> Result<russh::Channel<russh::client::Msg>, russh::Error> {
+                session
+                    .channel_open_direct_tcpip("127.0.0.1", u32::from(port), "127.0.0.1", 5555)
+                    .await
+            }
+
+            /// While a forward dials, another channel of its connection opens
+            /// and is answered. It waited for as long as the OS retried.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn another_channel_moves_while_a_forward_dials() {
+                let silent = Silent::new().await;
+                let session = a_connection_that_forwards(93, silent.port).await;
+                let mut dialling = std::pin::pin!(open(&session, silent.port));
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(500), &mut dialling)
+                        .await
+                        .is_err(),
+                    "the destination answers nothing"
+                );
+
+                let reads: Vec<Read> = tokio::time::timeout(SOON, async {
+                    let other = session.channel_open_session().await.unwrap();
+                    other.request_subsystem(true, "nope").await.unwrap();
+                    read_in_order(other).await
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "while a forward dialled, another channel of its connection was not \
+                         opened and answered within {SOON:?}"
+                    )
+                });
+                assert_refused_in_order(&reads, "only the `sftp` subsystem is implemented");
+            }
+
+            /// A forward nothing answers is refused as one that could not
+            /// connect, in a time of the server's own.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_forward_nothing_answers_is_refused_in_a_known_time() {
+                let silent = Silent::new().await;
+                let session = a_connection_that_forwards(94, silent.port).await;
+                let opened = tokio::time::timeout(REFUSED_WITHIN, open(&session, silent.port))
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("the forward was not answered within {REFUSED_WITHIN:?}")
+                    });
+                assert!(
+                    matches!(
+                        opened,
+                        Err(russh::Error::ChannelOpenFailure(
+                            russh::ChannelOpenFailure::ConnectFailed
+                        ))
+                    ),
+                    "{:?}",
+                    opened.err()
+                );
+            }
+
+            /// A client that leaves while its forward dials leaves no dial
+            /// behind.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_dial_ends_with_its_connection() {
+                let silent = Silent::new().await;
+                let before = tasks();
+                let session = a_connection_that_forwards(95, silent.port).await;
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(500), open(&session, silent.port))
+                        .await
+                        .is_err(),
+                    "the destination answers nothing"
+                );
+
+                drop(session);
+                assert!(
+                    within(SOON, || tasks() <= before).await,
+                    "{SOON:?} after its client left, a forward's dial still has {} task(s)",
+                    tasks() - before
+                );
+            }
+
+            /// A name whose lookup hangs until [`Hangs`] goes.
+            const HANGS: &str = "hangs.invalid";
+
+            /// The lookups of [`HANGS`] running now, and whether they may end.
+            static LOOKUPS: std::sync::Mutex<(usize, bool)> = std::sync::Mutex::new((0, false));
+            static MAY_END: std::sync::Condvar = std::sync::Condvar::new();
+
+            /// The lookups of [`HANGS`] running now.
+            fn lookups() -> usize {
+                LOOKUPS.lock().unwrap().0
+            }
+
+            /// Makes every lookup of [`HANGS`] hang for the life of the
+            /// value, and lets them end as it goes: a runtime waits for its
+            /// blocking threads.
+            struct Hangs;
+
+            impl Hangs {
+                fn new() -> Self {
+                    *super::super::super::sshd::LOOK_UP.lock().unwrap() = Some(|host| {
+                        (host == HANGS).then(|| {
+                            let mut lookups = LOOKUPS.lock().unwrap();
+                            lookups.0 += 1;
+                            let mut lookups =
+                                MAY_END.wait_while(lookups, |(_, end)| !*end).unwrap();
+                            lookups.0 -= 1;
+                            Err(std::io::Error::other("no such name"))
+                        })
+                    });
+                    Self
+                }
+            }
+
+            impl Drop for Hangs {
+                fn drop(&mut self) {
+                    LOOKUPS.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+                    MAY_END.notify_all();
+                }
+            }
+
+            /// Neither the dial's bound nor the end of a connection stops a
+            /// lookup, so one that hangs keeps its forward's place: whoever
+            /// asks, and over however many connections, no more of them run
+            /// than the ceiling on forwards allows. A place came back as its
+            /// connection ended, and the next connection's lookups ran beside
+            /// the last one's.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_lookup_that_hangs_keeps_its_place() {
+                const CEILING: usize = super::super::super::sshd::MAX_CONCURRENT_FORWARDS;
+                const PAST_IT: usize = 6;
+
+                let _hangs = Hangs::new();
+                let (key, line) = client_key(97);
+                let mut cfg = cfg_with_mode(vec![line], Some("daemon"));
+                cfg.forward_acl = acl_allowing(HANGS, 81, 81);
+                let addr = serve_every(&cfg).await;
+
+                for connection in 1..=3 {
+                    let session = connect(addr, key.clone()).await;
+                    let mut opens: futures::stream::FuturesUnordered<_> = (0..CEILING + PAST_IT)
+                        .map(|_| session.channel_open_direct_tcpip(HANGS, 81, "127.0.0.1", 5555))
+                        .collect();
+                    // Those past the ceiling are refused at once; the rest wait
+                    // on their lookups.
+                    let refusals = if connection == 1 {
+                        PAST_IT
+                    } else {
+                        CEILING + PAST_IT
+                    };
+                    for n in 0..refusals {
+                        let opened = tokio::time::timeout(
+                            SOON,
+                            futures::StreamExt::next(&mut opens),
+                        )
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!(
+                                "connection {connection}: {n} of {refusals} forwards past the \
+                                 ceiling were refused; {} lookups run",
+                                lookups()
+                            )
+                        });
+                        assert!(
+                            matches!(
+                                opened,
+                                Some(Err(russh::Error::ChannelOpenFailure(
+                                    russh::ChannelOpenFailure::ResourceShortage
+                                )))
+                            ),
+                            "connection {connection}: a forward was not refused for the ceiling"
+                        );
+                    }
+                    assert!(
+                        within(SOON, || lookups() == CEILING).await,
+                        "connection {connection}: {} lookups run, the ceiling is {CEILING}",
+                        lookups()
+                    );
+                    drop(opens);
+                    drop(session);
+                }
+            }
+
+            /// A destination may take the end of the client's bytes and never
+            /// say its own: it holds its forward while the connection lives,
+            /// and a few seconds longer. It held one, and its place, for as
+            /// long as it liked.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_forward_ends_with_its_connection_whatever_its_destination_does() {
+                use tokio::io::AsyncReadExt;
+
+                let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = destination.local_addr().unwrap().port();
+                let before = tasks();
+                let session = a_connection_that_forwards(98, port).await;
+                let forward = open(&session, port).await.expect("it is listed");
+                let (mut reached, _) = destination.accept().await.unwrap();
+                forward.data(&b"the last words"[..]).await.unwrap();
+
+                drop(forward);
+                drop(session);
+                // What the client sent before it left arrives, and its end.
+                let mut said = Vec::new();
+                tokio::time::timeout(SOON, reached.read_to_end(&mut said))
+                    .await
+                    .expect("the destination is told the client's end")
+                    .unwrap();
+                assert_eq!(said, b"the last words");
+                // It says nothing back, and does not close.
+                assert!(
+                    within(Duration::from_secs(10), || tasks() <= before).await,
+                    "10 s after its client left, a forward still has {} task(s)",
+                    tasks() - before
+                );
+                drop(reached);
+            }
+
+            /// An address that answers nothing leaves the next one of its name
+            /// its turn, inside the dial's bound.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_dead_first_address_leaves_the_next_its_turn() {
+                let silent = Silent::new().await;
+                let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addrs = [
+                    std::net::SocketAddr::from(([127, 0, 0, 1], silent.port)),
+                    live.local_addr().unwrap(),
+                ];
+                let until = tokio::time::Instant::now() + Duration::from_secs(4);
+                let stream = super::super::super::sshd::dial_first(&addrs, until)
+                    .await
+                    .expect("the second address answers");
+                assert_eq!(stream.peer_addr().unwrap(), addrs[1]);
+            }
+
+            /// What a destination says as it is connected to, an SSH banner
+            /// for one, arrives whole and first, on every forward: the open's
+            /// answer and the bytes reach the connection's loop by two queues.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn what_a_destination_says_first_arrives_whole() {
+                use tokio::io::AsyncWriteExt;
+
+                const BANNER: &[u8] = b"SSH-2.0-destination\r\n";
+                let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = destination.local_addr().unwrap().port();
+                tokio::spawn(async move {
+                    while let Ok((mut stream, _)) = destination.accept().await {
+                        stream.write_all(BANNER).await.unwrap();
+                    }
+                });
+                let session = a_connection_that_forwards(96, port).await;
+                for n in 0..200 {
+                    let mut forward = open(&session, port).await.expect("it is listed");
+                    let mut said = Vec::new();
+                    let read = tokio::time::timeout(SOON, async {
+                        while let Some(msg) = forward.wait().await {
+                            match msg {
+                                russh::ChannelMsg::Data { data } => said.extend_from_slice(&data),
+                                russh::ChannelMsg::Eof => break,
+                                _ => {}
+                            }
+                        }
+                    })
+                    .await;
+                    assert!(read.is_ok(), "forward {n} never ended: {said:?}");
+                    assert_eq!(said, BANNER, "forward {n}");
+                    // The client is done with it too, so its place under the
+                    // ceiling of 64 is free again.
+                    forward.eof().await.unwrap();
+                }
             }
         }
     }

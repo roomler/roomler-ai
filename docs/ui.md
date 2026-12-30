@@ -21,7 +21,7 @@ flowchart LR
         WS["useWebSocket → /ws"]
         MS["mediasoup-client<br/>(conference)"]
         RC["useRemoteControl<br/>(remote desktop viewer)"]
-        WK["decode worker<br/>rc-dc-worker (the data channel)"]
+        WK["decode workers<br/>webcodecs · hevc · vp9-444"]
     end
 
     views --> state
@@ -69,23 +69,23 @@ fail closed) and `growth`.
 The largest module in the frontend — the browser side of the pipeline documented in
 [encoders.md](encoders.md).
 
-**Render paths**, one per transport, chosen by the codec rank
-([remote-control.md §11.23](remote-control.md#1123-one-codec-rank-over-the-devices-cells-fr-135-r13)):
+**Render paths** (user-switchable, persisted, feature-probed):
 
 ```mermaid
 flowchart TB
-    IN["incoming session"] --> Q{"the codec rank<br/>(one table, one rank)"}
-    Q -->|"RTP track"| V["&lt;video&gt; element<br/>RTP → Chrome jitter buffer (~80 ms floor)"]
+    IN["incoming session"] --> Q{"transport ×<br/>codec support probes"}
+    Q -->|default| V["&lt;video&gt; element<br/>RTP → Chrome jitter buffer (~80 ms floor)"]
+    Q -->|"WebCodecs path"| W["RTCRtpScriptTransform →<br/>VideoDecoder → OffscreenCanvas"]
     Q -->|"DC: VP9 · AV1 · H.264 · HEVC"| DC["video-bytes DataChannel →<br/>rc-dc-worker decode → canvas"]
-    DC --> HUD["per-hop stats: fwd · decode · paint<br/>(rc-hop-stats, opt-in diag HUD)"]
+    W & DC --> HUD["per-hop stats: fwd · decode · paint<br/>(rc-hop-stats, opt-in diag HUD)"]
 ```
 
-- **Decode worker** (`ui/src/workers/`): `rc-dc-worker`, the one worker for every
-  codec over the data channel (two until FR-135 R3:
-  [remote-control.md §11.14](remote-control.md#1114-one-data-channel-worker-fr-135-r3);
-  the RTP transform's `rc-webcodecs-worker` went with FR-135 R13's second PR), with
-  `rc-hop-stats` hop-timing instrumentation. It tells its decoder the agent's BT.601
-  limited colour space through
+- **Decode workers** (`ui/src/workers/`): `rc-webcodecs-worker` (the RTP transform)
+  and `rc-dc-worker`, the one worker for every codec over the data channel (two
+  until FR-135 R3:
+  [remote-control.md §11.14](remote-control.md#1114-one-data-channel-worker-fr-135-r3)),
+  with `rc-hop-stats` shared hop-timing instrumentation. Each
+  tells its decoder the agent's BT.601 limited colour space through
   `rc-decoder-config` (FR-130 P2; kill switch `roomler-rc-colorspace=off`):
   [remote-control.md §18.6.2](remote-control.md#1862-the-decoder-is-told-the-colour-space-fr-130-p2).
   The data-channel worker also keeps `rc-media-window`: decode, paint, hop,
@@ -99,10 +99,9 @@ flowchart TB
   and a page whose move the worker does not confirm relays from then on.
   The default is the relay until FR-135's S11 reads the move
   ([remote-control.md §11.14.1](remote-control.md#11141-the-channel-in-the-worker-roomler-rc-dc-worker)).
-- **The codec rank** (FR-135 R13): one table of this browser's decode answers, asked
-  once a page, and one rank over the device's cells decide both the picker and
-  connect, so a pick the picker offers is the pick that runs
-  ([remote-control.md §11.23](remote-control.md#1123-one-codec-rank-over-the-devices-cells-fr-135-r13)).
+- **Support probes** per codec (H.264/HEVC/AV1/VP9): software + hardware decode
+  detection; HEVC-over-DC is offered only when *agent hardware encode × viewer
+  hardware decode* both hold.
 - **Transport control**: auto-pick, priority dial (balanced / sharper / smoother),
   the codec × chroma picker, stored per device as one value per pair, and per browser
   as the default of a device with no override of its own
@@ -159,15 +158,15 @@ flowchart TB
   ([recording.md](recording.md) §10).
 - **Remote apps**: list / focus / launch on the controlled host — and, on a
   host that cannot, the reason ([`remote-apps.md`](remote-apps.md)).
-- **Diagnostics**: stats polling, jank detector, long-task observer, agent-log
-  fetch — surfaced in an opt-in HUD.
+- **Diagnostics**: stats polling, jank detector, long-task observer, inbound-RTP
+  diagnostics, agent-log fetch — surfaced in an opt-in HUD.
 - **Resilience**: reconnect with backoff, decode-pressure shedding.
 
 ### The frame-rate picker (FR-119)
 
 The Video tab of the viewer's settings offers **Frame rate**, with 60, 120 and
 144, only for an agent whose hello carries `fps-high`
-(`views/remote/RemoteControl.vue:1765`). The agent's side, the grant and its
+(`views/remote/RemoteControl.vue:1788`). The agent's side, the grant and its
 step-down, is in [`remote-control.md` §5.4](remote-control.md#54-above-60-fps-the-viewer-asks-the-host-proves-it-fr-119).
 
 - **The options** (`frameRateOptions`, `composables/frameRate.ts:52`): 60 is
@@ -176,7 +175,7 @@ step-down, is in [`remote-control.md` §5.4](remote-control.md#54-above-60-fps-t
   60 Hz").
 - **The pick** is stored per browser (`roomler-rc-fps`,
   `composables/frameRate.ts:30`) and sent again each time the control channel
-  opens (`sendFrameRatePreference`, `composables/useRemoteControl.ts:7520`), so
+  opens (`sendFrameRatePreference`, `composables/useRemoteControl.ts:8600`), so
   a reload asks again without a click.
 - **The hint under it is the agent's answer**, from `rc:video-info`
   (`frameRateSummary`, `composables/frameRate.ts:149`): "120 fps"; "120 fps, on
@@ -186,7 +185,7 @@ step-down, is in [`remote-control.md` §5.4](remote-control.md#54-above-60-fps-t
   …)". A reason word from a newer agent is shown as it came. With no session
   open, the hint reads "Above 60 only where this device has shown it can sustain
   it".
-- **"Try N fps again"** (`views/remote/RemoteControl.vue:1775`) appears under
+- **"Try N fps again"** (`views/remote/RemoteControl.vue:1798`) appears under
   the picker for an `unproven` refusal, from an agent that advertises
   `fps-retry` (`frameRateCanRetry`, `composables/frameRate.ts:166`). It re-sends
   the pick with `retry: true`, and the agent trials the step-down again from the
@@ -306,7 +305,7 @@ up: an element marked `data-unsaved` (the machine key `GrowthChannels.vue:222` a
 ephemeral enrollment key `EnrollKeysSection.vue:179`, each shown once), an upload in flight
 anywhere on the page (`uploadsInProgress`, `api/client.ts:251`), and a remote session that
 ended within 5 minutes, or whose rating prompt is still up (`RC_ENDED_HOLD_MS`,
-`useRemoteControl.ts:487`). The call page counts as a call whatever the store says
+`useRemoteControl.ts:506`). The call page counts as a call whatever the store says
 (`AppLayout.vue:794`): it leaves and rejoins on a pod roll and stays after the call ends, and a
 reload there asks "Reload site?".
 
@@ -317,6 +316,15 @@ it says the device asks again; for an external session it says the device's pass
 needed again, and for a call that reloading leaves it (`bannerHint`,
 `staleBuildPolicy.ts:185`; `components/layout/NewBuildBanner.vue`, rendered by `App.vue:19`
 inside a fullscreen viewer too).
+
+The banner has no timeout, so where it sits matters: at the top of a page, except on the
+remote viewer, whose own toolbar is there. Its two routes carry `meta.noticesAtBottom`
+(`plugins/router.ts:37`), and on them this banner and the "Call started in …" snackbar
+(`AppLayout.vue:710`) show at the bottom, the snackbar over the banner until its 8 seconds
+pass (#5078). The viewer's virtual keys and right stick are along that bottom, so there the
+snackbar only tells, with no Join: the app bar's Active Calls menu joins.
+`ui/e2e-phone/viewer-notices.spec.ts` checks in a real browser that neither covers a toolbar
+button.
 
 **The guards**, each one a way the page could be left worse than before:
 
@@ -329,7 +337,7 @@ inside a fullscreen viewer too).
 | the person's hands | a plain reload waits until no key, click or wheel for 5 s | `BUSY_MS`, `staleBuildWatch.ts:72` |
 
 **The resume.** A remote session that a cut put on its redial (`scheduleReconnect`) is handed
-over: its pending retry is stopped (`holdRedial`, `useRemoteControl.ts:9133`), the args its
+over: its pending retry is stopped (`holdRedial`, `useRemoteControl.ts:10529`), the args its
 redial would have used (with the held session it replaces, FR-138's `replaces`,
 [remote-control.md §11.17](remote-control.md#1117-a-session-outlives-its-control-socket-the-viewers-half-fr-138-p1c))
 are written to sessionStorage with the time, the path and the
@@ -339,17 +347,17 @@ reload that has not happened 20 s later gives the redial back and deletes the re
 or an F5 inside the minute would open the session a second time beside the redial. The next
 load takes the record out of storage before any page renders (`installStaleBuildWatch`,
 `staleBuildWatch.ts:515`, called before the router at `main.ts:46`). The viewer claims it once
-it has its device and the person (`resumeAfterNewBuild`, `RemoteControl.vue:5426`): once,
+it has its device and the person (`resumeAfterNewBuild`, `RemoteControl.vue:5515`): once,
 under a minute old, on the first page that load rendered, for the same person, device,
 organization and path (`resumeArgsFor`, `staleBuildPolicy.ts:318`). It resumes through the
-redial's own ladder (`resumeAfterReload`, `useRemoteControl.ts:9158`), never as a first
+redial's own ladder (`resumeAfterReload`, `useRemoteControl.ts:10554`), never as a first
 connect: a first connect starts the ladder at 0, and `rc:error` retries `agent_offline` only
 past it, so a tab that reloaded while its device restarted for an update would have stopped
 there, where the redial keeps trying. Its record is `after_drop`, out of FR-22's
 first-attempt numbers ([remote-control.md §11.15](remote-control.md#1115-a-new-build-takes-over-a-redial-3582)).
 
 - ⚠️ **Only on the redial path.** A request or a consent prompt in flight reads `live`
-  (`rcReloadState`, `useRemoteControl.ts:462`). A reload then would abandon a question the
+  (`rcReloadState`, `useRemoteControl.ts:481`). A reload then would abandon a question the
   host may be reading, and the resume would ask it again. On the redial path the device
   decides consent as it would have for the redial, so a resume asks the host nothing more.
 - ⚠️ **Never an external session.** Its login opened one session, and another costs the
@@ -364,7 +372,7 @@ first-attempt numbers ([remote-control.md §11.15](remote-control.md#1115-a-new-
   redial too: they live in this page's memory only.
 
 **The instrument.** Every `rc.connect` record names the page's build (`fields.build`,
-`rcConnectTimingUpload.ts:264`; the record is `v` 2), so a field read can tell a stale
+`rcConnectTimingUpload.ts:332`; the record is `v` 2), so a field read can tell a stale
 viewer from a bug directly
 ([remote-control.md §12.1.5](remote-control.md#1215-persisted-marks-part-4--where-a-stalls-phase-outlives-the-tab)).
 
@@ -385,7 +393,7 @@ carrier types), `TimeSeriesChart`, `UptimeStrip`, `UsagePanel`, `UsageTable`,
 
 `AgentsSection` (device management: caps chips, exec policy, join-org, update) ·
 `AgentCrashesDialog` · `AgentLogsDialog` · `DeviceConsoleDialog` (fleet-RPC exec) ·
-`ExecAuditSection` · `ExecPolicyDialog` · `AclSection` + `OverlayAclSection`
+`ExecAuditSection` · `ExecPolicyDialog` · `CliOriginDialog` (FR-168: the device's *Update push from this device* flag, with the system-install warning) · `AclSection` + `OverlayAclSection`
 (overlay L3 ACL + mode) · `OverlaySubnetRoutesSection` (approved routes / exit
 nodes) · `MagicDnsSection` · `TunnelPoliciesSection` · `MembersSection` ·
 `RolesSection` · `SettingsSection`.
@@ -399,14 +407,14 @@ Both tabs follow their org (#4248). The route reuses the two sections when only
 the org id in the URL changes, so each watches its `tenantId` prop, from the start
 and on every change, instead of loading once on mount. A change closes an editor
 or a delete prompt left open on the previous org's row, whose save would go to the
-new org (`components/admin/TunnelPoliciesSection.vue:832`,
+new org (`components/admin/TunnelPoliciesSection.vue:836`,
 `components/admin/OverlayAclSection.vue:686`). The stores the tabs read (devices,
 tunnel clients, overlay nodes, roles, members and the two policy lists) hold one
 org's rows at a time and record which. A fetch for another org drops the rows at
 once, only the latest fetch writes, and a save answered for another org leaves the
 list alone (`stores/tunnelPolicies.ts:159-165`, `stores/overlayAcl.ts:78-84`). A
 page that only names or picks devices asks with `ensureAgents` or
-`ensureTunnelClients` (`stores/agents.ts:1148`, `stores/tunnelClients.ts:129`),
+`ensureTunnelClients` (`stores/agents.ts:1174`, `stores/tunnelClients.ts:129`),
 which fetch unless the store already holds, or is loading, that org's rows. Never
 gate a fetch on an empty list: a list that holds another org's rows is not empty.
 Every page that shows one org's data keeps the same rules ([Conventions](#conventions),
@@ -423,6 +431,8 @@ stays silent when the data is missing:
 | `not updating` | the device is online, and the **oldest** release it has not installed has been out for 24 h (FR-106). The tooltip names that release and the remedy for the OS. On Linux, a per-user install made before 0.4.138 needs one install by a person. A failed release fetch, or a version that does not parse, shows nothing | `ui/src/utils/updateStall.ts`; the list comes from `useAgentStore().fetchReleases()` (`/api/agent/latest-release`, cached 30 min) |
 | `updating` · `update never reported` · `update unverified` · `update failed` · `update timed out` · `update not confirmed` · `update record unreadable` | the device's own word for its last install, `capabilities.last_install` (FR-67 P5, `docs/update-outcome.md` §8): an install at work, one whose watcher never reported, or a verdict short of verified. A verified install shows no chip: its sentence is in the version's title and in a card's Details (`Update`). An agent older than the word, `Absent`, and a word the page does not know show nothing | `ui/src/utils/deviceHealth.ts` (`installChip`, `installSentence`) |
 | `update sent, no answer yet` · `update sent: installs at once` · `update waits until 14:05` · `installing <version>` · `update dropped` · `up to date (<version>)` · `updated to <version>` | an update push (FR-156 P2a, [installation.md](installation.md#an-operators-push-and-its-deadline-fr-156-p2a)): one this page sent, from its result (`waits`, `push_id`), until the device's own word, `capabilities.update_wait`, names that push; then the word. `up to date`, `updated` and a state the page does not know show only for a push this page sent, since past that the version says it. While a push it sent is open the page reads the list again every 30 s, and a hidden tab skips its turn. An agent older than FR-156 P2b sends no word, and its push reads `installs at once` for 10 min | `ui/src/utils/updateWait.ts` (`pushChip`, `pushFollowed`); the pushes this page sent are the agents store's `sentPushes` |
+| `<version> held back` · `<version> waits for a restart` | the release this device leaves alone because it failed there (`capabilities.held_release`, #5125), and the one that is installed there while a program keeps the old `roomlerd.exe` in place (`capabilities.held_file`, #5132). Each stands in place of the install marker, `not updating` and the push's own word for that release, and neither says to push again ([update-outcome.md](update-outcome.md#11-a-release-that-is-installed-and-waits-for-its-file-5132) §10, §11) | `ui/src/utils/heldRelease.ts`, `ui/src/utils/heldFile.ts` |
+| `screen worker not attached: <why>` | a connected Mac whose daemon says that no screen worker is attached, `capabilities.gui_worker` ([FR-157](fr/FR-157-screen-worker-on-the-row.md) P3; the states and reasons are in [remote-control.md](remote-control.md) §5.1b). A warning for `gave up`, for `switched off` (its supervisor) and, on one row, for `left to macOS`. Neutral for `nobody signed in`, for `starting` and, on two rows, for `left to macOS`. The tooltip says what a session gets until then, and what to do where there is something to do. A reason the page does not know shows the state alone, and its tooltip quotes the word. `attached`, `unsupervised` (the healthy two-row Mac), a state the page does not know, no word, and a device that is not online show nothing. The page reads the word when it reads the list. The server's `ROOMLER__RC__GUI_WORKER_READ` is on by default since the release after 0.4.262, and on in production since 2026-12-26; while it is off, no row carries the word. The way from the Mac's supervisor to this chip, as a diagram: [remote-control.md](remote-control.md#a-macs-screen-worker-on-its-row-fr-157-p1) | `screenWorkerChip` in `ui/src/components/admin/agentCodecChips.ts`; the texts are `devices.screenWorker` in `ui/src/locales/en.json` |
 | `N crashes in 10 min` · `rolled back to <version>` · `crash loop: <version>` | the host's crash ladder, `capabilities.crash_health` (#3332): crashes inside its window, a rollback that ran (until the rolled-back build has run clean for 5 min), or a ladder that tripped and could not roll back, naming the build it accuses. Its tap opens the device's crash reports, which say what it means at their top. `ok`, an older agent and a state the page does not know show nothing | `ui/src/utils/deviceHealth.ts` (`crashChip`, `crashSentence`); `components/admin/AgentCrashesDialog.vue` |
 
 ⚠️ The age is the oldest missed release's, not the newest's. Releases can come 12 h apart: measured from the
@@ -433,7 +443,12 @@ online reads online, with the crash chip next to it. Both words are host-wide, s
 device shows the same two. The crash chip is a plain `v-chip`, not a `FactChip`: its tap already opens a dialog
 that explains it (FR-120's rule).
 
-⚠️ The push chip is the one that asks nobody to act: it follows a push and ends with it. It sits beside
+⚠️ The screen-worker chip is a warning only where nothing starts the worker until a person acts on the Mac.
+Its neutral forms say why a session shows no picture, and ask nothing of an admin. It is the word of one
+connection: a device that comes back online while the page is open drops the word the page held, until the
+list is read again.
+
+⚠️ The push chip asks nobody to act either: it follows a push and ends with it. It sits beside
 presence too, and it never reads "waiting" from a result's `waits` alone, which says only that the device
 would wait: a control socket that reads green while the device is offline would take the push and never
 answer. Only the primary enrollment's row carries the word, since a secondary one never acts on a push.
@@ -596,8 +611,8 @@ elements are muted.
 - **API client**: `ui/src/api/client.ts` — token injection + refresh handling.
 - **Dev proxy**: Vite proxies `/api` + `/ws` to `http://localhost:5001`.
 - ⚠️ **The ws store holds ONE handler per frame type** (`onMediaMessage` is a `Map.set`,
-  `stores/ws.ts:554`): a second registration of a type takes the first's frames away. Conference
-  registers its `media:*` types through it (`stores/conference.ts:146-151`).
+  `stores/ws.ts:989`): a second registration of a type takes the first's frames away. Conference
+  registers its `media:*` types through it (`stores/conference.ts:222-227`).
 
 ## Conventions
 
@@ -614,7 +629,7 @@ that one param. Every other route stays unkeyed on purpose — several views rew
 
 **A page that shows one org's data follows the org in place (#4257).** The org is the
 exception to the rule above. No route is keyed by it (`remountOn` names only `userId`,
-`roomId` and `agentId`: `plugins/router.ts:197`, `:242`, `:374`), so a link, back or forward
+`roomId` and `agentId`: `plugins/router.ts:202`, `:247`, `:379`), so a link, back or forward
 to another org's page, and the app bar's org switcher, reuse the mounted page, and a routed
 section (`props: true`) gets only a new `tenantId` prop. A key would not be enough: a
 remounted page's old instance still finishes its load when its fetch answers and, since its
@@ -629,14 +644,14 @@ by their own subject. So every such page, and each dialog it owns, keeps four ru
 | It watches its org from the start | A `watch` with `{ immediate: true }` replaces a one-shot load on mount. A routed view watches its `tenantId` computed, never a `ref` of the route param, which setup reads once (`views/invite/InviteManageView.vue:266` held one). A section watches `() => props.tenantId` | `views/rooms/RoomList.vue:197`, `components/admin/RolesSection.vue:471` |
 | A change closes what was opened under the previous org | An editor, a prompt or a dialog closes, because its save would go to the new org, and a secret minted there goes with its dialog. What names the previous org's rows resets: a device filter, a grid's search and its page. A paging grid fetches again, because nothing fires its `@update:options` on a change of org | `components/admin/EnrollKeysSection.vue:351`, `components/admin/MembersSection.vue:535` |
 | A late answer for the previous org is dropped | A store guards its own rows (next row). A page that keeps rows in its own state notes the org it asked for: its latest load writes its rows, its error and its spinner only while that is still the page's org | `components/admin/ExecAuditSection.vue:231-251` |
-| A store records its org, and a page asks it with an ensure | The store names that ref for its rows (`roomsTenantId`), never `tenantId`: a `${tenantId}` in one of its URLs would read the ref once a parameter is renamed. A fetch for another org drops the rows at once, only the latest fetch writes, and a create or a save answered for another org leaves the list alone (`listIsOf`). A page that only lists, names or picks the rows asks with `ensureRooms`, `ensureAgents`, `ensureTenantMembers`, `ensureRoles` or `ensureTunnelClients`, which fetch unless the store holds this org's rows or is loading them, and fetch again after a failed fetch. `ensureRooms` and `ensureAgents` answer with the fetch in flight, and a fetch that a newer one superseded settles with the newest, so a caller that reads the rows after its await reads this org's newest: the welcome tour counts the devices and the rooms so (`components/layout/AppLayout.vue:1109-1112`), and the remote viewer takes the store's own row of its device (`views/remote/RemoteControl.vue:5272`). A dialog that shows an org switch asks with `ensureOrgExecEnabled`, `ensureOrgSshEnabled` or `ensureExternalAccess` (a single value, below) | `stores/rooms.ts:110`, `:152`, `:159`; `stores/agents.ts:1148`, `:1335`, `:1564`, `:1642`, `:1897`; `stores/role.ts:62`; `stores/tunnelClients.ts:129` |
+| A store records its org, and a page asks it with an ensure | The store names that ref for its rows (`roomsTenantId`), never `tenantId`: a `${tenantId}` in one of its URLs would read the ref once a parameter is renamed. A fetch for another org drops the rows at once, only the latest fetch writes, and a create or a save answered for another org leaves the list alone (`listIsOf`). A page that only lists, names or picks the rows asks with `ensureRooms`, `ensureAgents`, `ensureTenantMembers`, `ensureRoles` or `ensureTunnelClients`, which fetch unless the store holds this org's rows or is loading them, and fetch again after a failed fetch. `ensureRooms` and `ensureAgents` answer with the fetch in flight, and a fetch that a newer one superseded settles with the newest, so a caller that reads the rows after its await reads this org's newest: the welcome tour counts the devices and the rooms so (`components/layout/AppLayout.vue:1109-1112`), and the remote viewer takes the store's own row of its device (`views/remote/RemoteControl.vue:5361`). A dialog that shows an org switch asks with `ensureOrgExecEnabled`, `ensureOrgSshEnabled` or `ensureExternalAccess` (a single value, below) | `stores/rooms.ts:110`, `:152`, `:159`; `stores/agents.ts:1174`, `:1361`, `:1590`, `:1668`, `:1923`; `stores/role.ts:62`; `stores/tunnelClients.ts:129` |
 
 Never gate a fetch on an empty list: a list that holds another org's rows is not empty. The
-stores that record their org: the devices and the org's people (`stores/agents.ts:1092`,
-`:1305`), rooms (`stores/rooms.ts:110`), roles (`stores/role.ts:29`), members
+stores that record their org: the devices and the org's people (`stores/agents.ts:1118`,
+`:1331`), rooms (`stores/rooms.ts:110`), roles (`stores/role.ts:29`), members
 (`stores/members.ts:49`), tunnel clients (`stores/tunnelClients.ts:67`), overlay nodes
 (`stores/overlayRoutes.ts:86`), the two policy lists (`stores/tunnelPolicies.ts:159`,
-`stores/overlayAcl.ts:78`), files (`stores/files.ts:49`), invites (`stores/invite.ts:95`), and
+`stores/overlayAcl.ts:78`), files (`stores/files.ts:49`), invites (`stores/invite.ts:101`), and
 the dashboard's overview and mesh (`stores/stats.ts:344-345`).
 
 **A single value a store holds for an org is that org's too (#4332).** The store records the
@@ -646,7 +661,7 @@ clears the current room on a change of org.
 
 | Value | Its org is recorded by | A page asks |
 |---|---|---|
-| An org setting: the exec, SSH and external-access switches, and four more | `orgSettingTracker` (`stores/agents.ts:65`): a fetch for another org drops the value at once, and only the latest fetch writes | `ensureOrgExecEnabled`, `ensureOrgSshEnabled` or `ensureExternalAccess` (`stores/agents.ts:1545`, `:1623`, `:1878`): this org's fetch, in flight or landed with an answer; else a fetch, again after one that ended unknown (refused, failed, or a caller who may not read org settings). The five device dialogs do not wait for it: each shows the store's value, unknown until this org's answer lands |
+| An org setting: the exec, SSH and external-access switches, and four more | `orgSettingTracker` (`stores/agents.ts:65`): a fetch for another org drops the value at once, and only the latest fetch writes | `ensureOrgExecEnabled`, `ensureOrgSshEnabled` or `ensureExternalAccess` (`stores/agents.ts:1571`, `:1649`, `:1904`): this org's fetch, in flight or landed with an answer; else a fetch, again after one that ended unknown (refused, failed, or a caller who may not read org settings). The five device dialogs do not wait for it: each shows the store's value, unknown until this org's answer lands |
 | The current room, the one last opened in a chat | `currentTenantId` (`stores/rooms.ts:75`): `fetchRoom` writes it with the room once the answer has landed; `setCurrent` writes the org it is given, else none | The Files page names the current room only while it is the URL's org; else the org's first room, once the list is the org's; else none (`views/files/FilesBrowser.vue:223-228`) |
 
 Never read the org, or whether a value is known, off the value itself. The API's room carries
@@ -656,7 +671,7 @@ no org: `Room.tenant_id` (`stores/rooms.ts:11`) is declared and never sent
 
 **The current room is not the room a page shows (#4395).** `current` keeps naming the last
 room opened in a chat after the chat page is left, and the Files page relies on that. The
-unread check asks `shownRoomId` instead (`stores/ws.ts:387`): the room the chat page or the
+unread check asks `shownRoomId` instead (`stores/ws.ts:822`): the room the chat page or the
 call page shows while it is mounted, claimed with `showRoom`, whose release clears it only
 while it is still that page's claim (`stores/rooms.ts:82`, `:234`). So a message for the last
 opened room counts once its page is left, and returning to the chat clears it with
@@ -670,11 +685,20 @@ devices when the fleet nav shows (`:1072-1083`). Nothing else: tunnel clients, r
 settings and each section's own rows are the page's to load. The shell's watches run before a
 page's, so a page that asks for the rooms or the devices with an ensure on a change finds the
 shell's fetch in flight and sends no second GET. Its first run still fetches, as the mount
-did (`views/dashboard/TenantDashboard.vue:355-377`). The org switcher (`selectTenant`,
+did (`views/dashboard/TenantDashboard.vue:356-378`). The org switcher (`selectTenant`,
 `components/layout/AppLayout.vue:1158-1166`) sets the tenant store, then pushes
 `/tenant/<id>`. From the org dashboard it reuses the dashboard. From any other page it mounts
 the dashboard fresh, on stores that may still hold the previous org's rows: the reason a page
 asks a store with an ensure.
+
+**A page load asks for the unread counts once** (#5269). `fetchAllUnreadCounts`
+(`stores/rooms.ts`) is one request, `GET …/room/unread-counts`, however many rooms the org has;
+one a room ran into the server's limit for one address. On a page load the org list's landing
+makes an org current, so the change above asks, and the mount asks only for an org that was
+current before it. The answer is a picture of the moment it was asked. What the page learnt after
+that stays: a room that was opened, deleted or counted by itself keeps its count, and a count that
+grew over the socket is never lowered. A server without the route answers 400 for the minutes of a
+roll, and the counts stay as they are until the next request, a reconnect's for one.
 
 The tests change the org under a mounted page and release org A's held answer after the
 change: `orgChangeTenantPages.spec.ts` (the routed views, through a memory router built from
@@ -686,21 +710,21 @@ A's switch), and each store's spec.
 **The call page remounts by room, and asks before it leaves a call (#1637).** The app
 bar's Active Calls menu and the "Call started in …" snackbar push another room's call
 onto the call page in place. Until `room-call` carried `remountOn: 'roomId'`
-(`plugins/router.ts:242`), the page in room A's call kept A's call, chat and name under
+(`plugins/router.ts:247`), the page in room A's call kept A's call, chat and name under
 room B's URL: a message typed there went to B, and Leave left B, a call it was never in,
 while the server still listed the person in A. A remount alone would leave A's call
 running with nothing on the page to say so, because the mini-call widget hides on every
 call page. So the page settles its own call first, in `onBeforeRouteUpdate`
-(`views/conference/ConferenceView.vue:699`), with the question the Join button asks:
+(`views/conference/ConferenceView.vue:912`), with the question the Join button asks:
 
 | The page, when another room's call is pushed onto it | What happens |
 |---|---|
-| in its room's call, **Switch Call** | it leaves that call (`leaveThisCall`, `:646`), then the page for the other room joins that room's call |
+| in its room's call, **Switch Call** | it leaves that call (`leaveThisCall`, `:846`), waiting 5 s at most for the server ([#5440](real-time.md#a-hang-up-without-a-network-5440)), then the page for the other room joins that room's call |
 | in its room's call, **Cancel**, Escape or a click outside | the navigation is refused. The call and the URL stay where they were |
 | in no call here | it remounts for the other room with no question, and joins nothing |
 
 The join crosses the remount as a one-shot hand-off (`composables/callSwitch.ts:22`,
-taken at `ConferenceView.vue:782`). It is for that one room, spent by the next mount
+taken at `ConferenceView.vue:994`). It is for that one room, spent by the next mount
 whatever its room, and void after 10 s. It is never a query or `history.state`, so a reload
 or a back-and-forward cannot put a camera into a call nobody just asked to join.
 `ConferenceViewRoomSwitch.spec.ts` runs the real page against the real route record.
@@ -720,6 +744,13 @@ goes through it. It is the in-app half of #2827's rule for a push card's click. 
 2026-10-24: a consent request clicked in the bell moved a live viewer to the consent page,
 and the device hung that session up 3 s later. ⚠️ A new view that owns a live session needs
 the flag, or the bell will navigate it away. `inAppLink.spec.ts` locks the three records.
+
+**An id with no name to show reads as its last 6 characters**, `…a1b2c3`, through one
+helper (`utils/shortId.ts`, #4214), with its kind before it where the kind is not clear:
+`Node …a1b2c3`. An ObjectId starts with its creation time, so the first characters of two
+devices enrolled together are the same. `shortId.spec.ts` fails on a component that cuts
+an id by itself. The policy tabs' chips (`IdChip.vue`) hold the whole id in their title and
+copy it on a click, a tap, Enter or Space.
 
 **Stores** use the Pinia setup pattern: `defineStore('name', () => { … })`.
 
@@ -781,7 +812,7 @@ its desktop height** for the same data.
 | **A tab window over wide content takes `:touch="false"`; a tab row that can overflow takes `show-arrows`** | `GrowthView.vue`, `AnalyticsView.vue`, the viewer's Settings tabs | a sideways swipe across a wide table switched the **tab**; and below 1280 px Vuetify hides the arrows unless asked, so tabs past the edge gave no sign of themselves |
 | **A number or caption that must be read never sits at the end of a card title** on a phone — it moves into the card's text | `GrowthView.vue` (the weekly-active-orgs north star) | a title never wraps: at 360 px the caption pushed the number off the card |
 | **While a session runs, the remote viewer's toolbar holds only Back, the device's name, Disconnect and Fullscreen**, at every width; the session's state chips and every tool ride their own row under it (`#rc-tb-strip`, one `<Teleport>`: one instance of each control, moved, never copied), state first, scrolling sideways; from 960 px the stats readout comes last, in whole pills only, so it never pushes a tool out of view. Connect's phases keep the one row (below 960 px its items in flex `order`). The stage's alerts overlay the stage | `RemoteControl.vue` (`rc-tb-*`, `sessionToolsOnStrip`, `.rc-stage-alerts`) | the title went to 0 px and Disconnect started off-screen; with every tool still in that one row, the row overflowed and the name was held at its 96 px minimum on a phone ("FR-…" at 360 px) and at 0 px on a 1300 px desktop, with the state chips past the edge or squeezed to stubs (FR-116 P5c); each alert's coming and going resized the frame, re-sent `rc:resolution` and rebuilt the agent's encoder |
-| **On a phone held sideways, a running session takes the whole screen** (FR-125): with a coarse pointer, a page wider than tall and under 500 px tall (`isPhoneSideways`, `composables/useImmersiveViewer.ts:31`), the app bar hides (`AppLayout.vue:414`), the viewer's toolbar and tools strip become an overlay out of view (still mounted: the strip is the session tools' Teleport target), and the stage card loses its margin, border and corners. A pull-tab at the stage's top edge slides the bars back down **over** the stage; they hide again after 4 s without a touch, or on a tap on the stage. A per-browser setting in Settings → Display turns the mode off | `useImmersiveViewer.ts`, `RemoteControl.vue` (`immersive`, `:2785`; the pull-tab, `:949`; `.rc-immersive`, `:5820`) | the bars took 149 of a 340–412 px page, leaving the remote desktop 146–254 px, and every built-in touch preset ran off the stage's top (measured on production at six sizes, FR-125 §2) |
+| **On a phone held sideways, a running session takes the whole screen** (FR-125): with a coarse pointer, a page wider than tall and under 500 px tall (`isPhoneSideways`, `composables/useImmersiveViewer.ts:31`), the app bar hides (`AppLayout.vue:414`), the viewer's toolbar and tools strip become an overlay out of view (still mounted: the strip is the session tools' Teleport target), and the stage card loses its margin, border and corners. A pull-tab at the stage's top edge slides the bars back down **over** the stage; they hide again after 4 s without a touch, or on a tap on the stage. A per-browser setting in Settings → Display turns the mode off | `useImmersiveViewer.ts`, `RemoteControl.vue` (`immersive`, `:2836`; the pull-tab, `:949`; `.rc-immersive`, `:5915`) | the bars took 149 of a 340–412 px page, leaving the remote desktop 146–254 px, and every built-in touch preset ran off the stage's top (measured on production at six sizes, FR-125 §2) |
 | **Text that cannot break still wraps** (`overflow-wrap: anywhere`) | message content (`MessageBubble.vue`), stacked table values | one long URL or email widened a whole list past the screen |
 | **Sign-in fields say what they are**: `autocapitalize="none"`, `autocorrect="off"`, `spellcheck="false"` on the username, `autocomplete` on every credential | `LoginView.vue`, `RegisterView.vue` | iOS capitalised the username, and the server matches it exactly |
 | **The public landing page's sections are a ☰ menu below 960 px**, and its wordmark never shrinks (`flex-0-0` on the title) | `LandingView.vue` | the links were hidden below 600 px with no other way to them, and the wordmark was clipped to "Roo" |

@@ -48,8 +48,8 @@ sequenceDiagram
 
 | Frame | Fields | Meaning |
 |---|---|---|
-| `mouse_rel` | `dx`, `dy`: whole counts | move by this much from wherever the pointer is ([`mod.rs:489`](../agents/roomlerd/src/input/mod.rs#L489)) |
-| `mouse_press` | `btn` | press **where the pointer is** ([`mod.rs:497`](../agents/roomlerd/src/input/mod.rs#L497)) |
+| `mouse_rel` | `dx`, `dy`: whole counts | move by this much from wherever the pointer is ([`mod.rs:491`](../agents/roomlerd/src/input/mod.rs#L491)) |
+| `mouse_press` | `btn` | press **where the pointer is** ([`mod.rs:499`](../agents/roomlerd/src/input/mod.rs#L499)) |
 | `mouse_release` | `btn` | let go where the pointer is: #1945's frame, unchanged |
 
 - **Whole counts.** The viewer sums `movementX/Y` over the input gap and sends only whole counts, carrying
@@ -57,13 +57,23 @@ sequenceDiagram
   `createRelAccumulator`). A high-DPI mouse moving slowly reports fractions, and rounding each one away
   would stall it. A fractional `mouse_rel` is a viewer bug: it does not parse, and the agent drops it
   with a debug line, as it drops any frame it cannot read.
+- **Each count once** (#5272). Chrome, Edge and Firefox tell the same motion twice: at once as `pointerrawupdate`,
+  and with the next frame as `pointermove`. The viewer takes the raw event where it carries a movement and the
+  move elsewhere ([`relativeMouse.ts:188`](../ui/src/composables/relativeMouse.ts#L188) `createMotionOnce`), so a
+  count goes out at once, and one time. Until #5272 it added up both, and the host's pointer went twice as far as
+  the mouse. Relative mode is half as fast since then as people were used to: whoever turned a game's
+  sensitivity down to make up for it has to turn it up again.
+  - ⚠️ That a browser has the raw event is not enough: Firefox 140 to 147 fires it with no movement in it.
+  - ⚠️ Chrome can send a raw event after the move that already holds its motion. The totals of the two agree,
+    the shares of one frame do not, so don't correct one by the other at each move: the pointer would jump
+    ahead and come back.
 - **A click must not move the pointer.** `mouse_button` carries a position, and every backend moves there
   before the button. In relative mode the viewer has no position to send, because the host app owns the
   cursor. So it presses with `mouse_press` and releases with `mouse_release`, neither of which moves.
 - ⚠️ **Both frames are gated at both ends.** An older agent cannot parse them. The agent advertises
   `mouse-rel` in `AgentCaps.input` only where its injector carries relative motion
-  ([`mod.rs:254`](../agents/roomlerd/src/input/mod.rs#L254) `advertises_mouse_rel`, appended at every
-  announcement, [`signaling.rs:9315`](../agents/roomlerd/src/signaling.rs#L9315)). The viewer offers the
+  ([`mod.rs:256`](../agents/roomlerd/src/input/mod.rs#L256) `advertises_mouse_rel`, appended at every
+  announcement, [`signaling.rs:9563`](../agents/roomlerd/src/signaling.rs#L9563)). The viewer offers the
   control only to an agent that says so, matched by equality
   ([`relativeMouse.ts:17`](../ui/src/composables/relativeMouse.ts#L17) `agentSupportsRelativeMouse`).
 
@@ -71,12 +81,12 @@ sequenceDiagram
 
 | Host | Relative motion | A press where the pointer is |
 |---|---|---|
-| Windows, user worker | `SendInput` with `MOUSEEVENTF_MOVE` and no `ABSOLUTE` ([`enigo_backend.rs:244`](../agents/roomlerd/src/input/enigo_backend.rs#L244)) | [`enigo_backend.rs:251`](../agents/roomlerd/src/input/enigo_backend.rs#L251) |
+| Windows, user worker | `SendInput` with `MOUSEEVENTF_MOVE` and no `ABSOLUTE` ([`enigo_backend.rs:251`](../agents/roomlerd/src/input/enigo_backend.rs#L251)) | [`enigo_backend.rs:258`](../agents/roomlerd/src/input/enigo_backend.rs#L258) |
 | Windows, SystemContext | the same `dispatch`, on its desktop-bound thread | the same |
 | Linux, system install (uinput) | ✅ **P2b**: a second, relative-only pointer beside the absolute tablet (`REL_X`/`REL_Y` plus buttons), made on the first `mouse_rel` ([`uinput_backend.rs:470`](../agents/roomlerd/src/input/uinput_backend.rs#L470) `open_rel_device`; the frame at [`uinput_backend.rs:564`](../agents/roomlerd/src/input/uinput_backend.rs#L564)). libinput adds it as a pointer on GNOME and KDE and hands relative-pointer clients its unaccelerated deltas, the counts sent | ✅ [`uinput_backend.rs:555`](../agents/roomlerd/src/input/uinput_backend.rs#L555) |
 | Linux, per-user Wayland (the RemoteDesktop session) | ✅ **P2c**: the session's own relative call, which names no stream ([`portal/input.rs:163`](../agents/roomlerd/src/capture/portal/input.rs#L163)): the portal's `NotifyPointerMotion` ([`portal/input.rs:470`](../agents/roomlerd/src/capture/portal/input.rs#L470)), or `NotifyPointerMotionRelative` on mutter's own session, where FR-93 routes GNOME's input ([`portal/input.rs:499`](../agents/roomlerd/src/capture/portal/input.rs#L499)). Both move the pointer by exactly the counts sent | ✅ [`portal/input.rs:155`](../agents/roomlerd/src/capture/portal/input.rs#L155) |
-| Linux X11 (enigo, XTest) | ✅ **P2a**: XTest relative motion (`XTestFakeRelativeMotionEvent`, enigo's `Coordinate::Rel`, [`enigo_backend.rs:244`](../agents/roomlerd/src/input/enigo_backend.rs#L244)), which an XI2 raw reader sees 1:1 | ✅ the same `dispatch` |
-| macOS (the per-user agent) | ✅ **P2d**: enigo's `Coordinate::Rel` posts a `MouseMoved` CGEvent (a `…Dragged` one with a button held) at the cursor plus the delta, with the event's delta fields set to the counts sent ([`enigo_backend.rs:244`](../agents/roomlerd/src/input/enigo_backend.rs#L244)). The session's event stream carries each event with exactly that delta, and an app reads it as `NSEvent`'s `deltaX`/`deltaY`, also with the cursor decoupled from the mouse the way a game decouples it | ✅ the same `dispatch` |
+| Linux X11 (enigo, XTest) | ✅ **P2a**: XTest relative motion (`XTestFakeRelativeMotionEvent`, enigo's `Coordinate::Rel`, [`enigo_backend.rs:251`](../agents/roomlerd/src/input/enigo_backend.rs#L251)), which an XI2 raw reader sees 1:1 | ✅ the same `dispatch` |
+| macOS (the per-user agent) | ✅ **P2d**: enigo's `Coordinate::Rel` posts a `MouseMoved` CGEvent (a `…Dragged` one with a button held) at the cursor plus the delta, with the event's delta fields set to the counts sent ([`enigo_backend.rs:251`](../agents/roomlerd/src/input/enigo_backend.rs#L251)). The session's event stream carries each event with exactly that delta, and an app reads it as `NSEvent`'s `deltaX`/`deltaY`, also with the cursor decoupled from the mouse the way a game decouples it | ✅ the same `dispatch` |
 
 ⚠️ **On Windows, enigo has to be told to send a relative move as relative.** enigo 0.6's default
 (`windows_subject_to_mouse_speed_and_acceleration_level = false`) turns `Coordinate::Rel` into an
@@ -91,11 +101,11 @@ the counts sent.
 
 A Linux agent advertises `mouse-rel` **only while the session a controller would open now carries it**. It
 decides when the caps are announced, which is before any session
-([`mod.rs:423`](../agents/roomlerd/src/input/mod.rs#L423) `linux_injector_carries_rel`):
+([`mod.rs:425`](../agents/roomlerd/src/input/mod.rs#L425) `linux_injector_carries_rel`):
 - **uinput**, below the compositor, carries it for any session, Wayland or X11. That is uinput opted in
   (`ROOMLERD_UINPUT=1`) with the device openable, the brief planning the DRM arm that a system install's
   automatic capture (FR-95) pairs with uinput, or such a capture already alive
-  ([`mod.rs:281`](../agents/roomlerd/src/input/mod.rs#L281) `uinput_would_inject`). A capture alive only
+  ([`mod.rs:283`](../agents/roomlerd/src/input/mod.rs#L283) `uinput_would_inject`). A capture alive only
   during a session would come too late for the hello, which is why the plan counts. The plan is one
   helper, `automatic_uinput_planned`, which the input arbiter's warm-up waits on too (#4069,
   [linux-capture.md](linux-capture.md)).
@@ -110,7 +120,7 @@ The brief is at most a minute old, and the heartbeat re-announces the caps when 
 follows the session: a desktop whose input reaches only Xwayland takes it back.
 
 A macOS agent advertises it **in a GUI session with the Accessibility grant**
-([`mod.rs:399`](../agents/roomlerd/src/input/mod.rs#L399) `macos_injector_carries_rel`). The root
+([`mod.rs:401`](../agents/roomlerd/src/input/mod.rs#L401) `macos_injector_carries_rel`). The root
 LaunchDaemon has no WindowServer to post into, yet its permission check can still answer "granted" (FR-80).
 Without the grant macOS drops every posted event, and the enigo the agent ships refuses to start. Both are
 read at every announcement, so a grant given while the daemon runs is announced by the next heartbeat.
@@ -142,18 +152,18 @@ each absolute move as a large jump. In relative mode the same probe read the del
 ## The viewer
 
 - **The control** is a toolbar button, shown only for an agent that advertises `mouse-rel`
-  ([`RemoteControl.vue:3749`](../ui/src/views/remote/RemoteControl.vue#L3749) `relativeMouseOffered`).
+  ([`RemoteControl.vue:3829`](../ui/src/views/remote/RemoteControl.vue#L3829) `relativeMouseOffered`).
   Pointer Lock needs a user gesture, and the click is one.
 - **Entering** asks for raw, unaccelerated deltas (`unadjustedMovement`). A browser that rejects the option
-  gets plain Pointer Lock ([`useRemoteControl.ts:6742`](../ui/src/composables/useRemoteControl.ts#L6742)
+  gets plain Pointer Lock ([`useRemoteControl.ts:7757`](../ui/src/composables/useRemoteControl.ts#L7757)
   `enterRelativeMouse`).
 - **While locked**, every pointer move is a delta into the accumulator
-  ([`useRemoteControl.ts:11044`](../ui/src/composables/useRemoteControl.ts#L11044)), and a hint at the
+  ([`useRemoteControl.ts:12814`](../ui/src/composables/useRemoteControl.ts#L12814)), and a hint at the
   bottom of the picture says how to get the pointer back.
 - **Leaving** is Esc, the browser's own rule. Under Keyboard Lock in fullscreen, Esc reaches the host, so
   the browser wants it held, and the hint says so. Leaving sends the motion still gathered and lets go of
   any held button where the pointer is, before moves turn absolute again
-  ([`useRemoteControl.ts:11962`](../ui/src/composables/useRemoteControl.ts#L11962)). An absolute button-up
+  ([`useRemoteControl.ts:13743`](../ui/src/composables/useRemoteControl.ts#L13743)). An absolute button-up
   there would throw the host's cursor to an old position.
 - A blur or a hidden tab releases held buttons with `mouse_release` in relative mode, never with a
   position.
@@ -170,22 +180,43 @@ stateDiagram-v2
     Untracked --> Untracked: cursor:hide (a tracker that sees no pointer says only this)
     Absolute --> Hidden: cursor:hide
     Hidden --> Absolute: cursor:pos (the cursor is back)
-    Hidden --> Relative: a click inside the picture (not forwarded)
+    Hidden --> Hidden: a click while nothing says an app holds the pointer (a click like any other)
+    Hidden --> Relative: a click inside the picture, an app holding the pointer (sent as a press where the pointer is)
     Relative --> Absolute: cursor:pos (the auto-switch's own lock goes)
     Relative --> Suppressed: Esc, the cursor still hidden
     Suppressed --> Absolute: cursor:pos
 ```
 
-- **The click that switches is the gesture, not input**
-  ([`useRemoteControl.ts:11102`](../ui/src/composables/useRemoteControl.ts#L11102)). Forwarded as an
-  absolute press, it would first jump the captured pointer to where the click happened. Its button-up is
-  swallowed too.
+- ⚠️ **A hidden cursor alone is not an app holding the pointer** (#5219). A desktop hides it too: a text
+  field while a person types, and any spot that shows no cursor when the pointer lands on it. On a GNOME
+  guest 129 of 160 drags were taken for a game's that way: letters typed, the pointer put onto the field in
+  one jump, `cursor:hide` about 20 ms later, then the press. What tells the two apart
+  ([`relativeMouse.ts:102`](../ui/src/composables/relativeMouse.ts#L102) `createHiddenCursorReader`):
+
+  | The hide | Read as |
+  |---|---|
+  | comes by itself: this viewer sent no motion and no key in the half second before it | an app's hold; the next click switches |
+  | comes on the heels of our own motion or typing | its doing; a click stays a click, however long the pointer rests there |
+  | the same, but half a second has gone by since the pointer moved again with no button held, and the cursor has not come back | an app's hold after all; the next click switches |
+
+  A cursor no app holds comes back with the next move. Motion with a button held says nothing, since many
+  apps hide the cursor for as long as a drag lasts.
+- **The click that switches reaches the host too** (#5219), as `mouse_press` and `mouse_release`, where the
+  pointer is. An absolute press would first jump the captured pointer to where the click happened. It goes
+  out at once, before the browser has given the lock, so a refused lock costs no click. Before #5219 it was
+  dropped.
+- **An app may answer that click with its cursor** before the browser gives the lock. The lock then goes
+  again as it comes ([`useRemoteControl.ts:13920`](../ui/src/composables/useRemoteControl.ts#L13920)
+  `onPointerLockChange`), because no later `cursor:pos` would end it.
+- Two cases still switch with no app holding the pointer: a video player that hides an idle cursor, clicked
+  before the mouse moves, and a hide of our own doing that takes longer than half a second to be told here.
+  The click arrives in both, and the next move brings the cursor and the absolute mouse back.
 - **The cursor coming back** is the next `cursor:pos` after a `cursor:hide`, not `cursor:shape`, which
-  arrives only when the shape changes ([`useRemoteControl.ts:6763`](../ui/src/composables/useRemoteControl.ts#L6763)
+  arrives only when the shape changes ([`useRemoteControl.ts:7778`](../ui/src/composables/useRemoteControl.ts#L7778)
   `onHostCursorShown`). It ends a lock the auto-switch took. A lock the person took from the toolbar stays
   theirs until Esc.
 - **Esc while the cursor stays hidden** leaves relative mode and holds it off until the cursor shows again
-  ([`useRemoteControl.ts:11976`](../ui/src/composables/useRemoteControl.ts#L11976)). Otherwise a host that
+  ([`useRemoteControl.ts:13757`](../ui/src/composables/useRemoteControl.ts#L13757)). Otherwise a host that
   keeps its cursor hidden, fullscreen video for one, would trap the person on every click.
 - ⚠️ **Never while the host is locked.** The lock screen hides the cursor too
   ([`relativeMouse.ts:108`](../ui/src/composables/relativeMouse.ts#L108) `shouldAutoEnterRelative`
@@ -193,7 +224,7 @@ stateDiagram-v2
   and then hidden on a locked Windows host, the click stayed a click; unlocked through the viewer in the
   same session, the same click entered relative mode.
 - ⚠️ **Only after this host has reported its pointer** on the channel, a `cursor:pos` or `cursor:shape`
-  ([`useRemoteControl.ts:6697`](../ui/src/composables/useRemoteControl.ts#L6697) `hostCursorTracked`). A
+  ([`useRemoteControl.ts:7712`](../ui/src/composables/useRemoteControl.ts#L7712) `hostCursorTracked`). A
   tracker that sees no pointer (a Linux host without DRM capture, macOS) sends one `cursor:hide` when the
   channel opens and nothing after it. Those Linux hosts advertise `mouse-rel` since P2, so without this rule
   their first click would take the pointer. The price is small: a Windows session that starts with the
@@ -205,16 +236,20 @@ stateDiagram-v2
 ## The arbiter
 
 `mouse_rel` is movement: only the session holding input injects it, the same as `mouse_move`. A
-`mouse_press` is held like any press ([`arbiter.rs:548`](../agents/roomlerd/src/input/arbiter.rs#L548)),
+`mouse_press` is held like any press ([`arbiter.rs:594`](../agents/roomlerd/src/input/arbiter.rs#L594)),
 so a session that ends mid-drag still has its button released, where the pointer is. Every injected
 relative event notes remote input, so keep busy and display match read it as the controller's, not a
 person's.
+
+A `mouse_press` has no position, so what comes before it matters. Where the device takes buttons on a
+channel of their own, a press can come ahead of the motion sent right before it. It names that motion,
+and the device puts in what is not there yet ([remote-control.md §6.5](remote-control.md#65-two-input-channels-3316)).
 
 ## Switching it off
 
 | Where | How |
 |---|---|
-| The device | `ROOMLERD_INPUT_MOUSE_REL=0` (or `false`, `no`, `off`): the agent stops advertising `mouse-rel` ([`mod.rs:243`](../agents/roomlerd/src/input/mod.rs#L243)). On macOS it goes in the per-user agent's `EnvironmentVariables` in `~/Library/LaunchAgents/com.roomler.agent.plist`, and takes effect after a `launchctl bootout` and `bootstrap` of `gui/<uid>` (FR-109 §8 row 33) |
+| The device | `ROOMLERD_INPUT_MOUSE_REL=0` (or `false`, `no`, `off`): the agent stops advertising `mouse-rel` ([`mod.rs:245`](../agents/roomlerd/src/input/mod.rs#L245)). On macOS it goes in the per-user agent's `EnvironmentVariables` in `~/Library/LaunchAgents/com.roomler.agent.plist`, and takes effect after a `launchctl bootout` and `bootstrap` of `gui/<uid>` (FR-109 §8 row 33) |
 | One browser | `localStorage['roomler-rc-relative-mouse'] = 'off'` hides the control |
 | One browser, the auto-switch alone | `localStorage['roomler-rc-relative-auto'] = 'off'` ([`relativeMouse.ts:68`](../ui/src/composables/relativeMouse.ts#L68)): relative mode stays manual, and the toolbar control still works |
 
@@ -222,7 +257,7 @@ person's.
 
 - It never reads input on the host. The agent only injects; there is no hook and no raw-input reader in
   `roomlerd` (FR-92's rule). A unit test scans the relative-mouse code for any of them
-  ([`input/mod.rs:1078`](../agents/roomlerd/src/input/mod.rs#L1078) `fr109_relative_mouse_reads_no_input`).
+  ([`input/mod.rs:1115`](../agents/roomlerd/src/input/mod.rs#L1115) `fr109_relative_mouse_reads_no_input`).
 - No ghost cursor in relative mode: other viewers see the host's own cursor in the picture.
 - The host's pointer speed and acceleration settings are not changed.
 - Not measured on macOS: an app that reads the GameController framework (`GCMouse`). It reads the mouse

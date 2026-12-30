@@ -101,8 +101,9 @@ impl OverlayRuntime {
             None => path::Incumbent::None,
         };
         let monitor_inbound = self.shadow(|s| {
+            let src = inb.src.ip();
             s.mon
-                .inbound_init(&node_id, tier, incumbent, make_before_break, now)
+                .inbound_init(&node_id, tier, src, incumbent, make_before_break, now)
         });
         let record_inbound = |legacy: Option<path::PathAction>| {
             if let Some(m) = monitor_inbound {
@@ -132,8 +133,19 @@ impl OverlayRuntime {
         if make_before_break {
             // A retransmitted init while we're already probing this src → just
             // answer it and let the in-flight probe keep converging.
-            if wg.has_direct_probe(&pubkey) {
+            // FR-139 — a follow's `/derp` probe is not one: the direct init
+            // beats it, and takes its slot below. #5312 — nor is a relay link
+            // that is tried beside `/derp`.
+            let yields = upgrade_probes
+                .get(&node_id)
+                .is_some_and(|p| p.follow.is_some() || p.beside.is_some());
+            if wg.has_direct_probe(&pubkey) && !yields {
                 record_inbound(Some(path::PathAction::Keep));
+                // From another source it finds no session and is dropped; the
+                // peer repeats it in 5 s. It does not take the probe's place: it
+                // proves one direction only, and two ends that each gave up
+                // their probe for the other's would both lose the handshake
+                // whose answer is on its way.
                 wg.feed_direct(inb.src, inb.sock.clone(), &inb.packet).await;
                 return;
             }
@@ -142,6 +154,8 @@ impl OverlayRuntime {
             // through to the destructive re-point — no relay is at risk there.
             if by_node.get(&node_id).is_some_and(|e| !e.is_direct) {
                 record_inbound(Some(path::PathAction::Probe(tier)));
+                self.yield_to_direct(&node_id, wg, by_node, relay, upgrade_probes, relay_bq)
+                    .await;
                 self.shadow(|s| s.mon.on_probe_started(&node_id, tier, now));
                 wg.ensure_direct_demux(inb.sock.clone());
                 // Inbound: DON'T initiate — the peer already sent the init; we
@@ -161,6 +175,8 @@ impl OverlayRuntime {
                         // the peer initiated the flow.
                         initiated: false,
                         local: inb.sock.local_addr().ok(),
+                        follow: None,
+                        beside: None,
                     },
                 );
                 info!(

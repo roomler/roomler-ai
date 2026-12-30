@@ -212,16 +212,43 @@ const PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
 /// surface: the companion's banner where one runs for them, else a
 /// notification with Disconnect. Asked LIVE, at the capture's open: a
 /// companion that is installed but not running for them is not counted on
-/// its own, and a session whose notification server shows no buttons is no
-/// surface. `false` with the notice switched off (`ROOMLERD_VIEWING_NOTICE=0`).
+/// its own, nor (#4204) one that runs and does not read the live sessions,
+/// which would show no banner; and a session whose notification server shows
+/// no buttons is no surface. `false` with the notice switched off
+/// (`ROOMLERD_VIEWING_NOTICE=0`).
 /// Blocking: a helper is started in the session.
 pub(crate) fn can_tell(uid: u32) -> bool {
     if !viewing_enabled() {
         return false;
     }
-    if crate::companion::companion_running_for_uid(uid) {
-        return true;
-    }
+    let runs = crate::companion::companion_running_for_uid(uid);
+    tellable(
+        runs,
+        crate::rc_sessions::person_last_read(uid),
+        std::time::Instant::now(),
+        || notification_can_tell(runs),
+    )
+}
+
+/// #4204 — [`can_tell`]'s decision: whether a companion `runs` for the person,
+/// when a client of theirs last read the live sessions (`last_read`) as of
+/// `now`, and the notification `probe`, asked only where the companion does
+/// not count. ⚠️ A companion that runs is not one that reaches the daemon: it
+/// counts only with a read inside the bound [`viewing`] holds it to (#2531).
+/// Any doubt goes to the probe, whose no captures nothing.
+pub(crate) fn tellable(
+    runs: bool,
+    last_read: Option<std::time::Instant>,
+    now: std::time::Instant,
+    probe: impl FnOnce() -> bool,
+) -> bool {
+    use crate::rc_sessions::{TOLD_WITHIN, gone_quiet};
+    (runs && !gone_quiet(now, last_read, TOLD_WITHIN)) || probe()
+}
+
+/// Whether the notification server of the session on screen shows buttons.
+/// `companion_runs` is for the log: one that runs was not counted.
+fn notification_can_tell(companion_runs: bool) -> bool {
     use crate::capture::portal::helper::{SpawnError, spawn_in_session};
     match spawn_in_session(&["--notify-probe"], PROBE_BUDGET) {
         Ok(text) => {
@@ -231,6 +258,7 @@ pub(crate) fn can_tell(uid: u32) -> bool {
             }
             tracing::info!(
                 said = said.unwrap_or("nothing"),
+                companion_runs,
                 "no way to tell the person at the screen they are viewed (FR-95 P2)"
             );
             false
@@ -892,6 +920,23 @@ mod parent {
         }
     }
 
+    /// FR-93 P6g — what the person at the screen does with the notification of
+    /// `session`: **Disconnect** ends it, and a close is noted in `closed`.
+    fn answer_of_the_viewed(
+        session: ObjectId,
+        registry: crate::rc_sessions::RcSessionRegistry,
+        closed: Arc<AtomicBool>,
+    ) -> impl FnMut(&Said) + Send + 'static {
+        move |said| match said {
+            Said::Action(k) if k == DISCONNECT => {
+                let ended = registry.disconnect(&session, crate::rc_sessions::Via::Notification);
+                tracing::info!(%session, ended, "the person at the screen pressed Disconnect on the being-viewed notification (FR-93 P6g)");
+            }
+            Said::Closed(2) => closed.store(true, Ordering::Relaxed),
+            _ => {}
+        }
+    }
+
     /// FR-93 P6g — the notification for `session`, with **Disconnect**: the
     /// way it is said when the companion's banner does not say it, logged with
     /// `because`.
@@ -904,14 +949,7 @@ mod parent {
         let req = viewing_request(&info.controller_name, &info.permissions);
         let closed = Arc::new(AtomicBool::new(false));
         let (closed_said, closed_end) = (closed.clone(), closed);
-        let on_said = move |said: &Said| match said {
-            Said::Action(k) if k == DISCONNECT => {
-                let ended = registry.disconnect(&session, crate::rc_sessions::Via::Notification);
-                tracing::info!(%session, ended, "the person at the screen pressed Disconnect on the being-viewed notification (FR-93 P6g)");
-            }
-            Said::Closed(2) => closed_said.store(true, Ordering::Relaxed),
-            _ => {}
-        };
+        let on_said = answer_of_the_viewed(session, registry, closed_said);
         let on_end = move || {
             // Ended by the person's close: remembered, so a reopen of the
             // capture does not put it back. Any other end leaves the entry
@@ -958,6 +996,95 @@ mod parent {
     /// down. Idempotent.
     pub(crate) fn viewing_ended(session: &ObjectId) {
         with_viewings(|v| v.remove(session));
+    }
+
+    /// Each session that sees the picture has its own notice on the screen. The
+    /// session helper is stood in by `sh`: its notification is a file, up until
+    /// its stdin closes.
+    #[cfg(test)]
+    mod viewed_tests {
+        use super::*;
+        use crate::rc_sessions::{RcSessionRegistry, Via};
+        use std::path::{Path, PathBuf};
+
+        fn registry() -> (
+            RcSessionRegistry,
+            [ObjectId; 2],
+            tokio::sync::mpsc::Receiver<crate::rc_sessions::KillOrder>,
+        ) {
+            let (kill, orders) = tokio::sync::mpsc::channel(4);
+            let registry = RcSessionRegistry::new();
+            let ids = [ObjectId::new(), ObjectId::new()];
+            for (id, name) in ids.iter().zip(["first", "second"]) {
+                let (name, may) = (name.to_owned(), "VIEW | INPUT".to_owned());
+                registry.insert(*id, name, may, String::new(), kill.clone());
+            }
+            (registry, ids, orders)
+        }
+
+        fn put_up_for(session: ObjectId, dir: &Path) -> PathBuf {
+            let up = dir.join(session.to_hex());
+            let mut helper = std::process::Command::new("sh")
+                .args(["-c", r#": > "$1"; cat > /dev/null; rm "$1""#, "sh"])
+                .arg(&up)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("sh");
+            let stdin = helper.stdin.take().expect("its stdin");
+            std::thread::spawn(move || helper.wait());
+            with_viewings(|v| v.insert(session, Viewing::Live(stdin)));
+            assert!(soon(|| up.exists()), "the notification of {session}");
+            up
+        }
+
+        fn soon(done: impl Fn() -> bool) -> bool {
+            for _ in 0..500 {
+                if done() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        }
+
+        /// Disconnect ends the session that the notification is about.
+        #[test]
+        fn disconnect_ends_the_session_of_its_notification() {
+            let (registry, [first, second], mut orders) = registry();
+            let closed = || Arc::new(AtomicBool::new(false));
+            let mut on_first = answer_of_the_viewed(first, registry.clone(), closed());
+            let mut on_second = answer_of_the_viewed(second, registry, closed());
+            let press = Said::Action(DISCONNECT.to_string());
+            on_second(&press);
+            assert_eq!(orders.try_recv().ok(), Some((second, Via::Notification)));
+            assert!(orders.try_recv().is_err());
+            on_first(&press);
+            assert_eq!(orders.try_recv().ok(), Some((first, Via::Notification)));
+            assert!(orders.try_recv().is_err());
+        }
+
+        /// A notification goes with its session, and said again it stays the one
+        /// that is up.
+        #[test]
+        fn a_notification_goes_with_its_session() {
+            let (registry, [first, second], _orders) = registry();
+            let dir = tempfile::tempdir().expect("a folder");
+            let (of_first, of_second) = (
+                put_up_for(first, dir.path()),
+                put_up_for(second, dir.path()),
+            );
+            viewing_ended(&first);
+            assert!(soon(|| !of_first.exists()));
+            viewing(second, registry);
+            assert!(
+                with_viewings(|v| matches!(v.get(&second), Some(Viewing::Live(_)))),
+                "the one that is up stands for this session"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(of_second.exists());
+            viewing_ended(&second);
+            assert!(soon(|| !of_second.exists()));
+        }
     }
 
     /// #3886 — a session helper the daemon gives up on, stood in by `sh` and
@@ -2205,5 +2332,39 @@ mod tests {
         let r = consent_request(&view(now, "", "", "VIEW", Duration::from_secs(60)), now);
         let back: Request = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(back, r);
+    }
+
+    /// #4204 — [`can_tell`] itself asks for that person's own last read. The
+    /// companion is a stand-in: a shell of this account under its process
+    /// name. The probe's helper would be this test program, which knows no
+    /// such argument, so the notification is a no here on any machine.
+    #[test]
+    fn a_companion_counts_at_the_open_by_its_own_persons_read() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        // SAFETY: reads our own credentials; it cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let mut companion = Command::new("sh")
+            .args([
+                "-c",
+                "echo roomler-desktop > /proc/$$/comm; echo up; read _",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("the stand-in runs");
+        let mut line = String::new();
+        BufReader::new(companion.stdout.take().expect("its output"))
+            .read_line(&mut line)
+            .expect("a line");
+        let runs = crate::companion::companion_running_for_uid(uid);
+        let before = can_tell(uid);
+        crate::rc_sessions::RcSessionRegistry::new().list_for_person(uid);
+        let after = can_tell(uid);
+        companion.kill().expect("ended");
+        companion.wait().expect("gone");
+        assert!(runs, "the stand-in is a companion that runs");
+        assert!(!before, "it runs and never read the live sessions");
+        assert!(after, "it runs and has just read them");
     }
 }

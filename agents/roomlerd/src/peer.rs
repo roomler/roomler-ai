@@ -30,11 +30,11 @@ use webrtc::api::APIBuilder;
 use webrtc::api::media_engine::MediaEngine;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
-// Only the VP9-444 DC pump consumes the per-session transport detection today
-// (the FFmpeg pump joins in Phase B); keep the import off the signalling-only
-// / FFmpeg-only builds so `clippy -D warnings` stays clean.
-#[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
-use webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType;
+// #5099: no `RTCIceCandidateType` import, on purpose. What counts as a relay is
+// the carrier rule's to say (`crate::session_carrier::PairView`). The pumps'
+// reads here compared the types themselves, and missed a relay that the agent
+// had learnt as peer-reflexive. `GatherTally` below names the type in full: it
+// counts what gathering found, and decides nothing.
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::media::Sample;
 use webrtc::peer_connection::RTCPeerConnection;
@@ -133,7 +133,10 @@ fn target_fps_with_tier(pref: encode::EncoderPreference, sw_tier: bool) -> u32 {
 /// per-frame without locking. Translated to a bitrate clamp on the
 /// active encoder; future revisions may also clamp fps and downscale
 /// when capture-side knobs (1F.1) are wired through.
-mod quality {
+///
+/// FR-135 R8 part 2 (#5004): the crate's, because the VP9 loop's rate law
+/// (`encode::controller::RateLaw::Vp9`) reads [`quality::target_bitrate`].
+pub(crate) mod quality {
     pub(super) const AUTO: u8 = 0;
     pub(super) const LOW: u8 = 1;
     pub(super) const HIGH: u8 = 2;
@@ -169,7 +172,7 @@ mod quality {
     /// High then lands on 50 Mbps after the post-multiply clamp —
     /// generous enough that scene-change frames can splurge without
     /// hitting the rate-control ceiling.
-    pub(super) fn target_bitrate(quality: u8, base_bps: u32) -> u32 {
+    pub(crate) fn target_bitrate(quality: u8, base_bps: u32) -> u32 {
         const MAX_HIGH_BPS: u32 = 50_000_000;
         match quality {
             LOW => (base_bps / 2).max(500_000),
@@ -306,6 +309,15 @@ pub struct AgentPeer {
     /// delegation channel, relayed by the daemon under the DAEMON's identity,
     /// which is the identity the session row carries.
     outbound: mpsc::Sender<ClientMsg>,
+    /// FR-167 D23 — this session's media paths, kept for the peer's life for
+    /// the crash guard's record they carry
+    /// ([`crate::media_paths::MediaPaths::with_mark`]): the pump, the capture
+    /// stage and the peer each hold a clone, and the record goes the
+    /// teardown's grace (`canary_guard::RELEASE_GRACE`) after the LAST of
+    /// them drops (review F6), whichever way the session ends. Unmarked for a
+    /// session that runs no entry beyond the build's default, or in a
+    /// process with no guard.
+    _media_paths: crate::media_paths::MediaPaths,
 }
 
 /// FR-16 L0 — the in-process latency harness's one seam into a session.
@@ -437,6 +449,10 @@ impl AgentPeer {
         // decided once by the signalling loop from `rc_media_legacy` and
         // `rc_media_canary` (`RemoteConfigServices::media_paths`).
         media_paths: crate::media_paths::MediaPaths,
+        // FR-167 D33 (R10b) — the cell table's binding, decided at the offer
+        // with `cell_table` on (`signaling::binding_at_the_offer`), `None`
+        // off. A DataChannel session then runs its binding's pump (`dc_on`).
+        binding: Option<encode::cell_table::Binding>,
         // #4611 — where this session's peer gathers its host candidates. The
         // daemon passes its loop's `OrgCtx` value, every interface; a test
         // passes `Gather::LoopbackOnly` (#4500, `crate::test_net::rc_engine`).
@@ -492,20 +508,21 @@ impl AgentPeer {
         // carrier-grade NAT.
         let mut setting = webrtc::api::setting_engine::SettingEngine::default();
         setting.set_interface_filter(Box::new(|name: &str| !is_overlay_iface(name)));
-        // #1882 — unless the device lets remote desktop use the overlay, keep
-        // its ADDRESSES out of the host candidates too, whatever the interface
-        // is called: the overlay's blocks as they stand when ICE asks (#3359)
-        // and the derived-v6 ULA, never the whole CGNAT `/10`. Remote
-        // candidates and ICE servers get the same rule below and in `add_remote_candidate`.
-        if !rc_overlay.allow {
-            let keep = rc_overlay.clone();
-            setting.set_ip_filter(Box::new(move |ip| keep.keeps_local(ip)));
+        // #1882 — unless the device lets remote desktop use the overlay, keep its ADDRESSES out
+        // of the host candidates too, whatever the interface is called: the overlay's blocks as
+        // they stand when ICE asks (#3359) and the derived-v6 ULA, never the whole CGNAT `/10`.
+        // Remote candidates and ICE servers get the same rule below and in `add_remote_candidate`.
+        // #4947: an IPv6 address only where Chrome would gather; none if `ice_host_ipv6` is off.
+        let host_v6 = tunnel_core::transport::host_v6::HostV6::now().await;
+        if let Some(filter) = rc_overlay.local_ip_filter(&host_v6) {
+            setting.set_ip_filter(filter);
         }
         // FR-148 P4 — the carrier rank, when its switch is on (`rc_overlay`).
         rc_overlay.rank_ice(&mut setting);
-        // FR-101 P1 — GCM-only DTLS, with its switch back, and the SRTP/SRTCP
-        // replay windows pinned at 64 (webrtc-srtp's session default too).
-        let transport = crate::rc_transport::Policy::from_env();
+        // #2781 — what each TURN server's allocation comes to (`no_path`).
+        let relay_report = no_path::report_into(&mut setting);
+        // FR-101 P1: GCM-only DTLS, replay windows at 64; FR-167 D36: the paths' SCTP packet.
+        let transport = crate::rc_transport::Policy::from_env().for_paths(&media_paths);
         transport.apply(&mut setting);
         // FR-16 L0 — the loopback harness routes this session's ICE through a
         // webrtc-util vnet (a set delay, jitter and loss). Only the test-only
@@ -519,8 +536,9 @@ impl AgentPeer {
             overlay_blocks_carried = rc_overlay.v4_nets.len(),
             srtp_replay_window = transport.replay_window,
             dtls_gcm_only = transport.gcm_only,
+            sctp_packet = transport.sctp_packet,
             "rc ICE: overlay {}",
-            rc_overlay.describe()
+            rc_overlay.describe_hosts(&host_v6)
         );
         let api = APIBuilder::new()
             .with_media_engine(engine)
@@ -762,7 +780,7 @@ impl AgentPeer {
             use roomler_ai_remote_control::permissions::Permissions;
             crate::input::arbiter::global().session_open(
                 session_id,
-                controller_name,
+                controller_name.clone(),
                 permissions.contains(Permissions::INPUT),
                 input_mode
                     .as_deref()
@@ -954,6 +972,11 @@ impl AgentPeer {
             pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
                 info!(session = %session_id, state = ?s, "PC state change");
                 let tx = tx.clone();
+                // #4853 — a lock that waits for this session's controller
+                // waits no more: they are back.
+                if matches!(s, RTCPeerConnectionState::Connected) {
+                    crate::lock_on_end::session_connected(session_id);
+                }
                 // FR-102 P9c — record what the session rides, once. A weak
                 // handle: the observation must not keep a closed peer alive,
                 // and a peer gone before the settle records nothing.
@@ -1164,6 +1187,16 @@ impl AgentPeer {
             });
         }
 
+        // #2781 — a session no network path can carry ends by name, before the
+        // viewer gives it up.
+        no_path::watch(
+            &pc,
+            session_id,
+            relay_report,
+            rc_overlay.clone(),
+            outbound.clone(),
+        );
+
         // Spawn the lock-screen monitor BEFORE wiring the data-channel
         // callback so the input handler can subscribe to LockState
         // transitions and drop input events early when the host is
@@ -1237,7 +1270,7 @@ impl AgentPeer {
         let privacy_ctx_for_callback = privacy_ctx.clone();
         // FR-148 P1 — registered before the pump is spawned, which finds it by
         // the session's id.
-        let pair_facts = crate::media_pair_memory::PairFacts::register(session_id);
+        let pair_facts = crate::media_pair_memory::PairFacts::named(session_id, &controller_name);
         let session_end_for_callback = session_end.clone();
         pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
             let label = dc.label().to_string();
@@ -1279,60 +1312,7 @@ impl AgentPeer {
                     }
                     "input" => attach_input_handler(dc, lock_state_rx_for_input, session_id),
                     "control" => {
-                        // Stash a clone for the lock-state emitter
-                        // BEFORE handing the DC to the inbound handler.
-                        // attach_control_handler consumes the Arc by
-                        // value to install on_message; without the
-                        // pre-clone-and-stash, the emitter task would
-                        // have no way to write outbound messages.
-                        *control_stash.lock().await = Some(dc.clone());
-                        // P6 field fix — the arbiter registration + the
-                        // shared-pipeline badge replay both happened at
-                        // `AgentPeer::new`, when this stash was still None,
-                        // so a FOLLOWER never received `rc:control.state`
-                        // (no participants rail; no Request-control button
-                        // in exclusive mode) nor `rc:video-info` (no
-                        // `shared ×N` badge). Deliver both now.
-                        crate::input::arbiter::global().control_ready(session_id);
-                        crate::media_share::replay_video_info(session_id);
-                        // FR-148 AC33 — the session's carrier, once, now that
-                        // there is a channel for it: `null` while the record
-                        // is pending. After the stash above, so a record that
-                        // found no channel is read here; the record and each
-                        // change send it again (`send_carrier`).
-                        {
-                            let dc_init = dc.clone();
-                            let carrier = carrier_for_dc.clone();
-                            tokio::spawn(async move {
-                                send_carrier(&carrier, &dc_init).await;
-                            });
-                        }
-                        // FR-92 — the current keep-busy state, once, now that
-                        // there is a channel for it; later changes ride the
-                        // session's emitter.
-                        if crate::keep_busy::subscribe().is_some() {
-                            let dc_init = dc.clone();
-                            tokio::spawn(async move {
-                                let _ = dc_init.send_text(crate::keep_busy::state_json(None)).await;
-                            });
-                        }
-                        // FR-97 P3e — the current keyboard layout, once, for the
-                        // same reason: the session's layout emitter starts before
-                        // this channel opens, so the snapshot it starts with finds
-                        // no channel, and goes out again only when the layout
-                        // changes.
-                        #[cfg(all(
-                            any(target_os = "windows", target_os = "linux", target_os = "macos"),
-                            feature = "enigo-input"
-                        ))]
-                        if crate::input::layout::offered()
-                            && let Some(snap) = crate::input::layout::current()
-                        {
-                            let dc_init = dc.clone();
-                            tokio::spawn(async move {
-                                let _ = dc_init.send_text(layout_json(&snap)).await;
-                            });
-                        }
+                        once_control_opens(&dc, session_id, control_stash, carrier_for_dc.clone());
                         attach_control_handler(
                             dc,
                             session_id,
@@ -1735,38 +1715,72 @@ impl AgentPeer {
         // VP9 4:4:4 frames over the DC instead of the track when the
         // session negotiated `data-channel-vp9-444`.
         let no_video = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let pump = tokio::spawn(media_pump(
-            session_id,
-            video_track,
-            keyframe_requested,
-            invalidation_requested.clone(),
-            quality_state.clone(),
-            remb_bps.clone(),
-            encoder_preference,
-            chosen_codec,
-            target_resolution.clone(),
-            negotiated_transport,
-            chroma_pref,
-            chunk_framing,
-            video_bytes_dc.clone(),
-            lock_state_rx,
-            // rc.87 — control DC so the DC video pumps can emit
-            // `rc:video-info` (real encoder/codec/chroma) to the browser
-            // for an honest stats badge.
-            control_dc.clone(),
-            pc.clone(),
-            capture_native_dims,
-            encoded_dims,
-            viewer_report.clone(),
-            priority,
-            rc_sessions,
-            no_video.clone(),
-            carrier_ready_tx,
-            media_paths,
-            // FR-148 P0 step 4b-8 — the session's end, for the open-time
-            // train's task, which the FFmpeg leader pump starts.
-            session_end.clone(),
-        ));
+        // FR-167 D23 — the peer's own clone, for the crash guard's record
+        // (the field `_media_paths`).
+        let peer_paths = media_paths.clone();
+        let dc_binding =
+            binding.filter(|b| matches!(b.path, encode::cell_table::SessionPath::Dc(_)));
+        let pump = match dc_binding {
+            // FR-167 D33 row 4 (R10b) — with `cell_table` on, a DataChannel
+            // session runs its binding's pump; `media_pump`'s four
+            // DataChannel arms stay the OFF branch, as they were.
+            Some(binding) => tokio::spawn(dc_on::run(
+                binding,
+                dc_on::DcParts {
+                    session_id,
+                    video_bytes_dc: video_bytes_dc.clone(),
+                    keyframe_requested,
+                    target_resolution: target_resolution.clone(),
+                    lock_state_rx,
+                    quality_state: quality_state.clone(),
+                    chroma_pref,
+                    chunk_framing,
+                    control_dc: control_dc.clone(),
+                    pc: pc.clone(),
+                    capture_native_dims,
+                    encoded_dims,
+                    viewer_report: viewer_report.clone(),
+                    priority,
+                    rc_sessions,
+                    no_video: no_video.clone(),
+                    stats_now: carrier_ready_tx,
+                    media_paths,
+                    session_end: session_end.clone(),
+                },
+            )),
+            None => tokio::spawn(media_pump(
+                session_id,
+                video_track,
+                keyframe_requested,
+                invalidation_requested.clone(),
+                quality_state.clone(),
+                remb_bps.clone(),
+                encoder_preference,
+                chosen_codec,
+                target_resolution.clone(),
+                negotiated_transport,
+                chroma_pref,
+                chunk_framing,
+                video_bytes_dc.clone(),
+                lock_state_rx,
+                // rc.87 — control DC so the DC video pumps can emit
+                // `rc:video-info` (real encoder/codec/chroma) to the browser
+                // for an honest stats badge.
+                control_dc.clone(),
+                pc.clone(),
+                capture_native_dims,
+                encoded_dims,
+                viewer_report.clone(),
+                priority,
+                rc_sessions,
+                no_video.clone(),
+                carrier_ready_tx,
+                media_paths,
+                // FR-148 P0 step 4b-8 — the session's end, for the open-time
+                // train's task, which the FFmpeg leader pump starts.
+                session_end.clone(),
+            )),
+        };
 
         // FR-93 P5h — told when this computer goes to sleep.
         let sleep_notice = crate::sleep_notice::register(session_id, control_dc.clone());
@@ -1793,6 +1807,7 @@ impl AgentPeer {
             _sleep_notice: sleep_notice,
             carrier,
             outbound,
+            _media_paths: peer_paths,
         })
     }
 
@@ -2122,6 +2137,7 @@ impl Drop for AgentPeer {
 async fn detect_constrained_transport(
     pc: &Arc<RTCPeerConnection>,
     session_id: bson::oid::ObjectId,
+    viewer: &crate::encode::viewer_rate::ViewerFeedback,
 ) -> bool {
     if crate::encode::transport_is_constrained() {
         return true;
@@ -2134,18 +2150,21 @@ async fn detect_constrained_transport(
         if let Some(pair) = ice.get_selected_candidate_pair().await {
             // FR-148 P4 — a ranked-last pair waits up to 1.5 s for the move; never under `route`.
             let (pair, opening) = crate::carrier_rank::opening_pair(pc, ice, pair).await;
-            let local = pair.local();
-            let remote = pair.remote();
+            // #5290 — the re-checks hear only the viewer's reports from here on.
+            let key = crate::session_carrier::pair_key(&pair);
+            viewer.leg.opened_on(&key);
             // Loopback-TURN corp-relay (Phase 3): a relay candidate at a
             // loopback/overlay address is the local agent's own fast TURN (the
             // loopback-TURN), NOT the capped far coturn — so it must not count
-            // as constrained. A public relay (real coturn) still does.
-            let relay = (local.typ == RTCIceCandidateType::Relay
-                && !crate::encode::relay_addr_is_fast_local(&local.address))
-                || (remote.typ == RTCIceCandidateType::Relay
-                    && !crate::encode::relay_addr_is_fast_local(&remote.address));
-            crate::carrier_rank::log_path(session_id, relay, local, remote, opening).await;
-            return relay || overlay_remote_is_relay_tier(&remote.address, session_id).await;
+            // as constrained. A public relay (real coturn) still does, and so does
+            // one learnt as peer-reflexive (#5099). No frame waits here yet, so the
+            // read may; a candidate not held yet is `current_pair_is_relay`'s to find.
+            let budget = crate::session_carrier::REMOTE_READ_BUDGET;
+            let view = crate::session_carrier::view_on_a_pumps_path(ice, &pair, budget).await;
+            let relay = view.on_a_far_relay().unwrap_or(false);
+            let (local, remote) = (pair.local(), pair.remote());
+            crate::carrier_rank::log_path(session_id, relay, &view, local, remote, opening).await;
+            return relay || overlay_remote_is_relay_tier(&view.remote_addr, session_id).await;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -2183,6 +2202,11 @@ async fn nominated_remote_ip(pc: &Arc<RTCPeerConnection>) -> Option<String> {
 /// succeeds, or direct→relay on a path failure) updates the bitrate clamp
 /// LIVE instead of staying pinned to the guess made at pump start.
 /// `None` = no pair currently nominated (transient) — keep the last value.
+///
+/// #5290 — where only a relay's port shows the relay, the viewer's newest report
+/// of its own end confirms or lifts that (`viewer`,
+/// [`crate::session_carrier::PairView::relay_by`]), and the line names what
+/// showed the relay (`relay_by`).
 #[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
 const TRANSPORT_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -2199,10 +2223,10 @@ struct GatherTally {
 }
 
 impl GatherTally {
-    // Fully qualified: the `RTCIceCandidateType` import at the top of this
-    // file is cfg-gated to the vp9-444 / ffmpeg-encoder builds (it keeps
-    // `clippy -D warnings` clean on FFmpeg-only builds), and this tally is
-    // unconditional.
+    // Fully qualified: this file imports no candidate type, on purpose (#5099,
+    // the note at the imports). This tally counts by type alone, on every
+    // build; whether a PAIR rides a relay is `session_carrier::PairView`'s rule,
+    // which also knows a relay learnt as peer-reflexive.
     fn note(&self, typ: webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType) {
         use webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType as T;
         let slot = match typ {
@@ -2249,21 +2273,28 @@ async fn current_pair_is_relay(
     pc: &Arc<RTCPeerConnection>,
     session_id: bson::oid::ObjectId,
     previous: bool,
+    viewer: &crate::encode::viewer_rate::ViewerFeedback,
 ) -> Option<bool> {
+    use crate::session_carrier::RelayBy;
     let sctp = pc.sctp();
     let dtls = sctp.transport();
     let ice = dtls.ice_transport();
     let pair = ice.get_selected_candidate_pair().await?;
     let local = pair.local();
     let remote = pair.remote();
-    // Loopback-TURN corp-relay (Phase 3): a loopback/overlay relay is the local
-    // agent's own fast TURN, not the capped far coturn — see
-    // `relay_addr_is_fast_local`. Mirrors `detect_constrained_transport`.
-    let relay = (local.typ == RTCIceCandidateType::Relay
-        && !crate::encode::relay_addr_is_fast_local(&local.address))
-        || (remote.typ == RTCIceCandidateType::Relay
-            && !crate::encode::relay_addr_is_fast_local(&remote.address));
-    let relay = relay || overlay_remote_is_relay_tier(&remote.address, session_id).await;
+    // The opening's rule (`detect_constrained_transport`), the device's own fast
+    // TURN included. `None` keeps the pump's last value: the remote is
+    // peer-reflexive and the relays the far end signalled could not be read at
+    // once (#5099), or it is at a relay's port alone and its viewer stopped
+    // reporting (#5290). A flip on a read that knows nothing would lift a
+    // relayed session's clamp for 5 s.
+    let view = crate::session_carrier::view_on_a_pumps_path(ice, &pair, Duration::ZERO).await;
+    let key = crate::session_carrier::pair_key(&pair);
+    let mut by = view.relay_by(viewer.leg.about(&key))?;
+    if !by.is_relay() && overlay_remote_is_relay_tier(&remote.address, session_id).await {
+        by = RelayBy::Mesh;
+    }
+    let relay = by.is_relay();
     if relay != previous {
         info!(
             %session_id,
@@ -2272,6 +2303,7 @@ async fn current_pair_is_relay(
             local_addr = %format!("{}:{}", local.address, local.port),
             remote_typ = ?remote.typ,
             remote_addr = %format!("{}:{}", remote.address, remote.port),
+            relay_by = %by.as_str(),
             "transport path changed mid-session — updating bitrate clamp (relay-escape)"
         );
     }
@@ -2432,9 +2464,6 @@ async fn media_pump(
     // builds warning-clean.
     #[cfg(not(any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
     let _ = &stats_now;
-    // `media_paths` only by the two DC pumps.
-    #[cfg(not(any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
-    let _ = &media_paths;
     // `viewer_report` is consumed only by the DC video pumps (vp9-444 +
     // ffmpeg-encoder); keep the signalling-only build warning-clean.
     #[cfg(not(any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
@@ -2451,6 +2480,8 @@ async fn media_pump(
     // for the next intra-refresh to render the overlay (or the resumed
     // desktop), 1-2 s of stale-then-suddenly-correct frames.
     let mut last_seen = *lock_state_rx.borrow();
+    // FR-167 D33 (R10a): the RTP open by `cell_table`, read before a DC arm takes the paths.
+    let rtp_open = encode::cell_table::RtpOpen::of(&media_paths, session_id);
     // Phase A — pump-local resampler (cached taps + pooled intermediate).
     let mut resampler = crate::encode::resample::Resampler::new();
     // Phase B — the backend cap last handed to the capturer (change-gated).
@@ -2809,7 +2840,7 @@ async fn media_pump(
     // cadence gate's next slot, and the frame rate last handed to the encoder.
     let mut sw_live = false;
     let mut sw_pace = crate::encode::encode_pressure::SoftwarePace::new();
-    let mut sw_pace_due: Option<std::time::Instant> = None;
+    let mut sw_pace_grid = crate::capture::pace::PaceGrid::default();
     let mut sw_rate_applied: Option<u32> = None;
     // Floor on the gap the RTP clock advances by before each frame. DXGI
     // Desktop Duplication only emits a frame when the screen changes, so on
@@ -2928,18 +2959,12 @@ async fn media_pump(
         // it sustains, never below 30. Slots run from consumption, so a frame
         // that takes longer than the interval degrades to the natural cadence.
         if sw_live {
-            if let Some(paced) = sw_pace.paced() {
-                let interval = Duration::from_micros(1_000_000 / paced.max(1) as u64);
-                let now = std::time::Instant::now();
-                if let Some(due) = sw_pace_due
-                    && due > now
-                {
-                    tokio::time::sleep(due - now).await;
-                }
-                sw_pace_due = Some(std::time::Instant::now() + interval);
-            } else {
-                sw_pace_due = None;
+            let paced = sw_pace.paced();
+            let now = std::time::Instant::now();
+            if let Some(due) = sw_pace_grid.ahead(paced, now) {
+                tokio::time::sleep(due - now).await;
             }
+            sw_pace_grid.took(paced, std::time::Instant::now());
         }
         // #3272 — the transport coming up owes a keyframe. Whatever this pump
         // encoded before then is lost, and a browser asks only once a packet
@@ -3135,15 +3160,10 @@ async fn media_pump(
         // at an edge of either reading, in both arms, so the new captured
         // surface (or the resumed desktop) snaps into view.
         let seen = *lock_state_rx.borrow();
-        if seen.keyframe_edge(std::mem::replace(&mut last_seen, seen)) {
+        let frame = lock_overlay::gate(frame, seen, &mut last_seen, || {
             keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
             crate::session_telemetry::counters(session_id).note_keyframe();
-        }
-        let frame = if seen.holds() {
-            lock_overlay::produce(frame.width, frame.height, frame.monotonic_us, frame.monitor)
-        } else {
-            frame
-        };
+        });
 
         // (Re)build the encoder if the frame dimensions change.
         if encoder_dims != Some((frame.width, frame.height)) {
@@ -3162,7 +3182,7 @@ async fn media_pump(
                 let codec = chosen_codec.clone();
                 let (w, h) = (frame.width, frame.height);
                 match tokio::task::spawn_blocking(move || {
-                    encode::open_for_codec(&codec, w, h, encoder_preference)
+                    rtp_open.open(&codec, w, h, encoder_preference)
                 })
                 .await
                 {
@@ -3814,8 +3834,10 @@ fn vp9_chroma_is_444(chroma_pref: Option<&str>) -> bool {
 /// no encoder — the owner's stream fans out to this session's DC); else run
 /// the pump as the owner. A follower whose pipeline closed re-dispatches
 /// (the first re-dispatcher becomes the new owner, the rest re-join); a
-/// SPILLED follower goes straight to its own pump and does not re-join the
-/// pipeline that evicted it.
+/// SPILLED follower runs its own pump, never re-joining the pipeline that
+/// evicted it. Each reads its peer first (#5081, #5087: `detached_for`).
+/// The owner's pipeline is there before its pump starts
+/// (`media_share::join_or_own`, #5081), and the pump holds it.
 #[cfg(feature = "ffmpeg-encoder")]
 #[allow(clippy::too_many_arguments)]
 async fn run_ffmpeg_dc_session(
@@ -3858,10 +3880,13 @@ async fn run_ffmpeg_dc_session(
     // P7 — chroma-discriminated hard-profile label (HEVC only; every other
     // codec ignores the flag).
     let profile_label: &'static str = codec.pipeline_label(chroma444);
+    let key = crate::media_share::PipelineKey::FfmpegDc(profile_label);
+    let _notices =
+        crate::session_notices::SessionNotices::start(session_id, &control_dc, &rc_sessions);
     // FR-148 P0 step 4b-7 — how the session reaches its next join or pump.
     let mut entry = crate::media_probe::EntryKind::Open;
     loop {
-        let sink = crate::media_share::FollowerSink {
+        let sink = || crate::media_share::FollowerSink {
             session_id,
             video_bytes_dc: video_bytes_dc.clone(),
             control_dc: control_dc.clone(),
@@ -3874,32 +3899,38 @@ async fn run_ffmpeg_dc_session(
             encoded_dims: encoded_dims.clone(),
             chunk_framing,
         };
-        if let Some(guard) = crate::media_share::try_join(
-            crate::media_share::PipelineKey::FfmpegDc(profile_label),
+        let pipeline = match crate::media_share::join_or_own(
+            key,
+            session_id,
             sink,
             ffmpeg_target_fps(false),
         ) {
-            // FR-148 P0 step 4b-7 — a follower runs no train.
-            crate::media_probe::skip(
-                session_id,
-                crate::media_delivery::Pump::FfmpegDc,
-                entry,
-                crate::media_probe::Why::Follower,
-            );
-            match guard.detached().await {
-                crate::media_share::DetachReason::PipelineClosed => {
-                    info!(%session_id, codec = codec.label(), "P5: shared pipeline closed — re-dispatching");
-                    entry = crate::media_probe::EntryKind::Redispatch;
-                    continue;
+            crate::media_share::Entered::Follower(guard) => {
+                // FR-148 P0 step 4b-7 — a follower runs no train.
+                crate::media_probe::skip(
+                    session_id,
+                    crate::media_delivery::Pump::FfmpegDc,
+                    entry,
+                    crate::media_probe::Why::Follower,
+                );
+                match guard.detached_for(&pc).await {
+                    Some(crate::media_share::DetachReason::PipelineClosed) => {
+                        info!(%session_id, codec = codec.label(), "P5: shared pipeline closed — re-dispatching");
+                        entry = crate::media_probe::EntryKind::Redispatch;
+                        continue;
+                    }
+                    Some(crate::media_share::DetachReason::Spilled) => {
+                        info!(%session_id, codec = codec.label(), "P5: spilled from shared pipeline — starting own pump");
+                        entry = crate::media_probe::EntryKind::Spilled;
+                    }
+                    None => return,
                 }
-                crate::media_share::DetachReason::Spilled => {
-                    info!(%session_id, codec = codec.label(), "P5: spilled from shared pipeline — starting own pump");
-                    entry = crate::media_probe::EntryKind::Spilled;
-                }
+                // Spilled: it runs alone while the pipeline that evicted it is there.
+                crate::media_share::Pipeline::register(key, session_id)
             }
-        }
-        // FR-148 P0 step 4b-8 — the leader pump's entry: the session's end,
-        // how the session reached the pump, and its stats path.
+            crate::media_share::Entered::Owner(pipeline) => pipeline,
+        };
+        // FR-148 P0 step 4b-8 — the leader's entry: the session's end, how it came, its stats path.
         let leader = crate::media_probe::Entry {
             session_end,
             session_id,
@@ -3926,6 +3957,7 @@ async fn run_ffmpeg_dc_session(
             stats_now,
             media_paths,
             leader,
+            pipeline,
         )
         .await;
     }
@@ -3963,6 +3995,13 @@ async fn run_vp9_444_dc_session(
     // FR-135 §7.1 — see `media_pump`.
     media_paths: crate::media_paths::MediaPaths,
 ) {
+    // The hard key includes chroma: 444 vs 420 are different VP9 profiles, so
+    // their viewers can't share a stream.
+    let key = crate::media_share::PipelineKey::Vp9Dc {
+        chroma_444: vp9_chroma_is_444(chroma_pref.as_deref()),
+    };
+    let _notices =
+        crate::session_notices::SessionNotices::start(session_id, &control_dc, &rc_sessions);
     // FR-148 P0 step 4b-7 — a VP9 4:4:4 session runs no train, whichever
     // join or pump it enters (D36): its one line, at its open.
     crate::media_probe::skip(
@@ -3972,7 +4011,7 @@ async fn run_vp9_444_dc_session(
         crate::media_probe::Why::Vp9444,
     );
     loop {
-        let sink = crate::media_share::FollowerSink {
+        let sink = || crate::media_share::FollowerSink {
             session_id,
             video_bytes_dc: video_bytes_dc.clone(),
             control_dc: control_dc.clone(),
@@ -3985,23 +4024,28 @@ async fn run_vp9_444_dc_session(
             encoded_dims: encoded_dims.clone(),
             chunk_framing,
         };
-        if let Some(guard) = crate::media_share::try_join(
-            crate::media_share::PipelineKey::Vp9Dc {
-                chroma_444: vp9_chroma_is_444(chroma_pref.as_deref()),
-            },
+        let pipeline = match crate::media_share::join_or_own(
+            key,
+            session_id,
             sink,
             vp9_444_target_fps_from_env(),
         ) {
-            match guard.detached().await {
-                crate::media_share::DetachReason::PipelineClosed => {
-                    info!(%session_id, "P5: shared VP9 pipeline closed — re-dispatching");
-                    continue;
+            crate::media_share::Entered::Follower(guard) => {
+                match guard.detached_for(&pc).await {
+                    Some(crate::media_share::DetachReason::PipelineClosed) => {
+                        info!(%session_id, "P5: shared VP9 pipeline closed — re-dispatching");
+                        continue;
+                    }
+                    Some(crate::media_share::DetachReason::Spilled) => {
+                        info!(%session_id, "P5: spilled from shared VP9 pipeline — starting own pump");
+                    }
+                    None => return,
                 }
-                crate::media_share::DetachReason::Spilled => {
-                    info!(%session_id, "P5: spilled from shared VP9 pipeline — starting own pump");
-                }
+                // Spilled: it runs alone while the pipeline that evicted it is there.
+                crate::media_share::Pipeline::register(key, session_id)
             }
-        }
+            crate::media_share::Entered::Owner(pipeline) => pipeline,
+        };
         return media_pump_vp9_444_dc(
             session_id,
             video_bytes_dc,
@@ -4020,6 +4064,7 @@ async fn run_vp9_444_dc_session(
             rc_sessions,
             stats_now,
             media_paths,
+            pipeline,
         )
         .await;
     }
@@ -4040,9 +4085,8 @@ async fn run_vp9_444_dc_session(
 /// - DC backpressure AIMD: `dc.buffered_amount` over 1 MiB cuts the
 ///   target by 20% (MD); under 64 KiB for ≥ 5 s adds 10% (AI). Replaces
 ///   the absent REMB feedback path for the DC-transport.
-/// - Optional 60 fps via `ROOMLERD_VP9_FPS` env var (operator
-///   opt-in escape hatch — full warmup-probe / control-DC plumbing
-///   deferred to a follow-up).
+/// - Optional 60 fps via `ROOMLERD_VP9_FPS` env var (operator opt-in escape hatch — full
+///   warmup-probe / control-DC plumbing deferred to a follow-up).
 #[cfg(feature = "vp9-444")]
 #[allow(clippy::too_many_arguments)]
 async fn media_pump_vp9_444_dc(
@@ -4081,7 +4125,12 @@ async fn media_pump_vp9_444_dc(
     stats_now: mpsc::Sender<bson::oid::ObjectId>,
     // FR-135 §7.1 — see `media_pump`.
     media_paths: crate::media_paths::MediaPaths,
+    // P5 — the shared-floor pipeline this pump owns (see the FFmpeg pump).
+    // #5081 — from before this pump opens anything.
+    pipeline: crate::media_share::Pipeline,
 ) {
+    // #5081 — a follower's watch reads this session's peer where a notice holds it.
+    pipeline.watch_owner_peer(&pc);
     // See `media_pump`: the monitor's last reading, so each transition
     // requests a keyframe.
     let mut last_seen = *lock_state_rx.borrow();
@@ -4122,7 +4171,7 @@ async fn media_pump_vp9_444_dc(
     // FR-112 P2 — the software tier: pace to what the encoder sustains, and a
     // bitrate base that follows the rate actually run at.
     let sw_tier = crate::encode::sw_fps_60_enabled();
-    let mut pace_due: Option<std::time::Instant> = None;
+    let mut pace_grid = crate::capture::pace::PaceGrid::default();
     // BGRA capture; never downscale (libvpx + dcv_color_primitives
     // BGRA→I444 is fast enough at 1080p without the 2× capture
     // downsample). Operator-controlled `rc:resolution` still applies
@@ -4133,18 +4182,21 @@ async fn media_pump_vp9_444_dc(
         target_fps,
         "VP9-444 DC pump starting"
     );
-    // FR-135 R4a (#3275) — read once per pump, as `media_pump` reads its own.
-    // On, this pump's capture keeps `next_frame`'s contract: it opens paced, an
-    // empty rests in the guard where this pump slept, and a reopen lets go of
-    // the old capture first. Off, the default until the canary has been read,
-    // everything below runs as it did.
-    let pace_capture = capture::pace::dc_capture_wait(&media_paths);
+    // FR-135 R4a (#3275) — read at the pump's open, and again at each reopen
+    // where a claim is read per capture (FR-167 D32, `capture::pace::dc_reopen`):
+    // on, the capture keeps `next_frame`'s contract (a paced open, an empty
+    // rests in the guard, a reopen lets go first); off, all below as before.
+    // `false`: a Mac keeps R4a's hold. R12 (#5033): the stage decided before
+    // the first open, on this answer; the stage's reopen opens the first open
+    // on the hold it read again (`Opens::restage`), as this pump's own does.
+    let mut pace_capture = capture::pace::dc_capture_wait(&media_paths, false);
     let mut empty_guard = capture::pace::EmptyGuard::new(pace_capture);
+    let opens = vp9_stage::Opens::decide(&media_paths, pace_capture, session_id);
     let mut capturer = capture::open_async(
         target_fps,
         downscale,
-        capture::pace::dc_open(pace_capture, &media_paths, session_id),
-        media_waiting_hook(session_id, control_dc.clone()),
+        opens.first,
+        shared_media_waiting_hook(session_id, control_dc.clone(), &pipeline),
     )
     .await;
     // FR-80 — a capturer that cannot capture says so, and the controller is
@@ -4152,13 +4204,12 @@ async fn media_pump_vp9_444_dc(
     // backend answers `None`, so a healthy session sends nothing.
     if let Some(reason) = capturer.unavailable() {
         spawn_capture_unavailable_notice(session_id, control_dc.clone(), reason.clone());
+        // #3260 — and so is every viewer sharing this pipeline: the ones
+        // that joined while the capture opened, and the ones that join later.
+        pipeline.tell_unavailable(reason);
     }
-    // FR-93 P6g — and an arm the compositor shows nothing for still says, at
-    // the screen, who is viewing it.
-    tell_the_screen(session_id, capturer.arm(), &rc_sessions);
-    // FR-93 P1 — and what its input will reach. After the capture opened: a
-    // portal capture registers its input route as it opens.
-    spawn_input_reach_notice(session_id, control_dc.clone());
+    // #5337 — and every session on the pipeline is told what is due of this capture.
+    pipeline.opened(capturer.arm());
     // P3 — bounded reopen backoff for the capture-error arm (500 ms → 10 s
     // on consecutive failures; quiet spell resets). See `ReopenBackoff`.
     let mut reopen_backoff = capture::ReopenBackoff::new();
@@ -4196,9 +4247,9 @@ async fn media_pump_vp9_444_dc(
     // default) and, per Change D, trip AIMD at a shallower 256 KiB buffered
     // watermark so we shed BEFORE the relay's tiny pipe backs up seconds deep.
     // Adaptive bitrate (A1) — detect THIS session's actual ICE path rather
-    // than reading the process-wide env flag. The env flag still wins as an
-    // explicit override (see `detect_constrained_transport`).
-    let mut constrained_transport = detect_constrained_transport(&pc, session_id).await;
+    // than reading the process-wide env flag, which still wins as an override.
+    let mut constrained_transport =
+        detect_constrained_transport(&pc, session_id, &viewer_report).await;
     let lanes = crate::media_deadline::Pump::start(session_id, &pc, delivery.deadline()).await;
     // FR-74 P3 — the worst quality libvpx may pick on a DIRECT transport
     // (`rc_max_quantizer`; relay keeps the uncapped 63). Resolved once: the
@@ -4227,20 +4278,55 @@ async fn media_pump_vp9_444_dc(
     let mut video_info_sent = false;
     let mut last_video_info_attempt: Option<std::time::Instant> = None;
     let mut chroma_wire: &'static str = "yuv444";
-    // P5 — shared-floor pipeline (twin of the FFmpeg pump's registration).
-    // The hard key includes chroma: 444 vs 420 are different VP9 profiles,
-    // so their viewers can't share a stream.
-    let pipeline = crate::media_share::Pipeline::register(
-        crate::media_share::PipelineKey::Vp9Dc {
-            chroma_444: vp9_chroma_is_444(chroma_pref.as_deref()),
-        },
-        session_id,
-    );
-    // #3260 — and a capturer that cannot capture tells every viewer of this
-    // pipeline, the ones that join later included. Here rather than beside
-    // this session's own notice above: the pipeline exists only from here.
-    if let Some(reason) = capturer.unavailable() {
-        pipeline.tell_unavailable(reason);
+    // FR-135 R8 part 2 (#5004) — on `encode_stage` the session runs on the
+    // encode stage (`vp9_stage::run`) and this pump returns when it ends. Off,
+    // the default, or refused (`vp9_stage::capture_stage`), all below as before.
+    if opens.staging != vp9_stage::Staging::Off {
+        let (back, stage) = vp9_stage::capture_stage(
+            capturer,
+            opens,
+            target_fps,
+            session_id,
+            &control_dc,
+            &pipeline,
+            &media_paths,
+        );
+        capturer = back;
+        if let Some(capture) = stage {
+            vp9_stage::run(vp9_stage::Session {
+                session_id,
+                video_bytes_dc,
+                keyframe_requested,
+                target_resolution,
+                lock_state_rx,
+                quality_state,
+                chroma_444: vp9_chroma_is_444(chroma_pref.as_deref()),
+                control_dc,
+                pc,
+                capture_native_dims,
+                encoded_dims,
+                viewer_report,
+                priority,
+                chunk_framing,
+                stats_now,
+                media_paths,
+                media_window,
+                delivery,
+                lanes,
+                pipeline,
+                capturer,
+                capture,
+                constrained: constrained_transport,
+                target_fps,
+                sw_tier,
+                relay_idr_thrift: crate::encode::relay_idr_thrift_enabled(),
+                pump_started,
+                pace_capture,
+                rc_sessions,
+            })
+            .await;
+            return;
+        }
     }
     let mut last_viewers: usize = 0;
 
@@ -4351,7 +4437,7 @@ async fn media_pump_vp9_444_dc(
     // intra blocks within the same budget anyway. The DETECTOR stays live —
     // the rc.45 cpu-used motion boost rides it. `ROOMLERD_SCENE_KF=1`
     // restores the rc.39/43 forcing.
-    let scene_kf_enabled = node_env("SCENE_KF").as_deref() == Some("1");
+    let scene_kf_enabled = crate::encode::libvpx::scene_kf_from_env();
 
     // rc.45 — dynamic cpu-used boost during motion. the field-test host field
     // test 2026-05-18 (rc.43) confirmed scene-change keyframe cascade
@@ -4496,7 +4582,7 @@ async fn media_pump_vp9_444_dc(
             tracing::debug!(session = %task_session, "VP9-444 DC send task exiting (channel closed)");
         });
     }
-
+    capturer = capture::stage::at_own_loop(capturer, "VP9-444 DC", session_id);
     loop {
         // rc.443 — owner-liveness beat, FIRST statement of the loop: a
         // joiner finding this stale evicts the pipeline (a wedged encode
@@ -4533,43 +4619,43 @@ async fn media_pump_vp9_444_dc(
             last_transport_check = std::time::Instant::now();
             delivery.on_pair_check(&pc, &mut governor).await; // FR-148 D46, P3-1
             lanes.read(&pc).await; // FR-148 P4b-3: the class, under every override
-            if !crate::encode::transport_is_constrained() {
-                let relay_now = current_pair_is_relay(&pc, session_id, constrained_transport).await;
-                if let Some(relay) = relay_now
-                    && relay != constrained_transport
-                {
-                    constrained_transport = relay;
-                    bitrate_cap = if relay {
-                        crate::encode::relay_max_bps()
+            if !crate::encode::transport_is_constrained()
+                && let Some(relay) =
+                    current_pair_is_relay(&pc, session_id, constrained_transport, &viewer_report)
+                        .await
+                && relay != constrained_transport
+            {
+                constrained_transport = relay;
+                bitrate_cap = if relay {
+                    crate::encode::relay_max_bps()
+                } else {
+                    u32::MAX
+                };
+                dc_buffered_high = if relay {
+                    256 * 1024
+                } else {
+                    DC_BUFFERED_HIGH_BYTES
+                };
+                // FR-74 P3 — the worst-quality cap follows the transport:
+                // uncapped on a relay (the rate cap rules there), capped
+                // on a direct path.
+                if let Some(h) = encoder.as_mut() {
+                    let q = if relay {
+                        crate::encode::libvpx::VP9_MAX_Q_UNCAPPED
                     } else {
-                        u32::MAX
+                        vp9_direct_max_q
                     };
-                    dc_buffered_high = if relay {
-                        256 * 1024
-                    } else {
-                        DC_BUFFERED_HIGH_BYTES
-                    };
-                    // FR-74 P3 — the worst-quality cap follows the transport:
-                    // uncapped on a relay (the rate cap rules there), capped
-                    // on a direct path.
-                    if let Some(h) = encoder.as_mut() {
-                        let q = if relay {
-                            crate::encode::libvpx::VP9_MAX_Q_UNCAPPED
-                        } else {
-                            vp9_direct_max_q
-                        };
-                        h.with(move |e| e.set_max_quantizer(q)).await;
-                        info!(
-                            %session_id,
-                            relay,
-                            max_q = q,
-                            "FR-74 P3: VP9-444 worst-quality cap re-applied after a transport flip"
-                        );
-                    }
-                    // Badge-truth: refresh the browser badge with the new
-                    // transport via the retry block below.
-                    video_info_sent = false;
+                    h.with(move |e| e.set_max_quantizer(q)).await;
+                    info!(
+                        %session_id,
+                        relay,
+                        max_q = q,
+                        "FR-74 P3: VP9-444 worst-quality cap re-applied after a transport flip"
+                    );
                 }
+                // Badge-truth: refresh the browser badge with the new
+                // transport via the retry block below.
+                video_info_sent = false;
             }
         }
 
@@ -4677,18 +4763,12 @@ async fn media_pump_vp9_444_dc(
         // Slots run from consumption, so an encode longer than the interval
         // degrades to the natural cadence, never a burst. Never below 30, the
         // pace 0.4.141 ran at (`paced_software_fps`).
-        if let Some(paced) = governor.paced_software_fps() {
-            let interval = Duration::from_micros(1_000_000 / paced.max(1) as u64);
-            let now = std::time::Instant::now();
-            if let Some(due) = pace_due
-                && due > now
-            {
-                tokio::time::sleep(due - now).await;
-            }
-            pace_due = Some(std::time::Instant::now() + interval);
-        } else {
-            pace_due = None;
+        let paced = governor.paced_software_fps();
+        let now = std::time::Instant::now();
+        if let Some(due) = pace_grid.ahead(paced, now) {
+            tokio::time::sleep(due - now).await;
         }
+        pace_grid.took(paced, std::time::Instant::now());
 
         // A local first, so `capturer`'s borrow ends before the idle arm asks
         // it what it waits for (FR-93 P3e).
@@ -4803,17 +4883,29 @@ async fn media_pump_vp9_444_dc(
                 // FR-135 R4a — let go first, as `media_pump` does: a paced open
                 // waits for a seat, and it would be waiting on the one this
                 // pump holds.
+                let mut old = Some(capturer);
                 if pace_capture {
-                    drop(capturer);
+                    drop(old.take());
                 }
                 tokio::time::sleep(reopen_backoff.delay()).await;
+                // FR-167 D32 (#5025) — the new capture's claims are read anew,
+                // so the hold is too, right before its open; a capture that
+                // waits now lets go of the old one first as well. Its `Open`
+                // is made here on that answer, stage-less (#5033: this reopen
+                // runs only with no stage), never kept from the first read.
+                pace_capture = capture::pace::dc_reopen(pace_capture, &media_paths, false);
+                if pace_capture {
+                    drop(old.take());
+                }
+                empty_guard.arm(pace_capture);
                 capturer = capture::open_async(
                     target_fps,
                     downscale,
-                    capture::pace::dc_open(pace_capture, &media_paths, session_id),
+                    capture::pace::dc_open(pace_capture, false, &media_paths, session_id),
                     shared_media_waiting_hook(session_id, control_dc.clone(), &pipeline),
                 )
                 .await;
+                drop(old);
                 encoder = None;
                 encoder_dims = None;
                 continue;
@@ -4920,15 +5012,10 @@ async fn media_pump_vp9_444_dc(
         // substitute a static "Host is locked" overlay frame.
         // rc.26, FR-164 D1 — none under SystemContext; see media_pump.
         let seen = *lock_state_rx.borrow();
-        if seen.keyframe_edge(std::mem::replace(&mut last_seen, seen)) {
+        let frame = lock_overlay::gate(frame, seen, &mut last_seen, || {
             keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
             crate::session_telemetry::counters(session_id).note_keyframe();
-        }
-        let frame = if seen.holds() {
-            lock_overlay::produce(frame.width, frame.height, frame.monotonic_us, frame.monitor)
-        } else {
-            frame
-        };
+        });
 
         let w = frame.width & !1;
         let h = frame.height & !1;
@@ -5846,6 +5933,78 @@ async fn send_carrier(carrier: &crate::session_carrier::CarrierRecord, dc: &RTCD
         .await;
 }
 
+/// #5220 — what the session's `control` channel is told once, at its opening, and
+/// the `stash` every later message goes through, both once the channel is open.
+/// The channel is handed over before that, and refuses every message until then:
+/// one sent in between was lost, and a first `rc:control.state` lost that way left
+/// the viewer without its input mode until the next change. For an emitter that
+/// ends with its channel (keep busy, the layout) that refusal was its end. A weak
+/// handle: a channel that never opens must not be kept by its own handler.
+fn once_control_opens(
+    dc: &Arc<RTCDataChannel>,
+    session_id: bson::oid::ObjectId,
+    stash: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
+    carrier: Arc<crate::session_carrier::CarrierRecord>,
+) {
+    let opened = Arc::downgrade(dc);
+    dc.on_open(Box::new(move || {
+        Box::pin(async move {
+            let Some(dc) = opened.upgrade() else { return };
+            // Stash a clone for the lock-state emitter: without it
+            // the emitter task would have no way to write outbound
+            // messages.
+            *stash.lock().await = Some(dc.clone());
+            // P6 field fix — the arbiter registration + the
+            // shared-pipeline badge replay both happened at
+            // `AgentPeer::new`, when this stash was still None,
+            // so a FOLLOWER never received `rc:control.state`
+            // (no participants rail; no Request-control button
+            // in exclusive mode) nor `rc:video-info` (no
+            // `shared ×N` badge). Deliver both now.
+            crate::input::arbiter::global().control_ready(session_id);
+            crate::media_share::replay_video_info(session_id);
+            // FR-148 AC33 — the session's carrier, once, now that
+            // there is a channel for it: `null` while the record
+            // is pending. After the stash above, so a record that
+            // found no channel is read here; the record and each
+            // change send it again (`send_carrier`).
+            {
+                let dc_init = dc.clone();
+                let carrier = carrier.clone();
+                tokio::spawn(async move {
+                    send_carrier(&carrier, &dc_init).await;
+                });
+            }
+            // FR-92 — the current keep-busy state, once, now that
+            // there is a channel for it; later changes ride the
+            // session's emitter.
+            if crate::keep_busy::subscribe().is_some() {
+                let dc_init = dc.clone();
+                tokio::spawn(async move {
+                    let _ = dc_init.send_text(crate::keep_busy::state_json(None)).await;
+                });
+            }
+            // FR-97 P3e — the current keyboard layout, once, for the
+            // same reason: the session's layout emitter starts before
+            // this channel opens, so the snapshot it starts with finds
+            // no channel, and goes out again only when the layout
+            // changes.
+            #[cfg(all(
+                any(target_os = "windows", target_os = "linux", target_os = "macos"),
+                feature = "enigo-input"
+            ))]
+            if crate::input::layout::offered()
+                && let Some(snap) = crate::input::layout::current()
+            {
+                let dc_init = dc.clone();
+                tokio::spawn(async move {
+                    let _ = dc_init.send_text(layout_json(&snap)).await;
+                });
+            }
+        })
+    }));
+}
+
 /// FR-80 — `rc:media-unavailable`: this session will produce no pixels, and
 /// here is why. The sibling of [`video_info_payload`], and deliberately a
 /// separate message rather than a field on it: `rc:video-info` is built from
@@ -5983,23 +6142,24 @@ fn spawn_audio_unavailable_notice(
 /// says so at the screen. The DRM arm reads the scanout below GNOME and KDE, so
 /// neither raises its screen-sharing indicator: the companion's banner, or a
 /// notification with **Disconnect**, takes its place
-/// ([`crate::indicator::notify::viewing`]). Called once per pump, after its
-/// first open: a reopen keeps its arm.
+/// ([`crate::indicator::notify::viewing`]). Each session that sees the picture has
+/// its own notice on the screen (`session_notices`). A reopen keeps its arm.
 #[cfg_attr(
     not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
     allow(dead_code)
 )]
-fn tell_the_screen(
+pub(crate) fn tell_the_screen(
     session_id: bson::oid::ObjectId,
     arm: Option<crate::capture::CaptureArm>,
     rc_sessions: &crate::rc_sessions::RcSessionRegistry,
 ) {
+    crate::session_given::note(session_id, "a picture"); // #5345 — whatever the arm.
     #[cfg(all(target_os = "linux", feature = "portal-capture"))]
     if arm == Some(crate::capture::CaptureArm::Drm) {
         crate::indicator::notify::viewing(session_id, rc_sessions.clone());
     }
     #[cfg(not(all(target_os = "linux", feature = "portal-capture")))]
-    let _ = (session_id, arm, rc_sessions);
+    let _ = (arm, rc_sessions);
 }
 
 /// FR-93 P2d-2 — `rc:media-waiting`: this session's capture is waiting for the
@@ -6033,6 +6193,8 @@ fn media_waiting_payload(wait: crate::capture::OpenWait) -> String {
         // does; a system install's own sentence.
         WaitFor::GuardLocked => ("screen_unlock", MEDIA_WAITING_HINT_UNLOCK_SYSTEM),
         WaitFor::GuardAway => ("session_away", MEDIA_WAITING_HINT_AWAY_SYSTEM),
+        // #3696 — its open waits for a display that is off.
+        WaitFor::GuardDark => ("display_wake", MEDIA_WAITING_HINT_WAKE_SYSTEM),
     };
     format!(
         r#"{{"t":"rc:media-waiting","for":"{for_}","waits_ms":{},"hint":"{hint}"}}"#,
@@ -6083,6 +6245,19 @@ const MEDIA_WAITING_HINT_WAKE: &str = "This computer's display is off: it went t
      mouse or pressing a key wakes it, from this viewer when it controls the computer, or at the \
      computer itself; the picture comes back by itself.";
 
+/// #3696 — the hint while a system install's automatic capture waits, at its
+/// open, for a display that is off. Its input only wakes the display until about
+/// a second after the first picture left (`drm_backend`, `PICTURE_MARGIN`), so
+/// the sentence says what becomes of a click or a key, and until when.
+#[cfg_attr(
+    not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
+    allow(dead_code)
+)]
+const MEDIA_WAITING_HINT_WAKE_SYSTEM: &str = "This computer's display is off: it went to sleep. \
+     Moving the mouse or pressing a key wakes it, from this viewer when it controls the computer, \
+     or at the computer itself. Until the picture is back, and for a moment after it, a click or a \
+     key from this viewer does nothing but wake the display. The picture comes back by itself.";
+
 /// FR-93 P5f — the hint while this user's session is in the background. A
 /// per-user install shares only its own user's session, and it is switched
 /// back at the computer.
@@ -6096,7 +6271,7 @@ const MEDIA_WAITING_HINT_AWAY: &str = "This computer is showing the login screen
 
 /// FR-95 P2 — the hint while the person a system install's automatic capture
 /// is bound to has locked their screen. It reads nothing and injects nothing
-/// there, so the screen is unlocked at the computer.
+/// but a release there, so the screen is unlocked at the computer.
 #[cfg_attr(
     not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
     allow(dead_code)
@@ -6300,9 +6475,9 @@ fn media_waiting_hook(
 
 /// #3423 — [`media_waiting_hook`] for an open whose pump already owns a shared
 /// pipeline (`media_share`): the viewers following it are told what the owner's
-/// own viewer is, and so are the ones that join while the open waits. The
-/// FFmpeg pump registers its pipeline before its first open, and both DC pumps
-/// reopen inside their loops.
+/// own viewer is, and so are the ones that join while the open waits. Every
+/// open of both DC pumps is one: they own their pipeline from before their
+/// first (#5081).
 #[cfg_attr(
     not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
     allow(dead_code)
@@ -6341,7 +6516,7 @@ pub(crate) fn shared_media_waiting_hook_as(
     if !notices {
         return own;
     }
-    let share = pipeline.wait_teller();
+    let share = pipeline.wait_teller().until_the_open_returns();
     Box::new(move |wait| {
         own(wait);
         share.tell(wait);
@@ -6627,8 +6802,8 @@ async fn lan_capture_reason(
     if !constrained {
         return None;
     }
-    let captures = tunnel_core::overlay::netstate::handle()
-        .map(|h| h.snapshot().lan_captures.clone())
+    let captures = tunnel_core::overlay::netstate::snapshot()
+        .map(|s| s.lan_captures.clone())
         .unwrap_or_default();
     if captures.is_empty() {
         return None;
@@ -6752,8 +6927,25 @@ async fn media_pump_ffmpeg_dc(
     // FR-135 §7.1 — see `media_pump`.
     media_paths: crate::media_paths::MediaPaths,
     entry: crate::media_probe::Entry,
+    // P5 — the shared-floor pipeline: this pump is the OWNER for its hard
+    // profile (transport codec). Same-profile sessions join as followers
+    // through `run_ffmpeg_dc_session`; their inputs merge into this loop as
+    // a floor (any-viewer keyframe, max frame-skip divisor, min dials,
+    // production gated on the slowest queue) and every encoded packet fans
+    // out to them. Standalone (never followed) when it was spilled, or when
+    // sharing is off and another pump has the key. Dropping it — including
+    // task abort at session teardown — detaches all followers, which then
+    // re-dispatch.
+    // P7 — its key is chroma-discriminated for HEVC ("HEVC-444" vs "HEVC"):
+    // a Rext stream and a Main-profile stream configure different viewer
+    // decoders and must never share. Keyed on the REQUEST (not the open-time
+    // fallback): followers joined the same requested profile, and a
+    // Rext-configured viewer decoder accepts a Main-profile bitstream if the
+    // open fell back.
+    pipeline: crate::media_share::Pipeline,
 ) {
     use crate::encode::VideoEncoder;
+    use crate::media_window::{Unencoded, dropped, unencoded};
 
     // FR-135 R0 — this pump's window of media numbers (`crate::media_window`):
     // the heartbeat's new fields and the session's summary (N16). `None` with
@@ -6761,6 +6953,13 @@ async fn media_pump_ffmpeg_dc(
     let mut media_window = media_paths
         .is_new(crate::media_paths::MediaPath::Stats)
         .then(|| crate::media_window::MediaWindow::new(std::time::Instant::now()));
+    // FR-135 R7 — `dc_sink`: the send side through `crate::media_sink`, with no
+    // `video-bytes` mutex on the encode path. `None`: the old path.
+    let dc_sink_on = media_paths.is_new(crate::media_paths::MediaPath::DcSink);
+    let mut dc_sink: Option<crate::media_sink::DcSink> = None;
+    // FR-167 D37 — `fresh_park`, which stands on `dc_sink`: on a relayed path
+    // the pass also waits out the frame on the wire before it takes the next.
+    let fresh_park_on = dc_sink_on && media_paths.is_new(crate::media_paths::MediaPath::FreshPark);
     let mut delivery = crate::media_delivery::DeliverySampler::from_env(); // FR-148 P0
     let pump_started = std::time::Instant::now();
     let mut first_frame_noted = false;
@@ -6770,24 +6969,8 @@ async fn media_pump_ffmpeg_dc(
     // downgraded by the open-time fallback; drives the maxrate chroma
     // factor + the video-info chroma string.
     let mut cell_444 = chroma444 && !matches!(codec, FfmpegDcCodec::Av1);
-    // P5 — shared-floor pipeline: this pump is the OWNER for its hard
-    // profile (transport codec). Same-profile sessions join as followers
-    // through `run_ffmpeg_dc_session`; their inputs merge into this loop as
-    // a floor (any-viewer keyframe, max frame-skip divisor, min dials,
-    // production gated on the slowest queue) and every encoded packet fans
-    // out to them. Standalone (never followed) when the key was already
-    // owned by another pump. Dropping it — including task abort at session
-    // teardown — detaches all followers, which then re-dispatch.
-    // P7 — the key is chroma-discriminated for HEVC ("HEVC-444" vs "HEVC",
-    // mirroring run_ffmpeg_dc_session): a Rext stream and a Main-profile
-    // stream configure different viewer decoders and must never share.
-    // Keyed on the REQUEST (not the open-time fallback): followers joined
-    // the same requested profile, and a Rext-configured viewer decoder
-    // accepts a Main-profile bitstream if the open fell back.
-    let pipeline = crate::media_share::Pipeline::register(
-        crate::media_share::PipelineKey::FfmpegDc(codec.pipeline_label(cell_444)),
-        session_id,
-    );
+    // #5081 — a follower's watch reads this session's peer where a notice holds it.
+    pipeline.watch_owner_peer(&pc);
     let mut last_viewers: usize = 0;
     // FR-119 P1 — `fps-high`, read once per pump (FR-70: no knob is read in the
     // frame path). P2b-2 — the answer `rc:video-info` last carried, and
@@ -6829,7 +7012,7 @@ async fn media_pump_ffmpeg_dc(
     // briefly polls; the AIMD converges regardless of the initial guess.
     // Relay-escape: `mut` — the loop re-checks the selected pair periodically
     // and follows a mid-session renomination (see the block at the loop top).
-    let mut constrained = detect_constrained_transport(&pc, session_id).await;
+    let mut constrained = detect_constrained_transport(&pc, session_id, &viewer_report).await;
     let lanes = crate::media_deadline::Pump::start(session_id, &pc, delivery.deadline()).await;
     let probe =
         crate::media_probe::start(entry, &pc, &control_dc, &mut delivery, constrained).await;
@@ -6976,18 +7159,21 @@ async fn media_pump_ffmpeg_dc(
         slow_link = slow_link_profile.is_some(),
         "FFmpeg DC pump starting"
     );
-    // FR-135 R4a (#3275) — read once per pump, as `media_pump` reads its own.
-    // On, this pump's capture keeps `next_frame`'s contract: it opens paced, an
-    // empty rests in the guard where this pump slept, and a reopen lets go of
-    // the old capture first. Off, the default until the canary has been read,
-    // everything below runs as it did. A session on GPU frames stays off: a
-    // capture that waits hands out none (`capture::pace::dc_capture_wait`).
-    let pace_capture = capture::pace::dc_capture_wait(&media_paths);
+    // FR-135 R4a (#3275) — read at the pump's open, as `media_pump` reads its
+    // own, and again at each reopen where a claim is read per capture (FR-167
+    // D32, `capture::pace::dc_reopen`). On, this pump's capture keeps
+    // `next_frame`'s contract: it opens paced, an empty rests in the guard
+    // where this pump slept, and a reopen lets go of the old capture first.
+    // Off, the default until the canary has been read, everything below runs
+    // as it did. A session on GPU frames stays off: a capture that waits hands
+    // out none (`capture::pace::dc_capture_wait`).
+    let mut pace_capture = capture::pace::dc_capture_wait(&media_paths, true);
     let mut empty_guard = capture::pace::EmptyGuard::new(pace_capture);
+    let staged = capture::stage::dc_capture_stage(&media_paths, pace_capture);
     let mut capturer = capture::open_async(
         target_fps,
         downscale,
-        capture::pace::dc_open(pace_capture, &media_paths, session_id),
+        capture::pace::dc_open(pace_capture, staged, &media_paths, session_id),
         shared_media_waiting_hook(session_id, control_dc.clone(), &pipeline),
     )
     .await;
@@ -7000,31 +7186,37 @@ async fn media_pump_ffmpeg_dc(
         // that joined while the capture opened, and the ones that join later.
         pipeline.tell_unavailable(reason);
     }
-    // FR-93 P6g — and an arm the compositor shows nothing for still says, at
-    // the screen, who is viewing it.
-    tell_the_screen(session_id, capturer.arm(), &rc_sessions);
-    // FR-93 P1 — and what its input will reach. After the capture opened: a
-    // portal capture registers its input route as it opens.
-    spawn_input_reach_notice(session_id, control_dc.clone());
-    // FR-135 R4b (#4769) — read once, as `pace_capture` is: on, the capture
-    // moves onto a stage of its own, which asks it at the cadence and reopens
-    // it (the old one dropped first), and this pump takes the newest frame.
-    // Off, the default, `stage` stays `None` and nothing below changes. A
-    // session R4a holds back (a Mac, GPU frames) never enters it.
+    // #5337 — and every session on the pipeline is told what is due of this
+    // capture (`session_notices`): each has its own notice on the screen, and
+    // each viewer hears how far its input reaches. After the capture opened: a
+    // portal capture registers its input route as it opens, and asked before
+    // that, the device would say that nothing is reached.
+    pipeline.opened(capturer.arm());
+    // FR-135 R4b (#4769) — `staged`, read once before the open (R12 needs it
+    // there): the capture moves onto a stage, which asks it at the cadence and
+    // reopens it, and this pump takes the newest frame; its own reopens run
+    // stage-less, each on the capture hold it read again (FR-167 D32). Off,
+    // `stage` stays `None` and nothing below changes. A session R4a holds back
+    // (a Mac, GPU frames) never enters it.
     let mut stage = None;
-    if capture::stage::dc_capture_stage(&media_paths, pace_capture)
-        && capturer.unavailable().is_none()
-    {
+    if staged && capturer.unavailable().is_none() {
         let (opens, cdc, paths) = (pipeline.opens(), control_dc.clone(), media_paths.clone());
         (capturer, stage) = capture::stage::start(
             capturer,
             target_fps,
             &session_id.to_hex()[18..],
+            // FR-167 D32 (#5025, q1 = A) — a stage reopen reads the hold too;
+            // where it would hold, the capture stays paced and says so.
             Box::new(move |fps| {
                 Box::pin(capture::open_async(
                     fps,
                     downscale,
-                    capture::pace::dc_open(pace_capture, &paths, session_id),
+                    capture::pace::dc_open(
+                        capture::pace::dc_restage(pace_capture, &paths, true, session_id),
+                        true,
+                        &paths,
+                        session_id,
+                    ),
                     shared_media_waiting_hook(session_id, cdc.clone(), &opens),
                 ))
             }),
@@ -7198,6 +7390,8 @@ async fn media_pump_ffmpeg_dc(
     // each field's docs on `encode::stall::PassTiming`). Watch-only, like the
     // five above: `watch.start()` reads no clock when the watch is off.
     let mut dc_lock_us: u64 = 0;
+    // FR-135 R7 — the sink's park before capture (`dc_sink`); 0 on the old path.
+    let mut sink_us: u64 = 0;
     let mut enc_cmd_us: u64 = 0;
     let mut close_us: u64 = 0;
     let mut recapture_us: u64 = 0;
@@ -7235,6 +7429,7 @@ async fn media_pump_ffmpeg_dc(
                 swap_us,
                 gate_us,
                 dc_lock_us,
+                sink_us,
                 enc_cmd_us,
                 close_us,
                 recapture_us,
@@ -7281,6 +7476,7 @@ async fn media_pump_ffmpeg_dc(
     // key frame is required", the encoder isn't flagging IDRs.
     let mut first_keyframe_logged = false;
     let mut heartbeat_frames_base: u64 = 0;
+    let mut heartbeat_captured_base: u64 = 0; // FR-167 #5036
     // FR-118 P0 — the encoder's stage totals and the capture backend's
     // readback totals at the last heartbeat, so each heartbeat reports its own
     // window.
@@ -7385,9 +7581,10 @@ async fn media_pump_ffmpeg_dc(
     // "gate bounded the queue" from "gate never engaged".
     let mut last_ceiling_bps: u32 = 0;
     let mut direct_gate_logged = false;
-    // P5 (FR-1) — cadence-pacing state: the next consumption slot, and the
-    // last paced value logged (changes only — engage / move / release).
-    let mut pace_due: Option<std::time::Instant> = None;
+    // P5 (FR-1) — cadence-pacing state: the next consumption slot (FR-135
+    // R12 C14: `pace::PaceGrid`), and the last paced value logged (changes
+    // only — engage / move / release).
+    let mut pace_grid = crate::capture::pace::PaceGrid::default();
     let mut last_paced_logged: Option<Option<u32>> = None;
     // FR-10 — relay IDR thrift: suppress settle-IDRs and space deferred
     // applies on constrained sessions (each such IDR was a 1.2-1.5 s lump
@@ -7481,7 +7678,7 @@ async fn media_pump_ffmpeg_dc(
     // shadow adds no env read to the frame path (FR-70's rule). No kill
     // switch: it changes no decision, takes no await, and this FR exists to
     // delete switches, not add them.
-    let plan_knobs = crate::encode::plan::PlanKnobs::from_env();
+    let plan_knobs = crate::encode::plan::PlanKnobs::for_session(&media_paths);
     let mut plan_shadow = crate::encode::plan::Shadow::default();
     // rc.443 — consecutive-encode-error escalation (retry → rebuild →
     // clean pump exit); see `encode::EncodeErrorLadder`.
@@ -7552,124 +7749,318 @@ async fn media_pump_ffmpeg_dc(
         let task_session = session_id;
         let goodput_sink = governor.goodput_sink();
         let budget_bytes = delivery.pump_count(); // FR-148 D46
-        tokio::spawn(async move {
-            use std::sync::atomic::Ordering::Relaxed;
-            const SCTP_CHUNK_SIZE: usize = 16 * 1024;
-            // FR-17 — monotonic per-frame sequence for the framing prefix.
-            // Lives in the SEND TASK (its lane, one space over both video
-            // channels: FR-148 P4b-3) because that is what puts messages on
-            // the wire: a pump's counter would drift from the wire.
-            // Measured-rate v2 — time each frame's chunked serialisation
-            // and report it; the sink keeps only genuinely blocked sends
-            // (≥10 ms of SCTP flow control), so buffer headroom never
-            // biases the estimate. Stage-0's busy-period bracketing was
-            // structurally unsatisfiable here: per-frame drain (~24 ms)
-            // sits just under inter-arrival (~25 ms), so the queue dried
-            // between frames and no ≥300 ms period ever formed — field
-            // heartbeats read `goodput_samples: "(0, N)"` all session
-            // (see `encode::goodput`).
-            while let Some(first) = send_rx.recv().await {
-                let mut next = Some(first);
-                while let Some((epoch, enqueued_at, wire)) = next.take() {
-                    let total = wire.len();
-                    let mut unsent = budget_bytes.unsent(total); // FR-148 D46
-                    // rc.445 — a frame from a PREVIOUS encoder epoch is stale
-                    // motion the rebuild obsoleted; drop it so the fresh IDR
-                    // behind it ships immediately (still settles the ledger).
-                    let stale = epoch < send_epoch.load(Relaxed);
-                    // The lane fetches the DC fresh each frame — the handle the
-                    // pump's open-check uses. None means it closed under us (the
-                    // pump's open-guard re-requests a keyframe), or the lane
-                    // dropped it; it must still leave the in-flight ledger below.
-                    if !stale && let Some(out) = lane.route(&wire, enqueued_at).await {
-                        let ser_start = std::time::Instant::now();
-                        // FR-74 P1b — publish the head frame's enqueue instant
-                        // so the pump's gate can age it while it is on the wire.
-                        send_head_enqueued_us.store(
-                            enqueued_at
-                                .saturating_duration_since(head_wait_epoch)
-                                .as_micros() as u64
-                                + 1,
-                            Relaxed,
-                        );
-                        let mut off = 0usize;
-                        let mut ok = true;
-                        // Ceiling division, floored at one: a zero-length frame
-                        // still counts as one message so the receiver sees a
-                        // complete frame rather than an empty set it can never
-                        // satisfy.
-                        let chunk_count = total.div_ceil(SCTP_CHUNK_SIZE).max(1) as u16;
-                        let mut chunk_idx: u16 = 0;
-                        while off < total {
-                            let end = (off + SCTP_CHUNK_SIZE).min(total);
-                            // `wire.slice` is zero-copy (shares the Bytes
-                            // buffer); FR-17 framing costs one small copy per
-                            // message — 8 bytes on 16 KiB, 0.05 % — and only
-                            // when the controller negotiated it.
-                            let res = if chunk_framing {
-                                let framed = chunk_framed(
-                                    out.frame_seq,
-                                    chunk_idx,
-                                    chunk_count,
-                                    &wire.slice(off..end),
-                                );
-                                out.dc.send(&bytes::Bytes::from(framed)).await
-                            } else {
-                                out.dc.send(&wire.slice(off..end)).await
-                            };
-                            chunk_idx = chunk_idx.saturating_add(1);
-                            if let Err(e) = res {
-                                let n = send_errors.fetch_add(1, Relaxed) + 1;
-                                tracing::warn!(
-                                    session = %task_session, %e, send_errors = n,
-                                    "FFmpeg DC pump send task: DC send failed"
-                                );
-                                ok = false;
-                                break;
-                            }
-                            unsent.sent(end - off); // FR-148 D46
-                            off = end;
-                        }
-                        if lane.written(&out, ok) {
-                            frames_sent.fetch_add(1, Relaxed);
-                            bytes_written.fetch_add(total as u64, Relaxed);
-                            // Only a frame that reached the wire measures the
-                            // pipe; the sink discards sub-threshold (headroom)
-                            // sends itself.
-                            goodput_sink.record_frame(
-                                total as u64,
-                                ser_start.elapsed(),
-                                video_bytes_is_keyframe(&wire),
+        // FR-135 R7 — on `dc_sink` the send task is the sink's
+        // (`crate::media_sink`): the same lane and cells, the stamp at encode
+        // end, and no mutex the pump takes. The old path's task is untouched.
+        if dc_sink_on {
+            dc_sink = Some(crate::media_sink::DcSink::start(
+                &send_tx,
+                send_rx,
+                crate::media_sink::Parts {
+                    session_id: task_session,
+                    lane,
+                    stash: video_bytes_dc.clone(),
+                    chunk_framing,
+                    frames_sent,
+                    bytes_written,
+                    send_errors,
+                    inflight_bytes,
+                    send_epoch,
+                    send_wait,
+                    send_stall_us,
+                    send_head_enqueued_us,
+                    head_wait_epoch,
+                    opener_wait_us_max,
+                    opener_bytes,
+                    in_opener_grace,
+                    goodput: goodput_sink,
+                    budget_bytes,
+                },
+            ));
+        } else {
+            tokio::spawn(async move {
+                use std::sync::atomic::Ordering::Relaxed;
+                const SCTP_CHUNK_SIZE: usize = 16 * 1024;
+                // FR-17 — monotonic per-frame sequence for the framing prefix.
+                // Lives in the SEND TASK (its lane, one space over both video
+                // channels: FR-148 P4b-3) because that is what puts messages on
+                // the wire: a pump's counter would drift from the wire.
+                // Measured-rate v2 — time each frame's chunked serialisation
+                // and report it; the sink keeps only genuinely blocked sends
+                // (≥10 ms of SCTP flow control), so buffer headroom never
+                // biases the estimate. Stage-0's busy-period bracketing was
+                // structurally unsatisfiable here: per-frame drain (~24 ms)
+                // sits just under inter-arrival (~25 ms), so the queue dried
+                // between frames and no ≥300 ms period ever formed — field
+                // heartbeats read `goodput_samples: "(0, N)"` all session
+                // (see `encode::goodput`).
+                while let Some(first) = send_rx.recv().await {
+                    let mut next = Some(first);
+                    while let Some((epoch, enqueued_at, wire)) = next.take() {
+                        let total = wire.len();
+                        let mut unsent = budget_bytes.unsent(total); // FR-148 D46
+                        // rc.445 — a frame from a PREVIOUS encoder epoch is stale
+                        // motion the rebuild obsoleted; drop it so the fresh IDR
+                        // behind it ships immediately (still settles the ledger).
+                        let stale = epoch < send_epoch.load(Relaxed);
+                        // The lane fetches the DC fresh each frame — the handle the
+                        // pump's open-check uses. None means it closed under us (the
+                        // pump's open-guard re-requests a keyframe), or the lane
+                        // dropped it; it must still leave the in-flight ledger below.
+                        if !stale && let Some(out) = lane.route(&wire, enqueued_at).await {
+                            let ser_start = std::time::Instant::now();
+                            // FR-74 P1b — publish the head frame's enqueue instant
+                            // so the pump's gate can age it while it is on the wire.
+                            send_head_enqueued_us.store(
+                                enqueued_at
+                                    .saturating_duration_since(head_wait_epoch)
+                                    .as_micros() as u64
+                                    + 1,
+                                Relaxed,
                             );
-                            // P7 — queue-wait: enqueue→wire-complete. This is
-                            // the transport-added latency the viewer feels;
-                            // the pump's send wait keeps it (FR-148).
-                            let waited_us = send_wait.sent(enqueued_at, std::time::Instant::now());
-                            send_stall_us.fetch_max(waited_us, Relaxed);
-                            // FR-35 P3 — the opening burst as a probe.
-                            if in_opener_grace.load(Relaxed) {
-                                opener_wait_us_max.fetch_max(waited_us, Relaxed);
-                                opener_bytes.fetch_add(total as u64, Relaxed);
+                            let mut off = 0usize;
+                            let mut ok = true;
+                            // Ceiling division, floored at one: a zero-length frame
+                            // still counts as one message so the receiver sees a
+                            // complete frame rather than an empty set it can never
+                            // satisfy.
+                            let chunk_count = total.div_ceil(SCTP_CHUNK_SIZE).max(1) as u16;
+                            let mut chunk_idx: u16 = 0;
+                            while off < total {
+                                let end = (off + SCTP_CHUNK_SIZE).min(total);
+                                // `wire.slice` is zero-copy (shares the Bytes
+                                // buffer); FR-17 framing costs one small copy per
+                                // message — 8 bytes on 16 KiB, 0.05 % — and only
+                                // when the controller negotiated it.
+                                let res = if chunk_framing {
+                                    let framed = chunk_framed(
+                                        out.frame_seq,
+                                        chunk_idx,
+                                        chunk_count,
+                                        &wire.slice(off..end),
+                                    );
+                                    out.dc.send(&bytes::Bytes::from(framed)).await
+                                } else {
+                                    out.dc.send(&wire.slice(off..end)).await
+                                };
+                                chunk_idx = chunk_idx.saturating_add(1);
+                                if let Err(e) = res {
+                                    let n = send_errors.fetch_add(1, Relaxed) + 1;
+                                    tracing::warn!(
+                                        session = %task_session, %e, send_errors = n,
+                                        "FFmpeg DC pump send task: DC send failed"
+                                    );
+                                    ok = false;
+                                    break;
+                                }
+                                unsent.sent(end - off); // FR-148 D46
+                                off = end;
+                            }
+                            if lane.written(&out, ok) {
+                                frames_sent.fetch_add(1, Relaxed);
+                                bytes_written.fetch_add(total as u64, Relaxed);
+                                // Only a frame that reached the wire measures the
+                                // pipe; the sink discards sub-threshold (headroom)
+                                // sends itself.
+                                goodput_sink.record_frame(
+                                    total as u64,
+                                    ser_start.elapsed(),
+                                    video_bytes_is_keyframe(&wire),
+                                );
+                                // P7 — queue-wait: enqueue→wire-complete. This is
+                                // the transport-added latency the viewer feels;
+                                // the pump's send wait keeps it (FR-148).
+                                let waited_us =
+                                    send_wait.sent(enqueued_at, std::time::Instant::now());
+                                send_stall_us.fetch_max(waited_us, Relaxed);
+                                // FR-35 P3 — the opening burst as a probe.
+                                if in_opener_grace.load(Relaxed) {
+                                    opener_wait_us_max.fetch_max(waited_us, Relaxed);
+                                    opener_bytes.fetch_add(total as u64, Relaxed);
+                                }
                             }
                         }
+                        // FR-74 P1b — nothing is on the wire between frames.
+                        send_head_enqueued_us.store(0, Relaxed);
+                        // Byte-budget ledger: the frame left the queue (delivered
+                        // into SCTP, failed, or dropped on a closed DC). Increments
+                        // strictly precede the frame's entry into the channel, so
+                        // this can't underflow.
+                        inflight_bytes.fetch_sub(total, Relaxed);
+                        // `try_recv` takes exactly what `recv().await` would have
+                        // returned immediately. Disconnected falls out here too —
+                        // the outer `recv` then returns None and the task exits.
+                        next = send_rx.try_recv().ok();
                     }
-                    // FR-74 P1b — nothing is on the wire between frames.
-                    send_head_enqueued_us.store(0, Relaxed);
-                    // Byte-budget ledger: the frame left the queue (delivered
-                    // into SCTP, failed, or dropped on a closed DC). Increments
-                    // strictly precede the frame's entry into the channel, so
-                    // this can't underflow.
-                    inflight_bytes.fetch_sub(total, Relaxed);
-                    // `try_recv` takes exactly what `recv().await` would have
-                    // returned immediately. Disconnected falls out here too —
-                    // the outer `recv` then returns None and the task exits.
-                    next = send_rx.try_recv().ok();
                 }
-            }
-            tracing::debug!(session = %task_session, "FFmpeg DC pump send task exiting (channel closed)");
-        });
+                tracing::debug!(session = %task_session, "FFmpeg DC pump send task exiting (channel closed)");
+            });
+        }
     }
 
+    // FR-135 R8 (#5003, FR-167 D25) — `encode_stage`: the frame path moves onto
+    // a stage thread of its own (`encode::stage`) and the rate law onto the
+    // session shell (`encode_stage::run`), which this pump's task becomes. It
+    // starts from the state set up above, so both arms open a session alike.
+    // Off, the default, the loop below runs as it did. Its kill switch is
+    // `rc_media_legacy=encode_stage`; a session the stage cannot stand on keeps
+    // the loop below and says why, once. ⚠️ `bg_rebuild=0` and
+    // `bg_rebuild_constrained=0` refuse it: the stage never rebuilds inline.
+    if media_paths.is_new(crate::media_paths::MediaPath::EncodeStage) {
+        // Review M1: one call decides, says why at INFO and tells the plan
+        // (`encode_stage:<why>` in `refused`, out of `new`); a refused session's
+        // heartbeat has no `encode_stage`, and the loop below runs it. The two
+        // `take()`s run only when it stands, so both are `Some` there.
+        let bg_rebuild_both = bg_rebuild && bg_rebuild_constrained;
+        let stands = (stage.is_some(), bg_rebuild_both, dc_sink.is_some());
+        if !encode_stage::refused(session_id, codec_label, stands)
+            && let (Some(capture), Some(sink)) = (stage.take(), dc_sink.take())
+        {
+            // FR-167 D37 — the fresh park is this pump's loop's; the stage
+            // parks by `DcSink::state`, which it does not change.
+            if fresh_park_on {
+                info!(
+                    %session_id,
+                    codec_label,
+                    "FR-167 D37 — fresh_park does nothing on encode_stage: the stage keeps dc_sink's park"
+                );
+            }
+            let high_refresh = plan_knobs.high_refresh;
+            let capture_backend = capturer.backend();
+            let sink_facts = sink.facts().clone();
+            let source = capture.reader();
+            let controller = crate::encode::controller::SessionController::new(
+                governor,
+                plan_knobs,
+                constrained,
+                relay_idr_thrift,
+                send_stall_threshold,
+            );
+            let cell = Arc::new(crate::encode::plan::PlanCell::new(
+                crate::encode::plan::Plan::placeholder(),
+            ));
+            let (events, events_rx) = mpsc::channel(crate::encode::stage::EVENT_DEPTH);
+            let pipeline = Arc::new(pipeline);
+            let (followers, fan_out) = crate::media_share::FanOutSink::start(Arc::clone(&pipeline));
+            let fan_out = encode_stage::FanOutTask(tokio::spawn(fan_out));
+            let opener = crate::encode::stage_ffmpeg::FfmpegOpener::new(
+                encode_stage_ffmpeg::open_fn(session_id, codec),
+                high_refresh,
+            );
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut st = encode_stage::ShellState::new(encode_stage::ShellParts {
+                session_id,
+                codec_label,
+                controller,
+                cell: Arc::clone(&cell),
+                pc,
+                control_dc: control_dc.clone(),
+                keyframe_requested,
+                target_resolution,
+                priority,
+                viewer_report,
+                lock_state_rx,
+                capture_native_dims: capture_native_dims.clone(),
+                pipeline: Arc::clone(&pipeline),
+                delivery,
+                lanes,
+                capturer,
+                capture,
+                media_window,
+                constrained,
+                target_fps,
+                base_fps,
+                flip_tracker,
+                rate_profile_rebuild,
+                shared_split: crate::encode::shared_rate_split_enabled(),
+                slow_link_cap: slow_link_profile.map(|p| p.max_long_edge),
+                frames_sent,
+                bytes_written,
+                inflight: inflight_bytes.clone(),
+                send_stall_us,
+                in_opener_grace,
+                pump_started,
+                stop: Arc::clone(&stop),
+                cell_444,
+            });
+            let hooks = encode_stage_ffmpeg::FfmpegHooks {
+                codec,
+                session_id,
+                codec_label,
+                fps_state,
+                fps_cache,
+                fps_deny,
+                viewer_hz_cap,
+                fps_decided_on,
+                fps_decided_at,
+                fps_told,
+                high_rate_pin,
+                idle_refine,
+                settle_kf,
+                relay_idr_thrift,
+                rate_seed,
+                pair_memory,
+                probe,
+                seed_age,
+                rate_hi_bps,
+                opener_bytes,
+                opener_wait_us_max,
+                stats_now,
+                send_errors,
+                sink_facts,
+                pace_capture,
+                counts: Default::default(),
+            };
+            st.prime(&hooks);
+            let spawned = crate::encode::stage::EncodeStage::spawn(crate::encode::stage::Parts {
+                session: session_id.to_hex()[18..].to_string(),
+                cell,
+                events,
+                opener,
+                sink: crate::encode::stage::DcSinkPort {
+                    sink,
+                    inflight: inflight_bytes,
+                },
+                source,
+                followers,
+                stop,
+                native_dims: capture_native_dims,
+                encoded_dims,
+                send_epoch,
+                kf_gate,
+                stall_watch: (
+                    crate::encode::pump_stall_watch_enabled(),
+                    Duration::from_millis(crate::encode::pump_stall_warn_ms()),
+                ),
+                capture_backend,
+            });
+            if spawned.is_none() {
+                tracing::error!(%session_id, codec_label, "FR-135 R8: the encode stage's thread did not start — ending the session's media");
+                crate::media_plan::encoder_fault(
+                    session_id,
+                    "the encode stage's thread did not start",
+                );
+                return;
+            }
+            let why = encode_stage::run(st, hooks, events_rx).await;
+            drop(fan_out);
+            encode_stage::after_exit(&why, session_id, &control_dc, &pipeline, &rc_sessions).await;
+            return;
+        }
+    }
+    // FR-167 D37 — on this loop only (the stage keeps `dc_sink`'s wakes): the
+    // sink also wakes the pass at each send's end, which the fresh park below
+    // waits for. Armed before the loop's first frame.
+    if fresh_park_on && let Some(sink) = dc_sink.as_ref() {
+        sink.wake_at_send_end();
+        info!(
+            %session_id,
+            codec_label,
+            "FR-167 D37 — fresh_park: on a relayed path the pump takes its next frame \
+             only once the wire is empty (none queued, none on the wire)"
+        );
+    }
+    capturer = capture::stage::at_own_loop(capturer, "FFmpeg DC", session_id);
     loop {
         // FR-65 P0 — close the PREVIOUS pass and open this one. At the top
         // rather than the tail, so every `continue` path in this loop counts.
@@ -7710,6 +8101,7 @@ async fn media_pump_ffmpeg_dc(
                 swap_ms = pass.swap_us as f64 / 1000.0,
                 gate_ms = pass.gate_us as f64 / 1000.0,
                 dc_lock_ms = pass.dc_lock_us as f64 / 1000.0,
+                sink_ms = pass.sink_us as f64 / 1000.0,
                 enc_cmd_ms = pass.enc_cmd_us as f64 / 1000.0,
                 close_ms = pass.close_us as f64 / 1000.0,
                 recapture_ms = pass.recapture_us as f64 / 1000.0,
@@ -7959,12 +8351,12 @@ async fn media_pump_ffmpeg_dc(
             delivery.on_pair_check(&pc, &mut governor).await; // FR-148 D46, P3-1
             lanes.read(&pc).await; // FR-148 P4b-3: the class, under every override
             if !crate::encode::transport_is_constrained() {
-                // FR-65 — a stats read, not a free predicate: it walks the
-                // stats graph under locks the ICE agent and SCTP association
-                // also take, so it is slowest exactly when the session is
-                // busiest. Timed so it stops hiding in `other_ms`.
+                // FR-65 — not a free predicate: it takes the ICE gatherer's lock,
+                // and for a remote on the mesh it asks the LocalAPI, 400 ms at
+                // most. Timed so it stops hiding in `other_ms`.
                 let stats_start = watch.start();
-                let relay_now = current_pair_is_relay(&pc, session_id, constrained).await;
+                let relay_now =
+                    current_pair_is_relay(&pc, session_id, constrained, &viewer_report).await;
                 PassWatch::stop(stats_start, &mut stats_us);
                 if let Some(relay) = relay_now {
                     if relay != constrained {
@@ -8010,13 +8402,27 @@ async fn media_pump_ffmpeg_dc(
                                 // goes first: a paced open waits for a seat, and it
                                 // would wait on the one held here. Inside the
                                 // timer, where the assignment below dropped it.
+                                let mut old = Some(capturer);
                                 if pace_capture {
-                                    drop(capturer);
+                                    drop(old.take());
                                 }
+                                // FR-167 D32 (#5025) — the new capture's claims
+                                // are read anew, so the hold is too.
+                                pace_capture =
+                                    capture::pace::dc_reopen(pace_capture, &media_paths, true);
+                                if pace_capture {
+                                    drop(old.take());
+                                }
+                                empty_guard.arm(pace_capture);
                                 capturer = capture::open_async(
                                     target_fps,
                                     downscale,
-                                    capture::pace::dc_open(pace_capture, &media_paths, session_id),
+                                    capture::pace::dc_open(
+                                        pace_capture,
+                                        false,
+                                        &media_paths,
+                                        session_id,
+                                    ),
                                     shared_media_waiting_hook(
                                         session_id,
                                         control_dc.clone(),
@@ -8024,6 +8430,7 @@ async fn media_pump_ffmpeg_dc(
                                     ),
                                 )
                                 .await;
+                                drop(old);
                             }
                             PassWatch::stop(t, &mut recapture_us);
                             let t = watch.start();
@@ -8200,6 +8607,22 @@ async fn media_pump_ffmpeg_dc(
                 "FFmpeg DC pump: send task gone (channel closed) — exiting pump"
             );
             return;
+        }
+        // FR-135 R7 — the park (FR-167 D26): on `dc_sink` no frame is taken
+        // while the sink has one queued. It waits here, before the plan and the
+        // gate read their facts, what the old path waits at the mutex after
+        // encode, and it is timed as the pass's `sink` phase, which is work.
+        let mut park = Duration::ZERO;
+        if let Some(sink) = dc_sink.as_ref() {
+            let t = watch.start();
+            let from = std::time::Instant::now();
+            let state = sink.ready().await;
+            PassWatch::stop(t, &mut sink_us);
+            park = from.elapsed();
+            if state == crate::media_sink::SinkState::Closed {
+                tracing::warn!(%session_id, codec_label, "FFmpeg DC pump: the sink's task gone — exiting pump");
+                return;
+            }
         }
         // 2026-08-26 — the byte budget now bounds BOTH paths; direct
         // re-derives 150 ms of the AIMD's live applied target each
@@ -8453,6 +8876,26 @@ async fn media_pump_ffmpeg_dc(
         // Not congested: the gate cost only its own predicate, but record it so
         // the accounting is complete on every pass, not only on the skips.
         PassWatch::stop(gate_start, &mut gate_us);
+        // FR-167 D37 — the fresh park (`fresh_park`), on a relayed path only:
+        // the gate open, on the same facts `dc_sink`'s gate reads, the pass
+        // also waits out the frame on the wire, so the frame it takes next is
+        // never one that waits encoded behind a slow send. Nothing is dropped
+        // and no key frame asked. Timed as the park is: the `sink` phase, pass
+        // work (D26), and `sink_wait_ms` holds it.
+        if fresh_park_on
+            && constrained
+            && let Some(sink) = dc_sink.as_ref()
+        {
+            let t = watch.start();
+            let from = std::time::Instant::now();
+            let state = sink.wire_empty().await;
+            PassWatch::stop(t, &mut sink_us);
+            park += from.elapsed();
+            if state == crate::media_sink::SinkState::Closed {
+                tracing::warn!(%session_id, codec_label, "FFmpeg DC pump: the sink's task gone — exiting pump");
+                return;
+            }
+        }
         delivery.on_frame(&pc, &mut governor, encoder.as_ref()); // FR-148 D46, P4b-4
 
         // P5 (FR-1) — cadence pacing: when the HW encoder can't hold
@@ -8473,28 +8916,22 @@ async fn media_pump_ffmpeg_dc(
         if let Some(s) = stage.as_ref() {
             s.pace(governor.paced_fps());
         }
-        if let Some(paced) = governor.paced_fps() {
-            let interval = Duration::from_micros(1_000_000 / paced.max(1) as u64);
-            let now = std::time::Instant::now();
-            if let Some(due) = pace_due
-                && due > now
-            {
-                // FR-65 — at a paced 2 fps this is ~500 ms of a single pass.
-                // Timed AND excluded from `work_us` (see `encode::stall`): it
-                // is the loop idling on purpose, exactly like a capture wait,
-                // and counting it as work would re-create the warning storm the
-                // capture rule removed.
-                let pace_start = watch.start();
-                tokio::time::sleep(due - now).await;
-                PassWatch::stop(pace_start, &mut pace_us);
-            }
-            pace_due = Some(std::time::Instant::now() + interval);
-        } else {
-            pace_due = None;
+        let paced = governor.paced_fps();
+        let now = std::time::Instant::now();
+        if let Some(due) = pace_grid.ahead(paced, now) {
+            // FR-65 — at a paced 2 fps this is ~500 ms of a single pass.
+            // Timed AND excluded from `work_us` (see `encode::stall`): it
+            // is the loop idling on purpose, exactly like a capture wait,
+            // and counting it as work would re-create the warning storm the
+            // capture rule removed.
+            let pace_start = watch.start();
+            tokio::time::sleep(due - now).await;
+            PassWatch::stop(pace_start, &mut pace_us);
         }
+        pace_grid.took(paced, std::time::Instant::now());
         // FR-135 R4b — the stage asks just before this pump's next take.
         if let Some(s) = stage.as_ref() {
-            s.due(pace_due);
+            s.due(pace_grid.due());
         }
 
         // Capture one frame; on transient failure, reuse the last
@@ -8546,6 +8983,7 @@ async fn media_pump_ffmpeg_dc(
                 // instant, on the stage's count (§6.2: damage is judged on the
                 // stage), so a slow encode reads the motion a fast one does.
                 if let Some(took) = stage.as_ref().and_then(|s| s.took()) {
+                    unencoded(&mut media_window, Unencoded::Replaced, took.replaced);
                     (frame_captured_at, area_judged, frame_significant) =
                         took.judge(&mut idle_refine, |flip, area_pm| {
                             info!(
@@ -8796,17 +9234,27 @@ async fn media_pump_ffmpeg_dc(
                 // waits for a seat, and it would be waiting on the one this
                 // pump holds. Inside the timer, where the assignment below
                 // dropped it.
+                let mut old = Some(capturer);
                 if pace_capture {
-                    drop(capturer);
+                    drop(old.take());
                 }
                 tokio::time::sleep(reopen_backoff.delay()).await;
+                // FR-167 D32 (#5025) — the new capture's claims are read anew,
+                // so the hold is too, right before its open; a capture that
+                // waits now lets go of the old one first as well.
+                pace_capture = capture::pace::dc_reopen(pace_capture, &media_paths, true);
+                if pace_capture {
+                    drop(old.take());
+                }
+                empty_guard.arm(pace_capture);
                 capturer = capture::open_async(
                     target_fps,
                     downscale,
-                    capture::pace::dc_open(pace_capture, &media_paths, session_id),
+                    capture::pace::dc_open(pace_capture, false, &media_paths, session_id),
                     shared_media_waiting_hook(session_id, control_dc.clone(), &pipeline),
                 )
                 .await;
+                drop(old);
                 PassWatch::stop(t, &mut recapture_us);
                 // FR-119 P2b-2 — an open applies its own gate; a granted rate
                 // above the session's base runs the granted one.
@@ -9187,9 +9635,7 @@ async fn media_pump_ffmpeg_dc(
         );
         let Some(frame_target) = step.target() else {
             // FR-119 P2b-2 — the pump's own drop, not the host's.
-            if let Some(state) = fps_state.as_mut() {
-                state.pause();
-            }
+            dropped(&mut fps_state, &mut media_window, Unencoded::Stale);
             continue;
         };
         // P7 — snapshot the native dims before the downscale shadows `frame`;
@@ -9344,7 +9790,7 @@ async fn media_pump_ffmpeg_dc(
             let trail = open_trail.clone();
             let __opened = match tokio::task::spawn_blocking(move || {
                 let _recording = trail.recording();
-                crate::encode::ffmpeg::gpu_hint::opening_on(gpu_device, || {
+                crate::encode::ffmpeg::opening(gpu_device, plan_knobs.high_refresh, || {
                     codec.open(
                         w,
                         h,
@@ -9689,20 +10135,17 @@ async fn media_pump_ffmpeg_dc(
         // FR-119 P2b-2 — a frame dropped for the link or the viewer ends the
         // trial's stretch (`TrialMeter::pause`).
         if governor.draining(std::time::Instant::now()) {
-            if let Some(state) = fps_state.as_mut() {
-                state.pause();
-            }
+            dropped(&mut fps_state, &mut media_window, Unencoded::Drain);
             tokio::time::sleep(Duration::from_millis(10)).await;
             continue;
         }
         if governor.should_skip_frame(force_keyframe_this_iter, encoder.as_ref()) {
-            if let Some(state) = fps_state.as_mut() {
-                state.pause();
-            }
+            dropped(&mut fps_state, &mut media_window, Unencoded::Viewer);
             continue;
         }
 
         let Some(enc) = encoder.as_mut() else {
+            unencoded(&mut media_window, Unencoded::NoEncoder, 1);
             continue;
         };
 
@@ -9983,7 +10426,7 @@ async fn media_pump_ffmpeg_dc(
                 // rejecting a forced IDR). `encoder` can't be dropped here
                 // (`enc` borrow is live past this match) — defer to the
                 // loop top.
-                match err_ladder.on_error() {
+                match err_ladder.on_error(&e) {
                     crate::encode::EncodeErrorAction::Retry => {
                         tracing::warn!(%session_id, codec_label, %e, "FFmpeg DC pump: encode error");
                     }
@@ -10005,6 +10448,7 @@ async fn media_pump_ffmpeg_dc(
                         return;
                     }
                 }
+                unencoded(&mut media_window, Unencoded::EncodeError, 1);
                 continue;
             }
         };
@@ -10147,33 +10591,49 @@ async fn media_pump_ffmpeg_dc(
         // FR-65 — `dc_lock`: the send task holds this mutex for a frame's
         // whole chunked send (its lane's `Routed` keeps the guard alive
         // through the body), so this waits out the previous frame's send.
-        let t = watch.start();
-        let dc_lock_from = std::time::Instant::now();
-        let dc_arc = video_bytes_dc.lock().await.clone();
-        PassWatch::stop(t, &mut dc_lock_us);
-        if let Some(w) = media_window.as_mut() {
-            w.on_dc_lock(dc_lock_from.elapsed());
-        }
-        let Some(dc) = dc_arc else {
-            // rc.97 — DC not open yet (offer/answer/ICE/SCTP still setting
-            // up). Force a keyframe so that whenever the DC *does* open, the
-            // FIRST frame the browser receives is an IDR. Without this the
-            // encoder proceeds along its GOP and the first delivered frame is
-            // a delta → the browser's WebCodecs decoder rejects it with "A key
-            // frame is required after configure() or flush()" → black screen
-            // (field: DEVBOX HEVC). media_pump_vp9_444_dc already
-            // does this; the FFmpeg pump didn't, so it only rendered when the
-            // DC happened to open at a GOP boundary (timing luck). Covers both
-            // HEVC and vp9_qsv DC paths.
-            keyframe_requested.store(true, std::sync::atomic::Ordering::SeqCst);
-            dc_unopen_drops += 1;
-            continue;
-        };
-        // Handle exists but the channel hasn't reached Open yet — same guard.
-        if dc.ready_state() != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open {
-            keyframe_requested.store(true, std::sync::atomic::Ordering::SeqCst);
-            dc_unopen_drops += 1;
-            continue;
+        // FR-135 R7 — on `dc_sink` the encode stage takes no lock: the sink's
+        // task publishes the stash's state for rc.97's guard, and this frame's
+        // wait was the pass's park.
+        if let Some(sink) = dc_sink.as_ref() {
+            if let Some(w) = media_window.as_mut() {
+                w.on_sink_wait(park);
+            }
+            if sink.state() == crate::media_sink::SinkState::NotOpen {
+                keyframe_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+                dc_unopen_drops += 1;
+                continue;
+            }
+        } else {
+            let t = watch.start();
+            let dc_lock_from = std::time::Instant::now();
+            let dc_arc = video_bytes_dc.lock().await.clone();
+            PassWatch::stop(t, &mut dc_lock_us);
+            if let Some(w) = media_window.as_mut() {
+                w.on_dc_lock(dc_lock_from.elapsed());
+            }
+            let Some(dc) = dc_arc else {
+                // rc.97 — DC not open yet (offer/answer/ICE/SCTP still setting
+                // up). Force a keyframe so that whenever the DC *does* open, the
+                // FIRST frame the browser receives is an IDR. Without this the
+                // encoder proceeds along its GOP and the first delivered frame is
+                // a delta → the browser's WebCodecs decoder rejects it with "A key
+                // frame is required after configure() or flush()" → black screen
+                // (field: DEVBOX HEVC). media_pump_vp9_444_dc already
+                // does this; the FFmpeg pump didn't, so it only rendered when the
+                // DC happened to open at a GOP boundary (timing luck). Covers both
+                // HEVC and vp9_qsv DC paths.
+                keyframe_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+                dc_unopen_drops += 1;
+                continue;
+            };
+            // Handle exists but the channel hasn't reached Open yet — same guard.
+            if dc.ready_state()
+                != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
+            {
+                keyframe_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+                dc_unopen_drops += 1;
+                continue;
+            }
         }
 
         // rc.106 — backpressure moved to the bounded send channel (the
@@ -10352,7 +10812,11 @@ async fn media_pump_ffmpeg_dc(
             // FR-17 - read the LIVE channel, not a cached flag: the
             // handle can be replaced mid-session, and a stale copy
             // would mislabel exactly the window someone is measuring.
-            let video_dc_ordered = video_bytes_dc.lock().await.as_ref().map(|d| d.ordered());
+            // FR-135 R7 — on `dc_sink`, as the sink's task last read it: no lock.
+            let video_dc_ordered = match dc_sink.as_ref() {
+                Some(sink) => sink.facts().ordered(),
+                None => video_bytes_dc.lock().await.as_ref().map(|d| d.ordered()),
+            };
             // rc.186 — step the encode-pressure controller off this window's
             // avg encode time; the new factor applies to the ceiling from the
             // next frame on (throttles a saturating encoder, restores when it
@@ -10428,11 +10892,12 @@ async fn media_pump_ffmpeg_dc(
                     rate_stats.input.reason,
                 );
             }
-            // FR-135 R4b (§6.9) — the stage's capture rungs, into the window.
+            // FR-135 R4b (§6.9) — the stage's rungs and (#5036) reopens' drains.
             if let Some(s) = stage.as_ref()
                 && let Some(w) = media_window.as_mut()
             {
                 w.on_capture_rungs(s.take_rungs());
+                w.on_unencoded(Unencoded::Reopened, s.take_drained());
             }
             // FR-135 R4b — a reopen landed on the stage: `rc:video-info` again,
             // with the new capture's arm (#3918).
@@ -10667,6 +11132,7 @@ async fn media_pump_ffmpeg_dc(
                 kf_asks_gapped = ?kf_asks.map(|(_, gapped)| gapped),
                 idr_causes = ?media.as_ref().map(|m| m.idr_causes),
                 dc_lock_ms = ?media.as_ref().map(|m| m.dc_lock.counts()),
+                sink_wait_ms = ?media.as_ref().map(|m| m.sink_wait.counts()),
                 maxrate_bps = ?media.as_ref().map(|_| enc.current_maxrate_bps()),
                 // FR-135 R0, the viewer's half (N9-N12, N16): its decode
                 // worker's 1 s windows since the last line, `viewer_windows` of
@@ -10686,6 +11152,9 @@ async fn media_pump_ffmpeg_dc(
                 // FR-148 P4b-6 6f: the frames the chain rule withheld, cumulative as
                 // `frames_dropped_backpressure` is; `capture_wait` and `capture_stage` stay last.
                 chain_withheld = kf_gate.chain_withheld(),
+                // FR-167 #5036, appended: `media_window::Unencoded`'s slots; per captured.
+                frames_unencoded = ?media.as_ref().map(|m| m.frames_unencoded),
+                avg_capture_per_captured_ms = crate::media_window::avg_ms(capture_us, frames_captured.saturating_sub(heartbeat_captured_base)),
                 // FR-135 R4a (#3275), appended: whether this session waits in
                 // the capture (`capture_wait`) or sleeps here on an empty. With
                 // it, `frames_captured` + `frames_empty` is the asks a read
@@ -10718,6 +11187,7 @@ async fn media_pump_ffmpeg_dc(
             // `encode::stall`, "A window reset inside a pass").
             let before = watch.enabled().then_some(phase_accum!());
             heartbeat_frames_base = frames_encoded;
+            heartbeat_captured_base = frames_captured;
             capture_us = 0;
             scale_us = 0;
             scale_ops = 0;
@@ -10909,9 +11379,9 @@ fn ffmpeg_target_fps(constrained: bool) -> u32 {
 /// lock, UAC, etc.). On those transitions the user-context worker is
 /// still attached to `winsta0\Default` and SendInput would silently
 /// dispatch to the wrong desktop — events appear to be delivered from
-/// the WS side but achieve nothing on the host. Dropping them at this
-/// layer keeps the audit trail honest and avoids polluting `enigo`
-/// internal state.
+/// the WS side but achieve nothing on the host. Dropping them here keeps
+/// the audit trail honest. #3316 — a release alone goes on: the arbiter
+/// owes it until the hold is over.
 ///
 /// Unparseable payloads are dropped with a debug log — we don't want a
 /// flood of warnings if the controller sends an unknown event type.
@@ -10919,10 +11389,11 @@ fn attach_input_handler(
     dc: Arc<RTCDataChannel>,
     lock_state_rx: tokio::sync::watch::Receiver<lock_state::Observed>,
     // P6 — events route through the process-global InputArbiter keyed by
-    // session (single fenced injection worker replaces the pre-P6
-    // injector-per-session).
+    // session (one fenced injection worker).
     session_id: bson::oid::ObjectId,
 ) {
+    let (arbiter, keys) = (crate::input::arbiter::global(), input::is_keys_channel(&dc));
+    let session_input = Arc::new(arbiter.session_input(session_id, lock_state_rx, keys));
     // rc.57 — reset the per-process `to_pixels` diagnostic counter so
     // the FIRST 50 input events of THIS session land at INFO level
     // again. Without the reset, the static counter is exhausted after
@@ -10931,12 +11402,6 @@ fn attach_input_handler(
     // auto-downscale path, where the misposition reproduces but the
     // earlier rc.55 field log had no INFO dispatch lines to inspect).
     input::reset_input_diag_counter();
-    // Counter for batched suppression logging. Without this, a busy
-    // session with the host locked would spam one debug line per
-    // mouse-move (~60 Hz when the operator is jiggling). Log every
-    // 60th drop so the field gets a steady "yes, the suppression is
-    // working" signal without filling the log file.
-    let suppressed_count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     // rc.26 — gate the Locked-state suppression on worker role.
     // SystemContext (LocalSystem) can drive Winlogon via `SendInput`
     // because it holds SE_TCB; suppressing input in that case blocks
@@ -10952,14 +11417,13 @@ fn attach_input_handler(
     // kill — paths where the viewer's blur-release can't run), release
     // exactly what THIS session still holds (keys AND mouse buttons — the
     // arbiter tracks them), superseding the old blanket 0xe0..=0xe7 sweep.
+    let closing = session_input.clone();
     dc.on_close(Box::new(move || {
-        Box::pin(async move {
-            crate::input::arbiter::global().release_held(session_id);
-        })
+        let closing = closing.clone();
+        Box::pin(async move { closing.closed() })
     }));
     dc.on_message(Box::new(move |msg| {
-        let lock_state_rx = lock_state_rx.clone();
-        let suppressed_count = suppressed_count.clone();
+        let session_input = session_input.clone();
         Box::pin(async move {
             let Ok(text) = std::str::from_utf8(&msg.data) else {
                 debug!("input: non-utf8 payload dropped");
@@ -10971,7 +11435,7 @@ fn attach_input_handler(
             if crate::capture::synthetic_backend::probe::accept_json(text) {
                 return;
             }
-            let parsed: input::InputMsg = match serde_json::from_str(text) {
+            let parsed: input::Frame = match serde_json::from_str(text) {
                 Ok(v) => v,
                 Err(e) => {
                     debug!(e = ?e.to_string(), "input: parse failed");
@@ -10981,11 +11445,13 @@ fn attach_input_handler(
             // FR-101 P4b-2 — the controller is here, whether or not what it
             // sent is injected (the lock below may suppress it).
             crate::session_telemetry::counters(session_id).note_input_seen();
-            // M3 Z-path: drop input early when the host is locked.
-            // The browser's auto-reconnect ladder will keep the peer
-            // alive across short lock screens; the operator just
-            // can't drive the lock UI itself (that's the A1-path
-            // future work).
+            // P6 — hand the event to the arbiter (serialized injection,
+            // cross-session modifier fencing, floor control, ghosting).
+            //
+            // M3 Z-path: it is dropped there while the host is locked,
+            // a release excepted (#3316). The browser's auto-reconnect
+            // ladder will keep the peer alive across short lock
+            // screens; the operator just can't drive the lock UI itself.
             //
             // rc.26 — A1-path: under SystemContext, allow input
             // through. The injector thread runs as LocalSystem with
@@ -10994,38 +11460,10 @@ fn attach_input_handler(
             // remotely" path documented in
             // `docs/remote-control.md (§19 appendix)`
             // Change C ("refine the suppression policy under
-            // SystemContext"). FR-164 D1 — `holds`: a User worker's
-            // question (the console locked, or input not on its
-            // desktop), never true under SystemContext.
-            let seen = *lock_state_rx.borrow();
-            if seen.holds() {
-                let n = suppressed_count
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    .wrapping_add(1);
-                // rc.25 — promote the FIRST suppressed event of a
-                // run to INFO so the field gets a clear signal in
-                // the default log level, then drop back to DEBUG
-                // every 60th. Pre-rc.25 this was DEBUG-only, which
-                // was invisible at the default INFO level and made
-                // "input suppressed when admin pwsh hovered"
-                // reports hard to confirm from the log.
-                if n == 1 {
-                    info!(
-                        source = %seen.hold_source(),
-                        "input: lock_state=Locked — suppressing input (first event); see `lock_state: transition observed` for the observed desktop name"
-                    );
-                } else if n.is_multiple_of(60) {
-                    debug!(
-                        suppressed_total = n,
-                        "input: host locked — suppressing input events"
-                    );
-                }
-                return;
+            // SystemContext").
+            if session_input.takes(parsed) {
+                crate::session_telemetry::counters(session_id).note_input();
             }
-            // P6 — hand the event to the arbiter (serialized injection,
-            // cross-session modifier fencing, floor control, ghosting).
-            crate::session_telemetry::counters(session_id).note_input();
-            crate::input::arbiter::global().event(session_id, parsed);
         })
     }));
 }
@@ -11312,6 +11750,9 @@ fn attach_control_handler(
                 debug!(%session_id, "control: message missing 't' tag, dropped");
                 return;
             };
+            if crate::session_given::reaches_the_computer(t) {
+                crate::session_given::note(session_id, t); // #5345 — ahead of it.
+            }
             match t {
                 "rc:quality" => {
                     let Some(q_str) = val.get("quality").and_then(|v| v.as_str()) else {
@@ -11650,10 +12091,12 @@ fn attach_control_handler(
                     // under `off`). A change of the session's carrier writes the
                     // reconciled line; then one `rc:session.stats` (FR-102 P9d's
                     // road), and `rc:carrier` back on this channel.
-                    if carrier.note(
-                        session_id,
-                        crate::media_deadline::ViewerRelay::of_decodestat(&val),
-                    ) {
+                    //
+                    // #5290 — and the pumps' own copy, for the 5 s look at their
+                    // transport: there a report that names no relay is a word too.
+                    let own_relay = crate::media_deadline::ViewerRelay::of_decodestat(&val);
+                    viewer_report.leg.note(own_relay);
+                    if carrier.note(session_id, own_relay) {
                         let _ = stats_now.try_send(session_id);
                         if let Some(dc) = dc_for_reply.upgrade() {
                             send_carrier(&carrier, &dc).await;
@@ -13876,9 +14319,9 @@ async fn handle_files_control(
             // cancel_incoming clears upload state + removes the
             // .roomler-partial/<id>/ staging dir + registry entry so
             // the partial doesn't sit until the 24h orphan sweep.
-            // The viewer sends files:cancel to stop a download; for an
-            // upload only when its resume loop gives up, which since
-            // rc.23's endless retry it never does.
+            // The viewer sends files:cancel for the person's Cancel on a
+            // download, and since #3738 on an upload whose files:begin
+            // went out.
             let out_cancelled = handler.cancel_outgoing(&id).await;
             // #4082 (D1-A) — an upload whose end is placing it is left to
             // that end: it is not stopped, and its staging is not removed
@@ -14986,6 +15429,9 @@ async fn audio_pump(
         };
 
         for packet in packets {
+            if packets_sent == 0 {
+                crate::session_given::note(session_id, "sound"); // #5345 — ahead of the first.
+            }
             let len = packet.len() as u64;
             let sample = Sample {
                 data: Bytes::from(packet),
@@ -15597,6 +16043,16 @@ mod codec_cap_tests {
         assert_eq!(f, "display_wake");
         assert!(hint.contains("display is off"), "{hint}");
         assert!(hint.contains("wakes it"), "{hint}");
+        assert!(!hint.contains("nothing but"), "{hint}");
+        // #3696 — a system install's automatic capture, before its first
+        // picture: the same `for`, what becomes of a click or a key, and until
+        // when.
+        let (f, hint, _) = read(WaitFor::GuardDark);
+        assert_eq!(f, "display_wake");
+        assert!(hint.contains("display is off"), "{hint}");
+        assert!(hint.contains("wakes it"), "{hint}");
+        assert!(hint.contains("does nothing but wake"), "{hint}");
+        assert!(hint.contains("and for a moment after it"), "{hint}");
         // FR-93 P5f — this user's session in the background.
         let (f, hint, _) = read(WaitFor::SessionAway);
         assert_eq!(f, "session_away");
@@ -15922,6 +16378,43 @@ mod codec_cap_tests {
     }
 }
 
+// FR-135 R8 — the session shell a session on `encode_stage` runs: the
+// controller's task, generic over the codec (`encode_stage::ShellHooks`).
+// Built with a media pump that runs on it (FFmpeg's, part 2's VP9); its
+// transport recheck reads helpers built only with them.
+#[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
+mod encode_stage;
+// FR-135 R8 part 2 (#5004) — the VP9-444 session on the encode stage: libvpx's
+// hooks for the shell, R4b's capture stage and R7's sink for this pump.
+#[cfg(feature = "vp9-444")]
+mod vp9_stage;
+// FR-135 R8 — the FFmpeg data-channel session's hooks into that shell.
+#[cfg(feature = "ffmpeg-encoder")]
+mod encode_stage_ffmpeg;
+// FR-167 D33 row 4 (R10b) — the DataChannel dispatcher with `cell_table` on,
+// at the pump's spawn: the binding's pump, its pre-open, the binding held.
+mod dc_on;
+// #2781 — a session no network path can carry ends by name.
+mod no_path;
+// #5220 — what the control channel is told once, with its opening held back.
+#[cfg(test)]
+mod control_open_tests;
+
+// #5099 — the pumps' two reads of the constrained flag, on a relay learnt as
+// peer-reflexive, through real peers.
+#[cfg(all(test, any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
+mod prflx_relay_tests;
+
+// #5081 — two sessions of one profile through the real VP9-444 dispatcher and
+// its pump, on a build with no screen to capture.
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "vp9-444",
+    not(feature = "scrap-capture")
+))]
+mod one_pump_tests;
+
 #[cfg(test)]
 mod tests {
     use super::quality::*;
@@ -16077,6 +16570,330 @@ mod tests {
         let gate = include_str!("encode/kf_policy.rs");
         for old in ["fn take_resync", "fn note_resync_needed", "resync_pending:"] {
             assert!(!gate.contains(old), "{old} is still in kf_policy");
+        }
+    }
+
+    /// The FFmpeg DataChannel pump's text, from its head to its closing brace.
+    /// The head is built with `concat!`, since the other pins on it count one
+    /// in this file.
+    fn ffmpeg_dc_pump(src: &str) -> &str {
+        let head = concat!("async fn ", "media_pump_ffmpeg_dc", "(");
+        assert_eq!(src.matches(head).count(), 1, "one {head:?} in peer.rs");
+        let pump = &src[src.find(head).unwrap()..];
+        &pump[..pump.find("\n}\n").unwrap()]
+    }
+
+    /// FR-167 #5036 — every way out of the FFmpeg pump's pass while it holds a
+    /// frame counts that frame, by its stage, on the heartbeat's
+    /// `frames_unencoded`, and so do the capture stage's take, for the frames
+    /// its slot replaced, and its reopens, for the frames they drained. R12's
+    /// RED at 120 captured 120 frames a second and encoded about 104: the
+    /// viewer-rate skip dropped the rest, and no heartbeat field named them.
+    /// Proved on the pump's text, as the chain rule's wiring is above (the
+    /// pump compiles only with `ffmpeg-encoder`), by [`uncounted_exits`]; the
+    /// cell after this one proves that it finds each form of an uncounted way
+    /// out. A new way out fails here until it is given a slot.
+    #[test]
+    fn every_exit_between_the_ffmpeg_pump_s_capture_and_its_encode_counts_its_frame() {
+        let src = include_str!("peer.rs").replace("\r\n", "\n");
+        let faults = uncounted_exits(ffmpeg_dc_pump(&src));
+        assert!(faults.is_empty(), "{}", faults.join("\n"));
+    }
+
+    /// FR-167 D37 — the fresh park's place in the FFmpeg pump, proved on its
+    /// text, as the chain rule's wiring is above (the pump compiles only with
+    /// `ffmpeg-encoder`). `dc_sink`'s park comes first and the gate with its
+    /// skip after it, as before. Then, with the gate open and only under
+    /// `fresh_park` on a relayed path, the wait for an empty wire, timed into
+    /// the `sink` phase and the window's park; then the capture; and the old
+    /// arm's one take of the mutex stays after the encode. The sink is armed
+    /// to wake at a send's end only on this loop, after the encode stage's
+    /// branch, so a session the stage runs keeps `dc_sink`'s wakes; and the
+    /// switch reads `fresh_park` beside `dc_sink`, never `dc_sink` alone.
+    #[test]
+    fn the_fresh_park_waits_after_the_gate_and_before_the_capture() {
+        let src = include_str!("peer.rs").replace("\r\n", "\n");
+        let pump = ffmpeg_dc_pump(&src);
+        let at = |needle: &str| {
+            assert_eq!(
+                pump.matches(needle).count(),
+                1,
+                "one `{needle}` in the pump"
+            );
+            pump.find(needle).unwrap()
+        };
+        let park = at("let state = sink.ready().await;");
+        let gate = at(
+            "if send_tx.capacity() == 0 || pipeline.followers_congested() || delivery.shuts() {",
+        );
+        let open = at("// Not congested: the gate cost only its own predicate");
+        let fresh = at("let state = sink.wire_empty().await;");
+        let capture = at("let next = capturer.next_frame().await;");
+        let mutex = at("let dc_arc = video_bytes_dc.lock().await.clone();");
+        assert!(
+            park < gate && gate < open && open < fresh && fresh < capture && capture < mutex,
+            "park {park}, gate {gate}, open {open}, fresh {fresh}, capture {capture}, mutex {mutex}"
+        );
+        let guard = &pump[open..fresh];
+        assert!(
+            guard.contains("if fresh_park_on\n            && constrained\n            && let Some(sink) = dc_sink.as_ref()\n"),
+            "the wait runs under fresh_park on a relayed path only: {guard}"
+        );
+        let wait = &pump[fresh..capture];
+        let wait = &wait[..wait.find("delivery.on_frame(").unwrap()];
+        for timed in [
+            "PassWatch::stop(t, &mut sink_us);",
+            "park += from.elapsed();",
+        ] {
+            assert!(wait.contains(timed), "{timed}: {wait}");
+        }
+        assert!(
+            pump.contains(
+                "let fresh_park_on = dc_sink_on && media_paths.is_new(crate::media_paths::MediaPath::FreshPark);"
+            ),
+            "fresh_park's own word, beside dc_sink"
+        );
+        let stage = at("if media_paths.is_new(crate::media_paths::MediaPath::EncodeStage) {");
+        let armed = at("sink.wake_at_send_end();");
+        let own_loop =
+            at("capturer = capture::stage::at_own_loop(capturer, \"FFmpeg DC\", session_id);");
+        assert!(
+            stage < armed && armed < own_loop,
+            "stage {stage}, armed {armed}, own loop {own_loop}"
+        );
+    }
+
+    /// #5039's review, m3 — the cell above fails on each regression it is
+    /// there for, the two forms its first version let past included: a
+    /// one-line let-else's `continue` and a labelled one, and a way out where
+    /// the pass already holds its frame, after `frames_captured += 1` or the
+    /// keepalive's count. A `continue` in a comment is none.
+    #[test]
+    fn the_exit_cell_fails_on_each_uncounted_way_out() {
+        let src = include_str!("peer.rs").replace("\r\n", "\n");
+        let pump = ffmpeg_dc_pump(&src);
+        let enc = "let Some(enc) = encoder.as_mut() else {";
+        let skip = "if governor.should_skip_frame(";
+        let mutated = |from: &str, to: &str| {
+            assert_eq!(pump.matches(from).count(), 1, "one `{from}` in the pump");
+            pump.replacen(from, to, 1)
+        };
+        let cases = [
+            (
+                "a one-line let-else",
+                mutated(
+                    enc,
+                    &format!("let Some(_f) = last_good_frame.as_ref() else {{ continue }};\n{enc}"),
+                ),
+            ),
+            (
+                "a labelled continue",
+                mutated(
+                    skip,
+                    &format!("if pump_closing {{\n continue 'pass;\n }}\n{skip}"),
+                ),
+            ),
+            (
+                "one after the capture's count",
+                mutated(
+                    "is_real_frame = true;",
+                    "is_real_frame = true;\nif arc.width == 0 {\n continue;\n }",
+                ),
+            ),
+            (
+                "one after the keepalive's",
+                mutated(
+                    "w.on_keepalive();",
+                    "w.on_keepalive();\n if f.width == 0 {\n continue;\n }",
+                ),
+            ),
+            (
+                "a stage's count gone",
+                mutated("unencoded(&mut media_window, Unencoded::NoEncoder, 1);", ""),
+            ),
+            (
+                "a count in a comment",
+                mutated(
+                    "dropped(&mut fps_state, &mut media_window, Unencoded::Viewer);",
+                    "// dropped(&mut fps_state, &mut media_window, Unencoded::Viewer);",
+                ),
+            ),
+            (
+                "another stage's count",
+                mutated("Unencoded::EncodeError, 1);", "Unencoded::NoEncoder, 1);"),
+            ),
+            (
+                "the take's count gone",
+                mutated(
+                    "unencoded(&mut media_window, Unencoded::Replaced, took.replaced);",
+                    "",
+                ),
+            ),
+            (
+                "the reopens' count gone",
+                mutated("w.on_unencoded(Unencoded::Reopened, s.take_drained());", ""),
+            ),
+        ];
+        for (what, pump) in &cases {
+            assert!(!uncounted_exits(pump).is_empty(), "{what} passes the cell");
+        }
+        let noted = mutated(skip, &format!("// a comment that says continue;\n{skip}"));
+        assert_eq!(
+            uncounted_exits(&noted),
+            Vec::<String>::new(),
+            "a comment's continue"
+        );
+    }
+
+    /// Each `continue` token in `code`, by line and byte: a one-line
+    /// let-else's and a labelled one too.
+    fn continues(code: &[String]) -> Vec<(usize, usize)> {
+        let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let mut found = Vec::new();
+        for (i, line) in code.iter().enumerate() {
+            let b = line.as_bytes();
+            for (at, token) in line.match_indices("continue") {
+                let end = at + token.len();
+                if (at == 0 || !word(b[at - 1])) && b.get(end).is_none_or(|&n| !word(n)) {
+                    found.push((i, at));
+                }
+            }
+        }
+        found
+    }
+
+    /// The FFmpeg pump's ways out that drop a frame uncounted, read on its
+    /// code, its comments left out (`lock_state::tests::code_lines`), by line:
+    /// - from `frames_captured += 1;` to the capture's `Ok(None) => {`, and
+    ///   from the keepalive's `w.on_keepalive();` to its `f.clone()`, the pass
+    ///   holds a frame and has no way out at all;
+    /// - from the end of the capture's match to `frames_encoded += 1;` it has
+    ///   one per stage, in the pass's order, each in its stage's arm, which
+    ///   counts the frame before it leaves;
+    /// - the stage's take counts what its slot replaced, and the heartbeat
+    ///   what the stage's reopens drained.
+    fn uncounted_exits(pump: &str) -> Vec<String> {
+        let text: Vec<&str> = pump.split('\n').collect();
+        let code = crate::lock_state::tests::code_lines(pump);
+        let line = |from: usize, needle: &str| {
+            (from..code.len())
+                .find(|&i| code[i].contains(needle))
+                .unwrap_or_else(|| panic!("`{needle}` is not in the FFmpeg pump's code"))
+        };
+        let mut faults = Vec::new();
+        let captured = line(0, "frames_captured += 1;");
+        let keepalive = line(0, "w.on_keepalive();");
+        for (from, to) in [
+            (captured, line(captured, "Ok(None) => {")),
+            (keepalive, line(keepalive, "f.clone()")),
+        ] {
+            for (i, _) in continues(&code[from..to]) {
+                let at = text[from + i].trim();
+                faults.push(format!("a way out while the pass holds its frame: `{at}`"));
+            }
+        }
+        // The rest of the pass holds the frame from the end of the capture's
+        // match, the comment that opens it read on the text.
+        let opens = "// rc.96 — apply the controller-chosen resolution";
+        let start = (0..text.len())
+            .find(|&i| text[i].contains(opens))
+            .unwrap_or_else(|| panic!("`{opens}` is not in the FFmpeg pump"));
+        let held = &code[start..line(start, "frames_encoded += 1;")];
+        // Each stage's arm, in the pass's order, and its count.
+        const EXITS: [(&str, &str); 5] = [
+            (
+                "let Some(frame_target) = step.target() else {",
+                "dropped(&mut fps_state, &mut media_window, Unencoded::Stale);",
+            ),
+            (
+                "if governor.draining(std::time::Instant::now()) {",
+                "dropped(&mut fps_state, &mut media_window, Unencoded::Drain);",
+            ),
+            (
+                "if governor.should_skip_frame(",
+                "dropped(&mut fps_state, &mut media_window, Unencoded::Viewer);",
+            ),
+            (
+                "let Some(enc) = encoder.as_mut() else {",
+                "unencoded(&mut media_window, Unencoded::NoEncoder, 1);",
+            ),
+            (
+                "match err_ladder.on_error(&e) {",
+                "unencoded(&mut media_window, Unencoded::EncodeError, 1);",
+            ),
+        ];
+        let exits = continues(held);
+        if exits.len() != EXITS.len() {
+            let ways: Vec<&str> = exits.iter().map(|&(i, _)| held[i].trim()).collect();
+            faults.push(format!(
+                "{} ways out where {} stages count: {ways:?}",
+                ways.len(),
+                EXITS.len()
+            ));
+            return faults;
+        }
+        let mut from = 0;
+        for ((arm, count), &(i, at)) in EXITS.iter().zip(&exits) {
+            // The code since the way out before, to this `continue`.
+            let mut since: Vec<&str> = held[from..i].iter().map(|l| l.trim()).collect();
+            since.push(held[i][..at].trim());
+            match since.iter().rposition(|l| l.starts_with(arm)) {
+                None => faults.push(format!("the way out `{}` is not `{arm}`'s", held[i].trim())),
+                Some(o) if !since[o..].contains(count) => {
+                    faults.push(format!("`{arm}` leaves with no `{count}`"))
+                }
+                Some(_) => {}
+            }
+            from = i + 1;
+        }
+        let take = line(
+            0,
+            "if let Some(took) = stage.as_ref().and_then(|s| s.took()) {",
+        );
+        let take = &code[take..line(take, "else if let Some(area_pm) = arc")];
+        for (stmt, at) in [
+            (
+                "unencoded(&mut media_window, Unencoded::Replaced, took.replaced);",
+                take,
+            ),
+            (
+                "w.on_unencoded(Unencoded::Reopened, s.take_drained());",
+                &code[..],
+            ),
+            (
+                "frames_unencoded = ?media.as_ref().map(|m| m.frames_unencoded),",
+                &code[..],
+            ),
+        ] {
+            if !at.iter().any(|l| l.trim() == stmt) {
+                faults.push(format!("the pump has no `{stmt}`"));
+            }
+        }
+        faults
+    }
+
+    /// FR-167 #5036 — `avg_capture_ms` divides the capture's time by the frames
+    /// ENCODED in the window, so every frame the pass then dropped inflated it
+    /// (R12's RED read 22.4 ms at p95 where the capture took 6.8 a frame). It
+    /// stays, as the rig's readers read it, and a field beside it divides the
+    /// same time by the frames CAPTURED, over the same window.
+    #[test]
+    fn the_ffmpeg_heartbeat_times_the_capture_per_frame_captured_beside_its_old_mean() {
+        let src = include_str!("peer.rs").replace("\r\n", "\n");
+        let pump = ffmpeg_dc_pump(&src);
+        for old in [
+            "let window_frames = frames_encoded.saturating_sub(heartbeat_frames_base).max(1);",
+            "let avg_capture_ms = (capture_us / window_frames) as f64 / 1000.0;",
+            "avg_capture_ms, avg_scale_ms, avg_encode_ms, avg_send_ms,",
+        ] {
+            assert!(pump.contains(old), "the old mean's `{old}` moved");
+        }
+        for new in [
+            "avg_capture_per_captured_ms = crate::media_window::avg_ms(capture_us, \
+             frames_captured.saturating_sub(heartbeat_captured_base)),",
+            "heartbeat_captured_base = frames_captured;\n            capture_us = 0;",
+        ] {
+            assert!(pump.contains(new), "the heartbeat has no `{new}`");
         }
     }
 

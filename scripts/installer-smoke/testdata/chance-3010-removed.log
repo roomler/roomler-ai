@@ -1,0 +1,16 @@
+roomler_msi_ca: stop: the service is stopped, 0.3 s after it was asked to, its processes were gone 0.0 s later, and nobody has a file of ours open (0.0 s waited before for the program that started this install, 22.0 s in all; at our files meanwhile: nobody else, and the desktop app runs)
+roomler_msi_ca: list: 9 files stay installed
+MSI (s) (44:20) [00:30:04:926]: Executing op: FileRemove(,FileName=roomlerd.exe,,ComponentId={6E4F5B23-7A3D-4F2C-8E5D-9F2C3E5F7A04})
+MSI (s) (44:20) [00:30:04:957]: Note: 1: 2329 2: 32 3: C:\Program Files\Roomler\roomlerd.exe 
+MSI (s) (44:20) [00:30:04:959]: Executing op: FileRemove(,FileName=roomler.exe,,ComponentId={833F7BA5-4323-403A-BBC5-B77C42E9F27A})
+Info 1903.Scheduling reboot operation: Deleting file C:\Program Files\Roomler\roomlerd.exe. Must reboot to complete operation.
+MSI (s) (44:20) [00:30:04:961]: Executing op: FileRemove(,FileName=roomlerdw.exe,,ComponentId={B337185A-D35B-4B15-89DD-4FF1E2567389})
+MSI (s) (44:20) [00:30:04:973]: PROPERTY CHANGE: Adding ReplacedInUseFiles property. Its value is '1'.
+MSI (s) (44:98) [00:30:05:083]: Executing op: FileCopy(SourceName=roomlerd.exe,DestName=roomlerd.exe,Attributes=512,FileSize=60764160,PerTick=65536,,VerifyMedia=1,,,,,CheckCRC=0,Version=0.4.258.0,Language=1033,InstallMode=58982400,,,,,,,)
+MSI (s) (44:98) [00:30:05:083]: File: C:\Program Files\Roomler\roomlerd.exe;	Won't Overwrite;	Won't patch;	Existing file is of an equal version
+roomler_msi_ca: spare: checking the boot-time deletes for 9 files that stay
+roomler_msi_ca: spare: dropped the delete of *1\??\C:\Program Files\Roomler\roomlerd.exe from PendingFileRenameOperations
+roomler_msi_ca: spare: PendingFileRenameOperations deleted: no operation was left
+roomler_msi_ca: spare: PendingFileRenameOperations2 is not set
+MSI (s) (44:98) [00:30:05:642]: MainEngineThread is returning 3010
+MSI (c) (AC:44) [00:30:05:655]: MainEngineThread is returning 3010

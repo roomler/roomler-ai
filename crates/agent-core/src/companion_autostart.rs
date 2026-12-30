@@ -13,7 +13,9 @@
 //! The companion reads why it was started from its argument:
 //! [`AUTOSTART_ARG`] at login, [`FIRST_RUN_ARG`] after install,
 //! [`FOR_PROMPT_ARG`] for a consent question or a banner (#3887), none at a
-//! person's own start. Every start on macOS carries none (launchd's).
+//! person's own start. launchd's starts on macOS carry none. A root daemon's
+//! opening of the app there, for a person with no LaunchAgent of it, carries
+//! [`FOR_PROMPT_ARG`] (#4054).
 //!
 //! Shared by the daemon and the companion so both spell the value, the
 //! argument and the entry the same way. Pure helpers are tested on every
@@ -30,9 +32,10 @@ pub const AUTOSTART_ARG: &str = "--autostart";
 /// Welcome tour.
 pub const FIRST_RUN_ARG: &str = "--first-run";
 /// #3887 — the argument the daemon's start for a consent question or a banner
-/// passes (Windows, Linux): stay in the tray, and keep a Welcome tour that is
-/// not done for the person's own start. macOS's start is launchd's and carries
-/// no argument, so there the companion asks the daemon instead.
+/// passes (Windows, Linux, and #4054's opening of the app on a Mac): stay in
+/// the tray, and keep a Welcome tour that is not done for the person's own
+/// start. launchd's start on macOS carries no argument, so there the companion
+/// asks the daemon instead.
 pub const FOR_PROMPT_ARG: &str = "--for-prompt";
 
 /// `HKLM`/`HKCU` subkey that holds login-start commands.

@@ -8,8 +8,8 @@
 //! corporate nets, carrier-CGNAT cellular) and added a relay hop's latency to
 //! same-LAN peers. This module adds the **direct LAN path** (Tailscale's
 //! direct-first model): a node advertises its LAN endpoint, and two peers on
-//! the **same /24** build a direct UDP [`Carrier`](super::wg::Carrier) and skip
-//! the relay entirely.
+//! the **same /24** (or inside a wider prefix of our own interface: #5150) build a
+//! direct UDP [`Carrier`](super::wg::Carrier) and skip the relay entirely.
 //!
 //! Scope: **same-subnet only** (reliable L2 reachability — no NAT hole-punch,
 //! no handshake-timeout fallback). Peers NOT on a shared subnet still use the
@@ -197,6 +197,12 @@ pub fn gather_lan_ips() -> Vec<Ipv4Addr> {
 /// `if-addrs` can't supply one (then egress can't be pinned — the socket falls
 /// back to rc.143 source-IP binding only). Deduped by IP.
 pub fn gather_lan_interfaces() -> Vec<(Ipv4Addr, Option<u32>)> {
+    read_lan_interfaces().unwrap_or_default()
+}
+
+/// [`gather_lan_interfaces`], but `None` where the interfaces could not be
+/// listed: not known, which is not "none" (#3471).
+pub fn read_lan_interfaces() -> Option<Vec<(Ipv4Addr, Option<u32>)>> {
     let mut out: Vec<(Ipv4Addr, Option<u32>)> = Vec::new();
     let filter = lan_iface_filter_enabled();
     // A WSL2 guest under MIRRORED networking has NO LAN identity of its own:
@@ -214,7 +220,7 @@ pub fn gather_lan_interfaces() -> Vec<(Ipv4Addr, Option<u32>)> {
     // The guest keeps srflx + relay, which is the honest reachability of a
     // machine with no independent network presence.
     if wsl_mirrored_guard_enabled() && wsl2_mirrored_networking() {
-        return out;
+        return Some(out);
     }
     if let Ok(addrs) = if_addrs::get_if_addrs() {
         for a in addrs {
@@ -253,8 +259,20 @@ pub fn gather_lan_interfaces() -> Vec<(Ipv4Addr, Option<u32>)> {
                 out.push((ip, a.index));
             }
         }
+        Some(out)
+    } else {
+        None
     }
-    out
+}
+
+/// #3471 — are these the same LAN addresses, in whatever order?
+pub(crate) fn same_lan(a: &[Ipv4Addr], b: &[Ipv4Addr]) -> bool {
+    let sorted = |ips: &[Ipv4Addr]| {
+        let mut ips = ips.to_vec();
+        ips.sort_unstable();
+        ips
+    };
+    sorted(a) == sorted(b)
 }
 
 /// First `(ip, ifindex)` from the deny-listed LAN gather — the physical-uplink
@@ -701,6 +719,11 @@ pub fn public_direct_enabled() -> bool {
     }
 }
 
+/// One process has one environment: a test that sets `ROOMLERD_OVERLAY_MBB` holds
+/// this, and so does one that must not run while another has it at `0`.
+#[cfg(test)]
+pub(crate) static MBB_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Gate for **make-before-break** carrier upgrades (`ROOMLERD_OVERLAY_MBB`).
 /// **Default ON since rc.210** — field-proven 2026-07-25 on the netns NAT lab
 /// (buildhost↔fleet-host-2, the false-same-/24-LAN-match freeze scenario):
@@ -723,7 +746,57 @@ pub fn public_direct_enabled() -> bool {
 /// byte. Covers BOTH the outbound upgrade AND the inbound-accept path
 /// (`handle_direct_inbound`) since rc.209.
 pub fn make_before_break_enabled() -> bool {
-    match crate::env::node_env("OVERLAY_MBB") {
+    on_unless_switched_off("OVERLAY_MBB")
+}
+
+/// FR-139 P1 — the demote-follow, make-before-break
+/// (`ROOMLERD_OVERLAY_FOLLOW_MBB`, default ON; `runtime/follow.rs`): a `/derp`
+/// frame from a peer held on another carrier is a question to that carrier
+/// before it is a move, and a resume clears the relayed-instead holdoff. `=0`
+/// ⇒ the follow installs DERP at once and the holdoff outlives a resume, as
+/// before FR-139. It acts on this node only.
+pub fn follow_mbb_enabled() -> bool {
+    on_unless_switched_off("OVERLAY_FOLLOW_MBB")
+}
+
+/// #5312 — a relay link is tried beside a `/derp` link that carries, and takes its place
+/// when the peer answers on it (`ROOMLERD_OVERLAY_RELAY_MBB`, default ON;
+/// `runtime/relay_try.rs`). `=0` ⇒ it takes the place at once, when it is ready at this
+/// end, as before. It acts on this node only.
+pub fn relay_mbb_enabled() -> bool {
+    on_unless_switched_off("OVERLAY_RELAY_MBB")
+}
+
+/// #3618 — an address of a peer's whose path passes handshakes and loses data is passed
+/// by (`ROOMLERD_OVERLAY_DATA_PROOF`, default ON; `follow::only_handshakes_pass`,
+/// `PathMonitor::held_until`), and a Major net change voids what was asked before it. `=0` ⇒
+/// 60 s each time, as before. With `ROOMLERD_OVERLAY_FOLLOW_MBB=0` this end asks nothing
+/// either. It acts on this node only.
+pub fn data_proof_enabled() -> bool {
+    on_unless_switched_off("OVERLAY_DATA_PROOF")
+}
+
+/// FR-139 P2 — a restarted node sends no stray `/derp` frame
+/// (`ROOMLERD_OVERLAY_DERP_QUIET`, default ON): the `/derp` writer drops a
+/// carrier frame that was queued before its socket registered, for a carrier a
+/// direct one has replaced since. `=0` ⇒ it sends it, as before FR-139. The
+/// peer on the other end is the one this protects, whatever its release.
+pub fn derp_quiet_enabled() -> bool {
+    on_unless_switched_off("OVERLAY_DERP_QUIET")
+}
+
+/// #5321 — the `/derp` socket of the start reads down when it has not registered within
+/// 60 s (`ROOMLERD_OVERLAY_DERP_START_BOUND`, default ON;
+/// `DerpMux::down_unless_registered`). `=0` ⇒ it reads up until a socket it had closes,
+/// as before. It acts on this node only.
+pub fn derp_start_bound_enabled() -> bool {
+    on_unless_switched_off("OVERLAY_DERP_START_BOUND")
+}
+
+/// A default-ON node switch: only an explicit `0`/`false`/`no`/`off` turns it
+/// off.
+fn on_unless_switched_off(suffix: &str) -> bool {
+    match crate::env::node_env(suffix) {
         Some(v) => {
             let t = v.trim();
             // Explicit kill-switch only; everything else keeps the default ON.
@@ -993,11 +1066,72 @@ pub fn pick_public_endpoint_rotated(
 }
 
 /// Same-/24 test: two IPv4s share the top 24 bits. A strong, conservative
-/// signal of same-L2-segment reachability for home/office LANs (good enough
-/// for v1; a netmask-aware check is a refinement).
+/// signal of same-L2-segment reachability for home/office LANs. It needs no
+/// prefix, and it also holds where the interface has a narrower one (a cloud
+/// network's `/32`). A wider one is [`pick_wide_lan_endpoint`]'s.
 pub fn same_subnet_24(a: Ipv4Addr, b: Ipv4Addr) -> bool {
     let (a, b) = (a.octets(), b.octets());
     a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+}
+
+/// #5150 — the widest prefix of an interface of ours that is taken for one LAN.
+/// A wider mask (a carrier's or a VPN client's `/8`, a `/12`, a classful one typed
+/// by hand) says nothing about who is on the segment.
+const WIDEST_LAN: u8 = 16;
+
+/// #5150 — those of `my_ips` whose interface has a prefix wider than `/24`, with
+/// that prefix, for [`pick_wide_lan_endpoint`]. An address whose prefix is unknown,
+/// narrower, or wider than [`WIDEST_LAN`] is not in it, and keeps the `/24` rule
+/// alone. `addrs`: [`interface_prefixes`], read once, where the sockets are bound.
+///
+/// Empty with make-before-break off: there an upgrade takes the relay down before
+/// the LAN has answered, and a wider match is wrong more often.
+pub fn wide_lans(my_ips: &[Ipv4Addr], addrs: &[(Ipv4Addr, u8)]) -> Vec<(Ipv4Addr, u8)> {
+    if !make_before_break_enabled() {
+        return Vec::new();
+    }
+    wide_lans_among(my_ips, addrs.iter().copied())
+}
+
+/// Every IPv4 address of this host with the prefix of its interface.
+pub fn interface_prefixes() -> Vec<(Ipv4Addr, u8)> {
+    let v4 = |a: if_addrs::Interface| match a.addr {
+        if_addrs::IfAddr::V4(v4) => Some((v4.ip, v4.prefixlen)),
+        if_addrs::IfAddr::V6(_) => None,
+    };
+    let addrs = if_addrs::get_if_addrs().unwrap_or_default();
+    addrs.into_iter().filter_map(v4).collect()
+}
+
+/// The pure half of [`wide_lans`].
+fn wide_lans_among(
+    my_ips: &[Ipv4Addr],
+    addrs: impl Iterator<Item = (Ipv4Addr, u8)>,
+) -> Vec<(Ipv4Addr, u8)> {
+    addrs
+        .filter(|(ip, plen)| my_ips.contains(ip) && (WIDEST_LAN..24).contains(plen))
+        .collect()
+}
+
+/// #5150 — [`pick_same_subnet_endpoint`] for a peer the `/24` rule does not find:
+/// its first endpoint inside the prefix of an interface of ours ([`wide_lans`], the
+/// longest one that holds it). A weaker hint than that rule: a private `/16` is in
+/// use at many sites.
+pub fn pick_wide_lan_endpoint(
+    my_ips: &[Ipv4Addr],
+    wide_lans: &[(Ipv4Addr, u8)],
+    endpoints: &[String],
+) -> Option<(Ipv4Addr, SocketAddr)> {
+    let same_prefix = |a: Ipv4Addr, b: Ipv4Addr, plen: u8| {
+        u32::from(a) >> (32 - plen) == u32::from(b) >> (32 - plen)
+    };
+    pick_endpoint_on(my_ips, endpoints, |ip| {
+        wide_lans
+            .iter()
+            .filter(|(me, plen)| same_prefix(*me, ip, *plen))
+            .max_by_key(|(_, plen)| *plen)
+            .map(|(me, _)| *me)
+    })
 }
 
 /// From a peer's advertised `endpoints` (host/srflx/relay strings), pick the
@@ -1028,6 +1162,18 @@ pub fn pick_same_subnet_endpoint(
     my_ips: &[Ipv4Addr],
     endpoints: &[String],
 ) -> Option<(Ipv4Addr, SocketAddr)> {
+    pick_endpoint_on(my_ips, endpoints, |ip| {
+        my_ips.iter().copied().find(|me| same_subnet_24(*me, ip))
+    })
+}
+
+/// The first endpoint that can be a LAN peer's and that `on` places on one of our
+/// addresses.
+fn pick_endpoint_on(
+    my_ips: &[Ipv4Addr],
+    endpoints: &[String],
+    on: impl Fn(Ipv4Addr) -> Option<Ipv4Addr>,
+) -> Option<(Ipv4Addr, SocketAddr)> {
     for ep in endpoints {
         // Tolerate scheme-ish prefixes defensively; we only emit bare IP:port.
         let raw = ep.trim();
@@ -1037,9 +1183,9 @@ pub fn pick_same_subnet_endpoint(
             // advertise several, and a self-address must not shadow a usable
             // one later in the list.
             && !my_ips.contains(sa.ip())
-            && let Some(local) = my_ips.iter().find(|me| same_subnet_24(**me, *sa.ip()))
+            && let Some(local) = on(*sa.ip())
         {
-            return Some((*local, SocketAddr::V4(sa)));
+            return Some((local, SocketAddr::V4(sa)));
         }
     }
     None
@@ -1127,8 +1273,8 @@ fn stun_hostport(url: &str) -> &str {
 
 /// A STUN/TURN name through [`crate::ctl_dns`]. Two rules come with it:
 /// - FR-48: within its TTL a name is not looked up again. A settled node used to
-///   grow ~6.5 UDP sockets/hour, because each `getaddrinfo` pins its resolver
-///   socket to a blocking-pool thread for the life of the process.
+///   grow ~6.5 UDP sockets/hour, when each `getaddrinfo` pinned its resolver
+///   socket to a blocking-pool thread. Since #5364 it goes with the lookup's own.
 /// - #2187: a remembered name never waits on a resolver that has stopped
 ///   answering. These run on the overlay loop, and a dead exit DNS once held it
 ///   for 48 s on a direct-plane rebuild.
@@ -1296,6 +1442,20 @@ pub fn vpn_vantage_enabled() -> bool {
 pub fn quic_async_enabled() -> bool {
     crate::env::flag("OVERLAY_QUIC_ASYNC", true)
 }
+
+/// #2819: a QUIC-over-TURN carrier that has lost its room for a full packet asks
+/// the path for it again, and the pair moves to `/derp` when the path does not have
+/// it (`ROOMLERD_OVERLAY_QUIC_TOO_SMALL`, default ON). `=0` ⇒ it takes small packets
+/// only for as long as its connection lives, as before. Read when a carrier is
+/// built. It is about what this node sends.
+pub fn quic_too_small_enabled() -> bool {
+    on_unless_switched_off("OVERLAY_QUIC_TOO_SMALL")
+}
+
+/// #2819: a test that builds a QUIC carrier whose path narrows, or that sets the
+/// switch above, holds this: the environment is the whole process's.
+#[cfg(test)]
+pub(crate) static QUIC_TOO_SMALL_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Auth-first type-1 routing on a MULTI-ORG carrier plane
 /// (`ROOMLERD_OVERLAY_INIT_AUTH_FIRST`; default **ON**): with more than one
@@ -1760,6 +1920,7 @@ mod tests {
     /// (Serialises env mutation; the overlay-l3 suite runs `--test-threads=1`.)
     #[test]
     fn make_before_break_defaults_on_with_kill_switch() {
+        let _env = MBB_ENV.blocking_lock();
         let n = "ROOMLERD_OVERLAY_MBB";
         let a = "ROOMLERD_OVERLAY_MBB";
         let (rn, ra) = (std::env::var(n).ok(), std::env::var(a).ok());
@@ -1775,6 +1936,9 @@ mod tests {
         for v in ["0", "false", "FALSE", "No", "off", " off "] {
             unsafe { std::env::set_var(n, v) };
             assert!(!make_before_break_enabled(), "{v:?} → kill-switch OFF");
+            // #5150 — and with it the wider LAN match.
+            let me = Ipv4Addr::new(10, 1, 4, 10);
+            assert!(wide_lans(&[me], &[(me, 22)]).is_empty(), "{v:?}");
         }
         unsafe {
             match rn {
@@ -2151,6 +2315,55 @@ mod tests {
         assert!(!is_usable_lan_ipv4("100.64.0.1".parse().unwrap()));
         assert!(!is_usable_lan_ipv4("100.127.255.1".parse().unwrap()));
         assert!(is_usable_lan_ipv4("100.128.0.1".parse().unwrap())); // just outside /10
+    }
+
+    /// #5150 — an office on a /22. The third octet differs, so the /24 rule finds
+    /// nothing, and the prefix of our own interface does.
+    #[test]
+    fn a_lan_wider_than_a_slash24_is_found_by_our_own_prefix() {
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        let eps = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let me = [ip("10.1.4.10")];
+        let peer = eps(&["10.1.6.20:43648"]);
+        let slash22 = [(me[0], 22)];
+        assert_eq!(pick_same_subnet_endpoint(&me, &peer), None);
+        assert_eq!(
+            pick_wide_lan_endpoint(&me, &slash22, &peer),
+            Some((me[0], "10.1.6.20:43648".parse().unwrap()))
+        );
+        // Prefix not known: today's rule and nothing more.
+        assert_eq!(pick_wide_lan_endpoint(&me, &[], &peer), None);
+        // Outside it; our own address; the overlay's range. The next one counts.
+        let list = eps(&[
+            "10.1.8.20:1",
+            "10.1.4.10:1",
+            "100.64.6.20:1",
+            "10.1.7.254:9",
+        ]);
+        assert_eq!(
+            pick_wide_lan_endpoint(&me, &slash22, &list),
+            Some((me[0], "10.1.7.254:9".parse().unwrap()))
+        );
+        // Two of our interfaces hold it: the one with the longer prefix, as routed.
+        let two = [ip("10.1.200.1"), ip("10.1.4.10")];
+        let nets = [(two[0], 16), (two[1], 22)];
+        let got = pick_wide_lan_endpoint(&two, &nets, &peer).unwrap();
+        assert_eq!(got.0, two[1]);
+    }
+
+    /// #5150 — which of our prefixes may widen the match. The rest keep the /24
+    /// rule: a /8 or /12 is a carrier's, a VPN client's or a classful mask, 0 is
+    /// what an interface without a netmask reads as, and a /25 or a cloud
+    /// network's /32 must not narrow anything.
+    #[test]
+    fn only_a_prefix_from_16_to_23_widens_the_lan() {
+        let ip = |n: u8| Ipv4Addr::new(10, n, 4, 10);
+        let all = [0u8, 8, 12, 15, 16, 20, 22, 23, 24, 25, 32];
+        let mine: Vec<Ipv4Addr> = all.iter().map(|p| ip(*p)).collect();
+        // The last one is on an interface the LAN gather left out.
+        let addrs = all.iter().map(|p| (ip(*p), *p)).chain([(ip(99), 22)]);
+        let got: Vec<u8> = wide_lans_among(&mine, addrs).iter().map(|n| n.1).collect();
+        assert_eq!(got, [16, 20, 22, 23]);
     }
 
     #[test]
@@ -2784,5 +2997,27 @@ mod tests {
         assert!(srflx_punch_worth_trying(Some("symmetric"), None));
         assert!(srflx_punch_worth_trying(None, Some("symmetric")));
         assert!(srflx_punch_worth_trying(None, None));
+    }
+
+    /// #3618 — the switch goes by the name in the docs. This test binary once more, because
+    /// the environment is one for all the cells of a process.
+    #[test]
+    fn the_data_proof_switch_has_the_name_in_the_docs() {
+        const VALUE: &str = "DATA_PROOF_CELL_EXPECTS";
+        if let Ok(on) = std::env::var(VALUE) {
+            assert_eq!(data_proof_enabled(), on == "on");
+            return;
+        }
+        for (value, on) in [("0", "off"), ("1", "on")] {
+            let name = "overlay::direct::tests::the_data_proof_switch_has_the_name_in_the_docs";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(VALUE, on)
+                .env("ROOMLERD_OVERLAY_DATA_PROOF", value)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        }
     }
 }

@@ -51,7 +51,7 @@ async fn run_agent_signaling_as(
     cfg: AgentConfig,
     stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    run_agent_signaling_on(ctx, cfg, None, stop_rx).await
+    run_agent_signaling_on(ctx, cfg, None, stop_rx, None).await
 }
 
 /// FR-103 — like [`spawn_agent_signaling_as`], with the loop's config file
@@ -64,7 +64,38 @@ pub(crate) fn spawn_agent_signaling_on(
     stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let _ = run_agent_signaling_on(ctx, cfg, Some(config_path), stop_rx).await;
+        let _ = run_agent_signaling_on(ctx, cfg, Some(config_path), stop_rx, None).await;
+    })
+}
+
+/// FR-167 D23 — [`spawn_agent_signaling_on`] with the daemon's crash guard of
+/// `rc_media_canary` beside the config, as `run_cmd` starts it: a record
+/// a previous run left there holds its entries from this start.
+pub(crate) fn spawn_agent_signaling_guarded(
+    ctx: signaling::OrgCtx,
+    cfg: AgentConfig,
+    config_path: std::path::PathBuf,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let guard =
+        roomlerd::canary_guard::CanaryGuard::start(&config_path, cfg.rc_media_canary.as_deref());
+    spawn_agent_signaling_with_guard(ctx, cfg, config_path, stop_rx, guard)
+}
+
+/// FR-167 D23 (review F10) — [`spawn_agent_signaling_guarded`] with a guard
+/// the test started and keeps a clone of: to give it a grace of its own
+/// (`CanaryGuard::with_release_grace`), and to take `main`'s step after the
+/// runtime's shutdown (`CanaryGuard::finish_clean_stop`), which a harness
+/// with no `main` takes itself.
+pub(crate) fn spawn_agent_signaling_with_guard(
+    ctx: signaling::OrgCtx,
+    cfg: AgentConfig,
+    config_path: std::path::PathBuf,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+    guard: roomlerd::canary_guard::CanaryGuard,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let _ = run_agent_signaling_on(ctx, cfg, Some(config_path), stop_rx, Some(guard)).await;
     })
 }
 
@@ -73,6 +104,7 @@ async fn run_agent_signaling_on(
     cfg: AgentConfig,
     config_path: Option<std::path::PathBuf>,
     stop_rx: tokio::sync::watch::Receiver<bool>,
+    canary_guard: Option<roomlerd::canary_guard::CanaryGuard>,
 ) -> anyhow::Result<()> {
     let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Value type (OverlayView) is inferred from `run`'s Sender param. Keep
@@ -95,6 +127,16 @@ async fn run_agent_signaling_on(
         cfg.remote_config_enabled,
     )
     .running_on(&cfg);
+    // FR-167 D23 — the guarded agent is `run_cmd`'s: it seeds every live key
+    // from the config it started on, the media lists a session reads and the
+    // guard judges by included. The other agents keep the harness they had.
+    let remote_cfg = if canary_guard.is_some() {
+        let remote_cfg = remote_cfg.with_canary_guard(canary_guard);
+        remote_cfg.adopt_local(&cfg);
+        remote_cfg
+    } else {
+        remote_cfg
+    };
     signaling::run(
         // #4611 — every session peer this loop builds gathers on loopback.
         ctx.with_rc_gather(Gather::LoopbackOnly),
@@ -971,21 +1013,20 @@ async fn join_org_pushes_a_live_device_into_a_second_organization() {
     let cfg_path = dir.path().join("config.toml");
     roomlerd::config::save(&cfg_path, &cfg).unwrap();
     let spawn_rx = stop_rx.clone();
-    let spawn_path = cfg_path.clone();
     roomlerd::org_join::install(roomlerd::org_join::JoinRuntime {
         config_path: cfg_path.clone(),
         write_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         gate: roomlerd::one_row::write::Gate::off(),
-        spawn_org: Box::new(move |org| {
-            let base = roomlerd::config::load(&spawn_path).expect("reload");
+        spawn_org: Box::new(move |org, org_cfg| {
             spawn_agent_signaling_as(
                 signaling::OrgCtx::secondary(
                     &org.label,
                     roomlerd::token_slot::TokenSlot::new(org.agent_token.clone()),
                 ),
-                base.for_org(&org),
+                org_cfg,
                 spawn_rx.clone(),
             );
+            true
         }),
     });
 
@@ -1165,13 +1206,13 @@ async fn a_device_that_has_not_opted_in_reports_its_refusal() {
     assert_eq!(rc["desired"]["exec_enabled"].as_bool(), Some(true));
 }
 
-async fn put_json(app: &TestApp, path: &str, token: &str, body: Value) -> (u16, Value) {
+pub(crate) async fn put_json(app: &TestApp, path: &str, token: &str, body: Value) -> (u16, Value) {
     let resp = app.auth_put(path, token).json(&body).send().await.unwrap();
     let status = resp.status().as_u16();
     (status, resp.json().await.unwrap_or(Value::Null))
 }
 
-async fn agent_row(
+pub(crate) async fn agent_row(
     app: &TestApp,
     seeded: &crate::fixtures::seed::SeededTenant,
     aid: &str,
@@ -1193,7 +1234,7 @@ async fn agent_row(
 /// end proves, so a 200 the member gets afterwards is `MANAGE_AGENTS` alone
 /// and not a caller who holds everything. `desired` is the device's
 /// desired-config route.
-async fn make_member_a_device_admin(
+pub(crate) async fn make_member_a_device_admin(
     app: &TestApp,
     seeded: &crate::fixtures::seed::SeededTenant,
     desired: &str,
@@ -1360,6 +1401,112 @@ async fn a_device_admin_pushes_the_colour_description_off_and_the_device_awaits_
         Some(false),
         "the device wrote the switch off in its own config file"
     );
+}
+
+/// #4947 — the IPv6 host switch, pushed end to end on the colour
+/// description's terms. A device ADMIN (`MANAGE_AGENTS` and neither grant bit,
+/// which the exec refusal in `make_member_a_device_admin` proves) pushes
+/// `off`. The server keeps one spelling of it; a device that opted in writes
+/// `ice_host_ipv6 = false` to its config file and reports it as waiting for a
+/// restart, which the listing resolves into `needs_restart`. A plain member
+/// cannot push it, and a word no device could read is refused at the door,
+/// naming the key, with nothing recorded. Before the key joined the document
+/// a push naming it answered 200 and changed nothing, so every check is
+/// collected and reported at once.
+#[tokio::test]
+async fn a_device_admin_pushes_the_ipv6_host_switch_off_and_the_device_awaits_a_restart() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("rcfgipv6").await;
+    let mut cfg = enrol_via_agent_lib(&app, &seeded, "mach-rcfgipv6", "IPv6 box").await;
+    assert_eq!(cfg.ice_host_ipv6, None, "a fresh device: the default");
+    // The device's own opt-in, set where only someone at the machine can set
+    // it: in its config file.
+    cfg.remote_config_enabled = true;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    roomlerd::config::save(&path, &cfg).unwrap();
+    let desired = format!(
+        "/api/tenant/{}/agent/{}/desired-config",
+        seeded.tenant_id, cfg.agent_id
+    );
+    let member = seeded.member.access_token.clone();
+
+    // A plain member is not a device admin.
+    let (s, _) = put_json(&app, &desired, &member, json!({ "ice_host_ipv6": "off" })).await;
+    assert_eq!(s, 403, "MANAGE_AGENTS is still required");
+
+    make_member_a_device_admin(&app, &seeded, &desired).await;
+    let mut failed: Vec<String> = Vec::new();
+
+    // A word no device could read: refused, naming the key, nothing recorded.
+    let (s, body) = put_json(&app, &desired, &member, json!({ "ice_host_ipv6": "maybe" })).await;
+    if s != 400 || !body.to_string().contains("ice_host_ipv6") {
+        failed.push(format!(
+            "an unreadable word is a 400 naming the key: {s} {body}"
+        ));
+    }
+    let row = agent_row(&app, &seeded, &cfg.agent_id).await;
+    if !row["remote_config"].is_null() {
+        failed.push(format!("nothing requested yet: {}", row["remote_config"]));
+    }
+
+    // The push, in a word `roomler config set` takes; kept in one spelling.
+    let (s, body) = put_json(&app, &desired, &member, json!({ "ice_host_ipv6": " OFF " })).await;
+    if s != 200 || body["desired"]["ice_host_ipv6"] != json!("off") {
+        failed.push(format!(
+            "MANAGE_AGENTS alone pushes it, kept as off: {s} {body}"
+        ));
+    }
+    let Some(revision) = body["revision"].as_u64() else {
+        panic!("{failed:#?}\nand the write answered no revision: {s} {body}");
+    };
+
+    // Delivery is on connect; 20 reads in 10 s stay inside the API's burst of 60.
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let sig_task = spawn_agent_signaling_on(
+        signaling::OrgCtx::primary(roomlerd::token_slot::TokenSlot::new(
+            cfg.agent_token.clone(),
+        )),
+        cfg.clone(),
+        path.clone(),
+        stop_rx,
+    );
+    let mut row = Value::Null;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        row = agent_row(&app, &seeded, &cfg.agent_id).await;
+        if row["remote_config"]["report"]["revision"].as_u64() == Some(revision) {
+            break;
+        }
+    }
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), sig_task).await;
+
+    let rc = &row["remote_config"];
+    if rc["report"]["revision"].as_u64() != Some(revision)
+        || rc["report"]["outcome"].as_str() != Some("applied")
+    {
+        failed.push(format!("the device applied this revision: {row}"));
+    }
+    if rc["report"]["needs_restart"] != json!(["ice_host_ipv6"])
+        || rc["report"]["live"]
+            .as_array()
+            .is_some_and(|l| !l.is_empty())
+    {
+        failed.push(format!(
+            "read at the start: written now, in force at the next start: {rc}"
+        ));
+    }
+    if rc["state"].as_str() != Some("needs_restart") {
+        failed.push(format!("the listing says a restart is needed: {rc}"));
+    }
+    let written = roomlerd::config::load(&path).unwrap().ice_host_ipv6;
+    if written != Some(false) {
+        failed.push(format!(
+            "the device wrote the switch off in its own config file: {written:?}"
+        ));
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
 /// FR-132 P1 (AC2, the integration half) — FR-118's kill switch, pushed end

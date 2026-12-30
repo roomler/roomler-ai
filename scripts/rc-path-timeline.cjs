@@ -26,6 +26,7 @@
 //   |            | (peer.rs): bytes_written and frames_sent are CUMULATIVE per pump         |
 //   | target     | `VP9-444 set_bitrate (AIMD)`, `VP9-444 AIMD decrease (DC buffer over     |
 //   |            | high watermark)` and `FFmpeg DC pump set_bitrate (AIMD)`, each a move    |
+//   |            | (`FR-135 R8: set_bitrate (AIMD)` on the encode stage, peer/encode_stage.rs) |
 //   |            | handed out, and `FFmpeg DC pump: deferred bitrate …`, a held target      |
 //   |            | landing (peer.rs). From 0.4.230 (FR-148 P0, #4161) each carries `why`,   |
 //   |            | and each heartbeat `target_moves`: the moves since the one before it     |
@@ -39,8 +40,9 @@
 //   |            | unrouted)` (FR-148 D52, derp.rs `DropLine`), and the line it replaced,   |
 //   |            | `overlay derp: shed stale carrier frames (queue age bound)`, which an    |
 //   |            | agent before D52 writes; the /derp WS owner's lifecycle lines (derp.rs   |
-//   |            | `run`): connected, closed and why, a connect that failed or timed out    |
-//   |            | (DERP_STATES), as `drops`, `shed` and `derp` events; the relay they      |
+//   |            | `run`): connected, closed and why, a connect that failed or timed out,   |
+//   |            | a dropped stray (FR-139; no loss, no count moves) (DERP_STATES), as      |
+//   |            | `drops`, `shed` and `derp` events; the relay they                        |
 //   |            | name stays in the database. With --viewer-agent, the same lines of the   |
 //   |            | viewer's node (THE MESH RELAY'S T3)                                      |
 //   | open       | `path open (FR-148 P0, O10)` (media_delivery.rs): once a pump, at its    |
@@ -81,8 +83,11 @@
 // THE MESH RELAY'S T3 (FR-148 AC4, O26)
 //
 //   An expiry of SCTP's retransmit timer (T3-rtx) sets the congestion window
-//   to one packet, 1,228 bytes (T3_CWND, the vendored SCTP's MTU), and counts
-//   itself in the same place. A delivery line's `loss` (fast retransmissions,
+//   to one packet, and counts itself in the same place. One packet is the
+//   session's own (`packetOf`): 1,228 bytes (T3_CWND, the vendored SCTP's
+//   own), or, on a session whose `rc ICE: overlay` line names one (FR-167
+//   D36, `dc_packet`: `sctp_packet=1188`), that size; on an agent whose line
+//   names none, its open line's `max_payload` plus 28. A delivery line's `loss` (fast retransmissions,
 //   T3 expiries) sums its samples' counts, each the move between its sample's
 //   two reads of the gauges, so a line that carries `loss` is a T3 line when
 //   `loss` counts a T3, and only then (`t3Of`). Its window alone makes none:
@@ -211,11 +216,12 @@
 //     (`fieldsOf`): the projection picks them by the line's message, as the
 //     fold does, so a field named for one kind never leaves from another's
 //     line. The ICE line's `relay` is a yes or no, while the /derp lines'
-//     `relay` names the relay node, a host, and a failed connect's `e` is an
-//     error text that can name its address: both stay in the database
-//     (KEPT). The read is not built if either is named (`projectionOf`), the
+//     `relay` names the relay node, a host, a failed connect's `e` is an
+//     error text that can name its address, and a dropped stray's `peer` is
+//     the start of a node's key: all three stay in the database
+//     (KEPT). The read is not built if one is named (`projectionOf`), the
 //     /derp lines' counts leave as numbers only (NUMBER_KINDS), and the
-//     self-test fails on either, or on a /derp line the agent writes with a
+//     self-test fails on each, or on a /derp line the agent writes with a
 //     field the reader neither names nor keeps. `viewers` leaves only as a
 //     number: the rank line's count (the overlay line names no `viewers`, and
 //     its auto line's list of viewer addresses stays). The two path-memory
@@ -248,7 +254,8 @@
 //   about 200 bytes, about 50,000 rows in all, under DEFAULT_LIMIT.
 //   The /derp lines add a drop line at most every 25 s per relay node while it
 //   drops (1,440 in the ten hours if it never stops) and a few lifecycle lines
-//   a reconnect, about 150 bytes each (a D52 drop line about 300): about
+//   a reconnect, the dropped strays' at most one a peer with it, about 150
+//   bytes each (a D52 drop line about 300): about
 //   51,500 rows with one relay node, still under DEFAULT_LIMIT. Choosing a
 //   line's fields by its kind runs on the rows read, never on the documents
 //   examined, which do not change.
@@ -296,6 +303,31 @@ const OPEN_AT_END_MS = 30000;
  *  window it finds: so one packet only from a snapshot, or onto a window, an
  *  expiry left. The self-test reads each of these from the code (t3Of). */
 const T3_CWND = 1228;
+/** FR-167 D36 (#5043): what a set packet size is held to in the vendored SCTP
+ *  (MIN_PACKET_SIZE, association/mod.rs), and the two headers a full DATA
+ *  packet carries beside its `max_payload` (the common header, 12, and the
+ *  DATA chunk's, 16). The self-test reads each from the code. */
+const PACKET_FLOOR = 512;
+const SCTP_HEADERS = 28;
+
+/**
+ * FR-167 D36 (#5043): the one-packet window a session's T3 leaves. The
+ * session's `rc ICE: overlay` line (peer.rs) names its packet, `sctp_packet`:
+ * 0 is the vendored SCTP's own (T3_CWND), and a size is held to
+ * PACKET_FLOOR..=T3_CWND and rounded down to whole words, as the association
+ * stores it. A session whose line names none (an agent before it) has its
+ * open line's `max_payload` plus SCTP_HEADERS, which is the same packet; a
+ * session with neither, T3_CWND.
+ */
+function packetOf(sctpPacket, maxPayload) {
+  if (sctpPacket !== null && sctpPacket > 0) {
+    const p = Math.min(Math.max(sctpPacket, PACKET_FLOOR), T3_CWND);
+    return p - (p % 4);
+  }
+  if (sctpPacket === 0) return T3_CWND;
+  if (maxPayload !== null && maxPayload > 0) return maxPayload + SCTP_HEADERS;
+  return T3_CWND;
+}
 /** The /derp keepalive tick (derp.rs DERP_KEEPALIVE): the drop line (and the
  *  shed line before FR-148 D52) is written on it, so a drop is told at most
  *  this long after it, later only when a send held the tick up or a reconnect
@@ -334,6 +366,9 @@ const DERP_STATES = [
   ['connect-failed', 'overlay derp: /derp connect failed'],
   ['lb-no-pod', 'overlay derp: the load balancer has no pod for this org yet; redialling flat (FR-28)'],
   ['connect-timed-out', 'overlay derp: /derp connect timed out'],
+  // FR-139 P2: once a peer and socket, as the queue drains after `connected`.
+  // The frame's carrier was gone, so it is no loss, and no DROP_CAUSES count moves.
+  ['stray-dropped', 'overlay derp: dropped what was queued before /derp registered'],
 ];
 
 /** FR-148 D52: the /derp drop line (derp.rs `DropLine::log`), and FR-18's
@@ -361,6 +396,8 @@ const KINDS = [
   { k: 'heartbeat', re: /^(FFmpeg|VP9-444) DC pump heartbeat/, src: ['peer.rs', 'FFmpeg DC pump heartbeat (≈2s window)', 'VP9-444 DC pump heartbeat (≈1s window)'] },
   // FR-148 P0: the lines that hand a move of the target out, and a held one landing.
   { k: 'target', re: /^(VP9-444 set_bitrate \(AIMD\)|VP9-444 AIMD decrease \(DC buffer over high watermark\)|FFmpeg DC pump set_bitrate \(AIMD\))/, src: ['peer.rs', 'VP9-444 set_bitrate (AIMD)', 'VP9-444 AIMD decrease (DC buffer over high watermark)', 'FFmpeg DC pump set_bitrate (AIMD)'] },
+  // FR-135 R8 (#5008 m5): the FFmpeg loop's move on the encode stage (`encode_stage`), the old line's fields.
+  { k: 'target', re: /^FR-135 R8: set_bitrate \(AIMD\)/, src: ['peer/encode_stage.rs', 'FR-135 R8: set_bitrate (AIMD)'] },
   { k: 'landed', re: /^FFmpeg DC pump: deferred bitrate (scheduled|applied at quiet)/, src: ['peer.rs', 'FFmpeg DC pump: deferred bitrate scheduled (background rebuild)', 'FFmpeg DC pump: deferred bitrate applied at quiet'] },
   { k: 'carrier', re: /^session carrier recorded/, src: ['session_carrier.rs', 'session carrier recorded (FR-102 P9c)'] },
   // FR-148 AC33: the record reconciled with the viewer's own leg; the same pair, no path change.
@@ -381,7 +418,7 @@ const KINDS = [
   { k: 'drops', re: /^overlay derp: carrier frames dropped/, src: ['derp.rs', DROP_LINE] },
   {
     k: 'derp',
-    re: /^overlay derp: (registration send failed|\/derp WS (connected|closed)|suspend\/resume detected|no inbound frames within the RX deadline|keepalive ping failed|\/derp connect (failed|timed out)|the load balancer has no pod for this org)/,
+    re: /^overlay derp: (registration send failed|\/derp WS (connected|closed)|suspend\/resume detected|no inbound frames within the RX deadline|keepalive ping failed|\/derp connect (failed|timed out)|the load balancer has no pod for this org|dropped what was queued before \/derp registered)/,
     src: ['derp.rs'].concat(DERP_STATES.map((x) => x[1])),
   },
   { k: 'memOpen', re: /^FR-148 P1 path memory: the pair's entry at the open/, src: ['media_pair_memory.rs', "FR-148 P1 path memory: the pair's entry at the open"] },
@@ -415,12 +452,13 @@ const IDS = ['session_id', 'session'];
  * FR-148 AC4: what the /derp lines write and the read leaves in the database.
  * `relay` names the relay node: `central`, or a regional relay's host
  * (derp.rs `spawn_regional`); a failed connect's `e` is an error text, which
- * can name the relay's address. `projectionOf` refuses to build a read that
- * would project either, and the self-test fails on it, and on a /derp line
+ * can name the relay's address; a dropped stray's `peer` is the start of a
+ * node's key (FR-139). `projectionOf` refuses to build a read that
+ * would project one, and the self-test fails on it, and on a /derp line
  * that writes a field neither FIELDS nor this names. FR-148 D52's drop line
  * names its relay as the shed line did.
  */
-const KEPT = { shed: ['relay'], drops: ['relay'], derp: ['relay', 'e'] };
+const KEPT = { shed: ['relay'], drops: ['relay'], derp: ['relay', 'e', 'peer'] };
 
 /** True when a field leaves only as a number: NUMBER_ONLY, or a field of a NUMBER_KINDS line. */
 function numberOnly(kind, k) {
@@ -480,7 +518,7 @@ const FIELDS = {
   ice: ['relay', 'local_typ', 'local_proto', 'remote_typ', 'remote_proto', 'waited_ms', 'opening'],
   // carrier rank + overlay (rc_overlay.rs, peer.rs); `viewers` a number only (NUMBER_ONLY)
   rank: ['carrier_rank', 'link', 'link_at_offer', 'upgrading', 'stalled', 'viewers', 'viewers_from', 'ranked_last'],
-  overlay: ['overlay_blocks'],
+  overlay: ['overlay_blocks', 'sctp_packet'],
   // encoder (ffmpeg/encoder.rs)
   qsv: ['encoder', 'rate_control', 'fallback', 'bit_rate_bps', 'maxrate_bps'],
   encOpen: ['encoder', 'width', 'height', 'fps', 'cq', 'maxrate_bps', 'input'],
@@ -850,8 +888,8 @@ function movedOf(rec) {
  * writes (0.4.241 and later), so there only an expiry left one packet. The
  * self-test pins each premise in the code.
  */
-function t3Of(loss, cw) {
-  const onePacket = cw !== null && cw[0] === T3_CWND;
+function t3Of(loss, cw, packet = T3_CWND) {
+  const onePacket = cw !== null && cw[0] === packet;
   if (loss === null) return onePacket ? 'T3' : null;
   if (loss[1] > 0) return 'T3';
   return onePacket ? 'window' : null;
@@ -957,6 +995,10 @@ function finishSession(s, windowEnd, nodes) {
   let lastFellAt = null;
   // FR-148 O10: the open lines, and the first one's answer.
   const open = { n: 0, path: null, ssthresh: null, rwnd: null };
+  // FR-167 D36: the session's SCTP packet, from its rc ICE line or its open
+  // line (packetOf), for the one-packet window a T3 leaves.
+  let sctpPacket = null;
+  let maxPayload = null;
   const mem = { open: [], close: [], rate: [] };
   let carrier = null;
   let carrierAt = null;
@@ -1081,9 +1123,12 @@ function finishSession(s, windowEnd, nodes) {
         push(r.t, 'rank', kv(f, FIELDS.rank));
         break;
       }
-      case 'overlay':
+      case 'overlay': {
+        const sp = num(f.sctp_packet);
+        if (sp !== null) sctpPacket = sp;
         push(r.t, 'overlay', [r.m.slice(0, 120), kv(f, FIELDS.overlay)].filter(Boolean).join(' '));
         break;
+      }
       case 'qsv':
         enc.qsv++;
         push(r.t, 'encoder', `QVBR open: ${kv(f, FIELDS.qsv)}`);
@@ -1128,7 +1173,7 @@ function finishSession(s, windowEnd, nodes) {
         const loss = couple(f.loss);
         const cw = couple(f.cwnd);
         if (loss) t3.carried++;
-        const rtx = t3Of(loss, cw);
+        const rtx = t3Of(loss, cw, packetOf(sctpPacket, maxPayload));
         const isT3 = rtx === 'T3';
         if (st !== null && st > 0) {
           if (isT3) t3.stalledWith++;
@@ -1176,6 +1221,7 @@ function finishSession(s, windowEnd, nodes) {
       case 'open':
         // One a pump: the session's first is its answer.
         if (open.n++ === 0) Object.assign(open, { path: text(f.open_path), ssthresh: num(f.ssthresh), rwnd: num(f.rwnd) });
+        if (maxPayload === null) maxPayload = num(f.max_payload);
         push(r.t, 'open', kv(f, FIELDS.open));
         break;
       case 'memOpen':
@@ -2093,7 +2139,26 @@ function selfTest() {
     const amod = lf(fs.readFileSync(path.join(sctp, 'mod.rs'), 'utf8'));
     const aint = lf(fs.readFileSync(path.join(sctp, 'association_internal.rs'), 'utf8'));
     const mtu = /\bconst INITIAL_MTU: u32 = (\d+);/.exec(amod);
-    check('source: T3_CWND is the vendored SCTP\'s MTU, which nothing changes', mtu && Number(mtu[1]) === T3_CWND && aint.includes('let mtu = INITIAL_MTU;') && !/\bself\.mtu\s*=[^=]/.test(aint), mtu && mtu[1]);
+    const floor = /\bconst MIN_PACKET_SIZE: u32 = (\d+);/.exec(amod);
+    // FR-167 D36 (#5043): an association with no size set has INITIAL_MTU;
+    // one with a size, that size held to MIN_PACKET_SIZE..=INITIAL_MTU in
+    // whole words (packetOf mirrors it); and nothing changes either after.
+    check(
+      "source: T3_CWND is the vendored SCTP's own packet, an unset association's; a set one is held to PACKET_FLOOR..=T3_CWND in whole words (packetOf); nothing changes either after",
+      mtu && Number(mtu[1]) === T3_CWND && floor && Number(floor[1]) === PACKET_FLOOR &&
+        aint.includes('let exact_packets = config.max_packet_size != 0;') &&
+        /\n\s*let mtu = if exact_packets \{\n\s*config\.max_packet_size\.clamp\(MIN_PACKET_SIZE, INITIAL_MTU\) & !3\n\s*\} else \{\n\s*INITIAL_MTU\n\s*\};\n/.test(aint) &&
+        !/\bself\.mtu\s*=[^=]/.test(aint),
+      mtu && mtu[1],
+    );
+    check(
+      'source: a full DATA packet is max_payload plus SCTP_HEADERS (the common header and the DATA chunk\'s)',
+      aint.includes('max_payload_size: mtu - (COMMON_HEADER_SIZE + DATA_CHUNK_HEADER_SIZE),') &&
+        /\bconst COMMON_HEADER_SIZE: u32 = (\d+);/.test(amod) && /\bconst DATA_CHUNK_HEADER_SIZE: u32 = (\d+);/.test(amod) &&
+        Number(/\bconst COMMON_HEADER_SIZE: u32 = (\d+);/.exec(amod)[1]) + Number(/\bconst DATA_CHUNK_HEADER_SIZE: u32 = (\d+);/.exec(amod)[1]) === SCTP_HEADERS,
+    );
+    const peerRs = lf(fs.readFileSync(path.join(src, 'peer.rs'), 'utf8'));
+    check('source: the rc ICE line names the session\'s SCTP packet (sctp_packet), from its paths', peerRs.includes('sctp_packet = transport.sctp_packet,') && peerRs.includes('Policy::from_env().for_paths(&media_paths)'));
     // FR-148 AC4 and O26: t3Of's premises, from the code. (1) Each expiry
     // counts itself where it cuts the window to one packet, and nothing else
     // counts one; a sample's `loss` is the count between its two takes, and
@@ -2129,9 +2194,35 @@ function selfTest() {
     // packets at least; a fast retransmit sets it to ssthresh, four packets
     // at least; growth adds; the handle's two writes come from windows.rs
     // alone, each floored at one MTU; and the agent calls the handle from the
-    // open-time train alone (media_probe.rs). A change that writes the window
-    // anywhere else fails here: read t3Of and THE MESH RELAY'S T3 again.
-    const rsOf = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? rsOf(path.join(dir, e.name)) : /\.rs$/.test(e.name) && !/_test\.rs$/.test(e.name) ? [path.join(dir, e.name)] : []));
+    // open-time train (media_probe.rs) and, since FR-148 P3-3 (#4873), from
+    // the session probe's exit (media_probe/session.rs `exit_probe`), which
+    // only lowers: never above the window it finds, so one packet only onto
+    // a one-packet snapshot or a window an expiry left. Both run on agents
+    // that write `loss`, which t3Of reads by its count. A change that writes
+    // the window anywhere else fails here: read t3Of and THE MESH RELAY'S T3
+    // again. A file is read as code unless it is a `_test.rs` or a module
+    // its parent declares under `#[cfg(test)]` (P3-2's `cells.rs` and
+    // `machine.rs`), with every file below such a module.
+    const testOnly = (root) => {
+      const out = [];
+      const walk = (dir) => {
+        for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+          const file = path.join(dir, e.name);
+          if (e.isDirectory()) {
+            walk(file);
+            continue;
+          }
+          if (!/\.rs$/.test(e.name)) continue;
+          const own = /^(?:mod|lib|main)\.rs$/.test(e.name) ? dir : file.slice(0, -3);
+          for (const m of lf(fs.readFileSync(file, 'utf8')).matchAll(/^[ \t]*#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod (\w+);/gm)) out.push(path.join(own, m[1]));
+        }
+      };
+      walk(root);
+      return out;
+    };
+    const tests = testOnly(src).concat(testOnly(path.join(__dirname, '..', 'crates', 'vendored', 'webrtc-sctp', 'src')));
+    const isTest = (file) => tests.some((t) => file === `${t}.rs` || file.startsWith(t + path.sep));
+    const rsOf = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? rsOf(path.join(dir, e.name)) : /\.rs$/.test(e.name) && !/_test\.rs$/.test(e.name) && !isTest(path.join(dir, e.name)) ? [path.join(dir, e.name)] : []));
     const sctpSrc = path.join(__dirname, '..', 'crates', 'vendored', 'webrtc-sctp', 'src');
     const cwndWrites = [];
     const handleWrites = [];
@@ -2146,8 +2237,9 @@ function selfTest() {
     const sets = Array.from(aint.matchAll(/^\s*(.*)\n\s*self\.cwnd = ([^;]+);/gm), (m) => `${m[1]} => ${m[2]}`);
     const wnd = lf(fs.readFileSync(path.join(sctp, 'windows.rs'), 'utf8'));
     const handleCalls = rsOf(src).filter((file) => /\btry_(?:restore|lower)\(/.test(fs.readFileSync(file, 'utf8'))).map((file) => path.relative(src, file).split(path.sep).join('/'));
+    const probeExit = lf(fs.readFileSync(path.join(src, 'media_probe', 'session.rs'), 'utf8'));
     check(
-      'source: one packet comes from a T3 expiry or from the window handle given a one-packet snapshot: the window starts at 4,380, a fast retransmit sets it to ssthresh (four packets at least), growth adds, the handle writes from windows.rs alone and never under one MTU, and the agent calls it from the train alone',
+      'source: one packet comes from a T3 expiry or from the window handle given a one-packet snapshot: the window starts at 4,380, a fast retransmit sets it to ssthresh (four packets at least), growth adds, the handle writes from windows.rs alone and never under one MTU, and the agent calls it from the train and the session probe\'s exit alone, the exit only lowering',
       aint.includes('let cwnd = std::cmp::min(4 * mtu, std::cmp::max(2 * mtu, 4380));') &&
         JSON.stringify(cwndWrites.slice().sort()) ===
           JSON.stringify(
@@ -2169,7 +2261,10 @@ function selfTest() {
         JSON.stringify(handleWrites.slice().sort()) === JSON.stringify(['association/windows.rs: write_cwnd', 'association/windows.rs: write_windows']) &&
         wnd.includes('let cwnd = to.cwnd.max(ai.mtu);\n        ai.write_windows(&Windows { cwnd, ..*to });') &&
         wnd.includes('let after = before.min(to.cwnd.max(in_flight).max(ai.mtu));\n        ai.write_cwnd(after);') &&
-        JSON.stringify(handleCalls) === JSON.stringify(['media_probe.rs']),
+        JSON.stringify(handleCalls.slice().sort()) === JSON.stringify(['media_probe.rs', 'media_probe/session.rs']) &&
+        !/\btry_restore\(/.test(probeExit) &&
+        probeExit.split(/\btry_lower\(/).length === 2 &&
+        probeExit.includes('if let Some(done) = exit.step(t0.elapsed(), |to| windows.try_lower(to)) {'),
       [cwndWrites.join(' | '), sets.join(' | '), handleWrites.join(' | '), handleCalls.join(' | ')].join(' || '),
     );
     // FR-148 AC4 and D52: derp.rs `run` writes the drop line on its keepalive
@@ -2212,7 +2307,7 @@ function selfTest() {
     }
     check('source: derp.rs writes the drop line once, no shed line, and each lifecycle word once', seen.drops === 1 && !seen.shed && DERP_STATES.every((x) => seen[x[0]] === 1), JSON.stringify(seen));
     const writes = Object.keys(KEPT).filter((kind) => !KINDS.find((d) => d.k === kind).was);
-    check('source: what KEPT names, the /derp lines write (relay on all, e on the failed connect)', writes.every((kind) => KEPT[kind].every((k) => seen[`${kind}.${k}`] >= 1)) && seen['derp.relay'] === DERP_STATES.length && seen['drops.relay'] === 1, JSON.stringify(seen));
+    check('source: what KEPT names, the /derp lines write (relay on all, e on the failed connect, peer on the dropped stray)', writes.every((kind) => KEPT[kind].every((k) => seen[`${kind}.${k}`] >= 1)) && seen['derp.relay'] === DERP_STATES.length && seen['drops.relay'] === 1, JSON.stringify(seen));
     check(
       'source: the drop line writes relay, then each cause\'s count and move in DROP_CAUSES order, and nothing else',
       calls.filter((x) => x.msg === DROP_LINE).map((x) => x.fields.join(',')).join(' | ') === ['relay'].concat(FIELDS.drops).join(',') &&
@@ -2259,8 +2354,8 @@ function selfTest() {
       }
     }
     check(
-      "source: the lines read that write why: the five target lines, the close line and the train's skip line",
-      whyRead.length === 7 && whyRead.filter((x) => x.startsWith('peer.rs: ')).length === 5 && whyRead.filter((x) => x === 'media_probe.rs: %why.word()').length === 1,
+      "source: the lines read that write why: the five target lines, the encode stage's, the close line and the train's skip line",
+      whyRead.length === 8 && whyRead.filter((x) => x.startsWith('peer.rs: ')).length === 5 && whyRead.filter((x) => x === 'peer/encode_stage.rs: %applied.why').length === 1 && whyRead.filter((x) => x === 'media_probe.rs: %why.word()').length === 1,
       whyRead.join('; '),
     );
     // FR-148 P0 step 4b: the train's line as `emit_train` writes it, each
@@ -2303,8 +2398,8 @@ function selfTest() {
         /pub still: \(u64, u64\),/.test(inflight),
     );
     // Where the span lies (trainSession): the line is written once `run` has
-    // returned; `run` returns once the span and the restore loop have both
-    // ended; the span closes at its reading of the clock or at its bound; the
+    // returned (`run_keeping` since FR-148 P3-3, #4873, which `run` calls);
+    // it returns once the span and the restore loop have both ended; the span closes at its reading of the clock or at its bound; the
     // loop's bound is RESTORE_FOR after the stop, noted at the exit, before
     // the span's wait begins.
     const restoreFor = /pub const RESTORE_FOR: Duration = Duration::from_secs\((\d+)\);/.exec(mp);
@@ -2313,7 +2408,8 @@ function selfTest() {
       restoreFor &&
         Number(restoreFor[1]) * 1000 === RESTORE_FOR_MS &&
         mp.includes("/// The line a task's state gives once [`run`] has returned") &&
-        mp.includes('let end = exit(&state, &life, paced, window.as_ref(), end, reading).await;\n        let followed = settle(&link, &state, &life, probe.as_ref(), window.as_ref(), end).await;\n        state.finish(followed);\n        end\n') &&
+        mp.includes('run_keeping(&link, &state, &life).await.0\n') &&
+        mp.includes('let end = exit(state, life, paced, window.as_ref(), end, reading).await;\n        let followed = settle(link, state, life, probe.as_ref(), window.as_ref(), end).await;\n        state.finish(followed);\n        (end, probe)\n') &&
         mp.includes('state.note_stop();\n        let done = work(state, life, window).await;') &&
         mp.includes('let ((), followed) = tokio::join!(span, restore);') &&
         mp.includes('let at = Instant::now().min(first + SPAN);') &&
@@ -2330,8 +2426,8 @@ function selfTest() {
         mp.includes('first_write_ago: Some(Instant::now().saturating_duration_since(first_write)),') &&
         mp.includes('if let (Some(first), None) = (inner.first_write, inner.span_end) {') &&
         mp.includes('first_write_ago_ms = %OrNone(train.first_write_ago.map(whole_ms)),') &&
-        mp.includes('tokio::spawn(train_then_line(link, Arc::clone(&state), life, ctx));') &&
-        mp.includes('    run(link, Arc::clone(&state), life).await;\n    if let Some(line) = TrainLine::of(ctx, &state) {\n        emit_train(&line);\n    }\n}\n'),
+        mp.replace(/\s+/g, '').includes('tokio::spawn(train_then_line(link,Arc::clone(&state),life,ctx,train,session,));') &&
+        mp.includes('        let (_, kept) = one_exit::run_keeping(&link, &state, &life).await;\n        if let Some(line) = TrainLine::of(ctx, &state) {\n            emit_train(&line);\n        }\n'),
     );
   } catch (e) {
     check('source files readable', false, e.message);
@@ -2721,6 +2817,7 @@ function selfTest() {
     raw(150, `${said('frozen')}29 s of it (frozen or suspended): the silence is its own, not the relay's; reconnecting`, { relay: 'central', silent_s: 31, paused_s: 29 }),
     raw(150, said('closed'), { relay: 'central' }),
     raw(151, said('connected'), { relay: 'central' }),
+    raw(151.02, `${said('stray-dropped')}, for a carrier a direct one has replaced (FR-139)`, { relay: 'central', peer: 'c0ffee42' }),
     dq(172, sm, {}),
     raw(176, SHED, { relay: 'central', dropped_stale: 58, since_last: 3 }),
     raw(188, SHED, { relay: REGIONAL, dropped_stale: 2, since_last: 2 }),
@@ -2788,6 +2885,7 @@ function selfTest() {
     `${at3(150, 'derp')}frozen silent_s=31 paused_s=29`,
     `${at3(150, 'derp')}closed`,
     `${at3(151, 'derp')}connected`,
+    `${at3(151.02, 'derp')}stray-dropped`,
   ];
   check('AC4: each shed line a row, its time, dropped_stale and since_last', acl.filter((l) => / {2}shed {5}/.test(l)).join('\n') === wantShed.join('\n'), acl.filter((l) => / {2}shed {5}/.test(l)).join(' | '));
   check('AC4: each lifecycle line a row, its word and its counts', acl.filter((l) => / {2}derp {5}/.test(l)).join('\n') === wantDerp.join('\n'), acl.filter((l) => / {2}derp {5}/.test(l)).join(' | '));
@@ -2819,7 +2917,7 @@ function selfTest() {
       '| mesh relay: stalled delivery lines with a T3 / with no T3 but a one-packet window / with neither / carrying neither loss nor cwnd; heartbeat windows transit-stalled | 4 / 0 / 1 / 1; 0 of 0 (-) |',
       "| mesh relay: T3 lines by each node's nearest drop line with a count moved: within 25 s after / only before, inside the line's span / none moved (of each, with a /derp lifecycle line between) | agent 2 (1) / 1 (0) / 3 (1) |",
       '| mesh relay: the causes that moved in that drop line, by node (T3 lines) | agent stale 3 |',
-      "| /derp lines, the agent's, every relay node: drop lines (moves summed by cause) / lifecycle lines by state | 6 (stale 60) / connected 3, closed 2, connect-failed 1, lb-no-pod 1, frozen 1 |",
+      "| /derp lines, the agent's, every relay node: drop lines (moves summed by cause) / lifecycle lines by state | 6 (stale 60) / connected 3, closed 2, connect-failed 1, lb-no-pod 1, frozen 1, stray-dropped 1 |",
       '| lines in no session | derp 1 |',
     ].every((l) => acl.includes(l)),
     acl.filter((l) => /^\| (mesh relay[:( ]|\/derp|lines in no)/.test(l)).join(' | '),
@@ -2846,12 +2944,12 @@ function selfTest() {
   // --rows keeps a line to its kind's fields. The search for the relay's
   // values runs on the rows as the server returns them (before any scrub),
   // on --rows and on the report, and is shown to find a leak where one is.
-  const RELAY_SAID = ['central', 'example.net', '203.0.113', '198.51.100', '2001:db8', 'wss:', 'refused'];
+  const RELAY_SAID = ['central', 'example.net', '203.0.113', '198.51.100', '2001:db8', 'wss:', 'refused', 'c0ffee42'];
   const leaks = (s) => RELAY_SAID.filter((x) => String(s).includes(x));
   const derpServed = served.filter((x) => DERP_KINDS.includes(kindOf(x.m)));
-  check('address: the read returns the /derp lines with their counts and no relay, no e', derpServed.length === 14 && derpServed.every((x) => !('relay' in x.f) && !('e' in x.f)) && served.find((x) => x.m === SHED).f.dropped_stale === 41, JSON.stringify(derpServed[0]));
+  check('address: the read returns the /derp lines with their counts and no relay, no e, no peer', derpServed.length === 15 && derpServed.every((x) => KEPT.derp.every((k) => !(k in x.f))) && served.find((x) => x.m === SHED).f.dropped_stale === 41, JSON.stringify(derpServed[0]));
   check('address: the ICE line still leaves its relay, a yes or no', served.find((x) => kindOf(x.m) === 'ice').f.relay === false);
-  check('address: no relay value or error text in the rows the server returns, in --rows or in the report', leaks(JSON.stringify(served.map((x) => [x.m, x.f]))).length === 0 && leaks(acText).length === 0 && leaks(ac).length === 0, [leaks(JSON.stringify(served.map((x) => [x.m, x.f]))), leaks(acText), leaks(ac)].join(' / '));
+  check('address: no relay value, error text or peer key in the rows the server returns, in --rows or in the report', leaks(JSON.stringify(served.map((x) => [x.m, x.f]))).length === 0 && leaks(acText).length === 0 && leaks(ac).length === 0, [leaks(JSON.stringify(served.map((x) => [x.m, x.f]))), leaks(acText), leaks(ac)].join(' / '));
   check('address: and no address reached the scrub', !/<ip>/.test(acText) && !/<ip>/.test(ac));
   // The search finds a leak where there is one: a read whose shed branch lets
   // `relay` out as stored, built by hand (projectionOf refuses to).
@@ -3026,6 +3124,21 @@ function selfTest() {
       t3Of(null, [4912, 50000]),
       t3Of(null, null),
     ]) === JSON.stringify(['T3', 'T3', 'window', 'window', null, 'T3', null, null]),
+  );
+  // FR-167 D36 (#5043): a session's own packet. On a `dc_packet` session one
+  // packet is 1,188, which the library's 1,228 would miss.
+  check(
+    "D36: t3Of reads one packet as the session's own (packetOf): 1,188 on a dc_packet session, 1,228 on the legacy arm and on an agent before it",
+    JSON.stringify([
+      t3Of([0, 0], [1188, 40000], packetOf(1188, 1160)),
+      t3Of(null, [1188, 50000], packetOf(1188, null)),
+      t3Of([0, 0], [1188, 40000], packetOf(null, 1160)),
+      t3Of([0, 0], [1188, 40000]),
+      t3Of([0, 0], [1228, 40000], packetOf(0, 1200)),
+      t3Of([0, 0], [1228, 40000], packetOf(1188, 1160)),
+    ]) === JSON.stringify(['window', 'T3', 'window', null, 'window', null]) &&
+      JSON.stringify([packetOf(1191, null), packetOf(1188, null), packetOf(0, null), packetOf(null, 1200), packetOf(null, 1160), packetOf(null, null), packetOf(100, null), packetOf(9000, null)]) ===
+        JSON.stringify([1188, 1188, 1228, 1228, 1188, 1228, 512, 1228]),
   );
   // FR-148 P0 step 4b: the train's line as the uploader stores it (logs_upload.rs
   // `FieldVisitor`): every field text, as `emit_train` writes it with `%`, but
@@ -3532,7 +3645,7 @@ function selfTest() {
   check("model: the floor's push-back, the rule, the fall and the measured reading's source leave as stored", ['model_floor_push_back', 'model_rule', 'model_fell', 'pipe_measured_by'].every((x) => asStored('model', x)));
   // FR-148 AC4: no relay address leaves. Neither /derp kind projects what
   // KEPT names, no kind projects `e`, and the counts leave as numbers only.
-  check('KEPT: no /derp kind projects relay or e, and no kind e', Object.keys(KEPT).every((k) => KEPT[k].every((x) => !(x in thenOf(k)))) && projecting('e') === '');
+  check('KEPT: no /derp kind projects relay, e or peer, and no kind e', Object.keys(KEPT).every((k) => KEPT[k].every((x) => !(x in thenOf(k)))) && projecting('e') === '');
   check(
     'the /derp lines leave their counts, as numbers only',
     FIELDS.shed.concat(FIELDS.drops, FIELDS.derp).length === 16 && DERP_KINDS.every((k) => FIELDS[k].every((x) => asNumber(k, x))) && DERP_KINDS.every((k) => NUMBER_KINDS.includes(k)),

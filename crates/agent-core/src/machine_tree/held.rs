@@ -27,6 +27,7 @@
 //! | [`HeldPath::append_file`] | for logs: a file there must be a plain file of one link owned by SYSTEM or Administrators, else it is deleted by handle and made again |
 //! | [`HeldPath::read_file`], [`HeldPath::entries`] | read below the held folder, never through a link |
 //! | [`HeldPath::remove_file`], [`HeldPath::remove_empty_dir`], [`HeldPath::rename_file`], [`HeldPath::rename_entry_where_none_is`] | opened below the held folder and acted on through that handle; the last renames a file or a folder, a link as itself, and never over an entry already there |
+//! | [`HeldPath::remove_file_if`] | the same for one certain file, told by its [`FileId`]: not another that has come to its name, and only once the caller, asked with the file open, still says so |
 //! | [`HeldPath::remove_tree`] | bottom-up by handle; a link is never followed and never deleted, and [`TreeRemoval::left`] names it |
 //!
 //! The leaf policy, for what [`HeldPath::sealed_dir`] finds at its name:
@@ -58,6 +59,14 @@
 //! link, its final path checked, as every open here. The process token is
 //! never changed.
 //!
+//! An entry that another program has open is asked for again
+//! ([`crate::no_wait`]) until the call's deadline ([`HeldPath::asking_until`]),
+//! and then it is [`Why::Held`]. A file is open twice while its content is read
+//! or written ([`no_wait::beside`]). A delete, a rename and a DACL set go
+//! through [`no_wait::change`], with the same deadline: one that is
+//! [`Why::Held`] has changed nothing. What a write that ends that way leaves,
+//! under its temporary name, a later one takes out ([`left`]).
+//!
 //! Windows only. The machine folder's own repair and check stay FR-94's
 //! (`super::repair`, `super::check`).
 
@@ -68,15 +77,18 @@ use std::os::windows::fs::MetadataExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, RawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-    FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION,
-    FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation, NtCreateFile, NtSetInformationFile,
+    FILE_COMPLETE_IF_OPLOCKED, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE,
+    FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT,
+    FILE_RENAME_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation, NtCreateFile,
+    NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    BOOL, CloseHandle, HANDLE, LUID, RtlNtStatusToDosError, UNICODE_STRING,
+    BOOL, CloseHandle, HANDLE, LUID, RtlNtStatusToDosError, STATUS_SHARING_VIOLATION,
+    UNICODE_STRING,
 };
 use windows_sys::Win32::Security::{
     AccessCheck, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, DuplicateToken, GENERIC_MAPPING,
@@ -88,17 +100,19 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_ID_EXTD_DIR_INFO, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileDispositionInfoEx, FileIdExtdDirectoryInfo,
-    FileIdExtdDirectoryRestartInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, GetLongPathNameW, SetFileInformationByHandle, VOLUME_NAME_DOS,
+    FILE_DISPOSITION_INFO_EX, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_NAME_NORMALIZED,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfoEx,
+    FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, FileIdInfo,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    GetLongPathNameW, SetFileInformationByHandle, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-use super::{ADMINISTRATORS, Ace, CONTAINER_INHERIT, HeldFolder, OBJECT_INHERIT, Sd, win};
+use super::{ADMINISTRATORS, Ace, CONTAINER_INHERIT, HeldFolder, NotRead, OBJECT_INHERIT, Sd, win};
+use crate::no_wait::{self, Deadline, For, Held, Twice};
 
 // ─── access and status codes ──────────────────────────────────────────────
 
@@ -205,6 +219,19 @@ impl Seal {
         aces
     }
 
+    /// #5354 — whether a folder with this seal lets this thread make files and
+    /// folders in it. Asked of the seal (`AccessCheck`), by the token this
+    /// thread acts with, so nothing is opened or made: a group that is in the
+    /// token for denials alone, as Administrators is in an administrator's
+    /// limited one, lets nobody in.
+    pub fn lets_us_write(self) -> std::io::Result<bool> {
+        /// `FILE_ADD_FILE` and `FILE_ADD_SUBDIRECTORY`.
+        const MAKE: u32 = 0x2 | APPEND;
+        let aces = self.aces(OBJECT_INHERIT | CONTAINER_INHERIT);
+        let folder = win::descriptor_of(ADMINISTRATORS, true, &aces)?;
+        grants(&folder, FOLDER | MAKE, true)
+    }
+
     /// The seal as SDDL, with Administrators as the owner when `owner`.
     fn sddl(self, folder: bool, owner: bool) -> String {
         let flags = if folder { "OICI" } else { "" };
@@ -240,6 +267,9 @@ pub enum Why {
     Foreign { owner: String },
     /// A file with more than one name (a hard link) where one is written.
     TooManyLinks,
+    /// Another program has it open and has not let go of it: nothing is known
+    /// of the entry but that it is there.
+    Held,
     /// Anything else: the system's own answer.
     Io(std::io::Error),
 }
@@ -257,6 +287,7 @@ impl Clone for Why {
                 owner: owner.clone(),
             },
             Self::TooManyLinks => Self::TooManyLinks,
+            Self::Held => Self::Held,
             Self::Io(e) => Self::Io(match e.raw_os_error() {
                 Some(code) => std::io::Error::from_raw_os_error(code),
                 None => std::io::Error::new(e.kind(), e.to_string()),
@@ -286,6 +317,7 @@ impl std::fmt::Display for Why {
             }
             Self::Foreign { owner } => write!(f, "is owned by another account ({owner})"),
             Self::TooManyLinks => f.write_str("has more than one name (a hard link)"),
+            Self::Held => f.write_str("is open in another program, which has not let go of it"),
             Self::Io(e) => write!(f, "could not be used: {e}"),
         }
     }
@@ -297,11 +329,20 @@ impl std::fmt::Display for Refusal {
     }
 }
 
-impl std::error::Error for Refusal {}
+impl std::error::Error for Refusal {
+    /// [`Held`], which [`no_wait::is_held`] looks for.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.why {
+            Why::Held => Some(&Held),
+            _ => None,
+        }
+    }
+}
 
 impl From<Refusal> for std::io::Error {
     fn from(r: Refusal) -> Self {
         let kind = match &r.why {
+            Why::Held => return std::io::Error::new(std::io::ErrorKind::ResourceBusy, r),
             Why::Io(e) => e.kind(),
             _ => std::io::ErrorKind::PermissionDenied,
         };
@@ -309,17 +350,35 @@ impl From<Refusal> for std::io::Error {
     }
 }
 
+/// A file's own number on its volume (`FILE_ID_128`). It stays with the file
+/// under another name, and another file that comes to the same name has another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId(pub [u8; 16]);
+
 /// One entry of a held folder, as its listing gives it: never opened, never
 /// followed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldEntry {
     pub name: String,
+    pub id: FileId,
     pub is_dir: bool,
     /// A junction or a symbolic link (any reparse point).
     pub is_link: bool,
+    /// Its content is on this disk ([`content_is_here`]).
+    pub is_here: bool,
     pub len: u64,
     /// The last write, in seconds since the Unix epoch.
     pub modified_unix: i64,
+}
+
+/// #5330 — is the content of a file with these attributes on this disk? Windows
+/// fetches that of a cloud client's file, or an archive's, for whoever opens or
+/// reads it.
+fn content_is_here(attributes: u32) -> bool {
+    const ELSEWHERE: u32 = FILE_ATTRIBUTE_OFFLINE
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    attributes & ELSEWHERE == 0
 }
 
 /// What [`HeldPath::remove_tree`] did.
@@ -343,6 +402,10 @@ impl TreeRemoval {
     }
 }
 
+/// How long [`HeldPath::remove_tree`] has for a whole tree, where the caller has
+/// not said until when it asks ([`HeldPath::asking_until`]).
+pub const A_TREE_HAS: Duration = Duration::from_secs(10);
+
 /// A folder held open by its own handle at the end of a checked way down from
 /// a known base. Closed on drop. Its path, in log and report lines, is the
 /// base as the caller named it plus the names below it; the checks compare
@@ -357,6 +420,28 @@ pub struct HeldPath {
     /// The leaf was there, SYSTEM's or Administrators', and was sealed in
     /// place by this walk.
     resealed: bool,
+    patience: Patience,
+}
+
+/// Until when the opens below a held folder ask again for an entry that
+/// another program has open. One deadline is for one call, all the entries it
+/// opens included.
+#[derive(Debug, Clone, Copy)]
+enum Patience {
+    /// Each call from its own start: a folder can be held for as long as the
+    /// process runs.
+    Each(Duration),
+    /// A pass that said so ([`HeldPath::asking_until`]).
+    Until(Deadline),
+}
+
+impl Patience {
+    fn deadline(self) -> Deadline {
+        match self {
+            Self::Each(limit) => Deadline::after(limit),
+            Self::Until(until) => until,
+        }
+    }
 }
 
 impl std::fmt::Debug for HeldPath {
@@ -384,17 +469,21 @@ impl HeldTemp<'_> {
     /// rename that fails deletes the file by its handle.
     pub fn place(mut self, name: &str, replace: bool) -> Result<(), Refusal> {
         let file = self.file.take().expect("placed once");
-        rename_by_handle(&file, self.folder.handle(), name, replace).map_err(|code| {
-            let _ = dispose(&file);
+        let until = self.folder.patience.deadline();
+        rename_by_handle(&file, self.folder.handle(), name, replace, until).map_err(|code| {
+            self.folder.give_up(&file);
             self.folder.refuse_at(name, why_of(code, Kind::File))
-        })
+        })?;
+        drop(file);
+        left::take_out(self.folder);
+        Ok(())
     }
 }
 
 impl Drop for HeldTemp<'_> {
     fn drop(&mut self) {
         if let Some(file) = self.file.take() {
-            let _ = dispose(&file);
+            self.folder.give_up(&file);
         }
     }
 }
@@ -419,19 +508,26 @@ impl HeldPath {
     /// both without `\\?\` and compared without regard to case; a path on a
     /// network share is refused. D1: a base reached through a link (a
     /// relocated `ProgramData`, a redirected profile) is refused, naming both
-    /// paths.
+    /// paths. A folder that another program has open and does not share is
+    /// [`Why::Held`], as any entry below it is.
     pub fn base(base: &Path) -> Result<Self, Refusal> {
-        use std::os::windows::fs::OpenOptionsExt as _;
+        Self::base_until(base, Deadline::for_a_start()).map(Self::asking_each)
+    }
+
+    /// [`HeldPath::base`] and what is opened below it, for one pass that asks
+    /// until `until` ([`HeldPath::asking_until`]).
+    pub fn base_until(base: &Path, until: Deadline) -> Result<Self, Refusal> {
         let refuse = |why| Refusal {
             at: base.to_path_buf(),
             why,
         };
-        let file = std::fs::OpenOptions::new()
-            .access_mode(FOLDER)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-            .open(base)
-            .map_err(|e| refuse(Why::Io(e)))?;
+        let file = no_wait::open_itself(base, FOLDER, until).map_err(|e| {
+            refuse(if no_wait::is_held(&e) {
+                Why::Held
+            } else {
+                Why::Io(e)
+            })
+        })?;
         kind_of(&file, true).map_err(refuse)?;
         let long = long_path(base).map_err(|e| refuse(Why::Io(e)))?;
         let final_path = final_path(&file).map_err(|e| refuse(Why::Io(e)))?;
@@ -449,7 +545,43 @@ impl HeldPath {
             checked: final_path,
             through: false,
             resealed: false,
+            patience: Patience::Until(until),
         })
+    }
+
+    /// This folder, whose calls have a [`no_wait::START_WAIT`] each: for one
+    /// that is held after the pass that reached it.
+    fn asking_each(mut self) -> Self {
+        self.patience = Patience::Each(no_wait::START_WAIT);
+        self
+    }
+
+    /// This folder by a second handle, for one pass over the entries in it:
+    /// one [`no_wait::START_WAIT`] from now for all of them.
+    pub fn for_one_pass(&self) -> Result<Self, Refusal> {
+        let file = self.handle().try_clone();
+        Ok(Self {
+            folder: HeldFolder {
+                entry: win::Entry {
+                    file: file.map_err(|e| self.refuse(Why::Io(e)))?,
+                    writable: self.folder.entry.writable,
+                },
+                path: self.folder.path.clone(),
+            },
+            checked: self.checked.clone(),
+            through: self.through,
+            resealed: self.resealed,
+            patience: Patience::Until(Deadline::for_a_start()),
+        })
+    }
+
+    /// This folder, and each one opened below it from now on, asking until
+    /// `until` for an entry that another program has open: for a pass over
+    /// more than one, and for a caller with less time, or more, than the
+    /// [`no_wait::START_WAIT`] that each call has otherwise.
+    pub fn asking_until(mut self, until: Deadline) -> Self {
+        self.patience = Patience::Until(until);
+        self
     }
 
     /// `base(machine_program_data())`, then down the names of `target` below
@@ -512,7 +644,8 @@ impl HeldPath {
         owned: bool,
     ) -> Result<Option<Self>, Refusal> {
         let names = names_of(target, base)?;
-        let mut held = Self::base(base)?;
+        // One deadline for the whole way down.
+        let mut held = Self::base_until(base, Deadline::for_a_start())?;
         for (i, name) in names.iter().enumerate() {
             let step = match seal {
                 Some(seal) if i + 1 == names.len() && i >= 2 => Step::Leaf(seal),
@@ -528,7 +661,7 @@ impl HeldPath {
                 held.owned_by_an_administrator()?;
             }
         }
-        Ok(Some(held.ready()))
+        Ok(Some(held.ready().asking_each()))
     }
 
     /// This folder's owner, read through its handle, is an administrator of
@@ -546,9 +679,16 @@ impl HeldPath {
     /// `Ok(None)`: a folder on the way, or `dir`, is not there. A `dir` not
     /// below `base` is refused.
     pub fn below(base: &Path, dir: &Path) -> Result<Option<Self>, Refusal> {
+        let held = Self::below_until(base, dir, Deadline::for_a_start())?;
+        Ok(held.map(Self::asking_each))
+    }
+
+    /// [`HeldPath::below`] and what is opened below it, for one pass that asks
+    /// until `until`.
+    pub fn below_until(base: &Path, dir: &Path, until: Deadline) -> Result<Option<Self>, Refusal> {
         let names = names_of(dir, base)?;
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        Self::base(base)?.walk(&names)
+        Self::base_until(base, until)?.walk(&names)
     }
 
     /// The folder `name` below this one, never through a link, its final
@@ -639,6 +779,11 @@ impl HeldPath {
         &self.folder.path
     }
 
+    /// The folder's own number on its volume, whatever name led to it.
+    pub fn id(&self) -> Result<FileId, Refusal> {
+        id_of(&self.folder.entry.file).map_err(|e| self.refuse(Why::Io(e)))
+    }
+
     /// The leaf was there, SYSTEM's or Administrators', and this walk sealed
     /// it in place: what an earlier build left in it is still there, and a
     /// site scrubs the names it uses ([`HeldPath::keep_only_plain`]) in the
@@ -669,12 +814,29 @@ impl HeldPath {
     /// written through; a folder or a junction there fails the rename, and
     /// the temp file is deleted by its handle.
     pub fn write_file(&self, name: &str, bytes: &[u8], seal: Seal) -> Result<(), Refusal> {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let temp = format!(
-            "{name}.{}-{}.tmp",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
+        self.write_file_as(name, bytes, seal, false)
+    }
+
+    /// [`HeldPath::write_file`], with the rename itself made durable before
+    /// it returns: the renamed file's own handle is flushed
+    /// (`FlushFileBuffers`), which on NTFS writes the volume's log through the
+    /// rename's record. For a record an OS crash must not take back (FR-167
+    /// D23's crash guard, where a lost rename is a false clear: #4991, review
+    /// F1); the other writes keep [`HeldPath::write_file`] and skip the flush.
+    /// A flush that fails is a refusal, with the file already at `name`, which
+    /// stays: the caller reads it as not written.
+    pub fn write_file_durable(&self, name: &str, bytes: &[u8], seal: Seal) -> Result<(), Refusal> {
+        self.write_file_as(name, bytes, seal, true)
+    }
+
+    fn write_file_as(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        seal: Seal,
+        durable: bool,
+    ) -> Result<(), Refusal> {
+        let temp = temp_name(name);
         let (file, _) = self.make(
             &temp,
             GENERIC_WRITE | DELETE | READ_CONTROL,
@@ -682,18 +844,28 @@ impl HeldPath {
             FILE_NON_DIRECTORY_FILE,
             seal,
         )?;
-        let written = (&file)
-            .write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| self.refuse_at(&temp, Why::Io(e)))
+        let written = self
+            .fill(&temp, &file, bytes, self.patience.deadline())
             .and_then(|()| {
-                rename_by_handle(&file, self.handle(), name, true)
+                // Its own time: a flush on a busy disk may take the fill's.
+                let until = self.patience.deadline();
+                rename_by_handle(&file, self.handle(), name, true, until)
                     .map_err(|code| self.refuse_at(name, why_of(code, Kind::File)))
             });
         if written.is_err() {
-            let _ = dispose(&file);
+            self.give_up(&file);
+            return written;
         }
-        written
+        if durable {
+            // The handle names `name` now: a failed flush leaves the file
+            // there, never disposed of.
+            let _second = no_wait::beside(&file, For::Append, self.patience.deadline())
+                .map_err(|_| self.refuse_at(name, Why::Held))?;
+            file.sync_all()
+                .map_err(|e| self.refuse_at(name, Why::Io(e)))?;
+        }
+        left::take_out(self);
+        Ok(())
     }
 
     /// FR-145 P3a — the first half of [`HeldPath::write_file`], under a temp
@@ -718,19 +890,24 @@ impl HeldPath {
             FILE_NON_DIRECTORY_FILE,
             seal,
         )?;
-        let written = (&file)
-            .write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| self.refuse_at(temp, Why::Io(e)));
-        match written {
+        match self.fill(temp, &file, bytes, self.patience.deadline()) {
             Ok(()) => Ok(HeldTemp {
                 folder: self,
                 file: Some(file),
             }),
             Err(refusal) => {
-                let _ = dispose(&file);
+                self.give_up(&file);
                 Err(refusal)
             }
+        }
+    }
+
+    /// `file`, which this folder's write made and will not use, deleted. One
+    /// that another program has open stays, for a later write ([`left`]). It has
+    /// its own time: the write's may be used up.
+    fn give_up(&self, file: &File) {
+        if dispose(file, self.patience.deadline()).is_err() {
+            left::one_is_left(self.path());
         }
     }
 
@@ -746,48 +923,61 @@ impl HeldPath {
         self.write_temp(temp, bytes, seal)?.place(name, replace)
     }
 
-    /// `FILE_CREATE` straight into `name`, made with `seal`'s descriptor: the
-    /// first writer wins. `Ok(false)`: `name` was there, and is left as it is.
+    /// `bytes` as the file `name`, where nothing is: the first writer wins, and
+    /// takes the name with the whole of it (a fresh temp file, renamed).
+    /// `Ok(false)`: `name` was there, and is left as it is.
     pub fn write_file_new(&self, name: &str, bytes: &[u8], seal: Seal) -> Result<bool, Refusal> {
-        let file = match self.make(
-            name,
-            GENERIC_WRITE | DELETE | READ_CONTROL,
-            FILE_CREATE,
-            FILE_NON_DIRECTORY_FILE,
-            seal,
-        ) {
-            Ok((file, _)) => file,
+        let there = |e: &HeldEntry| same_path(Path::new(&e.name), Path::new(name));
+        if self.entries()?.iter().any(there) {
+            return Ok(false);
+        }
+        let temp = self.write_temp(&temp_name(name), bytes, seal)?;
+        match temp.place(name, false) {
             Err(Refusal {
                 why: Why::Io(e), ..
-            }) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
-            Err(r) => return Err(r),
-        };
-        let written = (&file)
-            .write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| self.refuse_at(name, Why::Io(e)));
-        if written.is_err() {
-            let _ = dispose(&file);
+            }) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            done => done.map(|()| true),
         }
-        written.map(|()| true)
+    }
+
+    /// `bytes` into `file`, which this process made a moment ago as `name`, and
+    /// flushed. The file is open twice for that alone: what is done to it by
+    /// its handle afterwards asks whether anybody else has it open.
+    fn fill(
+        &self,
+        name: &str,
+        mut file: &File,
+        bytes: &[u8],
+        until: Deadline,
+    ) -> Result<(), Refusal> {
+        let _second = no_wait::beside(file, For::Append, until)
+            .map_err(|_| self.refuse_at(name, Why::Held))?;
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| self.refuse_at(name, Why::Io(e)))
     }
 
     /// Open `name` for appending (logs), made with `seal`'s descriptor when
     /// it is not there. A file already there is appended to only when it is
     /// a plain file with one link, owned by SYSTEM or Administrators;
     /// anything else of that name is deleted by its handle (a link itself,
-    /// never what it leads to) and the file made again.
-    pub fn append_file(&self, name: &str, seal: Seal) -> Result<File, Refusal> {
+    /// never what it leads to) and the file made again. One that another
+    /// program has open stays as it is ([`Why::Held`]). The file is open twice
+    /// for as long as the answer is kept.
+    pub fn append_file(&self, name: &str, seal: Seal) -> Result<Twice, Refusal> {
         let access = APPEND | READ_ATTRIBUTES | READ_CONTROL | DELETE | SYNCHRONIZE;
+        let until = self.patience.deadline();
+        let twice =
+            |file| Twice::of(file, For::Append, until).map_err(|_| self.refuse_at(name, Why::Held));
         let (file, created) =
             self.make(name, access, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE, seal)?;
         if created || plain_and_ours(&file).is_ok() {
-            return Ok(file);
+            return twice(file);
         }
-        dispose(&file).map_err(|e| self.refuse_at(name, Why::Io(e)))?;
+        dispose(&file, until).map_err(|e| self.refuse_at(name, why_not(e)))?;
         drop(file);
         let (file, _) = self.make(name, access, FILE_CREATE, FILE_NON_DIRECTORY_FILE, seal)?;
-        Ok(file)
+        twice(file)
     }
 
     /// The file `name` (at most `max_len` bytes), read below this folder:
@@ -795,17 +985,25 @@ impl HeldPath {
     /// name. `Ok(None)`: it is not there.
     pub fn read_file(&self, name: &str, max_len: u64) -> Result<Option<Vec<u8>>, Refusal> {
         let path = self.path().join(name);
-        let file = match win::open_below(self.handle(), name, &path, false) {
+        let until = self.patience.deadline();
+        let file = match win::open_below(self.handle(), name, false, until) {
             Ok(Some(file)) => file,
             Ok(None) => return Ok(None),
-            Err(e) => return Err(self.refuse_at(name, why_of_text(&e))),
+            Err(why) => return Err(self.refuse_at(name, why)),
         };
         if links_of(&file).map_err(|e| self.refuse_at(name, Why::Io(e)))? > 1 {
             return Err(self.refuse_at(name, Why::TooManyLinks));
         }
-        win::read_to_end(&file, &path, max_len)
+        win::read_to_end(&file, &path, max_len, until)
             .map(Some)
-            .map_err(|e| self.refuse_at(name, Why::Io(std::io::Error::other(e))))
+            .map_err(|not| {
+                let why = if not.held {
+                    Why::Held
+                } else {
+                    Why::Io(std::io::Error::other(not))
+                };
+                self.refuse_at(name, why)
+            })
     }
 
     /// #3799 — the last `max_len` bytes of the file `name`, read below this
@@ -819,20 +1017,25 @@ impl HeldPath {
         max_len: u64,
     ) -> Result<Option<(Vec<u8>, bool)>, Refusal> {
         use std::io::{Read as _, Seek as _, SeekFrom};
-        let path = self.path().join(name);
-        let file = match win::open_below(self.handle(), name, &path, false) {
+        let until = self.patience.deadline();
+        let file = match win::open_below(self.handle(), name, false, until) {
             Ok(Some(file)) => file,
             Ok(None) => return Ok(None),
-            Err(e) => return Err(self.refuse_at(name, why_of_text(&e))),
+            Err(why) => return Err(self.refuse_at(name, why)),
         };
         if links_of(&file).map_err(|e| self.refuse_at(name, Why::Io(e)))? > 1 {
             return Err(self.refuse_at(name, Why::TooManyLinks));
         }
+        let _second = no_wait::beside(&file, For::Read, until)
+            .map_err(|_| self.refuse_at(name, Why::Held))?;
         let io = |e| self.refuse_at(name, Why::Io(e));
         let from = file.metadata().map_err(io)?.len().saturating_sub(max_len);
         (&file).seek(SeekFrom::Start(from)).map_err(io)?;
         let mut bytes = Vec::new();
-        (&file).take(max_len).read_to_end(&mut bytes).map_err(io)?;
+        (&file).take(max_len).read_to_end(&mut bytes).map_err(|e| {
+            let held = NotRead::of("", &e).held;
+            self.refuse_at(name, if held { Why::Held } else { Why::Io(e) })
+        })?;
         Ok(Some((bytes, from == 0)))
     }
 
@@ -847,13 +1050,37 @@ impl HeldPath {
     /// folder. `Ok(false)`: it is not there. A link at `name` is refused,
     /// never followed.
     pub fn remove_file(&self, name: &str) -> Result<bool, Refusal> {
-        let path = self.path().join(name);
-        match win::open_below(self.handle(), name, &path, true) {
-            Ok(Some(file)) => dispose(&file)
+        let until = self.patience.deadline();
+        match win::open_below(self.handle(), name, true, until) {
+            Ok(Some(file)) => dispose(&file, until)
                 .map(|()| true)
-                .map_err(|e| self.refuse_at(name, Why::Io(e))),
+                .map_err(|e| self.refuse_at(name, why_not(e))),
             Ok(None) => Ok(false),
-            Err(e) => Err(self.refuse_at(name, why_of_text(&e))),
+            Err(why) => Err(self.refuse_at(name, why)),
+        }
+    }
+
+    /// [`HeldPath::remove_file`] of one certain file: the one at `name` has to
+    /// be `file`, as [`HeldPath::entries`] gave it, and `still` is asked once
+    /// it is open, right before the delete, and again before a second try of
+    /// it. `Ok(false)`: it is not there, another file is, or `still` says no;
+    /// then nothing is deleted.
+    pub fn remove_file_if(
+        &self,
+        name: &str,
+        file: FileId,
+        still: impl FnMut() -> bool,
+    ) -> Result<bool, Refusal> {
+        let until = self.patience.deadline();
+        match win::open_below(self.handle(), name, true, until) {
+            Ok(Some(open)) => {
+                if id_of(&open).map_err(|e| self.refuse_at(name, Why::Io(e)))? != file {
+                    return Ok(false);
+                }
+                dispose_while(&open, still, until).map_err(|e| self.refuse_at(name, why_not(e)))
+            }
+            Ok(None) => Ok(false),
+            Err(why) => Err(self.refuse_at(name, why)),
         }
     }
 
@@ -864,10 +1091,10 @@ impl HeldPath {
         let Some(dir) = self.open_entry(name, TREE, Kind::Dir)? else {
             return Ok(false);
         };
-        match dispose(&dir) {
+        match dispose(&dir, self.patience.deadline()) {
             Ok(()) => Ok(true),
             Err(e) if e.raw_os_error() == Some(ERROR_DIR_NOT_EMPTY) => Ok(false),
-            Err(e) => Err(self.refuse_at(name, Why::Io(e))),
+            Err(e) => Err(self.refuse_at(name, why_not(e))),
         }
     }
 
@@ -885,7 +1112,7 @@ impl HeldPath {
         let file = self
             .open_entry(from, MOVE, Kind::File)?
             .ok_or_else(|| self.refuse_at(from, Why::Io(not_found())))?;
-        rename_by_handle(&file, into.handle(), to, replace)
+        rename_by_handle(&file, into.handle(), to, replace, self.patience.deadline())
             .map_err(|code| into.refuse_at(to, why_of(code, Kind::File)))
     }
 
@@ -906,9 +1133,35 @@ impl HeldPath {
             Err(code) if is_absent(code) => return Ok(false),
             Err(code) => return Err(self.refuse_at(from, why_of(code, Kind::File))),
         };
-        rename_by_handle(&file, into.handle(), to, false)
+        rename_by_handle(&file, into.handle(), to, false, self.patience.deadline())
             .map(|()| true)
             .map_err(|code| into.refuse_at(to, why_of(code, Kind::File)))
+    }
+
+    /// What is at `name` moved aside as itself (`<name>.moved-<unix>`), where it
+    /// is not a plain file of one link whose owner and DACL `ours` takes: the
+    /// write that follows gets the name. Nothing in it is deleted, and one WARN
+    /// names it.
+    pub(super) fn make_way(&self, name: &str, ours: impl Fn(&Sd) -> bool) -> Result<(), Refusal> {
+        let found = match self.open_entry_raw(name, MOVE, 0) {
+            Ok(found) => found,
+            Err(code) if is_absent(code) => return Ok(()),
+            Err(code) => return Err(self.refused(name, code, Kind::File)),
+        };
+        if kind_of(&found, false).is_ok()
+            && links_of(&found).is_ok_and(|links| links == 1)
+            && win::read_sd(&found).is_ok_and(|sd| ours(&sd))
+        {
+            return Ok(());
+        }
+        let aside = self.move_aside(&found, name, Kind::File)?;
+        tracing::warn!(
+            path = %self.path().join(name).display(),
+            moved_to = %self.path().join(&aside).display(),
+            "machine tree: no file of an administrator's; moved aside as it is, nothing in it \
+             deleted"
+        );
+        Ok(())
     }
 
     /// After a reseal in place ([`HeldPath::resealed`]), the entries whose
@@ -918,8 +1171,11 @@ impl HeldPath {
     /// never followed. The reseal hands nothing down, so names `uses` does
     /// not match are never opened and keep what they had: a hard link among
     /// them never carries a seal to a file outside. What was deleted,
-    /// or could not be opened, sealed or deleted, for one WARN.
+    /// or could not be opened, sealed or deleted, for one WARN. An entry that
+    /// another program has open is among the second: what it is, is not
+    /// known, and it stays as it is.
     pub fn keep_only_plain(&self, uses: impl Fn(&str) -> bool, seal: Seal) -> Vec<Refusal> {
+        let until = self.patience.deadline();
         let mut out = Vec::new();
         let entries = match self.entries() {
             Ok(entries) => entries,
@@ -933,6 +1189,7 @@ impl HeldPath {
                 FILE_OPEN,
                 FILE_SYNCHRONOUS_IO_NONALERT,
                 None,
+                until,
             )
         };
         for entry in entries.into_iter().filter(|e| uses(&e.name)) {
@@ -957,13 +1214,13 @@ impl HeldPath {
                 }
             };
             let why = match plain_and_ours(&file) {
-                Ok(()) => match set_own_sd(&file, &seal.sddl(false, false), false) {
+                Ok(()) => match set_own_sd(&file, &seal.sddl(false, false), false, until) {
                     Ok(()) => continue,
-                    Err(e) => Why::Io(e),
+                    Err(e) => why_not(e),
                 },
-                Err(why) => match dispose(&file) {
+                Err(why) => match dispose(&file, until) {
                     Ok(()) => why,
-                    Err(e) => Why::Io(e),
+                    Err(e) => why_not(e),
                 },
             };
             out.push(Refusal { at, why });
@@ -979,8 +1236,12 @@ impl HeldPath {
     /// it stays, with the folders above it, and [`TreeRemoval::left`] names
     /// it. A first pass leaves the whole tree when it holds a link; the
     /// delete pass leaves any link that appeared since. `dry_run`: the first
-    /// pass only.
+    /// pass only. The tree has [`A_TREE_HAS`], or what the caller gave it.
     pub fn remove_tree(&self, name: &str, dry_run: bool) -> Result<TreeRemoval, Refusal> {
+        let until = match self.patience {
+            Patience::Each(_) => Deadline::after(A_TREE_HAS),
+            Patience::Until(until) => until,
+        };
         let mut out = TreeRemoval::default();
         let at = self.path().join(name);
         let root = match open_below(
@@ -990,6 +1251,7 @@ impl HeldPath {
             FILE_OPEN,
             FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
             None,
+            until,
         ) {
             Ok((root, _)) => root,
             Err(code) if is_absent(code) => return Ok(out),
@@ -1000,14 +1262,14 @@ impl HeldPath {
             out.left.push((at, Why::Link));
             return Ok(out);
         }
-        scan_links(&root, &at, &mut out.left);
+        scan_links(&root, &at, until, &mut out.left);
         if !out.left.is_empty() || dry_run {
             return Ok(out);
         }
-        if delete_below(&root, &at, &mut out) {
-            match dispose(&root) {
+        if delete_below(&root, &at, until, &mut out) {
+            match dispose(&root, until) {
                 Ok(()) => out.root_removed = true,
-                Err(e) => out.left.push((at, Why::Io(e))),
+                Err(e) => out.left.push((at, why_not(e))),
             }
         }
         Ok(out)
@@ -1050,9 +1312,10 @@ impl HeldPath {
             ))));
         }
         let options = FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
+        let until = self.patience.deadline();
         let (file, created, through) = match step {
             Step::Open { through } => {
-                match open_below(self.handle(), name, FOLDER, FILE_OPEN, options, None) {
+                match open_below(self.handle(), name, FOLDER, FILE_OPEN, options, None, until) {
                     Ok((file, _)) => (file, false, false),
                     Err(code) if is_absent(code) => return Ok(None),
                     // A name passed through, which this account may not list:
@@ -1067,6 +1330,7 @@ impl HeldPath {
                             FILE_OPEN,
                             FILE_DIRECTORY_FILE,
                             None,
+                            until,
                         ) {
                             Ok((file, _)) => (file, false, true),
                             Err(code) => return Err(self.refused(name, code, Kind::Dir)),
@@ -1134,8 +1398,13 @@ impl HeldPath {
             // so a hard link left in it never carries the seal to a file
             // outside. The site seals the entries it uses by name
             // (`keep_only_plain`).
-            set_own_sd(&found, &seal.sddl(true, true), true)
-                .map_err(|e| self.refuse_at(name, Why::Io(e)))?;
+            set_own_sd(
+                &found,
+                &seal.sddl(true, true),
+                true,
+                self.patience.deadline(),
+            )
+            .map_err(|e| self.refuse_at(name, why_not(e)))?;
         }
         self.hold(found, name, false, resealed)
     }
@@ -1149,28 +1418,7 @@ impl HeldPath {
         what: &str,
         seal: Seal,
     ) -> Result<Self, Refusal> {
-        let unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let mut moved = None;
-        for n in 0..10 {
-            let aside = if n == 0 {
-                format!("{name}.moved-{unix}")
-            } else {
-                format!("{name}.moved-{unix}-{n}")
-            };
-            match rename_by_handle(&found, self.handle(), &aside, false) {
-                Ok(()) => {
-                    moved = Some(aside);
-                    break;
-                }
-                Err(STATUS_OBJECT_NAME_COLLISION) => continue,
-                Err(code) => return Err(self.refuse_at(name, why_of(code, Kind::Dir))),
-            }
-        }
-        let Some(aside) = moved else {
-            return Err(self.refuse_at(name, Why::Io(std::io::ErrorKind::AlreadyExists.into())));
-        };
+        let aside = self.move_aside(&found, name, Kind::Dir)?;
         drop(found);
         tracing::warn!(
             path = %self.path().join(name).display(),
@@ -1180,6 +1428,28 @@ impl HeldPath {
         );
         let (file, _) = self.make(name, LEAF, FILE_CREATE, FILE_DIRECTORY_FILE, seal)?;
         self.hold(file, name, false, false)
+    }
+
+    /// Rename the entry behind `found`, which is at `name`, by its own handle to
+    /// `<name>.moved-<unix>` in this folder: the name it has then.
+    fn move_aside(&self, found: &File, name: &str, kind: Kind) -> Result<String, Refusal> {
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        for n in 0..10 {
+            let aside = if n == 0 {
+                format!("{name}.moved-{unix}")
+            } else {
+                format!("{name}.moved-{unix}-{n}")
+            };
+            let until = self.patience.deadline();
+            match rename_by_handle(found, self.handle(), &aside, false, until) {
+                Ok(()) => return Ok(aside),
+                Err(STATUS_OBJECT_NAME_COLLISION) => continue,
+                Err(code) => return Err(self.refuse_at(name, why_of(code, kind))),
+            }
+        }
+        Err(self.refuse_at(name, Why::Io(std::io::ErrorKind::AlreadyExists.into())))
     }
 
     /// `file`, the folder `name` below this one, held: its final path must be
@@ -1201,6 +1471,7 @@ impl HeldPath {
             checked: final_path,
             through,
             resealed,
+            patience: self.patience,
         })
     }
 
@@ -1220,11 +1491,13 @@ impl HeldPath {
         let folder = kind == FILE_DIRECTORY_FILE;
         let kind_of_entry = if folder { Kind::Dir } else { Kind::File };
         let options = kind | FILE_SYNCHRONOUS_IO_NONALERT;
+        let until = self.patience.deadline();
         let mut last = 0;
         for owner in [true, false] {
             let sd = win::Descriptor::from_sddl(&seal.sddl(folder, owner))
                 .map_err(|e| self.refuse_at(name, Why::Io(e)))?;
-            match open_below(self.handle(), name, access, disposition, options, Some(&sd)) {
+            let sd = Some(&sd);
+            match open_below(self.handle(), name, access, disposition, options, sd, until) {
                 Ok(made) => return Ok(made),
                 // Never on a thread that acts as another account (a panic
                 // inside `as_session_user`, a transfer written as the person):
@@ -1279,6 +1552,7 @@ impl HeldPath {
             FILE_OPEN,
             FILE_SYNCHRONOUS_IO_NONALERT,
             None,
+            self.patience.deadline(),
         ) {
             Ok((file, _)) => file,
             Err(code) if is_absent(code) => return Ok(None),
@@ -1304,23 +1578,30 @@ impl HeldPath {
     /// it leads to), with `access` and its attributes, its final path checked
     /// once the thread acts as itself again; the caller judges its kind.
     /// `Ok(None)`: it is not there. [`Below::Failed`]: the right could not be
-    /// had, or the system's answer to the open.
+    /// had, or the system's answer to the open. An entry that another program
+    /// has open is asked for again with the right given back in between.
     pub(super) fn open_any_below_to_take(
         &self,
         name: &str,
         access: u32,
     ) -> Result<Option<File>, Below> {
-        let opened = restoring(|| {
-            open_below(
-                self.handle(),
-                name,
-                access | READ_ATTRIBUTES | SYNCHRONIZE,
-                FILE_OPEN,
-                FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT,
-                None,
-            )
-        })
-        .map_err(Below::Failed)?;
+        let once = || {
+            restoring(|| {
+                open_below(
+                    self.handle(),
+                    name,
+                    access | READ_ATTRIBUTES | SYNCHRONIZE,
+                    FILE_OPEN,
+                    FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT,
+                    None,
+                    Deadline::one_ask(),
+                )
+            })
+        };
+        let held = |opened: &std::io::Result<Result<_, i32>>| {
+            matches!(opened, Ok(Err(STATUS_SHARING_VIOLATION)))
+        };
+        let opened = no_wait::again(self.patience.deadline(), held, once).map_err(Below::Failed)?;
         let file = match opened {
             Ok((file, _)) => file,
             Err(code) if is_absent(code) => return Ok(None),
@@ -1351,6 +1632,7 @@ impl HeldPath {
             FILE_OPEN,
             options | FILE_SYNCHRONOUS_IO_NONALERT,
             None,
+            self.patience.deadline(),
         )
         .map(|(file, _)| file)
     }
@@ -1547,6 +1829,17 @@ fn restore_on_this_thread() -> std::io::Result<()> {
 /// kind is an `Err`, which a start's check refuses first (`verdict`).
 pub(super) fn the_look_may_open(sd: &Sd) -> std::io::Result<bool> {
     const ASKED: u32 = FOLDER & !READ_ATTRIBUTES;
+    let Some(aces) = &sd.dacl else {
+        return Ok(true);
+    };
+    let descriptor = win::descriptor_of(&sd.owner, sd.protected, aces)?;
+    grants(&descriptor, ASKED, false)
+}
+
+/// Whether an entry with this `descriptor` grants all of `asked` to this
+/// process's own token or, `as_the_thread`, to the token this thread acts with.
+fn grants(descriptor: &win::Descriptor, asked: u32, as_the_thread: bool) -> std::io::Result<bool> {
+    const ERROR_NO_TOKEN: i32 = 1008;
     // The file rights each generic right stands for.
     const FILE_MAPPING: GENERIC_MAPPING = GENERIC_MAPPING {
         GenericRead: 0x0012_0089,
@@ -1554,27 +1847,33 @@ pub(super) fn the_look_may_open(sd: &Sd) -> std::io::Result<bool> {
         GenericExecute: 0x0012_00a0,
         GenericAll: 0x001f_01ff,
     };
-    let Some(aces) = &sd.dacl else {
-        return Ok(true);
-    };
-    let descriptor = win::descriptor_of(&sd.owner, sd.protected, aces)?;
-    let mut process: HANDLE = std::ptr::null_mut();
-    // SAFETY: this process's pseudo-handle; `process` is written on success
-    // and closed below.
-    if unsafe { OpenProcessToken(CURRENT_PROCESS, TOKEN_DUPLICATE | TOKEN_QUERY, &mut process) }
-        == 0
-    {
+    const ASKS: TOKEN_ACCESS_MASK = TOKEN_DUPLICATE | TOKEN_QUERY;
+    let mut own: HANDLE = std::ptr::null_mut();
+    let mut opened = 0;
+    if as_the_thread {
+        // SAFETY: this thread's pseudo-handle; `own` is written on success and
+        // closed below.
+        opened = unsafe { OpenThreadToken(CURRENT_THREAD, ASKS, 1, &mut own) };
+        let error = std::io::Error::last_os_error();
+        if opened == 0 && error.raw_os_error() != Some(ERROR_NO_TOKEN) {
+            return Err(error);
+        }
+    }
+    // A thread that acts as nobody else has no token of its own.
+    // SAFETY: this process's pseudo-handle; `own` is written on success and
+    // closed below.
+    if opened == 0 && unsafe { OpenProcessToken(CURRENT_PROCESS, ASKS, &mut own) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
     let mut token: HANDLE = std::ptr::null_mut();
-    // SAFETY: the process token, opened for TOKEN_DUPLICATE; `token`, an
-    // impersonation token at the identification level, as the check needs
-    // one, is written on success and closed below.
-    let duplicated = unsafe { DuplicateToken(process, SecurityIdentification, &mut token) };
+    // SAFETY: a token opened for TOKEN_DUPLICATE; `token`, an impersonation
+    // token at the identification level, as the check needs one, is written on
+    // success and closed below.
+    let duplicated = unsafe { DuplicateToken(own, SecurityIdentification, &mut token) };
     // Read before CloseHandle, which may set it again.
     let error = std::io::Error::last_os_error();
-    // SAFETY: the handle OpenProcessToken gave, closed once.
-    unsafe { CloseHandle(process) };
+    // SAFETY: the handle one of the two opens gave, closed once.
+    unsafe { CloseHandle(own) };
     if duplicated == 0 {
         return Err(error);
     }
@@ -1590,7 +1889,7 @@ pub(super) fn the_look_may_open(sd: &Sd) -> std::io::Result<bool> {
         AccessCheck(
             descriptor.0,
             token,
-            ASKED,
+            asked,
             &FILE_MAPPING,
             privileges.as_mut_ptr().cast::<PRIVILEGE_SET>(),
             &mut length,
@@ -1604,7 +1903,7 @@ pub(super) fn the_look_may_open(sd: &Sd) -> std::io::Result<bool> {
     if checked == 0 {
         return Err(error);
     }
-    Ok(status != 0 && granted & ASKED == ASKED)
+    Ok(status != 0 && granted & asked == asked)
 }
 
 #[cfg(test)]
@@ -1683,21 +1982,11 @@ fn why_of(code: i32, kind: Kind) -> Why {
         STATUS_NOT_A_DIRECTORY => Why::NotFolder,
         STATUS_FILE_IS_A_DIRECTORY if kind == Kind::File => Why::NotFile,
         STATUS_REPARSE_POINT_ENCOUNTERED => Why::Link,
+        STATUS_SHARING_VIOLATION => Why::Held,
         // SAFETY: a pure conversion of a status code.
         _ => Why::Io(std::io::Error::from_raw_os_error(
             unsafe { RtlNtStatusToDosError(code) } as i32,
         )),
-    }
-}
-
-/// #3743's `open_below` answers in words: a link and a folder by name.
-fn why_of_text(text: &str) -> Why {
-    if text.contains("is a link") {
-        Why::Link
-    } else if text.contains("is a folder") {
-        Why::NotFile
-    } else {
-        Why::Io(std::io::Error::other(text.to_string()))
     }
 }
 
@@ -1721,6 +2010,24 @@ fn is_link(file: &File) -> std::io::Result<bool> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+}
+
+/// The number of the file behind `file`, as a listing of its folder gives it.
+fn id_of(file: &File) -> std::io::Result<FileId> {
+    let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: a live handle; `info` is the class's struct, of the size given.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as HANDLE,
+            FileIdInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(FileId(info.FileId.Identifier))
 }
 
 /// How many names the file behind `file` has (its hard links).
@@ -1751,19 +2058,37 @@ fn plain_and_ours(file: &File) -> Result<(), Why> {
 /// entry behind `file`, through its handle and on that entry alone
 /// (`SetKernelObjectSecurity`): unlike `SetSecurityInfo` and
 /// `SetNamedSecurityInfo`, the system's own set never hands a folder's new
-/// inheritable entries down to what it holds, on any build.
-fn set_own_sd(file: &File, sddl: &str, owner: bool) -> std::io::Result<()> {
+/// inheritable entries down to what it holds, on any build. [`Held`] where
+/// another program has it past `until`; it keeps the DACL it had then.
+pub(super) fn set_own_sd(
+    file: &File,
+    sddl: &str,
+    owner: bool,
+    until: Deadline,
+) -> std::io::Result<()> {
     let sd = win::Descriptor::from_sddl(sddl)?;
     let mut info = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
     if owner {
         info |= OWNER_SECURITY_INFORMATION;
     }
-    // SAFETY: a live handle opened with WRITE_DAC (and WRITE_OWNER when
-    // `owner`); `sd` is a valid descriptor, alive across the call.
-    if unsafe { SetKernelObjectSecurity(file.as_raw_handle() as HANDLE, info, sd.0) } == 0 {
-        return Err(std::io::Error::last_os_error());
+    no_wait::change(file, until, || {
+        // SAFETY: a live handle opened with WRITE_DAC (and WRITE_OWNER when
+        // `owner`); `sd` is a valid descriptor, alive across the call.
+        if unsafe { SetKernelObjectSecurity(file.as_raw_handle() as HANDLE, info, sd.0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    })?
+}
+
+/// Why a change by handle that answered `e` was not made: another program has
+/// the entry, or what the system said.
+fn why_not(e: std::io::Error) -> Why {
+    if no_wait::is_held(&e) {
+        Why::Held
+    } else {
+        Why::Io(e)
     }
-    Ok(())
 }
 
 // ─── the calls ────────────────────────────────────────────────────────────
@@ -1777,6 +2102,8 @@ static DONT_REPARSE: AtomicU8 = AtomicU8::new(0);
 /// where the build knows it, `OBJ_DONT_REPARSE`; shared for reading, writing
 /// and deleting, so a held entry never blocks an operator's removal. `sd`: the
 /// descriptor an entry it makes gets, from its creation. Whether it was made.
+/// One that another program has open is asked for again until `until`, and is
+/// then `STATUS_SHARING_VIOLATION`, whichever way the system said it.
 fn open_below(
     root: &File,
     name: &str,
@@ -1784,10 +2111,17 @@ fn open_below(
     disposition: u32,
     options: u32,
     sd: Option<&win::Descriptor>,
+    until: Deadline,
 ) -> Result<(File, bool), i32> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['\\', '/', ':']) {
         return Err(STATUS_INVALID_PARAMETER);
     }
+    // One that overwrites has cut the file before it says that another program
+    // has it (`no_wait`).
+    debug_assert!(matches!(
+        disposition,
+        FILE_OPEN | FILE_CREATE | FILE_OPEN_IF
+    ));
     let mut wide: Vec<u16> = name.encode_utf16().collect();
     let Ok(bytes) = u16::try_from(wide.len() * 2) else {
         return Err(STATUS_INVALID_PARAMETER);
@@ -1806,28 +2140,28 @@ fn open_below(
             SecurityDescriptor: sd.map_or(std::ptr::null(), |d| d.0 as *const c_void),
             SecurityQualityOfService: std::ptr::null(),
         };
-        let mut handle: HANDLE = std::ptr::null_mut();
-        // SAFETY: a plain-data struct the call fills in; zeroes are valid.
-        let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
-        // SAFETY: `attributes` points at `object_name` (into `wide`) and at
-        // `sd`'s descriptor, which outlive the call; `root` is a live folder
-        // handle. A handle written to `handle` is owned by the caller.
-        let status = unsafe {
-            NtCreateFile(
-                &mut handle,
-                access,
-                &attributes,
-                &mut io,
-                std::ptr::null(),
-                FILE_ATTRIBUTE_NORMAL,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                disposition,
-                options | FILE_OPEN_REPARSE_POINT,
-                std::ptr::null(),
-                0,
-            )
-        };
-        (status, handle, io.Information)
+        let answer = no_wait::ask(until, |handle, io| {
+            // SAFETY: `attributes` points at `object_name` (into `wide`) and
+            // at `sd`'s descriptor, which outlive the call; `root` is a live
+            // folder handle. A handle written to `handle` is owned by `ask`,
+            // and then by the caller.
+            unsafe {
+                NtCreateFile(
+                    handle,
+                    access,
+                    &attributes,
+                    io,
+                    std::ptr::null(),
+                    FILE_ATTRIBUTE_NORMAL,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    disposition,
+                    options | FILE_OPEN_REPARSE_POINT | FILE_COMPLETE_IF_OPLOCKED,
+                    std::ptr::null(),
+                    0,
+                )
+            }
+        });
+        answer.unwrap_or((STATUS_SHARING_VIOLATION, std::ptr::null_mut(), 0))
     };
     let with_flag = DONT_REPARSE.load(Ordering::Relaxed) != 2;
     let flags = OBJ_CASE_INSENSITIVE | if with_flag { OBJ_DONT_REPARSE } else { 0 };
@@ -1856,8 +2190,16 @@ fn open_below(
 /// Rename the entry behind `file` (opened with `DELETE`) to `to` in the
 /// folder behind `into`: `NtSetInformationFile(FileRenameInformation)` with
 /// `RootDirectory` set, so the target is named relative to a held folder and
-/// never looked up by path.
-fn rename_by_handle(file: &File, into: &File, to: &str, replace: bool) -> Result<(), i32> {
+/// never looked up by path. Where another program has the entry, or the one at
+/// `to`, past `until`, it is `STATUS_SHARING_VIOLATION`, and both are as they
+/// were.
+fn rename_by_handle(
+    file: &File,
+    into: &File,
+    to: &str,
+    replace: bool,
+    until: Deadline,
+) -> Result<(), i32> {
     if to.is_empty() || to == "." || to == ".." || to.contains(['\\', '/', ':']) {
         return Err(STATUS_INVALID_PARAMETER);
     }
@@ -1879,53 +2221,75 @@ fn rename_by_handle(file: &File, into: &File, to: &str, replace: bool) -> Result
             name.len(),
         );
     }
-    // SAFETY: a plain-data struct the call fills in; zeroes are valid.
-    let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
-    // SAFETY: a live handle opened with DELETE, a buffer of `size` bytes
-    // holding the class's struct, alive across the call.
-    let status = unsafe {
-        NtSetInformationFile(
-            file.as_raw_handle() as HANDLE,
-            &mut io,
-            buf.as_ptr().cast(),
-            size as u32,
-            FileRenameInformation,
-        )
+    let rename = |own: &File| {
+        // SAFETY: a plain-data struct the call fills in; zeroes are valid.
+        let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+        // SAFETY: a live handle opened with DELETE, a buffer of `size` bytes
+        // holding the class's struct, alive across the call. It returns once the
+        // rename has ended, through a handle of either kind.
+        let status = unsafe {
+            NtSetInformationFile(
+                own.as_raw_handle() as HANDLE,
+                &mut io,
+                buf.as_ptr().cast(),
+                size as u32,
+                FileRenameInformation,
+            )
+        };
+        if status < 0 { Err(status) } else { Ok(()) }
     };
-    if status < 0 { Err(status) } else { Ok(()) }
+    no_wait::change_onto(file, || no_wait::others_have(into, to), until, rename)
+        .unwrap_or(Err(STATUS_SHARING_VIOLATION))
 }
 
 /// Delete the entry behind `file` (opened with `DELETE`) through its handle:
 /// `FileDispositionInfoEx` with POSIX semantics (the name goes at once, even
 /// while another process reads the file) and read-only ignored, or
 /// #3743's `FileDispositionInfo` where the build or the file system does not
-/// know it.
-fn dispose(file: &File) -> std::io::Result<()> {
+/// know it. [`Held`] where another program has it past `until`; it is still
+/// there then.
+pub(super) fn dispose(file: &File, until: Deadline) -> std::io::Result<()> {
+    dispose_while(file, || true, until).map(drop)
+}
+
+/// [`dispose`], with `still` asked right before the delete, each time it is
+/// tried. `Ok(false)`: it said no.
+fn dispose_while(
+    file: &File,
+    still: impl FnMut() -> bool,
+    until: Deadline,
+) -> std::io::Result<bool> {
     let info = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE
             | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
             | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
     };
-    // SAFETY: a live handle opened with DELETE; `info` is the class's struct,
-    // alive across the call.
-    let ok = unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle() as HANDLE,
-            FileDispositionInfoEx,
-            (&raw const info).cast(),
-            std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
-        )
-    };
-    if ok != 0 {
-        return Ok(());
+    let deleted = no_wait::change_while(file, still, until, || {
+        // SAFETY: a live handle opened with DELETE; `info` is the class's
+        // struct, alive across the call.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle() as HANDLE,
+                FileDispositionInfoEx,
+                (&raw const info).cast(),
+                std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    })?;
+    match deleted {
+        None => Ok(false),
+        Some(Ok(())) => Ok(true),
+        // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER:
+        // a build or a file system without it.
+        Some(Err(e)) if matches!(e.raw_os_error(), Some(1 | 50 | 87)) => {
+            win::delete_by_handle(file, until).map(|()| true)
+        }
+        Some(Err(e)) => Err(e),
     }
-    let e = std::io::Error::last_os_error();
-    // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER:
-    // a build or a file system without it.
-    if matches!(e.raw_os_error(), Some(1 | 50 | 87)) {
-        return win::delete_by_handle(file);
-    }
-    Err(e)
 }
 
 /// The entries of the folder behind `dir`, through its handle.
@@ -1970,8 +2334,10 @@ fn list(dir: &File) -> std::io::Result<Vec<HeldEntry>> {
             if name != "." && name != ".." {
                 out.push(HeldEntry {
                     name,
+                    id: FileId(entry.FileId.Identifier),
                     is_dir: entry.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
                     is_link: entry.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+                    is_here: content_is_here(entry.FileAttributes),
                     len: entry.EndOfFile.max(0) as u64,
                     modified_unix: (entry.LastWriteTime - WINDOWS_TO_UNIX_100NS) / 10_000_000,
                 });
@@ -1985,7 +2351,7 @@ fn list(dir: &File) -> std::io::Result<Vec<HeldEntry>> {
 }
 
 /// The removal's first pass: every link below `dir`, never followed.
-fn scan_links(dir: &File, at: &Path, links: &mut Vec<(PathBuf, Why)>) {
+fn scan_links(dir: &File, at: &Path, until: Deadline, links: &mut Vec<(PathBuf, Why)>) {
     let entries = match list(dir) {
         Ok(entries) => entries,
         Err(e) => return links.push((at.to_path_buf(), Why::Io(e))),
@@ -1996,9 +2362,9 @@ fn scan_links(dir: &File, at: &Path, links: &mut Vec<(PathBuf, Why)>) {
             links.push((path, Why::Link));
         } else if entry.is_dir {
             let options = FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
-            match open_below(dir, &entry.name, FOLDER, FILE_OPEN, options, None) {
+            match open_below(dir, &entry.name, FOLDER, FILE_OPEN, options, None, until) {
                 Ok((sub, _)) if is_link(&sub).unwrap_or(true) => links.push((path, Why::Link)),
-                Ok((sub, _)) => scan_links(&sub, &path, links),
+                Ok((sub, _)) => scan_links(&sub, &path, until, links),
                 Err(code) if is_absent(code) => {}
                 Err(code) => links.push((path, why_of(code, Kind::Dir))),
             }
@@ -2007,7 +2373,7 @@ fn scan_links(dir: &File, at: &Path, links: &mut Vec<(PathBuf, Why)>) {
 }
 
 /// The removal's delete pass, below `dir`: whether everything there went.
-fn delete_below(dir: &File, at: &Path, out: &mut TreeRemoval) -> bool {
+fn delete_below(dir: &File, at: &Path, until: Deadline, out: &mut TreeRemoval) -> bool {
     let entries = match list(dir) {
         Ok(entries) => entries,
         Err(e) => {
@@ -2031,6 +2397,7 @@ fn delete_below(dir: &File, at: &Path, out: &mut TreeRemoval) -> bool {
             FILE_OPEN,
             kind | FILE_SYNCHRONOUS_IO_NONALERT,
             None,
+            until,
         ) {
             Ok((found, _)) => found,
             Err(code) if is_absent(code) => continue,
@@ -2045,15 +2412,15 @@ fn delete_below(dir: &File, at: &Path, out: &mut TreeRemoval) -> bool {
             all = false;
             continue;
         }
-        if entry.is_dir && !delete_below(&found, &path, out) {
+        if entry.is_dir && !delete_below(&found, &path, until, out) {
             all = false;
             continue;
         }
-        match dispose(&found) {
+        match dispose(&found, until) {
             Ok(()) if !entry.is_dir => out.removed_files += 1,
             Ok(()) => {}
             Err(e) => {
-                out.left.push((path, Why::Io(e)));
+                out.left.push((path, why_not(e)));
                 all = false;
             }
         }
@@ -2186,5 +2553,13 @@ pub(super) fn dont_reparse_answer(root: &File, through: &str) -> &'static str {
     }
 }
 
+/// A name for the file that is renamed onto `name`, which no other write has.
+fn temp_name(name: &str) -> String {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let count = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{name}.{}-{count}.tmp", std::process::id())
+}
+
+mod left;
 #[cfg(test)]
 mod tests;

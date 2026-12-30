@@ -32,7 +32,8 @@ pub struct LaunchArgs {
     /// `--first-run`: the daemon's one-shot post-install launch.
     pub first_run: bool,
     /// `--for-prompt`: the daemon's start to show a consent question or a
-    /// banner (#3887). On macOS, where launchd's start carries no argument,
+    /// banner (#3887). On macOS only a root daemon's opening of the app
+    /// carries it (#4054). launchd's start carries no argument, so there it is
     /// set from the daemon's answer instead ([`asks_the_daemon`]).
     pub for_prompt: bool,
 }
@@ -331,6 +332,16 @@ pub fn open_window(decision: SecondLaunch, route: impl FnOnce(&str), show: impl 
     }
 }
 
+/// #5339 — whether this start is for a question or a banner, and for nothing
+/// else: the daemon's (`--for-prompt`), or on a Mac a start with no argument
+/// that found something to show (`main` sets `for_prompt` from
+/// [`daemon_has_something_to_show`]). A `--view=` beside it shows the window,
+/// so that start is not. Asked of the app's own start alone: a launch forwarded
+/// to a running app changes nothing about how that one was started.
+pub fn for_a_prompt(args: &LaunchArgs, action: &StartupAction) -> bool {
+    args.for_prompt && *action == StartupAction::Tray
+}
+
 /// The first port in `start..start+span` that is not in `exclude` and that
 /// `can_bind` accepts. Userspace mode's SOCKS front needs a loopback port
 /// that is free NOW and not claimed by a declared route that is merely down
@@ -476,6 +487,20 @@ pub async fn device_autostart_switch() -> Option<bool> {
 const DEVICE_OFF_NOTE: &str = "Turned off for this device (the companion_autostart setting). \
      An administrator can turn it back on in Settings → Device configuration.";
 
+/// The line under "Start at login" where Roomler is installed for the whole
+/// computer: `registered` is the entry that starts it for every account.
+#[cfg(any(windows, all(test, not(target_os = "macos"))))]
+fn machine_note(device_on: bool, registered: bool) -> &'static str {
+    if !device_on {
+        DEVICE_OFF_NOTE
+    } else if !registered {
+        "Unavailable: the start entry for this computer's accounts is missing. The Roomler service \
+         adds it again the next time it starts."
+    } else {
+        "Roomler is installed for everyone on this computer; this choice is for your account only."
+    }
+}
+
 /// Checks that need the daemon, run once after start:
 ///
 /// * a LOGIN start on a device whose `companion_autostart` is off leaves —
@@ -562,13 +587,7 @@ fn autostart_state(device_on: bool) -> AutostartState {
                 supported: registered && device_on,
                 enabled: registered && device_on && !opted_out,
                 scope: "machine".into(),
-                note: if !device_on || !registered {
-                    DEVICE_OFF_NOTE.into()
-                } else {
-                    "Roomler is installed for everyone on this computer; this choice is for your \
-                     account only."
-                        .into()
-                },
+                note: machine_note(device_on, registered).into(),
             }
         }
         InstallScope::User => {
@@ -739,6 +758,20 @@ fn set_autostart(_enabled: bool, _device_on: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3803 — the note names what is in the way: the device's switch, or the
+    /// missing entry that starts Roomler for every account.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn start_at_login_names_what_is_in_the_way() {
+        for registered in [true, false] {
+            assert_eq!(machine_note(false, registered), DEVICE_OFF_NOTE);
+        }
+        let missing = machine_note(true, false);
+        assert!(!missing.contains("companion_autostart"), "{missing}");
+        assert!(missing.contains("start entry"), "{missing}");
+        assert!(machine_note(true, true).contains("your account only"));
+    }
 
     fn args(v: &[&str]) -> Vec<String> {
         std::iter::once("roomler-desktop")
@@ -1232,18 +1265,35 @@ mod tests {
         assert_eq!(pick_free_port(65535, 10, &[], |_| true), Some(65535));
     }
 
+    /// A port someone really holds is refused by a real bind and skipped.
+    ///
+    /// Only the held port goes to the OS; every other candidate answers yes.
+    /// An OS-picked port sits in the dynamic range, and on Windows Hyper-V,
+    /// WinNAT and Docker reserve blocks of it, so the ports after it may all
+    /// refuse a bind, and near 65535 there are none (#5055). What this test
+    /// proves is the held port's own refusal, so nothing else may decide it.
     #[test]
     fn free_port_really_skips_a_bound_port() {
         let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        assert_skips_held(&held);
+    }
+
+    fn assert_skips_held(held: &std::net::TcpListener) {
         let port = held.local_addr().unwrap().port();
-        let got = pick_free_port(port, 50, &[], |p| {
+        let asked = std::cell::Cell::new(false);
+        let got = pick_free_port(port, 2, &[], |p| {
+            if p != port {
+                return true;
+            }
+            asked.set(true);
             std::net::TcpListener::bind(("127.0.0.1", p)).is_ok()
-        })
-        .expect("a free port in the span");
-        assert_ne!(got, port, "the held port must be skipped");
-        assert!(
-            got > port && u32::from(got) < u32::from(port) + 50,
-            "{got} is not inside the requested span starting at {port}"
+        });
+        assert!(asked.get(), "the held port {port} never went to the bind");
+        // The span never wraps past 65535, so a held 65535 leaves no port.
+        assert_eq!(
+            got,
+            port.checked_add(1),
+            "the held port {port} must be skipped for the next one"
         );
     }
 }

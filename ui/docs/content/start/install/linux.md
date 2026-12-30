@@ -145,8 +145,15 @@ Every release asset ships a SHA-256 sidecar, a **detached GPG signature**
 
 ```bash
 gh attestation verify roomlerd-<version>-x86_64-unknown-linux-gnu.deb \
-  --repo gjovanov/roomler-ai
+  --repo roomler/roomler-ai
 ```
+
+A release published before 20:45 UTC on 8 December 2026 (`agent-v0.4.246` and
+older) was attested before the project moved to the `roomler` organisation, and
+GitHub keeps an attestation with the account it was made under. Verify one of
+those with `--owner gjovanov --signer-repo gjovanov/roomler-ai` in place of
+`--repo roomler/roomler-ai`. Not sure which one you have? Run the command above
+first: on an older file it answers `HTTP 404`.
 
 The daemon's own updater verifies the GPG signature against a key **pinned inside
 the binary** before it will install anything, and refuses if the signature is

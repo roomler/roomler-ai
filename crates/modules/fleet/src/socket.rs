@@ -184,8 +184,9 @@ pub async fn handle_agent_socket(
     // writes `Offline` only while no newer hello has replaced it.
     let conn_id = uuid::Uuid::new_v4().to_string();
 
-    // Persist: mark online, update hello fields on the Mongo row, while it is live
-    // and not quarantined (#4685). Best-effort: signaling still works if Mongo lags.
+    // Persist: mark online, update hello fields on the Mongo row, while it is live,
+    // not quarantined (#4685) and, with the token rotation on, still at this
+    // connection's generation (#4467). Best-effort: signaling works if Mongo lags.
     if let Err(e) = state
         .agents
         .update_hello(
@@ -193,12 +194,13 @@ pub async fn handle_agent_socket(
             &agent_version,
             &displays,
             &caps,
-            &advertised_routes,
+            advertised_routes.as_deref(),
             &ssh_host_pubkey,
             &peer_auth_key,
             &arch,
             arch_emulated,
             &conn_id,
+            state.rc_hub.token_rotation().then_some(generation),
         )
         .await
     {
@@ -272,10 +274,8 @@ pub async fn handle_agent_socket(
         // FR-155 P1b — the connection is below the lowest generation this pod
         // admits for the device: a rotation's floor, or (P1c, while the
         // rotation is on) the entry it would replace. Nothing was registered.
-        // The hello's write is left for the next hello or the presence sweep
-        // to replace: a guarded Offline write here could land after the new
-        // generation's hello, which this one may have followed, and mark a
-        // connected device off.
+        // A hello written before the rotation's commit (#4467: never after it)
+        // is left for the next hello or the presence sweep to replace.
         Err(refused) => {
             info!(
                 %agent_id, generation, floor = refused.floor,
@@ -701,6 +701,8 @@ pub async fn handle_agent_socket(
     // #4676 — what this connection writes for the `rc:rpc.result`s the Hub
     // did not resolve ([`ResultLines`]).
     let mut results = ResultLines::default();
+    // #4062 — the presence refresh of the last heartbeat.
+    let mut presence_refresh: Option<tokio::task::JoinHandle<()>> = None;
 
     // Read loop. rc.53: wrapped in `tokio::select!` so the Hub's
     // displacement-cancel notify exits this loop within milliseconds
@@ -841,6 +843,32 @@ pub async fn handle_agent_socket(
                                     });
                                     continue;
                                 }
+                                // FR-168 — a device asking to push an update
+                                // to OTHER devices (`roomler update push`).
+                                // Spawned: the targets' reads and rows take
+                                // time, and this is the REQUESTING agent's
+                                // read loop. `tenant_id` and `agent_id` are
+                                // this authenticated socket's, never the
+                                // frame's.
+                                ClientMsg::UpdateRequest {
+                                    request_id,
+                                    targets,
+                                    pin,
+                                } => {
+                                    let state = state.clone();
+                                    let reply_tx = registered_tx.clone();
+                                    tokio::spawn(async move {
+                                        let answer = crate::update_push::handle_request(
+                                            &state, tenant_id, agent_id, request_id, targets, pin,
+                                        )
+                                        .await;
+                                        if reply_tx.try_send(answer).is_err() {
+                                            warn!(%agent_id,
+                                                "rc:update.response undeliverable — origin WS gone");
+                                        }
+                                    });
+                                    continue;
+                                }
                                 // Remote config — the device's own account of
                                 // what it did with a pushed desired-config
                                 // (`docs/remote-config.md`). Recorded on the
@@ -859,6 +887,7 @@ pub async fn handle_agent_socket(
                                     outcome,
                                     live,
                                     needs_restart,
+                                    held,
                                     detail,
                                 } => {
                                     let state = state.clone();
@@ -871,6 +900,7 @@ pub async fn handle_agent_socket(
                                             outcome,
                                             live,
                                             needs_restart,
+                                            held,
                                             detail,
                                         )
                                         .await;
@@ -1173,13 +1203,26 @@ pub async fn handle_agent_socket(
                                 // on STILL holding the hub slot (an admin-kicked
                                 // agent whose socket lingers must not re-assert
                                 // a record the hub no longer serves).
+                                // #4062 — beside the loop, one at a time: a
+                                // Redis that does not answer must not hold the
+                                // device's next frame for the 3 s bound, and
+                                // the next heartbeat refreshes it anyway.
                                 if state.rc_hub.is_agent_online(agent_id)
+                                    && presence_refresh
+                                        .as_ref()
+                                        .is_none_or(|refresh| refresh.is_finished())
                                     && let (Some(redis), Some(token)) =
                                         (&state.redis_pubsub, &presence_token)
-                                    && let Err(e) =
-                                        redis.agent_presence_set(&agent_hex, token).await
                                 {
-                                    debug!(%agent_id, %e, "agent presence refresh failed");
+                                    let (redis, token) = (redis.clone(), token.clone());
+                                    let agent_hex = agent_hex.clone();
+                                    presence_refresh = Some(tokio::spawn(async move {
+                                        if let Err(e) =
+                                            redis.agent_presence_set(&agent_hex, &token).await
+                                        {
+                                            debug!(agent_id = %agent_hex, %e, "agent presence refresh failed");
+                                        }
+                                    }));
                                 }
                             }
                         }
@@ -1198,6 +1241,12 @@ pub async fn handle_agent_socket(
         }
     };
 
+    // Ended, not left running: a refresh sent after the teardown's release
+    // would bring this connection's presence record back.
+    if let Some(refresh) = presence_refresh.take() {
+        refresh.abort();
+        let _ = refresh.await;
+    }
     teardown(
         Teardown {
             state: &state,
@@ -1504,6 +1553,7 @@ async fn record_config_report(
     outcome: roomler_ai_remote_control::models::ConfigOutcome,
     live: Vec<String>,
     needs_restart: Vec<String>,
+    held: Vec<String>,
     detail: Option<String>,
 ) {
     use roomler_ai_remote_control::models::ConfigReport;
@@ -1522,6 +1572,8 @@ async fn record_config_report(
         outcome,
         live,
         needs_restart,
+        // FR-167 D23 — the crash guard's held entries, clamped the same way.
+        held: ConfigReport::clamp_held(held),
         detail,
         reported_at: bson::DateTime::now(),
     };

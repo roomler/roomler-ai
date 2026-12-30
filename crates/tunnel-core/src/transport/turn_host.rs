@@ -96,6 +96,8 @@ impl LocalTurnHost {
     /// agent can route to allocated relays over the overlay. `secret` is this
     /// host's per-instance TURN secret (generate ~32 random bytes per run).
     pub async fn start(bind: SocketAddr, relay_ip: IpAddr, secret: Vec<u8>) -> Result<Self> {
+        // The turn fork reads past ICMP-driven errors only on a bare tokio `UdpSocket`
+        // (`read_past::is_os_udp_socket`): this one, and each allocation's from `Net::new(None)`.
         let conn = Arc::new(
             tokio::net::UdpSocket::bind(bind)
                 .await

@@ -13,8 +13,8 @@
 //!    Agent's signaling loop calls
 //!    [`AgentTunnelPeer::accept_offer`] which constructs the peer,
 //!    installs the ICE-candidate forwarder, sets remote-describe,
-//!    generates the answer, and returns it for the caller to ship
-//!    as `ClientMsg::TunnelSdpAnswer`.
+//!    generates the answer and ships it as `ClientMsg::TunnelSdpAnswer`,
+//!    ahead of every candidate of its own (#5224).
 //! 2. Server trickles ICE via `ServerMsg::TunnelIce`. Agent calls
 //!    [`AgentTunnelPeer::add_remote_ice`] for each.
 //! 3. The DC pool opens (both ends pre-negotiated identical stream
@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bson::oid::ObjectId;
 use roomler_ai_remote_control::signaling::{ClientMsg, IceServer};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 use tracing::{debug, info, warn};
 use tunnel_core::forward::{FlowCancel, FlowCanceller, FlowDemux};
 use tunnel_core::transport::webrtc_dc::{Gather, PeerError, TunnelPeer};
@@ -108,14 +108,23 @@ impl AgentTunnelPeer {
         // `rc:tunnel.ice`. Drop is fine on a closed channel — means
         // the WS is gone, and the next state transition will tear
         // the peer down.
+        // #5224 — each waits until the answer has gone: the client refuses a
+        // candidate that comes ahead of it. They come here one at a time, so the
+        // wait keeps their order. With no answer the sender is dropped, and the
+        // candidates with it.
+        let (answer_sent, answer_gone) = watch::channel(false);
         {
             let outbound = outbound_tx.clone();
             peer.on_local_ice_candidate(move |c| {
                 let outbound = outbound.clone();
+                let mut answer_gone = answer_gone.clone();
                 Box::pin(async move {
                     let Some(c) = c else {
                         return;
                     };
+                    if answer_gone.wait_for(|gone| *gone).await.is_err() {
+                        return;
+                    }
                     let init = match c.to_json() {
                         Ok(i) => i,
                         Err(e) => {
@@ -217,6 +226,13 @@ impl AgentTunnelPeer {
 
         // Generate the answer. set_local_description happens inside.
         let answer = peer.accept_offer(offer_sdp).await?;
+        let _ = outbound_tx
+            .send(ClientMsg::TunnelSdpAnswer {
+                session_id,
+                sdp: answer.sdp.clone(),
+            })
+            .await;
+        answer_sent.send_replace(true);
 
         let flow_demuxes = Arc::new(Mutex::new(Vec::new()));
         let pool_ready = Arc::new(tokio::sync::Notify::new());
@@ -630,6 +646,29 @@ mod tests {
         }
     }
 
+    /// #5224 — the client refuses a candidate that comes ahead of the answer, so
+    /// the exit's own go behind it, on the one queue they share.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_exits_candidates_go_after_its_answer() {
+        let mut h = held_pair().await;
+        let first = tokio::time::timeout(Duration::from_secs(2), h.outbound_rx.recv())
+            .await
+            .expect("the exit says something");
+        assert!(
+            matches!(&first, Some(ClientMsg::TunnelSdpAnswer { sdp, .. }) if *sdp == h.answer_sdp),
+            "the answer goes first: {first:?}"
+        );
+        let second = tokio::time::timeout(Duration::from_secs(2), h.outbound_rx.recv())
+            .await
+            .expect("the exit has a candidate");
+        assert!(
+            matches!(second, Some(ClientMsg::TunnelIce { .. })),
+            "a candidate follows: {second:?}"
+        );
+        h.exit.close().await;
+        h.offerer.close().await;
+    }
+
     /// Verifies the answerer reaches `pool_ready` and exposes a non-empty
     /// pool.
     #[tokio::test(flavor = "multi_thread")]
@@ -922,11 +961,10 @@ mod tests {
         // A real teardown.
         p.answerer.close().await;
 
-        let (reason, dst_eof) = tokio::time::timeout(Duration::from_secs(2), async {
+        let (reason, at_dst) = tokio::time::timeout(Duration::from_secs(2), async {
             let reason = (&mut flow).await.unwrap();
             let mut b = [0u8; 1];
-            let eof = matches!(far.read(&mut b).await, Ok(0) | Err(_));
-            (reason, eof)
+            (reason, far.read(&mut b).await)
         })
         .await
         .expect("close() must end the live flow within 2 s");
@@ -935,8 +973,8 @@ mod tests {
             "the flow reports the teardown, got {reason:?}"
         );
         assert!(
-            dst_eof,
-            "the dst socket must be closed, not left in CLOSE-WAIT"
+            at_dst.is_err(),
+            "the dst socket is closed as cut (#5211), not left in CLOSE-WAIT: {at_dst:?}"
         );
 
         p.drain.abort();

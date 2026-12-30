@@ -17,7 +17,6 @@ use roomler_core::ws::writer::{self, Queued, WriteEnd, WsSender};
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
-use uuid::Uuid;
 
 use crate::state::AppState;
 
@@ -179,11 +178,11 @@ async fn ws_upgrade_user(
     // membership — but it would poison the co-location guarantee).
     if let Some(t) = &tid {
         let tenant_ok = match ObjectId::parse_str(t) {
-            Ok(tenant_oid) => state
-                .tenants
-                .is_member(tenant_oid, user_id)
-                .await
-                .unwrap_or(false),
+            // #5052 — held to `TENANT_READ_WITHIN`: one that cannot tell is a 503.
+            Ok(tenant_oid) => match member_within(&state, tenant_oid, user_id).await {
+                Ok(is_member) => is_member,
+                Err(cannot_tell) => return cannot_tell,
+            },
             Err(_) => false,
         };
         if !tenant_ok {
@@ -254,13 +253,18 @@ async fn ws_upgrade_user(
                 Some(Ended::Dropped) => return,
                 None => {}
             }
-            let session =
-                crate::user_analytics::open_session(&state, user_id, analytics_tenant, &ua, ip)
-                    .await;
-            handle_socket(socket, state.clone(), user_id, username, tid, permit.as_ref()).await;
-            if let Some(id) = session {
-                crate::user_analytics::close_session(&state, id).await;
-            }
+            // #5053 — the analytics row is written off the socket's path: a
+            // database that takes the write and never answers holds a task,
+            // not the socket's `connected` frame. The connection drops the
+            // guard first at its end, and the row is closed with that end.
+            let row = crate::user_analytics::SessionRow::open(
+                &state,
+                user_id,
+                analytics_tenant,
+                &ua,
+                ip,
+            );
+            handle_socket(socket, state, user_id, username, tid, permit.as_ref(), row).await;
         })
 }
 
@@ -275,8 +279,10 @@ async fn handle_socket(
     dialed_tid: Option<String>,
     // FR-162 — the socket's place in the pod's table, which its task owns.
     permit: Option<&Permit>,
+    // #5053 — the socket's analytics row, held by the connection.
+    row: crate::user_analytics::SessionRow,
 ) {
-    let connection_id = Uuid::new_v4().to_string();
+    let connection_id = state.pod.connection_id();
     // FR-162 P2 — named in the table ahead of the `connected` frame that
     // tells the page its id, so a call or a session the page starts on this
     // connection finds it there.
@@ -336,16 +342,11 @@ async fn handle_socket(
     // the tab's `rc:*` frames fall through unhandled.
     let rc = state.modules.register_controller(user_id, sender.clone());
 
-    // Resolve a human-friendly display name for this controller once per
-    // connection. It's the identity shown to the viewee — the "Being
-    // viewed by" overlay caption + its initials avatar — and in owner
-    // approval notifications. The JWT only carries the login username, so
-    // look up the profile's display_name here, falling back to the
-    // username when it's unset.
-    let controller_display = match state.users.base.find_by_id(user_id).await {
-        Ok(u) if !u.display_name.trim().is_empty() => u.display_name,
-        _ => username,
-    };
+    // The identity shown to the viewee (the "Being viewed by" overlay caption
+    // and its initials avatar) and in owner approval notifications: the
+    // profile's display name, read once per connection. #5053 — read beside
+    // the read loop, not ahead of it: only an `rc:*` frame waits on it.
+    let controller_display = ControllerName::start(&state, user_id, username);
 
     let conn = UserConn {
         state,
@@ -358,6 +359,7 @@ async fn handle_socket(
         sender: sender.clone(),
         send_deadline,
         rx_deadline,
+        row,
     };
     serve(
         frames,
@@ -564,7 +566,7 @@ struct UserConn {
     connection_id: String,
     /// The name the viewee's overlay and the owner's approval show for this
     /// controller.
-    controller_display: String,
+    controller_display: ControllerName,
     /// The tab's Hub registration, when fleet is mounted.
     rc: Option<crate::compose::ControllerRegistration>,
     dialed_tid: Option<String>,
@@ -575,6 +577,9 @@ struct UserConn {
     send_deadline: Duration,
     /// The receive deadline, for the log line of a socket that reaches it.
     rx_deadline: Duration,
+    /// #5053 — the socket's analytics row. Its drop stamps the socket's end,
+    /// so [`Conn::close`] drops it first, ahead of its cleanup's awaits.
+    row: crate::user_analytics::SessionRow,
 }
 
 impl Conn for UserConn {
@@ -602,8 +607,13 @@ impl Conn for UserConn {
             sender,
             send_deadline,
             rx_deadline,
+            row,
             ..
         } = self;
+        // #5053 — the row's end is the socket's: stamped before the cleanup
+        // below, which awaits Redis and the modules' close hooks, and the
+        // conference module's has no bound of its own.
+        drop(row);
         match &end {
             End::Closed => {}
             End::Failed(e) => warn!(?user_id, %connection_id, %e, "WebSocket error"),
@@ -669,7 +679,7 @@ async fn handle_client_message(
     state: &AppState,
     user_id: &ObjectId,
     connection_id: &str,
-    username: &str,
+    controller: &ControllerName,
     rc_controller_tx: Option<&roomler_ai_remote_control::session::ClientTx>,
     text: &str,
     dialed_tid: Option<&str>,
@@ -688,7 +698,7 @@ async fn handle_client_message(
             .modules
             .remote_controller_frame(
                 *user_id,
-                username,
+                controller.get().await,
                 tx,
                 text,
                 dialed_tid,
@@ -735,6 +745,132 @@ async fn handle_client_message(
     }
 }
 
+/// #5053 — how long the first `rc:*` frame of a connection waits for its
+/// display-name read, past which the login username stands for the
+/// connection's life. A healthy database answers in milliseconds, long
+/// before a page sends its first remote-control frame.
+const NAME_WITHIN: Duration = Duration::from_secs(2);
+
+/// #5053 — the name a controller is shown by: the profile's display name,
+/// else the login username (the JWT carries only that). The read starts with
+/// the socket, beside its read loop. Until #5053 the read loop waited on it,
+/// so a database that took the read and never answered left the page's
+/// frames unread, its `ping` and its remote-control requests among them.
+///
+/// The first frame that needs the name waits for the read up to
+/// [`NAME_WITHIN`]; whatever that brings stands for the connection's life.
+/// A read still out then, or still out at the connection's end, is aborted.
+struct ControllerName {
+    username: String,
+    /// The read, until the first frame that needs the name takes it.
+    read: std::sync::Mutex<Option<NameRead>>,
+    name: tokio::sync::OnceCell<String>,
+}
+
+/// The display-name read's task, aborted when dropped.
+struct NameRead(JoinHandle<Option<String>>);
+
+impl Drop for NameRead {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl ControllerName {
+    /// Start the profile's read for `user_id`.
+    fn start(state: &AppState, user_id: ObjectId, username: String) -> Self {
+        let users = state.users.clone();
+        Self::new(
+            username,
+            tokio::spawn(async move {
+                match users.base.find_by_id(user_id).await {
+                    Ok(u) if !u.display_name.trim().is_empty() => Some(u.display_name),
+                    _ => None,
+                }
+            }),
+        )
+    }
+
+    fn new(username: String, read: JoinHandle<Option<String>>) -> Self {
+        Self {
+            username,
+            read: std::sync::Mutex::new(Some(NameRead(read))),
+            name: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// The name, the read's or the username, waiting at most [`NAME_WITHIN`]
+    /// for the read the first time.
+    async fn get(&self) -> &str {
+        self.name
+            .get_or_init(|| async {
+                // A std mutex, held for the take only, never across an await.
+                let read = self.read.lock().ok().and_then(|mut r| r.take());
+                let found = match read {
+                    Some(mut read) => tokio::time::timeout(NAME_WITHIN, &mut read.0)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten(),
+                    None => None,
+                };
+                found.unwrap_or_else(|| self.username.clone())
+            })
+            .await
+    }
+}
+
+/// #5052 — what a user's dial that names its org (`tid=`) may wait on the
+/// member read before its upgrade is answered. Unbounded, a read the database
+/// took and never answered held the dial with no end on the server's side.
+///
+/// - Above a primary election (MongoDB's 10 s `electionTimeoutMillis` and the
+///   catch-up), so an election alone refuses no dial.
+/// - Below the page's first 30 s wait for the open (`connectedDeadlineMs` in
+///   `ui/src/stores/ws.ts`), with room for the dial's way in and the answer's
+///   way back, so the page hears the refusal rather than ending the dial itself.
+/// - Below the driver's own 30 s server selection.
+pub const TENANT_READ_WITHIN: Duration = Duration::from_secs(20);
+
+/// #5052 — whether `user` is a member of `tenant`, read within
+/// [`TENANT_READ_WITHIN`]. A read that cannot tell, given up at the bound or
+/// failed, is the dial's refusal (`Err`, [`cannot_tell`]), ahead of every seat
+/// and row the dial would take.
+async fn member_within(
+    state: &AppState,
+    tenant: ObjectId,
+    user: ObjectId,
+) -> Result<bool, Response> {
+    let read = tokio::time::timeout(TENANT_READ_WITHIN, state.tenants.is_member(tenant, user));
+    member_verdict(read.await).map_err(|reason| {
+        warn!(%tenant, %user, "ws upgrade refused 503: the member read {reason}");
+        cannot_tell()
+    })
+}
+
+/// #5052 — what a member read held to [`TENANT_READ_WITHIN`] decides: its
+/// answer, or why it cannot tell. A failed read and one past the bound are
+/// never an answer, so neither admits.
+fn member_verdict<E: std::fmt::Display>(
+    read: Result<Result<bool, E>, tokio::time::error::Elapsed>,
+) -> Result<bool, String> {
+    match read {
+        Ok(Ok(is_member)) => Ok(is_member),
+        Ok(Err(e)) => Err(format!("failed: {e}")),
+        Err(_) => Err(format!("had no answer within {TENANT_READ_WITHIN:?}")),
+    }
+}
+
+/// #5052 — the refusal of a dial whose member read cannot tell: a 503, with
+/// one body whoever asks, since it says nothing of membership. Never a 403,
+/// which tells a member they are not one, and never an upgrade.
+fn cannot_tell() -> Response {
+    Response::builder()
+        .status(503)
+        .body("The organization could not be checked".into())
+        .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -744,6 +880,37 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(COOKIE, HeaderValue::from_str(raw).unwrap());
         h
+    }
+
+    /// #5052 — only an answered member read decides a dial that names its
+    /// org. A failed read and one past the bound are each a refusal, never an
+    /// admit, and the refusal is one 503 whoever asks.
+    #[tokio::test]
+    async fn a_member_read_that_cannot_tell_never_admits() {
+        let past_the_bound = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
+            .await
+            .expect_err("a read still out at the bound");
+        assert_eq!(member_verdict::<String>(Ok(Ok(true))), Ok(true));
+        assert_eq!(member_verdict::<String>(Ok(Ok(false))), Ok(false));
+        assert!(
+            member_verdict(Ok(Err("no primary"))).is_err(),
+            "a failed read is no answer"
+        );
+        assert!(
+            member_verdict::<String>(Err(past_the_bound)).is_err(),
+            "a read past the bound is no answer"
+        );
+
+        let refused = cannot_tell();
+        assert_eq!(refused.status(), 503, "never a 403, never an upgrade");
+        let body = axum::body::to_bytes(refused.into_body(), 1024)
+            .await
+            .expect("the body");
+        assert_eq!(
+            &body[..],
+            b"The organization could not be checked",
+            "one body, which names neither the org nor the person"
+        );
     }
 
     #[test]
@@ -1419,6 +1586,73 @@ mod tests {
         assert!(
             !next.is_some_and(|c| c.is_ascii_digit()),
             "the page's close code is {SEAT_ENDED_CODE}, with no digit after it"
+        );
+    }
+
+    // ── #5053: the display name, read beside the read loop ──────────────────
+
+    /// A read that answers: the profile's name. One that finds none (no
+    /// profile, an empty name, a failed read): the username.
+    #[tokio::test]
+    async fn a_controller_is_named_by_the_read_or_else_by_its_username() {
+        let named = ControllerName::new("ada".into(), tokio::spawn(async { Some("Ada L".into()) }));
+        assert_eq!(named.get().await, "Ada L");
+        assert_eq!(named.get().await, "Ada L", "read once, kept");
+
+        let unnamed = ControllerName::new("bob".into(), tokio::spawn(async { None }));
+        assert_eq!(unnamed.get().await, "bob");
+    }
+
+    /// A read the database never answers: the first frame that needs the name
+    /// waits [`NAME_WITHIN`] and no longer, gets the username, and the read is
+    /// aborted; the next frame waits for nothing. On a paused clock, so the
+    /// wait reads the bound itself, whatever the runner's load.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_never_answers_names_the_controller_by_its_username_within_the_bound() {
+        let (alive, gone) = tokio::sync::oneshot::channel::<()>();
+        let read = tokio::spawn(async move {
+            let _alive = alive;
+            std::future::pending::<Option<String>>().await
+        });
+        let name = ControllerName::new("carol".into(), read);
+
+        let started = Instant::now();
+        assert_eq!(name.get().await, "carol");
+        let waited = started.elapsed();
+        assert!(
+            waited >= NAME_WITHIN && waited <= NAME_WITHIN + Duration::from_millis(1),
+            "it waits the bound, no longer: {waited:?}"
+        );
+        assert!(
+            timeout(Duration::from_secs(5), gone)
+                .await
+                .is_ok_and(|r| r.is_err()),
+            "the read is aborted"
+        );
+
+        let again = Instant::now();
+        assert_eq!(name.get().await, "carol");
+        assert!(
+            again.elapsed() < Duration::from_millis(100),
+            "the next frame waits for nothing"
+        );
+    }
+
+    /// A connection that ends before any frame needed the name: its read,
+    /// still out, is aborted with it.
+    #[tokio::test]
+    async fn a_connections_end_aborts_its_read() {
+        let (alive, gone) = tokio::sync::oneshot::channel::<()>();
+        let read = tokio::spawn(async move {
+            let _alive = alive;
+            std::future::pending::<Option<String>>().await
+        });
+        drop(ControllerName::new("dan".into(), read));
+        assert!(
+            timeout(Duration::from_secs(5), gone)
+                .await
+                .is_ok_and(|r| r.is_err()),
+            "the read is aborted at the connection's end"
         );
     }
 }

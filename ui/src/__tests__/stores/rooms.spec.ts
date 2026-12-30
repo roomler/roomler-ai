@@ -529,15 +529,166 @@ describe('useRoomStore: one org at a time (#4257)', () => {
     const chainA = s.fetchRooms(ORG_A).then(() => s.fetchAllUnreadCounts(ORG_A))
     const answerB = heldGet()
     const chainB = s.fetchRooms(ORG_B).then(() => s.fetchAllUnreadCounts(ORG_B))
-    // Every later GET is an unread count.
-    mockApi.get.mockResolvedValue({ count: 3 })
+    // Every later GET asks for unread counts.
+    mockApi.get.mockResolvedValue({ counts: { rb: 3 } })
     answerA.resolve([makeRoom({ id: 'ra', tenant_id: ORG_A })])
     answerB.resolve([makeRoom({ id: 'rb', tenant_id: ORG_B })])
     await Promise.all([chainA, chainB])
     await settle()
     expect(asked().filter((p) => p.startsWith(`/tenant/${ORG_A}/room/`))).toEqual([])
-    expect(asked()).toContain(`/tenant/${ORG_B}/room/rb/message/unread-count`)
+    expect(asked()).toContain(`/tenant/${ORG_B}/room/unread-counts`)
     expect(s.unreadCounts.rb).toBe(3)
+  })
+})
+
+// #5269 — the counts of an organisation's rooms are one request, not one a
+// room. The answer is a picture of the moment it was asked: what the page
+// learnt after that (a message over the socket, a room opened, a count read
+// for one room, a room deleted) is newer, and a slow answer keeps it.
+describe('useRoomStore: one request for every unread count (#5269)', () => {
+  const ORG_A = 'org_a'
+  const ORG_B = 'org_b'
+  const settle = () => new Promise((r) => setTimeout(r, 0))
+  const asked = () => mockApi.get.mock.calls.map(([path]) => path)
+  const roomIds = (n: number) => Array.from({ length: n }, (_, i) => makeRoom({ id: `r${i}` }))
+
+  /** One GET whose answer the test hands over. */
+  function heldGet() {
+    let resolve!: (v: unknown) => void
+    let reject!: (e: unknown) => void
+    const answer = new Promise((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+    mockApi.get.mockImplementationOnce(() => answer as never)
+    return { resolve, reject }
+  }
+
+  async function storeWith(rooms: Room[]) {
+    const s = useRoomStore()
+    mockApi.get.mockResolvedValueOnce(rooms)
+    await s.fetchRooms(ORG_A)
+    mockApi.get.mockClear()
+    return s
+  }
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    mockApi.get.mockReset()
+    mockApi.post.mockReset()
+    mockApi.delete.mockReset()
+  })
+
+  it('80 rooms are one request, and a room that is not in the answer reads 0', async () => {
+    const s = await storeWith(roomIds(80))
+    s.unreadCounts.r7 = 4
+    mockApi.get.mockResolvedValue({ counts: { r3: 2, r5: 1 } })
+    await s.fetchAllUnreadCounts(ORG_A)
+    await settle()
+    expect(asked()).toEqual([`/tenant/${ORG_A}/room/unread-counts`])
+    expect(s.unreadCounts.r3).toBe(2)
+    expect(s.unreadCounts.r5).toBe(1)
+    expect(s.unreadCounts.r7).toBe(0)
+    expect(s.totalUnread).toBe(3)
+  })
+
+  it('a message that came over the socket while the answer was on its way is not lost', async () => {
+    const s = await storeWith(roomIds(3))
+    const answer = heldGet()
+    const counts = s.fetchAllUnreadCounts(ORG_A)
+    s.incrementUnread('r0')
+    s.incrementUnread('r1')
+    // Counted before r0's message; r1's older ones the page did not know of.
+    answer.resolve({ counts: { r1: 5 } })
+    await counts
+    expect(s.unreadCounts.r0).toBe(1)
+    expect(s.unreadCounts.r1).toBe(5)
+  })
+
+  it('a message from before the request does not hold the answer off', async () => {
+    const s = await storeWith(roomIds(2))
+    s.incrementUnread('r0')
+    s.incrementUnread('r0')
+    mockApi.get.mockResolvedValueOnce({ counts: {} })
+    await s.fetchAllUnreadCounts(ORG_A)
+    expect(s.unreadCounts.r0).toBe(0)
+  })
+
+  it('a room opened while the answer was on its way stays read, and counts on from there', async () => {
+    const s = await storeWith(roomIds(3))
+    mockApi.post.mockResolvedValue({ marked: 5 })
+    const answer = heldGet()
+    const counts = s.fetchAllUnreadCounts(ORG_A)
+    await s.markAllRead(ORG_A, 'r0')
+    await s.markAllRead(ORG_A, 'r1')
+    s.incrementUnread('r1')
+    answer.resolve({ counts: { r0: 5, r1: 5, r2: 5 } })
+    await counts
+    expect(s.unreadCounts.r0).toBe(0)
+    expect(s.unreadCounts.r1).toBe(1)
+    expect(s.unreadCounts.r2).toBe(5)
+  })
+
+  it('a count read for one room after the request is kept', async () => {
+    const s = await storeWith(roomIds(2))
+    const answer = heldGet()
+    const counts = s.fetchAllUnreadCounts(ORG_A)
+    mockApi.get.mockResolvedValueOnce({ count: 1 })
+    await s.fetchUnreadCount(ORG_A, 'r0')
+    answer.resolve({ counts: { r0: 9 } })
+    await counts
+    expect(s.unreadCounts.r0).toBe(1)
+  })
+
+  it('a room deleted while the answer was on its way does not come back', async () => {
+    const s = await storeWith(roomIds(2))
+    const answer = heldGet()
+    const counts = s.fetchAllUnreadCounts(ORG_A)
+    mockApi.delete.mockResolvedValueOnce({})
+    await s.deleteRoom(ORG_A, 'r0')
+    answer.resolve({ counts: { r0: 4, r1: 1 } })
+    await counts
+    expect(s.unreadCounts.r0).toBeUndefined()
+    expect(s.totalUnread).toBe(1)
+  })
+
+  it('an answer that a newer one overtook is dropped', async () => {
+    const s = await storeWith(roomIds(1))
+    const first = heldGet()
+    const older = s.fetchAllUnreadCounts(ORG_A)
+    mockApi.get.mockResolvedValueOnce({ counts: { r0: 2 } })
+    await s.fetchAllUnreadCounts(ORG_A)
+    first.resolve({ counts: { r0: 7 } })
+    await older
+    expect(s.unreadCounts.r0).toBe(2)
+  })
+
+  it("an answer for an org the page has left is dropped, and the previous org's counts go with the new org's answer", async () => {
+    const s = await storeWith(roomIds(1))
+    s.incrementUnread('r0')
+    const late = heldGet()
+    const countsA = s.fetchAllUnreadCounts(ORG_A)
+    mockApi.get.mockResolvedValueOnce([makeRoom({ id: 'rb', tenant_id: ORG_B })])
+    await s.fetchRooms(ORG_B)
+    late.resolve({ counts: { r0: 7 } })
+    await countsA
+    expect(s.unreadCounts.r0).not.toBe(7)
+    mockApi.get.mockResolvedValueOnce({ counts: { rb: 1 } })
+    await s.fetchAllUnreadCounts(ORG_B)
+    expect(s.totalUnread).toBe(1)
+  })
+
+  // A roll has both versions for minutes. The server from before the change
+  // reads `unread-counts` as a room's id and answers 400.
+  it('a server without the route: the counts stay as they are, and no room is asked for by itself', async () => {
+    const s = await storeWith(roomIds(80))
+    s.unreadCounts.r2 = 3
+    mockApi.get.mockRejectedValue(new Error('Invalid room_id'))
+    await expect(s.fetchAllUnreadCounts(ORG_A)).resolves.toBeUndefined()
+    await settle()
+    expect(asked()).toEqual([`/tenant/${ORG_A}/room/unread-counts`])
+    expect(s.unreadCounts.r2).toBe(3)
   })
 })
 

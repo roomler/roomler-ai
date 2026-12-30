@@ -47,6 +47,14 @@ The pub/sub **origin** stamped on every envelope is `<pod_id>/<epoch>`
 user-online SREM semantics are unchanged because the epoch differs per
 process).
 
+Each process also keeps a record in the database (`pod_processes`,
+`crates/core/src/cluster/process.rs`): a beat every 15 s, and `stopped_at`
+from an orderly stop. It says what Redis cannot, when a process that is gone
+was last alive, and a Redis outage does not empty it. What a gone pod leaves
+open is ended by it: [real-time.md](real-time.md#what-a-pod-that-is-gone-leaves-open-5056-5059).
+A user socket's connection id begins with the epoch of the process that holds
+it (`PodIdentity::connection_id`).
+
 ### Ownership directory (`crates/core/src/cluster/directory.rs`)
 
 One Redis STRING per live entity, value = the canonical owner token
@@ -60,7 +68,7 @@ builders live in ONE place per namespace:
 | `roomler:own:tunnel-client:<client_id>` | LWW by mint time (`claim_if_newer`: a socket made later on any pod keeps it). The client's sockets on one pod share one token, and the last of them to close releases it ([`docs/tunnels.md`](tunnels.md#how-a-tunnel-clients-presence-is-read-4553)) | 180 s / the socket's 60 s check | #4553 |
 | `roomler:own:derp:<net>:<pubkey>` | LWW (+ per-network set key) | 90 s / 30 s | C-5 |
 | `roomler:own:media:<room_id>` | **NX mutex** — media rooms have no client-owned socket; two creations = silent split-brain, so creation itself is mutually exclusive | 30 s / 10 s | C-4 |
-| `roomler:pod-alive:<pod_id>` | plain SET | 45 s / 15 s | C-1 (advisory only) |
+| `roomler:pod-alive:<pod_id>` | plain SET | 45 s / 15 s | C-1 (advisory; since #5059 the second opinion on a process whose database beats stopped) |
 
 Three shared operations (Lua where atomicity matters):
 - **claim** — LWW: plain `SET … EX`; NX: `SET … NX EX` (loser learns the
@@ -83,7 +91,7 @@ actively pruning its predecessor epoch's stale records). Envelope:
 ```
 
 - Request/reply with correlation ids; deadlines 2 s (5 s for
-  router-creating media ops). **The RPC deadline is the ACTIVE failure
+  the media ops that wait for the owner's media worker). **The RPC deadline is the ACTIVE failure
   detector**: expiry ⇒ owner presumed dead ⇒ compare-DEL the record acted
   on + subsystem fallback. Directory TTLs are the passive backstop;
   `pod-alive` is advisory (metrics/fast-fail), never the primary detector.
@@ -133,9 +141,9 @@ rejected there is NO data plane crossing pods), keyspace notifications
   (`ws/handler.rs` media:join): local room ⇒ serve; else GET the claim ⇒
   absent ⇒ Mongo `in_progress` check ⇒ `SET NX` (winner creates, loser
   routes); foreign owner ⇒ route; self-with-stale-epoch ⇒ release +
-  re-claim (race-free owner-restart healing). Owner death: claim released
-  by graceful shutdown (zero window on deploys) or ≤30 s TTL (crash) ⇒
-  participants' ICE fails ⇒ UI rejoins ⇒ fresh claim on a live pod. Claim
+  re-claim (race-free owner-restart healing). Owner death: a graceful shutdown releases
+  the claim, then tells the participants on other pods, who rejoin ([real-time.md](real-time.md#a-pod-that-stops-gives-its-calls-away-5325));
+  a crash leaves the ≤30 s TTL and tells nobody. The next join claims on a live pod. Claim
   CONFLICT (possible only after a Redis outage window) ⇒ the claim-loser
   folds its island and pushes a rejoin. The old belt is retained SOLELY as
   the Redis-down fallback, logged + counted.
@@ -191,7 +199,7 @@ bounded passive staleness; (4) pod-alive → advisory only.
 | Agent WS | socket breaks ⇒ agent redials; LWW re-register | that pod's rc sessions end (P2P media freezes → controller reconnect), except those FR-138 keeps: a live session on `direct` or `turn` whose device is in the resume scope with its switch on goes on peer to peer and is claimed back on the pod the redial reaches, about 3 s later in the field ([below](#a-live-rc-session-through-its-pods-death-fr-138)); listing stale ≤90 s |
 | Tunnel session | **data plane survives outright** (P2P); new opens rehome | bookkeeping blip only |
 | DERP peer | reconnect loop; the tenant pin answers 502 until the replacement listens, with no failover to the survivor. `ws_flat_redial` (default OFF) redials that 502 flat instead of climbing the ladder (FR-28) | ~3.4 s of WG loss since the image pre-pull (p50 over eight promotes to 2026-11-16, FR-28), and ~2.1 s with `ws_flat_redial` on (p50 over 8 sockets on two hosts, two promotes of 2026-11-21, FR-28's AC3), against ~7.6 s over 14 rolls in October: a replacement starts 2 s after its SIGTERM instead of 5–6 s, and a whole roll takes 25 s instead of 33.9 s; corp pairs re-handshake |
-| Media room | claim gone (graceful: zero window; crash: ≤30 s TTL) ⇒ rejoin claims a live pod | one conference, ≤30 s gap on crash |
+| Media room | claim gone (graceful: zero window, and the people on other pods are told; crash: they are not, and their pages join again once their media connection has failed, [#5410](real-time.md#a-media-connection-that-fails-5410)) ⇒ the join takes a dead pod's claim away after 2 to 5 s, or finds it gone after its ≤30 s TTL, and claims a live pod | one conference; on a crash about 20 s without media in Chromium, 30 s in Firefox |
 
 **Redis-down degradation (hard requirement)**: directory ops fail soft to
 "no record" ⇒ rc/tunnel answer pod-local (= today), rehome/nudge
@@ -280,12 +288,15 @@ How each kind of hang-up reaches the pod that holds the session:
 | An admin ends it (`POST …/session/{id}/terminate`) | the local hub, and the ctrl lane's `terminate` (published at `crates/modules/remote/src/routes.rs:136`), which a pod applies to a session of that org it holds (`ctrl.rs:108`) | the same | the row is written first (`admin_end`, `row_end.rs:142`) |
 | Another member's `rc:terminate` of a session that is not theirs, from a socket whose route names that pod | relayed as the viewer's | refused there by the party check (`check_session_party`, `hub.rs:3694`). The refusal reaches the sender as on one pod (`rc:error`, `session_id` null), and the session stays live | the same: the row names another person, so `controller_end` writes and publishes nothing |
 
+The redial's hang-up names itself (`limit: redial`, #4853), and the word takes both roads: in the relayed frame, and in
+`controller_terminate`. The owner's hub tells it to the device alone, and an older pod drops it.
+
 An external viewer's `rc:terminate` takes the same dispatch. `extauth::intercept` takes only
 `rc:extauth.*` frames (`crates/modules/remote/src/extauth.rs:1485`), and the extauth relay records
 the socket's route like any relayed frame (`extauth.rs:316`).
 
 **The bound.** The relay is awaited, and a socket's frames are read one at a time
-(`crates/api/src/ws/handler.rs:472-494`). So the owner pod has ended the session before the tab's
+(`crates/api/src/ws/handler.rs:474-496`). So the owner pod has ended the session before the tab's
 next frame is read, and a Connect right after a Disconnect gets a new session. A hang-up across pods
 reaches the device within the same-pod time plus `RPC_DEADLINE` (2 s,
 `crates/core/src/cluster/bus.rs:42`), the longest one relayed frame waits on a live bus. The tests
@@ -319,8 +330,8 @@ through a viewer's pod still on the old image: at window 0 that one is lost, as 
 
 Every Redis command the server sends, except a subscription, goes through ONE multiplexed
 connection: the fan-out publisher, the presence registries, the ownership directory, the bus and
-the session slots all hold clones of it (`RedisConnection`, `crates/core/src/ws/redis_conn.rs:144`,
-made at `crates/api/src/state.rs:140`). The crate's default connection, which both settings at 0
+the session slots all hold clones of it (`RedisConnection`, `crates/core/src/ws/redis_conn.rs:166`,
+made at `crates/api/src/state.rs:142`). The crate's default connection, which both settings at 0
 restore, turns two kinds of outage into a wait instead of an error:
 
 - **A Redis lost without a TCP reset** (a dropped path, a frozen machine, an address left
@@ -336,18 +347,18 @@ With the bound, each command answers or fails within the response timeout, so bo
 the "Redis down" paths ([above](#failure-model)) on every Redis restart longer than about 2 s and
 on every pause longer than the bound. A Redis error says nothing about the other pod, so where a
 caller would end, reap, release or forget something on one error, it reads the error as
-"unknown" and asks again: the relay, the session slots and the DERP and tunnel registrations in
-the table below.
+"unknown" and asks again: the relay, the session slots, the media claims (#4062) and the DERP and
+tunnel registrations in the table below.
 
 | Setting | Default | What it bounds | 0 |
 |---|---|---|---|
-| `ROOMLER__REDIS__RESPONSE_TIMEOUT_MS` | 3000 | one command or pipeline, end to end: the queue in front of the socket, the wait for a reconnect, the reply (`redis_conn.rs:286-312`) | no bound |
+| `ROOMLER__REDIS__RESPONSE_TIMEOUT_MS` | 3000 | one command or pipeline, end to end: the queue in front of the socket, the wait for a reconnect, the reply (`redis_conn.rs:382-408`) | no bound |
 | `ROOMLER__REDIS__CONNECTION_TIMEOUT_MS` | 3000 | one connection attempt: TCP connect and the handshake the crate sends (`CLIENT SETINFO`) | no bound |
 | `ROOMLER__REDIS__SUBSCRIBER_PROBE_MS` | 15000 | not a bound: how often each subscriber publishes a probe to itself, so that one gone deaf is found and subscribes again ([the subscriptions](#the-subscriptions-3952)) | no probe: a deaf subscriber stays deaf until the kernel gives its socket up |
 
 A value from 1 to 999 is used as 1000 (`BOUND_FLOOR_MS`, `redis_conn.rs:62`), and the pod says so
 once at boot, at warn: `redis: a timeout setting under 1000 ms is used as 1000 ms`, with `setting`,
-`given_ms` and `used_ms` (`redis_conn.rs:480-491`); for the probe the line is
+`given_ms` and `used_ms` (`redis_conn.rs:571-582`); for the probe the line is
 `redis: a subscriber probe interval under 1000 ms is used as 1000 ms`, with the same fields
 (`crates/core/src/ws/sub_probe.rs:104-118`). A bound under a second would fail commands on a
 Redis that answers: a value of 3, meant as seconds, would put both pods into "Redis down" at once.
@@ -358,12 +369,33 @@ roll. Both at 0 is the crate's default `ConnectionManager` with no outer timeout
 replacement, restored by a setting on the deployment and a restart, with no new image
 (`crates/config/src/settings.rs:1545-1557`). The boot line `Redis Pub/Sub publisher connected`
 names the bounds in use, `response_timeout_ms` and `connection_timeout_ms` (0 is no bound), and
-`addr`, Redis's host and port (`crates/core/src/ws/redis_pubsub.rs:531-545`).
+`addr`, Redis's host and port (`crates/core/src/ws/redis_pubsub.rs:576-603`).
+
+**A pod that boots while Redis does not answer** (#4062) makes one attempt, bounded like every
+other (3 s), and then starts without it: `Redis does not answer at boot: this pod is up without it,
+not ready, and keeps trying`. Its commands fail at once, so it behaves as a pod whose Redis went
+away; `/health/ready` answers 503; and the attempts go on behind it, 1 to 5 s apart, until one
+connects: `redis: connected; it did not answer when this pod booted`. No restart is needed. Until
+#4062 the boot itself waited for the crate's 7 attempts, 5 to 10 minutes without a listener, and
+the pod then lived without Redis until somebody restarted it. With both bounds at 0 it still does.
+
+**A deployment without a Redis** is told from one whose Redis is away by its own past: the first
+answer a server gets from Redis is written down once in the database (`locks`, `redis_answered`).
+While that is not there, a boot waits for Redis for up to a minute, whatever the two timeouts are
+(`FIRST_ANSWER_WITHIN`, `redis_conn.rs:72`), and then runs without one, as the only pod: it runs the
+jobs that pods share by itself, where a Redis that is away has it skip them until another pod or
+Redis can say whose turn it is. `/health/ready` answers 503 there as before. ⚠️ The server has no
+listener during that minute, `/health` included, so a startup probe has to allow the minute and the
+rest of the boot: one that gives up earlier restarts the pod before it can decide, again and again.
+Production's allows about 160 s (10 s, then 30 tries 5 s apart), and its liveness probe starts after
+it. Two things for whoever runs such a server: an empty
+`ROOMLER__REDIS__URL` skips the wait, and is also the way to say that a Redis which once answered is
+gone for good; and a Redis that is added later is used after a restart.
 
 The crate's own response timeout does not cover the wait for a reconnect or the queue in front of
 the socket, so each call runs under an outer timeout of the same length. A timed-out command does
 not make the crate reconnect, so a timeout starts ONE background replacement
-(`redis_conn.rs:319-373`). Each attempt first makes one plain connection, so a Redis that refuses
+(`redis_conn.rs:415-464`). Each attempt first makes one plain connection, so a Redis that refuses
 fails the attempt at once instead of inside the crate's own retries; then it builds the connection
 like the first one, and swaps it in only once Redis has answered its handshake:
 
@@ -395,7 +427,7 @@ sequenceDiagram
 | a script that Redis lost in a restart | ≤ 3 × 3 s | the crate sends `EVALSHA`, and on `NOSCRIPT` sends `SCRIPT LOAD` and `EVALSHA` again, each bounded |
 | `claim_nx` | ≤ 4 × 3 s | `SET NX` then `GET`, sent once more when the holder vanished in between (`crates/core/src/cluster/directory.rs:116`) |
 | a request that awaits k commands one after another | ≤ k × 3 s | the paths below that loop |
-| a bus request | ≤ 3 s + its deadline (2 s, 5 s for a router-creating media op) | the request PUBLISH (`crates/core/src/cluster/bus.rs:233`) is awaited before the deadline starts (`:244`) |
+| a bus request | ≤ 3 s + its deadline (2 s, 5 s for a media op that waits for the owner's worker) | the request PUBLISH (`crates/core/src/cluster/bus.rs:233`) is awaited before the deadline starts (`:244`) |
 | Redis answering again → the server using it again | ≤ 8 s | an attempt in flight ends at its 3 s bound, then at most a 5 s wait (`REPLACE_WAIT_MAX`, `redis_conn.rs:67`); measured 2.8 s |
 | Redis listening again after a refusal → the server using it again | ≤ 5 s + one attempt | a refused attempt fails at once, then at most a 5 s wait |
 
@@ -408,7 +440,7 @@ Why 3 s, for both:
   Redis that does not answer, not on one that is busy.
 - The callers that keep a shorter bound of their own keep it, and it fires first: the bus deadline
   (`RPC_DEADLINE`, 2 s, `crates/core/src/cluster/bus.rs:42`), `CLAIM_RELEASE_BOUND` (2 s,
-  `crates/modules/conference/src/media_cluster.rs:481`), the 200 ms and 250 ms reads of a listing
+  `crates/modules/conference/src/media_cluster.rs:526`), the 200 ms and 250 ms reads of a listing
   or a route, and the 2 s read of `close-dead`. What they do is as it was.
 - The room delete's `ROOM_REMOVED_BOUND` (5 s, `crates/modules/chat/src/room.rs:351`) bounds
   several commands in a row. One that gets no answer now fails inside it, at 3 s.
@@ -420,34 +452,34 @@ whatever its cause, and what heals a write applied behind a lost reply, or one t
 
 | Redis user | Commands | On an error | A write applied behind the lost reply |
 |---|---|---|---|
-| Fan-out on `roomler:ws` (`crates/core/src/ws/dispatcher.rs:60`, `:88`, `:142`) | PUBLISH | logged; users on other pods miss that one event (at-most-once, never retried); the request that sent it still answers (a chat post: 200 in 3.0 s) | delivered: nothing to heal |
-| Online registry (`crates/core/src/ws/redis_pubsub.rs:110`, `:129`) | SADD + EXPIRE, SREM | logged; the 30 s heartbeat (`crates/api/src/state.rs:463`) writes it again | the 90 s TTL |
+| Fan-out on `roomler:ws` (`crates/core/src/ws/dispatcher.rs:55`, `:110`, `:164`) | PUBLISH | logged; users on other pods miss that one event (at-most-once, never retried); the request that sent it still answers (a chat post: 200 in 3.0 s). `typing:*` comes from a socket's read loop, so it goes through a queue and holds no frame behind it (`publish_behind`, #4062): in order, 256 events at most, and none older than 5 s is sent | delivered: nothing to heal |
+| Online registry (`crates/core/src/ws/redis_pubsub.rs:150`, `:169`) | SADD + EXPIRE, SREM | logged; the 30 s heartbeat (`crates/api/src/state.rs:476`) writes it again | the 90 s TTL |
 | Push gate (`crates/core/src/notify.rs:39`) | EXISTS | read as offline: the web push (and a mention's email) is sent | — |
-| Agent presence (`crates/modules/fleet/src/socket.rs:634`, `:1180`, `:1342`, `:1346`; `presence.rs:281`) | SET EX 90, compare-DEL, EXISTS, MGET | logged; a teardown announces the device offline and the next sweep (≤ 30 s) corrects it; the sweep skips a cycle | the next heartbeat, or the 90 s TTL |
-| Cycle claims (`try_claim`, `redis_pubsub.rs:247`: alerts, org daily, stats rollup, presence sweep, ephemeral reaper, relay allowance, RC resume sweep, SaaS pulls) | SET NX EX | that pod skips the cycle | the claim is held and run by nobody until its TTL ends: one cycle (the org daily: that day's run, recomputed the next day) |
+| Agent presence (`crates/modules/fleet/src/socket.rs:634`, `:1184`, `:1365`, `:1369`; `presence.rs:281`) | SET EX 90, compare-DEL, EXISTS, MGET | logged; a heartbeat's refresh runs beside the socket's read loop, one at a time, so the device's next frame never waits for it (#4062); a teardown announces the device offline and the next sweep (≤ 30 s) corrects it; the sweep skips a cycle | the next heartbeat, or the 90 s TTL |
+| Cycle claims (`try_claim`, `redis_pubsub.rs:287`: alerts, org daily, stats rollup, presence sweep, ephemeral reaper, relay allowance, RC resume sweep, SaaS pulls) | SET NX EX | that pod skips the cycle | the claim is held and run by nobody until its TTL ends: one cycle (the org daily: that day's run, recomputed the next day) |
 | TURN usage dedupe (`crates/core/src/turn_bytes.rs:101`) | SET NX EX 7 d | warn, the total is not booked | **lasting**: that total is never booked |
 | Relay load baseline (`crates/core/src/relay_load.rs:521`) | advance_baseline (Lua) | logged, the poll goes on | **lasting**: that delta is never booked |
 | OAuth attribution (`crates/core/src/attribution.rs:298`, `:313`) | SET EX 600; GET + DEL in MULTI | own 250 ms bound first; sign-in goes on without it | the take: **lasting**, that sign-up is not attributed |
 | Relay allowance (`crates/modules/network/src/relay_allowance.rs:260`, `:265`, `:282`) | DEL, SET EX 900, GET | a failed read is an empty set: throttles lift (fails open, as the code intends) | the previous set until the next job (300 s) |
 | Ownership directory (`crates/core/src/cluster/directory.rs`) | GET, SET (NX) EX, Lua refresh and release, SCAN | "no record": rc and tunnels answer pod-local, media serves the join here (the belt) | records are re-asserted within one beat or end by TTL |
-| Media claim-or-route (`crates/modules/conference/src/media_cluster.rs:62`, `:226`, `:624`) | GET, Lua claim and refresh, bus requests | a join whose claim cannot be read is served here (the belt), and the orphan pass folds it ≤ 10 s after Redis answers; a media command whose bus request fails prunes the owner's record as a deadline does, and a join that claims the room meanwhile makes the owner fold its room at its next refresh (≤ 10 s): every participant rejoins once; a member's removal whose claim read fails counts the room as this pod's, closes nothing here and reports 0 seats, and the serving pod's seat check ends the seat once the room guard refuses it, within 40 s (`crates/modules/conference/src/revoke.rs:322`) | the claim's 30 s TTL |
-| DERP registration (`crates/modules/network/src/derp_cluster.rs:72`, `:352`) | Lua LWW claim, SADD, convergence reads | the registration keeps its token whatever the claim answered, and its socket goes on; `finish_registration` writes what the error left owed once Redis answers, 1 s apart doubling to 30 s: the record by `claim_if_newer`, which never takes it from a later registration, and which is released again by its token when the registration ended while the claim was in flight (`keep_late_claim`); the index member; a convergence sweep (measured: settled 9.2 s after Redis answered) | the record holds this registration's own token: the heartbeat refreshes it |
-| Tunnel ownership record (`crates/modules/network/src/tunnel.rs:1260-1275`) | Lua LWW claim | the session keeps its token whatever the claim answered; the 30 s heartbeat re-sets an absent record (`refresh_if_mine`, `crates/modules/network/src/lib.rs:442-453`); only the split-evidence probe reads it | the record holds the session's own token: the heartbeat refreshes it |
+| Media claim-or-route (`crates/modules/conference/src/media_cluster.rs:65`, `:240`, `:674`) | GET, Lua claim and refresh, bus requests | a join whose claim cannot be read is served here (the belt), and the orphan pass folds it ≤ 10 s after Redis answers; a media command whose bus request Redis lost leaves the owner's record as it is, and the person is told that the conference server did not answer; only a deadline, with Redis answering, prunes it (#4062); a member's removal whose claim read fails counts the room as this pod's, closes nothing here and reports 0 seats, and the serving pod's seat check ends the seat once the room guard refuses it, within 40 s (`crates/modules/conference/src/revoke.rs:322`) | the claim's 30 s TTL |
+| DERP registration (`crates/modules/network/src/derp_cluster.rs:72`, `:380`) | Lua LWW claim, SADD, convergence reads | the registration keeps its token whatever the claim answered, and its socket goes on; `finish_registration` writes what the error left owed once Redis answers, 1 s apart doubling to 30 s: the record by `claim_if_newer`, which never takes it from a later registration, and which is released again by its token when the registration ended while the claim was in flight (`keep_late_claim`); the index member; a convergence sweep (measured: settled 9.2 s after Redis answered). After an outage longer than the records' 90 s, a sweep keeps the members this pod serves, and each heartbeat writes a registration's record and its member (`beat_registration`, #4062), which also brings back one the other pod's sweep dropped (≤ 30 s) | the record holds this registration's own token: the heartbeat refreshes it |
+| Tunnel ownership record (`crates/modules/network/src/tunnel.rs:1260-1275`) | Lua LWW claim | the session keeps its token whatever the claim answered; the 30 s heartbeat re-sets an absent record (`refresh_if_mine`, `crates/modules/network/src/lib.rs:453-464`); only the split-evidence probe reads it | the record holds the session's own token: the heartbeat refreshes it |
 | Pod bus (`bus.rs:233`, `:336`) | PUBLISH | a request fails before its deadline starts; a lost reply is a deadline at the requester | handlers are idempotent |
 | Cross-pod RC relay (`crates/modules/remote/src/relay.rs:718`, `:526`) | bus requests `rc.conn_alive`, `rc.cmd` | "unknown": the janitor keeps the proxy and asks again at the next sweep; a frame that cannot be relayed is dropped with a warn, the route is kept, and the viewer's own timers recover the setup. A hang-up is dropped the same way, and its session then ends at the socket's close or by the device's own end, as before #4042 ([above](#a-viewers-hang-up-across-pods-4042)). A deadline, or the owner's answer (`alive: false`; a NACK, which to a relayed frame is also the owner's refusal of that one frame), still reaps a proxy or forgets a route. A deadline says only that the owner did not answer: after a Redis lost without a reset, it can be this pod's own deaf bus subscriber, until its probe finds it deaf ([the subscriptions](#the-subscriptions-3952): at most 45 s once the command connection answers) | nothing is written |
 | Session slots (`crates/core/src/cluster/session_slots.rs:209`, `:263`, `:346`, `:366`) | Lua claim, renew pipeline, keep, release | a claim error, or a set full only by stale leases Redis did not let go (`crates/modules/remote/src/slots.rs:206-210`), lets the session proceed uncounted (fails open, as the code intends); a keep is tried again 1, 2, 4, 8, 16 s apart while its lease can still exist (`keep_retrying`, `session_slots.rs:417`); renew and release log | a lease lapses in 90 s; a keep only lengthens a live lease, so trying it again is harmless |
-| Reads with a shorter bound of their own (`crates/modules/fleet/src/agent.rs:2717`, `crates/modules/remote/src/resume.rs:621`, `extauth.rs:305`, `rejoin.rs:417`, `controller.rs:307`, `dead_rows.rs:365`, `crates/modules/network/src/tunnel.rs:1038`) | GET, MGET | their own bound fires first, as before | — |
+| Reads with a shorter bound of their own (`crates/modules/fleet/src/agent.rs:2785`, `crates/modules/remote/src/resume.rs:621`, `extauth.rs:305`, `rejoin.rs:417`, `controller.rs:307`, `dead_rows.rs:365`, `crates/modules/network/src/tunnel.rs:1038`) | GET, MGET | their own bound fires first, as before | — |
 
 Paths that wait more than one bound, because they await Redis once per item: a call start (two
 commands per member, `notify.rs:270`), a post with mentions (two per mention), a member's removal
 (per call room), the agent hello's resume claims (per claimed session), the heartbeats and refresh
-passes (per record), and the shutdown release loops (per record, with no overall bound). Each step
+passes (per record), and the shutdown release loops (per record, with no overall bound; the media rooms', 2 s for all). Each step
 is bounded; the sum is k × 3 s.
 
 #### The subscriptions (#3952)
 
 The fan-out on `roomler:ws`, the pod bus on `roomler:pod:<pod>` and TURN usage on coturn's
-statistics each subscribe on a connection of their own (`redis_pubsub.rs:508`,
+statistics each subscribe on a connection of their own (`redis_pubsub.rs:548`,
 `crates/core/src/cluster/bus.rs:270`, `crates/modules/network/src/turn_usage.rs:100`). A subscribed
 connection is asked nothing, so neither bound above sees it go silent, and the crate gives it no
 ping: a subscriber whose Redis went silent without a reset would stay subscribed to nothing until
@@ -459,7 +491,7 @@ each subscriber proves its own connection, end to end (`crates/core/src/ws/sub_p
   nonce for every subscription, so a registration Redis still holds for a dead connection is never
   counted as a receiver. Every `SUBSCRIBER_PROBE_MS` it PUBLISHes a sequence number there over the
   shared command connection, which the two bounds above cover.
-- **The verdict** (`Verdict`, `sub_probe.rs:590`; each tick, `:636`). A PUBLISH that fails, gets
+- **The verdict** (`Verdict`, `sub_probe.rs:591`; each tick, `:637`). A PUBLISH that fails, gets
   no answer or gets an error reply other than an ACL's `NOPERM` (a script holding Redis answers
   `BUSY`) is unknown: it neither counts nor resets. A reply of 0 receivers is a miss at once, and
   so is a reply of 1 or more with nothing heard by the next tick. Any probe heard resets the count,
@@ -467,7 +499,7 @@ each subscriber proves its own connection, end to end (`crates/core/src/ws/sub_p
   waits for it.
 - **Deaf.** The subscription is dropped, which closes its socket and ends the crate's driver task
   for it at once, and the subscriber's own loop subscribes again on a new connection 1 s later
-  (`redis_pubsub.rs:465-495`, `bus.rs:130-150`, `turn_usage.rs:149-165`): break-before-make, so
+  (`redis_pubsub.rs:505-535`, `bus.rs:130-150`, `turn_usage.rs:149-165`): break-before-make, so
   nothing is delivered twice.
 - **Every subscribe is bounded** (`within`, `sub_probe.rs:213`): the connect, TCP and the handshake,
   by the connection timeout, and each SUBSCRIBE by the response timeout. A probe SUBSCRIBE that gets
@@ -507,14 +539,14 @@ Why a Redis that answers, however slowly, does not trip it:
 3. It takes two misses in a row: one late arrival, or one stall of the pod's own runtime, costs at
    most one.
 4. While the command connection is down every probe is unknown, and readiness already fails on its
-   PING (`crates/api/src/lib.rs:497`).
+   PING (`crates/api/src/lib.rs:506`).
 
 | Subscriber | A subscribe that gets no answer | A subscription gone deaf |
 |---|---|---|
-| Fan-out, `roomler:ws` (`redis_pubsub.rs:465`) | fails after the connection timeout (the connect) or the response timeout (each SUBSCRIBE), and is tried again | found and subscribed again within the bound below; `redis_sub_alive`, so `/health/ready`, is false from the verdict to the new subscription |
+| Fan-out, `roomler:ws` (`redis_pubsub.rs:505`) | fails after the connection timeout (the connect) or the response timeout (each SUBSCRIBE), and is tried again | found and subscribed again within the bound below; `redis_sub_alive`, so `/health/ready`, is false from the verdict to the new subscription |
 | Pod bus, `roomler:pod:<pod>` (`bus.rs:263`) | the same | the same; its `sub_alive` is not part of readiness |
 | TURN usage, coturn's statistics (`turn_usage.rs:124`) | the same | the same; each total is handed to a recorder task (`hand_over`, `:76`, a queue of 4096), so a slow MongoDB cannot hold the probe |
-| The DERP relay's statistics (`crates/derp-relay/src/main.rs:737`) | fails after 3 s (`STATS_REDIS_BOUND`, `:717`), at the connect and at each PSUBSCRIBE, and is tried again | not probed: at a PoP its Redis runs on the same host, so a connection gone deaf there is a frozen Redis, which coturn cannot publish to either |
+| The DERP relay's statistics (`crates/derp-relay/src/main.rs:744`) | fails after 3 s (`STATS_REDIS_BOUND`, `:724`), at the connect and at each PSUBSCRIBE, and is tried again | not probed: at a PoP its Redis runs on the same host, so a connection gone deaf there is a frozen Redis, which coturn cannot publish to either |
 
 **The bound.** Once the command connection answers, a deaf subscriber is found within three
 intervals, 45 s at the default (two, when Redis answers its probe with 0 receivers, as it does once
@@ -531,8 +563,8 @@ connected 3 times in 10 s, and the relay's gave up after 3.0 s.
 - **Fan-out.** The events published between the connection going deaf and the new subscription do
   not reach that pod's sockets: at-most-once, as on any reconnect, but bounded now. None arrives
   twice.
-- **Bus.** A request to this pod in the gap ends at its deadline (2 s, 5 s for a router-creating
-  media op), and the requester treats this pod as gone, as in the table above; a reply due to this
+- **Bus.** A request to this pod in the gap ends at its deadline (2 s, 5 s for a media op
+  that waits for the owner's worker), and the requester treats this pod as gone, as in the table above; a reply due to this
   pod in the gap ends its own request at its deadline. A request is handled once or not at all. A
   false verdict would cost about 1 s plus a connect, so the tests hold the other side too: a healthy
   Redis whose replies are slowed by 1.5 s every 37 s, for 3 min at the default interval, and by
@@ -540,7 +572,7 @@ connected 3 times in 10 s, and the relay's gave up after 3.0 s.
   and every post, ping and total arrives once.
 - **TURN usage.** Totals published in the gap are not booked; the per-leg dedupe books none twice.
 - **Readiness.** `/health/ready` answers 503 with `redis_subscriber: false`
-  (`crates/api/src/lib.rs:503-505`, `:524`) only from the verdict to the new subscription, about
+  (`crates/api/src/lib.rs:512-514`, `:533`) only from the verdict to the new subscription, about
   1 s, usually shorter than the readiness probe's failure threshold; before the verdict it reads
   true. Liveness is `/health`, so a deaf subscriber never restarts a pod.
 
@@ -552,14 +584,14 @@ bounds ride #3840's two settings and lift only with them.
 
 Each wording below is one fixed line at warn. The lines of #3840 are written at most once a second
 per pod, with `suppressed`, the lines held back since the one before it (`LineBound`,
-`redis_conn.rs:419`); the counters behind them count every event, so the events a line stands for
+`redis_conn.rs:510`); the counters behind them count every event, so the events a line stands for
 are 1 + `suppressed`. A subscriber's lines come at most once a subscription. On a healthy pod every
 count is 0.
 
 | Wording | What it says | Fields |
 |---|---|---|
-| `redis: no answer within the timeout` (`redis_conn.rs:71`) | Redis took the bytes and said nothing: a command, or a replacement's connection attempt (`command="connect"`), got no answer within its bound | `command`, `timeout_ms`, `timeouts`, `suppressed` |
-| `redis: no connection could be made` (`redis_conn.rs:77`) | Redis refused or closed the connection: a replacement's attempt failed for another reason than a timeout (`error`, `retry_in_ms`), or a command timed out while it waited for the crate's reconnect after one (`command`, `waited_ms`) | those, `connect_failures`, `suppressed` |
+| `redis: no answer within the timeout` (`redis_conn.rs:76`) | Redis took the bytes and said nothing: a command, or a replacement's connection attempt (`command="connect"`), got no answer within its bound | `command`, `timeout_ms`, `timeouts`, `suppressed` |
+| `redis: no connection could be made` (`redis_conn.rs:82`) | Redis refused or closed the connection: a replacement's attempt failed for another reason than a timeout (`error`, `retry_in_ms`), or a command timed out while it waited for the crate's reconnect after one (`command`, `waited_ms`) | those, `connect_failures`, `suppressed` |
 | `rc relay: frame dropped, Redis failed its relay` (`crates/modules/remote/src/relay.rs:652`) | a session frame the relay could not publish, a viewer's hang-up (`frame=rc:terminate`) among them; the route is kept | `frame`, `session`, `suppressed` |
 | `rc relay: sweep stopped, Redis failed a probe` (`relay.rs:656`) | a janitor sweep that Redis stopped; its proxies are kept and asked about at the next sweep | `unsettled` |
 | `redis: a subscriber stopped hearing its probe; subscribing again` (`crates/core/src/ws/sub_probe.rs:65`) | a subscriber missed two of its own probes in a row: its subscription is dropped and made again ([the subscriptions](#the-subscriptions-3952)). With Redis healthy and `receivers` 1 or more, it points at the pod's own runtime or at a path that lost that one connection | `subscriber` (`fanout`, `bus`, `turn`), `missed`, `receivers` (the last reply's count), `probe_ms` |

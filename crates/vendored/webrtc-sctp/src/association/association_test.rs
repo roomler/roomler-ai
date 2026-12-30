@@ -34,6 +34,7 @@ async fn create_new_association_pair(
             net_conn: ca,
             max_receive_buffer_size: recv_buf_size,
             max_message_size: 0,
+            max_packet_size: 0,
             name: "client".to_owned(),
         })
         .await;
@@ -50,6 +51,7 @@ async fn create_new_association_pair(
             net_conn: cb,
             max_receive_buffer_size: recv_buf_size,
             max_message_size: 0,
+            max_packet_size: 0,
             name: "server".to_owned(),
         })
         .await;
@@ -1723,7 +1725,7 @@ async fn test_assoc_delayed_ack() -> Result<()> {
     assert_eq!(n, sbuf.len(), "unexpected length of received data");
 
     // Repeat calling br.Tick() until the buffered amount becomes 0
-    let since = SystemTime::now();
+    let since = Instant::now();
     let mut n_packets_received = 0;
     while s0.buffered_amount() > 0 {
         loop {
@@ -1748,7 +1750,7 @@ async fn test_assoc_delayed_ack() -> Result<()> {
             n_packets_received += 1;
         }
     }
-    let delay = (SystemTime::now().duration_since(since).unwrap().as_millis() as f64) / 1000.0;
+    let delay = (since.elapsed().as_millis() as f64) / 1000.0;
     log::debug!("received in {} seconds", delay);
     assert!(delay >= 0.2, "should be >= 200msec");
 
@@ -2202,6 +2204,7 @@ async fn test_stats() -> Result<()> {
         net_conn: Arc::clone(&conn) as Arc<dyn Conn + Send + Sync>,
         max_receive_buffer_size: 0,
         max_message_size: 0,
+        max_packet_size: 0,
         name: "client".to_owned(),
     })
     .await?;
@@ -2237,6 +2240,7 @@ async fn create_assocs() -> Result<(Association, Association)> {
             net_conn: Arc::new(udp1),
             max_receive_buffer_size: 0,
             max_message_size: 0,
+            max_packet_size: 0,
             name: "client".to_owned(),
         })
         .await?;
@@ -2251,6 +2255,7 @@ async fn create_assocs() -> Result<(Association, Association)> {
             net_conn: Arc::new(udp2),
             max_receive_buffer_size: 0,
             max_message_size: 0,
+            max_packet_size: 0,
             name: "server".to_owned(),
         })
         .await?;
@@ -2594,6 +2599,7 @@ async fn test_association_handle_packet_before_init() -> Result<()> {
             Config {
                 net_conn: Arc::new(a_conn),
                 max_message_size: 0,
+                max_packet_size: 0,
                 max_receive_buffer_size: 0,
                 name: "client".to_owned(),
             },

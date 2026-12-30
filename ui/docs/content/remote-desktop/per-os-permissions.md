@@ -80,6 +80,13 @@ After granting, restart the user half:
 launchctl kickstart -k gui/$(id -u)/com.roomler.agent
 ```
 
+If it answers `Could not find service`, the **root half** runs the screen on this
+Mac, and there is no user half to restart. Restart the root half instead:
+
+```bash
+sudo launchctl kickstart -k system/com.roomler.daemon
+```
+
 :::warning A grant is bound to the signed binary
 macOS attaches the permission to a specific bundle identity. An update that
 changes that identity voids both grants and the toggles need re-enabling — the

@@ -86,6 +86,11 @@ pub mod charge;
 /// FR-112 P1 — an encoding thread asks the scheduler for its clock (a Linux
 /// utilisation clamp): a periodic encoder is otherwise parked on a slow core.
 pub mod clock;
+/// FR-135 R8 — the session controller: today's `RateGovernor`, moved off the
+/// frame path with its law unchanged, deciding from the stage's events and
+/// publishing the plan the stage reads.
+#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+pub(crate) mod controller;
 /// FR-79 — the validity gate every estimator consumes: was this window
 /// evidence about the PIPE? (pure; no clock, no I/O, and no kill switch —
 /// it replaced three).
@@ -129,6 +134,26 @@ pub mod ratectl;
 pub mod sim;
 /// FR-63 — slow-start for the session opener (pure; no clock, no I/O).
 pub mod slow_start;
+/// FR-135 R8 — the encode stage: the session's encoder on a thread of its
+/// own, reading the controller's plan at each frame boundary (FR-70's M3b,
+/// built inside R8, FR-167 D25). Behind `encode_stage`, off by default; only
+/// the FFmpeg DC session runs it, and the libvpx loop joins in R8's part 2.
+#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+pub(crate) mod stage;
+/// FR-135 R8 — the FFmpeg encoder on the encode stage: the backend seam and
+/// the session's opener (`stage::StageBackend`, `stage::StageOpener`).
+#[cfg(feature = "ffmpeg-encoder")]
+pub(crate) mod stage_ffmpeg;
+/// FR-135 R8 part 2 (FR-167 #5004) — libvpx's VP9 on the encode stage: the
+/// backend seam and the session's opener, so the VP9-444 loop's dims change
+/// opens its replacement off the frame path (make-before-break).
+#[cfg(feature = "vp9-444")]
+pub(crate) mod stage_vp9;
+/// FR-135 R8 part 2 (#5004, AC3) — the VP9-444 loop's simulator cells that
+/// need no libvpx (its law, the plan's pace and triple, the hand-off, the
+/// profile), and the harness `stage_vp9`'s and `peer::vp9_stage`'s cells share.
+#[cfg(test)]
+pub(crate) mod stage_vp9_cells;
 /// FR-65 P0 — the pump stall watch's verdict and phase attribution (pure).
 /// Extracted from the pump so it compiles and is tested on the DEFAULT feature
 /// set: the rule deciding whether an operator ever sees a stall used to live
@@ -784,15 +809,30 @@ pub const MAX_BITRATE_BPS: u32 = 40_000_000;
 /// open clears most driver states and its first frame is an IDR), and at
 /// 9 exits the pump CLEANLY — dropping the shared pipeline so followers
 /// detach and the viewer renegotiates, possibly onto a different codec.
-/// Any successful encode resets the ladder. Only the ffmpeg-encoder pump
+/// Any successful encode resets the ladder. #5115 — an [`EncoderSpent`] error
+/// goes straight to the next rebuild. Only the ffmpeg-encoder pump
 /// consumes it, hence the feature-scoped dead_code allow (the `mod tests`
 /// use does not count for a non-test build — the aimd/viewer_rate
 /// pattern).
 #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
 #[derive(Default)]
 pub(crate) struct EncodeErrorLadder {
+    /// Errors in a row, for the logs.
     consecutive: u32,
+    /// Where the ladder stands: the same count, but an [`EncoderSpent`] error
+    /// moves it to the next rebuild (#5115).
+    rung: u32,
 }
+
+/// #5115 — an encode error whose encoder must be handed nothing more, not
+/// even the flush at its end: the next call into it may never return. Two
+/// things make one: a QSV frame that came back with no type
+/// (`encode::ffmpeg`), and an encoder thread that did not answer within its
+/// bound ([`thread::ANSWER_WITHIN`]). [`EncodeErrorLadder`] answers it with a
+/// fresh encoder at once.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct EncoderSpent(pub(crate) String);
 
 #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -810,11 +850,16 @@ impl EncodeErrorLadder {
     const REBUILD_EVERY: u32 = 3;
     const EXIT_AT: u32 = 9;
 
-    pub fn on_error(&mut self) -> EncodeErrorAction {
+    pub fn on_error(&mut self, e: &anyhow::Error) -> EncodeErrorAction {
         self.consecutive += 1;
-        if self.consecutive >= Self::EXIT_AT {
+        self.rung = if e.is::<EncoderSpent>() {
+            (self.rung / Self::REBUILD_EVERY + 1) * Self::REBUILD_EVERY
+        } else {
+            self.rung + 1
+        };
+        if self.rung >= Self::EXIT_AT {
             EncodeErrorAction::ExitPump
-        } else if self.consecutive.is_multiple_of(Self::REBUILD_EVERY) {
+        } else if self.rung.is_multiple_of(Self::REBUILD_EVERY) {
             EncodeErrorAction::Rebuild
         } else {
             EncodeErrorAction::Retry
@@ -822,7 +867,7 @@ impl EncodeErrorLadder {
     }
 
     pub fn on_success(&mut self) {
-        self.consecutive = 0;
+        *self = Self::default();
     }
 
     pub fn consecutive(&self) -> u32 {
@@ -1001,17 +1046,17 @@ pub(crate) fn relay_res_cap_long_edge() -> Option<u32> {
 /// Loopback-TURN corp-relay (Phase 3): is a relay candidate's ADDRESS the local
 /// agent's own fast TURN rather than the far capped coturn? The loopback-TURN
 /// hands out its relay candidates on loopback (127.0.0.0/8, ::1) or the overlay
-/// CGNAT/ULA range (100.64.0.0/10, fc00::/7); a real coturn relay lives at a
-/// public IP. When `true` the relay classifier ([`crate::peer`]) must NOT flag
-/// the pair as constrained — the whole point of routing a corp-Chrome viewer
-/// through the local overlay TURN is full-quality video, not the coturn caps.
-/// A public relay address (real coturn) still returns `false` ⇒ still capped.
+/// CGNAT/ULA range (100.64.0.0/10, fc00::/7), an IPv4-mapped address read as its
+/// IPv4 one; a real coturn relay lives at a public IP. When `true` the carrier's
+/// rule ([`crate::session_carrier::PairView::on_a_far_relay`]) must NOT flag the
+/// pair as constrained: a corp-Chrome viewer goes through the local overlay TURN
+/// for full-quality video, not the coturn caps. A public relay is still capped.
 #[cfg_attr(
     not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
     allow(dead_code)
 )]
 pub(crate) fn relay_addr_is_fast_local(addr: &str) -> bool {
-    match addr.parse::<std::net::IpAddr>() {
+    match addr.parse::<std::net::IpAddr>().map(|ip| ip.to_canonical()) {
         Ok(std::net::IpAddr::V4(v4)) => {
             let o = v4.octets();
             v4.is_loopback() || (o[0] == 100 && (64..=127).contains(&o[1]))
@@ -2169,7 +2214,8 @@ mod tests {
     fn encode_error_ladder_escalates_retry_rebuild_exit() {
         use EncodeErrorAction::*;
         let mut l = EncodeErrorLadder::default();
-        let seq: Vec<_> = (0..9).map(|_| l.on_error()).collect();
+        let e = anyhow::anyhow!("hw says no");
+        let seq: Vec<_> = (0..9).map(|_| l.on_error(&e)).collect();
         assert_eq!(
             seq,
             [
@@ -2179,7 +2225,42 @@ mod tests {
         // A success anywhere resets the ladder to the beginning.
         l.on_success();
         assert_eq!(l.consecutive(), 0);
-        assert_eq!(l.on_error(), Retry);
+        assert_eq!(l.on_error(&e), Retry);
+    }
+
+    /// #5115 — an encoder that must take nothing more is replaced at its first
+    /// error, wherever the ladder stands, and still by two fresh encoders at
+    /// most: the third such error in a row ends the pump, as the ninth error
+    /// of any other kind does. That kind keeps its own steps around it.
+    #[test]
+    fn a_spent_encoder_is_rebuilt_at_once_and_other_errors_keep_the_ladder() {
+        use EncodeErrorAction::*;
+        let spent = || anyhow::Error::from(EncoderSpent("no frame type".into()));
+        let other = || anyhow::anyhow!("no frame type");
+        let run = |errors: &[anyhow::Error]| {
+            let mut l = EncodeErrorLadder::default();
+            let seq: Vec<_> = errors.iter().map(|e| l.on_error(e)).collect();
+            assert_eq!(l.consecutive() as usize, errors.len(), "it counts errors");
+            seq
+        };
+        assert_eq!(
+            run(&[spent(), spent(), spent()]),
+            [Rebuild, Rebuild, ExitPump]
+        );
+        assert_eq!(
+            run(&[other(), spent(), other(), other(), other()]),
+            [Retry, Rebuild, Retry, Retry, Rebuild],
+            "after its rebuild the other kind starts the next rung"
+        );
+        // The type is what counts: the same words from any other error retry,
+        // and a context put on it changes nothing.
+        assert_eq!(run(&[other()]), [Retry]);
+        assert_eq!(run(&[spent().context("on the pump")]), [Rebuild]);
+        let mut l = EncodeErrorLadder::default();
+        for _ in 0..12 {
+            assert_eq!(l.on_error(&spent()), Rebuild);
+            l.on_success();
+        }
     }
 
     // P8 Phase 5 — the quality-stats → QP recovery. NVENC/QSV pass
@@ -2564,6 +2645,10 @@ mod tests {
         assert!(relay_addr_is_fast_local("100.64.0.7"));
         assert!(relay_addr_is_fast_local("100.127.255.255"));
         assert!(relay_addr_is_fast_local("fd00::1"));
+        // The same addresses as a dual-stack socket names them.
+        assert!(relay_addr_is_fast_local("::ffff:127.0.0.1"));
+        assert!(relay_addr_is_fast_local("::ffff:100.64.0.7"));
+        assert!(!relay_addr_is_fast_local("::ffff:8.8.8.8"));
         // Public / other-private / garbage → still capped (not fast-local).
         assert!(!relay_addr_is_fast_local("100.63.255.255")); // below /10
         assert!(!relay_addr_is_fast_local("100.128.0.0")); // above /10

@@ -198,6 +198,10 @@ impl Compositor {
                 if let Some(last) = *last_call {
                     let elapsed = last.elapsed();
                     if elapsed < *gp {
+                        #[allow(
+                            clippy::unchecked_time_subtraction,
+                            reason = "elapsed < *gp, one read of the clock"
+                        )]
                         tokio::time::sleep(*gp - elapsed).await;
                     }
                 }
@@ -273,13 +277,10 @@ pub fn set_test_gate(gate: Duration) {
     );
 }
 
-/// `ROOMLERD_BENCH` — truthy the way every other agent switch is.
+/// `ROOMLERD_BENCH` — truthy the way every other agent switch is. FR-135 R12
+/// N18: read in `bench_marker`, which the lock frame shares on every build.
 fn bench_enabled() -> bool {
-    matches!(
-        node_env("BENCH").as_deref().map(str::trim),
-        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
-            || v.eq_ignore_ascii_case("on")
-    )
+    super::bench_marker::bench_env()
 }
 
 /// `WxH`, both even and in range, or `None` (the caller keeps the default).
@@ -539,6 +540,10 @@ pub mod clock {
     }
 
     /// When `seq` was last captured, if ever.
+    #[allow(
+        clippy::unchecked_time_subtraction,
+        reason = "the stamp was taken from an Instant of this process, so that Instant exists"
+    )]
     pub fn captured_at(seq: u16) -> Option<Instant> {
         let us = STAMPS[seq as usize % SLOTS].load(Ordering::Acquire);
         if us == EMPTY {

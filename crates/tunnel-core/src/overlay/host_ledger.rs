@@ -93,6 +93,10 @@ pub(crate) fn parse_forwarding_report(out: &str) -> Vec<FwdTarget> {
         .collect()
 }
 
+/// #5050 — how many interfaces that are still to be switched off the ledger remembers.
+#[cfg(any(windows, test))]
+const MOST_OWED: usize = 16;
+
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Hold {
@@ -106,6 +110,10 @@ struct Hold {
 #[derive(Debug, Default)]
 pub(crate) struct ForwardingHolds {
     by_identity: BTreeMap<String, Hold>,
+    /// Forwarding of ours that nobody holds and that is still to be switched off,
+    /// oldest first: a revert's program was not started, or (#5050) a purge found
+    /// no adapter for that GUID, so it waits until the adapter is back.
+    owed: Vec<String>,
 }
 
 #[cfg(any(windows, test))]
@@ -115,16 +123,41 @@ impl ForwardingHolds {
     pub(crate) const fn new() -> Self {
         Self {
             by_identity: BTreeMap::new(),
+            owed: Vec::new(),
         }
     }
 
-    /// A router now relies on forwarding on `t`'s interface.
+    /// These interfaces are still to be switched off: they stay recorded, the
+    /// newest [`MOST_OWED`] of all. An entry ends with a revert, a purge or a stop
+    /// that switches it off, or with the router that holds it next.
+    pub(crate) fn owe(&mut self, identities: &[String]) {
+        self.settle(identities);
+        self.owed.extend(identities.iter().cloned());
+        let most = self.owed.len().saturating_sub(MOST_OWED);
+        self.owed.drain(..most);
+    }
+
+    /// These are switched off.
+    pub(crate) fn settle(&mut self, identities: &[String]) {
+        self.owed.retain(|id| !identities.contains(id));
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn owed(&self) -> Vec<String> {
+        self.owed.clone()
+    }
+
+    /// A router now relies on forwarding on `t`'s interface. One that is still to
+    /// be switched off forwards because we turned it on.
     pub(crate) fn hold(&mut self, t: &FwdTarget) {
+        let owed = self.owed.len();
+        self.settle(std::slice::from_ref(&t.identity));
+        let ours = self.owed.len() < owed;
         self.by_identity
             .entry(t.identity.clone())
             .and_modify(|h| h.holders += 1)
             .or_insert(Hold {
-                restore: t.was_disabled,
+                restore: t.was_disabled || ours,
                 holders: 1,
             });
     }
@@ -144,14 +177,28 @@ impl ForwardingHolds {
         restore
     }
 
+    /// #5050 — every router ends at once, because the process does: all the
+    /// interfaces to switch back off, and nothing is held any more. One that
+    /// was forwarding before us is not among them. One that is still to be switched
+    /// off is: an adapter that was away at the start may be back.
+    pub(crate) fn release_all(&mut self) -> Vec<String> {
+        let owed = std::mem::take(&mut self.owed);
+        let held = std::mem::take(&mut self.by_identity);
+        let held = held.into_iter().filter(|(_, h)| h.restore);
+        owed.into_iter().chain(held.map(|(id, _)| id)).collect()
+    }
+
     /// The persisted half: the GUID-identified interfaces we turned on and
-    /// still hold. An `if:` identity is not written: after a reboot that
-    /// index can belong to a different interface.
+    /// still hold, behind those that are still to be switched off. An `if:`
+    /// identity is not written: after a reboot that index can belong to a
+    /// different interface.
     pub(crate) fn forwarding_guids(&self) -> Vec<String> {
-        self.by_identity
+        let held = self.by_identity.iter().filter(|(_, h)| h.restore);
+        self.owed
             .iter()
-            .filter(|(id, h)| h.restore && id.starts_with("guid:"))
-            .map(|(id, _)| id.trim_start_matches("guid:").to_string())
+            .chain(held.map(|(id, _)| id))
+            .filter_map(|id| id.strip_prefix("guid:"))
+            .map(String::from)
             .collect()
     }
 }
@@ -224,6 +271,23 @@ pub struct HostLedger {
     /// taken back out, one per overlay adapter.
     #[serde(default)]
     pub pf: Vec<PfRecord>,
+    /// #5050 — on Windows, the run of the daemon that wrote this
+    /// ([`this_run`]). Two starts of one router write the same adapters and the
+    /// same instances, and a stop's PowerShell can still be at work when the
+    /// second one does.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub run: String,
+}
+
+/// #5050 — this run of the daemon, in digits and a dash. A pid alone comes
+/// round again.
+pub(crate) fn this_run() -> &'static str {
+    static RUN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    RUN.get_or_init(|| {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let nanos = since.map_or(0, |d| d.as_nanos());
+        format!("{}-{nanos}", std::process::id())
+    })
 }
 
 impl HostLedger {
@@ -245,6 +309,44 @@ impl HostLedger {
     pub(crate) fn remove_pin(&mut self, ip: std::net::IpAddr) {
         self.pins.retain(|p| p.ip != ip);
     }
+
+    /// #5050 — what a purge undoes of this ledger. A Windows router's half is
+    /// not in it where the stop's own revert did not undo that: the revert may
+    /// still be at work, and it has tried what a purge would try.
+    fn due(mut self, router_undone: bool) -> Self {
+        if !router_undone {
+            self.nat.clear();
+            self.forwarding.clear();
+        }
+        self
+    }
+
+    /// #5050 — that purge has run. What it left alone stays recorded, for the
+    /// next start: forgotten, the next setup would find our forwarding on and
+    /// take it for the administrator's. So does what is `left` of a router: a step
+    /// that was not started, and an adapter that is not there.
+    fn purged(&mut self, router_undone: bool, left: RouterLeft) {
+        *self = if router_undone {
+            Self {
+                nat: left.nat,
+                forwarding: left.forwarding,
+                ..Self::default()
+            }
+        } else {
+            Self {
+                nat: std::mem::take(&mut self.nat),
+                forwarding: std::mem::take(&mut self.forwarding),
+                ..Self::default()
+            }
+        };
+    }
+}
+
+/// What a purge leaves of a Windows router: WinNAT instances by name, and the
+/// GUIDs of adapters that forward.
+struct RouterLeft {
+    nat: Vec<String>,
+    forwarding: Vec<String>,
 }
 
 /// This process's ledger, the one writer of the persisted one. Both halves go
@@ -255,6 +357,7 @@ static LEDGER: Mutex<HostLedger> = Mutex::new(HostLedger {
     pins: Vec::new(),
     nat: Vec::new(),
     pf: Vec::new(),
+    run: String::new(),
 });
 
 /// FR-97 P0b-2c — a WinNAT instance name a router of ours creates:
@@ -287,6 +390,30 @@ pub(crate) fn record_nat(names: &[String]) {
 #[cfg(windows)]
 pub(crate) fn forget_nat(names: &[String]) {
     with_ledger(|l| l.nat.retain(|n| !names.contains(n)));
+}
+
+/// #5050 — the stop has undone every router of this process, all but the
+/// adapters `absent` names. In one write: the worker can be ended at any point,
+/// and its child may have cleared the record before it.
+#[cfg(windows)]
+pub(crate) fn forget_routers(nat: &[String], absent: Vec<String>) {
+    with_ledger(|l| {
+        l.nat.retain(|n| !nat.contains(n));
+        l.forwarding = absent;
+    });
+}
+
+/// #5050 — the WinNAT instances this process's routers have not taken out yet.
+#[cfg(windows)]
+pub(crate) fn recorded_nat() -> Vec<String> {
+    LEDGER.lock().unwrap_or_else(|e| e.into_inner()).nat.clone()
+}
+
+/// The adapters whose forwarding is recorded.
+#[cfg(all(test, windows))]
+pub(crate) fn recorded_forwarding() -> Vec<String> {
+    let ledger = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+    ledger.forwarding.clone()
 }
 
 /// FR-97 P1b — a pf serve is in (or took another token): record it before
@@ -352,18 +479,25 @@ pub(crate) fn pin_record(ip: std::net::IpAddr) -> Option<PinRecord> {
 /// anything, and after every exit of the daemon (`roomlerd::purge_exit_routes`).
 /// Context-free and synchronous; a no-op when the ledger is empty. Each OS arm
 /// checks that a route still looks like our pin before it removes it.
+///
+/// #5050 — a stop's own revert of a Windows router comes first, within a bound,
+/// and clears what it undid. What it did not undo is left alone and recorded.
 pub fn purge() {
-    let on_disk = HostLedger::load();
+    let router_undone = super::nat::wait_for_stop_revert();
+    let on_disk = HostLedger::load().due(router_undone);
     if on_disk.is_empty() {
         return;
     }
-    super::nat::remove_nat_instances(&on_disk.nat);
-    super::nat::restore_forwarding_guids(&on_disk.forwarding);
+    let left = RouterLeft {
+        nat: super::nat::remove_nat_instances(&on_disk.nat),
+        forwarding: super::nat::restore_forwarding_guids(&on_disk.forwarding),
+    };
     super::pf::purge(&on_disk.pf);
     #[cfg(feature = "overlay-l3")]
     super::tun::purge_pins(&on_disk.pins);
-    *LEDGER.lock().unwrap_or_else(|e| e.into_inner()) = HostLedger::default();
-    HostLedger::default().store();
+    let mut ledger = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+    ledger.purged(router_undone, left);
+    ledger.store();
 }
 
 impl HostLedger {
@@ -378,13 +512,26 @@ impl HostLedger {
     /// that cannot write it (not root, a read-only system) keeps working, and
     /// only loses the crash-time undo.
     pub fn store(&self) {
+        // Never this machine's record from a test.
+        if cfg!(test) {
+            return;
+        }
         if self.is_empty() {
             store::remove();
             return;
         }
-        if let Ok(body) = serde_json::to_string(self) {
+        if let Some(body) = self.body() {
             store::write(&body);
         }
+    }
+
+    /// What [`Self::store`] writes: on Windows, by this run (#5050).
+    fn body(&self) -> Option<String> {
+        let mut l = self.clone();
+        if cfg!(windows) {
+            l.run = this_run().to_string();
+        }
+        serde_json::to_string(&l).ok()
     }
 }
 
@@ -409,7 +556,8 @@ pub(super) mod store {
         RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegGetValueW, RegSetValueExW,
     };
 
-    const SUBKEY: &str = r"SOFTWARE\Roomler\Overlay";
+    pub(crate) const SUBKEY: &str = r"SOFTWARE\Roomler\Overlay";
+    /// ⚠️ `nat::stop::undo_script` names it too.
     const VALUE: &str = "HostLedger";
     /// A ledger is a few GUIDs and pins; anything near this is not one.
     const MAX_BYTES: u32 = 256 * 1024;
@@ -667,6 +815,132 @@ mod tests {
         );
     }
 
+    /// #5050 — a stop ends every router at once: what we turned on goes back
+    /// off however many orgs hold it, and an administrator's setting stays.
+    #[test]
+    fn a_stop_releases_every_hold_and_leaves_what_was_on_before() {
+        let mut holds = ForwardingHolds::default();
+        holds.hold(&target(GUID_A, "Disabled"));
+        holds.hold(&target(GUID_A, "Enabled"));
+        holds.hold(&target(GUID_B, "Enabled"));
+        holds.hold(&parse_forwarding_report("FWD - 9 Disabled").pop().unwrap());
+        assert_eq!(
+            holds.release_all(),
+            [format!("guid:{GUID_A}"), "if:9".to_string()]
+        );
+        assert!(holds.forwarding_guids().is_empty());
+        assert!(holds.release_all().is_empty(), "and only once");
+    }
+
+    /// #5050 — a stop's revert that did not undo the router, or has not ended:
+    /// the purge behind it takes the rest, and the router's half stays recorded.
+    /// Everywhere else a purge undoes and forgets it all, as ever.
+    #[test]
+    fn a_purge_keeps_the_half_a_stop_did_not_undo() {
+        let all = HostLedger {
+            forwarding: vec![GUID_A.into()],
+            nat: vec!["roomler-overlay".into()],
+            pins: vec![PinRecord {
+                ip: "203.0.113.9".parse().unwrap(),
+                gateway: "192.0.2.1".into(),
+                interface: "12".into(),
+                onlink: false,
+            }],
+            pf: Vec::new(),
+            run: String::new(),
+        };
+        let router = HostLedger {
+            pins: Vec::new(),
+            ..all.clone()
+        };
+        let pins = HostLedger {
+            pins: all.pins.clone(),
+            ..HostLedger::default()
+        };
+
+        assert_eq!(all.clone().due(false), pins, "the pins alone are undone");
+        let mut after = all.clone();
+        after.purged(false, left(&[], &[]));
+        assert_eq!(after, router, "and the router's half waits for a start");
+
+        assert_eq!(all.clone().due(true), all);
+        let mut after = all.clone();
+        after.purged(true, left(&[], &[]));
+        assert!(after.is_empty());
+
+        // An adapter that was not there to switch off waits for a start too.
+        let mut after = all.clone();
+        after.purged(true, left(&[], &[GUID_A]));
+        let away = HostLedger {
+            forwarding: vec![GUID_A.into()],
+            ..HostLedger::default()
+        };
+        assert_eq!(after, away);
+
+        // And so does a router whose undoing was not started.
+        let mut after = all;
+        after.purged(true, left(&["roomler-overlay"], &[GUID_A]));
+        assert_eq!(after, router);
+    }
+
+    fn left(nat: &[&str], forwarding: &[&str]) -> RouterLeft {
+        let owned = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
+        RouterLeft {
+            nat: owned(nat),
+            forwarding: owned(forwarding),
+        }
+    }
+
+    /// #5050 — a start found no adapter for an entry. The entry stays while the
+    /// routers of this run come and go, and it ends with the adapter: at the
+    /// next stop that finds it there, or with a router that holds it.
+    #[test]
+    fn an_adapter_that_was_away_stays_recorded_until_it_is_switched_off() {
+        let id = |guid: &str| format!("guid:{guid}");
+        let mut holds = ForwardingHolds::default();
+        holds.owe(&[id(GUID_A)]);
+        assert_eq!(holds.forwarding_guids(), [GUID_A], "the ledger keeps it");
+        holds.hold(&target(GUID_B, "Disabled"));
+        assert_eq!(holds.forwarding_guids(), [GUID_A, GUID_B]);
+        assert!(holds.release(&id(GUID_B)));
+        assert_eq!(holds.forwarding_guids(), [GUID_A]);
+        assert_eq!(holds.release_all(), [id(GUID_A)], "the stop looks again");
+        assert!(holds.forwarding_guids().is_empty());
+
+        // It is back, forwarding, and a router leaves through it: that is our
+        // doing, not the administrator's, so the router's end switches it off.
+        holds.owe(&[id(GUID_A)]);
+        holds.hold(&target(GUID_A, "Enabled"));
+        assert_eq!(holds.forwarding_guids(), [GUID_A], "once");
+        assert!(holds.release(&id(GUID_A)));
+        assert!(holds.forwarding_guids().is_empty());
+
+        // Its end was not started, twice: one entry, until it is switched off.
+        holds.owe(&[id(GUID_A), "if:9".into()]);
+        holds.owe(&[id(GUID_A)]);
+        assert_eq!(
+            holds.forwarding_guids(),
+            [GUID_A],
+            "an index is not written"
+        );
+        holds.settle(&[id(GUID_A)]);
+        assert!(holds.forwarding_guids().is_empty());
+        assert_eq!(holds.release_all(), ["if:9"], "the stop has the index too");
+    }
+
+    /// An adapter that never comes back keeps its entry, so there is a bound:
+    /// some clients make an adapter with a new GUID for every connection.
+    #[test]
+    fn the_newest_entries_of_adapters_that_are_away_are_kept() {
+        let guid = |n: usize| format!("{{4D36E972-E325-11CE-BFC1-{n:012X}}}");
+        let mut holds = ForwardingHolds::default();
+        for n in 0..MOST_OWED + 3 {
+            holds.owe(&[format!("guid:{}", guid(n))]);
+        }
+        let kept: Vec<String> = (3..MOST_OWED + 3).map(guid).collect();
+        assert_eq!(holds.forwarding_guids(), kept);
+    }
+
     /// Only stable identities reach the disk, and only those we must restore.
     #[test]
     fn the_ledger_holds_only_guids_we_turned_on() {
@@ -728,6 +1002,7 @@ mod tests {
                 v4_was_off: true,
                 v6_was_off: false,
             }],
+            run: String::new(),
         };
         let back: HostLedger = serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
         assert_eq!(back, l);
@@ -770,6 +1045,30 @@ mod tests {
             written["pf"][0]["tokens"],
             serde_json::json!([13889181449326457865u64])
         );
+    }
+
+    /// #5050 — on Windows a stored record names the run that wrote it. Elsewhere
+    /// no child of a stop outlives it, and the file reads as it did.
+    #[test]
+    fn a_stored_record_names_its_run_on_windows() {
+        let l = HostLedger {
+            nat: vec!["roomler-overlay".into()],
+            ..HostLedger::default()
+        };
+        let body = l.body().unwrap();
+        if cfg!(windows) {
+            let read: HostLedger = serde_json::from_str(&body).unwrap();
+            assert_eq!(read.nat, l.nat);
+            assert_eq!(read.run, this_run());
+            assert!(this_run().starts_with(&format!("{}-", std::process::id())));
+        } else {
+            assert!(!body.contains("run"), "{body}");
+        }
+        let only_a_run = HostLedger {
+            run: this_run().into(),
+            ..HostLedger::default()
+        };
+        assert!(only_a_run.is_empty(), "a run alone records nothing");
     }
 
     /// FR-97 P0b-2c — only an instance named like ours is ever removed, and

@@ -101,6 +101,13 @@ concurrency:
   group: release-setup-${{ github.ref_type == 'tag' && github.run_id || github.ref }}
   cancel-in-progress: false
 
+# FR-6 wave 39: a tag run reuses its rehearsal's compile when both built the
+# same tree, as release-agent.yml does since wave 29. Each build job ends its
+# cargo step with seed-tree-stamp; seed-cache-restore does the reuse. Kill
+# switch: the repository variable SEED_REUSE_SAME_TREE=off (both lanes).
+env:
+  SEED_REUSE_SAME_TREE: ${{ vars.SEED_REUSE_SAME_TREE || 'on' }}
+
 jobs:
   # ---------------------------------------------------------------------------
   # 0. Validate version matches Cargo.toml
@@ -220,8 +227,8 @@ jobs:
         # a master rehearsal after every release.
         continue-on-error: true
         uses: ./.github/actions/seed-cache-restore
-        env:
-          GH_TOKEN: ${{ github.token }}
+        # FR-6 wave 41: a release adds 340-430 MB, so the 3000 default dropped this seed every 1-2 releases.
+        env: { GH_TOKEN: "${{ github.token }}", SEED_TARGET_MAX_MB: "4500" }
         with:
           shared-key: setup-linux
       - name: Install Tauri Linux system deps (apt seed)
@@ -243,6 +250,11 @@ jobs:
           packages: libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev patchelf
       - name: Build wizard (release)
         run: cargo build -p roomler-setup --release
+      - name: Stamp the seed with the tree this build compiled
+        uses: ./.github/actions/seed-tree-stamp
+        with:
+          embeds: target/release/roomler-setup
+          expect-version: ${{ needs.validate-version.outputs.version }}
       - name: Strip binary
         run: strip target/release/roomler-setup
       - name: Pack tarball
@@ -272,7 +284,7 @@ jobs:
       - name: Publish cargo seed (rehearsals only)
         # A tag run never publishes: it stays as fast as the seed lets it,
         # and the reseed rehearsal it dispatches publishes instead.
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         env:
@@ -280,7 +292,7 @@ jobs:
         with:
           shared-key: setup-linux
       - name: Publish apt seed (rehearsals only)
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/apt-seed-save
         env:
@@ -311,8 +323,8 @@ jobs:
         # FR-6 wave 26: see build-linux.
         continue-on-error: true
         uses: ./.github/actions/seed-cache-restore
-        env:
-          GH_TOKEN: ${{ github.token }}
+        # FR-6 wave 41: a release adds 340-430 MB, so the 3000 default dropped this seed every 1-2 releases.
+        env: { GH_TOKEN: "${{ github.token }}", SEED_TARGET_MAX_MB: "4500" }
         with:
           shared-key: setup-linux-arm64
       - name: Install Tauri Linux system deps (apt seed)
@@ -326,6 +338,11 @@ jobs:
           packages: libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev patchelf
       - name: Build wizard (release)
         run: cargo build -p roomler-setup --release
+      - name: Stamp the seed with the tree this build compiled
+        uses: ./.github/actions/seed-tree-stamp
+        with:
+          embeds: target/release/roomler-setup
+          expect-version: ${{ needs.validate-version.outputs.version }}
       - name: Strip binary
         run: strip target/release/roomler-setup
       - name: Smoke — the binary is aarch64 and links against this base
@@ -361,7 +378,7 @@ jobs:
             ${{ steps.tar.outputs.artifact }}.sha256
           retention-days: 30
       - name: Publish cargo seed (rehearsals only)
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         env:
@@ -369,7 +386,7 @@ jobs:
         with:
           shared-key: setup-linux-arm64
       - name: Publish apt seed (rehearsals only)
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/apt-seed-save
         env:
@@ -412,6 +429,13 @@ jobs:
         run: >-
           cargo build -p roomler-setup --release
           --target x86_64-apple-darwin --target aarch64-apple-darwin
+      - name: Stamp the seed with the tree this build compiled
+        uses: ./.github/actions/seed-tree-stamp
+        with:
+          embeds: |
+            target/x86_64-apple-darwin/release/roomler-setup
+            target/aarch64-apple-darwin/release/roomler-setup
+          expect-version: ${{ needs.validate-version.outputs.version }}
       - name: Lipo into universal
         run: |
           mkdir -p target/release-universal
@@ -521,7 +545,7 @@ jobs:
             ${{ steps.tar.outputs.artifact }}.sha256
           retention-days: 30
       - name: Publish cargo seed (rehearsals only)
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         env:
@@ -556,8 +580,8 @@ jobs:
         # FR-6 wave 26: see build-linux.
         continue-on-error: true
         uses: ./.github/actions/seed-cache-restore
-        env:
-          GH_TOKEN: ${{ github.token }}
+        # FR-6 wave 41: a release adds 340-430 MB, so the 3000 default dropped this seed every 1-2 releases.
+        env: { GH_TOKEN: "${{ github.token }}", SEED_TARGET_MAX_MB: "4500" }
         with:
           shared-key: setup-windows
       - name: Build wizard (release)
@@ -572,6 +596,11 @@ jobs:
         env:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build -p roomler-setup --release
+      - name: Stamp the seed with the tree this build compiled
+        uses: ./.github/actions/seed-tree-stamp
+        with:
+          embeds: target/release/roomler-setup.exe
+          expect-version: ${{ needs.validate-version.outputs.version }}
       # Sign BEFORE zipping and staging, so both the EXE the operator
       # downloads and the one they extract are the signed one. This is the
       # artifact rc.28 BLOCKER-10 was about: a downloader that fetches MSIs and
@@ -653,7 +682,7 @@ jobs:
       - name: Publish cargo seed (rehearsals only)
         # After the signing step, and it builds nothing: it packs `target`
         # as it is (the signed EXE included), never relinks.
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         env:
@@ -904,12 +933,21 @@ jobs:
   # ---------------------------------------------------------------------------
   # 7. Re-seed the cargo caches from master (FR-6 wave 26, #773)
   # ---------------------------------------------------------------------------
-  # A tag run never publishes its seeds (the build jobs' `ref_type != 'tag'`),
+  # A tag run never publishes its seeds (the build jobs' `if:`),
   # so after every published release this dispatches an artifacts-only
   # rehearsal on master that does, as release-agent.yml's `reseed` job does
   # for the agent: the next release restores today's dependencies instead of
   # building them. signing_mode=off: a seed needs no signature, and an
   # unsigned rehearsal publishes nothing (publish_release=false).
+  #
+  # FR-6 wave 40: no dispatch when this release's own rehearsal has already
+  # published every wizard seed. It built the very commit this tag names, so
+  # the seeds hold today's dependencies; the wizard goes out before the
+  # agent's bump merges, so a master rehearsal here would rebuild the PREVIOUS
+  # version for ~20 min and overwrite them. The cutter's agent tag waited for
+  # that run, 17-33 min on each of 0.4.245 to 0.4.252. Any doubt (no green
+  # rehearsal at this commit, a seed older than it, a call that fails)
+  # dispatches, as before.
   reseed:
     name: Re-seed the wizard's cargo caches (post-release)
     if: needs.validate-version.outputs.is_release == 'true'
@@ -926,8 +964,23 @@ jobs:
       - name: Dispatch the seed rehearsal
         env:
           GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.validate-version.outputs.commit }}
         run: |
           set -euo pipefail
+          # A run on a tag saves no seed, so a rehearsal is a green dispatch at
+          # this commit on any other ref.
+          reh=$(gh run list --workflow release-setup.yml --commit "$COMMIT" \
+                  --event workflow_dispatch --status success --limit 20 --json createdAt,headBranch \
+                  --jq '[.[] | select(.headBranch | startswith("setup-v") | not) | .createdAt] | max // empty') || reh=""
+          if [ -n "$reh" ]; then
+            fresh=$(gh release view seed-cache --json assets --jq "
+                      [.assets[] | select(.name | test(\"^seed-setup-.*-target[.]tar[.]zst\$\")) | .updatedAt > \"$reh\"]
+                      | length >= 4 and all") || fresh=""
+            if [ "$fresh" = "true" ]; then
+              echo "::notice title=No reseed needed::this commit's rehearsal of $reh published every wizard seed; none is older"
+              exit 0
+            fi
+          fi
           # The rehearsal validates its version against master's Cargo.toml,
           # which may have moved on since this tag: read it there.
           version=$(awk '

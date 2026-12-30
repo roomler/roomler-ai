@@ -1126,7 +1126,7 @@ mod tests {
     /// it after any change to the workflow's version derivation:
     ///
     /// ```text
-    /// gh release download agent-v0.3.0-rc.458 --repo gjovanov/roomler-ai \
+    /// gh release download agent-v0.3.0-rc.458 --repo roomler/roomler-ai \
     ///   --pattern '*perMachine*.msi' --dir /tmp
     /// ROOMLER_TEST_MSI=/tmp/roomler-agent-0.3.0-rc.458-perMachine-x86_64-pc-windows-msvc.msi \
     /// ROOMLER_TEST_MSI_TAG=agent-v0.3.0-rc.458 \

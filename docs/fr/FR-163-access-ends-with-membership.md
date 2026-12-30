@@ -1,8 +1,20 @@
 # FR-163: A person's access ends with their membership or their right, on every pod
 
-**Issue:** [#4835](https://github.com/gjovanov/roomler-ai/issues/4835) · **Status:** claimed 2026-12-03. P1 is merged
+**CLOSED 2026-12-30, field-verified** (#4835) on the server image `hosted-20261229-d55e1c9` and agent 0.4.267 for Linux,
+read on a GitHub runner and not on production (D1). A removed member, a taken role, an edited role and an edited allow-list
+end the person's remote-control and SSH sessions and exec calls within 3 s, on one pod and on two. A forward follows its
+tunnel policy: it closes as fast when its person is removed or loses the role the policy names, within about a minute when
+the policy itself is edited (D5), and not at an edit of the role's rights. How it works today:
+[`security-baseline.md`](../security-baseline.md), [`fleet-rpc.md`](../fleet-rpc.md), [`roomler-ssh.md`](../roomler-ssh.md),
+[`tunnels.md`](../tunnels.md) and [`remote-control.md`](../remote-control.md).
+
+**Anchors:** master `73d01a88bf` (closed 2026-12-30): this spec is the record of the work, and its line anchors read at that
+commit, except where a section names another.
+
+**Issue:** [#4835](https://github.com/gjovanov/roomler-ai/issues/4835) · **Status before the close:** claimed 2026-12-03. P1 is merged
 (#4839). P2 is three PRs in order (D9): PR-1, exec, is merged (#4855); PR-2, SSH, is merged (#4868); PR-3,
-forwards, is merged (#4881).
+forwards, is merged (#4881). The device's end ships in agent-v0.4.246 and every later release. The field read ran on
+2026-12-30, with agent 0.4.267 (the field log).
 
 ## Goal
 
@@ -67,12 +79,12 @@ The rule this FR guarantees, and the paths it covers:
   that fails refuses the claim (`crates/modules/network/src/tunnel_resume.rs:2006`).
 - **Overlay rules.** A `UserId` selector matches a node through its owner only while that owner is a member of the
   compile's org, and `RoleId` selectors see only the roles held there (`counted`,
-  `crates/modules/network/src/overlay.rs:3734`; the selector, `crates/tunnel-core/src/policy.rs:395`). The
+  `crates/modules/network/src/overlay.rs:3912`; the selector, `crates/tunnel-core/src/policy.rs:395`). The
   membership comes from the read each compile already makes per node for its roles (`member_roles`,
-  `overlay.rs:2792`, through `TenantDao::member_live_role_ids_in`, `crates/services/src/dao/tenant.rs:920`, which
+  `overlay.rs:2903`, through `TenantDao::member_live_role_ids_in`, `crates/services/src/dao/tenant.rs:920`, which
   answers `None` for a non-member), so the rule adds no read. Both source builders apply it. The strict one,
-  `try_overlay_source_of` (`overlay.rs:2727`), answers a read that fails with its error, and a relay grant that asks
-  it is refused. The netmap's, `overlay_source_of` (`:2817`), logs a read that fails and matches that node by
+  `try_overlay_source_of` (`overlay.rs:2838`), answers a read that fails with its error, and a relay grant that asks
+  it is refused. The netmap's, `overlay_source_of` (`:2928`), logs a read that fails and matches that node by
   `AllNodes` and `NodeId` rules alone in that compile. A removal re-fans the org's overlay
   (`crates/modules/network/src/membership.rs:107`), and `org_roles_changed` recompiles it.
 - **Tunnel clients.** A tunnel client acts for its owner, so it is admitted only while its row admits its token and
@@ -120,7 +132,7 @@ flowchart LR
   `crates/modules/fleet/src/access.rs:184`; the answer, `wire_recheck`, `crates/modules/remote/src/access.rs:190`).
   A pod asked answers at once and queues its pass the same way, one per org, person and cause, and that pass decides
   its own sessions alone. The org's devices are read by id alone, with a projection
-  (`AgentDao::live_ids_for_tenant`, `crates/services/src/dao/agent.rs:474`). A pod that does not answer is logged
+  (`AgentDao::live_ids_for_tenant`, `crates/services/src/dao/agent.rs:486`). A pod that does not answer is logged
   with `alert = rc_access_unreached`.
 - **The re-check.** Every `rc.access_recheck_secs` (D2: 60 s) each pod decides every session its hub holds again,
   from the database (`spawn_recheck`, `access.rs:224`), so a session ends even when the message about a change never
@@ -132,7 +144,7 @@ flowchart LR
   end written fenced at the number the hub holds.
 - **The triggers.** `org_roles_changed` fires at every write of who holds which role, at a change of a role's
   permissions (`crates/api/src/routes/role.rs:229`), and at a change of a device's owner or allow-list
-  (`crates/modules/fleet/src/agent.rs:2129`, `:2179`): right after that write is tried, whatever the edit answers
+  (`crates/modules/fleet/src/agent.rs:2157`, `:2207`): right after that write is tried, whatever the edit answers
   after it, a later field's refusal or the write's own error included. A removal also re-fans the org's overlay
   (`crates/modules/network/src/membership.rs:107`).
 - **The lines.** Every refusal and every end writes one INFO line, `rc access refused` or `rc access ended`, with
@@ -204,8 +216,8 @@ flowchart LR
 
 | What | Where the server finds it | How it ends | On the device |
 |---|---|---|---|
-| An exec call in flight | its waiter, on the pod that holds the device's socket (`ExecWaiter`, `crates/modules/fleet/src/hub.rs:4040`), which gains the org and the person | the waiter is answered at once with `no_permission` or `caller_not_allowed`, existing reasons, so every pod reads the audit row; `rc:rpc.cancel` (`hub.rs:3519`) ends the process; a command routed to the SYSTEM service has its pending row withdrawn | `rc:rpc.cancel` (`agents/roomlerd/src/signaling.rs:7367`) ends the request at any point before its result: a question that waits on the person at the device is withdrawn, and nothing runs after it |
-| An SSH session | the granted `ssh_audit` rows (`crates/modules/network/src/routes/agent_ssh.rs:354`) of the devices on this pod that advertise `ssh-revoke`, whose session can be live (`window_floor`, `in_window`, `crates/modules/network/src/access.rs:99`, `:108`) and that were written before the pass began (`granted_on`, `crates/services/src/dao/ssh_audit.rs:199`), read by `granted_pairs` and `granted_rows` (`:100`, `:153`) through the `{agent_id, at}` and `{tenant_id, user_id, at}` indexes (`crates/modules/network/src/lib.rs:952-953`) | `rc:ssh.revoke {grant_ids}` to the device (`tell_ssh_revoke`, `crates/modules/fleet/src/hub/access.rs:220`): a grant the worker holds once per connection (D8), and one the SYSTEM service claimed at every pass that refuses it, so it is ended within one re-check period (`rc.access_recheck_secs`) of that pass while the device stays connected and its SYSTEM service answers it; a grant the SYSTEM service has not claimed has no granted row and no pass names it: the first pass after its claim tells it, and every pass after that while it is refused | each session a named grant authenticated ends, and a named grant not yet redeemed is dropped and refused if it arrives again (#3558's rule for a copy); a worker passes the ids it holds nothing of to its SYSTEM service (FR-105) (`revoke_grants`, `agents/roomlerd/src/ssh.rs:4141`) |
+| An exec call in flight | its waiter, on the pod that holds the device's socket (`ExecWaiter`, `crates/modules/fleet/src/hub.rs:4040`), which gains the org and the person | the waiter is answered at once with `no_permission` or `caller_not_allowed`, existing reasons, so every pod reads the audit row; `rc:rpc.cancel` (`hub.rs:3519`) ends the process; a command routed to the SYSTEM service has its pending row withdrawn | `rc:rpc.cancel` (`agents/roomlerd/src/signaling.rs:7586`) ends the request at any point before its result: a question that waits on the person at the device is withdrawn, and nothing runs after it |
+| An SSH session | the granted `ssh_audit` rows (`crates/modules/network/src/routes/agent_ssh.rs:354`) of the devices on this pod that advertise `ssh-revoke`, whose session can be live (`window_floor`, `in_window`, `crates/modules/network/src/access.rs:99`, `:108`) and that were written before the pass began (`granted_on`, `crates/services/src/dao/ssh_audit.rs:199`), read by `granted_pairs` and `granted_rows` (`:100`, `:153`) through the `{agent_id, at}` and `{tenant_id, user_id, at}` indexes (`crates/modules/network/src/lib.rs:961-962`) | `rc:ssh.revoke {grant_ids}` to the device (`tell_ssh_revoke`, `crates/modules/fleet/src/hub/access.rs:220`): a grant the worker holds once per connection (D8), and one the SYSTEM service claimed at every pass that refuses it, so it is ended within one re-check period (`rc.access_recheck_secs`) of that pass while the device stays connected and its SYSTEM service answers it; a grant the SYSTEM service has not claimed has no granted row and no pass names it: the first pass after its claim tells it, and every pass after that while it is refused | each session a named grant authenticated ends, and a named grant not yet redeemed is dropped and refused if it arrives again (#3558's rule for a copy); a worker passes the ids it holds nothing of to its SYSTEM service (FR-105) (`revoke_grants`, `agents/roomlerd/src/ssh.rs:4418`) |
 | An open forward | a flow table on each pod (`Flows`, `crates/modules/network/src/flows.rs:175`): a flow is recorded once the gate allows it and its relay to the exit is sent (`record_flow`, `crates/modules/network/src/tunnel.rs:1869`, called at `:1814`), and dropped at its close, its reject or its session's end; each re-check drops the flows of a session the pod holds no part of (`recheck_here`, `flows.rs:1036`); at most 4096 flows a session and 262,144 a pod, past which a flow is admitted and not recorded | `rc:tunnel.tcp.end` or `rc:tunnel.udp.end {session_id, flow_id}` to the exit, and to a device that opened the flow, once per connection (`tell_flow_end`, `crates/modules/fleet/src/hub/access.rs:296`), through the hub of whichever pod holds the device's socket (D11) | the flow's own end beside its session's cancel (`FlowEnd`, `FlowCancel::with_end`, `crates/tunnel-core/src/forward.rs:597`, `:570`), held in the process's live flows (`crates/tunnel-core/src/live_flows.rs`), on every transport; the exit's close carries `server_terminated` |
 
 - **The re-check.** Fleet decides the exec calls its hub holds; network decides the grants of the devices whose
@@ -215,10 +227,10 @@ flowchart LR
   person's membership, permissions and roles, the device's row and the grants, goes to the primary, whatever the
   connection string prefers (`get_member_permissions_on_the_primary`, `member_live_role_ids_on_the_primary`,
   `crates/services/src/dao/tenant.rs:808`, `:879`; `find_live_in_tenant_on_the_primary`,
-  `crates/services/src/dao/agent.rs:550`; `granted_pairs`, `granted_rows`).
+  `crates/services/src/dao/agent.rs:562`; `granted_pairs`, `granted_rows`).
 - **The triggers.** P1's; an edit of a device's exec allow-list (`set_policy`,
-  `crates/modules/fleet/src/agent_exec.rs:980`), which queues fleet's own pass over the org's exec calls when its
-  allowed users or roles change, and only while `rc.device_access_ends` is on (`:1054`); and an edit of its SSH
+  `crates/modules/fleet/src/agent_exec.rs:1075`), which queues fleet's own pass over the org's exec calls when its
+  allowed users or roles change, and only while `rc.device_access_ends` is on (`:1149`); and an edit of its SSH
   allow-list (`set_policy`, `crates/modules/network/src/routes/agent_ssh.rs:935`), which queues network's own pass
   over the org's SSH grants when its allowed users or roles change (`:1033`), and only while
   `rc.device_access_ends` is on (`ssh_roles_changed`, `crates/modules/network/src/access.rs:422`).
@@ -226,7 +238,7 @@ flowchart LR
   `rc:tunnel.flows`, D6), each sent only to a connection whose `AgentCaps.rpc` holds its verb, `ssh-revoke` or
   `tunnel-flow-end`, matched by equality (`RpcCap`, `crates/remote_control/src/models.rs:1020`). A device that
   does not know a tag fails to parse it, drops that one frame and keeps its connection
-  (`agents/roomlerd/src/signaling.rs:4216-4229`). The composition baseline is re-recorded for these tags alone, in a
+  (`agents/roomlerd/src/signaling.rs:4250-4263`). The composition baseline is re-recorded for these tags alone, in a
   commit of its own.
 - **The lines.** Every end writes one INFO line in P1's form, `rc access ended` with `user`, `agent` and `cause`,
   naming what ended: `exec_request`, `ssh_grant`, or `flow` with `proto` and `dst`.
@@ -236,7 +248,7 @@ flowchart LR
   person reads as well as its own environment, off in either being off. A cancel that withdraws a command still
   waiting on the device's person has no switch.
 - **The deadline.** A granted session's deadline runs from the moment it authenticates (`auth_succeeded`,
-  `agents/roomlerd/src/ssh.rs:1971`).
+  `agents/roomlerd/src/ssh.rs:2238`).
 - **The host bound.** The forward gate refuses a destination host longer than 255 bytes, for TCP and UDP and from
   every origin, and a pass applies the same rule (`MAX_HOST_BYTES`, `crates/tunnel-core/src/policy.rs:207`, in
   `check_forward_request`, `:272`): no name a resolver can resolve is that long, so each flow the gate
@@ -273,39 +285,72 @@ its merge.
 
 ## Acceptance criteria
 
-- [ ] P1 integration tests:
-  - [ ] A removed member's live remote-control session ends within 10 s, with the viewer and the device on one pod,
-    and on two pods.
-  - [ ] The same holds for a member whose role loses the control right, for a role's mask edit, and for an edit of
-    the device's allow-list or owner.
-  - [ ] An owner who is not a member of the device's org is refused a new session, as any non-member is.
-  - [ ] The org's overlay access rules are refreshed at the removal.
-  - [ ] The consent, tunnel and overlay gates admit an owner only while a member.
-  - [ ] A tunnel client is admitted only while its owner is a member of its org, on every path that asks.
-  - [ ] Every existing remote-control, exec, SSH and tunnel cell stays green.
-- [ ] P1: when a pod misses the change message, the session still ends within the re-check period. A test drops the
-  message to show this.
-- [ ] P1 field, after a promote: the reads D1 names.
-- [ ] P2: SSH sessions and exec calls end at the change, and the forwards it leaves uncovered close. Integration tests
+The integration cells are in `crates/tests/src/`: M is `access_ends_with_membership_tests`, E is
+`access_ends_on_devices_tests` (exec), S is `access_ends_ssh_tests`, F is `access_ends_forwards_tests`. All 39 cells of
+these four files passed on master `2471ec66fb`
+([run 52563761114](https://github.com/roomler/roomler-ai/actions/runs/52563761114)).
+
+- [x] P1 integration tests:
+  - [x] A removed member's live remote-control session ends within 10 s, with the viewer and the device on one pod,
+    and on two pods. *M `a_removed_members_live_session_ends_at_once`,
+    `a_removal_through_another_pod_ends_the_session_where_it_is_held`.*
+  - [x] The same holds for a member whose role loses the control right, for a role's mask edit, and for an edit of
+    the device's allow-list or owner. *M `a_change_of_rights_ends_the_session_it_does_not_admit`,
+    `a_change_of_rights_through_another_pod_reaches_the_pod_that_holds_the_session`.*
+  - [x] An owner who is not a member of the device's org is refused a new session, as any non-member is. *M
+    `an_owner_who_is_not_a_member_is_refused_as_a_non_member_is`.*
+  - [x] The org's overlay access rules are refreshed at the removal. *M
+    `an_overlay_rule_naming_a_person_matches_their_device_while_they_are_a_member`.*
+  - [x] The consent, tunnel and overlay gates admit an owner only while a member. *M
+    `consent_that_asks_the_owner_asks_them_only_while_they_are_a_member`,
+    `a_consent_link_counts_only_while_its_recipient_is_a_member`, `nothing_goes_to_an_owner_who_is_not_a_member`,
+    `a_grant_naming_a_person_forwards_for_their_device_while_they_are_a_member`, and the overlay cell above.*
+  - [x] A tunnel client is admitted only while its owner is a member of its org, on every path that asks. *M
+    `a_tunnel_client_is_admitted_only_while_its_owner_is_a_member`.*
+  - [x] Every existing remote-control, exec, SSH and tunnel cell stays green. *The whole run above.*
+- [x] P1: when a pod misses the change message, the session still ends within the re-check period. A test drops the
+  message to show this. *M `a_pod_that_drops_the_message_ends_the_session_at_its_recheck`.*
+- [x] P1 field, after a promote: the reads D1 names. *The field log, 2026-12-30.*
+- [x] P2: SSH sessions and exec calls end at the change, and the forwards it leaves uncovered close. Integration tests
   show it (an in-process agent for exec and a forward; a device socket for SSH, with the device's end in the agent's
-  unit cells), the change ships in an agent release, and a field read shows it there.
-  - [ ] A removed member's exec call in flight is answered within 10 s and its process ends; the same for a role
-    taken, a mask edit and an edit of the device's exec allow-list.
-  - [ ] Within 10 s of the same changes, or of an edit of the device's SSH allow-list, the device is told to end the
-    person's SSH grants and no one else's, and ends the sessions they authenticated.
-  - [ ] A forward that no policy covers any longer closes at its exit within 10 s; one still covered by a grant to
-    the device, to all users or to a role its owner holds stays open.
-  - [ ] A pod that misses the change message ends each of them at its re-check.
-  - [ ] A device that does not advertise a verb is sent nothing new and keeps working.
-- [ ] P2 docs: `docs/fleet-rpc.md`, `docs/roomler-ssh.md`, `docs/tunnels.md`, `docs/security-baseline.md`,
+  unit cells), the change ships in an agent release, and a field read shows it there. *Below, and the field log.*
+  - [x] A removed member's exec call in flight is answered within 10 s and its process ends; the same for a role
+    taken, a mask edit and an edit of the device's exec allow-list. *E `a_removed_members_command_ends_at_once`,
+    `a_taken_role_ends_the_command`, `a_role_edited_without_the_right_ends_the_command`,
+    `an_allow_list_that_leaves_the_caller_out_ends_the_command`.*
+  - [x] Within 10 s of the same changes, or of an edit of the device's SSH allow-list, the device is told to end the
+    person's SSH grants and no one else's, and ends the sessions they authenticated. *S
+    `a_removed_members_grant_ends`, `a_taken_role_ends_the_grant`, `a_role_edited_without_the_right_ends_the_grant`,
+    `an_ssh_allow_list_that_leaves_the_person_out_ends_the_grant`. The device's end: `ssh::tests::access_ends_tests`
+    in `agents/roomlerd/src/ssh.rs`, first
+    `a_revoke_ends_the_session_its_grant_admitted_and_no_other`; its cells passed at `d55e1c96a9`
+    ([run 52598844074](https://github.com/roomler/roomler-ai/actions/runs/52598844074)).*
+  - [x] A forward that no policy covers any longer closes at its exit within 10 s; one still covered by a grant to
+    the device, to all users or to a role its owner holds stays open. *F
+    `a_removal_ends_the_flows_the_holders_grant_admitted_and_no_other`,
+    `a_role_taken_ends_the_flow_the_role_admitted`,
+    `a_removal_closes_the_connection_the_holders_grant_admitted_and_no_other`; the grants that keep a flow open, in the
+    unit cells `a_flow_lives_while_the_gate_admits_it` (a device, a role) and `a_gone_or_refused_row_ends_its_flows`
+    (all users), `crates/modules/network/src/flows/tests.rs`. The 10 s hold for a removal and for a role taken. An edit
+    of the tunnel policy itself starts no pass (D5): its flows close at the next re-check, read at 16.6 to 34.1 s in
+    the field log.*
+  - [x] A pod that misses the change message ends each of them at its re-check. *E
+    `a_pod_that_drops_the_message_ends_the_call_at_its_recheck`, S `…_ends_the_grant_at_its_recheck`, F
+    `…_ends_the_flow_at_its_recheck`.*
+  - [x] A device that does not advertise a verb is sent nothing new and keeps working. *S
+    `a_device_without_the_verb_is_sent_nothing_and_its_next_grant_acks`, F
+    `an_exit_without_the_word_is_sent_nothing`.*
+- [x] P2 docs: `docs/fleet-rpc.md`, `docs/roomler-ssh.md`, `docs/tunnels.md`, `docs/security-baseline.md`,
   `docs/permissions.md` and `docs/remote-control.md` state what ends, with `file:line` anchors.
-- [ ] Docs: `docs/security-baseline.md`, `docs/permissions.md` and `docs/remote-control.md` state the rule, with
+- [x] Docs: `docs/security-baseline.md`, `docs/permissions.md` and `docs/remote-control.md` state the rule, with
   `file:line` anchors.
 
 ## Open decisions
 
-- **D1, where the field read runs.** Open (the coordinator's). Recommended: a throwaway org on production with a
-  second identity, on the operator's word; its rows are removed after the read.
+- **D1, where the field read runs.** Decided (the coordinator, 2026-12-30): not on production, and with no production
+  account. It runs on a GitHub runner, with the published server image as two pods over one MongoDB and one Redis, and
+  with the published agent. The image is the one promoted to production on the same day. Ruled out: a throwaway org on
+  production, which needs a second identity there.
 - **D2, the re-check period.** Decided: 60 s.
 - **D3, what a removed person owns.** Decided: their devices stay in the org, their rows unchanged, and ownership
   counts only while the owner is a member, at every gate: remote-control sessions, overlay rules that name a person,
@@ -327,7 +372,7 @@ its merge.
   flow limit, and a flow it names that does not belong to that session's originator and exit is dropped. A server
   that does not know the tag skips the frame. Built in PR-3: the exit answers a claim it settles, and a repeated
   answer, with the flows it carries as that session's exit (`report_tunnel_flows`,
-  `agents/roomlerd/src/signaling.rs:8288`), and the server reads a report only from the exit of a session kept live
+  `agents/roomlerd/src/signaling.rs:8507`), and the server reads a report only from the exit of a session kept live
   on its pod and records it under the kept session's own origin, owner and org, at most 4096 flows (`take_report`,
   `crates/modules/network/src/flows.rs:1113`).
 - **D7, what the person's decision reads.** Decided: the person only: their membership of the device's org, the
@@ -381,3 +426,25 @@ FR-158 (the tunnel claim), FR-162 (a socket budget per identity).
 
 | Date | Version | Read | Result |
 |---|---|---|---|
+| 2026-12-30 11:09Z | server `hosted-20261229-d55e1c9`, agent 0.4.267 for Linux | [Run 52737453685](https://github.com/roomler/roomler-ai/actions/runs/52737453685), not on production (D1). A member and a second person each held four live connections to one device: a remote-control session in Chromium, an SSH session with a running command, an exec call in flight and a TCP forward with a live flow. Then one change, timed from its HTTP answer. | 🟢 GREEN: 29 rows, none void (the table below). The second person kept all four in every row. A new attempt of whatever had ended was refused each time; after a mask edit a new forward is admitted, as the live one goes on. |
+| 2026-12-30 11:02Z | the same | [Run 52736367881](https://github.com/roomler/roomler-ai/actions/runs/52736367881), the same rows before the lab raised its request limit | 23 rows read, all as in the later run. Two rows void, the browser's Connect button stayed disabled; two not run, the server answered the lab's one address with 429. |
+
+**The rows of run 52737453685**, in seconds from the change's HTTP answer, the slowest of the row's runs. "Two pods" means
+the persons' browsers and the change on one pod, the devices on the other: exec, SSH and forwards open only on the pod
+that holds the device's socket. In the row that is cut off from Redis, all connections are on one pod and the change is
+made on the other.
+
+| Change | Pods | Runs | Remote control ended | SSH: client told / process gone | Exec: answered / process gone | Forward closed at the exit |
+|---|---|---|---|---|---|---|
+| the member is removed | 1 | 3 | 0.0 | 0.8 / 0.8 | 0.0 / 0.1 | 0.8 |
+| the member is removed | 2 | 3 | 0.8 | 1.5 / 1.6 | 0.8 / 0.8 | 1.5 |
+| the role is taken | 1 | 3 | 0.8 | 0.8 / 0.8 | 0.8 / 0.8 | 0.8 |
+| the role is taken | 2 | 3 | 1.6 | 1.5 / 1.6 | 1.5 / 1.6 | 1.5 |
+| the role's mask is edited | 1 | 3 | 0.8 | 0.8 / 0.8 | 0.8 / 0.8 | goes on: the grant names the role, which is still held |
+| the role's mask is edited | 2 | 3 | 1.6 | 1.6 / 1.6 | 1.5 / 1.6 | goes on, as above |
+| each verb's own list, then the tunnel policy | 1 | 3 | 0.8 | 0.8 / 0.8 | 0.8 / 0.8 | 34.1, at the re-check (D5) |
+| each verb's own list, then the tunnel policy | 2 | 3 | 1.6 | 2.5 / 1.6 | 1.5 / 1.6 | 25.0, at the re-check (D5) |
+| removed on the other pod, this one cut off from Redis | 1 + 1 | 3 | 38.3 | 38.3 / 38.3 | 38.2 / 38.3 | 38.3 |
+| removed, `rc.access_ends` and `rc.device_access_ends` off | 1 | 2 | goes on, 90 s | goes on, 90 s | goes on, 90 s | goes on, 90 s |
+
+Not read here: a device on Windows or macOS, an interactive shell, a UDP forward, the grace of R3 (D11).

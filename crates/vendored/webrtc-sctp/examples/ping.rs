@@ -66,6 +66,7 @@ async fn main() -> Result<(), Error> {
         net_conn: conn,
         max_receive_buffer_size: 0,
         max_message_size: 0,
+        max_packet_size: 0,
         name: "client".to_owned(),
     };
     let a = Association::client(config).await?;

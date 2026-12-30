@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 //! `GET /api/user/unread-summary` — the caller's unread state across every
-//! org they belong to, in one call.
+//! org they belong to, in one call. And `GET …/room/unread-counts`, the
+//! caller's unread count of each of their rooms in ONE org (#5269).
 //!
-//! FR-69 P3 — moved from the api crate's `routes/user.rs` unchanged: it
-//! counts messages and rooms, which are chat's.
+//! FR-69 P3 — the summary moved from the api crate's `routes/user.rs`
+//! unchanged: it counts messages and rooms, which are chat's.
 
-use axum::{Json, extract::State};
+use std::collections::BTreeMap;
+
+use axum::{
+    Json,
+    extract::{Path, State},
+};
 use bson::oid::ObjectId;
 use roomler_core::{ApiError, extractors::auth::AuthUser};
 use serde::Serialize;
@@ -73,4 +79,42 @@ pub async fn unread_summary(
     }
 
     Ok(Json(serde_json::json!({ "tenants": out })))
+}
+
+/// GET /api/tenant/{tenant_id}/room/unread-counts: the caller's unread count
+/// of each room of this org they are a member of, as `{counts: {room_id: n}}`.
+/// A room with nothing unread is not in the answer, and neither is a room the
+/// caller has not joined, public or not.
+///
+/// #5269: the room list used to ask `…/message/unread-count` once a room, and
+/// an org with many rooms ran into the limit for one address.
+///
+/// An org the caller is not a member of is a 404, the bytes of one that does
+/// not exist.
+pub async fn unread_counts(
+    State(state): State<ChatState>,
+    auth: AuthUser,
+    Path(tenant_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let tid = ObjectId::parse_str(&tenant_id)
+        .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
+
+    if !state.tenants.is_member(tid, auth.user_id).await? {
+        return Err(ApiError::NotFound("Resource not found".to_string()));
+    }
+
+    let rooms = state.rooms.find_user_rooms(tid, auth.user_id).await?;
+    let room_ids: Vec<ObjectId> = rooms.iter().filter_map(|r| r.id).collect();
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    if !room_ids.is_empty() {
+        for (room_id, count) in state
+            .messages
+            .unread_counts_by_room(&room_ids, auth.user_id)
+            .await?
+        {
+            counts.insert(room_id.to_hex(), count);
+        }
+    }
+
+    Ok(Json(serde_json::json!({ "counts": counts })))
 }

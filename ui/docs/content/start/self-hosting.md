@@ -21,7 +21,7 @@ file storage.
 ## Quickstart
 
 ```bash
-git clone https://github.com/gjovanov/roomler-ai.git
+git clone https://github.com/roomler/roomler-ai.git
 cd roomler-ai
 cp .env.selfhost.example .env.selfhost
 ```
@@ -59,7 +59,7 @@ stretches: an earlier run over a home connection took 88 seconds in all.
 Building instead takes roughly **six minutes** on a 16-core machine.
 :::
 
-Images are published at `ghcr.io/gjovanov/roomler-ai` for **linux/amd64 and
+Images are published at `ghcr.io/roomler/roomler-ai` for **linux/amd64 and
 linux/arm64** and are anonymously pullable; every other image in the file is
 published for both as well. The whole stack runs on both: an anonymous `pull`
 and `up -d` on a native arm64 machine and an x86 one, then a two-party call,
@@ -104,10 +104,10 @@ Two settings decide it:
 | Setting | What it must be |
 |---|---|
 | The **announced IP** | The address browsers should send media to. `127.0.0.1` works only for calls made on the host itself. |
-| The **RTC port range** | 32 ports are mapped by default — enough to try it. A real deployment widens it. |
+| The **last media port** | Each participant takes 2 ports from 40000 up. The default, `40031`, holds 16 participants at once, in all calls together. |
 
-To widen the range, change `40000-40031` in the `roomler` service's `ports:` and
-`ROOMLER__MEDIASOUP__RTC_MAX_PORT` together. Don't give the `roomler` service
+For more people, set `ROOMLER_MEDIA_MAX_PORT` in `.env.selfhost`, open the same range in
+your firewall over UDP and TCP, and run `up -d` again. `40127` holds 64 participants. Don't give the `roomler` service
 `network_mode: host` with this compose file: the service names stop resolving
 there, so the server can't reach its database and the web port answers 502.
 
@@ -138,5 +138,5 @@ back those up, not the container.
 
 The server is **AGPL-3.0**; the daemon that runs on your machines (`roomlerd`) is **MPL-2.0**.
 Running it for yourself, your family or your company is exactly what the licence
-is for. See [`LICENSING.md`](https://github.com/gjovanov/roomler-ai/blob/master/LICENSING.md)
+is for. See [`LICENSING.md`](https://github.com/roomler/roomler-ai/blob/master/LICENSING.md)
 for the split and what it means if you intend to offer it as a service.

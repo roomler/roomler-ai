@@ -165,6 +165,16 @@ Four layers, each defending against a different way to cut yourself off:
   subscription is unavailable or dies. Kill-switch:
   `ROOMLERD_OVERLAY_ROUTE_EVENTS=0` reverts to the 2 s tick-only guard.
 
+**The adapter is read before the first split-default goes in** (#5255,
+`OverlayRuntime::run`): the task that reads it and the one that sends its packets
+start ahead of the start's first `reconcile_exit_routing`. Behind the routes that
+call makes the DNS change, which runs programs of the OS, on a busy Windows PC for
+minutes. Beside a purge or a DNS change of the start before it is not started, and
+the loop makes it as soon as that has ended (#3291): until then the routes are in and
+`roomler status` says that DNS is not steered. Through 0.4.260 the
+adapter was read only after it, so with MagicDNS off and an exit reached directly
+a start left the PC without internet for that long.
+
 Teardown is symmetric: a clean exit reverts everything; an unclean exit
 self-heals because the OS default route is *never deleted* (the `/1`s just
 shadow it) and Linux `dev`-scoped routes auto-cull when the TUN disappears. See
@@ -185,18 +195,18 @@ while `roomler status` said `v6 on`. Now the exit states it (`exit_serves_v6`,
 [below](#the-offer-follows-the-setup-3562)), and the client keeps v6
 fail-closed and says why: `active, v6 fail-closed: the exit serves IPv4 only, …`.
 The WG carrier is v4-only (webrtc-rs TURN is v4-only), so v6 rides *inside* the
-tunnel; MTU is 1280 (v6 minimum, safe).
+tunnel; MTU is 1280 (the v6 minimum; a full packet is up to 1,382 B on the wire, #2819).
 
 ## The offer follows the setup (#3562)
 
 FR-97 P0b decides the offer from a probe that runs before the first join
 (`nat::gate_offer`): a host that cannot forward or NAT offers nothing. The
 setup itself runs later, after the first netmap (`nat::enable`,
-`crates/tunnel-core/src/overlay/nat.rs:95`), and until #3562 nothing read what
+`crates/tunnel-core/src/overlay/nat.rs:130`), and until #3562 nothing read what
 it did. A setup that failed left the exit offering `/0` with nothing behind it,
 and every client that took it lost its internet. The setup now reports a
-`SetupOutcome` (`nat.rs:302`): IPv4 either came up or names the first step
-that left it dead (`SetupStep`, `nat.rs:244`), and IPv6 is served or not. The
+`SetupOutcome` (`nat.rs:395`): IPv4 either came up or names the first step
+that left it dead (`SetupStep`, `nat.rs:337`), and IPv6 is served or not. The
 offer follows it.
 
 ```mermaid
@@ -222,8 +232,8 @@ the offer, as it always did, with a WARN.
 
 | Platform | Withdraws (`SetupStep`) | Keeps the offer | Where |
 |---|---|---|---|
-| Linux | `net.ipv4.ip_forward` reads 0 after `sysctl -w` (`Forwarding`); the MASQUERADE rule fails (`Nat`); a FORWARD rule fails and the chain's policy drops (`ForwardChain`) | a FORWARD rule fails under an ACCEPT policy (forwarded traffic passes anyway), or under a policy that cannot be read: never withdraw on a guess. `ip_forward` that cannot be read is no failure either | `linux_v4_outcome` `nat.rs:611` |
-| Windows | the overlay adapter, a default route's egress adapter, or every route's egress adapter does not forward (`Forwarding`); `New-NetNat` refused a block that no other active WinNAT instance's prefix contains (`Nat`) | one subnet route's egress refuses forwarding (a VPN miniport): that route stays degraded; a refused block that another active instance's prefix contains is translated by that instance | `windows_forwarding_dead` `nat.rs:520`, `winnat_uncovered` `nat.rs:565` |
+| Linux | `net.ipv4.ip_forward` reads 0 after `sysctl -w` (`Forwarding`); the MASQUERADE rule fails (`Nat`); a FORWARD rule fails and the chain's policy drops (`ForwardChain`) | a FORWARD rule fails under an ACCEPT policy (forwarded traffic passes anyway), or under a policy that cannot be read: never withdraw on a guess. `ip_forward` that cannot be read is no failure either | `linux_v4_outcome` `nat.rs:777` |
+| Windows | the overlay adapter, a default route's egress adapter, or every route's egress adapter does not forward (`Forwarding`); `New-NetNat` refused a block that no other active WinNAT instance's prefix contains (`Nat`) | one subnet route's egress refuses forwarding (a VPN miniport): that route stays degraded; a refused block that another active instance's prefix contains is translated by that instance | `windows_forwarding_dead` `nat.rs:686`, `winnat_uncovered` `nat.rs:731` |
 | macOS | `net.inet.ip.forwarding` cannot be set (`Forwarding`); our pf anchor does not load (`Nat`); `pfctl -E` returns no token (`PfEnable`) | the IPv6 forwarding sysctl fails: IPv6 is not served, IPv4 is | `serve` `pf.rs:606` |
 
 The reason names the step and, where a command failed, that command's own
@@ -234,32 +244,33 @@ shows on the admin row and in `roomler status`, where the probe's reason does.
 
 | Rule | Where | Why |
 |---|---|---|
-| The failed setup is reverted first, off the select loop, and its retry starts only once the revert has finished | `runtime.rs:2970` (the retry arm), `pending_revert` | WinNAT skips an identical prefix and pf reuses the anchor's name: a retry over a half-reverted setup would stack rules that one revert cannot undo |
-| A retry waits 30 s · 2ⁿ, at most 30 min, minus up to 20 % jitter, and runs only while the offer is withdrawn | `nat_retry_delay` `nat.rs:369` | A host that keeps failing costs one setup per half hour, and a fleet does not retry in step |
-| A re-join goes out only when the routes, the failing step or the IPv6 statement change; a new reason text alone never sends one | `OfferTracker::on_setup` `nat.rs:450` | A command's stderr can differ from run to run, and every join rehydrates the node's row |
-| Every re-join is followed by what the server's rehydrate wipes: srflx (the keepalive task's own advert, else the startup snapshot), the relayed endpoint union, and a fresh netcheck | `rejoin_plan` `runtime.rs:4684`, shared with the control-WS Reattach (which sends no netcheck) | A join is an update on the server, and its rehydrate clears srflx, the NAT type, the dialer bit, the relayed endpoints and the measured capability vector |
+| The failed setup is reverted first, off the select loop, and its retry starts only once the revert has finished | `runtime.rs:3106` (the retry arm), `pending_revert` | WinNAT skips an identical prefix and pf reuses the anchor's name: a retry over a half-reverted setup would stack rules that one revert cannot undo |
+| A retry waits 30 s · 2ⁿ, at most 30 min, minus up to 20 % jitter, and runs only while the offer is withdrawn | `nat_retry_delay` `nat.rs:462` | A host that keeps failing costs one setup per half hour, and a fleet does not retry in step |
+| (Windows) A probe whose program another program has open was not asked. Nothing is offered then, and the reason says that the device checks again. The first join does not wait for it: the probe is asked again right after the first netmap, and then ever less often until it answers. Its yes runs the setup, and the re-join carries the routes; its no withholds them, as at the start | `Unproven::NotAsked`, `try_again`, `OfferTracker::on_retry` in `nat.rs`, `start::Again` | A question that was not put says nothing about the host |
+| A re-join goes out only when the routes, the failing step or the IPv6 statement change; a new reason text alone never sends one | `OfferTracker::on_setup` `nat.rs:616` | A command's stderr can differ from run to run, and every join rehydrates the node's row |
+| Every re-join is followed by what the server's rehydrate wipes: srflx (the keepalive task's own advert, else the startup snapshot), the relayed endpoint union, and a fresh netcheck | `rejoin_plan` `runtime.rs:4875`, shared with the control-WS Reattach (which sends no netcheck) | A join is an update on the server, and its rehydrate clears srflx, the NAT type, the dialer bit, the relayed endpoints and the measured capability vector |
 | `ROOMLERD_ROUTE_OFFER_UNPROBED=1` keeps the offer whatever the setup did: no withdrawal, no retry, the partial setup kept | `OfferTracker::new` | The probe's own kill switch now covers the setup too |
 
 ### The exit states whether it serves IPv6
 
 | The node | `exit_serves_v6` in its join | Where |
 |---|---|---|
-| Offers no default route, or its IPv4 setup failed | absent | `offer_after_setup` `nat.rs:330` |
+| Offers no default route, or its IPv4 setup failed | absent | `offer_after_setup` `nat.rs:423` |
 | An exit, before its setup has run (its first join) | `false` | `OfferTracker::new` |
-| A Linux exit | `true` only when the ip6tables rules went in, `net.ipv6.conf.all.forwarding` reads 1, and a usable `::/0` sits on a device other than the overlay that holds a global address (ip6tables applies its rules on a v4-only host too) | `linux_v6_outcome` `nat.rs:674`, `has_v6_uplink` `nat.rs:643` |
-| A Windows exit | `false`: WinNAT has no IPv6 API | `WINNAT_SERVES_V6` `nat.rs:489` |
+| A Linux exit | `true` only when the ip6tables rules went in, `net.ipv6.conf.all.forwarding` reads 1, and a usable `::/0` sits on a device other than the overlay that holds a global address (ip6tables applies its rules on a v4-only host too) | `linux_v6_outcome` `nat.rs:840`, `has_v6_uplink` `nat.rs:809` |
+| A Windows exit | `false`: WinNAT has no IPv6 API | `WINNAT_SERVES_V6` `nat.rs:655` |
 | A macOS exit | `true` only when an unscoped v6 default exists, the IPv6 forwarding sysctl took, the loaded anchor carries an `inet6` translation, and IPv4 came up | `served_v6` `pf.rs:167` |
 | Any node with `ROOMLERD_EXIT_V6_STATEMENT=0` | absent | |
 
-The field rides `rc:overlay.join` (`crates/remote_control/src/signaling.rs:1757`),
-is stored on the node's row as sent (`crates/remote_control/src/models.rs:7873`;
+The field rides `rc:overlay.join` (`crates/remote_control/src/signaling.rs:1762`),
+is stored on the node's row as sent (`crates/remote_control/src/models.rs:8034`;
 the rehydrate `$unset`s it for a join that states nothing,
-`crates/services/src/dao/overlay_node.rs:388`), and reaches every client in its
-netmap peer (`crates/remote_control/src/signaling.rs:4260`, `to_netmap_peer`
-`crates/modules/network/src/overlay.rs:3292`). Absent stays absent on every
+`crates/services/src/dao/overlay_node.rs:394`), and reaches every client in its
+netmap peer (`crates/remote_control/src/signaling.rs:4286`, `to_netmap_peer`
+`crates/modules/network/src/overlay.rs:3473`). Absent stays absent on every
 hop: never `null`, never read as `false`.
 
-A client decides with `v6_egress` (`crates/tunnel-core/src/overlay/runtime/route_guard.rs:448`):
+A client decides with `v6_egress` (`crates/tunnel-core/src/overlay/runtime/route_guard.rs:454`):
 
 | The exit says | The client pinned its v6 exemptions | IPv6 through the exit | `roomler status` |
 |---|---|---|---|
@@ -301,10 +312,14 @@ The mechanism reuses what's already there — **zero new wire or model fields**:
   captured by the split-default → resolved from the exit.
 - **MagicDNS off**: point `"."` directly at the configured upstream — again
   captured by the split-default.
-- **Linux**: `resolvectl domain roomler0 ~.` (plus the magic domain when set).
+- **Linux**: `resolvectl dns roomler0 <that address>`, then `resolvectl domain
+  roomler0 ~.` (plus the magic domain when set).
   Per `systemd-resolved(8)`, an explicit `~.` routing domain is the
   best-matching route and wins over a `DefaultRoute=yes` physical link — so we
-  do **not** need to demote the physical link.
+  do **not** need to demote the physical link. A write replaces what the link
+  had, and the MagicDNS zone is on the same link: both steers go through
+  `set_link` (`crates/tunnel-core/src/overlay/dns.rs`), which writes the whole,
+  so neither takes the other out, whichever comes last.
 - **Windows**: a `.`-root NRPT rule tagged `roomler-exit-dns` (idempotent
   pre-add clear; the tag scopes purges so we never clobber foreign NRPT rules).
 - **macOS** (FR-97 P1c): a dictionary in the SCDynamicStore,
@@ -314,12 +329,15 @@ The mechanism reuses what's already there — **zero new wire or model fields**:
   names. Every key is a **temporary** value of one session the daemon holds
   for its whole life, so configd removes them when the process ends, however
   it ends: nothing for a boot purge to find. `ROOMLERD_MACOS_DNS_STEER=0`
-  turns it off.
+  turns it off. With MagicDNS on, both keys carry `ServerPort 953` (#5308):
+  port 53 is macOS' own, for its virtual machines. `/etc/resolv.conf` then
+  names our address without a port, and the utun hands port 53 to the resolver
+  ([why](magicdns.md#macos-port-53-is-the-virtual-machines-5308)).
 
 ```mermaid
 flowchart LR
     D["roomlerd: one SCDynamicStore session<br/>(a thread owns it; keys added TEMPORARY)"]
-    D --> Z["State:/Network/Service/roomler-dns-utunN/DNS<br/>Supplemental [magic domain] → self_v4<br/>NoSearch = 1"]
+    D --> Z["State:/Network/Service/roomler-dns-utunN/DNS<br/>Supplemental [magic domain] → self_v4, ServerPort 953<br/>NoSearch = 1"]
     D --> X["State:/Network/Service/roomler-exit-dns/DNS<br/>Supplemental [&quot;&quot;] → target"]
     Z --> C["configd → scutil --dns"]
     X --> C
@@ -335,7 +353,7 @@ flowchart LR
 | a service with `OverridePrimary` (the other VPN-client shape) | no effect on the resolver, and none on the default route either |
 
 Steering is gated on the local resolver having **actually bound** its socket —
-we never point `"."` at a dead `:53` (which would black-hole all DNS). Status
+we never point `"."` at a dead resolver (which would black-hole all DNS). Status
 shows in `roomler status` (`… DNS steered` / `DNS NOT steered`).
 
 ## Crash-safety
@@ -343,7 +361,7 @@ shows in `roomler status` (`… DNS steered` / `DNS NOT steered`).
 `process::exit` bypasses Rust's `Drop`, so the paths that hard-exit (watchdog
 stall, a fatal goodbye, a duplicate-instance loser, `roomlerd self-update` run
 by hand) never run RAII teardown. An auto-update is not one of them: it shuts
-the daemon down gracefully (`agents/roomlerd/src/updater.rs:3503`). Three sync,
+the daemon down gracefully (`agents/roomlerd/src/updater.rs:3559`). Three sync,
 context-free purges — `overlay::tun::purge_split_default()`,
 `overlay::tun::purge_stale_peer_routes()` and `overlay::dns::purge_exit_dns()`
 — are folded, with the host ledger's ([below](#exit-client-pins-fr-97-p0e)),
@@ -353,28 +371,31 @@ into `roomlerd::purge_exit_routes()` and called:
   reinstalls anything, regardless of `overlay_enabled`), through
   `roomlerd::purge_exit_routes_at_start()`, which waits for the DNS purge for
   10 s at most: [below](#a-start-waits-for-the-dns-purge-10-s-at-most-3291),
-- immediately **before every `process::exit`** on the hard-exit paths, where the
-  two watchdog exits wait for the DNS purge 5 s at most and hand the rest to
-  their replacement: [below](#a-stall-exit-hands-a-slow-dns-purge-to-its-replacement-3440),
-  and
+- immediately **before every `process::exit`** on the hard-exit paths, and
 - (FR-97 P0e) **after every exit of the daemon**, clean ones included, once the
-  runtime is dropped (`purge_after_daemon`, `agents/roomlerd/src/app.rs:2333`):
+  runtime is dropped (`purge_after_daemon`, `agents/roomlerd/src/app.rs:2665`):
   see [exit-client pins](#exit-client-pins-fr-97-p0e) below.
+
+An exit a replacement follows (the two watchdog exits, and since #5223 an update's,
+a rollback's and a requested restart's) waits for the DNS purge 5 s at most and hands
+the rest over: [below](#a-stall-exit-hands-a-slow-dns-purge-to-its-replacement-3440).
+On Windows the DNS purge starts its `powershell` only where a rule of ours is
+stored: [below](#the-dns-purge-looks-before-it-starts-a-powershell-5223).
 
 The stale-route purge drops the peer and subnet routes it finds on the overlay's
 TUN, and the end of a generation that logs it tells the two cases apart:
 
 | Line | Logged by | Means |
 |---|---|---|
-| `overlay: boot reconcile — dropped stale routes left by a previous generation …` | a start (`agents/roomlerd/src/lib.rs:468`) | the process before it never purged them: it crashed, was killed or lost power, or its purge failed |
-| `overlay: exit purge — dropped the overlay's routes from its TUN …` | an exit (`agents/roomlerd/src/lib.rs:425`) | routine: an exit drops the routes it leaves, so none black-holes while no daemon runs |
+| `overlay: boot reconcile — dropped stale routes left by a previous generation …` | a start (`agents/roomlerd/src/lib.rs:547`) | the process before it never purged them: it crashed, was killed or lost power, or its purge failed |
+| `overlay: exit purge — dropped the overlay's routes from its TUN …` | an exit (`agents/roomlerd/src/lib.rs:501`) | routine: an exit drops the routes it leaves, so none black-holes while no daemon runs |
 
 Older agents log the boot line at both ends, so on them an update's own exit
 reads like a stale-route find.
 
 On Linux it finds prefix routes only. It lists `ip route show dev <tun>` and
 keeps the first fields that carry a length
-(`crates/tunnel-core/src/overlay/tun.rs:7839`), and iproute2 prints a host route
+(`crates/tunnel-core/src/overlay/tun.rs:8016`), and iproute2 prints a host route
 without its `/32`. The per-peer routes need no purge there, because the TUN is
 not persistent (`persist off`): the kernel removes it, and every route on it,
 when its last descriptor closes. So a Linux exit logs the exit line only when
@@ -388,9 +409,48 @@ NIC until the next clean run. On Linux the `dev`-scoped routes auto-cull, but th
 boot-reconciler covers kill-9/reboot there too. The NRPT DNS rule likewise
 persists across reboot, so `purge_exit_dns()` removes the tagged rule.
 
+### The DNS purge looks before it starts a `powershell` (#5223)
+
+Every start and every exit on Windows ran one to remove a rule that nearly always was
+not there. Read on two PCs in use, 0.4.258 on its way to 0.4.259:
+
+| Step | Took |
+|---|---|
+| a start's purge, before the device goes online | 2.1 s |
+| an exit's purge | 2.0 and 2.6 s |
+| one more `powershell` for each MagicDNS zone, as the runtime was let go | ended 4.1 to 4.7 s after the clean stop. The runtime's budget is 3 s, so the exit waited all of it, said "a blocking task was left behind", and went on with that program still at work and nobody waiting for it |
+
+```mermaid
+flowchart TD
+    P["a start's or an exit's DNS purge"] --> R{"a DNS change of ours still running?"}
+    R -->|yes| U["not sure"]
+    R -->|no| L{"both stores in the registry read whole:<br/>any rule with a comment of ours?"}
+    L -->|"something does not read"| U
+    L -->|none| N["nothing is started"]
+    L -->|"the zones' alone"| Z["one powershell, nobody waits for it:<br/>it is on record for the next start"]
+    L -->|"the exit node's catch-all"| C["one powershell, waited for:<br/>10 s by a start, 5 s by an exit with a replacement,<br/>to its end by every other exit"]
+    U --> C
+```
+
+| Rule | Where | Why |
+|---|---|---|
+| Ours is a rule with one of two comments: `roomler-exit-dns`, the catch-all, and `roomler-magic-dns`, a zone's | `crates/tunnel-core/src/overlay/dns/ours.rs` (`judge`, `purge_script`) | Another program's rule can be for the same namespace, and stays. A zone's rule written before #5223 has no comment: its own daemon removes it, or the zone's next setup, both by its namespace as before |
+| Two stores are read: `HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig`, where the cmdlets write, and the Group Policy's | `dns_probe.rs` (`whole_stores`) | Both are Microsoft's own description of the table ([MS-GPNRPT](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gpnrpt/9f511a7b-8314-49f4-b795-f49e21e20275)). It does not name the comment, so `dns/hosted_rules.rs` reads rules the cmdlets really wrote, on GitHub's own runners alone |
+| Any doubt runs the `powershell`, as before | `ours::Left::Unsure` | A store or a rule that does not open, a comment that is not text, a list that ended early, a change of ours still on its way |
+| Once a stop has begun no DNS change starts, and a zone's end runs nothing | `dns::note_stopping`, called by `roomlerd::note_stopping` | The exit's one `powershell` removes the zones' rules with the catch-all, and it is the one the exit waits for or hands over |
+| A purge that is waited for to its end is on the next start's record too | `dns.rs` (`run_exit_dns_purge`) | The service host ends a worker 8 s after a stop, and the `powershell` lives on: late, it would delete the rule the next start sets |
+| So is the program of every other DNS change, for as long as it runs (#5236) | `dns.rs` (`run_change`) | A stop can come while it runs, and then it is the same late `powershell`. The next start itself does not wait. Its own DNS changes do, until that program has ended or is 2 min old (`CHANGE_WAIT`, `Entry::bound`): the names alone, for the overlay comes up beside it. The 2 min are a choice, how long this start's names may go unresolved for such a program, and no measured ceiling: on a guest under full load a purge took 45 s ([#3440](#a-stall-exit-hands-a-slow-dns-purge-to-its-replacement-3440)) and 158.68 s ([#3291](#a-start-waits-for-the-dns-purge-10-s-at-most-3291)), and both ended with the load. They count from the program's own start, so one that never ends costs them once and not at every start |
+| Once such a program has ended, the start looks at the stored rules again, and purges what it finds, before its first DNS change (#5236) | `dns.rs` (`adopt_handed_over_purges`, `handoff::see_out`) | The program may have added a rule after the start's own look. Were it the exit node's catch-all, every name of this PC would go to the resolver that the start before had set, until a new steer or purge. A stop in between does not call it off while the process lives; once that has ended, the program is still on the record of the start after. Where the 2 min came first there is no second look: its purge would take out the rules this start has set |
+| A stop that finds such a program at work starts one more purge, which waits for it (#5236) | `dns.rs` (`purge_behind_running_changes`), from `dns::note_stopping` | The exit's own look and purge can come before the rule that program adds, and after a plain stop, a removed device or an uninstall no start comes to look again: the exit node's catch-all would name an address that is gone, across reboots. The `powershell` waits by itself, by the program's pid and creation time, until it has ended or is 2 min old. So no exit takes longer, and it lives on where the host ends the worker. It is on the next start's record as every purge, and that start waits for it to its end: as long as for the program itself, and then the time a purge takes. If it cannot be recorded it is ended again. Where no such program runs nothing is started |
+
+An exit ends with one line that names its slow steps: `exit: every step has ended, over
+1 s: the runtime 3.0 s, the DNS rules 2.0 s` with the whole time in `elapsed_ms`, or `none
+over 1 s` (`runtime_exit::say`, `agents/roomlerd/src/runtime_exit.rs`). What the look found is a line of its own (`say_left` in `dns.rs`), except on a watchdog's exit, which waits on no log line.
+
 ### A start waits for the DNS purge 10 s at most (#3291)
 
-On Windows the boot purge of the exit-DNS rule is a `powershell` child, and its
+On Windows the boot purge of the exit-DNS rule is a `powershell` child (since #5223 only
+where [a rule of ours is stored](#the-dns-purge-looks-before-it-starts-a-powershell-5223)), and its
 NRPT cmdlets go through WMI. Both run at Normal priority. A host kept busy by
 higher-priority work held that child for as long as the load lasted, and nothing
 before it could bring the device online: no hello, no remote control, no exec.
@@ -407,7 +467,7 @@ purge finishes on a thread of its own.
 The last two rows say any Normal-priority child waits this way, so the bound
 alone does not get such a start to its probe. The next children on that path
 were the four `icacls` steps of the config save every start makes for its crash
-bookkeeping (`agents/roomlerd/src/app.rs:4620`). A save now reads the
+bookkeeping (`agents/roomlerd/src/app.rs:4951`). A save now reads the
 directory's owner and DACL in-process and runs the steps only when they would
 change something
 ([the hardening](operator-systemcontext-smoke.md#3-confirm-the-acl-is-locked-down)).
@@ -433,32 +493,35 @@ sequenceDiagram
     participant T as thread exit-dns-purge
     participant P as powershell
     participant O as an overlay DNS change
-    S->>G: run_within(10 s): one in flight
+    S->>G: tries_within(10 s): one in flight
     G->>T: spawn
     T->>P: remove the rules tagged roomler-exit-dns
     Note over S: waits 10 s at most
     S->>S: config save, capability probe, hello: online
-    O->>G: wait_idle(): a purge is in flight, so wait
+    O->>G: changes_wait(): a purge is in flight, so not started
+    Note over O: the overlay goes on without the steer
     P-->>T: exits, once the load lets it run
     T->>G: none in flight, notify
-    G-->>O: the steer goes on
+    G-->>O: changes_go_on(): the loop makes the steer now
 ```
 
 | Rule | Where | Why |
 |---|---|---|
-| The start waits for the DNS purge for `START_DNS_PURGE_WAIT`, 10 s | `agents/roomlerd/src/lib.rs:435`, `:451`, called at `agents/roomlerd/src/app.rs:4490` | Unloaded, the purge ends in under 2 s. Only a host that cannot run the child reaches the bound |
-| Past the bound the purge still runs to its end | `crates/tunnel-core/src/overlay/dns.rs:889` (`purge_exit_dns_within`), `:1272` (`run_within`) | A stale `.`-root rule outlives a crash and a reboot, and it must still go |
-| Every DNS change waits while a purge is in flight | `crates/tunnel-core/src/overlay/dns.rs:625` (`run_cmd`), `:1314` (`wait_idle`) | A purge that ended after a steer would delete the steer. The wait has no bound on purpose: the steer needs the order, and the change it holds is itself a child the same load would hold |
-| A purge counts in before its thread starts, and out however it ends | `crates/tunnel-core/src/overlay/dns.rs:1256` (`PurgeGate`) | No DNS change slips in between, and a purge that panics holds nothing |
-| With no thread to run it on, the purge runs inline and unbounded, as before | `crates/tunnel-core/src/overlay/dns.rs:1296` | The purge is load-bearing and the bound is not |
-| The purge's child has null stdio | `crates/tunnel-core/src/overlay/dns.rs:835` | A child that outlives its waiter must not hold pipes to it |
-| The route purges stay synchronous | `agents/roomlerd/src/lib.rs:451` | They are typed IP Helper calls, with no child to wait for |
+| The start waits for the DNS purge for `START_DNS_PURGE_WAIT`, 10 s | `agents/roomlerd/src/lib.rs:517`, `:534`, called at `agents/roomlerd/src/app.rs:4909` | Unloaded, the purge ends in under 2 s. Only a host that cannot run the child reaches the bound |
+| Past the bound the purge still runs to its end | `crates/tunnel-core/src/overlay/dns.rs:1419` (`purge_exit_dns_within`), `:2207` (`tries_within`) | A stale `.`-root rule outlives a crash and a reboot, and it must still go |
+| No DNS change begins while a purge is in flight, and nobody waits for it | `crates/tunnel-core/src/overlay/dns.rs:947` (`run_cmd`), `:2269` (`PurgeGate::busy`) | A purge that ended after a steer would delete the steer. The change is `Step::NotStarted` then, the overlay's bring-up and its loop go on, and the purge's end pulls the tick that makes it (`changes_go_on`). A stop ends that, on Windows (#5223): then no change starts any more. Putting it off has no bound on purpose: the steer needs the order, and it is itself a child the same load would hold. Only behind a DNS change of the start before is there one (#5236) |
+| A DNS change whose program was not started has not happened (Windows) | `start::Step`, `start::Again` | A zone's or an exit's steer is made by a later tick (`start::Again`). One whose program does not start at all (`Step::CannotStart`) reads as a failure in `roomler status`. An exit's steer that could not be taken out stays `dns_steered`, and a later reconcile takes it out; until then the status of a withheld exit says that DNS still goes to it (`ExitNodeStatus.dns_steer_stays`). What a runtime's end leaves of its own is taken out by a thread that counts as a purge in flight |
+| A purge counts in before its thread starts, and out however it ends | `crates/tunnel-core/src/overlay/dns.rs:2165` (`PurgeGate`) | No DNS change slips in between, and a purge that panics holds nothing |
+| With no thread to run it on, the purge runs inline and unbounded, with one try | `crates/tunnel-core/src/overlay/dns.rs:2239` | The purge is load-bearing and the bound is not |
+| The purge's child has null stdio | `crates/tunnel-core/src/overlay/dns.rs:1371` | A child that outlives its waiter must not hold pipes to it |
+| The route purges stay synchronous | `agents/roomlerd/src/lib.rs:534` | They are typed IP Helper calls, with no child to wait for |
 
 What the bound leaves as it was:
 
-- The hard-exit paths and `purge_after_daemon` still call `purge_exit_routes()`
+- The hard-exit paths and a plain stop still call `purge_exit_routes()`
   synchronously. A process on its way out has nothing to come online for. The
-  two watchdog exits are the exception since #3440: their replacement does
+  two watchdog exits are the exception since #3440, and since #5223 every exit
+  with a replacement: that one does
   ([below](#a-stall-exit-hands-a-slow-dns-purge-to-its-replacement-3440)).
 - `host_ledger::purge()` runs `Remove-NetNat` only after a crashed router left a
   NAT behind, and still waits for it.
@@ -513,22 +576,23 @@ sequenceDiagram
 
 | Rule | Where | Why |
 |---|---|---|
-| The two watchdog exits wait for the DNS purge for `EXIT_DNS_PURGE_WAIT`, 5 s | `agents/roomlerd/src/lib.rs:487`, `:521`, called at `agents/roomlerd/src/watchdog.rs:749`, `:842` | Unloaded, the purge ends in under 2 s, so an unloaded exit still finishes it |
-| A purge still running at the bound is recorded and left running, never killed | `crates/tunnel-core/src/overlay/dns.rs:923` (`purge_exit_dns_before_exit`), `:1074` (`hand_over`) | If nothing comes back on the host, it still removes the rule |
-| If the record cannot be written, the exit waits with no bound, as before | `crates/tunnel-core/src/overlay/dns.rs:923` | The bound is only safe with the handoff |
-| The record lives below `HKLM\SOFTWARE`, beside the host ledger, never in a file | `crates/tunnel-core/src/overlay/dns.rs:994`, `crates/tunnel-core/src/overlay/host_ledger.rs:405` | Any account may create a file under `%ProgramData%`, and a planted record would hold the SYSTEM daemon's DNS changes for a process of the planter's |
-| A start counts every live entry in flight before its own purge | `crates/tunnel-core/src/overlay/dns.rs:954` (`adopt_handed_over_purges`), called at `agents/roomlerd/src/lib.rs:454` | None of its DNS changes can come before the old purge ends, so the old purge cannot delete a steer the start makes |
-| An entry is live only if its pid runs and was created when the entry says | `crates/tunnel-core/src/overlay/dns.rs:1043` (`open_running`) | A pid is reused; an ended process stays openable while a handle to it is held |
-| The live entries stay in the record, the newest 16 | `crates/tunnel-core/src/overlay/dns.rs:954`, `:996` | A second stall before the first purge ends hands both over |
-| `ROOMLERD_EXIT_PURGE_WAIT_S=0` waits with no bound | `agents/roomlerd/src/lib.rs:492` | The kill switch |
+| The two watchdog exits wait for the DNS purge for `EXIT_DNS_PURGE_WAIT`, 5 s | `agents/roomlerd/src/lib.rs:570`, `:605`, called at `agents/roomlerd/src/watchdog.rs:761`, `:854` | Unloaded, the purge ends in under 2 s, so an unloaded exit still finishes it |
+| So does a daemon that leaves for an update, a rollback or a requested restart (#5223) | `purge_exit_routes_after_daemon`, `agents/roomlerd/src/lib.rs:622`, by `runtime_exit::leaves` | The package waits for that worker to be gone, and the next one for the service host. A requested restart purged twice, and waited for each slow step twice |
+| With the MagicDNS zones' rules alone to remove it does not wait (#5223) | `ours::Left::wait` | Only the overlay's names go to the resolver that is gone, and the next start sets those rules again, behind this purge |
+| A purge still running at the bound is recorded and left running, never killed | `crates/tunnel-core/src/overlay/dns.rs:1469` (`purge_exit_dns_before_exit`), `:1692` (`hand_over`) | If nothing comes back on the host, it still removes the rule |
+| On Windows a purge starts its program with the file kept open (`spawn_exit_dns_purge`), and a start's makes sure that it ran (`run_a_starts_purge`), its second look too, once an earlier start's DNS change has ended (`purge_what_a_change_left`) | `crates/tunnel-core/src/overlay/dns.rs` | Our program never waits for another program that has a file open (`crates/tunnel-core/src/start.rs`). Every start looks for our rules again |
+| If the record cannot be written, the exit waits with no bound, as before | `crates/tunnel-core/src/overlay/dns.rs:1469` | The bound is only safe with the handoff |
+| The record lives below `HKLM\SOFTWARE`, beside the host ledger, never in a file | `crates/tunnel-core/src/overlay/dns.rs:1561`, `crates/tunnel-core/src/overlay/host_ledger.rs:477` | Any account may create a file under `%ProgramData%`, and a planted record would hold the SYSTEM daemon's DNS changes for a process of the planter's |
+| A start counts every live entry in flight before its own purge | `crates/tunnel-core/src/overlay/dns.rs:1518` (`adopt_handed_over_purges`), called at `agents/roomlerd/src/lib.rs:537` | None of its DNS changes can come before the old purge ends, so the old purge cannot delete a steer the start makes |
+| An entry is live only if its pid runs and was created when the entry says | `crates/tunnel-core/src/overlay/dns.rs:1660` (`open_running`) | A pid is reused; an ended process stays openable while a handle to it is held |
+| The live entries stay in the record, the newest 16 | `crates/tunnel-core/src/overlay/dns.rs:1518`, `:1563` | A second stall before the first purge ends hands both over |
+| `ROOMLERD_EXIT_PURGE_WAIT_S=0` waits with no bound. A watchdog's exit then takes the purge without a bound too, and that one writes a log line | `agents/roomlerd/src/lib.rs:576` | The kill switch |
 
 What it leaves as it was:
 
 - The exits nothing replaces wait for the purge with no bound: a plain stop, a
   fatal goodbye and a duplicate-instance loser. Nothing waits on them, and a
-  purge they cut short would have no next start behind it. A requested restart
-  waits too, because `purge_after_daemon` runs the whole purge before it
-  (`agents/roomlerd/src/app.rs:1351`, `:1358`).
+  purge they cut short would have no next start behind it.
 - Linux waits as before. A daemon outside systemd (a container, a hand run)
   would leave `resolvectl revert` running beside its replacement's steer, and
   the link config dies with `roomler0` anyway. macOS has nothing to purge.
@@ -561,7 +625,9 @@ flowchart LR
 | GUIDs are validated strictly before going back into PowerShell | `host_ledger::is_guid` | The ledger is read back at boot |
 | `New-NetNat` failures carry WinNAT's own message to the log | `nat.rs` Windows `setup` | `-ErrorAction SilentlyContinue` used to hide why a NAT never appeared (an overlapping Docker/WSL prefix) |
 | (P0b-2c) Our adapter comes up **not** forwarding | `tun.rs` Windows `up()`, `winroute::forwarding_enabled_v4` | The boot purge cannot reach it: the adapter goes with the process, and Windows re-applies its forwarding setting when it is created again (field: Enabled after `taskkill /F`) |
+| (#5050) The setup script names an interface **before** it turns it on, and the daemon records it as it reads that line; a WinNAT instance is recorded before it is created. Between the two the script looks for its daemon, by pid and start time, and ends if that is gone | `nat.rs` `forwarding_script`, `turn_forwarding_on`, `create_nat` | What a daemon ended in the middle of a setup had turned on was in no ledger, and the next start read `Enabled` as the administrator's own setting. The script outlives the daemon, so it went on to the next interface with nobody to record it |
 | (P0b-2c) The ledger records our WinNAT instances; the revert forgets them and the purge removes them | `host_ledger::record_nat` / `forget_nat`, `nat::remove_nat_instances` | A crash left `roomler-overlay` behind (field, 0.4.134 and the P0b-2b candidate alike). Only names like ours are removed (`host_ledger::is_nat_name`), never Docker's or WSL's instance for the same prefix |
+| A revert or a purge whose program was not started keeps what it was to undo in the ledger, and one thread of the daemon tries it again (`start::Again`). A WinNAT instance that another router of this daemon relies on stays (`HELD_NAT`) | `nat::undo_what_is_owed`, `try_again_later`, `ForwardingHolds::owe` | What is ours is taken out by us. A setup waits for such a try and takes the rest over; a stop's own revert has it all |
 
 > ⚠️ Linux is deliberately unchanged: the revert there leaves `ip_forward` on.
 > That sysctl is host-global and routinely shared with Docker and Kubernetes,
@@ -573,7 +639,93 @@ flowchart LR
 > off by default (`Not found`). Field, a Windows 11 Enterprise eval VM: absent
 > with Hyper-V and Containers off, still absent with Containers on, present
 > once Hyper-V was enabled. A device without it withholds the exit and subnet
-> offer and says so (`roomler status`, and the admin row).
+> offer and says so (`roomler status`, and the admin row). A device that could not ask
+> yet, because another program had PowerShell open, says that instead and asks again
+> ([above](#retry-and-re-offer)).
+
+### A stop undoes a Windows router first (#5050)
+
+Up to 0.4.256 a stop could leave a router's WinNAT instance and the forwarding on
+until the next start's purge. Every step of the revert worked. It came last, and
+the service host's 8 s ended before it. Read on a laptop in two orgs, stopped for its
+update to 0.4.249:
+
+| Since the stop | What |
+|---|---|
+| 0.25 s | the clean stop is recorded, and the runtime is let go, for 3 s at most |
+| 3.26 s | the budget ends, "a blocking task was left behind": the runtime's own thread, still dropping the overlay's task |
+| 3.29 s | the exit's purge drops the overlay's routes. The ledger's purge, behind the exit-DNS purge, never writes its line: the host's 8 s end first |
+| 3.74 s | that thread's MagicDNS reverts end, one PowerShell an org. The router's guard is dropped after them |
+| 14.2 s and 16.8 s | the new version's purge removes the instance (2.6 s), then switches forwarding off (6.3 s) |
+
+The two reverts alone took longer than a stop has. So the stop starts them itself,
+as the first thing it does, in one PowerShell instead of two. It names the adapters
+by index: finding one by its GUID there takes `Get-NetAdapter -IncludeHidden`, two
+to three seconds on an idle desktop.
+
+```mermaid
+sequenceDiagram
+    participant H as service host
+    participant W as worker (run loop)
+    participant R as thread router-stop-revert
+    participant P as powershell
+    participant L as host ledger
+    H->>W: stop event, 8 s to leave
+    W->>R: note_stopping(): the gate closes, no setup step starts any more
+    par the revert
+        R->>R: wait for a setup step on its way
+        R->>P: forwarding off, WinNAT out, read both back (a second try if that fails)
+        P->>L: nothing of ours is left: clear this run's record
+        P-->>R: exit 0: both lists were read, and nothing of ours is in them
+        R->>L: forget what went, but for an adapter that was not there
+    and the rest of the stop
+        W->>W: clean stop, runtime let go (3 s at most), the exit's purges
+    end
+    W->>R: host_ledger::purge(): wait for the revert, 10 s at most
+    alt all of it undone
+        W->>L: purge what is still recorded (pins), and clear it
+    else something left, or the revert still at work
+        W->>L: purge the pins alone, and keep the router's half for the next start
+    end
+    W-->>H: gone
+    Note over P: the host ends the worker, never its children: a started PowerShell ends its work, and clears the record behind it
+```
+
+| How the daemon ends | What undoes the router | Bound |
+|---|---|---|
+| A service stop: `Stop-Service`, the MSI's stop for an upgrade, Windows shutting down | the stop's revert, from the moment the worker hears it | `WORKER_GRACEFUL_STOP_BUDGET`, 8 s (`agents/roomlerd/src/win_service/supervisor.rs:708`), then the worker is terminated. The revert runs beside the rest of the stop and adds no time to it |
+| The updater's own exit once it has started the MSI, `roomler restart` | the same | `STOP_REVERT_WAIT`, 10 s (`nat.rs`), once for all of an exit's purges. A setup step whose PowerShell never answers held the exit with no bound otherwise. It comes behind the runtime's 3 s and the exit-DNS purge, 5 s at most since #5223, so the exit ends well before the thread watchdog's 60 to 90 s. A service stop never gets that far: the host's 8 s end the worker first, and the 35 s an installer waits for STOPPED are built on those |
+| A fatal goodbye, a duplicate-instance loser, a watchdog exit | the exit's purge, from the ledger | none, as before |
+| A crash, a kill, a power loss, a stop that ran out of its 8 s | the next start's purge, from the ledger | the next start |
+
+| Rule | Where | Why |
+|---|---|---|
+| Every step a router takes on the host, setup or revert, enters the gate, and a stop closes it | `StopGate`, `crates/tunnel-core/src/overlay/nat/stop.rs:34` | An update's stop often finds a worker a few seconds old, in the middle of its setup. That step is waited for and undone, and the next is refused |
+| The ledger is cleared only once PowerShell has read both lists back whole; a read that fails is no answer | `stop::undo_script`, `stop::revert` | A provider that does not answer fails the change and the read alike. Read as "nothing left", it dropped the only record, and the next setup took our forwarding for the administrator's |
+| The PowerShell clears the record itself, right behind that read | `stop::undo_script`, `stop::Record` | It outlives a worker that is ended at the 8 s, and the clearing was the worker's. Field, 0.4.259 on a Windows 11 lab computer: in two of four stops the host ended up clean and the record did not, and the next start purged a router that was gone. It would also have switched off forwarding an administrator had turned on there since. A record with a pin in it, or with an adapter that is not there, still waits for the next start |
+| An adapter with no IPv4 interface is not there, and its entry stays until it is back, in the stop and in a start's purge | `stop::if_index_of`, `ForwardingHolds::keep_away` | One that is unplugged or switched off (a dock's or a USB network card, a VPN's adapter) still has an index, and nothing can be switched off on it. Windows keeps the setting for it, so it may forward again once it is back. Through 0.4.260 its entry was cleared as undone, and the next setup took our forwarding for the administrator's. An entry ends at the first start or stop that finds the adapter there, or with the router that next leaves through it. One whose adapter never comes back stays, the newest 16 of them, and costs a start one typed call each |
+| Each record names the run that wrote it, and the PowerShell ends at the first step that finds another run's, or finds its own gone where it stood as the PowerShell began | `HostLedger::run`, `host_ledger::this_run`, `stop::Record` | It can still be at work when the next start sets its router up, and that one records an adapter or an instance before it turns it on. The two records read the same but for the run: the same adapters, an instance of the same name. Before that, the start's purge undoes the old router and then takes its record out; nothing in the stopping daemon takes it out before the PowerShell has ended. A record that does not read holds nothing up |
+| What the stop did not undo, or had not yet at the bound, stays recorded, and the exit's purge leaves it alone | `HostLedger::due`, `HostLedger::purged` | That purge clears without reading back. The next start's purge undoes it |
+| Only what we turned on goes off, all orgs at once | `ForwardingHolds::release_all` | The process ends, and every org's router with it. While it runs, one org's end still leaves an interface another holds (the refcount above) |
+| A router's guard does nothing once a stop has begun | `nat.rs` `Drop` | A second PowerShell there would only hold the runtime's end up |
+| Windows only | `nat::note_stopping` | On Linux and macOS the reverts are `iptables`, `pfctl` and `sysctl` calls, which end inside the budget |
+
+An update cuts an exit's clients off no longer than before: the overlay itself ends
+0.25 s after the stop, so an earlier revert takes nothing a client still had, and the
+new version finds no router in the ledger, where its purge took 9 s before it went online.
+
+> ⚠️ A PowerShell of the stop's that outlives its daemon is not waited for by the next
+> start, as an exit-DNS purge is (#3440) and a DNS change (#5236). It gives way instead:
+> before each change, and before it clears the record, it looks whose record stands. What
+> is left is one step that had already begun when the start's purge took the old record out.
+
+Held by `router_stop_tests` (`agents/roomlerd/src/router_stop_tests.rs`), on
+GitHub's own Windows runner alone since it changes the host's network: a worker
+that serves a route is stopped and ends at the runtime's budget, or while the
+PowerShell is still at work. The host must then be as it was before, for the interfaces
+set to forward after a restart too, and the ledger must be empty. The
+scripts' own order and answers are held by the tests of `nat/stop.rs`, behind functions
+named like the network cmdlets, which change no host.
 
 ### Exit-client pins (FR-97 P0e)
 
@@ -604,7 +756,7 @@ flowchart LR
 | A pin is recorded the moment it is in, and forgotten when it is removed | `tun.rs` `add_host_exemption` / `del_host_exemption`, each OS arm | No exit, clean or not, can leave an unrecorded pin |
 | One record per address; a re-pin through a new uplink replaces it | `HostLedger::upsert_pin` | The purge must target the route that exists |
 | The purge removes a route only while it still matches the record | `tun::purge_pins` | Linux and Windows delete the exact (address, next hop, interface) route. macOS deletes only an unscoped static host route the table shows through the recorded next hop and interface, because `route delete` keys on the destination alone |
-| The post-exit purge runs only in a process that passed `run`'s gate (the machine's guard, then the single-instance lock) | `DAEMON_RAN`, set at the end of `start_gate` (`agents/roomlerd/src/app.rs:4158`) | On macOS a second `roomlerd run` returns through `main`; purging there would strip the **running** daemon's routes |
+| The post-exit purge runs only in a process that passed `run`'s gate (the machine's guard, then the single-instance lock) | `DAEMON_RAN`, set at the end of `start_gate` (`agents/roomlerd/src/app.rs:4489`) | On macOS a second `roomlerd run` returns through `main`; purging there would strip the **running** daemon's routes |
 | The Linux and macOS ledgers are believed only from a root-owned directory and file that nobody else may write | `host_ledger::store` (Unix) | Root acts on the ledger at boot |
 | Both halves go through one in-process ledger | `host_ledger::LEDGER` | The forwarding records and the pin records never overwrite each other |
 | (N12) Every ~3 s the client re-reads each family's uplink, adopts one that moved, and re-pins every pin the table does not show through it | `stale_host_exemptions` (each OS arm), pure decision `tun::stale_pins` | Wi-Fi to Ethernet, or a new network, under an active exit. A pin through the old next hop, or one an interface took with it when it went down, black-holes the endpoint it was pinned for |
@@ -703,12 +855,12 @@ sequenceDiagram
 
 | Step | Where | What it guards against |
 |---|---|---|
-| Capture the uplink per family, re-read before every pin | `tun.rs:6099`, `current_uplink` `tun.rs:8602`, `bsd_default_uplink` `tun.rs:359` | A Mac changes networks under a running daemon. A default on our own utun, a route narrower than `/0`, or one with no next-hop address (another VPN's interface route) is never an uplink |
-| Read pins from the table, never a lookup | `BsdTableRow` `tun.rs:405`, `bsd_pin_row` `tun.rs:441`, `bsd_pin_holds` `tun.rs:454`, `bsd_table` `tun.rs:8087` | The pin is the **unscoped static** host route for the address (`H`+`S`, never `W` or `I`), flagged `G` through the uplink's next hop. A lookup answers with the scoped clone a connection left instead (below) |
-| Look first, then add; replace with delete + add | `add_host_exemption` `tun.rs:7097` | BSD `route` has no idempotent write, and a re-write is a route-monitor event (#1856). `route change` resolves its target the way the lookup does, so it cannot repoint a pin |
-| Re-check the pins | `stale_host_exemptions` `tun.rs:7185`, the gate `route_guard.rs:784` | Wi-Fi ↔ Ethernet, a new network: a `/32` left on the old next hop black-holes the endpoint it was pinned for, the coordination server included |
-| A pin that cannot follow is deleted before it is forgotten | `route_guard.rs:784` | An untracked host route outlives every teardown, and turns into a black hole at the next network change |
-| One WARN per cause, and the cause in `roomler status` | `note_exemption_failure` `route_guard.rs:576`, `exemption_withheld_reason` `route_guard.rs:588` | The gate retries every few seconds; 0.4.132 logged the same failure every ~5 s and reported a guess (`no original default route?`) |
+| Capture the uplink per family, re-read before every pin | `tun.rs:6250`, `current_uplink` `tun.rs:8827`, `bsd_default_uplink` `tun.rs:369` | A Mac changes networks under a running daemon. A default on our own utun, a route narrower than `/0`, or one with no next-hop address (another VPN's interface route) is never an uplink |
+| Read pins from the table, never a lookup | `BsdTableRow` `tun.rs:415`, `bsd_pin_row` `tun.rs:451`, `bsd_pin_holds` `tun.rs:464`, `bsd_table` `tun.rs:8264` | The pin is the **unscoped static** host route for the address (`H`+`S`, never `W` or `I`), flagged `G` through the uplink's next hop. A lookup answers with the scoped clone a connection left instead (below) |
+| Look first, then add; replace with delete + add | `add_host_exemption` `tun.rs:7274` | BSD `route` has no idempotent write, and a re-write is a route-monitor event (#1856). `route change` resolves its target the way the lookup does, so it cannot repoint a pin |
+| Re-check the pins | `stale_host_exemptions` `tun.rs:7362`, the gate `route_guard.rs:893` | Wi-Fi ↔ Ethernet, a new network: a `/32` left on the old next hop black-holes the endpoint it was pinned for, the coordination server included |
+| A pin that cannot follow is deleted before it is forgotten | `route_guard.rs:885` | An untracked host route outlives every teardown, and turns into a black hole at the next network change |
+| One WARN per cause, and the cause in `roomler status` | `note_exemption_failure` `route_guard.rs:584`, `exemption_withheld_reason` `route_guard.rs:596` | The gate retries every few seconds; 0.4.132 logged the same failure every ~5 s and reported a guess (`no original default route?`) |
 
 > ⚠️ **A lookup does not show a pin.** A destination a connection has used
 > keeps an interface-scoped clone of the default route (`WASCLONED,IFSCOPE`).
@@ -831,7 +983,7 @@ A node in netstack mode (`ROOMLERD_OVERLAY_NETSTACK_SOCKS`, or
 mesh lives in a userspace stack inside the daemon, reached through a SOCKS5
 front on `127.0.0.1`. Selecting an exit there installs the split-default in
 that userspace router only
-([`route_guard.rs:868`](../crates/tunnel-core/src/overlay/runtime/route_guard.rs#L868)),
+([`route_guard.rs:960`](../crates/tunnel-core/src/overlay/runtime/route_guard.rs#L960)),
 so the exit carries exactly what the front dials and nothing else.
 
 ```mermaid
@@ -863,7 +1015,7 @@ Before P0c-3 it printed `active, v6 on, DNS NOT steered`, as if every app on
 the host left through the exit (field, 2026-10-17; FR-97 §8).
 
 ⚠️ **A netstack node never steers the host's DNS**
-([`dns_steer_allowed`](../crates/tunnel-core/src/overlay/runtime/route_guard.rs#L533)).
+([`dns_steer_allowed`](../crates/tunnel-core/src/overlay/runtime/route_guard.rs#L542)).
 The steer is host-wide on Windows (an NRPT catch-all) and macOS (a resolver
 entry). On a node whose OS routes nothing through the exit it would only move
 every app to the public upstream over the uplink, and on a managed laptop cut
@@ -936,13 +1088,17 @@ client of it would have black-holed.
   Every one of these names resolves before any steer exists (the control WS
   connects before the overlay comes up), so this is a memory rather than a
   second resolver: the lookups still go through the steer, but no caller waits
-  on them.
+  on them. Each of these lookups runs on a thread of its own, one at a time for a
+  name and its port, so the daemon's stop does not wait for it (#5364). A name that
+  nothing has resolved yet is still handed to the dial itself, which looks it up on
+  the runtime's blocking pool, and so do relay allocation and the HTTP clients. A
+  stop can wait up to 3 s for one of those.
 - **Consent** is currently auto-granted on the agent (see the remote-control
   known issues); an exit node forwards for any approved client in its tenant.
 - **Approval reaches clients at once; the OFFER needs a re-join.** The approve
   and exit-node toggles re-fan the node to its peers immediately
   (`crates/modules/network/src/routes/overlay_route.rs:356`, `:433`, through
-  `overlay::refan_node`, `crates/modules/network/src/overlay.rs:1642`), so no
+  `overlay::refan_node`, `crates/modules/network/src/overlay.rs:1765`), so no
   client re-joins. What does is the exit node itself: the server refuses to
   approve `/0` on a node that has not advertised it, so set
   `overlay_exit_node_enabled` in its config and let it re-join first.

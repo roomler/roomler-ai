@@ -32,12 +32,12 @@ const CARRIER_QUIET_WHILE_RUNNING: Duration = Duration::from_secs(25 + 2 * FALLB
 /// runs on its own event loop, in milliseconds) has registered its DERP
 /// carrier by the time the initiation arrives. Sent earlier, the initiation
 /// is dropped there, and the handshake waits out boringtun's 5 s retransmit.
-const STAMP_PROBE_INITIATE_AFTER: Duration = Duration::from_millis(500);
+pub(super) const STAMP_PROBE_INITIATE_AFTER: Duration = Duration::from_millis(500);
 
 /// #2820 — how long the `/derp` probe waits for the peer's handshake before
 /// the pair stays on TURN: two retransmits past the initiation, so one lost
 /// initiation is not a verdict.
-const STAMP_PROBE_DEADLINE: Duration = Duration::from_secs(15);
+pub(super) const STAMP_PROBE_DEADLINE: Duration = Duration::from_secs(15);
 
 /// #2952 — what ran [`OverlayRuntime::sweep_upgrade_probes`], logged as `via`
 /// on every promotion. A tick that happens to fall just after a latch looks
@@ -53,7 +53,7 @@ pub(super) enum SweepCause {
 }
 
 impl SweepCause {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Tick => "tick",
             Self::Latch => "latch",
@@ -75,6 +75,8 @@ pub(super) struct DirectCtx {
     /// interface IP shares its /24.
     pub(super) socks: Vec<(Ipv4Addr, Arc<UdpSocket>)>,
     pub(super) my_ips: Vec<Ipv4Addr>,
+    /// #5150 — those of `my_ips` on a LAN wider than `/24` ([`direct::wide_lans`]).
+    pub(super) wide_lans: Vec<(Ipv4Addr, u8)>,
     pub(super) endpoints: Vec<String>,
     /// Phase A (`public_direct_enabled`) — a single `0.0.0.0:0` socket used to
     /// DIAL a peer's public endpoint. Unbound to any interface so the OS routing
@@ -103,14 +105,54 @@ pub(super) struct DirectCtx {
     pub(super) my_nat: Option<String>,
 }
 
+impl DirectCtx {
+    /// The context of sockets just bound, on the shared plane or by this runtime.
+    /// `addrs`: [`direct::interface_prefixes`].
+    fn bound(
+        socks: Vec<(Ipv4Addr, Arc<UdpSocket>)>,
+        my_ips: Vec<Ipv4Addr>,
+        endpoints: Vec<String>,
+        public_sock: Option<Arc<UdpSocket>>,
+        addrs: &[(Ipv4Addr, u8)],
+    ) -> Self {
+        Self {
+            socks,
+            wide_lans: direct::wide_lans(&my_ips, addrs),
+            my_ips,
+            endpoints,
+            public_sock,
+            // Set after the startup srflx gather (Phase C) once we know which
+            // interface socket owns our first advertised srflx candidate + the
+            // NAT-type probe on it.
+            punch: None,
+            my_nat: None,
+        }
+    }
+}
+
 /// rc.225 — did a netmap upsert change the peer's DIRECT-dial endpoints (its
 /// LAN addresses or srflx mappings)? Deliberately ignores `endpoints` (the
 /// relay-advert bucket — it churns on every re-allocation and says nothing
 /// about direct reachability). A `true` here resets the peer's monitor state
 /// (`PathMonitor::on_endpoint_change` — penalties, strikes AND quality): new
-/// ports/addresses = new dial conditions, so the old evidence is stale. Pure.
+/// ports/addresses = new dial conditions, so the old evidence is stale. An address that
+/// lost data is remembered all the same (#3618). Pure.
 pub(super) fn direct_endpoints_changed(old: &NetmapPeer, new: &NetmapPeer) -> bool {
     old.lan_endpoints != new.lan_endpoints || old.srflx_endpoints != new.srflx_endpoints
+}
+
+/// #5336 — is `probe` out to an address of the peer's own (one of its
+/// interfaces) that `old` named and `new` does not? The addresses its NAT gives
+/// it are not asked about: the server drops those at every join of the peer's
+/// and has them back when the peer has asked its STUN servers again, mostly the
+/// same ones, so a punch would end for nothing. Nor is a source nobody named,
+/// where an accepted initiation came from, or a relay's address. Pure.
+pub(super) fn probe_outrun(probe: &UpgradeProbe, old: &NetmapPeer, new: &NetmapPeer) -> bool {
+    let names = |peer: &NetmapPeer| {
+        let mut own = peer.lan_endpoints.iter();
+        own.any(|e| e.trim().parse() == Ok(probe.dst))
+    };
+    probe.tier != DirectTier::Relay && names(old) && !names(new)
 }
 
 /// P3 PR-B — one peer's direct-tier candidates (extracted verbatim from
@@ -120,7 +162,8 @@ pub(super) fn direct_endpoints_changed(old: &NetmapPeer, new: &NetmapPeer) -> bo
 /// score. Pure reads.
 pub(super) struct DirectCandidates {
     /// Same-subnet LAN endpoint (highest-priority tier): (our matching
-    /// interface IP, the peer's dst). rc.204 — scans the provenance-pure
+    /// interface IP, the peer's dst): in one /24 with us, or in the wider prefix
+    /// of our interface (#5150). rc.204 — scans the provenance-pure
     /// `lan_endpoints` bucket (the peer's join-time NIC sockets), NOT the
     /// `endpoints` union: the union also carries the peer's trickled
     /// coturn-RELAYED addresses, and on this fleet the coturn workers ride
@@ -156,18 +199,50 @@ pub(super) struct DirectCandidates {
 /// during a VPN window stayed relay-locked until a daemon restart.
 pub(super) const LAN_DEAD_STRIKES: u32 = 3;
 
+/// Where each direct tier would dial this peer.
 pub(super) fn resolve_direct_candidates(
     direct_ctx: Option<&DirectCtx>,
     cfg: &PeerConfig,
     rot: CandidateRotation,
 ) -> DirectCandidates {
-    let lan = direct_ctx
-        .and_then(|ctx| direct::pick_same_subnet_endpoint(&ctx.my_ips, &cfg.lan_endpoints));
+    resolve_open_candidates(direct_ctx, cfg, rot, &|_, _| false)
+}
+
+/// The same, for a dial. `passed_by` (#3618): is this address of the peer's no candidate
+/// for this tier now, because data was lost on it? Then the next one is, in the same
+/// order. A LAN address that is passed by does not count for the hairpin gate either: two
+/// peers behind one public address keep the punch.
+fn resolve_open_candidates(
+    direct_ctx: Option<&DirectCtx>,
+    cfg: &PeerConfig,
+    rot: CandidateRotation,
+    passed_by: &dyn Fn(DirectTier, IpAddr) -> bool,
+) -> DirectCandidates {
+    let open_lan: Vec<String> = cfg
+        .lan_endpoints
+        .iter()
+        .filter(|ep| {
+            let at = ep.trim().parse::<std::net::SocketAddr>();
+            !at.is_ok_and(|at| passed_by(DirectTier::Lan, at.ip()))
+        })
+        .cloned()
+        .collect();
+    let in_turn = |ctx: &DirectCtx, tier, list: &[String], turn: u32| {
+        (0..list.len() as u32)
+            .filter_map(|n| {
+                let turn = turn.wrapping_add(n);
+                direct::pick_public_endpoint_rotated(&ctx.my_ips, list, turn)
+            })
+            .find(|dst| !passed_by(tier, dst.ip()))
+    };
+    let near = direct_ctx.and_then(|ctx| direct::pick_same_subnet_endpoint(&ctx.my_ips, &open_lan));
+    let lan = near.or_else(|| {
+        let ctx = direct_ctx?;
+        direct::pick_wide_lan_endpoint(&ctx.my_ips, &ctx.wide_lans, &open_lan)
+    });
     let public = direct_ctx.and_then(|ctx| {
         (direct::public_direct_enabled() && ctx.public_sock.is_some())
-            .then(|| {
-                direct::pick_public_endpoint_rotated(&ctx.my_ips, &cfg.lan_endpoints, rot.public)
-            })
+            .then(|| in_turn(ctx, DirectTier::Public, &cfg.lan_endpoints, rot.public))
             .flatten()
     });
     // The hairpin gate takes LAN health, not LAN presence: a candidate that
@@ -175,7 +250,11 @@ pub(super) fn resolve_direct_candidates(
     // "the tier that actually works", and the hairpin punch unlocks. The
     // LAN candidate itself keeps being dialed — if the AP starts forwarding
     // again (mesh roam), its strikes clear and the premise is restored.
-    let lan_usable = lan.is_some() && rot.lan < LAN_DEAD_STRIKES;
+    //
+    // #5150 — a candidate that only a wider prefix of ours holds never counts:
+    // two guests of one hotel that isolates its clients share that prefix and the
+    // public address. Such a pair keeps the punch it always had.
+    let lan_usable = near.is_some() && rot.lan < LAN_DEAD_STRIKES;
     let srflx = direct_ctx.and_then(|ctx| {
         (direct::srflx_enabled()
             && ctx.punch.is_some()
@@ -185,7 +264,7 @@ pub(super) fn resolve_direct_candidates(
                 &cfg.srflx_endpoints,
                 lan_usable,
             ))
-        .then(|| direct::pick_public_endpoint_rotated(&ctx.my_ips, &cfg.srflx_endpoints, rot.srflx))
+        .then(|| in_turn(ctx, DirectTier::Srflx, &cfg.srflx_endpoints, rot.srflx))
         .flatten()
     });
     DirectCandidates { lan, public, srflx }
@@ -294,9 +373,48 @@ pub(super) struct UpgradeProbe {
     /// rc.276 diagnostics — the probe socket's local address, carried into
     /// `Installed.carrier_local` on promote.
     pub(super) local: Option<std::net::SocketAddr>,
+    /// FR-139 — this entry is a demote-follow, and [`OverlayRuntime::drive_follows`]
+    /// settles it, not the sweep. It is here from the moment the question is
+    /// asked, before its `/derp` carrier exists.
+    pub(super) follow: Option<super::follow::Follow>,
+    /// #5312 — this entry is a relay link of this kind, tried beside the `/derp` link
+    /// that carries the pair, and [`OverlayRuntime::drive_beside`] settles it.
+    pub(super) beside: Option<RelayKind>,
 }
 
 impl OverlayRuntime {
+    /// rc.225 — the netmap may have brought other direct endpoints for a peer:
+    /// what was measured against the old ones says nothing about these, so the
+    /// peer gets a clean slate in the monitor (penalties, strikes and quality).
+    ///
+    /// #5336 — and a probe that is still out to an address the peer has left
+    /// ends here. Nobody answers it, and until its deadline it would turn away
+    /// the initiation the peer sends from its new address
+    /// ([`Self::handle_direct_inbound`] leaves a probe's place to it).
+    pub(super) async fn peer_moved(
+        &self,
+        wg: &mut WgDevice,
+        upgrade_probes: &mut HashMap<ObjectId, UpgradeProbe>,
+        old: &NetmapPeer,
+        new: &NetmapPeer,
+    ) {
+        if !direct_endpoints_changed(old, new) {
+            return;
+        }
+        let peer = &new.node_id;
+        self.shadow(|s| s.mon.on_endpoint_change(peer));
+        debug!(%peer, "overlay: peer's direct endpoints changed — cleared its path-monitor evidence");
+        if upgrade_probes
+            .get(peer)
+            .is_some_and(|p| probe_outrun(p, old, new))
+            && let Some(p) = upgrade_probes.remove(peer)
+        {
+            wg.drop_direct_probe(&p.pubkey).await;
+            self.shadow(|s| s.mon.on_probe_outrun(peer));
+            info!(%peer, dst = %p.dst, tier = ?p.tier, "overlay: the peer left the address a probe is out to — the probe ends without a verdict");
+        }
+    }
+
     /// rc.137/139 — find carriers that are one-way / dead and repair them.
     /// Health is LOCK-FREE: each sweep snapshots `(tx, rx)` (atomic reads — no
     /// `Tunn` lock, so it can't stall the packet path like the rc.136
@@ -319,6 +437,7 @@ impl OverlayRuntime {
         relay: &mut Option<RelayCoordinator>,
         tun: &Arc<dyn TunIo>,
         relay_refresh_cooldown: &mut HashMap<ObjectId, Instant>,
+        relay_bq: &mut RelayBuildQueue,
         current_peers: &HashMap<ObjectId, NetmapPeer>,
         force_poke: ForcedPoke,
     ) {
@@ -333,6 +452,12 @@ impl OverlayRuntime {
             };
             let (last_tx, last_rx) = e.last_traffic;
             e.last_traffic = (tx, rx);
+            if self.data_proof && force_poke == ForcedPoke::Major {
+                // #3618 — the network changed. An answer from before it says nothing
+                // of the path that is there now.
+                e.follow_asked = None;
+                e.data_asked = None;
+            }
             // P3b-3 / rc.206 — "last heard from this peer" advances on ANY
             // authenticated inbound packet, INCLUDING content-free WG keepalives.
             // The IP-data `rx` counter alone froze on a mostly-idle-but-alive
@@ -489,7 +614,7 @@ impl OverlayRuntime {
                 e.since.elapsed(),
                 handshake_done,
                 v.bad_sweeps,
-            );
+            ) || wg.peer_too_small(&e.pubkey, now);
             // rc.276 diagnostics — mirror the latch for the peers debug view.
             e.hs_done = handshake_done;
             // Unresponsive-peer backoff — a relay carrier that completed its
@@ -554,14 +679,32 @@ impl OverlayRuntime {
                         "overlay: net-change — revalidating direct carrier now (forced rekey poke)"
                     );
                 }
+            } else if self.data_proof
+                && self.follow_mbb
+                && e.is_direct
+                && e.poke.is_none()
+                && v.bad_sweeps + 1 == crate::overlay::lifecycle::BAD_SWEEPS_TO_FALLBACK
+                && !wg.peer_brought_data(&e.pubkey)
+                && wg.poke_handshake(&e.pubkey)
+            {
+                // #3618 — the next sweep may give this carrier up, and it never brought
+                // a data packet: ask now whether it passes handshakes
+                // (`follow::only_handshakes_pass`). It is not a poke, and no answer
+                // convicts nothing. Nor is it asked a sweep earlier: the answer is a
+                // packet of the peer's, and puts off by 10 s the empty one that would
+                // show the path to be good.
+                e.data_asked = Some(now);
+                debug!(
+                    peer = %nid, tier = ?e.tier,
+                    "overlay: this direct carrier never brought a data packet — asking whether it passes handshakes (#3618)"
+                );
             } else if e.poke.is_none() {
                 // Stage 2 — arm an active revalidation for a SURVIVOR when the
                 // passive signals can't prove it either way: silent past
                 // `POKE_SILENCE_AFTER`, or no initiator-role handshake within
                 // `POKE_PROOF_AFTER` (`since_proof` counts from install for a
                 // carrier we never initiated on). One in-flight poke per
-                // carrier; boringtun retries the initiation every ~5 s on its
-                // own.
+                // carrier, asked again every ~5 s until it is answered or judged.
                 let since_proof = wg
                     .peer_initiator_hs_age(&e.pubkey)
                     .map_or(e.since.elapsed(), |age| age.min(e.since.elapsed()));
@@ -600,6 +743,15 @@ impl OverlayRuntime {
                         );
                     }
                 }
+            } else if e
+                .poke
+                .is_some_and(|p| now.saturating_duration_since(p.at) >= POKE_REPEAT_AFTER)
+            {
+                // #5173 — not answered yet, and boringtun may have dropped the
+                // question for one of the peer's. Data on the carrier is no
+                // answer: it proves the peer's outbound, not ours. `PokeArm::at`
+                // stays, so the verdict falls when it would have.
+                wg.repeat_poke(&e.pubkey);
             }
         }
         // #3530 — how late the last sweep tick came (a net-change sweep reads
@@ -618,8 +770,20 @@ impl OverlayRuntime {
             // surface half of the shadow comparison (a full decide() compare
             // happens at the next install_peers walk, which is where legacy
             // itself re-selects).
+            // #3618 — but a one-way direct carrier whose `stay` this proves wrong
+            // books what the follow would have, or no try at it costs more than
+            // the one before. Without a frame, this end's own question says that the
+            // path loses data, and the address it went to is remembered for that.
+            let one_way = tier.is_direct() && reason == DeathReason::OneWay;
+            let booked = if one_way && let Some(used) = super::follow::stay_was_wrong(wg, &e, now) {
+                self.book_follow(&nid, tier, used)
+            } else if one_way && super::follow::only_handshakes_pass(wg, &e) {
+                self.book_lost_data(&nid, &e, now)
+            } else {
+                self.shadow(|s| s.mon.on_death(&nid, tier, reason, mbb, now));
+                "own-penalty"
+            };
             self.shadow(|s| {
-                s.mon.on_death(&nid, tier, reason, mbb, now);
                 // Stage 2 — a RekeyUnanswered death deliberately books NO
                 // penalty (see `PathMonitor::on_death`), so the tier is
                 // legitimately still eligible and the tripwire would
@@ -714,7 +878,7 @@ impl OverlayRuntime {
                     );
                 } else {
                     warn!(
-                        peer = %nid, tier = tier_name,
+                        peer = %nid, tier = tier_name, booked, dst = ?e.carrier_dst,
                         "overlay: direct carrier didn't establish (firewall / VPN / AP-isolation / unpunchable NAT?) — falling back to relay"
                     );
                 }
@@ -824,6 +988,28 @@ impl OverlayRuntime {
                     );
                 }
             }
+            // #24 — the carrier is gone either way, so the birth-floor
+            // bookkeeping is stale NOW. `forget` (relay deaths only)
+            // used to be the sole path that cleared it, which left a
+            // floored→direct→dead peer permanently unable to re-floor:
+            // the establish walk's `!is_floored()` gate saw a floor that
+            // no longer existed and fell through to a ladder that, with
+            // no srflx and no dialer role, could not build either.
+            // Ahead of the look at the peer: one the server calls gone gets
+            // no request below, and the mark it left made its return read as
+            // a fault the walk had repaired.
+            if let Some(coord) = relay.as_mut() {
+                coord.clear_floor(&nid);
+            }
+            // #5312 — a relay link that was tried beside this `/derp` link has nothing to
+            // stand beside any more. The pair starts anew, and the next link it gets goes
+            // in at once.
+            if self.relay_try.on && e.relay_kind == Some(RelayKind::Derp) {
+                relay_bq.invalidate(&nid);
+                if wg.has_relay_probe(&e.pubkey) {
+                    wg.drop_direct_probe(&e.pubkey).await;
+                }
+            }
             // (Re)request the relay now (don't wait for the next netmap). For a
             // relay refresh we first forget the stale allocation so a fresh one
             // is made; a direct→relay fall has no prior allocation to forget.
@@ -848,18 +1034,19 @@ impl OverlayRuntime {
                 {
                     crate::overlay::dialer::note_dialer_conviction(nid);
                 }
+                // #2819: a pair that keeps to `/derp` because its path is too small
+                // for TURN, and that gets no answer there (the peer is not there, or
+                // a full packet does not pass), may ask for a relay again: that
+                // still passes its small packets.
+                if reason == DeathReason::HandshakeDeadline
+                    && e.relay_kind == Some(crate::overlay::relay_link::RelayKind::Derp)
+                {
+                    coord.clear_too_small(&nid);
+                }
                 coord.set_udp_dialer_ok(crate::overlay::dialer::udp_dialer_ok());
                 coord.set_relay_band_udp(
                     crate::overlay::netcheck::current_fresh().and_then(|v| v.relay_band_udp),
                 );
-                // #24 — the carrier is gone either way, so the birth-floor
-                // bookkeeping is stale NOW. `forget` (relay deaths only)
-                // used to be the sole path that cleared it, which left a
-                // floored→direct→dead peer permanently unable to re-floor:
-                // the establish walk's `!is_floored()` gate saw a floor that
-                // no longer existed and fell through to a ladder that, with
-                // no srflx and no dialer role, could not build either.
-                coord.clear_floor(&nid);
                 if !tier.is_direct() {
                     coord.forget(&nid);
                 }
@@ -868,9 +1055,29 @@ impl OverlayRuntime {
                 // + the typed reason, so the server's churn escalation can
                 // log/act on WHAT died instead of inferring from timing.
                 coord.note_refresh_context(nid, e.relay_kind, reason.as_str());
-                coord.request(nid, cfg).await;
+                coord.request(nid, cfg.clone()).await;
+                // #5213 — the request waits for the server, and a single relay's
+                // dialer then for the peer. The floor waits for nobody, so the
+                // peer is on it before this sweep returns, not at the next walk.
+                // Not beside a `/derp` probe: the mux keeps one session a peer,
+                // and that one is asking already.
+                if !wg.has_relay_probe(&cfg.public_key) {
+                    self.install_floor(wg, by_node, tun, coord, nid, &cfg).await;
+                    // On a relay the end with the smaller key asks. When that is
+                    // the other one and it gave up first, its question came here
+                    // before the floor, and it asks again only after 5 s.
+                    if self.keypair.public.to_bytes() > cfg.public_key {
+                        wg.poke_handshake(&cfg.public_key);
+                    }
+                }
+            }
+            if !by_node.contains_key(&nid) {
+                self.bare_since.lock().unwrap().insert(nid, now);
             }
         }
+        self.bare_since.lock().unwrap().retain(|nid, _| {
+            !by_node.contains_key(nid) && current_peers.get(nid).is_some_and(|p| p.reachable)
+        });
         // P3 PR-A — the 10-min shadow summary rides the 5 s sweep cadence.
         self.shadow(|s| s.maybe_summary(now));
     }
@@ -890,14 +1097,14 @@ impl OverlayRuntime {
         // punch socket + NAT class are stamped by the plane-side gather.
         if let Some(plane) = &self.carrier_plane {
             let v = plane.ensure_bound().await?;
-            return Some(DirectCtx {
-                socks: v.socks,
-                my_ips: v.my_ips,
-                endpoints: v.endpoints,
-                public_sock: v.public_sock,
-                punch: None,
-                my_nat: None,
-            });
+            let addrs = direct::interface_prefixes();
+            return Some(DirectCtx::bound(
+                v.socks,
+                v.my_ips,
+                v.endpoints,
+                v.public_sock,
+                &addrs,
+            ));
         }
         let ifaces = direct::gather_lan_interfaces();
         let my_ips: Vec<Ipv4Addr> = ifaces.iter().map(|(ip, _)| *ip).collect();
@@ -989,17 +1196,14 @@ impl OverlayRuntime {
         } else {
             None
         };
-        Some(DirectCtx {
+        let addrs = direct::interface_prefixes();
+        Some(DirectCtx::bound(
             socks,
             my_ips,
             endpoints,
             public_sock,
-            // Set after the startup srflx gather (Phase C) once we know which
-            // interface socket owns our first advertised srflx candidate + the
-            // NAT-type probe on it.
-            punch: None,
-            my_nat: None,
-        })
+            &addrs,
+        ))
     }
 
     /// Tear one peer's carrier down: WG peer, crypto-routes, OS `/32`, relay
@@ -1045,6 +1249,61 @@ impl OverlayRuntime {
             wg.drop_direct_probe(&pr.pubkey).await;
         }
         removed
+    }
+
+    /// #2819: a pair whose path is too small for its QUIC-over-TURN carrier
+    /// (`Carrier::too_small`) moves to `/derp`, through the probe that moves a pair on
+    /// the server's stamp ([`Self::maybe_probe_stamp_to_derp`]). Every
+    /// fallback tick, behind the health sweep.
+    ///
+    /// The carrier is not given up first: it still carries small packets, and it is
+    /// all the pair has if the peer does not answer over `/derp`. Nor is a relay asked
+    /// for: it would lie on the same path.
+    async fn move_too_small_to_derp(
+        &self,
+        wg: &mut WgDevice,
+        by_node: &HashMap<ObjectId, Installed>,
+        relay: &mut Option<RelayCoordinator>,
+        current_peers: &HashMap<ObjectId, NetmapPeer>,
+        upgrade_probes: &mut HashMap<ObjectId, UpgradeProbe>,
+    ) {
+        let now = Instant::now();
+        let on_turn = by_node
+            .iter()
+            .filter(|(_, e)| e.relay_kind == Some(crate::overlay::relay_link::RelayKind::Turn));
+        for (nid, e) in on_turn {
+            let Some(coord) = relay.as_mut() else {
+                return;
+            };
+            if !wg.peer_too_small(&e.pubkey, now) {
+                // A new carrier says nothing about the path yet.
+                if wg.peer_got_its_room_back(&e.pubkey) {
+                    coord.clear_too_small(nid);
+                }
+                continue;
+            }
+            let Some(cfg) = current_peers.get(nid).and_then(peer_config_from_netmap) else {
+                continue;
+            };
+            if coord.note_too_small(*nid, now) {
+                warn!(
+                    peer = %nid, peer_has_derp = cfg.supports_derp,
+                    "overlay: the path under this pair's QUIC-over-TURN carrier takes no full packet any more: for {} s it lost each one sent to ask, while small ones pass — trying /derp; the carrier stays until the peer answers there",
+                    crate::overlay::wg::QUIC_NO_ROOM_DEADLINE.as_secs()
+                );
+            }
+            self.maybe_probe_stamp_to_derp(
+                *nid,
+                &cfg,
+                &e.pubkey,
+                wg,
+                by_node,
+                relay,
+                upgrade_probes,
+                now,
+            )
+            .await;
+        }
     }
 
     /// #2820 — probe `/derp` for a peer on an installed **TURN** carrier once
@@ -1123,11 +1382,21 @@ impl OverlayRuntime {
                 since: now,
                 initiated: true,
                 local,
+                follow: None,
+                beside: None,
             },
         );
+        let why = if relay
+            .as_ref()
+            .is_some_and(|r| r.too_small_for_turn(&node_id))
+        {
+            "the path is too small for this pair's TURN carrier"
+        } else {
+            "the server now stamps this pair DERP (an org past its relay allowance leaves unmetered TURN)"
+        };
         info!(
             peer = %node_id,
-            "overlay relay: the server now stamps this pair DERP (an org past its relay allowance leaves unmetered TURN) — probing /derp; the live TURN carrier moves only if the peer answers there"
+            "overlay relay: {why} — probing /derp; the live TURN carrier moves only if the peer answers there"
         );
         true
     }
@@ -1140,8 +1409,10 @@ impl OverlayRuntime {
     /// and only on the paths that would otherwise KEEP the relay: a direct tier
     /// beats every relay tier, so an available direct upgrade always wins and
     /// this never competes with it. `RelayCoordinator::derp_regrade_due` owns
-    /// the decision (and its cooldown); this owns the mechanics, which mirror
-    /// the P7 force-DERP teardown/rebuild in the other direction.
+    /// the decision (and its cooldown); this owns the mechanics. #5312: the new
+    /// link is made beside `/derp` ([`Self::regrade_beside`]). With
+    /// `OVERLAY_RELAY_MBB=0` they mirror the P7 force-DERP teardown/rebuild in the
+    /// other direction.
     ///
     /// Returns whether a regrade was performed.
     #[allow(clippy::too_many_arguments)]
@@ -1162,11 +1433,23 @@ impl OverlayRuntime {
         // make-before-break direct probe is in flight — that probe may be about
         // to retire the relay entirely, and tearing the peer down here would
         // drop its shadow carrier with it.
-        if by_node.get(&node_id).and_then(|e| e.relay_kind)
-            != Some(crate::overlay::relay_link::RelayKind::Derp)
-            || wg.has_direct_probe(pk)
-        {
+        let on_derp = by_node
+            .get(&node_id)
+            .is_some_and(|e| e.relay_kind == Some(RelayKind::Derp));
+        if !on_derp && let Some(r) = relay.as_mut() {
+            // #5312 — the link of its regrade went in at once: `/derp` had stopped carrying.
+            r.regrade_done(&node_id);
+        }
+        if !on_derp || wg.has_direct_probe(pk) {
+            if let Some(r) = relay.as_mut() {
+                r.regrade_waits(&node_id, now);
+            }
             return false;
+        }
+        if self.relay_try.on {
+            return self
+                .regrade_beside(node_id, cfg, wg, by_node, tun, relay, relay_bq, now)
+                .await;
         }
         if !relay
             .as_mut()
@@ -1276,11 +1559,17 @@ impl OverlayRuntime {
         // FR-33 P2 — the host's captured LAN prefixes, read once per walk: a
         // peer whose LAN candidate lies in one is reported to the monitor
         // below, which refuses the LAN tier outright (`on_lan_capture`). No
-        // handle (monitor off / platform without one) = no captures = no gate.
+        // snapshot (monitor off, not up yet, none here) = no captures = no gate.
         let lan_captures: Vec<crate::overlay::netstate::LanCapture> =
-            crate::overlay::netstate::handle()
-                .map(|h| h.snapshot().lan_captures.clone())
+            crate::overlay::netstate::snapshot()
+                .map(|s| s.lan_captures.clone())
                 .unwrap_or_default();
+        // #5213 — who has no carrier as this walk starts, for its line at the end.
+        let bare: Vec<ObjectId> = peers
+            .iter()
+            .filter(|np| np.reachable && !by_node.contains_key(&np.node_id))
+            .map(|np| np.node_id)
+            .collect();
         for np in peers {
             // P9 — presence: never dial / probe / relay-request a peer the
             // server marked unreachable (ghost enrollment, stale heartbeat,
@@ -1310,7 +1599,45 @@ impl OverlayRuntime {
                     lan: s.mon.strikes(&np.node_id, DirectTier::Lan),
                 })
                 .unwrap_or_default();
-            let cands = resolve_direct_candidates(direct_ctx, &cfg, rot);
+            // #3618 — an address of the peer's that lost data is passed by, and the next
+            // one takes its place, unless the dial would replace nothing that works. One of
+            // the peer's carriers that the two checks below take down is none. One that has
+            // not shaken hands carries nothing, but a relay may be new
+            // ([`MUTE_RELAY_AFTER`]).
+            let on = by_node
+                .get(&np.node_id)
+                .filter(|e| e.overlay_ip == cfg.overlay_ip && e.pubkey == cfg.public_key);
+            let replaces = match on {
+                Some(e) if wg.peer_handshake_done(&e.pubkey).unwrap_or(true) => {
+                    if e.is_direct {
+                        path::Incumbent::Direct(e.tier)
+                    } else {
+                        path::Incumbent::Relay
+                    }
+                }
+                Some(e)
+                    if !e.is_direct
+                        && now.saturating_duration_since(e.since) < MUTE_RELAY_AFTER =>
+                {
+                    path::Incumbent::Relay
+                }
+                _ => path::Incumbent::None,
+            };
+            let passed = std::cell::RefCell::new(Vec::new());
+            let cands = resolve_open_candidates(direct_ctx, &cfg, rot, &|tier, ip| {
+                // The address the pair is on: a dial of the peer's brought it there.
+                if on.is_some_and(|e| {
+                    e.tier == tier && e.carrier_dst.is_some_and(|dst| dst.ip() == ip)
+                }) {
+                    return false;
+                }
+                let until = self
+                    .shadow(|s| s.mon.held_until(&np.node_id, tier, ip, replaces, now))
+                    .flatten();
+                passed.borrow_mut().extend(until.map(|u| (tier, ip, u)));
+                until.is_some()
+            });
+            self.shadow(|s| s.mon.on_passed_by(&np.node_id, &passed.into_inner()));
             // FR-33 P2 — a LAN candidate inside a captured prefix is a dial
             // the OS has already said it will misroute; hand the verdict to
             // the monitor so `decide` never proposes it and `why` names it.
@@ -1669,7 +1996,13 @@ impl OverlayRuntime {
                         // Resolve the best available direct tier's (socket, dst):
                         // LAN > public-NIC > srflx punch — same precedence as the
                         // destructive path. Skip if a probe is already in flight.
-                        let probe_target = if wg.has_direct_probe(&pk) {
+                        // #5312 — a relay link that is tried beside `/derp` is no
+                        // reason to skip: it gives way below.
+                        let probing = wg.has_direct_probe(&pk)
+                            && upgrade_probes
+                                .get(&np.node_id)
+                                .is_none_or(|p| p.beside.is_none());
+                        let probe_target = if probing {
                             None
                         } else if let (Some(ctx), Some((local_ip, dst))) = (direct_ctx, direct_dst)
                         {
@@ -1688,6 +2021,15 @@ impl OverlayRuntime {
                         };
                         if let Some((sock, dst, tier)) = probe_target {
                             record("install_peers:upgrade", path::PathAction::Probe(tier));
+                            self.yield_to_direct(
+                                &np.node_id,
+                                wg,
+                                by_node,
+                                relay,
+                                upgrade_probes,
+                                relay_bq,
+                            )
+                            .await;
                             self.start_upgrade_probe(
                                 wg,
                                 upgrade_probes,
@@ -1958,11 +2300,10 @@ impl OverlayRuntime {
                     // now instead of never. `build_floor` clears the `derping`
                     // entry it satisfies.
                     if let Some(coord) = relay.as_mut()
-                        && let Some(link) = coord.build_floor(np.node_id, &cfg)
+                        && self
+                            .install_floor(wg, by_node, tun, coord, np.node_id, &cfg)
+                            .await
                     {
-                        let t0 = Instant::now();
-                        self.install_ready(wg, by_node, tun, link, relay_bq).await;
-                        warn_if_slow("install_ready(floor)", t0);
                         if !coord.strategy_is_derp(&np.node_id, &cfg) {
                             coord.request(np.node_id, cfg.clone()).await;
                         }
@@ -2106,6 +2447,21 @@ impl OverlayRuntime {
                 }
             }
         }
+        // #5213 — the walk that ends a peer's time without a carrier says what
+        // started it. A peer that this walk is the first to see has had no such
+        // time, and one that stays without a carrier starts its own here.
+        let mut bare_since = self.bare_since.lock().unwrap();
+        for nid in bare {
+            if !by_node.contains_key(&nid) {
+                bare_since.entry(nid).or_insert(now);
+            } else if let Some(t) = bare_since.remove(&nid) {
+                info!(
+                    peer = %nid, trigger,
+                    bare_ms = now.saturating_duration_since(t).as_millis() as u64,
+                    "overlay: a walk ended this peer's time without a carrier"
+                );
+            }
+        }
     }
 
     /// rc.208 make-before-break — start a shadow direct-carrier PROBE for a peer
@@ -2145,6 +2501,8 @@ impl OverlayRuntime {
                 since: now,
                 initiated: true,
                 local: probe_local,
+                follow: None,
+                beside: None,
             },
         );
         info!(
@@ -2158,8 +2516,9 @@ impl OverlayRuntime {
     /// relay, retag `by_node` as direct, clear the tier's strikes) the moment its
     /// handshake latches; or, past the tier's [`DirectTier::handshake_deadline`],
     /// DROP it (keep the relay, book a tier failure — CC1, like the health
-    /// sweep's fallback). The active carrier never stalls either way. No-op when
-    /// no probes are in flight.
+    /// sweep's fallback). The active carrier never stalls either way. The tick first
+    /// starts one for a pair whose path is too small (#2819). No-op when no probes
+    /// are in flight.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn sweep_upgrade_probes(
         &self,
@@ -2167,10 +2526,15 @@ impl OverlayRuntime {
         by_node: &mut HashMap<ObjectId, Installed>,
         relay: &mut Option<RelayCoordinator>,
         tun: &Arc<dyn TunIo>,
+        current_peers: &HashMap<ObjectId, NetmapPeer>,
         upgrade_probes: &mut HashMap<ObjectId, UpgradeProbe>,
         relay_bq: &mut RelayBuildQueue,
         cause: SweepCause,
     ) {
+        if cause == SweepCause::Tick {
+            self.move_too_small_to_derp(wg, by_node, relay, current_peers, upgrade_probes)
+                .await;
+        }
         if upgrade_probes.is_empty() {
             return;
         }
@@ -2179,6 +2543,12 @@ impl OverlayRuntime {
         let mbb = crate::overlay::direct::make_before_break_enabled();
         let mut settled: Vec<ObjectId> = Vec::new();
         for (nid, p) in upgrade_probes.iter() {
+            // FR-139 — a follow's probe answers another question
+            // (`drive_follows`), and so does a relay link beside `/derp`
+            // (#5312, `drive_beside` below).
+            if p.follow.is_some() || p.beside.is_some() {
+                continue;
+            }
             // #2820 — a `/derp` probe (the server's DERP stamp on a live TURN
             // pair, `maybe_probe_stamp_to_derp`): promoted over the TURN carrier
             // on a latched handshake, dropped at its own deadline with the pair
@@ -2212,6 +2582,8 @@ impl OverlayRuntime {
                             },
                         );
                         tun.add_peer_route(p.overlay_ip).await.ok();
+                        self.keep_subnets(wg, tun, *nid, p.pubkey, current_peers)
+                            .await;
                         info!(
                             peer = %nid,
                             probe_ms = now.saturating_duration_since(p.since).as_millis() as u64,
@@ -2229,7 +2601,7 @@ impl OverlayRuntime {
                     warn!(
                         peer = %nid, saw_inbound,
                         backoff_s = crate::overlay::relay_link::STAMP_PROBE_BACKOFF.as_secs(),
-                        "overlay relay: the peer did not answer over /derp — the pair stays on its live TURN carrier (the peer's /derp is down or never opened)"
+                        "overlay relay: the peer did not answer over /derp — the pair stays on its live TURN carrier (the peer's /derp is down or never opened, or the way there takes no full packet either)"
                     );
                     settled.push(*nid);
                 }
@@ -2289,6 +2661,8 @@ impl OverlayRuntime {
                         },
                     );
                     tun.add_peer_route(p.overlay_ip).await.ok();
+                    self.keep_subnets(wg, tun, *nid, p.pubkey, current_peers)
+                        .await;
                     // PR-E — the latch already cleared the tier's strikes in
                     // the monitor (`on_probe_result(Latched)`, fed above).
                     // `probe_ms` is how long THIS probe took to latch; paired
@@ -2353,6 +2727,17 @@ impl OverlayRuntime {
         for nid in settled {
             upgrade_probes.remove(&nid);
         }
+        self.drive_beside(
+            wg,
+            by_node,
+            relay,
+            tun,
+            current_peers,
+            upgrade_probes,
+            relay_bq,
+            cause,
+        )
+        .await;
     }
 
     /// rc.134 — install a peer over the SHARED direct-LAN socket (demuxed by
@@ -2530,16 +2915,33 @@ impl OverlayRuntime {
             .await;
         info!(peer = %node_id, overlay_ip = %cfg.overlay_ip, %dst, "overlay: srflx hole-punch carrier (NAT-traversal Phase C) — skipping relay");
     }
-    /// Install a ready carrier as a WG peer, add its `/32` route, and record
-    /// it (pubkey + IP) for later removal.
-    pub(super) async fn install_ready(
+    /// Put a peer that has no carrier on its `/derp` floor: the one way in, for
+    /// the walk and for the sweep that gave its carrier up (#5213). It is built
+    /// from what this node holds, so it waits for no answer. `false` when
+    /// [`RelayCoordinator::build_floor`] refused, which says why.
+    async fn install_floor(
         &self,
         wg: &mut WgDevice,
         by_node: &mut HashMap<ObjectId, Installed>,
         tun: &Arc<dyn TunIo>,
-        link: ReadyLink,
-        relay_bq: &mut RelayBuildQueue,
-    ) {
+        coord: &mut RelayCoordinator,
+        node_id: ObjectId,
+        cfg: &PeerConfig,
+    ) -> bool {
+        let Some(link) = coord.build_floor(node_id, cfg) else {
+            return false;
+        };
+        let t0 = Instant::now();
+        // `install_ready` for a link that never goes over QUIC.
+        self.open_relay_link(&link).await;
+        self.install_built(wg, by_node, tun, link, None).await;
+        warn_if_slow("install_ready(floor)", t0);
+        true
+    }
+
+    /// The first half of every relay install: the monitor's switch, and the
+    /// datagram that opens our side of the relay.
+    async fn open_relay_link(&self, link: &ReadyLink) {
         // P3 PR-A — a relay install is a switch too (production mode only:
         // the Direct/test carrier mode funnels loopback links through here,
         // which aren't relay-tier decisions).
@@ -2594,6 +2996,28 @@ impl OverlayRuntime {
             // its error means coturn drops this peer's inbound wholesale.
             let _ = crate::overlay::wg::assert_relay_permission(conn, *dst, "install").await;
         }
+    }
+
+    /// Install a ready carrier as a WG peer, add its `/32` route, and record
+    /// it (pubkey + IP) for later removal. #5312 — a relay link for a peer that is on
+    /// `/derp` is tried beside that instead (`runtime/relay_try.rs`): "ready" is this
+    /// end's word, not the peer's.
+    pub(super) async fn install_ready(
+        &self,
+        wg: &mut WgDevice,
+        by_node: &mut HashMap<ObjectId, Installed>,
+        tun: &Arc<dyn TunIo>,
+        link: ReadyLink,
+        relay_bq: &mut RelayBuildQueue,
+    ) {
+        let ready = Instant::now();
+        let beside = link.relay_kind != RelayKind::Derp
+            && self.derp_holds(wg, by_node, &link.node_id, ready, true);
+        if beside {
+            self.open_beside(by_node, &link).await;
+        } else {
+            self.open_relay_link(&link).await;
+        }
         // Phase D — a single-relay link FORCES the QUIC carrier, ignoring the
         // `OVERLAY_QUIC` opt-in: a raw `Carrier::Relay` discards the recv source
         // (wg.rs recv), so the anchor would reply to the dialer's ADVERTISED
@@ -2610,10 +3034,7 @@ impl OverlayRuntime {
         // raw (A2). The gate below is belt-and-suspenders: a DERP link already
         // sets `single_relay: None` + `supports_quic: false`, but the explicit
         // `Turn` check keeps a future field-add from silently upgrading it.
-        let want_quic = link.relay_parts.is_some()
-            && link.relay_kind == RelayKind::Turn
-            && (link.single_relay.is_some() || (overlay_quic_enabled() && link.supports_quic));
-        if want_quic {
+        if wants_quic(&link) {
             // rc.211 — the QUIC-over-TURN rendezvous (up to QUIC_BUILD_TIMEOUT
             // = 8 s) runs OFF-LOOP: awaiting it here head-of-line-blocked the
             // `tun.read_packet()` arm for its full duration — the field-proven
@@ -2652,7 +3073,13 @@ impl OverlayRuntime {
             // newer build) landed meanwhile.
             let raw_first = super::super::direct::quic_async_enabled();
             let bg_link = link.clone();
-            if raw_first {
+            let window = self.relay_try.window;
+            // #5312 — a build that met nobody says so: its slot kept the walk from
+            // coordinating the pair again, for as long as the pair had no direct path.
+            let says_so = self.relay_try.on;
+            if beside {
+                self.overdue_later(epoch, &link, ready, &tx);
+            } else if raw_first {
                 self.install_built(wg, by_node, tun, link, None).await;
             }
             tokio::spawn(async move {
@@ -2672,7 +3099,7 @@ impl OverlayRuntime {
                     // The SERVER holds one continuous accept for the whole
                     // window; the CLIENT retries connect attempts inside it,
                     // so any single overlap suffices.
-                    let deadline = tokio::time::Instant::now() + QUIC_UPGRADE_DEADLINE;
+                    let deadline = tokio::time::Instant::now() + window;
                     let mut last_err: Option<anyhow::Error> = None;
                     loop {
                         let window = if am_server {
@@ -2707,12 +3134,13 @@ impl OverlayRuntime {
                         tokio::time::sleep(QUIC_UPGRADE_RETRY_GAP).await;
                     }
                     .or_else(|| {
-                        // Raw is ALREADY live — this is a missed upgrade, not
-                        // a fallback: one line at the end of the window, with
-                        // the last attempt's rendezvous diagnostics.
+                        // Raw is ALREADY live, or `/derp` still is (#5312) — this
+                        // is a missed upgrade, not a fallback: one line at the end of
+                        // the window, with the last attempt's rendezvous diagnostics.
+                        let on = if beside { "/derp" } else { "raw relay" };
                         info!(peer = %link.node_id, single_relay = ?link.single_relay, am_server,
                               e = %last_err.map(|e| e.to_string()).unwrap_or_default(),
-                              "overlay: QUIC upgrade did not rendezvous within the window — staying on raw relay");
+                              "overlay: QUIC upgrade did not rendezvous within the window — staying on {on}");
                         None
                     })
                 } else {
@@ -2755,12 +3183,34 @@ impl OverlayRuntime {
                 // Raw-first: only a SUCCESSFUL upgrade needs a commit — the
                 // raw carrier is already installed, and re-sending it would
                 // re-install (re-handshake) the peer for nothing.
-                if raw_first && quic.is_none() {
-                    return;
-                }
+                let what = match quic {
+                    None if raw_first && !says_so => return,
+                    None if raw_first => Built::Unanswered,
+                    quic => Built::Carrier(quic),
+                };
                 // Receiver dropped ⇒ runtime exited; the build is moot.
-                let _ = tx.send(BuiltRelay { epoch, link, quic }).await;
+                let _ = tx
+                    .send(BuiltRelay {
+                        epoch,
+                        link,
+                        ready,
+                        what,
+                    })
+                    .await;
             });
+            return;
+        }
+        if beside {
+            // Its raw carrier is all there is, so that is what the peer is asked on.
+            let epoch = relay_bq.stamp(link.node_id);
+            self.overdue_later(epoch, &link, ready, &relay_bq.tx);
+            let raw = BuiltRelay {
+                epoch,
+                link,
+                ready,
+                what: Built::Carrier(None),
+            };
+            report_after(Duration::ZERO, raw, &relay_bq.tx);
             return;
         }
         self.install_built(wg, by_node, tun, link, None).await;
@@ -2768,8 +3218,8 @@ impl OverlayRuntime {
 
     /// #27 — act on one unroutable inbound `/derp` frame: FOLLOW that peer onto
     /// DERP, because a peer only relays to us once it has demoted, so we are
-    /// holding a carrier it has abandoned. Returns `true` when a carrier was
-    /// actually installed (the caller then re-reconciles + republishes).
+    /// holding a carrier it has abandoned. Returns `true` when a pair moved
+    /// (the caller then re-reconciles + republishes).
     ///
     /// Extracted from the select arm so the decision is testable: the arm is
     /// glue, and every gate below is a rule.
@@ -2782,6 +3232,7 @@ impl OverlayRuntime {
         relay: &mut Option<RelayCoordinator>,
         tun: &Arc<dyn TunIo>,
         current_peers: &HashMap<ObjectId, NetmapPeer>,
+        upgrade_probes: &mut HashMap<ObjectId, UpgradeProbe>,
         relay_bq: &mut RelayBuildQueue,
         cooldown: &mut HashMap<ObjectId, Instant>,
     ) -> bool {
@@ -2818,10 +3269,13 @@ impl OverlayRuntime {
         // A promotion is therefore given a grace period: comfortably longer
         // than the observed latch, short enough that a peer which genuinely
         // stays on the relay is still followed within a sweep or two.
-        if by_node
-            .get(&nid)
-            .is_some_and(|e| e.is_direct && e.since.elapsed() < PROMOTE_FOLLOW_GRACE)
-        {
+        //
+        // #5312 — a relay link that took `/derp`'s place has the same few moments, and
+        // is ASKED in them (`begin_follow`). With that switched off it is left alone.
+        if by_node.get(&nid).is_some_and(|e| {
+            (e.is_direct && e.since.elapsed() < PROMOTE_FOLLOW_GRACE)
+                || (!self.follow_mbb && e.fresh_from_derp())
+        }) {
             debug!(
                 peer = %nid,
                 "overlay relay: /derp frame within the promote grace — the peer is still \
@@ -2842,6 +3296,45 @@ impl OverlayRuntime {
         if cooldown.get(&nid).is_some_and(|&t| now < t) {
             return false;
         }
+        // FR-139 — an ESTABLISHED carrier is asked, or held until `/derp` is
+        // proven, before the pair moves (`follow.rs`). What stays on the follow
+        // below: a peer with no carrier, or with one that never handshook
+        // (nothing to protect), and a relay carrier beside a direct probe,
+        // whose slot the follow would need and whose deadline it would wait out.
+        if self.follow_mbb
+            && let Some(e) = by_node.get_mut(&nid)
+            && wg.peer_handshake_done(&e.pubkey) == Some(true)
+        {
+            match upgrade_probes.get(&nid) {
+                None => {
+                    cooldown.insert(nid, now + DERP_FOLLOW_COOLDOWN);
+                    return self
+                        .begin_follow(
+                            nid,
+                            cfg,
+                            wg,
+                            by_node,
+                            relay,
+                            tun,
+                            current_peers,
+                            upgrade_probes,
+                            relay_bq,
+                        )
+                        .await;
+                }
+                // A `/derp` probe is out already: its verdict answers this
+                // frame too.
+                Some(p) if p.tier == DirectTier::Relay => return false,
+                // A direct one has the slot. Its verdict comes first, and this
+                // frame is answered when it is in: the next one can be a
+                // keepalive interval away.
+                Some(_) if e.is_direct || e.fresh_from_derp() => {
+                    e.follow_owed = true;
+                    return false;
+                }
+                Some(_) => {}
+            }
+        }
         let Some(coord) = relay.as_mut() else {
             return false;
         };
@@ -2849,10 +3342,6 @@ impl OverlayRuntime {
         let was = by_node.get(&nid).map(|e| e.tier);
         match coord.follow_peer_to_derp(nid, cfg) {
             Some(link) => {
-                warn!(
-                    peer = %nid, ?was,
-                    "overlay relay: peer is relaying to us over /derp while we hold another carrier — following it onto DERP now (demote-follow)"
-                );
                 // #29 — and SUPPRESS the tier we are leaving. Otherwise
                 // make-before-break re-promotes it the moment its probe
                 // latches, the peer keeps relaying, and the two mechanisms flap
@@ -2861,9 +3350,16 @@ impl OverlayRuntime {
                 // the path CARRIES; it says nothing about whether the peer
                 // intends to use it, and the peer's own frames are the better
                 // evidence. Decaying, so direct returns on its own.
-                if let Some(t) = was.filter(|t| t.is_direct()) {
-                    let mbb = crate::overlay::direct::make_before_break_enabled();
-                    self.shadow(|s| s.mon.on_peer_relayed_instead(&nid, t, mbb, Instant::now()));
+                let booked = by_node.get(&nid).filter(|e| e.is_direct).map(|e| {
+                    self.book_follow(&nid, e.tier, super::follow::carrier_was_silent(wg, e, now))
+                });
+                warn!(
+                    peer = %nid, ?was, booked = booked.unwrap_or("nothing"),
+                    "overlay relay: peer is relaying to us over /derp while we hold another carrier — following it onto DERP now (demote-follow)"
+                );
+                if !self.follow_mbb {
+                    crate::evidence::FOLLOW_LEGACY
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 self.install_ready(wg, by_node, tun, link, relay_bq).await;
                 true
@@ -2986,8 +3482,13 @@ impl OverlayRuntime {
         }
         // 2. Probes on RELAY peers also ride the old sockets — drop them
         //    without a verdict (the plane vanished under them; that says
-        //    nothing about the tier).
-        let probe_nids: Vec<ObjectId> = upgrade_probes.keys().copied().collect();
+        //    nothing about the tier). #5312 — a relay link that is tried beside
+        //    `/derp` has a socket of its own, and stays.
+        let probe_nids: Vec<ObjectId> = upgrade_probes
+            .iter()
+            .filter(|(_, p)| p.beside.is_none())
+            .map(|(nid, _)| *nid)
+            .collect();
         for nid in probe_nids {
             if let Some(p) = upgrade_probes.remove(&nid) {
                 wg.drop_direct_probe(&p.pubkey).await;
@@ -3047,6 +3548,9 @@ impl OverlayRuntime {
         // 6. Every direct-tier measurement was made through sockets that no
         //    longer exist — reset that evidence (relay evidence survives).
         self.shadow(|s| s.mon.on_local_rebuild());
+        if let Some(r) = relay.as_mut() {
+            r.forget_too_small();
+        }
         Some(stun_rx)
     }
 
@@ -3283,6 +3787,7 @@ mod tests {
         DirectCtx {
             socks: vec![],
             my_ips: vec![Ipv4Addr::new(192, 168, 68, 126)],
+            wide_lans: vec![],
             endpoints: vec![],
             public_sock: None,
             punch,
@@ -3437,6 +3942,128 @@ mod tests {
             CandidateRotation::default(),
         );
         assert!(off_link.lan.is_none());
+    }
+
+    /// #5150 — the context that the sockets are bound into knows the wide LANs, from
+    /// the prefixes this host reports.
+    #[test]
+    fn the_bound_sockets_know_the_wide_lans() {
+        let (me, lo) = (Ipv4Addr::new(10, 1, 4, 10), Ipv4Addr::LOCALHOST);
+        let c = DirectCtx::bound(vec![], vec![me], vec![], None, &[(me, 22), (lo, 8)]);
+        assert_eq!(c.wide_lans, [(me, 22)]);
+        assert!(direct::interface_prefixes().contains(&(lo, 8)));
+    }
+
+    /// #5150 — a candidate found by our own wider prefix is dialed, and holds no
+    /// other tier back: behind one public address the punch stays on the ballot
+    /// from the first failure on, not after [`LAN_DEAD_STRIKES`]. And one that the
+    /// /24 rule finds is still the one that is dialed, wherever it stands.
+    #[tokio::test]
+    async fn a_wider_prefix_adds_the_lan_and_keeps_the_punch() {
+        let mut c = ctx(Some("37.63.112.129:43649"), Some("cone")).await;
+        let me = Ipv4Addr::new(10, 1, 4, 10);
+        c.my_ips = vec![me];
+        c.wide_lans = vec![(me, 22)];
+        let srflx = ["37.63.112.129:43610"];
+        let cands = |lan: &[&str]| {
+            let p = peer(lan, &srflx, Some("cone"));
+            resolve_direct_candidates(Some(&c), &p, CandidateRotation::default())
+        };
+        let wide = cands(&["10.1.6.20:43648"]);
+        assert_eq!(wide.lan, Some((me, "10.1.6.20:43648".parse().unwrap())));
+        assert!(wide.srflx.is_some(), "a guess took the punch away");
+        let both = cands(&["10.1.6.20:43648", "10.1.4.11:43648"]);
+        assert_eq!(both.lan, Some((me, "10.1.4.11:43648".parse().unwrap())));
+        assert!(both.srflx.is_none(), "the /24 rule, as before");
+    }
+
+    /// #3618 — an address that is passed by leaves its place to the next one of its tier, in
+    /// the order a dial takes them: the /24 rule before the wider prefix, and on the public
+    /// tiers from the turn the strikes chose, round to where it began. The port is none of
+    /// it. Each tier is asked for itself. The public tier is off by default, so this cell
+    /// runs its test binary once more with the tier on.
+    #[tokio::test]
+    async fn an_address_that_is_passed_by_leaves_its_place_to_the_next_one() {
+        const TWICE: &str = "PASSED_BY_CELL";
+        if std::env::var(TWICE).is_err() {
+            let name = "overlay::runtime::establish::tests::\
+                        an_address_that_is_passed_by_leaves_its_place_to_the_next_one";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(TWICE, "1")
+                .env("ROOMLERD_OVERLAY_PUBLIC_DIRECT", "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let mut c = ctx(Some("5.5.5.5:1"), None).await;
+        c.public_sock = Some(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        let me = Ipv4Addr::new(10, 1, 4, 10);
+        c.my_ips = vec![me];
+        c.wide_lans = vec![(me, 22)];
+        let own = [
+            "10.1.6.20:1",
+            "10.1.4.11:1",
+            "10.1.4.12:1",
+            "37.63.112.1:1",
+            "37.63.112.2:1",
+            "37.63.112.3:1",
+        ];
+        let nats = ["37.63.113.1:1", "37.63.113.2:1", "37.63.113.3:1"];
+        let p = peer(&own, &nats, None);
+        let got = |turn: u32, tier: DirectTier, passed: &[&str]| {
+            let rot = CandidateRotation {
+                public: turn,
+                srflx: turn,
+                lan: 0,
+            };
+            let ip = |e: &&str| e.parse::<IpAddr>().unwrap();
+            let c = resolve_open_candidates(Some(&c), &p, rot, &|t, at| {
+                t == tier && passed.iter().any(|e| ip(e) == at)
+            });
+            [c.lan.map(|(_, dst)| dst), c.public, c.srflx]
+                .map(|dst| dst.map_or(String::new(), |d| d.to_string()))
+        };
+        let (lan, public, srflx) = (DirectTier::Lan, DirectTier::Public, DirectTier::Srflx);
+        assert_eq!(got(0, lan, &[]), [own[1], own[3], nats[0]]);
+        assert_eq!(got(4, lan, &[]), [own[1], own[4], nats[1]]);
+        for (passed, next) in [
+            (&["10.1.4.11"][..], own[2]),
+            (&["10.1.4.11", "10.1.4.12"], own[0]),
+            (&["10.1.4.11", "10.1.4.12", "10.1.6.20"], ""),
+        ] {
+            assert_eq!(got(0, lan, passed), [next, own[3], nats[0]], "{passed:?}");
+        }
+        let (one, two, all) = (
+            ["37.63.112.1", "37.63.113.1"],
+            ["37.63.112.2", "37.63.113.2", "37.63.112.3", "37.63.113.3"],
+            [
+                "37.63.112.1",
+                "37.63.113.1",
+                "37.63.112.2",
+                "37.63.113.2",
+                "37.63.112.3",
+                "37.63.113.3",
+            ],
+        );
+        for (turn, passed, next) in [
+            (0, &one[..], Some(1)),
+            (1, &one, Some(1)),
+            (3, &one, Some(1)),
+            (1, &two, Some(0)),
+            (5, &two, Some(0)),
+            (0, &all, None),
+        ] {
+            let at = |list: &[&'static str]| next.map_or("", |n: usize| list[n]);
+            let (was_p, was_s) = (own[3 + turn as usize % 3], nats[turn as usize % 3]);
+            let what = format!("turn {turn}: {passed:?}");
+            let want = [own[1], at(&own[3..]), was_s];
+            assert_eq!(got(turn, public, passed), want, "{what}");
+            let want = [own[1], was_p, at(&nats)];
+            assert_eq!(got(turn, srflx, passed), want, "{what}");
+        }
     }
 
     /// #3530 — the slack covers every rx-stale silence a freeze makes, on both

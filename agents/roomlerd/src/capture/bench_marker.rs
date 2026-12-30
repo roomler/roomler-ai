@@ -30,6 +30,19 @@ const DEAD_BAND: u32 = 40;
 /// The downscale factors a decoder tries, smallest first.
 const SCALES: [u32; 3] = [1, 2, 4];
 
+/// `ROOMLERD_BENCH`, bench mode: truthy the way every other agent switch is.
+/// The synthetic source reads it at each open, and the lock frame once a
+/// process (FR-135 R12 N18, `lock_overlay`). Here, not in the synthetic
+/// source, because the lock frame is on every build and the synthetic source
+/// only on one with `synthetic-frame-source`.
+pub fn bench_env() -> bool {
+    matches!(
+        tunnel_core::env::node_env("BENCH").as_deref().map(str::trim),
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+            || v.eq_ignore_ascii_case("on")
+    )
+}
+
 /// The sequence number a frame counter carries (12 bits, wrapping).
 pub fn seq_of(counter: u64) -> u16 {
     (counter & 0x0FFF) as u16

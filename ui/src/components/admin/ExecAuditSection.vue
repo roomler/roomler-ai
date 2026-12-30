@@ -126,6 +126,7 @@ import { useAgentStore, type ExecAuditEntry } from '@/stores/agents'
 import { deviceLabel } from '@/composables/useHideDeviceName'
 import { useOpenRows } from '@/composables/useOpenRows'
 import { usePhoneSlice } from '@/composables/usePhoneSlice'
+import { shortId } from '@/utils/shortId'
 
 const props = defineProps<{
   tenantId: string
@@ -139,9 +140,8 @@ const loading = ref(false)
 const error = ref<string | null>(null)
 
 // FR-116 P3d — a phone shows 20 cards at a time. FR-120 P4 — each card shows
-// what decides and opens on a tap for the rest, the whole command included
-// (`title` is the desktop's way to the whole of it, and a touch screen has no
-// hover).
+// what decides and opens on a tap for the rest, the whole command included (the
+// desktop reads it in the `title`, and a touch screen has no hover).
 const { xs } = useDisplay()
 const { visible, remaining, nextCount, showMore } = usePhoneSlice(entries)
 const { isOpen, toggle } = useOpenRows<string>()
@@ -195,13 +195,13 @@ const userNames = computed(() => {
 })
 
 function deviceName(id: string): string {
-  return deviceNames.value[id] ?? id.slice(0, 8)
+  return deviceNames.value[id] ?? shortId(id)
 }
 
 function userName(id: string): string {
   // FR-94 — a refused claim names no user: the device's service asked.
   if (/^0{24}$/.test(id)) return "device's service"
-  return userNames.value[id] ?? id.slice(0, 8)
+  return userNames.value[id] ?? shortId(id)
 }
 
 function resultLabel(e: ExecAuditEntry): string {

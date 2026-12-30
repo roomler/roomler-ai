@@ -73,6 +73,7 @@ import {
   type ChunkFramingState,
 } from './rc-chunk-framing'
 import { createBenchSampler } from './rc-bench-sampler'
+import { createScrollSampler, type ScrollSampler } from './rc-scroll-sampler'
 import { startViewerHzBursts } from './rc-viewer-hz'
 import { createDecoderColorSpace, frameColorSpace, rcDecoderConfig } from './rc-decoder-config'
 import { createDecodeRecovery } from './rc-decode-recovery'
@@ -99,6 +100,10 @@ type InitCanvasMessage = {
    *  Set only when the knob is on AND the agent advertised `bench`; sticks
    *  across the idempotent visible-canvas re-init, like `ctxMode`. */
   bench?: boolean
+  /** FR-167 R12 part 3 (N15) — scroll mode: read the scroll page off a
+   *  painted frame twice a second. Only `true` makes the sampler; a later
+   *  init that omits it (the visible-canvas re-init) keeps it. */
+  scroll?: boolean
   /** FR-130 P2 — tell the decoder the colour space the agent converted with
    *  (set S, BT.601 limited; `rc-decoder-config.ts`). Resolved per session by
    *  the composable (`sessionColorSpace`, off under the kill switch
@@ -180,6 +185,9 @@ type PaintGapMarkMessage = { type: typeof PAINT_GAP_MARK }
  *  decoder failed past R1's budget: restart the decode path in place
  *  (`restartDecode`). `why` is the page's, for its own line. */
 type RestartDecodeMessage = { type: 'restart-decode'; why?: 'error' | 'stall' }
+/** #5043 (`rc.connect` v4) — the page's watchdog asks for the counts before
+ *  the first frame; the answer is `dc-counts` (`dcCounts`). */
+type CountsMessage = { type: 'counts' }
 type CloseMessage = { type: 'close' }
 type IncomingMessage =
   | InitCanvasMessage
@@ -194,6 +202,7 @@ type IncomingMessage =
   | MediaHoldMessage
   | PaintGapMarkMessage
   | RestartDecodeMessage
+  | CountsMessage
   | CloseMessage
 
 const HEADER_BYTES = 13
@@ -215,6 +224,8 @@ const workerScope = self as unknown as {
 
 /** FR-16 L4 — reads the bench probe off painted frames, only while armed. */
 const bench = createBenchSampler({ post: (m) => workerScope.postMessage(m), now: epochNowMs })
+/** FR-167 R12 part 3 (N15) — the scroll read; null unless scroll mode. */
+let scroll: ScrollSampler | null = null
 
 /** FR-130 P2 — the session's decoder colour space, and its one fallback: a
  *  browser that refuses it gets the config without it (one console line on
@@ -565,6 +576,20 @@ let lateChunks = 0
  *  drops it (FR-148 P4b-6): it came whole off the wire. */
 const keyFramesWhole: [number, number] = [0, 0]
 
+/** #5043 (`rc.connect` v4) — the two counts the page's record of an attempt
+ *  reads: the video bytes, and the key frames completed whole (a framed
+ *  session's alone). `stats` carries them too, but at most once a second and
+ *  only on a chunk or a frame, so a burst that stops keeps its last second and
+ *  a key frame can complete between two windows. Before the first frame a key
+ *  frame whole posts them at once (`dc-counts`), and so does the page's ask on
+ *  each watchdog tick (`counts`); `first-frame` carries them for a painted
+ *  record. */
+function dcCounts(): { bytes: number; kf?: [number, number] } {
+  const counts: { bytes: number; kf?: [number, number] } = { bytes: statsBytesTotal }
+  if (chunkFraming) counts.kf = [keyFramesWhole[0], keyFramesWhole[1]]
+  return counts
+}
+
 workerScope.onmessage = (e) => {
   const msg = e.data
   if (!msg) return
@@ -586,6 +611,7 @@ workerScope.onmessage = (e) => {
     if (msg.sharpen !== undefined) sharpenMode = normalizeSharpenMode(msg.sharpen)
     if (msg.sharpness !== undefined) sharpness = normalizeSharpness(msg.sharpness)
     if (typeof msg.bench === 'boolean') bench.setEnabled(msg.bench)
+    if (msg.scroll === true) scroll ??= createScrollSampler({ post: (m) => workerScope.postMessage(m) })
     ctx = canvas.getContext('2d', ctxOptionsFor(ctxMode))
     if (typeof msg.codec === 'string' && msg.codec.length > 0) {
       activeCodec = msg.codec
@@ -632,6 +658,9 @@ workerScope.onmessage = (e) => {
     onChunk(msg.bytes, msg.sentAt, msg.deadline === true)
   } else if (msg.type === 'restart-decode') {
     restartDecode()
+  } else if (msg.type === 'counts') {
+    // #5043 — the page's ask, on each watchdog tick before the first frame.
+    workerScope.postMessage({ type: 'dc-counts', ...dcCounts() })
   } else if (msg.type === 'video-channel') {
     // FR-135 R3 — the page moved the channel itself here, and keeps no copy
     // of it, so it waits to hear the channel arrived (`video-channel-attached`).
@@ -685,7 +714,11 @@ function onChunk(bytes: ArrayBuffer, sentAt: number | undefined, deadline: boole
     const lane = deadline ? 1 : 0
     const r = stripChunkPrefix(framingStates[lane], u8)
     // FR-148 P4b-5a — a key frame whole, on the channel this message came on.
-    if (r.payload && r.key) keyFramesWhole[lane]++
+    if (r.payload && r.key) {
+      keyFramesWhole[lane]++
+      // #5043 — before the first frame, the page's record hears it at once.
+      if (framesDecoded === 0) workerScope.postMessage({ type: 'dc-counts', ...dcCounts() })
+    }
     if (r.gap && frameOrder.lost(deadline, r.abandoned ?? [], performance.now())) {
       // FR-135 R1 — the deltas behind the gap reference the frame it lost,
       // so they wait at the gate for the IDR asked for below. Decoded, they
@@ -944,6 +977,9 @@ function initDecoder() {
           // FR-130 P2 — the colour space the decoder says it produced: how the
           // field reads, per session, what it made of the stream.
           colorSpace: frameColorSpace(frame),
+          // #5043 (`rc.connect` v4) — the counts at this frame, for the
+          // record a first frame writes.
+          ...dcCounts(),
         }
       }
       statsLastWidth = renderW
@@ -954,6 +990,7 @@ function initDecoder() {
       // FR-16 L4 — a clone for the probe read, taken before paint closes
       // `render`; null unless a bench probe is outstanding.
       const benchClone = bench.take(render)
+      const scrollClone = scroll?.take(render, performance.now()) ?? null
       const paintT0 = performance.now()
       const drew = paintFrame(render, renderW, renderH)
       const paintT1 = performance.now()
@@ -966,6 +1003,7 @@ function initDecoder() {
       // #3566 — the page times the probe from its own clock, so the paint
       // stamp goes back on it.
       if (benchClone) bench.settle(benchClone, toPageEpochMs(epochNowMs(), pageSkewMs))
+      if (scrollClone) scroll?.settle(scrollClone)
       // FR-135 R1 — this paint ends an outage, if one is open.
       const recovered = decodeRecovery.onOutput(performance.now())
       if (recovered) {
@@ -1026,7 +1064,7 @@ function initDecoder() {
   // throws on it goes again without it (`rc-decoder-config.ts`). Every other
   // field is the worker's own, unchanged. A codec this browser cannot decode
   // after all shows up in the error callback above, and before the first
-  // frame the composable bans the transport and renegotiates.
+  // frame the composable bans the cell and renegotiates.
   try {
     const applied = decoderColorSpace.configure(decoder, (colorSpace) => rcDecoderConfig({
       codec: activeCodec,

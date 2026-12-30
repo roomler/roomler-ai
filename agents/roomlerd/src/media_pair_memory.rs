@@ -59,6 +59,9 @@ const SRFLX_MAX: usize = 16;
 /// What the agent learns about a session's viewer before its pump opens.
 #[derive(Debug, Default)]
 pub struct PairFacts {
+    /// #5337 — the viewer's name, as the person at the screen reads it. Known
+    /// before the session's media task runs, which `user` is not.
+    name: OnceLock<String>,
     user: OnceLock<String>,
     srflx: Mutex<Vec<IpAddr>>,
 }
@@ -76,10 +79,30 @@ impl PairFacts {
         facts
     }
 
+    /// [`Self::register`], with the viewer's name, from `rc:request`.
+    pub fn named(session_id: ObjectId, name: &str) -> Arc<Self> {
+        let facts = Self::register(session_id);
+        let _ = facts.name.set(name.to_owned());
+        facts
+    }
+
     /// The facts of a session whose peer still lives.
     pub fn of(session_id: ObjectId) -> Option<Arc<Self>> {
         let all = FACTS.lock().unwrap_or_else(PoisonError::into_inner);
         all.get(&session_id).and_then(Weak::upgrade)
+    }
+
+    /// #5337 — whether two live sessions may be of one viewer: they have one
+    /// name, and are not known to be two users. `false` while a name is not
+    /// known. Two people of one name can read as one until both users are.
+    pub fn one_viewer(a: ObjectId, b: ObjectId) -> bool {
+        let (Some(a), Some(b)) = (Self::of(a), Self::of(b)) else {
+            return false;
+        };
+        let users = (a.user.get(), b.user.get());
+        a.name.get().is_some_and(|name| !name.is_empty())
+            && a.name.get() == b.name.get()
+            && !matches!(users, (Some(a), Some(b)) if a != b)
     }
 
     /// The controlling user, from `rc:request`. Set once.
@@ -463,7 +486,7 @@ async fn model_open(
             .remote_addr
             .parse::<IpAddr>()
             .ok()
-            .map(|ip| (pair.remote_kind, ip)),
+            .map(|ip| (pair.far_end_kind(), ip)),
     });
     let mut guard = ModelGuard::new(session_id, key);
     guard.path = pm::default_path();
@@ -754,6 +777,38 @@ mod tests {
         drop(found);
         drop(facts);
         assert!(PairFacts::of(id).is_none());
+    }
+
+    /// #5337 — two sessions read as one viewer's by their name, unless their users
+    /// are known to be two; a name that is not known, or empty, reads as nobody's.
+    #[test]
+    fn two_sessions_of_one_name_are_one_viewers_unless_their_users_differ() {
+        let ids = [(); 4].map(|()| ObjectId::new());
+        let [first, again, other, unnamed] = ids;
+        let facts = [
+            PairFacts::named(first, "One person"),
+            PairFacts::named(again, "One person"),
+            PairFacts::named(other, "Another"),
+            PairFacts::register(unnamed),
+        ];
+        assert!(PairFacts::one_viewer(first, again), "no user is known yet");
+        assert!(!PairFacts::one_viewer(first, other));
+        for nobody in [unnamed, ObjectId::new()] {
+            assert!(!PairFacts::one_viewer(first, nobody));
+            assert!(!PairFacts::one_viewer(nobody, nobody));
+        }
+        let user = ObjectId::parse_str(USER).unwrap();
+        facts[0].set_user(user);
+        assert!(PairFacts::one_viewer(first, again), "one user is known");
+        facts[1].set_user(user);
+        assert!(PairFacts::one_viewer(first, again));
+        let third = ObjectId::new();
+        let its = PairFacts::named(third, "One person");
+        its.set_user(ObjectId::new());
+        assert!(!PairFacts::one_viewer(first, third), "two people, one name");
+        let empty = [ObjectId::new(), ObjectId::new()];
+        let _empty = empty.map(|id| PairFacts::named(id, ""));
+        assert!(!PairFacts::one_viewer(empty[0], empty[1]));
     }
 
     /// Today's tag is formed from the overlay's answer exactly as the pump

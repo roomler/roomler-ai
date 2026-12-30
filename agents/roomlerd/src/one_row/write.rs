@@ -180,6 +180,10 @@ impl Gate {
             if waited >= bound {
                 return Err(Held);
             }
+            #[allow(
+                clippy::unchecked_time_subtraction,
+                reason = "waited >= bound returned above"
+            )]
             let pause = every.min(bound - waited);
             match shutdown.as_mut() {
                 Some(stop) => {
@@ -214,6 +218,10 @@ impl Gate {
             if waited >= bound {
                 return Err(Held);
             }
+            #[allow(
+                clippy::unchecked_time_subtraction,
+                reason = "waited >= bound returned above"
+            )]
             std::thread::sleep(every.min(bound - waited));
         }
     }
@@ -704,11 +712,13 @@ mod tests {
             // The root verbs (enroll, adopt-enrollment, re-enroll, org) under
             // their `RootVerb`; the person's blank file (not root's); the
             // clean run (W10) and the stop (W11) under a permit, the stop's
-            // read without one when held; the join closure's read and
-            // `org ls`'s (W22).
+            // read without one when held; `org ls`'s read (W22). A joined
+            // org's loop reads nothing: the join hands it what it saved.
             ("app.rs config::save(", 7),
             ("app.rs config::save_fresh(", 2),
             ("app.rs config::load(", 2),
+            // The second is `self-update`'s read of whether this device updates
+            // itself (#5132): it writes nothing, so it takes no lock.
             ("app.rs config::load_without_writing(", 2),
             ("app.rs config::load_existing_as_found(", 1),
             ("app.rs config::load_as_found(", 1),

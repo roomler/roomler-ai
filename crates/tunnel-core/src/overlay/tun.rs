@@ -94,6 +94,16 @@ pub trait TunIo: Send + Sync {
     /// events, so a VPN that re-adds its `/32` loses it again within ~2 s.
     async fn defend_self_route(&self, _self_ip: std::net::Ipv4Addr) {}
 
+    /// #5308 — this device's hand-over of port 53 of its own address to the
+    /// MagicDNS resolver, which then listens on ports of its own
+    /// ([`super::dns_hand_over`]). `None`, the default, is a device whose
+    /// resolver binds port 53 itself: every one but a Mac's utun, and that one
+    /// too where it cannot hand over ([`super::dns_hand_over::gate`]). A
+    /// wrapper device must forward this.
+    fn dns_hand_over(&self) -> Option<std::sync::Arc<super::dns_hand_over::DnsHandOver>> {
+        None
+    }
+
     /// Phase 1 — install an OS route for a subnet `cidr` (e.g. `"192.168.1.0/24"`)
     /// via this device, so LAN behind a router-peer is reachable over the
     /// overlay. Default no-op; best-effort.
@@ -4199,11 +4209,77 @@ mod system {
         (m == if ones == 0 { 0 } else { !0u32 << (32 - ones) }).then_some(ones as u8)
     }
 
-    /// A live OS TUN device. `tun::AsyncDevice::{recv,send}` take `&self`,
-    /// so a single `Arc<AsyncDevice>` backs the bridge's concurrent read
+    /// The device a [`SystemTun`] reads and writes.
+    #[cfg(target_os = "linux")]
+    type OsDevice = LinuxTun;
+    #[cfg(not(target_os = "linux"))]
+    type OsDevice = tun::AsyncDevice;
+
+    /// Linux: `tun`'s device behind an `AsyncFd` of our own (#5253).
+    ///
+    /// `tun::AsyncDevice` is the same but for one thing: its read waits for
+    /// `READABLE` alone. When the interface is deleted (`ip link del`), the
+    /// kernel reports EPOLLERR on the descriptor and nothing else, tokio files
+    /// that under `ERROR`, and the read waited on for good. Nothing else tells
+    /// the runtime that its device is gone, so the mesh stayed down until the
+    /// daemon was restarted.
+    #[cfg(target_os = "linux")]
+    struct LinuxTun(tokio::io::unix::AsyncFd<tun::Device>);
+
+    #[cfg(target_os = "linux")]
+    impl LinuxTun {
+        async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+            use tokio::io::Interest;
+            loop {
+                let mut ready = self.0.ready(Interest::READABLE | Interest::ERROR).await?;
+                let gone = ready.ready().is_error();
+                match ready.try_io(|tun| tun.get_ref().recv(buf)) {
+                    Ok(read) => return read,
+                    // The kernel wakes this wait a moment before it takes the
+                    // device off the descriptor. A read in between finds an
+                    // empty queue, and there is no second wake.
+                    Err(_would_block) if gone => {
+                        return Err(std::io::Error::from_raw_os_error(libc::ENODEV));
+                    }
+                    Err(_would_block) => {}
+                }
+            }
+        }
+
+        async fn send(&self, packet: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .async_io(tokio::io::Interest::WRITABLE, |tun| tun.send(packet))
+                .await
+        }
+
+        /// Is the interface deleted? The question [`Self::recv`] waits on,
+        /// asked once. One that is down, or has no address, is still there.
+        fn is_gone(&self) -> bool {
+            use std::os::fd::AsRawFd;
+            let mut asked = libc::pollfd {
+                fd: self.0.as_raw_fd(),
+                events: 0,
+                revents: 0,
+            };
+            // SAFETY: one valid `pollfd`, and no wait.
+            unsafe { libc::poll(&mut asked, 1, 0) > 0 }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl std::ops::Deref for LinuxTun {
+        type Target = tun::Device;
+
+        fn deref(&self) -> &tun::Device {
+            self.0.get_ref()
+        }
+    }
+
+    /// A live OS TUN device. `OsDevice`'s `recv` and `send` take `&self`,
+    /// so a single `Arc<OsDevice>` backs the bridge's concurrent read
     /// + write loops.
     pub struct SystemTun {
-        dev: Arc<tun::AsyncDevice>,
+        dev: Arc<OsDevice>,
         /// The interface name the OS actually gave this device.
         ///
         /// On Windows and Linux it is the REQUESTED name ([`IF_NAME`] for
@@ -4278,6 +4354,10 @@ mod system {
         /// address, and its count ([`Self::self_delivered`]).
         #[cfg(target_os = "macos")]
         self_delivery: SelfDelivery,
+        /// #5308 — port 53 of this utun's own address, handed to the MagicDNS
+        /// resolver. `None` where the resolver binds port 53 itself.
+        #[cfg(target_os = "macos")]
+        dns_hand_over: Option<std::sync::Arc<crate::overlay::dns_hand_over::DnsHandOver>>,
         /// WFP hard-permit guard. Holds a dynamic WFP session whose `Drop`
         /// reaps the `roomler`-adapter permit filters, so it must live as
         /// long as the device. `None` when disabled
@@ -4336,7 +4416,8 @@ mod system {
     ///   without the flag, so the open and `TUNSETIFF` happen here and tun
     ///   gets the descriptor (`raw_fd`). Given a descriptor, tun neither
     ///   attaches nor configures, so the address, netmask, MTU and up are
-    ///   applied here too, as tun's own create applies them.
+    ///   applied here too, as tun's own create applies them. The wait on it is
+    ///   ours as well ([`LinuxTun`]).
     /// - **macOS, on the next line.** A utun is a socket, and macOS takes no
     ///   close-on-exec flag at `socket()`. A child forked on another thread
     ///   in between gets a copy; the long-lived children sweep
@@ -4344,7 +4425,7 @@ mod system {
     fn create_device(
         config: &tun::Configuration,
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] name: &str,
-    ) -> std::io::Result<tun::AsyncDevice> {
+    ) -> std::io::Result<OsDevice> {
         let tun_err = |e: tun::Error| std::io::Error::other(e.to_string());
         #[cfg(target_os = "linux")]
         {
@@ -4355,9 +4436,9 @@ mod system {
             config.tun_name(&name).raw_fd(node.into_raw_fd());
             // tun owns the descriptor from here (`close_fd_on_drop` defaults
             // to true), so every failure below closes it, and the device goes.
-            let mut dev = tun::create_as_async(&config).map_err(tun_err)?;
-            tun::AbstractDevice::configure(&mut *dev, &config).map_err(tun_err)?;
-            Ok(dev)
+            let mut dev = tun::create(&config).map_err(tun_err)?;
+            tun::AbstractDevice::configure(&mut dev, &config).map_err(tun_err)?;
+            Ok(LinuxTun(tokio::io::unix::AsyncFd::new(dev)?))
         }
         #[cfg(target_os = "macos")]
         {
@@ -4368,17 +4449,26 @@ mod system {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
+            // Its first call loads the library, so that is kept open for it.
+            #[cfg(windows)]
+            let _kept = roomler_no_wait::keep_beside_the_program(
+                "wintun.dll",
+                roomler_no_wait::Deadline::for_a_start(),
+            )?;
             tun::create_as_async(config).map_err(tun_err)
         }
     }
 
-    /// Linux: the TUN clone device, opened read-write. std opens every file
-    /// close-on-exec, in the `open` itself.
+    /// Linux: the TUN clone device, opened read-write and non-blocking, as
+    /// tokio needs it. std opens every file close-on-exec, in the `open`
+    /// itself.
     #[cfg(target_os = "linux")]
     fn open_tun_node() -> std::io::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
             .read(true)
             .write(true)
+            .custom_flags(libc::O_NONBLOCK)
             .open("/dev/net/tun")
     }
 
@@ -4433,12 +4523,72 @@ mod system {
             };
             // SAFETY: F_GETFD on a descriptor `node` owns.
             let flags = unsafe { libc::fcntl(node.as_raw_fd(), libc::F_GETFD) };
+            // SAFETY: the same, F_GETFL.
+            let status = unsafe { libc::fcntl(node.as_raw_fd(), libc::F_GETFL) };
+            assert_ne!(
+                status & libc::O_NONBLOCK,
+                0,
+                "a blocking read would hold a runtime thread (status {status:#x})"
+            );
             assert!(flags >= 0, "F_GETFD: {}", std::io::Error::last_os_error());
             assert_ne!(
                 flags & libc::FD_CLOEXEC,
                 0,
                 "the TUN descriptor must be close-on-exec from its open on (flags {flags:#x})"
             );
+        }
+
+        /// #5253 — an error on the descriptor with nothing to read is the
+        /// device's end. That is what a read finds between the kernel's wake
+        /// for a deleted interface and the moment the device is off the
+        /// descriptor, and no second wake follows.
+        ///
+        /// A UDP socket stands in, which needs no privilege: the timestamp of
+        /// a packet it sent comes on its error queue, so the kernel reports
+        /// EPOLLERR while a read finds nothing. The real device runs in
+        /// roomlerd's `tun_kernel_tests`.
+        #[tokio::test]
+        async fn an_error_with_nothing_to_read_is_the_devices_end() {
+            use std::os::fd::IntoRawFd;
+            let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.connect(sink.local_addr().unwrap()).unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let stamps = libc::SOF_TIMESTAMPING_TX_SCHED
+                | libc::SOF_TIMESTAMPING_SOFTWARE
+                | libc::SOF_TIMESTAMPING_OPT_TSONLY;
+            // SAFETY: an option of a socket we own, with its own size.
+            let set = unsafe {
+                libc::setsockopt(
+                    socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_TIMESTAMPING,
+                    std::ptr::from_ref(&stamps).cast(),
+                    std::mem::size_of_val(&stamps) as libc::socklen_t,
+                )
+            };
+            assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+            let mut config = tun::Configuration::default();
+            config.raw_fd(socket.try_clone().unwrap().into_raw_fd());
+            let device = tun::create(&config).unwrap();
+            let tun = super::LinuxTun(tokio::io::unix::AsyncFd::new(device).unwrap());
+
+            let mut buf = [0u8; 64];
+            let wait = std::time::Duration::from_millis(200);
+            assert!(
+                tokio::time::timeout(wait, tun.recv(&mut buf))
+                    .await
+                    .is_err()
+            );
+            assert!(!tun.is_gone(), "idle is not gone");
+
+            socket.send(b"x").unwrap();
+            let end = tokio::time::timeout(std::time::Duration::from_secs(5), tun.recv(&mut buf))
+                .await
+                .expect("the read waits on")
+                .expect_err("there was nothing to read");
+            assert_eq!(end.raw_os_error(), Some(libc::ENODEV));
+            assert!(tun.is_gone());
         }
     }
 
@@ -4512,8 +4662,6 @@ mod system {
             return;
         }
         std::thread::spawn(move || {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             // Per netsh call. This thread is detached, so the bound only
             // keeps a wedged firewall service from pinning the thread forever.
             const NETSH_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -4545,40 +4693,125 @@ mod system {
                     }
                 }
             }
-            // 2) THIS overlay adapter → Private profile (registration lags
-            //    the adapter, so retry over ~12 s before giving up quietly).
-            let alias = if_name.replace('\'', "''");
-            for attempt in 1..=6u32 {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                let ok = std::process::Command::new("powershell")
-                    .args([
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-Command",
-                        &format!(
-                            "Set-NetConnectionProfile -InterfaceAlias '{alias}' \
-                             -NetworkCategory Private -ErrorAction Stop"
-                        ),
-                    ])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false);
-                if ok {
+            // 2) THIS overlay adapter → Private profile.
+            set_private_profile(&if_name, &std::thread::sleep);
+        });
+    }
+
+    /// The overlay adapter `if_name` → Private profile. Where what does it is in use,
+    /// one thread of this process waits for that, less often each time, for every
+    /// adapter that comes up meanwhile.
+    #[cfg(windows)]
+    fn set_private_profile(if_name: &str, waits: &dyn Fn(std::time::Duration)) {
+        use crate::start::Again;
+        /// The adapters one thread waits for. The first is the one it is at.
+        static WAITING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let waiting = || WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        if private_profile_tried(if_name, waits) {
+            return;
+        }
+        {
+            let mut waiting = waiting();
+            let another_waits = !waiting.is_empty();
+            if !waiting.iter().skip(1).any(|n| n == if_name) {
+                waiting.push(if_name.to_string());
+            }
+            if another_waits {
+                return;
+            }
+        }
+        tracing::warn!(
+            adapter = %if_name,
+            "overlay: the adapter's profile is still to be set to Private; this is tried again"
+        );
+        let mut again = Again::default();
+        loop {
+            waits(again.not_started(std::time::Instant::now(), Again::MOST));
+            loop {
+                let first = waiting()[0].clone();
+                if !private_profile_tried(&first, waits) {
+                    break;
+                }
+                // Under one lock: an adapter that comes up now finds this thread at
+                // work, or none.
+                let mut waiting = waiting();
+                waiting.remove(0);
+                if waiting.is_empty() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Set that profile (registration lags the adapter, so this retries over ~12 s
+    /// before giving up quietly). `false` where its program is in use.
+    #[cfg(windows)]
+    fn private_profile_tried(if_name: &str, waits: &dyn Fn(std::time::Duration)) -> bool {
+        let alias = if_name.replace('\'', "''");
+        for attempt in 1..=6u32 {
+            waits(std::time::Duration::from_secs(2));
+            let mut powershell = crate::start::system_command("powershell");
+            powershell.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "Set-NetConnectionProfile -InterfaceAlias '{alias}' \
+                     -NetworkCategory Private -ErrorAction Stop"
+                ),
+            ]);
+            match crate::start::output_kept(&mut powershell) {
+                Ok(o) if o.status.success() => {
                     tracing::info!(
                         attempt,
                         adapter = %if_name,
                         "overlay: overlay adapter profile set to Private"
                     );
+                    return true;
+                }
+                Err(e) if roomler_no_wait::is_held(&e) => return false,
+                _ => {}
+            }
+        }
+        tracing::debug!(
+            adapter = %if_name,
+            "overlay: could not set the overlay adapter profile to Private \
+             (unelevated, or no connection profile registered)"
+        );
+        true
+    }
+
+    #[cfg(all(test, windows))]
+    mod private_profile_tests {
+        use super::set_private_profile;
+        use crate::start::{STAND_IN, stand_ins::held_for};
+        use std::cell::Cell;
+        use std::time::Duration;
+
+        /// What sets the profile is in use while two adapters come up: one thread waits
+        /// for both, and sets each one's.
+        #[test]
+        fn one_thread_waits_for_every_adapter() {
+            // The first adapter's try, the second's, and one of the thread that waits.
+            let (stand_in, asked) = held_for(3);
+            let (waits, first) = (Cell::new(0), Cell::new(true));
+            let in_a_long_wait = |wait: Duration| {
+                if wait < Duration::from_secs(5) {
                     return;
                 }
-            }
-            tracing::debug!(
-                adapter = %if_name,
-                "overlay: could not set the overlay adapter profile to Private \
-                 (unelevated, or no connection profile registered)"
-            );
-        });
+                waits.set(waits.get() + 1);
+                if first.replace(false) {
+                    set_private_profile("second", &|wait| {
+                        assert!(wait < Duration::from_secs(5), "it waits too");
+                    });
+                }
+            };
+            STAND_IN.sync_scope(stand_in, || set_private_profile("first", &in_a_long_wait));
+            assert_eq!(waits.get(), 2);
+            let asked: Vec<_> = asked.lock().unwrap().clone();
+            let of = |adapter: &str| asked.iter().filter(|a| a.contains(adapter)).count();
+            assert_eq!((of("'first'"), of("'second'")), (3, 2), "{asked:?}");
+        }
     }
 
     /// rc.279 — the roomler overlay adapter's constant requested GUID (see
@@ -5553,8 +5786,10 @@ mod system {
     /// in the set are removed. The legacy caller passes just its own
     /// requested name — with the stable requested GUID, create re-binds the
     /// surviving orphan's identity by name+GUID, so protecting it is
-    /// equivalent to the old remove-and-recreate. NOTE the `Once` guard:
-    /// the FIRST bring-up's expected set is the one that runs.
+    /// equivalent to the old remove-and-recreate. NOTE: it runs once a
+    /// process, at the first bring-up that can start its program. One whose
+    /// program another program has open has swept nothing, so the next
+    /// bring-up tries again, and keeps the names every one of them expected.
     ///
     /// Per-org adapters (`roomler-<suffix>`, Phase 2c) are structurally
     /// EXEMPT (`-notmatch '^roomler-'`) rather than enumerated into
@@ -5566,14 +5801,35 @@ mod system {
     /// "roomler0", …).
     #[cfg(target_os = "windows")]
     fn sweep_stray_adapters_once(expected: &[String]) {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        static SWEEP: std::sync::Mutex<StraySweep> = std::sync::Mutex::new(StraySweep::NEW);
+        let mut sweep = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
+        sweep.at_a_bring_up(expected);
+    }
+
+    /// [`sweep_stray_adapters_once`]'s one sweep.
+    #[cfg(target_os = "windows")]
+    struct StraySweep {
+        ran: bool,
+        expected: Vec<String>,
+    }
+
+    #[cfg(target_os = "windows")]
+    impl StraySweep {
+        const NEW: Self = Self {
+            ran: false,
+            expected: Vec::new(),
+        };
+
+        fn at_a_bring_up(&mut self, expected: &[String]) {
+            if self.ran {
+                return;
+            }
+            self.expected.extend_from_slice(expected);
             // PowerShell array literal of survivors, single-quote escaped
             // (`'` → `''` — names come from our own constants/config, but a
             // quote must never break out of the literal).
-            let keep = expected
+            let keep = self
+                .expected
                 .iter()
                 .map(|n| format!("'{}'", n.replace('\'', "''")))
                 .collect::<Vec<_>>()
@@ -5588,12 +5844,11 @@ mod system {
                  pnputil /remove-device \"$($_.PnPDeviceID)\" > $null 2>&1; \
                  if ($LASTEXITCODE -eq 0) {{ $_.Name }} }}"
             );
-            match std::process::Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-            {
+            let mut powershell = crate::start::system_command("powershell");
+            powershell.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+            match crate::start::output_kept(&mut powershell) {
                 Ok(o) => {
+                    self.ran = true;
                     let removed: Vec<String> = String::from_utf8_lossy(&o.stdout)
                         .lines()
                         .map(str::trim)
@@ -5607,9 +5862,35 @@ mod system {
                         );
                     }
                 }
+                Err(e) if roomler_no_wait::is_held(&e) => tracing::info!(
+                    %e,
+                    "overlay: stray adapters are not looked for now; the next adapter that \
+                     comes up tries again"
+                ),
                 Err(e) => tracing::debug!(%e, "overlay: stray-adapter sweep unavailable"),
             }
-        });
+        }
+    }
+
+    #[cfg(all(test, windows))]
+    mod stray_sweep_tests {
+        use super::StraySweep;
+        use crate::start::{STAND_IN, stand_ins::held_for};
+
+        /// A sweep whose program is in use has not happened: the next adapter's bring-up
+        /// makes it, keeping the names of both. Once it ran there is no other.
+        #[test]
+        fn a_sweep_that_was_not_started_is_made_at_the_next_bring_up() {
+            let (held, asked) = held_for(1);
+            let mut sweep = StraySweep::NEW;
+            let mut at = |name: &str| {
+                STAND_IN.sync_scope(held.clone(), || sweep.at_a_bring_up(&[name.to_string()]));
+                asked.lock().unwrap().len()
+            };
+            assert_eq!([at("roomler0"), at("roomler1"), at("roomler2")], [1, 2, 2]);
+            let kept = asked.lock().unwrap()[1].contains("$keep = @('roomler0','roomler1');");
+            assert!(kept, "{asked:?}");
+        }
     }
 
     impl SystemTun {
@@ -5617,12 +5898,21 @@ mod system {
         /// does the OS still know our LUID? A user disabling/removing the
         /// adapter out from under a cached device must force a fresh create
         /// instead of wedging every future session on a dead handle.
+        ///
+        /// #5253 — Linux asks the descriptor what the read waits on
+        /// (`LinuxTun`), so the two cannot disagree: a device whose read
+        /// ended because it is gone is never handed to the next runtime. A
+        /// macOS utun goes with the descriptor we hold.
         pub fn is_alive(&self) -> bool {
             #[cfg(target_os = "windows")]
             {
                 winroute::identity(self.dev.tun_luid()).0 != 0
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "linux")]
+            {
+                !self.dev.is_gone()
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
             {
                 true
             }
@@ -5975,16 +6265,13 @@ mod system {
                 match winroute::forwarding_enabled_v4(dev.tun_luid()) {
                     Ok(true) => {
                         let (ifindex, guid) = winroute::identity(dev.tun_luid());
-                        let id = if ifindex != 0 {
-                            format!("if:{ifindex}")
-                        } else {
-                            format!("guid:{guid}")
-                        };
-                        crate::overlay::nat::restore_forwarding(&[id]);
+                        let off = crate::overlay::nat::adapter_came_up_forwarding(ifindex, &guid);
                         tracing::warn!(
                             ifindex,
+                            off,
                             "overlay: our adapter came up forwarding (a run that ended \
-                             without its router's revert) — switched it off"
+                             without its router's revert) — switched off, or tried again where \
+                             `off` is false"
                         );
                     }
                     Ok(false) => {}
@@ -5992,10 +6279,10 @@ mod system {
                 }
             }
 
-            // Dual-stack: assign the derived overlay v6 on the ULA /96 (the
-            // `tun` crate's Configuration is v4-only, so this is an OS call —
-            // sync + best-effort like the metric pin; a failure leaves the
-            // node v4-only, which keeps working unchanged).
+            // Dual-stack: the derived overlay v6 on the ULA /96, an OS call, best-effort
+            // like the metric pin: a failure leaves the node v4-only. #5318 — kept first.
+            #[cfg(target_os = "linux")]
+            super::keep_v6_over_a_down(std::os::fd::AsRawFd::as_raw_fd(&**dev));
             #[cfg(target_os = "windows")]
             let tun_luid = dev.tun_luid();
             #[cfg(not(target_os = "windows"))]
@@ -6146,6 +6433,9 @@ mod system {
             // read once, here, with the kill switch.
             #[cfg(target_os = "macos")]
             let self_delivery = SelfDelivery::at_bring_up(opts.ip, &if_name);
+            // #5308 — it rests on the hand-back above, so it is decided after.
+            #[cfg(target_os = "macos")]
+            let dns_hand_over = utun_dns_hand_over(opts.ip, &if_name, self_delivery.own.is_some());
 
             Ok(Self {
                 dev,
@@ -6167,6 +6457,8 @@ mod system {
                 subnet_held: std::sync::Mutex::new(Vec::new()),
                 #[cfg(target_os = "macos")]
                 self_delivery,
+                #[cfg(target_os = "macos")]
+                dns_hand_over,
                 #[cfg(windows)]
                 _wfp,
                 #[cfg(windows)]
@@ -6312,6 +6604,23 @@ mod system {
         }
 
         async fn write_packet(&self, packet: &[u8]) -> std::io::Result<()> {
+            // #5308 — a peer's query to port 53 of our address goes to the
+            // resolver's second socket. The resolver's own two ports take none:
+            // the ACL's port rules do not apply to a packet for the device itself.
+            #[cfg(target_os = "macos")]
+            let handed;
+            #[cfg(target_os = "macos")]
+            let packet = {
+                use crate::overlay::dns_hand_over::FromMesh;
+                match self.dns_hand_over.as_ref().map(|h| h.from_mesh(packet)) {
+                    None | Some(FromMesh::AsItCame) => packet,
+                    Some(FromMesh::Handed(p)) => {
+                        handed = p;
+                        &handed[..]
+                    }
+                    Some(FromMesh::Refused) => return Ok(()),
+                }
+            };
             self.dev
                 .send(packet)
                 .await
@@ -6321,6 +6630,13 @@ mod system {
 
         fn os_name(&self) -> Option<String> {
             Some(self.if_name.clone())
+        }
+
+        #[cfg(target_os = "macos")]
+        fn dns_hand_over(
+            &self,
+        ) -> Option<std::sync::Arc<crate::overlay::dns_hand_over::DnsHandOver>> {
+            self.dns_hand_over.clone()
         }
 
         /// Add an on-link `/32` for `peer` via the overlay NIC. Windows uses
@@ -8197,6 +8513,38 @@ mod system {
         crate::env::flag("OVERLAY_UTUN_SELF_DELIVERY", true)
     }
 
+    /// #5308 — a utun's hand-over of port 53 of its address `own`
+    /// ([`crate::overlay::dns_hand_over`]), or `None`, said in one INFO, where
+    /// the resolver has to bind port 53 itself as before: asked for with
+    /// `ROOMLERD_MACOS_DNS_PORT=53`, or because a packet to `own` would not
+    /// pass this utun or not come back out of it. Read once, at the bring-up.
+    #[cfg(target_os = "macos")]
+    fn utun_dns_hand_over(
+        own: Ipv4Addr,
+        if_name: &str,
+        self_delivery: bool,
+    ) -> Option<std::sync::Arc<crate::overlay::dns_hand_over::DnsHandOver>> {
+        let args = ["-n".into(), "get".into(), "-inet".into(), own.to_string()];
+        // `None`: `route` did not run, or its answer did not parse. That says
+        // nothing about the route itself, so the INFO below has other words for it.
+        // It is the only look of the daemon's life.
+        let own_route = bsd_route_get_blocking(&args).map(|got| {
+            super::bsd_route_is_ours(Some(&got), std::net::IpAddr::V4(own), 32, if_name)
+        });
+        let asked = crate::env::node_env("MACOS_DNS_PORT");
+        match crate::overlay::dns_hand_over::gate(asked.as_deref(), self_delivery, own_route) {
+            Ok(()) => Some(crate::overlay::dns_hand_over::DnsHandOver::new(own)),
+            Err(why) => {
+                tracing::info!(
+                    utun = %if_name, addr = %own,
+                    "overlay dns: the MagicDNS resolver stays on port 53 of this address ({why}); \
+                     macOS then gives this Mac's virtual machines no names while it runs"
+                );
+                None
+            }
+        }
+    }
+
     /// #4125 — the shortest gap between two DEBUG lines for a failed
     /// hand-back.
     #[cfg(target_os = "macos")]
@@ -8305,8 +8653,13 @@ mod system {
         /// write the kernel does not take at once fails here. A failed write
         /// drops its packet ([`SelfDelivery::note_failed`]), and nothing is
         /// written twice: a hand-back never holds up the read.
+        ///
+        /// #5308 — each packet read passes [`Self::port_53`] first, so a query
+        /// to port 53 of the address goes back to the resolver's port, and the
+        /// resolver's answer leaves from 53, back to the OS or to a peer.
         async fn past_own_packets(&self, buf: &mut [u8], mut n: usize) -> std::io::Result<usize> {
             let sd = &self.self_delivery;
+            self.port_53(&mut buf[..n]);
             while super::utun_hands_back(&buf[..n], sd.own) {
                 // An IPv6 TCP or UDP checksum macOS left for the device to
                 // finish is finished here, or the kernel drops the packet.
@@ -8321,8 +8674,19 @@ mod system {
                     .recv(buf)
                     .await
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
+                self.port_53(&mut buf[..n]);
             }
             Ok(n)
+        }
+
+        /// #5308 — the hand-over's change to one packet this Mac sent, if it
+        /// is one of its two ([`DnsHandOver::from_mac`]).
+        ///
+        /// [`DnsHandOver::from_mac`]: crate::overlay::dns_hand_over::DnsHandOver::from_mac
+        fn port_53(&self, packet: &mut [u8]) {
+            if let Some(h) = &self.dns_hand_over {
+                h.from_mac(packet);
+            }
         }
 
         /// #4125 — how many packets this utun's read path has handed back to
@@ -12349,6 +12713,7 @@ mod macos_kernel_tests {
                 upstream: "127.0.0.1:9".parse().unwrap(),
                 names,
                 answer_aaaa: false,
+                hand_over: None,
             },
             bound_tx,
         ));
@@ -12387,6 +12752,322 @@ mod macos_kernel_tests {
             "the answer is the peer's address: {:02x?}",
             &buf[..n]
         );
+    }
+
+    // #5308 — on a Mac the resolver leaves port 53 to macOS and listens on two
+    // ports of its own; the utun hands port 53 of its address to the second.
+
+    /// The daemon's resolver on `tun`, as the runtime starts it, and whether it
+    /// was bound within a few seconds.
+    async fn resolver_on(tun: &SystemTun, own: Ipv4Addr) -> (tokio::task::JoinHandle<()>, bool) {
+        resolver_with(tun, own, "127.0.0.1:9".parse().unwrap()).await
+    }
+
+    /// [`resolver_on`], with a name server of the organisation behind it.
+    async fn resolver_with(
+        tun: &SystemTun,
+        own: Ipv4Addr,
+        upstream: std::net::SocketAddr,
+    ) -> (tokio::task::JoinHandle<()>, bool) {
+        let names = crate::overlay::dns::NameMap::default();
+        let peer = Ipv4Addr::new(100, 65, 0, 9);
+        names.write().await.insert("peer".to_string(), peer);
+        let (bind, hand_over) =
+            crate::overlay::dns::resolver_at(own, upstream, tun.dns_hand_over());
+        let (bound_tx, mut bound_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(crate::overlay::dns::run(
+            crate::overlay::dns::DnsConfig {
+                bind: bind.into(),
+                magic_domain: "zone.test".to_string(),
+                upstream,
+                names,
+                answer_aaaa: false,
+                hand_over,
+            },
+            bound_tx,
+        ));
+        let bound = tokio::time::timeout(WAIT, bound_rx.wait_for(|b| *b))
+            .await
+            .is_ok_and(|r| r.is_ok());
+        (task, bound)
+    }
+
+    /// Who answers a lookup of the peer's name this Mac sends to `to`; `None`
+    /// when nobody does, or not with the peer's address.
+    async fn answered_from(to: (Ipv4Addr, u16)) -> Option<std::net::SocketAddr> {
+        let client = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+            .await
+            .unwrap();
+        client
+            .send_to(&dns_query("peer.zone.test"), to)
+            .await
+            .expect("send");
+        let mut buf = [0u8; 512];
+        let (n, from) = tokio::time::timeout(WAIT, client.recv_from(&mut buf))
+            .await
+            .ok()?
+            .ok()?;
+        buf[..n].ends_with(&[100, 65, 0, 9]).then_some(from)
+    }
+
+    /// UDP port 53 on every address with no option set, as macOS takes it for
+    /// its virtual machines' network.
+    async fn port_53_as_macos_takes_it() -> std::io::Result<tokio::net::UdpSocket> {
+        tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 53)).await
+    }
+
+    /// A UDP-over-IPv4 datagram from `src` to `dst`, its checksums computed.
+    fn udp4_datagram(
+        (src, sport): (Ipv4Addr, u16),
+        (dst, dport): (Ipv4Addr, u16),
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let len = (8 + payload.len()) as u16;
+        let mut p = vec![0x45, 0];
+        p.extend_from_slice(&(20 + len).to_be_bytes());
+        p.extend_from_slice(&[0x12, 0x34, 0, 0, 64, 17, 0, 0]);
+        p.extend_from_slice(&src.octets());
+        p.extend_from_slice(&dst.octets());
+        let sum = !ones_sum(&p, 0);
+        p[10..12].copy_from_slice(&sum.to_be_bytes());
+        p.extend_from_slice(&sport.to_be_bytes());
+        p.extend_from_slice(&dport.to_be_bytes());
+        p.extend_from_slice(&len.to_be_bytes());
+        p.extend_from_slice(&[0, 0]);
+        p.extend_from_slice(payload);
+        with_udp_checksum(&p)
+    }
+
+    /// macOS and our resolver each have what they need, whichever is first:
+    /// macOS port 53 on every address, ours its two ports, and a query this
+    /// Mac sends to port 53 of the overlay address is ours, answered from port
+    /// 53. A second copy of the daemon is refused. The derived IPv6 address is
+    /// no part of it: a socket on its port 53 still gets what is sent there.
+    #[tokio::test]
+    async fn macos_and_the_resolver_have_port_53_in_either_order() {
+        if !cfg!(target_os = "macos") {
+            eprintln!("skipping: macOS-only (utun)");
+            return;
+        }
+        if std::env::var("ROOMLER_TUN_KERNEL_TEST").as_deref() != Ok("1") {
+            eprintln!("skipping: set ROOMLER_TUN_KERNEL_TEST=1 (needs root)");
+            return;
+        }
+        let own = Ipv4Addr::new(100, 65, 0, 5);
+        let tun = std::sync::Arc::new(SystemTun::up(own, MASK_22, 1280).expect("utun bring-up"));
+        let _reads = read_utun(tun.clone());
+        for macos_first in [false, true] {
+            let before = match macos_first {
+                true => Some(port_53_as_macos_takes_it().await.expect("port 53 is free")),
+                false => None,
+            };
+            let (resolver, bound) = resolver_on(&tun, own).await;
+            assert!(bound, "ours binds (macOS first: {macos_first})");
+            let macos = match before {
+                Some(s) => s,
+                None => port_53_as_macos_takes_it()
+                    .await
+                    .expect("macOS is refused port 53 beside our resolver"),
+            };
+            for port in [53, 953] {
+                assert_eq!(
+                    answered_from((own, port)).await,
+                    Some((own, port).into()),
+                    "port {port} (macOS first: {macos_first})"
+                );
+            }
+            assert!(
+                !arrives(&macos, std::time::Duration::from_millis(200)).await,
+                "macOS got a query for our address"
+            );
+            let (second, bound) = resolver_on(&tun, own).await;
+            assert!(!bound, "a second copy took the same ports");
+            second.abort();
+
+            let own_v6 = crate::overlay::router::derive_overlay_v6(own);
+            let v6 = bind_port_53(own_v6.into()).await;
+            let c = tokio::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0))
+                .await
+                .unwrap();
+            c.send_to(b"query", v6.local_addr().unwrap()).await.unwrap();
+            assert!(arrives(&v6, WAIT).await, "[{own_v6}]:53 is not reached");
+
+            resolver.abort();
+            let _ = resolver.await;
+        }
+    }
+
+    /// Nobody's program keeps the resolver out by taking one of its ports on
+    /// every address: macOS lets any person's do that, below 1024 too. Ours
+    /// binds beside it and gets what is sent to our address.
+    #[tokio::test]
+    async fn a_program_on_every_address_does_not_keep_the_resolver_out() {
+        if !cfg!(target_os = "macos") {
+            eprintln!("skipping: macOS-only (utun)");
+            return;
+        }
+        if std::env::var("ROOMLER_TUN_KERNEL_TEST").as_deref() != Ok("1") {
+            eprintln!("skipping: set ROOMLER_TUN_KERNEL_TEST=1 (needs root)");
+            return;
+        }
+        let own = Ipv4Addr::new(100, 65, 0, 5);
+        let tun = std::sync::Arc::new(SystemTun::up(own, MASK_22, 1280).expect("utun bring-up"));
+        let _reads = read_utun(tun.clone());
+        for port in [953, 954] {
+            let _theirs = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))
+                .await
+                .expect("the port is free");
+            let (resolver, bound) = resolver_on(&tun, own).await;
+            assert!(bound, "a program on *:{port} keeps ours out");
+            for asked in [53, 953] {
+                assert_eq!(
+                    answered_from((own, asked)).await,
+                    Some((own, asked).into()),
+                    "port {asked}, with a program on *:{port}"
+                );
+            }
+            resolver.abort();
+            let _ = resolver.await;
+        }
+    }
+
+    /// A peer's query to port 53 of our address is answered from port 53, with
+    /// good checksums, and its queries to the resolver's own two ports are not
+    /// answered at all. The utun is where a peer's packets arrive.
+    #[tokio::test]
+    async fn a_peer_is_answered_on_port_53_and_on_neither_port_of_the_resolver() {
+        if !cfg!(target_os = "macos") {
+            eprintln!("skipping: macOS-only (utun)");
+            return;
+        }
+        if std::env::var("ROOMLER_TUN_KERNEL_TEST").as_deref() != Ok("1") {
+            eprintln!("skipping: set ROOMLER_TUN_KERNEL_TEST=1 (needs root)");
+            return;
+        }
+        let own = Ipv4Addr::new(100, 65, 0, 5);
+        let peer = Ipv4Addr::new(100, 65, 0, 9);
+        let tun = std::sync::Arc::new(SystemTun::up(own, MASK_22, 1280).expect("utun bring-up"));
+        tun.add_peer_route(peer).await.expect("the peer's route");
+        let mut reads = read_utun(tun.clone());
+        let (_resolver, bound) = resolver_on(&tun, own).await;
+        assert!(bound, "the resolver binds");
+        let hand_over = tun.dns_hand_over().expect("a hand-over");
+
+        for port in [953, 954] {
+            let q = udp4_datagram((peer, 40000), (own, port), &dns_query("peer.zone.test"));
+            tun.write_packet(&q).await.expect("write");
+            assert_eq!(
+                next_read_to(&mut reads, peer, 4).await,
+                None,
+                "a peer is answered on port {port}"
+            );
+        }
+        let q = udp4_datagram((peer, 40000), (own, 53), &dns_query("peer.zone.test"));
+        tun.write_packet(&q).await.expect("write");
+        let a = next_read_to(&mut reads, peer, 4)
+            .await
+            .expect("a peer's query to port 53 is answered");
+        assert_eq!(a[12..16], own.octets());
+        assert_eq!(a[20..24], [0, 53, 0x9c, 0x40], "from port 53 to port 40000");
+        assert!(a.ends_with(&peer.octets()));
+        assert_eq!(with_udp_checksum(&a), a, "its checksum");
+        assert_eq!(hand_over.counts(), (1, 2), "one handed over, two refused");
+    }
+
+    /// An answer longer than the utun's MTU arrives, and from the port that was
+    /// asked: port 53, which the utun puts back, as port 953, which it leaves.
+    #[tokio::test]
+    async fn an_answer_longer_than_the_utuns_mtu_arrives_from_port_53() {
+        if !cfg!(target_os = "macos") {
+            eprintln!("skipping: macOS-only (utun)");
+            return;
+        }
+        if std::env::var("ROOMLER_TUN_KERNEL_TEST").as_deref() != Ok("1") {
+            eprintln!("skipping: set ROOMLER_TUN_KERNEL_TEST=1 (needs root)");
+            return;
+        }
+        let own = Ipv4Addr::new(100, 65, 0, 5);
+        let tun = std::sync::Arc::new(SystemTun::up(own, MASK_22, 1280).expect("utun bring-up"));
+        let _reads = read_utun(tun.clone());
+        let server = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let upstream = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = server.recv_from(&mut buf).await {
+                let mut long = buf[..n].to_vec();
+                long.resize(1400, 7);
+                let _ = server.send_to(&long, from).await;
+            }
+        });
+        let (_resolver, bound) = resolver_with(&tun, own, upstream).await;
+        assert!(bound, "the resolver binds");
+        for port in [953, 53] {
+            let client = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+                .await
+                .unwrap();
+            client
+                .send_to(&dns_query("a-long-one.example"), (own, port))
+                .await
+                .expect("send");
+            let mut buf = [0u8; 2000];
+            let (n, from) = tokio::time::timeout(WAIT, client.recv_from(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("no answer from port {port}"))
+                .unwrap();
+            assert_eq!((n, from), (1400, (own, port).into()));
+        }
+    }
+
+    /// Where the utun cannot hand port 53 over, or is told not to, the
+    /// resolver is on port 53 itself, as before: nobody is left with a port 53
+    /// that no one answers. `ROOMLERD_MACOS_DNS_PORT=53` is the behaviour
+    /// before #5308 in every part, the refusal macOS then gets included.
+    #[tokio::test]
+    async fn the_switches_leave_the_resolver_on_port_53() {
+        if !cfg!(target_os = "macos") {
+            eprintln!("skipping: macOS-only (utun)");
+            return;
+        }
+        if std::env::var("ROOMLER_TUN_KERNEL_TEST").as_deref() != Ok("1") {
+            eprintln!("skipping: set ROOMLER_TUN_KERNEL_TEST=1 (needs root)");
+            return;
+        }
+        let own = Ipv4Addr::new(100, 65, 0, 5);
+        for (switch, value) in [
+            ("OVERLAY_UTUN_SELF_DELIVERY", "0"),
+            ("OVERLAY_UTUN_BLOCK_ROUTE", "0"),
+            ("MACOS_DNS_PORT", "53"),
+        ] {
+            let _restore = crate::env::test_env::Saved::cleared(switch);
+            // SAFETY: the kernel tests run on one thread; nothing else reads it.
+            unsafe { crate::env::test_env::set(switch, value) };
+            let (logs, _guard) = Logs::start();
+            let tun =
+                std::sync::Arc::new(SystemTun::up(own, MASK_22, 1280).expect("utun bring-up"));
+            assert!(tun.dns_hand_over().is_none(), "{switch}={value}");
+            assert_eq!(
+                logs.lines_with("stays on port 53").len(),
+                1,
+                "one INFO says so:\n{}",
+                logs.text()
+            );
+            if switch != "MACOS_DNS_PORT" {
+                continue;
+            }
+            let _reads = read_utun(tun.clone());
+            let (resolver, bound) = resolver_on(&tun, own).await;
+            assert!(bound, "on port 53");
+            assert_eq!(answered_from((own, 53)).await, Some((own, 53).into()));
+            assert_eq!(answered_from((own, 953)).await, None);
+            assert_eq!(
+                port_53_as_macos_takes_it().await.err().map(|e| e.kind()),
+                Some(std::io::ErrorKind::AddrInUse),
+                "macOS is refused, as before"
+            );
+            resolver.abort();
+        }
     }
 
     /// A TCP listener on `ip`, on a port the kernel picks. A fresh IPv6
@@ -12579,4 +13260,61 @@ mod subnet_held_line_tests {
             "{said:?}"
         );
     }
+}
+
+/// #5318 — Linux: tell the kernel to keep the IPv6 address of the TUN behind
+/// `tun` while its link is down.
+///
+/// A link that goes down loses its IPv6 addresses, and the kernel puts none
+/// back when it comes up again; the IPv4 ones it keeps. So a short down and up
+/// left the device with no overlay IPv6 until the daemon's next start, while
+/// its name went on giving that address to every peer. With
+/// `keep_addr_on_down` (Linux 4.6) the kernel puts the address and its
+/// connected route, the peers' road, back itself. An address somebody takes
+/// away while the link is up stays away.
+///
+/// Best-effort, once a device: where the kernel cannot be told, one line says
+/// what a down will do, on the target the packaged log keeps, and the bring-up
+/// goes on.
+#[cfg(all(target_os = "linux", feature = "overlay-l3"))]
+fn keep_v6_over_a_down(tun: std::os::fd::RawFd) {
+    if let Err(why) = ask_to_keep_v6(tun) {
+        tracing::info!(
+            target: crate::overlay::ROUTE_GUARD_LOG,
+            %why,
+            "overlay: the kernel was not told to keep the IPv6 address: a down of this link takes \
+             it until the daemon's next start"
+        );
+    }
+}
+
+/// The value is written in one folder, the one of the interface the kernel
+/// names for our own descriptor, and it goes with that interface when the
+/// daemon ends. So it is not written on one that stays: a TUN somebody made
+/// beforehand (`ip tuntap add`). A value that is not 0 is an administrator's.
+#[cfg(all(target_os = "linux", feature = "overlay-l3"))]
+fn ask_to_keep_v6(tun: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: an all-zero `ifreq` is a valid value of a plain C struct.
+    let mut ours: libc::ifreq = unsafe { std::mem::zeroed() };
+    // SAFETY: `tun` is an open TUN descriptor; the kernel fills `ours`.
+    if unsafe { libc::ioctl(tun, libc::TUNGETIFF, &mut ours) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the kernel answers a NUL-terminated name, and the flags.
+    let (name, flags) = unsafe {
+        let name = std::ffi::CStr::from_ptr(ours.ifr_name.as_ptr());
+        (name.to_string_lossy(), ours.ifr_ifru.ifru_flags)
+    };
+    if libc::c_int::from(flags) & libc::IFF_PERSIST != 0 {
+        return Err(std::io::Error::other("another program made the interface"));
+    }
+    let folder = std::path::Path::new("/proc/sys/net/ipv6/conf").join(&*name);
+    if !folder.exists() {
+        return Ok(()); // no IPv6 here, and the address's own line says so
+    }
+    let value = folder.join("keep_addr_on_down");
+    if std::fs::read_to_string(&value)?.trim() == "0" {
+        std::fs::write(&value, "1")?;
+    }
+    Ok(())
 }

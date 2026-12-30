@@ -107,11 +107,27 @@ function trayClick() {
   window.dispatchEvent(new Event('roomler-tray-check-update'))
 }
 
-// Only the update check answers; every other command fails, which the
-// Overview's other cards already handle.
-function invokeWith(check: () => Promise<unknown>) {
-  return vi.fn(async (name: string) => {
-    if (name === 'cmd_check_update') return check()
+// What the app answers (`UpdateAnswer`, commands.rs).
+interface Answer {
+  text: string
+  offer: string | null
+  restart: boolean
+}
+const card = (text: string): Answer => ({
+  text,
+  offer: text === AVAILABLE ? '0.4.174' : null,
+  restart: false,
+})
+
+// Only the update check answers, and the install where a test gives one; every
+// other command fails, which the Overview's other cards already handle.
+function invokeWith(check: () => Promise<string | Answer>, apply?: () => Promise<Answer>) {
+  return vi.fn(async (name: string, _payload?: Record<string, unknown>) => {
+    if (name === 'cmd_check_update') {
+      const said = await check()
+      return typeof said === 'string' ? card(said) : said
+    }
+    if (name === 'cmd_apply_update' && apply) return apply()
     throw new Error('not mocked: ' + name)
   })
 }
@@ -123,6 +139,9 @@ const checks = (invoke: ReturnType<typeof vi.fn>) =>
   invoke.mock.calls.filter((c) => c[0] === 'cmd_check_update').length
 const output = () => $('action-output').textContent ?? ''
 const checkButton = () => $('btn-check-update') as HTMLButtonElement
+const applyButton = () => $('btn-apply-update') as HTMLButtonElement
+const installs = (invoke: ReturnType<typeof vi.fn>) =>
+  invoke.mock.calls.filter((c) => c[0] === 'cmd_apply_update').map((c) => c[1])
 
 // The answer, then the time it was asked on its own line.
 function expectAnswer(text: string) {
@@ -306,6 +325,65 @@ describe('companion: the tray\'s "Check for updates" in one click (#2936)', () =
     answer(AVAILABLE)
     await answered()
     expect($('btn-apply-update').hidden).toBe(false)
+  })
+
+  // #5132 — two releases that are not installed now, each with its reason.
+  const WAITS: Answer = {
+    text: '0.4.174 is installed, but roomlerd.exe is still 0.4.172: another program has the file open.',
+    offer: null,
+    restart: true,
+  }
+  const HELD_BACK: Answer = {
+    text: '0.4.174 is held back: its install failed 2 times on this device.',
+    offer: null,
+    restart: false,
+  }
+
+  it('a release that waits for its file: the button says restart, and a click starts nothing (#5132)', async () => {
+    let next: string | Answer = WAITS
+    const invoke = invokeWith(async () => next)
+    mount(invoke, { view: 'overview' })
+    checkButton().click()
+    await answered()
+    expectAnswer(WAITS.text)
+    expect(applyButton().hidden).toBe(false)
+    expect(applyButton().textContent).toBe('Restart Windows to finish')
+    expect(applyButton().disabled).toBe(true)
+    applyButton().click()
+    await settle()
+    expect(installs(invoke)).toEqual([])
+
+    // The next release is an ordinary offer again.
+    next = AVAILABLE
+    checkButton().click()
+    await answered()
+    expect(applyButton().textContent).toBe('Install update')
+    expect(applyButton().disabled).toBe(false)
+  })
+
+  it('a release that is held back: the reason, and no button (#5132)', async () => {
+    const invoke = invokeWith(async () => HELD_BACK)
+    mount(invoke, { view: 'overview' })
+    checkButton().click()
+    await answered()
+    expectAnswer(HELD_BACK.text)
+    expect(applyButton().hidden).toBe(true)
+  })
+
+  it('a click names the release it was offered for, and shows what the app says now (#5132)', async () => {
+    const invoke = invokeWith(
+      async () => AVAILABLE,
+      async () => WAITS,
+    )
+    mount(invoke, { view: 'overview' })
+    checkButton().click()
+    await answered()
+    applyButton().click()
+    await settle()
+    expect(installs(invoke)).toEqual([{ offer: '0.4.174' }])
+    expect(output()).toContain(WAITS.text)
+    expect(applyButton().textContent).toBe('Restart Windows to finish')
+    expect(applyButton().disabled).toBe(true)
   })
 
   it('a failed check says so in the card, with its time', async () => {

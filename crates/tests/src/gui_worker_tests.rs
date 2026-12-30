@@ -3,9 +3,9 @@
 //! FR-157 P2 (AC6) — the server's read of a Mac's screen-worker word
 //! (`capabilities.gui_worker`): the `gui_workers` counts in the org overview
 //! and the platform overview, and the device list's `?gui_worker=` filter,
-//! all behind `rc.gui_worker_read`. With the switch off, the default, none of
-//! it shows: no `gui_workers` key, no word in a device row, and the filter is
-//! refused with the switch's name.
+//! all behind `rc.gui_worker_read`, on by default. With the switch off, none
+//! of it shows: no `gui_workers` key, no word in a device row, and the filter
+//! is refused with the switch's name.
 //!
 //! A row is written the way a device's hello writes it
 //! (`AgentDao::update_hello`), and its presence is the ledger the overviews
@@ -64,12 +64,13 @@ async fn device(
             "0.4.240",
             &[],
             &caps,
-            &[],
+            Some(&[]),
             "",
             "",
             "",
             false,
             &format!("conn-{name}"),
+            None,
         )
         .await
         .unwrap();
@@ -111,13 +112,16 @@ fn names_of(list: &Value) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn with_the_read_on_the_overviews_count_the_macs_and_the_filter_names_the_online_ones() {
+async fn by_default_the_overviews_count_the_macs_and_the_filter_names_the_online_ones() {
     let admin_id = ObjectId::new();
     let app = TestApp::spawn_with_settings(move |s| {
         s.stats.platform_admins = Some(admin_id.to_hex());
-        s.rc.gui_worker_read = true;
     })
     .await;
+    assert!(
+        app.settings.rc.gui_worker_read,
+        "the switch is on by default"
+    );
     let org = app.seed_tenant("guiworker").await;
     let other = app.seed_tenant("guiworker2").await;
     let tid = ObjectId::parse_str(&org.tenant_id).unwrap();
@@ -329,12 +333,9 @@ async fn with_the_read_off_no_response_carries_the_word_and_the_filter_is_refuse
     let admin_id = ObjectId::new();
     let app = TestApp::spawn_with_settings(move |s| {
         s.stats.platform_admins = Some(admin_id.to_hex());
+        s.rc.gui_worker_read = false;
     })
     .await;
-    assert!(
-        !app.settings.rc.gui_worker_read,
-        "the switch is off by default"
-    );
     let org = app.seed_tenant("guiworkeroff").await;
     let tid = ObjectId::parse_str(&org.tenant_id).unwrap();
     let mac = device(

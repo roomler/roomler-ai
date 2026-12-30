@@ -142,10 +142,10 @@ impl std::error::Error for ConfigDoesNotLoad {}
 
 /// #4023 — a worker's crash record for the error its `run` ended with. `record`
 /// writes it, with the summary it always had (`worker exit: ` and the whole
-/// chain), for every error but [`NoConfig`], even under a context. That one is
-/// the device's state and not a crash: one line says why, and nothing is
-/// recorded. The exit code is the caller's and stays what it was. On Windows
-/// `record` is the crash recorder (`app.rs`, `record_worker_exit_failure`).
+/// chain), for every error but [`NoConfig`], [`MachineHeld`], [`ConfigInUse`] and
+/// [`InstallInFlight`], even under a context. Those are the device's state and not
+/// a crash: one line says why, and nothing is recorded. The exit code stays. On
+/// Windows `record` is the crash recorder (`app.rs`, `record_worker_exit_failure`).
 pub fn record_worker_exit(err: &anyhow::Error, record: impl FnOnce(&str)) {
     if let Some(no_config) = err.downcast_ref::<NoConfig>() {
         tracing::info!(
@@ -160,6 +160,10 @@ pub fn record_worker_exit(err: &anyhow::Error, record: impl FnOnce(&str)) {
             "worker exit: another daemon of this machine holds the machine's guard. That is the \
              device's state, not a crash: no crash record is written"
         );
+        return;
+    }
+    if err.is::<ConfigInUse>() || err.is::<InstallInFlight>() {
+        tracing::info!(error = %format!("{err:#}"), "worker exit: no crash record is written");
         return;
     }
     record(&format!("worker exit: {err:#}"));
@@ -264,6 +268,9 @@ pub fn exit_code(error: &anyhow::Error) -> Option<i32> {
     if error.downcast_ref::<MachineHeld>().is_some() {
         return Some(machine_held_exit_code());
     }
+    if error.downcast_ref::<ConfigInUse>().is_some() {
+        return Some(CONFIG_IN_USE_EXIT_CODE);
+    }
     // #4379 — only that worker's start ever ends with it.
     if error.downcast_ref::<ConfigDoesNotLoad>().is_some() {
         return Some(NO_ENROLLMENT_EXIT_CODE);
@@ -278,11 +285,16 @@ pub fn exit_code(error: &anyhow::Error) -> Option<i32> {
 /// writes an error as `Error: {e:?}` on stderr and exits 1, unless the error has a
 /// code of its own ([`exit_code`]). Then this writes the same line, then every log
 /// line still queued (an `exit` drops nothing), and exits with that code.
+///
+/// #5223 — the queued lines are written on every other way out too: std ends the
+/// process behind `main`, and an exit's last line says where its time went.
 pub fn leave(res: anyhow::Result<()>) -> anyhow::Result<()> {
-    leave_through(res, std::io::stderr(), |code| {
+    let res = leave_through(res, std::io::stderr(), |code| {
         crate::logging::finish();
         std::process::exit(code)
-    })
+    });
+    crate::logging::finish();
+    res
 }
 
 /// [`leave`], with where the line goes and what ends the process given, so a
@@ -301,6 +313,38 @@ fn leave_through(
     res
 }
 
+/// The config that a start is to run is open in another program, so it was not read (a
+/// SYSTEM worker's not judged), and it is not run before it is. Nor is its last good
+/// copy, which can be an older enrollment. A state of the moment and no fault: the
+/// daemon leaves before it counts its run, and the service host starts its worker
+/// again and counts nothing ([`CONFIG_IN_USE_EXIT_CODE`]).
+#[derive(Debug)]
+pub struct ConfigInUse {
+    pub path: PathBuf,
+    pub why: String,
+}
+
+impl std::fmt::Display for ConfigInUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the config at {} is not run before it can be read: {}",
+            self.path.display(),
+            self.why
+        )
+    }
+}
+
+impl std::error::Error for ConfigInUse {}
+
+/// The code a daemon exits with for [`ConfigInUse`], which the Windows service host
+/// reads: no crash, and no step on its ladder.
+///
+/// Why 74. No other code in the tree is 74, and Windows cannot mistake it, both as
+/// for [`NO_ENROLLMENT_EXIT_CODE`]. It is BSD `sysexits.h`'s `EX_IOERR`, a mnemonic
+/// only.
+pub const CONFIG_IN_USE_EXIT_CODE: i32 = 74;
+
 /// FR-150 P2 (#3295) — the per-user task's daemon started while an install of
 /// Roomler runs ([`leaves_for_an_install`]). It leaves before it takes the
 /// single-instance lock, so it holds no file the install replaces, and its
@@ -308,17 +352,41 @@ fn leave_through(
 /// again. The new task's one-shots start the daemon after the install. A state
 /// of the device, like [`NoConfig`], and no fault: the daemon leaves before it
 /// counts its run, so no crash is recorded for it.
+///
+/// #5378 — its words have the time and what the last update's record held then. Main
+/// writes them on stderr as well, which puts no time to a line, and the watcher writes
+/// its verdict into that record in the same second.
 #[derive(Debug)]
-pub struct InstallInFlight;
+pub struct InstallInFlight {
+    at: chrono::DateTime<chrono::Utc>,
+    record: String,
+}
+
+impl InstallInFlight {
+    /// The daemon leaves at `at`, where the last update's record held `record`
+    /// (`post_install::last_update`).
+    pub fn at(at: chrono::DateTime<chrono::Utc>, record: String) -> Self {
+        Self { at, record }
+    }
+}
 
 impl std::fmt::Display for InstallInFlight {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
+        write!(
+            f,
             "an install of Roomler is running (an update was attempted in the last ten \
              minutes, and Windows Installer runs an install), so this daemon leaves before it \
-             holds any file the install replaces. The new task starts it after the install",
+             holds any file the install replaces. The new task starts it after the install. \
+             At {} the last update's record held: {}",
+            log_time(self.at),
+            self.record
         )
     }
+}
+
+/// A time as the daemon's log writes it, in UTC, to the second.
+pub(crate) fn log_time(at: chrono::DateTime<chrono::Utc>) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 impl std::error::Error for InstallInFlight {}
@@ -345,14 +413,24 @@ pub const INSTALL_IN_FLIGHT_EXIT_CODE: i32 = 75;
 /// enough: the marker stays fresh for ten minutes after an install that has ended,
 /// and any install on the machine holds the mutex. Each question is asked only
 /// when the answer still depends on it.
+///
+/// #5362 — and both together are not enough either: after an update that did not
+/// go through because another program installs (1618), the marker is fresh and that
+/// install runs on. So the daemon stays where the record of that very update says
+/// that it is over (`update_failed`: `post_install::last_update`). An install
+/// of ours that a person begins then is known by its stop step, which writes the
+/// marker again. Between its begin and that step a daemon can come up, as it can
+/// where no update was tried before, and the package meets it as any daemon that runs.
 pub fn leaves_for_an_install(
     supervision: crate::supervision::Supervision,
     update_attempted: impl FnOnce() -> bool,
     installer_running: impl FnOnce() -> bool,
+    update_failed: impl FnOnce() -> bool,
 ) -> bool {
     supervision == crate::supervision::Supervision::WindowsTask
         && update_attempted()
         && installer_running()
+        && !update_failed()
 }
 
 /// FR-150 P2 — `run`'s check before its lock, on this host: [`InstallInFlight`]
@@ -363,12 +441,26 @@ pub fn leave_if_an_install_runs(supervisor: Option<&str>) -> Result<(), InstallI
     #[cfg(windows)]
     {
         let supervision = crate::supervision::detect_here(supervisor, false);
+        let mut record = String::new();
+        let update_failed = || {
+            let last = crate::post_install::last_update();
+            if last.failed {
+                tracing::info!(
+                    record = last.held,
+                    "Windows Installer runs an install, and our last update is over and did \
+                     not go through: this daemon stays (#5362)"
+                );
+            }
+            record = last.held;
+            last.failed
+        };
         if leaves_for_an_install(
             supervision,
             crate::updater::update_in_flight,
             windows_installer_running,
+            update_failed,
         ) {
-            return Err(InstallInFlight);
+            return Err(InstallInFlight::at(chrono::Utc::now(), record));
         }
     }
     #[cfg(not(windows))]
@@ -383,7 +475,16 @@ pub fn leave_if_an_install_runs(supervisor: Option<&str>) -> Result<(), InstallI
 /// start, where a wrong no only leaves the race P2 closes.
 #[cfg(windows)]
 pub fn windows_installer_running() -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError};
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+    matches!(windows_installer_mutex(), Ok(()) | Err(ERROR_ACCESS_DENIED))
+}
+
+/// What opening Windows Installer's execution mutex answers: `Ok` where it is
+/// there, or the Win32 code. What a code means is the caller's to say: which wrong
+/// answer costs more differs.
+#[cfg(windows)]
+pub fn windows_installer_mutex() -> Result<(), u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
     use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
     let name: Vec<u16> = "Global\\_MSIExecute"
         .encode_utf16()
@@ -394,10 +495,10 @@ pub fn windows_installer_running() -> bool {
     unsafe {
         let handle = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr());
         if handle.is_null() {
-            return GetLastError() == ERROR_ACCESS_DENIED;
+            return Err(GetLastError());
         }
         CloseHandle(handle);
-        true
+        Ok(())
     }
 }
 
@@ -483,7 +584,7 @@ mod tests {
 
 #[cfg(test)]
 mod worker_exit_tests {
-    use super::{NoConfig, record_worker_exit};
+    use super::{InstallInFlight, NoConfig, record_worker_exit};
     use std::path::Path;
 
     /// What `f` logs, as the daemon's log file writes it.
@@ -544,13 +645,44 @@ mod worker_exit_tests {
             ]
         );
     }
+
+    /// #5373 — the per-user task's daemon that leaves for an install in flight is no
+    /// crash: one line says why it leaves, and no record is written, under a context
+    /// too. An error that only says the same words still has its record. #5378 — the
+    /// line has the time, and what the last update's record held.
+    #[test]
+    fn a_daemon_that_leaves_for_an_install_records_no_crash() {
+        let mut written: Vec<String> = Vec::new();
+        let in_flight = || {
+            let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+            InstallInFlight::at(at, "InProgress for agent-v0.4.300".into())
+        };
+        let bare = anyhow::Error::from(in_flight());
+        let under_a_context = anyhow::Error::from(in_flight()).context("starting the daemon");
+        for err in [bare, under_a_context] {
+            let log = logged(|| record_worker_exit(&err, |s| written.push(s.to_owned())));
+            assert!(written.is_empty(), "{written:?}");
+            assert_eq!(log.lines().count(), 1, "{log}");
+            assert!(log.contains("no crash record is written"), "{log}");
+            assert!(log.contains("an install of Roomler is running"), "{log}");
+            let held = "At 2027-01-15T08:00:00Z the last update's record held: InProgress for \
+                        agent-v0.4.300";
+            assert!(log.contains(held), "{log}");
+        }
+
+        let words = in_flight().to_string();
+        let same_words = anyhow::anyhow!("{words}");
+        record_worker_exit(&same_words, |s| written.push(s.to_owned()));
+        assert_eq!(written, [format!("worker exit: {words}")]);
+    }
 }
 
 #[cfg(test)]
 mod exit_code_tests {
     use super::{
-        INSTALL_IN_FLIGHT_EXIT_CODE, InstallInFlight, NO_ENROLLMENT_EXIT_CODE, NoConfig, exit_code,
-        leave_through, leaves_for_an_install, record_worker_exit,
+        CONFIG_IN_USE_EXIT_CODE, INSTALL_IN_FLIGHT_EXIT_CODE, InstallInFlight,
+        NO_ENROLLMENT_EXIT_CODE, NoConfig, exit_code, leave_through, leaves_for_an_install,
+        record_worker_exit,
     };
     use std::path::Path;
 
@@ -674,6 +806,8 @@ mod exit_code_tests {
             INSTALL_IN_FLIGHT_EXIT_CODE,
         ];
         assert!(!taken.contains(&NO_ENROLLMENT_EXIT_CODE), "{taken:?}");
+        assert!(!taken.contains(&CONFIG_IN_USE_EXIT_CODE), "{taken:?}");
+        assert_eq!(CONFIG_IN_USE_EXIT_CODE, 74);
         let status = NO_ENROLLMENT_EXIT_CODE as u32;
         // Between the wait results (0x00-0x3F) and the abandoned waits
         // (0x80-0xBF), where no NTSTATUS is defined, and under every exception
@@ -686,7 +820,8 @@ mod exit_code_tests {
     /// FR-150 P2 — the per-user task's daemon that starts while an update of ours
     /// was attempted AND Windows Installer runs an install leaves with 75, which
     /// its launcher leaves on. Either sign alone, and every other `run`, starts as
-    /// before, and the other runs never ask.
+    /// before, and the other runs never ask: an install for all users has the
+    /// service and no task. #5362 — and it stays where that update is over.
     #[test]
     fn a_start_inside_an_install_stays_down() {
         use crate::supervision::Supervision;
@@ -695,23 +830,38 @@ mod exit_code_tests {
         assert!(leaves_for_an_install(
             Supervision::WindowsTask,
             || true,
-            || true
+            || true,
+            || false
         ));
         assert!(!leaves_for_an_install(
             Supervision::WindowsTask,
             || true,
-            || false
+            || true,
+            || true
         ));
-        let looked = Cell::new(false);
+        let looked = Cell::new(0);
+        let look = || {
+            looked.set(looked.get() + 1);
+            true
+        };
+        assert!(!leaves_for_an_install(
+            Supervision::WindowsTask,
+            || true,
+            || false,
+            look
+        ));
+        assert_eq!(looked.get(), 0, "no install: the record is not looked at");
         assert!(!leaves_for_an_install(
             Supervision::WindowsTask,
             || false,
-            || {
-                looked.set(true);
-                true
-            }
+            look,
+            look
         ));
-        assert!(!looked.get(), "no fresh update: the mutex is not looked at");
+        assert_eq!(
+            looked.get(),
+            0,
+            "no fresh update: neither is, nor the mutex"
+        );
 
         for supervision in [
             Supervision::WindowsScm,
@@ -725,35 +875,38 @@ mod exit_code_tests {
                 true
             };
             assert!(
-                !leaves_for_an_install(supervision, ask, ask),
+                !leaves_for_an_install(supervision, ask, ask, ask),
                 "{supervision:?}"
             );
             assert_eq!(asked.get(), 0, "{supervision:?}");
         }
 
-        // Its exit: 75, bare or under a context, with the line std writes.
+        // Its exit: 75, bare or under a context, with the line std writes. #5378 — the
+        // line has its own time, since stderr puts none to it.
+        let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let in_flight = || InstallInFlight::at(at, "none".into());
         assert_eq!(
-            exit_code(&InstallInFlight.into()),
+            exit_code(&in_flight().into()),
             Some(INSTALL_IN_FLIGHT_EXIT_CODE)
         );
-        let under_a_context = anyhow::Error::from(InstallInFlight).context("starting the daemon");
+        let under_a_context = anyhow::Error::from(in_flight()).context("starting the daemon");
         assert_eq!(
             exit_code(&under_a_context),
             Some(INSTALL_IN_FLIGHT_EXIT_CODE)
         );
         let mut out = Vec::new();
         let mut exited = None;
-        let res = leave_through(Err(InstallInFlight.into()), &mut out, |code| {
+        let res = leave_through(Err(in_flight().into()), &mut out, |code| {
             exited = Some(code)
         });
         let err = res.expect_err("the error comes back only because this exit returns");
         assert_eq!(exited, Some(75));
-        assert_eq!(
-            String::from_utf8(out).expect("UTF-8"),
-            format!("Error: {err:?}\n")
-        );
+        let line = String::from_utf8(out).expect("UTF-8");
+        assert_eq!(line, format!("Error: {err:?}\n"));
+        let held = "At 2027-01-15T08:00:00Z the last update's record held: none\n";
+        assert!(line.ends_with(held), "{line}");
         // Its words alone are not the type.
-        assert_eq!(exit_code(&anyhow::anyhow!("{}", InstallInFlight)), None);
+        assert_eq!(exit_code(&anyhow::anyhow!("{}", in_flight())), None);
     }
 
     /// #4280 — a `run` that found the machine's guard held leaves with the

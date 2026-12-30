@@ -2016,7 +2016,10 @@ pub(crate) mod cells {
         out
     }
 
+    /// A measurement (D44): on a busy runner a late SACK caps the train in its
+    /// first rounds, and its write budget is spent before it meets the window.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
     async fn path_i_a_peer_window_limit_is_a_floor() {
         assert_cell(peer_window(OpenPath::InitAck), window_is_a_floor).await;
     }

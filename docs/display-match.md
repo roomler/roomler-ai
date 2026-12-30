@@ -60,12 +60,12 @@ sequenceDiagram
 [`display_match.rs:1336`](../agents/roomlerd/src/display_match.rs#L1336) `may_switch` is the decision, pure and
 unit-tested. [`display_match.rs:1381`](../agents/roomlerd/src/display_match.rs#L1381) `request_for` runs it,
 switches, and logs rc.191's lines ("switched host display mode", "could not switch mode") as before. The
-control-channel arm sends the answer ([`peer.rs:11458`](../agents/roomlerd/src/peer.rs#L11458)).
+control-channel arm sends the answer ([`peer.rs:11899`](../agents/roomlerd/src/peer.rs#L11899)).
 
 ### The answers
 
 Every request gets exactly one `rc:display-match.state`
-([`display_match.rs:1729`](../agents/roomlerd/src/display_match.rs#L1729) `state_json`):
+([`display_match.rs:1730`](../agents/roomlerd/src/display_match.rs#L1730) `state_json`):
 
 | `refused` | It means | The viewer says |
 |---|---|---|
@@ -81,7 +81,7 @@ Every request gets exactly one `rc:display-match.state`
 ⚠️ An agent from before FR-108 answers nothing, and the viewer then shows the toggle as it always did. A word
 this viewer does not know, from a newer agent, is shown as it came and never read as success
 ([`displayMatch.ts:39`](../ui/src/composables/displayMatch.ts#L39) `describeDisplayMatchRefusal`). The viewer
-puts the answer under the toggle ([`RemoteControl.vue:4634`](../ui/src/views/remote/RemoteControl.vue#L4634)
+puts the answer under the toggle ([`RemoteControl.vue:4684`](../ui/src/views/remote/RemoteControl.vue#L4684)
 `displayMatchSaid`).
 
 ⚠️ `attended` and `disabled_on_device` hand the screen back: a mode this session applied earlier is restored
@@ -102,13 +102,13 @@ roomler config set display_match auto     # auto (default) | always | never
 | `never` | never |
 
 - **Device-owned:** set over the LocalAPI only by the person at the console
-  ([`lib.rs:3773`](../crates/localapi/src/lib.rs#L3773), the `CONSOLE_PERSON_KEYS` entry since #2871), and absent from `DesiredConfig`, so a server cannot
-  push it ([`models.rs:10916`](../crates/remote_control/src/models.rs#L10916)). A server that could set it could
+  ([`lib.rs:3791`](../crates/localapi/src/lib.rs#L3791), the `CONSOLE_PERSON_KEYS` entry since #2871), and absent from `DesiredConfig`, so a server cannot
+  push it ([`models.rs:11097`](../crates/remote_control/src/models.rs#L11097)). A server that could set it could
   take every screen it reaches.
 - **Read live** at every request ([`display_match.rs:1259`](../agents/roomlerd/src/display_match.rs#L1259)
   `set_device_policy`).
 - ⚠️ A value this build does not know reads as `never`, the strictest, and never fails the config file
-  ([`config.rs:2969`](../crates/agent-core/src/config.rs#L2969) `DisplayMatchPolicy`).
+  ([`config.rs:2979`](../crates/agent-core/src/config.rs#L2979) `DisplayMatchPolicy`).
 
 ## Who is at the screen
 
@@ -123,22 +123,27 @@ That clock moves for every input, and FR-108's P0 measured both kinds moving it:
 
 | Input | Noted by | On the clock as |
 |---|---|---|
-| the controller's injected events | the input arbiter ([`keep_busy/mod.rs:92`](../agents/roomlerd/src/keep_busy/mod.rs#L92) `note_remote_input`) | the machine's |
-| keep busy's own pointer moves | keep busy's mover ([`keep_busy/mod.rs:103`](../agents/roomlerd/src/keep_busy/mod.rs#L103) `note_own_move`) | the machine's |
+| the controller's injected events | the input arbiter, and again the thread that injects, before and after each one ([`keep_busy/mod.rs:99`](../agents/roomlerd/src/keep_busy/mod.rs#L99) `note_remote_input`) | the machine's |
+| keep busy's own pointer moves | keep busy's mover ([`keep_busy/mod.rs:112`](../agents/roomlerd/src/keep_busy/mod.rs#L112) `note_own_move`) | the machine's |
 | the X server clamping the pointer into a smaller mode, during our own switch (FR-97) | each mode set's run ([`display_match.rs:651`](../agents/roomlerd/src/display_match.rs#L651) `own_switch_explains`) | the machine's |
 | anything else | — | **a person's** |
 
 A move within 250 ms of a machine input is that input
 ([`presence.rs:58`](../agents/roomlerd/src/presence.rs#L58) `MACHINE_SLACK_MS`). A sampler reads the clock
-every 500 ms from the worker's start ([`presence.rs:480`](../agents/roomlerd/src/presence.rs#L480) `start`),
+every 500 ms from the worker's start ([`presence.rs:527`](../agents/roomlerd/src/presence.rs#L527) `start`),
 so a request mid-session still tells the controller's input from a person's.
 
+- ⚠️ **The note comes before the input, and a reading takes the clock before the notes** (#3701,
+  `input/mod.rs` `noted`, `presence.rs` `clock_then_notes`). So whatever the clock shows, its note is
+  there to read. Either one the other way round leaves a moment in which the controller's own pointer
+  is a person who came back: the screen was handed back between a click's approach and its press,
+  and the click missed.
 - **Before the first reading nothing is known**, and an unknown is never read as an empty chair: the first
   reading counts as a person's.
 - **The decision** ([`presence.rs:87`](../agents/roomlerd/src/presence.rs#L87) `decide`): locked wins over
   everything; a lock after the person's last input means away (P1b, below); otherwise a person's input
   inside the window is `attended`.
-- **The source scan** ([`presence.rs:867`](../agents/roomlerd/src/presence.rs#L867)) fails the build on a
+- **The source scan** ([`presence.rs:984`](../agents/roomlerd/src/presence.rs#L984)) fails the build on a
   hook, raw input or a keyboard poll in `presence.rs` or `display_match.rs`, FR-92's rule.
 
 ### Locked waits for the unlock (P1b)
@@ -149,8 +154,8 @@ it was. So a locked host answers `locked`, and the request waits
 An unattended office PC is usually locked, so this is the main path, not an edge.
 
 At the session's unlock the device decides again
-([`display_match.rs:1619`](../agents/roomlerd/src/display_match.rs#L1619) `on_unlock`, called from the
-session's lock watcher, [`peer.rs:1498`](../agents/roomlerd/src/peer.rs#L1498)):
+([`display_match.rs:1620`](../agents/roomlerd/src/display_match.rs#L1620) `on_unlock`, called from the
+session's lock watcher, [`peer.rs:1478`](../agents/roomlerd/src/peer.rs#L1478)):
 
 | Who unlocked it | What the clock shows | The answer |
 |---|---|---|
@@ -165,8 +170,8 @@ read as `attended` for four more minutes, and the request would be refused for n
 ## The person comes back (P1b)
 
 While a session holds a mode it applied, a watcher checks four times a second
-([`peer.rs:1596`](../agents/roomlerd/src/peer.rs#L1596), wherever display match runs). It hands the screen
-back at once and tells the viewer ([`display_match.rs:1669`](../agents/roomlerd/src/display_match.rs#L1669)
+([`peer.rs:1576`](../agents/roomlerd/src/peer.rs#L1576), wherever display match runs). It hands the screen
+back at once and tells the viewer ([`display_match.rs:1670`](../agents/roomlerd/src/display_match.rs#L1670)
 `on_tick`):
 
 | What changed | The answer | Restored |
@@ -177,7 +182,7 @@ back at once and tells the viewer ([`display_match.rs:1669`](../agents/roomlerd/
 | a recording started (P1c) | `refused: recording`, said by this watcher | yes, by the recording's start, before its recorder launched |
 
 The mode is not re-applied until the viewer asks again (toggle off and on): a returning person never fights a
-timer for their own screen ([`display_match.rs:1648`](../agents/roomlerd/src/display_match.rs#L1648)
+timer for their own screen ([`display_match.rs:1649`](../agents/roomlerd/src/display_match.rs#L1649)
 `hand_back`). A recording's end is the exception, because nobody came back: the request it refused is
 decided again, through the whole guard (P1c, below).
 
@@ -214,12 +219,12 @@ sequenceDiagram
 
 | When | What happens | Code |
 |---|---|---|
-| a recorder is about to launch: the person's `RecordStart`, or a remote controller's start | the hold is taken after the one-at-a-time check and before the launch. A mode a session switched goes back first, logged `the screen is handed back … why="recording"`, and that session's request then waits for the recording's end | [`manager.rs:651`](../agents/roomlerd/src/recording/manager.rs#L651) (in `start_inner`), [`display_match.rs:1503`](../agents/roomlerd/src/display_match.rs#L1503) `hold_for_recording` |
+| a recorder is about to launch: the person's `RecordStart`, or a remote controller's start | the hold is taken after the one-at-a-time check and before the launch. A mode a session switched goes back first, logged `the screen is handed back … why="recording"`, and that session's request then waits for the recording's end | [`manager.rs:655`](../agents/roomlerd/src/recording/manager.rs#L655) (in `start_inner`), [`display_match.rs:1504`](../agents/roomlerd/src/display_match.rs#L1504) `hold_for_recording` |
 | a request while the recording runs: a viewer that connects, a second viewer, an unlock | `refused: recording`, and the request waits | [`display_match.rs:1336`](../agents/roomlerd/src/display_match.rs#L1336) `may_switch`, [`display_match.rs:1394`](../agents/roomlerd/src/display_match.rs#L1394) `waits_for` |
-| the session whose mode went back | its watcher tells its viewer once, within a quarter second | [`display_match.rs:1593`](../agents/roomlerd/src/display_match.rs#L1593) `recording_turn`, [`peer.rs:1600`](../agents/roomlerd/src/peer.rs#L1600) |
-| the recorder stopped: it reported `stopped`, `refused` or `error`, or its output closed | the hold is let go, and each waiting request is decided again within a quarter second through the whole guard, so an attended screen still refuses | [`manager.rs:776`](../agents/roomlerd/src/recording/manager.rs#L776), [`display_match.rs:1669`](../agents/roomlerd/src/display_match.rs#L1669) `on_tick` |
-| a session that ends during the recording | what it waited for is dropped, and its close restores nothing, since the mode went back already | [`display_match.rs:1715`](../agents/roomlerd/src/display_match.rs#L1715) `forget` |
-| the viewer turns display match off | what it waited for is dropped. Before this a `locked` wait survived it, and the unlock switched a screen whose viewer had turned the match off | [`display_match.rs:1723`](../agents/roomlerd/src/display_match.rs#L1723) `turn_off` |
+| the session whose mode went back | its watcher tells its viewer once, within a quarter second | [`display_match.rs:1594`](../agents/roomlerd/src/display_match.rs#L1594) `recording_turn`, [`peer.rs:1580`](../agents/roomlerd/src/peer.rs#L1580) |
+| the recorder stopped: it reported `stopped`, `refused` or `error`, or its output closed | the hold is let go, and each waiting request is decided again within a quarter second through the whole guard, so an attended screen still refuses | [`manager.rs:780`](../agents/roomlerd/src/recording/manager.rs#L780), [`display_match.rs:1670`](../agents/roomlerd/src/display_match.rs#L1670) `on_tick` |
+| a session that ends during the recording | what it waited for is dropped, and its close restores nothing, since the mode went back already | [`display_match.rs:1716`](../agents/roomlerd/src/display_match.rs#L1716) `forget` |
+| the viewer turns display match off | what it waited for is dropped. Before this a `locked` wait survived it, and the unlock switched a screen whose viewer had turned the match off | [`display_match.rs:1724`](../agents/roomlerd/src/display_match.rs#L1724) `turn_off` |
 
 - ⚠️ **A recording wins under `always` too** (FR-108 decision 7, settled by the operator on 2026-11-05). A
   switch under a recording freezes it or ends its file, and the session's end would change the display under
@@ -228,7 +233,7 @@ sequenceDiagram
   giving `always` its rc.191 meaning back is a one-line change.
 - ⚠️ **One change of the mode at a time.** A decision with its switch, an owner's restore, and the hold
   with its hand-back take one lock
-  ([`display_match.rs:1479`](../agents/roomlerd/src/display_match.rs#L1479) `DECIDING`). A request that
+  ([`display_match.rs:1480`](../agents/roomlerd/src/display_match.rs#L1480) `DECIDING`). A request that
   read "no recording" has switched before the hold hands the screen back, never after it, and no restore
   is still running when the recorder launches.
 - **The hold is a count**, the shape of `recording::manager::is_recording`: each recording's hold adds one
@@ -289,7 +294,7 @@ sequenceDiagram
   refuses to delete the mode in use ([`display_match.rs:303`](../agents/roomlerd/src/display_match.rs#L303)).
 - **The capture opens again at the new size.** X11's capturer takes its size when it opens, so every switch
   and restore bumps a counter the capture worker watches
-  ([`scrap_backend.rs:289`](../agents/roomlerd/src/capture/scrap_backend.rs#L289)). The encoder already
+  ([`scrap_backend.rs:304`](../agents/roomlerd/src/capture/scrap_backend.rs#L304)). The encoder already
   rebuilds when the frame size changes.
 - **A failing Xorg costs the switch, never the desktop:** if it does not come up, the desktop runs on Xvfb, on
   the same display ([`virtual_desktop.rs:1712`](../agents/roomlerd/src/virtual_desktop.rs#L1712) `start_server`). An
@@ -328,18 +333,18 @@ sequenceDiagram
 
 | | Windows | A person's X11 display |
 |---|---|---|
-| Who is at the screen | `GetLastInputInfo`, and the secure desktop | the X server's idle clock (MIT-SCREEN-SAVER), which XTest input moves as injected input moves Windows' clock, and logind's `LockedHint` ([`presence.rs:211`](../agents/roomlerd/src/presence.rs#L211)) |
+| Who is at the screen | `GetLastInputInfo`, and the secure desktop | the X server's idle clock (MIT-SCREEN-SAVER), which XTest input moves as injected input moves Windows' clock, and logind's `LockedHint` ([`presence.rs:237`](../agents/roomlerd/src/presence.rs#L237)). Where the display is an Xwayland, or a connection would start one ([`linux-capture.md`](linux-capture.md) §1.4), there is no clock, and that reads as attended |
 | The modes | the display's own list | the one active output's list in `xrandr --current`; none is added, this is someone's monitor ([`display_match.rs:370`](../agents/roomlerd/src/display_match.rs#L370) `parse_xrandr_outputs`) |
 | Several displays | the primary only | more than one active output answers `unsupported` |
 | After a crash | `CDS_FULLSCREEN`: Windows reverts the mode itself | a restore guard in `$XDG_RUNTIME_DIR`, written before the switch; the next start puts the start mode back, only while the screen still shows the mode display match set ([`display_match.rs:425`](../agents/roomlerd/src/display_match.rs#L425) `guard_undoes`, [`display_match.rs:610`](../agents/roomlerd/src/display_match.rs#L610) `recover`) |
-| A locked screen | answers `locked`, decided again at the unlock | the same, the unlock read from logind's hint ([`peer.rs:1543`](../agents/roomlerd/src/peer.rs#L1543)) |
-| The person comes back | the session's watcher, every quarter second | the same watcher ([`peer.rs:1583`](../agents/roomlerd/src/peer.rs#L1583)) |
+| A locked screen | answers `locked`, decided again at the unlock | the same, the unlock read from logind's hint ([`peer.rs:1523`](../agents/roomlerd/src/peer.rs#L1523)) |
+| The person comes back | the session's watcher, every quarter second | the same watcher ([`peer.rs:1563`](../agents/roomlerd/src/peer.rs#L1563)) |
 | Kill switch | `display_match = never` | `ROOMLERD_X11_DISPLAY_MATCH=0`, and `display_match = never` |
 
 - ⚠️ **The X server says how long ago, not when.** "Now minus the idle time" moves by each read's latency,
   and the tracker would take every such move for a new input, a person's, so nobody would ever read as away.
   A reading within 50 ms of the last names the same input
-  ([`presence.rs:200`](../agents/roomlerd/src/presence.rs#L200) `steady`).
+  ([`presence.rs:226`](../agents/roomlerd/src/presence.rs#L226) `steady`).
 - ⚠️ **No hook, no raw input.** The X idle clock is the Linux twin of `GetLastInputInfo`; the source scan that
   fails the build on a Windows hook now fails it on XRecord, an XInput2 event stream and an input device node
   as well.
@@ -388,7 +393,7 @@ sequenceDiagram
 
 | | A person's X11 display | A Mac's main display |
 |---|---|---|
-| Who is at the screen | the X idle clock | the HID idle clock (`CGEventSourceSecondsSinceLastEventType` over the HID system state), which injected input moves as it moves Windows' clock, and the session's lock as keep busy reads it ([`presence.rs:277`](../agents/roomlerd/src/presence.rs#L277)) |
+| Who is at the screen | the X idle clock | the HID idle clock (`CGEventSourceSecondsSinceLastEventType` over the HID system state), which injected input moves as it moves Windows' clock, and the session's lock as keep busy reads it ([`presence.rs:313`](../agents/roomlerd/src/presence.rs#L313)) |
 | The modes | the active output's list | the display's own list with its low-resolution duplicates, at the scale it shows, so a HiDPI desktop stays HiDPI and its text keeps the size the person reads it at; at the chosen size, its refresh rate where offered, else the highest ([`display_match.rs:119`](../agents/roomlerd/src/display_match.rs#L119) `pick_mac_mode`) |
 | Several displays | more than one active output answers `unsupported` | the same, for more than one active display |
 | After a crash | a restore guard in `$XDG_RUNTIME_DIR` | nothing to do: a mode set by `CGDisplaySetDisplayMode` lasts only as long as the process that set it ([`display_match.rs:677`](../agents/roomlerd/src/display_match.rs#L677)) |
@@ -406,7 +411,7 @@ sequenceDiagram
   with the tracker it shares with Windows, with no exception for the switch itself.
 - **The capture follows the mode.** A Mac's stream is a `CGDisplayStream` opened at a size, so after a switch it
   opens again, as X11's capturer does
-  ([`capture/scrap_backend.rs:336`](../agents/roomlerd/src/capture/scrap_backend.rs#L336)).
+  ([`capture/scrap_backend.rs:351`](../agents/roomlerd/src/capture/scrap_backend.rs#L351)).
 - **Off the main thread.** `CGDisplaySetDisplayMode` from a second thread switched the mode and returned 0
   (measured), so the switch does not wait on the AppKit pump.
 

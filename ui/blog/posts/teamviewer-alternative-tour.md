@@ -99,7 +99,7 @@ So if your job is supporting people outside your organization, TeamViewer fits i
 
 My wife and a few of her colleagues were Roomler's first users, and that Friday night is where it all started.
 
-Roomler is open source: the server under the AGPL, the agent under the MPL. Try it at [roomler.ai](https://roomler.ai/), or read the code on [GitHub](https://github.com/gjovanov/roomler-ai). And on Fridays, close your sessions gently.
+Roomler is open source: the server under the AGPL, the agent under the MPL. Try it at [roomler.ai](https://roomler.ai/), or read the code on [GitHub](https://github.com/roomler/roomler-ai). And on Fridays, close your sessions gently.
 
 If you liked what you have read and seen, then as they say:
 

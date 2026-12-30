@@ -20,7 +20,7 @@ order, and demotes to the next tier if it can't establish:
 
 | Tier | Carrier | When it wins | Flag (default) |
 |---|---|---|---|
-| LAN direct | UDP on the shared interface socket | peer shares one of our /24s | `ROOMLERD_OVERLAY_DIRECT` (**on**) |
+| LAN direct | UDP on the shared interface socket | peer is on one of our LANs (the same /24, or our own prefix down to /16) | `ROOMLERD_OVERLAY_DIRECT` (**on**) |
 | **A** direct-to-public | UDP via an unbound egress socket | peer's NIC holds a public IP | `ROOMLERD_OVERLAY_PUBLIC_DIRECT` (**off**) |
 | **C** srflx hole-punch | UDP via the **punch socket** | both ends NAT'd (not both symmetric) | `ROOMLERD_OVERLAY_SRFLX` (**on** since rc.200) |
 | **D** single-relay | ONE coturn allocation + a raw dialer, QUIC-over-TURN | nothing direct works **and ≥1 side is UDP-capable** | `ROOMLERD_OVERLAY_RELAY_SINGLE` (**on** since rc.200) |
@@ -46,7 +46,7 @@ Getting off the relay is the whole point.
 
 ```mermaid
 flowchart TB
-    START["peer appears in netmap"] --> LAN{"shares one of<br/>our /24s?"}
+    START["peer appears in netmap"] --> LAN{"on one of<br/>our LANs?"}
     LAN -->|yes| LOK["LAN direct<br/>(interface socket)"]
     LAN -->|no| PUB{"peer NIC holds<br/>a public IP?<br/>(flag: off)"}
     PUB -->|yes| POK["direct-to-public<br/>(unbound egress socket)"]
@@ -62,10 +62,10 @@ flowchart TB
 
 ## What each direct tier needs
 
-- **LAN direct** — the peer advertised an `ip:port` sharing one of our /24s.
+- **LAN direct** — the peer advertised an `ip:port` on one of our LANs.
   Reliable L2, no NAT games. One socket per interface (bound to the interface
   IP + `IP_UNICAST_IF`-pinned on Windows) so a full-tunnel VPN can't steal the
-  egress.
+  egress. What counts as our LAN is the next section.
 - **Phase A (direct-to-public)** — the peer's NIC holds a **public** IP (bare
   metal / Hetzner, not 1:1-NAT). A NAT'd client dials it directly; WireGuard
   endpoint-roaming + the exit-side *accept* path (below) complete the handshake.
@@ -75,6 +75,45 @@ flowchart TB
   two dial each other simultaneously so both NATs' filters open. This is the
   classic UDP hole-punch, described in detail below.
 - **Phase D (relay)** — last resort; see "Relay" below.
+
+### Which peer counts as on our LAN
+
+A device sends its peers its LAN addresses without their prefix, so each end
+decides alone, from its own interfaces
+(`resolve_direct_candidates` in `crates/tunnel-core/src/overlay/runtime/establish.rs`):
+
+1. **The same /24** as one of our addresses. It needs no prefix, and holds where
+   ours is narrower too (a cloud network's `/32`).
+2. If no address of the peer's passes that: **inside the prefix of one of our
+   interfaces, when that is /16 to /23** (#5150). An office on a /22 is one LAN,
+   and a neighbour's third octet differs. A wider mask (a carrier's or a VPN
+   client's `/8`, a classful one typed by hand) says nothing about the segment, and
+   an unknown one neither: there rule 1 stands alone.
+
+Both are guesses. The same private range is in use at many sites, and a hotel's
+/16 isolates its guests. So the LAN is dialed as a probe beside the carrier in use,
+and a wrong guess ends at the probe's 12 s deadline.
+
+**A wrong guess is probed again about every 75 s, for as long as the pair is on a
+relay.** With make-before-break on, a failed LAN probe never earns a longer pause
+(`suppression_half_life` in `crates/tunnel-core/src/overlay/path.rs`). In a
+simulated hour that was 48 probes, and they held the pair's one probe slot for 720 s,
+a fifth of the time. The path prober also pings the guessed address every 5 s, as it
+does every candidate. The relay carries the pair throughout, and the punch gets its
+turns between the probes.
+
+Rule 2 is wrong more often, and is kept cheaper:
+
+- It never holds the srflx punch back. For a pair behind one public address rule 1
+  does, until the LAN has failed three times.
+- It is off with make-before-break off (`ROOMLERD_OVERLAY_MBB=0`), where an upgrade
+  takes the relay down before the LAN has answered.
+
+Two more networks where rule 2 guesses wrong: a carrier that hands its customers a
+/16 to /23, and a VPN whose pool is one. Most VPN adapters are not among the
+interfaces the LAN tier uses, but it knows them by name and does not know them all.
+
+Nothing a device advertises depends on this.
 
 ### When the LAN tier is gated: a VPN capture, or a dead own route
 
@@ -95,7 +134,7 @@ already held the stale row, so a VPN reconnect does not cure it.
 
 That case is repaired, not reported
 (`crates/tunnel-core/src/overlay/lan_repair.rs:165`, run from the network-state
-sample before the capture probe at `netstate.rs:1118`):
+sample before the capture probe at `netstate.rs:1129`):
 
 ```mermaid
 flowchart TD
@@ -253,6 +292,11 @@ that traversed both NATs is proof the pair can reach each other, so it clears
 the peer's srflx penalty and strikes and books a strong inbound credit on the
 path monitor — the packet's arrival is itself the measurement.
 
+While a direct probe is out to that peer, an INIT from an address other than the
+probe's (or the carrier's in use) is dropped, not handed to the probe: it proves one
+direction only, and the probe's answer may be on its way. The carrier in use goes on,
+and the peer's next INIT after the probe's end is taken as above.
+
 ## Path selection: the two-plane PathMonitor (CC1 lives on)
 
 Since the overlay consolidation (shadow rc.245 → consumed rc.271 → default
@@ -294,12 +338,30 @@ cascade's guarantees while replacing its reactive counters:
   bilateral 60 s LAN punch cadence is pinned in the probe scheduler
   independent of any score (the hibernate-recovery cadence survives mixed
   fleets by construction).
+- **An attempt counts only for the sockets and the address it was made with
+  (#5336).** The 60 s run from the last LAN attempt, and two events forget it:
+  - *Our own sockets are bound anew* (`on_local_rebuild`). The attempt left
+    through one that is gone. Kept, it held the LAN back behind the second of
+    two address changes within a minute, since the return from the first is an
+    attempt too. What paces the probes behind a rebuild is the cap of 16 at once
+    and the 30 s between two rebuilds.
+  - *The peer no longer names the address a probe is out to* (`probe_outrun`).
+    The probe ends as soon as the netmap says so, without a verdict. Left to its
+    deadline it would turn away the initiation the peer sends from its new
+    address: 33 s without contact instead of 23 s, once in eight measured
+    changes. Only the addresses of the peer's own interfaces are asked about.
+    The server drops the ones its NAT gives it at every join, and they mostly
+    come back as they were.
 - **Active revalidation (Stage 2).** The health sweep pokes an established
   carrier with a forced WG rekey when it has been silent > 30 s, or when no
   *initiator-role* handshake has completed in 120 s (initiator-role only —
   a responder session proves the peer can reach us, not that we can reach
   them; the rx-anchored rules are structurally blind to a carrier whose tx
   is dead while the peer's own traffic keeps arriving, field 2026-08-08).
+  The question goes out again about every 5 s until it is answered or its
+  deadline passes. WireGuard's own timer does that only until an initiation of
+  the peer's crosses ours, which a long round trip makes likely; from then on the
+  sweep does it (#5173). A repeat never moves the deadline.
   A poke unanswered past the tier's handshake deadline dies
   `RekeyUnanswered` — detection in ~42 s for the VPN-filter class and
   bounded ~2.5 min for the one-way class, vs. the 60/90 s rx-stale backstop
@@ -416,6 +478,102 @@ cascade's guarantees while replacing its reactive counters:
   about once a minute: the chattiest made 7,486 sweeps in 7,482 distinct
   minutes. A host on two orgs has a gate per org runtime, so it sweeps up to
   once a minute for each.
+- **A changed LAN address on Linux (#5336).** The gate above opens on a class
+  of signal that Linux never has: `ip -o monitor route addr link` prints the
+  changes with no mark of what they are. So the comparison behind it never ran
+  there, and a host whose address changed kept its sockets on the old one until
+  the control connection came back: 20.8 to 21.5 s in eight measured changes,
+  with the pair dark for 23.1 to 48.5 s.
+
+  Linux compares the snapshots instead. Each one holds the addresses *worth* a
+  direct socket (`NetSnapshot::lan`, `lan_follow::addresses`), and after every
+  change the plane asks one question (`CarrierPlane::follow_change`,
+  `lan_follow::Left`): **is one of them left that has its socket?** Only when
+  none is, it binds the sockets anew. A rebuild cuts every direct carrier of
+  every organisation, and asked this way it cuts none on a LAN address that is
+  still there.
+
+  ```mermaid
+  flowchart TD
+      D[any netstate delta] --> W{is an address worth a socket<br/>left that has one?}
+      W -- "yes, or there is none at all" --> N[the sockets stay]
+      W -- no --> G{did all of them stand there<br/>before, beside one that had?}
+      G -- no --> P{is the pace free, or is there<br/>no socket at all?}
+      G -- yes --> T[wait until it is there alone<br/>for 10 s: the lost one<br/>may come back]
+      P -- yes --> R[bind the direct sockets anew,<br/>once for all organisations]
+      P -- no --> L[look again when it is, with<br/>the addresses as they are then]
+      T --> L
+      L --> W
+  ```
+
+  | What happens on the host | The sockets |
+  |---|---|
+  | its address changes, the old one gone first or with it | move at once |
+  | the new one comes first, and the old one goes later | move 10 s after the old one went |
+  | an address comes, and there is no socket at all | are bound: at once after a start without a network, and 5 s behind the resume's own bind when that one found no address. If the address stood there without a socket before the sleep, 10 s after it came: a cable that comes a moment later is in the same bind |
+  | its address goes, and the same one comes back, with no other one in between | stay: Linux compares a bound address by its value, so the socket works again |
+  | it only gains one: a cable beside the Wi-Fi, a card for a cluster's pods, a failover address | stay. The new one gets its socket with the next control connection (`CarrierPlane::follow_lan`), as before |
+  | containers, services, VPN clients and IPv6 addresses come and go | stay |
+
+  What is worth a socket cuts both ways. An inside address that counted would be
+  "one left" and keep a host whose own address changed off its LAN, so each kind
+  has its cell in that direction too
+  (`nothing_but_a_lan_address_keeps_the_sockets_where_they_are`).
+
+  | An address | Worth a socket | Why |
+  |---|---|---|
+  | on a network card, or on the bridge, bond, VLAN or container link the host's traffic leaves by | yes | a LAN peer reaches the host there |
+  | of a container bridge, a veth, a pod network, a dummy with service addresses | no | nobody outside the host reaches it |
+  | of a tunnel, by its kind and not its name: any VPN, on a TUN or a TAP, and our own | no | it is no LAN |
+  | on a dead link: an address given by hand stays when the cable is pulled | no | nobody reaches the host there (`operstate`) |
+  | link-local, or IPv6 | no | the direct LAN sockets are IPv4 |
+  | a `/32` beside another address of the same interface | no | it moves between hosts (keepalived, kube-vip) |
+
+  The pace (`lan_follow::Pace`) is for a host whose own address never rests: at
+  once, then not within 30 s of any other rebuild, and each one right behind the
+  last doubles that, to 5 minutes at the most. A host without any socket has no
+  carrier to lose, so its first try waits only 5 s behind the last rebuild; one
+  that got no socket either goes by the pace. An address that waits is not
+  forgotten. The look behind a new control connection asks no pace, so the
+  slowest case is what every change was before.
+
+  Still only the control connection's look follows these, as every change before:
+  - one of two cards changes its address, and the other keeps its own;
+  - an address comes back after another one took over: one that stood there
+    without a socket was alone for more than 10 s, or a new one came in the gap;
+  - a second LAN on a bridge, bond or VLAN the traffic does not leave by, a
+    host connected by one while a full-tunnel VPN has its default route and the
+    one to the server, and a modem that carries raw IP;
+  - a cloud machine with two `/32` on one card;
+  - a bridge whose network cable is pulled while a guest's port on it lives: the
+    kernel calls that link up, so its address counts as left;
+  - a host with `overlay_shared_carrier = false`, the rollback switch.
+
+  The log says once why the sockets stay: "a LAN address has no direct socket,
+  and the sockets stay", or "no LAN address is left that is worth a direct
+  socket".
+
+  ⚠️ Do not ask the monitor for its marks (`ip monitor label`). It would open
+  the gate above for every line. One container that comes and goes prints
+  dozens, and is a material change both times, which the gate answers at once
+  with a forced revalidation of every direct carrier: the storm of the table
+  above again, on every container host. An iproute2 from before the word
+  (3.10) refuses it, and that host would have no monitor at all.
+
+  CI drives the whole road on a real kernel, in a network namespace of its own
+  (`the_sockets_follow_a_real_kernels_addresses`, two organisations on the
+  shared sockets). "Bound" is until each organisation has its join with the new
+  address ready to send; on a host whose address changed, the server hears it
+  when the control connection is back. One run on a PC, 2026-12-27:
+
+  | Step | Measured |
+  |---|---|
+  | another address, beside an inside bridge that keeps its own | 3.0 s |
+  | bridges, a veth, service and failover addresses, a TUN, a TAP, IPv6, come and go for 40 s | 13 changes heard, no rebuild |
+  | another address comes beside it, and the first one is gone for 4 s | no rebuild |
+  | the monitor's child ends just before the change | 1.7 s |
+  | the new address first, then the old one goes, right behind a rebuild | 27.0 s, the pace |
+  | an address comes to a host that has no socket at all, 8 s behind the resume's bind | 5.0 s |
 - **Demote-follow (#27) — the other end.** Fast conviction on ONE end is not
   enough, because a transition's outage is `max(both ends)`, not `min`. The end
   whose network did **not** change gets no Major, so it has no fast lane at all
@@ -463,6 +621,10 @@ cascade's guarantees while replacing its reactive counters:
   re-upgrades normally once the network settles. Both `deliver` drop classes
   now carry counters (`DerpMux::drop_counts`); they were silent, which is why
   this cost a day of field time to find.
+
+  **Since FR-139 the follow asks before it moves** (next section). What is above
+  still says why a follow exists and what a strike means. What changed is that a
+  frame alone moves no pair off an established carrier and books no strike.
 - **A route must not outlive the conn that consumes it (#32).** The mux's
   `src_pubkey → {wg, tunnel}` table is written by the vend methods, replaced
   "last one wins", and was never cleaned — it relied entirely on a dropped
@@ -476,7 +638,7 @@ cascade's guarantees while replacing its reactive counters:
   inbound payload between the WG and tunnel routes with `payload_is_wg_or_disco`
   ([`derp_frame.rs:39`](../crates/remote_control/src/derp_frame.rs#L39)), and the server's
   relay reads the same function to decide what its tunnel shaper applies to
-  ([`modules/network/src/derp.rs:1086`](../crates/modules/network/src/derp.rs#L1086)). It
+  ([`modules/network/src/derp.rs:1090`](../crates/modules/network/src/derp.rs#L1090)). It
   read the first byte only, 1..=4, and quinn **greases QUIC's fixed bit** by default
   (RFC 9287): an end whose peer advertised the parameter clears the bit on about half of
   what it sends, so a tunnel short header can open on any byte below 0x40. Measured over a
@@ -497,12 +659,12 @@ cascade's guarantees while replacing its reactive counters:
   Hive replica streams put `RMHIVE01` · a 12-byte tag · a QUIC packet on a DERP payload
   ([`derp.rs:171`](../crates/tunnel-core/src/transport/derp.rs#L171)). Hive is parked and no build sends one, but a 0.4.199
   peer still does, so `deliver` drops such a frame FIRST and counts it in `hive_drops()`
-  ([`derp.rs:580`](../crates/tunnel-core/src/transport/derp.rs#L580), [`derp.rs:516`](../crates/tunnel-core/src/transport/derp.rs#L516)).
+  ([`derp.rs:613`](../crates/tunnel-core/src/transport/derp.rs#L613), [`derp.rs:528`](../crates/tunnel-core/src/transport/derp.rs#L528)).
   Left to the tunnel/WG split below it, the frame would reach a tunnel's QUIC endpoint,
   boringtun or `Unrouted`, and `Unrouted` sends the overlay after a healthy DIRECT pair onto
   the relay, with a hold-down that grows to 15 minutes. The test is
   `a_parked_hive_frame_is_dropped_and_never_unrouted`
-  ([`derp.rs:921`](../crates/tunnel-core/src/transport/derp.rs#L921)). ⚠️ Nothing outside `derp.rs` reads `hive_drops()`, so
+  ([`derp.rs:1002`](../crates/tunnel-core/src/transport/derp.rs#L1002)). ⚠️ Nothing outside `derp.rs` reads `hive_drops()`, so
   `roomler status` does not print it. ⚠️ The stub goes only once no deployed agent can send
   the magic: past the rollback reach of the last release that compiled Hive
   ([retired-names.md](retired-names.md#reserved-after-fr-90-was-parked-fr-137)).
@@ -511,7 +673,8 @@ cascade's guarantees while replacing its reactive counters:
   be argued about from an absence of log lines. `NodeStatus.derp_inbound_drops`
   carries `(unrouted, backpressure)` and `roomler status` prints a `derp drops`
   line when either is non-zero — silent at zero, because a permanent zero line
-  is noise, but after a transition `unrouted` is the first thing to read.
+  is noise, but after a transition `unrouted` is the first thing to read. The
+  `follows` line under it says what those frames came to (FR-139).
   Since FR-148 D52 each `/derp` socket's drop line carries the same two counts,
   its mux's own, beside the two outbound ones and with each count's move since
   the line before ([every drop on the relay path](overlay-communication.md#every-drop-on-the-relay-path-and-where-it-reports-fr-148-d52)).
@@ -539,7 +702,8 @@ cascade's guarantees while replacing its reactive counters:
   peer is not reachable over /derp"** — its WS is down, or (pre-#27) it never
   followed us here — which is a different investigation entirely.
 - **Resets.** An endpoint change (roam) clears penalties, strikes, and `Q` —
-  new endpoints make old evidence stale. Forced-DERP remains a **server
+  new endpoints make old evidence stale. The holdoff of a follow stays, and so do the
+  addresses that lost data ([below](#what-is-held-against-an-address)). Forced-DERP remains a **server
   override**: the monitor annotates the pinned window and never selects
   against it, because only the server can flip both ends of a pair
   atomically.
@@ -547,6 +711,376 @@ cascade's guarantees while replacing its reactive counters:
 `ROOMLERD_OVERLAY_PATHMON` (default `on`) now governs only telemetry
 verbosity (the 10-min decision summaries); selection is always
 monitor-driven — rollback is a release revert, not an env flip.
+
+### Verify, then follow: the demote-follow is make-before-break (FR-139)
+
+A `/derp` frame from a peer held on another carrier says that the peer *may*
+have left it. A restarting peer sends one without having left: the first send of
+the DERP floor it builds at birth, let go when its `/derp` socket registers, about
+47 ms after it re-handshook on the LAN. Followed at once, that frame unregistered
+the session the peer had just made. Measured on 0.4.207: 9 of 10 restarts split a
+LAN pair for 15.7 s, and an idle pair stayed on `/derp` for a whole holdoff.
+
+So the follow is a question first
+(`crates/tunnel-core/src/overlay/runtime/follow.rs`). The carrier that holds the
+peer stays installed and answering while it is asked with a forced rekey
+(`poke_handshake`). An established path answers in one round trip. A question can be
+lost like any datagram, so it goes out again every 500 ms until it is answered or 2 s
+old. Unanswered for 500 ms, a `/derp` carrier is built in the make-before-break probe
+slot. The first verdict that holds wins (`follow_tick`):
+
+| Verdict | When | Then |
+|---|---|---|
+| **stay** | the rekey is answered, or the peer's own initiation came in on the carrier since the frame and was answered; and that is believed (below) | drop the probe, book nothing. A give-up that proves it wrong books it after all ([below](#what-a-follow-books)) |
+| **moved** | an IP packet decrypts on the `/derp` probe | promote the probe and book the strike, with the holdoff or with the carrier's own 60 s ([below](#what-a-follow-books)) |
+| **moved** | 2 s passed since the first question (`MAJOR_POKE_DEADLINE`) without an answer, and the probe latched | the same |
+| **gone** | 15 s passed (`STAMP_PROBE_DEADLINE`) and nothing above held, or 4 s when the carrier answered and is not believed | drop the probe, book nothing; the carrier's own death path decides |
+
+```mermaid
+stateDiagram-v2
+    [*] --> Asked: a /derp frame from a peer held on a direct carrier
+    Asked --> Stay: the rekey is answered, or the peer initiates
+    Asked --> Probing: 500 ms unanswered, the /derp probe is built
+    Probing --> Stay: the rekey is answered, or the peer initiates
+    Probing --> Moved: an IP packet decrypts on the probe
+    Probing --> Moved: 2 s unanswered and the probe latched
+    Probing --> Gone: 15 s and nothing proven
+    Stay --> [*]: no strike
+    Moved --> [*]: probe promoted, strike booked
+    Gone --> [*]: no strike
+```
+
+```mermaid
+sequenceDiagram
+    participant A as A, restarted
+    participant L as LAN
+    participant D as /derp
+    participant B as B, silent
+    A->>L: handshake initiation from the new daemon
+    L->>B: B's LAN session answers it
+    A->>D: one stray frame, about 47 ms later
+    D->>B: B holds no DERP connection for A
+    alt the switch is off, or an older release
+        B->>B: installs DERP, unregisters the LAN session, books a strike
+        A->>L: data
+        L-xB: dropped, UNREGISTERED receiver index
+        Note over A,B: split until A's 15 s retry, or a whole holdoff on /derp when A is idle
+    else verify, then follow
+        B->>L: a forced rekey on the LAN session
+        L->>A: A answers it
+        Note over B: stay, nothing sent over /derp, no strike
+        A->>L: data
+        L->>B: decrypted on the LAN session
+    end
+```
+
+- ⚠️ **The `/derp` probe is built late, not only kept quiet.** A registered
+  session answers the peer's stray initiation, and a peer on an older release that
+  gets a `/derp` frame past its promote grace follows it, break-before-make.
+- ⚠️ **A latch is not a move.** Two probes that met each other latch and exchange
+  keepalives. Only a peer's *active* carrier sends IP packets, so a packet moves the
+  pair at once and a latch only after the 2 s.
+- ⚠️ **The peer's own initiation on the carrier is an answer** (`peer_init_answered`). A
+  peer that has just restarted sends from its `/derp` floor until its direct handshake is
+  through. Over a slow direct path its packets are there before it can answer the
+  question, and would read as a move. By then the carrier has answered its initiation,
+  and the peer takes the carrier into use on that answer: to leave it now is to split the
+  pair. This holds up to a round trip of about 1.3 s. Above that the packets come before
+  the initiation too: a strike and a stay on the relay, and no split.
+- ⚠️ **A `stay` is believed once in 60 s** (`FOLLOW_STAY_MEMORY`). A path can pass
+  handshakes and drop data, and a peer that left it for `/derp` still answers the
+  question there: an initiation is always answered from a relay (#33). Its answer says
+  the path carries a handshake, not that the peer uses it. A second follow of the same
+  carrier within 60 s therefore turns the order round. The `/derp` probe goes out at
+  once, and the peer's own packets on it move the pair. The question follows only after
+  1 s (`FOLLOW_ASK_LATE`), because it can pull the peer back onto the path it left. Its
+  answer proves nothing and ends the follow at 4 s (`FOLLOW_PACKETS_WITHIN`). Its
+  **silence** still proves a dead path: then a latch moves the pair, 3 s after the frame,
+  also when the peer has nothing to send.
+- **What a peer can make this end send:** one follow a peer at a time and one per 5 s
+  (`DERP_FOLLOW_COOLDOWN`), and in each at most four handshake initiations on the
+  carrier. The `/derp` probe adds one, and boringtun repeats it every 5 s only while
+  the carrier stays silent.
+- **A frame that comes while a direct probe is in flight is owed, not lost**
+  (`Installed::follow_owed`). That probe has the slot, for up to 30 s. The follow starts
+  when it settles without replacing the carrier.
+- ⚠️ **A promoted probe brings the peer's subnet routes back** (`keep_subnets`). The
+  health check can convict the carrier while the probe is out, and that removes the peer
+  from the crypto-routes, its approved subnets included. The promotion restores what the
+  netmap approves now, so a route revoked meanwhile stays gone. It writes nothing when
+  the routes still hold: an install would drop an exit peer's split default until the
+  next reconcile. The same holds for a stamp probe and for a direct upgrade.
+- **A relay carrier is not asked.** A pair on TURN or an org relay is probed at once
+  and moves on the latch: a relay-to-relay move splits no pair and books no strike.
+  Until the latch the old relay keeps the traffic, where it used to be dropped first.
+  One that took a `/derp` link's place less than 15 s ago **is** asked (#5312): the peer
+  goes over a moment later than this end, and its `/derp` frames until then are no move.
+- **A follow is about one carrier**, the one installed when the frame came
+  (`Installed::since`). If another replaced it, the follow ends with no verdict. A
+  direct initiation from the peer takes the probe slot from a follow.
+- **A peer with no carrier, or with one that never handshook, is followed at once**,
+  as before: there is no session to protect.
+- **A resume and a Major net change clear the relayed-instead holdoff** and its
+  strikes (`PathMonitor::on_resume`). Where the peer was before the world moved is
+  no evidence of where it is.
+
+#### What a follow books
+
+The holdoff (3, 6, 12, then 15 minutes, #30 and #31) is for a pair whose two ends do not
+agree: this end's carrier still told it of the peer, and the peer relays all the same.
+Where the carrier had gone silent by itself, the peer's frame says only what this end's
+own health check was about to find. The first such follow therefore books what that check
+books, a strike and 60 s (`PathMonitor::on_death`), and no holdoff (#5213). It is
+remembered for 30 minutes (`RELAYED_INSTEAD_MEMORY`): **any further follow in that time
+books the holdoff, silent or not**, and climbs. A path that goes again and again gets
+60 s, then 3, 6, 12 and 15 minutes (`PathMonitor::on_silent_follow`).
+`carrier_was_silent` decides which carrier was silent, for both ways to follow:
+
+| The direct carrier, when the frame came | Silent |
+|---|---|
+| never finished a handshake | yes |
+| had brought the peer's packets, then nothing for more than 7 s, and nothing since | yes |
+| brought something in the last 7 s, or since the frame | no |
+| answered a question in the last 60 s (`FOLLOW_STAY_MEMORY`) | no |
+| latched, and never brought a packet: a path that passes handshakes and nothing else | no |
+
+7 s is one sweep and the 2 s of `MAJOR_POKE_DEADLINE`. What it tells apart depends on whose
+packets are lost:
+
+| Lost | What this end hears until the peer gives up | The first follow books |
+|---|---|---|
+| only this end's packets | the peer, up to its last 5 s sweep: it gives the path up because nothing comes back, and still sends on it | the holdoff |
+| only the peer's packets, and this end only answers | nothing: it is as silent as on a dead path, and this end cannot tell the two apart | 60 s |
+| both ways | nothing, for about 10 s or more: the peer gives up after three silent sweeps | 60 s |
+
+- ⚠️ **A `stay` that this end's own sweep proves wrong is booked after all**
+  (`stay_was_wrong`). Take a path that passes handshakes and loses data both ways. The end
+  that dials promotes it on the handshake. The peer stays on `/derp`, and its frame reads as
+  a *stay*, because the path answers the question. A few seconds later the third one-way
+  sweep gives the path up. As a plain give-up that is 60 s, and no more the next time,
+  because each latch clears the strikes: about 20 s dark in every 80. So it books what a
+  follow books, when the frame asked about this very carrier in the last 60 s, the carrier
+  answered, and it brought no packet since. A carrier that never brought one gets the
+  holdoff. One that had brought some before the question counts as silent: 60 s once, then
+  the holdoff.
+- **And a give-up without a frame is remembered too**, because this end asks by itself
+  ([below](#a-path-that-passes-handshakes-and-loses-data)): 60 s the first time, then a hold
+  on the address that lost the data. It is no word of the peer's, so it is not in the holdoff
+  of a follow, and neither climbs on the other's ladder.
+- ⚠️ **Silence is cheap once, not each time.** Take a pair in which only the end that
+  follows can dial, and that end only answers, as in a download. If its path loses the
+  peer's packets for 25 s in every 150 s, 60 s each time would change the pair's carrier
+  about 47 times an hour. With the holdoff from the second follow on it is about 11 times,
+  and about 9 with the holdoff from the first (from a model of the timers, not measured).
+- **Whom it is for:** a pair in which only one end can dial, such as a laptop behind CGNAT
+  and a server with a public address. If the server gave up first, the laptop followed, and
+  the holdoff kept the only end that can dial from dialing. A pair in which both ends can
+  dial never waited for it: a probe is answered in a holdoff too.
+- **With `ROOMLERD_OVERLAY_FOLLOW_MBB=0`** nobody asks the carrier. A path that passes small
+  packets only then reads as a silent one too, and gets the 60 s once before the holdoff.
+  With the question on, it is answered there, and the next follow books the holdoff.
+- **The 60 s are for the tier that was left**, and the holdoff is for every direct tier. After
+  a first silent follow off a public address, srflx may be dialed on the next walk.
+- **A longer outage costs more than 60 s.** This end dials after 60 to 90 s. If the path is
+  still dead then, each dial that fails is a strike on top of the follow's own, and the
+  third strike on srflx (the second on a public address) is 15 minutes. An end that gave up
+  by itself has always paid that. In a holdoff nobody dials, so the same outage cost no
+  strike there.
+- **An older peer** stays bare until its next walk, and its frame comes that much later.
+  After a loss of only this end's packets that delay can pass the 7 s. Then this end takes
+  the carrier for a silent one, once.
+- **Which one it was:** `booked="own-penalty"` or `booked="holdoff"` on the line of the
+  follow, or of the give-up (`direct carrier didn't establish`). In `roomler why` the holdoff reads `HELD DOWN`, and the 60 s is the tier's own
+  `penalty`. A give-up that this end found by itself has words of its own
+  ([below](#what-to-read-when-an-address-is-held)).
+
+#### A path that passes handshakes and loses data
+
+Each handshake on such a path succeeds, so the pair goes direct, goes dark, gives the path
+up and dials it again. A frame of the peer's says so only when it comes after the 15 s
+promote grace and before the give-up at 18 to 23 s. A peer that sends nothing but its 15 s
+ping manages that in roughly one round of three. A peer that hears this end comes onto the
+path too and sends none, and one that left `/derp` for TURN sends none either. Such rounds
+cost a plain 60 s each, about 20 s dark in every 90, for as long as the path stayed so. And
+on a LAN they never led anywhere else: the first address of the peer's on a network of ours
+is dialled, and it was the same one each time.
+
+So this end asks by itself (`only_handshakes_pass`, #3618). A direct carrier that never
+brought a data packet gets a forced rekey at its second one-way sweep. If the third gives it
+up and the question was answered, the give-up is remembered for the **address** it went to
+(`PathMonitor::on_lost_data`), without its port, because a NAT changes that. A question that
+nothing answered books nothing more: 60 s, as ever.
+
+"Data packet" takes in the empty ones, because WireGuard answers by itself, below the peer's
+firewall, its ACL and its OS, and in every release:
+
+| WireGuard sends | When | It says |
+|---|---|---|
+| an empty packet | every 25 s, whatever else is sent. Not while a handshake of its own waits for the answer | the peer's data arrives here |
+| an empty packet | about 10 s after the peer sent last, if data of ours came in after that | data arrives both ways |
+| what it sends, on the old session | until a data packet of ours arrives on the session that we asked for | ours does not arrive there yet |
+
+Each has an exception. A packet that comes in the 250 ms timer tick of the peer's last own one
+is never answered, if none follows it: on a LAN the first one after a handshake is such a packet.
+And after eight questions in a row that no data confirmed, the peer changes over without
+proof, so the last row proves nothing after a run of questions.
+
+A peer that is on a path that works has therefore sent one before the second sweep, 13 s
+after the dial at the earliest. A peer that comes late costs what it cost before.
+
+| What a direct path loses | What happens | What it costs |
+|---|---|---|
+| the data of both ends, or of the end that dials | this end gives it up 18 to 23 s after the dial | a frame past the grace: the holdoff at once. None: the address is remembered |
+| the data of the end that does not dial | the same, and there never is a frame | the address is remembered |
+| the data, but only after some came through at each dial | given up after three sweeps, and never asked: the carrier did bring data | 60 s each time, as before |
+| the data of one end, on a pair that was direct already | ⚠️ nobody gives it up. The peer's own ping arrives every 15 s and starts the count again, and the peer sends too little to count | nothing, and both ends are dark for as long as it lasts: 180 of 180 s in the lab. Only a better address ends it, and one that is held is not dialled for what is left of its 15 minutes |
+| only long packets | ⚠️ small ones pass and a transfer hangs. Only QUIC-over-TURN notices (#2819) | nothing |
+| nothing. Only this end has something to say, and the peer's firewall drops the answer to its ping | given up after three sweeps, on a path that works | 60 s each time, with an exception (below) |
+
+- **18 to 23 s holds if this end sends in each sweep.** An end with nothing but its 15 s
+  ping is never counted: no question, no give-up. In the first row a frame of the peer's
+  moves such a pair, in the second nothing does.
+- ⚠️ **The last row can be remembered after all.** The peer's 10 s start anew when something
+  of ours reaches it. If a net change on this host makes it ask within 10 s before the second
+  sweep, or if the peer's one empty packet is lost, this end asks and is answered.
+- ⚠️ **An empty packet does not end the one-way count**, though that would save the pair of
+  the last row. A pair that loses long packets, with the same firewall, looks the same from
+  here: the empty packet answers this end's own ping, which is short. In a model of the
+  timers the count frees that pair within 15 s in 400 of 400 runs. If an empty packet
+  counted as an answer it would in 27 of 400, and the rest stay as they are for as long as
+  the path does.
+- **A Major net change voids the question**, this end's own and the one a frame asked. An
+  answer from before it says nothing of the path that is there now.
+- `ROOMLERD_OVERLAY_DATA_PROOF=0` turns this section off on its own node: 60 s each time, no
+  address is remembered, and a question outlives a Major change. It does not bring
+  `supports_overlay_echo` back into the join, which no release after rc.347 reads. With
+  `ROOMLERD_OVERLAY_FOLLOW_MBB=0` this end asks nothing either.
+
+##### What is held against an address
+
+Per peer and tier the monitor keeps the addresses that lost data, each for an hour after it
+last did (`LostData`, `path.rs`). The walk passes a held one by and takes the next in the
+same order, on every direct tier (`resolve_open_candidates`).
+
+| This end is on | The tier's first loss | Every later one in that hour, on whichever address |
+|---|---|---|
+| a relay | the 60 s of any failure, then the address is dialled once more | that address is held for 15 minutes |
+| a direct path of a lower tier that works | the address waits 15 minutes, for a dial of ours and of the peer's | the same |
+| nothing at all, or a relay that has not shaken hands within 15 s | nothing is held | nothing is held |
+
+- **A relay that reaches nobody is no reason to wait** (`MUTE_RELAY_AFTER`): the peer may be
+  gone from the relay and on the LAN. The 15 s are for the relay that each give-up puts in,
+  because a walk can come in the same tick. A relay that worked once and has died since is
+  replaced after 15 to 20 s of this end's own packets, after about 90 s if it has none to
+  send, and the new one never shakes hands.
+- **The tier stays open.** An address that never lost data has nothing against it, so a peer
+  that moves is dialled as soon as ever. And while the list has an entry, a dial that nobody
+  answers costs the plain 60 s, never the 15 minutes of repeated failures: it may be the miss
+  of the address that was dialled in the other's place.
+- **From a relay the peer is always answered**, held or not. The relay stays until the path
+  has proved itself or was given up, so an answer costs nothing (#33). A dial of the peer's
+  that loses data does not prolong a hold, or a peer on an older release, which dials every
+  90 s, would keep this end away from a path that has healed.
+- **A Major net change, a resume, or a rebuild of this end's own sockets lifts everything
+  once**, because the path starts here. The address is dialled again at once, below a path
+  that works too. If it loses data again it is held at once.
+- **What changes at the peer changes nothing here**, for the addresses that lost data: neither
+  a Major net change on its side, which this end does not see, nor new addresses. A control
+  socket that reconnects takes the public address back and advertises it again, and a NAT
+  gives it another port: a hold that ended with that would be none.
+- **Eight addresses a tier.** The ninth takes the place of the one that lost data the longest
+  ago, and that one is like new then. A peer that goes round among nine or more addresses
+  which all lose data is dialled on each of them as often as before.
+- **A LAN address that is held is no LAN** for two peers behind one public address
+  (`srflx_hairpin_pointless`): they dial each other's public address then.
+
+⚠️ **The price.** No sign says that an address has healed, except a dial.
+
+- **It is found on the first walk after the 15 minutes**, on a relay and in place of a direct
+  path that works. Where the LAN heals once in 92 minutes and no network changes, that is 272 s
+  an hour less on the LAN with both ends on this rule, with a srflx path beside it or none.
+  Beside a peer on an older release it is 94 s with such a path and nothing without.
+- **A LAN that never heals, beside a srflx path that works, costs four dials an hour**, 80 s
+  dark. Between two ends without this rule it is 712.
+- **The next address can wait for a quarter of an hour.** A give-up that a frame of the
+  peer's asked about books the holdoff of a follow and holds no address, and it takes two
+  without a frame. Beside a peer that sends nothing but its 15 s ping, the next address had
+  its turn after 4 to 15 minutes, half the time within 7.5, and the relay carried in
+  between. That is from a model of the timers, which gives back what a lab pair did on
+  0.4.260: 11 dials in 30 minutes, 303 s dark, and nothing on the second address.
+- **A pair whose addresses heal and fail in turns can have less good time than before.** In
+  the clearest such run of the model 5928 good seconds in 2 hours became 5281 with both
+  ends new, while the dark ones went from 586 to 316. Beside an older peer it was 5830 and
+  626: a little worse in both. In the worst of 14000 runs 2233 good seconds became 825 and 548
+  dark ones 360, because the holdoff of a follow fell on rounds in which the path was good.
+- **A peer on an older release keeps half of the gain away.** It goes on dialling the held
+  address, this end answers from its relay, and the pair is dark for those 20 s. It ends when
+  the peer updates.
+
+An hour of one end that dials, the relay under it and every handshake answered at once: the
+real `PathMonitor` asked at its own times, and not a measurement
+(`an_hour_on_paths_that_lose_data`, `path.rs`). First with the switch off, then on:
+
+| The peer's addresses | Dials, off | on | Seconds dark, off | on | Seconds on one that works, off | on |
+|---|---|---|---|---|---|---|
+| one on the LAN, which loses data | 40 | 5 | 800 | 100 | 0 | 0 |
+| one on srflx, which loses data | 40 | 5 | 800 | 100 | 0 | 0 |
+| both of these | 80 | 10 | 1600 | 200 | 0 | 0 |
+| one on the LAN which loses data, and a second one that works | 40 | 3 | 800 | 40 | 0 | 3420 |
+| one on the LAN which loses data, and one on srflx that works | 61 | 8 | 620 | 80 | 2670 | 3480 |
+
+And over 14000 made-up worlds of 2 hours each, with addresses that come, go, lose data and heal,
+net changes on both sides and unanswered dials, in seconds an hour:
+
+| | Before | This end new, the peer older | Both new |
+|---|---|---|---|
+| on a path that carries data | 1812 | 2027 | 2063 |
+| dark | 420 | 202 | 91 |
+| dials, both ends | 31.6 | 20.7 | 14.3 |
+
+##### What to read when an address is held
+
+| Where | Words |
+|---|---|
+| the line of the give-up, `direct carrier didn't establish` | `booked="address-remembered"`: 60 s, and the hour has begun. `booked="address-held"`: 15 minutes on a relay too. `dst` is the address |
+| `roomler why <peer>` | `HELD OFF` with the tier, the address and the seconds, unless the pair is on that address. `HELD DOWN` is the holdoff of a follow, for every direct tier |
+| `roomler peers --json`, a tier in `why` | `lost_data_ip` and `lost_data_s`: the held address that is dialled again first. `blocked_by: loses-data` where the tier has no other |
+
+`HELD OFF` says something about the path, never that the peer relays: look for a firewall or a
+VPN at either end that passes handshakes and drops the rest. An older `roomler` with a newer
+daemon prints `loses-data` as the tier's reason and not the line. A newer one with an older
+daemon prints neither.
+
+**Old meets new.** A roll is a mixed fleet, and the end that restarts is the end
+that just updated. The switch, `ROOMLERD_OVERLAY_FOLLOW_MBB=0`, brings the follow without
+a question back on its own node only, and that node then reads as the old release here:
+
+| The end that restarts | The silent end | What happens |
+|---|---|---|
+| any release | verifies | no split: the silent end's question is answered |
+| this release | older | no split where the stray frame is not sent; in one ordering it still is, and then as in the next row (below) |
+| older | older | split, then the holdoff: the silent end follows the stray frame |
+
+**The restarted end sends no stray frame** (P2), which is what protects a silent end on
+an older release. The `/derp` writer drops a frame that was queued before its socket
+registered, for a carrier a direct one has replaced since (`is_stray`,
+`agents/roomlerd/src/derp.rs`; `DerpMux::superseded` reads the route the floor retired
+when it was dropped). `ROOMLERD_OVERLAY_DERP_QUIET=0` sends it, as before. The restarted
+end says so in one INFO line a peer and socket, `overlay derp: dropped what was queued
+before /derp registered`. ⚠️ When the socket registers *before* the LAN carrier is up, 1
+of 10 restarts on 0.4.207, the frame still goes out, and an older silent end follows it.
+Where the frame overtakes the LAN initiation that costs a strike and no split. Where the
+initiation is first, as on a relay slower than the LAN, the follow drops the new LAN
+session and the pair splits for about 15 s, as between two older ends.
+
+**What to read.** `roomler status` prints a `follows` line
+(`NodeStatus.follow_verdicts`) when a follow has ended: `stay` climbing at a peer's
+restart is the follow doing its job, `moved` without a network move is what to look
+into, and `legacy` counts follows taken with the switch off. Each verdict is one log
+line, `overlay relay: follow verdict`, with the carrier (`was`), `poke_ms`,
+`probe_ms` and, on a `stay`, `inited` (true with no `poke_ms`: the peer's own
+initiation settled it): `moved` at WARN, `stay` and `gone` at INFO, which a packaged Linux
+daemon's default level does not write.
 
 ## Phase D: the relay tiers
 
@@ -618,7 +1152,7 @@ when the stamp turns again (the org back under, the pin lapsed) the pair stays o
 DERP, the floor every fleet pair is born on, until its next re-establishment reads
 the stamp afresh. Measured both ways (field 2026-10-26): in every run one end
 probed and the other, on an older agent or not, followed the nudge. So the
-DERP→TURN regrade (`derp_regrade_due`, break-before-make) fired on the prober
+DERP→TURN regrade (`derp_regrade_due`, break-before-make until #5312) fired on the prober
 alone. That left the follower with no carrier for 18 s, and the pair back on DERP
 by demote-follow anyway.
 ⚠️ The forget also clears a slot the move would otherwise leave behind. A peer that
@@ -644,6 +1178,10 @@ the floor. Which direction pays depends on who probes:
   the stamp reaches both in one fan, and if one end's nudge arrives before the other
   end has acted on its own stamp, that end follows instead of probing. Which case a
   pair gets is that race.
+  ⚠️ That holds for a follower before FR-139. Since then it keeps TURN and answers from
+  a `/derp` probe of its own ([verify, then
+  follow](#verify-then-follow-the-demote-follow-is-make-before-break-fr-139)), so both
+  ends move on a latch and this case reads as the one above. Not measured yet.
 - **One end on 0.4.175–0.4.177**, which still promotes on its tick: both probe,
   and the gap is however far that end's tick falls behind the latch, up to 5 s.
 
@@ -665,6 +1203,91 @@ retransmit.
 
 The same applies to every make-before-break upgrade: a relay → direct probe was
 also promoted on the tick, and now promotes at its latch.
+
+### A path too small for a full packet (#2819)
+
+A full overlay packet is 1,280 B, 1,312 B as WireGuard. Over QUIC-over-TURN it is about
+1,382 B on the wire (1,344 B on the raw relay, 1,340 B direct). An uplink of 1,280 B that
+loses fragments carries none of these and every small packet, so a pair there connected,
+answered pings, read healthy, and moved 0 B of TCP.
+
+quinn notices. More than three bursts of loss in which only large packets went make it
+lower the connection to 1,200 B, and from then on it refuses a full packet
+(`TooLarge`). ⚠️ **That is no verdict on the path.** The same happens on a healthy path
+that loses a few packets, because a lost packet with a longer acknowledgement in it is
+"larger" than each one that arrived since. And a lowered connection stayed low for good:
+`RelayUdpSocket` told quinn not to ask the path for sizes. So a pair on a good path could
+lose its bulk traffic after a few minutes, too.
+
+| Step | What happens | Where |
+|---|---|---|
+| Ask | A lowered connection asks for the room back at once, then every 2 s while full packets wait for it (else with its keep-alive, every 8 s): one probe of 1,350 B, three tries. Any QUIC peer acknowledges it, whatever its release. It is the smallest size at which quinn has room for a full packet, and 6 B more than the longest one needs. A connection that was not lowered asks nothing | `overlay_datagram_transport_config` (`crates/tunnel-core/src/transport/quic.rs`), `RelayUdpSocket::asking_sizes` |
+| Heal | The probe arrives: full packets pass again, on the same carrier. Bad luck costs about a round trip, and a narrow moment is over with the first question after it | quinn |
+| Judge | No room for 10 s on end (`QUIC_NO_ROOM_DEADLINE`) with no recovery in between, and at least nine probes lost in that time (`QUIC_NO_ROOM_PROBES`), which are three searches: the path is too small. quinn calls a probe lost only when a packet sent after it was acknowledged, so an outage is not taken for a small path. One WARN names the pair, and its row reads `stalled` | `Carrier::too_small` (`crates/tunnel-core/src/overlay/wg.rs`) |
+| Move | The probe of the section above asks the peer over `/derp`, behind a frame as long as a full packet. TURN keeps the small packets until the peer answers there, and stays if it does not | `move_too_small_to_derp` (`crates/tunnel-core/src/overlay/runtime/establish.rs`), `DerpConn::open_with` (`crates/tunnel-core/src/transport/derp.rs`) |
+| Stay | For 30 minutes (`TOO_SMALL_HOLD`) a new establishment of the pair takes `/derp` and asks for no relay, while `/derp` is up and the peer has not left a probe there unanswered in the last 10 minutes (`STAMP_PROBE_BACKOFF`), and no other pair's question was lost there in that time (below). Else a relay is asked for in the same sweep: one that passes small packets is better than none. The pair asks over `/derp` again once it is back, or the 10 minutes are over. Forgotten when nobody answers on a new `/derp` carrier, on a rebuild of the direct plane (another network), and when a TURN carrier got its room back; a new TURN carrier says nothing about the path | `RelayCoordinator::note_too_small`, `keeps_to_derp` (`crates/tunnel-core/src/overlay/relay_link.rs`) |
+
+⚠️ **A handshake over `/derp` does not prove that a full packet passes there.** `/derp` is
+a TCP connection, which cuts its frames to the path where it learns the size: from the
+interface, from a router that clamps the MSS, or from an ICMP answer. On a narrow hop that
+says nothing, a long segment is lost each time it is sent again, and all behind it waits,
+small packets and the node's other pairs too, until the relay ends the socket after 90 s. A
+handshake fits there every time. Run with a real TCP over such a hop, three connections in
+a row took the handshake and none of the full packets, and each time the pair would have
+come back. So the first frame of each `/derp` carrier the pair is to rest on is as long as
+a full packet (not that of the floor beside a relay it has asked for). It is one TCP stream
+to the relay and one on to the peer: the handshake arrives behind that frame or not at all.
+The frame has the head of a WireGuard cookie reply and the wrong length: the peer needs
+nothing new to drop it, like the byte that opens every relay carrier, and no relay holds it
+back as it does bulk. On such a path the question itself holds up the node's `/derp` for
+those 90 s. The narrow way out is the node's, so each of its pairs on TURN comes to the same
+question. One that was not answered keeps the others from asking for the same 10 minutes
+(`derp_takes_no_question`), and from resting on `/derp` when they are established anew. Then
+they ask together: 90 s in 10 minutes for the node, and not for each pair. Where a pair was
+answered in that time the way takes long frames, and another peer that says nothing holds
+nobody up.
+
+How well the two are told apart, measured with quinn's own code in virtual time: an hour
+each of bulk and of light traffic over a path of 60 ms, with 0.1 to 20 % of all packets
+lost, evenly or in spells of 200 ms. The verdict never fell, though quinn lowered the
+connection up to 521 times in the hour, and it was without room for at most 2.6 % of the
+time.
+
+Longer spells are the hard case: one that loses most packets for a second or more takes all
+probes of a search. Bulk over the same path, at 5 and 10 % mean loss, in spells of 1, 2 and
+4 s that lose 70 %, 36 h in all:
+
+| Lost probes that count as the proof | Verdicts on a path that is whole |
+|---|---|
+| three, one search (as first built) | 13 |
+| six | 11 |
+| **nine** | **1** |
+
+On a path that stays small the verdict falls about 15 s after the path narrowed with light
+traffic, and 25 s with bulk.
+
+⚠️ What this does not cover:
+- **A radio with such spells** can still be taken for a small path. The pair then goes on over
+  `/derp`, which works, until it is established anew.
+- **A path that is whole again while `/derp` is asked** (15 s at most): the pair moves all the
+  same.
+- **A peer that is just not on `/derp`** looks like such a hop. If no other pair was answered in
+  the 10 minutes before, the node's other pairs keep TURN and their small packets for as long.
+- **The other end does not know.** One that restarts in the half hour may ask for its relay as
+  ever and take the pair back to TURN, until the next frame this end sends over `/derp` brings
+  it there again: one bounce, and small packets wait for as long as this end is silent.
+- **Each end judges what it sends.** An older peer whose own way out is small still sends
+  into it for as long as its connection lives.
+- **The raw relay and the direct carriers.** They have no acknowledgement of their own, so
+  nothing notices there. No carrier socket sets or clears DF. An uplink whose own MTU is
+  small sends all of them in fragments, and where fragments pass they arrive. A narrow hop
+  further on is another matter: Linux sets DF on a UDP packet that fits the path MTU it
+  knows, so a hop that says nothing loses it even if it would let fragments pass.
+- **The way back.** As after every move of the section above, the pair rests on `/derp` until
+  it is established anew. That may be TURN once the 30 minutes are over. Their end alone
+  takes no carrier that works, whether the pair moved to it or was rebuilt on it.
+
+`ROOMLERD_OVERLAY_QUIC_TOO_SMALL=0` turns all of it off, for the carriers built after it.
 
 ## Worker co-location — one pick, everywhere (invariant I6)
 

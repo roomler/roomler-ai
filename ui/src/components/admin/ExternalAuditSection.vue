@@ -88,7 +88,7 @@
               <td v-if="!xs" data-label="When" class="text-no-wrap">{{ fmtWhen(e.at) }}</td>
               <td v-if="!xs" data-label="Device" class="text-no-wrap">{{ deviceName(e.agent_id) }}</td>
               <td data-label="Who" class="stack-detail">
-                <span class="text-no-wrap">{{ e.actor || e.user_id.slice(0, 8) }}</span>
+                <span class="text-no-wrap">{{ e.actor || shortId(e.user_id) }}</span>
                 <!-- Two accounts can carry one name: the id tells them apart. -->
                 <v-chip
                   v-if="isOutsiderRow(e)"
@@ -97,7 +97,7 @@
                   class="ml-1"
                   :title="`Account ${e.user_id}`"
                 >
-                  outside · {{ e.user_id.slice(-6) }}
+                  outside · {{ shortId(e.user_id) }}
                 </v-chip>
                 <!-- A bar's row is signed by the admin: who it was about. -->
                 <v-chip
@@ -107,7 +107,7 @@
                   class="ml-1"
                   :title="`Account ${e.principal}`"
                 >
-                  about · {{ e.principal.slice(-6) }}
+                  about · {{ shortId(e.principal) }}
                 </v-chip>
               </td>
               <td data-label="What" class="text-no-wrap stack-detail">{{ externalAuditAction(e) }}</td>
@@ -146,6 +146,7 @@ import { useAgentStore } from '@/stores/agents'
 import { useNodeLabel } from '@/composables/useNodeLabel'
 import { useOpenRows } from '@/composables/useOpenRows'
 import { usePhoneSlice } from '@/composables/usePhoneSlice'
+import { shortId } from '@/utils/shortId'
 import {
   externalAuditAction,
   externalAuditResult,
@@ -166,7 +167,7 @@ const loading = ref(false)
 const error = ref<string | null>(null)
 
 function deviceName(id: string): string {
-  return agentLabel(id, id.slice(0, 8))
+  return agentLabel(id, shortId(id))
 }
 
 /** A row's identity: its id, or (an older entry has none) when it happened. */

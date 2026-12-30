@@ -71,6 +71,7 @@ struct RunningKeys {
     fps_deny: Option<String>,
     color_description: Option<bool>,
     zero_copy_deny: Option<String>,
+    ice_host_ipv6: Option<bool>,
 }
 
 impl RunningKeys {
@@ -87,6 +88,7 @@ impl RunningKeys {
             fps_deny: cfg.fps_deny.clone(),
             color_description: cfg.color_description,
             zero_copy_deny: cfg.zero_copy_deny.clone(),
+            ice_host_ipv6: cfg.ice_host_ipv6,
         }
     }
 
@@ -107,6 +109,8 @@ impl RunningKeys {
             exec_enabled: _,
             // FR-135 — live as well: each session's open reads it.
             rc_media_legacy: _,
+            // FR-167 D23 — live like it, from the same read.
+            rc_media_canary: _,
             ssh_enabled,
             ssh_authorized_keys,
             ssh_account_mode,
@@ -115,6 +119,8 @@ impl RunningKeys {
             fps_deny,
             color_description,
             zero_copy_deny,
+            // #4947 — read once per process, through the config fallbacks.
+            ice_host_ipv6,
             revision: _,
             updated_by: _,
             updated_at: _,
@@ -159,6 +165,11 @@ impl RunningKeys {
                 "zero_copy_deny",
                 zero_copy_deny.is_some(),
                 cfg.zero_copy_deny != self.zero_copy_deny,
+            ),
+            (
+                "ice_host_ipv6",
+                ice_host_ipv6.is_some(),
+                cfg.ice_host_ipv6 != self.ice_host_ipv6,
             ),
         ]
         .into_iter()
@@ -226,8 +237,16 @@ pub struct RemoteConfigServices {
     /// FR-135 §7.1 — `rc_media_legacy` and `rc_media_canary` as the file holds
     /// them. Live for `exec_enabled`'s reason: one read site, each session's
     /// open ([`Self::media_paths`]). [`Self::adopt_local`] seeds both, and
-    /// [`Self::apply`] writes the pushable one after the durable save.
+    /// [`Self::apply`] writes both after the durable save (FR-167 D23 made
+    /// the canary list pushable).
     media_keys: Arc<std::sync::RwLock<MediaKeys>>,
+    /// FR-167 D23 — the daemon's crash guard of `rc_media_canary`
+    /// ([`crate::canary_guard`]), read at each session's open
+    /// ([`Self::media_paths_for_session`]). `None` in a process that keeps
+    /// none: one on a view of a person's file (a one-row Mac's screen worker,
+    /// which writes nothing and runs only its own file's entries), and the
+    /// tests that attach none.
+    canary_guard: Option<crate::canary_guard::CanaryGuard>,
 }
 
 /// FR-135 §7.1 — the two media-path keys, unparsed.
@@ -293,7 +312,16 @@ impl RemoteConfigServices {
                 crate::handover::device_level(None),
             ))),
             media_keys: Arc::new(std::sync::RwLock::new(MediaKeys::default())),
+            canary_guard: None,
         }
+    }
+
+    /// FR-167 D23 — the daemon's crash guard of `rc_media_canary`, made at
+    /// its start (`app.rs`, after the crash bookkeeping); `None` on a view of
+    /// a person's file, which keeps none.
+    pub fn with_canary_guard(mut self, guard: Option<crate::canary_guard::CanaryGuard>) -> Self {
+        self.canary_guard = guard;
+        self
     }
 
     /// FR-155 P3b — the run's one-row gate (`app.rs` makes one a run).
@@ -330,7 +358,17 @@ impl RemoteConfigServices {
     /// daemon's entries can only send a path back, so adding them can never
     /// turn new code on.
     pub fn media_paths_with(&self, delegated: Option<&str>) -> crate::media_paths::MediaPaths {
-        use crate::media_paths::{parse, resolve};
+        let (legacy, canary) = self.media_entries(delegated);
+        crate::media_paths::resolve(&legacy, &canary)
+    }
+
+    /// The two lists as this session reads them: this process's legacy
+    /// entries with the delegated ones added, and its canary entries.
+    fn media_entries(
+        &self,
+        delegated: Option<&str>,
+    ) -> (crate::media_paths::Entries, crate::media_paths::Entries) {
+        use crate::media_paths::parse;
         let keys = self
             .media_keys
             .read()
@@ -342,7 +380,122 @@ impl RemoteConfigServices {
                 legacy.paths.push(p);
             }
         }
-        resolve(&legacy, &parse(keys.canary.as_deref()))
+        (legacy, parse(keys.canary.as_deref()))
+    }
+
+    /// FR-167 D23 — [`Self::media_paths_with`] for the session opening now,
+    /// behind the crash guard: the ONE read of the two lists for a session.
+    ///
+    /// An entry the guard holds is refused `crashed`. Before the session runs
+    /// a canary entry beyond the build's default, its record is written, and
+    /// the returned paths carry its mark (review F6): every clone of them
+    /// keeps the record open, and it goes the guard's grace after the last
+    /// one drops ([`crate::media_paths::MediaPaths::with_mark`]). A record
+    /// that cannot be written refuses those entries `unguarded`, and the
+    /// session runs the rest. A process with no guard resolves as before D23.
+    ///
+    /// ⚠️ Blocking: the record's write flushes the file and its name. Call it
+    /// off the async runtime's workers (`spawn_blocking`, review F8).
+    ///
+    /// FR-167 D33 — `hello` is the hello's arm for this session
+    /// (`signaling`'s offer reads it once): `cell_table` runs only where it is
+    /// on, and is held back before the guard's record, so a session that
+    /// cannot run it records nothing for it.
+    pub fn media_paths_for_session(
+        &self,
+        session_id: bson::oid::ObjectId,
+        delegated: Option<&str>,
+        hello: bool,
+    ) -> crate::media_paths::MediaPaths {
+        use crate::media_paths::{Refusal, Rules, resolve_guarded};
+        let (legacy, canary) = self.media_entries(delegated);
+        let Some(guard) = &self.canary_guard else {
+            return crate::media_paths::resolve(&legacy, &canary).with_hello_arm(hello);
+        };
+        let mut withheld = guard.withheld(&canary);
+        let paths =
+            resolve_guarded(&legacy, &canary, &withheld, Rules::THIS_BUILD).with_hello_arm(hello);
+        let beyond: Vec<_> = paths
+            .canary()
+            .iter()
+            .copied()
+            .filter(|p| !p.new_by_default())
+            .collect();
+        if beyond.is_empty() {
+            return paths;
+        }
+        match guard.open(session_id, &beyond) {
+            Ok(mark) => paths.with_mark(mark),
+            Err(e) => {
+                tracing::warn!(
+                    %session_id,
+                    error = %e,
+                    entries = ?beyond.iter().map(|p| p.wire()).collect::<Vec<_>>(),
+                    "FR-167 D23: the rc_media_canary guard could not write this session's \
+                     record; the session runs none of these entries (unguarded)"
+                );
+                withheld.extend(beyond.into_iter().map(|p| (p, Refusal::Unguarded)));
+                resolve_guarded(&legacy, &canary, &withheld, Rules::THIS_BUILD)
+                    .with_hello_arm(hello)
+            }
+        }
+    }
+
+    /// FR-167 D33 — the hello's arm of `cell_table`: the two keys as this
+    /// process reads them, with no session's mark and no guard's record. A
+    /// session runs the rows only where this arm rendered the hello it was
+    /// offered (`encode::cell_table::arm`); one whose own entry the guard
+    /// holds runs the old readers whatever the hello says.
+    ///
+    /// R10b (the #5029 review's n2): behind the crash guard, read without a
+    /// wait or a write (`CanaryGuard::held_now`), so a held `cell_table`, or a
+    /// held path it stands on, renders the OFF hello as it runs OFF sessions.
+    /// A guard busy writing a session's record keeps the arm the last hello
+    /// was rendered with (the #5038 review's n3).
+    pub fn cell_table_hello(&self) -> bool {
+        let (legacy, canary) = self.media_entries(None);
+        let held = match &self.canary_guard {
+            None => Some(Vec::new()),
+            Some(guard) => guard.held_now(&canary),
+        };
+        cell_table_hello_of(
+            &legacy,
+            &canary,
+            held,
+            crate::encode::cell_table::arm::hello(),
+        )
+    }
+
+    /// FR-167 D23 — the `rc_media_canary` entries the crash guard holds that
+    /// the list names now, `<entry>:crashed`, for the config report. Empty in
+    /// a process with no guard.
+    ///
+    /// Off the async runtime's workers (review 2 P2): the guard's lock is held
+    /// across a write's fsync (a session's open, a release, a lift), and a
+    /// lift this read allows writes the record itself, so an org's control
+    /// loop, whose heartbeats keep the device online, must not wait on either.
+    pub async fn canary_held(&self) -> Vec<String> {
+        let Some(guard) = self.canary_guard.clone() else {
+            return Vec::new();
+        };
+        let media_keys = self.media_keys.clone();
+        tokio::task::spawn_blocking(move || {
+            let canary = media_keys
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .canary
+                .clone();
+            guard.held_named(canary.as_deref())
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(
+                error = %e,
+                "FR-167 D23: the rc_media_canary guard's held entries could not be read for the \
+                 config report"
+            );
+            Vec::new()
+        })
     }
 
     /// This process's legacy entries: its key, and R2's env switch folded in
@@ -610,6 +763,7 @@ impl RemoteConfigServices {
         let exec_flag = self.exec_enabled.clone();
         let media_keys = self.media_keys.clone();
         let running = self.running.clone();
+        let canary_guard = self.canary_guard.clone();
 
         tokio::task::spawn_blocking(move || {
             let loaded = if may_write {
@@ -696,6 +850,28 @@ impl RemoteConfigServices {
                     ),
                 }
             }
+            // #4947 — the IPv6 host switch, a tribool pushed as a word on the
+            // colour description's terms: `off` / `on` set it, a blank push
+            // clears it back to the built-in default (on). Sessions and
+            // tunnel peers read it through the config fallbacks, registered
+            // once per process (a supervised Mac's root hands it on to its
+            // worker from there), hence `needs_restart`. A word this build
+            // cannot read leaves the key as it is and never fails the keys
+            // beside it.
+            if let Some(want) = desired.ice_host_ipv6.as_deref() {
+                match roomler_ai_remote_control::models::parse_pushed_tribool(want) {
+                    Ok(next) => {
+                        if cfg.ice_host_ipv6 != next {
+                            cfg.ice_host_ipv6 = next;
+                            applied.needs_restart.push("ice_host_ipv6");
+                        }
+                    }
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "rc:agent.config — ice_host_ipv6 left as it is"
+                    ),
+                }
+            }
             // FR-132 P1 — the GPU-input denylist, FR-118's kill switch, the
             // shape of the two above: a blank push clears it (deny nothing),
             // `none` denies nothing, and an entry the gate cannot read denies
@@ -724,6 +900,22 @@ impl RemoteConfigServices {
                 if cfg.rc_media_legacy != next {
                     cfg.rc_media_legacy = next;
                     applied.live.push("rc_media_legacy");
+                }
+            }
+            // FR-167 D23 — `rc_media_canary`, live on the same read and the
+            // same rules: blank clears the device's key, `none` keeps it
+            // managed with no entries, a name this build does not know stays
+            // in the file read as nothing. Reached only past the push's gates
+            // (the primary org, the live opt-in: signaling's `ConfigPush`
+            // arm); an entry the crash guard holds stays held whatever the
+            // file says, until the list stops naming it.
+            if let Some(want) = desired.rc_media_canary.as_deref() {
+                let next = Some(want.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if cfg.rc_media_canary != next {
+                    cfg.rc_media_canary = next;
+                    applied.live.push("rc_media_canary");
                 }
             }
 
@@ -760,6 +952,26 @@ impl RemoteConfigServices {
                         applied.live.push("rc_media_legacy");
                     }
                 }
+            }
+            // FR-167 D23 — and for the canary list, after the write as well:
+            // a session never runs an entry the file does not hold.
+            if desired.rc_media_canary.is_some() {
+                let mut keys = media_keys.write().unwrap_or_else(|p| p.into_inner());
+                if keys.canary != cfg.rc_media_canary {
+                    keys.canary = cfg.rc_media_canary.clone();
+                    if !applied.live.contains(&"rc_media_canary") {
+                        applied.live.push("rc_media_canary");
+                    }
+                }
+            }
+            // FR-167 D23 (review F4) — and the guard remembers the list this
+            // push named: an entry held under it lifts only when a push stops
+            // naming it, never by a local edit the standing push would undo
+            // at the next reconnect.
+            if let (Some(want), Some(guard)) =
+                (desired.rc_media_canary.as_deref(), canary_guard.as_ref())
+            {
+                guard.note_push(want);
             }
             // FR-132 P1c — the lists above say what changed in the FILE, and
             // the report means what this process does not run yet. On a later
@@ -1053,9 +1265,69 @@ impl std::fmt::Debug for TokenWrite {
     }
 }
 
+/// [`RemoteConfigServices::cell_table_hello`], pure: `held` is what the guard
+/// holds of `canary`, `None` while its record is being written. Then this
+/// beat keeps `last`, the arm the last hello was rendered with, and the next
+/// beat reads the guard again. The #5038 review's n3: rendering OFF there
+/// flapped the hello for one beat whenever a session's open or release met
+/// the beat, and each flap re-sent both hellos.
+fn cell_table_hello_of(
+    legacy: &crate::media_paths::Entries,
+    canary: &crate::media_paths::Entries,
+    held: Option<Vec<(crate::media_paths::MediaPath, crate::media_paths::Refusal)>>,
+    last: bool,
+) -> bool {
+    use crate::media_paths::{MediaPath, Rules, resolve_guarded};
+    let Some(held) = held else {
+        return last;
+    };
+    resolve_guarded(legacy, canary, &held, Rules::THIS_BUILD).is_new(MediaPath::CellTable)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FR-167 D33 (R10b, the #5029 review's n2) — the hello's arm of
+    /// `cell_table` reads the crash guard: a held `cell_table`, or a held path
+    /// it stands on, renders the OFF hello; nothing held renders what the lists
+    /// say; and a guard whose record is being written keeps the arm the last
+    /// hello was rendered with (the #5038 review's n3), never a flap to OFF.
+    #[test]
+    fn the_hello_s_arm_reads_the_crash_guard() {
+        use crate::media_paths::{MediaPath::*, Refusal, parse};
+        let legacy = parse(None);
+        // The list that turns it on: the stage and the three it stands on.
+        let canary = parse(Some(
+            "capture_wait,capture_stage,dc_sink,encode_stage,cell_table",
+        ));
+        for last in [false, true] {
+            assert!(cell_table_hello_of(&legacy, &canary, Some(vec![]), last));
+            assert!(!cell_table_hello_of(
+                &legacy,
+                &canary,
+                Some(vec![(CellTable, Refusal::Crashed)]),
+                last
+            ));
+            assert!(!cell_table_hello_of(
+                &legacy,
+                &canary,
+                Some(vec![(EncodeStage, Refusal::Crashed)]),
+                last
+            ));
+            assert!(!cell_table_hello_of(
+                &parse(Some("cell_table")),
+                &canary,
+                Some(vec![]),
+                last
+            ));
+            assert_eq!(
+                cell_table_hello_of(&legacy, &canary, None, last),
+                last,
+                "a busy guard keeps the last arm"
+            );
+        }
+    }
 
     /// A permit of no lock, for the writers' cells that are not about it.
     fn no_lock() -> crate::one_row::WritePermit {
@@ -1292,8 +1564,8 @@ mod tests {
     }
 
     /// FR-135 §7.1 — the owner's own lists are in force from their save, as
-    /// `exec_enabled` is: `adopt_local` seeds both keys, the local-only canary
-    /// included, and legacy still beats it.
+    /// `exec_enabled` is: `adopt_local` seeds both keys, the canary included,
+    /// and legacy still beats it.
     #[test]
     fn adopt_local_puts_both_media_lists_in_force() {
         use crate::media_paths::MediaPath;
@@ -1305,13 +1577,13 @@ mod tests {
         );
         let mut cfg = crate::config::test_fixture();
         cfg.rc_media_legacy = Some("media_plan".into());
-        cfg.rc_media_canary = Some("media_plan,encode_stage".into());
+        cfg.rc_media_canary = Some("media_plan,sctp_rto".into());
         svc.adopt_local(&cfg);
         let s = svc.media_paths();
         assert!(!s.is_new(MediaPath::MediaPlan), "legacy beats canary");
         assert_eq!(
             s.refused_wire(),
-            vec!["media_plan:legacy", "encode_stage:not_built"]
+            vec!["media_plan:legacy", "sctp_rto:not_built"]
         );
         cfg.rc_media_legacy = None;
         cfg.rc_media_canary = None;
@@ -1397,6 +1669,257 @@ mod tests {
         assert_eq!(worker.media_paths_with(None), worker.media_paths());
     }
 
+    /// A daemon on a temp config of its own, opted in, with the crash guard
+    /// beside it when `guard` says so.
+    fn canary_daemon(
+        dir: &std::path::Path,
+        guard: bool,
+    ) -> (RemoteConfigServices, PathBuf, crate::config::AgentConfig) {
+        let path = dir.join("config.toml");
+        let started = crate::config::load(&path).unwrap_or_else(|_| {
+            let cfg = crate::config::test_fixture();
+            crate::config::save(&path, &cfg).unwrap();
+            cfg
+        });
+        let guard = guard.then(|| {
+            crate::canary_guard::CanaryGuard::start(&path, started.rc_media_canary.as_deref())
+        });
+        let svc = RemoteConfigServices::new(
+            path.clone(),
+            Arc::new(tokio::sync::Mutex::new(())),
+            false,
+            true,
+        )
+        .running_on(&started)
+        .with_canary_guard(guard);
+        svc.adopt_local(&started);
+        (svc, path, started)
+    }
+
+    fn canary_push(v: &str) -> DesiredConfig {
+        DesiredConfig {
+            rc_media_canary: Some(v.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// FR-167 D23 — a pushed `rc_media_canary` is applied as the legacy list
+    /// is: written, LIVE for the next session with no restart, reported
+    /// under `live`; the same push again changes nothing, `none` keeps the
+    /// key managed with no entries, and a blank push clears it.
+    #[tokio::test]
+    async fn a_pushed_media_canary_list_is_live_for_the_next_session_and_a_blank_clears_it() {
+        use crate::media_paths::MediaPath;
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, path, _) = canary_daemon(dir.path(), false);
+        let on_disk = || crate::config::load(&path).unwrap().rc_media_canary;
+        assert!(
+            !svc.media_paths().is_new(MediaPath::CaptureWait),
+            "the default"
+        );
+
+        let applied = svc
+            .apply(&canary_push(" capture_wait, later_phase "))
+            .await
+            .unwrap();
+        assert_eq!(applied.live, vec!["rc_media_canary"]);
+        assert!(applied.needs_restart.is_empty(), "{applied:?}");
+        assert_eq!(on_disk().as_deref(), Some("capture_wait, later_phase"));
+        assert!(
+            svc.media_paths().is_new(MediaPath::CaptureWait),
+            "the next session runs it"
+        );
+        assert!(
+            svc.apply(&canary_push("capture_wait, later_phase"))
+                .await
+                .unwrap()
+                .is_noop()
+        );
+
+        let applied = svc.apply(&canary_push("none")).await.unwrap();
+        assert_eq!(applied.live, vec!["rc_media_canary"]);
+        assert_eq!(on_disk().as_deref(), Some("none"), "managed, no entries");
+        assert!(!svc.media_paths().is_new(MediaPath::CaptureWait));
+
+        svc.apply(&canary_push("capture_wait")).await.unwrap();
+        let applied = svc.apply(&canary_push("")).await.unwrap();
+        assert_eq!(applied.live, vec!["rc_media_canary"]);
+        assert_eq!(on_disk(), None, "a blank push clears the device's key");
+        assert!(!svc.media_paths().is_new(MediaPath::CaptureWait));
+
+        // Not managed leaves the device's own value alone.
+        let mut cfg = crate::config::load(&path).unwrap();
+        cfg.rc_media_canary = Some("copy_readback".into());
+        crate::config::save(&path, &cfg).unwrap();
+        assert!(
+            svc.apply(&DesiredConfig {
+                exec_enabled: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .is_noop()
+        );
+        assert_eq!(on_disk().as_deref(), Some("copy_readback"));
+    }
+
+    /// FR-167 D23 (e) — no root-to-worker delegation of canary entries on a
+    /// one-row Mac: a session the root hands its screen worker carries the
+    /// root's LEGACY entries only (`media_legacy_for_delegate`), so a pushed
+    /// canary entry, written to the root's file, runs in no delegated session.
+    #[tokio::test]
+    async fn a_pushed_canary_entry_is_never_handed_to_a_one_row_macs_worker() {
+        use crate::media_paths::MediaPath;
+        let dir = tempfile::tempdir().unwrap();
+        let (root, _, _) = canary_daemon(dir.path(), true);
+        root.apply(&canary_push("capture_wait")).await.unwrap();
+        assert!(root.media_paths().is_new(MediaPath::CaptureWait));
+        assert_eq!(
+            root.media_legacy_for_delegate(),
+            None,
+            "nothing of the canary list is carried"
+        );
+        // The worker: a view of the person's file, which names nothing, and
+        // no guard.
+        let worker = RemoteConfigServices::new(
+            dir.path().join("person.toml"),
+            Arc::new(tokio::sync::Mutex::new(())),
+            false,
+            false,
+        );
+        let carried = root.media_legacy_for_delegate();
+        let s =
+            worker.media_paths_for_session(bson::oid::ObjectId::new(), carried.as_deref(), false);
+        assert!(!s.is_new(MediaPath::CaptureWait), "the delegated session");
+        assert!(!s.is_marked());
+    }
+
+    /// FR-167 D23 — a session runs an entry beyond the build's default only
+    /// behind its record: written before the peer is built, carried by every
+    /// clone of the session's paths, gone when the LAST clone drops (review
+    /// F6: the pump and the capture stage hold theirs past the peer). An
+    /// entry on by default needs none.
+    #[tokio::test]
+    async fn a_session_runs_a_canary_entry_only_behind_its_record() {
+        use crate::media_paths::MediaPath;
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, path, _) = canary_daemon(dir.path(), true);
+        let record = crate::canary_guard::record_path(&path);
+        svc.apply(&canary_push("capture_wait")).await.unwrap();
+
+        let session = bson::oid::ObjectId::new();
+        let s = svc.media_paths_for_session(session, None, false);
+        assert!(s.is_new(MediaPath::CaptureWait) && s.is_marked());
+        let written = std::fs::read_to_string(&record).unwrap();
+        assert!(written.contains(&session.to_hex()), "{written}");
+        assert!(written.contains("capture_wait"), "{written}");
+        // The pump's clone outlives the peer's.
+        let pump = s.clone();
+        assert!(pump.is_marked() && pump == s);
+        drop(s);
+        let written = std::fs::read_to_string(&record).unwrap();
+        assert!(
+            written.contains(&session.to_hex()),
+            "the pump still holds it"
+        );
+        drop(pump);
+        let written = std::fs::read_to_string(&record).unwrap();
+        assert!(!written.contains(&session.to_hex()), "{written}");
+
+        svc.apply(&canary_push("media_plan")).await.unwrap();
+        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None, false);
+        assert!(s.is_new(MediaPath::MediaPlan));
+        assert!(!s.is_marked(), "on by default: nothing to guard");
+    }
+
+    /// FR-167 D23 — the crash guard, end to end on the daemon's side: a
+    /// session runs `capture_wait` and the daemon does not survive it. The
+    /// next start holds the entry: every session refuses it `crashed`, runs
+    /// its path's old code, and the config report names it under `held`,
+    /// with no word in `live`. A local edit lifts no hold a push named, so
+    /// the standing push that writes the entry back finds it still held
+    /// (review F4). A kill push lifts the hold, and naming it again (the
+    /// server's new `ADMINISTRATOR` add) runs it.
+    #[tokio::test]
+    async fn an_entry_the_daemon_died_under_is_held_until_the_list_stops_naming_it() {
+        use crate::media_paths::MediaPath;
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let (svc, _, _) = canary_daemon(dir.path(), true);
+            svc.apply(&canary_push("capture_wait")).await.unwrap();
+            let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None, false);
+            assert!(s.is_new(MediaPath::CaptureWait));
+            // The crash: the process goes with the session live.
+            std::mem::forget(s);
+        }
+        // The next start, on the same file.
+        let (svc, path, started) = canary_daemon(dir.path(), true);
+        assert_eq!(started.rc_media_canary.as_deref(), Some("capture_wait"));
+        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None, false);
+        assert!(!s.is_new(MediaPath::CaptureWait));
+        assert_eq!(s.refused_wire(), vec!["capture_wait:crashed"]);
+        assert!(!s.is_marked(), "nothing runs, nothing to record");
+        assert_eq!(svc.canary_held().await, vec!["capture_wait:crashed"]);
+        // The standing push sent again at the reconnect changes nothing.
+        let again = svc.apply(&canary_push("capture_wait")).await.unwrap();
+        assert!(again.is_noop(), "{again:?}");
+        assert_eq!(svc.canary_held().await, vec!["capture_wait:crashed"]);
+
+        // Review F4: the owner's local edit (`roomler config set
+        // rc_media_canary none`) lifts no hold a push named...
+        let mut cfg = crate::config::load(&path).unwrap();
+        cfg.rc_media_canary = Some("none".into());
+        crate::config::save(&path, &cfg).unwrap();
+        svc.adopt_local(&cfg);
+        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None, false);
+        assert!(!s.is_new(MediaPath::CaptureWait) && !s.is_marked());
+        assert_eq!(
+            svc.canary_held().await,
+            vec!["capture_wait:crashed"],
+            "a local edit lifts no hold a push named"
+        );
+        // ...so the standing push, which writes the entry back at the next
+        // reconnect, finds it held: no run without a new add.
+        let back = svc.apply(&canary_push("capture_wait")).await.unwrap();
+        assert_eq!(back.live, vec!["rc_media_canary"], "written back");
+        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None, false);
+        assert!(!s.is_new(MediaPath::CaptureWait) && !s.is_marked());
+        assert_eq!(s.refused_wire(), vec!["capture_wait:crashed"]);
+
+        // The kill push lifts it.
+        svc.apply(&canary_push("none")).await.unwrap();
+        assert!(svc.canary_held().await.is_empty());
+        // And naming it again runs it.
+        svc.apply(&canary_push("capture_wait")).await.unwrap();
+        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None, false);
+        assert!(s.is_new(MediaPath::CaptureWait) && s.is_marked());
+    }
+
+    /// FR-167 D23 — a record that cannot be written refuses the session's
+    /// canary entries `unguarded`: the session runs the rest, on the old code
+    /// for those paths.
+    #[tokio::test]
+    async fn a_record_that_cannot_be_written_refuses_the_entries_unguarded() {
+        use crate::media_paths::MediaPath;
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _, started) = canary_daemon(dir.path(), false);
+        let nowhere = dir.path().join("gone").join("config.toml");
+        let svc = svc.with_canary_guard(Some(crate::canary_guard::CanaryGuard::start(
+            &nowhere,
+            started.rc_media_canary.as_deref(),
+        )));
+        svc.apply(&canary_push("capture_wait,copy_readback"))
+            .await
+            .unwrap();
+        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None, false);
+        assert!(!s.is_marked());
+        assert!(!s.is_new(MediaPath::CaptureWait) && !s.is_new(MediaPath::CopyReadback));
+        assert_eq!(
+            s.refused_wire(),
+            vec!["capture_wait:unguarded", "copy_readback:unguarded"]
+        );
+    }
+
     /// FR-132 P1 — a pushed GPU-input denylist is written and reported as
     /// needing a restart, the same push again changes nothing, an unmanaged
     /// key is left alone, and a blank push clears it. And it reaches the gate:
@@ -1474,6 +1997,168 @@ mod tests {
         assert_eq!(on_disk(), None);
         assert!(svc.apply(&push("")).await.unwrap().is_noop());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4947 — a pushed `ice_host_ipv6` is written to the file and reported as
+    /// waiting on a restart: the switch rides the config fallbacks, which a
+    /// process registers once, at its start. After that restart it reaches
+    /// what reads it exactly as the owner's own `roomler config set` does. The
+    /// restarted daemon's fallbacks carry `ICE_HOST_IPV6`, which its sessions
+    /// and tunnel peers read, and the switches it hands on to a worker carry
+    /// `ROOMLERD_ICE_HOST_IPV6`: a supervised Mac's root hands them so, from its
+    /// own reads, and a Windows worker reads the file itself. Not managed keeps
+    /// the device's value, a word this build cannot read leaves it as it is,
+    /// and a blank push clears it back to the built-in default (on), which
+    /// hands nothing on. Each document is read from JSON, as a frame's arrives.
+    #[tokio::test]
+    async fn a_pushed_ipv6_host_switch_is_written_reaches_the_worker_and_a_blank_clears_it() {
+        use tunnel_core::transport::webrtc_dc::IPV6_HOST_SWITCH;
+        let dir = std::env::temp_dir().join(format!("i4947-push-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        crate::config::save(&path, &crate::config::test_fixture()).unwrap();
+        let svc = RemoteConfigServices::new(
+            path.clone(),
+            Arc::new(tokio::sync::Mutex::new(())),
+            false,
+            true,
+        );
+        let push = |doc: serde_json::Value| -> DesiredConfig {
+            serde_json::from_value(doc).expect("a document")
+        };
+        let on_disk = || crate::config::load(&path).unwrap().ice_host_ipv6;
+        // What a daemon started on `cfg` reads, and what it hands a worker.
+        let started_on = |cfg: &crate::config::AgentConfig| {
+            let fallbacks = crate::config::env_fallbacks(cfg);
+            let handed: Vec<(String, String)> =
+                tunnel_core::env::worker_switches(|suffix| fallbacks.get(suffix).cloned())
+                    .into_iter()
+                    .filter(|(name, _)| name == "ROOMLERD_ICE_HOST_IPV6")
+                    .collect();
+            (fallbacks.get(IPV6_HOST_SWITCH).cloned(), handed)
+        };
+        // The same, after the owner's own edit to the same value.
+        let set_locally = |value: Option<&str>| {
+            let mut cfg = crate::config::test_fixture();
+            crate::config_surface::apply(&mut cfg, "ice_host_ipv6", value).expect("a local edit");
+            started_on(&cfg)
+        };
+        let read_as = |value: &str| {
+            (
+                Some(value.to_string()),
+                vec![("ROOMLERD_ICE_HOST_IPV6".to_string(), value.to_string())],
+            )
+        };
+        assert_eq!(on_disk(), None, "the fixture leaves the key unset");
+        let mut failed: Vec<String> = Vec::new();
+
+        let off = push(serde_json::json!({ "ice_host_ipv6": "off" }));
+        let applied = svc.apply(&off).await.unwrap();
+        if applied.needs_restart != vec!["ice_host_ipv6"] || !applied.live.is_empty() {
+            failed.push(format!(
+                "off is written and waits on a restart: {applied:?}"
+            ));
+        }
+        if on_disk() != Some(false) {
+            failed.push(format!("off is written as false: {:?}", on_disk()));
+        }
+        let restarted = started_on(&crate::config::load(&path).unwrap());
+        if restarted != read_as("0") || restarted != set_locally(Some("off")) {
+            failed.push(format!(
+                "after the restart, off is read and handed on as a local edit's is: {restarted:?}"
+            ));
+        }
+        if !svc.apply(&off).await.unwrap().is_noop() {
+            failed.push("the same push again changes nothing".into());
+        }
+        let unmanaged = svc.apply(&DesiredConfig::default()).await.unwrap();
+        if !unmanaged.is_noop() || on_disk() != Some(false) {
+            failed.push(format!("not managed is not a revert: {unmanaged:?}"));
+        }
+        let mixed =
+            push(serde_json::json!({ "ice_host_ipv6": "maybe", "fps_deny": "hevc_qsv:120" }));
+        let applied = svc.apply(&mixed).await.unwrap();
+        if applied.needs_restart != vec!["fps_deny"] || on_disk() != Some(false) {
+            failed.push(format!(
+                "a word it cannot read is never guessed, and the key beside it lands: {applied:?}"
+            ));
+        }
+        let applied = svc
+            .apply(&push(serde_json::json!({ "ice_host_ipv6": "on" })))
+            .await
+            .unwrap();
+        let restarted = started_on(&crate::config::load(&path).unwrap());
+        if applied.needs_restart != vec!["ice_host_ipv6"]
+            || on_disk() != Some(true)
+            || restarted != read_as("1")
+            || restarted != set_locally(Some("on"))
+        {
+            failed.push(format!(
+                "on is written as true, then read and handed on as 1: {applied:?} {restarted:?}"
+            ));
+        }
+        let clear = push(serde_json::json!({ "ice_host_ipv6": "" }));
+        let applied = svc.apply(&clear).await.unwrap();
+        let restarted = started_on(&crate::config::load(&path).unwrap());
+        if applied.needs_restart != vec!["ice_host_ipv6"]
+            || on_disk().is_some()
+            || restarted != (None, Vec::new())
+            || restarted != set_locally(None)
+        {
+            failed.push(format!(
+                "a blank clears the key, and nothing is read or handed on: {applied:?} {restarted:?}"
+            ));
+        }
+        if !svc.apply(&clear).await.unwrap().is_noop() {
+            failed.push("the same clear again changes nothing".into());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// #4947 — like every key read at the start, a pushed `ice_host_ipv6` stays
+    /// in `needs_restart` across reconnects until a process runs it (FR-132
+    /// P1c), and the process that loaded the file runs it. So a reconnect, or
+    /// a pod roll, cannot turn the row to `applied` while the device still
+    /// offers the candidates it started with.
+    #[tokio::test]
+    async fn a_pushed_ipv6_host_switch_waits_for_a_restart_across_reconnects() {
+        let dir = std::env::temp_dir().join(format!("i4947-restart-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let started = crate::config::test_fixture();
+        crate::config::save(&path, &started).unwrap();
+        let process = |cfg: &crate::config::AgentConfig| {
+            RemoteConfigServices::new(
+                path.clone(),
+                Arc::new(tokio::sync::Mutex::new(())),
+                false,
+                true,
+            )
+            .running_on(cfg)
+        };
+        let off: DesiredConfig =
+            serde_json::from_value(serde_json::json!({ "ice_host_ipv6": "off" }))
+                .expect("a document");
+        let svc = process(&started);
+        let mut failed: Vec<String> = Vec::new();
+
+        let delivered = svc.apply(&off).await.unwrap();
+        if delivered.needs_restart != vec!["ice_host_ipv6"] {
+            failed.push(format!("delivered, it waits on a restart: {delivered:?}"));
+        }
+        let reconnect = svc.apply(&off).await.unwrap();
+        if reconnect.needs_restart != vec!["ice_host_ipv6"] || !reconnect.live.is_empty() {
+            failed.push(format!(
+                "a reconnect: the file matches, the daemon does not: {reconnect:?}"
+            ));
+        }
+        let restarted = process(&crate::config::load(&path).unwrap());
+        if !restarted.apply(&off).await.unwrap().is_noop() {
+            failed.push("the process that loaded the file runs it, so nothing waits".into());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     /// FR-132 P1c — `needs_restart` says the daemon is not on the value, and a
@@ -1566,6 +2251,7 @@ mod tests {
             fps_deny: Some("hevc_qsv:120".to_string()),
             color_description: Some("off".to_string()),
             zero_copy_deny: Some("hevc_qsv:gpu".to_string()),
+            ice_host_ipv6: Some("off".to_string()),
             ..Default::default()
         };
         let every_key = vec![
@@ -1577,6 +2263,7 @@ mod tests {
             "fps_deny",
             "color_description",
             "zero_copy_deny",
+            "ice_host_ipv6",
         ];
 
         let first = svc.apply(&desired).await.unwrap();

@@ -112,6 +112,7 @@ import { useI18n } from 'vue-i18n'
 import { useAgentStore, type KeepBusyHistoryEntry } from '@/stores/agents'
 import { patternLabel, type KeepBusyPattern } from '@/composables/keepBusy'
 import FactChip from '@/components/common/FactChip.vue'
+import { shortId } from '@/utils/shortId'
 
 const props = defineProps<{ tenantId: string }>()
 
@@ -141,10 +142,10 @@ const deviceNames = computed(() => {
 })
 
 /** The name written on the row (it outlives the device), else the current
- *  name, else the id's head; an org row names the organization. */
+ *  name, else its short id; an org row names the organization. */
 function deviceLabel(e: KeepBusyHistoryEntry): string {
   if (!e.agent_id) return t('keepBusy.history.organization')
-  return e.agent_name || deviceNames.value[e.agent_id] || e.agent_id.slice(0, 8)
+  return e.agent_name || deviceNames.value[e.agent_id] || shortId(e.agent_id)
 }
 
 function kindLabel(kind: string): string {

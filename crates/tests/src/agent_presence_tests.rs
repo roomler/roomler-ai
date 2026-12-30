@@ -87,11 +87,21 @@ pub(crate) async fn say_hello(
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
 ) {
+    say_hello_as(ws, "0.1.0").await;
+}
+
+/// [`say_hello`], from an agent of `version`.
+pub(crate) async fn say_hello_as(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    version: &str,
+) {
     let hello = json!({
         "t": "rc:agent.hello",
         "machine_name": "presence test box",
         "os": "linux",
-        "agent_version": "0.1.0",
+        "agent_version": version,
         "displays": [],
         "caps": {
             "hw_encoders": ["openh264"],
@@ -515,12 +525,13 @@ async fn a_displaced_connections_late_offline_leaves_the_newer_hello_online() {
             "0.4.147",
             &[],
             &AgentCaps::default(),
-            &[],
+            Some(&[]),
             "",
             "",
             "",
             false,
             conn,
+            None,
         )
         .await
         .unwrap();

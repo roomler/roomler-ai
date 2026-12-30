@@ -164,6 +164,9 @@ pub async fn converge_network(state: &NetworkState, network_id: ObjectId) -> Swe
                 }
                 by_pod.entry(rec.pod_id).or_default().push(member.clone());
             }
+            // #4062 — its record lapsed (an outage longer than the TTL), and
+            // this pod serves it: the next heartbeat writes both again.
+            None if serves(state, network_id, member) => {}
             // TTL-expired or garbage — lazily prune the index.
             None => {
                 let _ = dir.set_remove(&derpnet_key(&net_hex), member).await;
@@ -205,6 +208,31 @@ pub async fn converge_network(state: &NetworkState, network_id: ObjectId) -> Swe
         }
     }
     sweep
+}
+
+/// Whether this pod holds the registration of an index member.
+fn serves(state: &NetworkState, network_id: ObjectId, member: &str) -> bool {
+    pk_from_hex(member).is_some_and(|pk| state.derp_presence_tokens.contains_key(&(network_id, pk)))
+}
+
+/// One heartbeat of a registration this pod holds: its record, and its member
+/// of the network's index (#4062). A sweep on the other pod drops the member
+/// of a record that lapsed in an outage, and the index itself ends an hour
+/// after the last write; without the member no sweep sees the node.
+pub async fn beat_registration(
+    dir: &roomler_core::cluster::directory::OwnershipDirectory,
+    network_id: ObjectId,
+    pk: &DerpPubKey,
+    token: &str,
+) -> Result<(), redis::RedisError> {
+    let (net_hex, member) = (network_id.to_hex(), pk_hex(pk));
+    if dir
+        .refresh_if_mine(&derp_key(&net_hex, &member), token, 90)
+        .await?
+    {
+        dir.set_add(&derpnet_key(&net_hex), &member).await?;
+    }
+    Ok(())
 }
 
 /// Close local DERP sockets for the given pubkeys (cooldown-paced).

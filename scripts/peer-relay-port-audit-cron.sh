@@ -66,7 +66,7 @@ if [ -n "$FAILED" ]; then
   if [ "$DRY" = 1 ]; then
     echo "[DRY_RUN] WOULD file GitHub issue: $TITLE" | tee -a "$LOG"
   elif command -v gh > /dev/null 2>&1 && gh auth status > /dev/null 2>&1; then
-    gh issue create --repo gjovanov/roomler-ai --title "$TITLE" --body "$BODY" >> "$LOG" 2>&1 \
+    gh issue create --repo roomler/roomler-ai --title "$TITLE" --body "$BODY" >> "$LOG" 2>&1 \
       || echo "gh issue creation failed" >> "$LOG"
   else
     echo "gh unavailable — drift NOT reported" >> "$LOG"

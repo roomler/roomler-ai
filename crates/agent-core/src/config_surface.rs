@@ -747,6 +747,14 @@ const KEYS: &[KeyMeta] = &[
         description: "FR-138: keep a live remote-control session through the loss of the control socket (a server roll, a path that drops) instead of closing it with the socket, until the server answers its claim on the next connection, for the window the server announces at most (capped at 120 s). Default ON (FR-138 P4-1): only off, false, no or 0 turns it off, and a cleared, empty or unknown value is on. On, it keeps nothing and changes nothing unless the server announced a window, so the server's resume scope decides. To turn it off on one device: set it to off. A stop, an update, sleep, rc:goodbye, a key rotation or a refused token still close every session, and kept sessions count against rc_max_sessions. Device-only: never pushable through remote config. Env: ROOMLERD_RC_SESSIONS_SURVIVE_REATTACH. Restart required.",
     },
     KeyMeta {
+        key: "ice_host_ipv6",
+        group: Group::NetworkCarriers,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "#4947: host candidates on this device's IPv6 addresses, for its remote-desktop sessions and its tunnel peers alike. Default ON (empty): ICE gathers one on exactly the IPv6 addresses Chrome would use, on Windows as on Linux and macOS: one per network, a temporary one first, never a link-local, loopback, deprecated, MAC-based, tentative or duplicate one, and five networks at most (a session also keeps the overlay's own address out unless rc_overlay lets it ride the mesh). It ranks one on a Teredo (2001::/32) or 6to4 (2002::/16) address, and a server-reflexive one mapped to such an address, below every relay. Only off, false, no or 0 turns it off: the device then gathers no host candidate on an IPv6 address, as Windows did before #4947, and its IPv4 candidates stay as they were. Turn it off on a device whose network drops IPv6 UDP at its edge (a session connects later while its IPv6 pairs fail), whose VPN carries IPv4 only and leaves native IPv6 up (a pair on that address would go around the VPN), or whose IPv6 path drops full-size packets (a tunnel's bulk data stalls on a pair that answers its checks). It does not touch a server-reflexive candidate on IPv6, which a STUN server reached over IPv6 can still give, nor the viewer's own candidates. Env: ROOMLERD_ICE_HOST_IPV6, which a Windows service and a supervised Mac hand on to their worker, where it beats the worker's own file. On a two-row Mac an off from either half turns the person's sessions off: the per-user half takes the root half's off, and its own off stands under the root half's on. Pushable through remote config. Restart required.",
+    },
+    KeyMeta {
         key: "control_ws_handover",
         group: Group::NetworkCarriers,
         tier: Tier::Advanced,
@@ -914,7 +922,7 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Advanced,
         live: false,
         kind: "tribool",
-        description: "Multi-org v2 shared carrier plane: every org's engine shares ONE process-wide direct-socket set (receiver-index demux) instead of racing the per-org port band. Built-in default: off.",
+        description: "Multi-org v2 shared carrier plane: every org's engine shares ONE process-wide direct-socket set (receiver-index demux) instead of racing the per-org port band. Built-in default: on; off is the kill switch.",
     },
     KeyMeta {
         key: "overlay_roam",
@@ -1689,6 +1697,14 @@ const KEYS: &[KeyMeta] = &[
         description: "Clamp media bitrate when the overlay carrier under a nominated pair is relay-tier. Built-in default: on. Env: ROOMLERD_OVERLAY_TIER_DETECT.",
     },
     KeyMeta {
+        key: "rc_relay_behind_nat",
+        group: Group::RemoteDesktop,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "#5290 - run a remote desktop session with the relay's rate control when its relay is seen at another address than the one it hands out (a relay behind a 1:1 NAT, with this device beside it): by the relay's port, which the viewer's own report confirms or lifts. Off: only a relay at its exact address counts. Built-in default: on. Env: ROOMLERD_RC_RELAY_BEHIND_NAT. Restart required.",
+    },
+    KeyMeta {
         key: "overlay_rtt_q",
         group: Group::NetworkCarriers,
         tier: Tier::Advanced,
@@ -1806,7 +1822,7 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Advanced,
         live: true,
         kind: "string",
-        description: "FR-135 - media paths a remote-desktop session runs on their NEW code before the built-in default does: the same names as rc_media_legacy, which beats it. A name this build has no new code for is refused, session by session. Empty or `none` = no entries. This device only: never pushable. Applies from the next session, no restart.",
+        description: "FR-135 - media paths a remote-desktop session runs on their NEW code before the built-in default does: the same names as rc_media_legacy, which beats it. A name this build has no new code for is refused, session by session. Empty or `none` = no entries. Pushable through remote config (FR-167 D23): a push that adds a name needs an ADMINISTRATOR, one that takes names away a device admin. A name a session ran when this daemon did not end cleanly (a crash, a power loss, an OS restart) is held: every session refuses it as crashed until the list stops naming it. Applies from the next session, no restart.",
     },
     KeyMeta {
         key: "nvenc_split",
@@ -1924,6 +1940,16 @@ const KEYS: &[KeyMeta] = &[
         live: true,
         kind: "tribool",
         description: "FR-164 - how this device's lock readings wait: each kind of reading shares one reading in flight, which every part that asks meanwhile joins and waits on for at most a few seconds (default on). Off is the kill switch: every reading is a reading of its own, as before P2a: on its caller's thread, or on the blocking pool. Only the person at this device's screen can change it. Device-only: set at the device, as lock_on_end is, never pushed. Env: ROOMLERD_LOCK_ONE_FLIGHT (wins when set).",
+    },
+    KeyMeta {
+        key: "lock_on_end_grace",
+        group: Group::RemoteDesktop,
+        tier: Tier::Advanced,
+        // LIVE: re-seeded after a local set of the key; every session's end
+        // reads it.
+        live: true,
+        kind: "tribool",
+        description: "FR-164 - whether the lock that lock_on_end owes waits up to 20 seconds when the last remote session was dropped (its connection was lost, nobody ended it), so that a controller who is back in time does not meet a locked screen (default on). A Disconnect on either side, an admin's end or a limit locks at once either way. Off is the kill switch: every end locks at once. Only the person at this device's screen can change it. Device-only: set at the device, as lock_on_end is, never pushed. Env: ROOMLERD_LOCK_ON_END_GRACE (wins when set).",
     },
     KeyMeta {
         key: "display_match",
@@ -2215,6 +2241,7 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "measured_ceiling" => cfg.measured_ceiling.map(fmt_bool),
         "encoder_inplace_rate" => cfg.encoder_inplace_rate.map(fmt_bool),
         "ice_relay_tcp" => cfg.ice_relay_tcp.map(fmt_bool),
+        "ice_host_ipv6" => cfg.ice_host_ipv6.map(fmt_bool),
         "rc_carrier_rank" => cfg.rc_carrier_rank.clone(),
         "path_model" => cfg.path_model.clone(),
         "inflight_budget" => cfg.inflight_budget.clone(),
@@ -2251,6 +2278,7 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "ice_warm_standby" => cfg.ice_warm_standby.map(fmt_bool),
         "ice_overlay_host_deprioritize" => cfg.ice_overlay_host_deprioritize.map(fmt_bool),
         "overlay_tier_detect" => cfg.overlay_tier_detect.map(fmt_bool),
+        "rc_relay_behind_nat" => cfg.rc_relay_behind_nat.map(fmt_bool),
         "overlay_rtt_q" => cfg.overlay_rtt_q.map(fmt_bool),
         "overlay_upward_probe" => cfg.overlay_upward_probe.map(fmt_bool),
         "relay_probe" => cfg.relay_probe.map(fmt_bool),
@@ -2279,6 +2307,7 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "lock_on_end" => Some(fmt_lock_on_end(cfg.lock_on_end)),
         "lock_from_session" => cfg.lock_from_session.map(fmt_bool),
         "lock_one_flight" => cfg.lock_one_flight.map(fmt_bool),
+        "lock_on_end_grace" => cfg.lock_on_end_grace.map(fmt_bool),
         "display_match" => Some(fmt_display_match(cfg.display_match)),
         "peer_auth" => Some(fmt_peer_auth(cfg.peer_auth)),
         "rc_clipboard" => Some(fmt_feature_policy(cfg.rc_clipboard)),
@@ -2338,6 +2367,7 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         "lock_on_end" => cfg.lock_on_end = parse_lock_on_end(value)?,
         "lock_from_session" => cfg.lock_from_session = parse_tribool(value)?,
         "lock_one_flight" => cfg.lock_one_flight = parse_tribool(value)?,
+        "lock_on_end_grace" => cfg.lock_on_end_grace = parse_tribool(value)?,
         "display_match" => cfg.display_match = parse_display_match(value)?,
         "peer_auth" => cfg.peer_auth = parse_peer_auth(value)?,
         // FR-101 P2b — cleared means the default, `on`; a value is read
@@ -2812,6 +2842,7 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         "measured_ceiling" => cfg.measured_ceiling = parse_tribool(value)?,
         "encoder_inplace_rate" => cfg.encoder_inplace_rate = parse_tribool(value)?,
         "ice_relay_tcp" => cfg.ice_relay_tcp = parse_tribool(value)?,
+        "ice_host_ipv6" => cfg.ice_host_ipv6 = parse_tribool(value)?,
         "rc_carrier_rank" => cfg.rc_carrier_rank = parse_declared(key, value, Some("0"))?,
         // `shadow` is stored, not cleared: a device taken back to it stays
         // there when the default changes (D28).
@@ -2870,6 +2901,7 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
             cfg.ice_overlay_host_deprioritize = parse_tribool(value)?
         }
         "overlay_tier_detect" => cfg.overlay_tier_detect = parse_tribool(value)?,
+        "rc_relay_behind_nat" => cfg.rc_relay_behind_nat = parse_tribool(value)?,
         "overlay_rtt_q" => cfg.overlay_rtt_q = parse_tribool(value)?,
         "overlay_upward_probe" => cfg.overlay_upward_probe = parse_tribool(value)?,
         "relay_probe" => cfg.relay_probe = parse_tribool(value)?,
@@ -3522,6 +3554,9 @@ mod tests {
             // FR-164 P2a — re-seeded after a local set of the key; every lock
             // reading reads it.
             "lock_one_flight",
+            // #4853 — re-seeded after a local set of the key; every end reads
+            // it.
+            "lock_on_end_grace",
             "display_match",
             // FR-100 P1c — re-seeded by `adopt_local`; every offer reads it.
             "peer_auth",
@@ -4030,6 +4065,32 @@ mod tests {
         assert!(apply(&mut cfg, "lock_one_flight", Some("maybe")).is_err());
         assert_eq!(cfg.lock_one_flight, None, "a refused value changes nothing");
         assert_eq!(owner_for("lock_one_flight", ""), Owner::Session);
+    }
+
+    /// #4853 — `lock_on_end_grace` is a tribool as `lock_one_flight` is: set,
+    /// echoed, cleared to the built-in, anything else refused; a LIVE key the
+    /// person at the screen owns, never pushed. It is not `lock_on_end`, whose
+    /// name it begins with: a set of either leaves the other alone.
+    #[test]
+    fn lock_on_end_grace_set_echo_clear() {
+        let mut cfg = crate::config::test_fixture();
+        let reads = |cfg: &crate::config::AgentConfig, key: &str| {
+            let entry = entry_for(cfg, key).unwrap_or_else(|| panic!("no key {key}"));
+            assert!(!entry.restart_required, "{key} is LIVE");
+            (entry.kind, entry.value)
+        };
+        let tribool = |value: Option<&str>| ("tribool".to_string(), value.map(str::to_string));
+        assert_eq!(reads(&cfg, "lock_on_end_grace"), tribool(None));
+        apply(&mut cfg, "lock_on_end_grace", Some("false")).unwrap();
+        assert_eq!(reads(&cfg, "lock_on_end_grace"), tribool(Some("false")));
+        assert_eq!(reads(&cfg, "lock_on_end").1.as_deref(), Some("never"));
+        apply(&mut cfg, "lock_on_end", Some("always")).unwrap();
+        assert!(apply(&mut cfg, "lock_on_end_grace", Some("20")).is_err());
+        assert_eq!(reads(&cfg, "lock_on_end_grace"), tribool(Some("false")));
+        apply(&mut cfg, "lock_on_end_grace", None).unwrap();
+        assert_eq!(reads(&cfg, "lock_on_end_grace"), tribool(None));
+        assert_eq!(reads(&cfg, "lock_on_end").1.as_deref(), Some("always"));
+        assert_eq!(owner_for("lock_on_end_grace", ""), Owner::Session);
     }
 
     /// FR-99 P3 — `lock_on_end` takes its three words in any case, echoes them,
@@ -5133,6 +5194,7 @@ mod tests {
             "lock_on_end",
             "lock_from_session",
             "lock_one_flight",
+            "lock_on_end_grace",
             "display_match",
             "peer_auth",
             "rc_clipboard",
@@ -5608,6 +5670,26 @@ mod tests {
         );
         apply(&mut cfg, "caps_learn_deny", None).unwrap();
         assert_eq!(cfg.caps_learn_deny, None);
+    }
+
+    /// #5290 — and so does the switch over a relay seen at another address.
+    #[test]
+    fn rc_relay_behind_nat_is_a_tribool_that_bridges() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(
+            entry_for(&cfg, "rc_relay_behind_nat").unwrap().kind,
+            "tribool"
+        );
+        apply(&mut cfg, "rc_relay_behind_nat", Some("off")).unwrap();
+        assert_eq!(cfg.rc_relay_behind_nat, Some(false));
+        assert!(
+            crate::config::env_bridge_bools(&cfg)
+                .iter()
+                .any(|(s, v)| *s == "RC_RELAY_BEHIND_NAT" && *v == Some(false)),
+            "the kill switch must reach the daemon through the S2 bridge"
+        );
+        apply(&mut cfg, "rc_relay_behind_nat", None).unwrap();
+        assert_eq!(cfg.rc_relay_behind_nat, None);
     }
 
     /// #3280 — and so does the retry's.
@@ -6464,5 +6546,75 @@ mod path_probe_surface_tests {
             meta.description.contains("reads `session` as `off`"),
             "R25: the description says what an older agent reads"
         );
+    }
+}
+
+#[cfg(test)]
+mod ice_host_ipv6_surface_tests {
+    use super::*;
+
+    /// #4947 (review S2) — the IPv6 host switch as a device setting: a tribool
+    /// the root half reads (it hands the value on to the worker), read at the
+    /// start, bridged to `ICE_HOST_IPV6` so a config value reaches the same
+    /// read as the variable. Remote config may push it (the operator's ruling
+    /// of 12-13, Q2), and a restart applies a push as it applies a local edit,
+    /// so the description says both and no longer says "never pushable".
+    #[test]
+    fn ice_host_ipv6_sets_echoes_clears_and_bridges() {
+        let mut cfg = crate::config::test_fixture();
+        let mut failed: Vec<String> = Vec::new();
+        let mut check = |held: bool, what: &str| {
+            if !held {
+                failed.push(what.to_string());
+            }
+        };
+        match KEYS.iter().find(|m| m.key == "ice_host_ipv6") {
+            None => check(false, "the surface has the key"),
+            Some(meta) => {
+                check(meta.kind == "tribool", "a tribool");
+                check(!meta.live, "read at start: a restart applies it");
+                check(
+                    meta.group.owner() == Owner::Machine,
+                    "the root half reads it, and a Mac's root hands it to the worker",
+                );
+                for said in [
+                    "Env: ROOMLERD_ICE_HOST_IPV6",
+                    "Pushable through remote config.",
+                    "Restart required.",
+                    "Default ON",
+                ] {
+                    check(meta.description.contains(said), said);
+                }
+                check(
+                    !meta.description.contains("never pushable"),
+                    "remote config may push it: the description no longer says never pushable",
+                );
+            }
+        }
+        let bridged = |cfg: &crate::config::AgentConfig| {
+            crate::config::env_fallbacks(cfg)
+                .get("ICE_HOST_IPV6")
+                .cloned()
+        };
+        check(bridged(&cfg).is_none(), "unset: bridged as nothing");
+        check(
+            apply(&mut cfg, "ice_host_ipv6", Some("off")).is_ok(),
+            "off is taken",
+        );
+        check(cfg.ice_host_ipv6 == Some(false), "off is stored as false");
+        check(bridged(&cfg).as_deref() == Some("0"), "off is bridged as 0");
+        check(
+            current_value(&cfg, "ice_host_ipv6").as_deref() == Some("false"),
+            "off reads back",
+        );
+        check(
+            apply(&mut cfg, "ice_host_ipv6", None).is_ok() && cfg.ice_host_ipv6.is_none(),
+            "a clear takes the default back",
+        );
+        check(
+            apply(&mut cfg, "ice_host_ipv6", Some("maybe")).is_err(),
+            "a word that is no tribool is refused",
+        );
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 }

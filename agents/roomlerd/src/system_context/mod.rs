@@ -87,6 +87,11 @@ pub(crate) mod copy_readback;
 // arm's gate.
 #[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
 pub(crate) mod cross_adapter;
+// FR-167 R5 PR 2 — `zero_copy_shared`: the session's frames go out on device B,
+// made by the capture's adapter LUID, where the `gpu-shared` child proved the
+// form, under the arm's gate.
+#[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
+pub(crate) mod zero_copy_shared;
 // rc.105 Phase 0 — DXGI adapter/output enumeration for the hybrid-GPU
 // capture diagnostics. Uses the `windows` crate, gated on `mf-encoder`
 // (present in the production `full-hw` build).

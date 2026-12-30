@@ -322,7 +322,7 @@ describe.each(DC_CODECS)('FR-135 R1 — the data-channel worker on $name', ({ co
     expect(FakeDecoder.instances).toHaveLength(1)
   })
 
-  it('leaves a failure before the first frame to the composable, which bans the transport', async () => {
+  it('leaves a failure before the first frame to the composable, which bans the cell', async () => {
     const send = await start()
     send({ type: 'chunk', bytes: bare(true, 1) })
     FakeDecoder.instances[0]!.fail(new DOMException('Unsupported configuration', 'NotSupportedError'))

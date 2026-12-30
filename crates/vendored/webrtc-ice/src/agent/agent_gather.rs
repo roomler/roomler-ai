@@ -6,6 +6,7 @@ use util::vnet::net::*;
 use util::Conn;
 use waitgroup::WaitGroup;
 
+use super::relay_report::{allocation_failed, connect_failed, handshake_failed, RelayStep};
 use super::*;
 use crate::candidate::candidate_base::CandidateBaseConfig;
 use crate::candidate::candidate_host::CandidateHostConfig;
@@ -55,18 +56,40 @@ impl Drop for RealTurnSettled {
 /// ends, so an agent-side-only change reorders the browser's choice too.
 const OVERLAY_HOST_TYPE_PREFERENCE: u32 = 90;
 
-/// Returns a `priority` override for a host candidate on `ip`, or 0 (meaning
-/// "no override — compute the RFC 8445 value") for non-overlay interfaces.
-/// Escape hatch: `ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE=0` restores upstream
-/// behaviour for every interface.
+/// Returns a `priority` override for a host candidate on `ip`, or 0 (meaning "no override:
+/// compute the RFC 8445 value"). The overlay's addresses get the overlay's tier and, since #4947,
+/// an IPv6 transition tunnel's rank below every relay ([`transition_tunnel_priority`]). Escape
+/// hatch: `ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE=0` restores upstream behaviour for every interface.
 pub(crate) fn overlay_host_priority_override(ip: &std::net::IpAddr, component: u16) -> u32 {
-    if std::env::var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE").as_deref() == Ok("0") {
-        return 0;
+    if upstream_priorities() {
+        0
+    } else if is_roomler_overlay_ip(ip) {
+        (1 << 24) * OVERLAY_HOST_TYPE_PREFERENCE + (1 << 8) * 65535 + (256 - u32::from(component))
+    } else if is_ipv6_transition_tunnel(ip) {
+        transition_tunnel_priority(component)
+    } else {
+        0
     }
-    if !is_roomler_overlay_ip(ip) {
-        return 0;
-    }
-    (1 << 24) * OVERLAY_HOST_TYPE_PREFERENCE + (1 << 8) * 65535 + (256 - u32::from(component))
+}
+
+/// Roomler patch: is the escape hatch `ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE=0` set, which gives
+/// each candidate this file ranks by its address its RFC 8445 value back?
+fn upstream_priorities() -> bool {
+    std::env::var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE").as_deref() == Ok("0")
+}
+
+/// Roomler patch (#4947): the local preference of a candidate on an IPv6 transition tunnel, at
+/// type preference 0: one above the carrier rank's 0 ([`ranked_last_priority`]). That priority
+/// marks a candidate only the mesh carries, and the agent and roomlerd know one by it alone
+/// ([`rides_the_mesh`], `CarrierRank::local_on_mesh`, roomlerd's `carrier_rank::is_ranked_last`).
+const TRANSITION_TUNNEL_LOCAL_PREFERENCE: u32 = 1;
+
+/// Roomler patch (#4947): the priority of a host candidate on an IPv6 transition tunnel's address,
+/// and of a server-reflexive candidate mapped to one ([`is_ipv6_transition_tunnel`]): below every
+/// relay (local preference 65535, or 32767 over TCP or TLS under the carrier rank), above only the
+/// carrier rank's mesh candidates. 511 for component 1.
+pub(crate) fn transition_tunnel_priority(component: u16) -> u32 {
+    (1 << 8) * TRANSITION_TUNNEL_LOCAL_PREFERENCE + (256 - u32::from(component))
 }
 
 /// Roomler patch (FR-148 P4): local preference of a relay candidate allocated
@@ -88,10 +111,14 @@ pub(crate) fn host_priority(rank: Option<&CarrierRank>, ip: &std::net::IpAddr, c
 /// Roomler patch (FR-148 P4): the priority override of a server-reflexive
 /// candidate whose mapped address is `mapped`. A STUN answer that crossed the
 /// mesh maps to this machine's mesh address, and nothing else lowers it: as a
-/// server-reflexive candidate it would rank above the mesh host itself.
+/// server-reflexive candidate it would rank above the mesh host itself. Since
+/// #4947 one mapped to an IPv6 transition tunnel's address ranks with that
+/// tunnel's host candidate ([`transition_tunnel_priority`]), behind the same
+/// escape hatch.
 pub(crate) fn srflx_priority(rank: Option<&CarrierRank>, mapped: &std::net::IpAddr, component: u16) -> u32 {
     match rank {
         Some(rank) if rank.ranks_last(*mapped) => ranked_last_priority(component),
+        _ if is_ipv6_transition_tunnel(mapped) && !upstream_priorities() => transition_tunnel_priority(component),
         _ => 0,
     }
 }
@@ -942,11 +969,17 @@ impl Agent {
                     rank.route_engaged().is_some() && rank.turn_off_the_mesh(&url.host)
                 })
                 .then(|| RealTurnSettled(Arc::clone(&agent_internal)));
+            // Roomler patch (#2781): what this URL comes to, for the caller's
+            // report. A return before the allocation is asked for reads as
+            // such (`RelayAttempt`'s drop).
+            let attempt = agent_internal.relay_report.begin(url.proto);
 
             let w = wg.worker();
             tokio::spawn(async move {
                 let _d = w;
                 let _real_turn = real_turn;
+                let attempt = attempt;
+                let mut tls: Option<Arc<tcp_turn_conn::TcpTurnConn>> = None;
 
                 let turn_server_addr = format!("{}:{}", url.host, url.port);
 
@@ -967,6 +1000,8 @@ impl Agent {
                         // Roomler patch (#4549): upstream's 0.0.0.0 unless a
                         // test's config says loopback.
                         let bind = agent_internal2.server_socket_bind.addr(true);
+                        // #4964: the turn fork reads past ICMP-driven errors only on a
+                        // bare tokio `UdpSocket`, as `net2` binds (`read_past::is_os_udp_socket`).
                         let loc_conn = match net2.bind(bind).await {
                             Ok(c) => c,
                             Err(err) => {
@@ -989,6 +1024,7 @@ impl Agent {
                         let tcp = match tokio::net::TcpStream::connect(&turn_server_addr).await {
                             Ok(s) => s,
                             Err(err) => {
+                                attempt.came_to(connect_failed(&err));
                                 log::warn!(
                                     "[{}]: TURNS/TCP connect failed for {}: {}",
                                     agent_internal2.get_name(),
@@ -1007,8 +1043,13 @@ impl Agent {
                         )
                         .await
                         {
-                            Ok(c) => Arc::new(c) as Arc<dyn util::Conn + Send + Sync>,
+                            Ok(c) => {
+                                let conn = Arc::new(c);
+                                tls = Some(Arc::clone(&conn));
+                                conn as Arc<dyn util::Conn + Send + Sync>
+                            }
                             Err(err) => {
+                                attempt.came_to(handshake_failed(&err));
                                 log::warn!(
                                     "[{}]: TURNS/TCP TLS handshake failed for {}: {}",
                                     agent_internal2.get_name(),
@@ -1023,6 +1064,7 @@ impl Agent {
                         (adapter, "0.0.0.0".to_string(), 0_u16)
                     }
                     _ => {
+                        attempt.came_to(RelayStep::Unsupported);
                         log::warn!(
                             "[{}]: Unable to handle URL in gather_candidates_relay {} \
                              (vendor patch supports only Udp+Turn and Tcp+Turns)",
@@ -1079,17 +1121,20 @@ impl Agent {
                     return Ok(());
                 }
 
+                attempt.came_to(RelayStep::Asking);
                 let relay_conn: Arc<dyn Conn + Send + Sync> = match client.allocate().await {
                     Ok(conn) => Arc::new(conn),
                     Err(err) => {
                         let _ = client.close().await;
+                        // Roomler patch (#2781): "no answer" where nobody
+                        // answered, and what the TLS stream showed.
+                        let seen = tls.map(|conn| conn.seen());
+                        let (step, why) = allocation_failed(&err, seen.as_ref());
+                        attempt.came_to(step);
                         // Roomler vendor diagnostic (2026-05-18 a third field-test host
                         // / a second field-test host): include the scheme + transport
                         // so we can correlate which TURN URL flavour
-                        // failed. `err` is typically just "attribute
-                        // not found" — needs investigation downstream of
-                        // this log line via packet capture / coturn
-                        // verbose logs. See `docs/turn-allocate-debug.md`.
+                        // failed.
                         log::warn!(
                             "[{}]: TURN allocate failed addr={} scheme={:?} transport={:?} username={} err={}",
                             agent_internal2.get_name(),
@@ -1101,12 +1146,23 @@ impl Agent {
                             // secret, and it ties the failure to a
                             // specific coturn server-side session).
                             if username_for_log.is_empty() { "<empty>" } else { username_for_log.as_str() },
-                            err
+                            why
                         );
+                        if let (RelayStep::Closed | RelayStep::NoAnswer, Some(seen)) = (step, &seen) {
+                            if let Some(line) = agent_internal2.relay_report.tls_line(seen) {
+                                log::warn!(
+                                    "[{}]: TURN over TLS to {}: {}",
+                                    agent_internal2.get_name(),
+                                    turn_server_addr,
+                                    line
+                                );
+                            }
+                        }
                         return Ok(());
                     }
                 };
 
+                attempt.came_to(RelayStep::Allocated);
                 let raddr = relay_conn.local_addr()?;
                 let relay_config = CandidateRelayConfig {
                     base_config: CandidateBaseConfig {
@@ -1177,16 +1233,67 @@ impl Agent {
     }
 }
 
+/// Roomler patch (#4947): an address of an IPv6 transition tunnel, Teredo (`2001::/32`) or 6to4
+/// (`2002::/16`). Either carries IPv6 inside IPv4 through a relay the operator does not run.
+/// A host candidate on one, and a server-reflexive candidate mapped to one, rank below every
+/// relay ([`transition_tunnel_priority`]), which is where Chrome on Windows puts them: it types
+/// a Teredo or 6to4 adapter unknown, network cost 50 (Ethernet 0, Wi-Fi 10: WebRTC
+/// `rtc_base/network.cc`), and Chrome's controlling ICE agent compares network cost before
+/// pair priority (`p2p/base/basic_ice_controller.cc`), so it takes any working Ethernet or
+/// Wi-Fi pair over the tunnel's, a relay's included. The viewer is Chrome and controls the
+/// session: ranked last, the tunnel's pairs come last in every such case, where the overlay's
+/// tier (type preference 90) put them above a relay. On Linux, Chrome types a Miredo `teredo`
+/// TUN Ethernet, as `SIOCETHTOOL` succeeds on a tun device (`network_interfaces_linux.cc:103-110`),
+/// and ranks it as an ordinary host: exact parity there needs libwebrtc's network cost and
+/// network preference, #4969. Not dropped: Chrome offers them, RFC 8421 orders a candidate on
+/// an interface known to be unreliable at the end of the checklist rather than leaving it out
+/// (§3, §5), and where only the tunnel works a session still connects, once the checks above
+/// it have failed.
+pub(crate) fn is_ipv6_transition_tunnel(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(_) => false,
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            (s[0] == 0x2001 && s[1] == 0) || s[0] == 0x2002
+        }
+    }
+}
+
 #[cfg(test)]
 mod overlay_priority_tests {
     use std::net::IpAddr;
 
     use super::*;
 
-    /// One test fn on purpose: the escape-hatch assertion mutates process env,
-    /// and cargo runs #[test] fns in parallel threads.
+    /// The escape hatch is process env, and cargo runs #[test] fns in parallel
+    /// threads: each cell here holds this lock while it sets or reads it.
+    static HATCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    const HATCH_VAR: &str = "ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE";
+
+    fn hatch() -> std::sync::MutexGuard<'static, ()> {
+        HATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    /// Teredo (`2001::/32`) and 6to4 (`2002::/16`).
+    const TUNNELS: [&str; 2] = ["2001:0:4136:e378:8000:63bf:3fff:fdd2", "2002:c000:20a::1"];
+
+    /// Native: 2001:db8::/32 (documentation), 2001:1::/32 beside Teredo's, and
+    /// 2003::/16 beside 6to4's.
+    const NATIVE: [&str; 3] = ["2001:db8::7", "2001:1::1", "2003::1"];
+
+    /// The lowest priority a relay candidate off the mesh gets: type preference
+    /// 0, local preference 32767 (TCP or TLS under the carrier rank). Every other
+    /// relay ranks above it.
+    const RELAY_FLOOR: u32 = (1 << 8) * RANK_TCP_RELAY_LOCAL_PREFERENCE;
+
     #[test]
     fn overlay_host_candidates_sink_below_srflx_but_stay_above_relay() {
+        let _hatch = hatch();
         let overlay_v4: IpAddr = "100.64.0.29".parse().unwrap();
         let overlay_v4_hi: IpAddr = "100.127.255.254".parse().unwrap();
         let overlay_v6: IpAddr = "fd72:6f6f:6d6c::6440:1d".parse().unwrap();
@@ -1195,7 +1302,7 @@ mod overlay_priority_tests {
         let above_cgnat: IpAddr = "100.128.0.1".parse().unwrap();
         let other_ula: IpAddr = "fd00:dead:beef::1".parse().unwrap();
 
-        std::env::remove_var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE");
+        std::env::remove_var(HATCH_VAR);
 
         let p = overlay_host_priority_override(&overlay_v4, COMPONENT_RTP);
         assert_ne!(p, 0, "overlay v4 host must get an override");
@@ -1210,15 +1317,344 @@ mod overlay_priority_tests {
         assert!(p > relay_ceiling, "override {p} must rank above relay ceiling {relay_ceiling}");
 
         // Non-overlay interfaces keep the upstream computed priority (0 = no
-        // override).
+        // override), and so does a native IPv6 address beside the transition
+        // tunnels' prefixes.
         for ip in [&lan_v4, &below_cgnat, &above_cgnat, &other_ula] {
             assert_eq!(overlay_host_priority_override(ip, COMPONENT_RTP), 0, "{ip} must not be overridden");
         }
+        for native in NATIVE.map(ip) {
+            assert_eq!(overlay_host_priority_override(&native, COMPONENT_RTP), 0, "{native} keeps the RFC 8445 value");
+        }
+    }
 
-        // Escape hatch restores upstream behaviour everywhere.
-        std::env::set_var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE", "0");
-        assert_eq!(overlay_host_priority_override(&overlay_v4, COMPONENT_RTP), 0);
-        std::env::remove_var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE");
+    /// #4947: a host on an IPv6 transition tunnel ranks below every relay, as
+    /// Chrome's network cost puts it on Windows (`is_ipv6_transition_tunnel`), and above
+    /// the carrier rank's mesh candidates only, which keep the rank's own
+    /// priority: the agent and roomlerd know a mesh candidate by that priority
+    /// alone (`rides_the_mesh`, `CarrierRank::local_on_mesh`).
+    #[test]
+    fn transition_tunnel_host_candidates_sink_below_every_relay() {
+        let _hatch = hatch();
+        std::env::remove_var(HATCH_VAR);
+        let mut failed: Vec<String> = Vec::new();
+        for tunnel in TUNNELS.map(ip) {
+            let p = overlay_host_priority_override(&tunnel, COMPONENT_RTP);
+            if p == 0 {
+                failed.push(format!("{tunnel}: a host gets an override, not the RFC 8445 value"));
+            }
+            if p >= RELAY_FLOOR {
+                failed.push(format!("{tunnel}: {p} ranks below every relay ({RELAY_FLOOR})"));
+            }
+            if p <= ranked_last_priority(COMPONENT_RTP) {
+                failed.push(format!("{tunnel}: {p} ranks above the mesh's ranked-last candidates"));
+            }
+            if rides_the_mesh(&|_: IpAddr| false, p, COMPONENT_RTP, &tunnel.to_string(), "203.0.113.7") {
+                failed.push(format!("{tunnel}: a pair from {p} is never read as riding the mesh"));
+            }
+            if host_priority(Some(&CarrierRank::default()), &tunnel, COMPONENT_RTP) != p {
+                failed.push(format!("{tunnel}: the same with a carrier rank that names no mesh"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// #4947: a server-reflexive candidate whose mapped address is a transition
+    /// tunnel's ranks with the tunnel's host; any other keeps the RFC 8445 value.
+    #[test]
+    fn transition_tunnel_mapped_srflx_candidates_rank_with_the_tunnels_hosts() {
+        let _hatch = hatch();
+        std::env::remove_var(HATCH_VAR);
+        let mut failed: Vec<String> = Vec::new();
+        for tunnel in TUNNELS.map(ip) {
+            let p = srflx_priority(None, &tunnel, COMPONENT_RTP);
+            if p == 0 || p != overlay_host_priority_override(&tunnel, COMPONENT_RTP) {
+                failed.push(format!("{tunnel}: a srflx mapped to it ranks with its host ({p})"));
+            }
+            if srflx_priority(Some(&CarrierRank::default()), &tunnel, COMPONENT_RTP) != p {
+                failed.push(format!("{tunnel}: the same with a carrier rank that names no mesh"));
+            }
+        }
+        for other in NATIVE.into_iter().chain(["192.0.2.10", "100.64.0.29"]).map(ip) {
+            if srflx_priority(None, &other, COMPONENT_RTP) != 0 {
+                failed.push(format!("{other}: a srflx mapped to it keeps the RFC 8445 value"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// The escape hatch returns the RFC 8445 value to each: the overlay's host,
+    /// a transition tunnel's host, and a srflx mapped to a tunnel.
+    #[test]
+    fn the_hatch_turns_each_back() {
+        let _hatch = hatch();
+        std::env::set_var(HATCH_VAR, "0");
+        let overlay = overlay_host_priority_override(&ip("100.64.0.29"), COMPONENT_RTP);
+        let hosts = TUNNELS.map(|t| overlay_host_priority_override(&ip(t), COMPONENT_RTP));
+        let srflx = TUNNELS.map(|t| srflx_priority(None, &ip(t), COMPONENT_RTP));
+        std::env::remove_var(HATCH_VAR);
+        assert_eq!(overlay, 0, "the hatch: the overlay's host");
+        assert_eq!(hosts, [0, 0], "the hatch: a tunnel's host");
+        assert_eq!(srflx, [0, 0], "the hatch: a srflx mapped to a tunnel");
+    }
+}
+
+/// Roomler patch (#2781): what each TURN URL came to, read from a real gather.
+#[cfg(test)]
+mod relay_report_tests {
+    use std::time::Duration;
+
+    use stun::error_code::{ErrorCodeAttribute, CODE_FORBIDDEN};
+    use stun::message::{Message, MessageType, Setter, CLASS_ERROR_RESPONSE, METHOD_ALLOCATE};
+
+    use super::super::relay_report::{RelayReport, RelayTry};
+    use super::*;
+    use crate::mdns::MulticastDnsMode;
+
+    fn turn_url(url: String) -> Url {
+        let mut url = Url::parse_url(&url).unwrap();
+        url.username = "user".to_owned();
+        url.password = "pass".to_owned();
+        url
+    }
+
+    /// What the report holds once a gather of `urls` is over.
+    async fn gathered(urls: Vec<Url>) -> Vec<RelayTry> {
+        let report = Arc::new(RelayReport::default());
+        let agent = Agent::new(AgentConfig {
+            urls,
+            candidate_types: vec![CandidateType::Relay],
+            network_types: vec![NetworkType::Udp4],
+            multicast_dns_mode: MulticastDnsMode::Disabled,
+            server_socket_bind: ServerSocketBind::Loopback,
+            relay_report: Some(Arc::clone(&report)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        agent.on_candidate(Box::new(move |c| {
+            let _ = tx.send(c.is_some());
+            Box::pin(async {})
+        }));
+        agent.gather_candidates().unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(20), async {
+            while rx.recv().await == Some(true) {}
+        })
+        .await;
+        let tries = report.tries();
+        // A closed agent's sockets are freed; a dropped one's are not.
+        agent.close().await.unwrap();
+        ended.expect("the gather ends");
+        tries
+    }
+
+    /// A relay that stands is reported as one: read as shut, it would end a
+    /// session that is about to connect. Beside it a URL of a kind this gather
+    /// has no road for.
+    #[tokio::test]
+    async fn an_allocation_that_stands_is_reported_as_one() {
+        let conn = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let at = conn.local_addr().unwrap();
+        let server = turn::server::Server::new(turn::server::config::ServerConfig {
+            conn_configs: vec![turn::server::config::ConnConfig {
+                conn,
+                relay_addr_generator: Box::new(
+                    turn::relay::relay_static::RelayAddressGeneratorStatic {
+                        relay_address: at.ip(),
+                        address: at.ip().to_string(),
+                        net: Arc::new(Net::new(None)),
+                    },
+                ),
+            }],
+            realm: "webrtc.rs".to_owned(),
+            auth_handler: Arc::new(super::super::agent_vnet_test::TestAuthHandler::new()),
+            channel_bind_timeout: Duration::from_secs(0),
+            alloc_close_notify: None,
+        })
+        .await
+        .unwrap();
+        let tries = gathered(vec![
+            turn_url(format!("turn:{at}?transport=udp")),
+            turn_url(format!("turn:{at}?transport=tcp")),
+        ])
+        .await;
+        server.close().await.unwrap();
+        let entry = |proto, step| RelayTry { proto, step };
+        assert_eq!(
+            tries,
+            [
+                entry(ProtoType::Udp, RelayStep::Allocated),
+                entry(ProtoType::Tcp, RelayStep::Unsupported),
+            ]
+        );
+    }
+
+    /// Set in the child of the cell below: the URL it gathers.
+    const INSPECTED: &str = "ROOMLER_TEST_INSPECTED_RELAY";
+
+    /// A middlebox that opens TLS up answers for the relay with a certificate
+    /// of its own CA, and closes the stream on the first STUN bytes. The gather
+    /// reports the relay as closed, and one line of its log names that CA and
+    /// the moment of the close.
+    ///
+    /// The gather trusts the machine's roots, read once a process, so it runs
+    /// in a child of this test whose `SSL_CERT_FILE` is the cell's own CA.
+    #[test]
+    fn an_inspected_relay_is_reported_closed_and_its_issuer_logged() {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio_rustls::rustls::ServerConfig;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        if let Ok(url) = std::env::var(INSPECTED) {
+            env_logger::init();
+            let tries = runtime.block_on(gathered(vec![turn_url(url)]));
+            println!("the child read {tries:?}");
+            return;
+        }
+
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca.distinguished_name
+            .push(DnType::CommonName, "Example Inspection CA");
+        let ca = ca.self_signed(&ca_key).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["127.0.0.1".to_owned()])
+            .unwrap()
+            .signed_by(&key, &ca, &ca_key)
+            .unwrap();
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .unwrap();
+        let roots = std::env::temp_dir().join(format!("inspected-ca-{}.pem", std::process::id()));
+        std::fs::write(&roots, ca.pem()).unwrap();
+
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let at = listener.local_addr().unwrap();
+        runtime.spawn(async move {
+            let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut stream = tls.accept(tcp).await.unwrap();
+            let mut first = [0u8; 20];
+            stream.read_exact(&mut first).await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+        let module = module_path!();
+        let cell = format!(
+            "{}::an_inspected_relay_is_reported_closed_and_its_issuer_logged",
+            module.split_once("::").map_or(module, |(_, rest)| rest)
+        );
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([cell.as_str(), "--exact", "--nocapture"])
+            .env(INSPECTED, format!("turns:{at}?transport=tcp"))
+            .env("SSL_CERT_FILE", &roots)
+            .env_remove("SSL_CERT_DIR")
+            .env("RUST_LOG", "warn")
+            .output()
+            .unwrap();
+        std::fs::remove_file(&roots).unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert!(child.status.success(), "{said}");
+        assert!(said.contains("[RelayTry { proto: Tcp, step: Closed }]"), "{said}");
+        let named: Vec<_> = said
+            .lines()
+            .filter(|line| line.contains("CN=Example Inspection CA"))
+            .collect();
+        assert_eq!(named.len(), 1, "{said}");
+        assert!(named[0].contains("ms after the TLS handshake"), "{said}");
+    }
+
+    /// Three relays: one behind a network that drops what is sent to it, one
+    /// that answers and refuses, and one over TLS whose port nobody listens on.
+    /// The report has each by name, while the gather runs and after it.
+    #[tokio::test]
+    async fn each_turn_url_of_a_gather_is_reported_by_what_it_came_to() {
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let refusing = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let urls = vec![
+            turn_url(format!("turn:{}?transport=udp", silent.local_addr().unwrap())),
+            turn_url(format!("turn:{}?transport=udp", refusing.local_addr().unwrap())),
+            turn_url(format!("turns:127.0.0.1:{closed_port}?transport=tcp")),
+        ];
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((n, from)) = refusing.recv_from(&mut buf).await {
+                let mut request = Message::new();
+                request.raw = buf[..n].to_vec();
+                if request.decode().is_err() {
+                    continue;
+                }
+                let mut answer = Message::new();
+                // The setters are not `Send`: built and dropped before the send.
+                let built = {
+                    let setters: Vec<Box<dyn Setter>> = vec![
+                        Box::new(request),
+                        Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_ERROR_RESPONSE)),
+                        Box::new(ErrorCodeAttribute {
+                            code: CODE_FORBIDDEN,
+                            reason: b"Forbidden".to_vec(),
+                        }),
+                    ];
+                    answer.build(&setters).is_ok()
+                };
+                if built {
+                    let _ = refusing.send_to(&answer.raw, from).await;
+                }
+            }
+        });
+
+        let report = Arc::new(RelayReport::default());
+        let agent = Agent::new(AgentConfig {
+            urls,
+            candidate_types: vec![CandidateType::Relay],
+            network_types: vec![NetworkType::Udp4],
+            multicast_dns_mode: MulticastDnsMode::Disabled,
+            server_socket_bind: ServerSocketBind::Loopback,
+            relay_report: Some(Arc::clone(&report)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(report.tries().is_empty(), "nothing is asked before the gather");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        agent.on_candidate(Box::new(move |c| {
+            let _ = tx.send(c.is_some());
+            Box::pin(async {})
+        }));
+        agent.gather_candidates().unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let early = report.tries();
+        let ended = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await;
+        // A closed agent's sockets are freed; a dropped one's are not.
+        agent.close().await.unwrap();
+        server.abort();
+
+        assert_eq!(ended.expect("the gather ends"), Some(false), "no candidate");
+        let entry = |proto, step| RelayTry { proto, step };
+        assert_eq!(early[0], entry(ProtoType::Udp, RelayStep::Asking));
+        assert_eq!(
+            report.tries(),
+            [
+                entry(ProtoType::Udp, RelayStep::NoAnswer),
+                entry(ProtoType::Udp, RelayStep::Refused),
+                entry(ProtoType::Tcp, RelayStep::Unreachable),
+            ]
+        );
     }
 }
 

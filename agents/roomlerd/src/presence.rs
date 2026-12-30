@@ -160,6 +160,32 @@ impl Tracker {
     }
 }
 
+/// #3701 — one reading for [`Tracker::observe`]: the idle clock, and the
+/// ticks of the machine's inputs, read in THAT order. The input arbiter notes
+/// an input before it injects it, so the note of every input the clock shows
+/// is there by the time the notes are read. The other way round, the
+/// controller's input that landed between the two reads was a person's.
+pub fn clock_then_notes<const N: usize>(
+    clock: impl FnOnce() -> Option<u32>,
+    notes: impl FnOnce(u32) -> [Option<u32>; N],
+) -> Option<(u32, [Option<u32>; N])> {
+    let input = clock()?;
+    Some((input, notes(input)))
+}
+
+/// The ticks of the controller's latest injection and keep busy's latest move.
+#[cfg(any(
+    target_os = "windows",
+    all(target_os = "linux", feature = "enigo-input"),
+    all(target_os = "macos", feature = "enigo-input")
+))]
+fn machine_ticks() -> [Option<u32>; 2] {
+    [
+        crate::keep_busy::last_remote_input_tick(),
+        crate::keep_busy::last_own_move_tick(),
+    ]
+}
+
 #[cfg(any(
     target_os = "windows",
     all(target_os = "linux", feature = "enigo-input"),
@@ -206,7 +232,7 @@ pub fn steady(prev: Option<u32>, estimate: u32) -> u32 {
 
 /// FR-97 P3e-2 — Linux: the X11 session's idle clock, on a connection of its
 /// own. `None` until a display answers; tried again at most every
-/// [`x11_idle::RETRY`].
+/// [`x11_idle::RETRY`], and never at an Xwayland (#2029).
 #[cfg(all(target_os = "linux", feature = "enigo-input"))]
 mod x11_idle {
     use std::time::{Duration, Instant};
@@ -223,8 +249,7 @@ mod x11_idle {
         last: Option<u32>,
     }
 
-    pub static IDLE: std::sync::Mutex<(Option<Idle>, Option<Instant>)> =
-        std::sync::Mutex::new((None, None));
+    static IDLE: std::sync::Mutex<Option<Idle>> = std::sync::Mutex::new(None);
 
     impl Idle {
         fn open() -> Option<Self> {
@@ -253,15 +278,27 @@ mod x11_idle {
         }
     }
 
-    /// The tick of the last input, or `None` when no display answers. A
-    /// connection that fails a read is dropped and opened again later.
-    pub fn last_input_tick(now: u32) -> Option<u32> {
-        let mut slot = IDLE.lock().unwrap_or_else(|p| p.into_inner());
-        let (idle, tried) = &mut *slot;
-        if idle.is_none() && tried.is_none_or(|t| t.elapsed() >= RETRY) {
-            *tried = Some(Instant::now());
-            *idle = Idle::open();
+    /// Open the clock where there is none, `tried` at most every [`RETRY`].
+    /// Not at an Xwayland: one knows at most the input of its own windows (23.2
+    /// has no idle clock at all), and the connection could be what starts it
+    /// (#2029). That is asked of logind, which can hang: only the sampler's own
+    /// thread calls this.
+    pub fn follow(tried: &mut Option<Instant>) {
+        let is_open = IDLE.lock().unwrap_or_else(|p| p.into_inner()).is_some();
+        if is_open || tried.is_some_and(|t| t.elapsed() < RETRY) {
+            return;
         }
+        *tried = Some(Instant::now());
+        if !crate::xwayland::is_xwayland(crate::desktop_brief::kind_now) {
+            let opened = Idle::open();
+            *IDLE.lock().unwrap_or_else(|p| p.into_inner()) = opened;
+        }
+    }
+
+    /// The tick of the last input, or `None` when no display answers. A
+    /// connection that fails a read is dropped, and [`follow`] opens the next.
+    pub fn last_input_tick(now: u32) -> Option<u32> {
+        let mut idle = IDLE.lock().unwrap_or_else(|p| p.into_inner());
         let tick = idle.as_mut()?.read(now);
         if tick.is_none() {
             *idle = None;
@@ -314,12 +351,10 @@ mod mac_idle {
 #[cfg(all(target_os = "macos", feature = "enigo-input"))]
 fn sample() -> crate::lock_state::LockedOrSecure {
     let locked = crate::keep_busy::mac_screen_locked().unwrap_or(false);
-    let machine = [
-        crate::keep_busy::last_remote_input_tick(),
-        crate::keep_busy::last_own_move_tick(),
-    ];
     let mut t = TRACKER.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(input) = mac_idle::last_input_tick(os_tick()) {
+    if let Some((input, machine)) =
+        clock_then_notes(|| mac_idle::last_input_tick(os_tick()), |_| machine_ticks())
+    {
         t.observe(input, &machine);
     }
     t.observe_lock(locked, os_tick());
@@ -351,15 +386,29 @@ fn sample(caller: crate::lock_state::Caller) -> crate::lock_state::LockedOrSecur
 /// Windows: the idle clock, and a lock already read, into the tracker.
 #[cfg(target_os = "windows")]
 fn note(read: crate::lock_state::LockedOrSecure) {
-    let machine = [
-        crate::keep_busy::last_remote_input_tick(),
-        crate::keep_busy::last_own_move_tick(),
-    ];
     let mut t = TRACKER.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(input) = last_input_tick() {
+    follow_clock(&mut t);
+    t.observe_lock(lock_seen(read), os_tick());
+}
+
+/// Windows: the idle clock as it stands now, into the tracker.
+#[cfg(target_os = "windows")]
+fn follow_clock(t: &mut Tracker) {
+    if let Some((input, machine)) = clock_then_notes(last_input_tick, |_| machine_ticks()) {
         t.observe(input, &machine);
     }
-    t.observe_lock(lock_seen(read), os_tick());
+}
+
+/// #3316 — Windows: how long ago a person last touched the machine, read now.
+/// The idle clock alone, with no lock read, so it answers at once: the input
+/// arbiter asks on its own thread. The controllers' input and keep busy's
+/// moves are not a person's ([`Tracker`]). `None` where no person's input is
+/// known, which is never an empty chair.
+#[cfg(target_os = "windows")]
+pub fn person_idle() -> Option<Duration> {
+    let mut t = TRACKER.lock().unwrap_or_else(|p| p.into_inner());
+    follow_clock(&mut t);
+    t.person_ms_ago(os_tick()).map(Duration::from_millis)
 }
 
 /// FR-164 P2a — Windows: one reading from a lock read elsewhere, with no
@@ -408,22 +457,21 @@ pub fn note_linux_lock_hint(locked: bool) {
 #[cfg(all(target_os = "linux", feature = "enigo-input"))]
 fn sample() -> crate::lock_state::LockedOrSecure {
     let locked = LINUX_LOCKED.load(std::sync::atomic::Ordering::Relaxed);
-    let input = x11_idle::last_input_tick(os_tick());
-    if let Some(input) = input {
+    let read = clock_then_notes(|| x11_idle::last_input_tick(os_tick()), |_| machine_ticks());
+    if let Some((input, [remote, own])) = read {
         // An input inside display match's own mode switch was the switch's:
         // the X server clamping the pointer into a smaller mode moves the idle
         // clock as a person would (FR-97 §8, 0.4.148's release check).
         let switched =
             crate::display_match::own_switch_explains(input, MACHINE_SLACK_MS).then_some(input);
-        let machine = [
-            crate::keep_busy::last_remote_input_tick(),
-            crate::keep_busy::last_own_move_tick(),
-            switched,
-        ];
         TRACKER
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .observe(input, &machine);
+            .observe(input, &[remote, own, switched]);
+    } else {
+        // No clock, so nobody is known: never an empty chair ([`decide`]).
+        let mut t = TRACKER.lock().unwrap_or_else(|p| p.into_inner());
+        (t.last_input, t.last_person) = (None, None);
     }
     crate::lock_state::LockedOrSecure::hint(locked)
 }
@@ -493,7 +541,11 @@ pub fn start() {
             let spawned = std::thread::Builder::new()
                 .name("presence".into())
                 .spawn(|| {
+                    #[cfg(target_os = "linux")]
+                    let mut tried = None;
                     loop {
+                        #[cfg(target_os = "linux")]
+                        x11_idle::follow(&mut tried);
                         std::thread::sleep(SAMPLE_EVERY);
                         sample_as(crate::lock_state::Caller::Presence);
                     }
@@ -592,6 +644,28 @@ mod tests {
 
     const WINDOW: Duration = Duration::from_secs(300);
 
+    /// #3701 — the controller moves the pointer, after two quiet minutes, just
+    /// as a reading is made: the arbiter's note, then the input on the clock.
+    /// Read in the other order, that input was a person's, display match
+    /// handed the screen back, and the click behind the move missed.
+    #[test]
+    fn an_input_that_lands_during_a_reading_is_still_the_machines() {
+        let note = std::cell::Cell::new(None);
+        let mut t = Tracker::default();
+        t.observe(1_000, &[]);
+        let (input, machine) = clock_then_notes(
+            || {
+                note.set(Some(400_000));
+                Some(400_001)
+            },
+            |_| [note.get(), None],
+        )
+        .unwrap();
+        t.observe(input, &machine);
+        assert_eq!(t.person_ms_ago(401_000), Some(400_000));
+        assert!(clock_then_notes(|| None, |_| [None]).is_none());
+    }
+
     /// FR-97 P3e-2 — the X server says how long ago, so "now minus that"
     /// moves by each read's latency. Unheld, every reading would be a new
     /// input, a person's, and nobody would ever read as away.
@@ -632,6 +706,53 @@ mod tests {
         let b = os_tick();
         assert_ne!(a, 0);
         assert!(tick_delta(b, a) >= 15, "{a} → {b}");
+    }
+
+    /// #2029 — the X idle clock's sampler starts no X server where the desktop is
+    /// a Wayland one, whatever the daemon's environment still says. The person
+    /// was last seen a while ago, on the clock of an X server that is gone: with
+    /// no clock since, they are not known to be away.
+    #[cfg(all(target_os = "linux", feature = "enigo-input"))]
+    #[test]
+    fn the_sampler_starts_no_x_server_and_reads_nobody_as_away() {
+        let long_ago = 2 * crate::lock_on_end::UNATTENDED_AFTER.as_millis() as u32;
+        crate::xwayland::stand_in::sessions(
+            "presence::tests::the_sampler_starts_no_x_server_and_reads_nobody_as_away",
+            || {
+                assert!(samples());
+                let seen = os_tick().wrapping_sub(long_ago);
+                TRACKER.lock().unwrap().observe(seen, &[]);
+                // Two samples: the second waits for its turn.
+                let mut tried = None;
+                x11_idle::follow(&mut tried);
+                x11_idle::follow(&mut tried);
+                println!("presence: {:?}.", reading_of(sample()).presence);
+            },
+            |session| {
+                // With a `WAYLAND_DISPLAY` the sampler does not run at all.
+                let runs = session.env.iter().all(|(var, _)| *var != "WAYLAND_DISPLAY");
+                let connects = usize::from(!session.wayland());
+                runs.then_some((connects, "presence: Attended."))
+            },
+        );
+    }
+
+    /// #2029 — on a real X server the sampler's thread opens the clock and reads
+    /// it: a person's input is known, as the first reading always is.
+    #[cfg(all(target_os = "linux", feature = "enigo-input"))]
+    #[test]
+    fn the_sampler_reads_a_real_x_servers_clock() {
+        if std::env::var_os("ROOMLERD_TEST_X11").is_none() {
+            eprintln!("skipped: ROOMLERD_TEST_X11 is not set");
+            return;
+        }
+        assert!(samples());
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while read().is_none_or(|r| r.person_ms_ago.is_none()) {
+            assert!(std::time::Instant::now() < until, "no reading in 20 s");
+            std::thread::sleep(SAMPLE_EVERY);
+        }
+        println!("x11-real: the presence sampler read the X server's idle clock");
     }
 
     #[test]

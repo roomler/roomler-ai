@@ -180,13 +180,13 @@ the secret.
 # One key pair for this, with no passphrase (a workflow cannot type one).
 ssh-keygen -t ed25519 -N '' -C 'roomler-ai sourceforge publish' -f sf_publish
 # In SourceForge: Account Settings → SSH Settings. Replace the old line with sf_publish.pub, Save.
-gh secret set SOURCEFORGE_SSH_KEY -R gjovanov/roomler-ai < sf_publish
+gh secret set SOURCEFORGE_SSH_KEY -R roomler/roomler-ai < sf_publish
 rm sf_publish sf_publish.pub
 
 # In SourceForge: Account Settings → Preferences → "Releases API Key" → Re-generate.
 # The old key stops working at that moment, so set the secret straight away
 # (it prompts, and nothing lands in the shell history):
-gh secret set SOURCEFORGE_API_KEY -R gjovanov/roomler-ai
+gh secret set SOURCEFORGE_API_KEY -R roomler/roomler-ai
 
 # Prove both without changing anything, then for real (the newest release is idempotent):
 gh workflow run sourceforge-publish.yml -f tag=setup-v<V> -f dry_run=true

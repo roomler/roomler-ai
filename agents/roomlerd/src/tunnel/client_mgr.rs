@@ -2895,6 +2895,7 @@ mod tests {
     use super::*;
     use roomler_ai_remote_control::signaling::CloseReason;
     use serde_json::json;
+    use tunnel_core::transport::webrtc_dc::TunnelPeer;
 
     fn oid(byte: u8) -> ObjectId {
         ObjectId::from_bytes([byte; 12])
@@ -4290,6 +4291,344 @@ mod tests {
                 Ok(None) | Err(_) => return None,
             }
         }
+    }
+
+    type ExitPeers = Vec<(ObjectId, Arc<TunnelPeer>)>;
+
+    /// #5450 — what an [`EchoExit`] saw and did, each step with its time.
+    #[derive(Clone)]
+    struct Steps {
+        began: std::time::Instant,
+        said: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Steps {
+        fn new() -> Self {
+            Self {
+                began: std::time::Instant::now(),
+                said: Arc::default(),
+            }
+        }
+
+        fn say(&self, step: String) {
+            let at = self.began.elapsed().as_millis();
+            self.said.lock().unwrap().push(format!("{at} ms: {step}"));
+        }
+    }
+
+    /// The states of one end of a session: its connection, and each channel of
+    /// its pool.
+    fn states(peer: &TunnelPeer) -> String {
+        let pc = peer.peer_connection();
+        let sctp = pc.sctp();
+        let pool: Vec<String> = (0..peer.pool_size())
+            .map(|i| peer.dc(i).unwrap().ready_state().to_string())
+            .collect();
+        format!(
+            "connection {}, ice {}, dtls {}, sctp {}, channels {}",
+            pc.connection_state(),
+            pc.ice_connection_state(),
+            sctp.transport().state(),
+            sctp.state(),
+            pool.join(" ")
+        )
+    }
+
+    /// #5211 — the server and the exit of a hub's webrtc-dc-v1 sessions, in one
+    /// task: it answers each open with a loopback peer that echoes every frame,
+    /// relays the handshake, accepts each forward on channel 0 once its own
+    /// pool is open, and closes the peer when it is told of a session's end, as
+    /// the exit does. It says nothing about an end of its own accord.
+    struct EchoExit {
+        /// Opens seen, which is sessions begun.
+        opens: Arc<AtomicU64>,
+        /// The sessions held, oldest first.
+        peers: Arc<Mutex<ExitPeers>>,
+        /// What it saw and did, for [`EchoExit::told`].
+        steps: Steps,
+        _task: tokio::task::JoinHandle<()>,
+    }
+
+    impl EchoExit {
+        fn serve(hub: &TunnelClientHub, socket: Socket) -> Self {
+            let opens = Arc::new(AtomicU64::new(0));
+            let peers = Arc::new(Mutex::new(ExitPeers::new()));
+            let steps = Steps::new();
+            let (hub, opens2, peers2) = (hub.clone(), opens.clone(), peers.clone());
+            let said = steps.clone();
+            let task = tokio::spawn(async move {
+                // The whole of it: its guard is what keeps the socket up.
+                let mut socket = socket;
+                let held = |sid: ObjectId| {
+                    let peers = peers2.lock().unwrap();
+                    peers.iter().find(|p| p.0 == sid).map(|p| p.1.clone())
+                };
+                // Whether each session's pool is open at this end.
+                let mut pools: HashMap<ObjectId, watch::Receiver<bool>> = HashMap::new();
+                // The client's candidates that overtook its offer.
+                let mut early: Vec<(ObjectId, serde_json::Value)> = vec![];
+                while let Some(msg) = socket.rx.recv().await {
+                    match msg {
+                        ClientMsg::TunnelOpen { open_nonce, .. } => {
+                            let n = opens2.fetch_add(1, Ordering::SeqCst) + 1;
+                            let session_id = ObjectId::new();
+                            said.say(format!("open {n}: session {session_id}"));
+                            hub.intercept(ServerMsg::TunnelOpened {
+                                session_id,
+                                transport: TRANSPORT_WEBRTC_DC_V1.into(),
+                                dc_pool_size: 8,
+                                sctp_rwnd_bytes: 8 * 1024 * 1024,
+                                ice_servers: vec![],
+                                quic_auth_token: None,
+                                open_nonce,
+                            });
+                        }
+                        ClientMsg::TunnelSdpOffer { session_id, sdp } => {
+                            said.say(format!("{session_id}: its offer"));
+                            let peer = TunnelPeer::new_with(vec![], Gather::LoopbackOnly)
+                                .await
+                                .unwrap();
+                            let says = said.clone();
+                            peer.peer_connection()
+                                .on_peer_connection_state_change(Box::new(move |state| {
+                                    says.say(format!("{session_id}: the exit's peer {state}"));
+                                    Box::pin(async {})
+                                }));
+                            for idx in 0..peer.pool_size() {
+                                let dc = peer.dc(idx).unwrap();
+                                let back = Arc::downgrade(&dc);
+                                let says = said.clone();
+                                dc.on_message(Box::new(move |m| {
+                                    let back = back.upgrade();
+                                    let says = says.clone();
+                                    Box::pin(async move {
+                                        if let Some(dc) = back {
+                                            let sent = dc.send(&m.data).await;
+                                            says.say(format!(
+                                                "{session_id}: {} B on channel {idx}, sent back: {sent:?}",
+                                                m.data.len()
+                                            ));
+                                        }
+                                    })
+                                }));
+                            }
+                            let (found, mut candidates) = mpsc::unbounded_channel();
+                            peer.on_local_ice_candidate(move |c| {
+                                if let Some(init) = c.and_then(|c| c.to_json().ok()) {
+                                    let _ = found.send(serde_json::to_value(init).unwrap());
+                                }
+                                Box::pin(async {})
+                            });
+                            let answer = peer.accept_offer(&sdp).await.unwrap();
+                            for (_, c) in early.extract_if(.., |c| c.0 == session_id) {
+                                let init = serde_json::from_value(c).unwrap();
+                                let _ = peer.add_remote_ice_candidate(init).await;
+                            }
+                            let peer = Arc::new(peer);
+                            peers2.lock().unwrap().push((session_id, Arc::clone(&peer)));
+                            let says = said.clone();
+                            let (opened, pool) = watch::channel(false);
+                            pools.insert(session_id, pool);
+                            tokio::spawn(async move {
+                                let open = tokio::time::timeout(
+                                    Duration::from_secs(30),
+                                    peer.wait_pool_open(),
+                                )
+                                .await;
+                                says.say(format!("{session_id}: the exit's pool open: {open:?}"));
+                                opened.send_replace(matches!(open, Ok(Ok(()))));
+                            });
+                            hub.intercept(ServerMsg::TunnelSdpAnswer {
+                                session_id,
+                                sdp: answer.sdp,
+                            });
+                            // After the answer: before it, the client has no
+                            // description to add them to.
+                            let hub = hub.clone();
+                            tokio::spawn(async move {
+                                while let Some(candidate) = candidates.recv().await {
+                                    hub.intercept(ServerMsg::TunnelIce {
+                                        session_id,
+                                        candidate,
+                                    });
+                                }
+                            });
+                        }
+                        ClientMsg::TunnelIce {
+                            session_id,
+                            candidate,
+                        } => {
+                            let Some(peer) = held(session_id) else {
+                                early.push((session_id, candidate));
+                                continue;
+                            };
+                            let init = serde_json::from_value(candidate).unwrap();
+                            let _ = peer.add_remote_ice_candidate(init).await;
+                        }
+                        ClientMsg::TcpForwardRequest {
+                            session_id,
+                            flow_id,
+                            ..
+                        } => {
+                            said.say(format!("{session_id}: forward {flow_id} asked for"));
+                            // #5450 — not before this end's pool is open, as
+                            // the daemon's exit waits (`wait_pool_ready`). The
+                            // client's pool can open first, and a frame that
+                            // reaches a channel this end has not opened yet
+                            // takes the channel with it: it never opens, and
+                            // neither end ends the session for it.
+                            let mut pool = pools[&session_id].clone();
+                            let (hub, says) = (hub.clone(), said.clone());
+                            tokio::spawn(async move {
+                                if pool.wait_for(|open| *open).await.is_ok() {
+                                    says.say(format!("{session_id}: forward {flow_id} accepted"));
+                                    hub.intercept(ServerMsg::TcpForwardAccept {
+                                        session_id,
+                                        flow_id,
+                                        dc_index: 0,
+                                    });
+                                }
+                            });
+                        }
+                        ClientMsg::TunnelTerminate { session_id, .. } => {
+                            said.say(format!("{session_id}: told of its end"));
+                            let peer = held(session_id);
+                            peers2.lock().unwrap().retain(|p| p.0 != session_id);
+                            if let Some(peer) = peer {
+                                peer.close().await;
+                                said.say(format!("{session_id}: the exit's peer is closed"));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            Self {
+                opens,
+                peers,
+                steps,
+                _task: task,
+            }
+        }
+
+        /// #5450 — where flow `id` and its sessions stand, for a cell that
+        /// fails: the opens, the flow's state, the exit's end of each session it
+        /// holds, and every step with its time. The client's end is in the
+        /// flow's state: it reads its transport, and `listening`, only once the
+        /// client's whole pool was open, and no longer once that end is heard.
+        fn told(&self, hub: &TunnelClientHub, id: &str) -> String {
+            let flow = hub.flows_snapshot().into_iter().find(|f| f.id == id);
+            let mut told = format!(
+                "opens: {}\nflow: {:?}, {:?}\n",
+                self.opens(),
+                flow.map(|f| f.transport),
+                hub.flow_report(id),
+            );
+            for (session_id, peer) in self.peers.lock().unwrap().iter() {
+                told += &format!("the exit's end of {session_id}: {}\n", states(peer));
+            }
+            let now = self.steps.began.elapsed().as_millis();
+            told + &self.steps.said.lock().unwrap().join("\n") + &format!("\n{now} ms: now")
+        }
+
+        fn opens(&self) -> u64 {
+            self.opens.load(Ordering::SeqCst)
+        }
+
+        fn sessions(&self) -> Vec<ObjectId> {
+            self.peers.lock().unwrap().iter().map(|p| p.0).collect()
+        }
+    }
+
+    /// A connection to a flow's `port`, which its supervisor binds a moment
+    /// after `create_forward` has returned.
+    async fn an_app(port: &str) -> tokio::net::TcpStream {
+        for _ in 0..500 {
+            if let Ok(app) = tokio::net::TcpStream::connect(port).await {
+                return app;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("nothing listens on {port}");
+    }
+
+    /// One echo over `app`, or why there was none within `wait`.
+    async fn echoed(app: &mut tokio::net::TcpStream, wait: Duration) -> Result<(), String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let echo = async {
+            app.write_all(b"ping").await.map_err(|e| e.to_string())?;
+            let mut buf = [0u8; 4];
+            app.read_exact(&mut buf).await.map_err(|e| e.to_string())?;
+            assert_eq!(&buf, b"ping");
+            Ok(())
+        };
+        tokio::time::timeout(wait, echo)
+            .await
+            .unwrap_or_else(|_| Err(format!("no echo within {wait:?}")))
+    }
+
+    /// #5211 — the data path of a forward ends and nothing on the control plane
+    /// says so: the connection it carried ends, the flow no longer reads up,
+    /// the daemon opens ONE new session by itself, and a new connection to the
+    /// same port echoes again. The old session is told of its end, so its peer
+    /// is closed at the exit too. A killed flow opens nothing more, although
+    /// its peer's channels close in the same way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_forward_whose_data_path_ended_dials_again_once_and_a_killed_one_never() {
+        use tokio::io::AsyncReadExt;
+        let hub = TunnelClientHub::new_with("t".into(), Gather::LoopbackOnly);
+        let exit = EchoExit::serve(&hub, a_socket(&hub));
+        let id = a_forward(&hub).await;
+        let port = hub.flows_snapshot()[0].local_addr.clone();
+        let mut app = an_app(&port).await;
+        if let Err(why) = echoed(&mut app, Duration::from_secs(40)).await {
+            panic!("the first session echoes: {why}\n{}", exit.told(&hub, &id));
+        }
+        let first = exit.sessions();
+        assert_eq!((exit.opens(), first.len()), (1, 1));
+
+        // The exit's DTLS ends: the client's association goes with it, and no
+        // terminate and no reap is ever sent.
+        let old = exit.peers.lock().unwrap()[0].1.clone();
+        old.peer_connection()
+            .sctp()
+            .transport()
+            .stop()
+            .await
+            .expect("stop the exit's DTLS");
+
+        let mut b = [0u8; 1];
+        let end = tokio::time::timeout(Duration::from_secs(5), app.read(&mut b))
+            .await
+            .expect("the connection it carried ends within 5 s");
+        assert!(end.is_err(), "cut, not ended: {end:?}");
+        assert_ne!(
+            hub.flows_snapshot()[0].transport,
+            TRANSPORT_WEBRTC_DC_V1,
+            "the flow does not read up in the gap"
+        );
+
+        let mut app = tokio::net::TcpStream::connect(&port).await.unwrap();
+        if let Err(why) = echoed(&mut app, Duration::from_secs(40)).await {
+            panic!(
+                "a new connection echoes again without help: {why}\n{}",
+                exit.told(&hub, &id)
+            );
+        }
+        assert_eq!(exit.opens(), 2, "one session after the first, not more");
+        let second = exit.sessions();
+        assert_eq!(second.len(), 1, "the exit was told of the old one's end");
+        assert_ne!(first, second);
+
+        assert!(hub.kill_flow(&id));
+        let end = tokio::time::timeout(Duration::from_secs(5), app.read(&mut b))
+            .await
+            .expect("the kill ends the connection");
+        assert!(end.is_err(), "cut, not ended: {end:?}");
+        // Twice the backoff a third session would have waited.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(exit.opens(), 2, "a killed flow opens nothing more");
+        assert!(exit.sessions().is_empty(), "and its session is ended");
     }
 
     /// Refuse the open `nonce` as the server does: an `Error` carrying `code`

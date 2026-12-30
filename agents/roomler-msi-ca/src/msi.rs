@@ -21,12 +21,13 @@ use windows_sys::Win32::System::ApplicationInstallationAndServicing::{
     MsiViewFetch,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_MULTI_SZ, REG_VALUE_TYPE,
-    RRF_RT_REG_MULTI_SZ, RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
-    RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_MULTI_SZ, RRF_RT_REG_MULTI_SZ,
+    RegCloseKey, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 
-use crate::{carry, pending_ops};
+use crate::boot_values::{self, Change, Key, Stored, session_manager};
+use crate::{carry, pending_ops, service, stop_first};
+use roomler_no_wait as no_wait;
 
 // The pure module's component states are msi.h's.
 const _: () = assert!(
@@ -352,6 +353,42 @@ fn restore(install: MSIHANDLE) -> u32 {
     ERROR_SUCCESS
 }
 
+/// #5113 — the verb [`carry::UNDO_PROPERTY`] holds for the rollback.
+fn capture_mode(install: MSIHANDLE) -> u32 {
+    let entries = match read_environment() {
+        Ok(entries) => entries.unwrap_or_default(),
+        Err(code) => {
+            log(
+                install,
+                &format!(
+                    "mode: reading the service's Environment failed (error {code}); a rollback turns SystemContext off"
+                ),
+            );
+            return ERROR_SUCCESS;
+        }
+    };
+    if !carry::system_context_on(&entries) {
+        log(
+            install,
+            "mode: SystemContext is off before this install; a rollback turns it off again",
+        );
+        return ERROR_SUCCESS;
+    }
+    match set_property(install, carry::UNDO_PROPERTY, carry::UNDO_ON) {
+        ERROR_SUCCESS => log(
+            install,
+            "mode: SystemContext is on before this install; a rollback turns it on again",
+        ),
+        rc => log(
+            install,
+            &format!(
+                "mode: SystemContext is on before this install, and handing that on failed (error {rc}); a rollback turns it off"
+            ),
+        ),
+    }
+    ERROR_SUCCESS
+}
+
 /// #3375 — immediate, before `InstallInitialize`, on an upgrade: the old
 /// service's `Environment` into [`carry::CARRY_PROPERTY`]. msiexec calls it
 /// with the install session's handle.
@@ -368,6 +405,70 @@ pub extern "system" fn CaptureServiceEnvironment(install: MSIHANDLE) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "system" fn RestoreServiceEnvironment(install: MSIHANDLE) -> u32 {
     guarded(install, "restore", "nothing carried", || restore(install))
+}
+
+/// #5113 — immediate, before `InstallInitialize`, on every run that turns
+/// SystemContext on: whether it is on already, as the verb the rollback runs
+/// ([`carry::UNDO_PROPERTY`]). msiexec calls it with the install session's
+/// handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn CaptureSystemContext(install: MSIHANDLE) -> u32 {
+    guarded(
+        install,
+        "mode",
+        "a rollback turns SystemContext off",
+        || capture_mode(install),
+    )
+}
+
+/// #5196 — run `act` on this machine, for this install: its files, and the process
+/// that asked for it.
+fn on_the_service(install: MSIHANDLE, files: Vec<String>, act: impl FnOnce(&service::Live)) {
+    let say = |line: &str| log(install, line);
+    let remember = |stopped: bool| {
+        let value = if stopped { "1" } else { "" };
+        match set_property(install, stop_first::STOPPED_PROPERTY, value) {
+            ERROR_SUCCESS => Ok(()),
+            rc => Err(format!(
+                "handing on that the service is stopped failed (error {rc})"
+            )),
+        }
+    };
+    let client = property(install, "CLIENTPROCESSID").parse().ok();
+    act(&service::Live::new(files, client, &say, &remember));
+}
+
+/// #5196 — immediate, right before `InstallValidate`, on every run that replaces
+/// files: the service is down before Windows Installer looks for files in use
+/// ([`stop_first::stop_first`]). msiexec calls it with the install session's handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn StopServiceFirst(install: MSIHANDLE) -> u32 {
+    guarded(install, "stop", "the service's own step stops it", || {
+        match installed_files(install) {
+            Ok((files, _)) => on_the_service(install, files, |m| stop_first::stop_first(m)),
+            Err(why) => log(
+                install,
+                &format!("stop: {why}. The service's own step stops it later, as before"),
+            ),
+        }
+        ERROR_SUCCESS
+    })
+}
+
+/// #5196 — immediate, as an install ends in an error or is cancelled, where
+/// [`StopServiceFirst`] stopped the service ([`stop_first::start_again`]). msiexec
+/// calls it with the install session's handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn StartServiceAgain(install: MSIHANDLE) -> u32 {
+    guarded(
+        install,
+        "back",
+        "the service may not run until the next boot",
+        || {
+            on_the_service(install, Vec::new(), |m| stop_first::start_again(m));
+            ERROR_SUCCESS
+        },
+    )
 }
 
 /// An MSI handle, closed when it goes.
@@ -476,226 +577,144 @@ fn list(install: MSIHANDLE) -> u32 {
         install,
         &format!("list: {} files stay installed", files.len()),
     );
+    list_older(install, &files);
     ERROR_SUCCESS
 }
 
-/// The Session Manager key, open to read and write its values.
-struct Key(HKEY);
-
-impl Drop for Key {
-    fn drop(&mut self) {
-        // SAFETY: a key this module opened and nobody else closes.
-        unsafe { RegCloseKey(self.0) };
-    }
-}
-
-/// A value as it is stored, with no repair of its nulls (`RegGetValueW` adds
-/// a missing one, so it is not used here).
-enum Stored {
-    Absent,
-    /// Not a `REG_MULTI_SZ`, or an odd number of bytes: never touched.
-    Foreign(String),
-    Units(Vec<u16>),
-}
-
-fn read_stored(key: &Key, name: &[u16]) -> Result<Stored, u32> {
-    // SAFETY: the sizing call (null buffer), then a buffer of the size it
-    // answered; a value that grew in between answers ERROR_MORE_DATA and is
-    // asked again.
-    unsafe {
-        for _ in 0..3 {
-            let (mut kind, mut bytes): (REG_VALUE_TYPE, u32) = (0, 0);
-            let rc = RegQueryValueExW(
-                key.0,
-                name.as_ptr(),
-                ptr::null(),
-                &mut kind,
-                ptr::null_mut(),
-                &mut bytes,
-            );
-            if rc == ERROR_FILE_NOT_FOUND {
-                return Ok(Stored::Absent);
-            }
-            if rc != ERROR_SUCCESS {
-                return Err(rc);
-            }
-            let mut buf = vec![0u8; bytes as usize];
-            let rc = RegQueryValueExW(
-                key.0,
-                name.as_ptr(),
-                ptr::null(),
-                &mut kind,
-                buf.as_mut_ptr(),
-                &mut bytes,
-            );
-            match rc {
-                ERROR_SUCCESS => {}
-                ERROR_MORE_DATA => continue,
-                ERROR_FILE_NOT_FOUND => return Ok(Stored::Absent),
-                other => return Err(other),
-            }
-            buf.truncate(bytes as usize);
-            if kind != REG_MULTI_SZ {
-                return Ok(Stored::Foreign(format!("it is of type {kind}")));
-            }
-            if !buf.len().is_multiple_of(2) {
-                return Ok(Stored::Foreign(format!(
-                    "it holds an odd {} bytes",
-                    buf.len()
-                )));
-            }
-            return Ok(Stored::Units(
-                buf.chunks_exact(2)
-                    .map(|b| u16::from_le_bytes([b[0], b[1]]))
-                    .collect(),
-            ));
-        }
-    }
-    Err(ERROR_MORE_DATA)
-}
-
-/// Write a value back, or delete it when no operation is left.
-fn write_stored(key: &Key, name: &[u16], units: &[u16]) -> u32 {
-    // SAFETY: `units` is a complete REG_MULTI_SZ, passed with its byte length.
-    unsafe {
-        if units.is_empty() {
-            RegDeleteValueW(key.0, name.as_ptr())
-        } else {
-            RegSetValueExW(
-                key.0,
-                name.as_ptr(),
-                0,
-                REG_MULTI_SZ,
-                units.as_ptr().cast(),
-                (units.len() * 2) as u32,
-            )
-        }
-    }
-}
-
-/// Take this install's files out of one value's pending deletes, and say so.
-fn spare_in(install: MSIHANDLE, key: &Key, value: &str, listed: &[String], elsewhere: &[String]) {
-    let name = wide(value);
-    // Another program may add an operation at any time: the value is written
-    // only over what was read, and otherwise read and planned again.
-    for _ in 0..3 {
-        let stored = match read_stored(key, &name) {
-            Ok(Stored::Units(units)) => units,
-            Ok(Stored::Absent) => {
-                log(install, &format!("spare: {value} is not set"));
-                return;
-            }
-            Ok(Stored::Foreign(why)) => {
-                log(install, &format!("spare: {value} is left as it is: {why}"));
-                return;
-            }
-            Err(rc) => {
-                log(
-                    install,
-                    &format!("spare: reading {value} failed (error {rc}); it is left as it is"),
-                );
-                return;
-            }
-        };
-        let plan = match pending_ops::plan(&stored, listed, elsewhere) {
-            Ok(plan) => plan,
-            Err(why) => {
-                log(install, &format!("spare: {value} is left as it is: {why}"));
-                return;
-            }
-        };
-        let Some(rewritten) = plan.rewritten else {
-            for kept in &plan.replaced {
-                log(
-                    install,
-                    &format!(
-                        "spare: kept the delete of {kept} in {value}: a later operation puts a file there"
-                    ),
-                );
-            }
+/// #5113 — the replacements of `files` that are pending already, so that an
+/// EARLIER install left: handed to [`DropOlderReplacements`], and to
+/// [`DropFinishedReplacements`] for a run over the installed product. Where there
+/// is none, neither property is set, and the MSI schedules neither action.
+///
+/// #5128 — and to [`SpareInstalledFilesOnRollback`] the files a rollback puts back
+/// ([`pending_ops::rollback_files`]); on a first install there is none.
+fn list_older(install: MSIHANDLE, files: &[String]) {
+    let key = match session_manager(KEY_QUERY_VALUE) {
+        Ok(key) => key,
+        Err(rc) => {
             log(
                 install,
                 &format!(
-                    "spare: {value} holds no delete of a file that stays ({} operations)",
-                    plan.left
+                    "list: opening the Session Manager key failed (error {rc}); a replacement an earlier install left stays, and a rollback spares nothing"
                 ),
             );
             return;
-        };
-        match read_stored(key, &name) {
-            Ok(Stored::Units(now)) if now == stored => {}
-            _ => continue,
         }
-        let rc = write_stored(key, &name, &rewritten);
+    };
+    needless_restart::remember(install, &key);
+    let [first, second] = pending_ops::VALUES.map(|value| match boot_values::read(&key, value) {
+        Ok(Stored::Units(units)) => units,
+        Ok(Stored::Absent | Stored::Foreign(_)) => Vec::new(),
+        Err(rc) => {
+            log(
+                install,
+                &format!(
+                    "list: reading {value} failed (error {rc}); a replacement an earlier install left there stays"
+                ),
+            );
+            Vec::new()
+        }
+    });
+    let values = [&first[..], &second[..]];
+    let older = values.map(|units| pending_ops::replacements_of(units, files));
+    let older = older.concat();
+    for (src, dst) in &older {
+        log(
+            install,
+            &format!("list: pending from before this install: {src} onto {dst}"),
+        );
+    }
+    for path in pending_ops::doomed(values, files) {
+        log(
+            install,
+            &format!(
+                "list: a delete of {path} was pending before this install; a rollback leaves it"
+            ),
+        );
+    }
+    let put_back = pending_ops::rollback_files(values, files, &older, |file| {
+        std::path::Path::new(file).is_file()
+    });
+    for (action, value) in [
+        (
+            pending_ops::OLDER_ACTION,
+            pending_ops::join_replacements(&older),
+        ),
+        (
+            pending_ops::FINISHED_ACTION,
+            pending_ops::join_replacements(&older),
+        ),
+        (
+            pending_ops::SPARE_ROLLBACK_ACTION,
+            pending_ops::join_list(&put_back),
+        ),
+    ] {
+        if value.is_empty() {
+            continue;
+        }
+        let rc = set_property(install, action, &value);
         if rc != ERROR_SUCCESS {
             log(
                 install,
-                &format!("spare: writing {value} failed (error {rc}); its deletes stay"),
-            );
-            return;
-        }
-        for kept in &plan.replaced {
-            log(
-                install,
-                &format!(
-                    "spare: kept the delete of {kept} in {value}: a later operation puts a file there"
-                ),
+                &format!("list: handing them to {action} failed (error {rc}); it will not run"),
             );
         }
-        for dropped in &plan.dropped {
-            log(
-                install,
-                &format!("spare: dropped the delete of {dropped} from {value}"),
-            );
-        }
-        if rewritten.is_empty() {
-            log(
-                install,
-                &format!("spare: {value} deleted: no operation was left"),
-            );
-        } else {
-            log(
-                install,
-                &format!(
-                    "spare: {value} keeps its other {} operations as they were",
-                    plan.left
-                ),
-            );
-        }
-        return;
     }
-    log(
-        install,
-        &format!("spare: {value} changed while it was read, three times; its deletes stay"),
-    );
 }
 
-fn spare(install: MSIHANDLE) -> u32 {
+/// Plan one value and write it back, and say so in lines that start with
+/// `action`. `nothing` is the line for a value that stays as it is.
+fn rewrite_in(
+    install: MSIHANDLE,
+    key: &Key,
+    value: &str,
+    action: &str,
+    nothing: &str,
+    plan: impl Fn(&[u16]) -> Result<Change, pending_ops::Malformed>,
+) {
+    let say = &mut |_, line: String| log(install, &format!("{action}: {line}"));
+    boot_values::rewrite(key, value, nothing, say, plan);
+}
+
+/// What [`pending_ops::plan`] or [`pending_ops::plan_rollback`] did with the
+/// deletes, a line each.
+fn deletes_said(plan: &pending_ops::Plan, value: &str) -> Vec<String> {
+    let kept = plan.replaced.iter().map(|kept| {
+        format!("kept the delete of {kept} in {value}: a later operation puts a file there")
+    });
+    let dropped = plan
+        .dropped
+        .iter()
+        .map(|dropped| format!("dropped the delete of {dropped} from {value}"));
+    let moved = plan.moved.iter().map(|moved| {
+        format!("put the delete of {moved} in {value} in front of the older replacement")
+    });
+    kept.chain(dropped).chain(moved).collect()
+}
+
+/// How a value's deletes are sorted out: [`pending_ops::plan`], or in a
+/// rollback [`pending_ops::plan_rollback`].
+type SortOut =
+    fn(&[u16], &[String], &[String]) -> Result<pending_ops::Plan, pending_ops::Malformed>;
+
+fn spare(install: MSIHANDLE, sort_out: SortOut) -> u32 {
     let listed = pending_ops::split_list(&property(install, "CustomActionData"));
     if listed.is_empty() {
         log(install, "spare: no file was listed; nothing to check");
         return ERROR_SUCCESS;
     }
-    let path = wide(pending_ops::SESSION_MANAGER);
-    let mut open: HKEY = ptr::null_mut();
-    // SAFETY: an open of an existing key, closed by its guard.
-    let rc = unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            path.as_ptr(),
-            0,
-            KEY_QUERY_VALUE | KEY_SET_VALUE,
-            &mut open,
-        )
+    let key = match session_manager(KEY_QUERY_VALUE | KEY_SET_VALUE) {
+        Ok(key) => key,
+        Err(rc) => {
+            log(
+                install,
+                &format!(
+                    "spare: opening the Session Manager key failed (error {rc}); nothing spared"
+                ),
+            );
+            return ERROR_SUCCESS;
+        }
     };
-    if rc != ERROR_SUCCESS {
-        log(
-            install,
-            &format!("spare: opening the Session Manager key failed (error {rc}); nothing spared"),
-        );
-        return ERROR_SUCCESS;
-    }
-    let key = Key(open);
     log(
         install,
         &format!(
@@ -705,12 +724,148 @@ fn spare(install: MSIHANDLE) -> u32 {
     );
     // Which of the two values the session manager runs first is not ours to
     // know, so a rename onto a file in either one keeps a delete in the other.
-    let renamed = pending_ops::VALUES.map(|value| match read_stored(&key, &wide(value)) {
+    let renamed = pending_ops::VALUES.map(|value| match boot_values::read(&key, value) {
         Ok(Stored::Units(units)) => pending_ops::renamed_onto(&units),
         _ => Vec::new(),
     });
     for (at, value) in pending_ops::VALUES.iter().enumerate() {
-        spare_in(install, &key, value, &listed, &renamed[1 - at]);
+        rewrite_in(
+            install,
+            &key,
+            value,
+            "spare",
+            "holds no delete of a file that stays",
+            |stored| {
+                let plan = sort_out(stored, &listed, &renamed[1 - at])?;
+                Ok(Change {
+                    said: deletes_said(&plan, value),
+                    left: plan.left,
+                    rewritten: plan.rewritten,
+                })
+            },
+        );
+    }
+    ERROR_SUCCESS
+}
+
+/// Whether two files are the same, byte for byte. An error where another
+/// program has one of them open past `until`, as for any that cannot be read.
+fn same_file(one: &str, two: &str, until: no_wait::Deadline) -> std::io::Result<bool> {
+    use std::io::{BufRead, BufReader};
+    let open = |path: &str| -> std::io::Result<(u64, BufReader<no_wait::Twice>)> {
+        let file = no_wait::open_to_read(std::path::Path::new(path), until)?;
+        Ok((
+            file.metadata()?.len(),
+            BufReader::with_capacity(1 << 20, file),
+        ))
+    };
+    let ((size, mut one), (other, mut two)) = (open(one)?, open(two)?);
+    if size != other {
+        return Ok(false);
+    }
+    loop {
+        let (a, b) = (one.fill_buf()?, two.fill_buf()?);
+        let n = a.len().min(b.len());
+        if n == 0 {
+            return Ok(a.len() == b.len());
+        }
+        if a[..n] != b[..n] {
+            return Ok(false);
+        }
+        one.consume(n);
+        two.consume(n);
+    }
+}
+
+/// What the copy of a pending replacement is now ([`pending_ops::CopyNow`]).
+/// One of the two that cannot be read is another file: the replacement stays.
+fn copy_now(
+    (src, dst): &pending_ops::Replacement,
+    until: no_wait::Deadline,
+) -> pending_ops::CopyNow {
+    let (src, dst) = (pending_ops::normalize(src), pending_ops::normalize(dst));
+    match same_file(&src, &dst, until) {
+        Ok(true) => pending_ops::CopyNow::Same,
+        _ if pending_ops::is_gone(&src) => pending_ops::CopyNow::Gone,
+        _ => pending_ops::CopyNow::Other,
+    }
+}
+
+/// #5133 — the replacements that have nothing left to do once a run over the
+/// installed product is through, out of both values.
+fn drop_finished(install: MSIHANDLE) -> u32 {
+    let older = pending_ops::split_replacements(&property(install, "CustomActionData"));
+    let until = no_wait::Deadline::for_a_start();
+    let finished = pending_ops::finished(&older, |pair| copy_now(pair, until));
+    for (src, dst) in older.iter().filter(|r| !finished.contains(r)) {
+        log(
+            install,
+            &format!("finished: {dst} is another file than {src}, which stays for the boot"),
+        );
+    }
+    drop_replacements(install, "finished", &finished)
+}
+
+/// #5113 — the replacements an earlier install left, out of both values.
+fn drop_older(install: MSIHANDLE) -> u32 {
+    let older = pending_ops::split_replacements(&property(install, "CustomActionData"));
+    drop_replacements(install, "older", &older)
+}
+
+fn drop_replacements(install: MSIHANDLE, action: &str, older: &[pending_ops::Replacement]) -> u32 {
+    if older.is_empty() {
+        log(
+            install,
+            &format!("{action}: no replacement was listed; nothing to do"),
+        );
+        return ERROR_SUCCESS;
+    }
+    let key = match session_manager(KEY_QUERY_VALUE | KEY_SET_VALUE) {
+        Ok(key) => key,
+        Err(rc) => {
+            log(
+                install,
+                &format!(
+                    "{action}: opening the Session Manager key failed (error {rc}); the older replacements stay"
+                ),
+            );
+            return ERROR_SUCCESS;
+        }
+    };
+    for (at, value) in pending_ops::VALUES.iter().enumerate() {
+        // Read here and not before the loop: the first round has changed it.
+        let other = match boot_values::read(&key, pending_ops::VALUES[1 - at]) {
+            Ok(Stored::Units(units)) => units,
+            _ => Vec::new(),
+        };
+        rewrite_in(
+            install,
+            &key,
+            value,
+            action,
+            "holds nothing an earlier install left for these files",
+            |stored| {
+                let found = pending_ops::drop_older(stored, &other, older)?;
+                let mut said: Vec<String> = found
+                    .renames
+                    .iter()
+                    .map(|((src, dst), discard)| {
+                        let copy = if *discard {
+                            "the next boot deletes that copy"
+                        } else {
+                            "the file it names stays where it is"
+                        };
+                        format!("dropped the rename of {src} onto {dst} from {value}; {copy}")
+                    })
+                    .collect();
+                said.extend(deletes_said(&found.plan, value));
+                Ok(Change {
+                    said,
+                    left: found.plan.left,
+                    rewritten: found.plan.rewritten,
+                })
+            },
+        );
     }
     ERROR_SUCCESS
 }
@@ -725,11 +880,116 @@ pub extern "system" fn ListInstalledFiles(install: MSIHANDLE) -> u32 {
 }
 
 /// #4196 — deferred, as LocalSystem, after `InstallFiles`, on every run but an
-/// uninstall: takes the boot-time deletes of the listed files out of the
+/// uninstall (#5494: in the per-user package with the rights of the person who started
+/// the run): takes the boot-time deletes of the listed files out of the
 /// session manager's pending operations ([`pending_ops::plan`]), whoever held
 /// the file when Windows Installer scheduled them. msiexec calls it with the
 /// install session's handle.
 #[unsafe(no_mangle)]
 pub extern "system" fn SpareInstalledFiles(install: MSIHANDLE) -> u32 {
-    guarded(install, "spare", "nothing spared", || spare(install))
+    guarded(install, "spare", "nothing spared", || {
+        spare(install, pending_ops::plan)
+    })
+}
+
+/// #5113 — rollback, as LocalSystem, right before Windows Installer undoes the
+/// old product's removal: puts this install's own deletes in front of an older
+/// replacement ([`pending_ops::plan_rollback`]). That undo takes the first delete
+/// of the path back, which would be the older replacement's.
+///
+/// #5128 — and takes them out where there is none. By then the new files' own
+/// removal is through, so the delete of one that was held in just that moment is
+/// there to be found, and the old file comes to its path right after. msiexec calls
+/// it with the install session's handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn SpareInstalledFilesOnRollback(install: MSIHANDLE) -> u32 {
+    guarded(install, "spare", "nothing spared", || {
+        spare(install, pending_ops::plan_rollback)
+    })
+}
+
+/// #5113 — commit, as LocalSystem, so only once the install has succeeded, on
+/// a first install or an upgrade: takes out the replacements that were pending
+/// for its files before it started ([`pending_ops::drop_older`]). Each would put
+/// an older file over a new one at the next boot. msiexec calls it with the
+/// install session's handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn DropOlderReplacements(install: MSIHANDLE) -> u32 {
+    guarded(install, "older", "the older replacements stay", || {
+        drop_older(install)
+    })
+}
+
+/// #5133 — commit, as LocalSystem, after a run over the installed product: takes
+/// out what waited for the boot where the file at the path is that copy already, as
+/// after the run that finishes a held update ([`pending_ops::finished`]). msiexec
+/// calls it with the install session's handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn DropFinishedReplacements(install: MSIHANDLE) -> u32 {
+    guarded(install, "finished", "what waits for the boot stays", || {
+        drop_finished(install)
+    })
+}
+
+mod needless_restart;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pending_ops::CopyNow;
+
+    /// The file at the path against the copy that waits, as `MoveFileEx` names
+    /// both: the same bytes, another file of that size, and no copy at all.
+    #[test]
+    fn a_copy_is_the_file_at_the_path_only_byte_for_byte() {
+        let dir = std::env::temp_dir().join(format!("roomler-copy-now-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let named = |name: &str| format!(r"*1\??\{}\{name}", dir.display());
+        let (exe, copy) = (dir.join("roomlerd.exe"), dir.join("TBM1.tmp"));
+        let pair = (named("TBM1.tmp"), named("roomlerd.exe"));
+        let copy_now = |pair: &_| super::copy_now(pair, no_wait::Deadline::for_a_start());
+        // Over more than one buffer of the comparison.
+        let mut bytes: Vec<u8> = (0..(3 << 20) + 7).map(|n: u32| (n % 251) as u8).collect();
+        std::fs::write(&exe, &bytes).unwrap();
+        assert_eq!(copy_now(&pair), CopyNow::Gone);
+        std::fs::write(&copy, &bytes).unwrap();
+        assert_eq!(copy_now(&pair), CopyNow::Same);
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&copy, &bytes).unwrap();
+        assert_eq!(copy_now(&pair), CopyNow::Other);
+        std::fs::write(&copy, &bytes[..7]).unwrap();
+        assert_eq!(copy_now(&pair), CopyNow::Other);
+        // Nothing at the path, and a copy that is: it is what puts a file there.
+        std::fs::remove_file(&exe).unwrap();
+        assert_eq!(copy_now(&pair), CopyNow::Other);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Our program never waits for another program that has a file open: with
+    /// either of the two in use, the replacement stays, and the commit goes on.
+    #[test]
+    fn a_copy_in_use_is_not_waited_for_and_its_replacement_stays() {
+        use roomler_no_wait::test_support::{Holder, Kind, within};
+        let dir = std::env::temp_dir().join(format!("roomler-copy-in-use-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let named = |name: &str| format!(r"*1\??\{}\{name}", dir.display());
+        for name in ["TBM1.tmp", "roomlerd.exe"] {
+            std::fs::write(dir.join(name), "the same").unwrap();
+        }
+        let pair = (named("TBM1.tmp"), named("roomlerd.exe"));
+        for name in ["TBM1.tmp", "roomlerd.exe"] {
+            for kind in Kind::STOP_A_READ {
+                let holder = Holder::of(&dir.join(name), kind);
+                let of = pair.clone();
+                let now = within(std::time::Duration::from_secs(5), move || {
+                    copy_now(&of, no_wait::Deadline::for_a_start())
+                });
+                drop(holder);
+                assert_eq!(now, Some(CopyNow::Other), "{name}, {kind:?}");
+            }
+        }
+        let now = copy_now(&pair, no_wait::Deadline::for_a_start());
+        assert_eq!(now, CopyNow::Same);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

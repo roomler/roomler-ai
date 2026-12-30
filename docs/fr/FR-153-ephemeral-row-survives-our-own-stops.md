@@ -1,7 +1,17 @@
 # FR-153: The product's own stops never delete an ephemeral row; only a leave does
 
-**Issue:** [#4337](https://github.com/gjovanov/roomler-ai/issues/4337) · **Status:** spec, claimed 2026-11-23; nothing
-built. D1 to D8 were ruled by the operator on 2026-11-23, on #4337; D9 is open, for P1a.
+**CLOSED 2026-12-23, not planned** (#4337), by the operator's ruling of 2026-12-23: 0 of 153 production Windows devices
+are ephemeral. That counts Windows only; Linux and macOS devices were not counted. **Only P6 was built** (#4357,
+2026-11-24): a stop removes only the row its run started as, and a standard token over a live ephemeral row gets 409.
+P1 to P5 and P7 were not, and D9 falls away. So some of the product's own stops still delete an ephemeral row, as
+[`docs/ephemeral-nodes.md`](../ephemeral-nodes.md) says. Reopen it when an organization runs ephemeral devices that
+update in place.
+
+**Anchors:** master `99b06ced17` (closed 2026-12-23): this spec is the record of the question, and its line anchors read at
+that commit, except where a commit is named below.
+
+**Issue:** [#4337](https://github.com/gjovanov/roomler-ai/issues/4337) · **Status before the close:** spec, claimed 2026-11-23; only P6
+is built. D1 to D8 were ruled by the operator on 2026-11-23, on #4337; D9 is open, for P1a.
 **From:** [#4322](https://github.com/gjovanov/roomler-ai/issues/4322) (every product stop that deletes an ephemeral row,
 read at `d590ab5a2`) and [#4328](https://github.com/gjovanov/roomler-ai/pull/4328) (`docs/ephemeral-nodes.md`
 corrected, `36469d61d`)
@@ -223,7 +233,8 @@ reads. #3292's `StopOldDaemon` does exactly that, from the new per-user product
   The twin is deferred and not impersonated, as `UnregisterService` is
   (`agents/roomlerd/wix-perMachine/main.wxs:378-384`), so it is an installer step and marks in `service-logs`
   (`agents/roomlerd/src/app.rs:1441-1455`, held by the test at `:7841`). It binds from the removal of the first
-  release that ships it.
+  release that ships it. Since #5110 the twin is there, without a mark: `StopServiceForUpgrade`, which runs
+  `service stop --as-service --for-upgrade` and leaves the service registered. P1b adds the mark to that verb.
 - **Write only into a folder that exists.** The stopped process already logs in its folder, so the folder exists
   whenever there is a process to keep. A writer outside the daemon creates no folder: a new folder can decide which
   tree a legacy host uses, the per-user tree by its local data folder when no config folder exists
@@ -272,7 +283,7 @@ first of P1c, P2a and P3b to ship, the first phase whose script reads them.
 |---|---|---|---|
 | P0 | This spec, and the operator's rulings on D1 to D8 | none | spec 2026-11-23, ruled 2026-11-23; D9 open |
 | P1a | Windows verbs: `restart_service`'s callers mark first (W1, W3) in `service-logs`, and a person worker also reads its marker there (D3). D9's bound is decided here | an environment variable the verbs read | not built |
-| P1b | Windows MSI: an immediate action of the new product marks the old product's removal before it runs (W2, D8), and `UnregisterService` gets its marking twin on `UPGRADINGPRODUCTCODE`. Both `Return='ignore'`, and both write `update-attempt`. The action is conditioned like `CaptureServiceEnvironment`, so that a fresh install or an uninstall marks nothing (D8). First measurement: the token a double-click's immediate action runs with | a public MSI property that skips both actions | not built |
+| P1b | Windows MSI: an immediate action of the new product marks the old product's removal before it runs (W2, D8), and the twin of `UnregisterService` on `UPGRADINGPRODUCTCODE` (`StopServiceForUpgrade`, there since #5110) marks too. Both `Return='ignore'`, and both write `update-attempt`. The action is conditioned like `CaptureServiceEnvironment`, so that a fresh install or an uninstall marks nothing (D8). First measurement: the token a double-click's immediate action runs with | a public MSI property that skips both actions | not built |
 | P1c | `install.ps1:370`: R, with D6's fallback; a re-run's enroll is P7's skip (D7) | a switch the script reads, or a promote of the previous image | not built |
 | P2a | `install.sh`'s Linux restarts (L1, L2), and a terminal `install.sh --system --token` re-run, whose `enable --now` leaves the running unit on the old config (D1): R, with D6's fallback; a re-run's enroll is P7's skip (D7) | P1c's | not built |
 | P2b | The advice after `enroll` and `re-enroll` on a Linux system install, and the self-update's, names `roomler restart` (L3). So does the advice the macOS postinstall prints after an enroll, in place of its `sudo launchctl kickstart -k system/com.roomler.daemon` (D1) | text only: a revert | not built |
@@ -282,7 +293,7 @@ first of P1c, P2a and P3b to ship, the first phase whose script reads them.
 | P3d | `service install --as-service` marks its bootout of a changed plist (A2, if D4 rules it in) | P3a's | not built |
 | P4 | Docs: `docs/ephemeral-nodes.md` says which stops keep the row and which remove it, per OS, with a mermaid diagram of the keep-or-leave decision and `file:line` anchors; the CI recipe's bullets of #4328 say what holds after P1 to P3; its `docs/README.md` row says so. It rewords "A restart is a NEW device" (the notes below) | none | not built |
 | P5 | The field cells below: RED on the current release, then GREEN on each phase's release | none | not built |
-| P6 | D5's guard, ruled in: a stop removes only the row its run started as. #4352 builds it | an environment variable | in progress, #4352 |
+| P6 | D5's guard, ruled in: a stop removes only the row its run started as. #4352 builds it | an environment variable was planned; it was built without one | **built** (#4357, 2026-11-24, for #4352) |
 | P7 | D7's skip: the shared enroll code, which both `enroll` and the setup wizard's `enroll_step` use, skips the request for an ephemeral key whose server and organization match an enrollment in the config (the primary or any `[[orgs]]` entry) and whose row is proven live. A standard token always reaches the server. Ships no later than the first of P1a, P1b and P3a | an environment variable the shared enroll code reads: off sends every enroll to the server, as today | not built |
 
 ### Notes for later phases
@@ -366,7 +377,7 @@ no use of the key spent (AC8). The cells of AC1 to AC3 read both a re-run with n
 | Path | Recommended | Why |
 |---|---|---|
 | W1, W3 | M | R restarts only the worker and cannot apply a changed switch. The stopper (an MSI action as LocalSystem, or an administrator's verb) marks in one call, in the folder a SystemContext worker of every release since `service-logs` existed already reads. |
-| W2 | M: an immediate action of the new product before the removal, plus the old product's `UPGRADINGPRODUCTCODE` twin (D8) | The service is deleted, so there is nothing to restart through. |
+| W2 | M: an immediate action of the new product before the removal, plus the old product's `UPGRADINGPRODUCTCODE` twin (D8) | Up to #5110 the service was deleted, so there was nothing to restart through; since then it is kept, stopped. |
 | W4 | R, with D6's fallback | A worker restart loads the new config. The wizard already does this. |
 | W5 | none of its own | Covered by W1 and W2. |
 | L1, L2 | R, with D6's fallback | One account and a restart policy the daemon can read. |

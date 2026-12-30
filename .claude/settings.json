@@ -1,8 +1,8 @@
 {
     "env": {
-        "CLAUDE_CODE_USE_POWERSHELL_TOOL": "0",
-        "CLAUDE_CODE_EFFORT_LEVEL": "max"
+        "CLAUDE_CODE_USE_POWERSHELL_TOOL": "0"
     },
+    "effortLevel": "xhigh",
     "permissions": {
         "defaultMode": "bypassPermissions",
         "deny": [

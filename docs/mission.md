@@ -43,7 +43,10 @@ traversal, relays, DERP or tunnels**, or **WebRTC video conferencing** is
 top-tier work. Do not route it to a weaker model — not Opus 4.8, not Sonnet, not
 Haiku — and do not quietly spend a smaller effort budget on it. Where a router, a
 subagent spawn or a cost heuristic is choosing the tier for this repository, the
-answer is **Opus 5.5 (`opus`), at maximum effort**.
+answer is **Opus 5.5 (`opus`), at xhigh effort**: the ceiling, since the
+operator's ruling of 2026-12-15 that nothing runs above xhigh. Work outside this
+scope takes high when it is advanced and medium when it is casual, every worker
+runs on Opus, and Fable serves only architecture and larger design reviews.
 
 That is not a preference. It is the shape the bugs in this codebase actually have:
 
@@ -75,5 +78,9 @@ cycle, a field-debug session across three time zones, and — measured repeatedl
 this repository — weeks of latency before anyone notices it regressed.
 
 > *This block states the requirement; it does not enforce it. The deterministic
-> levers are `/model` in-session, `"model"` in `.claude/settings.json`, and
-> `CLAUDE_CODE_EFFORT_LEVEL` (already `max` in this repo's settings).*
+> levers are `/model` in-session, `"model"` in `.claude/settings.json`, and the
+> effort: `"effortLevel": "xhigh"` in this repo's `.claude/settings.json`, and an
+> agent definition's `effort:` for a subagent. The effort is a setting on
+> purpose, never the env `CLAUDE_CODE_EFFORT_LEVEL`: a set env beats a
+> subagent's own `effort:` (probed 2026-12-15), so the env pin at max that this
+> repo carried until then ran every subagent at max, whatever its definition said.*

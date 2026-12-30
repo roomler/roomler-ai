@@ -674,6 +674,7 @@ fn fresh_config(issued: Issued) -> AgentConfig {
         measured_ceiling: None,
         encoder_inplace_rate: None,
         ice_relay_tcp: None,
+        ice_host_ipv6: None,
         rc_carrier_rank: None,
         path_model: None,
         inflight_budget: None,
@@ -708,6 +709,7 @@ fn fresh_config(issued: Issued) -> AgentConfig {
         ice_warm_standby: None,
         ice_overlay_host_deprioritize: None,
         overlay_tier_detect: None,
+        rc_relay_behind_nat: None,
         overlay_rtt_q: None,
         relay_probe: None,
         text_mod_neutralize: None,
@@ -741,6 +743,7 @@ fn fresh_config(issued: Issued) -> AgentConfig {
         lock_from_session: None,
         // FR-164 P2a — each kind of lock reading shares one reading in flight.
         lock_one_flight: None,
+        lock_on_end_grace: None,
         // FR-108 — display match only while nobody is using the screen.
         display_match: Default::default(),
         // FR-100 P1c — check every browser that offers a session; refuse none.
@@ -1386,9 +1389,9 @@ pub fn apply_service_install_defaults(cfg: &mut AgentConfig) {
 /// TLS there just breaks the enroll POST with a `wrong version number` SSL error.
 /// A remote host (the production case) is still upgraded.
 ///
-/// `pub(crate)`: FR-129's pairing client ([`crate::pairing`]) posts the
-/// pairing's secret the same way, and must apply the same rule.
-pub(crate) fn normalize_server_url(raw: &str) -> String {
+/// `pub`: FR-129's pairing client ([`crate::pairing`]) posts the pairing's
+/// secret the same way, and Roomler Setup reads the server's address with it.
+pub fn normalize_server_url(raw: &str) -> String {
     // FR-101 P1b — the same rule every reader of a server URL applies now
     // (`roomler_ai_remote_control::server_url`), which reads the URL as
     // reqwest will: `HTTP:roomler.ai` is plaintext too. No plaintext escape

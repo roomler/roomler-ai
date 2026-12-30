@@ -66,6 +66,7 @@ async fn main() -> Result<(), Error> {
         net_conn: Arc::new(conn),
         max_receive_buffer_size: 0,
         max_message_size: 0,
+        max_packet_size: 0,
         name: "server".to_owned(),
     };
     let a = Association::server(config).await?;

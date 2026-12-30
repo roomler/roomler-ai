@@ -424,7 +424,7 @@ flowchart TD
 | Rule | Where |
 |---|---|
 | The setting: comma-separated CIDRs (`203.0.113.0/24`, `2001:db8::/32`) or bare addresses (their own `/32` / `/128`). A CIDR with host bits set, or a prefix shorter than /8 (IPv4) or /16 (IPv6), is refused, never widened. An IPv4-mapped IPv6 peer (`::ffff:a.b.c.d`) is compared as the IPv4 it carries | `InternalNetworks::parse` / `contains` ([`growth.rs:171`](../crates/core/src/growth.rs), [`:221`](../crates/core/src/growth.rs)) |
-| Parsed once at boot. An entry it cannot use (not an address, host bits set, a prefix too short) is echoed in one warning with its reason and skipped, and the rest still apply. The networks in effect are logged as CIDRs | `internal_networks_from` ([`fleet/src/lib.rs:253`](../crates/modules/fleet/src/lib.rs)) |
+| Parsed once at boot. An entry it cannot use (not an address, host bits set, a prefix too short) is echoed in one warning with its reason and skipped, and the rest still apply. The networks in effect are logged as CIDRs | `internal_networks_from` ([`fleet/src/lib.rs:265`](../crates/modules/fleet/src/lib.rs)) |
 | **One client-address rule.** The `X-Forwarded-For` entry just left of our trusted hops' own (`app.rate_limit_trusted_hops`, 1 in production), the client the edge recorded, else the socket peer; `X-Real-IP` is never read. It moved from the api crate to core so `fleet` reads it exactly as the per-IP governor and the credential gate do. A client that seeds `X-Forwarded-For` with a lab address moves nobody: that entry sits left of the one our hop recorded | `client_ip_or_peer` ([`client_ip.rs:67`](../crates/core/src/client_ip.rs)); the handlers take `PeerAddr` ([`:90`](../crates/core/src/client_ip.rs)), an extractor that never refuses |
 | The class becomes `internal`; the asset and OS stay. The updater rule comes first, so a `roomlerd/` fetch from the lab still writes nothing | `fetch_dims` ([`install_trace.rs:188`](../crates/modules/fleet/src/install_trace.rs)), `count_fetch` ([`:211`](../crates/modules/fleet/src/install_trace.rs)) |
 | **Still no IP, anywhere.** The address is compared in memory and dropped; the row stays three enum-like dimensions and a count. The integration test scans every row for each address it used (the lab's, the outsider's, our hop's, the peer's) | `install_trace_tests::fetches_from_internal_networks_count_as_internal_and_store_no_address` |
@@ -1047,13 +1047,13 @@ A digest stored before P7 reads both halves as `arrives_with: P7`.
 
 | Setting | Env | Default | Effect |
 |---|---|---|---|
-| `growth.github_repo` | `ROOMLER__GROWTH__GITHUB_REPO` | `gjovanov/roomler-ai` | the repository read; anything that is not `owner/name` (GitHub's characters only) switches the puller off ([`settings.rs:905`](../crates/config/src/settings.rs#L905)) |
+| `growth.github_repo` | `ROOMLER__GROWTH__GITHUB_REPO` | `roomler/roomler-ai` | the repository read. Days stored under its name before 2026-12-08, `gjovanov/roomler-ai`, count as the same repository; anything that is not `owner/name` (GitHub's characters only) switches the puller off ([`settings.rs:905`](../crates/config/src/settings.rs#L905)) |
 | `growth.github_api_url` | `ROOMLER__GROWTH__GITHUB_API_URL` | `https://api.github.com` | only a test changes it |
 | `growth.github_token` | `ROOMLER__GROWTH__GITHUB_TOKEN` | empty | the traffic's token, sent on the three traffic requests and nothing else; never logged, never in a pull row's error; empty ⇒ traffic "not measured" |
 
 The counters work on the hosted deployment as soon as `saas` runs this build. Traffic needs a
 **fine-grained personal access token** created by the repository's owner: resource owner
-`gjovanov`, repository access *Only select repositories* → `gjovanov/roomler-ai`, repository
+`roomler`, repository access *Only select repositories* → `roomler/roomler-ai`, repository
 permission **Administration: Read-only** (GitHub adds *Metadata: Read-only* itself), sealed into
 `roomler2-secret` as `ROOMLER__GROWTH__GITHUB_TOKEN`. GitHub's traffic endpoints answer only
 someone with push access, which is why a read-only token still needs that one permission; a
@@ -1532,7 +1532,7 @@ sequenceDiagram
 
 ### The six kinds — `billing_events`
 
-[`process`, stripe.rs:1310](../crates/services/src/stripe.rs) records every billing kind
+[`process`, stripe.rs:1510](../crates/services/src/stripe.rs) records every billing kind
 before the tenant-state updates it always made; [`parse`, billing.rs:340](../crates/services/src/billing.rs)
 reads Stripe's objects for both API versions in the field (the classic shape and the
 2025-03-31 "basil" one, which moved `invoice.subscription` under `parent`, a line's
@@ -1548,9 +1548,9 @@ items).
 | `invoice.payment_failed` | `invoice_payment_failed` | `amount_cents` = `amount_due`; one row per failed attempt, the attempts of a card waiting on 3-D Secure included (the counts take only an invoice never paid, [below](#billed-mrr-and-the-months)) |
 | `customer.subscription.trial_will_end` | `trial_will_end` | the trial's end |
 
-- **The org** ([`tenant_for`, stripe.rs:1101](../crates/services/src/stripe.rs)): the
+- **The org** ([`tenant_for`, stripe.rs:1285](../crates/services/src/stripe.rs)): the
   `tenant_id` the checkout stamps on the **subscription's** metadata (from P4,
-  `subscription_data[metadata]`, [stripe.rs:425](../crates/services/src/stripe.rs)), else the
+  `subscription_data[metadata]`, [stripe.rs:411](../crates/services/src/stripe.rs)), else the
   org whose `billing.customer_id` / `billing.subscription_id` the object names. An object that
   names no org here is logged with its ids and not recorded — revenue nobody can be credited
   with is not a row.
@@ -1683,7 +1683,7 @@ current month.
 [`backfill`, saas stripe.rs:291](../crates/modules/saas/src/stripe.rs)) — platform admins only,
 404 otherwise and with growth off. It reads Stripe's **paid** invoices (created since `since`
 when given; 100 a page, at most 100 pages) into `invoice_paid` rows with `source: backfill`
-([`backfill_paid_invoices`, stripe.rs:808](../crates/services/src/stripe.rs)), then refreezes the
+([`backfill_paid_invoices`, stripe.rs:937](../crates/services/src/stripe.rs)), then refreezes the
 closed months those invoices touch ([`refreeze`, saas stripe.rs:344](../crates/modules/saas/src/stripe.rs))
 and leaves a `growth_pulls` marker (`billing_backfill:YYYY-MM-DD`) the views read. It only
 reads Stripe. Idempotent: an invoice already on record (the webhook's, or an earlier run's) is
@@ -2048,7 +2048,7 @@ and a change after the record is a line of its own, `session carrier reconciled 
 ⚠️ **An overlay pair needs the device to allow it.** #1882's `access_policy.rc_overlay` is off unless
 the device opts in, and with it off the agent drops every overlay candidate. With it on, an agent
 whose overlay interface is named `roomler*` still never gathers on it: the interface-name rule
-(`is_overlay_iface`, [`peer.rs:14599`](../agents/roomlerd/src/peer.rs)) applies whatever
+(`is_overlay_iface`, [`peer.rs:15042`](../agents/roomlerd/src/peer.rs)) applies whatever
 `rc_overlay` says. So an overlay carrier comes from `rc_overlay` on AND either a macOS agent, whose
 `utunN` the name rule cannot see, or a controller whose route to the agent runs through the mesh.
 Measured on 2026-10-19 (FR-102 §8): a controller on the vmtest org's mesh viewing a Linux agent
@@ -2190,7 +2190,7 @@ FR's field-verification log ([FR-102 §8](fr/FR-102-growth-observability.md#8-fi
 
 The GitHub puller (P7a) is to be shown on production after the promote: for the first closed
 day after the roll, `growth_pulls github:<day>` is `ok` and its `by: repo` row's stars and forks
-equal `GET https://api.github.com/repos/gjovanov/roomler-ai` read in the same window, its
+equal `GET https://api.github.com/repos/roomler/roomler-ai` read in the same window, its
 `downloads` equals the sum of `download_count` over the assets of every published **product**
 release (`agent-v`, `setup-v`, `tunnel-v`, `tunnel-wizard-v`) but its `.asc`/`.sha256` sidecars,
 and its `helper_downloads` the same sum over every other published release, and the day after,

@@ -260,11 +260,29 @@ pub fn role_limit(another_account: bool, elevation_refused: bool) -> RoleLimit {
     }
 }
 
-/// The daemon roles this run may offer on `os`, in card order.
-pub fn roles_open_here(os: HostOs, limit: RoleLimit) -> Vec<Role> {
+/// #3660 — is "this user only" closed on this computer, where detection found
+/// `kind` ([`WelcomeFacts::kind`])? On Windows it is while Roomler is
+/// installed for the whole computer: that install is an administrator's to
+/// remove, so the per-user one landed beside it, and one computer ran two
+/// daemons and showed two devices. Elsewhere the install step says so.
+pub fn per_user_closed(os: HostOs, kind: &str) -> bool {
+    os == HostOs::Windows && matches!(kind, "permachine" | "ambiguous")
+}
+
+/// What the person reads where [`per_user_closed`]: on the Welcome page, and
+/// as the refusal of a run that got past it. The name is the one Apps lists.
+pub const PER_USER_CLOSED: &str = "\"This user only\" is not offered: Roomler is already installed \
+     here for the whole computer, and a second install beside it would show this computer as two \
+     devices. To switch, remove \"Roomler (per-Machine)\" under Settings, Apps, and open Roomler \
+     Setup again.";
+
+/// The daemon roles this run may offer on `os`, in card order, where detection
+/// found `kind`.
+pub fn roles_open_here(os: HostOs, limit: RoleLimit, kind: &str) -> Vec<Role> {
     daemon_roles(os)
         .iter()
         .copied()
+        .filter(|role| *role != Role::DaemonUser || !per_user_closed(os, kind))
         .filter(|role| match limit {
             RoleLimit::None => true,
             RoleLimit::AnotherAccount => *role == Role::DaemonSystem,
@@ -276,11 +294,11 @@ pub fn roles_open_here(os: HostOs, limit: RoleLimit) -> Vec<Role> {
 /// May this run install `role`? The cards follow [`roles_open_here`], and this
 /// is the same rule for the entry points a card does not stand in front of, such
 /// as a run resumed on the Token page.
-pub fn role_open_here(os: HostOs, role: Role, limit: RoleLimit) -> bool {
+pub fn role_open_here(os: HostOs, role: Role, limit: RoleLimit, kind: &str) -> bool {
     if role == Role::TunnelClient {
         limit != RoleLimit::AnotherAccount
     } else {
-        roles_open_here(os, limit).contains(&role)
+        roles_open_here(os, limit, kind).contains(&role)
     }
 }
 
@@ -748,53 +766,70 @@ mod tests {
     #[test]
     fn the_cards_follow_the_limit() {
         let win = HostOs::Windows;
-        assert_eq!(roles_open_here(win, RoleLimit::None), daemon_roles(win));
         assert_eq!(
-            roles_open_here(win, RoleLimit::AnotherAccount),
+            roles_open_here(win, RoleLimit::None, "clean"),
+            daemon_roles(win)
+        );
+        assert_eq!(
+            roles_open_here(win, RoleLimit::AnotherAccount, "clean"),
             vec![Role::DaemonSystem]
         );
         assert_eq!(
-            roles_open_here(win, RoleLimit::NoElevation),
+            roles_open_here(win, RoleLimit::NoElevation, "clean"),
             vec![Role::DaemonUser]
         );
         for os in [HostOs::Linux, HostOs::Macos] {
-            assert_eq!(roles_open_here(os, RoleLimit::None), daemon_roles(os));
+            assert_eq!(
+                roles_open_here(os, RoleLimit::None, "clean"),
+                daemon_roles(os)
+            );
         }
 
         for role in [Role::DaemonSystem, Role::DaemonMachine, Role::DaemonUser] {
-            assert!(role_open_here(win, role, RoleLimit::None), "{role:?}");
+            assert!(
+                role_open_here(win, role, RoleLimit::None, "clean"),
+                "{role:?}"
+            );
         }
-        assert!(role_open_here(win, Role::TunnelClient, RoleLimit::None));
+        assert!(role_open_here(
+            win,
+            Role::TunnelClient,
+            RoleLimit::None,
+            "clean"
+        ));
         assert!(role_open_here(
             win,
             Role::DaemonSystem,
-            RoleLimit::AnotherAccount
+            RoleLimit::AnotherAccount,
+            "clean"
         ));
         for role in [Role::DaemonMachine, Role::DaemonUser, Role::TunnelClient] {
             assert!(
-                !role_open_here(win, role, RoleLimit::AnotherAccount),
+                !role_open_here(win, role, RoleLimit::AnotherAccount, "clean"),
                 "{role:?} would land in the administrator's profile"
             );
         }
         assert!(role_open_here(
             win,
             Role::DaemonUser,
-            RoleLimit::NoElevation
+            RoleLimit::NoElevation,
+            "clean"
         ));
         assert!(role_open_here(
             win,
             Role::TunnelClient,
-            RoleLimit::NoElevation
+            RoleLimit::NoElevation,
+            "clean"
         ));
         for role in [Role::DaemonSystem, Role::DaemonMachine] {
             assert!(
-                !role_open_here(win, role, RoleLimit::NoElevation),
+                !role_open_here(win, role, RoleLimit::NoElevation, "clean"),
                 "{role:?} needs a prompt this user is refused"
             );
         }
 
         let default_under = |limit, kind| {
-            let offered = roles_open_here(win, limit);
+            let offered = roles_open_here(win, limit, kind);
             default_role(
                 &WelcomeFacts {
                     os: win,
@@ -832,6 +867,51 @@ mod tests {
             serde_json::to_string(&RoleLimit::NoElevation).unwrap(),
             r#""no-elevation""#
         );
+    }
+
+    /// #3660 — "this user only" beside an install for the whole computer was two
+    /// daemons and two devices on one computer: its card is closed, and so is
+    /// the road past the cards. The other cards, and the default, are as before.
+    #[test]
+    fn this_user_only_is_closed_beside_an_install_for_the_whole_computer() {
+        let win = HostOs::Windows;
+        for kind in ["permachine", "ambiguous"] {
+            let offered = roles_open_here(win, RoleLimit::None, kind);
+            assert_eq!(offered, [Role::DaemonSystem, Role::DaemonMachine], "{kind}");
+            assert!(!role_open_here(
+                win,
+                Role::DaemonUser,
+                RoleLimit::None,
+                kind
+            ));
+            assert_eq!(
+                default_role(
+                    &WelcomeFacts {
+                        os: win,
+                        offered: &offered,
+                        kind,
+                        tunnel_offered: true,
+                        tunnel_installed: false,
+                        server_answered: true,
+                    },
+                    || SystemContextSwitch::On,
+                ),
+                Some(Role::DaemonSystem),
+                "{kind}"
+            );
+            // A policy that refuses administrator prompts leaves the tunnel client.
+            assert!(roles_open_here(win, RoleLimit::NoElevation, kind).is_empty());
+            for os in [HostOs::Linux, HostOs::Macos] {
+                assert_eq!(roles_open_here(os, RoleLimit::None, kind), daemon_roles(os));
+            }
+        }
+        for kind in ["clean", "peruser"] {
+            assert_eq!(
+                roles_open_here(win, RoleLimit::None, kind),
+                daemon_roles(win),
+                "{kind}"
+            );
+        }
     }
 
     /// FR-129 C1 — the default role per OS and install kind (the table in the

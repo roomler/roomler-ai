@@ -275,6 +275,18 @@ impl DerpConn {
     pub fn synth_peer(&self) -> SocketAddr {
         self.synth_peer
     }
+
+    /// #2819 — send a frame of `len` bytes ahead of all else. `/derp` is one TCP stream
+    /// to the relay and one on to the peer, so what comes behind this frame arrives only
+    /// if the frame did: an answer is the proof that one of its size passes. It has the
+    /// head of a WireGuard cookie reply, which is 64 B long and never this: the peer
+    /// drops it like the one byte that opens every relay carrier, and a relay holds it
+    /// back as little as a handshake.
+    pub fn open_with(&self, len: usize) {
+        let mut frame = [&self.peer_pubkey[..], &[3]].concat();
+        frame.resize(32 + len, 0);
+        let _ = self.ws_out.try_send((Instant::now(), frame));
+    }
 }
 
 #[async_trait]
@@ -538,6 +550,27 @@ impl DerpMux {
         }
     }
 
+    /// FR-139 P2 — was this outbound `frame` (`[dst_pubkey(32) || payload]`, as
+    /// a [`DerpConn`] queued it) sent by an overlay carrier that is gone? The
+    /// route table says so, since a conn retires its own route when it drops
+    /// (#32). A carrier is dropped when another took its place, and a peer that
+    /// now gets the old one's frame reads that this node moved to the relay.
+    ///
+    /// Only the overlay's own frames count: WireGuard, disco and the one-byte
+    /// permission bootstrap. A tunnel's frames are its own to lose.
+    pub fn superseded(&self, frame: &[u8]) -> bool {
+        let Some((dst, payload)) = frame.split_first_chunk::<32>() else {
+            return false;
+        };
+        (payload == [0] || payload_is_wg_or_disco(payload))
+            && self
+                .peers
+                .lock()
+                .unwrap()
+                .get(dst)
+                .is_none_or(|r| r.wg.is_none())
+    }
+
     /// This node's own DERP pubkey (the WG identity the mux registered with).
     pub fn self_pubkey(&self) -> DerpPubKey {
         self.self_pubkey
@@ -676,8 +709,8 @@ impl DerpMux {
     /// [`Self::new`] starts a mux alive, and the WS owner marks it down only
     /// once a socket it had closes, never when a connect fails. That suits the
     /// startup mux, whose floors are built at birth and queue until the WS
-    /// comes up, and it leaves a mux whose WS never connects reading alive
-    /// forever. A verdict must instead wait for the WS (`is_alive` gates every
+    /// comes up; for how long, [`Self::down_unless_registered`] says. A verdict
+    /// must instead wait for the WS (`is_alive` gates every
     /// DERP build), wake when it registers (the first `mark_up` is then a
     /// down→up edge and emits [`MuxEvent::Recovered`]), and report a WS that
     /// never comes (`down_for` counts from the open, which is what the
@@ -686,14 +719,42 @@ impl DerpMux {
     /// A no-op once the WS has registered, so it can never mark down a mux
     /// that is already up, whichever of the two calls runs first.
     pub fn begin_connecting(&self) {
+        self.connecting_since(Instant::now());
+    }
+
+    /// [`Self::begin_connecting`], for a WS that was opened at `opened`. Returns
+    /// whether it has yet to register.
+    fn connecting_since(&self, opened: Instant) -> bool {
         let mut since = self.down_since.lock().unwrap();
         if self.registered.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
         self.alive.store(false, Ordering::Relaxed);
-        if since.is_none() {
-            *since = Some(Instant::now());
-        }
+        since.get_or_insert(opened);
+        true
+    }
+
+    /// #5321 — the startup mux: alive from birth, and down `after` from now if
+    /// its WS has not registered once by then, with the outage counted from now.
+    ///
+    /// Without that bound a node whose network stops `/derp` from the start kept
+    /// every peer on a floor that carried nothing, and never reported
+    /// `derp_mux_failed`: no connect that fails marks the mux down. Until then
+    /// nothing changes, so a slow start or a server that is being rolled costs
+    /// no floor. The WS that registers after all is a down→up edge, as an
+    /// on-demand mux's first registration is.
+    pub fn down_unless_registered(self: &Arc<Self>, after: Duration) {
+        let (opened, mux) = (Instant::now(), Arc::downgrade(self));
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            // The runtime let the mux go: there is nobody to tell.
+            if mux.upgrade().is_some_and(|m| m.connecting_since(opened)) {
+                tracing::warn!(
+                    after_s = after.as_secs(),
+                    "overlay derp: /derp has not connected once since the start — reading it as down until it does: no peer is put on it, and relay requests report derp_mux_failed"
+                );
+            }
+        });
     }
 
     /// Test seam: move the current outage's start `by` into the past, so a
@@ -725,6 +786,26 @@ mod tests {
 
     fn pk(b: u8) -> DerpPubKey {
         [b; 32]
+    }
+
+    /// #2819: the frame that opens a carrier under test is the overlay's own. No relay
+    /// holds it back as it does bulk, so an answer behind it proves both legs. And one
+    /// that a carrier left in the queue when it went is known for what it is (FR-139 P2).
+    #[tokio::test]
+    async fn the_frame_that_opens_a_carrier_is_the_overlays_own() {
+        let (mux, mut out) = DerpMux::new([1; 32]);
+        let conn = mux.conn_for([2; 32]);
+        conn.open_with(1312);
+        let (_, frame) = out.try_recv().expect("sent");
+        assert_eq!(frame.len(), 32 + 1312);
+        assert_eq!(frame[..32], [2; 32]);
+        let payload = &frame[32..];
+        assert!(!roomler_ai_remote_control::derp_frame::frame_is_bulk(
+            payload
+        ));
+        assert!(!mux.superseded(&frame));
+        drop(conn);
+        assert!(mux.superseded(&frame));
     }
 
     /// #32 — a route must not outlive the conn that consumes it. Once the last
@@ -1108,6 +1189,58 @@ mod tests {
             "a registered mux must never be marked down by the opener"
         );
         assert_eq!(up.down_for(), None);
+    }
+
+    /// #5321 — the startup mux is alive from birth, and reads down once its WS has
+    /// not registered in time: what rides it fails at the next send, and the
+    /// registration that comes after all wakes the walk. One that registered in time
+    /// is left alone.
+    #[tokio::test(start_paused = true)]
+    async fn the_startup_mux_reads_down_once_its_ws_has_not_registered_in_time() {
+        const IN_TIME: Duration = Duration::from_secs(60);
+        const A_SECOND: Duration = Duration::from_secs(1);
+        let (mux, _out_rx) = DerpMux::new(pk(0x01));
+        let (tx, mut rx) = mpsc::channel(DerpMux::EVENT_SINK_DEPTH);
+        mux.set_event_sink(tx);
+        let (up, _out_rx2) = DerpMux::new(pk(0x02));
+        let floor = mux.conn_for(pk(0x03));
+        mux.down_unless_registered(IN_TIME);
+        up.down_unless_registered(IN_TIME);
+        up.mark_up();
+
+        tokio::time::sleep(IN_TIME - A_SECOND).await;
+        assert!(mux.is_alive(), "a slow start costs no floor");
+        assert!(floor.send_to(&[1], floor.synth_peer()).await.is_ok());
+
+        tokio::time::sleep(2 * A_SECOND).await;
+        assert!(!mux.is_alive(), "no DERP build may ride it any more");
+        assert!(
+            floor.send_to(&[1], floor.synth_peer()).await.is_err(),
+            "and the floor that is on it hears so at its next send"
+        );
+        assert!(rx.try_recv().is_err(), "going down is not a recovery");
+        assert!(up.is_alive(), "a mux that registered in time is up");
+
+        mux.mark_up();
+        assert_eq!(rx.try_recv().ok(), Some(MuxEvent::Recovered));
+        assert!(mux.is_alive());
+        assert_eq!(mux.down_for(), None);
+    }
+
+    /// #5321 — such an outage began at the start, not when it was noticed, so it is
+    /// reported (`derp_mux_failed`) from that moment and not a minute later.
+    #[tokio::test]
+    async fn an_outage_from_the_start_is_counted_from_the_start() {
+        let in_time = Duration::from_millis(80);
+        let (mux, _out_rx) = DerpMux::new(pk(0x01));
+        mux.down_unless_registered(in_time);
+        for _ in 0..400 {
+            if !mux.is_alive() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(mux.down_for().is_some_and(|d| d >= in_time));
     }
 
     /// #27/#32 — a peer whose DERP carrier was replaced by a better tier must

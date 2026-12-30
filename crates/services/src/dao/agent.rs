@@ -20,6 +20,18 @@ pub struct AgentDao {
     on_the_primary: BaseDao<Agent>,
 }
 
+/// What [`AgentDao::set_desired_config`] did with a request (FR-167 D23).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesiredConfigWrite {
+    /// Stored: the live row still held the revision the caller read.
+    Stored,
+    /// Nothing stored: the live row holds another revision, so another write
+    /// landed between the caller's read and this one.
+    Stale,
+    /// Nothing stored: no live row (the device was removed meanwhile).
+    Gone,
+}
+
 /// FR-92 P7 — the slice of the agent row a heartbeat read BEFORE it wrote
 /// ([`AgentDao::touch_heartbeat`]): what the device last said about keep
 /// busy, and the name to denormalise into a history row.
@@ -184,6 +196,9 @@ impl AgentDao {
             // Fleet RPC off on a new device — enabling it is a deliberate
             // admin act, never a side effect of enrollment.
             exec_policy: ExecPolicy::default(),
+            // FR-168 — no origin flag either: a device's root CLI acts in its
+            // owner's name only once an admin flags it.
+            cli_origin: Default::default(),
             // FR-94 — and never anchored by enrolling: anchoring is its own
             // elevated, admin-issued act (`POST /api/agent/anchor`).
             exec_anchor: None,
@@ -667,6 +682,11 @@ impl AgentDao {
     /// `conn_id` included, and answers `false`, as it does for a row that is
     /// gone. So a registration writes nothing on a row that its own read of
     /// the row, after the admit, then refuses.
+    ///
+    /// #4467 — with `generation`, written only while the row's `token_gen` is
+    /// that one: a hello whose connection a token rotation has ended writes
+    /// nothing, whatever the time between the registration's read and this
+    /// write. `None` (the token rotation is off) asks nothing of it.
     #[allow(clippy::too_many_arguments)]
     pub async fn update_hello(
         &self,
@@ -674,16 +694,16 @@ impl AgentDao {
         agent_version: &str,
         displays: &[DisplayInfo],
         capabilities: &AgentCaps,
-        advertised_routes: &[String],
+        advertised_routes: Option<&[String]>,
         ssh_host_pubkey: &str,
         peer_auth_key: &str,
         arch: &str,
         arch_emulated: bool,
         conn_id: &str,
+        generation: Option<u32>,
     ) -> DaoResult<bool> {
         let displays_bson = bson::to_bson(displays).unwrap_or(bson::Bson::Array(vec![]));
         let caps_bson = bson::to_bson(capabilities).unwrap_or(bson::Bson::Null);
-        let advertised_bson = bson::to_bson(advertised_routes).unwrap_or(bson::Bson::Array(vec![]));
         // Written on EVERY hello, including when empty. A device that
         // switched SSH off, or downgraded to a build without it, must stop
         // advertising a key it no longer holds — leaving the old value would
@@ -692,7 +712,6 @@ impl AgentDao {
             "agent_version": agent_version,
             "displays": displays_bson,
             "capabilities": caps_bson,
-            "advertised_routes": advertised_bson,
             "ssh_host_pubkey": ssh_host_pubkey,
             // FR-100 P1a — on every hello, the empty string included, for
             // the host key's reason: a rollback to a build without a device
@@ -705,6 +724,11 @@ impl AgentDao {
             // ([`Self::mark_offline_if_conn`]).
             "conn_id": conn_id,
         };
+        // #3471 — a hello that does not say its routes had no answer from its
+        // computer yet: the last list stays.
+        if let Some(routes) = advertised_routes {
+            set.insert("advertised_routes", routes.to_vec());
+        }
         // FR-97 P0d — the hardware does not change, so only a hello that
         // reports it writes it: a rollback to an agent predating the field
         // keeps the last value instead of erasing it.
@@ -716,7 +740,10 @@ impl AgentDao {
         // presence write that sets a `status` takes the same filter, so none
         // of them changes the `status` of a removed or a quarantined row,
         // and a hello's write is one of them.
-        let admitted = Self::admitted(doc! { "_id": agent_id });
+        let mut admitted = Self::admitted(doc! { "_id": agent_id });
+        if let Some(generation) = generation {
+            admitted.insert("token_gen", Self::at_generation(generation));
+        }
         // FR-55 P4 — a hello is the device awake again: whatever it last
         // said about going to sleep is over ([`Self::record_sleep`]).
         self.base
@@ -1037,6 +1064,24 @@ impl AgentDao {
             .await
     }
 
+    /// FR-168 — replace a LIVE device's origin flags ([`CliOrigin`]). A
+    /// `MANAGE_AGENTS` admin action like [`Self::update_exec_policy`]; a
+    /// removed device matches nothing.
+    pub async fn update_cli_origin(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        origin: &roomler_ai_remote_control::models::CliOrigin,
+    ) -> DaoResult<bool> {
+        let origin_bson = bson::to_bson(origin).unwrap_or(bson::Bson::Null);
+        self.base
+            .update_one(
+                Self::live_row(tenant_id, agent_id),
+                doc! { "$set": { "cli_origin": origin_bson } },
+            )
+            .await
+    }
+
     /// Replace the device's roomler-SSH policy (gate 3). A `MANAGE_AGENTS`
     /// admin action, exactly like [`Self::update_exec_policy`] — and kept
     /// separate from it so enabling one can never be a side effect of
@@ -1139,18 +1184,59 @@ impl AgentDao {
     /// Store the config an admin wants this device to apply
     /// (`docs/remote-config.md`). Through [`Self::live_row`], so a push that races
     /// the removal does not wait on the row for the machine's next enrollment.
+    ///
+    /// FR-167 D23 — a compare-and-swap on `read_revision`, the
+    /// `desired_config.revision` the caller read and decided on. The route
+    /// decides an `rc_media_canary` add against the STORED list, so two writes
+    /// that read the same revision must not both land: a device admin's
+    /// re-statement of an entry would otherwise be stored over an
+    /// ADMINISTRATOR's `none` without anyone holding ADMINISTRATOR adding it,
+    /// and the kill's nudge would be skipped as a revision the device already
+    /// carried. The loser is [`DesiredConfigWrite::Stale`] and writes nothing.
+    ///
+    /// A row from before the field holds no `desired_config.revision`, which
+    /// the model reads as 0 (`#[serde(default)]`), so a read of 0 matches an
+    /// absent revision too.
     pub async fn set_desired_config(
         &self,
         tenant_id: ObjectId,
         agent_id: ObjectId,
+        read_revision: u64,
         desired: &DesiredConfig,
-    ) -> DaoResult<bool> {
-        self.base
+    ) -> DaoResult<DesiredConfigWrite> {
+        let mut filter = Self::live_row(tenant_id, agent_id);
+        let read = bson::to_bson(&read_revision)?;
+        if read_revision == 0 {
+            // `$in` with null matches a missing field as well as a null one.
+            filter.insert(
+                "desired_config.revision",
+                doc! { "$in": [read, bson::Bson::Null] },
+            );
+        } else {
+            filter.insert("desired_config.revision", read);
+        }
+        let stored = self
+            .base
             .update_one(
-                Self::live_row(tenant_id, agent_id),
+                filter,
                 doc! { "$set": { "desired_config": bson::to_bson(desired)? } },
             )
-            .await
+            .await?;
+        if stored {
+            return Ok(DesiredConfigWrite::Stored);
+        }
+        // Nothing matched: either the row is gone or another write moved its
+        // revision. Read on the primary, so a lagging secondary cannot call a
+        // removed row stale or a stale one removed.
+        let live = self
+            .on_the_primary
+            .count(Self::live_row(tenant_id, agent_id))
+            .await?;
+        Ok(if live > 0 {
+            DesiredConfigWrite::Stale
+        } else {
+            DesiredConfigWrite::Gone
+        })
     }
 
     /// FR-52 — mint or rotate the device's connect code.
@@ -1478,9 +1564,8 @@ impl AgentDao {
     ///
     /// `deleted_at: null` is the live predicate, null or absent, as in every
     /// live reader of this collection (`BaseDao::find_by_id_in_tenant`); a
-    /// tombstone carries a date. A row from before FR-103 has no `token_gen`
-    /// field, which the model reads as 0, so generation 0 also matches the
-    /// absent field, and `$inc` then writes 1.
+    /// tombstone carries a date. On a row from before FR-103, which has no
+    /// `token_gen` ([`Self::at_generation`]), `$inc` writes 1.
     pub async fn rotate_token(
         &self,
         tenant_id: ObjectId,
@@ -1490,15 +1575,10 @@ impl AgentDao {
         last_rotation_before: DateTime,
         token_exp_unix: i64,
     ) -> DaoResult<bool> {
-        let generation = if from_gen == 0 {
-            bson::Bson::Document(doc! { "$in": [0_i64, bson::Bson::Null] })
-        } else {
-            bson::Bson::Int64(i64::from(from_gen))
-        };
         let filter = doc! {
             "_id": agent_id,
             "tenant_id": tenant_id,
-            "token_gen": generation,
+            "token_gen": Self::at_generation(from_gen),
             "deleted_at": null,
             "status": { "$ne": "quarantined" },
             "$or": [
@@ -1743,6 +1823,17 @@ impl AgentDao {
         filter
     }
 
+    /// What a filter asks of `token_gen` for a row at `generation`. A row from
+    /// before FR-103 has no such field, which the model reads as 0, so
+    /// generation 0 also matches the absent field.
+    fn at_generation(generation: u32) -> bson::Bson {
+        if generation == 0 {
+            bson::Bson::Document(doc! { "$in": [0_i64, bson::Bson::Null] })
+        } else {
+            bson::Bson::Int64(i64::from(generation))
+        }
+    }
+
     /// #4704 — one write of a heartbeat on the row `filter` matches, handing
     /// back that row as it was ([`Self::touch_heartbeat`]).
     async fn heartbeat_write(
@@ -1767,6 +1858,26 @@ impl AgentDao {
             .return_document(mongodb::options::ReturnDocument::Before)
             .await?;
         Ok(before)
+    }
+
+    /// [`Self::find_live_in_tenant`] for many ids in one read: the LIVE rows
+    /// of `ids` in this tenant, in no particular order. An id of another
+    /// tenant, or a removed row, is simply absent. FR-168: the update leg
+    /// resolves a request's named ids with it, one read a request.
+    pub async fn find_live_many_in_tenant(
+        &self,
+        tenant_id: ObjectId,
+        ids: &[ObjectId],
+    ) -> DaoResult<Vec<Agent>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.base
+            .find_many(
+                doc! { "_id": { "$in": ids }, "tenant_id": tenant_id, "deleted_at": null },
+                None,
+            )
+            .await
     }
 }
 

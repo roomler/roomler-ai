@@ -1370,22 +1370,28 @@ pub async fn orphans(
 
     let networks = state.overlay_networks.base.find_many(doc! {}, None).await?;
     let scanned = networks.len() as u32;
-    let mut orphans = Vec::new();
 
+    // #5332 — all of it is read before any of it is released. A read that fails
+    // says nothing about an org, so it ends the run, and nothing was released.
+    let mut gone = Vec::new();
     for net in networks {
         let Some(network_id) = net.id else { continue };
         // The ONLY test for an orphan: does the tenant row exist? Archived
         // tenants have a row and are deliberately not orphans.
-        if state.tenants.base.find_by_id(net.tenant_id).await.is_ok() {
-            continue;
+        match state.tenants.base.find_by_id(net.tenant_id).await {
+            Ok(_) => continue,
+            Err(roomler_ai_services::dao::base::DaoError::NotFound) => {}
+            Err(e) => return Err(e.into()),
         }
-
         let nodes = state
             .overlay_nodes
             .list_active_in_network(net.tenant_id, network_id)
-            .await
-            .unwrap_or_default();
+            .await?;
+        gone.push((net, network_id, nodes));
+    }
 
+    let mut orphans = Vec::new();
+    for (net, network_id, nodes) in gone {
         let mut rows = Vec::new();
         let mut newest: Option<bson::DateTime> = None;
         for n in &nodes {

@@ -76,6 +76,17 @@ windows-sys = { version = "0.59", features = [
     # `CreateProcessW`'s signature names `SECURITY_ATTRIBUTES`.
     "Win32_Security",
     "Win32_System_Threading",
+    # #5204 — the service's state, and the SID in the per-user task's name.
+    "Win32_Security_Authorization",
+    "Win32_System_Services",
+] }
+# #5204 — Task Scheduler's interface is COM, which `windows-sys` has not. The version
+# is tauri's own, so nothing new is built.
+windows = { version = "0.61", features = [
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_TaskScheduler",
+    "Win32_System_Variant",
 ] }
 
 # FR-27 P9 — the session banner shown WITHOUT taking key status
@@ -120,11 +131,16 @@ objc2-foundation = { version = "0.3", features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 gio = "0.18"
 gtk = "0.18"
+# #3972 — the fork and the pidfds of `helpers.rs`.
+libc = "0.2"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dev-dependencies]
+# #5339 — tauri's own stand-in for the window library (`tauri::test`): the
+# tray's and the second launch's roads to the main window, run in a test.
+tauri = { version = "2", features = ["test"] }
 # FR-85 P5c — the edit-list save/load tests write into a real folder.
 tempfile = { workspace = true }
 # #3403 — the one way a test reads its own log lines.
@@ -243,3 +259,6 @@ upgrade-guid = "C9F3E4A1-7D2B-4C6E-8F3A-1B2C9D4E5F60"
 path-guid = "D8E2F3B0-6C1A-3B5D-7E2A-9A1B8C3D4E5F"
 license = false
 eula = false
+
+[lints]
+workspace = true

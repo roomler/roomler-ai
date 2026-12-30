@@ -5,11 +5,11 @@ import {
   seedTutorialFromServer,
   type ServerTutorialState,
 } from '@/composables/useTutorialProgress'
-import { ref, computed } from 'vue'
+import { ref, computed, onScopeDispose } from 'vue'
 import { api } from '@/api/client'
 import router from '@/plugins/router'
 import { subscribePush, unsubscribePush } from '@/composables/usePush'
-import { markSignedIn, clearSignedIn, looksSignedIn } from '@/api/session'
+import { markSignedIn, clearSignedIn, looksSignedIn, onSessionEnded } from '@/api/session'
 import type { SignupAttribution } from '@/utils/attribution'
 
 interface User {
@@ -208,6 +208,18 @@ export const useAuthStore = defineStore('auth', () => {
     clearSignedIn()
     router.push({ name: 'login' })
   }
+
+  // #5070 — signed out in another tab: this tab's session is the same one, and
+  // its socket is closed, so a page that needs a session goes to the login page
+  // now, not at its next refused request.
+  onScopeDispose(
+    onSessionEnded((inAnotherTab) => {
+      if (!inAnotherTab) return
+      user.value = null
+      signedIn.value = false
+      if (router.currentRoute.value.meta.auth) router.push({ name: 'login' })
+    }),
+  )
 
   return {
     user,

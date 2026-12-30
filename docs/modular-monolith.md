@@ -108,9 +108,9 @@ What the host drives, and in which order — each of these is a rule paid for in
 - **`Module::jobs`** are declared; the host runs the `AtStartup` ones under the SAME Mongo lease
   that gates its own maintenance, and logs a failure instead of refusing to boot. Since #4448 it
   runs the `Every` ones that are not leader-gated on `PeriodicJobs` (`crates/core/src/job.rs:108`,
-  started at `crates/api/src/main.rs:266`): on every pod, a first run between half a period and
+  started at `crates/api/src/main.rs:271`): on every pod, a first run between half a period and
   one and a half after boot, each next run one period after the last one ended (never
-  overlapping), a failed run logged, all stopped first thing at shutdown (`:375`). A
+  overlapping), a failed run logged, all stopped first thing at shutdown (`:380`). A
   leader-gated `Every` job is logged and not run: the startup lease lapses 120 s after boot,
   and the host holds no lease a periodic job could renew.
 - **`Module::shutdown`** runs in reverse composition order at the top of `shutdown_cleanup`.
@@ -133,7 +133,7 @@ flowchart LR
         S["saas — an ADD-ON, never in a published self-host image"]
     end
     DF["Dockerfile<br/>ARG PROFILE=full · ARG SAAS=1<br/>--no-default-features --features roomler-ai-api/profile-$PROFILE[,saas]"]
-    subgraph images["images on ghcr.io/gjovanov/roomler-ai"]
+    subgraph images["images on GHCR"]
         H["hosted-&lt;date&gt;-&lt;sha7&gt; · <b>hosted</b><br/>full + saas — what roomler.ai runs (FR-73)"]
         V["&lt;tag&gt; = full · <b>latest</b><br/>&lt;tag&gt;-collab · -remote · -mesh · -access<br/>SAAS=0, asserted by the publish smoke"]
     end
@@ -142,6 +142,11 @@ flowchart LR
     style S fill:#fff4e5
     style H fill:#e8f0fe
 ```
+
+A tag built since the repository moved to the `roomler` organisation on 2026-12-08 is in
+`ghcr.io/roomler/roomler-ai`. An older one, hosted or self-host, is only in
+`ghcr.io/gjovanov/roomler-ai`, since GHCR keeps a package with its owner
+([Deployment](deployment.md#the-hosted-image-pipeline-fr-73)).
 
 | Profile | Carries | Needs beside it | Leaves out (and CI asserts it) |
 |---|---|---|---|
@@ -310,9 +315,9 @@ the row (`conn_id`), and a teardown writes `Offline` only while the row still na
 late write a no-op, in whichever order the two land, on this pod or another.
 The losing order is pinned through the socket handler itself by
 `a_held_teardowns_late_offline_leaves_the_reconnect_online`
-(`crates/tests/src/agent_presence_tests.rs:610`). A test lifecycle holds the old connection's
+(`crates/tests/src/agent_presence_tests.rs:621`). A test lifecycle holds the old connection's
 teardown in `closed`, after its Hub removal and before its write
-(`crates/modules/fleet/src/socket.rs:1330`), while the reconnect's hello lands and registers.
+(`crates/modules/fleet/src/socket.rs:1353`), while the reconnect's hello lands and registers.
 Then it lets the write go. With the pre-#2621 `mark_status(Offline)` the row reads `offline`
 under the live connection; with the compare-and-set it stays `online`.
 ⚠️ The pod's shutdown sweep (`mark_status_many`) still writes `Offline` for every agent it held,

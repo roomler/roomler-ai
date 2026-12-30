@@ -221,6 +221,12 @@ pub(crate) const LAN_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(12);
 /// "suspiciously quiet" into proof either way ~`handshake_deadline` later —
 /// vs. waiting out the full `rx_stale_deadline` (60/90 s) doing nothing.
 pub(crate) const POKE_SILENCE_AFTER: Duration = Duration::from_secs(30);
+/// #5173 — an unanswered poke this old is asked again by the sweep, where boringtun
+/// does not do it ([`WgDevice::repeat_poke`](super::wg::WgDevice::repeat_poke)).
+/// Just under the 5 s tick, so every tick of the window asks, and no sooner: the
+/// answer to the last question may still be on its way, and a new one can make
+/// boringtun forget the last.
+pub(crate) const POKE_REPEAT_AFTER: Duration = Duration::from_secs(4);
 /// Stage 2 — ALSO poke when no INITIATOR-role handshake has completed within
 /// this window (counting from install). This is the detector for the carrier
 /// class the rx-anchored rules are structurally blind to (field 2026-08-08,
@@ -259,10 +265,10 @@ pub(crate) const NETCHANGE_POKE_QUIET: Duration = Duration::from_secs(60);
 /// 2026-08-24 measured 9 dropped pings on a LAN/Srflx pair and **34** on a
 /// public pair, both matching their tier deadline almost exactly.
 ///
-/// ⚠️ The trade this makes, stated plainly: boringtun re-sends an in-flight
-/// initiation about every 5 s, so a 12 s window judges 2–3 attempts while this
-/// one judges **one**. A single dropped initiation therefore convicts. That is
-/// the right side of an asymmetric bet — a *false* conviction demotes the pair
+/// ⚠️ The trade this makes, stated plainly: an initiation that nothing answers
+/// goes out again about every 5 s ([`POKE_REPEAT_AFTER`]), so a 12 s window
+/// judges 2–3 attempts while this one judges **one**. A single dropped
+/// initiation therefore convicts. That is the right side of an asymmetric bet — a *false* conviction demotes the pair
 /// to the relay floor, which carries traffic at a worse RTT and re-upgrades
 /// itself within a sweep or two (`RekeyUnanswered` deliberately books NO
 /// PathMonitor strike or penalty, so the tier stays eligible), whereas a *late*
@@ -297,11 +303,11 @@ pub(crate) enum DeathReason {
     OneWay,
     /// Stage 2 — an active-revalidation poke (forced WG rekey,
     /// `format_handshake_initiation(force_resend: true)`) went unanswered for
-    /// the tier's [`DirectTier::handshake_deadline`]. boringtun auto-retries an
-    /// in-flight initiation every ~5 s, so even the tightest window (12 s) is
-    /// 2–3 attempts — this is proof-grade, not a single lost packet. Books NO
-    /// PathMonitor strike/penalty/Q-slam (see `PathMonitor::on_death`): the
-    /// rebuild it triggers supplies fresh evidence itself, so a transient blip
+    /// the tier's [`DirectTier::handshake_deadline`]. The initiation is repeated
+    /// every ~5 s, by boringtun or by the sweep ([`POKE_REPEAT_AFTER`]), so even
+    /// the tightest window (12 s) is 2–3 attempts — this is proof-grade, not a
+    /// single lost packet. Books NO PathMonitor strike/penalty/Q-slam (see
+    /// `PathMonitor::on_death`): the rebuild it triggers supplies fresh evidence itself, so a transient blip
     /// recovers with zero penalty and can't feed the forced-DERP escalation.
     RekeyUnanswered,
 }

@@ -41,7 +41,7 @@ use webrtc::ice_transport::ice_gathering_state::RTCIceGatheringState;
 use webrtc::peer_connection::RTCPeerConnection;
 
 use crate::rc_overlay::RankMode;
-use crate::session_carrier::OverlayPath;
+use crate::session_carrier::{OverlayPath, PairView, RelayBy, ViewerWord};
 
 /// What switch `1` appends to a ranked-last candidate's line: Chrome's
 /// `network-cost` extension attribute at its costliest, which Chrome weighs
@@ -261,12 +261,14 @@ where
 /// ADDRESSES, not just the types: a "direct" Srflx↔Prflx pair whose remote is
 /// the router's WAN IP is a NAT hairpin, while a 192.168.x remote is the true
 /// LAN path. FR-148 P4 adds how long the opening waited, and why it stopped.
+/// #5290 adds what shows the relay, last (`relay_by`, [`RelayBy`]).
 pub fn path_detected(
     session_id: ObjectId,
     relay: bool,
     local: &RTCIceCandidate,
     remote: &RTCIceCandidate,
     opening: Opening,
+    by: RelayBy,
 ) {
     tracing::info!(
         %session_id,
@@ -279,6 +281,7 @@ pub fn path_detected(
         remote_addr = %format!("{}:{}", remote.address, remote.port),
         waited_ms = opening.waited.as_millis() as u64,
         opening = %opening.exit,
+        relay_by = %by.as_str(),
         "per-session ICE path detected (adaptive bitrate)"
     );
 }
@@ -319,12 +322,13 @@ impl fmt::Display for PathRoute {
 /// The route of a pair the ICE agent read: `rides_the_mesh` is its read (the
 /// route rank's one predicate), and `overlay` what the overlay said of the
 /// remote's peer, asked only for a pair on the mesh. Off the mesh, a relay at
-/// either end is the far TURN. The overlay's words are the carrier record's
+/// either end is the far TURN: `has_a_relay` is the carrier rule's word on
+/// that ([`PairView::has_a_relay`]), so a relay learnt as peer-reflexive
+/// counts as one (#5099). The overlay's words are the carrier record's
 /// ([`crate::session_carrier::carrier_on`]), so the two name one route alike.
 pub fn path_route(
     rides_the_mesh: bool,
-    local: &RTCIceCandidate,
-    remote: &RTCIceCandidate,
+    has_a_relay: bool,
     overlay: Option<&OverlayPath>,
 ) -> PathRoute {
     if rides_the_mesh {
@@ -338,7 +342,7 @@ pub fn path_route(
             Some(OverlayPath::Other(_)) | None => PathRoute::MeshUnknown,
         };
     }
-    if local.typ == RTCIceCandidateType::Relay || remote.typ == RTCIceCandidateType::Relay {
+    if has_a_relay {
         PathRoute::Turn
     } else {
         PathRoute::Native
@@ -348,7 +352,8 @@ pub fn path_route(
 /// [`path_detected`] under `route`: the same fields, then the route, how long
 /// the agent's hold held (from its checks' start to its stop) and why it
 /// stopped (`none` when it never applied or never stopped). A callsite of its
-/// own, so the line under every other value stays byte for byte as it was.
+/// own, so the line under every other value carries none of the three.
+#[allow(clippy::too_many_arguments)]
 pub fn path_detected_on_route(
     session_id: ObjectId,
     relay: bool,
@@ -357,6 +362,7 @@ pub fn path_detected_on_route(
     opening: Opening,
     route: PathRoute,
     read: RouteRead,
+    by: RelayBy,
 ) {
     let hold_exit = read
         .hold_exit
@@ -376,6 +382,7 @@ pub fn path_detected_on_route(
         route = %route,
         hold_ms = read.held.as_millis() as u64,
         hold_exit = %hold_exit,
+        relay_by = %by.as_str(),
         "per-session ICE path detected (adaptive bitrate)"
     );
 }
@@ -384,16 +391,23 @@ pub fn path_detected_on_route(
 /// agent read no route (every value but `route`), else
 /// [`path_detected_on_route`], naming the route from the agent's read and, for
 /// a pair on the mesh, from the overlay's carrier for the remote's peer
-/// ([`crate::session_carrier::overlay_path`]).
+/// ([`crate::session_carrier::overlay_path`]). `view` is the pair as the
+/// carrier's rule reads it, and `relay` the flag the opening took from it.
 pub async fn log_path(
     session_id: ObjectId,
     relay: bool,
+    view: &PairView,
     local: &RTCIceCandidate,
     remote: &RTCIceCandidate,
     opening: Opening,
 ) {
+    // As the opening read it, without the viewer's word. `none` is also what an
+    // opening says that could not read the held candidates in time.
+    let by = view
+        .relay_by(ViewerWord::Unheard)
+        .unwrap_or(RelayBy::Nothing);
     let Some(read) = opening.route else {
-        path_detected(session_id, relay, local, remote, opening);
+        path_detected(session_id, relay, local, remote, opening, by);
         return;
     };
     let overlay = if read.rides_the_mesh {
@@ -401,8 +415,8 @@ pub async fn log_path(
     } else {
         None
     };
-    let route = path_route(read.rides_the_mesh, local, remote, overlay.as_ref());
-    path_detected_on_route(session_id, relay, local, remote, opening, route, read);
+    let route = path_route(read.rides_the_mesh, view.has_a_relay(), overlay.as_ref());
+    path_detected_on_route(session_id, relay, local, remote, opening, route, read, by);
 }
 
 #[cfg(test)]
@@ -412,6 +426,7 @@ mod tests {
     use webrtc::ice_transport::ice_protocol::RTCIceProtocol;
 
     use super::*;
+    use crate::session_carrier::{CandidateKind, RemoteRelay};
 
     /// A type-90 host on the mesh, today's override.
     const TYPE_90: u32 = (1 << 24) * 90 + (1 << 8) * 65535 + 255;
@@ -432,6 +447,17 @@ mod tests {
                 "0.0.0.0".into()
             },
             ..Default::default()
+        }
+    }
+
+    /// The pair as the carrier's rule reads it, with no relay learnt as prflx.
+    fn view(local: &RTCIceCandidate, remote: &RTCIceCandidate) -> PairView {
+        PairView {
+            local_kind: local.typ.into(),
+            remote_kind: remote.typ.into(),
+            local_addr: local.address.clone(),
+            remote_addr: remote.address.clone(),
+            remote_relay: RemoteRelay::NotShown,
         }
     }
 
@@ -578,7 +604,7 @@ mod tests {
             exit: OpeningExit::Moved,
             route: None,
         };
-        let out = logged(|| path_detected(sid(), true, &local, &remote, opening));
+        let out = logged(|| path_detected(sid(), true, &local, &remote, opening, RelayBy::Own));
         in_order(
             &out,
             &[
@@ -594,6 +620,7 @@ mod tests {
                 "remote_addr=198.51.100.4:50000",
                 "waited_ms=412",
                 "opening=moved",
+                "relay_by=own",
             ],
         );
         for (exit, word) in [
@@ -606,7 +633,8 @@ mod tests {
                 exit,
                 route: None,
             };
-            let out = logged(|| path_detected(sid(), false, &local, &remote, opening));
+            let out =
+                logged(|| path_detected(sid(), false, &local, &remote, opening, RelayBy::Nothing));
             assert!(out.contains(word) && out.contains("waited_ms=0"), "{out:?}");
         }
     }
@@ -626,7 +654,16 @@ mod tests {
         };
         let opening = Opening::on_route(read);
         let out = logged(|| {
-            path_detected_on_route(sid(), true, &local, &remote, opening, PathRoute::Turn, read)
+            path_detected_on_route(
+                sid(),
+                true,
+                &local,
+                &remote,
+                opening,
+                PathRoute::Turn,
+                read,
+                RelayBy::Own,
+            )
         });
         in_order(
             &out,
@@ -646,6 +683,7 @@ mod tests {
                 "route=turn",
                 "hold_ms=266",
                 "hold_exit=real-selected",
+                "relay_by=own",
             ],
         );
         for (route, exit, words) in [
@@ -666,7 +704,16 @@ mod tests {
                 ..read
             };
             let out = logged(|| {
-                path_detected_on_route(sid(), false, &local, &remote, opening, route, read)
+                path_detected_on_route(
+                    sid(),
+                    false,
+                    &local,
+                    &remote,
+                    opening,
+                    route,
+                    read,
+                    RelayBy::Nothing,
+                )
             });
             in_order(&out, &["opening=route", words[0], words[1]]);
         }
@@ -681,7 +728,8 @@ mod tests {
             exit: OpeningExit::Moved,
             route: None,
         };
-        let out = logged(|| rt.block_on(log_path(sid(), true, &local, &remote, legacy)));
+        let view = view(&local, &remote);
+        let out = logged(|| rt.block_on(log_path(sid(), true, &view, &local, &remote, legacy)));
         // The same line but its timestamp.
         let body = |line: &str| line.split_once(" INFO ").map(|(_, b)| b.to_owned());
         assert_eq!(
@@ -691,16 +739,20 @@ mod tests {
                 true,
                 &local,
                 &remote,
-                legacy
+                legacy,
+                RelayBy::Own
             ))),
             "byte for byte"
         );
         for field in ["route=", "hold_ms=", "hold_exit="] {
             assert!(!out.contains(field), "{field} under 0, prio and 1: {out:?}");
         }
-        assert!(out.trim_end().ends_with("opening=moved"), "{out:?}");
+        assert!(
+            out.trim_end().ends_with("opening=moved relay_by=own"),
+            "{out:?}"
+        );
         // Under `route`, off the mesh, no lookup either.
-        let out = logged(|| rt.block_on(log_path(sid(), true, &local, &remote, opening)));
+        let out = logged(|| rt.block_on(log_path(sid(), true, &view, &local, &remote, opening)));
         in_order(
             &out,
             &[
@@ -708,6 +760,7 @@ mod tests {
                 "route=turn",
                 "hold_ms=266",
                 "hold_exit=real-selected",
+                "relay_by=own",
             ],
         );
     }
@@ -818,9 +871,27 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                path_route(rides, local, remote, overlay.as_ref()),
+                path_route(rides, view(local, remote).has_a_relay(), overlay.as_ref()),
                 want,
                 "{name}"
+            );
+        }
+        // #5099: the far relay learnt as peer-reflexive is the far TURN too, and
+        // a peer-reflexive remote nothing shows to be a relay is native.
+        for (remote_relay, want) in [
+            (RemoteRelay::Signalled, PathRoute::Turn),
+            (RemoteRelay::NotShown, PathRoute::Native),
+            (RemoteRelay::Unknown, PathRoute::Native),
+        ] {
+            let learnt = PairView {
+                remote_kind: CandidateKind::Prflx,
+                remote_relay,
+                ..view(&lan_host, &far_relay)
+            };
+            assert_eq!(
+                path_route(false, learnt.has_a_relay(), None),
+                want,
+                "{learnt:?}"
             );
         }
         let words: Vec<String> = [
@@ -993,7 +1064,8 @@ mod tests {
     #[allow(dead_code)]
     fn the_path_line_is_send(local: &RTCIceCandidate, remote: &RTCIceCandidate, opening: Opening) {
         fn send<T: Send>(_: &T) {}
-        send(&log_path(sid(), false, local, remote, opening));
+        let view = view(local, remote);
+        send(&log_path(sid(), false, &view, local, remote, opening));
     }
 
     /// The pump's two reads share one connection's deadline.

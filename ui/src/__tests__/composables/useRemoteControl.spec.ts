@@ -37,6 +37,7 @@ import {
   hashClipboardText,
   hashClipboardHtml,
   createClipboardEchoGate,
+  browserHidesKeyUpUnderCmd,
   createHeldInputTracker,
   buildClipboardImageFrames,
   grantAllowsClipboard,
@@ -62,6 +63,8 @@ import {
   RC_STALL_PROBE_TICKS,
   RC_STALL_FAIL_TICKS,
   isRetryableTerminateReason,
+  endedForNoPath,
+  noPathRetryMs,
   friendlyEndReason,
   parseConsentAsks,
   awaitingConsentLabel,
@@ -191,6 +194,8 @@ import {
   RCAS_ONLY_MAX_SCALE,
   DEFAULT_RCAS_SHARPNESS,
 } from '@/workers/rc-fsr-render'
+import { RC_OVERLAY_ITEMS } from '@/components/admin/devicePolicy'
+import en from '@/locales/en.json'
 import { RC_DECODER_COLOR_SPACE, rcDecoderConfig } from '@/workers/rc-decoder-config'
 import { parseFrameHeader, isKeyframe, shouldDecodeFrame, classifyCrop } from '@/workers/rc-dc-worker'
 import {
@@ -746,17 +751,31 @@ describe('selectedRelayProtocol (FR-148 P4b-3b cell 1, the viewer reports its re
     }
   })
 
-  it('gives none for a local candidate that is not a relay, whatever else it carries', () => {
-    for (const candidateType of ['host', 'srflx', 'prflx']) {
+  it('gives none for a host or a server-reflexive local candidate, whatever else it carries', () => {
+    for (const candidateType of ['host', 'srflx']) {
       expect(selectedRelayProtocol(chromium({ candidateType })), candidateType).toBeNull()
       expect(selectedRelayProtocol(chromium({ candidateType, relayProtocol: 'tls' })), candidateType).toBeNull()
     }
   })
 
+  it('#5290: reads the relayProtocol of a peer-reflexive local candidate, and none without one', () => {
+    // The far end reached this viewer's relay at another address than the one
+    // the relay hands out, so the browser learnt its own candidate from the
+    // check's answer. Chromium keeps the relay's protocol on it.
+    for (const p of ['udp', 'tcp', 'tls'] as const) {
+      expect(selectedRelayProtocol(chromium({ candidateType: 'prflx', relayProtocol: p })), p).toBe(p)
+    }
+    // Learnt through a NAT: no relay carries it.
+    expect(selectedRelayProtocol(chromium({ candidateType: 'prflx' }))).toBeNull()
+  })
+
   it('gives none for a relay with no relayProtocol, or one outside udp, tcp and tls', () => {
-    expect(selectedRelayProtocol(chromium({ candidateType: 'relay' }))).toBeNull()
-    for (const relayProtocol of ['TLS', 'quic', 'Udp', 'tcp ', '', 6, null, true]) {
-      expect(selectedRelayProtocol(chromium({ candidateType: 'relay', relayProtocol })), String(relayProtocol)).toBeNull()
+    for (const candidateType of ['relay', 'prflx']) {
+      expect(selectedRelayProtocol(chromium({ candidateType })), candidateType).toBeNull()
+      for (const relayProtocol of ['TLS', 'quic', 'Udp', 'tcp ', '', 6, null, true]) {
+        const label = `${candidateType} ${String(relayProtocol)}`
+        expect(selectedRelayProtocol(chromium({ candidateType, relayProtocol })), label).toBeNull()
+      }
     }
   })
 
@@ -2821,6 +2840,8 @@ describe('routeKeyEvent / applyKeyRoute — one owner per key (#2888)', () => {
     pointerInside: false,
     keyboardLocked: false,
     keyboardPaused: false,
+    hostHolds: () => false,
+    cmdHidesKeyUp: false,
   }
 
   /** Route a REAL key event dispatched on `target`, read by a window-level
@@ -2922,11 +2943,11 @@ describe('routeKeyEvent / applyKeyRoute — one owner per key (#2888)', () => {
       // On the stage a dead key is forwarded as the HID usage of its position,
       // as before: nothing composes there, and the host's own layout does.
       expect(route(stage, { key: 'Dead', code: 'Backquote' })).toMatchObject({ kind: 'key', code: 0x35, down: true })
-      expect(route(stage, { key: 'Dead', code: 'Backquote' }, false)).toMatchObject({ kind: 'key', code: 0x35, down: false })
+      expect(route(stage, { key: 'Dead', code: 'Backquote' }, false, { hostHolds: () => true })).toMatchObject({ kind: 'key', code: 0x35, down: false })
       expect(route(document.body, { key: 'Dead', code: 'Quote' })).toMatchObject({ kind: 'key', code: 0x34 })
     })
 
-    it('Enter, Tab, Escape, the arrows, Backspace, Delete, Home, F2, a modifier: one HID frame, default prevented, propagation stopped', () => {
+    it('Enter, Tab, Escape, the arrows, Backspace, Delete, Home, F2, a modifier: one HID frame, default prevented, propagation stopped, let go at once but for the modifier', () => {
       const { soft } = page()
       const expected: [KeyboardEventInit, number][] = [
         [K.enter, 0x28],
@@ -2940,12 +2961,14 @@ describe('routeKeyEvent / applyKeyRoute — one owner per key (#2888)', () => {
         [K.shift, 0xe1],
       ]
       for (const [init, code] of expected) {
+        const modifier = code >= 0xe0
         for (const down of [true, false]) {
           const r = route(soft, init, down)
-          expect(r, `${init.code} ${down ? 'down' : 'up'}`).toEqual({
+          expect(r, `${init.code} ${down ? 'down' : 'up'}`).toEqual(!down && !modifier ? { kind: 'untouched', why: 'drop' } : {
             kind: 'key',
             code,
             down,
+            ...(modifier ? {} : { tap: true }),
             mods: 0,
             preventDefault: true,
             stopPropagation: true,
@@ -2961,12 +2984,13 @@ describe('routeKeyEvent / applyKeyRoute — one owner per key (#2888)', () => {
         kind: 'key',
         code: 0x06,
         down: true,
+        tap: true,
         mods: 1,
         preventDefault: true,
         stopPropagation: true,
         mirrorClipboard: true,
       })
-      expect(route(soft, K.ctrlC, false)).toMatchObject({ kind: 'key', down: false, mirrorClipboard: false })
+      expect(route(soft, K.ctrlC, false)).toEqual({ kind: 'untouched', why: 'drop' })
     })
 
     it('Ctrl+V is the deferral\'s — never preventDefault (the paste event must fire), propagation stopped, the up swallowed', () => {
@@ -3090,6 +3114,229 @@ describe('routeKeyEvent / applyKeyRoute — one owner per key (#2888)', () => {
       expect(isCopyChord(c, true)).toBe(true)
       expect(isCopyChord(c, false)).toBe(false)
       expect(isCopyChord({ ...c, code: 'KeyV' }, true)).toBe(false)
+    })
+  })
+
+  describe('a chord let go in any order leaves nothing down on the host (#3316)', () => {
+    /** One keyboard over the stage, or `on` another element, and the host's view
+     *  of it: what was sent, and what the host then holds. */
+    function keyboard(opts: { cmdHidesKeyUp?: boolean; ctrlAsCmd?: boolean; altGraph?: boolean } = {}) {
+      const at = page()
+      const tracker = createHeldInputTracker()
+      const sub = { ctrlHeldAsCmd: false }
+      const sent: Record<string, unknown>[] = []
+      const down = new Set<unknown>()
+      const fx: KeyRouteEffects = {
+        send: (m) => {
+          sent.push(m)
+          if (m.t !== 'key') return
+          if (m.down) down.add(m.code)
+          else down.delete(m.code)
+        },
+        hostKeyCode: (code, d) => translateModifierForHost(code, d, opts.ctrlAsCmd ?? false, sub),
+        held: (code, d) => tracker.key(code, d),
+        heldCount: () => tracker.size(),
+        releaseHeld: () => {},
+        sendCtrlAltDel: () => {},
+        deferPaste: () => {},
+        mirrorClipboard: () => {},
+      }
+      const key = (init: KeyboardEventInit, isDown: boolean, on: 'stage' | 'soft' | 'body' = 'stage') => {
+        const ev = new KeyboardEvent(isDown ? 'keydown' : 'keyup', { cancelable: true, ...init })
+        const verdict = route(
+          at[on],
+          init,
+          isDown,
+          {
+            pointerInside: on === 'stage',
+            hostHolds: (code) => tracker.hasKey(code),
+            cmdHidesKeyUp: opts.cmdHidesKeyUp ?? false,
+          },
+          (k) => k === 'AltGraph' && (opts.altGraph ?? false),
+        )
+        applyKeyRoute(verdict, ev, fx)
+      }
+      return { key, sent, down, tracker }
+    }
+    const frame = (code: number, isDown: boolean, mods: number) => ({ t: 'key', code, down: isDown, mods })
+
+    it('Ctrl down, A down, Ctrl up, A up: the A comes up', () => {
+      const k = keyboard()
+      k.key({ key: 'Control', code: 'ControlLeft', ctrlKey: true }, true)
+      k.key({ key: 'a', code: 'KeyA', ctrlKey: true }, true)
+      k.key({ key: 'Control', code: 'ControlLeft' }, false)
+      k.key({ key: 'a', code: 'KeyA' }, false)
+      expect(k.sent).toEqual([frame(0xe0, true, 1), frame(0x04, true, 1), frame(0xe0, false, 0), frame(0x04, false, 0)])
+      expect([...k.down]).toEqual([])
+    })
+
+    it('the same on a Mac host, where the Ctrl went out as Cmd', () => {
+      const k = keyboard({ ctrlAsCmd: true })
+      k.key({ key: 'Control', code: 'ControlLeft', ctrlKey: true }, true)
+      k.key({ key: 'a', code: 'KeyA', ctrlKey: true }, true)
+      k.key({ key: 'Control', code: 'ControlLeft' }, false)
+      k.key({ key: 'a', code: 'KeyA' }, false)
+      expect(k.sent.map((m) => m.code)).toEqual([0xe3, 0x04, 0xe3, 0x04])
+      expect([...k.down]).toEqual([])
+    })
+
+    it('End pressed alone comes up, though Ctrl and Alt are down by then', () => {
+      const k = keyboard()
+      k.key({ key: 'End', code: 'End' }, true)
+      k.key({ key: 'End', code: 'End', ctrlKey: true, altKey: true }, false)
+      expect(k.sent).toEqual([frame(0x4d, true, 0), frame(0x4d, false, 5)])
+    })
+
+    it('a typed character still sends no release, and AltGr text neither', () => {
+      const k = keyboard()
+      k.key({ key: 'a', code: 'KeyA' }, true)
+      k.key({ key: 'a', code: 'KeyA' }, false)
+      expect(k.sent).toEqual([{ t: 'key_text', text: 'a' }])
+      const g = keyboard({ altGraph: true })
+      g.key({ key: '@', code: 'KeyQ', ctrlKey: true, altKey: true }, true)
+      g.key({ key: '@', code: 'KeyQ', ctrlKey: true, altKey: true }, false)
+      expect(g.sent).toEqual([{ t: 'key_text', text: '@' }])
+    })
+
+    it('a Mac viewer: a key pressed under Cmd is let go at once, each time, and Cmd stays down until its own up', () => {
+      const k = keyboard({ cmdHidesKeyUp: true })
+      const z = { key: 'z', code: 'KeyZ', metaKey: true }
+      k.key({ key: 'Meta', code: 'MetaLeft', metaKey: true }, true)
+      k.key(z, true) // the browser sends no keyup for it
+      k.key(z, true)
+      expect([...k.down]).toEqual([0xe3])
+      k.key({ key: 'Meta', code: 'MetaLeft' }, false)
+      const tap = [frame(0x1d, true, 8), frame(0x1d, false, 8)]
+      expect(k.sent).toEqual([frame(0xe3, true, 8), ...tap, ...tap, frame(0xe3, false, 0)])
+      expect([...k.down]).toEqual([])
+    })
+
+    it('a Mac viewer: Shift under Cmd is held, as its up does come', () => {
+      const k = keyboard({ cmdHidesKeyUp: true })
+      k.key({ key: 'Meta', code: 'MetaLeft', metaKey: true }, true)
+      k.key({ key: 'Shift', code: 'ShiftLeft', metaKey: true, shiftKey: true }, true)
+      expect([...k.down]).toEqual([0xe3, 0xe1])
+    })
+
+    // An OS keyboard may keep a release to itself: Chrome for Android with Gboard
+    // reports a hardware Backspace's press and never its release, and the host
+    // repeated the key until something else let go of it.
+    describe("a key aimed at the soft keyboard's field is let go at its press", () => {
+      const BACKSPACE = { key: 'Backspace', code: 'Backspace' }
+      const CTRL = { key: 'Control', code: 'ControlLeft' }
+      const tap = (code: number, mods = 0) => [frame(code, true, mods), frame(code, false, mods)]
+      const nothingDown = (k: ReturnType<typeof keyboard>) => expect([[...k.down], k.tracker.size()]).toEqual([[], 0])
+
+      it('a Backspace whose release never comes leaves nothing down', () => {
+        const k = keyboard()
+        k.key(BACKSPACE, true, 'soft')
+        expect(k.sent).toEqual(tap(0x2a))
+        nothingDown(k)
+      })
+
+      it('a release that does come sends nothing more, in the field or after the keyboard closed', () => {
+        for (const on of ['soft', 'body', 'stage'] as const) {
+          const k = keyboard()
+          k.key({ key: 'Delete', code: 'Delete' }, true, 'soft')
+          k.key({ key: 'Delete', code: 'Delete' }, false, on)
+          expect(k.sent, on).toEqual(tap(0x4c))
+        }
+      })
+
+      it('the release of a key that was never down sends nothing', () => {
+        for (const on of ['soft', 'body', 'stage'] as const) {
+          const k = keyboard()
+          k.key({ key: 'Enter', code: 'Enter' }, false, on)
+          expect(k.sent, on).toEqual([])
+        }
+      })
+
+      // Chrome for Android calls none of a held key's keydowns a repeat: 33 in
+      // two seconds, all with `repeat` false. Other browsers say `repeat`.
+      it('a key held on purpose is one press for each keydown, whether the browser calls it a repeat or not, and stops with them', () => {
+        const times = (n: number, frames: unknown[]) => Array.from({ length: n }, () => frames).flat()
+        for (const repeat of [false, true]) {
+          const k = keyboard()
+          for (let i = 0; i < 33; i++) k.key({ ...BACKSPACE, repeat: repeat && i > 0 }, true, 'soft')
+          expect(k.sent, String(repeat)).toEqual(times(33, tap(0x2a)))
+          nothingDown(k)
+          // Delete's one release at the end adds nothing.
+          const d = keyboard()
+          for (let i = 0; i < 33; i++) d.key({ key: 'Delete', code: 'Delete', repeat: repeat && i > 0 }, true, 'soft')
+          d.key({ key: 'Delete', code: 'Delete' }, false, 'soft')
+          expect(d.sent, String(repeat)).toEqual(times(33, tap(0x4c)))
+          nothingDown(d)
+        }
+      })
+
+      it("the phone's own Backspace held, 32 pairs of press and release, stays 32 presses", () => {
+        const k = keyboard()
+        for (let i = 0; i < 32; i++) {
+          k.key(BACKSPACE, true, 'soft')
+          k.key(BACKSPACE, false, 'soft')
+        }
+        expect(k.sent).toEqual(Array.from({ length: 32 }, () => tap(0x2a)).flat())
+        nothingDown(k)
+      })
+
+      it('Ctrl+Backspace has Ctrl down around it, whether the Backspace is let go first, last or never', () => {
+        for (const order of ['first', 'last', 'never']) {
+          for (const ctrlAsCmd of [false, true]) {
+            const ctrl = ctrlAsCmd ? 0xe3 : 0xe0
+            const k = keyboard({ ctrlAsCmd })
+            k.key({ ...CTRL, ctrlKey: true }, true, 'soft')
+            k.key({ ...BACKSPACE, ctrlKey: true }, true, 'soft')
+            if (order === 'first') k.key({ ...BACKSPACE, ctrlKey: true }, false, 'soft')
+            k.key(CTRL, false, 'soft')
+            if (order === 'last') k.key(BACKSPACE, false, 'soft')
+            expect(k.sent, order).toEqual([frame(ctrl, true, 1), ...tap(0x2a, 1), frame(ctrl, false, 0)])
+            nothingDown(k)
+          }
+        }
+      })
+
+      it('a modifier stays down until its own release', () => {
+        for (const code of ['ControlLeft', 'ShiftLeft', 'AltLeft', 'MetaLeft', 'ControlRight', 'ShiftRight', 'AltRight', 'MetaRight']) {
+          const k = keyboard()
+          const key = code.replace(/Left|Right/, '')
+          k.key({ key, code }, true, 'soft')
+          expect([...k.down], code).toHaveLength(1)
+          k.key({ key, code }, false, 'soft')
+          expect(k.sent.map((m) => m.down), code).toEqual([true, false])
+          nothingDown(k)
+        }
+      })
+
+      it('a key pressed over the picture before the keyboard opened comes up once, by its release or by its next repeat', () => {
+        const k = keyboard()
+        k.key({ key: 'ArrowLeft', code: 'ArrowLeft' }, true, 'stage')
+        k.key({ key: 'ArrowLeft', code: 'ArrowLeft' }, false, 'soft')
+        expect(k.sent).toEqual(tap(0x50))
+        nothingDown(k)
+        const r = keyboard()
+        r.key({ key: 'ArrowLeft', code: 'ArrowLeft' }, true, 'stage')
+        r.key({ key: 'ArrowLeft', code: 'ArrowLeft', repeat: true }, true, 'soft')
+        nothingDown(r)
+      })
+
+      it('over the picture nothing changes: down at the press, up at the release', () => {
+        const k = keyboard()
+        k.key(BACKSPACE, true, 'stage')
+        k.key({ ...BACKSPACE, repeat: true }, true, 'stage')
+        expect(k.sent).toEqual([frame(0x2a, true, 0), frame(0x2a, true, 0)])
+        expect([...k.down]).toEqual([0x2a])
+        k.key(BACKSPACE, false, 'stage')
+        expect(k.sent.slice(2)).toEqual([frame(0x2a, false, 0)])
+        nothingDown(k)
+      })
+    })
+
+    it('browserHidesKeyUpUnderCmd: Macs and iPads, and nobody else', () => {
+      const mac = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36'
+      const ipad = 'Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1'
+      const win = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36'
+      const linux = 'Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0'
+      expect([mac, ipad, win, linux, ''].map(browserHidesKeyUpUnderCmd)).toEqual([true, true, false, false, false])
     })
   })
 
@@ -5226,6 +5473,30 @@ describe('S3 resilience: isRetryableTerminateReason', () => {
     expect(isRetryableTerminateReason('error', 'some_future_limit')).toBe(true)
     expect(isRetryableTerminateReason('agent_disconnect', undefined)).toBe(true)
   })
+
+  it('#2781: no network path is a reason of its own, matched by equality and with `error` only', () => {
+    expect(endedForNoPath('error', 'no_path_mesh_off')).toBe(true)
+    expect(endedForNoPath('error', 'no_path')).toBe(true)
+    // A word of a newer device is a plain error.
+    expect(endedForNoPath('error', 'no_path_some_day')).toBe(false)
+    expect(endedForNoPath('agent_disconnect', 'no_path')).toBe(false)
+    expect(endedForNoPath('error', undefined)).toBe(false)
+  })
+})
+
+describe('#2781: noPathRetryMs, the page\'s patience with a device that names no path', () => {
+  const waits = (s: { everConnected: boolean; external: boolean }) => [1, 2, 3, 4, 5, 6, 7, 50].map((run) => noPathRetryMs(run, s))
+
+  it('never connected: again after 5 s, once more after 30 s, then no more', () => {
+    expect(waits({ everConnected: false, external: false })).toEqual([5_000, 30_000, ...Array(6).fill(null)])
+  })
+  it('once connected: never the end, two quick tries, then never more than 30 s apart', () => {
+    expect(waits({ everConnected: true, external: false })).toEqual([0, 0, ...Array(6).fill(30_000)])
+  })
+  it('external: never, since its login opened one session', () => {
+    expect(waits({ everConnected: false, external: true })).toEqual(Array(8).fill(null))
+    expect(waits({ everConnected: true, external: true })).toEqual(Array(8).fill(null))
+  })
 })
 
 describe('FR-27: friendlyEndReason', () => {
@@ -5297,6 +5568,9 @@ describe('FR-27: friendlyEndReason', () => {
     expect(friendlyEndReason('idle_timeout', undefined)).toBeNull()
     expect(friendlyEndReason('idle_timeout', 'some_future_limit')).toBeNull()
     expect(friendlyEndReason('controller_hangup', 'max_duration')).toBeNull()
+    // #4853 — the server's word to the device about a redial, which only an
+    // older device passes on: it explains nothing to a person.
+    expect(friendlyEndReason('controller_hangup', 'redial')).toBeNull()
   })
 
   it('FR-101 P4b-2: says the session ended for want of activity when the idle limit ended it', () => {
@@ -5310,11 +5584,41 @@ describe('FR-27: friendlyEndReason', () => {
     const msg = friendlyEndReason('error', 'no_common_codec')!
     expect(msg).toMatch(/can't decode/)
     expect(msg).toMatch(/OpenH264/)
+    // FR-167 D33 (#5029 review m2): the device's side too, since the same end
+    // says the device has no encoder row for the session's path.
+    expect(msg).toMatch(/device can't send/)
     // Not "try again": a retry meets the same refusal.
     expect(msg).not.toMatch(/again/i)
     // The code explains only the `error` it rides on; a bare error is unchanged.
     expect(friendlyEndReason('error', undefined)).toBe('The session could not be established.')
     expect(friendlyEndReason('idle_timeout', 'no_common_codec')).toBeNull()
+  })
+
+  it('#2781: says that no connection can form, and the way out the policy leaves', () => {
+    const off = friendlyEndReason('error', 'no_path_mesh_off')!
+    const on = friendlyEndReason('error', 'no_path')!
+    for (const msg of [off, on]) {
+      expect(msg).toMatch(/^This device can't reach a relay server/)
+      expect(msg).toMatch(/connect from a computer on the same mesh/i)
+      expect(msg).toMatch(/another network/)
+      // Short, and no word of the wire in it.
+      expect(msg.length).toBeLessThan(260)
+      expect(msg).not.toMatch(/no_path|TURN|UDP|ICE|DTLS/)
+    }
+    // The setting is named as the Devices page shows it, only where changing
+    // it is the way out, and so is who can change it.
+    const shown = RC_OVERLAY_ITEMS.find((i) => i.value === 'on')!.title
+    expect(shown).toBe('Mesh: on')
+    expect(off).toContain(`Whoever manages the device can set it to "${shown}" under ${en.nav.devices}`)
+    expect(on).not.toContain('Mesh:')
+    // The words explain only the `error` they ride on.
+    expect(friendlyEndReason('idle_timeout', 'no_path')).toBeNull()
+    // Someone from outside the organization can follow none of the advice:
+    // the cause alone, and the same for both.
+    const cause = "This device can't reach a relay server: its network seems to block them."
+    expect(friendlyEndReason('error', 'no_path_mesh_off', null, true)).toBe(cause)
+    expect(friendlyEndReason('error', 'no_path', null, true)).toBe(cause)
+    expect(friendlyEndReason('consent_timeout', undefined, null, true)).toBe(friendlyEndReason('consent_timeout'))
   })
 })
 

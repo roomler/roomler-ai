@@ -1105,6 +1105,7 @@ mod tests {
             capabilities: AgentCaps::default(),
             access_policy: Default::default(),
             exec_policy: Default::default(),
+            cli_origin: Default::default(),
             exec_anchor: None,
             ssh_service: None,
             enrolled_with_jti: None,

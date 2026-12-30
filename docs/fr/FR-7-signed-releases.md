@@ -117,7 +117,11 @@ keys for publicly-trusted code signing since June 2023, so no CA issues a PFX.
   verification live-proven ×2** (rc.481/rc.482 macOS updates logged
   `installer .asc verified against the pinned release signing key`).
 - [x] SLSA provenance attestations on every asset
-  (`gh attestation verify <asset> --repo gjovanov/roomler-ai`).
+  (`gh attestation verify <asset> --repo gjovanov/roomler-ai` when this closed). Since the
+  repository moved to the `roomler` organisation at 2026-12-08 20:45Z, a release built after the
+  move verifies with `--repo roomler/roomler-ai`, and one built before it only with
+  `--owner gjovanov --signer-repo gjovanov/roomler-ai`, because GitHub keeps an attestation with
+  the owner it was made under (#4914, `docs/code-signing.md` §7).
 - [x] macOS interim identity stable across releases: designated requirement
   `identifier "com.roomler.agent" + cert root H"b2a06501…"` byte-identical
   rc.479→482; TCC Screen-Recording grant survived updates (operator-confirmed

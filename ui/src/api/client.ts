@@ -85,8 +85,8 @@ export function rateLimitMessage(resp: Response, data: unknown): string {
  * Only a REJECTION ends the session. `failed` is the server saying no: the
  * refresh endpoint answers a missing, expired or invalid refresh cookie with
  * a 401. `throttled` (a 429) and `unknown` (a network error, a request the
- * browser cancelled because the page is navigating away, a 5xx) say nothing
- * about whether the session is still valid, so they keep it. The next request
+ * browser cancelled because the page is navigating away, a 5xx, or a 403, which
+ * the endpoint never sends and a proxy's block page does) say nothing about whether the session is still valid, so they keep it. The next request
  * that needs the session asks again, and a dead one is rejected then.
  *
  * #1788: the network error and the cancelled request both used to count as
@@ -118,7 +118,7 @@ async function doRefresh(): Promise<RefreshOutcome> {
     })
     // The new access token arrives as a Set-Cookie; the body copy is ignored.
     if (resp.ok) return 'ok'
-    if (resp.status === 401 || resp.status === 403) return 'failed'
+    if (resp.status === 401) return 'failed'
     if (resp.status === 429) return 'throttled'
     return 'unknown'
   } catch {

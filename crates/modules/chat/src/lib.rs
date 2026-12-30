@@ -114,15 +114,15 @@ impl Module for ChatState {
         Capabilities::enabled(Self::ID)
     }
 
-    /// Exactly the paths the host mounted before P3. The call endpoints
-    /// under `/room/{room_id}/call/*` and the recording routes are NOT here:
-    /// they are conference's, still mounted by the host.
+    /// The call endpoints under `/room/{room_id}/call/*` and the recording
+    /// routes are NOT here: they are conference's, still mounted by the host.
     fn routes(&self) -> Router {
         // Room routes (under tenant) — replaces channel + conference
         let room = Router::new()
             .route("/", get(room::list))
             .route("/", post(room::create))
             .route("/explore", get(room::explore))
+            .route("/unread-counts", get(user_unread::unread_counts))
             .route("/{room_id}", get(room::get))
             .route("/{room_id}", put(room::update))
             .route("/{room_id}", delete(room::delete))

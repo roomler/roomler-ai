@@ -91,7 +91,7 @@ the useful part.
 
 ## Where to send it
 
-[github.com/gjovanov/roomler-ai/issues](https://github.com/gjovanov/roomler-ai/issues).
+[github.com/roomler/roomler-ai/issues](https://github.com/roomler/roomler-ai/issues).
 Include:
 
 :::steps

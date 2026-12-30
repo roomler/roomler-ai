@@ -294,11 +294,15 @@ describe("FR-162 P2: connected is the server's connected frame", () => {
     ws.connect()
     const s = last()
     s.opens()
-    vi.advanceTimersByTime(30_000)
+    // #5049 — inside the open's own 30 s for the frame.
+    vi.advanceTimersByTime(20_000)
     expect(pings(s)).toBe(0)
     s.says(connectedFrame('c-1'))
     s.says(connectedFrame('c-1'))
-    vi.advanceTimersByTime(30_000)
+    // 40 s after the open: a ping started at the open would have gone at 30 s.
+    vi.advanceTimersByTime(20_000)
+    expect(pings(s)).toBe(0)
+    vi.advanceTimersByTime(10_000)
     expect(pings(s)).toBe(1)
     vi.advanceTimersByTime(30_000)
     expect(pings(s)).toBe(2)

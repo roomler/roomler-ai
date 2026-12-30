@@ -214,9 +214,12 @@ pub async fn dispatch_controller_rc(
                 .await;
         }
         ClientMsg::Terminate {
-            session_id, reason, ..
+            session_id,
+            reason,
+            limit,
         } => {
-            crate::row_end::controller_end(state, user_id, *session_id, *reason).await;
+            crate::row_end::controller_end(state, user_id, *session_id, *reason, limit.as_deref())
+                .await;
         }
         _ => {}
     }

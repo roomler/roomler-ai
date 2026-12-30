@@ -20,19 +20,23 @@
 //! - directory unavailable → the S6 belt verbatim (get-or-create), with
 //!   `MEDIA_BELT_FALLBACK_TOTAL` (core metrics) counting the accepted split risk.
 //!
-//! Claim lifetime: 30 s TTL, 10 s refresh (crash gap ≤30 s; graceful
-//! shutdown compare-DELs for a zero-gap deploy handoff). A refresh
+//! Claim lifetime: 30 s TTL, 10 s refresh (crash gap ≤30 s; a pod that stops
+//! in good order gives its rooms away, [`hand_over_rooms`]). A refresh
 //! CONFLICT means a foreign pod owns the key (post-Redis-outage double
 //! claim): the **claim-loser folds** — tears down its island and pushes
 //! `media:room_closed {reason:"rehomed"}` so participants rejoin via
 //! the normal join path, which lands on the surviving owner.
 
-use std::sync::atomic::Ordering;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bson::oid::ObjectId;
+use dashmap::DashSet;
+use futures::StreamExt;
 use tracing::{debug, info, warn};
 
 use crate::ConferenceState;
+use crate::ws_media::send_media_error;
 use roomler_core::cluster::bus::BusError;
 use roomler_core::cluster::directory::{ClaimOutcome, MEDIA_TTL_SECS, OwnerRecord, media_key};
 
@@ -137,11 +141,23 @@ async fn claim_missing(
     {
         Ok(ClaimOutcome::Won) => {
             state.media_claim_tokens.insert(*rid, token);
+            // #5325 — a pod that stops opens no room. Asked after the claim, and
+            // not before: the pod can begin to stop while Redis answers, with
+            // its claims released before this one was on the list.
+            if state.handover.begun() {
+                release_media_claim(state, rid).await;
+                return MediaRoute::Local { create: false };
+            }
             info!(room = %rid, "media claim won — materializing room on this pod");
             MediaRoute::Local { create: true }
         }
         Ok(ClaimOutcome::Foreign(raw)) => match OwnerRecord::parse(&raw) {
             Some(rec) if rec.pod_id != state.pod.pod_id => MediaRoute::Remote(rec.pod_id),
+            // #5325 — another join of this very process won it, and its room may
+            // not be open yet. Both open it: `create_room` keeps the first.
+            Some(_) if !dir.is_foreign(&raw) => MediaRoute::Local {
+                create: !state.handover.begun(),
+            },
             // Our own stale record won the race window — rare; the next
             // attempt (UI retry / rejoin) prunes it via resolve.
             _ => MediaRoute::Local { create: false },
@@ -184,6 +200,10 @@ async fn belt_fallback(state: &ConferenceState, rid: &ObjectId, is_join: bool) -
     MediaRoute::Local { create }
 }
 
+/// What a person is told of a command that Redis lost on its way to the pod
+/// serving the room (#4062): the conference is where it was.
+const NO_ANSWER: &str = "The conference server did not answer — please try again";
+
 /// Forward one viewer command to the owning pod. Sends the viewer a
 /// `media:error` on terminal failure. Returns whether the owner acked.
 pub async fn forward_media_cmd(
@@ -195,9 +215,10 @@ pub async fn forward_media_cmd(
     data: Option<&serde_json::Value>,
 ) -> bool {
     let Some(bus) = state.cluster_bus.clone() else {
-        media_error(
+        send_media_error(
             state,
             connection_id,
+            msg_type,
             "Conference is hosted on another server",
         )
         .await;
@@ -209,8 +230,18 @@ pub async fn forward_media_cmd(
         "msg_type": msg_type,
         "data": data,
     });
-    // Router/transport-creating ops get the long deadline.
-    let deadline = if msg_type == "media:join" {
+    // The commands the owner asks its media worker for get the long deadline.
+    // It gives the worker `ANSWER_WITHIN` (3 s) and then answers here whatever
+    // came of it (#5302), so a live owner with a slow worker is not taken for
+    // a dead one below, which would throw everyone out of the call.
+    let deadline = if matches!(
+        msg_type,
+        "media:join"
+            | "media:connect_transport"
+            | "media:produce"
+            | "media:consume"
+            | "media:producer_pause"
+    ) {
         std::time::Duration::from_secs(5)
     } else {
         roomler_core::cluster::bus::RPC_DEADLINE
@@ -231,12 +262,32 @@ pub async fn forward_media_cmd(
         // toward the pod it names, then give up (bounded chain).
         Err(BusError::Nack(reason)) if reason.starts_with("not_owner:") => {
             let next = reason.trim_start_matches("not_owner:").to_string();
+            // #5325 — that pod stops: it serves no join and knows no other
+            // owner. Its record goes, and the join is served from here.
+            if next.is_empty() && msg_type == "media:join" {
+                info!(%owner_pod, "media:join: the owner is stopping");
+                return prune_owner_record(
+                    state,
+                    connection_id,
+                    user_id,
+                    msg_type,
+                    data,
+                    owner_pod,
+                )
+                .await;
+            }
             if next.is_empty() || next == owner_pod {
                 if best_effort {
                     debug!(%owner_pod, "media:view forward: owner moved, report dropped");
                     return false;
                 }
-                media_error(state, connection_id, "Conference moved — please rejoin").await;
+                send_media_error(
+                    state,
+                    connection_id,
+                    msg_type,
+                    "Conference moved — please rejoin",
+                )
+                .await;
                 return false;
             }
             match bus
@@ -247,7 +298,11 @@ pub async fn forward_media_cmd(
                 Err(e) => {
                     debug!(%e, "media.cmd retry toward re-declared owner failed");
                     if !best_effort {
-                        media_error(state, connection_id, "Conference moved — please rejoin").await;
+                        let why = match e {
+                            BusError::Redis(_) => NO_ANSWER,
+                            _ => "Conference moved — please rejoin",
+                        };
+                        send_media_error(state, connection_id, msg_type, why).await;
                     }
                     false
                 }
@@ -258,15 +313,29 @@ pub async fn forward_media_cmd(
                 debug!(%owner_pod, %reason, "media:view forward refused, report dropped");
                 return false;
             }
-            media_error(state, connection_id, &format!("Conference error: {reason}")).await;
+            send_media_error(
+                state,
+                connection_id,
+                msg_type,
+                &format!("Conference error: {reason}"),
+            )
+            .await;
             false
         }
-        // Deadline/Redis — the owner is presumed dead: prune the record
+        // Deadline — the owner is presumed dead: prune the record
         // we acted on (compare-DEL against what we observed) so the next
         // join re-claims on a live pod. Never for a view: a dropped report
-        // is no evidence that the owner is dead.
+        // is no evidence that the owner is dead. Never for a Redis error
+        // either (#4062): it says nothing about the owner, and may even hide
+        // that the owner got the command. Without its claim the owner folds
+        // the room at its next refresh, and everyone in it rejoins.
         Err(e) if best_effort => {
             debug!(%owner_pod, %e, "media:view forward failed, report dropped (no prune)");
+            false
+        }
+        Err(e @ BusError::Redis(_)) => {
+            warn!(%owner_pod, %e, "media.cmd not relayed: Redis did not answer; the owner's claim stays");
+            send_media_error(state, connection_id, msg_type, NO_ANSWER).await;
             false
         }
         Err(e) => {
@@ -315,27 +384,14 @@ async fn prune_owner_record(
             }
         }
     }
-    media_error(
+    send_media_error(
         state,
         connection_id,
+        msg_type,
         "Conference owner unreachable — please rejoin",
     )
     .await;
     false
-}
-
-async fn media_error(state: &ConferenceState, connection_id: &str, message: &str) {
-    let msg = serde_json::json!({
-        "type": "media:error",
-        "data": { "message": message }
-    });
-    roomler_core::ws::dispatcher::send_to_connection_routed(
-        &state.ws_storage,
-        &state.redis_pubsub,
-        connection_id,
-        &msg,
-    )
-    .await;
 }
 
 /// Why a room's media closes, which decides who tells its people what.
@@ -573,6 +629,10 @@ pub async fn forward_close_leave(state: &ConferenceState, user_id: &ObjectId, co
 /// signal; participants re-enter via the normal join path, which routes
 /// to the surviving owner.
 pub async fn fold_media_room(state: &ConferenceState, rid: &ObjectId, reason: &str) {
+    // #5325 — the hand-over of a stopping pod tells its people.
+    if state.handover.begun() {
+        return;
+    }
     warn!(room = %rid, reason, "folding local media-room island");
     roomler_core::cluster::metrics::bump(&roomler_core::cluster::metrics::MEDIA_FOLD_TOTAL);
     // The key belongs to the foreign owner now — drop the token WITHOUT
@@ -585,10 +645,7 @@ pub async fn fold_media_room(state: &ConferenceState, rid: &ObjectId, reason: &s
         .map(|room| room.participants.iter().map(|p| p.key().clone()).collect())
         .unwrap_or_default();
     state.room_manager.remove_room(rid);
-    let event = serde_json::json!({
-        "type": "media:room_closed",
-        "data": { "room_id": rid.to_hex(), "reason": "rehomed" }
-    });
+    let event = rehomed_event(rid);
     for conn in &conns {
         roomler_core::ws::dispatcher::send_to_connection_routed(
             &state.ws_storage,
@@ -598,6 +655,15 @@ pub async fn fold_media_room(state: &ConferenceState, rid: &ObjectId, reason: &s
         )
         .await;
     }
+}
+
+/// What each person of a room that moved is told: their page joins again, and
+/// lands on the pod that serves the room by then.
+fn rehomed_event(rid: &ObjectId) -> serde_json::Value {
+    serde_json::json!({
+        "type": "media:room_closed",
+        "data": { "room_id": rid.to_hex(), "reason": "rehomed" }
+    })
 }
 
 /// One claim-maintenance pass: lazy-release tokens whose room is gone,
@@ -621,7 +687,14 @@ pub async fn refresh_media_claims_once(state: &ConferenceState) {
             }
             continue;
         }
-        match dir.refresh_if_mine(&key, &token, MEDIA_TTL_SECS).await {
+        let refreshed = dir.refresh_if_mine(&key, &token, MEDIA_TTL_SECS).await;
+        // #5325 — the pod began to stop meanwhile. A refresh writes a claim
+        // that is gone again, so this one may stand behind its release.
+        if state.handover.begun() {
+            let _ = dir.release(&key, &token).await;
+            return;
+        }
+        match refreshed {
             Ok(true) => {}
             Ok(false) => fold_media_room(state, &rid, "claim held by a foreign pod").await,
             // Redis flap: never fold on an ERROR — the 30 s TTL is the
@@ -643,6 +716,10 @@ pub async fn refresh_media_claims_once(state: &ConferenceState) {
         .filter(|rid| !state.media_claim_tokens.contains_key(rid))
         .collect();
     for rid in orphans {
+        // #5325 — the rooms of a pod that stops have no token either.
+        if state.handover.begun() {
+            return;
+        }
         let key = media_key(&rid.to_hex());
         let token = dir.owner_token("media");
         match dir.claim_nx(&key, &token, MEDIA_TTL_SECS).await {
@@ -804,30 +881,113 @@ pub(crate) fn rooms_gone(
     gone
 }
 
-/// Wire the C-4 machinery: bus handlers (owner side) + the claim
-/// heartbeat. Called once at the end of `ConferenceState::new` (the bus
-/// handlers need the fully-built state).
-/// Graceful shutdown: compare-DEL every media claim this pod holds so a
-/// deploy hands each room off with a ZERO-length ownerless window instead
-/// of waiting out the 30 s TTL. Conference's `Module::shutdown`; the host's
-/// `shutdown_cleanup` used to do this inline (C-4).
-pub async fn release_all_claims(state: &ConferenceState) {
-    let Some(dir) = &state.cluster_directory else {
-        return;
-    };
-    let held: Vec<(ObjectId, String)> = state
-        .media_claim_tokens
-        .iter()
-        .map(|e| (*e.key(), e.value().clone()))
-        .collect();
-    for (rid, token) in held {
-        state.media_claim_tokens.remove(&rid);
-        if let Err(e) = dir.release(&media_key(&rid.to_hex()), &token).await {
-            debug!(room = %rid, %e, "shutdown: media claim release failed");
-        }
+/// What a pod that stops knows about giving its rooms away (#5325).
+#[derive(Default)]
+pub struct Handover {
+    begun: AtomicBool,
+    /// Who was told that their room moved, each once.
+    told: DashSet<(ObjectId, String)>,
+}
+
+impl Handover {
+    /// The pod is stopping. It keeps the people it has until its process ends,
+    /// and takes no room and no join from another pod any more.
+    pub fn begun(&self) -> bool {
+        self.begun.load(Ordering::SeqCst)
     }
 }
 
+/// How long a stopping pod gives to its rooms, all of them together. Redis
+/// answers each command in well under a millisecond, so 200 rooms take some
+/// tens of milliseconds (`crates/tests/src/media_handover_tests.rs` measures
+/// it); the bound is for a Redis that does not answer. What it cuts off heals
+/// slower: a claim ends by its TTL or at the first join that asks this pod,
+/// and a person who was not told stays without picture and sound until they
+/// join again.
+pub const HANDOVER_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How many rooms are given away side by side.
+const HANDOVER_AT_ONCE: usize = 32;
+
+/// #5325 — the pod stops in good order: every room it serves goes to the pods
+/// that stay. Conference's `Module::shutdown`.
+///
+/// Room by room, the claim first (compare-DEL, so the room has no ownerless
+/// window as after a crash, the TTL's 30 s), then the word to its people
+/// ([`tell_moved`]): a page joins again the moment it is told, and must find
+/// the claim gone. This pod serves and claims until its process ends, so it
+/// says before all else that it is stopping ([`Handover::begun`]), and every
+/// way that would bring a room back to it reads that.
+pub async fn hand_over_rooms(state: &ConferenceState) {
+    state.handover.begun.store(true, Ordering::SeqCst);
+    let mut rooms: HashSet<ObjectId> = state
+        .media_claim_tokens
+        .iter()
+        .map(|claim| *claim.key())
+        .collect();
+    rooms.extend(
+        state
+            .room_manager
+            .rooms_ref()
+            .iter()
+            .map(|room| *room.key()),
+    );
+    if rooms.is_empty() {
+        return;
+    }
+    let (count, started) = (rooms.len(), std::time::Instant::now());
+    let given_away =
+        futures::stream::iter(rooms).for_each_concurrent(HANDOVER_AT_ONCE, |rid| async move {
+            release_media_claim(state, &rid).await;
+            for connection_id in state.room_manager.connection_ids(&rid) {
+                tell_moved(state, &rid, &connection_id).await;
+            }
+        });
+    let in_time = tokio::time::timeout(HANDOVER_BOUND, given_away)
+        .await
+        .is_ok();
+    let (told, took_ms) = (state.handover.told.len(), started.elapsed().as_millis());
+    if in_time {
+        info!(
+            rooms = count,
+            told, took_ms, "stopping: the media rooms are given away"
+        );
+    } else {
+        warn!(
+            rooms = count,
+            told, took_ms, "stopping: the bound ended the hand-over of the media rooms"
+        );
+    }
+}
+
+/// Tell one person that their room moved off this pod, which is stopping:
+/// once, and only when their socket is on another pod. A socket of this pod
+/// ends with it, and its page joins again when the socket is back. The word
+/// would have it join twice: now, on the socket that is about to end, and then.
+async fn tell_moved(state: &ConferenceState, rid: &ObjectId, connection_id: &str) {
+    if state
+        .ws_storage
+        .get_sender_by_connection(connection_id)
+        .is_some()
+        || !state
+            .handover
+            .told
+            .insert((*rid, connection_id.to_string()))
+    {
+        return;
+    }
+    roomler_core::ws::dispatcher::send_to_connection_routed(
+        &state.ws_storage,
+        &state.redis_pubsub,
+        connection_id,
+        &rehomed_event(rid),
+    )
+    .await;
+}
+
+/// Wire the C-4 machinery: bus handlers (owner side) + the claim
+/// heartbeat. Called once at the end of `ConferenceState::new` (the bus
+/// handlers need the fully-built state).
 pub fn wire_media_cluster(state: &ConferenceState) {
     if let Some(bus) = &state.cluster_bus {
         // media.cmd — execute one viewer command against the local room.
@@ -974,6 +1134,12 @@ async fn handle_media_cmd_rpc(
         .and_then(|s| ObjectId::parse_str(s).ok())
         .ok_or_else(|| "missing room_id".to_string())?;
 
+    // #5325 — a pod that stops seats nobody from another pod. It names no
+    // owner, and the pod that asked takes the room (`forward_media_cmd`).
+    if msg_type == "media:join" && state.handover.begun() {
+        return Err("not_owner:".to_string());
+    }
+
     // A forwarded join is admitted here as well, and before placement, so
     // one this pod refuses (a pod that did not gate it forwarded it) claims
     // nothing. The refusal reaches the viewer conn-addressed, and the RPC
@@ -996,6 +1162,11 @@ async fn handle_media_cmd_rpc(
             match (&pass, data.as_ref()) {
                 (Some(pass), Some(frame)) => {
                     crate::ws_media::handle_media_join(&state, pass, frame, create).await;
+                    // #5325 — the pod began to stop while it seated them, and
+                    // may have told the room's people before.
+                    if state.handover.begun() {
+                        tell_moved(&state, &rid, &conn).await;
+                    }
                 }
                 _ => {
                     crate::ws_media::dispatch_media_local(

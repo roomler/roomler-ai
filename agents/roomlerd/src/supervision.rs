@@ -259,6 +259,58 @@ static CURRENT: std::sync::OnceLock<Supervision> = std::sync::OnceLock::new();
 /// Remember this process's supervisor. Only the first call counts.
 pub fn set_current(supervision: Supervision) {
     let _ = CURRENT.set(supervision);
+    // Here, at the start: a parent that goes is replaced by the service manager.
+    #[cfg(target_os = "linux")]
+    let _ = UNIT_ENDS_THE_REST.set({
+        let cgroup_of = |who: &str| std::fs::read_to_string(format!("/proc/{who}/cgroup")).ok();
+        systemd_ends_the_rest(
+            cgroup_of("self").as_deref(),
+            std::env::var(SYSTEMD_EXEC_PID_ENV).ok().as_deref(),
+            std::process::id(),
+            cgroup_of(&std::os::unix::process::parent_id().to_string()).as_deref(),
+        )
+    });
+}
+
+/// The pid of the process that systemd itself started for the unit (systemd 248 and
+/// later). What that process starts inherits the variable, and has another pid.
+#[cfg(target_os = "linux")]
+const SYSTEMD_EXEC_PID_ENV: &str = "SYSTEMD_EXEC_PID";
+
+/// What [`set_current`] found for [`unit_ends_the_rest`].
+#[cfg(target_os = "linux")]
+static UNIT_ENDS_THE_REST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// #5457 — whether systemd ends what this process leaves running, as the main process of
+/// one of [`SYSTEMD_UNITS`]: the unit ends with it, and with the unit every process of
+/// its cgroup, in the time that the unit gives. `false` where that is not certain.
+pub fn unit_ends_the_rest() -> bool {
+    #[cfg(target_os = "linux")]
+    return UNIT_ENDS_THE_REST.get().copied().unwrap_or(false);
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// [`unit_ends_the_rest`], from its evidence: the content of `/proc/<pid>/cgroup` for this
+/// process and its parent, and `SYSTEMD_EXEC_PID`.
+///
+/// The cgroup alone is not enough, nor is [`SYSTEMD_INVOCATION_ENV`]: a daemon started from
+/// a shell of the unit has both, and the unit goes on without it.
+pub fn systemd_ends_the_rest(
+    cgroup: Option<&str>,
+    exec_pid: Option<&str>,
+    pid: u32,
+    parents_cgroup: Option<&str>,
+) -> bool {
+    if cgroup.and_then(systemd_unit_in_cgroup).is_none() {
+        return false;
+    }
+    match exec_pid {
+        Some(exec_pid) => exec_pid.trim().parse() == Ok(pid),
+        // An older systemd. The manager itself, of the system or of a user, is alone in
+        // its `init.scope`.
+        None => parents_cgroup.is_some_and(|c| c.lines().any(|l| l.ends_with("/init.scope"))),
+    }
 }
 
 /// This process's supervisor, once `run` has decided it; `None` before, and
@@ -338,6 +390,10 @@ pub fn decide_restart(i: &RestartInputs) -> Result<RestartPlan, String> {
     if matches!(i.supervision, Supervision::MacosSupervisor)
         && i.uptime < MACOS_SUPERVISED_MIN_UPTIME
     {
+        #[allow(
+            clippy::unchecked_time_subtraction,
+            reason = "i.uptime < MACOS_SUPERVISED_MIN_UPTIME"
+        )]
         let left = MACOS_SUPERVISED_MIN_UPTIME - i.uptime;
         return Err(format!(
             "the service started {} s ago — try again in {} s (the macOS supervisor counts an \
@@ -614,32 +670,151 @@ pub fn write_record_in(
     path: &Path,
     rec: &RestartRecord,
 ) -> Result<(), String> {
-    use std::io::Write as _;
     let body = serde_json::to_vec(rec).map_err(|e| format!("encoding the record: {e}"))?;
+    write_whole_in(machine, path, &body, "restart record", Durable::Bytes)
+}
+
+/// How much of [`write_whole_in`]'s write is on the disk when it returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Durable {
+    /// The bytes: the temp file is flushed before the rename. A crash of the
+    /// process leaves the old record or the new one; an OS crash inside the
+    /// file system's commit window can leave the old one (the restart record,
+    /// where that only means an older record).
+    Bytes,
+    /// The bytes and the NAME: the rename itself is flushed before the call
+    /// returns (the folder fsynced on Unix; on Windows `MOVEFILE_WRITE_THROUGH`
+    /// and the renamed file's own handle flushed, which on NTFS writes the
+    /// volume's log through the rename's record). FR-167 D23's crash guard
+    /// writes its sessions' records this way, before they run a canary entry:
+    /// a rename an OS crash loses there is a false clear (#4991, review F1).
+    /// A flush that fails is a failed write, with the file already renamed.
+    Name,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests (FR-167 D23, review F1): the [`Durable::Name`] writes this thread
+    /// finished, counted once the name's flush returned.
+    static NAMES_FLUSHED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Tests: the next [`Durable::Name`] write's flush fails, after its rename.
+    static FAIL_NEXT_NAME_FLUSH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests: how many [`Durable::Name`] writes this thread finished.
+#[cfg(test)]
+pub(crate) fn names_flushed() -> u32 {
+    NAMES_FLUSHED.get()
+}
+
+/// Tests: make this thread's next [`Durable::Name`] flush fail.
+#[cfg(test)]
+pub(crate) fn fail_next_name_flush() {
+    FAIL_NEXT_NAME_FLUSH.set(true);
+}
+
+/// A small record beside the config, written WHOLE: below the machine folder
+/// held from `machine` on Windows ([`write_held`]), else a temp file, fsync,
+/// rename, so a crash mid-write leaves the old record or the new one, never
+/// half of either. `site` names the record in the one WARN the held switch's
+/// `0` gives ([`roomler_node_core::machine_tree::held_switch_on`]); `durable`
+/// says whether the rename is flushed too.
+///
+/// The restart record's ([`write_record_in`]) and FR-167 D23's crash guard's
+/// (`canary_guard`): one by-path branch for both (FR-145 D8).
+pub(crate) fn write_whole_in(
+    machine: Option<&Path>,
+    path: &Path,
+    body: &[u8],
+    site: &'static str,
+    durable: Durable,
+) -> Result<(), String> {
+    use std::io::Write as _;
     #[cfg(windows)]
     if let Some(base) = machine
-        && roomler_node_core::machine_tree::held_switch_on("restart record")
+        && roomler_node_core::machine_tree::held_switch_on(site)
     {
-        return write_held(base, path, &body);
+        let written = write_held(base, path, body, durable);
+        #[cfg(test)]
+        if written.is_ok() && durable == Durable::Name {
+            NAMES_FLUSHED.set(NAMES_FLUSHED.get() + 1);
+        }
+        return written;
     }
     #[cfg(not(windows))]
-    let _ = machine;
+    let _ = (machine, site);
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let write = || -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&body)?;
+        f.write_all(body)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, path)
+        match durable {
+            Durable::Bytes => std::fs::rename(&tmp, path),
+            Durable::Name => rename_durably(&f, &tmp, path),
+        }
     };
-    write().map_err(|e| {
+    let written = write().map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("writing {}: {e}", path.display())
-    })
+    });
+    #[cfg(test)]
+    if written.is_ok() && durable == Durable::Name {
+        NAMES_FLUSHED.set(NAMES_FLUSHED.get() + 1);
+    }
+    written
+}
+
+/// [`Durable::Name`]'s rename by path (Unix): the rename, then its folder
+/// fsynced, as `config::save_with_base` does, except that a failed fsync
+/// fails the write here.
+#[cfg(not(windows))]
+fn rename_durably(_file: &std::fs::File, tmp: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::rename(tmp, path)?;
+    #[cfg(test)]
+    if FAIL_NEXT_NAME_FLUSH.replace(false) {
+        return Err(std::io::Error::other("a test's failed flush"));
+    }
+    let folder = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::File::open(folder)?.sync_all()
+}
+
+/// [`Durable::Name`]'s rename by path (Windows): `MoveFileExW` with
+/// `MOVEFILE_WRITE_THROUGH`, then `file`, the temp file's own handle (std
+/// opens it sharing delete, so the move takes the name from under it), is
+/// flushed: it names the renamed file now, and its flush writes NTFS's log
+/// through the rename, the held branch's mechanism (`write_file_durable`).
+#[cfg(windows)]
+fn rename_durably(file: &std::fs::File, tmp: &Path, path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(Some(0)).collect() };
+    let (from, to) = (wide(tmp), wide(path));
+    // SAFETY: two NUL-terminated paths that live across the call.
+    let moved = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[cfg(test)]
+    if FAIL_NEXT_NAME_FLUSH.replace(false) {
+        return Err(std::io::Error::other("a test's failed flush"));
+    }
+    file.sync_all()
 }
 
 /// [`write_record_in`]'s write below the machine folder held from `base`.
 #[cfg(windows)]
-fn write_held(base: &Path, path: &Path, body: &[u8]) -> Result<(), String> {
+fn write_held(base: &Path, path: &Path, body: &[u8], durable: Durable) -> Result<(), String> {
     use roomler_node_core::machine_tree::{HeldPath, Seal};
     let not_written = |e: &dyn std::fmt::Display| format!("writing {}: {e}", path.display());
     let (Some(folder), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
@@ -647,14 +822,17 @@ fn write_held(base: &Path, path: &Path, body: &[u8]) -> Result<(), String> {
         return Err(not_written(&"it has no folder or no name"));
     };
     HeldPath::machine_owned(base, folder, Seal::Private)
-        .and_then(|held| held.write_file(name, body, Seal::Private))
+        .and_then(|held| match durable {
+            Durable::Bytes => held.write_file(name, body, Seal::Private),
+            Durable::Name => held.write_file_durable(name, body, Seal::Private),
+        })
         .map_err(|r| not_written(&r))
 }
 
 /// The machine's `%PROGRAMDATA%` when `path` is directly in the machine folder
 /// (`appdirs::machine_global_dir`) on Windows: the service's record; `None`
 /// anywhere else.
-fn machine_base_of(path: &Path) -> Option<PathBuf> {
+pub(crate) fn machine_base_of(path: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     {
         use roomler_node_core::appdirs::{in_folder, machine_global_dir, machine_program_data};
@@ -685,6 +863,37 @@ pub fn sanitize_reason(reason: &str) -> String {
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+/// #3751 — the command that restarts this roomlerd on a Mac. A worker of the
+/// root daemon has no LaunchAgent and never outlives that daemon, so there the
+/// daemon's own job is restarted, as for the daemon itself. The package's
+/// post-install script prints the same line by the same rule.
+#[cfg(any(target_os = "macos", test))]
+pub fn mac_restart_command(supervision: Option<Supervision>, root: bool) -> &'static str {
+    if root || supervision == Some(Supervision::MacosSupervisor) {
+        "sudo launchctl kickstart -k system/com.roomler.daemon"
+    } else {
+        "launchctl kickstart -k gui/$(id -u)/com.roomler.agent"
+    }
+}
+
+/// #3164, #3751 — how a Screen Recording grant takes effect on this Mac: the
+/// end of each log line that says the grant is missing.
+#[cfg(any(target_os = "macos", test))]
+pub fn restart_after_grant(supervision: Option<Supervision>, root: bool) -> String {
+    format!(
+        "then restart roomlerd: macOS applies that grant to a freshly started process only. Its \
+         own Quit & Reopen restarts it, as does Restart in the Roomler menu-bar app, or {}",
+        mac_restart_command(supervision, root)
+    )
+}
+
+/// [`restart_after_grant`] for this process.
+#[cfg(target_os = "macos")]
+pub fn restart_after_grant_here() -> String {
+    // SAFETY: reads the caller's own credentials; it cannot fail.
+    restart_after_grant(current(), unsafe { libc::geteuid() } == 0)
 }
 
 #[cfg(test)]
@@ -720,6 +929,27 @@ mod tests {
         name: "roomlerd.service",
         user: false,
     };
+
+    /// #3751 — the restart a Mac is told names the job its layout has: for a
+    /// worker of the root daemon and for that daemon, the daemon's; for a
+    /// per-user roomlerd, the LaunchAgent's.
+    #[test]
+    fn a_macs_restart_names_the_job_its_layout_has() {
+        let none = env_of(&[]);
+        let agent = env_of(&[(LAUNCHD_LABEL_ENV, "com.roomler.agent")]);
+        let daemon = env_of(&[(LAUNCHD_LABEL_ENV, "com.roomler.daemon")]);
+        let system = " sudo launchctl kickstart -k system/com.roomler.daemon";
+        let gui = " or launchctl kickstart -k gui/$(id -u)/com.roomler.agent";
+        for (supervision, root, end) in [
+            (Some(detect(None, true, &none, None)), false, system),
+            (Some(detect(None, false, &daemon, None)), true, system),
+            (Some(detect(None, false, &agent, None)), false, gui),
+            (None, false, gui),
+        ] {
+            let line = restart_after_grant(supervision, root);
+            assert!(line.ends_with(end), "{supervision:?}: {line}");
+        }
+    }
 
     /// The whole table, one row per way a daemon gets started.
     #[test]
@@ -856,6 +1086,46 @@ mod tests {
             "0::/system.slice/roomlerd.service/child.scope\n",
         ] {
             assert_eq!(systemd_unit_in_cgroup(not_ours), None, "{not_ours:?}");
+        }
+    }
+
+    /// #5457 — systemd ends the rest for the main process of a unit of ours alone. Who
+    /// cannot tell is told no, and the daemon ends its sessions' programs itself.
+    #[test]
+    fn only_a_units_main_process_leaves_the_rest_to_systemd() {
+        const INIT: Option<&str> = Some("0::/init.scope\n");
+        const USERS_INIT: Option<&str> =
+            Some("0::/user.slice/user-1000.slice/user@1000.service/init.scope\n");
+        const SHELL: Option<&str> = Some("0::/system.slice/roomlerd.service\n");
+        let system = Some(SYSTEM_UNIT_CGROUP);
+        let user = Some(USER_UNIT_CGROUP);
+        for (what, cgroup, exec_pid, parent, ends) in [
+            ("the unit's main process", system, Some("40"), INIT, true),
+            ("a user unit's", user, Some("40"), USERS_INIT, true),
+            ("one under an older systemd", system, None, INIT, true),
+            ("a user's, there", user, None, USERS_INIT, true),
+            ("cgroups as they were", Some(V1_CGROUP), None, INIT, true),
+            // Started from a shell of the unit: it has the cgroup and the environment.
+            ("an orphan", system, Some("39"), SHELL, false),
+            ("one whose shell has gone", system, Some("39"), INIT, false),
+            ("one under an older systemd", system, None, SHELL, false),
+            ("one that cannot tell", system, None, None, false),
+            ("one that reads no pid", system, Some("?"), INIT, false),
+            // By hand, in a container, under somebody else's unit.
+            (
+                "no unit of ours",
+                Some(TRANSIENT_CGROUP),
+                Some("40"),
+                INIT,
+                false,
+            ),
+            ("no cgroup", None, Some("40"), INIT, false),
+        ] {
+            assert_eq!(
+                systemd_ends_the_rest(cgroup, exec_pid, 40, parent),
+                ends,
+                "{what}"
+            );
         }
     }
 

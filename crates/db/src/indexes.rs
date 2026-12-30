@@ -574,6 +574,24 @@ pub fn index_plan(multi_block: bool) -> IndexPlan {
         sets.push(set(coll, idx));
     }
 
+    // #5059 — one record a server process, beaten every 15 s and read by its
+    // `_id` (`roomler_core::cluster::process`). It outlives the process long
+    // enough for a pod to end what the process left open, minutes after it.
+    sets.push(set(
+        "pod_processes",
+        vec![index_ttl(bson::doc! { "seen_at": 1 }, 30 * 24 * 60 * 60)],
+    ));
+
+    // #3959 — one row an alert of the server's log, counted by name since a
+    // time. 30 days, like the crashes devices report; no person in it.
+    sets.push(set(
+        "server_alerts",
+        vec![
+            index(bson::doc! { "name": 1, "ts": 1 }),
+            index_ttl(bson::doc! { "ts": 1 }, 30 * 24 * 60 * 60),
+        ],
+    ));
+
     IndexPlan { multi_block, sets }
 }
 

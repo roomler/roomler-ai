@@ -2,8 +2,8 @@
 #
 # A fresh install's coturn crash-looped, and then, with the flag gone, refused every relay
 # to the public address, and no lane starts coturn, so nothing noticed. This runs the check
-# a self-hoster runs, with the file's own image and command. coturn runs in the server's
-# network namespace, so that brings up the stack the file defines: the published server
+# a self-hoster runs, with the file's own image and flags. coturn runs in the server's
+# container, so that brings up the stack the file defines: the published server
 # image is pulled, and nothing here compiles anything.
 #
 # ⚠️ ROOMLER_PUBLIC_IP is a documentation address (RFC 5737), not this runner's. A permission
@@ -38,9 +38,13 @@ jobs:
   coturn:
     name: coturn stays up and relays
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+
+      # docs/self-hosting.md, "Ports a connection of the host can take".
+      - name: No connection of the runner takes a port the file publishes
+        run: sudo sysctl -w net.ipv4.ip_local_reserved_ports=40000-40031,49152-49252
 
       - name: An env file, made the way the docs make one
         run: |
@@ -57,7 +61,7 @@ jobs:
         run: |
           docker version --format 'engine {{.Server.Version}}'
           docker compose version
-          docker compose -f docker-compose.selfhost.yml --env-file "$RUNNER_TEMP/selfhost.env" pull --quiet
+          bash scripts/three-tries.sh docker compose -f docker-compose.selfhost.yml --env-file "$RUNNER_TEMP/selfhost.env" pull --quiet
 
       # Every step below runs however the one before it ended: each file's answer is its own.
       - name: docker-compose.selfhost.yml, with a public address
@@ -72,23 +76,61 @@ jobs:
             bash scripts/selfhost-coturn-check.sh --file docker-compose.selfhost.yml --env-file "$RUNNER_TEMP/selfhost-public.env"
           done
 
-      # coturn's way back into the namespace is a healthcheck, and nothing else would notice
-      # if an image or an engine stopped honouring it.
-      - name: The server crashes, and coturn comes back into its namespace
+      # #3383: the relay was a container of its own, and a server that was down at the moment
+      # Docker started that one left it exited for good, with /health at 200. Nothing here
+      # touches the stack between a fault and its reading, so what is read came back by itself.
+      - name: The server crash-loops, then Docker restarts without Mongo, and the relay comes back
         if: ${{ !cancelled() }}
         run: |
           dc=(docker compose -f docker-compose.selfhost.yml --env-file "$RUNNER_TEMP/selfhost-public.env")
-          sudo kill -9 "$(docker inspect -f '{{.State.Pid}}' "$("${dc[@]}" ps -q roomler)")"
-          for _ in $(seq 1 30); do
-            sleep 2
-            s="$("${dc[@]}" ps -q roomler)"; c="$("${dc[@]}" ps -q coturn)"
-            [ -n "$s" ] && [ -n "$c" ] || continue
-            # A coturn its healthcheck is restarting is still listed, and its exec fails: under
-            # the step's `bash -e` a failed assignment ended the step with no output.
-            a="$(docker exec "$c" readlink /proc/self/ns/net 2>/dev/null || true)"
-            [ -n "$a" ] && [ "$a" = "$(docker exec "$s" readlink /proc/self/ns/net 2>/dev/null)" ] && break
+          back() { # back <what>: the server answers, and coturn runs beside it, without a command to the stack
+            for _ in $(seq 1 150); do
+              curl -fsS -m 3 -o /dev/null http://localhost:8080/health 2>/dev/null && break
+              sleep 1
+            done
+            curl -fsS -m 3 -o /dev/null http://localhost:8080/health || { echo "::error::$1: the server did not come back within 150 s"; exit 1; }
+            [ "$2" = server ] && return
+            for _ in $(seq 1 30); do
+              docker exec "$("${dc[@]}" ps -q roomler)" pidof turnserver && return
+              sleep 1
+            done
+            "${dc[@]}" ps -a
+            echo "::error::$1: the server is back, and its relay is not"
+            exit 1
+          }
+          for _ in 1 2 3 4 5; do
+            sudo kill -9 "$(docker inspect -f '{{.State.Pid}}' "$("${dc[@]}" ps -aq roomler)")"
+            sleep 1
+            back "a crash loop" server
           done
-          bash scripts/selfhost-coturn-check.sh --file docker-compose.selfhost.yml --env-file "$RUNNER_TEMP/selfhost-public.env"
+          back "a crash loop" relay
+          bash scripts/selfhost-coturn-check.sh --window 5 --file docker-compose.selfhost.yml --env-file "$RUNNER_TEMP/selfhost-public.env"
+
+          # A reboot whose database is slow: the server ends about every 30 s until Mongo answers.
+          mongo="$("${dc[@]}" ps -q mongo)"
+          docker update --restart=no "$mongo"
+          sudo systemctl stop docker.socket docker
+          sudo systemctl start docker
+          sleep 40
+          docker update --restart=unless-stopped "$mongo"
+          docker start "$mongo"
+          back "a Docker restart with Mongo held back" relay
+          bash scripts/selfhost-coturn-check.sh --window 5 --file docker-compose.selfhost.yml --env-file "$RUNNER_TEMP/selfhost-public.env"
+
+      - name: ROOMLER_RELAY=off runs no relay and hands out no address, and without it the relay is back
+        if: ${{ !cancelled() }}
+        run: |
+          { cat "$RUNNER_TEMP/selfhost-public.env"; echo; echo ROOMLER_RELAY=off; } > "$RUNNER_TEMP/selfhost-off.env"
+          dc=(docker compose -f docker-compose.selfhost.yml --env-file "$RUNNER_TEMP/selfhost-off.env")
+          "${dc[@]}" up -d --no-build
+          for _ in $(seq 1 60); do
+            curl -fsS -m 3 -o /dev/null http://localhost:8080/health 2>/dev/null && break
+            sleep 1
+          done
+          curl -fsS -m 3 http://localhost:8080/health
+          left="$("${dc[@]}" exec -T roomler bash -c 'pidof turnserver; ls -d /opt/coturn/relay 2>/dev/null; tr "\0" "\n" < /proc/1/environ | grep -o "^ROOMLER__TURN__[A-Z_]*"; true')"
+          [ -z "$left" ] || { echo "::error::with ROOMLER_RELAY=off this is left of the relay: $left"; exit 1; }
+          bash scripts/selfhost-coturn-check.sh --window 5 --file docker-compose.selfhost.yml --env-file "$RUNNER_TEMP/selfhost-public.env"
 
       - name: docker-compose.selfhost.yml, with the example's defaults
         if: ${{ !cancelled() }}

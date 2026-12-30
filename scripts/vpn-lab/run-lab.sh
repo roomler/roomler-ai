@@ -20,7 +20,7 @@ LAB_TARGET="${LAB_TARGET:-WINHOST-A}"; export LAB_TARGET
 DEVBOX_NAME="${DEVBOX_NAME:-devbox}"
 RUNID=$(date -u +%Y%m%d-%H%M%S)
 OUT="${VPNLAB_OUT:-$HOME/vpnlab}/$RUNID"
-RAW="https://raw.githubusercontent.com/gjovanov/roomler-ai/$BRANCH/scripts/vpn-lab/vpn-lab.ps1"
+RAW="https://raw.githubusercontent.com/roomler/roomler-ai/$BRANCH/scripts/vpn-lab/vpn-lab.ps1"
 mkdir -p "$OUT"
 
 psexec() { # run an encoded PS command on the target host, CLIXML noise stripped

@@ -11,6 +11,8 @@ on:
       - docker-compose.yml
       - .env.selfhost.example
       - scripts/selfhost-pull-check.sh
+      - scripts/selfhost-tag.cjs
+      - scripts/selfhost-tag-test.cjs
       - ui/e2e/selfhost-collab.spec.ts
       - ui/e2e/selfhost-turn-relay.spec.ts
       - ui/e2e/fixtures/call-media.ts
@@ -23,6 +25,24 @@ permissions:
   contents: read
 
 jobs:
+  tag:
+    # #3401: the compose file's own tag may trail a newer release for 14 days, when
+    # that release is published for all five profiles. docs/self-hosting.md, "How the
+    # Roomler tag moves", says what each result asks of a person. Not on a pull request:
+    # an old tag is no fault of the change under review.
+    name: The Roomler tag follows the releases
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prove the check and the bump on a made-up registry
+        run: node scripts/selfhost-tag-test.cjs
+      - name: The tag is not more than 14 days behind
+        if: github.event_name != 'pull_request'
+        run: node scripts/selfhost-tag.cjs check
+
   quickstart:
     name: ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}

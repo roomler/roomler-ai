@@ -56,7 +56,47 @@
 #     their sockets. `ServerSocketBind::Unspecified`, the default, binds the
 #     `0.0.0.0` or `[::]` upstream binds; `Loopback` is set only by a test's
 #     confinement. Cells: `server_socket_bind_tests` in agent_gather.rs.
-#   - this Cargo.toml: the `tcp-turn-conn` path dependency below.
+#   - src/agent/agent_internal.rs (#4945): a local candidate's reader
+#     (`recv_loop`) reads on past a receive error that reports an earlier
+#     datagram, the rule of tunnel-core's `overlay/udp_recv.rs`: Windows'
+#     ICMP-driven WSAECONNRESET (10054) and WSAENETRESET (10052), and
+#     WSAEMSGSIZE (10040), on a host or server-reflexive candidate's own
+#     socket (`ReadPast`). Upstream ended the reader on the first error,
+#     unlogged. A relay reader ends on any error. A reader that ends says
+#     why, once, at WARN; one that reads on says so once per candidate, and
+#     paces the errors on a clock: 100 us each, 10,000 a second, the first
+#     400 of a burst at once, a wait that a close ends. Cells:
+#     src/agent/agent_reader_test.rs.
+#   - src/util/mod.rs (#4947): `local_interfaces` reads each address of the
+#     OS's interface list as the host holds it. On Windows, webrtc-util 0.10.0
+#     lists every IPv6 address with the two bytes of each 16-bit group swapped
+#     (its `src/ifaces/ffi/windows/mod.rs:267`), so every IPv6 bind failed
+#     with 10049 and the address filters judged an address the host does not
+#     hold. `host_order` swaps them back before the loopback rule and the
+#     filters read it; a vnet's list is taken as given. A link-local IPv6
+#     address gets no host candidate on any OS. Cells: src/util/util_test.rs,
+#     and the OS's own list in tunnel-core's
+#     `transport::webrtc_dc::tests::windows_host_addresses`.
+#   - src/agent/agent_gather.rs (#4947): a host candidate on an IPv6
+#     transition tunnel's address, Teredo (2001::/32) or 6to4 (2002::/16), and
+#     a server-reflexive candidate mapped to one, rank below every relay (type
+#     preference 0, local preference 1: `transition_tunnel_priority`,
+#     `is_ipv6_transition_tunnel`), where Chrome's network cost puts them on
+#     Windows (on Linux, where Chrome types a Miredo TUN Ethernet: #4969);
+#     never at the carrier rank's 255, which marks the mesh. The hatch turns it
+#     off with the overlay's. Cells: `overlay_priority_tests` in agent_gather.rs.
+#   - src/agent/relay_report.rs, declared in src/agent/mod.rs, with
+#     src/agent/agent_config.rs, agent_internal.rs and agent_gather.rs
+#     (#2781): `AgentConfig::relay_report`, what each TURN URL of the gather
+#     came to, as values a caller reads while the gather runs. The relay
+#     gather's lines say "no answer" for an allocation nobody answered, and,
+#     once an agent, who issued the certificate a TURN server over TLS showed
+#     and when its stream closed. `None`, the default, changes nothing but
+#     those lines. Cells: the same file, and `relay_report_tests` in
+#     agent_gather.rs.
+#   - this Cargo.toml: the `tcp-turn-conn` path dependency below, and the
+#     dev-dependencies rcgen and tokio-rustls, which make the inspected TLS
+#     stream of #2781's cell.
 
 [package]
 edition = "2021"
@@ -183,11 +223,21 @@ version = "2"
 [dev-dependencies.lazy_static]
 version = "1"
 
+[dev-dependencies.rcgen]
+version = "0.13"
+features = ["pem", "ring"]
+default-features = false
+
 [dev-dependencies.regex]
 version = "1.9.5"
 
 [dev-dependencies.sha1]
 version = "0.10"
+
+[dev-dependencies.tokio-rustls]
+version = "0.26"
+features = ["logging", "ring", "tls12"]
+default-features = false
 
 [dev-dependencies.tokio-test]
 version = "0.4"

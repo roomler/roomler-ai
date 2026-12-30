@@ -1,7 +1,14 @@
 # FR-70 — The media pipeline leaves the runtime
 
-**Issue:** [#1330](https://github.com/gjovanov/roomler-ai/issues/1330) · **Status:** proposed 2026-09-04 ·
-**Plan:** [`media-pipeline-architecture`](../plans/media-pipeline-architecture.md)
+**CLOSED 2026-12-23** (#1330). Its open criteria move to [FR-170](FR-170-rc-media-pipeline-one-loop.md) (#5157) as its
+AC7, by the operator's ruling of 2026-12-23. Built and live here: M0's split of the age, M1's encoder thread, M2's
+make-before-break, the plan in shadow (M3a to M3a.5) and P1's two halves. M3b is built in R8, which is FR-170's.
+
+**Anchors:** master `6d4b235b6f` (closed 2026-12-23): this spec is the record of the work, and its line anchors read at
+that commit.
+
+**Issue:** [#1330](https://github.com/gjovanov/roomler-ai/issues/1330) · **Status before the close:** proposed 2026-09-04 ·
+**Plan:** [`media-pipeline-architecture`](../plans/media-pipeline-architecture.md) · **M3b:** built inside R8, which is [FR-170](FR-170-rc-media-pipeline-one-loop.md)'s ([#5157](https://github.com/roomler/roomler-ai/issues/5157)) since 2026-12-23. Where this spec says "FR-167's R8", read FR-170's; the decision, D25, stays in FR-167
 
 ## Goal
 
@@ -72,7 +79,7 @@ overridden.
 
 ## Phases
 
-`M0` measurement → `M1` media thread → `M2` make-before-break → `M3` plan handoff (**designed 2026-09-08**, §"M3 — the plan handoff, as designed"; **M3a — the plan in SHADOW — built 2026-10-18**, §"M3a — as built"; **M3a.1 — stale replacements counted apart, and the shadow's first genuine finding (a dims replacement opened at the old frame's rate), 2026-10-21**, §"M3a.1"; **M3a.2 — that replacement opens at the ceiling of its own dims, 2026-10-21**, §"M3a.2"; **M3a.3 — the week's documented lags and first-tick re-rates counted apart, and two more genuine findings fixed (the flip's open at the old profile's rate, a superseded held target flushed after the controller moved on), 2026-10-28**, §"M3a.3"; **M3a.4: a full rebuild opens at the plan's current size and rate, also while an M2 dims swap is in flight (the 2026-11-18 week's two shapes), 2026-11-19**, §"M3a.4"; **M3a.5: the shadow judges each build once, against the plan of its own moment, so a build carried past a dropped pass or a stale adoption is no longer judged against a later pass's plan (the 2026-11-27 week's two shapes), 2026-11-27**, §"M3a.5"; M3b not built)
+`M0` measurement → `M1` media thread → `M2` make-before-break → `M3` plan handoff (**designed 2026-09-08**, §"M3 — the plan handoff, as designed"; **M3a — the plan in SHADOW — built 2026-10-18**, §"M3a — as built"; **M3a.1 — stale replacements counted apart, and the shadow's first genuine finding (a dims replacement opened at the old frame's rate), 2026-10-21**, §"M3a.1"; **M3a.2 — that replacement opens at the ceiling of its own dims, 2026-10-21**, §"M3a.2"; **M3a.3 — the week's documented lags and first-tick re-rates counted apart, and two more genuine findings fixed (the flip's open at the old profile's rate, a superseded held target flushed after the controller moved on), 2026-10-28**, §"M3a.3"; **M3a.4: a full rebuild opens at the plan's current size and rate, also while an M2 dims swap is in flight (the 2026-11-18 week's two shapes), 2026-11-19**, §"M3a.4"; **M3a.5: the shadow judges each build once, against the plan of its own moment, so a build carried past a dropped pass or a stale adoption is no longer judged against a later pass's plan (the 2026-11-27 week's two shapes), 2026-11-27**, §"M3a.5"; M3b not built on the pump: [FR-167](FR-167-rc-media-pipeline-finished.md)'s D25 builds it inside R8, FR-170's since 2026-12-23, and the driven reads AC10 still owes gate R8's first canary)
 → `M4` one controller (FR-63 B1/B2) → `M5` the deletions (FR-62 A4 + FR-63 B3) ·
 ~~`T1` transport classification~~ (→ **FR-71 #1362**, 2026-09-05) · `P1` priors decay + visible overrides.
 
@@ -599,7 +606,12 @@ byte-identical decisions. That is what makes it provable.
 **Acceptance for M3** (to be written into the criteria when it is built):
 
 1. The media loop contains no call that decides — no governor tick, no budget
-   arithmetic, no `merged_target`, no lock taken in the frame path.
+   arithmetic, no `merged_target` — and, as FR-167 D28 reads it, no lock that
+   can be held across a wait, an await or another task's I/O is taken in the
+   frame path. The named short locks are R4b's slot and its `commands`, `facts`,
+   `due` and `stopped`, tokio's `Notify` waiter list, and `OpenTrail` at an
+   open. The locks M3 removes (the data-channel mutex, the pipeline's mutex)
+   are gone from the pass.
 2. The B0 cells and a field session produce the SAME targets, skips and dims as
    the pre-M3 build: a boundary move with a behaviour diff is a bug, not a
    refactor.
@@ -917,7 +929,7 @@ every rate move is a background open and a swap):
 **It is not a plan bug.** The loop built that replacement at exactly the plan's
 rate at the moment it decided it: `rebuild_spec(bps)` coarsens the controller's
 applied rate onto the ladder, and `after_tick` folds the same
-`governor.applied_bps()` into the plan (`peer.rs:9959`). What the counter
+`governor.applied_bps()` into the plan (`peer.rs:10276`). What the counter
 measured is the plan MOVING during a build that takes seconds — which is what
 make-before-break is, with one swap in flight and an encoder that cannot re-rate
 in place. M3b's loop, reading the plan, would do the same thing. The check
@@ -942,7 +954,7 @@ viewer's Fit mode and the stage shrunk below the DPR-1.5 native box:
 | 11:03:04 | Priority Balanced → Smoother | `rc:priority updated`; no geometry move on a direct path with the dial's dims caps at their default (off); no divergence |
 
 **The plan held** through that 4 ms open — this is not a stale adoption. The dims
-replacement was opened at `min(last_ceiling, applied)` (`peer.rs:8977`): the
+replacement was opened at `min(last_ceiling, applied)` (`peer.rs:9299`): the
 **old** 1600×900 frame's ceiling and the applied 22.95 M, the 25 M rung. The plan
 already aimed at 1050×590. The controller's first tick after adoption clamped the
 target to the smaller frame's ceiling — 9.87 M, which is 0.43 × 23 M, the pixel
@@ -976,21 +988,21 @@ been lost.
 
 ### The change
 
-- `Shadow::swap_spawn` (`plan.rs:592`) captures the plan's rate and dims when a
+- `Shadow::swap_spawn` (`plan.rs:1030`) captures the plan's rate and dims when a
   replacement spawns, and the pump carries it beside the handle: `pending_swap`
-  is now `(handle, spawn)` (`peer.rs:7940`), and `PendingDimsOpen` gains a fifth
-  field (`peer.rs:7063`).
-- At adoption, `judge_swap` (`plan.rs:641`, through `note_rate_swap_adopted`
-  `:603` and `note_dims_swap_adopted` `:613`, wired at `peer.rs:7891` and
-  `:7799`) asks one question: **did the plan move while it opened?**
+  is now `(handle, spawn)` (`peer.rs:8226`), and `PendingDimsOpen` gains a fifth
+  field (`peer.rs:7170`).
+- At adoption, `judge_swap` (`plan.rs:1079`, through `note_rate_swap_adopted`
+  `:1041` and `note_dims_swap_adopted` `:1051`, wired at `peer.rs:8177` and
+  `:8085`) asks one question: **did the plan move while it opened?**
   - **It held** — the common case; opens are milliseconds on most backends: the
     replacement is judged exactly as an inline open is, against the
-    controller's first target after adoption (`after_tick`, `plan.rs:567`).
+    controller's first target after adoption (`after_tick`, `plan.rs:1005`).
     Re-rated there although the plan did not move is a divergence — the `zeus`
     finding above.
   - **It moved**: a **stale adoption**, counted apart — `plan_stale_swaps` on
-    the heartbeat (`peer.rs:10610`), and the session's first logs once at INFO
-    with its three rates (`log_plan_stale_swap`, `peer.rs:10769`): *`FR-70 M3a: a
+    the heartbeat (`peer.rs:10949`), and the session's first logs once at INFO
+    with its three rates (`log_plan_stale_swap`, `peer.rs:11113`): *`FR-70 M3a: a
     replacement was adopted after the plan moved while it opened (built at the
     plan of its spawn; first time this session)`*. Not judged at the tick. That
     is the lag M4 will trade against an IDR per adoption.
@@ -1008,14 +1020,14 @@ been lost.
   Windows). Both field cases verbatim: the QSV cascade → a stale adoption,
   reported once, no divergence
   (`a_replacement_adopted_after_the_plan_moved_is_stale_not_a_divergence`,
-  `plan.rs:1142`), and the same sequence judged the way M3a first shipped
-  reproduces that field's line — plan `3000000`, inline `12000000` (`:1167`);
+  `plan.rs:1580`), and the same sequence judged the way M3a first shipped
+  reproduces that field's line — plan `3000000`, inline `12000000` (`:1611`);
   the `zeus` dims swap → plan held, judged at the tick → plan `8000000`, inline
   `25000000` (`a_dims_replacement_opened_at_the_old_frame_s_rate_is_a_divergence`,
-  `:1185`). Plus: a replacement built at a plan that held is clean (`:1210`); a
+  `:1629`). Plus: a replacement built at a plan that held is clean (`:1654`); a
   dims replacement is judged on its dims, a moved geometry stales a dims
-  replacement but not a rate one (`:1231`); nothing at the spawn → judged as held
-  (`:1279`); reported once, counted every time (`:1301`).
+  replacement but not a rate one (`:1675`); nothing at the spawn → judged as held
+  (`:1723`); reported once, counted every time (`:1745`).
 - **Negative control 1 — the stale branch.** Every replacement treated as held
   (`moved && false`, marked `NEGATIVE CONTROL 1`) → **FAILED, 3 failed / 17
   passed**: exactly the three stale-branch tests (`None` where the stale report
@@ -1373,7 +1385,7 @@ denominator), the B3 driven green, and two driven moves the window did not
 contain — a geometry dims swap on a QSV host and a Priority move on a relay
 (both need a QSV / relay host that can be driven without interrupting a person at
 it; the headless Linux hosts are `vaapi`). M3b does not start before the week
-holds.
+holds. *(2026-12-15: by [FR-167](FR-167-rc-media-pipeline-finished.md)'s D25, M3b is built inside FR-167's R8, and the reads owed here gate R8's first canary.)*
 
 ## M3a.4: a full rebuild opens at the plan's size and rate (2026-11-19)
 
@@ -1505,7 +1517,7 @@ release after failing on the one before it (S2 is drivable on a DXGI-direct
 host with an idle screen: lift a cap to native, and read for an inline open at
 the old size after the adoption; S1 needs an AMF host at a lock screen with
 nobody at it), and what §"The restarted week" still owes: B3's driven green and
-the two driven moves. M3b does not start before the week holds.
+the two driven moves. M3b does not start before the week holds. *(2026-12-15: by [FR-167](FR-167-rc-media-pipeline-finished.md)'s D25, M3b is built inside FR-167's R8, and the reads owed here gate R8's first canary.)*
 
 ## M3a.5: a build is judged once, against the plan of its own moment (2026-11-27)
 
@@ -1666,13 +1678,131 @@ the last release without it:
 | S1 | a Windows host with DXGI-direct capture and an encoder that re-rates in place (NVENC), with two displays to take S1's path; a session over TURN to a viewer the frame-rate cap holds at a skip divisor above 1 (a slow viewer device). Move the native geometry under the session: change the primary display's resolution, or lock the screen so that capture falls back to GDI's virtual screen, then unlock. The shape needs the open's pass dropped and the next tick to cross a rung, so repeat until it shows | `FFmpeg DC pump: encoder (re)built`, `FFmpeg DC pump: viewer-rate fps cap` lines with `skip_divisor` above 1 and `frames_skipped_decode` rising across the open, then at the next `FFmpeg DC pump set_bitrate (AIMD)` move `FR-70 M3a: the shadow plan diverged ...` with `field="bitrate"`, and `bitrate: 1` from there | `bitrate: 0`, and `plan_stale_ticks` up by one, with the `FR-70 M3a.3: the controller re-rated ...` line naming `kind="open-first-tick"` |
 | S2 | a rebuild-bound host (QSV or AMF), DXGI-direct capture, an idle screen, and the viewer in fit mode on a direct path. Drag the viewer's window through several sizes within about 2 s; repeat until the lag line logs | `FR-70 M3a.3: the plan's geometry lagged ...` with `moved="target"`, then `FR-70 M3a: a replacement was adopted after the plan moved ...` with `kind="dims"`, then `field="dims"` with the plan and inline values swapped against the lag line, and `dims: 1` from there | `dims: 0`; the lag line still logs and `plan_lags` rises, and `plan_stale_swaps` does not count that swap |
 
-M3b does not start before the week holds.
+M3b does not start before the week holds. *(2026-12-15: by [FR-167](FR-167-rc-media-pipeline-finished.md)'s D25, M3b is built inside FR-167's R8, and the reads owed here gate R8's first canary.)* *(2026-12-15: AC10 amended, the operator informed: each shape's red is the field's, the 2026-11-27 read above, and the green is driven on 0.4.248 or later; §"The owed driven reads, planned".)*
+
+## The owed driven reads, planned (2026-12-15)
+
+Anchors on master `714eae412`, read 2026-12-15; the agent's code there is 0.4.248's (bump `50ae77a54`). Paths are
+under `agents/roomlerd/src/` unless they name another tree. AC10's week held on 2026-12-05, and five driven reads are
+still owed: S1 and S2 of §"M3a.5", and B3's driven green and the two driven moves of §"The restarted week". By
+[FR-167](FR-167-rc-media-pipeline-finished.md)'s D25 they gate FR-167 R8's first canary, which builds M3b. They gate
+no other build.
+
+### What each read owes
+
+| Read | Owes | Its red |
+|---|---|---|
+| S1, S2 | a driven green on 0.4.248 or later | **the field's** (AC10 amended 2026-12-15, the operator informed): the 2026-11-27 read of §"M3a.5", 2 of 150 FFmpeg DC sessions, one of each shape, on 0.4.229 and 0.4.237, and M3a.5's two cells, red against the old shadow (§"M3a.5", Verification). A driven red on 0.4.239 would need a host held back against the updater, for shapes the field has already shown |
+| B3 | a driven green | the field's: week 1's case #24 (§"The restarted week") |
+| the dims move on QSV, the Priority move on a relay | a driven green | none: they read a property, "every driven plan move moves `plan_epoch` without a divergence" (AC10), which 0.4.239 has too |
+
+### How a read is judged
+
+```mermaid
+flowchart TD
+  A["a driven attempt on 0.4.248"] --> M{"does the session's own log show the read's positive marker?"}
+  M -->|no| NR["not reached: repeat; never counted"]
+  M -->|yes| Z{"every plan_divergences field 0 at every heartbeat after it?"}
+  Z -->|yes| G["green"]
+  Z -->|no| R["red: a regression, read from its first line"]
+```
+
+A run that never shows its marker never counts, so no green can come from a session that missed the shape. That is
+what lets the field's red stand for S1 and S2.
+
+| Read | Host | Drive (the viewer's; nothing runs on the host) | Positive marker: the shape occurred | Green |
+|---|---|---|---|---|
+| S1 | Windows, NVENC (re-rates in place), DXGI-direct; a session over TURN to a slow viewer, whose frame-rate cap holds a skip divisor above 1 | move the native geometry under the session (a resolution change and back, or with two displays a lock and an unlock), until the shape shows; a fresh session per attempt | `FR-70 M3a.3: the controller re-rated …` with `kind="open-first-tick"` (`peer.rs:10811-10828`; the session's first stale tick only), with `skip_divisor` above 1 and `frames_skipped_decode` rising around the open (`peer.rs:9664-9679`) | `bitrate: 0` at every heartbeat (`peer.rs:10598-10617`), `plan_stale_ticks` up by one |
+| S2 | Windows, rebuild-bound (QSV or AMF), DXGI-direct, an idle screen, the viewer in fit mode on a direct path, the display match off | drag the viewer's window through several sizes within about 2 s, until the lag line logs; a fresh session per attempt | `FR-70 M3a.3: the plan's geometry lagged …` with `moved="target"` (`peer.rs:10835-10853`; the session's first lag only), then `FR-70 M2: dims swap adopted …` (`peer.rs:7809-7821`) to that line's inline dims | `dims: 0` at every heartbeat, and `plan_stale_swaps` flat across that swap |
+| the dims move | the S2 session | the same drags, and a resolution pick in the viewer: native, a smaller rung, native | `FR-70 M2: dims swap adopted …` with a geometry change, not an fps-only swap | `dims_swaps` and `plan_epoch` rise, every field 0 |
+| the Priority move | any FFmpeg DC host on a path relayed for the whole session | the Priority dial: Balanced, Smoother, back, 45-60 s apart | `control: rc:priority updated` (`peer.rs:11350-11358`), then `FFmpeg DC pump set_bitrate (AIMD)` (`peer.rs:9886-9894`) at the dial's new `ceiling_bps` | `plan_epoch` rises across each move, every field 0 |
+| B3 | rebuild-bound (QSV, AMF or VAAPI); a viewer whose first pair is a relay and escapes to direct; on-screen motion from the first second | connect, and keep the screen moving through the session's own input from its first frame, until the hold forms | the relay start's first `set_bitrate (AIMD)` with `deferred=true`, then the escape (a direct `ceiling_bps`) | after the escape, `deferred=false`, no `FFmpeg DC pump: deferred bitrate applied at quiet` or `… scheduled (background rebuild)` (`peer.rs:9929-9947`) at the held target, and `bitrate: 0` |
+
+- **S1's marker is exact.** An inline open ticks the controller first and opens at its answer
+  (`peer.rs:9264-9293`), and the pass's own tick is then skipped, one tick a pass (`peer.rs:9787-9791`). Every
+  open's record is `open-first-tick` (`encode/plan.rs:721-739`), and `Shadow::after_tick` counts it as a stale tick
+  only when the controller moved before its first frame encoded (`encode/plan.rs:759-779`). So the line can only come
+  from an open whose first frame encoded on a later pass after the controller moved: S1's class. The decode skips name
+  the gate that ended the open's pass, as in the field.
+- **The Priority move moves the rate ceiling, not the dims, on the default config.** The dial's dims caps have been
+  off by default since rc.445 (`encode/mod.rs:1112-1143`; `PriorityCaps::from_env`, `encode/mod.rs:1167-1173`). Its
+  factor, Sharper 100 %, Balanced 85 % and Smoother 70 % (`dial_rate_factor_pct`, `encode/mod.rs:1222`), enters the
+  ceiling on every pass (`peer.rs:9239-9245`), and the AIMD ticks against that ceiling (`peer.rs:9792-9798`). The
+  plan's move is therefore a `bitrate_bps` epoch (`encode/plan.rs:765-770`). A read that moves the dims as well
+  needs `priority_res_cap` on, a config change; the read planned is the fleet's default. It needs a relay because
+  Balanced's cap and the rate profile differ only on a constrained path (`priority_relay_cap_for`,
+  `encode/mod.rs:1184-1206`).
+- **The RC viewer has no relay switch.** Only the conference store has one (`ui/src/stores/conference.ts:204`). A
+  relayed RC session comes from the network, from a viewer pinned to the relay in its own browser (FR-98's cell 4), or
+  from the agent's relay-TCP setting (`encode/mod.rs:899-903`), which needs a restart.
+- **B3's arms on master.** `last_motion_at` starts as `None` (`peer.rs:7507`), which `clock::gap_passed` reads as
+  quiet (`clock.rs:39-41`). The 2026-10-29 text's "starts 60 s in the past" described the same behaviour in that
+  date's code. So a quiet start applies at once and never holds. Only a tick within `DEFER_QUIET` (1.2 s,
+  `peer.rs:7508`) of motion takes the holding arm (`peer.rs:9883-9885`). Since M3a.3 the first direct tick's swap
+  supersedes the hold (`peer.rs:9834-9842`).
+
+### Where and when
+
+| Read | Where | When |
+|---|---|---|
+| S2, the dims move | FR-98's cell 3 (direct, QSV), the viewer driven from neo16, the operator present | the sitting of 2026-12-17, after FR-135 R4a's A/B |
+| the Priority move | FR-98's cell 4 (relay forced, QSV) | the same sitting |
+| B3 | the headless VAAPI lab host of B1's driven read (§"The restarted week"), whose viewer starts relayed and escapes at the first recheck | after the release work of 2026-12-15. *Read then: not reached and not reachable there; moved to FR-167 R8's canary on fleet devices (§"B3 on B1's pair: not reached")* |
+| S1 | neo16 (NVENC; one display, so the move is a resolution change), a slow viewer over TURN, the operator present | the sitting of 2026-12-22 |
+
+Each read's lines come from the agent logs API, so nothing runs on the host. Each result lands below, dated, with its
+build, its host's class and its marker line.
+
+### B3 on B1's pair: not reached (2026-12-15)
+
+Driven 2026-12-15, 22:41-22:46Z, on 0.4.248. The host was the headless VAAPI lab host of B1's read: `hevc_vaapi`,
+rebuild-bound, 1600×900, one full-screen terminal on its desktop, nobody at it. The viewer was Chrome on neo16, with no
+relay forcing, while a build held neo16 near 100 % CPU (this read uses no viewer-side timing). Three sessions, read back from
+the agent logs API. Anchors on master `b3a45cba1`.
+
+| Session | First pair (agent) | The open | First tick after the open | Then | Marker (`deferred=true`) |
+|---|---|---|---|---|---|
+| 1 | direct | 22.95 M | direct, `deferred=false` | none | no |
+| 2 | **relay** (viewer: relay for about 0.3 s, then direct) | 2.55 M, 30 fps | **+5.03 s, already at the direct 13.5 M ceiling**, target 3 393 750, `deferred=false` | the flip persisted at the next recheck (30 → 60 fps), rebuilt, `set_bitrate` 5 081 250, `deferred=false` | no |
+| 3 | **relay**; synthetic drags on the host from the first frame (`input dispatch` lines from 0.1 s after the path) | 2.55 M, 30 fps | +5.07 s at 13.5 M, `deferred=false` | as session 2; every later tick `deferred=false` | no |
+
+**Not reached, and not reachable on this pair.** Two conditions make the hold, and this pair meets neither:
+
+- **The relay leg must outlast the first recheck.** The recheck's clock starts with the pump (`peer.rs:6853`), runs
+  every 5 s (`TRANSPORT_RECHECK_INTERVAL`, `peer.rs:2200`), and its block (`peer.rs:8153`) comes in the same pass
+  before the tick (`peer.rs:10004`). The AIMD's first step falls due about 5 s after the open. So an escape that the first
+  recheck sees reaches the tick first, and the tick takes a direct arm: the background swap, which drops any hold
+  (`peer.rs:10046`). Here the relay leg lasted under a second, so no tick ever ran in the relay tier.
+  Case #24's hold needs a relay leg of more than 5 s.
+- **The motion must be frames of 4 KB or more within 1.2 s of that tick** (`DEFER_MOTION_MIN_BYTES`, `DEFER_QUIET`:
+  `encode/controller.rs:40`, `:48`; the clock at `peer.rs:10273`). Session 3's drags reached the host, but a terminal's
+  selection encodes at about 0.5 KB a frame (the heartbeats' `bytes_written` over `frames_sent`), so the clock never armed.
+
+Neither can be produced on this pair without steering candidates or shaping the network, and the lab rules forbid both.
+The 2026-10-29 window's seven escapes read `deferred=false` for the same reason. B1's shape recurred green on
+0.4.248 in sessions 2 and 3: an escape at the first recheck, then a persisted flip that opens at the post-escape
+target and steps once.
+
+**What B3 still owes, and where (AC10 amended 2026-12-15, the operator informed).** B3's green needs a session
+whose relay leg outlasts the first 5-s recheck, on a rebuild-bound host whose screen moves in frames of 4 KB or more
+within 1.2 s of the relay-tier tick, and whose hold forms (`deferred=true`) and is released by the rule after the
+escape. Such sessions come from fleet devices on real networks during FR-167 R8's canary, under D25, for example a
+corporate laptop behind its VPN, and are read there. The lab does not produce them. FR-167 R8's session controller
+already states B3 as one rule (`encode/controller.rs:79-81`: every new target clears every held one), with a unit
+test (`a_held_target_never_survives_a_newer_one`, `encode/controller.rs:932`). That test is no part of the green,
+and AC10 stays open until a field session is read (since 2026-12-23 as FR-170's AC7 (f)).
+
+| Where B3 is read | Its relay leg | Frames within 1.2 s of the relay-tier tick | Can it reach the shape? |
+|---|---|---|---|
+| B1's lab pair (this read) | under 1 s: the first recheck escapes before the first tick | about 0.5 KB (a terminal) | no |
+| fleet devices during R8's canary (D25) | the network's own, more than 5 s on some, as in case #24 | a desktop in use | yes, when both hold; only such a session counts |
 
 ## Acceptance criteria
 
-- [ ] **AC1** — capture/scale/encode run on a dedicated thread; the async runtime
+- *(moved to FR-170 (#5157) AC7 (a) on 2026-12-23, not met)* **AC1** — capture/scale/encode run on a dedicated thread; the async runtime
       shows no media-path blocking under a canary that records its own lateness.
-- [ ] **AC2** — `open_ms` disappears from the frame path: first-frame latency
+      M1 is the first step of it. The one loop on its own thread is R8's.
+- *(moved to FR-170 (#5157) AC7 (b) on 2026-12-23, not met)* **AC2** — `open_ms` disappears from the frame path: first-frame latency
       drops by the measured open (0.29–0.96 s), before/after on the same host.
       *(Rebuild half met 2026-09-06 on `agent-v0.4.75`: every open after the
       session's first happens off the frame path — `open_ms` shows only in
@@ -1681,16 +1811,17 @@ M3b does not start before the week holds.
       field contact). The session-start half is untouched by design: that
       open IS the first-frame latency, 0.68 s on CORPLAP-3 and 2.9 s on
       CORPLAP-2, and hiding it behind the setup buys ~0.9 s at most; the
-      criterion stays open for it.)*
-- [ ] **AC3** — no rate or geometry decision remains in the media loop.
-- [ ] **AC4** — heuristics 34 → ≤ 10, kill switches 11 → ≤ 4, estimators 8 → 1,
+      criterion stays open for it.)* The rebuild half is met here, as said above. The first open is what moves.
+- *(moved to FR-170 (#5157) AC7 (c) on 2026-12-23, not met)* **AC3** — no rate or geometry decision remains in the media loop.
+      It is M3b, which R8 builds.
+- *(moved to FR-170 (#5157) AC7 (d) on 2026-12-23, not met)* **AC4** — heuristics 34 → ≤ 10, kill switches 11 → ≤ 4, estimators 8 → 1,
       each retirement gated on a counter measured fleet-zero.
 - [x] **AC5 (attribution half)** — a repeat of finding 4 is attributable
       without reading source. **Met by M0's `age_split`, field-verified
       2026-09-05.**
-- [ ] ~~**AC5 (response half)** — a transit stall does not cut the rate~~ —
+- ~~**AC5 (response half)** — a transit stall does not cut the rate~~ —
       **moved to FR-71 (#1362) on 2026-09-05**, per the open question below;
-      it closes there.
+      it closes there. FR-71 closed into FR-148 (#3953), whose AC9 carries it.
 - [x] **AC6 (rate half)** — an unmeasured prior cannot hold a session at the
       floor. **Field-verified 2026-09-04 on 0.4.64** on the pair that failed:
       the prior decayed to `None` at 106 s and the target reached 3.9 Mbps with
@@ -1701,8 +1832,9 @@ M3b does not start before the week holds.
       the pill names the slow-link cap and its remembered rate, and the
       Resolution setting says what caps the session and what lifts it. See the
       log.
-- [ ] **AC7** — every phase carries a before/after from the same instrument, and
+- *(moved to FR-170 (#5157) AC7 (e) on 2026-12-23, not met)* **AC7** — every phase carries a before/after from the same instrument, and
       each field test is shown to FAIL on the current deploy first.
+      It binds the phases FR-170 builds.
 - [x] **AC8 (M3a)** — the plan's fields are produced by ONE pure function from
       explicit inputs, compiled and tested on the default build, with every
       knob resolved once per pump and no env read added to the frame path.
@@ -1717,11 +1849,11 @@ M3b does not start before the week holds.
       the planted `+ 1` fails every cell on its first frame and the shadow's
       own counting test plants one through the pump's `check_*` calls (the
       negative control record in §"M3a — as built").
-- [ ] **AC10 (M3a field gate)** — `plan_divergences` reads zero on every field
+- *(moved to FR-170 (#5157) AC7 (f) on 2026-12-23, met in part)* **AC10 (M3a field gate)** — `plan_divergences` reads zero on every field
       across the fleet's FFmpeg DC sessions over a week on the release carrying
       M3a, and every driven plan move (resolution, Priority, transport) moves
       `plan_epoch` without a divergence. The retirement gate for the inline
-      arithmetic: M3b does not start until it holds. *(2026-10-21: the fleet
+      arithmetic: no loop reads the plan until it holds, and since FR-167's D25 that loop is FR-167's R8. *(2026-10-21: the fleet
       read had 57 of 58 sessions zero; its one divergence was a stale
       replacement — not a plan bug, counted apart from the release carrying
       M3a.1. A driven session then found the first GENUINE plan bug: a dims
@@ -1756,7 +1888,32 @@ M3b does not start before the week holds.
       `agent_logs` keeps seven days, and the read ran after the week's end.
       Still owed: S1 and S2 of §"M3a.5", each driven green on 0.4.240 or
       later after it fails on the release before, and B3's driven green and
-      the two driven moves of §"The restarted week".)*
+      the two driven moves of §"The restarted week". 2026-12-15, amended with
+      the operator informed: S1's and S2's red is the field's, the 2026-11-27
+      read and M3a.5's two cells against the old shadow, so each is owed a
+      driven green on 0.4.248 or later that counts only with its positive
+      marker. The five reads, their markers, hosts and dates are §"The owed
+      driven reads, planned"; by FR-167's D25 they gate FR-167 R8's first
+      canary. 2026-12-15, amended with the operator informed (B3): the driven
+      read on B1's lab pair did not reach B3's shape, and that pair cannot reach it.
+      The transport recheck runs before the tick in the same pass
+      (`peer.rs:8153` against `:10004`, on `b3a45cba1`), so its relay leg,
+      under a second, ends before any relay-tier tick, and its screen moves in
+      frames of about 0.5 KB, under the 4 KB motion floor (§"B3 on B1's pair:
+      not reached"). B3's evidence therefore comes from fleet devices on
+      real networks during FR-167 R8's canary, under D25, not from the lab, for
+      example a corporate laptop behind its VPN. What counts does not change:
+      B3 is green only from a field session whose relay leg outlasts the first
+      5-s recheck, with frames of 4 KB or more within 1.2 s of that relay-tier
+      tick, whose hold forms (`deferred=true`) and is released by the rule after
+      the escape. R8's unit test of the rule is no part of that green, and AC10
+      stays open until such a session is read.)*
+      **2026-12-23:** the week is met (0 of 129 sessions). The driven reads still owed, S1, S2, B3's green and the two
+      driven moves, gate R8's first canary (FR-167 D25). This replaces the line above that keeps AC10 here until
+      such a session is read: from now on FR-170 holds it open.
+- [x] **Docs** (added at the close; the FR is older than the rule): [`docs/rate-control.md`](../rate-control.md), "The media
+      plan, in shadow (FR-70 M3a)", and [`docs/rc-media-pipeline.md`](../rc-media-pipeline.md), the encoder's thread and the
+      make-before-break swap beside what replaces them, both linked from `docs/README.md`.
 
 ## P1 — as built (2026-09-04, PR #1333)
 

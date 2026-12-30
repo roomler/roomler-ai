@@ -385,7 +385,7 @@ same-origin `pending_redirect` it already honoured:
 |---|---|
 | the router guard's signed-in branch | `ui/src/plugins/router.ts:428-432` |
 | the sign-in page | `ui/src/views/auth/LoginView.vue:157-161` |
-| the OAuth callback | `ui/src/views/auth/OAuthCallbackView.vue:91-94` |
+| the OAuth callback | `ui/src/views/auth/OAuthCallbackView.vue:97-100` |
 | the sign-up page: with a session (the auto-verified overlay) straight back; with none it **stays** and says "Registration successful. Please check your email to activate your account. Then sign in, and you will be brought back to the pairing page. The code in your installer stays valid for 15 minutes; if it ran out, start the pairing again there." | `ui/src/views/auth/RegisterView.vue:285-293`; `en.json:109-110` |
 
 While the marker is set, the sign-up page also shows an optional organization name and slug,
@@ -508,8 +508,8 @@ Join «Acme» (acme) as approved by «Dana» (@dana)? [y/N]
 
 | | What it does | Where |
 |---|---|---|
-| **The flags** | `--pair` stands in for `--token`: one of the two is required, and both together are refused. `--pair-org SLUG` belongs to `--pair`, and a blank one is refused rather than read as absent, because a scripted `--pair-org "$SLUG"` with an empty variable must not quietly turn into the question. `--pair` also refuses `--ephemeral` | `enroll_token_source`, `agents/roomlerd/src/app.rs:2480-2508` |
-| **When it pairs** | after every preflight (the target path, the install trace), so a refusal costs nobody an approval; and **before** the existing config is read, because a daemon running on this machine saves its own config during the wait, and a copy read earlier would be merged and saved over those changes. From that read on, the enroll is exactly the `--token` path: the same machine id, the same `apply_enrollment` merge, the same save | `app.rs:2739-2776` |
+| **The flags** | `--pair` stands in for `--token`: one of the two is required, and both together are refused. `--pair-org SLUG` belongs to `--pair`, and a blank one is refused rather than read as absent, because a scripted `--pair-org "$SLUG"` with an empty variable must not quietly turn into the question. `--pair` also refuses `--ephemeral` | `enroll_token_source`, `agents/roomlerd/src/app.rs:2498-2526` |
+| **When it pairs** | after every preflight (the target path, the install trace), so a refusal costs nobody an approval; and **before** the existing config is read, because a daemon running on this machine saves its own config during the wait, and a copy read earlier would be merged and saved over those changes. From that read on, the enroll is exactly the `--token` path: the same machine id, the same `apply_enrollment` merge, the same save | `app.rs:2757-2794` |
 | **The code** | the page and the user code, printed. The device code never is (`code_block`, `crates/agent-core/src/pairing_terminal.rs:308`) | |
 | **The poll** | the shared client's RFC 8628 back-off, as in the wizard (§6). A poll that fails on the network retries with its own back-off, capped at 30 s, until the pairing's own clock runs out, rather than giving up early (`interval_after_poll_error`, `:100`; `poll_until`, `:512`) | |
 | **The guard** | the org's name **and** slug, and the approver's name **and** username. A warning sits beside a slug the admin UI could not have made, or a username with spaces or non-ASCII characters — what a lookalike has to use (`approved_block`, `:320`). Every server-sent string is shown with its control and invisible characters escaped (ESC, CR, bidi overrides, zero-width marks), so a display name cannot repaint the line the person is reading (`shown`, `:277`) | |
@@ -533,9 +533,9 @@ then runs where `--token` ran: as the console user for a per-user install, as ro
 `/etc/roomler/config.toml` for `--system`, with stdin from `/dev/null` (`:1156-1177`). On macOS
 the root half is a second enrollment, so a paired per-user install prints the two commands
 that pair it afterwards, as root (`:909-917`); one approval for both halves is B2.
-`install.ps1 -Pair [-PairOrg SLUG]` has the same refusals (`scripts/install.ps1:216-230`, a
+`install.ps1 -Pair [-PairOrg SLUG]` has the same refusals (`scripts/install.ps1:226-240`, a
 case-sensitive `-cnotmatch`) and enrolls with the role's own elevation and `--machine-global`
-logic (`:313`).
+logic (`:323`).
 
 ## 14 · Troubleshooting
 

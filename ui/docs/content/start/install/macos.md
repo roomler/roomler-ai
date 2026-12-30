@@ -107,6 +107,13 @@ Then restart the user half:
 launchctl kickstart -k gui/$(id -u)/com.roomler.agent
 ```
 
+If it answers `Could not find service`, the **root half** runs the screen on this
+Mac, and there is no user half to restart. Restart the root half instead:
+
+```bash
+sudo launchctl kickstart -k system/com.roomler.daemon
+```
+
 :::warning Grants are bound to the signed binary
 macOS attributes a privacy grant to a specific bundle identity. An update that
 changes that identity voids both grants, and the toggles need re-enabling. The
@@ -117,12 +124,16 @@ installer tells you when this has happened rather than leaving you to find out.
 
 | Path | What it is |
 |---|---|
-| `/Applications/Roomler.app` | The **menu-bar companion** — status, routes, and the permissions panel. No Dock tile. The only Roomler icon you should see. |
+| `/Applications/Roomler.app` | The **menu-bar companion** — status, routes, and the permissions panel. It has a Dock icon while it runs. The only Roomler icon you should see. |
 | `/Library/Roomler/roomlerd.app` | The daemon itself. A background service with nothing to launch, so deliberately not in `/Applications` — but still a bundle, because the two privacy grants attach to a bundle identity. |
 | `/usr/local/bin/roomler` | The CLI. |
 | `/usr/local/bin/roomlerd` | The daemon on `PATH`, for `roomlerd enroll` and `--version`. A symlink into the bundle, not a second copy. |
 
 Configuration lives at `/etc/roomler/config.toml` for the root half.
+
+If Roomler opened only to ask you something, it does not come back at your next login. Once you
+open its window yourself, it is an app like any other: macOS opens it again if **Reopen windows
+when logging back in** is ticked when you log out.
 
 ## Talking to the right half
 

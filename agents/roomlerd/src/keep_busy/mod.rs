@@ -87,9 +87,18 @@ static REMOTE_INPUT_EPOCH: AtomicU64 = AtomicU64::new(0);
 static LAST_REMOTE_INPUT_TICK: AtomicU32 = AtomicU32::new(0);
 static LAST_OWN_MOVE_TICK: AtomicU32 = AtomicU32::new(0);
 
-/// A controller's input reached the OS. Called by the arbiter for every
-/// injected session event (never a heartbeat, never a denied event).
+#[cfg(test)]
+thread_local! {
+    /// How often this thread noted a controller's input. The epoch is the
+    /// process's: another test may move it.
+    pub static NOTED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A controller's input reaches the OS. Called around every injected session
+/// event (`input::noted`; never a heartbeat, never a denied event).
 pub fn note_remote_input() {
+    #[cfg(test)]
+    NOTED_HERE.with(|n| n.set(n.get() + 1));
     REMOTE_INPUT_EPOCH.fetch_add(1, Ordering::Relaxed);
     LAST_REMOTE_INPUT_TICK.store(crate::presence::os_tick(), Ordering::Relaxed);
 }

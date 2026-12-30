@@ -12,7 +12,8 @@
 // The peer is a fake `RTCPeerConnection` and the socket the WS store with its
 // I/O stubbed; everything between them is the composable as it ships.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ref } from 'vue'
+import { mount } from '@vue/test-utils'
+import { defineComponent, ref } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 
 vi.mock('@/api/client', () => ({ api: { get: vi.fn(async () => ({ ice_servers: [] })) } }))
@@ -124,7 +125,7 @@ type Msg = Record<string, any>
 
 /** One page: its own store, so a second rig in a test never shares a socket
  *  with the first. */
-function makeRig() {
+function makeRig(opts: { external?: boolean } = {}) {
   setActivePinia(createPinia())
   const ws = useWsStore()
   const sent: Msg[] = []
@@ -155,7 +156,7 @@ function makeRig() {
     posts.push(JSON.parse(String(init?.body)))
     return {}
   }) as unknown as typeof fetch
-  const rc = useRemoteControl(ref(null), { userId: () => null })
+  const rc = useRemoteControl(ref(null), { userId: () => null, ...opts })
   return {
     rc,
     ws,
@@ -270,6 +271,52 @@ describe('FR-138 P1c — hold', () => {
     r.deliver({ t: 'rc:session.detached', session_id: S1, resume_by: Date.now() + 60_000 })
     r.pc().onicecandidate?.({ candidate: { toJSON: () => ({ candidate: 'candidate:1' }) } })
     expect(r.sentOf('rc:ice')).toEqual([])
+  })
+})
+
+describe('#5012 — a candidate never overtakes the offer', () => {
+  const candidate = (n: number) => ({ candidate: { toJSON: () => ({ candidate: `candidate:${n}` }) } })
+  const order = (r: Rig) =>
+    r.sent.filter((m) => m.t === 'rc:sdp.offer' || m.t === 'rc:ice').map((m) => (m.t === 'rc:ice' ? m.candidate.candidate : 'offer'))
+
+  /** A peer whose `setLocalDescription` gathers two candidates before it
+   *  resolves, as a browser's may. */
+  function gathersEarly() {
+    vi.spyOn(FakePc.prototype, 'setLocalDescription').mockImplementation(async function (this: FakePc) {
+      this.onicecandidate?.(candidate(1))
+      this.onicecandidate?.(candidate(2))
+    })
+  }
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('what is gathered while the offer is being made goes out behind it, in order; the rest at once', async () => {
+    gathersEarly()
+    const r = makeRig()
+    await live(r)
+    expect(order(r)).toEqual(['offer', 'candidate:1', 'candidate:2'])
+    r.pc().onicecandidate?.(candidate(3))
+    expect(order(r)).toEqual(['offer', 'candidate:1', 'candidate:2', 'candidate:3'])
+  })
+
+  it('an attempt whose offer never went sends none of them, and the next attempt only its own', async () => {
+    const r = makeRig()
+    let old: FakePc | null = null
+    vi.spyOn(FakePc.prototype, 'setLocalDescription').mockImplementationOnce(async function (this: FakePc) {
+      old = this
+      this.onicecandidate?.(candidate(1))
+      throw new Error('no local description')
+    })
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    r.deliver({ t: 'rc:session.created', session_id: S1, agent_id: AGENT })
+    r.deliver({ t: 'rc:ready', session_id: S1 })
+    await flush()
+    expect(order(r)).toEqual([])
+    await live(r, {}, S2)
+    old!.onicecandidate?.(candidate(9))
+    r.pc().onicecandidate?.(candidate(2))
+    expect(order(r)).toEqual(['offer', 'candidate:2'])
   })
 })
 
@@ -402,7 +449,7 @@ describe('FR-138 P1c — fall back', () => {
     expect(r.rc.phase.value).toBe('reconnecting')
     // The best-effort hangup went into a dead socket, as it does today.
     expect(r.dropped.filter((m) => m.t === 'rc:terminate')).toEqual([
-      { t: 'rc:terminate', session_id: S1, reason: 'controller_hangup' },
+      { t: 'rc:terminate', session_id: S1, reason: 'controller_hangup', limit: 'redial' },
     ])
     r.socket(true)
     const req = await nextRequest(r)
@@ -462,6 +509,8 @@ describe('FR-138 D5 — no hangup before the redial of a session the server says
   // AC4 cell (d)).
   const hangups = (r: Rig) => [...r.sent, ...r.dropped].filter((m) => m.t === 'rc:terminate')
   const HANGUP = { t: 'rc:terminate', session_id: S1, reason: 'controller_hangup' }
+  /** #4853 — the redial's own, which says that nobody hung up. */
+  const REDIAL = { ...HANGUP, limit: 'redial' }
 
   it('the device closes its kept peer at its deadline: no rc:terminate, and the redial names what it replaces', async () => {
     const r = makeRig()
@@ -528,16 +577,93 @@ describe('FR-138 D5 — no hangup before the redial of a session the server says
     await flush(1_000)
     r.deliver({ t: 'rc:session.resumed', session_id: S1 })
     r.pc().setState('failed')
-    expect(hangups(r)).toEqual([HANGUP])
+    expect(hangups(r)).toEqual([REDIAL])
   })
 
   it('a session the server never said is detached keeps today\'s hangup: its device is connected, and the hangup frees its place now', async () => {
     const r = makeRig()
     await live(r, { resume_secs: 60 })
     r.pc().setState('failed')
-    expect(hangups(r)).toEqual([HANGUP])
+    expect(hangups(r)).toEqual([REDIAL])
     const req = await nextRequest(r)
     expect(req.replaces).toBe(S1)
+  })
+})
+
+describe('#4853 — only the redial\'s hang-up says it is one', () => {
+  // A device whose lock waits for a lost controller must not take the redial's
+  // hang-up for the person's own, nor the person's own for a redial.
+  const hangups = (r: Rig) => [...r.sent, ...r.dropped].filter((m) => m.t === 'rc:terminate')
+  const HANGUP = { t: 'rc:terminate', session_id: S1, reason: 'controller_hangup' }
+  const REDIAL = { ...HANGUP, limit: 'redial' }
+
+  it.each<[string, (r: Rig) => void]>([
+    ['a peer that failed', (r) => r.pc().setState('failed')],
+    ['a peer lost past its grace', (r) => r.pc().setState('disconnected')],
+    ['a control channel that closed', (r) => r.control().close()],
+  ])('%s: the redial says so', async (_, lose) => {
+    const r = makeRig()
+    await live(r)
+    lose(r)
+    for (let ms = 0; ms <= RC_PC_DISCONNECTED_GRACE_MS && r.rc.phase.value !== 'reconnecting'; ms += 100) await flush(100)
+    expect(r.rc.phase.value).toBe('reconnecting')
+    expect(hangups(r)).toEqual([REDIAL])
+  })
+
+  it('the person\'s Disconnect is a plain hang-up', async () => {
+    const r = makeRig()
+    await live(r)
+    r.rc.disconnect()
+    expect(hangups(r)).toEqual([HANGUP])
+  })
+
+  it('…and so is the one that ends a redial: the session it had asked for is hung up for good', async () => {
+    const r = makeRig()
+    await live(r)
+    r.pc().setState('failed')
+    await nextRequest(r)
+    r.deliver({ t: 'rc:session.created', session_id: S2, agent_id: AGENT })
+    r.deliver({ t: 'rc:ready', session_id: S2 })
+    await flush()
+    r.rc.disconnect()
+    expect(hangups(r)).toEqual([REDIAL, { ...HANGUP, session_id: S2 }])
+  })
+
+  it('leaving the page hangs up as the person\'s Disconnect does', async () => {
+    let r: Rig | null = null
+    const page = mount(
+      defineComponent({
+        setup() {
+          r = makeRig()
+          return () => null
+        },
+      }),
+    )
+    await live(r!)
+    page.unmount()
+    expect(hangups(r!)).toEqual([HANGUP])
+  })
+
+  it('a Connect the person pressed over a live session never says it redials', async () => {
+    const r = makeRig()
+    await live(r)
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    await flush(1_000)
+    // A session the server opened for the request before it is given back.
+    r.deliver({ t: 'rc:session.created', session_id: S2, agent_id: 'another-agent' })
+    await flush()
+    expect(hangups(r).filter((m) => m.limit !== undefined)).toEqual([])
+  })
+
+  it('an older device that passes the word on in rc:ended: the session closes as any hang-up, and no text names it', async () => {
+    const said = async (ended: Msg) => {
+      const r = makeRig()
+      await live(r, { resume_secs: 60 })
+      r.control().onmessage?.({ data: JSON.stringify({ t: 'rc:ended', reason: 'controller_hangup', ...ended }) })
+      await flush()
+      return [r.rc.phase.value, r.rc.endedBy.value, r.rc.error.value, r.rc.notice.value]
+    }
+    expect(await said({ limit: 'redial' })).toEqual(await said({}))
   })
 })
 
@@ -755,6 +881,305 @@ describe('FR-138 P1c — without resume_secs, the page is today\'s', () => {
       expect(r.sentOf('rc:session.rejoin')).toEqual([])
       r.rc.disconnect()
     }
+  })
+})
+
+describe('#2781 — a device with no network path', () => {
+  const OFF = friendlyEndReason('error', 'no_path_mesh_off')
+  const requests = (r: Rig) => r.sentOf('rc:session.request').length
+  const sid = (n: number) => n.toString(16).padStart(24, '0')
+
+  /** The request in flight, created, offered and answered, never connected. */
+  async function answered(r: Rig) {
+    const session_id = sid(requests(r))
+    r.deliver({ t: 'rc:session.created', session_id, agent_id: AGENT })
+    r.deliver({ t: 'rc:ready', session_id })
+    await flush()
+    r.deliver({ t: 'rc:sdp.answer', session_id, sdp: 'v=0\r\n' })
+    await flush()
+    expect(r.rc.phase.value).toBe('negotiating')
+  }
+  /** The request in flight ends as a device behind a blocked network ends it. */
+  async function noPath(r: Rig, limit = 'no_path_mesh_off') {
+    await answered(r)
+    await flush(8_500)
+    r.deliver({ t: 'rc:terminate', session_id: sid(requests(r)), reason: 'error', limit })
+    await flush()
+  }
+  /** A connect that never stood, past its quick second try: the page waits
+   *  for its third, which a verdict makes the last. */
+  async function twoVerdicts(r: Rig, limit?: string) {
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    await noPath(r, limit)
+    await flush(6_000)
+    expect(requests(r)).toBe(2)
+    await noPath(r, limit)
+    expect(r.rc.phase.value).toBe('reconnecting')
+  }
+  /** `ms` of a device that gives every request that verdict. */
+  async function blockedFor(r: Rig, ms: number) {
+    const until = Date.now() + ms
+    let seen = requests(r)
+    while (Date.now() < until) {
+      await flush(250)
+      if (requests(r) === seen) continue
+      seen = requests(r)
+      await noPath(r)
+    }
+  }
+
+  it('asks again after 5 s and after 30 s more, says why meanwhile, and ends on the third verdict', async () => {
+    const r = makeRig()
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    await noPath(r)
+    // The person reads why at once, though the page is not done.
+    expect(r.rc.phase.value).toBe('reconnecting')
+    expect(r.rc.notice.value).toBe(OFF)
+    expect(r.rc.noPathRetrying.value).toBe(true)
+    // A network still coming up: the second try is quick.
+    await flush(4_000)
+    expect(requests(r)).toBe(1)
+    await flush(2_000)
+    expect(requests(r)).toBe(2)
+    await noPath(r)
+    expect(r.rc.phase.value).toBe('reconnecting')
+    expect(r.rc.notice.value).toBe(OFF)
+    // One fault of half a minute must not give all three verdicts.
+    await flush(29_000)
+    expect(requests(r)).toBe(2)
+    await flush(2_000)
+    expect(requests(r)).toBe(3)
+    await noPath(r)
+    expect(r.rc.phase.value).toBe('closed')
+    expect(r.rc.endedBy.value).toBe('no_path')
+    expect(r.rc.error.value).toBe(OFF)
+    expect(r.rc.notice.value).toBeNull()
+    expect(r.rc.noPathRetrying.value).toBe(false)
+    // An error in flight as it ended does not start it again.
+    r.deliver({ t: 'rc:error', code: 'session_not_found', session_id: sid(3), message: 'gone' })
+    await flush(600_000)
+    expect(requests(r)).toBe(3)
+    expect(r.rc.error.value).toBe(OFF)
+    // The person's button: a new request, and the notice goes.
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    expect(requests(r)).toBe(4)
+    expect(r.rc.endedBy.value).toBeNull()
+  })
+
+  it.each([2, 3])('a road that is back by try %i connects, with no click', async (n) => {
+    const r = makeRig()
+    if (n === 3) await twoVerdicts(r, 'no_path')
+    else {
+      await r.rc.connect(AGENT, PERMS, false, TENANT)
+      await noPath(r, 'no_path')
+    }
+    await flush(n === 3 ? 31_000 : 6_000)
+    expect(requests(r)).toBe(n)
+    await answered(r)
+    r.pc().setState('connected')
+    expect(r.rc.phase.value).toBe('connected')
+    expect(r.rc.notice.value).toBeNull()
+    expect(r.rc.noPathRetrying.value).toBe(false)
+  })
+
+  // The pixels of this session ride the `<video>` element, which marks no
+  // first frame: that it once CONNECTED is what counts.
+  it('never ends a session that once connected: it says why, slows down, and comes back by itself', async () => {
+    const r = makeRig()
+    await live(r)
+    await paint(r, 1_000)
+    // The device's network flips: its control socket drops, and is back 2 s on.
+    r.deliver({ t: 'rc:terminate', session_id: S1, reason: 'agent_disconnect' })
+    await nextRequest(r)
+    await noPath(r)
+    expect(r.rc.phase.value).toBe('reconnecting')
+    expect(r.rc.notice.value).toBe(OFF)
+    // The next try is quick: a short fault is over by then.
+    await flush(2_500)
+    expect(requests(r)).toBe(3)
+    await noPath(r)
+    await blockedFor(r, 600_000)
+    expect(r.rc.phase.value).toBe('reconnecting')
+    expect(r.rc.notice.value).toBe(OFF)
+    // A verdict 8.5 s after each request, then half a minute.
+    expect(requests(r)).toBeGreaterThanOrEqual(15)
+    expect(requests(r)).toBeLessThanOrEqual(20)
+    // The road is back: the next try connects.
+    const before = requests(r)
+    while (requests(r) === before) await flush(1_000)
+    await answered(r)
+    r.pc().setState('connected')
+    expect(r.rc.phase.value).toBe('connected')
+    expect(r.rc.notice.value).toBeNull()
+    r.rc.disconnect()
+  })
+
+  // The road is back right after a verdict at worst, and only the next try
+  // finds it: no verdict may cost more than half a minute, however many came.
+  it('a session that worked asks again within half a minute of every verdict', async () => {
+    const r = makeRig()
+    await live(r)
+    await paint(r, 1_000)
+    r.pc().setState('failed')
+    await nextRequest(r)
+    const waits: number[] = []
+    for (let run = 1; run <= 10; run += 1) {
+      await noPath(r)
+      const said = Date.now()
+      const before = requests(r)
+      while (requests(r) === before && Date.now() - said < 600_000) await flush(250)
+      waits.push(Date.now() - said)
+    }
+    expect(Math.max(...waits.slice(0, 2))).toBeLessThanOrEqual(2_000)
+    expect(Math.min(...waits.slice(2))).toBeGreaterThanOrEqual(29_000)
+    expect(Math.max(...waits)).toBeLessThanOrEqual(31_000)
+    r.rc.disconnect()
+  })
+
+  // A verdict comes from a computer that is awake. The view shows what the
+  // redial keeps, so the sleep notice goes with the first one.
+  it('a verdict ends the sleep notice of the session before it', async () => {
+    const r = makeRig()
+    await live(r)
+    await paint(r, 1_000)
+    r.control().onmessage?.({
+      data: JSON.stringify({ t: 'rc:media-waiting', for: 'host_sleep', waits_ms: 60_000, hint: '' }),
+    })
+    r.deliver({ t: 'rc:terminate', session_id: S1, reason: 'agent_disconnect' })
+    await nextRequest(r)
+    // Nothing heard from it yet: the page goes on saying that it sleeps.
+    expect(r.rc.mediaWaiting.value?.for).toBe('host_sleep')
+    await noPath(r)
+    expect(r.rc.noPathRetrying.value).toBe(true)
+    expect(r.rc.mediaWaiting.value).toBeNull()
+    r.rc.disconnect()
+  })
+
+  it('counts verdicts in a row only: any other end of an attempt starts over', async () => {
+    const r = makeRig()
+    await twoVerdicts(r)
+    await flush(31_000)
+    // The device's own network moves: this attempt ends without a verdict.
+    await answered(r)
+    r.deliver({ t: 'rc:terminate', session_id: sid(3), reason: 'agent_disconnect' })
+    expect(r.rc.noPathRetrying.value).toBe(false)
+    expect(r.rc.notice.value).toBeNull()
+    await nextRequest(r)
+    await noPath(r)
+    expect(r.rc.phase.value).toBe('reconnecting')
+    await flush(6_000)
+    expect(requests(r)).toBe(5)
+    await noPath(r)
+    expect(r.rc.phase.value).toBe('reconnecting')
+    await flush(31_000)
+    expect(requests(r)).toBe(6)
+    await noPath(r)
+    expect(r.rc.phase.value).toBe('closed')
+  })
+
+  it('this page\'s own network changed: it asks at once, and the count starts over', async () => {
+    const r = makeRig()
+    await twoVerdicts(r)
+    r.socket(false)
+    await flush(3_000)
+    r.socket(true)
+    await flush()
+    expect(requests(r)).toBe(3)
+    await noPath(r)
+    expect(r.rc.phase.value).toBe('reconnecting')
+    r.rc.disconnect()
+  })
+
+  it('the person need not wait: Try again asks at once, and the count starts over', async () => {
+    const r = makeRig()
+    await twoVerdicts(r)
+    r.rc.retryNow()
+    await flush()
+    expect(requests(r)).toBe(3)
+    expect(r.rc.notice.value).toBeNull()
+    // In flight, a second click asks nothing.
+    r.rc.retryNow()
+    await flush()
+    expect(requests(r)).toBe(3)
+    await noPath(r)
+    expect(r.rc.phase.value).toBe('reconnecting')
+    await flush(6_000)
+    expect(requests(r)).toBe(4)
+    r.rc.disconnect()
+  })
+
+  it('a reload that took the redial and gave it back leaves the wait as it was', async () => {
+    const r = makeRig()
+    await twoVerdicts(r)
+    expect(r.rc.reloadSurface.holdRedial()).not.toBeNull()
+    r.rc.reloadSurface.releaseRedial()
+    expect(r.rc.notice.value).toBe(OFF)
+    await flush(29_000)
+    expect(requests(r)).toBe(2)
+    await flush(2_000)
+    expect(requests(r)).toBe(3)
+    await noPath(r)
+    expect(r.rc.phase.value).toBe('closed')
+  })
+
+  it.each(['no_path_mesh_off', 'no_path'])('an external session takes no second try, and reads the cause alone (%s)', async (limit) => {
+    const r = makeRig({ external: true })
+    const appKey = new Uint8Array(32).fill(7)
+    await r.rc.connectExternal({ connectCode: 'ABCD', attemptId: 'a1', appKey })
+    r.deliver({ t: 'rc:session.created', session_id: S1, agent_id: AGENT })
+    r.deliver({ t: 'rc:terminate', session_id: S1, reason: 'error', limit })
+    expect(appKey.every((b) => b === 0)).toBe(true)
+    await flush(120_000)
+    expect(r.sentOf('rc:extauth.session')).toHaveLength(1)
+    expect(r.rc.phase.value).toBe('closed')
+    expect(r.rc.endedBy.value).toBe('no_path')
+    expect(r.rc.error.value).toBe("This device can't reach a relay server: its network seems to block them.")
+  })
+
+  it('a server that drops the word leaves a plain error, asked again as before', async () => {
+    const r = makeRig()
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    await answered(r)
+    r.deliver({ t: 'rc:terminate', session_id: sid(1), reason: 'error' })
+    await flush(1_000)
+    expect(requests(r)).toBe(2)
+    expect(r.rc.endedBy.value).toBeNull()
+    expect(r.rc.notice.value).toBeNull()
+    r.rc.disconnect()
+  })
+})
+
+// `connectExternal`: "when it ends, its key is zeroed". Every road to an end.
+describe('FR-52 P4e — an external session\'s login ends with it', () => {
+  const terminate = (r: Rig, m: Msg) => r.deliver({ t: 'rc:terminate', session_id: S1, ...m })
+  const ended = (r: Rig, m: Msg) => r.control().onmessage?.({ data: JSON.stringify({ t: 'rc:ended', ...m }) })
+  const ends: [string, (r: Rig) => void, string][] = [
+    ['no network path', (r) => terminate(r, { reason: 'error', limit: 'no_path_mesh_off' }), 'closed'],
+    ['the person at the device', (r) => terminate(r, { reason: 'host_disconnect' }), 'closed'],
+    ['the time limit', (r) => terminate(r, { reason: 'idle_timeout', limit: 'max_duration' }), 'closed'],
+    ['the person at the device, said by the device', (r) => ended(r, { reason: 'host_disconnect' }), 'closed'],
+    ['the time limit, said by the device', (r) => ended(r, { reason: 'idle_timeout', limit: 'max_duration' }), 'closed'],
+    ['a peer that closed', (r) => r.pc().setState('closed'), 'closed'],
+    ['a device that went away', (r) => terminate(r, { reason: 'agent_disconnect' }), 'error'],
+    ['a peer that failed', (r) => r.pc().setState('failed'), 'error'],
+    ['the viewer\'s own hangup', (r) => r.rc.disconnect(), 'closed'],
+  ]
+  it.each(ends)('%s: the key is zeroed', async (_what, end, phase) => {
+    const r = makeRig({ external: true })
+    const appKey = new Uint8Array(32).fill(7)
+    await r.rc.connectExternal({ connectCode: 'ABCD', attemptId: 'a1', appKey })
+    r.deliver({ t: 'rc:session.created', session_id: S1, agent_id: AGENT })
+    await flush()
+    r.pc().setState('connected')
+    r.control().open()
+    await flush(1_000)
+    expect(r.rc.phase.value).toBe('connected')
+    // In use while the session stands.
+    expect(appKey.every((b) => b === 7)).toBe(true)
+    end(r)
+    expect(r.rc.phase.value).toBe(phase)
+    expect(appKey.every((b) => b === 0)).toBe(true)
+    r.rc.disconnect()
   })
 })
 

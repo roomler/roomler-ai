@@ -24,6 +24,8 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::time::{Duration, Instant};
 
@@ -83,6 +85,30 @@ pub const QUIC_UPGRADE_DEADLINE: Duration = Duration::from_secs(90);
 /// [`QUIC_UPGRADE_DEADLINE`] (each attempt itself runs up to
 /// [`QUIC_BUILD_TIMEOUT`], so the cycle is ~12 s).
 pub const QUIC_UPGRADE_RETRY_GAP: Duration = Duration::from_secs(4);
+
+/// #2819: how long a QUIC-over-TURN carrier may be without room for a full packet
+/// ([`Carrier::too_small`]) before the path is judged too small for it. It holds
+/// several of quinn's searches, each of three probes and 2 s from the next.
+pub const QUIC_NO_ROOM_DEADLINE: Duration = Duration::from_secs(10);
+
+/// #2819: how many of its probes must have been lost by then: three searches. quinn
+/// calls one lost only when a packet it sent later was acknowledged, so these are
+/// the proof that small packets pass. An outage counts none.
+///
+/// Not one search: a radio that loses most packets for a second or a few takes all
+/// three of its probes in one such spell. In a simulation of 36 h with quinn's own
+/// code, spells of 1 to 4 s that lose 70 % brought 13 false verdicts at 3, 11 at 6
+/// and 1 at 9.
+const QUIC_NO_ROOM_PROBES: u64 = 9;
+
+/// #2819: since when a carrier has had no room for a full packet, and what quinn
+/// had counted by then: how often it had lowered the connection, and its probes lost.
+#[derive(Clone, Copy, Debug)]
+pub struct NoRoom {
+    since: Instant,
+    lowered: u64,
+    lost: u64,
+}
 
 /// Opt-in gate for the QUIC-over-TURN carrier (`ROOMLERD_OVERLAY_QUIC`;
 /// the older `ROOMLER_NODE_OVERLAY_QUIC` still honoured — see
@@ -180,6 +206,11 @@ pub enum Carrier {
         /// QUIC-over-TURN carrier died). Same fast re-allocate signal as
         /// [`Carrier::Relay`]'s `dead`.
         dead: AtomicBool,
+        /// #2819: the packet size this carrier was accepted for (`min_datagram`
+        /// in [`Carrier::quic_relay`]), `None` with the switch off.
+        accepted: Option<usize>,
+        /// #2819: see [`Carrier::no_room`].
+        no_room: std::sync::Mutex<Option<NoRoom>>,
     },
 }
 
@@ -266,7 +297,8 @@ impl Carrier {
         } else {
             format!("perm=FAILED@{perm_ms}ms")
         };
-        let sock = Arc::new(RelayUdpSocket::new(conn)?);
+        let finds_room = crate::overlay::direct::quic_too_small_enabled();
+        let sock = Arc::new(RelayUdpSocket::new(conn)?.asking_sizes(finds_room));
         // W6 — rendezvous instrumentation. Field 2026-08-14 (winhost-a): EVERY
         // relay build logged "accept timed out → raw relay", but the log
         // could not say WHY — dialer never dialed (rendezvous miss), dialer's
@@ -338,6 +370,8 @@ impl Carrier {
             _peer: peer,
             conn: quic,
             dead: AtomicBool::new(false),
+            accepted: finds_room.then_some(min_datagram),
+            no_room: std::sync::Mutex::new(None),
         }))
     }
 
@@ -359,6 +393,65 @@ impl Carrier {
             | Carrier::Relay { dead, .. }
             | Carrier::QuicRelay { dead, .. } => dead.load(Ordering::Relaxed),
         }
+    }
+
+    /// #2819: is the path under this QUIC-over-TURN carrier too small for a packet it
+    /// was accepted for? Such a carrier refuses every full packet and passes small
+    /// ones, so nothing else about it shows.
+    ///
+    /// ⚠️ Having no room for a moment says nothing about the path. quinn lowers a
+    /// connection after a few unlucky losses too, on a healthy path up to hundreds
+    /// of times an hour under load, and has asked for the room back within a round
+    /// trip (`overlay_datagram_transport_config`). Only a time in which that failed
+    /// again and again does ([`QUIC_NO_ROOM_DEADLINE`]), and only while the peer
+    /// acknowledged what was smaller ([`QUIC_NO_ROOM_PROBES`]).
+    pub fn too_small(&self, now: Instant) -> bool {
+        self.no_room(now).is_some_and(|(time, lost)| {
+            time >= QUIC_NO_ROOM_DEADLINE && lost >= QUIC_NO_ROOM_PROBES
+        })
+    }
+
+    /// #2819: did this carrier lose its room for a full packet and get it back? Then the
+    /// path has just carried a probe of that size. One that never lost it says nothing
+    /// about the path.
+    pub fn got_its_room_back(&self) -> bool {
+        matches!(self, Carrier::QuicRelay { conn, accepted: Some(full), .. }
+            if conn.max_datagram_size().is_some_and(|room| room >= *full)
+                && conn.stats().path.black_holes_detected > 0)
+    }
+
+    /// #2819: for how long this carrier has had no room for a packet it was accepted
+    /// for, and how many probes the path lost in that time. `None` when it has room.
+    /// A connection that got its room back and was lowered again since the last look
+    /// starts anew.
+    fn no_room(&self, now: Instant) -> Option<(Duration, u64)> {
+        let Carrier::QuicRelay {
+            conn,
+            accepted: Some(full),
+            no_room,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let mut seen = no_room.lock().unwrap_or_else(|e| e.into_inner());
+        if conn.max_datagram_size().is_none_or(|room| room >= *full) {
+            *seen = None;
+            return None;
+        }
+        let path = conn.stats().path;
+        let at = seen
+            .filter(|s| s.lowered == path.black_holes_detected)
+            .unwrap_or(NoRoom {
+                since: now,
+                lowered: path.black_holes_detected,
+                lost: path.lost_plpmtud_probes,
+            });
+        *seen = Some(at);
+        Some((
+            now.saturating_duration_since(at.since),
+            path.lost_plpmtud_probes - at.lost,
+        ))
     }
 
     /// Latch dead from OUTSIDE the send path.
@@ -424,13 +517,27 @@ impl Carrier {
             // over the RelayUdpSocket). `ConnectionLost` = the carrier died →
             // latch `dead`; `TooLarge`/`Disabled`/`UnsupportedByPeer` are a
             // healthy conn refusing THIS datagram, so the WG layer just treats
-            // them like any dropped datagram.
+            // them like any dropped datagram (but see `TooLarge`).
             Carrier::QuicRelay { conn, dead, .. } => {
                 match conn.send_datagram(Bytes::copy_from_slice(buf)) {
                     Ok(()) => Ok(buf.len()),
                     Err(e) => {
-                        if matches!(e, quinn::SendDatagramError::ConnectionLost(_)) {
-                            dead.store(true, Ordering::Relaxed);
+                        match e {
+                            quinn::SendDatagramError::ConnectionLost(_) => {
+                                dead.store(true, Ordering::Relaxed);
+                            }
+                            // #2819: a full packet, on a connection that has lost its
+                            // room for one: the clock starts. quinn asks the path only
+                            // when its driver runs, and a stalled pair gives it nothing
+                            // to do before the keep-alive. Setting the send window, which
+                            // means nothing without streams, wakes the driver and puts
+                            // nothing on the wire.
+                            quinn::SendDatagramError::TooLarge
+                                if self.no_room(Instant::now()).is_some() =>
+                            {
+                                conn.set_send_window(WG_BUF as u64);
+                            }
+                            _ => {}
                         }
                         Err(io::Error::other(e))
                     }
@@ -465,6 +572,12 @@ impl Carrier {
 pub struct PeerStats {
     tx: AtomicU64,
     rx: AtomicU64,
+    /// #3618 — latched by the first WireGuard data packet (type 4) of the peer's on this
+    /// session, an empty one included. boringtun sends an empty one within about 10 s
+    /// of data that nothing went back for, and one every 25 s in any case, below the
+    /// peer's firewall, its ACL and its OS. So a carrier in use that never brought one
+    /// loses data one way or the other.
+    brought_data: AtomicBool,
     /// rc.206 — count of authenticated inbound packets from this peer since the
     /// health sweep last drained it (`peer_take_rx_any`): data, a handshake step,
     /// OR a content-free persistent-keepalive. A keepalive decapsulates to
@@ -484,6 +597,12 @@ pub struct PeerStats {
     /// minutes (a rebirthing DERP floor re-initiating every ~70 s). The
     /// sweep turns sustained pressure into an immediate revalidation poke.
     reinit_seen: AtomicU64,
+    /// FR-139 — mono-ms (against [`wg_epoch`]) when this session last ACCEPTED
+    /// and answered an initiation of the peer's; 0 = never. The peer takes the
+    /// carrier into use when the answer reaches it, so a demote-follow in flight
+    /// must not drop it. One that only the shadow answered (#3528) is not
+    /// stamped: that can be a replay, which says nothing about the peer.
+    init_answered_at: AtomicU64,
     /// Phase C — latched `true` the moment a WG handshake to this peer
     /// completes (a session exists), for EITHER role (the responder establishes
     /// on receiving the init, the initiator on receiving the response). The
@@ -1057,7 +1176,11 @@ impl Drop for Peer {
 /// Send one handshake initiation for `tunn` over `carrier`, `after` from now
 /// (zero: at once). rc.211 — the bytes are formatted under the session lock
 /// and sent once it is released, the same split as the timer tasks.
-fn spawn_initiation(tunn: Arc<Mutex<Tunn>>, carrier: Arc<Carrier>, after: Duration) {
+fn spawn_initiation(
+    tunn: Arc<Mutex<Tunn>>,
+    carrier: Arc<Carrier>,
+    after: Duration,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         if !after.is_zero() {
             tokio::time::sleep(after).await;
@@ -1073,7 +1196,7 @@ fn spawn_initiation(tunn: Arc<Mutex<Tunn>>, carrier: Arc<Carrier>, after: Durati
         if let Some(b) = out {
             let _ = carrier.send(&b).await;
         }
-    });
+    })
 }
 
 /// rc.134/143 — shared-routes demux for N direct-LAN peers. One UDP socket
@@ -1726,10 +1849,13 @@ impl WgDevice {
         initiate_after: Duration,
     ) {
         self.drop_direct_probe(&peer_public).await;
-        let peer = self.build_carrier_session(peer_public, overlay_ip, carrier.clone());
-        let tunn = peer.tunn.clone();
+        let mut peer = self.build_carrier_session(peer_public, overlay_ip, carrier.clone());
+        // #5312 — one of the session's own tasks: it waits as long as the session is on trial
+        // or in use, and ends with it. Sent for one that was dropped or replaced, it would say
+        // that this end wants to be on that carrier, and the peer goes by that (`follow.rs`).
+        peer.tasks
+            .push(spawn_initiation(peer.tunn.clone(), carrier, initiate_after));
         self.insert_probe(peer_public, peer);
-        spawn_initiation(tunn, carrier, initiate_after);
     }
 
     /// #2952 — the wake every probe's handshake latch fires
@@ -2219,6 +2345,14 @@ impl WgDevice {
         self.probes.contains_key(peer_public)
     }
 
+    /// #5213 — is that probe on a relay carrier (`/derp`)? Then it holds the
+    /// one session the mux keeps for the peer.
+    pub fn has_relay_probe(&self, peer_public: &[u8; 32]) -> bool {
+        self.probes
+            .get(peer_public)
+            .is_some_and(|p| !p.carrier.is_direct())
+    }
+
     /// P3 PR-B — the probe's REAL latch latency: ms between `since` (the
     /// probe start the runtime recorded) and the instant `process_inbound`
     /// latched its handshake. `None` while unlatched or with no probe in
@@ -2297,6 +2431,15 @@ impl WgDevice {
         })
     }
 
+    /// FR-139 — has an IP packet of the peer's decrypted on its probe? Only a
+    /// peer's ACTIVE carrier sends one, so this says the peer uses the path,
+    /// where the latch says only that the path carries.
+    pub fn probe_saw_payload(&self, peer_public: &[u8; 32]) -> bool {
+        self.probes
+            .get(peer_public)
+            .is_some_and(|p| p.stats.rx.load(Ordering::Relaxed) > 0)
+    }
+
     /// Test-only: latch a probe's handshake-done flag without a live two-device
     /// session (mirrors [`test_latch_handshake_done`] for the shadow map).
     #[cfg(test)]
@@ -2310,6 +2453,14 @@ impl WgDevice {
     #[cfg(test)]
     pub fn probe_count(&self) -> usize {
         self.probes.len()
+    }
+
+    /// Test-only: is the shadow probe a direct one, not a `/derp` one?
+    #[cfg(test)]
+    pub fn probe_carrier_is_direct(&self, peer_public: &[u8; 32]) -> bool {
+        self.probes
+            .get(peer_public)
+            .is_some_and(|p| p.carrier.is_direct())
     }
 
     /// Which peer the crypto-router currently resolves `ip` to — so the
@@ -2412,6 +2563,14 @@ impl WgDevice {
             peer.stats.tx.load(Ordering::Relaxed),
             peer.stats.rx.load(Ordering::Relaxed),
         ))
+    }
+
+    /// #3618 — did `peer_public`'s session ever bring a data packet, an empty one
+    /// included ([`PeerStats::brought_data`])? `false` for an unknown peer.
+    pub fn peer_brought_data(&self, peer_public: &[u8; 32]) -> bool {
+        self.peers
+            .get(peer_public)
+            .is_some_and(|p| p.stats.brought_data.load(Ordering::Relaxed))
     }
 
     /// rc.206 — consume and return how many authenticated inbound packets we've
@@ -2542,6 +2701,28 @@ impl WgDevice {
         Some(self.peers.get(peer_public)?.carrier.is_dead())
     }
 
+    /// #2819: is the path under `peer_public`'s carrier too small for a full packet
+    /// ([`Carrier::too_small`])?
+    pub fn peer_too_small(&self, peer_public: &[u8; 32], now: Instant) -> bool {
+        self.peers
+            .get(peer_public)
+            .is_some_and(|p| p.carrier.too_small(now))
+    }
+
+    /// #2819: did `peer_public`'s carrier get its room for a full packet back
+    /// ([`Carrier::got_its_room_back`])?
+    pub fn peer_got_its_room_back(&self, peer_public: &[u8; 32]) -> bool {
+        self.peers
+            .get(peer_public)
+            .is_some_and(|p| p.carrier.got_its_room_back())
+    }
+
+    /// The carrier installed for `peer_public`.
+    #[cfg(test)]
+    pub(crate) fn test_carrier(&self, peer_public: &[u8; 32]) -> Arc<Carrier> {
+        self.peers[peer_public].carrier.clone()
+    }
+
     /// #3528 — `true` if boringtun reported `peer_public`'s session over
     /// (`ConnectionExpired`: a rekey attempt gave up after 90 s), which marks
     /// the carrier dead without any send error. `None` if the peer is unknown.
@@ -2600,6 +2781,24 @@ impl WgDevice {
         at != 0 && at >= since.saturating_duration_since(wg_epoch()).as_millis() as u64
     }
 
+    /// #5213 — has anything of the peer's come in that the sweep has not looked at
+    /// yet? The counter of [`Self::peer_take_rx_any`], read and left as it is.
+    pub fn peer_heard_since_the_sweep(&self, peer_public: &[u8; 32]) -> bool {
+        self.peers
+            .get(peer_public)
+            .is_some_and(|p| p.stats.rx_any.load(Ordering::Relaxed) > 0)
+    }
+
+    /// FR-139 — did `peer_public`'s session accept and answer an initiation of
+    /// the peer's at-or-after `since`? Lock-free. `false` for an unknown peer.
+    pub fn peer_init_answered(&self, peer_public: &[u8; 32], since: Instant) -> bool {
+        let Some(p) = self.peers.get(peer_public) else {
+            return false;
+        };
+        let at = p.stats.init_answered_at.load(Ordering::Relaxed);
+        at != 0 && at >= since.saturating_duration_since(wg_epoch()).as_millis() as u64
+    }
+
     /// Stage 2 — how long since the last INITIATOR-role handshake completion
     /// for `peer_public` (`None` = never, or unknown peer). Drives the
     /// stale-proof poke trigger (`lifecycle::should_poke`).
@@ -2618,11 +2817,19 @@ impl WgDevice {
     /// The active-revalidation poke: a healthy peer MUST answer a valid
     /// initiation, so the (lock-free) [`Self::peer_initiator_hs_answered`]
     /// stamp advancing is proof the round trip works, and its silence past the
-    /// tier's handshake deadline is proof it doesn't — boringtun auto-retries
-    /// the in-flight initiation every ~5 s either way. `false` if the peer is
-    /// unknown. Same lock-then-send split as the timer tasks (rc.211): the
-    /// `Tunn` lock is never held across a carrier send, and never touched by
-    /// the sweep itself (rc.137).
+    /// tier's handshake deadline is proof it doesn't, because the question goes
+    /// out again about every 5 s until then:
+    ///
+    /// * boringtun repeats it for as long as it is the newest handshake of the
+    ///   session (its `REKEY_TIMEOUT`);
+    /// * #5173 — once an initiation of the peer's has come in, boringtun repeats
+    ///   nothing: it answers that one and keeps ours only for a late answer, and a
+    ///   second one of the peer's makes it forget ours. Then the sweep repeats it
+    ///   ([`Self::repeat_poke`]).
+    ///
+    /// `false` if the peer is unknown. Same lock-then-send split as the timer
+    /// tasks (rc.211): the `Tunn` lock is never held across a carrier send, and
+    /// never touched by the sweep itself (rc.137).
     pub fn poke_handshake(&self, peer_public: &[u8; 32]) -> bool {
         let Some(p) = self.peers.get(peer_public) else {
             return false;
@@ -2644,6 +2851,16 @@ impl WgDevice {
         true
     }
 
+    /// #5173 — ask again, for a poke that nothing has answered yet: an initiation
+    /// goes out only if boringtun has none of ours to repeat by itself
+    /// ([`Self::poke_handshake`]). Off this call path, and a no-op for an unknown
+    /// peer.
+    pub fn repeat_poke(&self, peer_public: &[u8; 32]) {
+        if let Some(p) = self.peers.get(peer_public) {
+            spawn_initiation(p.tunn.clone(), p.carrier.clone(), Duration::ZERO);
+        }
+    }
+
     /// Test-only: stamp `peer_public`'s initiator-handshake instant to NOW, as
     /// if a poke had just been answered (mirrors the recv-path stamp without a
     /// live two-device session).
@@ -2653,6 +2870,15 @@ impl WgDevice {
             p.stats
                 .hs_response_at
                 .store(mono_ms_now().max(1), Ordering::Relaxed);
+        }
+    }
+
+    /// Test-only: no handshake that WE initiated ever completed on this session,
+    /// as on one the peer opened: the proof's age counts from the install.
+    #[cfg(test)]
+    pub fn test_forget_initiator_hs(&self, peer_public: &[u8; 32]) {
+        if let Some(p) = self.peers.get(peer_public) {
+            p.stats.hs_response_at.store(0, Ordering::Relaxed);
         }
     }
 
@@ -2772,6 +2998,9 @@ pub(crate) async fn process_inbound(
         && answers_init(&res)
     {
         ingress.heal.accepted(eph, now);
+        stats
+            .init_answered_at
+            .store(mono_ms_now().max(1), Ordering::Relaxed);
     }
     let authenticated = n > 0 && !matches!(res, TunnResult::Err(_));
     // rc.206 — a non-empty inbound datagram that passed WG decapsulation (data, a
@@ -2791,6 +3020,9 @@ pub(crate) async fn process_inbound(
         // cannot bump this.
         if n >= 4 && buf[0] == 1 && buf[1..4] == [0, 0, 0] {
             stats.reinit_seen.fetch_add(1, Ordering::Relaxed);
+        }
+        if n >= 4 && buf[0] == 4 && buf[1..4] == [0, 0, 0] {
+            stats.brought_data.store(true, Ordering::Relaxed);
         }
         // Stage 2 — a HANDSHAKE RESPONSE (type 2) that decapsulated without
         // error means a handshake WE initiated just completed: boringtun only
@@ -3202,6 +3434,64 @@ pub(crate) fn test_genuine_init(
     }
 }
 
+/// #2819: what a test's way out loses: nothing; what is over 1,280 B on the wire,
+/// as an uplink of that size does which drops fragments; everything.
+#[cfg(test)]
+pub(crate) mod way {
+    pub(crate) const WHOLE: usize = 0;
+    pub(crate) const SMALL: usize = 1280;
+    pub(crate) const DEAD: usize = 1;
+}
+
+/// #2819: a relay leg over loopback UDP that takes each datagram and loses those of
+/// more bytes than `way` says ([`mod@way`]).
+#[cfg(test)]
+struct NarrowingRelay {
+    leg: crate::transport::relay::UdpRelayConn,
+    way: Arc<AtomicUsize>,
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl RelayConn for NarrowingRelay {
+    async fn send_to(&self, buf: &[u8], dst: SocketAddr) -> io::Result<usize> {
+        let most = self.way.load(Ordering::Relaxed);
+        if most != way::WHOLE && buf.len() + 28 > most {
+            return Ok(buf.len());
+        }
+        self.leg.send_to(buf, dst).await
+    }
+    async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.leg.recv_from(buf).await
+    }
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.leg.local_addr()
+    }
+}
+
+/// #2819: the two ends of a QUIC-over-TURN carrier accepted for `full` bytes.
+/// `way` is the first one's way out.
+#[cfg(test)]
+pub(crate) async fn test_quic_pair(
+    full: usize,
+    way: &Arc<AtomicUsize>,
+) -> (Arc<Carrier>, Arc<Carrier>) {
+    let leg = |way: Arc<AtomicUsize>| async move {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let leg = crate::transport::relay::UdpRelayConn(sock);
+        (Arc::new(NarrowingRelay { leg, way }), addr)
+    };
+    let (ours, our_addr) = leg(way.clone()).await;
+    let (theirs, their_addr) = leg(Arc::default()).await;
+    let t = std::time::Duration::from_secs(10);
+    let (a, b) = tokio::join!(
+        Carrier::quic_relay(ours, their_addr, false, full, t),
+        Carrier::quic_relay(theirs, our_addr, true, full, t),
+    );
+    (a.expect("our end"), b.expect("their end"))
+}
+
 #[cfg(test)]
 mod tests {
     //! Phase 2 proof: two userspace WG devices complete a handshake and
@@ -3523,6 +3813,48 @@ mod tests {
         );
         dev.drop_direct_probe(&pk).await;
         assert_eq!(dev.probe_count(), 0);
+    }
+
+    /// #5312 — an initiation that waits goes out for the session it was made for, on trial
+    /// or in use. For one that was dropped or replaced in the meantime nothing goes out. The
+    /// same for a device with sockets of its own and for one on a shared plane.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_initiation_that_waits_is_not_sent_for_a_session_that_is_gone() {
+        const WAITS: Duration = Duration::from_millis(400);
+        async fn sent(what: &str, shared: bool) -> u64 {
+            let (us, peer) = (WgKeypair::generate(), WgKeypair::generate());
+            let (mut dev, _rx) = WgDevice::new(us.secret.clone());
+            if shared {
+                let plane = crate::overlay::carrier_plane::CarrierPlane::new();
+                dev.set_plane(plane.attach(dev.plane_hooks()));
+            }
+            let (pk, ip) = (peer.public.to_bytes(), Ipv4Addr::new(100, 64, 0, 4));
+            let dst = SocketAddr::from(([127, 0, 0, 1], 11));
+            let relay = Arc::new(CountsSent::default());
+            dev.start_relay_probe(pk, ip, Carrier::relay(relay.clone(), dst), WAITS)
+                .await;
+            if what == "dropped" {
+                dev.drop_direct_probe(&pk).await;
+            }
+            if what == "in use" || what == "replaced" {
+                dev.test_latch_probe_handshake_done(&pk);
+                assert!(dev.promote_direct_probe(&pk));
+            }
+            if what == "replaced" {
+                dev.add_peer(pk, ip, Carrier::relay(Arc::new(OkRelay), dst), false);
+            }
+            tokio::time::sleep(WAITS * 3).await;
+            relay.0.load(Ordering::Relaxed)
+        }
+        for shared in [false, true] {
+            let all = tokio::join!(
+                sent("on trial", shared),
+                sent("in use", shared),
+                sent("dropped", shared),
+                sent("replaced", shared)
+            );
+            assert_eq!(all, (1, 1, 0, 0), "on a shared plane: {shared}");
+        }
     }
 
     /// P1 (S6) — the shared send half must track every routing mutation:
@@ -4882,6 +5214,228 @@ mod tests {
         }
     }
 
+    /// [`OkRelay`], and how many packets it was given.
+    #[derive(Default)]
+    struct CountsSent(AtomicU64);
+    #[async_trait::async_trait]
+    impl RelayConn for CountsSent {
+        async fn send_to(&self, buf: &[u8], _dst: SocketAddr) -> io::Result<usize> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(buf.len())
+        }
+        async fn recv_from(&self, _buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            std::future::pending().await
+        }
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok("127.0.0.1:0".parse().unwrap())
+        }
+    }
+
+    /// What a stalled TCP sends: a flight of ten, then one packet per timeout,
+    /// the timeout doubling. Returns when the carrier refuses one.
+    async fn until_refused(carrier: &Carrier, packet: &[u8]) {
+        let t0 = Instant::now();
+        for _ in 0..10 {
+            let _ = carrier.send(packet).await;
+        }
+        let mut rto = Duration::from_millis(300);
+        while t0.elapsed() < Duration::from_secs(40) {
+            tokio::time::sleep(rto).await;
+            rto *= 2;
+            if carrier.send(packet).await.is_err() {
+                return;
+            }
+        }
+        panic!("the connection took full packets for 40 s on a path that lost every one");
+    }
+
+    /// Send one full packet every 100 ms until the carrier takes it, for `max`.
+    async fn until_taken(carrier: &Carrier, max: Duration) -> Option<Duration> {
+        let t0 = Instant::now();
+        while t0.elapsed() < max {
+            if carrier.send(&[7u8; 1312]).await.is_ok() {
+                return Some(t0.elapsed());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        None
+    }
+
+    /// Does a packet of `len` reach the other end? Sent up to five times, a second each.
+    async fn hears(from: &Carrier, to: &Carrier, len: usize) -> bool {
+        let mut buf = [0u8; WG_BUF];
+        for _ in 0..5 {
+            let _ = from.send(&vec![8u8; len]).await;
+            let until = tokio::time::Instant::now() + Duration::from_secs(1);
+            while let Ok(got) = tokio::time::timeout_at(until, to.recv(&mut buf)).await {
+                if got.unwrap() == len && buf[0] == 8 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// #2819: quinn lowers a connection below a full packet when a few bursts lost
+    /// only large ones. The path was narrow for a moment, or had bad luck, and is
+    /// whole again: the connection finds that out by itself, and nothing about the
+    /// carrier changes. Before, it refused every full packet for as long as it lived.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_quic_carrier_gets_its_room_back_when_the_path_does() {
+        let _env = crate::overlay::direct::QUIC_TOO_SMALL_ENV.lock().await;
+        let out = Arc::new(AtomicUsize::new(way::WHOLE));
+        let (ours, theirs) = test_quic_pair(1312, &out).await;
+        assert!(hears(&ours, &theirs, 1312).await, "a full packet");
+        assert_eq!(ours.no_room(Instant::now()), None);
+        let Carrier::QuicRelay { conn, .. } = &*ours else {
+            panic!("not on QUIC");
+        };
+        let asked = conn.stats().path.sent_plpmtud_probes;
+        assert_eq!(asked, 0, "a connection that has room asks nothing");
+
+        let mut has_room = Instant::now();
+        for _ in 0..2 {
+            out.store(way::SMALL, Ordering::Relaxed);
+            until_refused(&ours, &[7u8; 1312]).await;
+            // Asked a minute from now, so that it reads when the clock started.
+            let later = Instant::now() + Duration::from_secs(60);
+            let started = later - ours.no_room(later).expect("no room").0;
+            // Nobody looks while there is room in between, and the second time
+            // starts its own clock all the same.
+            let early = has_room.saturating_duration_since(started);
+            assert!(early.is_zero(), "a clock from {early:?} before the room");
+            out.store(way::WHOLE, Ordering::Relaxed);
+            let back = until_taken(&ours, Duration::from_secs(12)).await;
+            println!("room again after {back:?}");
+            assert!(back.is_some(), "it never takes a full packet again");
+            has_room = Instant::now();
+        }
+        assert!(hears(&ours, &theirs, 1312).await);
+        assert_eq!(ours.no_room(Instant::now()), None);
+        assert!(!ours.is_dead() && !theirs.is_dead());
+    }
+
+    /// #2819: on a path that stays small each probe is lost, and the time without
+    /// room runs on from the first refusal until it is a verdict. Small packets pass
+    /// all the while, and the carrier is not dead: it is all the pair has until
+    /// `/derp` has answered. An outage loses the probes too, and is no small path,
+    /// whatever the connection lost before it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_path_that_stays_small_leaves_a_quic_carrier_without_room() {
+        let _env = crate::overlay::direct::QUIC_TOO_SMALL_ENV.lock().await;
+        let out = Arc::new(AtomicUsize::new(way::SMALL));
+        let (ours, theirs) = test_quic_pair(1312, &out).await;
+        until_refused(&ours, &[7u8; 1312]).await;
+        let t0 = Instant::now();
+        // However long it takes, one search that found nothing is no verdict, nor are
+        // two: one bad spell of a radio loses all the probes of one.
+        let mut one_search = false;
+        loop {
+            let now = Instant::now();
+            let (time, lost) = ours.no_room(now).expect("no room");
+            assert!(time >= now - t0, "one clock: {time:?}");
+            let judged = ours.too_small(now + QUIC_NO_ROOM_DEADLINE);
+            assert_eq!(judged, lost >= 9, "{lost} lost");
+            if judged {
+                let early = time < QUIC_NO_ROOM_DEADLINE;
+                assert!(!early || !ours.too_small(now), "not after {time:?}");
+                break;
+            }
+            one_search |= lost >= 3;
+            assert!(time < Duration::from_secs(60), "it asked: {lost}");
+            let taken = until_taken(&ours, Duration::from_millis(200)).await;
+            assert_eq!(taken, None);
+        }
+        assert!(one_search, "it was looked at behind one search");
+        assert!(!ours.is_dead());
+        assert!(hears(&ours, &theirs, 5).await, "a small packet");
+        let later = Instant::now() + QUIC_NO_ROOM_DEADLINE;
+        assert!(!theirs.too_small(later), "its way is whole");
+
+        // The path is whole again. Later the connection is lowered once more, and then
+        // nothing passes at all: the probes it lost the first time are no proof now.
+        out.store(way::WHOLE, Ordering::Relaxed);
+        let back = until_taken(&ours, Duration::from_secs(12)).await;
+        assert!(back.is_some(), "it never takes a full packet again");
+        out.store(way::SMALL, Ordering::Relaxed);
+        until_refused(&ours, &[7u8; 1312]).await;
+        out.store(way::DEAD, Ordering::Relaxed);
+        for _ in 0..8 {
+            let later = Instant::now() + QUIC_NO_ROOM_DEADLINE;
+            let (_, lost) = ours.no_room(later).expect("no room");
+            assert!(!ours.too_small(later), "an outage: {lost} lost");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// #2819: a full packet is at most 1,344 B as UDP payload: 1,312 B, and quinn's
+    /// flags (1), connection id (8), packet number (1 to 4), frame head (3) and tag
+    /// (16). quinn gives the room for it from 1,350 B on, and that is what it asks for:
+    /// a longer question would be lost on a path that takes every full packet.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_path_that_just_takes_a_full_packet_gives_the_room_back() {
+        let _env = crate::overlay::direct::QUIC_TOO_SMALL_ENV.lock().await;
+        let out = Arc::new(AtomicUsize::new(way::SMALL));
+        let (ours, theirs) = test_quic_pair(1312, &out).await;
+        until_refused(&ours, &[7u8; 1312]).await;
+        out.store(1350 + 28, Ordering::Relaxed);
+        let back = until_taken(&ours, Duration::from_secs(12)).await;
+        assert!(back.is_some(), "it asks for more than it needs");
+        let Carrier::QuicRelay { conn, .. } = &*ours else {
+            panic!("not on QUIC");
+        };
+        assert_eq!(conn.max_datagram_size(), Some(1312));
+        out.store(1344 + 28, Ordering::Relaxed);
+        assert!(
+            hears(&ours, &theirs, 1312).await,
+            "a full packet is shorter"
+        );
+    }
+
+    /// #2819: only a packet the carrier was accepted for says anything about it.
+    /// A larger one was never promised a way through, and a burst past the send
+    /// buffer loses its oldest and refuses nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_packet_the_quic_carrier_was_never_accepted_for_says_nothing() {
+        let _env = crate::overlay::direct::QUIC_TOO_SMALL_ENV.lock().await;
+        let out = Arc::new(AtomicUsize::new(way::WHOLE));
+        let (ours, _theirs) = test_quic_pair(1312, &out).await;
+        assert!(ours.send(&[7u8; 1400]).await.is_err(), "a jumbo is refused");
+        for _ in 0..2_000 {
+            ours.send(&[7u8; 1312]).await.expect("a burst is taken");
+        }
+        assert_eq!(ours.no_room(Instant::now()), None);
+
+        // A carrier accepted for 1,000 B whose connection falls to its floor
+        // still takes all it was accepted for.
+        let (ours, _theirs) = test_quic_pair(1000, &out).await;
+        out.store(way::SMALL, Ordering::Relaxed);
+        until_refused(&ours, &[7u8; 1312]).await;
+        ours.send(&[7u8; 1000]).await.expect("accepted for");
+        assert_eq!(ours.no_room(Instant::now()), None);
+    }
+
+    /// #2819: `ROOMLERD_OVERLAY_QUIC_TOO_SMALL=0` is the carrier as before: it
+    /// refuses full packets for good, and nothing says so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_quic_too_small_switch_brings_the_old_carrier_back() {
+        const NAME: &str = "ROOMLERD_OVERLAY_QUIC_TOO_SMALL";
+        let _env = crate::overlay::direct::QUIC_TOO_SMALL_ENV.lock().await;
+        let was = std::env::var(NAME).ok();
+        // SAFETY: every reader of this switch in a test holds the lock above.
+        unsafe { std::env::set_var(NAME, "0") };
+        let out = Arc::new(AtomicUsize::new(way::SMALL));
+        let (ours, _theirs) = test_quic_pair(1312, &out).await;
+        match was {
+            Some(v) => unsafe { std::env::set_var(NAME, v) },
+            None => unsafe { std::env::remove_var(NAME) },
+        }
+        until_refused(&ours, &[7u8; 1312]).await;
+        out.store(way::WHOLE, Ordering::Relaxed);
+        assert_eq!(until_taken(&ours, Duration::from_secs(5)).await, None);
+        assert_eq!(ours.no_room(Instant::now()), None);
+    }
+
     #[tokio::test]
     async fn relay_send_error_latches_carrier_dead() {
         let dst: SocketAddr = "127.0.0.1:9".parse().unwrap();
@@ -5195,8 +5749,13 @@ mod tests {
         let init = initiation(&mut real);
         rig.handshake(&mut real, &init).await;
         rig.ingress.heal.test_age(PAST_WINDOWS);
+        // FR-139 — the real one is the peer asking for this carrier. The replay
+        // is not, though the shadow answers it: it must hold no follow back.
+        let asked = &rig.stats.init_answered_at;
+        assert_ne!(asked.swap(0, Ordering::Relaxed), 0);
 
         assert!(!rig.deliver(&captured).await, "refused: below B's mark");
+        assert_eq!(rig.stats.init_answered_at.load(Ordering::Relaxed), 0);
         let useless = rig.sent().await.expect("the shadow answers it");
         assert!(
             answer(&mut real, &useless).is_none(),
@@ -5581,5 +6140,333 @@ mod tests {
             .expect("the demux loop must still read after the port-unreachables")
             .expect("sink open");
         assert_eq!(got.packet, ping.to_vec());
+    }
+
+    // ---- #3618: what WireGuard itself says about a path -------------------
+    //
+    // Nothing here is ours: two plain `Tunn`s, ticked as the daemon ticks its
+    // own, on the real clock, because boringtun reads no other. The sweep's
+    // judgement of a direct carrier rests on these, and every release sends them.
+    //
+    // Two things they do not say. A packet of ours that comes in the timer tick of the
+    // peer's last own one is never answered, if nothing follows it: on a LAN that is
+    // the first one after a handshake. And after eight handshakes of ours in a row that
+    // no data confirmed, the peer changes over to our session without proof.
+
+    const A: usize = 0;
+    const B: usize = 1;
+
+    /// What the wire loses of one end's packets.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Lost {
+        Nothing,
+        /// Type 4, the empty ones included. Handshakes pass.
+        Data,
+        All,
+    }
+
+    /// Two plain ends and the wire between them.
+    struct Plain {
+        ends: [Tunn; 2],
+        lost: [Lost; 2],
+        since: Instant,
+        /// Each datagram either end sent, lost ones included: when, by whom.
+        sent: Vec<(Duration, usize, Vec<u8>)>,
+        /// IP packets each end received.
+        got: [usize; 2],
+    }
+
+    impl Plain {
+        /// `keepalive` is each end's persistent keepalive, in seconds.
+        fn new(keepalive: [Option<u16>; 2]) -> Self {
+            let (a, b) = (WgKeypair::generate(), WgKeypair::generate());
+            Self {
+                ends: [
+                    Tunn::new(a.secret.clone(), b.public, None, keepalive[A], 0xA, None),
+                    Tunn::new(b.secret.clone(), a.public, None, keepalive[B], 0xB, None),
+                ],
+                lost: [Lost::Nothing; 2],
+                since: Instant::now(),
+                sent: Vec::new(),
+                got: [0; 2],
+            }
+        }
+
+        /// Put `datagram` on the wire, and all that it sets off.
+        fn carry(&mut self, from: usize, datagram: Vec<u8>) {
+            let mut wire = std::collections::VecDeque::from([(from, datagram)]);
+            while let Some((from, datagram)) = wire.pop_front() {
+                let lost = match self.lost[from] {
+                    Lost::Nothing => false,
+                    Lost::Data => datagram[0] == 4,
+                    Lost::All => true,
+                };
+                self.sent
+                    .push((self.since.elapsed(), from, datagram.clone()));
+                if lost {
+                    continue;
+                }
+                let to = 1 - from;
+                let mut buf = vec![0u8; WG_BUF];
+                let mut next = &datagram[..];
+                loop {
+                    match self.ends[to].decapsulate(None, next, &mut buf) {
+                        TunnResult::WriteToNetwork(b) => wire.push_back((to, b.to_vec())),
+                        TunnResult::WriteToTunnelV4(..) => {
+                            self.got[to] += 1;
+                            break;
+                        }
+                        _ => break,
+                    }
+                    next = &[]; // boringtun: call again until there is no more
+                }
+            }
+        }
+
+        /// One round of both ends' timers.
+        fn tick(&mut self) {
+            for end in [A, B] {
+                let mut buf = vec![0u8; WG_BUF];
+                if let Some(b) = sent_back(self.ends[end].update_timers(&mut buf)) {
+                    self.carry(end, b);
+                }
+            }
+        }
+
+        /// Let `secs` pass, a tick each [`TIMER_TICK_MS`].
+        fn pass(&mut self, secs: f64) {
+            let until = Instant::now() + Duration::from_secs_f64(secs);
+            while Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(TIMER_TICK_MS));
+                self.tick();
+            }
+        }
+
+        /// `end` asks: a handshake of its own, as a forced rekey sends it.
+        fn ask(&mut self, end: usize) {
+            let mut buf = vec![0u8; WG_BUF];
+            let init = sent_back(self.ends[end].format_handshake_initiation(&mut buf, true));
+            self.carry(end, init.expect("an initiation"));
+        }
+
+        /// `end` sends one IP packet.
+        fn say(&mut self, end: usize) {
+            let ip = synthetic_ipv4(IP_A, IP_B, b"something to say");
+            let mut buf = vec![0u8; WG_BUF];
+            if let Some(b) = sent_back(self.ends[end].encapsulate(&ip, &mut buf)) {
+                self.carry(end, b);
+            }
+        }
+
+        /// When `end` sent an empty packet, in seconds.
+        fn empties(&self, end: usize) -> Vec<f64> {
+            self.sent
+                .iter()
+                .filter(|(_, by, d)| *by == end && d[0] == 4 && d.len() == 32)
+                .map(|(at, ..)| at.as_secs_f64())
+                .collect()
+        }
+
+        /// The session number `end` gave itself in its last handshake packet.
+        fn last_number(&self, end: usize) -> [u8; 4] {
+            let own = |(_, by, d): &&(Duration, usize, Vec<u8>)| *by == end && d[0] < 3;
+            let (.., d) = self.sent.iter().rev().find(own).expect("a handshake");
+            d[4..8].try_into().unwrap()
+        }
+
+        /// The number in the clear on `end`'s last data packet: the far end's
+        /// number for the session it was sent on.
+        fn last_sent_on(&self, end: usize) -> [u8; 4] {
+            let data = |(_, by, d): &&(Duration, usize, Vec<u8>)| *by == end && d[0] == 4;
+            let (.., d) = self.sent.iter().rev().find(data).expect("a data packet");
+            d[4..8].try_into().unwrap()
+        }
+    }
+
+    /// `at` lies `after` seconds past `from`, give or take what two ticks and a
+    /// busy machine make of it.
+    fn about(at: f64, from: f64, after: f64) -> bool {
+        (after - 0.3..after + 1.2).contains(&(at - from))
+    }
+
+    /// All of them at once: they wait on the real clock, for 70 s one after the other.
+    #[test]
+    fn what_wireguard_itself_says_about_a_path() {
+        let cells: [(&str, fn()); 5] = [
+            (
+                "K1",
+                an_end_sends_an_empty_packet_every_25_s_whatever_else_it_sends,
+            ),
+            (
+                "K1's exception",
+                an_end_that_waits_for_an_answer_sends_no_empty_packet,
+            ),
+            ("K2", data_that_arrives_is_answered_within_about_10_s),
+            (
+                "K3",
+                an_end_keeps_its_old_session_until_our_data_arrives_on_the_new_one,
+            ),
+            ("K3's exceptions", what_an_ends_session_does_not_prove),
+        ];
+        std::thread::scope(|s| {
+            for (name, cell) in cells {
+                let own = std::thread::Builder::new().name(name.into());
+                own.spawn_scoped(s, cell).unwrap();
+            }
+        });
+    }
+
+    /// K1: an empty packet each 25 s, however much the end sends besides.
+    fn an_end_sends_an_empty_packet_every_25_s_whatever_else_it_sends() {
+        // As the daemon builds its own, and one with a shorter period to see it repeat.
+        let mut p = Plain::new([None, Some(KEEPALIVE_SECS)]);
+        let mut short = Plain::new([None, Some(6)]);
+        p.ask(A);
+        short.ask(A);
+        for _ in 0..27 {
+            p.say(B);
+            short.say(B);
+            for _ in 0..4 {
+                std::thread::sleep(Duration::from_millis(TIMER_TICK_MS));
+                p.tick();
+                short.tick();
+            }
+        }
+        assert_eq!(p.got[A], 27, "B's own packets arrived all along");
+        let got = p.empties(B);
+        assert!(got.len() == 1 && about(got[0], 0.0, 25.0), "{got:?}");
+        let got = short.empties(B);
+        assert!(got.len() == 4 && about(got[0], 0.0, 6.0), "{got:?}");
+        assert!(got.windows(2).all(|w| about(w[1], w[0], 6.0)), "{got:?}");
+    }
+
+    /// K1's exception: an end that waits for the answer to a handshake of its own
+    /// sends none, until the far end asks.
+    fn an_end_that_waits_for_an_answer_sends_no_empty_packet() {
+        let mut p = Plain::new([None, Some(2)]);
+        p.ask(A);
+        p.pass(3.0);
+        assert_eq!(p.empties(B).len(), 1);
+        p.lost[A] = Lost::All;
+        p.ask(B);
+        p.pass(7.0);
+        assert_eq!(p.empties(B).len(), 1, "it waits");
+        p.lost[A] = Lost::Nothing;
+        p.ask(A);
+        p.pass(1.0);
+        assert_eq!(p.empties(B).len(), 2, "A's question ends that");
+    }
+
+    /// K2: an end that has nothing to say answers our data with an empty packet, about
+    /// 10 s after what it sent last. Data only: an empty packet of ours or a lost one
+    /// gets no answer. Nor does one that comes in the tick in which the end sent last, if
+    /// nothing follows it. A question starts the 10 s anew, if it is asked before they
+    /// are over: all pairs share one clock here, because the first version made them
+    /// ready one after the other, asked at 12 s, and was red with the answer of 10 s.
+    fn data_that_arrives_is_answered_within_about_10_s() {
+        const STEADY: usize = 0;
+        const ASKED: usize = 1;
+        const LOST: usize = 2;
+        const EMPTY: usize = 3;
+        const ONCE: usize = 4;
+        const SAME_TICK: usize = 5;
+        let mut p: Vec<Plain> = (0..6)
+            .map(|n| Plain::new([(n == EMPTY).then_some(1), None]))
+            .collect();
+        p.iter_mut().for_each(|p| p.ask(A));
+        p[SAME_TICK].say(A);
+        p[LOST].lost[A] = Lost::Data;
+        for tick in 1..=88 {
+            // 22 s
+            std::thread::sleep(Duration::from_millis(TIMER_TICK_MS));
+            p.iter_mut().for_each(Plain::tick);
+            if tick % 4 == 0 {
+                [STEADY, ASKED, LOST].iter().for_each(|n| p[*n].say(A));
+            }
+            if tick == 4 {
+                p[ONCE].say(A);
+            }
+            if tick == 32 {
+                p[ASKED].ask(A);
+            }
+        }
+        let got: Vec<_> = p.iter().map(|p| p.empties(B)).collect();
+        assert_eq!(got[STEADY].len(), 2, "{got:?}");
+        assert!(about(got[STEADY][0], 0.0, 10.0), "{got:?}");
+        assert!(about(got[STEADY][1], got[STEADY][0], 10.0), "{got:?}");
+        assert_eq!(got[ASKED].len(), 1, "{got:?}");
+        assert!(about(got[ASKED][0], 8.0, 10.0), "the 10 s anew: {got:?}");
+        assert!(got[LOST].is_empty() && got[EMPTY].is_empty(), "{got:?}");
+        assert!(p[EMPTY].empties(A).len() > 15, "A's own did go out");
+        assert!(got[ONCE].len() == 1 && about(got[ONCE][0], 0.0, 10.0));
+        assert_eq!((got[SAME_TICK].len(), p[SAME_TICK].got[B]), (0, 1));
+    }
+
+    /// K3: the end that answered a handshake goes on with its OLD session until
+    /// a data packet of ours arrives on the new one.
+    fn an_end_keeps_its_old_session_until_our_data_arrives_on_the_new_one() {
+        let mut p = Plain::new([None; 2]);
+        p.ask(A);
+        p.pass(0.6);
+        let old = p.last_number(A);
+        p.say(B);
+        assert_eq!(
+            p.last_sent_on(B),
+            old,
+            "the empty packet that ends a handshake counts"
+        );
+
+        p.lost[A] = Lost::Data;
+        p.ask(A);
+        let new = p.last_number(A);
+        assert_ne!(old, new);
+        for _ in 0..4 {
+            p.pass(0.6);
+            p.say(A);
+            p.say(B);
+            assert_eq!(p.last_sent_on(B), old, "A's data is lost, and B says so");
+        }
+        assert_eq!(p.got[A], 5, "B's own packets arrived on it all the same");
+
+        p.lost[A] = Lost::Nothing;
+        p.say(A);
+        p.say(B);
+        assert_eq!(p.last_sent_on(B), new, "one packet of A's is enough");
+    }
+
+    /// K3's two exceptions: a handshake of B's own that crosses ours, and eight
+    /// of ours unconfirmed in a row, after which B's ring of sessions is round.
+    fn what_an_ends_session_does_not_prove() {
+        // Both ask at once: B's packets come on the session B asked for.
+        let mut p = Plain::new([None; 2]);
+        p.ask(A);
+        p.pass(0.6);
+        let mut buf = vec![0u8; WG_BUF];
+        let of_a = sent_back(p.ends[A].format_handshake_initiation(&mut buf, true)).unwrap();
+        let of_b = sent_back(p.ends[B].format_handshake_initiation(&mut buf, true)).unwrap();
+        let asked: [u8; 4] = of_a[4..8].try_into().unwrap();
+        p.carry(A, of_a);
+        p.carry(B, of_b);
+        p.say(A);
+        p.say(B);
+        assert_eq!(p.got, [1, 1], "nothing is lost");
+        assert_ne!(p.last_sent_on(B), asked, "and yet B is not on A's session");
+
+        // A's data is lost, and A asks again and again.
+        let mut p = Plain::new([None; 2]);
+        p.ask(A);
+        p.pass(0.6);
+        let old = p.last_number(A);
+        p.lost[A] = Lost::Data;
+        let mut moved = None;
+        for n in 1..=9 {
+            p.ask(A);
+            p.pass(0.3);
+            p.say(B);
+            if p.last_sent_on(B) != old && moved.is_none() {
+                moved = Some(n);
+            }
+        }
+        assert_eq!(moved, Some(8), "unproven, B moves on with the eighth");
     }
 }

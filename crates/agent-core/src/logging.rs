@@ -522,7 +522,7 @@ fn filter_for(rust_log: Option<&str>) -> EnvFilter {
                 .parse()
                 .expect("static EnvFilter directive is valid"),
         )
-        // #4380 — the route guard's two INFO lines, on a target of their own
+        // #4380 — the route guard's INFO lines, on a target of their own (#5318's too)
         // (tunnel-core's `overlay::ROUTE_GUARD_LOG`): the off switch's
         // (`ROOMLERD_OVERLAY_SUBNET_GUARD=0`), once per process, and the one
         // that names another route holding a subnet's prefix, once per hold.
@@ -674,15 +674,23 @@ fn step_slot() -> std::sync::MutexGuard<'static, Option<Step>> {
 
 /// #3230 — begin the record of a step the per-Machine MSI runs: one line with
 /// the command, the version and the account, before the step does anything.
-/// Windows Installer throws away a custom action's stdout and stderr, so this
-/// log is the only place that says which step ran and how it ended. Call it
-/// after [`init`].
+/// Windows Installer keeps none of what a custom action prints (msiexec's own
+/// log has its return code alone), so this log is the only place that says
+/// which step ran and how it ended. Call it after [`init`].
+///
+/// FR-169 — the line also says whether the step's console has a window
+/// ([`console_window`]): `no` for a step the MSI runs through the launcher
+/// (`roomlerdw.exe`), `yes` for one started as `roomlerd.exe` itself, as every
+/// step was before FR-169, when an update opened terminal windows on the
+/// person's screen. A fleet host's own log answers whether an update opened a
+/// window, with no sampler.
 pub fn begin_step(command: &str, version: &str, account: Option<&str>) {
     tracing::info!(
         target: STEP_TARGET,
         %version,
         pid = std::process::id(),
         account = %account.unwrap_or("unknown"),
+        console_window = %console_window(),
         "installer step started: roomlerd {command}"
     );
     *step_slot() = Some(Step {
@@ -690,6 +698,28 @@ pub fn begin_step(command: &str, version: &str, account: Option<&str>) {
         started: Instant::now(),
         answer: None,
     });
+}
+
+/// FR-169 — whether this process's console has a window: `yes` or `no`, and
+/// `n/a` off Windows. A console started with `CREATE_NO_WINDOW` (the launcher's
+/// spawn, the supervisor's worker) has none, and neither has a process with no
+/// console at all; a console program started by msiexec, or in a terminal, has
+/// one.
+fn console_window() -> &'static str {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::GetConsoleWindow;
+        // SAFETY: no arguments; reads this process's own console.
+        if unsafe { GetConsoleWindow() }.is_null() {
+            "no"
+        } else {
+            "yes"
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        "n/a"
+    }
 }
 
 /// #3230 — a verb's answer: on stdout, as it always was, and inside a step, in
@@ -873,7 +903,7 @@ mod stderr_file {
     /// process that holds `dir` (FR-145 P2); by path elsewhere.
     fn point_at_the_day(dir: &Path, date: &str) -> std::io::Result<()> {
         match held_logs::held_dir(dir) {
-            Some(held) => point_stderr(|| held.append_file(&rolling_name(date))),
+            Some(held) => point_stderr(|| held.append_file_once(&rolling_name(date))),
             None => point_stderr_at(&rolling_file(dir, date)),
         }
     }
@@ -901,10 +931,12 @@ mod stderr_file {
         })
     }
 
-    /// [`point_stderr_at`], each of the two handles from `open`.
+    /// [`point_stderr_at`], each of the two handles from `open`. Together they
+    /// are the two opens that a file of ours is appended to through
+    /// ([`crate::no_wait::Twice`]).
     fn point_stderr(open: impl Fn() -> std::io::Result<std::fs::File>) -> std::io::Result<()> {
-        let for_rust = open()?.into_raw_handle();
-        let for_crt = open()?.into_raw_handle();
+        let (for_rust, for_crt) = (open()?, open()?);
+        let (for_rust, for_crt) = (for_rust.into_raw_handle(), for_crt.into_raw_handle());
         // SAFETY: `_open_osfhandle` takes ownership of `for_crt`, and `_dup2`,
         // `_close` and `_get_osfhandle` run under the C runtime's own per-fd locks.
         // `for_rust` is a valid handle, owned from here on by the process's
@@ -1099,12 +1131,47 @@ fn newest_service_log(dir: &Path, source: &str) -> Option<PathBuf> {
     newest_file_matching(&[dir.to_path_buf()], |name| name.starts_with(base))
 }
 
+/// A file of a log folder, opened to read. On Windows one that another program
+/// still has open after 250 ms is an error that `no_wait::is_held` knows, and
+/// never "not there".
+#[cfg(windows)]
+pub fn open_to_read(path: &Path) -> std::io::Result<crate::no_wait::Twice> {
+    crate::no_wait::open_to_read(path, crate::no_wait::Deadline::for_a_start())
+}
+
+/// A file of a log folder, opened to read.
+#[cfg(not(windows))]
+pub fn open_to_read(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+/// The text of a file of ours in a log folder (a cache, a record, a marker).
+/// FR-145 P2: in a process that holds its `service-logs`, read below the held
+/// folder, never through a link nor from a file of more than one name; by path
+/// elsewhere ([`open_to_read`]).
+pub fn read_text(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    /// Far above any real one.
+    #[cfg(windows)]
+    const MAX_HELD_READ: u64 = 4 * 1024 * 1024;
+    #[cfg(windows)]
+    if let Some((held, name)) = held_logs::held_file(path) {
+        let bytes = held
+            .read_file(name, MAX_HELD_READ)?
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        return String::from_utf8(bytes).map_err(std::io::Error::other);
+    }
+    let mut text = String::new();
+    open_to_read(path)?.read_to_string(&mut text)?;
+    Ok(text)
+}
+
 /// S2 — read the last ≤`cap` bytes of `path` as lossy UTF-8, starting on
 /// a line boundary when the cut landed mid-line. Returns the file's
 /// TOTAL size alongside (the client polls it to detect growth).
 pub fn read_tail(path: &Path, cap: u64) -> std::io::Result<(u64, String)> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path)?;
+    let mut f = open_to_read(path)?;
     let size = f.metadata()?.len();
     let start = size.saturating_sub(cap);
     f.seek(SeekFrom::Start(start))?;
@@ -1687,6 +1754,11 @@ mod tests {
                 !on(|| tracing::enabled!(target: "turn::client::relay_conn", Level::WARN)),
                 "{rust_log:?}"
             );
+            // #4971 — a relay's channel lost and bound again, from binding.rs.
+            assert!(
+                on(|| tracing::enabled!(target: "turn::client::binding", Level::WARN)),
+                "{rust_log:?}"
+            );
         }
     }
 
@@ -1842,6 +1914,25 @@ mod tests {
         assert_eq!(resolve_log_dir(), None);
         init();
         assert_eq!(log_dir(), None);
+    }
+
+    /// A log that another program has open is said to be, and not waited for.
+    #[cfg(windows)]
+    #[test]
+    fn a_log_in_use_is_not_waited_for() {
+        use crate::no_wait::test_support::{Holder, Kind, done_beside};
+        for kind in Kind::STOP_A_READ {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("t.log");
+            std::fs::write(&path, "a line\n").unwrap();
+            let holder = Holder::of(&path, kind);
+            let later = std::time::Duration::from_secs(3);
+            let said = done_beside(Some(&holder), later, move || read_tail(&path, 4096));
+            let e = said
+                .unwrap_or_else(|| panic!("{kind:?}: waited for the other program"))
+                .expect_err("it is in use");
+            assert!(crate::no_wait::is_held(&e), "{kind:?}: {e}");
+        }
     }
 
     #[test]
@@ -2236,6 +2327,42 @@ mod tests {
             let start = log.lines().nth(started.unwrap()).unwrap();
             assert!(start.contains("version=9.9.9-test"), "{start}");
             assert!(start.contains("account=S-1-5-18"), "{start}");
+            // FR-169 — the start line says whether the console has a window.
+            assert!(start.contains("console_window="), "{start}");
+        }
+
+        /// FR-169 — a step started as the launcher (`roomlerdw.exe`) starts it,
+        /// with `CREATE_NO_WINDOW` and `NUL` for its stdio, says on its start
+        /// line that its console has no window, and still leaves its whole record.
+        #[cfg(windows)]
+        #[test]
+        fn a_step_the_launcher_starts_says_its_console_has_no_window() {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let tmp = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "logging::tests::installer_log::child_runs_a_step_that_fails",
+                    "--nocapture",
+                ])
+                .env(CHILD, "3")
+                .env("ROOMLER_TEST_LOG_DIR", tmp.path())
+                .env_remove("RUST_LOG")
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(1), "{status:?}");
+            let log = installer_log_text(tmp.path());
+            let start = log
+                .lines()
+                .find(|l| l.contains(&format!("installer step started: roomlerd {COMMAND}")))
+                .unwrap_or_else(|| panic!("no start line: {log}"));
+            assert!(start.contains("console_window=no"), "{start}");
+            assert!(log.contains("installer step failed"), "{log}");
         }
 
         /// #3230 — a person who runs the same verb in a terminal sees what it always

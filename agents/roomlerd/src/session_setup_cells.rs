@@ -39,6 +39,9 @@ const SETTLED: Duration = Duration::from_millis(500);
 const MOVED_TO_REPLACEMENT: &str =
     "its replacement is ready, so the next connection starts on that one";
 
+/// What a [`Conn`] says for the device's close, which is no text.
+pub(crate) const GOODBYE: &str = "the device's close";
+
 /// The device's refusal of an offer for a session it holds no setup for.
 const NO_REQUEST: &str = "no_request";
 /// The device's refusal of an offer whose setup it read: no codec the RTP
@@ -115,7 +118,7 @@ async fn browser_offer() -> (Arc<webrtc::peer_connection::RTCPeerConnection>, St
 }
 
 /// One control connection the device dialled. Dropping it closes the socket.
-struct Conn {
+pub(crate) struct Conn {
     to_device: mpsc::Sender<String>,
     said: mpsc::Receiver<String>,
     #[cfg_attr(
@@ -145,7 +148,7 @@ impl Conn {
 
     /// The first line the device says, within `patience`, that holds every one
     /// of `needles`.
-    async fn says(&mut self, needles: &[&str], patience: Duration) -> Option<String> {
+    pub(crate) async fn says(&mut self, needles: &[&str], patience: Duration) -> Option<String> {
         tokio::time::timeout(patience, async {
             while let Some(line) = self.said.recv().await {
                 if needles.iter().all(|n| line.contains(n)) {
@@ -183,13 +186,13 @@ impl Conn {
 }
 
 /// The stand-in control plane: each dial is a new [`Conn`].
-struct Plane {
+pub(crate) struct Plane {
     conns: mpsc::Receiver<Conn>,
     refuse: Arc<AtomicBool>,
 }
 
 impl Plane {
-    async fn next(&mut self) -> Conn {
+    pub(crate) async fn next(&mut self) -> Conn {
         tokio::time::timeout(PATIENCE, self.conns.recv())
             .await
             .expect("the device dials within PATIENCE")
@@ -281,6 +284,9 @@ async fn plane() -> (String, String, Plane) {
                         }
                         frame = frames.next() => {
                             let Some(Ok(frame)) = frame else { return };
+                            if frame.is_close() {
+                                let _ = said_tx.send(GOODBYE.into()).await;
+                            }
                             if let Message::Text(text) = frame {
                                 let _ = said_tx.send(text.to_string()).await;
                             }
@@ -299,9 +305,9 @@ async fn plane() -> (String, String, Plane) {
 
 /// One org's real signalling loop, dialling the stand-in plane, with an
 /// auto-granting consent broker.
-struct Device {
-    stopping: watch::Sender<bool>,
-    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+pub(crate) struct Device {
+    pub(crate) stopping: watch::Sender<bool>,
+    pub(crate) task: tokio::task::JoinHandle<anyhow::Result<()>>,
     sessions: RcSessionRegistry,
     /// The config the loop started with.
     config: crate::config::AgentConfig,
@@ -310,7 +316,7 @@ struct Device {
 }
 
 impl Device {
-    async fn start() -> (Self, Plane) {
+    pub(crate) async fn start() -> (Self, Plane) {
         Self::start_with(None).await
     }
 
@@ -329,12 +335,30 @@ impl Device {
         handover: Option<&str>,
         rekey: crate::credential_rotation::Rekey,
     ) -> (Self, Plane) {
+        Self::start_as(handover, &[], |ctx| ctx.with_rekey(rekey)).await
+    }
+
+    /// The device, whose config offers `routes` and whose hellos look at the
+    /// computer through `looks` (#3471).
+    pub(crate) async fn start_asking(
+        looks: &'static crate::host_looks::HostLooks,
+        routes: &[&str],
+    ) -> (Self, Plane) {
+        Self::start_as(None, routes, |ctx| ctx.with_host_looks(looks)).await
+    }
+
+    async fn start_as(
+        handover: Option<&str>,
+        routes: &[&str],
+        with: impl FnOnce(crate::signaling::OrgCtx) -> crate::signaling::OrgCtx,
+    ) -> (Self, Plane) {
         let dir = tempfile::tempdir().unwrap();
         let (server, ws, plane) = plane().await;
         let mut cfg = crate::config::test_fixture();
         cfg.server_url = server;
         cfg.ws_url = Some(ws);
         cfg.agent_token = "tok".into();
+        cfg.advertise_routes = routes.iter().map(|r| r.to_string()).collect();
         let (stopping, stop_rx) = watch::channel(false);
         let (view_tx, view) = watch::channel(tunnel_core::localapi::OverlayView::default());
         let broker = crate::consent::ConsentBroker::new(
@@ -355,8 +379,10 @@ impl Device {
         let config = cfg.clone();
         let sessions = RcSessionRegistry::new();
         let task = tokio::spawn(crate::signaling::run(
-            crate::signaling::OrgCtx::secondary("acme", crate::token_slot::TokenSlot::new("tok"))
-                .with_rekey(rekey),
+            with(crate::signaling::OrgCtx::secondary(
+                "acme",
+                crate::token_slot::TokenSlot::new("tok"),
+            )),
             crate::delegate::Delegation::Off,
             cfg,
             crate::encode::EncoderPreference::Software,
@@ -411,7 +437,7 @@ impl Device {
         .expect("the session ends within PATIENCE");
     }
 
-    async fn stop(self) {
+    pub(crate) async fn stop(self) {
         let _ = self.stopping.send(true);
         let _ = tokio::time::timeout(PATIENCE, self.task).await;
         assert_eq!(
@@ -451,16 +477,53 @@ async fn offered(
     browser
 }
 
+/// A session on `conn` that a viewer has open: asked for, offered and answered,
+/// and its control channel is up. The browser's peer, for the caller to close.
+pub(crate) async fn viewed(conn: &mut Conn) -> Arc<webrtc::peer_connection::RTCPeerConnection> {
+    use webrtc::data_channel::data_channel_state::RTCDataChannelState;
+    use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+    let session = ObjectId::new();
+    asked(conn, session).await;
+    let api = crate::test_net::api(); // #4500
+    let pc = api.new_peer_connection(Default::default()).await;
+    let pc = Arc::new(pc.expect("a peer"));
+    let control = pc.create_data_channel("control", None).await.unwrap();
+    let offer = pc.create_offer(None).await.expect("an offer");
+    let mut gathered = pc.gathering_complete_promise().await;
+    pc.set_local_description(offer).await.unwrap();
+    let _ = gathered.recv().await;
+    let offer = pc.local_description().await.expect("the offer").sdp;
+    conn.send(offer_line(session, &offer)).await;
+    let answer = conn.says(&["rc:sdp.answer"], PATIENCE).await;
+    let answer: serde_json::Value =
+        serde_json::from_str(&answer.expect("the device answers the offer")).unwrap();
+    let answer = answer["sdp"].as_str().expect("its sdp").to_string();
+    let answer = RTCSessionDescription::answer(answer).unwrap();
+    pc.set_remote_description(answer).await.unwrap();
+    let begun = std::time::Instant::now();
+    while control.ready_state() != RTCDataChannelState::Open {
+        assert!(begun.elapsed() < PATIENCE, "the control channel opens");
+        let Some(line) = conn.says(&["rc:ice"], Duration::from_millis(50)).await else {
+            continue;
+        };
+        let line: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if let Ok(candidate) = serde_json::from_value(line["candidate"].clone()) {
+            let _ = pc.add_ice_candidate(candidate).await;
+        }
+    }
+    pc
+}
+
 /// The lines logged on this thread while it lives. The loop fixture's runtime
 /// polls every task it spawns on this thread, so the loop's lines land here
 /// too. Through the one capture helper (#3403).
-struct Logged {
+pub(crate) struct Logged {
     log: roomler_log_capture::Captured,
     _scope: roomler_log_capture::Scope,
 }
 
 impl Logged {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let log = roomler_log_capture::Captured::default();
         let subscriber = roomler_log_capture::fmt(log.clone())
             .with_target(false)
@@ -472,7 +535,7 @@ impl Logged {
         }
     }
 
-    fn lines_with(&self, needle: &str) -> Vec<String> {
+    pub(crate) fn lines_with(&self, needle: &str) -> Vec<String> {
         self.log
             .text()
             .lines()
@@ -862,5 +925,128 @@ fn a_rekeys_exit_keeps_the_setup_of_a_session_waiting_for_its_offer() {
         next.send(terminate_line(session)).await;
         let _ = browser.close().await;
         device.stop().await;
+    });
+}
+
+/// #2781 — a session whose device reaches no relay, has no address a STUN
+/// server saw and is kept off the mesh by its policy: no candidate pair can
+/// form. The device ends it by name before the viewer gives the attempt up
+/// (15 s), and its log says that nobody answered the allocation. Before, it
+/// said nothing: the viewer hung up, and asked again into the same silence.
+#[test]
+fn a_session_no_path_can_carry_ends_by_name() {
+    let probe = crate::encode::caps::loop_fixture();
+    let logs = Logged::start();
+    probe.block_on(async {
+        let (device, mut plane) = Device::start().await;
+        let mut conn = plane.next().await;
+        let session = ObjectId::new();
+        asked(&mut conn, session).await;
+
+        // A relay behind a network that drops what is sent to it.
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let (browser, sdp) = browser_offer().await;
+        let offer = serde_json::to_string(&ServerMsg::SdpOffer {
+            session_id: session,
+            sdp,
+            ice_servers: vec![roomler_ai_remote_control::signaling::IceServer {
+                urls: vec![format!("turn:127.0.0.1:{port}?transport=udp")],
+                username: Some("user".into()),
+                credential: Some("pass".into()),
+            }],
+            extauth_mac: None,
+            peer_auth: None,
+        })
+        .unwrap();
+        conn.send(offer).await;
+        let asked_at = std::time::Instant::now();
+        let hex = session.to_hex();
+        let end = conn
+            .says(&["rc:terminate", hex.as_str()], Duration::from_secs(14))
+            .await
+            .expect("the device ends the session before the viewer gives it up");
+        assert!(end.contains(r#""reason":"error""#), "{end}");
+        assert!(end.contains(r#""limit":"no_path_mesh_off""#), "{end}");
+        assert!(
+            asked_at.elapsed() >= Duration::from_secs(8),
+            "ended before the relay's allocation had its seven tries"
+        );
+        assert!(!end.contains("127.0.0.1"), "no address goes up: {end}");
+        let said = logs.lines_with("no network path");
+        assert_eq!(said.len(), 1, "one line a session: {said:?}");
+        assert!(said[0].contains("no answer"), "{said:?}");
+        conn.send(terminate_line(session)).await;
+        let _ = browser.close().await;
+        device.stop().await;
+    });
+}
+
+/// #2781 — the same silent relay, and a STUN server that sees an address of
+/// the device: UDP goes out, so a pair may form yet, and the session is left to
+/// the viewer.
+#[test]
+fn an_address_a_stun_server_saw_leaves_the_session() {
+    let probe = crate::encode::caps::loop_fixture();
+    let logs = Logged::start();
+    probe.block_on(async {
+        let (device, mut plane) = Device::start().await;
+        let mut conn = plane.next().await;
+        let session = ObjectId::new();
+        asked(&mut conn, session).await;
+
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay = silent.local_addr().unwrap();
+        let stun = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let seen_by = stun.local_addr().unwrap();
+        // Binding requests, answered with a public address by hand: the answer
+        // is a header, the request's id and one XOR-MAPPED-ADDRESS.
+        let answering = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((n, from)) = stun.recv_from(&mut buf).await {
+                if n < 20 || buf[..2] != [0x00, 0x01] {
+                    continue;
+                }
+                let mut answer = vec![0x01, 0x01, 0x00, 0x0c];
+                answer.extend_from_slice(&buf[4..20]);
+                answer.extend_from_slice(&[0x00, 0x20, 0x00, 0x08, 0x00, 0x01]);
+                answer.extend_from_slice(&(40123u16 ^ 0x2112).to_be_bytes());
+                let ip = u32::from(std::net::Ipv4Addr::new(203, 0, 113, 7)) ^ 0x2112_A442;
+                answer.extend_from_slice(&ip.to_be_bytes());
+                let _ = stun.send_to(&answer, from).await;
+            }
+        });
+
+        let server =
+            |url: String, user: Option<&str>| roomler_ai_remote_control::signaling::IceServer {
+                urls: vec![url],
+                username: user.map(Into::into),
+                credential: user.map(|_| "pass".into()),
+            };
+        let (browser, sdp) = browser_offer().await;
+        let offer = serde_json::to_string(&ServerMsg::SdpOffer {
+            session_id: session,
+            sdp,
+            ice_servers: vec![
+                server(format!("stun:{seen_by}"), None),
+                server(format!("turn:{relay}?transport=udp"), Some("user")),
+            ],
+            extauth_mac: None,
+            peer_auth: None,
+        })
+        .unwrap();
+        conn.send(offer).await;
+        let hex = session.to_hex();
+        // Past the latest moment of a verdict, 11 s.
+        let end = conn
+            .says(&["rc:terminate", hex.as_str()], Duration::from_secs(13))
+            .await;
+        answering.abort();
+        let said = logs.lines_with("no network path");
+        conn.send(terminate_line(session)).await;
+        let _ = browser.close().await;
+        device.stop().await;
+        assert!(end.is_none(), "{end:?} {said:?}");
+        assert!(said.is_empty(), "{said:?}");
     });
 }

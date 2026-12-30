@@ -130,8 +130,12 @@
 
   // ── the repository goal (FR-88) ───────────────────────────────────────
   // Any link into the repository: the top bar's GitHub link, the ones in the
-  // prose, "Edit this page". Not the author's profile, not another repo.
-  var REPO = /^https:\/\/github\.com\/gjovanov\/roomler-ai(?:[/?#]|\.git|$)/i
+  // prose, "Edit this page". Under either owner: the repository moved from
+  // `gjovanov` to the `roomler` organisation on 2026-12-08, the site links to
+  // the new name, and a link under the old one still leads into it. Not the
+  // author's profile, not another repo, not a name that only starts the same
+  // (`roomler-ai-docs`, `roomler-ai.github.io`).
+  var REPO = /^https:\/\/github\.com\/(?:roomler|gjovanov)\/roomler-ai(?:\.git)?(?:[/?#]|$)/i
 
   function initOutbound() {
     function onClick(ev) {

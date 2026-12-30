@@ -21,10 +21,11 @@ import { createPinia, setActivePinia } from 'pinia'
 
 vi.mock('@/api/client', () => ({ api: { get: vi.fn(async () => ({ ice_servers: [] })) } }))
 
-import { BENCH_STORAGE_KEY, BENCH_UPLOAD_EVERY, BENCH_UPLOAD_MAX_PER_MIN } from '@/composables/rcBench'
+import { BENCH_STORAGE_KEY, BENCH_UPLOAD_EVERY, BENCH_UPLOAD_MAX_PER_MIN, PROBE_CURSOR } from '@/composables/rcBench'
 import { useRemoteControl } from '@/composables/useRemoteControl'
 import type { Agent, AgentCapabilities } from '@/stores/agents'
 import { useWsStore } from '@/stores/ws'
+import { word } from '@/workers/rc-bench-marker'
 
 const AGENT = '69f0000000000000000000c3'
 const TENANT = '69f0000000000000000000a1'
@@ -379,5 +380,105 @@ describe('#4664 — the L4 bench files its last batch under the session it measu
       { n: 5, tenant_id: TENANT, agent_id: AGENT, session_id: S1 },
       { n: 3, tenant_id: TENANT, agent_id: AGENT, session_id: S2 },
     ])
+  })
+})
+
+/** FR-167 R12 part 3 (N5) — `probe_target::cell_cursor` as the host's
+ *  cursor channel sends it: BGRA, base64. */
+function cellCursorB64(cell: number): string {
+  const { side, grid } = PROBE_CURSOR
+  const block = side / grid
+  let bin = ''
+  for (let y = 0; y < side; y++) {
+    for (let x = 0; x < side; x++) {
+      const bit = Math.floor(y / block) * grid + Math.floor(x / block)
+      const v = (word(cell) >> (15 - bit)) & 1 ? 0 : 255
+      bin += String.fromCharCode(v, v, v, 255)
+    }
+  }
+  return btoa(bin)
+}
+
+describe('FR-167 R12 part 3 (N5) — target mode times the cursor message beside the paint', () => {
+  it("a cell's cursor on the cursor channel answers the move sent to that cell, and the record carries it", async () => {
+    localStorage.setItem(BENCH_STORAGE_KEY, 'target')
+    const r = makeRig()
+    await live(r)
+    const moves = () =>
+      r
+        .ch('input')
+        .sent.map((d) => JSON.parse(String(d)) as Msg)
+        .filter((m) => m.t === 'mouse_move')
+    const cursor = r.ch('cursor')
+    for (let cell = 1; cell <= 3; cell++) {
+      for (let i = 0; i < 20 && moves().length < cell; i++) await flush(50)
+      expect(moves()).toHaveLength(cell)
+      // The shape first, as the device sends a new image before its place;
+      // then the place again, which must not count twice.
+      const id = 900 + cell
+      cursor.onmessage?.({
+        data: JSON.stringify({ t: 'cursor:shape', id, w: 32, h: 32, hx: 16, hy: 16, bgra: cellCursorB64(cell), css: null }),
+      })
+      cursor.onmessage?.({ data: JSON.stringify({ t: 'cursor:pos', id, x: 1800, y: 1016 }) })
+      r.w().say({ type: 'bench-probe', seq: cell, paintedAt: performance.timeOrigin + performance.now() + 30 })
+    }
+    // A cursor that is not a cell's (the arrow, say) answers nothing.
+    cursor.onmessage?.({
+      data: JSON.stringify({ t: 'cursor:shape', id: 5, w: 32, h: 32, hx: 0, hy: 0, bgra: btoa('\xff'.repeat(4096)), css: null }),
+    })
+    r.rc.disconnect()
+    const recs = r.l4()
+    expect(recs).toHaveLength(1)
+    expect(recs[0]).toMatchObject({ n: 3, cursor_n: 3, cursor_lost: 0 })
+    for (const ms of recs[0]!.cursor_rtt_ms as number[]) expect(ms).toBeGreaterThanOrEqual(0)
+  })
+})
+
+describe('#4678 — the pointer is scaled over the picture the worker painted', () => {
+  /** A session whose worker painted `w` by `h`, on a stage where one CSS pixel
+   *  is one painted pixel, and where a 1600 by 900 device puts the pointer. */
+  async function pointAt(w: number, h: number) {
+    const r = makeRig()
+    await live(r)
+    r.w().say({ type: 'first-frame', width: w, height: h })
+    const stage = document.createElement('div')
+    stage.getBoundingClientRect = () => ({ left: 0, top: 0, width: w, height: h, right: w, bottom: h, x: 0, y: 0 }) as DOMRect
+    document.body.appendChild(stage)
+    const detach = r.rc.attachInput(stage)
+    const at = async (column: number, row: number) => {
+      const ev = new MouseEvent('pointermove', { bubbles: true, cancelable: true, clientX: column + 0.5, clientY: row + 0.5 })
+      Object.defineProperty(ev, 'pointerId', { value: 1 })
+      Object.defineProperty(ev, 'pointerType', { value: 'mouse' })
+      stage.dispatchEvent(ev)
+      await flush(50)
+      const m = r.ch('input').sent.map((d) => JSON.parse(String(d)) as Msg).filter((f) => f.t === 'mouse_move').at(-1)!
+      // As the agent does it: `map_normalised_to_virtual`, `input/enigo_backend.rs`.
+      return [Math.round(m.x * 1599), Math.round(m.y * 899)]
+    }
+    return {
+      at,
+      end: () => {
+        detach()
+        stage.remove()
+        r.rc.disconnect()
+      },
+    }
+  }
+
+  it('900 painted rows of a 900-row desktop: every point is the one that was aimed at', async () => {
+    const v = await pointAt(1600, 900)
+    for (const [column, row] of [[0, 0], [799, 449], [3, 891], [1200, 898], [1599, 899]] as const) {
+      expect(await v.at(column, row)).toEqual([column, row])
+    }
+    v.end()
+  })
+
+  it('908 painted rows, 8 of them padding: a point near the bottom lands 8 rows too high', async () => {
+    // What a `hevc_vaapi` stream made the page paint before the agent's repair.
+    // The page is right to trust it: the header said 908 rows were picture.
+    const v = await pointAt(1600, 908)
+    expect(await v.at(1200, 0)).toEqual([1200, 0])
+    expect(await v.at(1200, 899)).toEqual([1200, 891])
+    v.end()
   })
 })

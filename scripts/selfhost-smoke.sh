@@ -43,9 +43,9 @@ if [ -d "$RUN" ]; then
 fi
 
 # --- STEP 1: the document's clone ------------------------------------------
-say "STEP 1  git clone (document says: git clone https://github.com/gjovanov/roomler-ai.git)${REF:+, at $REF}"
+say "STEP 1  git clone (document says: git clone https://github.com/roomler/roomler-ai.git)${REF:+, at $REF}"
 T0=$(date +%s)
-git clone --depth 1 ${REF:+--branch "$REF"} https://github.com/gjovanov/roomler-ai.git "$RUN" >>"$LOG" 2>&1 \
+git clone --depth 1 ${REF:+--branch "$REF"} https://github.com/roomler/roomler-ai.git "$RUN" >>"$LOG" 2>&1 \
   || { say "FAIL: clone"; exit 1; }
 cd "$RUN"
 say "        cloned in $(( $(date +%s) - T0 ))s, HEAD=$(git rev-parse --short HEAD)"

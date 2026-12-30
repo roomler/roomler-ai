@@ -51,16 +51,38 @@ pub async fn broadcast_with_redis(
     // subscriber loop drop envelopes this instance published itself —
     // local delivery already happened above, so without the guard every
     // event double-delivers on its origin pod.
-    if let Some(pubsub) = redis_pubsub {
-        let envelope = serde_json::json!({
-            "origin": pubsub.instance_id(),
-            "user_ids": user_ids.iter().map(|id| id.to_hex()).collect::<Vec<_>>(),
-            "message": message,
-        });
-        if let Err(e) = pubsub.publish(&envelope.to_string()).await {
-            tracing::error!("Failed to publish to Redis Pub/Sub: {}", e);
-        }
+    if let Some(pubsub) = redis_pubsub
+        && let Err(e) = pubsub.publish(&envelope(pubsub, user_ids, message)).await
+    {
+        tracing::error!("Failed to publish to Redis Pub/Sub: {}", e);
     }
+}
+
+/// #4062 — [`broadcast_with_redis`] from a socket's read loop: the other pods
+/// get it from a queue, so a Redis that does not answer never holds the
+/// socket's next frame ([`RedisPubSub::publish_behind`]).
+pub async fn broadcast_from_read_loop(
+    ws_storage: &WsStorage,
+    redis_pubsub: &Option<Arc<RedisPubSub>>,
+    user_ids: &[ObjectId],
+    message: &serde_json::Value,
+) {
+    broadcast(ws_storage, user_ids, message).await;
+    if let Some(pubsub) = redis_pubsub
+        && !pubsub.publish_behind(envelope(pubsub, user_ids, message))
+    {
+        trace!("an event for the other pods was dropped: Redis is behind");
+    }
+}
+
+/// What the subscriber of another pod reads: who it is for, and who sent it.
+fn envelope(pubsub: &RedisPubSub, user_ids: &[ObjectId], message: &serde_json::Value) -> String {
+    serde_json::json!({
+        "origin": pubsub.instance_id(),
+        "user_ids": user_ids.iter().map(|id| id.to_hex()).collect::<Vec<_>>(),
+        "message": message,
+    })
+    .to_string()
 }
 
 /// S6 — broadcast to EVERY connected user on EVERY instance.

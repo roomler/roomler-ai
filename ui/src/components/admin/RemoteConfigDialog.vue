@@ -50,6 +50,16 @@
             Saved on the device, waiting for a restart:
             <strong>{{ reportedKeys.needsRestart.join(', ') }}</strong>
           </div>
+          <div v-if="reportedKeys.held.length" class="text-body-2 mt-1">
+            Held by the device's crash guard:
+            <strong>{{ reportedKeys.held.join(', ') }}</strong>
+          </div>
+          <div v-if="ignoresCanary" class="text-body-2 mt-1">
+            This device's roomlerd predates <code>rc_media_canary</code> and
+            ignores the list either way: it turns no path on and none off. To
+            send a path back to its old code there, use
+            <code>rc_media_legacy</code>.
+          </div>
           <div v-if="report?.detail" class="text-body-2 mt-2 font-italic">
             {{ report.detail }}
           </div>
@@ -222,10 +232,50 @@
           device itself. It can send sessions back to old code or clear the
           list, never turn a new stage on early, so no extra permission bit; it
           applies from the device's next session, with no restart. Turning a new
-          stage on early is the device's own setting, and cannot be pushed. A
+          stage on early is the canary list below, and this list beats it. A
           device whose roomlerd predates this key ignores it and reports the push
           applied.
         </div>
+        <v-text-field
+          v-model="mediaCanaryText"
+          label="Media paths on their new code early (rc_media_canary)"
+          placeholder="capture_wait"
+          density="compact"
+          variant="outlined"
+          hide-details
+          persistent-placeholder
+          class="mb-1"
+        />
+        <div class="text-caption text-medium-emphasis mb-2 ml-1">
+          The canary: comma-separated media path names whose new code the
+          device's sessions run before a release turns it on. Adding a name runs
+          new code in a SYSTEM or root process before its field proof, so it
+          takes an ADMINISTRATOR, and a device whose roomlerd says it takes the
+          list; taking names away (a shorter list, or <code>none</code>) is any
+          device admin's. Blank = not managed: the device keeps what its file
+          holds, a name pushed earlier included, so the kill is
+          <code>none</code>, never a blank box. <code>none</code> = no entries,
+          which also clears an entry set on the device itself. It applies from
+          the device's next session, with no restart. A roomlerd that predates
+          the list ignores it either way, so the kill there is
+          <code>rc_media_legacy</code> above. A name a session ran when
+          roomlerd last ended without a clean stop (a crash, a power loss, an OS
+          restart) is held by the device's crash guard: every session runs that
+          path's old code until a push stops naming it (an edit on the device
+          itself lifts only a name no push named), and naming it again is a new
+          add.
+        </div>
+        <v-alert
+          v-if="canaryAddRefusal"
+          type="warning"
+          variant="tonal"
+          density="compact"
+          class="mb-4"
+          icon="mdi-shield-lock-outline"
+        >
+          {{ canaryAddRefusal }}
+        </v-alert>
+        <div v-else class="mb-2" />
         <!-- FR-130 P1b — four states, because a tribool key has three and a
              request adds "not managed". Cleared and "default" differ: the
              first leaves the device's value alone, the second clears it. -->
@@ -247,6 +297,48 @@
           device keeps its own value, so after an Off choose the default
           before you stop managing it. It grants nothing, so no extra
           permission bit; takes effect at the next daemon restart.
+        </div>
+        <!-- #4947 — the IPv6 host switch, in the colour description's four
+             states: cleared (not managed), the built-in default, off, on. -->
+        <v-select
+          v-model="iceHostIpv6Choice"
+          :items="iceHostIpv6Options"
+          label="IPv6 host candidates (ice_host_ipv6)"
+          density="compact"
+          variant="outlined"
+          clearable
+          hide-details
+          class="mb-1"
+        />
+        <div class="text-caption text-medium-emphasis mb-4 ml-1">
+          Whether the device's remote-desktop sessions and tunnels offer host
+          candidates on its IPv6 addresses. <strong>Off</strong> is the lever
+          for a network whose IPv6 path misbehaves: the device offers none on
+          an IPv6 address, and its IPv4 host, server-reflexive and relay
+          candidates stay as they are. Nothing that keeps the device reachable
+          reads it (the control connection, remote execution, SSH, the
+          overlay), so a push cannot take the device offline. A session can
+          still lose its path: on a device with no IPv4 address, Off leaves
+          remote desktop and data-channel tunnels only a server-reflexive
+          candidate on IPv6 and a relay over TCP (TURNS), each only where its
+          server is reachable over IPv6, and no path at all where neither is.
+          <strong>On</strong> pins the value, where the built-in default
+          follows each release: should a release turn the default off, a
+          device pushed On stays on. On, or the built-in default, also undoes
+          an Off set on the device itself (<code>roomler config set</code>): a
+          device that opted in to remote config accepts both, as it accepts a
+          push of remote execution. An Off in the daemon's environment
+          (<code>ROOMLERD_ICE_HOST_IPV6=0</code>) beats every push.
+          Cleared = not managed, and the device keeps its own value, so after
+          an Off choose the default before you stop managing it. It grants
+          nothing, so no extra permission bit; takes effect at the next daemon
+          restart. A value set in the daemon's environment
+          (<code>ROOMLERD_ICE_HOST_IPV6</code>) still wins over a push to its
+          row, and the device reports the push applied. On a Mac shown as two
+          rows, the person's sessions offer IPv6 host candidates only while
+          both rows say on, so an On pushed to one row reads applied and
+          leaves them off while the other says Off. A device whose roomlerd
+          predates this key ignores it and reports the push applied.
         </div>
 
         <!-- The combination checks. Each is a key-list session that would sign
@@ -314,7 +406,12 @@
         </v-btn>
         <v-spacer />
         <v-btn variant="text" @click="close">Cancel</v-btn>
-        <v-btn color="primary" :loading="saving" :disabled="!dirty" @click="save">
+        <v-btn
+          color="primary"
+          :loading="saving"
+          :disabled="!dirty || !!canaryAddRefusal"
+          @click="save"
+        >
           Request
         </v-btn>
       </v-card-actions>
@@ -324,11 +421,12 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { ApiError } from '@/api/client'
 import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
 import { deviceLabel } from '@/composables/useHideDeviceName'
 import { useAgentStore, type Agent, type DesiredConfig } from '@/stores/agents'
 import { useTenantStore } from '@/stores/tenant'
-import { canGrantDeviceExec, canGrantDeviceSsh } from '@/utils/permissions'
+import { canAddMediaCanary, canGrantDeviceExec, canGrantDeviceSsh } from '@/utils/permissions'
 import { triboolChoice, triboolWord } from '@/utils/managedTribool'
 import { VERSION_NOT_REPORTED, reportedVersion } from '@/utils/deviceVersion'
 import ManagedSwitch from './ManagedSwitch.vue'
@@ -415,6 +513,7 @@ const reportedKeys = computed(() => {
   return {
     live: fresh ? r.live : [],
     needsRestart: fresh ? r.needs_restart : [],
+    held: fresh ? (r.held ?? []) : [],
   }
 })
 
@@ -438,6 +537,14 @@ const status = computed<{ type: 'success' | 'info' | 'warning' | 'error'; icon: 
         title: 'Saved on the device — restart required',
         detail:
           'These keys are written to disk but not yet in effect. The SSH server is spliced into the packet path when the daemon starts, so it will not serve sessions until then.',
+      }
+    case 'held':
+      return {
+        type: 'warning',
+        icon: 'mdi-shield-alert-outline',
+        title: 'Applied — the crash guard holds a canary entry',
+        detail:
+          'The device took this configuration, but a session ran the media paths below when roomlerd last ended without a clean stop (a crash, a power loss or an OS restart). Every session runs their old code until a pushed canary list stops naming them; an edit on the device itself does not lift a name a push named. To lift one, take it out of the list (or set it to none) while the device is online. Naming it again is a new add, and an administrator’s call.',
       }
     case 'refused':
       return {
@@ -569,6 +676,60 @@ const mediaLegacyText = computed({
     draft.value.rc_media_legacy = t === '' ? undefined : t
   },
 })
+/** FR-167 D23 — the canary list, the same shape: a blank box is "not
+ *  managed", and `none` says "no entries". */
+const mediaCanaryText = computed({
+  get: () => draft.value.rc_media_canary ?? '',
+  set: (v: string) => {
+    const t = v.trim()
+    draft.value.rc_media_canary = t === '' ? undefined : t
+  },
+})
+/** The names of a media-path list as the server reads them
+ *  (`models::media_path_names`): whole names, `none` and blanks dropped. */
+function mediaPathNames(v: string | undefined): Set<string> {
+  return new Set(
+    (v ?? '')
+      .split(',')
+      .map((e) => e.trim())
+      .filter((e) => e !== '' && e !== 'none'),
+  )
+}
+/** The names this request ADDS to the stored canary list, the set the server
+ *  asks ADMINISTRATOR for (`DesiredConfig::adds_media_canary`). From not
+ *  managed, every name is one. */
+const canaryAdds = computed(() => {
+  const stored = mediaPathNames(remoteConfig.value?.desired.rc_media_canary)
+  return [...mediaPathNames(draft.value.rc_media_canary)].filter((n) => !stored.has(n))
+})
+const mayAddMediaCanary = computed(() =>
+  canAddMediaCanary(tenantStore.myPermissions, tenantStore.isOwner),
+)
+/** The device's last hello says it takes a pushed canary list. By equality,
+ *  as the server matches it: a longer verb is not this one. */
+const deviceTakesCanary = computed(
+  () => agent.value?.capabilities?.rpc?.includes('media-canary') === true,
+)
+/** The server's note: the stored request manages `rc_media_canary` and this
+ *  device's daemon cannot read it, so the list does nothing there in either
+ *  direction (`remote_config_view`'s `ignored`). */
+const ignoresCanary = computed(
+  () => remoteConfig.value?.ignored?.includes('rc_media_canary') === true,
+)
+/** Why the server would refuse this request's canary add, before it is
+ *  sent: the bit first, as the server asks it. `null` when nothing is added,
+ *  so a take-away is never stopped here. */
+const canaryAddRefusal = computed<string | null>(() => {
+  const added = canaryAdds.value
+  if (added.length === 0) return null
+  if (!mayAddMediaCanary.value) {
+    return `Adding ${added.join(', ')} to the canary list turns new code on early on a SYSTEM or root process, which takes an ADMINISTRATOR. You can take names away, or set it to none.`
+  }
+  if (!deviceTakesCanary.value) {
+    return `roomlerd ${daemonVersion.value} on this device cannot take a pushed canary list: it would ignore ${added.join(', ')} and report the push applied, with no crash guard. Update the device first. On this version the list does nothing in either direction; rc_media_legacy sends a path back to its old code.`
+  }
+  return null
+})
 /** FR-130 P1b — the colour-description switch. A cleared select is "not
  *  managed"; "default" sends `''`, which clears the device's key. */
 const colorDescriptionChoice = computed({
@@ -580,6 +741,19 @@ const colorDescriptionChoice = computed({
 const colorDescriptionOptions = [
   { title: 'Off: no colour description, as earlier roomlerd versions sent', value: 'off' },
   { title: 'On: describe the colour', value: 'on' },
+  { title: 'The device’s built-in default (on)', value: 'default' },
+]
+/** #4947 — the IPv6 host switch, read and written as the colour description
+ *  is: a cleared select is "not managed", and "default" sends `''`. */
+const iceHostIpv6Choice = computed({
+  get: () => triboolChoice(draft.value.ice_host_ipv6),
+  set: (v: unknown) => {
+    draft.value.ice_host_ipv6 = triboolWord(v)
+  },
+})
+const iceHostIpv6Options = [
+  { title: 'Off: no host candidates on IPv6 addresses', value: 'off' },
+  { title: 'On: host candidates on IPv6 addresses', value: 'on' },
   { title: 'The device’s built-in default (on)', value: 'default' },
 ]
 const accountOptions = [
@@ -612,6 +786,8 @@ watch(
       color_description: d?.color_description,
       zero_copy_deny: d?.zero_copy_deny,
       rc_media_legacy: d?.rc_media_legacy,
+      rc_media_canary: d?.rc_media_canary,
+      ice_host_ipv6: d?.ice_host_ipv6,
     }
     original.value = JSON.stringify(draft.value)
     // #4332 — this org's switches, not any: a switch that holds another org's
@@ -633,6 +809,13 @@ async function submit(body: Draft) {
     // dialog stays OPEN so the admin sees which bit they are missing rather
     // than walking away believing the change landed.
     error.value = e instanceof Error ? e.message : 'Could not record the request.'
+    // FR-167 D23 — a 409 is another change stored while this one was on its
+    // way, and nothing of this one was. Reload the device's row so the status
+    // shows what is stored now; the draft stays the admin's, and saving again
+    // is decided against the new request.
+    if (e instanceof ApiError && e.status === 409) {
+      void agentStore.fetchAgent(props.tenantId, agent.value.id).catch(() => {})
+    }
   }
 }
 

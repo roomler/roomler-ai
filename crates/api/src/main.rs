@@ -5,7 +5,7 @@ use roomler_ai_config::{DEFAULT_FRONTEND_URL, Settings};
 use roomler_ai_db::{connect, indexes::ensure_indexes};
 use std::io::IsTerminal;
 use tracing::{error, info, warn};
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -28,6 +28,10 @@ async fn main() -> anyhow::Result<()> {
         std::io::stdout().is_terminal(),
         std::env::var_os("NO_COLOR").as_deref(),
     );
+    // #3959 — beside the log, a record of its alerts. Each layer has a filter
+    // of its own, so what the log leaves out does not decide what is recorded.
+    let alerts = roomler_ai_api::alert_record::Alerts::default();
+    let printed = roomler_ai_api::logging::layer(log_writer, log_colour);
     tracing_subscriber::registry()
         // ⚠️ The bare `warn` at the front is load-bearing, and it is the whole
         // point of this list's shape. Without it an `EnvFilter` built only from
@@ -50,7 +54,7 @@ async fn main() -> anyhow::Result<()> {
         // calls its line "the record that this removal happened and why", and
         // that record was going nowhere. A `warn` floor makes the next
         // omission merely quiet instead of invisible.
-        .with(
+        .with(printed.with_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
                 concat!(
                     "warn",
@@ -70,8 +74,8 @@ async fn main() -> anyhow::Result<()> {
                 )
                 .into()
             }),
-        )
-        .with(roomler_ai_api::logging::layer(log_writer, log_colour))
+        ))
+        .with(alerts.layer())
         .init();
     roomler_ai_api::logging::report_dropped_lines(dropped_log_lines);
 
@@ -217,6 +221,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Ensure indexes
     ensure_indexes(&db, settings.overlay.multi_block_enabled).await?;
+    alerts.write_to(db.clone());
 
     // Build app state (async: spawns mediasoup workers)
     let app_state = AppState::new(db.clone(), settings.clone()).await?;
@@ -225,13 +230,13 @@ async fn main() -> anyhow::Result<()> {
     // module contributes nothing here either.
     roomler_ai_db::indexes::apply_index_sets(&db, &app_state.modules.index_sets()).await?;
 
-    // S6 — leader-gate the startup maintenance below. With two pods, a
-    // restarting pod must NOT reset `in_progress` calls that are live on
-    // the OTHER pod's mediasoup. A short Mongo lease elects exactly one
-    // maintenance runner per window: the filtered upsert succeeds for one
-    // pod (fresh insert, or expired-lease takeover) and fails with a
-    // duplicate-key / zero-match for everyone else. A skipped reset is
-    // healed by the media:join get-or-create belt in ws/handler.rs.
+    // S6 — leader-gate the startup maintenance below (the managed roles, the
+    // threads' metadata, the modules' leader-gated jobs). A short Mongo lease
+    // elects exactly one maintenance runner per window: the filtered upsert
+    // succeeds for one pod (fresh insert, or expired-lease takeover) and fails
+    // with a duplicate-key / zero-match for everyone else. It does not say who
+    // is alive, so the calls in progress are no part of this (#5328): each pod
+    // sweeps them by the process records (`conference::maintenance`).
     let startup_leader = {
         let locks = db.collection::<bson::Document>("locks");
         let now = bson::DateTime::now();
@@ -252,13 +257,13 @@ async fn main() -> anyhow::Result<()> {
     };
     if !startup_leader {
         info!(
-            "Startup maintenance lease held elsewhere — skipping stale-call reset + thread migration"
+            "Startup maintenance lease held elsewhere — skipping role reconcile + thread migration"
         );
     }
 
-    // FR-69 P4 — the modules' startup jobs under the same lease: the
-    // stale-call reset (no call can be active at server startup) is
-    // conference's leader-gated job now. A failing job is logged, not fatal —
+    // FR-69 P4 — the modules' startup jobs, the leader-gated ones under the
+    // same lease: conference sweeps the calls that pods which are gone left
+    // behind, on every pod. A failing job is logged, not fatal —
     // exactly what the inline block did with its `.ok()`.
     app_state.modules.run_startup_jobs(startup_leader).await;
     // #4448 — and their periodic jobs, on this pod's runtime until the
@@ -375,6 +380,7 @@ async fn main() -> anyhow::Result<()> {
         periodic.stop().await;
         info!("shutdown signal received — running presence cleanup");
         state::shutdown_cleanup(&shutdown_state).await;
+        alerts.write_the_last(&shutdown_state.db).await;
         let _ = cleanup_done_tx.send(());
     });
     tokio::select! {

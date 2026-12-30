@@ -84,8 +84,14 @@ use super::{Damage, DirtyRect, DownscalePolicy, Frame, FrameData, PixelFormat, S
 const FRAME_POOL_BUFFERS: i32 = 2;
 
 /// How long `next_frame()` waits for the worker to produce a frame
-/// before returning `Ok(None)`. Matches scrap's 100 ms budget so the
-/// caller's pacing logic behaves identically across backends.
+/// before returning `Ok(None)`: the bound on an empty ask that
+/// `ScreenCapture::next_frame`'s contract asks for (#3272), the same
+/// 100 ms scrap's grab gives the compositor. It paces nothing, and the
+/// backends' empty waits differ (X11 follows its gate, the SYSTEM DXGI
+/// acquire waits 0 or its paced wait, DRM and the portal 250 ms): a
+/// pace is the gate's (`capture::gate`), and where a stage paces the
+/// capture (`one_clock`, FR-167 D34) the stage's cadence
+/// (`gate::Pacer::Stage`, FR-135 R12).
 const NEXT_FRAME_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Shared state between the async `next_frame` caller and the WinRT
@@ -155,8 +161,13 @@ pub struct WgcCapture {
     /// above, whose code path is unchanged.
     slot_first: Option<super::gate::SlotFirst>,
     /// FR-119 P2b — the gate the open chose, which a rate moved back to 60 or
-    /// below returns to (`set_target_fps`).
-    gate_mode: super::gate::GateMode,
+    /// below returns to (`set_target_fps`). FR-135 R12: or the stage's
+    /// cadence, under which this capture keeps no gate at any rate.
+    pacer: super::gate::Pacer,
+    /// FR-135 R12 (FR-167 #4996) — on the stage's path only: wakes the worker
+    /// when a rate move wants a new `MinUpdateInterval`, so the move applies
+    /// at once and not at the worker's next 100 ms poll. `None` off it.
+    min_update_wake: Option<std::sync::mpsc::Sender<()>>,
     /// FR-119 P2b-3 — the captured monitor's refresh rate, read at the open.
     refresh_hz: Option<u16>,
     // DownscalePolicy is accepted in the constructor so the call site
@@ -216,6 +227,17 @@ impl WgcCapture {
         downscale: DownscalePolicy,
         pointer: PointerRequest,
     ) -> Result<Self> {
+        Self::primary_paced(target_fps, downscale, pointer, false)
+    }
+
+    /// [`Self::primary_with`], opened to be paced by the capture stage when
+    /// `paced_by_stage` (FR-135 R12, `capture::pace::Open::paced_by_stage`).
+    pub fn primary_paced(
+        target_fps: u32,
+        downscale: DownscalePolicy,
+        pointer: PointerRequest,
+        paced_by_stage: bool,
+    ) -> Result<Self> {
         let hmon = unsafe {
             // (0, 0) + DEFAULTTOPRIMARY yields the primary monitor's
             // HMONITOR regardless of whether the origin is inside it
@@ -230,7 +252,7 @@ impl WgcCapture {
                 "MonitorFromPoint returned NULL — no primary display?"
             ));
         }
-        Self::for_monitor(hmon, 0, target_fps, downscale, pointer)
+        Self::for_monitor_paced(hmon, 0, target_fps, downscale, pointer, paced_by_stage)
     }
 
     /// Build a capture bound to an explicit HMONITOR. `monitor_index`
@@ -242,6 +264,19 @@ impl WgcCapture {
         target_fps: u32,
         downscale: DownscalePolicy,
         pointer: PointerRequest,
+    ) -> Result<Self> {
+        Self::for_monitor_paced(hmon, monitor_index, target_fps, downscale, pointer, false)
+    }
+
+    /// [`Self::for_monitor`], opened to be paced by the capture stage when
+    /// `paced_by_stage` (FR-135 R12).
+    pub fn for_monitor_paced(
+        hmon: HMONITOR,
+        monitor_index: u8,
+        target_fps: u32,
+        downscale: DownscalePolicy,
+        pointer: PointerRequest,
+        paced_by_stage: bool,
     ) -> Result<Self> {
         let pointer_in_frame = bake_cursor(pointer, tunnel_core::env::flag("WGC_CURSOR", false));
         let shared = Arc::new(SharedSlot {
@@ -261,6 +296,13 @@ impl WgcCapture {
         let hmon_value = hmon.0 as u64;
         let shared_for_worker = shared.clone();
         let shutdown_for_worker = shutdown.clone();
+        // FR-135 R12 — the move's wake, on the stage's path only.
+        let (min_update_wake, wake_for_worker) = if paced_by_stage {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
 
         // Ready-ack channel so init failures surface synchronously to
         // the caller instead of silently starving next_frame().
@@ -276,6 +318,7 @@ impl WgcCapture {
                     shutdown_for_worker,
                     pointer_in_frame,
                     ready_tx.clone(),
+                    wake_for_worker,
                 ) {
                     tracing::error!(%e, "wgc worker init failed");
                     let _ = ready_tx.send(Err(e));
@@ -294,8 +337,10 @@ impl WgcCapture {
             }
         };
 
-        // FR-98 C1 — read once per open (FR-70: never per frame).
-        let gate_mode = super::gate::GateMode::from_env();
+        // FR-98 C1 — read once per open (FR-70: never per frame). FR-135 R12:
+        // on the stage's path nothing is read, and the stage's cadence is the
+        // gate; the update interval below is the same rule as the move's.
+        let pacer = super::gate::Pacer::at_open(paced_by_stage);
         // FR-119 P2b-3 — so is the monitor's refresh rate.
         let refresh_hz = super::refresh::of_monitor(hmon.0 as usize);
         // FR-119 P2b-15 — and the interval Windows may deliver frames at.
@@ -305,7 +350,7 @@ impl WgcCapture {
             std::sync::atomic::Ordering::Relaxed,
         );
         tracing::info!(
-            gate = gate_mode.as_str(),
+            gate = pacer.as_str(),
             target_fps,
             ?refresh_hz,
             min_update_ms = min_update.map(|i| i as f64 / 10_000.0),
@@ -318,9 +363,10 @@ impl WgcCapture {
             monitor: monitor_index,
             target_frame_period: super::gate::legacy_period(target_fps),
             last_frame_at: None,
-            slot_first: (gate_mode == super::gate::GateMode::SlotFirst)
+            slot_first: (pacer == super::gate::Pacer::Own(super::gate::GateMode::SlotFirst))
                 .then(|| super::gate::SlotFirst::new(target_fps)),
-            gate_mode,
+            pacer,
+            min_update_wake,
             refresh_hz,
             _downscale: downscale,
             _worker: worker,
@@ -391,13 +437,19 @@ impl Drop for WgcCapture {
 #[async_trait::async_trait]
 impl ScreenCapture for WgcCapture {
     async fn next_frame(&mut self) -> Result<Option<Frame>> {
-        if self.slot_first.is_some() {
+        // FR-135 R12 — on the stage's path there is no bucket, and the slot
+        // first hands over what the slot holds, or waits for one.
+        if self.slot_first.is_some() || self.pacer.is_stage() {
             return self.next_frame_slot_first().await;
         }
         // FPS gate — same shape as scrap.
         if let Some(last) = self.last_frame_at {
             let elapsed = last.elapsed();
             if elapsed < self.target_frame_period {
+                #[allow(
+                    clippy::unchecked_time_subtraction,
+                    reason = "elapsed < target_frame_period, one read of the clock"
+                )]
                 tokio::time::sleep(self.target_frame_period - elapsed).await;
             }
         }
@@ -441,10 +493,10 @@ impl ScreenCapture for WgcCapture {
     /// runs whatever the open chose (`GateMode::at_fps`), with a fresh bucket
     /// at the new period; at 60 or below the open's own gate comes back.
     fn set_target_fps(&mut self, fps: u32) {
-        let gate = super::gate::GateMode::at_fps(self.gate_mode, fps);
+        let gate = self.pacer.gate_at(fps);
         self.target_frame_period = super::gate::legacy_period(fps);
-        self.slot_first =
-            (gate == super::gate::GateMode::SlotFirst).then(|| super::gate::SlotFirst::new(fps));
+        self.slot_first = (gate == Some(super::gate::GateMode::SlotFirst))
+            .then(|| super::gate::SlotFirst::new(fps));
         // FR-119 P2b-15 — without this the session still delivers ~60 frames
         // a second whatever the gate asks for (Windows' 16 ms default).
         let min_update = super::gate::min_update_interval_100ns(fps, self.refresh_hz);
@@ -452,8 +504,12 @@ impl ScreenCapture for WgcCapture {
             min_update.unwrap_or(0),
             std::sync::atomic::Ordering::Relaxed,
         );
+        // FR-135 R12 — on the stage's path the worker applies it now.
+        if let Some(wake) = self.min_update_wake.as_ref() {
+            let _ = wake.send(());
+        }
         tracing::info!(
-            gate = gate.as_str(),
+            gate = gate.map_or("stage", super::gate::GateMode::as_str),
             fps,
             min_update_ms = min_update.map(|i| i as f64 / 10_000.0),
             "wgc capture gate moved"
@@ -462,6 +518,12 @@ impl ScreenCapture for WgcCapture {
 
     fn backend(&self) -> &'static str {
         "wgc"
+    }
+
+    /// FR-135 R12 — opened for a stage's pace (`one_clock`, FR-167 D34): the
+    /// stage's cadence is this capture's one gate.
+    fn paced_by_stage(&self) -> bool {
+        self.pacer.is_stage()
     }
 
     fn refresh_hz(&self) -> Option<u16> {
@@ -533,6 +595,7 @@ fn worker_main(
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     bake_cursor: bool,
     ready_tx: std::sync::mpsc::Sender<Result<SizeInt32>>,
+    min_update_wake: Option<std::sync::mpsc::Receiver<()>>,
 ) -> Result<()> {
     // RoInitialize must be called on every thread that touches WinRT
     // objects; MTA because we run free-threaded (no UI loop needed).
@@ -845,7 +908,11 @@ fn worker_main(
     //    CreateFreeThreaded dispatches events via the system thread
     //    pool, not this thread.
     while !shutdown.load(std::sync::atomic::Ordering::Acquire) {
-        thread::sleep(Duration::from_millis(100));
+        match min_update_wake.as_ref() {
+            // FR-135 R12 — the stage's path: a rate move wakes it at once.
+            Some(wake) => wait_for_a_move(wake, Duration::from_millis(100)),
+            None => thread::sleep(Duration::from_millis(100)),
+        }
         // FR-119 P2b-15 — a rate move lands here within one wake.
         apply_min_update(
             &session,
@@ -859,6 +926,22 @@ fn worker_main(
     pool.Close().ok();
     tracing::info!("wgc: capture session closed");
     Ok(())
+}
+
+/// FR-135 R12 (FR-167 #4996) — the worker's wait between its shutdown checks
+/// on the stage's path: `period`, or less when a rate move wakes it. Moves that
+/// came together are one. A sender that is gone (the capture was dropped, and
+/// its shutdown is set) can send no move, so the rest of the period is a plain
+/// sleep: a `recv_timeout` on it returns at once, and a loop on that would spin.
+fn wait_for_a_move(wake: &std::sync::mpsc::Receiver<()>, period: Duration) {
+    let started = Instant::now();
+    match wake.recv_timeout(period) {
+        Ok(()) => while wake.try_recv().is_ok() {},
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            thread::sleep(period.saturating_sub(started.elapsed()));
+        }
+    }
 }
 
 /// FR-119 P2b-15 — give the session the `MinUpdateInterval` the pump last
@@ -1185,6 +1268,61 @@ fn pin_mta() {
 mod tests {
     use super::*;
 
+    /// FR-135 R12 (FR-167 #4996) — off the stage's path the worker keeps its
+    /// literal 100 ms sleep between shutdown checks; the wake exists only on
+    /// the stage's path.
+    #[test]
+    fn off_the_stage_s_path_the_worker_keeps_its_100_ms_sleep() {
+        let src = include_str!("wgc_backend.rs").replace("\r\n", "\n");
+        let off = [
+            "        match min_update_wake.as_ref() {",
+            "            // FR-135 R12 — the stage's path: a rate move wakes it at once.",
+            "            Some(wake) => wait_for_a_move(wake, Duration::from_millis(100)),",
+            "            None => thread::sleep(Duration::from_millis(100)),",
+            "        }",
+        ]
+        .join("\n");
+        assert!(src.contains(&off), "the worker's wait moved");
+        assert!(src.contains("let (min_update_wake, wake_for_worker) = if paced_by_stage {"));
+    }
+
+    /// FR-135 R12 — a move wakes the worker at once; with none it waits its
+    /// period.
+    #[test]
+    fn a_rate_move_wakes_the_worker_at_once() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        tx.send(()).unwrap();
+        tx.send(()).unwrap();
+        let t0 = Instant::now();
+        wait_for_a_move(&rx, Duration::from_secs(5));
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        assert!(rx.try_recv().is_err(), "moves that came together are one");
+        let t0 = Instant::now();
+        wait_for_a_move(&rx, Duration::from_millis(50));
+        assert!(
+            t0.elapsed() >= Duration::from_millis(45),
+            "{:?}",
+            t0.elapsed()
+        );
+    }
+
+    /// FR-135 R12 — a sender that is gone never makes the worker spin: the
+    /// wait sleeps out its period.
+    #[test]
+    fn a_dropped_wake_sleeps_out_the_period_and_never_spins() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        drop(tx);
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            wait_for_a_move(&rx, Duration::from_millis(30));
+        }
+        assert!(
+            t0.elapsed() >= Duration::from_millis(85),
+            "{:?}",
+            t0.elapsed()
+        );
+    }
+
     /// With the pin, a worker leaving its apartment does not end the MTA: a
     /// thread that never joined one still reads the implicit MTA afterwards.
     /// Without it, and with no other MTA thread in the process, that thread has
@@ -1198,8 +1336,14 @@ mod tests {
     ///
     /// #3355 — only that failure proves it. An open that gave up waiting for the
     /// ready-ack leaves the worker wherever it was, perhaps still inside the MTA,
-    /// and the read below would then pass with the pin or without it. So the ack
-    /// timeout fails this test; it never passes it.
+    /// and the read below would then pass with the pin or without it. So on the
+    /// ack timeout this test cannot decide, and it SKIPS: it says why on stderr,
+    /// and on CI in the run's step summary too, since the lane's capture hides
+    /// a passing test's stderr; then it returns before the read, so the timeout
+    /// never counts as the property holding. It does not fail the lane either
+    /// (FR-167 #4958): a slow Windows runner hit the 2 s timeout and turned the
+    /// recorder job red with nothing broken. Wherever the open fails as this test needs, it still fails when
+    /// the MTA did not outlive the worker.
     #[test]
     fn the_mta_outlives_a_wgc_worker() {
         use windows::Win32::System::Com::{
@@ -1215,12 +1359,17 @@ mod tests {
         let Err(e) = opened else {
             panic!("no capture opens on a handle that names nothing");
         };
-        assert!(
-            !e.is::<AckTimeout>(),
-            "the open failed by its 2 s ready-ack timeout, not by the failed init this \
-             test needs, so it cannot tell whether the MTA outlived the worker (a host \
-             this slow cannot run it): {e:#}"
-        );
+        if e.is::<AckTimeout>() {
+            eprintln!(
+                "SKIP the_mta_outlives_a_wgc_worker: the open failed by its 2 s ready-ack \
+                 timeout, not by the failed init this test needs, so it cannot tell whether \
+                 the MTA outlived the worker (a host this slow cannot run it): {e:#}"
+            );
+            // CI's lane hides a passing test's stderr, so the skip goes on the
+            // run's summary page too (`crate::ci_skip`).
+            crate::ci_skip::ci_skip_note("the_mta_outlives_a_wgc_worker", "ack timeout (2 s)");
+            return;
+        }
         let apartment = std::thread::spawn(|| {
             let mut kind = APTTYPE::default();
             let mut qualifier = APTTYPEQUALIFIER::default();

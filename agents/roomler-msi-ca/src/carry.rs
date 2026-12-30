@@ -39,6 +39,22 @@ pub const INSTALLER_OWNED: [&str; 2] = [
     "ROOMLER_NODE_ENABLE_SYSTEM_SWAP",
 ];
 
+/// #5113 — the immediate action that reads whether SystemContext is on before
+/// the install.
+pub const MODE_ACTION: &str = "CaptureSystemContext";
+
+/// #5113 — the private property that holds the verb `RollbackSystemContext`
+/// runs. The MSI declares it as [`UNDO_OFF`]; [`MODE_ACTION`] writes
+/// [`UNDO_ON`] over it.
+pub const UNDO_PROPERTY: &str = "RoomlerSystemContextUndo";
+
+/// The rollback's verb where SystemContext was off before the install, or
+/// nobody could read it.
+pub const UNDO_OFF: &str = "disable-system-context";
+
+/// The rollback's verb where SystemContext was on.
+pub const UNDO_ON: &str = "enable-system-context";
+
 /// The tag in front of a carried value. A restore refuses any other.
 const TAG: &str = "v1:";
 
@@ -87,6 +103,31 @@ pub fn name_of(entry: &str) -> &str {
 /// matches environment names without regard to case, and so does this.
 pub fn installer_owned(name: &str) -> bool {
     INSTALLER_OWNED.iter().any(|o| o.eq_ignore_ascii_case(name))
+}
+
+/// #5113 — whether SystemContext is on in a service's `Environment`, as the
+/// service host reads it (`system_swap_enabled`,
+/// `agents/roomlerd/src/win_service/supervisor.rs`): the first of
+/// [`INSTALLER_OWNED`] that is there decides, and `1`, `true`, `yes` and `on`
+/// are on, in any case.
+pub fn system_context_on(entries: &[String]) -> bool {
+    let value = |owned: &str| {
+        entries.iter().find_map(|entry| {
+            let name = name_of(entry);
+            name.eq_ignore_ascii_case(owned)
+                .then(|| entry.get(name.len() + 1..))
+                .flatten()
+        })
+    };
+    INSTALLER_OWNED
+        .iter()
+        .find_map(|owned| value(owned))
+        .map(str::trim)
+        .is_some_and(|value| {
+            ["1", "true", "yes", "on"]
+                .iter()
+                .any(|on| value.eq_ignore_ascii_case(on))
+        })
 }
 
 /// The entries of a `REG_MULTI_SZ`, as UTF-16 code units: one per string,
@@ -412,6 +453,44 @@ mod tests {
         assert!(merged.is_empty() && restored.is_empty());
     }
 
+    /// #5113 — on is what the service host takes for on. The rollback turns
+    /// SystemContext off where this says off, so a host it misreads would leave
+    /// the mode it ran in.
+    #[test]
+    fn the_mode_before_the_install_is_the_one_the_host_reads() {
+        for on in ["1", "true", "YES", "On", " 1 "] {
+            let block = entries(&["A=1", &format!("ROOMLERD_ENABLE_SYSTEM_SWAP={on}")]);
+            assert!(system_context_on(&block), "{on:?}");
+        }
+        for off in ["0", "", "false", "2", "1=1"] {
+            let block = entries(&[&format!("ROOMLERD_ENABLE_SYSTEM_SWAP={off}")]);
+            assert!(!system_context_on(&block), "{off:?}");
+        }
+        assert!(!system_context_on(&[]));
+        assert!(!system_context_on(&entries(&["ROOMLERD_SFTP_AS_USER=1"])));
+        assert!(!system_context_on(&entries(&[
+            "ROOMLERD_ENABLE_SYSTEM_SWAP"
+        ])));
+        // Either spelling, in any case; the current one decides where both are.
+        assert!(system_context_on(&entries(&[
+            "roomler_node_enable_system_swap=1"
+        ])));
+        assert!(!system_context_on(&entries(&[
+            "ROOMLER_NODE_ENABLE_SYSTEM_SWAP=1",
+            "ROOMLERD_ENABLE_SYSTEM_SWAP=0",
+        ])));
+        // The words are the host's own.
+        let host = include_str!("../../roomlerd/src/win_service/supervisor.rs");
+        let at = host.find("fn system_swap_enabled()").expect("declared");
+        let body = &host[at..at + host[at..].find("\n}").expect("closed")];
+        let words: Vec<&str> = body
+            .split("eq_ignore_ascii_case(\"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert_eq!(words, ["1", "true", "yes", "on"], "{body}");
+    }
+
     #[test]
     fn a_multi_sz_round_trips_and_skips_its_terminators() {
         let block = entries(&["A=1", "B=x y"]);
@@ -444,7 +523,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("<{kind} Id='{id}'> declared"))
         };
         assert!(wxs.contains("SourceFile='target\\release\\roomler_msi_ca.dll'"));
-        for (id, execute) in [(CAPTURE_ACTION, "immediate"), (RESTORE_ACTION, "deferred")] {
+        for (id, execute) in [
+            (CAPTURE_ACTION, "immediate"),
+            (MODE_ACTION, "immediate"),
+            (RESTORE_ACTION, "deferred"),
+        ] {
             let ca = declared("CustomAction", id);
             assert!(ca.contains(&format!("DllEntry='{id}'")), "{ca}");
             assert!(ca.contains(&format!("Execute='{execute}'")), "{ca}");
@@ -468,6 +551,47 @@ mod tests {
             "{feed}"
         );
         assert!(declared("Property", FAIL_PROPERTY).contains("Secure='yes'"));
+    }
+
+    /// #5113 — a rollback puts SystemContext back as it was before the install.
+    /// It always turned it off, which took a SystemContext host out of the mode
+    /// it ran in. The verb travels in the property: off, unless the capture found
+    /// the mode on.
+    #[test]
+    fn a_rollback_puts_back_the_mode_from_before_the_install() {
+        let wxs = include_str!("../../roomlerd/wix-perMachine/main.wxs");
+        let one = |open: &str, close: &str| -> String {
+            assert_eq!(wxs.matches(open).count(), 1, "{open}");
+            let rest = &wxs[wxs.find(open).expect("counted")..];
+            let element = &rest[..rest.find(close).expect("closed")];
+            element.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(
+            one("Id='RollbackSystemContext'", "/>"),
+            format!(
+                "Id='RollbackSystemContext' FileKey='roomlerdw_exe' ExeCommand='[{UNDO_PROPERTY}]' \
+                 Execute='rollback' Impersonate='no' Return='ignore'"
+            )
+        );
+        // Declared, or the rollback would run the launcher with no verb. Its name
+        // has lowercase letters, so no command line sets it.
+        assert_eq!(
+            one(&format!("<Property Id='{UNDO_PROPERTY}'"), "/>"),
+            format!("<Property Id='{UNDO_PROPERTY}' Value='{UNDO_OFF}'")
+        );
+        assert_ne!(UNDO_PROPERTY, UNDO_PROPERTY.to_uppercase());
+        // Read before the old product's removal, which can take the switch with
+        // the service, and wherever the rollback action is scheduled.
+        assert_eq!(
+            one(&format!("<Custom Action='{MODE_ACTION}'"), "</Custom>"),
+            format!(
+                r#"<Custom Action='{MODE_ACTION}' Before='InstallInitialize'> ENABLE_SYSTEM_CONTEXT="1" AND NOT (REMOVE="ALL")"#
+            )
+        );
+        assert_eq!(
+            one("<Custom Action='RollbackSystemContext'", "</Custom>"),
+            r#"<Custom Action='RollbackSystemContext' After='RestoreServiceEnvironment'> ENABLE_SYSTEM_CONTEXT="1" AND NOT (REMOVE="ALL")"#
+        );
     }
 
     /// The order the carry depends on: the capture before the old product's

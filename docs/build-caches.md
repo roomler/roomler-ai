@@ -17,8 +17,8 @@ run page rather than silently going cold. The program's full history, wave by wa
 
 | Lane | Store | Family per job | Who saves |
 |---|---|---|---|
-| `release-agent.yml`, 8 build jobs | `seed-cache` release assets | `seed-<shared-key>-<os>-<arch>`, e.g. `seed-agent-windows-vp9-444-Windows-X64` | non-tag runs: rehearsals, post-release reseeds, the Monday 03:17 UTC cron |
-| `release-setup.yml`, 4 build jobs | `seed-cache` release assets | `seed-setup-<platform>-…` | non-tag runs |
+| `release-agent.yml`, 8 build jobs | `seed-cache` release assets | `seed-<shared-key>-<os>-<arch>`, e.g. `seed-agent-windows-vp9-444-Windows-X64` | runs of `master` and of a `bump-*` branch: rehearsals, post-release reseeds, the Monday 03:17 UTC cron; never a test build of another branch |
+| `release-setup.yml`, 4 build jobs | `seed-cache` release assets | `seed-setup-<platform>-…` | runs of `master` and of a `bump-*` branch |
 | `integration-tests.yml`'s shards, `installer-smoke.yml`, every cargo cache in `ci.yml` (its Linux lanes since wave 34) | `seed-cache` release assets (`ci-<family>-…`, through `ci-seed-restore` / `ci-seed-save`) | one per lane; the two recorder lanes share one | master only |
 | `ci.yml`'s apt and bun sets | the Actions cache | one per package set | any run |
 | `release-agent.yml`'s apt set, shared by `build-linux` and `build-linux-companion` | the Actions cache (cache-apt-pkgs-action) | `release-linux-u2204-v1`, plus a hash of the versions the index names (§5) | any run of either job |
@@ -31,7 +31,7 @@ reservations and no ref scoping.
 - Each family is two assets, `<fam>-cargo.tar.zst` and `<fam>-target.tar.zst`. A CI
   family's target archive over the 2 GiB asset cap goes up in numbered 1,900 MiB parts,
   `<fam>-target.tar.zst.part00`, `.part01`, … (`ci-seed-save/action.yml:135`), which the
-  restore concatenates (`ci-seed-restore/action.yml:139`). A publish writes one form and then
+  restore concatenates (`ci-seed-restore/action.yml:144`). A publish writes one form and then
   retires the other (`ci-seed-save/action.yml:170`). A whole asset wins over parts, and parts
   from two publishes fail zstd's checksum, so a mixed set builds cold rather than wrong.
 - `--clobber` on upload is the retention policy: keep the newest one
@@ -48,13 +48,13 @@ reservations and no ref scoping.
   yet — restoring <lane's family>, the lane this job was split from`. Its key stays the job's
   own and `exact` reads false (`:161`), so the job's first master run publishes its own
   family. The fallback's target is held to the job's cap like any other, so a split-off job's
-  cap is at least its lane's. `rust-agent-overlay` falls back to `agent` (`ci.yml:3587`), and
-  `windows-agent-extras` to `windows-sessions` (`ci.yml:3741`). Three lanes run as matrices of
+  cap is at least its lane's. `rust-agent-overlay` falls back to `agent` (`ci.yml:3646`), and
+  `windows-agent-extras` to `windows-sessions` (`ci.yml:3822`). Three lanes run as matrices of
   three parts, each part with a family of its own (`matrix.family`) and the lane's as its
   fallback: the Windows clippy lane (`windows-clippy`, `windows-setup`, `windows-viewer`;
-  `ci.yml:2014`), the Windows recorder (`windows-recorder`, `windows-recorder-capture`,
-  `windows-recorder-host`; `ci.yml:2372`) and the macOS overlay check (`macos-overlay-check`,
-  `macos-agent-check`, `macos-crates`; `ci.yml:1581`). The first part of each keeps the lane's
+  `ci.yml:2062`), the Windows recorder (`windows-recorder`, `windows-recorder-capture`,
+  `windows-recorder-host`; `ci.yml:2420`) and the macOS overlay check (`macos-overlay-check`,
+  `macos-agent-check`, `macos-crates`; `ci.yml:1616`). The first part of each keeps the lane's
   family, so it restores its own.
 
 ## 2. One release, five runs
@@ -67,10 +67,10 @@ sequenceDiagram
     participant T as Tag run (push agent-v)
     participant S as Post-release reseed (dispatch on master)
     participant W as Setup release and its reseed
-    C->>H: open the bump PR (merge freeze), dispatch with publish_release=false
+    C->>H: push the bump branch, dispatch with publish_release=false
     H->>H: restore seed, accretion GC, compile the new version
     H->>H: stamp target with this tree and job, save the seed
-    C->>T: squash-merge the bump (the same tree), push the tag
+    C->>T: push the tag on the rehearsed commit (the same tree)
     T->>T: restore seed, no GC on a tag, same-tree reuse
     T->>T: nothing compiles, version check, sign, package, publish
     T->>S: reseed job dispatches release-agent.yml on master
@@ -86,13 +86,21 @@ sequenceDiagram
 | Weekly cron / `seed-release-caches.yml` | yes | yes | rarely | as needed | yes |
 
 Rehearsals and reseeds share the concurrency group `agent-seed-rehearsal`, with
-`cancel-in-progress`: a newer one cancels an older one. A tag run gets a group of its own
-and is never cancelled (`.github/workflows/release-agent.yml:88-96`).
+`cancel-in-progress`: a newer one cancels an older one. A tag run, and a test build of any
+other branch, gets a group of its own, and a test build saves no seed (`.github/workflows/release-agent.yml:88-96`).
 
-> ⚠️ **An open bump PR freezes every merge, docs included.** A merge between the rehearsal
-> and the bump's squash gives the tag a different tree from the one the rehearsal stamped,
-> so nothing reuses and the tag run compiles everything. Agent code also waits for the
-> cutter's "published".
+The wizard's own reseed (`release-setup.yml`'s `reseed` job) dispatches only when it has
+something to add. When a green rehearsal exists at the tag's commit and all of the
+`seed-setup-*` targets on the `seed-cache` release are newer than it, the job ends with the
+notice "No reseed needed" (wave 40). A wizard goes out before the agent's bump merges, so a
+master rehearsal at that point rebuilt the previous version for 17–33 min, overwrote the
+seeds the release had just made, and held the cutter's agent tag until it ended. A missing
+rehearsal, an older seed or a failed call dispatches as before.
+
+> **`master` stays open during a release.** The tag goes on the rehearsed commit itself, so a
+> merge after the cut does not change the tree that the rehearsal stamped. Only an open bump PR,
+> between the agent's tag and its merge, holds other merges back for a few minutes
+> ([releasing.md](releasing.md)).
 
 > ⚠️ **A change to `release-agent.yml` or the `seed-cache-*` actions dispatches a master
 > rehearsal by itself** (`.github/workflows/seed-release-caches.yml:27-38`). That run joins
@@ -103,11 +111,13 @@ and is never cancelled (`.github/workflows/release-agent.yml:88-96`).
 
 Cargo judges a path crate stale when any of its files is newer than its last build, and a
 fresh checkout makes every file new. So before wave 29, every tag run recompiled all of our
-crates, even though its rehearsal had built that exact tree minutes earlier.
+crates, even though its rehearsal had built that exact tree minutes earlier. The daemon lane
+reuses since wave 29 and the wizard lane (`release-setup.yml`, four build jobs) since wave 39;
+until then every wizard tag run compiled its rehearsal's tree a second time.
 
 1. **Stamp.** After a job's last cargo build, `seed-tree-stamp` writes
    `tree=<HEAD^{tree}> job=<workflow>/<job>` into `target/.seed-source-tree`
-   (`.github/actions/seed-tree-stamp/action.yml:84`). A failed or skipped build never stamps.
+   (`.github/actions/seed-tree-stamp/action.yml:104`). A failed or skipped build never stamps.
 2. **Reuse.** After restoring the seed, `seed-tree-reuse` reads the stamp and deletes it
    (`.github/actions/seed-tree-reuse/action.yml:34`). If the stamp names this tree and this
    job, and no tracked file is modified, it does three things:
@@ -119,7 +129,9 @@ crates, even though its rehearsal had built that exact tree minutes earlier.
 3. **Check.** On a reused build, `seed-tree-stamp` requires the daemon to print the release
    version, `reused build reports 'roomlerd X' (want X): OK`. Where the binary cannot run
    before packaging, it requires the version string inside the binary instead. The macOS
-   daemon links an `@rpath` FFmpeg that only the `.app` resolves.
+   daemon links an `@rpath` FFmpeg that only the `.app` resolves. The wizard opens a window
+   and waits, so CI never starts it: the step's `embeds` input names its binaries (both
+   triples on macOS), and each must contain the version (`seed-tree-stamp/action.yml:79`).
 
 Kill switch: the repository variable `SEED_REUSE_SAME_TREE=off` (`seed-tree-reuse/action.yml:41`).
 
@@ -155,13 +167,14 @@ days. So before every non-tag build, `seed-cache-restore` runs a GC step
 | Jobs | Cap | Set at |
 |---|---|---|
 | Default (companions, everything else) | 3,000 MB | `seed-cache-restore/action.yml:85` |
-| The four daemon jobs (`.deb` ×2, MSI, `.pkg`) | 4,500 MB | `release-agent.yml:393`, `:1134`, `:1654`, `:2744` |
-| The wizard's macOS universal job (two triples) | 5,000 MB | `release-setup.yml:404` |
+| The wizard's Windows job and both its Linux jobs (wave 41) | 4,500 MB | `release-setup.yml`, the three jobs' `seed-cache-restore` steps |
+| The four daemon jobs (`.deb` ×2, MSI, `.pkg`) | 4,500 MB | `release-agent.yml:393`, `:1134`, `:1654`, `:2753` |
+| The wizard's macOS universal job (two triples) | 5,000 MB | `release-setup.yml:421` |
 | CI caches in the release-asset store (`ci-seed-restore`), default | 4,000 MB | `ci-seed-restore/action.yml:43` |
-| The integration shards and `ci.yml`'s macOS overlay check, each of its three parts (FR-166) | 6,000 MB | `integration-tests.yml:198`, `ci.yml:1584` |
-| `ci.yml`'s Windows clippy lane (#3940), each of its three parts (FR-166) | 11,000 MB | `ci.yml:2020` |
-| `ci.yml`'s Linux lanes (wave 34): unit, lint, agent; recorder-audio, ffmpeg-encoder, recording-ffmpeg, profiles | 16,000, 10,000, 7,000; 5,000 each | `ci.yml:519`, `:249`, `:690`; `:1187`, `:2505`, `:2685`, `:3213` |
-| `ci.yml`'s `rust-agent-overlay` (FR-166), split off the agent lane, whose cache it restores until its own is published | 7,000 MB, the agent lane's | `ci.yml:3588` |
+| The integration shards and `ci.yml`'s macOS overlay check, each of its three parts (FR-166) | 6,000 MB | `integration-tests.yml:198`, `ci.yml:1619` |
+| `ci.yml`'s Windows clippy lane (#3940), each of its three parts (FR-166) | 11,000 MB | `ci.yml:2068` |
+| `ci.yml`'s Linux lanes (wave 34): unit, lint, agent; recorder-audio, ffmpeg-encoder, recording-ffmpeg, profiles | 16,000, 10,000, 7,000; 5,000 each | `ci.yml:519`, `:249`, `:690`; `:1187`, `:2555`, `:2735`, `:3263` |
+| `ci.yml`'s `rust-agent-overlay` (FR-166), split off the agent lane, whose cache it restores until its own is published | 7,000 MB, the agent lane's | `ci.yml:3647` |
 
 **A cold build has to fit under its cap.** If it does not, every restore drops the cache, every
 run builds cold, and each master run publishes the same size again, so the GC never recovers.
@@ -185,9 +198,9 @@ first master run built the unit lane cold (1,795 crates) and hit the 30-minute c
 30 min 15 s, with the second part of its 2.6 GB archive still uploading. That part landed two
 seconds after the cut. The unit and lint lanes now allow 45 and 40 minutes (`ci.yml:489`,
 `:171`), about 1.5 times their measured cold runs (FR-6 wave 36). The macOS overlay check
-allows 35 (`ci.yml:1534`): its cold run took 22 min 33 s on 2026-10-30, after its cache crossed
+allows 35 (`ci.yml:1569`): its cold run took 22 min 33 s on 2026-10-30, after its cache crossed
 its 6,000 MB cap, against a 25-minute ceiling (FR-6 wave 37). The Windows clippy lane allows 55
-(`ci.yml:1964`) since #3940: its cold runs took up to 32 min against 40 before the companion's
+(`ci.yml:2012`) since #3940: its cold runs took up to 32 min against 40 before the companion's
 step joined them. Every other `ci.yml` lane with a cold run on record allows about 1.5 times it
 or more. A forced cold run on 2026-11-01 gave
 Windows sessions and the FR-85 recorder their first: 11.1 min against 40 and 8.9 against 30.
@@ -213,6 +226,10 @@ crates and started 88 s apart: one took 9.2 min, the other 22.1. Warm jobs on th
 6.9–17.3 min. Read the job's log instead: `restored target is N MB (> C) — dropping it whole`
 is a cold run, and `restored <family>: target N MB, same key` or `key changed` is a warm one.
 A warm job compiled 41 crates against the cold job's 976.
+
+A version bump keeps the key: the lockfile and the manifests go into it without our own packages'
+versions (`ci-seed-restore/action.yml`). Until 2026-12-29 the lockfile went in whole, so the `master` run
+after each release published 19 families again, 49 s to 709 s each on that day's bump.
 
 The Linux lanes' caps began as estimates, about 1.5 times each lane's old Actions-cache archive
 at the 4.3× unpack ratio the integration lane measures (its 1,181 MB asset restores to
@@ -252,28 +269,28 @@ until its job ceiling.
 
 ```mermaid
 flowchart TD
-    A["probe the names apt's sources use<br/>getent, in parallel (:275)"] -->|all resolve| R
-    A -->|a required name fails| B{"does 1.1.1.1 or 8.8.8.8<br/>answer every name? (dig, :308)"}
-    B -->|yes| C["resolvectl dns on the default link,<br/>flush, probe again (:338)<br/>::warning apt mirror DNS"]
+    A["probe the names apt's sources use<br/>getent, in parallel (:290)"] -->|all resolve| R
+    A -->|a required name fails| B{"does 1.1.1.1 or 8.8.8.8<br/>answer every name? (dig, :323)"}
+    B -->|yes| C["resolvectl dns on the default link,<br/>flush, probe again (:353)<br/>::warning apt mirror DNS"]
     C -->|resolves now| R
     C -->|still fails| X["put the link back"]
     B -->|no| X
     X --> N{"subcommand"}
     N -->|prepare| W["::warning apt mirrors unreachable<br/>refresh skipped, step passes"]
-    N -->|install| O["offline install from the local archive (:460)<br/>else ONE ::error Ubuntu mirrors unreachable"]
+    N -->|install| O["offline install from the local archive (:520)<br/>else ONE ::error Ubuntu mirrors unreachable"]
     N -->|reach| E["ONE ::error apt mirrors unreachable"]
-    R["dpkg --configure -a, bounded refresh (:417)"] --> I["download phase, bounded<br/>then install phase, bounded (:436)<br/>the caller's apt options on both"]
+    R["dpkg --configure -a, bounded refresh (:434)"] --> I["download phase, bounded<br/>then install phase, bounded (:486)<br/>the caller's apt options on both"]
 ```
 
-**The names.** They come from apt's own sources (`derive_hosts`, `ci-apt.sh:239`): one-line
+**The names.** They come from apt's own sources (`derive_hosts`, `ci-apt.sh:254`): one-line
 `.list` files, deb822 `.sources` and the list a `mirror+file:` URI names. The Ubuntu archive
-hosts are **required** (`ci-apt.sh:136`). Any other repository, such as
+hosts are **required** (`ci-apt.sh:148`). Any other repository, such as
 `packages.microsoft.com`, is probed with a shorter wait and only reported, so a dead
 third-party name never blocks an install from the archive. Until #3710 only
 `/etc/apt/apt-mirrors.txt` was read. The arm64 image carries that file, but none of its
 sources names it: they name `ports.ubuntu.com` directly. So the probe tested the amd64 trio,
 passed, and the install waited on a name that did not resolve. `reach --containers` adds the
-container images' mirrors (`ci-apt.sh:133-134`).
+container images' mirrors (`ci-apt.sh:145-146`).
 
 **The failover never weakens apt's verification.** No `--allow-unauthenticated`, no
 `[trusted=yes]`. Every index is checked against Ubuntu's signing keys and every package
@@ -289,7 +306,7 @@ ubuntu-latest and ubuntu-22.04 (D2 of #3710). Some ubuntu-22.04-arm runners have
 Azure upstream. A container's copy then holds only the upstream the switch went around,
 and its `apt-get update` timed out after the failover. So a switch that helped also writes
 its resolvers to `/tmp/ci-apt.docker-dns` as `docker run` arguments (`--dns`, then an
-address, one per line; `ci-apt.sh:171`). Every container step passes them:
+address, one per line; `ci-apt.sh:186`). Every container step passes them:
 `deb-bare-check.sh --dns-file /tmp/ci-apt.docker-dns`, and the two bundle checks read the
 file into an array on their `reach` line. With no failover there is no file, and a
 container starts exactly as before.
@@ -303,24 +320,24 @@ container starts exactly as before.
 
 | Subcommand | Does | Callers |
 |---|---|---|
-| `prepare [BOUND...]` (`:544`) | probe and failover, a bounded refresh, the apt-fast stand-in. It never fails the step | the composite (`ci-linux-system-deps/action.yml:63`); `ffmpeg-encoder-check` (`ci.yml:2517`); `recording-ffmpeg` (`ci.yml:2694`); release-agent's `build-linux` and `build-linux-companion`, before their cached steps (`release-agent.yml:313`, `:793`) |
-| `fallback PKG...` (`:614`) | bounded install, `--no-install-recommends`; with no resolver, one `::error` | the composite's verify steps (`action.yml:130`, `:186`); `ci.yml:2541`, `:2702` |
-| `install [BOUND...] [OPT...] -- PKG...` (`:634`) | `dpkg --configure -a`, probe and failover, bounded refresh, bounded two-phase install with exactly the caller's options. It adds no option, so recommends stay wherever the step had them | the recorder-audio lane's xvfb and xclip (`ci.yml:1284`, `:1320`, `:1428`); release-agent's fallbacks (`:376`, `:795`), `rpm` (`:853`), and the arm64 installs (`:941`, `:1076`); `apt-seed-install` (`action.yml:69`); release-tunnel (`:166`) |
-| `reach [--containers] [HOST...]` (`:672`) | probe and failover alone, for apt that runs elsewhere; one `::error` when the names do not resolve | `ui-phone-smoke.yml:78` (Playwright's `--with-deps` runs apt itself); the bundle checks' containers (`release-agent.yml:665`, `:1240`); every `deb-bare-check.sh` run (`release-agent.yml:1358`, `release-tunnel.yml:334`, `deb-bare-image.yml:78`) |
-| the stand-in (`:575`) | what cache-apt-pkgs-action's cold path runs as `apt-fast`: the bounded two-phase install. On failure it removes `~/cache-apt-pkgs`, so the action saves no empty set | every cached-apt step after a `prepare` |
+| `prepare [BOUND...]` (`:604`) | probe and failover, a bounded refresh, the apt-fast stand-in. It never fails the step | the composite (`ci-linux-system-deps/action.yml:63`); `ffmpeg-encoder-check` (`ci.yml:2567`); `recording-ffmpeg` (`ci.yml:2744`); release-agent's `build-linux` and `build-linux-companion`, before their cached steps (`release-agent.yml:313`, `:793`) |
+| `fallback PKG...` (`:674`) | bounded install, `--no-install-recommends`; with no resolver, one `::error` | the composite's verify steps (`action.yml:130`, `:186`); `ci.yml:2591`, `:2752` |
+| `install [BOUND...] [OPT...] -- PKG...` (`:694`) | `dpkg --configure -a`, probe and failover, bounded refresh, bounded two-phase install with exactly the caller's options. It adds no option, so recommends stay wherever the step had them | the recorder-audio lane's xvfb and xclip (`ci.yml:1287`, `:1355`, `:1463`); release-agent's fallbacks (`:376`, `:795`), `rpm` (`:853`), and the arm64 installs (`:941`, `:1076`); `apt-seed-install` (`action.yml:69`); release-tunnel (`:166`) |
+| `reach [--containers] [HOST...]` (`:732`) | probe and failover alone, for apt that runs elsewhere; one `::error` when the names do not resolve | `ui-phone-smoke.yml:78` (Playwright's `--with-deps` runs apt itself); the bundle checks' containers (`release-agent.yml:665`, `:1240`); every `deb-bare-check.sh` run (`release-agent.yml:1358`, `release-tunnel.yml:334`, `deb-bare-image.yml:78`) |
+| the stand-in (`:635`) | what cache-apt-pkgs-action's cold path runs as `apt-fast`: the bounded two-phase install. On failure it removes `~/cache-apt-pkgs`, so the action saves no empty set | every cached-apt step after a `prepare` |
 
 **Left, and why.**
 
 | Site | Reason |
 |---|---|
 | `vendor-ffmpeg-windows.yml`'s two apt steps | Dispatch-only. The FR-24 gate hashes the file whole (`release-agent.yml:506-510`), so one byte turns every release-agent run red until `lgpl-source-offer.yml` is re-dispatched |
-| `Dockerfile:29`, `:135` | Debian mirrors inside a buildx build of the server image: a different resolver path |
+| `Dockerfile:29`, `:158` | Debian mirrors inside a buildx build of the server image: a different resolver path |
 | `scripts/install.sh` | Product code on customers' hosts |
 | `install-sh-output-check.sh`, `macos-postinstall-check.sh` | Their containers run `--network none` |
 
 ### Bounds
 
-All of them are in seconds (`ci-apt.sh:141-152`). Each phase runs under its own `timeout`,
+All of them are in seconds (`ci-apt.sh:156-167`). Each phase runs under its own `timeout`,
 inside its own process tree. A step-level `timeout-minutes` kills nothing below the step,
 and a composite step cannot carry one at all.
 
@@ -334,15 +351,33 @@ and a composite step cannot carry one at all.
 
 The stand-in's bounds come from `prepare --download-bound 120 --install-bound 180`. `prepare`
 records them in `/usr/local/etc/ci-apt.bounds`, and the stand-in reads that file without
-sourcing it (`:508`). This keeps a failover (~85 s), the download, the install and the
+sourcing it (`:568`). This keeps a failover (~85 s), the download, the install and the
 action's own work inside release-agent's 8-minute cached step, so that step's timeout can
 never land inside dpkg. The defaults (300 + 600 s) would not fit there.
+
+**A regional mirror that answers at a trickle** (#4126). The Azure mirror sometimes sends
+tens of KB/s. apt's own timeout sees bytes and never moves on to the next mirror of the list,
+so the download bound ended the lane. Now a download that hits its bound runs once more,
+under the same bound, from the primary archive:
+- `leave_regional_mirror` (`:453`) takes `*.archive.ubuntu.com` out of the mirror list for
+  the rest of the job. A job whose first download is slow can so wait two bounds, 10 minutes
+  with the defaults.
+- The stand-in takes the mirror out too and downloads no second time, because its cached step
+  has no room for it. The verify step after it then starts on the primary archive, so it waits
+  no bound on the slow mirror again.
+- An index whose refresh completed stays valid, because apt files it under the list's name and
+  not under a mirror's. One whose refresh did not complete is refreshed once more before the
+  retry (3–7 s from a healthy archive, one refresh bound at most): the image's older index asks
+  for versions the archive has dropped. Packages that did arrive are kept.
+- No retry where the sources name one archive only, which is the arm64 image's
+  `ports.ubuntu.com`.
 
 ### What a run log says
 
 | Title | Kind | What it asks of you |
 |---|---|---|
 | `apt mirror DNS` | warning | Nothing: the runner's resolver failed and the job now uses a public one. Look at the job if it repeats on every run |
+| `apt mirror slow` | warning | Nothing: a download hit its bound on the regional mirror and ran once more from the primary archive, or, after the stand-in, the verify step fetches from it |
 | `apt index` | warning | The refresh did not complete, so the image's older index is in use and a cached set can MISS (below) |
 | `apt mirrors unreachable` | warning from `prepare`; error from `reach` | No resolver resolves the mirrors. `prepare` goes on (a cache HIT needs no mirror); `reach` stops the step. Re-run later |
 | `apt cold path` | warning | The cached set missed and its install was not attempted or failed; the verify step decides |
@@ -380,7 +415,8 @@ release workflows or itself. It has two jobs:
   case count it checks), shellcheck, and actionlint (pinned by version and sha256) over
   every workflow that calls the helper, the release workflows included, which no PR runs.
 - **Fault cells:** `ubuntu-latest`, `ubuntu-22.04` and `ubuntu-22.04-arm` × `healthy`,
-  `runner-dead`, `all-dead`, plus `arm64-names` on arm64. Each cell is a fresh job.
+  `runner-dead`, `all-dead`, plus `arm64-names` on arm64 and `slow-mirror` on the two amd64
+  images. Each cell is a fresh job.
   `ci-apt-fault.sh` is a functional resolver-fault control on the job's own throwaway
   runner. It drops DNS answers that carry the mirror names (an iptables string match in
   the raw table), from the runner's own upstream (read from `resolvectl`, never hard-coded)
@@ -395,6 +431,9 @@ release workflows or itself. It has two jobs:
   measures a container started bare, then requires one started with the helper's
   `/tmp/ci-apt.docker-dns` arguments to reach its mirror. Every cell logs the runner image
   and whether `/etc/resolv.conf` is a link, because the images change between pushes.
+- **The slow-mirror cells** (#4126) put a local server in the Azure mirror's place, which sends
+  each package at 100 B/s. The install must leave it and pass, and the primary archive must
+  then deliver the recording lane's 50 MB inside one bound.
 - **The healthy cells** require that no `/tmp/ci-apt.docker-dns` exists, so a healthy job
   starts its containers as before.
 - **The all-dead cells** read the cached action in front of a failing stand-in, and
@@ -423,8 +462,8 @@ grep -oE 'target is [0-9]+ MB.*' job.log                          # GC line, non
 | `::warning title=Seed publish did not land::` | the save's own check failed; the next run may build cold |
 | `tag run — skipping accretion GC` | expected on every tag run |
 
-A failed rehearsal opens a GitHub issue (`release-agent.yml:3848`), and the next green one
-closes it (`:3912`).
+A failed rehearsal opens a GitHub issue (`release-agent.yml:3874`), and the next green one
+closes it (`:3938`).
 
 ## 7. The waves that built this
 

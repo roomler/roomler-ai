@@ -8,8 +8,9 @@
 //! after its consent):
 //!
 //! 1. Only when the session's switches ask for the proof ([`wanted`]):
-//!    `cross_adapter` or `copy_readback` on from the device's
-//!    `rc_media_canary`, and a pushed `rc_media_legacy` naming neither.
+//!    `cross_adapter` or `copy_readback` on from `rc_media_canary` (the
+//!    device's own, or pushed: FR-167 D23), and `rc_media_legacy` naming
+//!    neither.
 //!    Legacy wins.
 //! 2. On a thread of its own ([`start`]). The session never waits for it.
 //! 3. Only on `Default`: it reads the input desktop once a second and waits
@@ -199,10 +200,15 @@ pub(crate) fn run(host: &dyn Host, ended: &dyn Fn() -> bool, show: &dyn Fn(&str)
     {
         tracing::warn!(%e, "gpu-cross: the verdict could not be written; the next session asks again");
     }
+    // #4921: the frames the child took, which its stdout alone carries.
+    let frames = super::parse(&run.stdout)
+        .frames
+        .map_or_else(|| "not said".to_string(), |frames| frames.words());
     tracing::info!(
         state = %folded.state,
         child_ms = run.elapsed_ms,
         ?cells,
+        %frames,
         "gpu-cross: the proof ran"
     );
     show(&folded.state);

@@ -11,9 +11,9 @@ ARG BUN_VERSION=1.3.12
 #
 #   chef     the toolchain + cargo-chef, keyed by nothing that changes per commit
 #   planner  the dependency recipe, keyed by the manifests
-#   builder  `cargo chef cook` = every dependency (the mediasoup C++ worker
-#            included) as ONE layer keyed by that recipe, then the real build
-#            over ONLY the Rust sources
+#   skeleton, builder  `cargo chef cook` = every dependency (the mediasoup C++
+#            worker included) as ONE layer keyed by that recipe, then the real
+#            build over ONLY the Rust sources
 #
 # Before this the stage was `COPY . .` then `cargo build`: any change anywhere —
 # a UI file, a doc — invalidated the build layer and paid the full cold build
@@ -40,7 +40,7 @@ COPY crates crates
 COPY agents agents
 RUN cargo chef prepare --recipe-path recipe.json
 
-FROM chef AS builder
+FROM chef AS skeleton
 # FR-69 P8 (D9/D13) — which pillars this image carries. `full` | `collab` |
 # `remote` | `mesh` | `access`; every profile is the same server composed from
 # fewer modules, and `/health` lists the ones it mounts. `SAAS=1` adds the
@@ -81,6 +81,29 @@ COPY crates/vendored crates/vendored
 RUN cargo chef cook --no-build --release --recipe-path recipe.json -p roomler-ai-api -p derp-relay --no-default-features \
       --features "roomler-ai-api/profile-${PROFILE}$( [ "$SAAS" = "1" ] && printf ',roomler-ai-api/saas' )"
 COPY crates/tcp-turn-conn crates/tcp-turn-conn
+# That real manifest says `[lints] workspace = true`, as every member's does
+# (#4640), and the skeleton's root manifest has no `[workspace.lints]`: cargo
+# then refuses the whole workspace. The table goes in empty, because nothing is
+# linted here, and the real root manifest replaces this one below.
+RUN grep -q '^\[workspace\.lints' Cargo.toml || printf '\n[workspace.lints]\n' >> Cargo.toml
+
+# What the pull request lane builds (`--target manifests`, ci.yml's
+# `image-manifests`): cargo reads every manifest the dependency build below
+# reads and resolves what that build asks for, and compiles nothing. #5411 was
+# green on every check and no server image built after it (#4640).
+# A stage of its own that nothing starts FROM, so a real build skips it and the
+# layers below keep their cache keys. The arguments are the build's, so a
+# package or a profile that is gone fails here too.
+FROM skeleton AS manifests
+RUN cargo tree -e normal,build -p roomler-ai-api -p derp-relay --no-default-features \
+      --features "roomler-ai-api/profile-${PROFILE}$( [ "$SAAS" = "1" ] && printf ',roomler-ai-api/saas' )" > /dev/null
+
+# Both arguments again, with `skeleton`'s defaults. Measured (#4640): with them
+# the dependency build below is found in the layer cache, and in a stage that
+# only inherits them, or declares them without a default, it is built again.
+FROM skeleton AS builder
+ARG PROFILE=full
+ARG SAAS=1
 RUN cargo build --release -p roomler-ai-api -p derp-relay --no-default-features \
       --features "roomler-ai-api/profile-${PROFILE}$( [ "$SAAS" = "1" ] && printf ',roomler-ai-api/saas' )" \
  && cargo metadata --no-deps --format-version 1 \
@@ -125,7 +148,7 @@ ARG GIT_SHA=unknown
 LABEL org.opencontainers.image.title="Roomler" \
       org.opencontainers.image.description="Remote desktop in a browser tab + WireGuard mesh VPN. Self-hosted, end-to-end encrypted." \
       org.opencontainers.image.url="https://roomler.ai" \
-      org.opencontainers.image.source="https://github.com/gjovanov/roomler-ai" \
+      org.opencontainers.image.source="https://github.com/roomler/roomler-ai" \
       org.opencontainers.image.documentation="https://roomler.ai/docs/" \
       org.opencontainers.image.licenses="AGPL-3.0-only" \
       org.opencontainers.image.vendor="G ROX EOOD" \

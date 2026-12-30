@@ -212,9 +212,9 @@ async function loadPersistedState() {
 }
 
 // FR-129 C3 — what this run was started with. "Restart as administrator"
-// hands the elevated copy the role the person had picked (and the server,
-// when it was not the default): it opens on Welcome with that role, which
-// wins over the detected default and still has to pass the Continue gate.
+// hands the elevated copy the role the person had picked and the server: it
+// opens on Welcome with that role, which wins over the detected default and
+// still has to pass the Continue gate.
 async function applyLaunchOptions() {
   let launch;
   try {
@@ -228,6 +228,21 @@ async function applyLaunchOptions() {
   if (ROLES.includes(launch.role)) {
     state.role = launch.role;
     state.step = "welcome";
+  }
+}
+
+// The server's address as every step uses it, from Rust (`cmd_server_origin`):
+// what this page then holds, shows, offers for pasting and saves. An answer
+// about the address as it was typed is one about this address.
+async function useServerOrigin() {
+  const typed = state.server;
+  try {
+    const origin = await invoke("cmd_server_origin", { server: typed });
+    if (state.server !== typed) return;
+    if (state.features && state.features.server === typed) state.features.server = origin;
+    state.server = origin;
+  } catch (err) {
+    console.warn("server address not read:", err);
   }
 }
 
@@ -256,6 +271,7 @@ async function probeAndRender() {
   if (!state.server) {
     state.server = await invoke("cmd_default_server_url");
   }
+  await useServerOrigin();
   if (!state.device) {
     state.device = await invoke("cmd_default_device_name");
   }
@@ -662,6 +678,13 @@ function renderWelcome() {
   const limitText = ROLE_LIMIT_NOTE[a.roleLimit] ?? null;
   limitNote.hidden = limitText === null;
   limitNote.textContent = limitText ?? "";
+  // #3660 — "this user only" is closed while Roomler is installed for the whole
+  // computer (Rust's words). Its card is not in daemonRoles, and pairing start
+  // and the install refuse with the same words.
+  const closedForUser = noteOf(a.perUserClosed);
+  const closedForUserNote = document.getElementById("per-user-closed-note");
+  closedForUserNote.hidden = closedForUser === null;
+  closedForUserNote.textContent = closedForUser ?? "";
   // FR-141 P3 — a Mac that is one row already: its root daemon said so, and
   // Rust worded it (AgentDetect.oneRowStop). No device install goes on from
   // here; the tunnel client still can. Pairing start and the install refuse
@@ -842,12 +865,8 @@ function crossFlavourWarning(agentDetect, flavour) {
   // mix-up: the install step says so (a warning, not a gate).
   if (isUnix()) return null;
   const wantsPerMachine = flavour.startsWith("permachine");
-  const wantsPerUser = flavour === "peruser";
   if (agentDetect.kind === "peruser" && wantsPerMachine) {
     return "Switching from an install for this user only to one for the whole computer. Your existing enrollment will be lost; you'll need a fresh enrollment token from your administrator.";
-  }
-  if (agentDetect.kind === "permachine" && wantsPerUser) {
-    return "Switching from an install for the whole computer to one for this user only. Your existing enrollment will be lost; you'll need a fresh enrollment token from your administrator.";
   }
   if (agentDetect.kind === "ambiguous") {
     return "Roomler is installed twice here, for this user only and for the whole computer. The install removes the one you did not pick.";
@@ -859,11 +878,13 @@ function crossFlavourWarning(agentDetect, flavour) {
 
 function wireServer() {
   document.getElementById("server-back").addEventListener("click", async () => {
+    await useServerOrigin();
     await gotoStep("welcome");
   });
   document.getElementById("server-continue").addEventListener("click", async () => {
     state.server = document.getElementById("server-url").value.trim();
     state.device = document.getElementById("device-name").value.trim();
+    await useServerOrigin();
     await persistState();
     await pageBoundary("server", "ok");
     await gotoStep("token");
@@ -1040,6 +1061,8 @@ function wireToken() {
     clearTimeout(rootDebounce);
     rootDebounce = setTimeout(validateRootToken, 350);
   });
+  // #3683 — the footer's Install is the pasted token's (renderToken).
+  document.getElementById("paste-wrap").addEventListener("toggle", renderToken);
   wirePairing();
 }
 
@@ -1149,6 +1172,10 @@ function renderToken() {
   const warnClock = document.getElementById("token-warn-clock");
   const warnParse = document.getElementById("token-warn-parse");
   const continueBtn = document.getElementById("token-continue");
+  // #3683 — one Install on the page. This one goes on with a pasted token, so it
+  // is here while that section is open; after an approval the prompt has its own.
+  const paste = document.getElementById("paste-wrap");
+  continueBtn.hidden = paste.hidden || !paste.open;
 
   // Reset.
   info.hidden = true;
@@ -1530,6 +1557,8 @@ function renderPairing() {
     ? "I already have a token"
     : "Enrollment token";
   if (!available) paste.open = true;
+  // #3683 — an approval waits for a yes or a no: Cancel brings the paste back.
+  paste.hidden = p.phase === "approved";
 
   const idle = p.phase === "idle" || p.phase === "starting";
   document.getElementById("pair-idle").hidden = !idle;
@@ -1838,6 +1867,7 @@ const ROW_CLASS = {
   running: "running",
   done: "ok",
   failed: "error",
+  later: "later",
   not_reached: "not-reached",
   warning: "warning",
 };

@@ -32,7 +32,7 @@
       @click:row="onRow"
     >
       <template #item.name="{ item }">
-        <span class="text-body-2">{{ item.name || item.user_id.slice(-6) }}</span>
+        <span class="text-body-2">{{ item.name || shortId(item.user_id) }}</span>
       </template>
 
       <template #item.rc_minutes="{ item }">
@@ -92,6 +92,7 @@ import { computed, ref } from 'vue'
 import { useDisplay } from 'vuetify'
 import { formatBytes, formatMinutes } from '@/utils/format'
 import type { UsageUserRow } from '@/stores/stats'
+import { shortId } from '@/utils/shortId'
 
 const props = withDefaults(
   defineProps<{

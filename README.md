@@ -51,9 +51,10 @@ tunnelled bytes.
 
 ## Run it
 
-**Self-hosted** — unlimited devices, no licence key, no activation, no
-phone-home. Same code as the hosted service; there is no crippled community
-build.
+**Self-hosted** — unlimited devices, no licence key, no activation, no licence
+check, no telemetry; devices check `roomler.ai` for updates
+([what they ask, and how to change it](docs/self-hosting.md#agent-updates)).
+Same code as the hosted service; there is no crippled community build.
 
 ```bash
 git clone https://github.com/roomler/roomler-ai.git && cd roomler-ai
@@ -66,7 +67,7 @@ Then open <http://localhost:8080>. Full walkthrough — TLS, reverse proxy, medi
 ports, backups — in **[`docs/self-hosting.md`](docs/self-hosting.md)**.
 
 Images are published at
-[`ghcr.io/gjovanov/roomler-ai`](https://github.com/users/gjovanov/packages/container/package/roomler-ai)
+[`ghcr.io/roomler/roomler-ai`](https://github.com/orgs/roomler/packages/container/package/roomler-ai)
 for **linux/amd64 and linux/arm64** — a Raspberry Pi, an Apple Silicon Mac or an
 ARM VPS pulls the same tag. To build from source instead — always supported, and
 never merely a fallback — swap the last two lines for `up -d --build`; that
@@ -132,8 +133,9 @@ exists for you. See [`LICENSING.md`](LICENSING.md) and
 [`COMMERCIAL.md`](COMMERCIAL.md).
 
 > **On the name:** the AI in `roomler.ai` is one optional document-recognition
-> feature. This is a networking and remote-access product. Nothing calls home,
-> and self-hosted deployments send us no telemetry at all.
+> feature. This is a networking and remote-access product. There is no licence
+> check, and self-hosted deployments send us no telemetry at all; devices check
+> `roomler.ai` for updates.
 
 ---
 
@@ -312,7 +314,9 @@ and [`CONTRIBUTING.md`](CONTRIBUTING.md).
 | **Viewer / web app** | any modern browser; WebCodecs low-latency paths are Chrome-first | | |
 
 All release artifacts ship with SHA-256 sidecars, GPG signatures, and SLSA build
-provenance (`gh attestation verify --repo gjovanov/roomler-ai`).
+provenance: `gh attestation verify <file> --repo roomler/roomler-ai`, or, for a release
+published before the repository moved to the `roomler` organisation (2026-12-08 20:45 UTC),
+`--owner gjovanov --signer-repo gjovanov/roomler-ai` ([how to verify](docs/code-signing.md#7-verifying-a-release)).
 
 ## Documentation
 

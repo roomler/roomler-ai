@@ -3,7 +3,9 @@
 import { describe, expect, it } from 'vitest'
 import {
   agentSupportsRelativeMouse,
+  createHiddenCursorReader,
   createRelAccumulator,
+  OWN_DOING_MS,
   relativeAutoSwitchedOff,
   relativeButtonMessage,
   relativeMouseSwitchedOff,
@@ -76,11 +78,37 @@ describe('FR-109: relative mouse', () => {
     expect(relativeButtonMessage('right', false)).toEqual({ t: 'mouse_release', btn: 'right' })
   })
 
-  it('P3: a click switches only when the host hid its cursor and every gate agrees', () => {
+  it('#5219: a hide on the heels of our own motion or typing is no app holding the pointer', () => {
+    const r = createHiddenCursorReader()
+    expect(r.captured(0)).toBe(false)
+    // By itself: nothing of ours in the last half second.
+    r.acted(1_000)
+    r.hid(1_000 + OWN_DOING_MS)
+    expect(r.captured(1_000 + OWN_DOING_MS)).toBe(true)
+    r.shown()
+    expect(r.captured(9_000)).toBe(false)
+    // Ours: it stays that, however long the pointer rests there.
+    r.acted(10_000)
+    r.hid(10_020)
+    expect(r.captured(60_000)).toBe(false)
+    // A move after it that has had its time and brought nothing back.
+    r.moved(60_000)
+    r.moved(60_400)
+    expect(r.captured(60_000 + OWN_DOING_MS - 1)).toBe(false)
+    expect(r.captured(60_000 + OWN_DOING_MS)).toBe(true)
+    // The next hide is judged afresh, and a move before it says nothing of it.
+    r.shown()
+    r.moved(61_000)
+    r.acted(61_000)
+    r.hid(61_020)
+    expect(r.captured(70_000)).toBe(false)
+  })
+
+  it('P3: a click switches only when an app holds the pointer and every gate agrees', () => {
     const ok = {
       allowed: true,
       autoOff: false,
-      cursorHidden: true,
+      pointerCaptured: true,
       cursorTracked: true,
       hostLocked: false,
       suppressed: false,
@@ -91,7 +119,7 @@ describe('FR-109: relative mouse', () => {
     // Each gate alone keeps the click a click.
     expect(shouldAutoEnterRelative({ ...ok, allowed: false })).toBe(false)
     expect(shouldAutoEnterRelative({ ...ok, autoOff: true })).toBe(false)
-    expect(shouldAutoEnterRelative({ ...ok, cursorHidden: false })).toBe(false)
+    expect(shouldAutoEnterRelative({ ...ok, pointerCaptured: false })).toBe(false)
     // A host whose tracker never saw a pointer (Linux without DRM capture,
     // macOS) sends one `cursor:hide` at the start and nothing after it: that
     // hide is not an app capturing the pointer, and its first click must stay

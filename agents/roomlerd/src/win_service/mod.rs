@@ -30,6 +30,8 @@
 
 #![cfg(target_os = "windows")]
 
+/// #5133 — a delete of ours that waits for the boot, and whose replacement is gone.
+mod boot_ops;
 #[cfg(feature = "wgc-capture")]
 pub mod capture_smoke;
 /// #1686 — find a running companion by the path it was started from, never
@@ -164,6 +166,20 @@ pub fn registration(name: &str) -> Registration {
     }
 }
 
+/// #5098 — whether the registered service `name` is marked for deletion: the SCM
+/// still opens such an entry, and only a change is refused
+/// ([`lifecycle::Scm::is_marked`]). `None` when this context may not ask, or
+/// there is no such service.
+pub fn marked_for_delete(name: &str) -> Option<bool> {
+    use lifecycle::Scm as _;
+    let scm = lifecycle::LiveScm::connect(ServiceManagerAccess::CONNECT).ok()?;
+    match scm.open(name, lifecycle::Purpose::Probe) {
+        Ok(service) => scm.is_marked(&service).ok(),
+        Err(lifecycle::ScmError::MarkedForDelete) => Some(true),
+        Err(_) => None,
+    }
+}
+
 /// Display name shown in services.msc, Get-Service output, and Server Manager.
 // Distinct from the legacy service's "Roomler AI Remote-Control Agent" display so
 // the two can never collide (ERROR_DUPLICATE_SERVICE_NAME) during the migration
@@ -222,8 +238,8 @@ fn service_info(exe_path: &Path) -> ServiceInfo {
 ///   no window without a registered service, and its `Environment` (the
 ///   SystemContext switch) survives;
 /// - a missing one is created;
-/// - one an earlier delete still holds (1072: a major upgrade's removal of the
-///   old product, whose binary waited only 5 s for the stop) is waited out,
+/// - one an earlier delete still holds (1072: a major upgrade's removal of an
+///   old product from before #5110, which deletes the service) is waited out,
 ///   then created.
 ///
 /// A host that still has the pre-rename LEGACY `RoomlerAgentService` has it
@@ -317,8 +333,8 @@ fn apply_recovery_actions(service: &windows_service::service::Service) -> Result
 /// each is stopped, waited for — STOPPED and its host process gone, within a
 /// bound derived from the host's own shutdown — deleted, and waited for until
 /// the SCM no longer knows it. Used by `service uninstall --as-service` and the
-/// MSI's `UnregisterService` (a full uninstall, and the old product's removal
-/// during a major upgrade). Both tolerate "not installed", so a
+/// MSI's `UnregisterService` (a full uninstall; up to #5110 the old product's
+/// removal during a major upgrade too). Both tolerate "not installed", so a
 /// partially-migrated or partially-installed machine still uninstalls
 /// cleanly, and a failure on one does not skip the other.
 pub fn uninstall() -> Result<()> {
@@ -334,6 +350,45 @@ pub fn uninstall() -> Result<()> {
         }
     }
     first_err.map_or(Ok(()), Err)
+}
+
+/// #5110 — the per-Machine MSI's `StopServiceForUpgrade`: a major upgrade's
+/// removal, and a repair (#5122), stops the service and leaves it registered
+/// ([`lifecycle::stop_and_keep`]), and the new product's [`install`] rewrites
+/// the entry in place. Answers what it found; a service that did not stop in
+/// time is an error, which the MSI ignores and the installer log keeps.
+///
+/// #5122 — then it waits, within a bound, for whoever else has our files open
+/// (`held_files::wait_for_ours`). Here, because the next thing Windows Installer
+/// does is delete or replace them: our own processes are gone, and a program that
+/// opened a file at any moment before counts. It is the INSTALLED product's step,
+/// as the Restart Manager property is that product's, so the two come together.
+pub fn stop_for_upgrade() -> Result<String> {
+    use lifecycle::Kept;
+    let scm = lifecycle::LiveScm::connect(ServiceManagerAccess::CONNECT)?;
+    let said =
+        match lifecycle::stop_and_keep(&scm, NEW_SERVICE_NAME, lifecycle::Bounds::PRODUCTION)? {
+            Kept::Absent => format!("{NEW_SERVICE_NAME}: not registered, nothing to stop."),
+            Kept::Stopped { stopping } => {
+                tracing::info!(
+                    service = NEW_SERVICE_NAME,
+                    ?stopping,
+                    "stopped for the upgrade"
+                );
+                format!("{NEW_SERVICE_NAME}: stopped for the upgrade, and still registered.")
+            }
+            Kept::StillRunning { stopping } => bail!(
+                "{NEW_SERVICE_NAME} did not stop within {} s ({stopping:?}); it stays registered",
+                lifecycle::STOP_WAIT_BOUND.as_secs()
+            ),
+        };
+    let waited = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(crate::held_files::wait_for_ours(exe.parent()?)));
+    Ok(match waited.and_then(|w| w.words()) {
+        Some(files) => format!("{said} {files}"),
+        None => said,
+    })
 }
 
 fn log_retired(name: &str, retired: &lifecycle::Retired) {

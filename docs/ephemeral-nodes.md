@@ -156,21 +156,23 @@ exec roomlerd run
   ([#4322](https://github.com/gjovanov/roomler-ai/issues/4322)). Run by hand
   (`msiexec`), by `install.ps1`, by the setup wizard or by an RMM push, it writes
   no marker: the updater writes one right before it spawns the installer
-  ([`updater.rs:2031`](../agents/roomlerd/src/updater.rs#L2031)). Every run that
+  ([`updater.rs:2044`](../agents/roomlerd/src/updater.rs#L2044)). Every run that
   is not a full removal restarts the service through the SCM
   (`EnableSystemContext`, `DisableSystemContext` or `KeepSystemContext`,
-  [`wix-perMachine/main.wxs:689-697`](../agents/roomlerd/wix-perMachine/main.wxs#L689-L697)),
+  [`wix-perMachine/main.wxs:951-959`](../agents/roomlerd/wix-perMachine/main.wxs#L951-L959)),
   which stops it when it is running and then starts it
-  ([`win_service/environment.rs:401-408`](../agents/roomlerd/src/win_service/environment.rs#L401-L408)).
+  ([`win_service/environment.rs:424-440`](../agents/roomlerd/src/win_service/environment.rs#L424-L440)).
   A major upgrade stops it earlier, when the old product's removal runs
-  `service uninstall --as-service`
-  ([`wix-perMachine/main.wxs:698-700`](../agents/roomlerd/wix-perMachine/main.wxs#L698-L700),
-  [`win_service/lifecycle.rs:293`](../agents/roomlerd/src/win_service/lifecycle.rs#L293)).
+  `service stop --as-service --for-upgrade`, or `service uninstall --as-service`
+  from a release before #5110, and since #5196 the new package stops it before
+  that, so also where the install then fails or is cancelled with nothing replaced
+  ([`wix-perMachine/main.wxs:960-973`](../agents/roomlerd/wix-perMachine/main.wxs#L960-L973),
+  [`win_service/lifecycle.rs:299`](../agents/roomlerd/src/win_service/lifecycle.rs#L299)).
   The worker takes either stop as an OS-initiated stop
-  ([`app.rs:6160-6167`](../agents/roomlerd/src/app.rs#L6160-L6167)), finds no
+  ([`app.rs:6567-6574`](../agents/roomlerd/src/app.rs#L6567-L6574)), finds no
   update in flight, and an ephemeral device deletes its own row, the one its
   run started as
-  ([`app.rs:6274-6283`](../agents/roomlerd/src/app.rs#L6274-L6283)).
+  ([`app.rs:6578-6587`](../agents/roomlerd/src/app.rs#L6578-L6587)).
 - `roomler status` on an ephemeral device says so
   (`ephemeral   yes — removes itself after inactivity, or on clean stop`).
 
@@ -226,10 +228,10 @@ flowchart LR
   row ([above](#the-ci--container-recipe),
   [#4322](https://github.com/gjovanov/roomler-ai/issues/4322)). The
   auto-updater's own exit is the internal arm, which never unenrolls
-  ([`updater.rs:3503`](../agents/roomlerd/src/updater.rs#L3503)). A stop its
+  ([`updater.rs:3559`](../agents/roomlerd/src/updater.rs#L3559)). A stop its
   installer issues after that takes the OS-initiated arm, and the
   `update-attempt` marker written before the spawn is what keeps the row
-  ([`updater.rs:2031`](../agents/roomlerd/src/updater.rs#L2031)).
+  ([`updater.rs:2044`](../agents/roomlerd/src/updater.rs#L2044)).
 - **`service uninstall` does not stop the daemon, on purpose.** On a major
   upgrade, Windows Installer runs the old product's uninstall, which runs
   `service uninstall` from the outgoing binary (`UnregisterAutostart` in
@@ -254,7 +256,7 @@ A device's `ephemeral` (`crates/agent-core/src/config.rs:45-55`) is what the
 server answered the enrollment that wrote the file, on every enrollment. One
 that folds into a file already there keeps that file's settings and takes the
 rest from the fresh enrollment: the identity fields, and `ephemeral`
-(`preserve_operator_config`, `crates/agent-core/src/enrollment.rs:1206-1219`).
+(`preserve_operator_config`, `crates/agent-core/src/enrollment.rs:1207-1220`).
 That covers the three folds of `apply_enrollment` into the primary: onto a file
 with no enrollment in it (a one-row Mac person's), a `--replace`, and a
 re-enrollment into the same server and org. Before #4331 a fold kept the old
@@ -270,11 +272,11 @@ nature is fixed when the row is made:
 |---|---|---|
 | An ephemeral key | a new row, always: the key path is create-only, and a known machine id is a 409 | ephemeral |
 | A standard token, and the machine id has no live row | a new device: a new row, or a removed permanent row brought back as one (`revive`). A removed ephemeral row left nothing | permanent |
-| A standard token, and the machine id's row is live and permanent | that row, refreshed (`rehydrate`, `crates/services/src/dao/agent.rs:274-314`) | permanent |
+| A standard token, and the machine id's row is live and permanent | that row, refreshed (`rehydrate`, `crates/services/src/dao/agent.rs:286-326`) | permanent |
 | A standard token, and the machine id's row is live and **ephemeral** | none: **409**, decided before the single-use token is spent, as the plan cap is (#4352: `refuse_live_ephemeral`, `crates/modules/fleet/src/agent.rs:642-656`, at `:408-410`, and again in every later round of `enroll_row`, `:568`) | nothing; the file is not written |
 
 A re-enrollment keeps the config's machine id
-(`agents/roomlerd/src/app.rs:2979-2986`), so the live row is the one it finds.
+(`agents/roomlerd/src/app.rs:3309-3317`), so the live row is the one it finds.
 An ephemeral device that enrolls again with a standard token while its row
 lives is therefore refused, and the token stays unused. Refreshed, the row
 would stay ephemeral, and the device, which records the row's kind, would
@@ -287,18 +289,18 @@ which stayed ephemeral; before #4331 the server also answered permanent for it,
 the token's kind rather than the row's.
 
 `--ephemeral` beside an existing config is still refused
-(`agents/roomlerd/src/app.rs:2970-2978`): the flag mints a random machine id,
+(`agents/roomlerd/src/app.rs:3300-3308`): the flag mints a random machine id,
 and a fold would put it on a real device's row.
 
 ### A second organization is never ephemeral (#4352)
 
 A secondary org (`[[orgs]]`) has no `ephemeral` (`OrgEntry`,
-`crates/agent-core/src/config.rs:2046-2104`), and a stop removes only the row
+`crates/agent-core/src/config.rs:2056-2114`), and a stop removes only the row
 its run started as ([below](#a-stop-removes-only-the-row-its-run-started-as-4352)),
 so nothing would ever remove an ephemeral secondary's row. An enrollment whose
 answer is ephemeral, and which would add an `[[orgs]]` entry or refresh one, is
-refused (`refuse_ephemeral_org`, `crates/agent-core/src/enrollment.rs:953-974`,
-decided in `apply_enrollment` at `:1096-1102`):
+refused (`refuse_ephemeral_org`, `crates/agent-core/src/enrollment.rs:954-975`,
+decided in `apply_enrollment` at `:1097-1103`):
 
 | The answer | The config file | The row |
 |---|---|---|
@@ -326,11 +328,11 @@ that swap would put an ephemeral row beside another org.
 
 The daemon keeps the row it started as: its primary's server, org, `agent_id`
 and `ephemeral` (`updater::RunRow`, taken at
-`agents/roomlerd/src/app.rs:4906`). On an OS stop the gate
-(`updater::should_self_unenroll`, `agents/roomlerd/src/updater.rs:477-483`,
+`agents/roomlerd/src/app.rs:5249`). On an OS stop the gate
+(`updater::should_self_unenroll`, `agents/roomlerd/src/updater.rs:481-487`,
 unchanged) reads the run's own `ephemeral`, and the removal targets the run's
-own row (`updater::stop_removal`, `:6203-6232`, at
-`agents/roomlerd/src/app.rs:6274-6302`):
+own row (`updater::stop_removal`, `:6270-6299`, at
+`agents/roomlerd/src/app.rs:6578-6606`):
 
 | The file at the stop | The stop removes |
 |---|---|

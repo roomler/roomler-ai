@@ -828,7 +828,7 @@ fn growth_default_bing_api_url() -> String {
 }
 
 fn growth_default_github_repo() -> String {
-    "gjovanov/roomler-ai".to_string()
+    "roomler/roomler-ai".to_string()
 }
 
 fn growth_default_github_api_url() -> String {
@@ -1143,12 +1143,12 @@ pub struct RcSettings {
     /// FR-157 P2 — read a Mac's screen-worker word (`capabilities.gui_worker`):
     /// the `gui_workers` counts in the org and platform overviews, the device
     /// list's `?gui_worker=` filter, and the word in the device list's rows.
-    /// Default **false**: the overviews carry no `gui_workers`, the rows leave
-    /// the word out and the filter is refused with this switch's name, so
-    /// nothing a response says changes. The word is stored with the caps
-    /// either way. P4 turns it on once its field cells read green.
+    /// Default **true** since P4's field cells read green on 0.4.262. `false`
+    /// is the kill switch: the overviews carry no `gui_workers`, the rows
+    /// leave the word out and the filter is refused with this switch's name.
+    /// The word is stored with the caps either way.
     /// Env: `ROOMLER__RC__GUI_WORKER_READ`.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub gui_worker_read: bool,
     /// FR-159 P1 — a tunnel-client enrollment that carries the client's own
     /// `instance_id` is keyed by it: the row that holds it is revived, else an
@@ -1240,6 +1240,33 @@ pub struct RcSettings {
     /// `features.update_wait`). Env: `ROOMLER__RC__UPDATE_WAIT`.
     #[serde(default = "default_true")]
     pub update_wait: bool,
+    /// FR-168 P1 — every update push, from the web routes and from the root
+    /// CLI's leg, writes one `update_audit` row per target, refusals
+    /// included; the CLI leg writes it before the send. Default **true**.
+    /// `false` writes no row: the push goes on with its tracing line, as
+    /// before FR-168. Env: `ROOMLER__RC__UPDATE_AUDIT`.
+    #[serde(default = "default_true")]
+    pub update_audit: bool,
+    /// FR-168 P2 — the root CLI's update leg (`roomler update push`, the
+    /// device's `rc:update.request`): a flagged origin's daemon pushes an
+    /// update, as the origin's owner, to named devices that will wait for
+    /// their live work. Default **false**. Off answers every request
+    /// `disabled` and writes no row: a kill without a roll of the fleet.
+    /// Env: `ROOMLER__RC__UPDATE_REQUEST`.
+    #[serde(default)]
+    pub update_request: bool,
+    /// FR-168 — a test's deadline for the CLI leg's push, in seconds, so an
+    /// integration cell can run the leg's wait in seconds. `None` everywhere
+    /// else: the leg's deadline is the periodic budget, 7 × 3600 s, always
+    /// (D2), and `serde(skip)` keeps this out of the environment and every
+    /// config file, as for `derp_ping_every`.
+    #[serde(skip)]
+    pub update_request_deadline_secs: Option<u32>,
+    /// FR-168 — a test's window for the CLI leg's rate, one request per
+    /// origin per window. `None` everywhere else: 60 s. `serde(skip)`, as
+    /// above.
+    #[serde(skip)]
+    pub update_request_window: Option<std::time::Duration>,
     /// #4600 — a test's period for the server's keepalive Ping on a DERP
     /// socket (`/derp`), which then ends after three periods with no frame
     /// from the node. `None` everywhere else: a deployment runs the network
@@ -1331,7 +1358,7 @@ impl Default for RcSettings {
             session_slots: false,
             session_resume_secs: 0,
             tunnel_resume_secs: 0,
-            gui_worker_read: false,
+            gui_worker_read: true,
             tunnel_instance_id: true,
             control_ws_handover: default_control_ws_handover(),
             tunnel_send_deadline: None,
@@ -1342,6 +1369,10 @@ impl Default for RcSettings {
             token_exp_stamp_pause: None,
             row_liveness_check: true,
             update_wait: true,
+            update_audit: true,
+            update_request: false,
+            update_request_deadline_secs: None,
+            update_request_window: None,
             derp_ping_every: None,
             access_ends: true,
             access_recheck_secs: default_access_recheck_secs(),
@@ -2035,11 +2066,13 @@ impl Settings {
             .set_default("rc.session_slots", false)?
             .set_default("rc.session_resume_secs", 0)?
             .set_default("rc.tunnel_resume_secs", 0)?
-            .set_default("rc.gui_worker_read", false)?
+            .set_default("rc.gui_worker_read", true)?
             .set_default("rc.tunnel_instance_id", true)?
             .set_default("rc.control_ws_handover", "shadow")?
             .set_default("rc.row_liveness_check", true)?
             .set_default("rc.update_wait", true)?
+            .set_default("rc.update_audit", true)?
+            .set_default("rc.update_request", false)?
             .set_default("rc.access_ends", true)?
             .set_default("rc.access_recheck_secs", 60)?
             .set_default("rc.device_access_ends", true)?
@@ -2398,8 +2431,8 @@ mod growth_settings_tests {
         // P7 — the GitHub puller reads the hosted repo by default and needs
         // no token for its counters; traffic needs one. A repo that is not
         // `owner/name` switches the puller off rather than build a path.
-        assert_eq!(d.github_repo(), Some("gjovanov/roomler-ai"));
-        assert_eq!(absent.github_repo(), Some("gjovanov/roomler-ai"));
+        assert_eq!(d.github_repo(), Some("roomler/roomler-ai"));
+        assert_eq!(absent.github_repo(), Some("roomler/roomler-ai"));
         assert_eq!(d.github_api_url, "https://api.github.com");
         assert!(!d.github_traffic_configured());
         for bad in [
@@ -2583,6 +2616,27 @@ mod update_wait_tests {
             include_str!("settings.rs").contains(".set_default(\"rc.update_wait\", true)"),
             "the loader names the default too"
         );
+    }
+
+    /// FR-168: the CLI's update leg is off until a deployment turns it on,
+    /// its audit is on, and the loader names both defaults. The test seams
+    /// are unset by default and never read from the environment.
+    #[test]
+    fn the_cli_update_leg_is_off_and_its_audit_on_by_default() {
+        let rc = RcSettings::default();
+        assert!(
+            !rc.update_request,
+            "ROOMLER__RC__UPDATE_REQUEST is off by default"
+        );
+        assert!(
+            rc.update_audit,
+            "ROOMLER__RC__UPDATE_AUDIT is on by default"
+        );
+        assert_eq!(rc.update_request_deadline_secs, None);
+        assert_eq!(rc.update_request_window, None);
+        let src = include_str!("settings.rs");
+        assert!(src.contains(".set_default(\"rc.update_request\", false)"));
+        assert!(src.contains(".set_default(\"rc.update_audit\", true)"));
     }
 }
 
@@ -2847,5 +2901,70 @@ mod access_ends_tests {
         .expect("the defaults and the file load");
         assert!(!s.rc.device_access_ends);
         assert!(s.rc.access_ends);
+    }
+}
+
+#[cfg(test)]
+mod gui_worker_read_tests {
+    use super::{RcSettings, Settings};
+    use config::{Config, File, FileFormat, Map};
+
+    /// FR-157: the server reads a Mac's screen-worker word wherever a default
+    /// is written: the struct's own, and the loader's with no source.
+    #[test]
+    fn the_read_is_on_in_the_structs_default_and_in_the_loaders() {
+        let loaded = Settings::load_from(Config::builder()).expect("the defaults alone load");
+        assert_eq!(
+            (
+                RcSettings::default().gui_worker_read,
+                loaded.rc.gui_worker_read
+            ),
+            (true, true)
+        );
+    }
+
+    /// An `[rc]` section that names only the keys with no serde default, and
+    /// so omits the switch: the field's own default.
+    #[test]
+    fn a_section_that_omits_the_read_turns_it_on() {
+        let rc: RcSettings = serde_json::from_value(serde_json::json!({
+            "ws_rx_deadline_secs": 90,
+            "ws_liveness_tick_secs": 30,
+            "presence_batch_ms": 2000,
+            "presence_sweep_secs": 30,
+            "rehome_direction_guard_ms": 5000,
+            "nudge_cooldown_secs": 60,
+            "nudge_max_attempts": 3,
+            "nudge_attempts_reset_secs": 600,
+            "nudge_requester_throttle_ms": 5000,
+            "tunnel_grace_secs": 0,
+            "ephemeral_reaper_enabled": false,
+            "ephemeral_reap_interval_secs": 60,
+            "ephemeral_default_ttl_secs": 900
+        }))
+        .expect("the section loads");
+        assert!(rc.gui_worker_read);
+    }
+
+    /// The control, and the kill switch: `ROOMLER__RC__GUI_WORKER_READ=false`
+    /// turns the read off, and so does a file.
+    #[test]
+    fn a_deployment_turns_the_read_off() {
+        let vars = Map::from([(
+            "ROOMLER__RC__GUI_WORKER_READ".to_string(),
+            "false".to_string(),
+        )]);
+        let s = Settings::load_from(
+            Config::builder().add_source(Settings::environment().source(Some(vars))),
+        )
+        .expect("the defaults and the variable load");
+        assert!(!s.rc.gui_worker_read);
+
+        let file = "[rc]\ngui_worker_read = false\n";
+        let s = Settings::load_from(
+            Config::builder().add_source(File::from_str(file, FileFormat::Toml)),
+        )
+        .expect("the defaults and the file load");
+        assert!(!s.rc.gui_worker_read);
     }
 }

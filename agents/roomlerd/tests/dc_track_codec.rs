@@ -105,6 +105,8 @@ async fn agent(track_codec: String) -> Result<(AgentPeer, mpsc::Receiver<ClientM
         mpsc::channel(1).0,
         // FR-135 §7.1 — neither key set: every built-in default.
         roomlerd::media_paths::MediaPaths::default(),
+        // FR-167 D33 (R10b) — `cell_table` off: no binding.
+        None,
         // #4611 — the session peer gathers on loopback, as the test's own does.
         Gather::LoopbackOnly,
     )

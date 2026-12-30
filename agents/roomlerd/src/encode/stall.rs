@@ -108,7 +108,7 @@ use std::time::{Duration, Instant};
 
 /// How many phases a pass is broken into: the length of
 /// [`PassTiming::named`].
-pub const PHASES: usize = 17;
+pub const PHASES: usize = 18;
 
 /// One pump iteration's phase breakdown, in microseconds.
 ///
@@ -171,6 +171,16 @@ pub struct PassTiming {
     /// tiny, encode normal, the rest in `other`. The fix waits for the number,
     /// per this FR's first rule.
     pub dc_lock_us: u64,
+    /// FR-135 R7 (`dc_sink`) — the encode stage's park before capture while
+    /// the data-channel sink has a frame queued (`media_sink::DcSink::ready`):
+    /// the wait [`Self::dc_lock_us`] names on the old path, moved before
+    /// capture. 0 on the old path, as `dc_lock_us` is 0 on this one.
+    ///
+    /// ⚠️ **Counted as WORK, like the mutex wait it replaces (FR-167 D26).** A
+    /// send that blocks parks the pass, the pass overruns, and FR-79's
+    /// `AgentStalled` rejects the window on both arms of the switch. Moving
+    /// this into an idle phase would bring back 2026-09-08 12:15's cut.
+    pub sink_us: u64,
     /// Encoder commands other than the encode, an apply and the open: keyframe
     /// requests and the dims replacement's spec. Since FR-70 M1 each is a round
     /// trip to the encoder's own thread, served in order.
@@ -221,6 +231,7 @@ pub struct PhaseAccum {
     pub swap_us: u64,
     pub gate_us: u64,
     pub dc_lock_us: u64,
+    pub sink_us: u64,
     pub enc_cmd_us: u64,
     pub close_us: u64,
     pub recapture_us: u64,
@@ -250,6 +261,7 @@ impl PhaseAccum {
             swap_us: self.swap_us.saturating_sub(mark.swap_us),
             gate_us: self.gate_us.saturating_sub(mark.gate_us),
             dc_lock_us: self.dc_lock_us.saturating_sub(mark.dc_lock_us),
+            sink_us: self.sink_us.saturating_sub(mark.sink_us),
             enc_cmd_us: self.enc_cmd_us.saturating_sub(mark.enc_cmd_us),
             close_us: self.close_us.saturating_sub(mark.close_us),
             recapture_us: self.recapture_us.saturating_sub(mark.recapture_us),
@@ -273,6 +285,7 @@ impl PhaseAccum {
             swap_us: self.swap_us.saturating_add(other.swap_us),
             gate_us: self.gate_us.saturating_add(other.gate_us),
             dc_lock_us: self.dc_lock_us.saturating_add(other.dc_lock_us),
+            sink_us: self.sink_us.saturating_add(other.sink_us),
             enc_cmd_us: self.enc_cmd_us.saturating_add(other.enc_cmd_us),
             close_us: self.close_us.saturating_add(other.close_us),
             recapture_us: self.recapture_us.saturating_add(other.recapture_us),
@@ -297,6 +310,7 @@ impl PhaseAccum {
             swap_us: self.swap_us,
             gate_us: self.gate_us,
             dc_lock_us: self.dc_lock_us,
+            sink_us: self.sink_us,
             enc_cmd_us: self.enc_cmd_us,
             close_us: self.close_us,
             recapture_us: self.recapture_us,
@@ -347,6 +361,7 @@ impl PassTiming {
             ("swap", self.swap_us),
             ("gate", self.gate_us),
             ("dc_lock", self.dc_lock_us),
+            ("sink", self.sink_us),
             ("enc_cmd", self.enc_cmd_us),
             ("close", self.close_us),
             ("recapture", self.recapture_us),
@@ -1382,6 +1397,31 @@ mod tests {
         assert!(pass.other_us() < 1_000);
     }
 
+    /// FR-135 R7 (FR-167 D26) — the sink's park is work: a send that blocks
+    /// stalls the pass that parks for it, as it stalled the pass that waited
+    /// at the mutex, and the stall is blamed on the park.
+    #[test]
+    fn a_sink_park_is_work_and_stalls_its_pass_as_the_mutex_wait_did() {
+        let old = PassTiming {
+            iter_us: 412_000,
+            capture_us: 1_000,
+            encode_us: 9_000,
+            dc_lock_us: 400_000,
+            ..Default::default()
+        };
+        let new = PassTiming {
+            iter_us: 412_000,
+            capture_us: 1_000,
+            encode_us: 9_000,
+            sink_us: 400_000,
+            ..Default::default()
+        };
+        assert_eq!(old.work_us(), new.work_us());
+        assert!(old.is_stall(100_000) && new.is_stall(100_000));
+        assert_eq!(new.dominant_phase(), Some(("sink", 400_000)));
+        assert!(new.other_us() < 3_000);
+    }
+
     /// Every field of a full literal, each with its own value — a test that
     /// stops compiling when a phase is added and not listed here, which is what
     /// makes the next three tests cover every phase.
@@ -1399,6 +1439,7 @@ mod tests {
             swap_us: 512,
             gate_us: 1_024,
             dc_lock_us: 2_048,
+            sink_us: 131_072,
             enc_cmd_us: 4_096,
             close_us: 8_192,
             recapture_us: 16_384,

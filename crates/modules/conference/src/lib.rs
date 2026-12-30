@@ -26,12 +26,12 @@
 //!   call session must be dropped when its socket closes, not only on an
 //!   explicit `media:leave`. The host tells every namespace handler about the
 //!   close; this one acts.
-//! - [`Module::jobs`] — the stale-call reset that ran inline in `main.rs`
-//!   under the startup lease is now a leader-gated startup job the host runs
-//!   under the same lease.
-//! - [`Module::shutdown`] — the graceful release of this pod's media claims
-//!   (a zero-length ownerless window on a deploy) moved out of the host's
-//!   `shutdown_cleanup`.
+//! - [`Module::jobs`] — what a pod that is gone left of its calls, ended at
+//!   every pod's start and each minute. The reset of every call that ran
+//!   inline in `main.rs` went with #5328.
+//! - [`Module::shutdown`] — the hand-over of this pod's rooms (their claims
+//!   released, their people on the other pods told, #5325) moved out of the
+//!   host's `shutdown_cleanup`.
 //!
 //! And [`Module::hooks`]: when someone's membership of an org or a room ends,
 //! core tells this module, which ends the call seats that membership admitted
@@ -41,6 +41,13 @@
 //! heartbeat and the 10 s reconcile that ends a deleted room's call (each a
 //! loop of its own) are wired in [`Module::init`] — they need only this state,
 //! so the "registered on the built AppState" step the host used to run is gone.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unchecked_time_subtraction,
+        reason = "tests take times apart and back-date on purpose (#4640)"
+    )
+)]
 
 use std::sync::Arc;
 
@@ -104,6 +111,9 @@ pub struct ConferenceState {
     /// How many reconcile reads of the rooms failed in a row
     /// (`media_cluster::end_calls_of_rooms_gone`); reset by one that succeeds.
     pub(crate) media_reconcile_failed_reads: Arc<std::sync::atomic::AtomicU32>,
+    /// #5325 — this pod is stopping and gives its rooms away
+    /// (`media_cluster::hand_over_rooms`).
+    pub handover: Arc<media_cluster::Handover>,
 }
 
 impl std::ops::Deref for ConferenceState {
@@ -193,6 +203,7 @@ impl Module for ConferenceState {
             )),
             media_room_misses: Arc::default(),
             media_reconcile_failed_reads: Arc::default(),
+            handover: Arc::default(),
             core,
         };
         // C-4 — the owner-side bus handlers + the 10 s claim heartbeat, and
@@ -287,23 +298,29 @@ impl Module for ConferenceState {
         revoke::hooks(self)
     }
 
-    /// The stale-call reset: no call can be active at server startup, so
-    /// every `in_progress` room is ended and its orphaned sessions closed.
-    /// Leader-gated — the host runs it under its startup lease, exactly where
-    /// it ran inline before P4.
+    /// #5056, #5328 — the call sessions of a pod that is gone, and the calls
+    /// that nobody carries, on every pod: at its boot, before it listens, and
+    /// then each minute. No lease: each write is a compare on what it read,
+    /// and a call that goes on, on whichever pod, is left alone.
     fn jobs(&self) -> Vec<Job> {
-        let state = self.clone();
-        vec![Job::at_startup("stale-call-reset", true, move || {
-            let state = state.clone();
-            async move { maintenance::stale_call_reset(&state).await }
-        })]
+        let (boot, tick) = (self.clone(), self.clone());
+        let gone = |state: Self| async move { maintenance::sweep_calls(&state).await };
+        vec![
+            Job::at_startup("gone-pod-call-sessions", false, move || gone(boot.clone())),
+            Job::every(
+                "gone-pod-call-sessions-sweep",
+                maintenance::SWEEP_EVERY,
+                false,
+                move || gone(tick.clone()),
+            ),
+        ]
     }
 
-    /// C-4 — release this pod's media claims so a graceful deploy hands each
-    /// room off with a zero-length ownerless window instead of the 30 s TTL.
+    /// #5325 — give this pod's rooms away: each claim released, so no room
+    /// waits out the 30 s TTL (C-4), then the people on the other pods told.
     fn shutdown(&self) -> impl std::future::Future<Output = ()> + Send {
         let state = self.clone();
-        async move { media_cluster::release_all_claims(&state).await }
+        async move { media_cluster::hand_over_rooms(&state).await }
     }
 }
 

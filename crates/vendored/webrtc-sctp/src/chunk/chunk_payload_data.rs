@@ -1,10 +1,11 @@
 use std::fmt;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use portable_atomic::AtomicBool;
+use tokio::time::Instant;
 
 use super::chunk_header::*;
 use super::chunk_type::*;
@@ -110,7 +111,10 @@ pub struct ChunkPayloadData {
     pub(crate) miss_indicator: u32,
 
     /// Partial-reliability parameters used only by sender
-    pub(crate) since: SystemTime,
+    ///
+    /// roomler (#5211): on tokio's clock, which a step of the wall clock does
+    /// not move, and which the association's timers and its pacer run on.
+    pub(crate) since: Instant,
     /// number of transmission made for this chunk
     pub(crate) nsent: u32,
 
@@ -150,7 +154,7 @@ impl Default for ChunkPayloadData {
             user_data: Bytes::new(),
             acked: false,
             miss_indicator: 0,
-            since: SystemTime::now(),
+            since: Instant::now(),
             nsent: 0,
             abandoned: Arc::new(AtomicBool::new(false)),
             all_inflight: Arc::new(AtomicBool::new(false)),
@@ -158,6 +162,15 @@ impl Default for ChunkPayloadData {
             pending_order: 0,  // roomler (FR-148 P4b-1)
             inflight_ahead: 0, // roomler (FR-148 P3-3)
         }
+    }
+}
+
+impl ChunkPayloadData {
+    /// roomler (#5211): the time since its first transmission (`since`), and
+    /// `None` for a stamp that lies after now: that chunk gives no measurement,
+    /// and its acknowledgement goes on without one.
+    pub(crate) fn age(&self) -> Option<Duration> {
+        Instant::now().checked_duration_since(self.since)
     }
 }
 
@@ -231,7 +244,7 @@ impl Chunk for ChunkPayloadData {
             user_data,
             acked: false,
             miss_indicator: 0,
-            since: SystemTime::now(),
+            since: Instant::now(),
             nsent: 0,
             abandoned: Arc::new(AtomicBool::new(false)),
             all_inflight: Arc::new(AtomicBool::new(false)),

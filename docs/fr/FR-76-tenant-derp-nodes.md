@@ -1,6 +1,15 @@
 # FR-76 — Tenant-owned DERP nodes: a floor the UDP-blocked population can reach *near them*
 
-**Issue:** [#1454](https://github.com/gjovanov/roomler-ai/issues/1454) · **Status:** P3 built ([#3158](https://github.com/gjovanov/roomler-ai/pull/3158), merged 2026-10-30 as `b818020a3`); P1, P2, P4 and P5 not started · **Opened:** 2026-09-06
+**CLOSED 2026-12-23, not planned** (#1454), by the operator's ruling of 2026-12-23. P3 alone was built (#3158): a
+relay told its networks (`DERP_NETWORKS`) refuses any other network's ticket. It stays, opt-in. P1, P2, P4 and P5 are
+not built, so no tenant can register a relay of its own. The need was two laptops of one organization, which work
+through today's relay at 56 to 97 ms. Reopen it when a customer's hosts behind a UDP-blocking network are far from the
+server.
+
+**Anchors:** master `99b06ced17` (closed 2026-12-23): this spec is the record of the question, and its line anchors read at
+that commit.
+
+**Issue:** [#1454](https://github.com/gjovanov/roomler-ai/issues/1454) · **Status before the close:** P3 built ([#3158](https://github.com/gjovanov/roomler-ai/pull/3158), merged 2026-10-30 as `b818020a3`); P1, P2, P4 and P5 not started · **Opened:** 2026-09-06
 
 ## Goal
 

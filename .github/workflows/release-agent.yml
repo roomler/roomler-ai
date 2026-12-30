@@ -80,20 +80,20 @@ permissions:
 # account's concurrent-job cap. Rehearsals exist only for their final
 # cache save and only the NEWEST one matters, so they share one
 # cancel-in-progress group: a fresh reseed cancels its superseded
-# predecessor instead of queueing behind it. Tag builds and explicit
-# publishes get a unique group and are NEVER cancelled. (A cancelled
+# predecessor instead of queueing behind it. Tag builds, explicit
+# publishes and a branch's test build (no seed) are NEVER cancelled. (A cancelled
 # rehearsal triggers no seed-failure alert — the alert keys on
 # failure, not cancellation — and its lost save is exactly the
 # generation the newer rehearsal supersedes.)
 concurrency:
   group: >-
     ${{ (github.event_name == 'schedule' ||
-         (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release != 'true'))
+         (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release != 'true' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))))
         && 'agent-seed-rehearsal'
-        || format('agent-run-{0}', github.run_id) }}
+        || format(github.ref_type == 'tag' && 'agent-run-{0}' || 'agent-test-build-{0}', github.run_id) }}
   cancel-in-progress: >-
     ${{ github.event_name == 'schedule' ||
-        (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release != 'true') }}
+        (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release != 'true' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))) }}
 
 # P3e Phase 2: single-codegen-unit release artifacts. Set as WORKFLOW env
 # (cargo reads CARGO_PROFILE_RELEASE_* like a Cargo.toml [profile.release]
@@ -750,10 +750,10 @@ jobs:
       - name: Save cargo seed (new lockfile generation)
         # always(): preserves cache-on-failure semantics -- a rehearsal
         # that builds and then dies later must still seed (the 07-28
-        # incident). Non-tag only: tag-ref saves are unrestorable dead
+        # incident). master and bump-* only: a tag-ref save is unrestorable dead
         # weight. A same-lockfile twin save loses the reservation and
         # warns -- harmless.
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         # GH_TOKEN powers the action's generation-retirement step (keeps
@@ -941,7 +941,7 @@ jobs:
 
       - name: Save cargo seed (new lockfile generation)
         # always() and non-tag only, for the reasons on build-linux's save.
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         env:
@@ -1062,7 +1062,7 @@ jobs:
           retention-days: 30
 
       - name: Save cargo seed (new lockfile generation)
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         env:
@@ -1297,10 +1297,10 @@ jobs:
       - name: Save cargo seed (new lockfile generation)
         # always(): preserves cache-on-failure semantics -- a rehearsal
         # that builds and then dies later must still seed (the 07-28
-        # incident). Non-tag only: tag-ref saves are unrestorable dead
+        # incident). master and bump-* only: a tag-ref save is unrestorable dead
         # weight. A same-lockfile twin save loses the reservation and
         # warns -- harmless.
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         # GH_TOKEN powers the action's generation-retirement step (keeps
@@ -1740,16 +1740,17 @@ jobs:
           }
           $kb = [math]::Round((Get-Item target\release\roomler-shim.exe).Length/1KB, 0)
           Write-Host "Staged roomler-shim.exe ($kb KB, installs as roomler.exe) for the TunnelExe component"
-          # #3292: the windowless launcher the per-user Scheduled Task runs. The
-          # per-user wxs references it at harvest time.
+          # #3292: the windowless launcher the per-user Scheduled Task runs, and
+          # (FR-169) what every custom action of BOTH MSIs runs. Both wxs files
+          # reference it at harvest time.
           cargo build -p roomlerdw --release; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path target\release\roomlerdw.exe)) {
             Write-Host "::error::roomlerdw.exe not produced — the LauncherExe wxs component would fail the MSI harvest (LGHT0103)"
             exit 1
           }
 
-      # #3375: the per-Machine MSI's custom-action DLL (agents/roomler-msi-ca),
-      # which carries the Roomler service's Environment across a major upgrade.
+      # #3375: the MSIs' custom-action DLL (agents/roomler-msi-ca; the per-User one has
+      # it since #5494), which carries the service's Environment across a major upgrade.
       # msiexec takes it out of the MSI's Binary table and loads it alone, in a
       # temp folder, on every Windows device an update reaches, many with no
       # VC++ redistributable. So the CRT is linked in, or the carry fails there:
@@ -1858,7 +1859,8 @@ jobs:
       #
       # Both wxs files reference target\release\{roomlerd,roomler-shim}.exe by
       # literal path and BOTH cargo-wix runs are --no-build, so signing once
-      # here covers the perUser AND perMachine MSIs. roomlerdw.exe is perUser's.
+      # here covers the perUser AND perMachine MSIs. roomlerdw.exe ships in both
+      # (FR-169: every per-Machine custom action runs it).
       #
       # Placement is load-bearing on both sides:
       #   * AFTER encoder-smoke, so a broken FFmpeg link fails the job before
@@ -2103,8 +2105,7 @@ jobs:
             $appLocal = @()
             foreach ($exe in @('roomlerd.exe', 'roomler.exe', 'roomlerdw.exe')) {
               $path = Join-Path $Dir $exe
-              # #3292: the launcher is per-User's alone, and the loop below requires it there.
-              if ($exe -eq 'roomlerdw.exe' -and -not (Test-Path $path)) { continue }
+              # #3292, FR-169: both MSIs ship the launcher, and every custom action runs it.
               if (-not (Test-Path $path)) { $found += "$exe missing from the MSI payload"; continue }
               $imports = & $dumpbin /dependents $path |
                 Select-String -Pattern '^\s{4}(\S+\.dll)$' |
@@ -2151,8 +2152,8 @@ jobs:
             if (-not $hit) { throw "roomlerd.exe not found in the extracted $($f.Name) payload" }
             $installDir = $hit.DirectoryName
             Write-Host "  payload dir: $($installDir.Substring($out.Length))"
-            if ($f.Name -eq 'per-User' -and -not (Test-Path (Join-Path $installDir 'roomlerdw.exe'))) {
-              throw "roomlerdw.exe not found in the per-User payload: the Scheduled Task would open a terminal (#3292)"
+            if (-not (Test-Path (Join-Path $installDir 'roomlerdw.exe'))) {
+              throw "roomlerdw.exe not found in the $($f.Name) payload: its custom actions would open terminal windows (#3292, FR-169)"
             }
 
             $r = Audit-Dir -Dir $installDir
@@ -2251,6 +2252,14 @@ jobs:
           }
           Write-Host "OK: the same audit refuses roomlerd.exe: $($neg[0])"
 
+          # #5494: the per-User MSI has the same DLL, byte for byte, so all of this
+          # holds for it too.
+          $user = Join-Path $out 'per-user'
+          dark.exe -nologo -x $user (Resolve-Path '${{ steps.locate.outputs.artifact }}').Path (Join-Path $user 'per-user.wxs') | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "dark.exe failed on the per-User MSI: $LASTEXITCODE" }
+          if ((Get-FileHash (Join-Path $user 'Binary\RoomlerMsiCa')).Hash -ne (Get-FileHash $dll).Hash) { throw "the per-User MSI's custom-action DLL is not the per-Machine MSI's" }
+          Write-Host "OK: the per-User MSI has the same DLL"
+
           $sig = Get-AuthenticodeSignature $dll
           $cn  = if ($sig.SignerCertificate.Subject -match 'CN=([^,]+)') { $Matches[1].Trim() } else { '<none>' }
           Write-Host "signature: $($sig.Status), signer: $cn"
@@ -2324,20 +2333,20 @@ jobs:
           # FR-97, FR-99, FR-118/119), not a stray payload. So the baseline is
           # the measured 22.00 and the ceiling 26: the same ~4 MB of headroom,
           # the warning back at +2 (24).
-          # FR-137 D10 re-baseline (2026-11-05). P2 (#3475) took FR-90's Hive
-          # out of the agent. 0.4.201, the first release built without it
-          # (run 42042701635), measured the per-User MSI at 19.15 MB and the
-          # per-Machine at 19.28: -2.94 each against 0.4.200 (22.09, 22.22),
-          # and the Linux amd64 .deb -2.46 (18.80 -> 16.34), so it is the
-          # agent's code, not a Windows payload. Left at 22.00, the baseline
-          # sat 2.72 MB above the real size: the next ~4.7 MB of accidental
-          # growth would have passed with no warning, the high-baseline
-          # failure this guard exists to catch. So the baseline is the larger
-          # flavour's measured 19.28 (the guard compares the max) and the
-          # ceiling moves 26 -> 23: ~3.7 MB of headroom, the warning at +2
-          # (21.28) before the fail.
-          $p4bBaseline = 19.28
-          $ceilingMB = 23
+          # 0.4.201 (2026-11-05, FR-137 D10): 19.28, without FR-90's Hive; the
+          # ceiling 26 -> 23.
+          # 0.4.262 re-baseline (2026-12-27). The warning had fired on every
+          # release since 0.4.245 (21.29), and an unpublished build (run
+          # 52135962355) failed at 23.10. Measured from the published releases:
+          # since 0.4.201 the per-Machine MSI grew +3.65 MB over 61 releases,
+          # +0.25 in one at most, and the Linux amd64 .deb, with no Windows code
+          # in it, +2.07. Neither main.wxs names another file than 0.4.262's, so
+          # it is our own code and no stray payload. The baseline is 0.4.262's
+          # larger flavour, 22.93, and the ceiling 27: ~4 MB of headroom, the
+          # warning back at +2 (24.93). Next time the warning fires, re-baseline
+          # then: this one was left until the ceiling stopped a build.
+          $p4bBaseline = 22.93
+          $ceilingMB = 27
           $deltaMB = $maxMsi - $p4bBaseline
           Write-Host "::notice::per-User MSI = $([math]::Round($msiPerUser, 2)) MB"
           Write-Host "::notice::per-Machine MSI = $([math]::Round($msiPerMachine, 2)) MB"
@@ -2383,10 +2392,10 @@ jobs:
       - name: Save cargo seed (new lockfile generation)
         # always(): preserves cache-on-failure semantics -- a rehearsal
         # that builds and then dies later must still seed (the 07-28
-        # incident). Non-tag only: tag-ref saves are unrestorable dead
+        # incident). master and bump-* only: a tag-ref save is unrestorable dead
         # weight. A same-lockfile twin save loses the reservation and
         # warns -- harmless.
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         # GH_TOKEN powers the action's generation-retirement step (keeps
@@ -2533,10 +2542,10 @@ jobs:
       - name: Save cargo seed (new lockfile generation)
         # always(): preserves cache-on-failure semantics -- a rehearsal
         # that builds and then dies later must still seed (the 07-28
-        # incident). Non-tag only: tag-ref saves are unrestorable dead
+        # incident). master and bump-* only: a tag-ref save is unrestorable dead
         # weight. A same-lockfile twin save loses the reservation and
         # warns -- harmless.
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         # GH_TOKEN powers the action's generation-retirement step (keeps
@@ -2613,10 +2622,10 @@ jobs:
       - name: Save cargo seed (new lockfile generation)
         # always(): preserves cache-on-failure semantics -- a rehearsal
         # that builds and then dies later must still seed (the 07-28
-        # incident). Non-tag only: tag-ref saves are unrestorable dead
+        # incident). master and bump-* only: a tag-ref save is unrestorable dead
         # weight. A same-lockfile twin save loses the reservation and
         # warns -- harmless.
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         env:
@@ -3275,8 +3284,8 @@ jobs:
         run: |
           set -euo pipefail
           # A Tauri app must be a real bundle on macOS — it owns a menu-bar item
-          # and a WKWebView, and both want bundle identity (and LSUIElement, to
-          # stay out of the Dock). Hand-staged rather than built with
+          # and a WKWebView, and both want bundle identity. LSUIElement below
+          # counts at the launch only. Hand-staged rather than built with
           # `cargo tauri build` for the same reason the Windows lane uses plain
           # `cargo build`: no Tauri toolchain on the runner, and the frontend is
           # already embedded via `custom-protocol`.
@@ -3297,7 +3306,7 @@ jobs:
               <key>CFBundlePackageType</key>         <string>APPL</string>
               <key>CFBundleIconFile</key>            <string>icon.png</string>
               <key>LSMinimumSystemVersion</key>      <string>${MACOS_FLOOR}</string>
-              <!-- Menu-bar only: no Dock tile, no app-switcher entry. -->
+              <!-- Read at the launch: no Dock icon until the window library asks for one. docs/desktop-companion.md, 10.11 -->
               <key>LSUIElement</key>                 <true/>
               <key>NSHighResolutionCapable</key>     <true/>
           </dict>
@@ -3378,9 +3387,9 @@ jobs:
           # executed, so nothing would have caught it but a release.
           find stage/roomlerd.app/Contents/Frameworks -type f -name '*.dylib' -print0 \
             | while IFS= read -r -d '' dylib; do
-                codesign --force --sign "Developer ID Application" --options runtime --timestamp "$dylib"
+                bash scripts/signing/codesign-retry.sh --force --sign "Developer ID Application" --options runtime --timestamp "$dylib"
               done
-          codesign --force --sign "Developer ID Application" \
+          bash scripts/signing/codesign-retry.sh --force --sign "Developer ID Application" \
                    --options runtime --timestamp \
                    --entitlements agents/roomlerd/packaging/macos/entitlements.plist \
                    "stage/roomlerd.app/Contents/MacOS/roomlerd"
@@ -3391,7 +3400,7 @@ jobs:
           # while every key was false; FR-97 P2f's candidate found it, a
           # Developer-ID, hardened-runtime roomlerd with no audio-input, which is
           # a microphone the system refuses.
-          codesign --force --sign "Developer ID Application" \
+          bash scripts/signing/codesign-retry.sh --force --sign "Developer ID Application" \
                    --options runtime --timestamp \
                    --entitlements agents/roomlerd/packaging/macos/entitlements.plist \
                    "stage/roomlerd.app"
@@ -3403,7 +3412,7 @@ jobs:
           # The CLI shim ships in the same .pkg, outside the bundle. Sign it
           # HERE: nothing may `cargo build` after this point (a relink strips
           # signatures), and pkgbuild harvests it in the very next step.
-          codesign --force --sign "Developer ID Application" \
+          bash scripts/signing/codesign-retry.sh --force --sign "Developer ID Application" \
                    --options runtime --timestamp \
                    "target/aarch64-apple-darwin/release/roomler-shim"
 
@@ -3422,10 +3431,10 @@ jobs:
           # `status: Invalid` -- because Roomler.app inside it was self-signed.
           find "stage/Roomler.app/Contents" -type f -name '*.dylib' -print0 2>/dev/null \
             | while IFS= read -r -d '' nested; do
-                codesign --force --sign "Developer ID Application" \
+                bash scripts/signing/codesign-retry.sh --force --sign "Developer ID Application" \
                          --options runtime --timestamp "$nested"
               done
-          codesign --force --sign "Developer ID Application" \
+          bash scripts/signing/codesign-retry.sh --force --sign "Developer ID Application" \
                    --options runtime --timestamp \
                    "stage/Roomler.app"
           codesign --verify --strict "stage/Roomler.app"
@@ -3689,10 +3698,10 @@ jobs:
       - name: Save cargo seed (new lockfile generation)
         # always(): preserves cache-on-failure semantics -- a rehearsal
         # that builds and then dies later must still seed (the 07-28
-        # incident). Non-tag only: tag-ref saves are unrestorable dead
+        # incident). master and bump-* only: a tag-ref save is unrestorable dead
         # weight. A same-lockfile twin save loses the reservation and
         # warns -- harmless.
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         # GH_TOKEN powers the action's generation-retirement step (keeps
@@ -3810,12 +3819,29 @@ jobs:
 
       # SLSA build provenance for EVERY asset (all platforms in one step) --
       # ties each artifact to this exact workflow run + commit, verifiable
-      # with `gh attestation verify <file> --repo gjovanov/roomler-ai`
+      # with `gh attestation verify <file> --repo roomler/roomler-ai`
       # independently of GitHub's per-asset digest field.
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v3
         with:
           subject-path: 'release/*'
+
+      # The release body: the PRs merged since the previous agent-v* release
+      # (#4973). `generate_release_notes` listed them from the newest release
+      # tag on the tag's ancestry, and an agent-v* tag sits on its own bump
+      # commit off master, so that stayed tunnel-v0.4.215 and the list grew by
+      # every PR: 121,367 bytes for the list alone at 0.4.247, against GitHub's
+      # 125,000-character limit. The script never fails: a failed call, or a
+      # list over 100,000 characters, gives a one-line compare link and a
+      # ::warning::. The `|| true` and the fallback line cover the script
+      # itself going wrong, so this step never blocks a release.
+      - name: Release notes since the previous agent release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.validate-version.outputs.tag }}
+        run: |
+          bash scripts/release-notes-prev.sh "$TAG" "$GITHUB_SHA" > release-notes.md || true
+          [ -s release-notes.md ] || echo "**Full Changelog**: https://github.com/$GITHUB_REPOSITORY/commits/$TAG" > release-notes.md
 
       - name: Create release
         uses: softprops/action-gh-release@v2
@@ -3829,7 +3855,7 @@ jobs:
           # previous policy) made every release invisible to /releases/latest,
           # which 404'd and broke self-update for every 0.1.36 agent in the field.
           prerelease: false
-          generate_release_notes: true
+          body_path: release-notes.md   # the step above; never generate_release_notes (#4973)
           files: release/*
 
   # ---------------------------------------------------------------------------
@@ -3843,13 +3869,13 @@ jobs:
   #    FIX commit touched only wix/ so nothing re-dispatched, and
   #    rc.266→277 all built cold (~23 min vs ~9). cache-on-failure above
   #    fixes the wasted-compile half; this job fixes the nobody-noticed
-  #    half. Tag-run failures stay out — those are already loud.
+  #    half. Tag runs (already loud) and a branch's test build (no seed) stay out.
   # ---------------------------------------------------------------------------
   seed-failure-alert:
     name: Alert on failed seed rehearsal
     if: >-
       always() &&
-      needs.validate-version.outputs.is_release == 'false' &&
+      needs.validate-version.outputs.is_release == 'false' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-')) &&
       (needs.build-linux.result == 'failure' ||
        needs.build-linux-companion.result == 'failure' ||
        needs.build-linux-companion-arm64.result == 'failure' ||
@@ -3913,7 +3939,7 @@ jobs:
     name: Close the seed alert on a green rehearsal
     if: >-
       always() &&
-      needs.validate-version.outputs.is_release == 'false' &&
+      needs.validate-version.outputs.is_release == 'false' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-')) &&
       needs.build-linux.result == 'success' &&
       needs.build-linux-companion.result == 'success' &&
       needs.build-linux-companion-arm64.result == 'success' &&

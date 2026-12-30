@@ -23,7 +23,10 @@
 //! protocol in isolation. The `roomlerd` library is a direct
 //! dependency of this crate, so the production dispatch code runs
 //! in-process.
-
+#![allow(
+    clippy::unchecked_time_subtraction,
+    reason = "tests take times apart and back-date on purpose (#4640)"
+)]
 #![allow(clippy::needless_pass_by_value)]
 
 use anyhow::{Context, Result, anyhow};
@@ -172,6 +175,18 @@ impl DcSide {
     }
 }
 
+/// An upload's partials go below this computer's machine folder, where an
+/// installed daemon keeps its own: a stand-in for it, named once for this whole
+/// program, before the first test names the folder.
+#[cfg(target_os = "windows")]
+fn stand_in_machine_folder() {
+    static NAMED: std::sync::Once = std::sync::Once::new();
+    NAMED.call_once(|| {
+        let folder = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("file-dc-ProgramData");
+        roomler_node_core::appdirs::test_fixture::program_data_is(folder);
+    });
+}
+
 /// Build two PCs wired through ICE-candidate cross-feeding (no
 /// network), negotiate a `files` DataChannel, attach the production
 /// agent dispatcher to one side, and surface the other side to the
@@ -181,6 +196,8 @@ impl DcSide {
 /// confined to loopback in [`mk_pc_pair`] (#4500). Empty `ice_servers`
 /// alone does not keep gathering on loopback.
 async fn open_files_dc() -> Result<DcSide> {
+    #[cfg(target_os = "windows")]
+    stand_in_machine_folder();
     let (browser_pc, agent_pc) = mk_pc_pair().await?;
     let stages = dc_stage::Stages::watch(&browser_pc, &agent_pc);
 

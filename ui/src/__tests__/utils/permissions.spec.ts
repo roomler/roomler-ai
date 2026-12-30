@@ -12,6 +12,7 @@ import {
   DEFAULT_MEMBER,
   PERMISSION_FLAGS,
   PERMISSION_GROUPS,
+  canAddMediaCanary,
   canGrantDeviceExec,
   canGrantDeviceSsh,
   canManageInvites,
@@ -456,6 +457,34 @@ describe('canGrantDeviceExec / canGrantDeviceSsh', () => {
     // cannot tell whether the DEVICE refused or they did.
     expect(canGrantDeviceExec(null, false)).toBe(false)
     expect(canGrantDeviceSsh(null, false)).toBe(false)
+  })
+})
+
+// FR-167 D23 — an added `rc_media_canary` entry is ADMINISTRATOR's alone:
+// no bit of its own, and no set of the other bits is enough.
+describe('canAddMediaCanary', () => {
+  const EXEC_DEVICE = 1 << 27
+  const SSH_DEVICE = 1 << 29
+  const RECORD_REMOTE_SCREEN = 2 ** 31
+
+  it('a device admin, with every grant bit or every bit but ADMINISTRATOR, is refused', () => {
+    expect(canAddMediaCanary(DEFAULT_ADMIN, false)).toBe(false)
+    const granted = maskUnion(
+      maskUnion(maskUnion(DEFAULT_ADMIN, EXEC_DEVICE), SSH_DEVICE),
+      RECORD_REMOTE_SCREEN,
+    )
+    expect(canAddMediaCanary(granted, false)).toBe(false)
+    expect(canAddMediaCanary(maskClear(ALL_PERMISSIONS, ADMINISTRATOR), false)).toBe(false)
+  })
+
+  it('ADMINISTRATOR and the owner may', () => {
+    expect(canAddMediaCanary(ADMINISTRATOR, false)).toBe(true)
+    expect(canAddMediaCanary(ALL_PERMISSIONS, false)).toBe(true)
+    expect(canAddMediaCanary(null, true)).toBe(true)
+  })
+
+  it('fails CLOSED before the mask loads', () => {
+    expect(canAddMediaCanary(null, false)).toBe(false)
   })
 })
 

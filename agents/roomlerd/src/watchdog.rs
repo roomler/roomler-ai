@@ -258,6 +258,18 @@ pub const RESTART_REQUESTED_EXIT_CODE: i32 = 9;
 /// meaning. The tests below assert each of these.
 pub const APPKIT_ENDED_EXIT_CODE: i32 = 32;
 
+/// #3750 — the code of a supervised macOS worker whose login session has ended
+/// (`macos_supervisor::login`): the person signed out, and the worker can
+/// capture nothing any more.
+///
+/// The FR-43 macOS supervisor is the only one that starts such a worker, so the
+/// only one that sees the code: no crash record, no backoff, and the next
+/// login's worker starts at its next tick (`macos_supervisor::respawn_after`).
+///
+/// Why 33: the next free one after [`APPKIT_ENDED_EXIT_CODE`], for the reasons
+/// that one gives.
+pub const SESSION_ENDED_EXIT_CODE: i32 = 33;
+
 /// How often the watchdog-of-watchdog looks at the async watchdog's
 /// heartbeat.
 pub const THREAD_WATCHDOG_CHECK_EVERY: Duration = Duration::from_secs(30);
@@ -746,6 +758,8 @@ fn force_exit_on_runtime_stall(wd: &Watchdog, stuck_for: Duration) {
     // restart reconciles it. First of all (#3018): the evidence below may
     // take its whole budget. #3440 — bounded: the supervisor's restart is
     // what this exit is for, and a slow DNS purge goes on in the replacement.
+    // #4853 — a lock that waits, before any of it.
+    crate::lock_on_end::before_exit("stalled");
     crate::purge_exit_routes_before_restart();
     let pumps = wd
         .pump_ages_now(Instant::now())
@@ -839,6 +853,8 @@ pub fn force_exit_on_stall(stalled: &[(&'static str, Duration)]) -> bool {
     // doesn't leave the host blackholed until the supervisor restarts it.
     // Before the evidence (#3018), which may take its whole budget. #3440 —
     // bounded, as the watchdog-of-watchdog's is.
+    // #4853 — a lock that waits, before any of it.
+    crate::lock_on_end::before_exit("stalled");
     crate::purge_exit_routes_before_restart();
 
     // Phase 1B (Task 9): emit a crash sidecar BEFORE process-exit
@@ -1226,6 +1242,7 @@ mod tests {
             ALREADY_RUNNING_EXIT_CODE,
             RESTART_REQUESTED_EXIT_CODE,
             APPKIT_ENDED_EXIT_CODE,
+            SESSION_ENDED_EXIT_CODE,
         ];
         for (i, a) in all.iter().enumerate() {
             for b in &all[i + 1..] {
@@ -1239,6 +1256,7 @@ mod tests {
         assert_eq!(ALREADY_RUNNING_EXIT_CODE, 8);
         assert_eq!(RESTART_REQUESTED_EXIT_CODE, 9);
         assert_eq!(APPKIT_ENDED_EXIT_CODE, 32);
+        assert_eq!(SESSION_ENDED_EXIT_CODE, 33);
         // 0 and 1 are the ordinary exits; a sentinel on either would be
         // ambiguous with "done" / "an error" to every supervisor.
         for code in all {
@@ -1246,12 +1264,13 @@ mod tests {
         }
     }
 
-    /// #4119 — the macOS panel's exit net leaves with a code of its own: no
+    /// #4119, #3750 — the macOS panel's exit net and a worker whose login ended
+    /// each leave with a code of their own: no
     /// other code in the tree, so neither a supervisor nor a person reading
     /// `launchctl print` takes it for a requested restart (9) or for anything
     /// else. Outside both units' `RestartPreventExitStatus`: the test below.
     #[test]
-    fn the_appkit_ended_code_is_no_other_code_in_the_tree() {
+    fn the_two_macos_codes_are_no_other_code_in_the_tree() {
         let taken = [
             0,
             1,
@@ -1270,18 +1289,14 @@ mod tests {
             // `roomlerdw` and the CLI shim with no daemon to run.
             127,
         ];
-        assert!(
-            !taken.contains(&APPKIT_ENDED_EXIT_CODE),
-            "APPKIT_ENDED_EXIT_CODE ({APPKIT_ENDED_EXIT_CODE}) is taken: {taken:?}"
-        );
-        // Above Darwin's signal numbers (1 to 31), so not also a signal's
-        // number, as 9 is SIGKILL's; below sysexits.h (64 to 78) and the
-        // shell's 126, 127 and 128 plus a signal, so no convention gives it
-        // another meaning.
-        assert!(
-            (32..64).contains(&APPKIT_ENDED_EXIT_CODE),
-            "{APPKIT_ENDED_EXIT_CODE}"
-        );
+        for code in [APPKIT_ENDED_EXIT_CODE, SESSION_ENDED_EXIT_CODE] {
+            assert!(!taken.contains(&code), "{code} is taken: {taken:?}");
+            // Above Darwin's signal numbers (1 to 31), so not also a signal's
+            // number, as 9 is SIGKILL's; below sysexits.h (64 to 78) and the
+            // shell's 126, 127 and 128 plus a signal, so no convention gives it
+            // another meaning.
+            assert!((32..64).contains(&code), "{code}");
+        }
     }
 
     /// FR-84 D3 — the inverse of the test above for the restart sentinel: a

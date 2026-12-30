@@ -21,8 +21,20 @@ pub struct Invite {
     pub assign_role_ids: Vec<ObjectId>,
     #[serde(default)]
     pub status: InviteStatus,
+    /// #5442 — who asked for a new invitation in place of this one, lately
+    /// (`InviteDao::record_ask` keeps it short). ⚠️ Whoever holds the code can
+    /// read the invite's public answers: this list belongs in none of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asks: Vec<InviteAsk>,
     pub created_at: DateTime,
     pub updated_at: DateTime,
+}
+
+/// One person's request for a new invitation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InviteAsk {
+    pub user_id: ObjectId,
+    pub at: DateTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

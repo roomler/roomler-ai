@@ -48,7 +48,7 @@ the build if one appears.
 
 Item **(1)** is published in advance and needs no request:
 
-**<https://github.com/gjovanov/roomler-ai/releases/tag/vendored-ffmpeg-9.0.1>**
+**<https://github.com/roomler/roomler-ai/releases/tag/vendored-ffmpeg-9.0.1>**
 — asset `ffmpeg-<version>-corresponding-source.tar.xz`, containing the upstream
 tarball, every change our builds make to it, and the complete build recipe, with
 a SHA-256 sidecar. The changes are our own patches from
@@ -150,7 +150,7 @@ as a known, unpriced business risk."*
 
 ## Vendored upstream forks
 
-`crates/vendored/` holds five upstream crates carrying local patches. Each keeps
+`crates/vendored/` holds seven upstream crates carrying local patches. Each keeps
 its **upstream licence, unmodified**, and is excluded from our SPDX header sweep
 (`scripts/licence-classes.sh`). The patch rationale for each is in the root
 `Cargo.toml`.
@@ -162,6 +162,8 @@ its **upstream licence, unmodified**, and is excluded from our SPDX header sweep
 | `webrtc-ice` | webrtc-rs | MIT/Apache-2.0 |
 | `wintun-bindings` | upstream | MIT |
 | `scrap` | upstream | MIT |
+| `webrtc-sctp` | webrtc-rs | MIT/Apache-2.0 |
+| `turn` | webrtc-rs | MIT/Apache-2.0 |
 
 ---
 

@@ -129,23 +129,16 @@ pub(crate) fn class(panel_vendor: u32, cells: &[String]) -> bool {
 /// NVIDIA adapter's LUID when the host is in class. That adapter is the first
 /// hardware NVIDIA one, the one the `gpu` phase proves NVENC on and the key's
 /// pair names (`encode::gpu_cross::pair_at`), and it must not be the panel's.
-fn class_in(seen: &[Seen], panel: i64, cells: &[String]) -> Option<i64> {
+/// The route reads it off device A's LUID at each backend open ([`class_at`]);
+/// the capture hold reads it off the panel one walk names, before the capture
+/// opens (`gpu_cross::panel_in`, FR-167 D32).
+pub(super) fn class_in(seen: &[Seen], panel: i64, cells: &[String]) -> Option<i64> {
     let panel = seen.iter().find(|s| s.luid == panel && !s.software)?;
     let nvidia = seen
         .iter()
         .find(|s| s.vendor == NVIDIA && !s.software)
         .filter(|s| s.luid != panel.luid)?;
     class(panel.vendor, cells).then_some(nvidia.luid)
-}
-
-/// The class now, by a walk of the adapters, for a session's pace before its
-/// capture opens (`capture::pace::lands`). `Err` when the walk failed.
-pub(crate) fn class_now() -> Result<bool, String> {
-    let adapters = super::gpu_cross::adapters()?;
-    let (panel, _) = verdict::pair_at(&adapters.seen)
-        .ok_or_else(|| "no hardware adapter owns the panel".to_string())?;
-    let cells = crate::capture::gpu_input_cells();
-    Ok(class_in(&adapters.seen, adapters.seen[panel].luid, &cells).is_some())
 }
 
 /// The class seam's live form: walk the adapters now.
@@ -411,6 +404,9 @@ pub(crate) struct Home<W: Work = Live> {
     /// The route claimed this session: no GPU frame on the panel's adapter,
     /// for its life.
     claimed: bool,
+    /// FR-167 R5 PR 2 — `zero_copy_shared` held this session at an open: the
+    /// route refused it there, said once, and never claims it.
+    yielded: bool,
     /// The size of the frame crossed, until it is landed.
     crossed: Option<(u32, u32)>,
     /// The last frame was dropped with its damage.
@@ -430,6 +426,7 @@ impl<W: Work> Home<W> {
             at: None,
             why_not: None,
             claimed: false,
+            yielded: false,
             crossed: None,
             damage_lost: false,
             opened: Instant::now(),
@@ -451,20 +448,24 @@ impl<W: Work> Home<W> {
 
     /// At each backend open, each `reset`'s included: the class and the
     /// verdict for the adapter `device` is on. Whether the route claims the
-    /// session. `cpu`: the arm's CPU form, for a move's ladder entry.
+    /// session. `shared`: `zero_copy_shared` holds the session
+    /// (`zero_copy_shared::holds`). `cpu`: the arm's CPU form, for a move's
+    /// ladder entry.
     pub(crate) fn at_open(
         &mut self,
         device: &ID3D11Device,
         zero_copy: bool,
+        shared: bool,
         cpu: &'static str,
     ) -> bool {
-        self.at_open_on(luid_of(device), zero_copy, cpu, Instant::now())
+        self.at_open_on(luid_of(device), zero_copy, shared, cpu, Instant::now())
     }
 
     fn at_open_on(
         &mut self,
         panel: Result<i64, String>,
         zero_copy: bool,
+        shared: bool,
         cpu: &'static str,
         now: Instant,
     ) -> bool {
@@ -482,9 +483,10 @@ impl<W: Work> Home<W> {
             }),
             (true, Err(why)) => Err(why),
         };
-        if zero_copy {
-            crate::capture::pace::note_class(matches!(class, Ok(Some(_))));
-        }
+        // FR-167 D32 (#5025): this open's class stays its own. It wrote a
+        // process-wide cache that the capture hold read first, and that nothing
+        // cleared, so a panel that moved between two sessions read stale; the
+        // hold walks at each capture open instead (`capture::pace::hold_at_open`).
         self.why_not = match &class {
             Ok(Some(_)) => None,
             Ok(None) if !zero_copy => Some("zero_copy_off".into()),
@@ -492,6 +494,20 @@ impl<W: Work> Home<W> {
             Err(why) => Some(format!("no_class:{why}")),
         };
         self.at = class.ok().flatten();
+        // FR-167 R5 PR 2 (#5010, M1) — whichever form claims a session first
+        // holds it for its life: one `zero_copy_shared` holds is never the
+        // route's, at this open or any later one, class or not. Its refusal,
+        // `cross_adapter`, is the mirror.
+        if shared && !self.claimed {
+            if !std::mem::replace(&mut self.yielded, true) {
+                tracing::info!(
+                    why = "zero_copy_shared",
+                    "DXGI-direct: cross_adapter does not claim this session (FR-167 R5): zero_copy_shared holds it"
+                );
+            }
+            self.why_not = Some("zero_copy_shared".into());
+            return false;
+        }
         self.claimed |= self.at.is_some();
         if !self.claimed {
             return false;
@@ -1346,6 +1362,147 @@ mod tests {
         assert_eq!(class_in(&[amd, nvidia], 1, &[]), None, "no proven cell");
     }
 
+    // ── FR-167 D32 (#5025): one walk, at every capture (re)open ────────────
+
+    /// FR-167 D32 (#5025), red first: a panel that moved between two sessions
+    /// in one process is read as it is at the second. The first session's
+    /// capture opens in the route's class and claims it, as a backend open
+    /// does (R17 PR 3 kept what such an open read for the process: the class
+    /// cache). The second session's panel has moved (a laptop docked to a
+    /// screen on the NVIDIA adapter, then undocked): its hold reads the walk
+    /// of its own open. Red: the next session read the first one's cache, in
+    /// both directions.
+    #[test]
+    fn a_panel_that_moved_between_sessions_is_read_as_it_is_now() {
+        use crate::capture::pace::{Panel, hold_at_open};
+        // A Windows build (this module is Windows only): `macos_build` is `false`.
+        use crate::encode::caps::shared::Proof;
+        let on = crate::media_paths::resolve(
+            &crate::media_paths::parse(None),
+            &crate::media_paths::parse(Some("capture_wait,cross_adapter")),
+        );
+        let walked = |class: bool| {
+            move || -> Result<Panel, String> {
+                Ok(Panel {
+                    vendor: if class { 0x8086 } else { NVIDIA },
+                    cells: Vec::new(),
+                    class,
+                })
+            }
+        };
+        let t0 = Instant::now();
+
+        let mut first = home(None);
+        assert!(first.at_open_on(Ok(1), true, false, "map", t0), "in class");
+        drop(first);
+        assert!(
+            !hold_at_open(
+                false,
+                &on,
+                false,
+                || true,
+                || Ok(true),
+                || Proof::NotAsked,
+                walked(false)
+            ),
+            "the next session's panel is out of the class: held"
+        );
+
+        let mut first = home(None);
+        NVIDIA_LUID.with(|n| n.set(None));
+        assert!(!first.at_open_on(Ok(1), true, false, "map", t0), "no class");
+        drop(first);
+        assert!(
+            hold_at_open(
+                false,
+                &on,
+                false,
+                || true,
+                || Ok(true),
+                || Proof::NotAsked,
+                walked(true)
+            ),
+            "the next session's panel is in the class: the hold lifts"
+        );
+    }
+
+    /// FR-167 D32 (#5025): the one walk names the panel by ONE rule, the
+    /// capture's (`dxgi_direct::find_primary_output`, which `gpu_cross::
+    /// adapters` marks as `owns_panel`), and both holds read that one panel:
+    /// R5 its vendor's proven cells, R17 the route's class beside it. A hybrid
+    /// laptop whose primary output is on the NVIDIA adapter names that adapter
+    /// for both, so it is out of R17's class (its NVIDIA adapter is the
+    /// panel's). A software adapter owns no panel, and with none the walk
+    /// fails, which holds.
+    #[test]
+    fn the_one_walk_names_the_panel_the_capture_binds() {
+        use super::super::gpu_cross::panel_in;
+        let adapter = |vendor: u32, luid: i64, owns_panel: bool, software: bool| Seen {
+            vendor,
+            device: 1,
+            subsys: 1,
+            driver: 1,
+            luid,
+            software,
+            owns_panel,
+        };
+        let cells = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let proven = cells(&["h264_qsv", "hevc_nvenc", "h264_nvenc"]);
+        let intel_panel = [
+            adapter(0x8086, 1, true, false),
+            adapter(NVIDIA, 2, false, false),
+        ];
+        let panel = panel_in(&intel_panel, &proven).expect("a panel");
+        assert_eq!(panel.vendor, 0x8086);
+        assert_eq!(panel.cells, cells(&["h264_qsv"]), "R5: the panel vendor's");
+        assert!(!panel.class, "R17: Intel with its own QSV cell");
+        let panel = panel_in(&intel_panel, &cells(&["hevc_nvenc"])).expect("a panel");
+        assert!(panel.cells.is_empty() && panel.class, "Intel without one");
+
+        let docked = [
+            adapter(0x8086, 1, false, false),
+            adapter(NVIDIA, 2, true, false),
+        ];
+        let panel = panel_in(&docked, &proven).expect("a panel");
+        assert_eq!(panel.vendor, NVIDIA, "the primary output's adapter");
+        assert_eq!(panel.cells, cells(&["hevc_nvenc", "h264_nvenc"]));
+        assert!(!panel.class, "NVIDIA's own panel is not the route's class");
+
+        let soft = [
+            adapter(0x1414, 9, true, true),
+            adapter(NVIDIA, 2, false, false),
+        ];
+        assert_eq!(
+            panel_in(&soft, &proven),
+            Err("no hardware adapter owns the panel".to_string())
+        );
+        assert!(panel_in(&[], &proven).is_err());
+    }
+
+    /// FR-167 D32 (#5025, #5022's review n3): the walk's cost at an open, on
+    /// this host: one factory and one enumeration, the hold's whole read of
+    /// the adapters (`gpu_cross::panel_now`). A walk that finds no hardware
+    /// panel (a runner's WARP) still costs the factory and the enumeration.
+    /// The field reads it on the hold's line (`walk_us`).
+    #[test]
+    fn the_one_walk_is_cheap_at_an_open() {
+        const WALKS: usize = 32;
+        let mut us: Vec<u128> = (0..WALKS)
+            .map(|_| {
+                let t = Instant::now();
+                let _ = super::super::gpu_cross::panel_now();
+                t.elapsed().as_micros()
+            })
+            .collect();
+        us.sort_unstable();
+        let (p50, p90, max) = (us[WALKS / 2], us[WALKS * 9 / 10], us[WALKS - 1]);
+        eprintln!("FR-167 D32: walk_us over {WALKS} walks: p50 {p50}, p90 {p90}, max {max}");
+        assert!(
+            p90 < 50_000 && max < 500_000,
+            "a walk at each capture open is not cheap here: p50 {p50} us, p90 {p90} us, max {max} us"
+        );
+    }
+
     /// T1, red first, the pure half: a claimed session's frames never go out
     /// on the panel's adapter, whatever the capture-hold rule says.
     #[test]
@@ -1362,7 +1519,7 @@ mod tests {
         let t0 = Instant::now();
         let mut home = home(None);
         set_proof(Err("no_verdict".into()));
-        assert!(home.at_open_on(Ok(1), true, "map", t0));
+        assert!(home.at_open_on(Ok(1), true, false, "map", t0));
         for s in 0..20 {
             assert_eq!(frame(&mut home, &device, &src, at(t0, s)), Out::Cpu);
         }
@@ -1394,13 +1551,48 @@ mod tests {
         let src = texture(&device);
         let t0 = Instant::now();
         let mut home = home(None);
-        assert!(!home.at_open_on(Ok(1), false, "map", t0));
+        assert!(!home.at_open_on(Ok(1), false, false, "map", t0));
         for s in 0..5 {
             assert_eq!(frame(&mut home, &device, &src, at(t0, s)), Out::Cpu);
         }
         assert_eq!(SEAM_CALLS.with(Cell::get), 0, "zero_copy off reads no seam");
         assert!(home.work.builds().is_empty());
         assert!(!home.lands());
+    }
+
+    /// FR-167 R5 PR 2 (#5010, M1) — the two claims are exclusive by
+    /// construction: the reported sequence. The first open reads no class, so
+    /// the route refuses and `zero_copy_shared` takes the session; a later open
+    /// with a class (an eGPU plugged in mid-session, a class read that erred
+    /// before) still leaves the route unclaimed, because that session is
+    /// `zero_copy_shared`'s for its life. Its frames never cross.
+    #[test]
+    fn a_session_zero_copy_shared_holds_is_never_the_route_s() {
+        let device = warp();
+        let src = texture(&device);
+        let t0 = Instant::now();
+        let mut home = home(None);
+        set_proof(Ok(digest()));
+        NVIDIA_LUID.with(|n| n.set(None));
+        assert!(!home.at_open_on(Ok(1), true, false, "map", t0), "no class");
+        // `zero_copy_shared` claimed at that open; a class from here on.
+        NVIDIA_LUID.with(|n| n.set(Some(2)));
+        for s in 1..4 {
+            assert!(
+                !home.at_open_on(Ok(1), true, true, "map", at(t0, s)),
+                "open {s}: zero_copy_shared holds the session"
+            );
+            assert_eq!(home.why_not.as_deref(), Some("zero_copy_shared"));
+            assert_eq!(frame(&mut home, &device, &src, at(t0, s)), Out::Cpu);
+        }
+        assert!(!home.claimed() && !home.lands());
+        assert!(home.work.builds().is_empty(), "nothing made");
+
+        // The mirror stands as before: a session the route took first stays
+        // the route's (`zero_copy_shared` refuses it at its own first open).
+        let mut home = self::home(None);
+        assert!(home.at_open_on(Ok(1), true, false, "map", t0));
+        assert!(home.claimed());
     }
 
     /// T4, red first: the first landed frame goes out only once the verdict is
@@ -1413,7 +1605,7 @@ mod tests {
         let t0 = Instant::now();
         let mut home = home(None);
         set_proof(Err("no_verdict".into()));
-        assert!(home.at_open_on(Ok(1), true, "map", t0));
+        assert!(home.at_open_on(Ok(1), true, false, "map", t0));
         assert_eq!(frame(&mut home, &device, &src, t0), Out::Cpu);
         // The child's lines say proven, and the file is written, but this
         // process has not counted the store yet: nothing reads it.
@@ -1473,7 +1665,7 @@ mod tests {
                 roomler_log_capture::with_default(subscriber, || {
                     let mut home = home(Some(session));
                     set_proof(Ok(digest()));
-                    assert!(home.at_open_on(Ok(1), true, "map", t0));
+                    assert!(home.at_open_on(Ok(1), true, false, "map", t0));
                     home.work.fail = Some((method, step, submitted));
                     let first = frame(&mut home, &device, &src, t0);
                     let dropped = submitted || method == "land";
@@ -1509,7 +1701,7 @@ mod tests {
                     );
                     // An access lost: the reset's open keeps what is made.
                     home.work.log.clear();
-                    assert!(home.at_open_on(Ok(1), true, "map", at(t0, 61)));
+                    assert!(home.at_open_on(Ok(1), true, false, "map", at(t0, 61)));
                     assert_eq!(
                         frame(&mut home, &device, &src, at(t0, 61)),
                         Out::Landed((8, 8))
@@ -1551,7 +1743,7 @@ mod tests {
         let t0 = Instant::now();
         let mut home = home(None);
         set_proof(Ok(digest()));
-        assert!(home.at_open_on(Ok(1), true, "map", t0));
+        assert!(home.at_open_on(Ok(1), true, false, "map", t0));
         assert_eq!(frame(&mut home, &device, &src, t0), Out::Landed((8, 8)));
         home.work.fail = Some(("cross", Step::FenceLate, true));
         assert_eq!(frame(&mut home, &device, &src, at(t0, 1)), Out::Dropped);
@@ -1611,7 +1803,7 @@ mod tests {
         let mut home = home(None);
         set_proof(Ok(digest()));
         let d = digest();
-        assert!(home.at_open_on(Ok(1), true, "map", t0));
+        assert!(home.at_open_on(Ok(1), true, false, "map", t0));
         assert_eq!(frame(&mut home, &device, &src, t0), Out::Landed((8, 8)));
         assert_eq!(
             home.work.builds(),
@@ -1622,7 +1814,7 @@ mod tests {
             ]
         );
         home.work.log.clear();
-        assert!(home.at_open_on(Ok(3), true, "map", at(t0, 1)));
+        assert!(home.at_open_on(Ok(3), true, false, "map", at(t0, 1)));
         assert_eq!(
             frame(&mut home, &device, &src, at(t0, 1)),
             Out::Landed((8, 8))
@@ -1634,7 +1826,7 @@ mod tests {
         );
         home.work.log.clear();
         NVIDIA_LUID.with(|n| n.set(Some(4)));
-        assert!(home.at_open_on(Ok(3), true, "map", at(t0, 2)));
+        assert!(home.at_open_on(Ok(3), true, false, "map", at(t0, 2)));
         assert_eq!(
             frame(&mut home, &device, &src, at(t0, 2)),
             Out::Landed((8, 8))
@@ -1652,7 +1844,7 @@ mod tests {
         // The class is gone at a reset: CPU frames, and still claimed.
         NVIDIA_LUID.with(|n| n.set(None));
         assert!(
-            home.at_open_on(Ok(3), true, "map", at(t0, 3)),
+            home.at_open_on(Ok(3), true, false, "map", at(t0, 3)),
             "a claim holds"
         );
         assert_eq!(frame(&mut home, &device, &src, at(t0, 3)), Out::Cpu);
@@ -1671,7 +1863,7 @@ mod tests {
             let mut home = home(Some(session));
             let cpu = "copy_readback";
             set_proof(Err("no_verdict".into()));
-            assert!(home.at_open_on(Ok(1), true, cpu, t0));
+            assert!(home.at_open_on(Ok(1), true, false, cpu, t0));
             for s in 0..5 {
                 assert_eq!(frame_as(&mut home, &device, &src, at(t0, s), cpu), Out::Cpu);
             }

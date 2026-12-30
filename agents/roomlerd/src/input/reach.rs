@@ -17,6 +17,9 @@
 //! pure ([`decide`]) so its table is testable; [`told`] gathers the facts,
 //! unless P1's kill switch is off on Linux, which tells nothing (P1a).
 
+#[cfg(all(target_os = "linux", feature = "enigo-input"))]
+use crate::xwayland::{cmdline_serves, display_number};
+
 /// How far a controller's input reaches on this desktop. Additive on the
 /// wire: an older viewer ignores the message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,15 +281,15 @@ fn told_with(aware: bool, facts: impl FnOnce() -> Facts) -> Option<InputReach> {
 /// session it is predicted: `route` is the one the planned arm would open
 /// (`capture::planned_input_route`).
 ///
-/// ⚠️ `wayland_session`: there the X server is Xwayland, and GNOME starts it
-/// **on demand** when a client connects, so a read that connects can itself be
-/// what starts one. The brief reads every minute, so on a Wayland desktop it
-/// connects only to an Xwayland already running (found in `/proc`), and with
-/// none it reads "no X server". An X11 session cannot exist without its
-/// server, so there connecting starts nothing. (Measured on GNOME 50: a daemon
-/// RESTART starts an Xwayland on 0.4.129 and on this build alike, because the
-/// x11 consent panel connects at start, `indicator/x11.rs`. A boot does not.
-/// This rule keeps the brief from adding to that.)
+/// ⚠️ On a Wayland desktop the X server is Xwayland, and GNOME starts it **on
+/// demand** when a client connects, so a read that connects can itself be what
+/// starts one. The brief reads every minute, so it connects only where that
+/// starts none (`xwayland::connect_starts_none`), and elsewhere it reads "no X
+/// server". `kind` is the brief's own: `none` while the person's session is in
+/// the background, and until #2029 that counted as X11, so a user switch
+/// could start an Xwayland behind it. (The x11 consent panel asks its own question
+/// of a display, at each prompt, `indicator/x11_ask.rs`. Until #2029 it
+/// connected at the daemon's start, so on GNOME 50 a RESTART started one.)
 ///
 /// #2473 — `auto_system`: the plan says a root daemon's automatic system
 /// capture (FR-95, FR-113) would open (`capture::ArmFacts::auto_system`). Its
@@ -294,15 +297,8 @@ fn told_with(aware: bool, facts: impl FnOnce() -> Facts) -> Option<InputReach> {
 /// capture is live yet: the brief runs once a minute, mostly with none, and
 /// before this it predicted `none` for every such host.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn predicted(route: Option<RouteKind>, wayland_session: bool, auto_system: bool) -> InputReach {
-    let mut facts = gather_with(
-        if wayland_session {
-            x_server_if_running
-        } else {
-            x_server
-        },
-        auto_system,
-    );
+pub fn predicted(route: Option<RouteKind>, kind: &str, auto_system: bool) -> InputReach {
+    let mut facts = gather_with(|| x_server_starting_none(kind), auto_system);
     facts.route = facts.route.or(route);
     decide(&facts)
 }
@@ -324,7 +320,7 @@ fn automatic_uinput(unset: bool, live: bool, planned: bool) -> bool {
 
 /// [`gather`], with the X server read by `x`; `planned_auto` as [`predicted`]'s
 /// `auto_system`.
-fn gather_with(x: fn() -> XServer, planned_auto: bool) -> Facts {
+fn gather_with(x: impl FnOnce() -> XServer, planned_auto: bool) -> Facts {
     #[cfg(target_os = "windows")]
     let platform = Platform::Windows;
     #[cfg(target_os = "macos")]
@@ -373,36 +369,20 @@ fn gather_with(x: fn() -> XServer, planned_auto: bool) -> Facts {
     }
 }
 
-/// [`x_server`], but only when an Xwayland already serves `DISPLAY`: never the
-/// connection that starts one (see [`predicted`]).
+/// [`x_server`], but never by the connection that starts one (see
+/// [`predicted`]).
 #[cfg(all(target_os = "linux", feature = "enigo-input"))]
-fn x_server_if_running() -> XServer {
-    let running = std::env::var("DISPLAY")
-        .ok()
-        .as_deref()
-        .and_then(display_number)
-        .is_some_and(xwayland_serves);
-    if running { x_server() } else { XServer::Absent }
+fn x_server_starting_none(kind: &str) -> XServer {
+    if crate::xwayland::connect_starts_none(|| kind.to_string()) {
+        x_server()
+    } else {
+        XServer::Absent
+    }
 }
 
 #[cfg(not(all(target_os = "linux", feature = "enigo-input")))]
-fn x_server_if_running() -> XServer {
+fn x_server_starting_none(_kind: &str) -> XServer {
     XServer::Absent
-}
-
-/// Is an Xwayland process serving display `:number`? Read from `/proc` (its
-/// `comm` and command line, which a sandboxed daemon may read), never by
-/// connecting.
-#[cfg(all(target_os = "linux", feature = "enigo-input"))]
-fn xwayland_serves(number: &str) -> bool {
-    let Ok(procs) = std::fs::read_dir("/proc") else {
-        return false;
-    };
-    procs.flatten().any(|p| {
-        let path = p.path();
-        std::fs::read_to_string(path.join("comm")).is_ok_and(|c| c.trim() == "Xwayland")
-            && std::fs::read(path.join("cmdline")).is_ok_and(|c| cmdline_serves(&c, number))
-    })
 }
 
 #[cfg(all(target_os = "linux", feature = "enigo-input"))]
@@ -520,29 +500,16 @@ fn kwin_granted() -> bool {
     kwinrc_grants(&user, &system, me.trim())
 }
 
-/// `":0"` / `":0.0"` / `"unix:1"` → the display number. `None` for anything
-/// else (a TCP display is never Xwayland's).
-#[cfg_attr(
-    not(all(target_os = "linux", feature = "enigo-input")),
-    allow(dead_code)
-)]
-fn display_number(display: &str) -> Option<&str> {
-    let (host, rest) = display.rsplit_once(':')?;
-    if !(host.is_empty() || host == "unix") {
-        return None;
-    }
-    let number = rest.split('.').next()?;
-    (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(number)
-}
-
-/// Does a NUL-separated command line serve display `:number`?
-#[cfg_attr(
-    not(all(target_os = "linux", feature = "enigo-input")),
-    allow(dead_code)
-)]
-fn cmdline_serves(cmdline: &[u8], number: &str) -> bool {
-    let want = format!(":{number}");
-    cmdline.split(|b| *b == 0).any(|a| a == want.as_bytes())
+/// #5345 — whether KWin lets this agent's XTest through to the whole desktop
+/// without asking: then a move of ours moves the pointer on the screen. Two small
+/// files, and no look at the X server, whose connection could start one. An older
+/// KWin does not know the setting, and reads as one that lets us through: whoever
+/// asks here takes the doubt that way.
+pub(crate) fn kwin_lets_our_xtest_through() -> bool {
+    #[cfg(all(target_os = "linux", feature = "enigo-input"))]
+    return kwin_granted();
+    #[cfg(not(all(target_os = "linux", feature = "enigo-input")))]
+    false
 }
 
 /// The pure half of [`xwayland_ei_route`]: from an Xwayland's NUL-separated
@@ -689,6 +656,8 @@ pub fn payload(r: &InputReach) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(all(target_os = "linux", feature = "enigo-input")))]
+    use crate::xwayland::cmdline_serves;
 
     fn linux(x: XServer) -> Facts {
         Facts {
@@ -1009,16 +978,6 @@ mod tests {
             "roomlerd"
         ));
         assert!(!kwinrc_grants(lab, "", ""), "no name of our own, no grant");
-    }
-
-    #[test]
-    fn display_numbers_are_parsed_and_tcp_displays_refused() {
-        assert_eq!(display_number(":0"), Some("0"));
-        assert_eq!(display_number(":12.0"), Some("12"));
-        assert_eq!(display_number("unix:1"), Some("1"));
-        assert_eq!(display_number("10.0.0.1:0"), None);
-        assert_eq!(display_number(":x"), None);
-        assert_eq!(display_number(""), None);
     }
 
     #[test]

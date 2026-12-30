@@ -57,9 +57,9 @@ pub const DISABLE_COMMAND: &str = "disable-system-context";
 /// `keep-system-context` (the perMachine MSI with no
 /// `ENABLE_SYSTEM_CONTEXT` on its command line) restores.
 ///
-/// The record is the evidence because nothing else survives an install:
-/// every install deletes and recreates the service (and a major upgrade
-/// runs the old product's `service uninstall` first), taking
+/// The record is the evidence because nothing else survives every install:
+/// an upgrade from a release before #5110 deletes the service (its removal
+/// runs that product's `service uninstall`) and creates it again, taking
 /// `ROOMLERD_ENABLE_SYSTEM_SWAP` with it, while this file is only ever
 /// written by an enable or a disable — every MSI since rc.44 runs one.
 ///
@@ -73,6 +73,14 @@ pub fn last_switched_on(last: Option<&Attempt>) -> bool {
         Some(a) if a.command == ENABLE_COMMAND
             && matches!(a.stage, Stage::Ok | Stage::ServiceRestart)
     )
+}
+
+/// #5098 — did `last` turn SystemContext OFF? A disable that got past removing
+/// the variable: `ok`, or a restart that failed after it. Not the opposite of
+/// [`last_switched_on`], which takes a switch that failed for OFF: this asks what
+/// that one run did.
+pub fn last_switched_off(last: &Attempt) -> bool {
+    last.command == DISABLE_COMMAND && matches!(last.stage, Stage::Ok | Stage::ServiceRestart)
 }
 
 /// Where the attempt was when it terminated. `Ok` only on full
@@ -243,7 +251,8 @@ pub fn read_last() -> std::io::Result<Option<Attempt>> {
 /// #3609 — what `keep-system-context` decides by: the record under this
 /// computer's `%ProgramData%\roomler`, repaired first and read only while it
 /// is private (`machine_tree::read_record`). A record that is not reads as an
-/// error, which the command takes as off, as it does an unreadable one.
+/// error, which the command takes as off, as it does an unreadable one
+/// ([`switch_to_keep`]).
 pub fn read_last_private() -> std::io::Result<Option<Attempt>> {
     use roomler_node_core::machine_tree::{MachineTree, Switches};
     read_last_private_in(&MachineTree::here(), Switches::from_env())
@@ -260,6 +269,18 @@ pub fn read_last_private_in(
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
         Ok(None) => Ok(None),
         Err(why) => Err(std::io::Error::other(why)),
+    }
+}
+
+/// What `keep-system-context` does by the record that [`read_last_private`]
+/// read: SystemContext on, or off. `None`: nothing, for another program has the
+/// record open, and what it says is not known. It is there, so a switch was
+/// made; read as off, one that was on would stay off from then on.
+pub fn switch_to_keep(last: &std::io::Result<Option<Attempt>>) -> Option<bool> {
+    match last {
+        Ok(last) => Some(last_switched_on(last.as_ref())),
+        Err(e) if roomler_node_core::no_wait::is_held(e) => None,
+        Err(_) => Some(false),
     }
 }
 
@@ -283,6 +304,29 @@ fn now_iso8601() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5098 — only a disable that removed the variable turned it off.
+    #[test]
+    fn only_a_disable_past_its_write_switched_it_off() {
+        let ended = |command, stage| Attempt {
+            stage,
+            ..Attempt::ok(command)
+        };
+        for (command, stage, off) in [
+            (DISABLE_COMMAND, Stage::Ok, true),
+            (DISABLE_COMMAND, Stage::ServiceRestart, true),
+            (DISABLE_COMMAND, Stage::EnvVarWrite, false),
+            (DISABLE_COMMAND, Stage::Unknown, false),
+            (ENABLE_COMMAND, Stage::Ok, false),
+            (ENABLE_COMMAND, Stage::EnvVarWrite, false),
+        ] {
+            assert_eq!(
+                last_switched_off(&ended(command, stage)),
+                off,
+                "{command} {stage:?}"
+            );
+        }
+    }
 
     #[test]
     fn ok_attempt_has_zero_exit_code_and_empty_stderr() {
@@ -592,6 +636,52 @@ mod tests {
         let last = read_last_private_in(&tree, Switches::ON);
         assert!(last.is_err(), "another account's record: {last:?}");
         assert_eq!(sddl(&tree.record()), before, "and it is left alone");
+    }
+
+    /// `keep-system-context` follows the record, takes one it may not trust or
+    /// cannot read as off, and changes nothing by one that is in use.
+    #[test]
+    fn keep_system_context_changes_nothing_by_a_record_in_use() {
+        use roomler_node_core::no_wait::Held;
+        let on = serde_json::from_slice::<Attempt>(&an_enable()).expect("an enable");
+        assert_eq!(switch_to_keep(&Ok(Some(on))), Some(true));
+        assert_eq!(switch_to_keep(&Ok(None)), Some(false));
+        let not_private = std::io::Error::other("not private");
+        assert_eq!(switch_to_keep(&Err(not_private)), Some(false));
+        let in_use = roomler_node_core::machine_tree::NotRead::of("it", &Held.into());
+        let in_use = Err(std::io::Error::other(in_use));
+        assert_eq!(switch_to_keep(&in_use), None);
+    }
+
+    /// The same record through the read itself, open in another program.
+    #[test]
+    fn a_record_in_use_reads_as_in_use() {
+        use roomler_node_core::machine_tree::Switches;
+        use roomler_node_core::machine_tree::test_support::*;
+        use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+        if !elevated_or_skip("the attempt record in use") {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let tree = waiting_tree(root.path());
+        std::fs::write(tree.record(), an_enable()).unwrap();
+        assert!(icacls(&tree.record(), &["/setowner", "*S-1-5-18"]));
+        assert!(read_last_private_in(&tree, Switches::ON).is_ok());
+        let check_off = Switches {
+            check: false,
+            ..Switches::ON
+        };
+        for switches in [Switches::ON, check_off] {
+            let holder = Holder::of(&tree.record(), Kind::Rwh);
+            let asked = tree.clone();
+            let last = within(std::time::Duration::from_secs(20), move || {
+                read_last_private_in(&asked, switches)
+            });
+            drop(holder);
+            let last = last.expect("it waits");
+            assert!(last.is_err(), "{last:?}");
+            assert_eq!(switch_to_keep(&last), None, "{last:?}");
+        }
     }
 
     /// The names in `dir`, sorted; none when it is not there.

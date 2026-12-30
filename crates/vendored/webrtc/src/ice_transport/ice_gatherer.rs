@@ -136,6 +136,8 @@ impl RTCIceGatherer {
             carrier_rank: self.setting_engine.candidates.carrier_rank.clone(),
             // Roomler patch (#4549).
             server_socket_bind,
+            // Roomler patch (#2781).
+            relay_report: self.setting_engine.candidates.relay_report.clone(),
             nat_1to1_ips: self.setting_engine.candidates.nat_1to1_ips.clone(),
             nat_1to1_ip_candidate_type: nat_1to1_cand_type,
             include_loopback,

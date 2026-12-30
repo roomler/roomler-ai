@@ -38,6 +38,9 @@ SERVER_PATHS=(
   crates/derp-relay
   crates/tests
   ui
+  # FR-167 N15 — the scroll bench page, whose model the web app mirrors
+  # (ui/src/workers/rc-scroll-page.ts): the web app's licence.
+  scripts/rc-bench
 )
 
 # CLIENT: everything installed on a machine, PLUS the four crates shared with
@@ -59,6 +62,10 @@ CLIENT_PATHS=(
   # #3403 — a dev-dependency of server and agent crates alike, so the weaker
   # side's licence, by the same rule.
   crates/log-capture
+  # #5133 — the MSI's custom actions and the daemon.
+  crates/boot-ops
+  # What the daemon, the launcher and the MSI's custom actions open files with.
+  crates/no-wait
 )
 
 # CLIENT files inside a SERVER path: a single FILE compiled into both the web
@@ -113,6 +120,8 @@ CLIENT_CRATES=(
   roomler-localapi
   tcp-turn-conn
   roomler-log-capture
+  roomler-boot-ops
+  roomler-no-wait
 )
 
 # Binaries we actually ship to end users. The licensing workflow asserts that no

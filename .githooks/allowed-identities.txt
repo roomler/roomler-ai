@@ -46,3 +46,9 @@ noreply@github.com
 # is enabled in GitHub settings, and discovering that through a wall of refused
 # pushes is how a guard gets bypassed rather than understood.
 2255435+gjovanov@users.noreply.github.com
+
+# GitHub's own Actions bot, `github-actions[bot]`. The self-host publishing workflow opens
+# a pull request with its own token (#3401), and GitHub writes the bot as the author of
+# that pull request's squash commit. The id in front was read from GitHub's API. The
+# repository's owner allowed this address on 2026-12-25.
+41898282+github-actions[bot]@users.noreply.github.com

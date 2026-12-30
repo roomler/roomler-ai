@@ -36,6 +36,8 @@
 // FR-27: unconditional now — `ensure_running` has a real body on every
 // platform, where before this module was Windows-only.
 use anyhow::{Context, Result};
+#[cfg(target_os = "windows")]
+use roomler_node_core::no_wait::{self, Deadline};
 
 /// FR-84 D6 — the one-shot post-install launch: its decision table and the
 /// marker that makes it one-shot.
@@ -631,6 +633,16 @@ pub(crate) fn sync_enabled_in(service_env: Option<&[(String, String)]>) -> bool 
 /// not name the switch, leaves it on.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn switch_on_in(service_env: Option<&[(String, String)]>, switch: &str) -> bool {
+    switch_in(service_env, switch, true)
+}
+
+/// [`switch_on_in`] for a switch that is `default` where nothing names it.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn switch_in(
+    service_env: Option<&[(String, String)]>,
+    switch: &str,
+    default: bool,
+) -> bool {
     let value = service_env.and_then(|env| {
         tunnel_core::env::PREFIXES.iter().find_map(|prefix| {
             let name = format!("{prefix}{switch}");
@@ -639,7 +651,7 @@ pub(crate) fn switch_on_in(service_env: Option<&[(String, String)]>, switch: &st
                 .map(|(_, v)| v.as_str())
         })
     });
-    tunnel_core::env::flag_value(value, true)
+    tunnel_core::env::flag_value(value, default)
 }
 
 /// #3814 — [`sync_enabled_in`] for this install's service, as the SCM host was
@@ -699,7 +711,9 @@ pub(crate) fn too_old_here() -> Option<tunnel_core::localapi::CompanionTooOld> {
 /// #3908 — [`too_old_to_connect`] for the companion in `dir`, by the version
 /// [`known_beside`] knows for it now. `None` for `dir`: no folder of its own
 /// to look in, so a tray of unknown version. With no EXE there is no tray to
-/// refuse, and nothing is read.
+/// refuse, and nothing is read. A version nobody can read for now, because
+/// another program has the marker, is not one that is too old: nothing is
+/// reported.
 #[cfg(target_os = "windows")]
 fn too_old_beside(
     dir: Option<&std::path::Path>,
@@ -710,9 +724,11 @@ fn too_old_beside(
     let (exe_present, version) = match dir {
         Some(dir) => {
             let present = dir.join(DESKTOP_EXE).try_exists().unwrap_or(true);
-            let version = present
-                .then(|| known_beside(dir, own, versions).version)
-                .flatten();
+            let version = if present {
+                known_beside(dir, own, versions)?.version
+            } else {
+                None
+            };
             (present, version)
         }
         None => (true, None),
@@ -734,12 +750,22 @@ fn pipe_refuses_old_companions() -> bool {
     })
 }
 
-/// The version marker beside this daemon, as read; `None` when it cannot be.
+/// What the version marker at `marker` reads; `None` when it cannot be read.
+/// An error: another program has it open and has not let go by `until`, so
+/// what it says is not known, which is not the same as no marker.
 #[cfg(target_os = "windows")]
-fn sibling_marker() -> Option<String> {
-    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    std::fs::read_to_string(dir.join(VERSION_MARKER)).ok()
+fn marker_now(marker: &std::path::Path, until: Deadline) -> std::io::Result<Option<String>> {
+    match no_wait::read_to_string(marker, until) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if no_wait::is_held(&e) => Err(e),
+        Err(_) => Ok(None),
+    }
 }
+
+/// How long a look on a blocking thread asks for a version marker that another
+/// program has open. Under [`LOOK_WAIT`], so that the look ends by itself.
+#[cfg(target_os = "windows")]
+const MARKER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// #3850 — how long a refresh waits for what it reads beside the daemon (the
 /// marker, and the EXE's version resource) on a blocking thread. Both are
@@ -754,13 +780,25 @@ const LOOK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 #[cfg(target_os = "windows")]
 async fn sibling_version() -> Option<String> {
     let read = tokio::task::spawn_blocking(|| {
-        let marker = sibling_marker();
-        let exe = sibling_desktop();
-        known_version(env!("CARGO_PKG_VERSION"), marker.as_deref(), || {
-            exe.as_deref().and_then(exe_version)
-        })
+        let exe = sibling_desktop()?;
+        version_for_the_retry(
+            &exe,
+            env!("CARGO_PKG_VERSION"),
+            Deadline::after(MARKER_WAIT),
+        )
     });
     tokio::time::timeout(LOOK_WAIT, read).await.ok()?.ok()?
+}
+
+/// [`sibling_version`] of the companion at `exe`. While another program has
+/// its marker past `until`, by the EXE's own version alone; while one has the
+/// EXE, by the marker alone.
+#[cfg(target_os = "windows")]
+fn version_for_the_retry(exe: &std::path::Path, own: &str, until: Deadline) -> Option<String> {
+    let marker = marker_now(&exe.with_file_name(VERSION_MARKER), until);
+    known_version(own, marker.ok().flatten().as_deref(), || {
+        exe_version(exe, until).ok().flatten()
+    })
 }
 
 /// #3908 — what the companion EXE beside this daemon states in its own
@@ -768,29 +806,38 @@ async fn sibling_version() -> Option<String> {
 /// `roomler status` ([`too_old_here`]) and the heartbeat
 /// ([`installed_version`]). One for the process, shared by both.
 #[cfg(target_os = "windows")]
-static EXE_VERSIONS: ExeVersions = ExeVersions::new("companion-ver", exe_version);
+static EXE_VERSIONS: ExeVersions = ExeVersions::new("companion-ver", exe_version_beside);
 
 /// #3908 — the EXE's version as its last read stated it, for the files that
 /// read was made for ([`Stamp`]), and the read itself ([`exe_version`] in the
 /// daemon): on a thread of its own, one at a time
 /// ([`crate::one_in_flight::OneInFlight`]), waited for by nobody. A read that
 /// hangs (a filter driver holding the EXE) holds that one thread however
-/// often the readers ask, and they answer from the marker meanwhile.
+/// often the readers ask, and they answer from the marker meanwhile. A read
+/// that ends with an error (another program has the EXE) read nothing: no
+/// answer is kept for those files, and the next ask starts a read again.
 #[cfg(target_os = "windows")]
 struct ExeVersions {
-    read: fn(&std::path::Path) -> Option<String>,
+    read: fn(&std::path::Path) -> std::io::Result<Option<String>>,
     /// The last read's answer and the files it was made for. Locked only to
     /// look at it or to replace it, never across a read.
     last: std::sync::Mutex<Option<(Stamp, Option<String>)>>,
+    /// The version [`known_beside`] last answered with the marker read, and
+    /// the files it was for: its answer while another program has the marker.
+    answered: std::sync::Mutex<Option<(Stamp, Option<String>)>>,
     reads: crate::one_in_flight::OneInFlight<()>,
 }
 
 #[cfg(target_os = "windows")]
 impl ExeVersions {
-    const fn new(thread_name: &'static str, read: fn(&std::path::Path) -> Option<String>) -> Self {
+    const fn new(
+        thread_name: &'static str,
+        read: fn(&std::path::Path) -> std::io::Result<Option<String>>,
+    ) -> Self {
         Self {
             read,
             last: std::sync::Mutex::new(None),
+            answered: std::sync::Mutex::new(None),
             reads: crate::one_in_flight::OneInFlight::new(thread_name),
         }
     }
@@ -828,12 +875,37 @@ impl ExeVersions {
             if self.stated_for(&stamp).is_some() {
                 return;
             }
-            let stated = read(&exe);
+            let Ok(stated) = read(&exe) else {
+                return;
+            };
             *self
                 .last
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((stamp, stated));
         });
+    }
+
+    /// The companion's version while another program has its marker: the last
+    /// answer, when the files are still those it was for; else what the EXE
+    /// states, as [`Self::now`] has it; else the last answer all the same.
+    /// `None`: not known.
+    fn while_marker_held(
+        &'static self,
+        dir: &std::path::Path,
+        files: &Stamp,
+    ) -> Option<Option<String>> {
+        let answered = self
+            .answered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match answered {
+            Some((read_for, version)) if read_for == *files => Some(version),
+            answered => match self.now(dir).flatten() {
+                Some(stated) => Some(Some(stated)),
+                None => answered.map(|(_, version)| version),
+            },
+        }
     }
 
     /// Once the read running now, if any, has ended: a test's folder is
@@ -887,16 +959,37 @@ struct BesideNow {
 /// EXE states, as `versions` read it for the files there now; else the
 /// marker's own words. With no answer for those files yet, the marker's
 /// words, not settled, and the read starts.
+///
+/// ⚠️ The marker is asked for once, and another program that has it open is
+/// not waited for: the answer is then [`ExeVersions::while_marker_held`]'s, not
+/// settled. `None`: not known, which is neither "no marker" nor "too old".
 #[cfg(target_os = "windows")]
-fn known_beside(dir: &std::path::Path, own: &str, versions: &'static ExeVersions) -> BesideNow {
-    let marker = std::fs::read_to_string(dir.join(VERSION_MARKER)).ok();
+fn known_beside(
+    dir: &std::path::Path,
+    own: &str,
+    versions: &'static ExeVersions,
+) -> Option<BesideNow> {
+    // Before the marker is read: files that change meanwhile have another.
+    let files = Stamp::of(dir);
+    let Ok(marker) = marker_now(&dir.join(VERSION_MARKER), Deadline::one_ask()) else {
+        return versions
+            .while_marker_held(dir, &files)
+            .map(|version| BesideNow {
+                version,
+                settled: false,
+            });
+    };
     let mut settled = true;
     let version = known_version(own, marker.as_deref(), || {
         let stated = versions.now(dir);
         settled = stated.is_some();
         stated.flatten()
     });
-    BesideNow { version, settled }
+    *versions
+        .answered
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((files, version.clone()));
+    Some(BesideNow { version, settled })
 }
 
 /// #3850 — the version the EXE at `exe` states in its own version resource
@@ -906,9 +999,30 @@ fn known_beside(dir: &std::path::Path, own: &str, versions: &'static ExeVersions
 /// not resolved, and it is freed on every path out. Through kernel32 alone,
 /// which the daemon already imports: `GetFileVersionInfoW` would add
 /// `version.dll` to what the SYSTEM service loads. `None` when it states
-/// none or cannot be read.
+/// none or cannot be read. An error: another program has it open past `until`,
+/// so what it states is not known.
 #[cfg(target_os = "windows")]
-fn exe_version(exe: &std::path::Path) -> Option<String> {
+pub(crate) fn exe_version(
+    exe: &std::path::Path,
+    until: Deadline,
+) -> std::io::Result<Option<String>> {
+    // Open here across the mapping, which opens it again.
+    let kept = no_wait::keep(exe, no_wait::Use::Start, until)?;
+    let stated = mapped_version(exe);
+    drop(kept);
+    Ok(stated)
+}
+
+/// [`exe_version`] for the readers that wait for nobody, on the thread that
+/// reads for them ([`ExeVersions`]).
+#[cfg(target_os = "windows")]
+fn exe_version_beside(exe: &std::path::Path) -> std::io::Result<Option<String>> {
+    exe_version(exe, Deadline::after(MARKER_WAIT))
+}
+
+/// The read of [`exe_version`].
+#[cfg(target_os = "windows")]
+fn mapped_version(exe: &std::path::Path) -> Option<String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
     use windows_sys::Win32::System::LibraryLoader::{
@@ -978,19 +1092,34 @@ fn exe_version(exe: &std::path::Path) -> Option<String> {
 /// on a blocking thread. When the EXE is this version and only its marker says
 /// otherwise, an earlier swap could not write the marker: it is written again,
 /// once a pass, and nothing is swapped either way.
+///
+/// An error: another program has the marker open past `until`, or the EXE where
+/// the answer needs it. The pass ends there: a swap has to write the one and
+/// replace the other, with the tray stopped.
 #[cfg(target_os = "windows")]
-fn look_beside(own: &'static str, dest: &std::path::Path, marker: &std::path::Path) -> Installed {
-    let recorded = std::fs::read_to_string(marker).ok();
+fn look_beside(
+    own: &'static str,
+    dest: &std::path::Path,
+    marker: &std::path::Path,
+    until: Deadline,
+) -> std::io::Result<Installed> {
+    let recorded = marker_now(marker, until)?;
+    let mut held = None;
     let found = installed_state(own, dest.exists(), recorded.as_deref(), || {
-        exe_version(dest)
+        exe_version(dest, until).unwrap_or_else(|e| {
+            held = Some(e);
+            None
+        })
     });
+    if let Some(e) = held {
+        return Err(e);
+    }
     if found
         == (Installed::Current {
             by_its_version: true,
         })
     {
-        let wrote = std::fs::write(marker, format!("{own}\n")).map_err(|e| e.to_string());
-        match MARKER_WRITES.wrote(wrote) {
+        match MARKER_WRITES.wrote(write_the_marker(marker, own, until)) {
             None => tracing::info!(
                 version = own,
                 recorded = recorded
@@ -1004,7 +1133,18 @@ fn look_beside(own: &'static str, dest: &std::path::Path, marker: &std::path::Pa
             line => log_marker_line(line, marker, own),
         }
     }
-    found
+    Ok(found)
+}
+
+/// The version marker, written to say `version`. The words of an error are for
+/// [`MarkerWrites::wrote`].
+#[cfg(target_os = "windows")]
+fn write_the_marker(
+    marker: &std::path::Path,
+    version: &str,
+    until: Deadline,
+) -> std::result::Result<(), String> {
+    no_wait::write(marker, format!("{version}\n").as_bytes(), until).map_err(|e| e.to_string())
 }
 
 /// #3850 — the line for a write of the version marker ([`MarkerWrites`]).
@@ -1042,25 +1182,82 @@ pub async fn launch_once_after_install(owner: LaunchOwner) {
     launch_once::run(owner).await
 }
 
-/// FR-84 D6 — what the SCM service host does for the companion at every
-/// start, after the version refresh: bring the machine-wide Run value in line
-/// with the device switch and the installed EXE (the self-heal), then run the
-/// post-install launcher.
+/// FR-84 D6 — what the SCM service host does for the companion at every start, after
+/// the version refresh: bring the machine-wide Run value in line with the device switch
+/// and the installed EXE (the self-heal), then run the post-install launcher.
 #[cfg(target_os = "windows")]
 pub async fn scm_host_startup() {
-    sync_machine_autostart_logged(scm_companion_autostart());
-    launch_once_after_install(LaunchOwner::ScmHost).await;
+    let launch = launch_once_after_install(LaunchOwner::ScmHost);
+    host_startup_with(
+        scm_companion_autostart,
+        sync_machine_autostart_logged,
+        launch,
+    )
+    .await;
+}
+
+/// [`scm_host_startup`], with its steps given. The config can be a person's own, and
+/// another program may have it open for a while: past the first look the
+/// login start is a task of its own, and the launcher and what the host does after it go
+/// on.
+#[cfg(any(target_os = "windows", test))]
+async fn host_startup_with(
+    switch: impl Fn() -> Result<bool> + Copy + Send + 'static,
+    sync: impl FnOnce(bool) + Send + 'static,
+    launch: impl Future<Output = ()>,
+) {
+    // `switch` may wait for a file.
+    let look = move || async move {
+        let read = tokio::task::spawn_blocking(switch).await;
+        read.unwrap_or(Ok(true))
+    };
+    match look().await {
+        Ok(on) => sync(on),
+        // The switch may be off, and what is written here stands for every account.
+        Err(e) => {
+            tracing::warn!(
+                error = %format!("{e:#}"),
+                "companion: the config is in use: the login start stays as it is until the \
+                 config can be read"
+            );
+            tokio::spawn(async move {
+                let began = tokio::time::Instant::now();
+                loop {
+                    tokio::time::sleep(switch_looks_again(began.elapsed())).await;
+                    if let Ok(on) = look().await {
+                        return sync(on);
+                    }
+                }
+            });
+        }
+    }
+    launch.await;
+}
+
+/// How long after a look at a config in use the host looks again: a program that has it
+/// open for a moment is met by the first minute's looks, and one that stays costs a look
+/// a minute.
+#[cfg(any(target_os = "windows", test))]
+fn switch_looks_again(since: std::time::Duration) -> std::time::Duration {
+    let minute = std::time::Duration::from_secs(60);
+    if since < minute {
+        std::time::Duration::from_secs(5)
+    } else {
+        minute
+    }
 }
 
 /// The device's `companion_autostart` as the SCM host can see it: from the
-/// config the worker uses (machine-global, else the console user's); ON when
-/// none is readable yet (a fresh install before enrollment).
+/// config the worker uses (machine-global, else the console user's without
+/// SystemContext, #3803); ON when none is readable yet (a fresh install before
+/// enrollment). An error while another program has it open.
 #[cfg(target_os = "windows")]
-pub fn scm_companion_autostart() -> bool {
+pub fn scm_companion_autostart() -> Result<bool> {
     use crate::win_service::supervisor;
     let token = supervisor::active_console_session_id()
         .and_then(|sid| supervisor::query_user_token(sid).ok().flatten());
-    launch_once::scm_worker_config(token.as_ref()).is_none_or(|c| c.companion_autostart)
+    let cfg = launch_once::scm_worker_config(token.as_ref())?;
+    Ok(cfg.is_none_or(|c| c.companion_autostart))
 }
 
 /// FR-84 D6 — `HKLM\…\Run\Roomler Desktop`: present iff the device switch is
@@ -1100,7 +1297,8 @@ fn sync_login_autostart(
     else {
         return;
     };
-    let desired = desired_run_value(companion_autostart, &exe, exe.exists(), opted_out);
+    let installed = tray_is_installed(&exe);
+    let desired = desired_run_value(companion_autostart, &exe, installed, opted_out);
     match sync_value(
         hive,
         WINDOWS_RUN_SUBKEY,
@@ -1113,6 +1311,23 @@ fn sync_login_autostart(
             tracing::warn!(?hive, error = %e, "companion login start (Run value): could not update")
         }
     }
+}
+
+/// Whether the desktop app is installed as `exe`. A swap ([`FsSwap`]) moves the EXE aside
+/// for a moment, and the login start can be written beside it: the copy moved aside
+/// counts. The EXE is looked for once more after it, for the swap can have ended between
+/// the two looks.
+#[cfg(target_os = "windows")]
+fn tray_is_installed(exe: &std::path::Path) -> bool {
+    let is_aside = |e: std::fs::DirEntry| {
+        let name = e.file_name();
+        name.to_str().is_some_and(|n| is_aside_name(n, OLD_SUFFIX))
+    };
+    let aside = || {
+        let folder = exe.parent().and_then(|d| std::fs::read_dir(d).ok());
+        folder.is_some_and(|d| d.flatten().any(is_aside))
+    };
+    exe.exists() || aside() || exe.exists()
 }
 
 /// FR-84 D6 — remove the Run value an uninstall leaves behind (`Ok(true)` =
@@ -1194,7 +1409,7 @@ pub(crate) async fn ensure_running_verdict() -> TrayVerdict {
 
 /// #4140 — the companion's verdict for a question, with the cause kept:
 /// "the tray is not up" and "the tray is up, and the question cannot reach
-/// it" were both `false` ([`ensure_running`], [`up_for_a_question`]), so the
+/// it" were both `false` ([`ensure_running`]), so the
 /// caller of an exec or SSH question no surface showed was told that the app
 /// was not running when it ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1202,20 +1417,26 @@ pub(crate) enum TrayVerdict {
     /// The tray is up, and this daemon's question reaches it.
     Up,
     /// The tray is not up: no companion on this host, nobody at the screen,
-    /// or a start that failed or ran out of its wait. The road is not asked.
+    /// or a start that failed. The road is not asked.
     NotUp,
+    /// #3962 — the tray's start gave no answer in its wait, and goes on, or its
+    /// program was in use: the
+    /// tray may come up after this and show the question. Read as
+    /// [`Self::NotUp`] by all but [`Self::may_yet_show`]. The road is not
+    /// asked.
+    Late,
     /// #3864, #3967 — the tray is up, and a Mac's road from this daemon's
     /// question to it is closed ([`reaches_the_tray`] logs why).
     RoadClosed,
 }
 
 impl TrayVerdict {
-    /// The verdict of a tray whose own half answered `up`: the road is asked
+    /// The verdict of a tray whose own half answered `tray`: the road is asked
     /// of a tray that is up, and only of one, as `tray_up() &&
     /// reaches_the_tray()` asked it.
-    async fn of_a_tray(up: bool) -> Self {
-        if !up {
-            return Self::NotUp;
+    async fn of_a_tray(tray: Self) -> Self {
+        if tray != Self::Up {
+            return tray;
         }
         if reaches_the_tray().await {
             Self::Up
@@ -1228,6 +1449,15 @@ impl TrayVerdict {
     /// caller with no words to pick reads, as before #4140.
     pub(crate) fn up(self) -> bool {
         self == Self::Up
+    }
+
+    /// #3962 — whether a tray that does not show the question may still come
+    /// to: its start goes on, or it is up behind a closed road, which can open
+    /// while the question waits (a screen worker or a per-user half that
+    /// starts, a person socket slow to answer). A viewer is told at once that
+    /// nothing showed its question only where this is `false`.
+    pub(crate) fn may_yet_show(self) -> bool {
+        matches!(self, Self::Late | Self::RoadClosed)
     }
 
     /// #4140 — why the companion did not show a question that no other
@@ -1245,21 +1475,28 @@ impl TrayVerdict {
 /// #3983 — the tray's half of [`ensure_running`]'s verdict: whether the tray
 /// is up, started if it was not, within the start's own wait, and kept as
 /// [`EnsureVerdicts`] keeps it. The road to the tray ([`reaches_the_tray`]) is
-/// the other half, asked after it.
-async fn tray_up() -> bool {
-    let verdicts = ensure_verdicts();
-    if let Some(up) = verdicts.standing() {
-        return up;
+/// the other half, asked after it, so this is never
+/// [`TrayVerdict::RoadClosed`].
+///
+/// #4054 — on a Mac it is kept for the person the start looked at, who can be
+/// another than the one at the screen when this asked: a start in flight is
+/// waited out first, and the screen can change hands meanwhile. Kept for the
+/// one who asked, it answered for them after they came back.
+async fn tray_up() -> TrayVerdict {
+    let asked_for = person_asked_for();
+    if let Some(tray) = verdicts_of(asked_for).standing() {
+        return tray;
     }
 
-    let (up, stands) = match ensure_running_inner().await {
+    let StartOf { whose, answer } = ensure_running_inner().await;
+    let (tray, stands) = match answer {
         Ok(EnsureOutcome::AlreadyRunning) => {
             tracing::debug!("desktop companion is already running");
-            (true, ENSURE_COOLDOWN)
+            (TrayVerdict::Up, ENSURE_COOLDOWN)
         }
         Ok(EnsureOutcome::Started) => {
             tracing::info!("started the desktop companion for a prompt");
-            (true, ENSURE_COOLDOWN)
+            (TrayVerdict::Up, ENSURE_COOLDOWN)
         }
         Ok(EnsureOutcome::Unsupported) => {
             tracing::info!(
@@ -1267,7 +1504,16 @@ async fn tray_up() -> bool {
                  answer with `roomlerd consent --list` / `--approve`, or set this device to \
                  email/push consent"
             );
-            (false, ENSURE_COOLDOWN)
+            (TrayVerdict::NotUp, ENSURE_COOLDOWN)
+        }
+        // A question that joined the start late has this answer inside its own wait. For
+        // it too the tray may come up: whoever has the file open can let go any moment.
+        Ok(EnsureOutcome::InUse) => {
+            tracing::warn!(
+                asks_again_in = ?ENSURE_RETRY_AFTER_ERROR,
+                "could not start the desktop companion: another program has its file open"
+            );
+            (TrayVerdict::Late, ENSURE_RETRY_AFTER_ERROR)
         }
         Err(e) => {
             tracing::warn!(
@@ -1275,12 +1521,33 @@ async fn tray_up() -> bool {
                 asks_again_in = ?ENSURE_RETRY_AFTER_ERROR,
                 "could not start the desktop companion — an on-screen prompt is not possible"
             );
-            (false, ENSURE_RETRY_AFTER_ERROR)
+            // #3962 — kept with the verdict: a question answered from it is
+            // no surer that nothing will come up.
+            let tray = if e.is::<StartNotAnswered>() {
+                TrayVerdict::Late
+            } else {
+                TrayVerdict::NotUp
+            };
+            (tray, ENSURE_RETRY_AFTER_ERROR)
         }
     };
-    verdicts.keep(up, stands);
-    up
+    verdicts_of(whose.unwrap_or(asked_for)).keep(tray, stands);
+    tray
 }
+
+/// #3962 — a tray's start that did not answer ([`started_in_time`]): it ran
+/// out of its wait and goes on, or its thread ended with no answer. Not a
+/// start that failed: whether the tray is up is not known.
+#[derive(Debug)]
+struct StartNotAnswered(String);
+
+impl std::fmt::Display for StartNotAnswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StartNotAnswered {}
 
 /// One attempt per this interval, process-wide, after a verdict that cannot
 /// change soon: the tray is up, or there is no companion on this host.
@@ -1303,12 +1570,12 @@ const ENSURE_RETRY_AFTER_ERROR: std::time::Duration = std::time::Duration::from_
 /// at all.
 struct EnsureVerdicts(std::sync::Mutex<Option<EnsureVerdict>>);
 
-/// A verdict of [`ensure_running`]: when it was reached, whether the companion
-/// is up, and how long that stands.
+/// A verdict of [`ensure_running`]: when it was reached, the tray's half of it
+/// ([`tray_up`]), and how long that stands.
 #[derive(Debug, Clone, Copy)]
 struct EnsureVerdict {
     at: std::time::Instant,
-    up: bool,
+    tray: TrayVerdict,
     stands: std::time::Duration,
 }
 
@@ -1318,36 +1585,95 @@ impl EnsureVerdicts {
     }
 
     /// The last verdict, while it stands.
-    fn standing(&self) -> Option<bool> {
+    fn standing(&self) -> Option<TrayVerdict> {
         let last = *self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        last.filter(|v| v.at.elapsed() < v.stands).map(|v| v.up)
+        last.filter(|v| v.at.elapsed() < v.stands).map(|v| v.tray)
     }
 
-    /// `up`, standing `stands` from now.
-    fn keep(&self, up: bool, stands: std::time::Duration) {
+    /// `tray`, standing `stands` from now.
+    fn keep(&self, tray: TrayVerdict, stands: std::time::Duration) {
         *self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(EnsureVerdict {
             at: std::time::Instant::now(),
-            up,
+            tray,
             stands,
         });
     }
 }
 
-/// The verdicts [`ensure_running`] keeps: the daemon's, or under a test's
-/// stand-in ([`tray_stand_in`]) that test's own.
-fn ensure_verdicts() -> &'static EnsureVerdicts {
-    static VERDICTS: EnsureVerdicts = EnsureVerdicts::new();
+/// #4054 — whose a verdict is: on a Mac the uid of the person at the screen,
+/// `None` where nobody is; off a Mac always `None`, nobody's by name.
+type Person = Option<u32>;
+
+/// #4054 — a start's answer, and whose tray it is about.
+#[derive(Debug, Clone)]
+struct StartOf<E> {
+    /// On a Mac, who was at the screen when the start last looked (`Some(None)`:
+    /// nobody). `None`: it did not look (no app installed), it gave no answer in
+    /// time, or this is no Mac, where the tray is the host's.
+    whose: Option<Person>,
+    answer: std::result::Result<EnsureOutcome, E>,
+}
+
+/// #4054 — [`ensure_running`]'s verdicts, each person's apart: on a Mac "the
+/// tray is up" is said of the person at the screen, and it stands
+/// [`ENSURE_COOLDOWN`]. Kept for the process, it answered for the next person
+/// too when the screen changed hands inside that time. Off a Mac there is one
+/// entry, nobody's by name, as before. One small entry an account that was ever
+/// at the screen, for the process's life.
+struct VerdictsByPerson(
+    std::sync::Mutex<std::collections::BTreeMap<Person, &'static EnsureVerdicts>>,
+);
+
+impl VerdictsByPerson {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(std::collections::BTreeMap::new()))
+    }
+
+    /// `person`'s own verdicts. `None`: nobody at the screen, a look that
+    /// failed, and every daemon off a Mac.
+    fn of(&self, person: Person) -> &'static EnsureVerdicts {
+        let mut kept = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.entry(person)
+            .or_insert_with(|| Box::leak(Box::new(EnsureVerdicts::new())))
+    }
+}
+
+/// The verdicts [`ensure_running`] keeps for `person`: the daemon's, or under a
+/// test's stand-in ([`tray_stand_in`]) that test's own.
+fn verdicts_of(person: Person) -> &'static EnsureVerdicts {
+    static VERDICTS: VerdictsByPerson = VerdictsByPerson::new();
     #[cfg(all(test, any(target_os = "windows", unix)))]
     if let Some(stood) = tray_stand_in::now() {
-        return stood.verdicts;
+        return stood.verdicts.of(person);
     }
-    &VERDICTS
+    VERDICTS.of(person)
+}
+
+/// #4054 — whose verdict a question asks for: on a Mac that of the person at
+/// the screen now, by one `stat` of a device node, which waits on no other
+/// process.
+fn person_asked_for() -> Person {
+    #[cfg(all(test, any(target_os = "windows", unix)))]
+    if let Some(stood) = tray_stand_in::now() {
+        return stood.person();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        person_at_the_screen().ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 /// #3983 — the companion's verdict for a consent question: read beside the
@@ -1360,22 +1686,19 @@ fn ensure_verdicts() -> &'static EnsureVerdicts {
 /// and a person socket slow to answer ran out of it, and a question the tray
 /// could show read as having no surface. Off a Mac's root daemon the road is
 /// direct and answers at once, so the wait is the start's alone, as before.
-async fn up_for_a_question() -> bool {
-    verdict_for_a_question().await.up()
-}
-
-/// #4140 — [`up_for_a_question`]'s verdict with its cause kept, for an SSH
-/// question's words ([`Companion::verdict`]).
+/// #4140, #3962 — with its cause kept, for an SSH question's words
+/// ([`Companion::verdict`]) and for what an RC question's viewer is told. A
+/// start that runs out of the budget is [`TrayVerdict::Late`].
 async fn verdict_for_a_question() -> TrayVerdict {
     TrayVerdict::of_a_tray(
         tokio::time::timeout(crate::signaling::COMPANION_START_BUDGET, tray_up())
             .await
-            .unwrap_or(false),
+            .unwrap_or(TrayVerdict::Late),
     )
     .await
 }
 
-// #3983 — the longest a question waits for `up_for_a_question` before its
+// #3983 — the longest a question waits for `verdict_for_a_question` before its
 // window starts: an SSH session's or a recording's (an RC prompt's has not
 // since #4000; #3888 had it wait). The hub waits `CONSENT_VERDICT_GRACE`
 // (crates/remote_control/src/consent.rs:149) past the window it announced for
@@ -1384,6 +1707,9 @@ async fn verdict_for_a_question() -> TrayVerdict {
 // FR-149 P1 — and before it, on a one-row Mac's root daemon, the wait for the
 // screen worker's word on its panel (`PANEL_WITHIN`), which a question that
 // goes on to the app waits out first.
+// #2029 — not counted: the 2 s that an X server that hangs costs first on
+// Linux (`x11_ask::UP_WITHIN`). With the start's 3 s they come to that grace,
+// not under it, and no timer of the hub's runs for these two questions.
 const _: () = assert!(
     crate::indicator::session_panel::PANEL_WITHIN.as_millis()
         + crate::signaling::COMPANION_START_BUDGET.as_millis()
@@ -1392,16 +1718,16 @@ const _: () = assert!(
 );
 
 /// #3888 — the companion's start for a consent prompt, as the WS loop asks
-/// for it ([`up_for_a_question`]: the start within
+/// for it ([`verdict_for_a_question`]: the start within
 /// [`crate::signaling::COMPANION_START_BUDGET`], then the road to the tray):
 /// STARTED, on a task of its own, and never waited for here. The
 /// start asks other processes (logind, the process list, launchd), and the
 /// loop reads its next frame meanwhile. Its verdict is the session's consent
-/// task's ([`Starting::up`]), read beside the question's window since #4000
+/// task's ([`Starting::verdict`]), read beside the question's window since #4000
 /// (#3888 waited for it before the window started), so a start that failed or
 /// ran out of time is still `no_prompt_surface`, as when the loop waited for it.
 pub(crate) async fn start_for_prompt() -> Starting {
-    let start = up_for_a_question();
+    let start = verdict_for_a_question();
     // A test stands the tray's start in for its own task; the start runs on a
     // task of its own, so the stand-in goes with it.
     #[cfg(all(test, any(target_os = "windows", unix)))]
@@ -1418,14 +1744,15 @@ pub(crate) async fn start_for_prompt() -> Starting {
 }
 
 /// #3888 — a companion's start for a prompt ([`start_for_prompt`]).
-pub(crate) struct Starting(tokio::task::JoinHandle<bool>);
+pub(crate) struct Starting(tokio::task::JoinHandle<TrayVerdict>);
 
 impl Starting {
     /// Whether the companion is up to show the question: its start's
-    /// verdict. `false` for a start that failed, that did not answer within
-    /// its budget, or that ended with no answer.
-    pub(crate) async fn up(self) -> bool {
-        self.0.await.unwrap_or(false)
+    /// verdict. Not up for a start that failed, that did not answer within
+    /// its budget, or that ended with no answer; the last two are
+    /// [`TrayVerdict::Late`].
+    pub(crate) async fn verdict(self) -> TrayVerdict {
+        self.0.await.unwrap_or(TrayVerdict::Late)
     }
 }
 
@@ -1436,7 +1763,7 @@ impl Starting {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Companion {
     /// Ask the system: start the companion if it is installed and not
-    /// running ([`up_for_a_question`], bounded).
+    /// running ([`verdict_for_a_question`], bounded).
     System,
     /// A fixed answer — for tests, which must never launch the real app.
     Fixed(bool),
@@ -1454,7 +1781,7 @@ pub enum Companion {
 impl Companion {
     /// Is the companion up to show the question? [`Self::System`] waits for
     /// a start at most [`crate::signaling::COMPANION_START_BUDGET`], then for
-    /// the road to the tray at most its own 1 s ([`up_for_a_question`]).
+    /// the road to the tray at most its own 1 s ([`verdict_for_a_question`]).
     ///
     /// Compiled where something asks through it: a remote recording (an SSH
     /// session reads [`Self::verdict`] since #4140). Built without it, it is
@@ -1580,7 +1907,10 @@ fn installed_beside(dir: &std::path::Path, own: &str, versions: &'static ExeVers
             settled: true,
         };
     }
-    known_beside(dir, own, versions)
+    known_beside(dir, own, versions).unwrap_or(BesideNow {
+        version: None,
+        settled: false,
+    })
 }
 
 /// macOS: `CFBundleShortVersionString` out of the app bundle's `Info.plist`.
@@ -1715,7 +2045,7 @@ mod version_tests {
 mod console_tests {
     use super::{
         console_owner_person, seat0_active_session, seat0_person_uid, session_account,
-        session_person, session_person_uid, show_field,
+        session_person, session_person_uid, show_field, whose_tray,
     };
 
     /// `key=value` lines, the whole key and nothing but it: `NameX=` is not
@@ -1867,6 +2197,22 @@ mod console_tests {
             .to_string();
         assert!(e.contains("system account _mbsetupuser"), "{e}");
     }
+
+    /// #4054 — whose tray shows a Mac daemon's questions: for root, whoever is at
+    /// the screen; for a daemon that runs as a person, theirs, and only while
+    /// they are the one there. Never anybody's at the login window.
+    #[test]
+    fn a_macs_question_is_for_the_tray_of_the_person_at_the_screen() {
+        assert_eq!(whose_tray(501, 0).unwrap(), 501);
+        assert_eq!(whose_tray(502, 0).unwrap(), 502);
+        assert_eq!(whose_tray(501, 501).unwrap(), 501);
+        for euid in [0, 501] {
+            let e = whose_tray(0, euid).unwrap_err().to_string();
+            assert!(e.contains("the login window is showing"), "{euid}: {e}");
+        }
+        let e = whose_tray(502, 501).unwrap_err().to_string();
+        assert!(e.contains("somebody else is at this Mac's screen"), "{e}");
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1875,6 +2221,9 @@ enum EnsureOutcome {
     Started,
     /// No companion ships for this platform / this install shape.
     Unsupported,
+    /// Another program had the tray's program open for as long as the start asked for it.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    InUse,
 }
 
 /// #3855, #3858 — the tray's start for a prompt, off the async worker, on
@@ -1884,10 +2233,10 @@ enum EnsureOutcome {
 /// async function never awaited, so each step ran on the worker that polled
 /// it, for as long as it took (logind, the account database or systemd-run on
 /// Linux; the process list or `CreateProcessAsUserW` on Windows; `pgrep`,
-/// `stat`, `id` or `launchctl` on macOS), and the callers' 3 s timeout could
-/// not fire.
+/// the account database or `launchctl` on macOS), and the callers' 3 s timeout
+/// could not fire.
 #[cfg(any(target_os = "windows", unix))]
-async fn ensure_running_inner() -> Result<EnsureOutcome> {
+async fn ensure_running_inner() -> StartOf<anyhow::Error> {
     // A test stands the steps in for its own task, with starts in flight of
     // its own.
     #[cfg(test)]
@@ -2033,6 +2382,7 @@ fn installed_desktop() -> Result<Option<std::path::PathBuf>> {
 fn started_outcome(start: TrayStart) -> Result<EnsureOutcome> {
     match start {
         TrayStart::Started { .. } => Ok(EnsureOutcome::Started),
+        TrayStart::InUse(_) => Ok(EnsureOutcome::InUse),
         not_started => Err(anyhow::anyhow!("{}", not_started.describe())),
     }
 }
@@ -2061,20 +2411,22 @@ fn respawn_context_for_self() -> RespawnContext {
 #[repr(u8)]
 enum TrayStep {
     Bundle,
-    Running,
     Console,
+    Running,
     Account,
     Launchctl,
+    Open,
 }
 
 #[cfg(target_os = "macos")]
 impl TrayStep {
     fn from_u8(at: u8) -> Self {
         match at {
-            1 => Self::Running,
-            2 => Self::Console,
+            1 => Self::Console,
+            2 => Self::Running,
             3 => Self::Account,
             4 => Self::Launchctl,
+            5 => Self::Open,
             _ => Self::Bundle,
         }
     }
@@ -2083,129 +2435,386 @@ impl TrayStep {
     fn waiting_on(self) -> &'static str {
         match self {
             Self::Bundle => "the companion's app bundle (`/Applications/Roomler.app`)",
+            Self::Console => "the console's owner (`/dev/console`)",
             Self::Running => "the process list (`pgrep`)",
-            Self::Console => "the console's owner (`stat /dev/console`)",
-            Self::Account => "the account database (`id -u`, for the console user's uid)",
+            Self::Account => "the account database (whose account owns the console)",
             Self::Launchctl => "launchd (`launchctl kickstart`)",
+            Self::Open => {
+                "the app's opening in the person's session (`launchctl asuser`, `sudo`, `open`)"
+            }
         }
     }
 }
 
 /// #3858 — the blocking steps of the macOS tray's start for a prompt: whether
-/// the app is installed, whether a tray runs (the process list), who owns the
-/// console, that account's uid (the account database) and launchd's start of
-/// the LaunchAgent. Each is a seam a test stands in; the daemon's are
-/// [`TraySteps::real`].
+/// the app is installed, whose tray it is (who owns the console), whether that
+/// person's tray runs (the process list), whether the account is a person's
+/// (the account database) and launchd's start of the LaunchAgent, or the app's
+/// opening for a person who has none, once the bundle is seen to be root's own.
+/// Each is a seam a test stands in; the daemon's are [`TraySteps::real`].
 #[cfg(target_os = "macos")]
 #[derive(Clone)]
 struct TraySteps {
     installed: std::sync::Arc<InstalledStep>,
-    running: std::sync::Arc<RunningStep>,
     console: std::sync::Arc<ConsoleStep>,
-    uid: std::sync::Arc<UidStep>,
+    running: std::sync::Arc<RunningStep>,
+    account: std::sync::Arc<AccountStep>,
     launchctl: std::sync::Arc<LaunchctlStep>,
+    bundle: std::sync::Arc<BundleStep>,
+    /// Whether this daemon is root, which alone may open the app in another
+    /// person's session ([`open_the_app`]).
+    as_root: bool,
+    /// Whether it is a one-row Mac's root daemon
+    /// ([`crate::consent_relay::one_row`]), whose worker answers the app of
+    /// whoever is at the screen. A two-row Mac's root half opens none: the app
+    /// of a person with no per-user half has no daemon there to ask, so it
+    /// could not show the question.
+    one_row: bool,
 }
 
 /// Whether the app bundle is installed.
 #[cfg(target_os = "macos")]
 type InstalledStep = dyn Fn() -> bool + Send + Sync;
-/// Whether a tray runs.
+/// The uid of the person whose tray it is, or why there is nobody.
 #[cfg(target_os = "macos")]
-type RunningStep = dyn Fn() -> bool + Send + Sync;
-/// The console's owner, a person's account, or why there is none.
+type ConsoleStep = dyn Fn() -> Result<u32> + Send + Sync;
+/// Whether the person with this uid already runs it.
 #[cfg(target_os = "macos")]
-type ConsoleStep = dyn Fn() -> Result<String> + Send + Sync;
-/// That account's uid.
+type RunningStep = dyn Fn(u32) -> bool + Send + Sync;
+/// Why the account with this uid is not a person's, if it is not.
 #[cfg(target_os = "macos")]
-type UidStep = dyn Fn(&str) -> Result<u32> + Send + Sync;
-/// launchctl, run.
+type AccountStep = dyn Fn(u32) -> Result<()> + Send + Sync;
+/// launchctl, run, and stopped where it hangs.
 #[cfg(target_os = "macos")]
 type LaunchctlStep =
     dyn Fn(std::process::Command) -> std::io::Result<std::process::Output> + Send + Sync;
+/// Why root does not open the installed app, if it does not.
+#[cfg(target_os = "macos")]
+type BundleStep = dyn Fn() -> Option<String> + Send + Sync;
 
 #[cfg(target_os = "macos")]
 impl TraySteps {
     /// The daemon's own steps.
     fn real() -> Self {
-        const BUNDLE: &str = "/Applications/Roomler.app";
         Self {
-            installed: std::sync::Arc::new(|| std::path::Path::new(BUNDLE).exists()),
-            running: std::sync::Arc::new(|| pgrep_running("roomler-desktop")),
-            console: std::sync::Arc::new(console_user_name),
-            uid: std::sync::Arc::new(account_uid),
-            launchctl: std::sync::Arc::new(|mut cmd: std::process::Command| cmd.output()),
+            installed: std::sync::Arc::new(|| std::path::Path::new(MAC_BUNDLE).exists()),
+            console: std::sync::Arc::new(person_at_the_screen),
+            running: std::sync::Arc::new(companion_running_for_uid),
+            account: std::sync::Arc::new(a_persons_account),
+            launchctl: std::sync::Arc::new(|mut cmd: std::process::Command| {
+                tunnel_core::child::output_bounded(&mut cmd, LAUNCHCTL_WITHIN)
+            }),
+            bundle: std::sync::Arc::new(|| bundle_refusal(owner_and_mode)),
+            // SAFETY: `geteuid` reads the caller's own credentials; it cannot fail.
+            as_root: unsafe { libc::geteuid() } == 0,
+            one_row: crate::consent_relay::one_row(),
         }
     }
 }
 
-/// The macOS tray's start, blocking, on the start in flight's thread: its
-/// steps in the order the start has always taken them, each recorded in `at`
-/// as it begins. `Started` only when launchctl exited 0.
+/// #4054 — how long one `launchctl` of the start may take, the app's opening
+/// among them: twice what a question waits for the start ([`TRAY_START_WAIT`]).
+/// One start is in flight for everybody, so one that hangs would hold the next
+/// person's start for as long as it hung. #5375 — launchd is asked again for as
+/// long as a person signs in, so the wait of a question is over first.
 #[cfg(target_os = "macos")]
-fn start_tray(
-    steps: &TraySteps,
-    at: &std::sync::atomic::AtomicU8,
-) -> std::result::Result<EnsureOutcome, String> {
-    const LABEL: &str = "com.roomler.desktop";
+const LAUNCHCTL_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Where the package puts the app, one for every account of the Mac.
+#[cfg(any(target_os = "macos", test))]
+const MAC_BUNDLE: &str = "/Applications/Roomler.app";
+
+/// #4054 — the parts of [`MAC_BUNDLE`] that say which program its opening runs.
+#[cfg(any(target_os = "macos", test))]
+const MAC_BUNDLE_PARTS: [(&str, crate::one_row::Expected); 5] = {
+    use crate::one_row::Expected::{File, Folder};
+    [
+        ("", Folder),
+        ("/Contents", Folder),
+        ("/Contents/Info.plist", File),
+        ("/Contents/MacOS", Folder),
+        ("/Contents/MacOS/roomler-desktop", File),
+    ]
+};
+
+/// #4054 — why root does not open the installed app, if it does not: root opens
+/// the bundle only when it is root's own and nobody else can write it. Each of
+/// [`MAC_BUNDLE_PARTS`], as `lstat` reads it (its owner and full mode), by the
+/// rule `one-row` starts a person's child by
+/// ([`crate::one_row::not_roots_alone`]). The package installs it so, and CI's
+/// install of it checks that.
+#[cfg(any(target_os = "macos", test))]
+fn bundle_refusal(lstat: impl Fn(&str) -> std::io::Result<(u32, u32)>) -> Option<String> {
+    MAC_BUNDLE_PARTS.iter().find_map(|(part, want)| {
+        let path = format!("{MAC_BUNDLE}{part}");
+        crate::one_row::not_roots_alone(&path, *want, lstat(&path))
+    })
+}
+
+/// `path`'s owner and full mode, the path's own: a link is not followed.
+#[cfg(target_os = "macos")]
+fn owner_and_mode(path: &str) -> std::io::Result<(u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).map(|m| (m.uid(), m.mode()))
+}
+
+/// What `launchctl` exits with when launchd knows no such service in the domain
+/// it was asked about (`Could not find service`). Read of a `kickstart` on macOS
+/// 15.8.3; 112 is another answer there, a person with no session (`Could not
+/// find domain`).
+#[cfg(target_os = "macos")]
+const NO_SUCH_SERVICE: i32 = 113;
+
+/// #4054 — whether launchd knows no such service, by [`NO_SUCH_SERVICE`] or by
+/// its words, as the package's post-install script reads it.
+#[cfg(target_os = "macos")]
+fn no_such_service(out: &std::process::Output) -> bool {
+    out.status.code() == Some(NO_SUCH_SERVICE)
+        || (!out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("Could not find service"))
+}
+
+/// What `launchctl` exits with while launchd takes no start for a person
+/// (`Domain does not support specified action`). Read on macOS 15.7.7 from the
+/// moment the screen was theirs as they signed in; launchd knew the app's job
+/// 0.4 to 1.5 s after that moment.
+#[cfg(target_os = "macos")]
+const NO_START_YET: i32 = 125;
+
+/// #5375 — whether launchd takes no start for that person yet, by
+/// [`NO_START_YET`] or by its words.
+#[cfg(target_os = "macos")]
+fn takes_no_start_yet(out: &std::process::Output) -> bool {
+    out.status.code() == Some(NO_START_YET)
+        || (!out.status.success()
+            && String::from_utf8_lossy(&out.stderr)
+                .contains("Domain does not support specified action"))
+}
+
+/// #4054 — how long after launchd knew no such service it is asked once more,
+/// before the app is opened by root. While a person signs in, the console is
+/// theirs before launchd has loaded their LaunchAgents. An app opened in that
+/// gap is started a second time by launchd, and an app that is started again
+/// shows its window, over the question. #5375 — and between two asks while it
+/// takes no start for them yet.
+#[cfg(target_os = "macos")]
+const LAUNCHD_ASKED_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The macOS tray's start, blocking, on the start in flight's thread: its
+/// steps in order, each recorded in `at` as it begins. `Started` only when
+/// launchctl, or the app's opening, exited 0.
+///
+/// #4054 — the tray is the person's at the screen, as on Linux: who that is
+/// comes first, and the process list is asked for their app alone. Asked for
+/// anybody's, it found the app of a person who had switched away. The person at
+/// the screen then got no app of their own, and their question was on no screen.
+///
+/// Whoever is at the screen when the start ends is whom the question is for. So
+/// when somebody else has come meanwhile, it starts over for them, once: an
+/// answer about the person who left, a refusal among them, says nothing of the
+/// app of the one who is there.
+#[cfg(target_os = "macos")]
+fn start_tray(steps: &TraySteps, at: &std::sync::atomic::AtomicU8) -> StartOf<String> {
     let step = |now: TrayStep| at.store(now as u8, std::sync::atomic::Ordering::SeqCst);
     step(TrayStep::Bundle);
     if !(steps.installed)() {
         // Not an error, for the same reason as the Windows arm: a daemon-only
         // install is a supported shape, and the caller reports
         // `no_prompt_surface` either way. Saying WHICH keeps the log honest.
-        return Ok(EnsureOutcome::Unsupported);
+        return StartOf {
+            whose: None,
+            answer: Ok(EnsureOutcome::Unsupported),
+        };
     }
+    let mut started_over = false;
+    loop {
+        step(TrayStep::Console);
+        let uid = match (steps.console)() {
+            Ok(uid) => uid,
+            Err(e) => {
+                return StartOf {
+                    whose: Some(None),
+                    answer: Err(no_console_user(e)),
+                };
+            }
+        };
+        let answer = start_persons_tray(uid, steps, step);
+        if !started_over && matches!((steps.console)(), Ok(now) if now != uid) {
+            started_over = true;
+            continue;
+        }
+        return StartOf {
+            whose: Some(Some(uid)),
+            answer,
+        };
+    }
+}
+
+/// Why there is nobody to start the tray for, in the start's words.
+#[cfg(target_os = "macos")]
+fn no_console_user(e: anyhow::Error) -> String {
+    format!("resolving the console user: {e:#}")
+}
+
+/// [`start_tray`] for `uid`, the person at the screen.
+#[cfg(target_os = "macos")]
+fn start_persons_tray(
+    uid: u32,
+    steps: &TraySteps,
+    step: impl Fn(TrayStep),
+) -> std::result::Result<EnsureOutcome, String> {
+    const LABEL: &str = "com.roomler.desktop";
     step(TrayStep::Running);
-    if (steps.running)() {
+    if (steps.running)(uid) {
         return Ok(EnsureOutcome::AlreadyRunning);
     }
+    // Only a start asks the account database, so a tray that runs is found
+    // while a directory service hangs.
+    step(TrayStep::Account);
+    (steps.account)(uid).map_err(no_console_user)?;
     // The companion is a LaunchAgent in the console user's GUI domain. Ask
     // launchd rather than spawning it ourselves: the daemon half runs as root,
     // and a root-spawned GUI app would land in the wrong session with the
     // wrong TCC identity. `kickstart` is also idempotent.
-    //
-    // The console user is resolved the way the pkg's postinstall does
-    // (`stat -f %Su /dev/console`) so the two agree by construction.
-    step(TrayStep::Console);
-    let user = (steps.console)().map_err(|e| format!("resolving the console user: {e:#}"))?;
-    step(TrayStep::Account);
-    let uid =
-        (steps.uid)(user.as_str()).map_err(|e| format!("resolving the console user: {e:#}"))?;
     let target = format!("gui/{uid}/{LABEL}");
-    let mut kickstart = std::process::Command::new("launchctl");
-    kickstart.args(["kickstart", "-k", &target]);
+    let kickstart = || {
+        let mut cmd = std::process::Command::new("launchctl");
+        cmd.args(["kickstart", "-k", &target]);
+        (steps.launchctl)(cmd).map_err(|e| format!("running launchctl kickstart {target}: {e}"))
+    };
     step(TrayStep::Launchctl);
-    let out = (steps.launchctl)(kickstart).map_err(|e| format!("spawning launchctl: {e}"))?;
+    let mut out = kickstart()?;
+    let opens = steps.as_root && steps.one_row;
+    // #5375 — as a person signs in, launchd takes no start for them yet, and
+    // then knows no such service for a moment. It is asked again through both,
+    // while they are at the screen and past the time a question waits for the
+    // start ([`TRAY_START_WAIT`]): to that question the app is late, not
+    // missing. An app that launchd has started by itself meanwhile is left
+    // alone, since `-k` would end it.
+    let asked = std::time::Instant::now();
+    let mut once_more = opens;
+    loop {
+        let signing_in = takes_no_start_yet(&out)
+            && asked.elapsed() < LAUNCHCTL_WITHIN
+            && matches!((steps.console)(), Ok(now) if now == uid);
+        if !signing_in && !(once_more && no_such_service(&out)) {
+            break;
+        }
+        once_more = signing_in;
+        std::thread::sleep(LAUNCHD_ASKED_AGAIN_AFTER);
+        step(TrayStep::Running);
+        if (steps.running)(uid) {
+            return Ok(EnsureOutcome::AlreadyRunning);
+        }
+        step(TrayStep::Launchctl);
+        out = kickstart()?;
+    }
+    if out.status.success() {
+        return Ok(EnsureOutcome::Started);
+    }
+    let refused = format!(
+        "launchctl kickstart {target} failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    if !opens || !no_such_service(&out) {
+        return Err(refused);
+    }
+    // They may have left since the first look, and an app opened for somebody
+    // who is not there shows the question to nobody.
+    step(TrayStep::Open);
+    if !matches!((steps.console)(), Ok(now) if now == uid) {
+        return Err(format!(
+            "{refused}; the app was not opened, as uid {uid} is not at the screen any more"
+        ));
+    }
+    if let Some(why) = (steps.bundle)() {
+        return Err(format!("{refused}; the app was not opened: {why}"));
+    }
+    let out = (steps.launchctl)(open_the_app(uid))
+        .map_err(|e| format!("{refused}; opening the app for uid {uid}: {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "launchctl kickstart {target} failed: {}",
+            "{refused}; opening the app for uid {uid} failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
     Ok(EnsureOutcome::Started)
 }
 
-/// The uid of `user`, the console's owner ([`console_user_name`]), from the
-/// account database (`id -u`).
+/// #4054 — the installed app, opened in the session of `uid`, the person at the
+/// screen, as that person. The package puts the app's LaunchAgent into the home
+/// of whoever was at the screen when it was installed
+/// (`packaging/macos/postinstall`), so for anybody else launchd knows none. They
+/// get the app for this question, and it is told so (#3887). Nothing is written
+/// into their home, and a login starts no app for them, as before.
+///
+/// `asuser` joins the person's session and `sudo -u` makes it theirs, as the
+/// supervisor starts their screen worker (`macos_supervisor::spawn_worker`). The
+/// environment is emptied first: `open` hands its own on to the app, and `sudo`
+/// passes some of what it is given (`env_keep`). `sudo` then sets the person's,
+/// their home among it. `-g`: what the person works in keeps the focus, as with
+/// launchd's start.
 #[cfg(target_os = "macos")]
-fn account_uid(user: &str) -> Result<u32> {
-    let out = std::process::Command::new("id")
-        .args(["-u", user])
-        .output()
-        .context("id -u")?;
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse::<u32>()
-        .with_context(|| format!("parsing the uid of console user '{user}'"))
+fn open_the_app(uid: u32) -> std::process::Command {
+    let mut cmd = std::process::Command::new("/bin/launchctl");
+    cmd.env_clear();
+    cmd.arg("asuser").arg(uid.to_string());
+    cmd.args(["/usr/bin/sudo", "-n", "-H", "-u"])
+        .arg(format!("#{uid}"));
+    cmd.args(["/usr/bin/open", "-g", "-a", MAC_BUNDLE, "--args"]);
+    cmd.arg(roomler_node_core::companion_autostart::FOR_PROMPT_ARG);
+    cmd
+}
+
+/// #4054 — the uid of the person whose tray shows this daemon's questions: the
+/// person at this Mac's screen, `/dev/console`'s owner, as the person socket
+/// and the supervisor read it. One `stat`, which asks no other process.
+#[cfg(target_os = "macos")]
+fn person_at_the_screen() -> Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let owner = std::fs::metadata("/dev/console")
+        .context("reading who owns /dev/console")?
+        .uid();
+    // SAFETY: `geteuid` reads the caller's own credentials; it cannot fail.
+    whose_tray(owner, unsafe { libc::geteuid() })
+}
+
+/// The pure half of [`person_at_the_screen`]: whose tray shows the questions of
+/// a daemon that runs as `euid`, with `owner` holding the console. Nobody's at
+/// the login window, which root holds. A daemon that runs as a person is asked
+/// by that person's tray alone, so with somebody else at the screen no tray
+/// there shows its question.
+#[cfg(any(target_os = "macos", test))]
+fn whose_tray(owner: u32, euid: u32) -> Result<u32> {
+    if owner == 0 {
+        anyhow::bail!("nobody is signed in at this Mac's screen (the login window is showing)");
+    }
+    if euid != 0 && euid != owner {
+        anyhow::bail!(
+            "somebody else is at this Mac's screen (uid {owner}), and this daemon runs as uid \
+             {euid}"
+        );
+    }
+    Ok(owner)
+}
+
+/// Whether the account `uid`, the console's owner, is a person's, by its name
+/// in the account database ([`console_owner_person`]).
+#[cfg(target_os = "macos")]
+fn a_persons_account(uid: u32) -> Result<()> {
+    let account = crate::appdirs::account_entry(uid)
+        .with_context(|| format!("the account database names no account with uid {uid}"))?;
+    console_owner_person(&account.name.to_string_lossy()).map(drop)
 }
 
 /// The account of the person signed in at this Mac's screen: the owner of
 /// `/dev/console`, which loginwindow hands to whoever logs in at the GUI and
 /// takes back to root at the login window. Read the way the pkg's
-/// postinstall reads it (`stat -f %Su /dev/console`), so the companion's
-/// launch, the postinstall and FR-97 P5a's `console_user` agree by
-/// construction. `Err` at the login window, and while the console belongs to
-/// a system account (`_mbsetupuser` runs Setup Assistant).
+/// postinstall reads it (`stat -f %Su /dev/console`), so the postinstall and
+/// FR-97 P5a's `console_user` agree by construction. `Err` at the login window,
+/// and while the console belongs to a system account (`_mbsetupuser` runs Setup
+/// Assistant). The companion's start asks the same owner by uid
+/// ([`person_at_the_screen`], #4054).
 #[cfg(target_os = "macos")]
 pub(crate) fn console_user_name() -> Result<String> {
     let out = std::process::Command::new("stat")
@@ -2247,7 +2856,7 @@ static TRAY_STARTS: TrayStarts = TrayStarts::new("tray-start");
 /// One start in flight, and the step it is at.
 #[cfg(any(target_os = "windows", unix))]
 struct TrayStarts {
-    flight: crate::one_in_flight::OneInFlight<std::result::Result<EnsureOutcome, String>>,
+    flight: crate::one_in_flight::OneInFlight<StartOf<String>>,
     /// The step the running start (or the last one) is at, a [`TrayStep`]
     /// (each OS's own): what a prompt that ran out of time says it was
     /// waiting on.
@@ -2272,14 +2881,27 @@ impl TrayStarts {
         &'static self,
         steps: TraySteps,
         wait: std::time::Duration,
-    ) -> Result<EnsureOutcome> {
+    ) -> StartOf<anyhow::Error> {
+        use crate::one_in_flight::Asked;
         let at = &self.at;
-        let asked = self.flight.ask(wait, move || start_tray(&steps, at)).await;
-        started_in_time(
-            asked,
-            wait,
-            TrayStep::from_u8(at.load(std::sync::atomic::Ordering::SeqCst)),
-        )
+        #[cfg(target_os = "macos")]
+        let start = move || start_tray(&steps, at);
+        // The tray is the host's here, whoever is at the screen.
+        #[cfg(not(target_os = "macos"))]
+        let start = move || StartOf {
+            whose: None,
+            answer: start_tray(&steps, at),
+        };
+        let (whose, asked) = match self.flight.ask(wait, start).await {
+            Asked::Answer(started) => (started.whose, Asked::Answer(started.answer)),
+            Asked::Failed(why) => (None, Asked::Failed(why)),
+            Asked::OutOfTime => (None, Asked::OutOfTime),
+        };
+        let at = TrayStep::from_u8(at.load(std::sync::atomic::Ordering::SeqCst));
+        StartOf {
+            whose,
+            answer: started_in_time(asked, wait, at),
+        }
     }
 }
 
@@ -2323,7 +2945,8 @@ impl TrayStep {
 
 /// #3855, #3858 — what a prompt that waited `wait` takes from the start in
 /// flight: its outcome, or an error with the reason. A start's own failure
-/// keeps its words; no answer in time names the step the start was at.
+/// keeps its words; no answer in time names the step the start was at, and no
+/// answer at all is a [`StartNotAnswered`] (#3962).
 #[cfg(any(target_os = "windows", unix))]
 fn started_in_time(
     asked: crate::one_in_flight::Asked<std::result::Result<EnsureOutcome, String>>,
@@ -2334,14 +2957,14 @@ fn started_in_time(
     match asked {
         Asked::Answer(Ok(outcome)) => Ok(outcome),
         Asked::Answer(Err(why)) => Err(anyhow::anyhow!(why)),
-        Asked::Failed(why) => Err(anyhow::anyhow!(
+        Asked::Failed(why) => Err(anyhow::Error::new(StartNotAnswered(format!(
             "the tray's start ended with no answer: {why}"
-        )),
-        Asked::OutOfTime => Err(anyhow::anyhow!(
+        )))),
+        Asked::OutOfTime => Err(anyhow::Error::new(StartNotAnswered(format!(
             "the tray's start did not finish within {wait:?}: it was still waiting on {}; it goes \
              on on its own thread, and the next prompt asks again",
             at.waiting_on()
-        )),
+        )))),
     }
 }
 
@@ -2454,16 +3077,20 @@ fn start_tray(
 /// start's own reason lands before their fallback fires (the hub's lesson
 /// with equal timers, FR-27). A start that works (`loginctl`, `pgrep`, the
 /// session's environment, `systemd-run` on Linux; the process list and the
-/// process start on Windows; `pgrep`, `stat`, `id` and `launchctl kickstart`
+/// process start on Windows; `pgrep` and `launchctl kickstart`
 /// on macOS: tens to a few hundred milliseconds) takes well under half of
 /// it, which one start in flight needs to answer a prompt that asks just
-/// after another start began (`one_in_flight`'s cost).
+/// after another start began (`one_in_flight`'s cost). #4054 — a Mac's start
+/// that opens the app takes half a second more ([`LAUNCHD_ASKED_AGAIN_AFTER`]);
+/// the opening itself took 0.2 s on a hosted Mac whose person had run it before.
+/// #5375 — and one that comes as a person signs in takes until launchd has their
+/// jobs, which can be longer than this.
 #[cfg(any(target_os = "windows", unix))]
 const TRAY_START_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
 
 /// #3864 — the rest of [`ensure_running`]'s verdict, asked fresh at every
 /// prompt after the tray's own ([`tray_up`]; since #3983 outside the start's
-/// budget, [`up_for_a_question`]): whether a question this daemon asks gets to
+/// budget, [`verdict_for_a_question`]): whether a question this daemon asks gets to
 /// the tray at all. Off a Mac's root daemon the tray asks this daemon
 /// itself, and it does. On a one-row Mac's, the tray asks the worker, which
 /// lists the root daemon's questions only while the road is open
@@ -2511,14 +3138,14 @@ async fn reaches_the_tray() -> bool {
 /// own starts, are never stood in.
 #[cfg(all(test, any(target_os = "windows", unix)))]
 mod tray_stand_in {
-    use super::{EnsureVerdicts, TrayStarts, TraySteps};
+    use super::{TrayStarts, TraySteps, VerdictsByPerson};
 
     #[derive(Clone)]
     pub(super) struct StandIn {
         pub(super) steps: TraySteps,
         pub(super) starts: &'static TrayStarts,
         /// #3884 — [`super::ensure_running`]'s verdicts, of this test's own.
-        pub(super) verdicts: &'static EnsureVerdicts,
+        pub(super) verdicts: &'static VerdictsByPerson,
         /// #3864 — a one-row Mac's road from the root daemon's question to
         /// the tray, stood in. `None`: this daemon is not a one-row Mac's
         /// root, and the tray asks it directly.
@@ -2534,9 +3161,22 @@ mod tray_stand_in {
             Self {
                 steps,
                 starts: Box::leak(Box::new(TrayStarts::new("tray-start"))),
-                verdicts: Box::leak(Box::new(EnsureVerdicts::new())),
+                verdicts: Box::leak(Box::new(VerdictsByPerson::new())),
                 road: None,
                 two_rows: None,
+            }
+        }
+
+        /// #4054 — whose verdict a question asks for: on a Mac the person's at
+        /// the screen now, by the steps' own look; elsewhere nobody's by name.
+        pub(super) fn person(&self) -> super::Person {
+            #[cfg(target_os = "macos")]
+            {
+                (self.steps.console)().ok()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                None
             }
         }
 
@@ -2544,7 +3184,7 @@ mod tray_stand_in {
         pub(super) fn on_one_row(self, road: crate::consent_relay::stand_in::Road) -> Self {
             Self {
                 road: Some(road),
-                ..self
+                ..self.on_rows(true)
             }
         }
 
@@ -2553,8 +3193,19 @@ mod tray_stand_in {
         pub(super) fn on_two_rows(self, road: crate::consent_relay::stand_in::Announced) -> Self {
             Self {
                 two_rows: Some(road),
-                ..self
+                ..self.on_rows(false)
             }
+        }
+
+        /// #4054 — a Mac's start knows which of the two it is, as
+        /// [`TraySteps::real`] does.
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut, unused_variables))]
+        fn on_rows(mut self, one_row: bool) -> Self {
+            #[cfg(target_os = "macos")]
+            {
+                self.steps.one_row = one_row;
+            }
+            self
         }
     }
 
@@ -2743,7 +3394,8 @@ mod tray_start_tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let asked = Instant::now();
         rt.spawn(asking(stood.clone(), async move {
-            let started = ensure_running_inner().await.map_err(|e| format!("{e:#}"));
+            let started = ensure_running_inner().await.answer;
+            let started = started.map_err(|e| format!("{e:#}"));
             let _ = tx.send((started, asked.elapsed()));
         }));
         rx.recv_timeout(bound)
@@ -2860,7 +3512,8 @@ mod tray_start_tests {
         for _ in 0..4 {
             let tx = tx.clone();
             rt.spawn(asking(stood.clone(), async move {
-                let _ = tx.send(ensure_running_inner().await.map_err(|e| format!("{e:#}")));
+                let started = ensure_running_inner().await.answer;
+                let _ = tx.send(started.map_err(|e| format!("{e:#}")));
             }));
         }
         for _ in 0..4 {
@@ -2934,6 +3587,29 @@ mod tray_start_tests {
         }));
         rx.recv_timeout(bound)
             .map_err(|_| format!("no answer within {bound:?}"))
+    }
+
+    /// A question that joined a start late has that start's own end inside its wait. A
+    /// tray whose program stayed in use is late for it too, as for the question that
+    /// began the start. One that failed is not.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_tray_in_use_is_late_for_a_question_that_joined_its_start() {
+        let rt = runtime();
+        for (end, reads) in [
+            (TrayStart::InUse("x".into()), TrayVerdict::Late),
+            (TrayStart::Failed("x".into()), TrayVerdict::NotUp),
+        ] {
+            let (held, ran) = (Held::default(), Ran::default());
+            let mut taken = steps(None, &held, &ran);
+            taken.start =
+                Arc::new(move |_: RespawnContext, _: &std::path::Path, _: &[&str]| end.clone());
+            let (tx, rx) = std::sync::mpsc::channel();
+            rt.spawn(asking(StandIn::new(taken), async move {
+                let _ = tx.send(tray_up().await);
+            }));
+            assert_eq!(rx.recv_timeout(RUNS_WITHIN), Ok(reads));
+        }
     }
 
     /// #3884 — a start that ran out of its wait goes on on its thread, and
@@ -3096,7 +3772,7 @@ mod tray_start_tests {
                     // The consent task.
                     let verdict_tx = verdict_tx.clone();
                     tokio::spawn(async move {
-                        let _ = verdict_tx.send((starting.up().await, asked.elapsed()));
+                        let _ = verdict_tx.send((starting.verdict().await.up(), asked.elapsed()));
                     });
                     continue;
                 };
@@ -3133,6 +3809,466 @@ mod tray_start_tests {
             waited >= TRAY_START_WAIT,
             "the verdict came in {waited:?}, before the start's wait"
         );
+    }
+
+    /// #2029 — a question on the RC arm, its panel on a test's X server: what
+    /// the WS loop does for it (the question armed, the panel asked, its
+    /// surfaces beside the loop or on it), then its consent task.
+    struct Beside {
+        screens: crate::indicator::x11_ask::stand_in::Screens,
+        ind: crate::indicator::ViewerIndicator,
+        /// The person's clicks on the panel, which the loop hands the broker.
+        clicks: tokio::sync::mpsc::Receiver<(String, bool)>,
+        broker: crate::consent::ConsentBroker,
+        dir: tempfile::TempDir,
+        host: Host,
+        id: bson::oid::ObjectId,
+        window: Duration,
+    }
+
+    impl Beside {
+        fn new(window: Duration) -> Self {
+            let screens = crate::indicator::x11_ask::stand_in::Screens::default();
+            let (tx, clicks) = tokio::sync::mpsc::channel(4);
+            let dir = tempfile::tempdir().unwrap();
+            let mode = crate::consent::Mode::Prompt { timeout: window };
+            Self {
+                ind: crate::indicator::ViewerIndicator::asking_on(screens.clone(), tx),
+                screens,
+                clicks,
+                broker: crate::consent::ConsentBroker::new(mode, dir.path().to_path_buf()).unwrap(),
+                dir,
+                host: Host::default(),
+                id: bson::oid::ObjectId::new(),
+                window,
+            }
+        }
+
+        fn hex(&self) -> String {
+            self.id.to_hex()
+        }
+
+        /// What the loop does before it reads its next frame. `beside`: as on
+        /// Linux.
+        async fn asked(
+            &self,
+            beside: bool,
+            outbound: tokio::sync::mpsc::Sender<roomler_ai_remote_control::signaling::ClientMsg>,
+        ) {
+            let mode = crate::consent::Mode::Prompt {
+                timeout: self.window,
+            };
+            let prompt = self.broker.request_with_mode(&self.hex(), mode);
+            let view = crate::indicator::PromptView {
+                expires_at: Instant::now() + self.window,
+                ..rc_view(&self.hex())
+            };
+            let going_up = asking(
+                StandIn::new(host_steps(&self.host)),
+                crate::signaling::rc_panel_first(
+                    self.ind.start_prompt(view.clone()),
+                    view,
+                    "Alice".into(),
+                    self.window,
+                    self.ind.clone(),
+                    self.broker.clone(),
+                ),
+            );
+            let surfaces = crate::signaling::beside_the_loop_or_on_it(beside, going_up).await;
+            let surfaces_up = crate::signaling::rc_surfaces_verdict(
+                Some(surfaces),
+                self.ind.clone(),
+                self.broker.clone(),
+                self.hex(),
+                outbound.clone(),
+            );
+            tokio::spawn(crate::signaling::rc_consent_task(
+                prompt,
+                surfaces_up,
+                true,
+                self.ind.clone(),
+                outbound,
+                self.id,
+                self.hex(),
+                None,
+                mode,
+            ));
+        }
+
+        /// The same for an exec question, which stands for as long as the
+        /// caller holds the first half; the second is its panel and marker.
+        async fn exec_asked(
+            &self,
+            beside: bool,
+        ) -> (
+            impl std::future::Future<Output = crate::consent::Decision>,
+            futures::future::BoxFuture<'static, crate::signaling::PanelAndMarker>,
+        ) {
+            let mode = crate::consent::Mode::Prompt {
+                timeout: self.window,
+            };
+            let prompt = self.broker.request_with_mode(&self.hex(), mode);
+            let view = rc_view(&self.hex());
+            let going_up = crate::signaling::panel_and_marker(
+                self.ind.start_prompt(view.clone()),
+                view,
+                crate::consent::PromptKind::Exec,
+                "Alice".into(),
+                self.window,
+                self.ind.clone(),
+                self.broker.clone(),
+            );
+            let asked = crate::signaling::beside_the_loop_or_on_it(beside, going_up).await;
+            (prompt, asked)
+        }
+
+        /// What the command's own task puts up behind them, and hears.
+        async fn exec_shown(
+            &self,
+            asked: futures::future::BoxFuture<'static, crate::signaling::PanelAndMarker>,
+        ) -> crate::signaling::Shown {
+            let view = rc_view(&self.hex());
+            asking(StandIn::new(host_steps(&self.host)), async {
+                crate::signaling::exec_surfaces(asked.await, &self.ind, view).await
+            })
+            .await
+        }
+
+        /// The question's marker, as the companion reads it.
+        fn marker(&self) -> Option<serde_json::Value> {
+            let path = self.dir.path().join(format!("{}.pending", self.hex()));
+            let body = std::fs::read(path).ok()?;
+            serde_json::from_slice(&body).ok()
+        }
+
+        /// Nothing of the question is left once its X server answers: nothing
+        /// was drawn, no connection stands, no marker, no companion's start.
+        async fn leaves_nothing(&self, how: &str) {
+            self.screens.hang(false);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(self.screens.drawn(), Vec::<String>::new(), "{how}: drawn");
+            assert_eq!(self.screens.open(), 0, "{how}: its connection stands");
+            assert_eq!(self.marker(), None, "{how}: a marker is left");
+            assert_eq!(self.host.starts(), 0, "{how}: it started the companion");
+            assert!(!self.broker.is_asking(&self.hex()), "{how}: still asked");
+        }
+    }
+
+    async fn soon(what: &str, holds: impl Fn() -> bool) {
+        let by = Instant::now() + RUNS_WITHIN;
+        while !holds() {
+            assert!(Instant::now() < by, "not within {RUNS_WITHIN:?}: {what}");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// The hub's side: the next `rc:consent`, past #3962's notice.
+    async fn consent_said(
+        hub: &mut tokio::sync::mpsc::Receiver<roomler_ai_remote_control::signaling::ClientMsg>,
+    ) -> Option<(bool, Option<String>)> {
+        use roomler_ai_remote_control::signaling::ClientMsg;
+        loop {
+            match hub.recv().await? {
+                ClientMsg::Consent {
+                    granted, reason, ..
+                } => return Some((granted, reason)),
+                ClientMsg::ConsentNoSurface { .. } => {}
+                other => panic!("not an rc:consent: {other:?}"),
+            }
+        }
+    }
+
+    /// #2029 — while an X server hangs under a question's panel, the WS loop
+    /// goes on at once, and the question goes to the companion after its 2 s:
+    /// its marker says so, with the window's own end. The answer the person
+    /// gives there is the one the hub gets, and the panel never appears.
+    #[test]
+    fn the_loop_goes_on_while_an_x_server_hangs_and_the_question_goes_to_the_companion() {
+        runtime().block_on(async {
+            let q = Beside::new(Duration::from_secs(30));
+            q.screens.hang(true);
+            let (outbound, mut hub) = tokio::sync::mpsc::channel(4);
+            let ends = std::time::SystemTime::now() + q.window;
+            let asked = Instant::now();
+            q.asked(true, outbound).await;
+            assert!(
+                asked.elapsed() < AT_ONCE,
+                "the loop waited {:?} for the panel",
+                asked.elapsed()
+            );
+            soon("the companion has the question", || q.marker().is_some()).await;
+            let marker = q.marker().unwrap();
+            assert_eq!(marker["surface"], "companion", "{marker}");
+            let ends = ends
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64;
+            let off = marker["expires_at_ms"].as_i64().unwrap() - ends;
+            assert!(
+                off.abs() < 1000,
+                "the marker's end is {off} ms off the window's"
+            );
+            soon("the companion starts", || q.host.up()).await;
+            q.screens.hang(false);
+            assert!(q.broker.record_decision(&q.hex(), true));
+            assert_eq!(consent_said(&mut hub).await, Some((true, None)));
+            assert_eq!(q.screens.drawn(), Vec::<String>::new());
+            soon("the late connection closes", || q.screens.open() == 0).await;
+        });
+    }
+
+    /// #2029 — a question that ends before its panel is up, each way it can:
+    /// answered through `roomlerd consent`, withdrawn by the viewer's leaving
+    /// (a `Terminate`, as the loop handles it), or with the loop's connection
+    /// to the server gone. Nothing of it appears afterwards, and the hub gets
+    /// the one answer that was given and never a grant nobody gave.
+    #[test]
+    fn a_question_that_ends_before_its_panel_is_up_leaves_nothing_behind() {
+        runtime().block_on(async {
+            for how in ["approved", "denied", "withdrawn", "disconnected"] {
+                let q = Beside::new(Duration::from_secs(30));
+                q.screens.hang(true);
+                let (outbound, mut hub) = tokio::sync::mpsc::channel(4);
+                q.asked(true, outbound).await;
+                soon("the panel is on its way", || q.screens.connects() == 1).await;
+                let said = match how {
+                    "withdrawn" => {
+                        assert!(q.broker.cancel(&q.hex()));
+                        q.ind.hide_prompt(&q.hex());
+                        consent_said(&mut hub).await
+                    }
+                    "disconnected" => {
+                        drop(hub);
+                        soon("the question is withdrawn", || {
+                            !q.broker.is_asking(&q.hex())
+                        })
+                        .await;
+                        None
+                    }
+                    answer => {
+                        assert!(q.broker.record_decision(&q.hex(), answer == "approved"));
+                        consent_said(&mut hub).await
+                    }
+                };
+                let expected = match how {
+                    "approved" => Some((true, None)),
+                    "denied" => Some((false, None)),
+                    _ => None,
+                };
+                assert_eq!(said, expected, "{how}");
+                q.leaves_nothing(how).await;
+            }
+        });
+    }
+
+    /// #2029 — the person's click on the panel decides, as it did: the hub
+    /// gets it, the panel goes, and its marker with it.
+    #[test]
+    fn a_click_on_the_panel_decides_and_takes_everything_down() {
+        runtime().block_on(async {
+            for allow in [true, false] {
+                let mut q = Beside::new(Duration::from_secs(30));
+                let (outbound, mut hub) = tokio::sync::mpsc::channel(4);
+                q.asked(true, outbound).await;
+                soon("the marker is there", || q.marker().is_some()).await;
+                assert_eq!(q.marker().unwrap()["surface"], "native");
+                assert_eq!(
+                    q.screens.on_screen(),
+                    Some(q.hex()),
+                    "native is on the screen"
+                );
+                q.screens.click(allow);
+                let (hex, answer) = q.clicks.recv().await.unwrap();
+                assert!(q.broker.record_decision(&hex, answer));
+                assert_eq!(consent_said(&mut hub).await, Some((allow, None)));
+                soon("the panel goes", || q.screens.open() == 0).await;
+                assert_eq!(q.marker(), None);
+                assert_eq!(q.host.starts(), 0, "a panel that is up needs no companion");
+            }
+        });
+    }
+
+    /// #2029 — the 2 s an X server that hangs costs run beside the person's
+    /// window, not in front of it: unanswered, the question ends with the
+    /// window, before the hub's own timer (`CONSENT_VERDICT_GRACE` past it),
+    /// and where nothing showed it the reason says so.
+    #[test]
+    fn a_panel_that_hangs_neither_shortens_nor_outlasts_the_window() {
+        use roomler_ai_remote_control::consent::{CONSENT_VERDICT_GRACE, ConsentDenyReason};
+        runtime().block_on(async {
+            for nobody in [false, true] {
+                let q = Beside::new(Duration::from_secs(4));
+                q.host.nobody.store(nobody, SeqCst);
+                q.screens.hang(true);
+                let (outbound, mut hub) = tokio::sync::mpsc::channel(4);
+                let asked = Instant::now();
+                q.asked(true, outbound).await;
+                let said = consent_said(&mut hub).await;
+                let took = asked.elapsed();
+                assert!(took >= q.window, "the person lost time: {took:?}");
+                assert!(took < q.window + Duration::from_secs(1), "{took:?}");
+                assert!(took < q.window + CONSENT_VERDICT_GRACE);
+                let reason = if nobody {
+                    ConsentDenyReason::NoPromptSurface
+                } else {
+                    ConsentDenyReason::HostTimeout
+                };
+                assert_eq!(said, Some((false, Some(reason.wire().to_string()))));
+                q.screens.hang(false);
+            }
+        });
+    }
+
+    /// #2029 — which loops wait. Beside the loop nothing has been done yet
+    /// when it goes on. On it, as Windows and macOS keep it: the panel was
+    /// asked, then the marker written, saying what the panel came to, then the
+    /// companion's start begun where no panel is up, and only then does the
+    /// loop go on. Only a build with the X11 panel is beside it.
+    #[test]
+    fn a_loop_that_waits_for_the_panel_keeps_the_order_it_had() {
+        runtime().block_on(async {
+            for refused in [false, true] {
+                let q = Beside::new(Duration::from_secs(30));
+                q.screens.refuse(refused);
+                let (outbound, _hub) = tokio::sync::mpsc::channel(4);
+                q.asked(false, outbound).await;
+                assert_eq!(q.screens.connects(), 1, "the panel was asked");
+                let marker = q.marker().expect("the marker is written on the loop");
+                let surface = if refused { "companion" } else { "native" };
+                assert_eq!(marker["surface"], surface);
+                assert_eq!(q.screens.on_screen().is_some(), !refused);
+                if refused {
+                    soon("the companion's start was begun", || q.host.starts() == 1).await;
+                } else {
+                    assert_eq!(q.host.starts(), 0);
+                }
+                q.broker.cancel(&q.hex());
+                q.ind.hide_prompt(&q.hex());
+            }
+            let q = Beside::new(Duration::from_secs(30));
+            q.screens.hang(true);
+            let (outbound, _hub) = tokio::sync::mpsc::channel(4);
+            q.asked(true, outbound).await;
+            assert_eq!(q.marker(), None, "beside the loop, nothing is waited for");
+            q.broker.cancel(&q.hex());
+            q.ind.hide_prompt(&q.hex());
+            q.screens.hang(false);
+        });
+        if cfg!(not(all(
+            target_os = "linux",
+            feature = "viewer-indicator-x11"
+        ))) {
+            assert!(!crate::indicator::panel_opens_for_a_question());
+        }
+    }
+
+    /// #2029 — an exec question the same way: withdrawn before its panel is
+    /// up, nothing of it appears, nothing more is started for it, and its
+    /// surfaces say that nothing showed it. Out of its panel's time, it goes
+    /// to the companion.
+    #[test]
+    fn an_exec_question_beside_the_loop_leaves_nothing_behind_either() {
+        use crate::signaling::Shown;
+        runtime().block_on(async {
+            for withdrawn in [true, false] {
+                let q = Beside::new(Duration::from_secs(30));
+                q.screens.hang(true);
+                let (_prompt, asked) = q.exec_asked(true).await;
+                if withdrawn {
+                    q.broker.cancel(&q.hex());
+                    q.ind.hide_prompt(&q.hex());
+                }
+                let shown = q.exec_shown(asked).await;
+                if withdrawn {
+                    assert!(matches!(shown, Shown::No(_)), "{shown:?}");
+                    q.leaves_nothing("withdrawn").await;
+                } else {
+                    assert_eq!(shown, Shown::Yes, "the companion shows it");
+                    assert_eq!(q.marker().unwrap()["surface"], "companion");
+                    q.screens.hang(false);
+                }
+            }
+        });
+    }
+
+    /// #2029 — an exec question on the loop, as Windows and macOS keep it: the
+    /// panel was asked, then the marker written, saying what the panel came
+    /// to, and only then does the loop go on. The companion's start was never
+    /// the loop's: the command's own task begins it, where no panel is up.
+    #[test]
+    fn a_loop_that_waits_for_an_exec_questions_panel_keeps_the_order_it_had() {
+        use crate::signaling::Shown;
+        runtime().block_on(async {
+            for refused in [false, true] {
+                let q = Beside::new(Duration::from_secs(30));
+                q.screens.refuse(refused);
+                let (_prompt, asked) = q.exec_asked(false).await;
+                assert_eq!(q.screens.connects(), 1, "the panel was asked");
+                let marker = q.marker().expect("the marker is written on the loop");
+                let surface = if refused { "companion" } else { "native" };
+                assert_eq!(marker["surface"], surface);
+                assert_eq!(q.screens.on_screen().is_some(), !refused);
+                assert_eq!(q.host.starts(), 0, "the loop started the companion");
+                assert_eq!(q.exec_shown(asked).await, Shown::Yes);
+                assert_eq!(q.host.starts(), usize::from(refused));
+                q.broker.cancel(&q.hex());
+                q.ind.hide_prompt(&q.hex());
+            }
+        });
+    }
+
+    /// #2029 — an SSH question asked as the daemon asks it
+    /// ([`crate::ssh::ask_here`]): one that is withdrawn while the panel hangs
+    /// leaves no marker and starts no companion, and its caller hears that it
+    /// was withdrawn. One that stands goes to the companion after those 2 s,
+    /// with its marker, and the answer given there counts.
+    #[cfg(feature = "ssh-server")]
+    #[test]
+    fn an_ssh_question_withdrawn_while_its_panel_hangs_leaves_nothing_behind() {
+        let rt = runtime();
+        // A companion's start waits here, its question's marker beside it.
+        let held = Held::default();
+        let _opened = OpenedAtTheEnd(held.clone());
+        rt.block_on(async {
+            for withdrawn in [true, false] {
+                let mut q = Beside::new(Duration::from_secs(30));
+                q.host.held = withdrawn.then(|| held.clone());
+                q.screens.hang(true);
+                let (broker, ind, id) = (q.broker.clone(), q.ind.clone(), q.hex());
+                let stood = StandIn::new(host_steps(&q.host));
+                let asked = tokio::spawn(asking(stood, async move {
+                    crate::ssh::ask_here(
+                        &broker,
+                        &ind,
+                        Companion::System,
+                        "Alice",
+                        Some("g2029"),
+                        &id,
+                        "open an interactive shell",
+                        Duration::from_secs(30),
+                    )
+                    .await
+                }));
+                soon("the panel is on its way", || q.screens.connects() == 1).await;
+                if withdrawn {
+                    assert!(q.broker.cancel(&q.hex()));
+                    while !asked.is_finished() {
+                        assert_eq!(q.marker(), None, "a marker for a question that is over");
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    let said = asked.await.unwrap().expect_err("nobody answered");
+                    assert!(said.starts_with("the request was withdrawn"), "{said}");
+                    q.leaves_nothing("withdrawn").await;
+                } else {
+                    soon("the companion has the question", || q.marker().is_some()).await;
+                    assert_eq!(q.marker().unwrap()["surface"], "companion");
+                    soon("the companion starts", || q.host.up()).await;
+                    assert!(q.broker.record_decision(&q.hex(), true));
+                    assert_eq!(asked.await.unwrap(), Ok(()));
+                    q.screens.hang(false);
+                }
+            }
+        });
     }
 
     /// #3888 — a start that fails, or runs out of its wait, is still
@@ -3382,7 +4518,7 @@ mod tray_start_tests {
     /// question's verdict waits for the tray's start, within its 3 s budget
     /// ([`crate::signaling::COMPANION_START_BUDGET`]), and then for the road
     /// to the tray, within its own 1 s ([`crate::consent_relay::RELAY_WITHIN`]),
-    /// outside that budget ([`up_for_a_question`]). A start of about 2.1 s and
+    /// outside that budget ([`verdict_for_a_question`]). A start of about 2.1 s and
     /// a road of about 0.95 s, each within its own wait: on one row an RC
     /// question's window ends as the person's timeout, and on two rows an SSH
     /// session's or a recording's companion is up. The control: after the
@@ -3486,6 +4622,259 @@ mod tray_start_tests {
                 rt.block_on(asking(stood, Companion::System.verdict())).up(),
                 "two rows, a slow start and a slow road: the companion is up"
             );
+        }
+    }
+
+    /// #3962 — a question's session, as the hub would name it.
+    const SID: &str = "64b1f0aa12cd34ef56ab78cd";
+
+    /// #3962 — what the surfaces of question [`SID`] say to the hub once they
+    /// have come to what they come to ([`crate::signaling::rc_surfaces_up`]),
+    /// with no panel up and the tray's start and its road `stood` in: each
+    /// message as JSON, and whether a surface showed the question. `asked`:
+    /// whether it is still on the broker's books by then.
+    fn said_by_the_surfaces(
+        rt: &tokio::runtime::Runtime,
+        stood: &StandIn,
+        asked: bool,
+    ) -> (Vec<serde_json::Value>, bool) {
+        let ind = crate::indicator::ViewerIndicator::disabled();
+        rt.block_on(asking(stood.clone(), async move {
+            let surfaces = crate::signaling::RcSurfaces {
+                shown: crate::indicator::session_panel::Prompted::plain(false),
+                marker: true,
+                behind: Some((start_for_prompt().await, rc_view(SID))),
+                mark_up: None,
+            };
+            let (outbound, mut hub) = tokio::sync::mpsc::channel(4);
+            let have_surface =
+                crate::signaling::rc_surfaces_up(surfaces, &ind, || asked, SID, &outbound).await;
+            drop(outbound);
+            let mut said = Vec::new();
+            while let Some(msg) = hub.recv().await {
+                said.push(serde_json::to_value(&msg).expect("a message serialises"));
+            }
+            (said, have_surface)
+        }))
+    }
+
+    /// #3962 — a question nothing on the device can show is said to the hub as
+    /// soon as that is known, not when its window is out: no app on the host,
+    /// or nobody at its screen to start one for. The fact and its session,
+    /// once; no cause. One whose question ended meanwhile says nothing.
+    #[test]
+    fn a_question_nothing_can_show_is_said_at_once() {
+        let rt = runtime();
+        let not_installed = Host::default();
+        not_installed.not_installed.store(true, SeqCst);
+        let nobody = Host::default();
+        nobody.nobody.store(true, SeqCst);
+        for (host, what) in [(&not_installed, "no app"), (&nobody, "nobody there")] {
+            let begun = Instant::now();
+            let (said, shown) = said_by_the_surfaces(&rt, &StandIn::new(host_steps(host)), true);
+            assert!(!shown, "{what}");
+            assert_eq!(
+                said,
+                [serde_json::json!({ "t": "rc:consent.no_surface", "session_id": SID })],
+                "{what}"
+            );
+            assert!(begun.elapsed() < RUNS_WITHIN, "{what}: at once");
+            let (said, _) = said_by_the_surfaces(&rt, &StandIn::new(host_steps(host)), false);
+            assert!(said.is_empty(), "{what}, the question over: {said:?}");
+        }
+    }
+
+    /// #3962 — a tray that is only late is not said to show nothing: its start
+    /// goes on past its wait, and the app may come up and show the question.
+    /// The verdict is `no surface` as before, and nothing goes to the hub:
+    /// neither from the ask that waited the start out, nor from one just after
+    /// it, which reads that verdict while it stands
+    /// ([`ENSURE_RETRY_AFTER_ERROR`]).
+    #[test]
+    fn a_tray_that_is_late_is_not_said_to_show_nothing() {
+        let rt = runtime();
+        let held = Held::default();
+        let _opened = OpenedAtTheEnd(held.clone());
+        let slow = Host {
+            held: Some(held.clone()),
+            ..Host::default()
+        };
+        let stood = StandIn::new(host_steps(&slow));
+        for ask in ["the ask that waited", "the next one"] {
+            let (said, shown) = said_by_the_surfaces(&rt, &stood, true);
+            assert!(!shown, "{ask}: not up yet, as before");
+            assert!(said.is_empty(), "{ask}: {said:?}");
+        }
+        assert_eq!(slow.starts(), 1, "both asks are about the one start");
+    }
+
+    /// #3962 — nor is a tray that is up, whatever its road. A closed road can
+    /// be one that opens while the question waits (a screen worker or a
+    /// per-user half that starts, a person socket slow to answer), and the app
+    /// that is up then shows it. The verdict is as before (#3864, #3967).
+    #[test]
+    fn a_tray_that_is_up_is_not_said_to_show_nothing_whatever_its_road() {
+        use crate::consent_relay::Worker;
+        use crate::consent_relay::stand_in::{Announced, Answers, Road};
+        let rt = runtime();
+        let up = Host::default();
+        up.up.store(true, SeqCst);
+        let (said, shown) = said_by_the_surfaces(&rt, &StandIn::new(host_steps(&up)), true);
+        assert!(shown, "the app shows it");
+        assert!(said.is_empty(), "{said:?}");
+
+        let one_row = |relays: bool, uid: Option<u32>, answers: Answers| {
+            StandIn::new(host_steps(&up)).on_one_row(Road {
+                worker: Worker { relays, uid },
+                answers,
+            })
+        };
+        let two_rows = |uid: Option<u32>, answers: Answers| {
+            StandIn::new(host_steps(&up)).on_two_rows(Announced { uid, answers })
+        };
+        for (stood, what) in [
+            (one_row(false, Some(501), Answers::Yes), "no worker relays"),
+            (
+                one_row(true, None, Answers::Yes),
+                "whose worker is not known",
+            ),
+            (one_row(true, Some(501), Answers::No), "no person socket"),
+            (
+                one_row(true, Some(501), Answers::Never),
+                "a slow person socket",
+            ),
+            (two_rows(None, Answers::Yes), "no per-user half announced"),
+            (
+                two_rows(Some(501), Answers::Never),
+                "a slow person socket, two rows",
+            ),
+        ] {
+            let (said, shown) = said_by_the_surfaces(&rt, &stood, true);
+            assert!(!shown, "{what}: not its surface, as before");
+            assert!(said.is_empty(), "{what}: {said:?}");
+        }
+    }
+
+    /// #4054 with #3962 — a Mac two people are signed in on, at whose screen is
+    /// one with no LaunchAgent of the app. A two-row Mac's root half opens none,
+    /// and the viewer hears at once that nothing shows its question. On one row
+    /// the app is opened, and nothing is said. Nor is it when the screen changes
+    /// hands during the start and the app of the one who came runs.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_question_on_a_mac_of_two_people_is_said_to_show_nowhere_only_where_it_is() {
+        use crate::consent_relay::Worker;
+        use crate::consent_relay::stand_in::{Announced, Answers, Road};
+        use on_mac::{ANA, BEN, TwoPeople};
+        let rt = runtime();
+        let answers = Answers::Yes;
+        let at_bens = || {
+            let mac = TwoPeople::with_the_app_of(ANA).only_with_a_launch_agent(ANA);
+            mac.at_the_screen(BEN);
+            mac
+        };
+        let one_row = |steps: TraySteps, uid: u32| {
+            let worker = Worker {
+                relays: true,
+                uid: Some(uid),
+            };
+            StandIn::new(steps).on_one_row(Road { worker, answers })
+        };
+
+        let mac = at_bens();
+        let two_rows = StandIn::new(mac.steps()).on_two_rows(Announced { uid: None, answers });
+        let (said, shown) = said_by_the_surfaces(&rt, &two_rows, true);
+        assert!(!shown, "two rows: no app of ben's");
+        assert_eq!(
+            said,
+            [serde_json::json!({ "t": "rc:consent.no_surface", "session_id": SID })]
+        );
+
+        let mac = at_bens();
+        let (said, shown) = said_by_the_surfaces(&rt, &one_row(mac.steps(), BEN), true);
+        assert!(shown, "one row: ben's app is opened");
+        assert!(said.is_empty(), "{said:?}");
+
+        let mac = at_bens();
+        let mut left = mac.steps();
+        left.account = {
+            let mac = mac.clone();
+            Arc::new(move |_: u32| -> Result<()> {
+                mac.at_the_screen(ANA);
+                Ok(())
+            })
+        };
+        let (said, shown) = said_by_the_surfaces(&rt, &one_row(left, ANA), true);
+        assert!(shown, "ana came back, and her app runs");
+        assert!(said.is_empty(), "{said:?}");
+    }
+
+    /// #5375 with #3962 — a question that comes as a person signs in is not said
+    /// to show nowhere. launchd takes a start for them a moment later, and the
+    /// app shows it. Where launchd still takes none when the question has waited
+    /// its time, the app is late, for the next question too, and root opens none.
+    ///
+    /// Red before #5375: the viewer was told at once, and then the app came up.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_question_as_a_person_signs_in_is_not_said_to_show_nowhere() {
+        use crate::consent_relay::Worker;
+        use crate::consent_relay::stand_in::{Answers, Road};
+        use on_mac::{ANA, NO_JOB, NOT_YET, TwoPeople};
+        let rt = runtime();
+        let road = Road {
+            worker: Worker {
+                relays: true,
+                uid: Some(ANA),
+            },
+            answers: Answers::Yes,
+        };
+        for (refusals, asks) in [
+            (vec![NOT_YET, NO_JOB], [true; 2]),
+            (vec![NOT_YET; 20], [false; 2]),
+        ] {
+            let mac = TwoPeople::with_the_app_of(0);
+            mac.at_the_screen(ANA);
+            let stood = StandIn::new(mac.signing_in(&refusals)).on_one_row(road);
+            for shows in asks {
+                let (said, shown) = said_by_the_surfaces(&rt, &stood, true);
+                assert!(said.is_empty(), "shows={shows}: {said:?}");
+                assert_eq!(shown, shows);
+            }
+            assert!(mac.opened().is_empty(), "{:?}", mac.opened());
+        }
+    }
+
+    /// #5375 with #3962 — launchd answers 125 at the login window too. With
+    /// nobody signed in the viewer is told at once, as before, and launchd is
+    /// not asked. So is the viewer whose question's person leaves the screen as
+    /// launchd refuses them.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn at_the_login_window_the_viewer_is_told_at_once_whatever_launchd_answers() {
+        use on_mac::{ANA, NOT_YET, TwoPeople};
+        let rt = runtime();
+        for (uid, asks) in [(0, 0), (ANA, 1)] {
+            let mac = TwoPeople::with_the_app_of(0);
+            mac.at_the_screen(uid);
+            let mut steps = mac.signing_in(&[NOT_YET; 20]);
+            steps.launchctl = {
+                let (mac, refuses) = (mac.clone(), steps.launchctl);
+                Arc::new(move |cmd: std::process::Command| {
+                    mac.at_the_screen(0);
+                    refuses(cmd)
+                })
+            };
+            let asked = Instant::now();
+            let (said, shown) = said_by_the_surfaces(&rt, &StandIn::new(steps), true);
+            assert!(!shown, "{uid}");
+            assert_eq!(
+                said,
+                [serde_json::json!({ "t": "rc:consent.no_surface", "session_id": SID })],
+                "{uid}"
+            );
+            assert!(asked.elapsed() < TRAY_START_WAIT, "{uid}: at once");
+            assert_eq!(mac.kickstarted().len(), asks, "{uid}");
         }
     }
 
@@ -3880,10 +5269,10 @@ mod tray_start_tests {
 
     /// The control on macOS: a start whose steps answer in time does what it
     /// always did. launchd starts the LaunchAgent in the console user's GUI
-    /// domain (`launchctl kickstart -k gui/<uid>/com.roomler.desktop`). A tray
-    /// already running, no app installed, the login window at the screen and
-    /// a refused kickstart answer as before, and only a launchctl that exited
-    /// 0 is `Started`.
+    /// domain (`launchctl kickstart -k gui/<uid>/com.roomler.desktop`). That
+    /// person's tray already running, no app installed, the login window at the
+    /// screen and a refused kickstart answer as before, and only a launchctl
+    /// that exited 0 is `Started`.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_start_in_time_works_as_today() {
@@ -3911,7 +5300,7 @@ mod tray_start_tests {
 
         let ran = Ran::default();
         let mut running = steps(None, &held, &ran);
-        running.running = Arc::new(|| true);
+        running.running = Arc::new(|uid: u32| uid == 501);
         assert_eq!(ask(running), Ok(EnsureOutcome::AlreadyRunning));
         assert!(
             ran.argvs().is_empty(),
@@ -3926,7 +5315,7 @@ mod tray_start_tests {
 
         let ran = Ran::default();
         let mut login_window = steps(None, &held, &ran);
-        login_window.console = Arc::new(|| console_owner_person("root\n"));
+        login_window.console = Arc::new(|| whose_tray(0, 0));
         assert_eq!(
             ask(login_window),
             Err(
@@ -3937,9 +5326,14 @@ mod tray_start_tests {
         );
         assert!(ran.argvs().is_empty());
 
+        // A daemon that runs as the person: root's has one more road for this
+        // answer (`a_person_with_no_launch_agent_gets_the_app_opened`).
         let ran = Ran::default();
         let mut refused = steps(None, &held, &ran);
+        refused.as_root = false;
         refused.launchctl = {
+            // Asked once: the second ask is for the daemon that would open the
+            // app.
             let ran = ran.clone();
             Arc::new(
                 move |cmd: std::process::Command| -> std::io::Result<std::process::Output> {
@@ -3961,6 +5355,672 @@ mod tray_start_tests {
             "only a launchctl that exited 0 is a start"
         );
         assert_eq!(ran.argvs().len(), 1);
+    }
+
+    /// #4054 — the app of a person who has switched away is not the app of the
+    /// person at the screen. With one's app running and the other at the screen,
+    /// a question starts the other's, in their own GUI domain. Back at the
+    /// first, whose app runs, nothing is started.
+    ///
+    /// Red before #4054: the process list was asked for anybody's app, so the
+    /// first person's read as running, and nothing was started for the other.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_app_of_a_person_who_switched_away_is_not_this_persons() {
+        use on_mac::{ANA, BEN, TwoPeople};
+        let rt = runtime();
+        let mac = TwoPeople::with_the_app_of(ANA);
+        let ask = || {
+            start_on_a_worker(&rt, &StandIn::new(mac.steps()), RUNS_WITHIN)
+                .expect("a start in time is answered")
+                .0
+        };
+        mac.at_the_screen(BEN);
+        assert_eq!(ask(), Ok(EnsureOutcome::Started), "ben has no app yet");
+        assert_eq!(
+            mac.kickstarted(),
+            ["gui/502/com.roomler.desktop"],
+            "ben's own"
+        );
+        assert_eq!(ask(), Ok(EnsureOutcome::AlreadyRunning), "and now he has");
+        mac.at_the_screen(ANA);
+        assert_eq!(ask(), Ok(EnsureOutcome::AlreadyRunning), "ana's runs");
+        assert_eq!(mac.kickstarted().len(), 1, "one start in all");
+        assert_eq!(mac.asked_about(), [BEN, BEN, ANA], "only of who is there");
+    }
+
+    /// #4054 — "the app is up" is kept for the person it was said of. The next
+    /// question asks afresh when the screen has changed hands, however little
+    /// time has passed, and the first person's verdict still stands when they
+    /// come back. The login window is nobody's, whoever's app runs behind it.
+    ///
+    /// Red before #4054: the verdict stood [`ENSURE_COOLDOWN`] for the whole
+    /// process, so the second question was answered from the first person's.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_verdict_is_the_persons_it_was_reached_for() {
+        use on_mac::{ANA, BEN, TwoPeople};
+        let rt = runtime();
+        let mac = TwoPeople::with_the_app_of(ANA);
+        let stood = StandIn::new(mac.steps());
+        let up = || {
+            ensure_on_a_worker(&rt, &stood, RUNS_WITHIN)
+                .expect("a prompt is answered")
+                .0
+        };
+        assert!(up(), "ana's app runs");
+        assert!(mac.kickstarted().is_empty());
+        mac.at_the_screen(BEN);
+        assert!(up(), "ben's is started");
+        assert_eq!(mac.kickstarted(), ["gui/502/com.roomler.desktop"]);
+        let asked = mac.asked_about().len();
+        mac.at_the_screen(ANA);
+        assert!(up(), "ana's verdict stands");
+        assert_eq!(mac.asked_about().len(), asked, "with no look of its own");
+        mac.at_the_screen(0);
+        assert!(!up(), "nobody is at the login window");
+        assert_eq!(mac.kickstarted().len(), 1);
+    }
+
+    /// #4054 — with nobody at the screen, or no way to tell who is, no app
+    /// counts, though one runs behind the login window, and none is started. A
+    /// system account that holds the console gets none either.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn with_no_person_at_the_screen_no_app_counts() {
+        use on_mac::{ANA, TwoPeople};
+        let rt = runtime();
+        let mac = TwoPeople::with_the_app_of(ANA);
+        let ask = |taken: TraySteps| {
+            start_on_a_worker(&rt, &StandIn::new(taken), RUNS_WITHIN)
+                .expect("a start in time is answered")
+                .0
+        };
+        mac.at_the_screen(0);
+        let why = ask(mac.steps()).expect_err("the login window");
+        assert!(why.contains("the login window is showing"), "{why}");
+        let mut unread = mac.steps();
+        unread.console =
+            Arc::new(|| -> Result<u32> { anyhow::bail!("reading who owns /dev/console: no") });
+        let why = ask(unread).expect_err("a look that failed");
+        assert_eq!(
+            why,
+            "resolving the console user: reading who owns /dev/console: no"
+        );
+        assert!(mac.asked_about().is_empty(), "nobody to ask about");
+        let mut setup = mac.steps();
+        setup.console = Arc::new(|| -> Result<u32> { Ok(248) });
+        setup.account =
+            Arc::new(|_: u32| -> Result<()> { console_owner_person("_mbsetupuser").map(drop) });
+        let why = ask(setup).expect_err("Setup Assistant");
+        assert!(why.contains("system account _mbsetupuser"), "{why}");
+        assert!(mac.kickstarted().is_empty(), "nothing was started");
+    }
+
+    /// #4054 — launchd has the app's LaunchAgent only for the person who was at
+    /// the screen when it was installed. For anybody else root opens the
+    /// installed app in their session, as them, told that it is for a prompt,
+    /// with nothing of the daemon's own environment. Once a question: the app
+    /// that came up answers the next one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_person_with_no_launch_agent_gets_the_app_opened() {
+        use on_mac::{ANA, BEN, TwoPeople};
+        let rt = runtime();
+        let mac = TwoPeople::with_the_app_of(ANA).only_with_a_launch_agent(ANA);
+        let ask = || {
+            start_on_a_worker(&rt, &StandIn::new(mac.steps()), RUNS_WITHIN)
+                .expect("a start in time is answered")
+                .0
+        };
+        mac.at_the_screen(BEN);
+        assert_eq!(ask(), Ok(EnsureOutcome::Started));
+        assert_eq!(
+            mac.kickstarted(),
+            ["gui/502/com.roomler.desktop"; 2],
+            "launchd first, and once more"
+        );
+        assert_eq!(
+            mac.opened(),
+            [
+                "/bin/launchctl asuser 502 /usr/bin/sudo -n -H -u #502 /usr/bin/open -g -a \
+                 /Applications/Roomler.app --args --for-prompt"
+            ],
+            "the installed app, in ben's session, as ben"
+        );
+        let cmd = format!("{:?}", open_the_app(BEN));
+        assert!(cmd.starts_with("env -i \"/bin/launchctl\""), "{cmd}");
+        assert_eq!(ask(), Ok(EnsureOutcome::AlreadyRunning));
+        assert_eq!(mac.opened().len(), 1, "one opening");
+    }
+
+    /// #4054 — root opens the app for the person at the screen and nobody else,
+    /// and only where launchd knows no such service: not for a kickstart that
+    /// failed any other way (a person with no session among them), not once
+    /// they have left (somebody else at the screen, or the login window), not
+    /// from a bundle that is not root's own, and never from a daemon that runs
+    /// as a person. An opening that fails is no start, and says both reasons.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_app_is_opened_for_nobody_else() {
+        use on_mac::{ANA, BEN, TwoPeople};
+        let rt = runtime();
+        let ask = |mac: &TwoPeople, taken: TraySteps| {
+            mac.at_the_screen(BEN);
+            start_on_a_worker(&rt, &StandIn::new(taken), RUNS_WITHIN)
+                .expect("a start in time is answered")
+                .0
+                .expect_err("no start")
+        };
+        let no_agent = || TwoPeople::with_the_app_of(ANA).only_with_a_launch_agent(ANA);
+
+        for (code, says) in [
+            (5, "Input/output error"),
+            (112, "Could not find domain for user gui: 502"),
+        ] {
+            let mac = no_agent();
+            let ran = Ran::default();
+            let mut other = mac.steps();
+            other.launchctl = {
+                let ran = ran.clone();
+                Arc::new(
+                    move |cmd: std::process::Command| -> std::io::Result<std::process::Output> {
+                        ran.record(&cmd);
+                        Ok(exited(code, says))
+                    },
+                )
+            };
+            let why = ask(&mac, other);
+            assert!(why.ends_with(says), "{why}");
+            assert_eq!(ran.argvs().len(), 1, "one kickstart, no opening");
+        }
+
+        // Somebody else in their place, or the login window. (Whose question it
+        // is then: `a_start_goes_over_once_to_the_person_who_came_meanwhile`.)
+        for next in [ANA, 0] {
+            let mac = no_agent();
+            let mut left = mac.steps();
+            left.account = {
+                let mac = mac.clone();
+                Arc::new(move |_: u32| -> Result<()> {
+                    mac.at_the_screen(next);
+                    Ok(())
+                })
+            };
+            mac.at_the_screen(BEN);
+            let at = std::sync::atomic::AtomicU8::new(0);
+            let step = |now: TrayStep| at.store(now as u8, SeqCst);
+            let why = start_persons_tray(BEN, &left, step).expect_err("no start");
+            assert!(
+                why.contains("uid 502 is not at the screen any more"),
+                "{why}"
+            );
+            assert!(mac.opened().is_empty(), "{next}");
+        }
+
+        let mac = no_agent();
+        let mut not_roots = mac.steps();
+        not_roots.bundle = Arc::new(|| Some("the bundle is not root's".into()));
+        let why = ask(&mac, not_roots);
+        assert!(
+            why.contains("Could not find service")
+                && why.ends_with("the app was not opened: the bundle is not root's"),
+            "{why}"
+        );
+        assert!(mac.opened().is_empty());
+
+        let mac = no_agent();
+        let mut as_a_person = mac.steps();
+        as_a_person.as_root = false;
+        let why = ask(&mac, as_a_person);
+        assert!(why.contains("Could not find service"), "{why}");
+        assert!(mac.opened().is_empty());
+
+        let mac = no_agent().where_nothing_opens();
+        let why = ask(&mac, mac.steps());
+        assert!(
+            why.contains("Could not find service") && why.ends_with("uid 502 failed: no session"),
+            "{why}"
+        );
+        assert_eq!(mac.opened().len(), 1, "tried once");
+    }
+
+    /// #4054 — the screen changes hands between the ask, which picks whose
+    /// verdict this is, and the start's own look at who is there. What the start
+    /// found is said of the second person, so nothing stands for the first:
+    /// back at the screen, their app is looked for, and started.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_switch_during_a_start_leaves_no_verdict_for_the_person_who_left() {
+        use on_mac::{ANA, BEN, TwoPeople};
+        let rt = runtime();
+        let mac = TwoPeople::with_the_app_of(BEN);
+        mac.at_the_screen(ANA);
+        let mut taken = mac.steps();
+        taken.installed = {
+            let (mac, switched) = (mac.clone(), AtomicBool::new(false));
+            Arc::new(move || {
+                if !switched.swap(true, SeqCst) {
+                    mac.at_the_screen(BEN);
+                }
+                true
+            })
+        };
+        let stood = StandIn::new(taken);
+        let up = || {
+            ensure_on_a_worker(&rt, &stood, RUNS_WITHIN)
+                .expect("a prompt is answered")
+                .0
+        };
+        assert!(up(), "ben's app runs");
+        assert_eq!(mac.asked_about(), [BEN], "the start looked at ben");
+        mac.at_the_screen(ANA);
+        assert!(up(), "ana's is started");
+        assert_eq!(mac.asked_about(), [BEN, ANA], "ana's app is looked for");
+        assert_eq!(mac.kickstarted(), ["gui/501/com.roomler.desktop"]);
+    }
+
+    /// #4054 — a start answers for the person who is at the screen when it ends.
+    /// Once somebody else has come meanwhile, whether the start had failed for
+    /// the one who left or had worked, it starts over for the one who is there,
+    /// and once only: a screen that changes hands again ends it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_start_goes_over_once_to_the_person_who_came_meanwhile() {
+        use on_mac::{ANA, BEN, TwoPeople};
+        let rt = runtime();
+        let ask = |mac: &TwoPeople, taken: TraySteps| {
+            mac.at_the_screen(BEN);
+            start_on_a_worker(&rt, &StandIn::new(taken), RUNS_WITHIN)
+                .expect("a start in time is answered")
+                .0
+        };
+        // The account step, at which the screen goes to `next`'s person.
+        let hands_over = |mac: &TwoPeople, next: fn(u32) -> u32| {
+            let mac = mac.clone();
+            Arc::new(move |uid: u32| -> Result<()> {
+                mac.at_the_screen(next(uid));
+                Ok(())
+            })
+        };
+
+        let mac = TwoPeople::with_the_app_of(ANA).only_with_a_launch_agent(ANA);
+        let mut left = mac.steps();
+        left.account = hands_over(&mac, |_| ANA);
+        assert_eq!(ask(&mac, left), Ok(EnsureOutcome::AlreadyRunning), "ana's");
+        assert_eq!(mac.asked_about(), [BEN, BEN, ANA], "launchd asked again");
+        assert!(mac.opened().is_empty(), "nothing for ben, who left");
+
+        let mac = TwoPeople::with_the_app_of(ANA);
+        let mut left = mac.steps();
+        left.account = hands_over(&mac, |_| ANA);
+        assert_eq!(ask(&mac, left), Ok(EnsureOutcome::AlreadyRunning), "ana's");
+        assert_eq!(mac.asked_about(), [BEN, ANA], "ben's start is not ana's");
+
+        let mac = TwoPeople::with_the_app_of(0);
+        let mut back_and_forth = mac.steps();
+        back_and_forth.account = hands_over(&mac, |uid| if uid == BEN { ANA } else { BEN });
+        let _ = ask(&mac, back_and_forth);
+        assert_eq!(mac.asked_about(), [BEN, ANA], "over once, not for ever");
+    }
+
+    /// #4054 — a question that comes while the person signs in can be ahead of
+    /// launchd, which has not loaded their LaunchAgents yet. It is asked once
+    /// more, a moment later, and starts the app itself: opened by root too, the
+    /// app would be started twice, and the second start shows its window over
+    /// the question.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_launch_agent_loaded_a_moment_later_is_started_by_launchd() {
+        use on_mac::{ANA, TwoPeople};
+        let rt = runtime();
+        let mac = TwoPeople::with_the_app_of(0);
+        mac.at_the_screen(ANA);
+        let mut signing_in = mac.steps();
+        signing_in.launchctl = {
+            let (loaded, not_yet) = (mac.steps().launchctl, AtomicBool::new(true));
+            Arc::new(move |cmd: std::process::Command| {
+                if not_yet.swap(false, SeqCst) {
+                    return Ok(exited(113, "Could not find service\n"));
+                }
+                loaded(cmd)
+            })
+        };
+        let started = start_on_a_worker(&rt, &StandIn::new(signing_in), RUNS_WITHIN)
+            .expect("a start in time is answered")
+            .0;
+        assert_eq!(started, Ok(EnsureOutcome::Started));
+        assert!(mac.opened().is_empty(), "launchd has started it");
+        assert_eq!(mac.kickstarted(), ["gui/501/com.roomler.desktop"]);
+    }
+
+    /// #5375 — the screen is a person's before launchd takes a start for them:
+    /// it answers 125, then for a moment that it knows no such service. A start
+    /// is asked again through both, whichever daemon asks. For a person with no
+    /// LaunchAgent of the app, a one-row Mac's root daemon then opens it.
+    ///
+    /// Red before #5375: a 125 failed the start at once.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_start_that_launchd_does_not_take_yet_is_asked_again() {
+        use on_mac::{ANA, BEN, NO_JOB, NOT_YET, TwoPeople};
+        let rt = runtime();
+        for (uid, one_row, opened) in [(ANA, true, 0), (ANA, false, 0), (BEN, true, 1)] {
+            let mac = TwoPeople::with_the_app_of(0).only_with_a_launch_agent(ANA);
+            mac.at_the_screen(uid);
+            let mut steps = mac.signing_in(&[NOT_YET, NO_JOB]);
+            steps.one_row = one_row;
+            let (started, _) = start_on_a_worker(&rt, &StandIn::new(steps), RUNS_WITHIN)
+                .expect("a start in time is answered");
+            assert_eq!(started, Ok(EnsureOutcome::Started), "{uid} {one_row}");
+            assert_eq!(mac.kickstarted().len(), 3, "{uid} {one_row}");
+            assert_eq!(mac.opened().len(), opened, "{uid} {one_row}");
+        }
+    }
+
+    /// #5375 — launchd starts the app itself once it has the person's jobs, and
+    /// `kickstart -k` ends an app that runs. So one that came up before launchd
+    /// is asked again is left alone, with the question it may show already.
+    ///
+    /// Red before #5375: after a 113 the app was ended and started again.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_that_launchd_started_meanwhile_is_left_alone() {
+        use on_mac::{ANA, NO_JOB, NOT_YET, TwoPeople};
+        let rt = runtime();
+        for refusal in [NO_JOB, NOT_YET] {
+            let mac = TwoPeople::with_the_app_of(0);
+            mac.at_the_screen(ANA);
+            let mut steps = mac.signing_in(&[refusal]);
+            steps.launchctl = {
+                let (mac, refuses) = (mac.clone(), steps.launchctl);
+                Arc::new(move |cmd: std::process::Command| {
+                    let refused = refuses(cmd);
+                    mac.the_app_comes_up_for(ANA);
+                    refused
+                })
+            };
+            let (started, _) = start_on_a_worker(&rt, &StandIn::new(steps), RUNS_WITHIN)
+                .expect("a start in time is answered");
+            assert_eq!(mac.kickstarted().len(), 1, "{refusal:?}: not again");
+            assert_eq!(started, Ok(EnsureOutcome::AlreadyRunning), "{refusal:?}");
+        }
+    }
+
+    /// #4054 — the app is opened only where it can show the question. On a
+    /// two-row Mac the app of a person with no per-user half has no daemon to
+    /// ask, so the root half opens none, and says that nothing is up. On one
+    /// row the same person gets it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_two_row_macs_root_half_opens_no_app() {
+        use crate::consent_relay::Worker;
+        use crate::consent_relay::stand_in::{Announced, Answers, Road};
+        use on_mac::{ANA, BEN, TwoPeople};
+        let rt = runtime();
+        let answers = Answers::Yes;
+        let start = |mac: &TwoPeople, stood: StandIn| {
+            mac.at_the_screen(BEN);
+            start_on_a_worker(&rt, &stood, RUNS_WITHIN)
+                .expect("a start in time is answered")
+                .0
+        };
+        let no_agent = || TwoPeople::with_the_app_of(ANA).only_with_a_launch_agent(ANA);
+
+        let mac = no_agent();
+        let two_rows = StandIn::new(mac.steps()).on_two_rows(Announced { uid: None, answers });
+        let why = start(&mac, two_rows).expect_err("no start");
+        assert!(why.contains("Could not find service"), "{why}");
+        assert!(mac.opened().is_empty(), "{:?}", mac.opened());
+
+        let mac = no_agent();
+        let worker = Worker {
+            relays: true,
+            uid: Some(BEN),
+        };
+        let one_row = StandIn::new(mac.steps()).on_one_row(Road { worker, answers });
+        assert_eq!(start(&mac, one_row), Ok(EnsureOutcome::Started));
+        assert_eq!(mac.opened().len(), 1);
+    }
+
+    /// #4054 — a command of the daemon's own start that hangs is stopped: there
+    /// is one start in flight for everybody, so it would hold the next person's
+    /// start for as long as it hung.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_command_of_the_start_that_hangs_is_stopped() {
+        let mut hangs = std::process::Command::new("/bin/sleep");
+        hangs.arg("30");
+        let asked = Instant::now();
+        let ended = (TraySteps::real().launchctl)(hangs);
+        let took = asked.elapsed();
+        let why = ended.expect_err("it did not end by itself");
+        assert_eq!(why.kind(), std::io::ErrorKind::TimedOut, "{why}");
+        assert!(took < Duration::from_secs(20), "stopped after {took:?}");
+    }
+
+    /// #4054 — root opens the installed app only when it is root's own and
+    /// nobody else can write it: the bundle and each part of it that says which
+    /// program runs. One case for each refusal, at each part, and each names its
+    /// path and its reason. As the package installs it, it is opened.
+    #[test]
+    fn the_app_is_opened_only_where_it_is_roots_own() {
+        use std::cell::RefCell;
+        const PARTS: [&str; 5] = [
+            "/Applications/Roomler.app",
+            "/Applications/Roomler.app/Contents",
+            "/Applications/Roomler.app/Contents/Info.plist",
+            "/Applications/Roomler.app/Contents/MacOS",
+            "/Applications/Roomler.app/Contents/MacOS/roomler-desktop",
+        ];
+        // As 0.4.260's package installed it on macOS 15.8.3.
+        let installed = |path: &str| match path {
+            _ if path.ends_with("/Info.plist") => 0o100644,
+            _ if path.ends_with("/roomler-desktop") => 0o100755,
+            _ => 0o040755,
+        };
+        let read = RefCell::new(Vec::new());
+        let as_installed = bundle_refusal(|path| {
+            read.borrow_mut().push(path.to_string());
+            Ok((0, installed(path)))
+        });
+        assert_eq!(as_installed, None);
+        assert_eq!(*read.borrow(), PARTS);
+
+        for part in PARTS {
+            let mode = installed(part);
+            let other_kind = if mode == 0o040755 { 0o100755 } else { 0o040755 };
+            for (says, found) in [
+                ("is a link", Some((0, 0o120755))),
+                ("is not a", Some((0, other_kind))),
+                ("is uid 501's, not root's", Some((501, mode))),
+                ("is writable by group or others", Some((0, mode | 0o020))),
+                ("is writable by group or others", Some((0, mode | 0o002))),
+                ("could not be read", None),
+            ] {
+                let why = bundle_refusal(|path| match found {
+                    _ if path != part => Ok((0, installed(path))),
+                    Some(found) => Ok(found),
+                    None => Err(std::io::ErrorKind::NotFound.into()),
+                });
+                let why = why.unwrap_or_else(|| panic!("{part} {says}: opened"));
+                assert!(why.starts_with(&format!("{part} {says}")), "{why}");
+            }
+        }
+    }
+
+    /// #4054 — the process list is asked for one person's app, by its exact
+    /// name. Without the uid it answers for anybody's, which is what #4054 was.
+    #[cfg(unix)]
+    #[test]
+    fn the_process_list_is_asked_for_one_persons_app() {
+        let pgrep = companion_of(502);
+        assert_eq!(pgrep.get_program(), "pgrep");
+        let args: Vec<_> = pgrep.get_args().collect();
+        assert_eq!(args, ["-x", "-u", "502", "roomler-desktop"]);
+    }
+
+    /// #4054 — launchd's answer about a service it does not know is read by its
+    /// number or by its words, and nothing else is: not a person with no
+    /// session, whose words begin the same way.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launchds_no_such_service_is_its_number_or_its_words() {
+        const SERVICE: &str =
+            "Could not find service \"com.roomler.desktop\" in domain for user gui: 502\n";
+        const DOMAIN: &str = "Could not find domain for user gui: 502\n";
+        assert!(no_such_service(&exited(113, "")));
+        assert!(no_such_service(&exited(3, SERVICE)));
+        assert!(!no_such_service(&exited(112, DOMAIN)));
+        assert!(!no_such_service(&exited(125, "Domain does not support\n")));
+        assert!(!no_such_service(&exited(0, SERVICE)));
+    }
+
+    /// #5375 — and so is its answer that it takes no start for a person yet,
+    /// which is neither of the others.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launchds_no_start_yet_is_its_number_or_its_words() {
+        let (code, says) = on_mac::NOT_YET;
+        assert!(takes_no_start_yet(&exited(code, "")));
+        assert!(takes_no_start_yet(&exited(3, says)));
+        assert!(!takes_no_start_yet(&exited(0, says)));
+        assert!(!takes_no_start_yet(&exited(112, "Could not find domain\n")));
+        assert!(!takes_no_start_yet(&exited(
+            113,
+            "Could not find service\n"
+        )));
+    }
+
+    /// #4054 — the daemon's own steps, which the cells above stand in, on this
+    /// Mac: whose verdict a question asks for, the account database, and
+    /// `launchctl`'s own answers. A hosted Mac has somebody at its screen, so
+    /// under `CI` a look that finds nobody fails. A developer's Mac at its login
+    /// window has nothing to read.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_daemons_own_steps_read_this_mac() {
+        let stat = std::process::Command::new("/usr/bin/stat")
+            .args(["-f", "%u", "/dev/console"])
+            .output()
+            .expect("stat runs");
+        let owner: Option<u32> = String::from_utf8_lossy(&stat.stdout).trim().parse().ok();
+        // SAFETY: `geteuid` reads the caller's own credentials; it cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if owner != Some(me) {
+            assert!(std::env::var_os("CI").is_none(), "at the screen: {owner:?}");
+            println!("this Mac's screen is somebody else's: nothing to read");
+            return;
+        }
+        assert_eq!(person_asked_for(), Some(me), "whose verdict");
+        let real = TraySteps::real();
+        assert_eq!((real.console)().expect("the console's owner"), me);
+        (real.account)(me).expect("this account is a person's");
+        let why = (real.account)(248).expect_err("Setup Assistant's, on every Mac");
+        let why = why.to_string();
+        assert!(why.contains("system account _mbsetupuser"), "{why}");
+
+        let kickstart = |uid: u32| {
+            let mut cmd = std::process::Command::new("launchctl");
+            cmd.args(["kickstart", "-k"])
+                .arg(format!("gui/{uid}/com.roomler.no-such-service"));
+            (real.launchctl)(cmd).expect("launchctl runs")
+        };
+        let unknown = kickstart(me);
+        assert_eq!(unknown.status.code(), Some(NO_SUCH_SERVICE), "{unknown:?}");
+        let words = String::from_utf8_lossy(&unknown.stderr);
+        assert!(words.contains("Could not find service"), "{words}");
+        let no_session = kickstart(599);
+        assert!(!no_session.status.success(), "{no_session:?}");
+        assert!(!no_such_service(&no_session), "{no_session:?}");
+    }
+
+    /// #4054 — a root daemon's own steps: it opens the app on a one-row Mac
+    /// alone, and reads the bundle's owner and mode as this Mac's file system
+    /// has them. CI's macOS lane runs it by its name under sudo, alone in its
+    /// process, which it makes a one-row Mac's daemon, with
+    /// `ROOMLERD_TEST_REQUIRE_ROOT` set; without that there is nothing to run.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn as_root_the_daemon_opens_the_app_on_one_row_alone() {
+        use std::os::unix::fs::{PermissionsExt, chown, symlink};
+        if std::env::var_os("ROOMLERD_TEST_REQUIRE_ROOT").is_none() {
+            return;
+        }
+        // SAFETY: `geteuid` reads the caller's own credentials; it cannot fail.
+        assert_eq!(unsafe { libc::geteuid() }, 0, "not running as root");
+        let two_rows = TraySteps::real();
+        assert_eq!((two_rows.as_root, two_rows.one_row), (true, false));
+        crate::consent_relay::register(&crate::delegate::DelegateHost::new());
+        let one_row = TraySteps::real();
+        assert_eq!((one_row.as_root, one_row.one_row), (true, true));
+        // #5375 — launchd's own words where it takes no start, here for root.
+        let mut cmd = std::process::Command::new("launchctl");
+        cmd.args(["kickstart", "-k", "gui/0/com.roomler.no-such-service"]);
+        let no_start = (one_row.launchctl)(cmd).expect("launchctl runs");
+        assert!(takes_no_start_yet(&no_start), "{no_start:?}");
+        assert_eq!(no_start.status.code(), Some(NO_START_YET), "{no_start:?}");
+        let refused = (one_row.bundle)();
+        if std::path::Path::new(MAC_BUNDLE).exists() {
+            assert_eq!(refused, None, "as the package installed it");
+        } else {
+            let why = refused.expect("no app here to open");
+            assert!(why.contains("could not be read"), "{why}");
+        }
+
+        let folder = tempfile::tempdir().expect("a folder");
+        let app = folder.path().join("Roomler.app");
+        let (inside, program) = (app.join("Contents/MacOS"), "Contents/MacOS/roomler-desktop");
+        std::fs::create_dir_all(&inside).expect("the bundle's folders");
+        for file in ["Contents/Info.plist", program] {
+            std::fs::write(app.join(file), "x").expect("a file in it");
+        }
+        let mode = |path: &std::path::Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        for path in ["", "Contents", "Contents/MacOS", program] {
+            mode(&app.join(path), 0o755);
+        }
+        mode(&app.join("Contents/Info.plist"), 0o644);
+        let here = app.to_string_lossy().into_owned();
+        let refusal = || bundle_refusal(|p| owner_and_mode(&p.replacen(MAC_BUNDLE, &here, 1)));
+        let says = |why: &str| {
+            let refused = refusal().unwrap_or_else(|| panic!("{why}: opened"));
+            assert!(refused.contains(why), "{refused}");
+        };
+        assert_eq!(refusal(), None, "root's own, and nobody else can write it");
+        mode(&inside, 0o775);
+        says("Contents/MacOS is writable by group or others");
+        mode(&inside, 0o755);
+        chown(&app, Some(501), None).expect("chown");
+        says("Roomler.app is uid 501's, not root's");
+        chown(&app, Some(0), None).expect("chown");
+        assert_eq!(refusal(), None, "as before");
+        let program = app.join(program);
+        std::fs::remove_file(&program).expect("removed");
+        symlink("/usr/bin/true", &program).expect("a link");
+        says("Contents/MacOS/roomler-desktop is a link");
+    }
+
+    /// #4054 — each person's verdicts are a store of their own, the same one at
+    /// every ask, and so is nobody's, which is the one every daemon off a Mac
+    /// keeps: a stand-in's there is nobody's too, whoever asks.
+    #[test]
+    fn the_verdicts_are_one_store_a_person() {
+        let kept = VerdictsByPerson::new();
+        for person in [None, Some(501), Some(502)] {
+            assert!(std::ptr::eq(kept.of(person), kept.of(person)), "{person:?}");
+        }
+        assert!(!std::ptr::eq(kept.of(Some(501)), kept.of(Some(502))));
+        assert!(!std::ptr::eq(kept.of(None), kept.of(Some(501))));
+        // The daemon's own, with nothing stood in.
+        assert!(std::ptr::eq(verdicts_of(Some(501)), verdicts_of(Some(501))));
+        assert!(!std::ptr::eq(verdicts_of(None), verdicts_of(Some(501))));
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(person_asked_for(), None);
+            assert_eq!(StandIn::new(host_steps(&Host::default())).person(), None);
+        }
     }
 
     /// Linux's steps, stood in.
@@ -4170,20 +6230,23 @@ mod tray_start_tests {
         pub(super) enum Step {
             /// The process list (`pgrep`).
             Running,
-            /// The console's owner (`stat /dev/console`).
+            /// The console's owner (`/dev/console`).
             Console,
-            /// The account database (`id -u`).
+            /// The account database.
             Account,
             /// launchd (`launchctl kickstart`).
             Launchctl,
+            /// The app's opening, where launchd knows no such service.
+            Open,
         }
 
         /// Each step a test holds up, and a word its refusal names it by.
-        pub(super) const HELD: [(Step, &str); 4] = [
+        pub(super) const HELD: [(Step, &str); 5] = [
             (Step::Running, "pgrep"),
             (Step::Console, "/dev/console"),
             (Step::Account, "account database"),
-            (Step::Launchctl, "launchctl"),
+            (Step::Launchctl, "launchctl kickstart"),
+            (Step::Open, "opening"),
         ];
 
         /// The start on a Mac with the app installed, `ana` (uid 501) at the
@@ -4201,51 +6264,72 @@ mod tray_start_tests {
             let ran = ran.clone();
             TraySteps {
                 installed: Arc::new(|| true),
-                running: Arc::new(move || {
+                console: Arc::new(move || -> Result<u32> {
+                    holds(Step::Console, &at_console);
+                    Ok(ANA)
+                }),
+                running: Arc::new(move |_: u32| {
                     holds(Step::Running, &at_running);
                     false
                 }),
-                console: Arc::new(move || -> Result<String> {
-                    holds(Step::Console, &at_console);
-                    Ok("ana".into())
-                }),
-                uid: Arc::new(move |user: &str| -> Result<u32> {
+                account: Arc::new(move |_: u32| -> Result<()> {
                     holds(Step::Account, &at_account);
-                    match user {
-                        "ana" => Ok(501),
-                        other => anyhow::bail!("no such account: {other}"),
-                    }
+                    Ok(())
                 }),
                 launchctl: Arc::new(
                     move |cmd: std::process::Command| -> std::io::Result<std::process::Output> {
-                        holds(Step::Launchctl, &at_launchctl);
+                        let opens = is_an_opening(&cmd);
+                        let at = if opens { Step::Open } else { Step::Launchctl };
+                        holds(at, &at_launchctl);
                         ran.record(&cmd);
+                        if hold == Some(Step::Open) && !opens {
+                            return Ok(exited(NO_SUCH_SERVICE, NOT_FOUND));
+                        }
                         Ok(exited(0, ""))
                     },
                 ),
+                bundle: Arc::new(|| None),
+                as_root: true,
+                one_row: true,
             }
         }
 
+        /// launchd's answer about a service it does not know.
+        const NOT_FOUND: &str = "Could not find service \"com.roomler.desktop\"\n";
+
+        /// #5375 — launchd's refusals as a person signs in, in their order: it
+        /// takes no start for them, then it knows no such service.
+        pub(super) const NOT_YET: (i32, &str) = (
+            125,
+            "Could not kickstart service \"com.roomler.desktop\": 125: Domain does not support \
+             specified action\n",
+        );
+        pub(super) const NO_JOB: (i32, &str) = (NO_SUCH_SERVICE, NOT_FOUND);
+
+        /// Whether `cmd` opens the app ([`open_the_app`]), or asks launchd to
+        /// start it.
+        fn is_an_opening(cmd: &std::process::Command) -> bool {
+            cmd.get_args().next().is_some_and(|verb| verb == "asuser")
+        }
+
         /// #3884, #3888 — the start on a Mac that is `host`: the app (each
-        /// start's first step, counted), the tray check, the console's owner
-        /// (the login window while nobody is signed in), and launchctl, which
+        /// start's first step, counted), the console's owner (the login window
+        /// while nobody is signed in), the tray check, and launchctl, which
         /// waits for `host.held` and brings the tray up.
         pub(super) fn host_steps(host: &Host) -> TraySteps {
-            let (at_installed, at_running, at_console, at_launchctl) =
+            let (at_installed, at_console, at_running, at_launchctl) =
                 (host.clone(), host.clone(), host.clone(), host.clone());
             TraySteps {
                 installed: Arc::new(move || {
                     at_installed.starts.fetch_add(1, SeqCst);
                     !at_installed.not_installed.load(SeqCst)
                 }),
-                running: Arc::new(move || at_running.up()),
-                console: Arc::new(move || -> Result<String> {
-                    if at_console.nobody.load(SeqCst) {
-                        return console_owner_person("root\n");
-                    }
-                    Ok("ana".into())
+                console: Arc::new(move || -> Result<u32> {
+                    let nobody = at_console.nobody.load(SeqCst);
+                    whose_tray(if nobody { 0 } else { ANA }, 0)
                 }),
-                uid: Arc::new(|_: &str| -> Result<u32> { Ok(501) }),
+                running: Arc::new(move |_: u32| at_running.up()),
+                account: Arc::new(|_: u32| -> Result<()> { Ok(()) }),
                 launchctl: Arc::new(
                     move |_: std::process::Command| -> std::io::Result<std::process::Output> {
                         if let Some(held) = &at_launchctl.held {
@@ -4255,6 +6339,157 @@ mod tray_start_tests {
                         Ok(exited(0, ""))
                     },
                 ),
+                bundle: Arc::new(|| None),
+                as_root: true,
+                one_row: true,
+            }
+        }
+
+        /// #4054 — a Mac two people are signed in on: who is at its screen (0,
+        /// the login window), whose app runs, and what the process list and
+        /// launchctl were asked.
+        #[derive(Clone)]
+        pub(super) struct TwoPeople {
+            screen: Arc<Mutex<u32>>,
+            apps: Arc<Mutex<Vec<u32>>>,
+            asked: Arc<Mutex<Vec<u32>>>,
+            ran: Ran,
+            /// Who alone has the app's LaunchAgent; `None`: both.
+            agent: Option<u32>,
+            /// Whether an opening of the app fails.
+            nothing_opens: bool,
+        }
+
+        /// The person whose app runs, and the other one.
+        pub(super) const ANA: u32 = 501;
+        pub(super) const BEN: u32 = 502;
+
+        fn lock<T>(of: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+            of.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// Whom a launchctl is about: the uid in a kickstart's
+        /// `gui/<uid>/<label>`, or the one an opening joins the session of.
+        fn whose(cmd: &std::process::Command) -> u32 {
+            let args: Vec<&str> = cmd.get_args().filter_map(|a| a.to_str()).collect();
+            let uid = if is_an_opening(cmd) {
+                args.get(1).copied()
+            } else {
+                args.last().and_then(|service| service.split('/').nth(1))
+            };
+            uid.and_then(|u| u.parse().ok()).expect("a uid")
+        }
+
+        impl TwoPeople {
+            /// `uid` at the screen, with their app running.
+            pub(super) fn with_the_app_of(uid: u32) -> Self {
+                Self {
+                    screen: Arc::new(Mutex::new(uid)),
+                    apps: Arc::new(Mutex::new(vec![uid])),
+                    asked: Arc::default(),
+                    ran: Ran::default(),
+                    agent: None,
+                    nothing_opens: false,
+                }
+            }
+
+            /// Installed with `uid` at the screen, so that nobody else has the
+            /// app's LaunchAgent.
+            pub(super) fn only_with_a_launch_agent(mut self, uid: u32) -> Self {
+                self.agent = Some(uid);
+                self
+            }
+
+            /// Every opening of the app fails.
+            pub(super) fn where_nothing_opens(mut self) -> Self {
+                self.nothing_opens = true;
+                self
+            }
+
+            /// A fast user switch: `uid` is at the screen now, and whoever was
+            /// there stays signed in behind them, their app running.
+            pub(super) fn at_the_screen(&self, uid: u32) {
+                *lock(&self.screen) = uid;
+            }
+
+            /// #5375 — launchd has started the app of `uid` by itself.
+            pub(super) fn the_app_comes_up_for(&self, uid: u32) {
+                lock(&self.apps).push(uid);
+            }
+
+            /// #5375 — [`Self::steps`] while a person signs in: launchd answers
+            /// with each of `refusals` in turn, and then as ever.
+            pub(super) fn signing_in(&self, refusals: &[(i32, &'static str)]) -> TraySteps {
+                let mut steps = self.steps();
+                let (as_ever, ran) = (steps.launchctl, self.ran.clone());
+                let left = Mutex::new(refusals.to_vec().into_iter());
+                steps.launchctl = Arc::new(move |cmd: std::process::Command| {
+                    let Some((code, says)) = lock(&left).next() else {
+                        return as_ever(cmd);
+                    };
+                    ran.record(&cmd);
+                    Ok(exited(code, says))
+                });
+                steps
+            }
+
+            /// Whose app the process list was asked for, each time.
+            pub(super) fn asked_about(&self) -> Vec<u32> {
+                lock(&self.asked).clone()
+            }
+
+            /// The service each `launchctl kickstart -k` named.
+            pub(super) fn kickstarted(&self) -> Vec<String> {
+                let start = ["launchctl", "kickstart", "-k"].map(String::from);
+                self.ran
+                    .argvs()
+                    .iter()
+                    .filter_map(|argv| argv.strip_prefix(&start))
+                    .map(|service| service.join(" "))
+                    .collect()
+            }
+
+            /// Each opening of the app, its whole command line.
+            pub(super) fn opened(&self) -> Vec<String> {
+                let argvs = self.ran.argvs().into_iter();
+                argvs
+                    .filter(|argv| argv.get(1).is_some_and(|verb| verb == "asuser"))
+                    .map(|argv| argv.join(" "))
+                    .collect()
+            }
+
+            /// A one-row Mac's root daemon's start there, with the app
+            /// installed as the package installs it.
+            pub(super) fn steps(&self) -> TraySteps {
+                let (at_console, at_running, at_launchctl) =
+                    (self.clone(), self.clone(), self.clone());
+                TraySteps {
+                    installed: Arc::new(|| true),
+                    console: Arc::new(move || whose_tray(*lock(&at_console.screen), 0)),
+                    running: Arc::new(move |uid: u32| {
+                        lock(&at_running.asked).push(uid);
+                        lock(&at_running.apps).contains(&uid)
+                    }),
+                    account: Arc::new(|_: u32| -> Result<()> { Ok(()) }),
+                    launchctl: Arc::new(
+                        move |cmd: std::process::Command| -> std::io::Result<std::process::Output> {
+                            at_launchctl.ran.record(&cmd);
+                            let uid = whose(&cmd);
+                            if is_an_opening(&cmd) {
+                                if at_launchctl.nothing_opens {
+                                    return Ok(exited(1, "no session\n"));
+                                }
+                            } else if at_launchctl.agent.is_some_and(|only| only != uid) {
+                                return Ok(exited(NO_SUCH_SERVICE, NOT_FOUND));
+                            }
+                            lock(&at_launchctl.apps).push(uid);
+                            Ok(exited(0, ""))
+                        },
+                    ),
+                    bundle: Arc::new(|| None),
+                    as_root: true,
+                    one_row: true,
+                }
             }
         }
     }
@@ -4801,8 +7036,8 @@ pub(crate) fn linux_companion_path() -> Option<std::path::PathBuf> {
 /// 2026-10-22 on the same box: Chromium in the companion's
 /// `system.slice/run-…service`, and in a replica of this unit a child killed
 /// when the main process exited, alive under `KillMode=process`. The
-/// companion's own helpers need no killing: WebKit's web and network
-/// processes exit when their UI process's connection closes.
+/// companion ends its own WebKit helpers after itself (#3972,
+/// `roomler-desktop`'s `helpers.rs`): no kill mode tells them from a browser.
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn systemd_run_command(
     sess: &GraphicalSession,
@@ -5023,14 +7258,25 @@ fn systemd_run_command_with(
 }
 
 /// Is a `roomler-desktop` of THIS user running? `pgrep -u` so another user's
-/// companion on a shared machine does not count as this person's.
-#[cfg(all(unix, not(target_os = "macos")))]
+/// companion on a shared machine does not count as this person's (FR-93 P6b on
+/// Linux, #4054 on a Mac). `-x` is the exact name, which a command line that
+/// merely mentions the binary cannot fool.
+#[cfg(unix)]
 pub(crate) fn companion_running_for_uid(uid: u32) -> bool {
-    std::process::Command::new("pgrep")
-        .args(["-x", "-u", &uid.to_string(), "roomler-desktop"])
+    companion_of(uid)
         .output()
         .map(|o| o.status.success() && !o.stdout.is_empty())
         .unwrap_or(false)
+}
+
+/// What [`companion_running_for_uid`] asks the process list: `uid`'s own
+/// `roomler-desktop`, by its exact name.
+#[cfg(unix)]
+fn companion_of(uid: u32) -> std::process::Command {
+    let mut pgrep = std::process::Command::new("pgrep");
+    pgrep.args(["-x", "-u"]).arg(uid.to_string());
+    pgrep.arg("roomler-desktop");
+    pgrep
 }
 
 /// ⚠️ `pub(crate)` because FR-45's portal helper needs the same answer: the
@@ -5076,7 +7322,7 @@ pub(crate) struct GraphicalSession {
 /// ⚠️ Ids are NOT numeric — logind hands out `c1`, `c2` for greeter sessions —
 /// so they stay strings.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn session_ids(list_output: &str) -> Vec<&str> {
+pub(crate) fn session_ids(list_output: &str) -> Vec<&str> {
     list_output
         .lines()
         .filter_map(|l| l.split_whitespace().next())
@@ -5174,16 +7420,31 @@ pub(crate) fn graphical_session_via(
         });
     }
     if login_screen {
-        anyhow::bail!("the login screen is showing — nobody is signed in at this machine's screen")
+        anyhow::bail!(LOGIN_SCREEN_SHOWING)
     }
     anyhow::bail!("no active graphical session — nobody is at this machine's screen")
+}
+
+/// Why [`graphical_session_via`] found no person's session: a greeter is up.
+#[cfg(all(unix, not(target_os = "macos")))]
+const LOGIN_SCREEN_SHOWING: &str =
+    "the login screen is showing — nobody is signed in at this machine's screen";
+
+/// #3730 — whether [`graphical_session_matching`], asked for people alone,
+/// answered that the login screen is showing. A logind that did not answer
+/// has not said so.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_login_screen(answer: &Result<GraphicalSession>) -> bool {
+    answer
+        .as_ref()
+        .is_err_and(|e| e.to_string() == LOGIN_SCREEN_SHOWING)
 }
 
 /// One property out of `loginctl show-*` output, which is `key=value` per
 /// line and stable across systemd releases (see [`session_ids`]). `None`
 /// when absent or empty.
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
-fn show_field(text: &str, key: &str) -> Option<String> {
+pub(crate) fn show_field(text: &str, key: &str) -> Option<String> {
     text.lines()
         .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
         .map(|v| v.trim().to_string())
@@ -5227,7 +7488,7 @@ pub(crate) fn seat0_uid() -> Result<u32> {
 
 /// `loginctl <args> --no-pager`'s output, or why there is none.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn loginctl_show(args: &[&str]) -> Result<String> {
+pub(crate) fn loginctl_show(args: &[&str]) -> Result<String> {
     let out = std::process::Command::new("loginctl")
         .args(args)
         .arg("--no-pager")
@@ -5380,22 +7641,12 @@ fn session_account(id: &str, session: &str) -> Result<(String, Option<u32>)> {
     ))
 }
 
-/// Is a process with this exact name running? An exact-name match (`pgrep -x`)
-/// cannot be fooled by a command line that merely mentions the binary. macOS
-/// only: Linux asks for the session user's own (`companion_running_for_uid`,
-/// FR-93 P6b).
-#[cfg(target_os = "macos")]
-fn pgrep_running(name: &str) -> bool {
-    std::process::Command::new("pgrep")
-        .args(["-x", name])
-        .output()
-        .map(|o| o.status.success() && !o.stdout.is_empty())
-        .unwrap_or(false)
-}
-
 #[cfg(not(any(target_os = "windows", unix)))]
-async fn ensure_running_inner() -> Result<EnsureOutcome> {
-    Ok(EnsureOutcome::Unsupported)
+async fn ensure_running_inner() -> StartOf<anyhow::Error> {
+    StartOf {
+        whose: None,
+        answer: Ok(EnsureOutcome::Unsupported),
+    }
 }
 
 /// Entry point — spawn-and-forget from daemon startup. Never fails the
@@ -5456,7 +7707,9 @@ async fn refresh_inner(respawn: RespawnContext) -> Result<Option<SwapOutcome>> {
     // the async worker, LOOK_WAIT at most.
     let look = {
         let (dest, marker) = (dest.clone(), marker.clone());
-        tokio::task::spawn_blocking(move || look_beside(own_version, &dest, &marker))
+        tokio::task::spawn_blocking(move || {
+            look_beside(own_version, &dest, &marker, Deadline::after(MARKER_WAIT))
+        })
     };
     let found = tokio::time::timeout(LOOK_WAIT, look)
         .await
@@ -5466,7 +7719,8 @@ async fn refresh_inner(respawn: RespawnContext) -> Result<Option<SwapOutcome>> {
                  {LOOK_WAIT:?}"
             )
         })?
-        .context("reading the installed companion's version")?;
+        .context("reading the installed companion's version")?
+        .context("reading the installed companion's version, in its marker or its EXE")?;
     let Installed::Stale {
         recorded,
         its_version,
@@ -5510,6 +7764,7 @@ async fn refresh_inner(respawn: RespawnContext) -> Result<Option<SwapOutcome>> {
             marker,
             version: own_version,
             respawn,
+            asks: crate::post_install::HELD_WAIT,
         };
         swap(&mut ops, &TRAY_LOST)
     })
@@ -5862,8 +8117,22 @@ pub(crate) enum TrayStart {
     /// more: its person signed out since, so there is nobody to start it for.
     /// No process was created.
     SignedOut,
+    /// Another program has the tray's program open, so it was not started; and why.
+    InUse(String),
     /// The start failed, and why (`CreateProcessAsUserW … (err 5)`).
     Failed(String),
+}
+
+#[cfg(target_os = "windows")]
+impl TrayStart {
+    /// What a start that ended with `e` came to.
+    fn not_made(e: &anyhow::Error) -> Self {
+        let why = format!("{e:#}");
+        match no_wait::comes_from_held(e) {
+            true => Self::InUse(why),
+            false => Self::Failed(why),
+        }
+    }
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -5880,7 +8149,7 @@ impl TrayStart {
             Self::SignedOut => {
                 "nobody is signed in to that session any more, so none was started".to_string()
             }
-            Self::Failed(e) => e.clone(),
+            Self::InUse(e) | Self::Failed(e) => e.clone(),
         }
     }
 }
@@ -6152,12 +8421,31 @@ struct FsSwap {
     marker: std::path::PathBuf,
     version: &'static str,
     respawn: RespawnContext,
+    /// How long a step asks for a file that another program has open. Past it
+    /// the step has failed, with the file as it was, and the next pass tries.
+    asks: std::time::Duration,
+}
+
+#[cfg(target_os = "windows")]
+impl FsSwap {
+    fn until(&self) -> Deadline {
+        Deadline::after(self.asks)
+    }
 }
 
 #[cfg(target_os = "windows")]
 impl SwapOps for FsSwap {
     fn stage(&mut self) -> Result<()> {
-        let _ = std::fs::remove_file(&self.new);
+        let until = self.until();
+        // The copy makes its file: one an earlier swap left goes first.
+        match no_wait::remove_by_path(&self.new, until) {
+            Err(e) if no_wait::is_held(&e) => {
+                return Err(e).context("removing the copy an earlier swap left");
+            }
+            _ => {}
+        }
+        let _kept = no_wait::keep(&self.staged, no_wait::Use::Copy, until)
+            .context("reading the new desktop EXE")?;
         std::fs::copy(&self.staged, &self.new)
             .map(|_| ())
             .context("copying the new desktop EXE beside the installed one")
@@ -6169,29 +8457,32 @@ impl SwapOps for FsSwap {
         // A copy an earlier swap left is usually free by now. One that is not
         // (a tray that would not stop still runs from it, a scanner holds it)
         // refuses a delete and a replace onto it alike: the next free name.
+        let until = self.until();
         let aside = free_aside_name(&self.old, |p| {
-            !p.exists() || std::fs::remove_file(p).is_ok()
+            !p.exists() || no_wait::remove_by_path(p, until).is_ok()
         })
         .context("no free name to move the desktop EXE aside to")?;
-        std::fs::rename(&self.dest, &aside).context("renaming the desktop EXE aside")?;
+        no_wait::rename_by_path(&self.dest, &aside, self.until())
+            .context("renaming the desktop EXE aside")?;
         self.aside = Some(aside);
         Ok(())
     }
     fn promote_new(&mut self) -> Result<()> {
-        std::fs::rename(&self.new, &self.dest).context("renaming the new desktop EXE into place")
+        no_wait::rename_by_path(&self.new, &self.dest, self.until())
+            .context("renaming the new desktop EXE into place")
     }
     fn restore_old(&mut self) -> Result<()> {
         let Some(aside) = self.aside.take() else {
             return Ok(());
         };
-        if let Err(e) = std::fs::rename(&aside, &self.dest) {
+        if let Err(e) = no_wait::rename_by_path(&aside, &self.dest, self.until()) {
             self.aside = Some(aside);
             return Err(e).context("renaming the old desktop EXE back into place");
         }
         Ok(())
     }
     fn discard_new(&mut self) {
-        let _ = std::fs::remove_file(&self.new);
+        let _ = no_wait::remove_by_path(&self.new, self.until());
     }
     fn running(&mut self) -> Vec<RunningTray> {
         crate::win_service::companion_procs::find(&self.dest)
@@ -6212,8 +8503,7 @@ impl SwapOps for FsSwap {
     fn write_marker(&mut self) {
         // #3850 — a write that fails is said once (the passes after it go by
         // the EXE's own version, and do not swap it again).
-        let wrote =
-            std::fs::write(&self.marker, format!("{}\n", self.version)).map_err(|e| e.to_string());
+        let wrote = write_the_marker(&self.marker, self.version, self.until());
         log_marker_line(MARKER_WRITES.wrote(wrote), &self.marker, self.version);
     }
     fn respawn(&self) -> RespawnContext {
@@ -6227,13 +8517,14 @@ impl SwapOps for FsSwap {
         // short retries, then the next swap's sweep.
         if let Some(aside) = &self.aside {
             for _ in 0..3 {
-                if std::fs::remove_file(aside).is_ok() || !aside.exists() {
+                if no_wait::remove_by_path(aside, Deadline::one_ask()).is_ok() || !aside.exists() {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
         }
         // The copies earlier swaps left, best-effort.
+        let until = self.until();
         let Some(entries) = self.dest.parent().and_then(|d| std::fs::read_dir(d).ok()) else {
             return;
         };
@@ -6243,7 +8534,7 @@ impl SwapOps for FsSwap {
                 .to_str()
                 .is_some_and(|name| is_aside_name(name, OLD_SUFFIX))
             {
-                let _ = std::fs::remove_file(entry.path());
+                let _ = no_wait::remove_by_path(&entry.path(), until);
             }
         }
     }
@@ -6296,23 +8587,31 @@ pub(crate) fn desktop_running_in_session(session: u32) -> bool {
     })
 }
 
+/// How long the refresh's start of the tray asks for its program while another
+/// program has that open: the file was put there a moment ago, and nothing
+/// waits for this start ([`RESPAWN_WAIT`]).
+#[cfg(target_os = "windows")]
+const RESPAWN_ASKS: std::time::Duration = crate::post_install::HELD_WAIT;
+
 /// Start the tray at `dest` with `args`: from a service, into the console
 /// session as its person; from the person's own daemon, a plain detached
 /// start. Says what came of it and logs nothing: the caller's line does
 /// (#3824).
 #[cfg(target_os = "windows")]
 fn start_desktop(respawn: RespawnContext, dest: &std::path::Path, args: &[&str]) -> TrayStart {
+    let until = Deadline::after(RESPAWN_ASKS);
     match respawn {
         // FR-84 D6 / #1035 — NOT `std::process::Command`: that passes
         // `bInheritHandles = TRUE`, and a companion lives for months holding
         // whatever this daemon had marked inheritable at the spawn instant.
         RespawnContext::UserSession => {
-            match crate::win_service::companion_spawn::spawn_detached_no_inherit(dest, args) {
+            match crate::win_service::companion_spawn::spawn_detached_no_inherit(dest, args, until)
+            {
                 Ok(pid) => TrayStart::Started {
                     pid,
                     session: crate::win_service::companion_spawn::own_session_id(),
                 },
-                Err(e) => TrayStart::Failed(format!("{e:#}")),
+                Err(e) => TrayStart::not_made(&e),
             }
         }
         RespawnContext::SystemService => {
@@ -6324,13 +8623,14 @@ fn start_desktop(respawn: RespawnContext, dest: &std::path::Path, args: &[&str])
                 Ok(Some(token)) => {
                     // SAFETY: `token` is a live user token from
                     // WTSQueryUserToken, held for the duration of the call.
-                    let child = unsafe { supervisor::spawn_in_session(token.raw(), dest, args) };
+                    let child =
+                        unsafe { supervisor::spawn_in_session(token.raw(), dest, args, until) };
                     match child {
                         Ok(child) => TrayStart::Started {
                             pid: child.pid,
                             session: Some(session),
                         },
-                        Err(e) => TrayStart::Failed(format!("{e:#}")),
+                        Err(e) => TrayStart::not_made(&e),
                     }
                 }
                 Ok(None) => TrayStart::NobodySignedIn,
@@ -6347,16 +8647,17 @@ fn start_desktop(respawn: RespawnContext, dest: &std::path::Path, args: &[&str])
 #[cfg(target_os = "windows")]
 fn start_desktop_in_session(session: u32, dest: &std::path::Path, args: &[&str]) -> TrayStart {
     use crate::win_service::supervisor;
+    let until = Deadline::after(RESPAWN_ASKS);
     match supervisor::query_session_user_token(session) {
         Ok(Some(token)) => {
             // SAFETY: `token` is a live user token from WTSQueryUserToken,
             // held for the duration of the call.
-            match unsafe { supervisor::spawn_in_session(token.raw(), dest, args) } {
+            match unsafe { supervisor::spawn_in_session(token.raw(), dest, args, until) } {
                 Ok(child) => TrayStart::Started {
                     pid: child.pid,
                     session: Some(session),
                 },
-                Err(e) => TrayStart::Failed(format!("{e:#}")),
+                Err(e) => TrayStart::not_made(&e),
             }
         }
         Ok(None) => TrayStart::SignedOut,
@@ -6386,9 +8687,12 @@ fn start_tray_at(
 /// `CreateProcessAsUserW`) takes tens to a few hundred milliseconds, more with
 /// endpoint protection looking at it; no caller waits on the refresh, so the
 /// wait is generous, and a start that hangs past it holds one thread for its
-/// session while the next session's start goes ahead.
+/// session while the next session's start goes ahead. What the start asks for its
+/// program ([`RESPAWN_ASKS`]) is half of it.
 #[cfg(target_os = "windows")]
 const RESPAWN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(target_os = "windows")]
+const _: () = assert!(RESPAWN_ASKS.as_secs() * 2 <= RESPAWN_WAIT.as_secs());
 
 /// #3844 — the refresh's starts of the tray in flight, at most one per place
 /// ([`TrayRestart::at`]), each on a thread named `tray-respawn`
@@ -7753,14 +10057,15 @@ mod version_resource_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let copy = dir.path().join("roomler-desktop.exe");
         std::fs::copy(system32.join("cmd.exe"), &copy).expect("copy cmd.exe");
-        let stated = super::exe_version(&copy).expect("cmd.exe states its version");
+        let read = |exe: &std::path::Path| super::exe_version_beside(exe).expect("nobody has it");
+        let stated = read(&copy).expect("cmd.exe states its version");
         assert!(stated.starts_with("10.0."), "{stated}");
         std::fs::remove_file(&copy).expect("the read freed the file");
 
         let text = dir.path().join("roomler-desktop.exe");
         std::fs::write(&text, "not a program").expect("write");
-        assert_eq!(super::exe_version(&text), None);
-        assert_eq!(super::exe_version(&dir.path().join("missing.exe")), None);
+        assert_eq!(read(&text), None);
+        assert_eq!(read(&dir.path().join("missing.exe")), None);
     }
 }
 
@@ -7780,6 +10085,8 @@ mod beside_version_tests {
         BesideNow, DESKTOP_EXE, ExeVersions, MIN_COMPANION_VERSION, Stamp, VERSION_MARKER,
         installed_beside, known_version, too_old_beside,
     };
+    use roomler_node_core::no_wait::Deadline;
+    use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
     use std::path::{Path, PathBuf};
     use std::sync::PoisonError;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -7795,6 +10102,11 @@ mod beside_version_tests {
     /// How long a test waits for a read of the EXE to land.
     const LAND: Duration = Duration::from_secs(20);
 
+    /// What the EXE at `exe`, which nobody else has open, states.
+    fn stated(exe: &Path) -> Option<String> {
+        super::exe_version_beside(exe).expect("nobody has it")
+    }
+
     /// A folder as a system install has the companion beside the daemon: its
     /// EXE and its version marker, read through a cache of the folder's own.
     /// Removed on every path: once no read runs, with its marker writable
@@ -7805,7 +10117,7 @@ mod beside_version_tests {
     }
 
     impl Beside {
-        fn new(read: fn(&Path) -> Option<String>) -> Self {
+        fn new(read: fn(&Path) -> std::io::Result<Option<String>>) -> Self {
             Self {
                 dir: tempfile::tempdir().expect("tempdir"),
                 versions: Box::leak(Box::new(ExeVersions::new("test-exe-ver", read))),
@@ -7963,7 +10275,7 @@ mod beside_version_tests {
     /// version: what the refresh reads from the same files.
     #[test]
     fn a_read_only_old_marker_beside_a_current_exe_reads_as_the_exe() {
-        let beside = Beside::new(super::exe_version);
+        let beside = Beside::new(super::exe_version_beside);
         let exe = beside.exe(&resource(&[("FileVersion", OWN), ("ProductVersion", OWN)]));
         beside.read_only_marker(&format!("{OLD}\n"));
 
@@ -7972,7 +10284,7 @@ mod beside_version_tests {
 
         let marker = std::fs::read_to_string(beside.path().join(VERSION_MARKER)).ok();
         assert_eq!(
-            known_version(OWN, marker.as_deref(), || super::exe_version(&exe)).as_deref(),
+            known_version(OWN, marker.as_deref(), || stated(&exe)).as_deref(),
             Some(OWN),
             "what the refresh reads"
         );
@@ -7984,9 +10296,9 @@ mod beside_version_tests {
     #[test]
     fn a_marker_naming_this_version_reads_as_today() {
         static READS: AtomicUsize = AtomicUsize::new(0);
-        fn counted(exe: &Path) -> Option<String> {
+        fn counted(exe: &Path) -> std::io::Result<Option<String>> {
             READS.fetch_add(1, SeqCst);
-            super::exe_version(exe)
+            super::exe_version_beside(exe)
         }
         let beside = Beside::new(counted);
         let exe = beside.exe(&resource(&[("ProductVersion", OLD)]));
@@ -8021,9 +10333,9 @@ mod beside_version_tests {
             ("garbage", vec![0xFFu8; 64]),
             ("cut short", good[..good.len() / 2].to_vec()),
         ] {
-            let beside = Beside::new(super::exe_version);
+            let beside = Beside::new(super::exe_version_beside);
             let exe = beside.exe(&res);
-            assert_eq!(super::exe_version(&exe), None, "{what}: states no version");
+            assert_eq!(stated(&exe), None, "{what}: states no version");
 
             beside.read_only_marker(&format!("{OLD}\n"));
             assert_eq!(beside.settled(), settled(OLD), "{what}");
@@ -8066,7 +10378,7 @@ mod beside_version_tests {
             *OPEN.lock().unwrap_or_else(PoisonError::into_inner) = true;
             OPENED.notify_all();
         }
-        fn held(exe: &Path) -> Option<String> {
+        fn held(exe: &Path) -> std::io::Result<Option<String>> {
             BEGAN.fetch_add(1, SeqCst);
             let gate = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
             drop(
@@ -8074,7 +10386,7 @@ mod beside_version_tests {
                     .wait_while(gate, |open| !*open)
                     .unwrap_or_else(PoisonError::into_inner),
             );
-            super::exe_version(exe)
+            super::exe_version_beside(exe)
         }
         /// Opens the gate as the test ends, before its folder goes, so a
         /// failed assertion leaves no read held.
@@ -8132,9 +10444,9 @@ mod beside_version_tests {
     #[test]
     fn a_read_that_ends_while_a_caller_looks_is_not_made_again() {
         static READS: AtomicUsize = AtomicUsize::new(0);
-        fn counted(exe: &Path) -> Option<String> {
+        fn counted(exe: &Path) -> std::io::Result<Option<String>> {
             READS.fetch_add(1, SeqCst);
-            super::exe_version(exe)
+            super::exe_version_beside(exe)
         }
         let beside = Beside::new(counted);
         beside.exe(&resource(&[("ProductVersion", EARLIER)]));
@@ -8160,7 +10472,7 @@ mod beside_version_tests {
     /// keep the version read before the swap for the process's life.
     #[test]
     fn an_exe_swapped_under_a_marker_that_cannot_be_written_is_read_again() {
-        let beside = Beside::new(super::exe_version);
+        let beside = Beside::new(super::exe_version_beside);
         beside.exe(&resource(&[("ProductVersion", EARLIER)]));
         beside.read_only_marker(&format!("{OLD}\n"));
         assert_eq!(beside.settled(), settled(EARLIER));
@@ -8174,6 +10486,430 @@ mod beside_version_tests {
 
         assert_eq!(beside.settled(), settled(OWN));
         assert_eq!(beside.too_old(), None);
+    }
+
+    /// What an answer that waits for nobody may take on a busy runner.
+    const AT_ONCE: Duration = Duration::from_secs(3);
+
+    impl Beside {
+        /// The marker, open in another program that does not let go of it.
+        fn marker_held(&self, kind: Kind) -> Holder {
+            Holder::of(&self.path().join(VERSION_MARKER), kind)
+        }
+
+        /// [`Self::installed`] and [`Self::too_old`], each [`AT_ONCE`].
+        fn both_at_once(&self) -> (BesideNow, Option<CompanionTooOld>) {
+            let (dir, versions) = (self.path().to_path_buf(), self.versions);
+            within(AT_ONCE, move || {
+                let installed = installed_beside(&dir, OWN, versions);
+                (installed, too_old_beside(Some(&dir), OWN, true, versions))
+            })
+            .expect("the heartbeat and `status` wait for nobody")
+        }
+    }
+
+    /// The marker open in another program: the heartbeat and `status` answer
+    /// at once, with the version they last read for these files. Not settled,
+    /// so the heartbeat asks again.
+    #[test]
+    fn a_held_marker_answers_as_it_last_read() {
+        for kind in Kind::STOP_A_READ {
+            for (marker, too_old) in [(OWN, None), (OLD, Some(OLD))] {
+                let beside = Beside::new(|_| Ok(None));
+                beside.exe(&resource(&[("ProductVersion", EARLIER)]));
+                beside.read_only_marker(&format!("{marker}\n"));
+                assert_eq!(beside.settled(), settled(marker), "before");
+
+                let holder = beside.marker_held(kind);
+                let (installed, reported) = beside.both_at_once();
+                assert_eq!(installed.version.as_deref(), Some(marker), "{kind:?}");
+                assert!(!installed.settled, "{kind:?}");
+                let reported = reported.and_then(|r| r.installed);
+                assert_eq!(reported.as_deref(), too_old, "{kind:?}");
+
+                drop(holder);
+                assert_eq!(beside.installed(), settled(marker), "{kind:?}, let go");
+            }
+        }
+    }
+
+    /// Held since before the first read, beside an EXE that states no
+    /// version: the version is not known, and a tray of a version nobody read
+    /// is not reported as too old.
+    #[test]
+    fn a_marker_held_from_the_start_never_makes_the_tray_too_old() {
+        let beside = Beside::new(|_| Ok(None));
+        beside.exe(&resource(&[("ProductVersion", OWN)]));
+        beside.read_only_marker(&format!("{OWN}\n"));
+        let holder = beside.marker_held(Kind::Batch);
+        for _ in 0..3 {
+            let not_known = BesideNow {
+                version: None,
+                settled: false,
+            };
+            assert_eq!(beside.both_at_once(), (not_known, None));
+            beside.versions.drained();
+        }
+        drop(holder);
+        assert_eq!(beside.installed(), settled(OWN));
+    }
+
+    /// Held, and the EXE is not the one the last answer was for, or there was
+    /// none: what the EXE states, once it is read.
+    #[test]
+    fn a_held_marker_goes_by_the_exe_that_is_there_now() {
+        let beside = Beside::new(super::exe_version_beside);
+        beside.exe(&resource(&[("ProductVersion", OLD)]));
+        beside.read_only_marker(&format!("{OLD}\n"));
+        assert_eq!(beside.settled(), settled(OLD));
+
+        let _holder = beside.marker_held(Kind::Batch);
+        beside.exe(&resource(&[("ProductVersion", OWN)]));
+        let _ = beside.both_at_once();
+        beside.versions.drained();
+        let (installed, too_old) = beside.both_at_once();
+        assert_eq!(installed.version.as_deref(), Some(OWN));
+        assert_eq!(too_old, None);
+    }
+
+    /// A refresh pass over a held marker ends with that, and never as "no
+    /// marker", which would swap the EXE. It asks until its deadline, so a
+    /// program that lets go is waited for.
+    #[test]
+    fn a_refresh_pass_ends_at_a_held_marker() {
+        let beside = Beside::new(|_| Ok(None));
+        let exe = beside.exe(&resource(&[("ProductVersion", OLD)]));
+        beside.read_only_marker(&format!("{OWN}\n"));
+        let look = |limit: Duration| {
+            let (exe, marker) = (exe.clone(), beside.path().join(VERSION_MARKER));
+            within(limit + AT_ONCE, move || {
+                super::look_beside(OWN, &exe, &marker, Deadline::after(limit))
+            })
+            .expect("the pass ends")
+        };
+        let holder = beside.marker_held(Kind::Batch);
+        let e = look(Duration::from_millis(100)).expect_err("the marker is held");
+        assert!(super::no_wait::is_held(&e), "{e}");
+        let gone = holder.lets_go(Duration::from_millis(100));
+        assert_eq!(
+            look(Duration::from_secs(5)).expect("let go"),
+            super::Installed::Current {
+                by_its_version: false
+            }
+        );
+        gone.join().expect("the holder");
+    }
+
+    /// An EXE that is this version beside a marker that says another, and that
+    /// one open in another program: the pass ends with what it found. The marker
+    /// is written by a later pass.
+    #[test]
+    fn a_held_marker_is_written_by_a_later_pass() {
+        let beside = Beside::new(|_| Ok(None));
+        let exe = beside.exe(&resource(&[("ProductVersion", OWN)]));
+        beside.read_only_marker(&format!("{OLD}\n"));
+        beside.writable_marker();
+        let marker = beside.path().join(VERSION_MARKER);
+        let look = || {
+            let (exe, marker) = (exe.clone(), marker.clone());
+            let found = within(AT_ONCE, move || {
+                super::look_beside(OWN, &exe, &marker, Deadline::one_ask())
+            });
+            found.expect("the pass ends").expect("both are read")
+        };
+        let by_its_version = super::Installed::Current {
+            by_its_version: true,
+        };
+        // A read goes through beside this one, a write does not.
+        let holder = Holder::of(&marker, Kind::Filter);
+        assert_eq!(look(), by_its_version);
+        drop(holder);
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            format!("{OLD}\n")
+        );
+        assert_eq!(look(), by_its_version);
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            format!("{OWN}\n")
+        );
+    }
+
+    /// The retry's read over a held marker ends, with the EXE's own version.
+    #[test]
+    fn the_retry_goes_by_the_exe_while_the_marker_is_held() {
+        let beside = Beside::new(|_| Ok(None));
+        let exe = beside.exe(&resource(&[("ProductVersion", OWN)]));
+        beside.read_only_marker(&format!("{OLD}\n"));
+        let _holder = beside.marker_held(Kind::Rwh);
+        let read = within(AT_ONCE, move || {
+            super::version_for_the_retry(&exe, OWN, Deadline::after(Duration::from_millis(100)))
+        });
+        assert_eq!(read.expect("the read ends").as_deref(), Some(OWN));
+    }
+
+    /// The EXE open in another program: what it states is not known, which is
+    /// not "states none".
+    #[test]
+    fn a_held_exe_states_nothing_for_now() {
+        for kind in Kind::STOP_A_READ {
+            let beside = Beside::new(super::exe_version_beside);
+            let exe = beside.exe(&resource(&[("ProductVersion", OWN)]));
+            let holder = Holder::of(&exe, kind);
+            let read = {
+                let exe = exe.clone();
+                within(AT_ONCE, move || {
+                    super::exe_version(&exe, Deadline::one_ask())
+                })
+            };
+            let e = read.expect("no wait").expect_err("it is held");
+            assert!(super::no_wait::is_held(&e), "{kind:?}: {e}");
+            drop(holder);
+            assert_eq!(stated(&exe).as_deref(), Some(OWN), "{kind:?}, let go");
+        }
+    }
+
+    /// The marker of an earlier version beside an EXE that is held: the
+    /// refresh pass ends there, and never as "states none", which would swap
+    /// the EXE. The retry goes by the marker.
+    #[test]
+    fn a_refresh_pass_ends_at_a_held_exe() {
+        let beside = Beside::new(|_| Ok(None));
+        let exe = beside.exe(&resource(&[("ProductVersion", OWN)]));
+        beside.read_only_marker(&format!("{OLD}\n"));
+        let _holder = Holder::of(&exe, Kind::Batch);
+        let (dest, marker) = (exe.clone(), beside.path().join(VERSION_MARKER));
+        let looked = within(AT_ONCE, move || {
+            super::look_beside(OWN, &dest, &marker, Deadline::one_ask())
+        });
+        let e = looked.expect("the pass ends").expect_err("the EXE is held");
+        assert!(super::no_wait::is_held(&e), "{e}");
+        let retry = within(AT_ONCE, move || {
+            super::version_for_the_retry(&exe, OWN, Deadline::one_ask())
+        });
+        assert_eq!(retry.expect("the read ends").as_deref(), Some(OLD));
+    }
+
+    /// A read of the EXE that found it held keeps no answer: the marker's
+    /// words stand in, not settled, and the EXE is read once it is free.
+    #[test]
+    fn a_held_exe_is_read_again_once_it_is_free() {
+        let beside = Beside::new(|exe| super::exe_version(exe, Deadline::one_ask()));
+        let exe = beside.exe(&resource(&[("ProductVersion", OWN)]));
+        beside.read_only_marker(&format!("{OLD}\n"));
+        let holder = Holder::of(&exe, Kind::Rwh);
+        for _ in 0..2 {
+            let (installed, _) = beside.both_at_once();
+            assert_eq!(installed.version.as_deref(), Some(OLD));
+            assert!(!installed.settled, "the EXE is not read yet");
+            beside.versions.drained();
+        }
+        drop(holder);
+        assert_eq!(beside.settled(), settled(OWN));
+    }
+
+    /// `status` is answered while another program has the marker, and so is
+    /// what is asked after it: through the real pipe server.
+    #[test]
+    fn status_is_answered_while_the_marker_is_held() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        use tunnel_core::localapi::{FlowInfo, LocalApiState, NodeStatus, PeerInfo};
+        /// What `DaemonState::status` does for `companion_too_old`.
+        struct Asked(PathBuf, &'static ExeVersions);
+        impl LocalApiState for Asked {
+            fn status(&self) -> NodeStatus {
+                let _ = too_old_beside(Some(&self.0), OWN, true, self.1);
+                serde_json::from_str(
+                    r#"{"node_id":"n","name":"n","version":"0","mode":"service","connected":true}"#,
+                )
+                .expect("a status")
+            }
+            fn peers(&self) -> Vec<PeerInfo> {
+                Vec::new()
+            }
+            fn flows(&self) -> Vec<FlowInfo> {
+                Vec::new()
+            }
+        }
+        /// Not dropped with tasks that wait: that would wait for them.
+        struct Runtime(Option<tokio::runtime::Runtime>);
+        impl Drop for Runtime {
+            fn drop(&mut self) {
+                if let Some(rt) = self.0.take() {
+                    rt.shutdown_background();
+                }
+            }
+        }
+        let beside = Beside::new(|_| Ok(None));
+        beside.exe(&resource(&[("ProductVersion", OWN)]));
+        beside.read_only_marker(&format!("{OWN}\n"));
+        let state: &'static Asked = Box::leak(Box::new(Asked(
+            beside.path().to_path_buf(),
+            beside.versions,
+        )));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let rt = Runtime(Some(rt));
+        let ask = |line: &'static str| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            rt.0.as_ref().expect("runs").spawn(async move {
+                let (client, server) = tokio::io::duplex(65536);
+                tokio::spawn(async move {
+                    let _ = tunnel_core::localapi::serve_connection(server, state).await;
+                });
+                let (read, mut write) = tokio::io::split(client);
+                write.write_all(line.as_bytes()).await.expect("asks");
+                let mut said = String::new();
+                let mut read = tokio::io::BufReader::new(read);
+                read.read_line(&mut said).await.expect("an answer");
+                let _ = tx.send(said);
+            });
+            rx
+        };
+        const STATUS: &str = "{\"t\":\"status\"}\n";
+        const PEERS: &str = "{\"t\":\"peers\"}\n";
+        assert!(ask(STATUS).recv_timeout(LAND).is_ok(), "nobody holds it");
+
+        let _holder = beside.marker_held(Kind::Batch);
+        assert!(ask(STATUS).recv_timeout(AT_ONCE).is_ok(), "`status`");
+        assert!(ask(PEERS).recv_timeout(AT_ONCE).is_ok(), "`peers` after");
+    }
+}
+
+/// The service host's start-up beside a config that another program keeps open: only the
+/// login start waits for it.
+#[cfg(test)]
+mod host_startup_tests {
+    use super::host_startup_with;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_config_in_use_holds_up_the_login_start_alone() {
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        static FREE: AtomicBool = AtomicBool::new(false);
+        static SYNCED: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+        let switch = || {
+            LOOKS.fetch_add(1, SeqCst);
+            if FREE.load(SeqCst) {
+                return Ok(false);
+            }
+            anyhow::bail!("in use")
+        };
+        let after = async |wait| {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            LOOKS.load(SeqCst)
+        };
+        let began = tokio::time::Instant::now();
+        let sync = |on| SYNCED.lock().unwrap().push(on);
+        let up = host_startup_with(switch, sync, async {});
+        let up = tokio::time::timeout(Duration::from_secs(3600), up).await;
+        assert!(up.is_ok(), "the launcher and the refresh wait for the file");
+        assert_eq!(began.elapsed(), Duration::ZERO);
+
+        assert_eq!(after(62).await, 13, "each 5 s for a minute");
+        assert_eq!(after(600).await, 23, "then once a minute");
+        assert!(SYNCED.lock().unwrap().is_empty(), "nothing is written yet");
+        FREE.store(true, SeqCst);
+        assert_eq!(after(600).await, 24, "and no more once it is known");
+        assert_eq!(*SYNCED.lock().unwrap(), [false]);
+    }
+}
+
+/// The refresh's start of the tray, whose file was put there a moment ago and
+/// may still be open in another program.
+#[cfg(all(test, target_os = "windows"))]
+mod start_again_tests {
+    use super::{RESPAWN_WAIT, RespawnContext, TrayStart, start_again};
+    use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+    use std::time::Duration;
+
+    #[test]
+    fn the_tray_is_started_once_its_new_file_is_free() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let system = std::env::var("SystemRoot").expect("the Windows folder");
+        let app = |name: &str| {
+            let exe = dir.path().join(name);
+            std::fs::copy(format!(r"{system}\System32\PING.EXE"), &exe).expect("copy");
+            exe
+        };
+        let start = |exe: std::path::PathBuf| {
+            within(RESPAWN_WAIT + Duration::from_secs(5), move || {
+                let once = &["-n", "1", "127.0.0.1"];
+                start_again(RespawnContext::UserSession, &exe, None, once)
+            })
+            .expect("an answer")
+        };
+        let exe = app("roomler-desktop.exe");
+        let gone = Holder::of(&exe, Kind::Batch).lets_go(Duration::from_secs(2));
+        let started = start(exe);
+        gone.join().expect("the holder");
+        assert!(matches!(started, TrayStart::Started { .. }), "{started:?}");
+
+        // One that stays there is said, and nothing is started.
+        let exe = app("in-use.exe");
+        let _holder = Holder::of(&exe, Kind::Batch);
+        match start(exe) {
+            TrayStart::InUse(why) => assert!(why.contains("another program"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The tray's start for a question, whose program another program has open for a moment:
+/// the tray comes up inside the time the question has for it, so nothing is told to the
+/// viewer. One that stays in use is late, which is not "nothing can show it" (#3962): a
+/// start that failed would be that, and is told at once.
+#[cfg(all(test, target_os = "windows"))]
+mod start_for_a_question_tests {
+    use super::*;
+    use roomler_node_core::no_wait::test_support::{Holder, Kind};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn a_tray_in_use_is_asked_for_while_the_question_waits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let system = std::env::var("SystemRoot").expect("the Windows folder");
+        let start = |name: &str, held_for: Duration| {
+            let exe = dir.path().join(name);
+            // It ends at once: it does not know the arguments the tray is given.
+            std::fs::copy(format!(r"{system}\System32\PING.EXE"), &exe).expect("copy");
+            let holder = Holder::of(&exe, Kind::Batch).lets_go(held_for);
+            let steps = TraySteps {
+                running: Arc::new(|| false),
+                path: Arc::new(move || Ok(Some(exe.clone()))),
+                context: Arc::new(|| RespawnContext::UserSession),
+                start: Arc::new(start_desktop),
+            };
+            let starts: &'static TrayStarts = Box::leak(Box::new(TrayStarts::new("tray-start")));
+            let rt = tokio::runtime::Runtime::new().expect("a runtime");
+            let began = std::time::Instant::now();
+            let started = rt.block_on(starts.start(steps, TRAY_START_WAIT)).answer;
+            let took = began.elapsed();
+            holder.join().expect("the holder");
+            (started, took)
+        };
+        // Longer than one ask of a start (`Deadline::for_a_start`), and with most of the
+        // question's wait left once the file is free, for a PC that is busy.
+        let held_for = Duration::from_millis(600);
+        let (started, took) = start("soon-free.exe", held_for);
+        let by = if took < TRAY_START_WAIT {
+            "by fault: the start gave up while the question still waited"
+        } else {
+            "by load: the start took all the time the question has"
+        };
+        assert!(
+            matches!(started, Ok(EnsureOutcome::Started)),
+            "{by}; {took:?}, and the file was free after {held_for:?}: {started:?}"
+        );
+        let (late, _) = start("in-use.exe", TRAY_START_WAIT + Duration::from_millis(500));
+        let late = late.expect_err("it is in use");
+        assert!(late.is::<StartNotAnswered>(), "{late:#}");
     }
 }
 
@@ -8344,6 +11080,13 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("the login screen is showing"), "{e}");
+
+        // #3730 — and it is told from an empty screen and a person.
+        #[cfg(target_os = "linux")]
+        for (sessions, showing) in [(&[GREETER][..], true), (&[][..], false), (&[PERSON], false)] {
+            let answer = graphical_session_via(None, true, &loginctl(sessions));
+            assert_eq!(super::is_login_screen(&answer), showing, "{answer:?}");
+        }
 
         for order in [[GREETER, PERSON], [PERSON, GREETER]] {
             let session = graphical_session_via(None, true, &loginctl(&order)).unwrap();
@@ -8799,7 +11542,7 @@ mod nobody_at_the_screen_tests {
 mod too_old_tests {
     use super::{
         MIN_COMPANION_VERSION, NextRefresh, REFRESH_RETRY, RefreshSchedule, next_refresh_wait,
-        retry_off_where_it_runs, retry_refresh, sync_enabled_in, too_old_to_connect,
+        retry_off_where_it_runs, retry_refresh, switch_in, sync_enabled_in, too_old_to_connect,
     };
     use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
     use std::sync::{Arc, Mutex};
@@ -9152,6 +11895,24 @@ mod too_old_tests {
         }
         assert!(on(&[("ROOMLERD_ENABLE_SYSTEM_SWAP", "1")]));
         assert!(on(&[]));
+    }
+
+    /// #3803 — SystemContext from the service's `Environment`: off unless it is
+    /// set on, in either spelling, as the service host reads it.
+    #[test]
+    fn system_context_is_read_from_the_services_environment() {
+        let on = |name: &str, value: &str| {
+            let env = [(name.to_string(), value.to_string())];
+            switch_in(Some(&env), "ENABLE_SYSTEM_SWAP", false)
+        };
+        for value in ["1", "true", "Yes", " on "] {
+            assert!(on("ROOMLERD_ENABLE_SYSTEM_SWAP", value), "{value:?}");
+        }
+        assert!(on("ROOMLER_NODE_ENABLE_SYSTEM_SWAP", "1"));
+        for value in ["0", "", "garbage"] {
+            assert!(!on("ROOMLERD_ENABLE_SYSTEM_SWAP", value), "{value:?}");
+        }
+        assert!(!on("ROOMLERD_COMPANION_SYNC", "1"));
     }
 
     /// #3814 — a service `Environment` value that cannot be read (no key, no
@@ -9590,5 +12351,190 @@ mod session_walk_tests {
             Err(NoGraphicalSession::Answered(NOBODY.into())),
             "logind's own words when nobody is there"
         );
+    }
+}
+
+/// The swap's own steps on files, each beside another program that has one of
+/// them open: no step waits for it, and one that did not go through has left
+/// what was there.
+#[cfg(all(test, target_os = "windows"))]
+mod swap_files_tests {
+    use super::*;
+    use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// What a step may take on a busy runner, with the three tries of
+    /// `remove_old` in it.
+    const AT_ONCE: Duration = Duration::from_secs(10);
+
+    /// A folder as the swap finds it: a new EXE downloaded, an old one
+    /// installed. `more`: files besides, each holding its own name.
+    fn folder(more: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("a folder");
+        for name in ["staged.exe", DESKTOP_EXE].iter().chain(more) {
+            std::fs::write(dir.path().join(name), name).expect("write a file");
+        }
+        dir
+    }
+
+    fn swap_in(dir: &Path) -> FsSwap {
+        FsSwap {
+            staged: dir.join("staged.exe"),
+            dest: dir.join(DESKTOP_EXE),
+            new: dir.join(NEW_SUFFIX),
+            old: dir.join(OLD_SUFFIX),
+            aside: None,
+            marker: dir.join(VERSION_MARKER),
+            version: "0.4.999",
+            respawn: RespawnContext::UserSession,
+            asks: Duration::from_millis(100),
+        }
+    }
+
+    /// What `step` gives, made while another program has `used` open.
+    fn beside<T: Send + 'static>(
+        kind: Kind,
+        dir: &Path,
+        used: &str,
+        step: impl FnOnce(&mut FsSwap) -> T + Send + 'static,
+    ) -> (T, FsSwap) {
+        let _holder = Holder::of(&dir.join(used), kind);
+        let mut ops = swap_in(dir);
+        within(AT_ONCE, move || (step(&mut ops), ops))
+            .unwrap_or_else(|| panic!("{kind:?}, {used}: waited for the other program"))
+    }
+
+    fn holds(dir: &Path, name: &str) -> Option<String> {
+        std::fs::read_to_string(dir.join(name)).ok()
+    }
+
+    fn is_said(done: Result<()>, kind: Kind, used: &str) {
+        let e = done.expect_err("it is in use");
+        assert!(no_wait::comes_from_held(&e), "{kind:?}, {used}: {e:#}");
+    }
+
+    /// The login start is written beside a swap: while the EXE is aside the app is
+    /// installed all the same, and its Run value stays. A copy that is only downloaded is
+    /// no app.
+    #[test]
+    fn an_exe_a_swap_has_moved_aside_is_still_installed() {
+        use roomler_node_core::companion_autostart::desired_run_value;
+        let dir = folder(&[VERSION_MARKER]);
+        let exe = dir.path().join(DESKTOP_EXE);
+        let stays = || desired_run_value(true, &exe, tray_is_installed(&exe), false).is_some();
+        let mut ops = swap_in(dir.path());
+        ops.stage().expect("staged");
+        assert!(stays(), "before");
+        ops.rename_old_aside().expect("moved aside");
+        assert!(!exe.exists(), "the EXE is away");
+        assert!(stays(), "beside the swap");
+        ops.restore_old().expect("back");
+        assert!(stays(), "after a swap that was undone");
+        ops.rename_old_aside().expect("moved aside");
+        ops.promote_new().expect("in place");
+        ops.remove_old();
+        assert!(stays(), "after the swap");
+        ops.stage().expect("staged");
+        std::fs::remove_file(&exe).expect("the app is gone");
+        assert!(!stays(), "no app, only a download");
+    }
+
+    #[test]
+    fn a_swap_with_nobody_beside_it_replaces_the_exe() {
+        let dir = folder(&[NEW_SUFFIX, OLD_SUFFIX]);
+        let at = dir.path();
+        let mut ops = swap_in(at);
+        ops.stage().expect("staged");
+        ops.rename_old_aside().expect("moved aside");
+        ops.promote_new().expect("in place");
+        assert_eq!(holds(at, DESKTOP_EXE).as_deref(), Some("staged.exe"));
+        assert_eq!(holds(at, OLD_SUFFIX).as_deref(), Some(DESKTOP_EXE));
+        ops.restore_old().expect("back");
+        assert_eq!(holds(at, DESKTOP_EXE).as_deref(), Some(DESKTOP_EXE));
+
+        ops.stage().expect("staged");
+        ops.rename_old_aside().expect("moved aside");
+        ops.promote_new().expect("in place");
+        ops.write_marker();
+        ops.remove_old();
+        assert_eq!(holds(at, DESKTOP_EXE).as_deref(), Some("staged.exe"));
+        assert_eq!(holds(at, VERSION_MARKER).as_deref(), Some("0.4.999\n"));
+        let mut left: Vec<_> = std::fs::read_dir(at)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let mut expected = ["staged.exe", DESKTOP_EXE, VERSION_MARKER];
+        expected.sort();
+        assert_eq!(left, expected);
+    }
+
+    #[test]
+    fn a_step_that_meets_a_file_in_use_ends_and_leaves_what_was_there() {
+        for kind in Kind::ALL {
+            // The copy an earlier swap left where the new one goes.
+            let dir = folder(&[NEW_SUFFIX]);
+            let (done, _) = beside(kind, dir.path(), NEW_SUFFIX, FsSwap::stage);
+            is_said(done, kind, NEW_SUFFIX);
+            assert_eq!(holds(dir.path(), NEW_SUFFIX).as_deref(), Some(NEW_SUFFIX));
+
+            // The installed EXE.
+            let dir = folder(&[]);
+            let (done, ops) = beside(kind, dir.path(), DESKTOP_EXE, FsSwap::rename_old_aside);
+            is_said(done, kind, DESKTOP_EXE);
+            assert_eq!(holds(dir.path(), DESKTOP_EXE).as_deref(), Some(DESKTOP_EXE));
+            assert!(ops.aside.is_none() && !ops.old.exists(), "{kind:?}");
+
+            // The copy an earlier swap moved aside: the next name.
+            let dir = folder(&[OLD_SUFFIX]);
+            let (done, ops) = beside(kind, dir.path(), OLD_SUFFIX, FsSwap::rename_old_aside);
+            done.unwrap_or_else(|e| panic!("{kind:?}: {e:#}"));
+            let aside = ops.aside.expect("moved aside");
+            assert_eq!(aside, dir.path().join(format!("{OLD_SUFFIX}.1")));
+            assert_eq!(holds(dir.path(), OLD_SUFFIX).as_deref(), Some(OLD_SUFFIX));
+            assert!(!dir.path().join(DESKTOP_EXE).exists(), "{kind:?}");
+
+            // The new EXE on its way into place.
+            let dir = folder(&[NEW_SUFFIX]);
+            let (done, _) = beside(kind, dir.path(), NEW_SUFFIX, FsSwap::promote_new);
+            is_said(done, kind, NEW_SUFFIX);
+            assert_eq!(holds(dir.path(), DESKTOP_EXE).as_deref(), Some(DESKTOP_EXE));
+
+            // The old EXE on its way back, and the new one it goes over.
+            for used in [OLD_SUFFIX, DESKTOP_EXE] {
+                let dir = folder(&[OLD_SUFFIX]);
+                let (done, ops) = beside(kind, dir.path(), used, |ops| {
+                    ops.aside = Some(ops.old.clone());
+                    ops.restore_old()
+                });
+                is_said(done, kind, used);
+                assert_eq!(ops.aside.as_ref(), Some(&ops.old), "{kind:?}: tried again");
+                assert_eq!(holds(dir.path(), used).as_deref(), Some(used));
+            }
+
+            // What nothing after it depends on.
+            let dir = folder(&[NEW_SUFFIX, OLD_SUFFIX, VERSION_MARKER]);
+            beside(kind, dir.path(), NEW_SUFFIX, FsSwap::discard_new);
+            beside(kind, dir.path(), OLD_SUFFIX, |ops| {
+                ops.aside = Some(ops.old.clone());
+                ops.remove_old();
+            });
+            beside(kind, dir.path(), VERSION_MARKER, FsSwap::write_marker);
+            for used in [NEW_SUFFIX, OLD_SUFFIX] {
+                assert_eq!(holds(dir.path(), used).as_deref(), Some(used), "{kind:?}");
+            }
+        }
+    }
+
+    /// The new EXE where it was downloaded to, read for the copy.
+    #[test]
+    fn a_download_in_use_is_not_copied() {
+        for kind in Kind::STOP_A_READ {
+            let dir = folder(&[]);
+            let (done, _) = beside(kind, dir.path(), "staged.exe", FsSwap::stage);
+            is_said(done, kind, "staged.exe");
+            assert!(!dir.path().join(NEW_SUFFIX).exists(), "{kind:?}");
+        }
     }
 }

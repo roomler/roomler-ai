@@ -125,8 +125,10 @@ fn is_nvenc(name: &str) -> bool {
 /// FR-118 P2-2 — the pool a `name` encoder opens on, or why it opens on CPU
 /// frames. Every gate is read here, at the open: the switch (unset, the default
 /// list: FR-132 P2), the device the pump named (a GPU frame's), the cell, the
-/// denylist, the probe's proof (P2-3); then the pool itself, which fails on an
-/// adapter that is not the cell's (`adapter_mismatch`).
+/// denylist, the probe's proof (P2-3), and on a marked device the proof of the
+/// route that marked it (FR-135 R17's landing, FR-167 R5's device B); then the
+/// pool itself, which fails on an adapter that is not the cell's
+/// (`adapter_mismatch`).
 pub(crate) fn plan(
     name: &str,
     chroma444: bool,
@@ -155,6 +157,10 @@ pub(crate) fn plan(
     if let Some(digest) = crate::capture::gpu_frame::landed_mark(&device) {
         landed_proven(&digest, name)?;
     }
+    // FR-167 R5 — device B of the two-device hand-off carries a mark: there,
+    // the cell's `gpu-shared` proof from this process's one child is needed
+    // too.
+    shared_gate(&device, name)?;
     if is_nvenc(name) {
         NvencGpuInput::open(&device, width, height).map(GpuInput::Nvenc)
     } else {
@@ -179,6 +185,37 @@ fn landed_proven(digest: &str, name: &str) -> Result<(), Refused> {
             detail: Some(format!("cross_adapter:{why}")),
         },
     )
+}
+
+/// FR-167 R5 — a marked device B's gate (`capture::gpu_shared::shared_mark`):
+/// `name`'s `gpu-shared` form, proven by this process's one `gpu-shared` child
+/// (`encode::caps::shared`), or this process is the probe child, whose job is
+/// proving it. A cell without it takes CPU frames (`unproven`, detail
+/// `gpu_shared:<why>`: `not_asked`, `running`, `not_proven` or `failed`). An
+/// unmarked device, and a process that never marked one, read nothing here.
+#[cfg(all(
+    feature = "system-context",
+    feature = "mf-encoder",
+    feature = "scrap-capture"
+))]
+fn shared_gate(device: &ID3D11Device, name: &str) -> Result<(), Refused> {
+    if !crate::capture::gpu_shared::shared_mark(device) || crate::encode::caps::in_probe_child() {
+        return Ok(());
+    }
+    crate::encode::caps::gpu_shared_admits(name).map_err(|why| Refused {
+        reason: "unproven",
+        detail: Some(format!("gpu_shared:{why}")),
+    })
+}
+
+/// FR-167 R5 — a build without the two-device hand-off marks no device.
+#[cfg(not(all(
+    feature = "system-context",
+    feature = "mf-encoder",
+    feature = "scrap-capture"
+)))]
+fn shared_gate(_device: &ID3D11Device, _name: &str) -> Result<(), Refused> {
+    Ok(())
 }
 
 /// FR-118 — an encoder's GPU input: QSV's derived pool (P2-2), or NVENC's

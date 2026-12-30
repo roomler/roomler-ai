@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unchecked_time_subtraction,
+        reason = "tests take times apart and back-date on purpose (#4640)"
+    )
+)]
 pub mod fixtures;
 
 /// FR-163 P2 — a tunnel forward's live flows end when the forward gate would
@@ -28,6 +35,11 @@ mod access_ends_with_membership_tests;
 /// address, both rate limits, and who can ever be mailed.
 #[cfg(test)]
 mod activation_resend_tests;
+/// #3959 — a log line with an `alert` field is also a row that outlives the
+/// log: its name, its time and its ids, counted whole in a burst and across a
+/// database outage.
+#[cfg(test)]
+mod alert_record_tests;
 #[cfg(test)]
 mod auth_tests;
 #[cfg(test)]
@@ -39,6 +51,10 @@ mod channel_tests;
 /// row that never carried `deleted_at` is live.
 #[cfg(test)]
 mod chat_tombstone_tests;
+/// #5302 — a media worker that does not answer: the page is told, the leave
+/// behind it is acted on, the call stays on its pod.
+#[cfg(test)]
+mod conference_answer_tests;
 /// The `media:*` socket namespace admits only a live participant of the
 /// room's call: org, room visibility and call session for `media:join`, the
 /// connection's seat for every other command, on both sides of the socket.
@@ -51,6 +67,11 @@ mod conference_message_tests;
 /// the socket stays.
 #[cfg(test)]
 mod conference_rate_tests;
+/// #5041 — a call follows its page's socket: a start of a call in progress
+/// tells no one, and a rejoin's `media:join` ends the connection it replaces,
+/// only when that is the caller's own seat in the room.
+#[cfg(test)]
+mod conference_rejoin_tests;
 #[cfg(test)]
 mod conference_tests;
 /// FR-127 P1 — receive what is visible: `caps: ["view"]`, `media:view`, the
@@ -61,6 +82,11 @@ mod conference_view_tests;
 mod export_tests;
 #[cfg(test)]
 mod file_tests;
+/// #5056, #5059 — what a pod that is gone leaves behind: its sockets'
+/// analytics rows and its people's call sessions, ended by another pod at
+/// their pod's last sign of life, and a live or slow pod's left alone.
+#[cfg(test)]
+mod gone_pod_tests;
 /// FR-157 P2 — the server's read of a Mac's screen-worker word: the counts in
 /// both overviews, the device list's filter, and none of it while
 /// `rc.gui_worker_read` is off.
@@ -276,11 +302,24 @@ mod growth_setup_diagnostics_tests;
 /// the exclusion list and the set every growth number applies (AC4).
 #[cfg(test)]
 mod growth_tests;
+/// #5132 — a release that is installed on a device and waits for its file: its word
+/// and its answer to a push reach the row, and the server refuses it no push.
+#[cfg(test)]
+mod held_file_tests;
+/// #5125 — a release a device leaves alone: its word reaches the row, and a push
+/// that would bring it is refused until a newer one is out. A device from before
+/// the word is on the same server.
+#[cfg(test)]
+mod held_release_tests;
 /// FR-102 P3 — the install trace: the token ledger (AC11), the fetch
 /// counters by client class with the updater never counted (AC10), and the
 /// enroll's `install` claim as the row records it.
 #[cfg(test)]
 mod install_trace_tests;
+/// #5442 — asking for a new invitation in place of one that can let nobody in
+/// any more: who may ask, who is told, and how often.
+#[cfg(test)]
+mod invite_ask_tests;
 #[cfg(test)]
 mod invite_tests;
 #[cfg(test)]
@@ -291,6 +330,21 @@ mod key_rotation_tests;
 /// decided before the body is read, and read by any member.
 #[cfg(test)]
 mod magic_dns_permission_tests;
+/// A managed role is the row it was seeded as, whatever it is called: it keeps
+/// its name, an invite that names no role gives the seeded default, and the
+/// boot reconcile gives a row nothing for a name.
+#[cfg(test)]
+mod managed_role_identity_tests;
+/// FR-167 D23 — who may push `rc_media_canary`: an added entry is
+/// `ADMINISTRATOR`'s and needs a device that advertised `media-canary`, a
+/// take-away is `MANAGE_AGENTS`', through the real route, roles and audit.
+#[cfg(test)]
+mod media_canary_push_tests;
+/// #5325 — a pod that stops in good order gives its calls away: the claim
+/// first, then the word to the people on the other pods, each once, and no
+/// room taken back while it ends.
+#[cfg(test)]
+mod media_handover_tests;
 /// FR-115 P5 — the meeting-length cap: warned at 55, ended at 60, once.
 #[cfg(test)]
 mod meeting_cap_tests;
@@ -317,6 +371,10 @@ mod org_session_cap_tests;
 mod overlay_fan_log_tests;
 #[cfg(test)]
 mod overlay_growth_tests;
+/// #5309 — a peer is told the relay address that was allocated for it, and not
+/// another peer's.
+#[cfg(test)]
+mod overlay_relay_marks_tests;
 #[cfg(test)]
 mod overlay_route_offer_tests;
 #[cfg(test)]
@@ -359,6 +417,10 @@ mod privacy_gate_tests;
 mod push_deadline_tests;
 #[cfg(test)]
 mod rate_limit_tests;
+/// #3962 — a consent question no surface on the device could show: its viewer
+/// is told at once, the question stands, and an older server drops the notice.
+#[cfg(test)]
+mod rc_consent_no_surface_tests;
 /// #4042 — a viewer's hang-up of a session that runs through the cross-pod
 /// relay reaches the pod that holds it, at the window's default of 0 and with
 /// it on, within a bound measured from a same-pod hang-up; the next Connect
@@ -422,6 +484,11 @@ mod rc_session_policy_tests;
 /// response timeout, instead of hanging.
 #[cfg(test)]
 mod redis_bound_tests;
+/// #4062 — an error from Redis is not an answer: it ends nothing another pod
+/// serves, holds no socket's next frame, and a pod that booted during it has
+/// Redis once it answers.
+#[cfg(test)]
+mod redis_error_tests;
 /// #3952 — a Redis subscriber whose own connection goes deaf finds it within
 /// a stated bound and subscribes again; a subscribe that gets no answer gives
 /// up within #3840's bounds; a healthy subscriber never subscribes again.
@@ -429,6 +496,8 @@ mod redis_bound_tests;
 mod redis_subscriber_tests;
 #[cfg(test)]
 mod relay_allowance_tests;
+#[cfg(test)]
+mod relay_pin_tests;
 #[cfg(test)]
 mod relay_region_tests;
 #[cfg(test)]
@@ -491,6 +560,12 @@ mod sleep_announce_tests;
 /// what it holds, an hour reaches `stats_sockets`, and the two switches.
 #[cfg(test)]
 mod socket_budget_tests;
+/// #5053 — a user socket's connect path with its database behind a forwarder
+/// that holds the analytics write and the display-name read: `connected` and
+/// the first `pong` within a bound; the row written and closed, a late one
+/// too. #5052: a held member read refuses a dial 503 within its bound.
+#[cfg(test)]
+mod socket_connect_tests;
 #[cfg(test)]
 mod ssh_grant_ack_tests;
 #[cfg(test)]
@@ -562,6 +637,11 @@ mod tunnel_tests;
 mod turn_usage_tests;
 #[cfg(test)]
 mod tutorial_tests;
+/// FR-168 Part A — `roomler update push`: a flagged origin's request over its
+/// control socket, the gates and their codes, the live-work rule, and the
+/// `update_audit` rows both roads write.
+#[cfg(test)]
+mod update_push_tests;
 /// #3656 — a native client's credential in an `Authorization: Bearer` header
 /// on `/ws` and `/derp`, beside the query form released clients send.
 #[cfg(test)]

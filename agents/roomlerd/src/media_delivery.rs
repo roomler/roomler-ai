@@ -1472,6 +1472,30 @@ impl DeliverySampler {
         self.framed(governor, marked);
     }
 
+    /// FR-135 R8 — [`Self::on_frame`] for the session controller, which holds
+    /// no encoder handle: `maxrate_bps` is the encoder's maxrate as the encode
+    /// stage last reported it (one frame staler than the old pump's read).
+    /// The same body as `on_frame` past that read, which the old pump keeps
+    /// (FR-148 P4b-4's order: the key-frame rule reads its rate first).
+    pub fn on_frame_rate(
+        &mut self,
+        pc: &RTCPeerConnection,
+        governor: &mut RateGovernor,
+        maxrate_bps: Option<u32>,
+    ) {
+        self.deadline
+            .note_rate(self.measured_rate_bps(), maxrate_bps);
+        if self.pass.acts() {
+            return;
+        }
+        self.beside_train(governor, Instant::now());
+        let marked = self.budget.as_mut().is_some_and(|b| {
+            b.on_frame(pc, governor.applied_bps(), governor.open_at_bps());
+            b.take_mark()
+        });
+        self.framed(governor, marked);
+    }
+
     /// [`Self::on_frame`] on the association's own handles, as the tcp_shape
     /// harness's closed-loop writer holds them (FR-148 D51 B4c).
     #[cfg(test)]
@@ -1717,6 +1741,25 @@ impl DeliverySampler {
         }
     }
 
+    /// FR-135 R8 — [`Self::on_skip`] at the encode stage's gate instant, which
+    /// the controller hears one event later: the AIMD's `last_full_at` and
+    /// occupancy then read the pass's own time, as on the old pump. The same
+    /// arms as `on_skip`, whose body the old pump keeps.
+    pub fn on_skip_at<T>(
+        &self,
+        grace: bool,
+        at: Instant,
+        skip: impl FnOnce(GateSkip) -> Option<T>,
+    ) -> Option<T> {
+        if self.pass.decreases(grace) {
+            skip(GateSkip::Backpressure(at))
+        } else if self.pass.hears_hold(grace) {
+            skip(GateSkip::BudgetHold(at))
+        } else {
+            None
+        }
+    }
+
     /// FR-148 D46 B3 — whether the VP9-444 watermark arm sheds a frame `over`
     /// its mark: as today, but never while the budget acts; then the firing is
     /// counted on the line and nothing is shed.
@@ -1725,6 +1768,14 @@ impl DeliverySampler {
             Some(b) => b.shed(&self.pass, over),
             None => self.pass.sheds(over),
         }
+    }
+
+    /// FR-135 R8 part 2 (#5004) — whether the budget acts on the last gated
+    /// pass: the VP9-444 loop on the encode stage sets the sink's watermark to
+    /// none while it does, which is [`Self::sheds`]' rule as a sink-side fact.
+    #[cfg_attr(not(feature = "vp9-444"), allow(dead_code))]
+    pub fn budget_acts(&self) -> bool {
+        self.pass.acts()
     }
 
     /// FR-148 D46 B1 — the VP9-444 pump shed a frame over the watermark.
@@ -3733,6 +3784,7 @@ mod tests {
             direct_hrd_pct: 100,
             refined_cap: None,
             priority_caps: Default::default(),
+            high_refresh: false,
         };
         let inputs = PlanInputs {
             constrained: true,
@@ -6914,6 +6966,7 @@ pub(crate) mod shaped_link {
             net_conn,
             max_receive_buffer_size: rwnd,
             max_message_size: 0,
+            max_packet_size: 0,
             name: name.to_owned(),
         };
         let (agent, viewer) = match path {
@@ -9315,6 +9368,7 @@ pub(crate) mod shaped_link {
                 net_conn,
                 max_receive_buffer_size: rwnd,
                 max_message_size: 0,
+                max_packet_size: 0,
                 name: name.to_owned(),
             };
             let (agent, viewer) = match path {

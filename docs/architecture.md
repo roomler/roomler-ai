@@ -123,7 +123,7 @@ flowchart BT
     roomlerd["agents/roomlerd → roomlerd<br/>the daemon"]
     tunnel["agents/roomler-cli → roomler<br/>tunnel CLI (surface lives in its lib)"]
     shim["agents/roomler-cli-shim<br/>roomler.exe on daemon hosts → re-execs roomlerd cli"]
-    launcher["agents/roomlerdw<br/>roomlerdw.exe on per-user Windows hosts → starts roomlerd with no window"]
+    launcher["agents/roomlerdw<br/>roomlerdw.exe: the per-user task and both MSIs' installer steps → starts roomlerd with no window"]
     tray["agents/roomler-desktop → roomler-desktop"]
     setup["agents/roomler-setup<br/>install wizard (Tauri)"]
 
@@ -160,11 +160,12 @@ is documented at the top of the root `Cargo.toml`):
 | Fork | Reason |
 |---|---|
 | `crates/vendored/rtp` | H.265 payloader fix — upstream drops NALs after VPS/SPS/PPS aggregation, PLI-storming Chrome |
-| `crates/vendored/webrtc-ice` | upstream 0.12.0 plus one patch, `crates/vendored/webrtc-ice.patch`, drift-checked in CI; each delta is listed with its reason at the top of the fork's `Cargo.toml`. TURNS-over-TLS-over-TCP relay candidates (upstream closed NOT_PLANNED), for corp networks that block all UDP; an mDNS resolution that ends with its agent, and a candidate gathered after close() closed (#1740); each candidate closed on a task of its own, off the agent's lock (#3716); a host candidate on the overlay signalled below server-reflexive and above relay, so media dodges the overlay; a controlled agent that follows a renomination onto a real-path pair and keeps its standby pairs warm; FR-148's carrier rank and route rank (P4) and what carries a relay candidate's allocation (P0) |
-| `crates/vendored/webrtc` | exposes SCTP `a_rwnd` so native⇄native DataChannels advertise 8 MiB and stay link-bound at high BDP; `TrackLocalStaticSample::write_sample_after_gap` (#2284), which advances the RTP clock by the gap before a sample and stamps it with its own time, where upstream advances after it; an SCTP transport stop that the data-channel accept task sees whenever it came (#4103), where upstream's one `notify_waiters()` missed a task busy in its loop body, which then held the closed session's DTLS conn for good; a channel's writes that no longer hold its slot across the SCTP write (#3716); for FR-148, the SCTP acknowledgement clock and congestion gauges, the ICE carrier rank's setting and its reads (a pair's route, a relay candidate's transport), and `mark_deadline_stream`, which marks a stream deadline-limited (P4b-1; the agent's lane calls it under `video_deadline` `on`, P4b-3) and since P4b says why it could not (`DeadlineMarkRefusal`: the slot held, no association, no such stream), beside `deadline_streams`, a read of the marks; and a channel the remote end opened that carries its SCTP stream as its id from the moment the accept path builds it (FR-148 P4b), where upstream left the placeholder 0, which the deadline mark then asked for. Each delta is listed with its reason at the top of the fork's `Cargo.toml` |
+| `crates/vendored/webrtc-ice` | upstream 0.12.0 plus one patch, `crates/vendored/webrtc-ice.patch`, drift-checked in CI; each delta is listed with its reason at the top of the fork's `Cargo.toml`. TURNS-over-TLS-over-TCP relay candidates (upstream closed NOT_PLANNED), for corp networks that block all UDP; an mDNS resolution that ends with its agent, and a candidate gathered after close() closed (#1740); each candidate closed on a task of its own, off the agent's lock (#3716); a host candidate on the overlay signalled below server-reflexive and above relay, so media dodges the overlay; a controlled agent that follows a renomination onto a real-path pair and keeps its standby pairs warm; FR-148's carrier rank and route rank (P4) and what carries a relay candidate's allocation (P0); each address of the OS's interface list read as the host holds it, since webrtc-util's Windows list swaps the bytes of every IPv6 group, no link-local host candidate, and a host candidate on a Teredo or 6to4 address, or a server-reflexive one mapped to such an address, signalled below every relay. The daemon's IP filter drops every IPv6 host candidate only where an admin turns them off, with the device switch `ice_host_ipv6` or a push of it through remote config (#4947) |
+| `crates/vendored/webrtc` | exposes SCTP `a_rwnd` so native⇄native DataChannels advertise 8 MiB and stay link-bound at high BDP; `TrackLocalStaticSample::write_sample_after_gap` (#2284), which advances the RTP clock by the gap before a sample and stamps it with its own time, where upstream advances after it; an SCTP transport stop that the data-channel accept task sees whenever it came (#4103), where upstream's one `notify_waiters()` missed a task busy in its loop body, which then held the closed session's DTLS conn for good; a channel's writes that no longer hold its slot across the SCTP write (#3716); for FR-148, the SCTP acknowledgement clock and congestion gauges, the ICE carrier rank's setting and its reads (a pair's route, a relay candidate's transport), and `mark_deadline_stream`, which marks a stream deadline-limited (P4b-1; the agent's lane calls it under `video_deadline` `on`, P4b-3) and since P4b says why it could not (`DeadlineMarkRefusal`: the slot held, no association, no such stream), beside `deadline_streams`, a read of the marks; and a channel the remote end opened that carries its SCTP stream as its id from the moment the accept path builds it (FR-148 P4b), where upstream left the placeholder 0, which the deadline mark then asked for; and an ICE transport that leaves `New` by itself once ICE has connected (#5458), where upstream waits for the agent's task to store the state, and a DTLS start that came first refused and was never tried again; and a DTLS transport whose stop also ends a handshake under way (#5467), where upstream's `stop` closed only a connection already stored, so a peer closed while it waited as the DTLS server kept its UDP sockets for good. Each delta is listed with its reason at the top of the fork's `Cargo.toml` |
 | `crates/vendored/wintun-bindings` | keeps the Windows NetworkList registry entry on drop |
 | `crates/vendored/scrap` | macOS: binds `IOSurfaceGetBytesPerRow` and exposes `Frame::bytes_per_row()`. Upstream gave no row pitch, and a frame's length is the page-rounded allocation, so a consumer had to guess the stride and every captured frame sheared |
-| `crates/vendored/webrtc-sctp` | upstream 0.11.0 plus one patch, `crates/vendored/webrtc-sctp.patch`, drift-checked in CI; each delta is listed with its reason at the top of the fork's `Cargo.toml`. A FORWARD-TSN parse that no longer drops the SACK bundled after it; a failed send retransmitted instead of the association closed (#1856); a close that lets go the writers parked in flow control (#3716); a write cut short that leaves its stream whole (#3755); the acknowledgement clock and congestion gauges FR-148 reads; a delayed-SACK timer that arms again after it fires (#4033); a read that sees its stream's shutdown whenever it came (#4116), where upstream's one `notify_waiters()` missed a read between its check and its wait; a stream marked deadline-limited (FR-148 P4b-1): once one is marked, messages leave in the order they were written, ordered or not; that stream's `maxRetransmits: 0` chunk is abandoned when it is lost, not at its first send, and never retransmitted; a FORWARD TSN goes again only when it is new or was lost; and a gauge counts the FORWARD TSNs sent. A read names the streams marked (FR-148 P4b). A pacer (FR-148 P0, D43), off unless the agent's open-time train turns it on while it runs: new data then leaves at a share of the congestion window per least round trip in slow start, at the whole window above the threshold, and waits while in flight is at or above the train's cap; it never changes the window or a retransmission, and off it keeps no state and arms no timer |
+| `crates/vendored/webrtc-sctp` | upstream 0.11.0 plus one patch, `crates/vendored/webrtc-sctp.patch`, drift-checked in CI; each delta is listed with its reason at the top of the fork's `Cargo.toml`. A FORWARD-TSN parse that no longer drops the SACK bundled after it; a failed send retransmitted instead of the association closed (#1856); a close that lets go the writers parked in flow control (#3716); a write cut short that leaves its stream whole (#3755); the acknowledgement clock and congestion gauges FR-148 reads; a delayed-SACK timer that arms again after it fires (#4033); a read that sees its stream's shutdown whenever it came (#4116), where upstream's one `notify_waiters()` missed a read between its check and its wait; a chunk's round trip and lifetime measured on a monotonic clock, where upstream's wall clock, set back, ended the association (#5211); a stream marked deadline-limited (FR-148 P4b-1): once one is marked, messages leave in the order they were written, ordered or not; that stream's `maxRetransmits: 0` chunk is abandoned when it is lost, not at its first send, and never retransmitted; a FORWARD TSN goes again only when it is new or was lost; and a gauge counts the FORWARD TSNs sent. A read names the streams marked (FR-148 P4b). A pacer (FR-148 P0, D43), off unless the agent's open-time train turns it on while it runs: new data then leaves at a share of the congestion window per least round trip in slow start, at the whole window above the threshold, and waits while in flight is at or above the train's cap; it never changes the window or a retransmission, and off it keeps no state and arms no timer |
+| `crates/vendored/turn` | upstream 0.9.0 plus one patch, `crates/vendored/turn.patch`, drift-checked in CI (#4964); each delta is listed with its reason at the top of the fork's `Cargo.toml`. The TURN client of every webrtc-rs relay candidate and of tunnel-core's `TurnRelayConn`, and the server and allocations of the loopback TURN host. Its three receive loops read on, on a UDP socket, past what Windows reports of an earlier datagram (`src/read_past.rs`; [tunnels.md](tunnels.md#the-read-loops-read-on-past-what-windows-reports-of-an-earlier-datagram-4964)) |
 
 ## Modular monolith — the shipped shape (FR-69)
 
@@ -216,6 +217,60 @@ The rules that keep it a monolith rather than a pile of crates:
 The daemon's shared building blocks — config, enrollment, machine-id, logging — are
 **`roomler-node-core`** (`crates/agent-core`, MPL-2.0), which held the name `roomler-core` from
 FR-21 until FR-69. Its pre-FR-21 name is retired (FR-21); do not bring it back.
+
+## The daemon's crate layout (FR-123)
+
+`roomlerd` is the largest crate of the workspace, and a release compiles it on one core for most of its
+time: rustc parallelizes across crates, and codegen of one crate only in part. FR-123 asked how to cut
+that. What shipped is one change: **the daemon is one compile unit**, a library that holds everything and
+a binary that calls it.
+
+```mermaid
+flowchart TB
+    subgraph pkg["package roomlerd (agents/roomlerd)"]
+        bin["bin: src/bin/roomlerd.rs<br/>two plain calls"]
+        app["lib module app: src/app.rs<br/>main(), the runtime, daemon_main"]
+        hub["the lib's other modules: src/lib.rs<br/>capture, encode, peer, signaling, overlay, updater, ..."]
+        bin -->|"roomlerd::app::main()"| app
+        app --> hub
+    end
+    hub --> core["roomler-node-core (crates/agent-core)<br/>config, enrollment, logging: re-exported by the lib"]
+    hub --> tc["roomler-ai-tunnel-core<br/>overlay, tunnels, DERP"]
+    app --> cli["roomler-cli's lib<br/>the CLI's command surface"]
+```
+
+| Unit | What it holds | What to know |
+|---|---|---|
+| `src/bin/roomlerd.rs` | `one_row_home::answer_if_asked()`, then `roomlerd::app::main()` | It must never poll a library future. The code of an async tree is emitted where it is polled, so a runtime here would compile the whole daemon a second time |
+| `src/app.rs` | the CLI's parse, `main` for each system (`app.rs:1593`, `:1684`), the runtime and `daemon_main` (`:1847`) | It was `src/main.rs`. `extern crate self as roomlerd;` (`lib.rs:23`) keeps its `roomlerd::` paths valid. Its tests run under `cargo test --lib`; as a binary's they ran in no lane |
+| `src/lib.rs` and its modules | everything else | It re-exports `roomler-node-core` under the old `crate::` paths (`lib.rs:35`) |
+| `roomler-node-core` | the parts the companion needs too | A new part that both need goes here, never into a second copy |
+
+**What it bought**, on one runner per system, before and after: the daemon's compile took 14 % less on
+Windows and 30 % less on macOS, and every artifact came out 3 to 8 % smaller, because the generics that
+the library and the binary each used to instantiate are there once.
+
+**Why it is not split further.** A pilot sibling (the tunnel plane, #2944, never merged) saved about 1 % of
+the time and cost 4 % of size. Since FR-6 a release also reuses its rehearsal's build, so the compile is no
+longer what a release waits for. The split was dropped on 2026-12-23. A release compile back on the
+critical path would reopen it.
+
+**If you take a sibling crate out of the daemon after all**, these held in the design and the pilot
+([FR-123](fr/FR-123-roomlerd-crate-split.md) §3.2):
+
+1. **One PR a crate, and nothing changes at runtime.** Its revert is its kill switch.
+2. **A moved file keeps its body.** Only its `use` header changes, so git pairs the rename and the docs' line
+   anchors shift by one constant a file.
+3. **Features mirror.** The sibling declares the features its code gates on, and `roomlerd`'s feature of the
+   same name turns them on.
+4. **The sibling never depends on the daemon.** What it needs from there is handed down as a value or a
+   registry.
+5. **`#[inline]` on a hot call that crosses the new boundary**: without LTO nothing else inlines it.
+6. **It joins every table with its first commit:** `CLIENT_PATHS` and `CLIENT_CRATES`
+   (`scripts/licence-classes.sh:48`, `:106`), the MPL-2.0 header, and a CI step that names its tests.
+7. **Its name decides whether it logs.** The default filter shows INFO for `roomlerd` and for the few other
+   prefixes it names (`crates/agent-core/src/logging.rs:496`), and warnings for the rest. A crate whose
+   name does not start with one of them loses its INFO lines on every device, without an error.
 
 ## The native stack on an enrolled machine
 

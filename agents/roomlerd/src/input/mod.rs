@@ -63,6 +63,9 @@ pub fn parse_virtual_screen_flag(value: Option<&str>) -> bool {
 // release-all on teardown, free|exclusive floor control, ghost cursors.
 // Compiles on every build (injection degrades to NoopInjector).
 pub mod arbiter;
+mod door;
+mod front;
+mod held_back;
 
 // FR-93 P1 — what a session's input can reach, told to the controller
 // (`rc:input-reach`) instead of injecting into nothing in silence.
@@ -534,6 +537,85 @@ pub enum InputMsg {
     Sas,
 }
 
+/// #3316 — the word of an agent that takes a session's keys and buttons on a
+/// channel of their own, reliable and ordered, and keeps the motion beside it
+/// in its order ([`door`]). A viewer opens that channel only for an agent that
+/// says so, and sends everything on one otherwise.
+pub const RELIABLE_KEYS: &str = "reliable-keys";
+
+/// The words every build says in `AgentCaps.input`: the arbiter runs in each.
+pub(crate) fn fixed_words() -> Vec<String> {
+    ["arbiter", "exclusive", "ghost-cursor", RELIABLE_KEYS]
+        .map(String::from)
+        .to_vec()
+}
+
+/// #3316 — whether an `input` channel is the one for keys and buttons. The
+/// two share the label, which every agent since the first knows, and are told
+/// apart by their kind, as the viewer negotiated it.
+pub(crate) fn is_keys_channel(dc: &webrtc::data_channel::RTCDataChannel) -> bool {
+    dc.ordered() && dc.max_retransmits().is_none() && dc.max_packet_lifetime().is_none()
+}
+
+/// One message of an input channel.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Frame {
+    #[serde(flatten)]
+    pub msg: InputMsg,
+    /// #3316 — on a button's press or release its number, which the viewer
+    /// counts from 1; on motion and the wheel the number of the last one sent
+    /// before it. Only a viewer that uses two channels sends it.
+    #[serde(default)]
+    pub edge: Option<u64>,
+    /// #3316 — on a `mouse_rel` its own number, from 1.
+    #[serde(default)]
+    pub n: Option<u64>,
+    /// #3316 — on a press or a release, the `mouse_rel` sent on the motion's
+    /// channel in the last moments before it, each as `[n, dx, dy]`. The two
+    /// channels have no common order, so it can come ahead of them.
+    #[serde(default)]
+    pub counts: Vec<(u64, i32, i32)>,
+}
+
+impl From<InputMsg> for Frame {
+    fn from(msg: InputMsg) -> Self {
+        Self {
+            msg,
+            edge: None,
+            n: None,
+            counts: Vec::new(),
+        }
+    }
+}
+
+impl InputMsg {
+    /// Whether the OS counts it as input: a heartbeat reaches no OS.
+    pub(crate) fn is_input(&self) -> bool {
+        !matches!(self, Self::Heartbeat { .. })
+    }
+}
+
+/// #3701 — `inject`, with the controller's input noted on both sides of it.
+///
+/// Ahead of it, because presence tells the controller's input from a person's
+/// by that note, and may read the OS's idle clock the moment the input is on
+/// it: noted only afterwards, the controller's own pointer was a person who
+/// came back, and display match handed the screen back between a click's
+/// approach and its press. Behind it, because keep busy reads the note ahead
+/// of the pointer. It runs where the input is handed on and again on the
+/// thread that injects, which may be later than presence's slack.
+pub(crate) fn noted<T>(is_input: bool, inject: impl FnOnce() -> T) -> T {
+    let note = || {
+        if is_input {
+            crate::keep_busy::note_remote_input();
+        }
+    };
+    note();
+    let done = inject();
+    note();
+    done
+}
+
 pub trait InputInjector: Send {
     fn inject(&mut self, event: InputMsg) -> Result<()>;
     /// Whether the backend currently has the OS permission to inject.
@@ -576,8 +658,17 @@ pub trait InputInjector: Send {
 
     /// FR-95 P2 — this injector was switched on by a system install by itself
     /// (uinput for the automatic DRM capture), and injects only while that
-    /// capture reads the person's unlocked session. Default: `false`.
+    /// capture reads the person's unlocked session, or (#3696) as much as wakes
+    /// their display until the picture is there, and lets go of what is down.
+    /// Default: `false`.
     fn automatic(&self) -> bool {
+        false
+    }
+
+    /// #5345 — a client of an X server. On a Wayland desktop that is Xwayland:
+    /// its pointer moves leave the pointer on the screen where it is, but where
+    /// KWin lets it through (`session_given`). Default: `false`.
+    fn is_an_x_client(&self) -> bool {
         false
     }
 

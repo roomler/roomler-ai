@@ -45,8 +45,34 @@ Design: `docs/remote-control.md` · encoders: `docs/encoders.md` + the `encoder-
 
 - The arbiter reads `InputMsg::Key.mods`, and no backend does.
 - A key press naming a modifier the session does not hold (the soft keyboard's sticky keys, a controller's one-key chord) is tapped whole on its `down` frame, with nothing recorded as held (`chord_tap`, `docs/remote-control.md` §6).
-- ⚠️ **Don't split it into a press now and a release on the up frame, and don't have the viewer send modifier frames for it.** The input channel is `ordered: false, maxRetransmits: 0`, so a lost up frame is a stuck Ctrl on the host, which is worse than a bare letter.
+- ⚠️ **Don't split it into a press now and a release on the up frame, and don't have the viewer send modifier frames for it.** An older viewer's one input channel is `ordered: false, maxRetransmits: 0`, so a lost up frame is a stuck Ctrl on the host, which is worse than a bare letter.
 - ⚠️ On a Mac host a held Cmd answers the Ctrl bit, because a viewer rewrites Ctrl to Cmd in the key's code and not in `mods` (FR-13). Without it every Ctrl+C from a viewer presses a second, literal Ctrl.
+
+### Input: a release always reaches the host (#3316, #3701)
+
+- ⚠️ While a per-user Windows worker is locked or on UAC (`Observed::holds`) no session's input is injected: every release goes through `let_go` or the `Event` arm, which owe it to `HeldBack` until the hold is over. A new road to the injector takes the same gate.
+  - Keep busy's moves do not pass it: they have a lock gate of their own (`keep_busy::host_win`, `session`).
+  - ⚠️ A FAILED lock read holds its own session alone (`Observed::host_holds`). Counted for everyone, one viewer's slow probe drops every other viewer's input in silence.
+  - `peer.rs` reaches the arbiter through `SessionInput::takes` alone, which hands an event on BEFORE it asks whether the host is held. The other order loses the release.
+- ⚠️ A window with more rights refuses a per-user Windows worker's input without a word (`input/front.rs`). Never hold input back for it: every event is injected, and a release it refused is repeated once a normal window is in front.
+  - **Don't read the key's state right after the release** to see whether it landed: under such a window Windows tells a normal program that nothing is down.
+  - The repeat needs all three: the key reads down, no session holds it, no person has touched the machine for a moment. Windows has one state for a person's key and the controller's.
+  - One read of one key we let go of, never a loop over the keyboard (EDR).
+- ⚠️ The arbiter's queue never merges, evicts or reorders, and a full one still takes a session's end (`Cmd::always_arrives`) and the release of what is down (`Door::pass`), and no other release. A new command that ends something goes there too.
+- ⚠️ Keys and buttons have a reliable, ordered channel of their own, motion the lossy one (`docs/remote-control.md` §6.5). Both are labelled `input`, so the INPUT check on the label covers both: never give one a label of its own.
+  - The viewer opens it only for a device that says `reliable-keys`, by equality, and never sends a press on one and its release on the other.
+  - Everything from either channel goes through the session's one `Door`, under its lock. It holds motion and the wheel to the order of the clicks around them, by `edge`, and moving motion for 400 ms at most: a wait with no end freezes the pointer.
+  - ⚠️ A relative press names the counts of the last 100 ms (`COUNTS_NAMED_MS`), and the door puts in those that did not come. Never name more: what a poor link lost earlier the person has made up for by hand, and it would throw the pointer off its target at the click.
+  - The motion channel's close releases nothing while the keys' channel lives.
+- ⚠️ An input is noted before it is injected (`input::noted`), and presence reads the idle clock before the notes. The other order makes the controller a person at the machine.
+
+### Input: until the first picture, only a wake (#3696)
+
+- ⚠️ While a system install's automatic capture waits, at its open, for a display that is off, and until a second after its first frame went out, the viewer's input moves the pointer and does nothing else (`only_wakes`, `docs/linux-capture.md` §1.2.1).
+  - **Don't count that wait as viewing** (`ViewingMark`): it reads as the shorter fix, and it lets a click and typed text into a screen nobody at the viewer's end has seen.
+  - **Don't end it with the open** (`DrmCapture::guarded`): the rest of what a person types to wake the screen then lands in an application they cannot see yet.
+  - The seat is read at each input (`seat_guard::waking`), never when the wait began: the screen can lock in the dark.
+- A release goes through while everything else is dropped, a button's without its position (`lets_go`): the device outlives the session, and a dropped one leaves the key down.
 
 ### Encoders — load the `encoder-cells` skill
 
@@ -67,6 +93,13 @@ Three that must not be re-learned the hard way:
 - ⚠️ **A gate applies at every entry point, or it is a courtesy.** The cell denylist was probe-only until 0.4.90, and a session opened a denied cell the hello never advertised.
 - ⚠️ **A probe proves an OPEN; only a SESSION proves a CELL.**
 
+### A notice belongs to the session that sees the picture (#5337, #5345)
+
+- Sessions of one profile share a pump. What its capture finds out goes to every session on the pipeline, through `Pipeline::opened`, `tell_waiting`, `tell_unavailable` and `session_notices` (`docs/multi-org.md` §6.2). A pump that tells only its own session leaves the others without a word.
+- ⚠️ Never keep the answer on how far the input reaches for who joins later: a permission granted or lost since makes it untrue, and the page keeps a warning until it is closed. Ask again, at the joiner's first picture (while the capture is opened again the input route is gone). A page that is loaded again shares its own old session's pump for 25 to 30 s: it is left to its own open (`may_be_its_owner_again`).
+- ⚠️ An `asking` mark is set and ended under the pipeline's lock, and nothing under that lock waits, sends or asks the desktop. Set after the lock, it can outlive the first picture, and the "Being viewed" banner stays away while somebody watches.
+- ⚠️ **A new way to give a session something of this computer, or to let its viewer change something on it, calls `session_given::note` BEFORE it does** (#5345). Where the desktop's own dialog comes first, a session is listed as `nothing_yet` until something is noted, and the banner stays away for it, 15 s at most (`AT_MOST`). Never note what the page sends by itself as it connects (its settings, its stored `rc:display-match`): that is every session, and the banner is back on the dialog. The first note of a session says in the log what it was (`the session was given something of this computer`). A step made longer between the listing and the dialog needs a longer bound; a cell holds the sum.
+
 ### Input: typed text never attaches per frame (#3047)
 
 `KeyText` reads the target's CapsLock through `AttachThreadInput`, and that call resets the target's key state.
@@ -75,16 +108,20 @@ Three that must not be re-learned the hard way:
   - Read once a frame, it landed between the target reading Shift-down and reading the key Shift was for, and the character came out unshifted.
 - ⚠️ A keyboard hook cannot see this bug: every lost character shows Shift held, because the injected keys were right. Read what the target translated.
 
-### Host consent (FR-27, closed — the macOS native panel is still unverified)
+### Host consent (FR-27, closed)
 
 Moved from CLAUDE.md's Known Issues; the full field log is in `docs/fr/FR-27-consent-surfaces-and-desktop-companion.md`.
 
 **[MEDIUM]** [2026-04-17, rewritten 2026-08-29 by FR-27, #854] Host consent now has a **`PromptSurface` chain**: native (`win`·`mac`·`x11`) → companion (`roomler-desktop` over LocalAPI) → notification (Linux, the desktop's own, with Approve/Deny: FR-93 P6f) → cli (`roomlerd consent`) → none, which reports `no_prompt_surface` instead of a silent deny.
 
 - The chosen surface is logged per prompt (before it, "the prompt didn't appear" was unattributable).
-- ⚠️ On Wayland the native panel is the X11 one, through Xwayland.
-  - A per-user daemon shows it, with no guarantee of stacking above native windows (mutter offers no `wlr-layer-shell` at all; KWin offers `zwlr_layer_shell_v1`, but only to a native Wayland client, #2286).
+- ⚠️ On Wayland the native panel is the X11 one, and only through an Xwayland that already runs (#2029).
+  - It connects at the question and closes the connection after it. Never at the daemon's start, and never to a Wayland session's display with no Xwayland running: the connection itself starts one on GNOME, and holding it keeps it.
+  - `native=true` is said only once the X server answered that the window is on the screen, within 2 s; those 2 s are never spent on the signalling loop.
+  - A per-user daemon shows it there, with no guarantee of stacking above native windows (mutter offers no `wlr-layer-shell` at all; KWin offers `zwlr_layer_shell_v1`, but only to a native Wayland client, #2286).
   - A root daemon has no `DISPLAY` and falls through to the companion by design, not by omission.
+- ⚠️ The X11 panel uses the session's own X server over its local socket, and no other (`indicator::x11`, "Whose X server"): one that runs as the daemon's account, or one of root's where logind names an active X11 session of that account on exactly that display; for a root daemon anyone's session there counts (`docs/remote-control.md` §11.2).
+  - An answer that does not come in time is no panel, and the next surface is asked. Never read it as a yes.
 - ⚠️ An agent-side prompt timeout must not come back as a bare `granted:false`: "nobody was at the machine" reaching the controller as "a human refused you".
   - The hub waits 5 s longer than the window it announces: with equal timers its own fallback fired ~130 ms before the agent's reasoned verdict.
   - ⚠️ So an RC prompt's window runs from the request, its surfaces beside it (#4000): never make it wait for them again. On a Linux root daemon they take up to 11 s, and the hub's timer then answers a bare timeout first.
@@ -104,6 +141,12 @@ Moved from CLAUDE.md's Known Issues; the full field log is in `docs/fr/FR-27-con
   - Never turn that `false` into a deny or an accept.
   - Never restart the daemon to bring the panel back: a restart ends every live session on the Mac.
   - Drawing from the person's own session is FR-149 (#4054).
+- ⚠️ On a Mac the app that counts for a question is the app of the person at the screen, and nobody else's (#4054, `companion::start_tray`): `/dev/console`'s owner first, then `pgrep -u` for that uid.
+  - Never ask the process list without the uid: `pgrep -x` alone finds the app of a person who has switched away, and the question is then on no screen.
+  - "The app is up" is kept for the person the start looked at, not for the one at the screen when the question came.
+  - For a person with no LaunchAgent of the app, a one-row Mac's root daemon opens it, and no other daemon does: on two rows that app has no daemon to ask.
+  - launchd's 125 for the person at the screen is "not yet", never "no" (#5375): they are signing in, and launchd starts their app a moment later. Ask again while they are there, and look at the process list first, since `kickstart -k` ends an app that runs.
+  - Root opens the bundle only when it is root's own and nobody else can write it (`bundle_refusal`). The rule is `one_row::not_roots_alone`, which `one-row` starts a person's child by: never a second one beside it, and never an opening without it.
 - ⚠️ A native panel's refusal says why (#4164, `indicator::NotShown`):
   - `Busy` while it shows another question;
   - `NoPanel` where it cannot reach the screen, whatever it holds (`panel_takes`: no panel first, read with no lock held, then busy).
@@ -126,7 +169,7 @@ Moved from CLAUDE.md's Known Issues; the full field log is in `docs/fr/FR-27-con
 - `push` reaches the owner in-app AND by web push. Prod has had a push service since 2026-10-24.
 - Each browser opts in through the notification panel's *Turn on* (#2817); a page load never prompts.
 - The controller is told who is asked (`consent_asks` on `rc:session.created`, #2810), and words the wait and the outcome for that person.
-- The X11 panel was field-verified through Xwayland in FR-93 AC10 (0.4.141). Still unverified: the macOS native panel.
+- The X11 panel was field-verified through Xwayland in FR-93 AC10 (0.4.141), and the macOS panels in FR-149 on a one-row Mac (0.4.260, 2026-12-26): the session panel, and the root daemon's own (`panel=root`).
 - Detail: `docs/fr/FR-27-*.md`.
 
 ### Input: a Noop is not final (#2066, #3164)
@@ -141,6 +184,13 @@ An injector without permission is dropped and opened again, so a first event bef
   - Without an answer in time, the brief's kind stands.
   - Later, only a NEWER read of the seat changes the kind.
 - ⚠️ `has_permission()` must stay true for any backend that works: this retry drops whatever reports false.
+
+### A daemon at rest starts no X server (#2029)
+
+On GNOME Wayland the first client that connects to `DISPLAY` starts an Xwayland, and GNOME's own programs then hold it until the person signs out. One read that lets go at once is enough.
+
+- ⚠️ Before the daemon connects to X on its own account (no question, no session), it asks `xwayland::connect_starts_none`, or `is_xwayland` where an Xwayland is of no use (`docs/linux-capture.md` §1.4). `scrap::Display` is an X11 client on Linux too.
+- ⚠️ "Not Wayland" is not "X11": logind has no type for a session in the background, and taken for X11 it lets a read start an Xwayland at a user switch.
 
 ### The virtual desktop's X server exit (#3671, #3918)
 

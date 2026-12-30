@@ -14,8 +14,10 @@ carries no copyleft obligation on anything you build around it.**
 ### Can I self-host it for free?
 
 **Yes.** Unlimited devices, unlimited users, no licence key, no activation, no
-phone-home. The self-hosted edition is not a crippled build — it is the same code
-that runs the hosted service.
+licence check, no telemetry; devices check `roomler.ai` for updates
+([what they ask, and how to change it](docs/self-hosting.md#agent-updates)). The
+self-hosted edition is not a crippled build — it is the same code that runs the
+hosted service.
 
 We do not collect telemetry from self-hosted deployments. That is a deliberate
 design property, not a current-version limitation: the product asks you to run a
@@ -102,6 +104,8 @@ The authoritative statement for any given file is its own
 | Remote-control protocol | `crates/remote_control` | `MPL-2.0` |
 | LocalAPI protocol | `crates/localapi` | `MPL-2.0` |
 | TURNS-over-TCP adapter | `crates/tcp-turn-conn` | `MPL-2.0` |
+| Windows' boot-time file operations | `crates/boot-ops` | `MPL-2.0` |
+| Opens of a file that never wait (Windows) | `crates/no-wait` | `MPL-2.0` |
 | Documentation | `docs/` | `CC-BY-4.0` |
 | Vendored upstream forks | `crates/vendored/*` | upstream terms, unchanged |
 

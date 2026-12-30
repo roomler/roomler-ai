@@ -34,11 +34,10 @@
 use std::io;
 use std::sync::Arc;
 
+use roomler_node_core::no_wait::{self, Deadline};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
-use windows_sys::Win32::Foundation::{
-    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
-};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows_sys::Win32::System::Console::{
@@ -53,9 +52,9 @@ use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
-    InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
+    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use super::WinSize;
@@ -169,12 +168,19 @@ fn last_error(what: &str) -> String {
 /// consulted: it describes the DAEMON's environment (SYSTEM's), not the
 /// session's.
 fn default_shell() -> String {
-    let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let pwsh = format!(r"{sysroot}\System32\WindowsPowerShell\v1.0\powershell.exe");
-    if std::path::Path::new(&pwsh).exists() {
-        return pwsh;
-    }
-    format!(r"{sysroot}\System32\cmd.exe")
+    let powershell = no_wait::windows_tool("powershell.exe");
+    let shell = if powershell.exists() {
+        powershell
+    } else {
+        no_wait::windows_tool("cmd.exe")
+    };
+    shell.display().to_string()
+}
+
+/// The file of the shell that `cmdline` starts, kept open for that.
+fn keep_the_shell(cmdline: &str) -> Result<no_wait::Kept, String> {
+    no_wait::keep_program_of(cmdline, Deadline::for_a_start())
+        .map_err(|e| format!("the shell was not started: {e}"))
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -206,7 +212,7 @@ impl PtyProcess {
                      account on Windows requires that user's credentials, which this daemon \
                      does not have. Use account_mode `console_user` for the signed-in user, \
                      or `daemon` to accept running as SYSTEM.",
-                    other.label()
+                    other.in_words()
                 ));
             }
         };
@@ -238,15 +244,15 @@ impl PtyProcess {
         };
 
         let pi = if as_console_user {
-            spawn_attached_as_console_user(&pc, &cmdline, in_read.0, out_write.0)?
+            spawn_attached_as_console_user(&pc, &cmdline)?
         } else {
-            spawn_attached(&pc, &cmdline, in_read.0, out_write.0)?
+            spawn_attached(&pc, &cmdline)?
         };
-        // Close OUR copies of the console's ends, as soon as the shell holds
-        // its own. While either survives, the reader never sees EOF and a
-        // finished session hangs — the same trap as failing to close the pty
-        // slave on Unix. They are also the only ends here that are ever
-        // inheritable (`AttachedStartupInfo::new`), and only until this line.
+        // Close OUR copies of the console's ends: the console host has its own
+        // (`CreatePseudoConsole` duplicates them), and the shell has none.
+        // While either survives, the reader never sees EOF and a finished
+        // session hangs — the same trap as failing to close the pty slave on
+        // Unix.
         drop(in_read);
         drop(out_write);
         let process = Owned(pi.hProcess);
@@ -460,6 +466,12 @@ impl PtyProcess {
         code
     }
 
+    /// End the session. Its job holds every process of it, so `all`, which the
+    /// Unix half tells apart, changes nothing here.
+    pub async fn end(&mut self, _all: bool) {
+        self.kill_group();
+    }
+
     /// Kill the shell and everything it started.
     ///
     /// `TerminateJobObject` rather than closing the handle: it is idempotent,
@@ -511,10 +523,19 @@ impl PtyHandle {
 
 /// An anonymous pipe, `(read, write)`, neither end inheritable.
 ///
-/// The end the daemon keeps stays that way for the whole session, so no child
-/// gets it, whatever inheritance that child was started with. The end it
-/// hands the console becomes inheritable for the shell's handle list only
-/// ([`AttachedStartupInfo::new`]).
+/// Both stay that way, so no child gets one of these, whatever inheritance it
+/// was started with. The shell gets none either: it reaches the console by its
+/// attribute ([`AttachedStartupInfo::new`]). It used to be handed the
+/// console's two ends, and passed them on to what it started: a program it
+/// left running held the output pipe, and the session ended only when that
+/// program did (#4146).
+///
+/// ⚠️ One window is left, and it is the system's: `CreatePseudoConsole` makes
+/// an inheritable copy of each of the two ends it is given, for the console
+/// host it starts, and closes them before it returns (20 to 30 ms). A process
+/// another thread starts with unbounded inheritance in that time gets those
+/// copies, never the ends the daemon keeps, and the session's output then ends
+/// no sooner than that process does.
 fn pipe() -> Result<(Owned, Owned), String> {
     let mut r: HANDLE = std::ptr::null_mut();
     let mut w: HANDLE = std::ptr::null_mut();
@@ -535,8 +556,8 @@ fn pipe() -> Result<(Owned, Owned), String> {
 /// console user).
 ///
 /// Built once and shared by both, because everything that is easy to get
-/// catastrophically wrong here — the by-value HPCON, the bounded handle list,
-/// the std handles — is identical for the two, and a second copy would be a
+/// catastrophically wrong here — the by-value HPCON, no inheritance, the std
+/// handles — is identical for the two, and a second copy would be a
 /// second chance to get one of them wrong in only one of them.
 ///
 /// Owns the attribute-list buffer, so the `si` it hands out must not outlive
@@ -545,8 +566,6 @@ struct AttachedStartupInfo {
     si: STARTUPINFOEXW,
     // Kept alive because `si.lpAttributeList` points INTO it.
     _buf: Vec<u8>,
-    // Same: the handle list attribute points at this array.
-    _inherit: Box<[HANDLE; 2]>,
 }
 
 impl Drop for AttachedStartupInfo {
@@ -559,67 +578,34 @@ impl Drop for AttachedStartupInfo {
 }
 
 impl AttachedStartupInfo {
-    fn new(pc: &PseudoConsole, child_in: HANDLE, child_out: HANDLE) -> Result<Self, String> {
+    fn new(pc: &PseudoConsole) -> Result<Self, String> {
         let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
         si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
 
-        // TWO attributes: the pseudoconsole, and the handle list that bounds
-        // what inheritance actually hands over (see the `STARTF_USESTDHANDLES`
-        // note below for why inheritance has to be on at all).
+        // One attribute: the pseudoconsole.
         let mut bytes: usize = 0;
         // SAFETY: the first call is DOCUMENTED to fail with the size written out.
-        unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut bytes) };
+        unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut bytes) };
         if bytes == 0 {
             return Err(last_error("InitializeProcThreadAttributeList (sizing)"));
         }
         let mut attr_buf = vec![0u8; bytes];
         let attr_list = attr_buf.as_mut_ptr() as *mut _;
         // SAFETY: buffer is exactly the size the sizing call asked for.
-        if unsafe { InitializeProcThreadAttributeList(attr_list, 2, 0, &mut bytes) } == 0 {
+        if unsafe { InitializeProcThreadAttributeList(attr_list, 1, 0, &mut bytes) } == 0 {
             return Err(last_error("InitializeProcThreadAttributeList"));
         }
         // Owned from here on, so every early return below frees the list.
-        let mut this = Self {
-            si,
-            _buf: attr_buf,
-            _inherit: Box::new([child_in, child_out]),
-        };
+        let mut this = Self { si, _buf: attr_buf };
         this.si.lpAttributeList = attr_list;
 
-        // ⚠️ `bInheritHandles=TRUE` alone hands the child EVERY inheritable
-        // handle in this process — not just the two it needs. In a daemon that
-        // is other sessions' pipes; whoever inherits a write end keeps it open,
-        // so the owner's reader never EOFs and that session hangs forever.
-        // Measured 2026-08-20: unscoped inheritance turned an 8 s test suite
-        // into 41 min with three hangs. The handle list is what makes
-        // inheritance mean "exactly these two".
-        //
-        // The list takes inheritable handles only, and `pipe` creates none. So
-        // the console's two ends become inheritable here, and nowhere else:
-        // `PtyProcess::spawn` closes them right after the shell is created.
-        // The two ends the daemon keeps are never inheritable.
-        for h in [child_in, child_out] {
-            // SAFETY: a live handle the caller owns; only its inherit flag changes.
-            if unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
-                return Err(last_error("SetHandleInformation"));
-            }
-        }
-        // SAFETY: `_inherit` is owned by `this` and outlives the CreateProcess
-        // call the caller makes with this `si`.
-        let ok = unsafe {
-            UpdateProcThreadAttribute(
-                attr_list,
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                this._inherit.as_mut_ptr() as *const core::ffi::c_void,
-                std::mem::size_of::<HANDLE>() * 2,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err(last_error("UpdateProcThreadAttribute(HANDLE_LIST)"));
-        }
+        // ⚠️ The two spawns below pass `bInheritHandles = 0`. Do not turn it
+        // on: alone it hands the child EVERY inheritable handle in this
+        // process, in a daemon other sessions' pipes (measured 2026-08-20: an
+        // 8 s test suite took 41 min, with three hangs), and with a handle list
+        // it still hands over what is on the list, which the shell then hands
+        // to what it starts (#4146). Nothing here needs it: the std handles
+        // are three NULLs (below), and the console is an attribute's.
         // SAFETY: `pc` outlives the CreateProcess call, which is the only
         // requirement on the value an attribute points at.
         let ok = unsafe {
@@ -678,17 +664,13 @@ impl AttachedStartupInfo {
 /// `CreateProcessW` with the pseudoconsole attached — the DAEMON identity:
 /// the worker's, which is the signed-in user on an attended install and SYSTEM
 /// in SystemContext mode (FR-94 §2).
-fn spawn_attached(
-    pc: &PseudoConsole,
-    cmdline: &str,
-    child_in: HANDLE,
-    child_out: HANDLE,
-) -> Result<PROCESS_INFORMATION, String> {
-    let mut startup = AttachedStartupInfo::new(pc, child_in, child_out)?;
+fn spawn_attached(pc: &PseudoConsole, cmdline: &str) -> Result<PROCESS_INFORMATION, String> {
+    let mut startup = AttachedStartupInfo::new(pc)?;
     let si = &mut startup.si;
 
     let mut cmd = wide(cmdline);
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let _kept = keep_the_shell(cmdline)?;
     // SAFETY: `cmd` is a NUL-terminated mutable UTF-16 buffer, as
     // CreateProcessW requires (it may write to it).
     let ok = unsafe {
@@ -697,12 +679,8 @@ fn spawn_attached(
             cmd.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
-            // Inheritance is ON because `STARTF_USESTDHANDLES` above requires
-            // it — a std handle the child cannot inherit is a std handle it
-            // cannot use. EOF is unaffected: the ends handed over here are the
-            // CONSOLE's (`CreatePseudoConsole` owns them), and what ends the
-            // output stream is `ClosePseudoConsole`, not the child's copies.
-            1,
+            // Nothing is inherited — see `AttachedStartupInfo`.
+            0,
             // Suspended until it is in its job (`PtyProcess::spawn`).
             EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
             std::ptr::null(),
@@ -736,8 +714,6 @@ fn spawn_attached(
 fn spawn_attached_as_console_user(
     pc: &PseudoConsole,
     cmdline: &str,
-    child_in: HANDLE,
-    child_out: HANDLE,
 ) -> Result<PROCESS_INFORMATION, String> {
     use crate::win_service::supervisor;
 
@@ -772,7 +748,7 @@ fn spawn_attached_as_console_user(
     let env = supervisor::EnvBlock::for_token(token.raw())
         .map_err(|e| format!("CreateEnvironmentBlock for the console user failed: {e}"))?;
 
-    let mut startup = AttachedStartupInfo::new(pc, child_in, child_out)?;
+    let mut startup = AttachedStartupInfo::new(pc)?;
     // Interactive desktop, matching every other console-user spawn: the shell's
     // profile may touch things that need one.
     let mut desktop = wide(r"winsta0\default");
@@ -793,6 +769,7 @@ fn spawn_attached_as_console_user(
     };
     let mut cmd = wide(cmdline);
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let _kept = keep_the_shell(cmdline)?;
     // SAFETY: `token` is a live primary token for the console session; `cmd`
     // is a NUL-terminated mutable UTF-16 buffer; the env block, the attribute
     // list and the directory all outlive the call.
@@ -803,8 +780,8 @@ fn spawn_attached_as_console_user(
             cmd.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
-            // Bounded by the handle list — see `AttachedStartupInfo`.
-            1,
+            // Nothing is inherited — see `AttachedStartupInfo`.
+            0,
             // No `CREATE_NO_WINDOW`: the pseudoconsole IS this child's console,
             // and suppressing console creation fights the attribute that just
             // gave it one. Suspended until it is in its job (`PtyProcess::spawn`).
@@ -864,14 +841,28 @@ mod tests {
     /// that user's credentials. The refusal must SAY that — and must never be
     /// a quiet downgrade to the daemon's own (SYSTEM) identity, which is the
     /// exact failure P5c and P5d exist to prevent.
+    ///
+    /// #3929 — the person at the client reads it, so it names the account in
+    /// words, never by the logs' label, and escaped.
     #[test]
     fn a_named_account_is_refused_rather_than_silently_downgraded() {
-        let who = crate::exec::RunAs::Named("someone".into());
+        let who = crate::exec::RunAs::Named("some\u{1b}[2Jone".into());
         let err = PtyProcess::spawn(None, "xterm", WinSize { cols: 80, rows: 24 }, &who)
             .expect_err("a named local account cannot be assumed on Windows");
         assert!(
             err.contains("credentials"),
             "the refusal must be explicit about WHY, got {err:?}"
+        );
+        assert!(
+            err.starts_with(
+                r#"cannot open an interactive session as the local account "some\u{1b}[2Jone": "#
+            ),
+            "{err:?}"
+        );
+        assert!(!err.contains("named:"), "{err:?}");
+        assert!(
+            !err.contains(char::is_control),
+            "a control character as it came: {err:?}"
         );
     }
 
@@ -1025,6 +1016,35 @@ mod tests {
         said(PTY_UP);
         std::mem::forget(pty);
         exit_when_told(&dir);
+    }
+
+    /// A shell that another program has open is said to be, and not waited for.
+    #[test]
+    fn a_shell_in_use_is_not_waited_for() {
+        use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shell = dir.path().join("shell.exe");
+        std::fs::copy(no_wait::windows_tool("where.exe"), &shell).expect("copy a program");
+        let _holder = Holder::of(&shell, Kind::Batch);
+        let said = within(std::time::Duration::from_secs(5), move || {
+            let (in_read, _in_write) = pipe().expect("a pipe");
+            let (_out_read, out_write) = pipe().expect("a pipe");
+            let (mut hpc, size): (HPCON, _) = (0, COORD { X: 80, Y: 24 });
+            // SAFETY: both handles are live and owned; `hpc` is a valid out-param.
+            let hr = unsafe { CreatePseudoConsole(size, in_read.0, out_write.0, 0, &mut hpc) };
+            assert_eq!(hr, 0);
+            let pc = PseudoConsole(std::sync::atomic::AtomicIsize::new(hpc));
+            spawn_attached(&pc, &format!("\"{}\"", shell.display())).map(|started| {
+                let _thread = Owned(started.hThread);
+                let process = Owned(started.hProcess);
+                // SAFETY: a process handle this test owns.
+                unsafe { TerminateProcess(process.0, 1) };
+            })
+        });
+        let why = said
+            .expect("waited for the other program")
+            .expect_err("it is in use");
+        assert!(why.contains("another program has it open"), "{why}");
     }
 
     /// #3303 — the daemon goes, running no code of its own, and the shell and

@@ -44,7 +44,7 @@ org only if it is a `roles` row of that org at the moment a decision is made.** 
 id the row lists for a role the org has deleted since, or for a role of another
 org, adds no permission bit and satisfies no rule that names it. One read applies
 the rule for every consumer, `TenantDao::org_roles_among`
-(`crates/services/src/dao/tenant.rs:729`): the permission mask and every
+(`crates/services/src/dao/tenant.rs:849`): the permission mask and every
 role-scoped rule read through it, so the two never disagree on who holds what.
 
 ```mermaid
@@ -69,11 +69,11 @@ next decision, and a role taken back or deleted stops counting there.
 |---|---|---|---|
 | `get_member_permissions` (`tenant.rs:797`) | the permission mask behind `require_permission` and every gate that asks for a bit | every request | the request fails; no mask is guessed. No membership row is `not_a_member` |
 | `forward_role_ids` (`crates/modules/network/src/tunnel.rs:1466`) | a tunnel policy's `RoleId` subjects ([tunnels.md](tunnels.md#who-a-forward-is-matched-as-3635)) | every forward, when a live policy names a role | no roles, WARN |
-| `CompileRoles` (`crates/modules/network/src/overlay.rs:2775`) | the overlay ACL's `RoleId` sources: netmap shaping, the DERP allow table, org-relay grants; and whether the node's owner counts for `UserId` sources (FR-163) | every compile: the org's role ids in one query, kept for the nodes it resolves, intersected with each node owner's row; no row, no owner and no roles | shaping: no owner and no roles, WARN; a relay grant: refused; the relay reconcile: no decision for that member |
+| `CompileRoles` (`crates/modules/network/src/overlay.rs:2910`) | the overlay ACL's `RoleId` sources: netmap shaping, the DERP allow table, org-relay grants; and whether the node's owner counts for `UserId` sources (FR-163) | every compile: the org's role ids in one query, kept for the nodes it resolves, intersected with each node owner's row; no row, no owner and no roles | shaping: no owner and no roles, WARN; a relay grant: refused; the relay reconcile: no decision for that member |
 | `resolve_session_authz` (`crates/modules/remote/src/controller.rs:1055`) | a device's remote-control allow-list (`access_policy.allowed_role_ids`) | every session request | the request is refused as one whose access could not be checked (`internal`, FR-163), never as a person off the allow-list |
 | `access_decision` (`controller.rs:1276`), which `resume_gate` and the access re-check run (FR-163) | the same allow-list when a session resumes, at each pod's re-check and at a change of rights | every resume, re-check and change | a resume is refused, and the viewer's redial runs the whole gate; a re-check or a change decides nothing |
 | `authorize` gate 3 (`crates/modules/network/src/routes/agent_ssh.rs:259`) | `ssh_policy.allowed_role_ids` | every SSH request, when the list names a role | no roles, WARN |
-| `authorize` gate 3 (`crates/modules/fleet/src/agent_exec.rs:319`) | `exec_policy.allowed_role_ids` | every exec request, when the list names a role | no roles, WARN |
+| `authorize` gate 3 (`crates/modules/fleet/src/agent_exec.rs:352`) | `exec_policy.allowed_role_ids` | every exec request, when the list names a role | no roles, WARN |
 | `get_member_permissions_on_the_primary` and `member_live_role_ids_on_the_primary` (`tenant.rs:808`, `:879`), the same reads on the primary, which fleet's exec pass and network's SSH pass run (FR-163) | the mask and the exec or SSH allow-list a call in flight or a granted session is decided again by | every pass, the roles when the list names a role | the pass decides nothing for that person: the call or grant stands until the next pass, and a WARN names it |
 | `member_live_role_ids_on_the_primary` (`tenant.rs:879`), which network's flows pass runs (FR-163) | a tunnel policy's `RoleId` subjects when a forward's live flow is decided again ([tunnels.md](tunnels.md#a-live-flow-ends-when-the-forward-gate-does-not-admit-it-fr-163)) | every pass, when a live policy of the org names a role | no roles: a flow the gate admits without them goes on, and one it would refuse is left as it is until the next pass, with a WARN |
 
@@ -136,11 +136,11 @@ of a grant, never the lookup.
 
 | write | gate | a role that is not the org's |
 |---|---|---|
-| assign a role, `POST …/role/{rid}/assign/{uid}` | `MANAGE_ROLES` | 404: `check_grant_roles` (`crates/api/src/routes/role.rs:82`) resolves each id in the org, then `check_grant` (`:50`) checks the bits; `TenantDao::assign_role` (`tenant.rs:688`) refuses it as well |
-| add a member with roles, `POST …/member` | `INVITE_MEMBERS` | 404, the same two checks (`TenantDao::add_member`, `tenant.rs:566`) |
-| create an invite, `POST …/invite`, `…/invite/batch` | `INVITE_MEMBERS` | 404, `check_grant_roles` |
-| redeem an invite, `POST /api/invite/{code}/accept` or registering with its code | the invitee | the invite's roles the org still has (`redeemed_role_ids`, `crates/api/src/routes/invite.rs:166`). If none is left, 409 `conflict` and nothing is spent: the inviter sends a new invite. An invite that names no role gives `member` |
-| a device's remote-control, exec or SSH allow-list: `PUT …/agent/{aid}`, `…/exec-policy`, `…/ssh-policy` | `MANAGE_AGENTS` | 400 `bad_request` `Unknown role id: <hex>` (`guards::require_org_roles`, `crates/core/src/guards.rs:71`; called at `crates/modules/fleet/src/agent.rs:2110`, `crates/modules/fleet/src/agent_exec.rs:1034`, `crates/modules/network/src/routes/agent_ssh.rs:1012`) |
+| assign a role, `POST …/role/{rid}/assign/{uid}` | `MANAGE_ROLES` | 404: `check_grant_roles` (`crates/api/src/routes/role.rs:83`) resolves each id in the org, then `check_grant` (`:51`) checks the bits; `TenantDao::assign_role` (`tenant.rs:808`) refuses it as well |
+| add a member with roles, `POST …/member` | `INVITE_MEMBERS` | 404, the same two checks (`TenantDao::add_member`, `tenant.rs:686`) |
+| create an invite, `POST …/invite`, `…/invite/batch` | `INVITE_MEMBERS` | 404, `check_grant_roles`. An invite that names no role answers for the bits the org added to its default role (`check_grant_invite`), then and again when it is redeemed |
+| redeem an invite, `POST /api/invite/{code}/accept` or registering with its code | the invitee | the invite's roles the org still has (`redeemed_role_ids`, `crates/api/src/routes/invite.rs:233`). If none is left, 409 `conflict` and nothing is spent: the inviter sends a new invite. The invitee can ask for it with `POST /api/invite/{code}/ask`, which gives nothing and tells the inviter, or every holder of `INVITE_MEMBERS` once the inviter may no longer invite (#5442). An invite that names no role gives the org's default role, `member`, found by what it was seeded as (`TenantDao::default_role`) and never by its name |
+| a device's remote-control, exec or SSH allow-list: `PUT …/agent/{aid}`, `…/exec-policy`, `…/ssh-policy` | `MANAGE_AGENTS` | 400 `bad_request` `Unknown role id: <hex>` (`guards::require_org_roles`, `crates/core/src/guards.rs:71`; called at `crates/modules/fleet/src/agent.rs:2138`, `crates/modules/fleet/src/agent_exec.rs:1129`, `crates/modules/network/src/routes/agent_ssh.rs:1012`) |
 | a tunnel policy's `RoleId` subject, `POST`/`PUT …/tunnel-policy` | `MANAGE_AGENTS` | 400, the same guard (`crates/modules/network/src/routes/tunnel.rs:1161`, `:1245`) |
 | an overlay ACL rule's `RoleId` source, `POST`/`PUT …/overlay-acl` | `MANAGE_AGENTS` | 400, the same guard (`crates/modules/network/src/routes/overlay_policy.rs:203`, `:262`) |
 
@@ -162,7 +162,7 @@ everybody.
 
 `DELETE …/role/{rid}` (`MANAGE_ROLES`) looks the role up in the org, so another
 org's role is a 404 like no role at all, and a managed or default role is refused
-with 403. `RoleDao::delete` (`crates/services/src/dao/role.rs:114`) deletes the row,
+with 403. `RoleDao::delete` (`crates/services/src/dao/role.rs:143`) deletes the row,
 then pulls the id from the org's membership rows. The row goes first on purpose:
 once it is gone the id counts nowhere, so a pull that fails (logged at WARN) or an
 assign that races it leaves an id that grants nothing and matches no rule. Policies
@@ -175,8 +175,8 @@ org-relay grants, so a change of who holds which role reaches the nodes when the
 are recompiled. Every write that changes it (assign, unassign, delete, adding a
 member, an invite's redemption, registration with an invite) calls
 `HookRegistry::org_roles_changed` (`crates/core/src/hooks.rs:427`) after its write,
-as do an edit of a role's permissions (`crates/api/src/routes/role.rs:229`) and of a
-device's allow-list or owner (`crates/modules/fleet/src/agent.rs:2129`, `:2179`), which change
+as do an edit of a role's permissions (`crates/api/src/routes/role.rs:261`) and of a
+device's allow-list or owner (`crates/modules/fleet/src/agent.rs:2157`, `:2207`), which change
 what a role or a device admits (FR-163). A removal from the org re-fans it too
 (`crates/modules/network/src/membership.rs:107`).
 The network module's hook (`crates/modules/network/src/membership.rs:87`) re-fans the
@@ -197,15 +197,20 @@ the next change starts a new one.
 ## 2 · The managed roles
 
 Five roles are seeded into every new tenant and are **system-managed**: the
-product refuses to delete them, because their definitions belong to the code
-rather than to the org.
+product refuses to delete or rename them, because their definitions belong to
+the code rather than to the org. `RoleDao::update` answers a new name with 403,
+the owner's included; the other fields stay editable, and a body that repeats the
+stored name passes. A role an org makes takes none of the five names (409).
+
+⚠️ **A name is a label, never an identity.** Resolve a role by its
+id, or the default one by `TenantDao::default_role`.
 
 | role | mask | carries | notes |
 |---|---|---|---|
 | `owner` | `permissions::ALL` | everything, incl. `ADMINISTRATOR` | the tenant creator |
 | `admin` | `DEFAULT_ADMIN` | channels, roles, members, fleet management, all three audit views | ⚠️ **not** `MANAGE_TENANT` |
 | `moderator` | member + moderation + `REMOTE_CONTROL` | | |
-| `member` | `DEFAULT_MEMBER` | read/write in channels, join calls | `is_default` — the invite path resolves it **by name** |
+| `member` | `DEFAULT_MEMBER` | read/write in channels, join calls | `is_default`: what an invite that names no role gives |
 | `guest` | `VIEW_CHANNELS \| READ_HISTORY` | | |
 
 ⚠️ **`EXEC_DEVICE` and `SSH_DEVICE` are in no row below the `ADMINISTRATOR`
@@ -250,12 +255,12 @@ still hold them:
 - any role an owner granted `HIVE_RUN` holds bit 32.
 
 §3's reconcile only adds (`stored | definition`,
-`crates/services/src/dao/tenant.rs:505`), so nothing takes them out. A new
+`crates/services/src/dao/tenant.rs:547`), so nothing takes them out. A new
 permission on one of these bits would reach every role that ever held the old
 one at the next boot, with no migration to review. Deleting a name opens the
 same door: `all_contains_every_named_permission` and
 `every_named_permission_is_a_distinct_single_bit`
-(`crates/db/src/models/role.rs:554`, `:569`) read the name table, so a new
+(`crates/db/src/models/role.rs:587`, `:602`) read the name table, so a new
 permission on an unnamed bit 33 would pass both.
 
 So the bits keep their consts (`crates/db/src/models/role.rs:116-122`), their
@@ -299,16 +304,16 @@ sequenceDiagram
         Lock-->>Pod: another pod owns this window
         Note over Pod: skip — reconcile runs once per window
     else lease won
-        Pod->>Roles: aggregate $group by (name, permissions)
+        Pod->>Roles: aggregate $group by (name, permissions, seeded flags)
         Roles-->>Pod: one row per drift stratum (12 across 72 orgs)
         loop each group
-            Pod->>Tbl: definition for `name`?
-            alt not in the table
+            Pod->>Tbl: definition for `name`, seeded flags equal?
+            alt no
                 Note over Pod: report it, touch nothing
             else
                 Pod->>Pod: reconciled = stored | definition
                 opt reconciled != stored
-                    Pod->>Roles: update_many({name, permissions: stored}) $set permissions
+                    Pod->>Roles: update_many({name, permissions: stored, flags}) $set permissions
                 end
             end
         end
@@ -338,6 +343,15 @@ out of its group's filter instead of being clobbered.
 
 ⚠️ A managed row whose name is not in the table is **reported and left alone**.
 Visible drift beats drift corrected by guesswork.
+
+⚠️ **So is a row whose name is in the table but whose seeded flags are another
+definition's** (`ManagedRole::seeded_flags_match`: `is_default`,
+`is_mentionable`, `is_hoisted`). No route writes these flags, so they say what a row was
+seeded as, whatever it is called. The flags are in the update's filter too, and a WARN names the group. No other
+row shares `owner`'s flags or the default's, and a unit test holds that.
+`admin` and `moderator` share theirs, so those two are told apart by the order they
+were seeded in, by `_id` (`TenantDao::rows_out_of_seed_order`). A row that cannot be
+shown to be what it is called gets nothing: a doubt is no grant.
 
 ⚠️ It is logged at INFO with the arithmetic, never silently — this grants
 permissions across every tenant on the deployment. Every later boot prints
@@ -521,11 +535,20 @@ The catalogue splits powers that look adjacent, and each split was paid for:
 | `ADMINISTRATOR` under break-glass | recording | break-glass skips the host's consent, so a recording made under it would be covert — the hub strips `RECORD` whatever the mask says |
 | `ADMINISTRATOR` under break-glass | privacy mode | the same session never covers the device's screen: a curtain would hide it from the one person who could object — the hub strips the session's `PRIVACY` bit (FR-99) |
 | any bit below `ADMINISTRATOR` | `MANAGE_TENANT` | configuring the org is the owner's job — nothing in `DEFAULT_ADMIN` reaches it, only the bypass does |
+| `MANAGE_AGENTS` | a bit of its own for `roomler update push` (FR-168) | the CLI's push is the web route's push on another road, so it asks the same right, of the origin device's owner, read at each use. A new bit would be one a managed role could carry, and the reconcile in §3 would hand it to every org at the next boot. What narrows the CLI road is the origin's flag (`cli_origin.update_push`, off by default, set by a `MANAGE_AGENTS` holder) and the server's switch, never a bit ([fleet-rpc.md](fleet-rpc.md#the-update-leg-roomler-update-push-fr-168)) |
+| any bit below `ADMINISTRATOR`, `MANAGE_AGENTS` with every grant bit included | adding an `rc_media_canary` entry (FR-167 D23) | an added name runs a media path's new code in a SYSTEM or root process before its field proof; the add has no bit of its own, so only the bypass reaches it ([remote-config.md](remote-config.md#the-canary-list-pushable-inside-its-own-line-fr-167-d23)) |
 
 And the escalation rule that ties them together: **you cannot grant a permission
 you do not hold** (#600/#605). Enabling exec on a device needs `MANAGE_AGENTS`
 *and* `EXEC_DEVICE`; any `ssh_*` key needs `SSH_DEVICE`. Clearing an approval
-needs only `MANAGE_AGENTS` — revocation is not a grant.
+needs only `MANAGE_AGENTS` — revocation is not a grant. The canary list follows
+the same split (FR-167 D23): an add, counted against the stored list by whole
+names, needs `ADMINISTRATOR` (`cannot_add_media_canary`), and a shorter list,
+`none` or a clear needs only `MANAGE_AGENTS`, because taking new code away is a
+kill, not a grant. ⚠️ Never move the add to `MANAGE_AGENTS` for symmetry with
+`rc_media_legacy`, and never give it a bit of its own: a bit is one a managed
+role could carry, and the reconcile in §3 would hand it to every org at the next
+boot.
 
 ## 7 · Reference
 
@@ -542,4 +565,5 @@ needs only `MANAGE_AGENTS` — revocation is not a grant.
 | error → wire | `crates/core/src/error.rs` |
 | client contract | `ui/src/api/client.ts` |
 | UI mirror + predicates | `ui/src/utils/permissions.ts` |
-| tests | `crates/tests/src/member_role_ids_tests.rs`, `crates/tests/src/role_reconcile_tests.rs`, `crates/tests/src/device_diagnostics_tests.rs`, `crates/tests/src/tunnel_policy_permission_tests.rs`, `crates/tests/src/magic_dns_permission_tests.rs`, `ui/src/__tests__/api/client.spec.ts`, `ui/src/__tests__/stores/agents.spec.ts`, `ui/src/__tests__/stores/tunnelPolicies.spec.ts`, `ui/src/__tests__/stores/overlayRoutes.spec.ts` |
+| a managed role's name, the default role | `RoleDao::update`, `TenantDao::default_role`, `check_grant_invite` (`crates/api/src/routes/role.rs`) |
+| tests | `crates/tests/src/managed_role_identity_tests.rs`, `crates/tests/src/member_role_ids_tests.rs`, `crates/tests/src/role_reconcile_tests.rs`, `crates/tests/src/device_diagnostics_tests.rs`, `crates/tests/src/tunnel_policy_permission_tests.rs`, `crates/tests/src/magic_dns_permission_tests.rs`, `crates/tests/src/media_canary_push_tests.rs`, `ui/src/__tests__/api/client.spec.ts`, `ui/src/__tests__/stores/agents.spec.ts`, `ui/src/__tests__/stores/tunnelPolicies.spec.ts`, `ui/src/__tests__/stores/overlayRoutes.spec.ts` |

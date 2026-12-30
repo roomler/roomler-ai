@@ -169,6 +169,16 @@ Flow bytes ride one of the negotiated transports:
 | `quic-v1` (preferred) | quinn; one bidirectional stream per flow | Ephemeral self-signed certs, **SHA-256 fingerprint pinned over signalling** (no CA); low overhead, stream-multiplexed |
 | `webrtc-dc-v1` (fallback) | SCTP DataChannel pool with 4-byte flow-mux framing | `bufferedAmountLow` backpressure; the native⇄native SCTP window is raised to 8 MiB (vendored fork) so throughput stays link-bound at high BDP |
 
+**A packet of `webrtc-dc-v1` fits a 1,280 B path (#5063).** Its largest SCTP packet is 1,188 B
+(`SCTP_PACKET`, `crates/tunnel-core/src/transport/webrtc_dc.rs:63`): 1,225 B in its DTLS record,
+and 1,277 B on an IPv6 path through TURN. It was webrtc-sctp's own 1,228 B, 1,317 B on that
+path, and up to 20 B more when two messages shared a packet. Where a path carries no more than
+1,280 B and says nothing (a nested VPN, a mobile IPv6 leg), the session opened and small flows
+passed, while each full packet was lost and sent again at the same size for good: a forward that
+connects and then hangs. Each end sizes what it sends, so a transfer from an older peer still
+hangs there until that peer updates. The cells are `transport/webrtc_dc/packet_tests.rs`; the
+sizes and the vendored lever are [remote-control.md §11.25](remote-control.md).
+
 QUIC climbs a relay ladder — each side picks its tier independently, so one
 NAT-ed side doesn't drag both onto a relay:
 
@@ -190,6 +200,27 @@ Two force-multipliers:
 
 Feature negotiation is version-gated (`agent_supports_quic` / `…_overlay`), so
 mixed-version fleets degrade to the transports both ends speak.
+
+### An end's ICE candidates go behind its offer or its answer (#5224)
+
+A peer can take a candidate only once it knows the other side: the exit has a peer for a session from the
+offer on, and the client refuses a candidate until the answer is set (`ErrNoRemoteDescription`). Each end
+finds its own candidates while its offer or answer is still on the way out, so each holds them until that has
+gone, on the one ordered queue both take:
+
+| End | Holds its candidates until | Where |
+|---|---|---|
+| the client | `rc:tunnel.sdp.offer` is queued | `establish_webrtc` (`crates/tunnel-core/src/driver.rs`) |
+| the exit | `rc:tunnel.sdp.answer` is queued | `AgentTunnelPeer::accept_offer` (`agents/roomlerd/src/tunnel/peer.rs`) |
+
+- **The order in which they were found stays**, and one found later goes straight out.
+- **The hold ends with the attempt.** With no offer or answer the candidates are dropped with the peer that
+  found them, so none comes out under a later session.
+- **Before**, a candidate could go ahead. The exit dropped it at debug (`tunnel ICE for unknown session`), the
+  client with the warning `add_remote_ice_candidate failed`. Losing one side's usually healed, because the
+  other side's checks show the pair. Losing both left nothing to try: the channels did not open for 30 s, and
+  the session ended. A client that still logs that warning has an exit older than this, or a session that is
+  closing.
 
 ### A `webrtc-dc-v1` flow is held on every channel before its request leaves (#4822)
 
@@ -278,6 +309,28 @@ without a timer. All but the two companions fail on the code before the fix:
 | `a_targets_first_bytes_reach_the_app_on_whatever_channel_the_accept_names` | an exit that names another channel than `flow_id % pool_size`: the first bytes still reach the app |
 | `a_flow_whose_bytes_reach_a_channel_its_accept_does_not_name_fails` | bytes on a channel the accept does not name fail the flow: nothing delivered, the connection ends, no channel holds it |
 | `a_request_that_ends_without_its_accept_leaves_no_registration_and_no_bytes` | a refusal, a lost reply and a timeout each leave no channel holding the flow, and the held bytes reach nobody |
+
+### ⚠️ An end lets the other send only once its own pool is open (#5450)
+
+The eight channels of a `webrtc-dc-v1` pool are negotiated in advance: each end opens its own
+once its SCTP association is up, and no message says that the other end has done so. The two
+ends finish a moment apart. A frame that arrives for a channel this end has not opened yet
+**takes the channel with it**: the vendored `webrtc-sctp` makes the stream for the frame, this
+end's own open then fails (`there already exists a stream with identifier`), and the channel stays
+`connecting` for the life of the session. The frame is lost, SCTP has acknowledged it, and
+neither end ends the session for it: the flow reads up and carries nothing. The one trace is a
+`failed to open data channel` warning at the end that lost the channel.
+
+So the exit accepts a forward only when its whole pool is open (`wait_pool_ready`, called by both
+handlers in [`acceptor.rs`](../agents/roomlerd/src/tunnel/acceptor.rs)), and the client asks for
+one only when its own is (`establish_webrtc` in
+[`driver.rs`](../crates/tunnel-core/src/driver.rs)). The keepalive is the one frame that leaves
+without a request, and its first goes 20 s after the pool opened. Taking the exit's wait out would
+look harmless, because the pool is open by then nearly every time.
+
+This was met in a test, whose stand-in for the exit accepted at once, and not in the field.
+`tunnel::peer::tests::a_dc_tcp_flow_ended_after_its_dial_is_refused_and_its_connection_closed` and
+its UDP twin hold the exit's wait: they fail when a flow is answered while the pool is shut.
 
 ### ⚠️ A WebRTC peer MUST be `close()`d — dropping it frees NOTHING
 
@@ -403,6 +456,180 @@ stayed flat.
   `roomlerd` inside a container; `pgrep -x roomlerd | head -1` returns whichever comes
   first, and a bare `grep -c roomlerd` sums both. Ask systemd for `MainPID`.
 
+#### The read loops read on past what Windows reports of an earlier datagram (#4964)
+
+The read loop above ended on one more thing than `close()`: upstream's ended on the first
+receive error of any kind, and so did turn's two other loops, the server's and an
+allocation's. On Windows an unconnected UDP socket reports an ICMP port-unreachable that an
+**earlier** datagram drew as WSAECONNRESET (10054) on its **next** receive, an ICMP
+time-exceeded as WSAENETRESET (10052), and a datagram too long for the buffer as WSAEMSGSIZE
+(10040). None is about the socket, which goes on working, yet one such packet left it bound
+with nothing reading it. Linux and macOS never report the ICMP on an unconnected socket. Since
+#4964 turn is a fork, `crates/vendored/turn`: upstream 0.9.0 plus one patch,
+`crates/vendored/turn.patch`, drift-checked in CI. Its rule is one module,
+`crates/vendored/turn/src/read_past.rs`, which each loop calls:
+
+| Loop | Its socket in the daemon | Upstream, on a receive error | Since #4964 |
+|---|---|---|---|
+| the client's, `listen` (`crates/vendored/turn/src/client/mod.rs:245`) | a relay candidate's own UDP socket (`crates/vendored/webrtc-ice/src/agent/agent_gather.rs:972`); the underlay of tunnel-core's `TurnRelayConn` (`crates/tunnel-core/src/transport/relay.rs:476`); over TURNS/TCP, the adapter (`crates/vendored/webrtc-ice/src/agent/agent_gather.rs:1006`, `crates/tunnel-core/src/transport/relay.rs:969`) | ended, with the allocation still refreshed, so its relay went silent | on a UDP socket, reads on past the set; over TURNS/TCP, ends as upstream's did |
+| the server's, `read_loop` (`crates/vendored/turn/src/server/mod.rs:144`) | the loopback TURN host's socket (`crates/tunnel-core/src/transport/turn_host.rs:98`), which every agent hosts (`agents/roomlerd/src/rc_local_turn.rs`) | ended, closed every allocation (`crates/vendored/turn/src/server/mod.rs:230`) and answered no one again | reads on past the set |
+| an allocation's, `packet_handler` (`crates/vendored/turn/src/allocation/mod.rs:344`) | the relay socket of each allocation on that host | ended and removed the allocation (`crates/vendored/turn/src/allocation/mod.rs:377`) | reads on past the set |
+
+The client's loop also ended on the first datagram it could not handle, on every platform: a
+STUN request, a malformed message, ChannelData on a channel it never bound, each a
+`handle_inbound` error. It now drops that datagram and reads on, on any conn
+(`crates/vendored/turn/src/client/mod.rs:306`).
+
+```mermaid
+sequenceDiagram
+    participant L as a turn read loop
+    participant S as its UDP socket, on Windows
+    participant X as a closed port, or the first router
+    participant P as a peer
+
+    S->>X: a datagram: the client's, the server's answer, or one relayed
+    X-->>S: ICMP port-unreachable, or time-exceeded
+    L->>S: recv_from
+    S-->>L: Err 10054 or 10052, the ICMP message, consumed
+    alt upstream
+        Note over L: the loop ends, and the socket stays bound, read by no one
+        P->>S: the next datagram, never read
+    else since #35;4964
+        Note over L: read past, at WARN the first time
+        L->>S: recv_from
+        P->>S: the next datagram
+        S-->>L: read and handled
+    end
+```
+
+**The set** (`recv_error_is_transient`, `read_past.rs:203`) is the overlay's
+(`crates/tunnel-core/src/overlay/udp_recv.rs`, #2222, with 10052 since #4965) and the ICE
+candidates' readers' (`crates/vendored/webrtc-ice/src/agent/agent_internal.rs`, #4946). The
+fork cannot depend on either, so it keeps its own copy. Each of the three copies' comments
+names the other two by path: change the three together.
+
+| Error | What it reports | std reads it as |
+|---|---|---|
+| WSAECONNRESET (10054) | an ICMP port-unreachable an earlier datagram drew | `ConnectionReset` |
+| WSAENETRESET (10052) | an ICMP time-exceeded (TTL expired) | `Uncategorized`, hence the raw code |
+| WSAEMSGSIZE (10040) | a datagram too long for the buffer, whose rest is dropped | `Uncategorized`, hence the raw code |
+| `ConnectionRefused` | an ICMP port-unreachable, which Linux and macOS report on a connected socket only | `ConnectionRefused` |
+| `Interrupted`, `WouldBlock` | no state of the socket | themselves |
+
+**Only an OS UDP socket reads on** (`is_os_udp_socket`, `read_past.rs:182`): tokio's
+`UdpSocket`, which `util`'s `Net` binds and tunnel-core hands its client, as the conn's
+`as_any()` tells. On any other conn a receive error ends the loop, as upstream's did. The
+TURNS/TCP adapter is one: each of its receive errors reports the connection
+(`crates/tcp-turn-conn/src/lib.rs:198-247`, every one a non-io `util::Error`, `Other` or
+`ErrBufferShort`), and every later receive would report the same at once, so reading on would
+spin. The vnet conns of upstream's own tests are the other. The test is the conn's concrete
+type, so a wrapper around the socket turns the read-past off for that path: each of the three
+places that hand turn its socket says so in a comment
+(`crates/tunnel-core/src/transport/relay.rs:522`,
+`crates/tunnel-core/src/transport/turn_host.rs:99`,
+`crates/vendored/webrtc-ice/src/agent/agent_gather.rs:970`). Over TURNS/TCP nothing above the loop hears
+its end, as [below](#%EF%B8%8F-the-same-trap-a-fourth-time-a-close-that-never-reaches-the-ice-agent-3716)
+says.
+
+**No pace.** Each error in the set reports one packet that arrived, and the receive that
+reports it consumes it, so the loop turns once per packet, as it does for data. The overlay's
+reader has read on so, with no pace, since #2222. #4946's ICE readers also pace theirs,
+against an error that would repeat with nothing consumed.
+
+**What a loop says** (`Said`, `read_past.rs:65`). The daemon's default filter keeps turn's
+WARN lines and drops DEBUG (`crates/agent-core/src/logging.rs:496`), so no line comes per
+datagram at WARN. A loop that lives for days, as the loopback TURN host's server does, says at
+WARN again the first incident that starts more than an hour after its last WARN:
+
+| What | Level | How often |
+|---|---|---|
+| an error in the set, read past | WARN | the first in the loop, and the first of a run that starts more than an hour after the loop's last WARN (`WARN_AGAIN_AFTER`, `read_past.rs:48`) |
+| | DEBUG | the rest of the first 64 in a row with no datagram between them (`READ_PAST_SAID`, `read_past.rs:42`), then nothing until a datagram |
+| an error outside the set, on an OS UDP socket | WARN | once: the loop ends |
+| a receive error on any other conn | DEBUG | once: the loop ends, as upstream's did |
+| a datagram the client cannot handle, dropped | WARN, then DEBUG | the same rule; a datagram it handles ends a run (`Unhandled`, `read_past.rs:155`) |
+
+The hour is checked when a run starts, not when the run before it ended: checked at the end, a
+run that ended within the hour of its WARN would leave the first incident after the hour at
+DEBUG. The clock is read at a run's first error only, never on a datagram.
+
+**The cells**, `crates/vendored/turn/src/read_loops_test.rs`, run by the check "Vendored turn
+tests" on windows-latest ([testing.md](testing.md#the-tests-of-the-vendored-forks-4503)). On a
+Windows 11 box, upstream's loops failed six, and the fork passes all 77 of the suite:
+
+| Cell | Where it runs | On upstream's loops | What it shows |
+|---|---|---|---|
+| `windows_reports_a_port_unreachable_on_the_next_receive` (`read_loops_test.rs:205`) | Windows | passed | the precondition: the next receive reports 10054 and consumes it. Without it the three port-unreachable cells below prove nothing |
+| `windows_reports_a_datagram_too_long_for_the_buffer` (`read_loops_test.rs:226`) | Windows | passed | the precondition of the two cells of a datagram too long: a 2,000-byte datagram into a 1,500-byte buffer is reported as 10040, never as the bytes that fit, and the receive consumes it |
+| `the_client_reads_on_past_a_port_unreachable` (`read_loops_test.rs:253`) | Windows | **failed**: nothing came in 3 s | #4964's first probe: the client's own datagram to a closed port |
+| `the_server_reads_on_past_a_port_unreachable` (`read_loops_test.rs:275`) | Windows | **failed**: the next request drew 10054, the server's port gone | #4964's second probe: an answer to a client whose port closed first, on a current-thread runtime so the port is closed before the server reads the request |
+| `the_server_reads_on_past_a_datagram_too_long` (`read_loops_test.rs:294`) | Windows | **failed**: no answer in 3 s | a 2,000-byte datagram from a stranger, past the server's 1,500-byte buffer (`INBOUND_MTU`) |
+| `an_allocation_reads_on_past_a_port_unreachable` (`read_loops_test.rs:310`) | Windows | **failed**: nothing came in 3 s | the third loop: a datagram it relayed to a closed peer port |
+| `an_allocation_reads_on_past_a_datagram_too_long` (`read_loops_test.rs:327`) | Windows | **failed**: nothing came in 3 s | a 2,000-byte datagram from its peer, past the allocation's 1,500-byte buffer (`RTP_MTU`) |
+| `the_client_reads_on_past_datagrams_it_cannot_handle` (`read_loops_test.rs:344`) | every platform | **failed** at the first: nothing came in 3 s | a STUN request, a STUN message cut short, ChannelData on a channel never bound |
+| `a_client_over_another_conn_ends_its_loop_on_a_receive_error` (`read_loops_test.rs:424`) | every platform | passed | a stand-in conn that is no OS socket ends the loop after one receive, `ConnectionReset` included |
+| `the_set_read_past_is_the_siblings`, `only_an_os_udp_socket_reads_on`, `a_loop_reads_on_only_on_an_os_socket_and_only_past_the_set`, `a_loop_says_the_first_at_warn_and_64_of_a_run_at_debug`, `a_loop_warns_again_at_the_first_of_a_run_an_hour_after_its_last_warn` (`read_loops_test.rs:461-577`) | every platform | came with the fix | the set, among the errors outside it the kinds a widening would most likely add; the gate; a loop's decision; what it says, and when it warns again, on the cell's own clock |
+| `a_reset_ends_the_turn_clients_read_loop` (`crates/tcp-turn-conn/src/lib.rs:543`) | the Linux unit lane | passed | over the real TURNS/TCP adapter, on a TLS session with a fresh certificate, a reset ends the client's loop, which lets go of the adapter |
+
+Two mutants, each run once and undone: taking the gate out turned three cells red, and reading
+on past every error on every conn turned the TURNS/TCP cell red.
+
+**By hand: the TTL-1 case (10052).** It binds `0.0.0.0` and sends a TTL-1 datagram to an
+off-link address, whose ICMP comes from the first router, and the tests bind loopback only
+([testing.md](testing.md#how-tests-bind-4500)). On a Windows 11 box, with the client's socket on
+`0.0.0.0` and its server, relay and peer on loopback:
+
+| Client loop | After one TTL-1 datagram from its socket |
+|---|---|
+| upstream's | nothing came in 3 s |
+| the fork's | read past `os error 10052` at WARN, and heard its relay 0.4 ms after the peer sent |
+
+**Not covered:**
+
+- webrtc-ice's UDP mux worker (`crates/vendored/webrtc-ice/src/udp_mux/mod.rs:206-209`) has the
+  same shape: it ends on the first receive error that is not a timeout. The daemon configures
+  no UDP mux, so it never runs, and #4964 changes nothing there.
+- The fleet: the field read on the first release that carries the fork is still to come.
+
+**A channel whose bind failed is kept, and bound again (#4971).** A TURN channel lives 10 minutes
+at the server, and the client refreshes it on the first send after 5. Upstream's client lost a
+peer's channel in an outage at that moment, in one of two ways:
+
+| The refresh during the outage | Upstream's client | What the peer got |
+|---|---|---|
+| its request could not be sent (no route while a VPN moves the routes) | forgot the channel and took the next number, which the server refuses while the first is bound | its ChannelData dropped as unknown (`crates/vendored/turn/src/client/mod.rs:443-445`) until the server's channel expired, up to about 5 minutes. A tunnel's or a session's ICE relay stayed so. An overlay relay did where the data itself still left; where its own send failed too, the overlay allocated another within 5 s |
+| no answer came in the 7.8 s of its 7 tries, or the server refused | kept the channel as failed and never bound it again | everything, but in Send indications for the rest of the allocation: 36 B or more of header instead of 4 |
+
+A refusal needs no outage. A server that lets its nonce run out (coturn's `stale-nonce`) answers
+the next request with 438 and a new nonce; upstream's bind threw that away, so one refresh that
+met it cost the channel its bind for good.
+
+Now a failed bind of any kind keeps the channel under its number (`Binding::bind_failed`,
+`crates/vendored/turn/src/client/binding.rs:53`). What the peer sends on it still arrives, data
+for the peer goes in Send indications meanwhile, and a send binds the same number again: 2 s
+after the failure, then after twice as long each time, up to 60 s. A 438 is no failure: the bind
+asks again at once with the nonce it brings (`RelayConnInternal::bind`, `relay_conn.rs:548`). And
+a bind waits for its answer with no lock held (`relay_conn.rs:597-608`): upstream's held the
+client's, so no datagram to any peer of that relay left for up to 7.8 s. The cells are
+`crates/vendored/turn/src/client/relay_conn/rebind_test.rs`: this crate's own server on loopback,
+and a client whose way to it is cut.
+
+In the agent's log a streak of failures is two lines at WARN, from `turn::client::binding`:
+`channel 0x4000 to <peer>: the bind failed (<why>); its data goes in Send indications until one
+succeeds`, and `…: bound again after <n> failed binds`. The first alone is a peer still on Send
+indications, or a relay that was closed before a bind succeeded. `bind() for refresh failed`,
+upstream's line, never reaches that log: the agent keeps `turn::client::relay_conn` at ERROR
+(`crates/agent-core/src/logging.rs:510`), whatever `RUST_LOG` says.
+
+A bind still in flight when the daemon closes the relay itself is no failure, and writes neither
+line at WARN (`BindingManager::bind_failed`, `binding.rs:143`; one line at DEBUG says so). Up to
+0.4.259 it wrote the first, with `(transaction closed)` as its reason and nothing after it. The
+netcheck's relay-band probe made most of them: every 20 minutes it sends a datagram to each of the
+host's own public addresses, port 9, from an allocation it closes as soon as it has its answer
+(`probe_relay_band`, `crates/tunnel-core/src/overlay/netcheck.rs:146`). So in a log of 0.4.259 a
+line that names port 9 and `(transaction closed)` is no fault. What decides is that the client was
+closed, not the reason: a bind that starts beside the close ends as one no one answered.
+
 ### ⚠️ The same trap, a third time: a closed ICE agent kept by its mDNS resolution (#1740)
 
 Fixed in the vendored `webrtc-ice` ([#1740](https://github.com/gjovanov/roomler-ai/issues/1740)).
@@ -523,7 +750,7 @@ association went on retransmitting into the dead link once a minute
 **The stall:** a session's video rides a data channel, written by a send task of its own. When
 the path dies, no SACK comes back, SCTP's 128 KiB send queue fills, and the send task parks in
 flow control. The peer's close then waited behind it, before the SCTP stop
-(`crates/vendored/webrtc/src/peer_connection/mod.rs:1969-1977`), and never got any further.
+(`crates/vendored/webrtc/src/peer_connection/mod.rs:1971-1979`), and never got any further.
 
 ```mermaid
 sequenceDiagram
@@ -547,7 +774,7 @@ Three links had to break, one in each place that owned it:
 |---|---|---|
 | `webrtc` | `send`/`send_text` take the channel out of its slot instead of holding the slot's lock across the write. They take turns on a `send_lock` of their own, which `close()` and `buffered_amount()` never take: the slot lock was the only thing ordering a channel's writes, and two at once shared a stream sequence number or split a message | `crates/vendored/webrtc/src/data_channel/mod.rs:378`, `:89` |
 | `webrtc-sctp` | a stream's reset (the EOS a channel's close queues) is queued at once if no writer is parked in flow control, otherwise right after it, on a task. The close goes on either way. A write holds its stream's `write_turn` from its shutdown check until its chunks are queued, and the reset waits for that turn too, so it never goes ahead of a write the check let through | `crates/vendored/webrtc-sctp/src/stream/mod.rs:584`, `:324`, `queue/pending_queue.rs:261` |
-| `webrtc-sctp` | the association's close closes the pending queue's semaphore, which lets every parked writer go with an error instead of waiting forever | `src/association/association_internal.rs:284`, `queue/pending_queue.rs:254` |
+| `webrtc-sctp` | the association's close closes the pending queue's semaphore, which lets every parked writer go with an error instead of waiting forever | `src/association/association_internal.rs:303`, `queue/pending_queue.rs:254` |
 
 #1856's comment expected a transport that is really gone to fail the association's `recv`.
 Nothing below SCTP ever fails it on a dead path, because the ICE agent's conn ends only when
@@ -609,12 +836,12 @@ runtime of its own, what the receiver gets):
 
 | Test | Holds | Before the fix |
 |---|---|---|
-| `a_dead_path_under_a_data_channel_writer_does_not_stall_the_close` (`:358`) | the wire is cut under a 16 KiB-message writer, then the agent's close runs inline under the budget: it ends within 2 s, lets the writer go, leaves no task, and from 250 ms after it (`IN_FLIGHT`, `:77`) sends nothing for 2 s | took 5.01 s, `stuck at data channel closing, sctp connected, dtls connected, ice disconnected` |
-| `a_healthy_close_still_takes_milliseconds` (`:426`) | the same close with the path alive | passes, 1 ms here |
-| `a_close_its_caller_stopped_waiting_for_still_finishes` (`:522`) | the caller polls `peer_close::close` once and drops it while the close is held at its first step, then lets the close go on; nothing is left | an inline close cut the same way leaves 14 tasks alive, in 10 runs of 10 |
-| `many_writers_share_one_ordered_channel` (`:652`) | eight writers send 60 messages each at once on one ordered channel to a webrtc-rs receiver, every other one big enough to fragment: every message arrives whole, once, and in its writer's order | with the slot lock taken off `send` and nothing in its place, 1 of 480 arrived in 15 s and the other 479 never did |
+| `a_dead_path_under_a_data_channel_writer_does_not_stall_the_close` (`:382`) | the wire is cut under a 16 KiB-message writer, then the agent's close runs inline under the budget: it ends within 2 s, lets the writer go, leaves no task, and from 250 ms after it (`IN_FLIGHT`, `:79`) sends nothing for 2 s | took 5.01 s, `stuck at data channel closing, sctp connected, dtls connected, ice disconnected` |
+| `a_healthy_close_still_takes_milliseconds` (`:450`) | the same close with the path alive | passes, 1 ms here |
+| `a_close_its_caller_stopped_waiting_for_still_finishes` (`:546`) | the caller polls `peer_close::close` once and drops it while the close is held at its first step, then lets the close go on; nothing is left | an inline close cut the same way leaves 14 tasks alive, in 10 runs of 10 |
+| `many_writers_share_one_ordered_channel` (`:676`) | eight writers send 60 messages each at once on one ordered channel to a webrtc-rs receiver, every other one big enough to fragment: every message arrives whole, once, and in its writer's order | with the slot lock taken off `send` and nothing in its place, 1 of 480 arrived in 15 s and the other 479 never did |
 
-The stand-in viewer runs on a runtime of its own (`on_viewer`, `:95`), so the agent's runtime
+The stand-in viewer runs on a runtime of its own (`on_viewer`, `:97`), so the agent's runtime
 counts the agent's tasks alone. The viewer's peer, the one that offers, now and then keeps two
 tasks alive after its close: in 6 runs of 60 with the agent closing first, and 3 of 30 with the
 viewer first. On a runtime both peers shared, the healthy-close test read them as the agent's
@@ -623,8 +850,8 @@ kept a task past its baseline in those 90 runs.
 
 **A close while a channel is still being taken up (#4103).** The SCTP transport takes up each
 channel the browser opens on a task of its own (`accept_data_channels`,
-`crates/vendored/webrtc/src/sctp_transport/mod.rs:246`), and the loop's body awaits the agent's
-`on_data_channel` handler (`:339`), which awaits in turn (`agents/roomlerd/src/peer.rs:1288`).
+`crates/vendored/webrtc/src/sctp_transport/mod.rs:249`), and the loop's body awaits the agent's
+`on_data_channel` handler (`:342`), which awaits in turn (`agents/roomlerd/src/peer.rs:1333`).
 Upstream's stop woke that task with one `notify_waiters()`, which wakes only the waiters of that
 instant and stores nothing, and the loop made its next wait after the body. So a stop that came
 while the task was in its body was lost: the task waited for good, holding the association, the
@@ -632,21 +859,21 @@ DTLS conn under it and that conn's outgoing loop, two tasks over the baseline. U
 was 2 runs in 2,958 and 2 in 5,652 of a test that closes as its channel opens. By reading, the
 conn also holds the ICE conn, and with it the session's UDP sockets, as a peer that was never
 closed does. The stop is now a `watch` value that `stop` sets first and keeps
-(`sctp_transport/mod.rs:231`). The loop and `start` read it before they wait (`stopped`,
+(`sctp_transport/mod.rs:234`). The loop and `start` read it before they wait (`stopped`,
 `:107`), so a stop from any moment before is seen. `start` reads it again under the
-association's slot lock (`:189`), so an association whose handshake ended as the stop came is
+association's slot lock (`:192`), so an association whose handshake ended as the stop came is
 closed instead of stored. With the fix, none of 12,000 runs of that test, six at once on two
 CPUs, left a task.
 
 | Test | Holds | Before the fix |
 |---|---|---|
-| `a_close_while_a_channel_is_being_accepted_leaves_nothing` (`peer_close_tests.rs:777`) | the viewer opens a second channel, and the agent's handler for it waits at a gate (`AcceptGate`, `:733`) while the agent's close (`peer_close::close`) runs to its end; then the gate opens, and nothing is left | `3 tasks alive after both closes, 1 before the peers`, in 12 runs of 12 |
+| `a_close_while_a_channel_is_being_accepted_leaves_nothing` (`peer_close_tests.rs:801`) | the viewer opens a second channel, and the agent's handler for it waits at a gate (`AcceptGate`, `:757`) while the agent's close (`peer_close::close`) runs to its end; then the gate opens, and nothing is left | `3 tasks alive after both closes, 1 before the peers`, in 12 runs of 12 |
 
 **The same loss one layer down (#4116).** Every data-channel read ends in the SCTP stream's
 `read_sctp` (`crates/vendored/webrtc-sctp/src/stream/mod.rs:202`). A stream is shut down two
 ways: by its own `shutdown`, which a channel's close runs (`:444`), and by the association's
 `unregister_stream`, which its close runs for every stream
-(`src/association/association_internal.rs:390`). Each sets `read_shutdown` and then wakes
+(`src/association/association_internal.rs:409`). Each sets `read_shutdown` and then wakes
 the reads of that instant with one `notify_waiters()`, and only the first one wakes anything.
 Upstream's read checked the flag and the queue, and made its wait only once it had found
 nothing to read. So a shutdown that landed between the check and the wait was lost. The read
@@ -669,14 +896,14 @@ then shuts the channel's stream (`:455`), which sets `read_shutdown` before its 
 was set. That arm also runs the channel's `on_close` handler, as it did whenever the read
 ended the loop. A close that comes before the channel is stored shuts nothing: the accept
 loop lists the channel and calls the agent's handler before `handle_open`
-(`crates/vendored/webrtc/src/sctp_transport/mod.rs:337-347`). The association's close,
+(`crates/vendored/webrtc/src/sctp_transport/mod.rs:340-350`). The association's close,
 which the peer's close always reaches, then sets the flag on every stream, and ends that
 loop the same way.
 
 | Test (`crates/vendored/webrtc-sctp/src/`) | Holds | Before the fix |
 |---|---|---|
 | `test_stream_a_read_sees_a_shutdown_between_its_check_and_its_wait` (`stream/stream_test.rs:676`) | on one thread, the test holds the stream's reassembly-queue lock, so a read stops there, past its check of the flag; the channel's close (`shutdown(Both)`) runs, the lock goes, and the read returns `(0, Unknown)` within 5 s | the read waited for good, in 10 runs of 10 |
-| `test_assoc_close_ends_a_read_between_its_check_and_its_wait` (`association/association_internal/association_internal_test.rs:1482`) | the same, with the association's close in place of the channel's | the read waited for good, in 10 runs of 10 |
+| `test_assoc_close_ends_a_read_between_its_check_and_its_wait` (`association/association_internal/association_internal_test.rs:1496`) | the same, with the association's close in place of the channel's | the read waited for good, in 10 runs of 10 |
 | `test_stream_a_chunk_that_races_a_read_still_wakes_it` (`stream/stream_test.rs:725`) | a chunk that races a read for the queue's lock is read, whichever takes the lock first, and a wake-up the read took but did not need is kept for the next wait | passes: it guards the data path the fix moved |
 
 With the fix each of the three passed 200 runs of 200, one at a time, and the fork's whole
@@ -687,13 +914,49 @@ RTP sender's `stop()` sets its flag and wakes with one `notify_waiters()`
 (`crates/vendored/webrtc/src/rtp_transceiver/rtp_sender/mod.rs:565-566`). Its RTCP `read`
 never reads the flag, and it makes its second wait after an await (`:593-611`), so a stop
 before the call, or between its two waits, is lost to that read. The agent's RTCP reader
-calls `read_rtcp`, which wraps it, in a loop (`agents/roomlerd/src/peer.rs:802`), but the
-agent's close aborts that task before it closes the peer (`stop_serving`, `:2046-2048`). Once
+calls `read_rtcp`, which wraps it, in a loop (`agents/roomlerd/src/peer.rs:820`), but the
+agent's close aborts that task before it closes the peer (`stop_serving`, `:2061-2063`). Once
 the sender has sent, the read also ends when `stop()` closes the sender's SRTCP stream
 (`crates/vendored/webrtc/src/rtp_transceiver/srtp_writer_future.rs:164-179`). That close ends in webrtc-util's `Buffer::close`, which has
 the same shape: its read checks the flag, lets its lock go, and only then makes its wait
 (webrtc-util 0.10.0, `src/buffer/mod.rs:250-261`). A read that misses both ends at the
 agent's abort.
+
+**A close during the DTLS handshake (#5467).** `RTCDtlsTransport::start` waits for the whole
+handshake and stores its connection once that is over, and upstream's `stop` closes the
+connection it finds stored. During the handshake it found none, stored Closed and returned, and
+nothing else ended the wait. What followed depended on the role. The client sends its first packet
+again each second, so the next one failed on the closed ICE conn and the handshake ended. The
+server sends nothing before it has heard something. When the far end's first packet never came, it
+waited for good, and held the closed peer and the UDP sockets of its ICE pair: 10 closes of 10, the
+port still in use 120 s later. A far end that goes away between ICE and DTLS is enough for it.
+
+The stop is a `watch` value here too, which `stop` sets first and keeps
+(`crates/vendored/webrtc/src/dtls_transport/mod.rs:546`), so `start` sees it whenever it came:
+
+| The stop comes | What `start` does | Where |
+|---|---|---|
+| before it, or while it prepares | no state is stored and no handler fires (`start_state_change`); it returns `ErrConnectionClosed` | `:140` |
+| during the handshake | the value ends the wait, and the handshake is dropped. It holds the only senders its two tasks wait on (webrtc-dtls 0.11.0, `src/conn/mod.rs:324` and `:355`), so both end and let go of the ICE conn | `:436-447` |
+| as the handshake ends | the value is read again under the lock of the connection's slot. The connection is closed, which tells the far end, and neither it nor Connected is stored | `:528-533` |
+| before the SRTP sessions are stored | the same read under each session's slot, and none is stored: a task that accepts on one stored after the stop would never end | `:241`, `:285` |
+
+After a stop, Closed stays the transport's last state, where a client's failed handshake used to
+store Failed over it. In the peer connection, a start that the peer's own close ended is not
+logged as `Failed to start manager dtls`, which any other failure still is
+(`crates/vendored/webrtc/src/peer_connection/peer_connection_internal.rs:711`), and a peer closed
+meanwhile does not go on to start its RTP and SCTP (`peer_connection/mod.rs:1614`). A peer that is
+dropped without `close()` still keeps its sockets: this repair does not change that rule.
+
+| Test | Holds | Before the fix |
+|---|---|---|
+| `test_peers_closed_in_the_handshake_free_their_ports` (`dtls_transport_test.rs:282`) | two peers whose ICE is up and which are both the DTLS server, so neither speaks, close; four pairs, and 5 s later every port they gathered on can be bound | 16 of 16 ports still in use |
+| `test_a_stop_ends_the_handshake` (`:455`) | the far end's DTLS never starts; the stop ends `start`, as the server and as the client, four times each | `start` waited on |
+| `test_start_sees_a_stop_that_came_before_it` (`:498`) | a stop that has ended, and one that stands at its first step because the test holds that slot | `start` went on to Connected |
+| `test_a_handshake_that_ends_as_the_stop_comes_is_closed` (`:556`) | the test holds the far certificate's slot, where `start` stands with its handshake over and nothing stored; the stop comes, and the far end reads the close | the connection was stored over the stop |
+| `test_no_srtp_session_is_stored_over_a_stop` (`:624`) | `start` stands between the stored connection and the SRTP sessions | both sessions were stored |
+| `test_invalid_fingerprint_causes_failed` (`:56`) | a start that fails still says so in the log | passes: it guards the line |
+| `a_close_during_the_dtls_handshake_leaves_nothing` (`peer_close_tests.rs:863`) | the agent's own close, with the DTLS packets of both ends lost on the wire, in either role | `4 tasks alive after both closes, 1 before the peers`, as the server |
 
 **How the dead-path test reads the wire.** The vnet router counts a packet on a task of its own,
 after the send that queued it has returned. On a loaded CI runner that task started late, and
@@ -704,9 +967,9 @@ a probe:
 
 | Piece | What it does |
 |---|---|
-| `ROUTER_LAG` (`:64`) | the test's router holds every packet 20 ms, so the counting lag is there on every run, not one run in three: without the probe the test fails 12 runs of 12 |
-| `Wire::sent_by_agent` (`:138`) | a third host on the wire (`PROBE_IP`, `:47`) sends a marker; the router's queue is first in, first out, so once the marker is counted, so is everything the agent sent before it |
-| `IN_FLIGHT` (`:77`) | the count starts 250 ms after the close. After `close()` the ICE agent's conn refuses every write, so only the ICE connectivity loop can still send: it sees the close between two passes, and a pass under way still sends its STUN check, within 1 ms of the close (3 runs of 120 that closed while the keepalive checks ran) |
+| `ROUTER_LAG` (`:66`) | the test's router holds every packet 20 ms, so the counting lag is there on every run, not one run in three: without the probe the test fails 12 runs of 12 |
+| `Wire::sent_by_agent` (`:142`) | a third host on the wire (`PROBE_IP`, `:49`) sends a marker; the router's queue is first in, first out, so once the marker is counted, so is everything the agent sent before it |
+| `IN_FLIGHT` (`:79`) | the count starts 250 ms after the close. After `close()` the ICE agent's conn refuses every write, so only the ICE connectivity loop can still send: it sees the close between two passes, and a pass under way still sends its STUN check, within 1 ms of the close (3 runs of 120 that closed while the keepalive checks ran) |
 
 The task count is asserted before the wire. When packets went out, it says whether the close
 left something running (a leak) or a last send landed late.
@@ -715,9 +978,9 @@ left something running (a leak) or a last send landed late.
 stops waiting proves nothing, and the test's own guard says so. Before #4086 the test took that
 precondition from one poll: `peer_close::close` spawns `pc.close()`, and the runtime's other
 worker could run the whole close before the poll, about one CI run in 100. Now the agent's peer
-has one test interceptor ahead of the session's (`CloseGate`, `:466`), whose close waits until
+has one test interceptor ahead of the session's (`CloseGate`, `:490`), whose close waits until
 the test opens the gate. `RTCPeerConnection::close` closes its interceptors before it stops
-anything else (`crates/vendored/webrtc/src/peer_connection/mod.rs:1950`). So a close held at the
+anything else (`crates/vendored/webrtc/src/peer_connection/mod.rs:1952`). So a close held at the
 gate has stopped nothing yet, its first poll is Pending on any scheduler, and the test opens the
 gate only after it has dropped the close. Exactly two tasks over the baseline at the end was
 another failure, #4103's: a closed peer could keep two of its tasks for good, with the gate or
@@ -735,7 +998,9 @@ ends [reset, data]. CI runs the vendored crate's tests in the check "Vendored we
 **Not covered:** a TURNS/TCP leg that is dead but never reset. Its writes block until the OS
 gives the connection up (`crates/tcp-turn-conn/src/lib.rs:257`), with the TURN client's lock
 held across them. Its read side does report a reset or EOF, to the TURN client's read loop
-only: that loop exits, and nothing above it hears. Every field case had the link reset
+only: that loop exits, and nothing above it hears. Since #4964 the loop reads on past an error
+on a UDP socket only ([above](#the-read-loops-read-on-past-what-windows-reports-of-an-earlier-datagram-4964)),
+so over TURNS/TCP it still exits. Every field case had the link reset
 (`os error 10054`, `Broken pipe`), so its writes failed fast.
 
 Nor the viewer's two tasks: they were not named, since tokio's task dump runs on Linux only.
@@ -788,8 +1053,8 @@ sequenceDiagram
 ```
 
 The agent drops send futures on purpose. On the control channel, `send_control_notice`
-(`agents/roomlerd/src/peer.rs:6404`) bounds each attempt with a timeout and retries, and the
-idle warning (`agents/roomlerd/src/session_idle.rs:465`) and the session's `rc:ended`
+(`agents/roomlerd/src/peer.rs:6579`) bounds each attempt with a timeout and retries, and the
+idle warning (`agents/roomlerd/src/session_idle.rs:520`) and the session's `rc:ended`
 (`agents/roomlerd/src/session_table.rs:377`) each have a 2 s budget. Other sends race the
 session's end in a `select!` or die with an aborted pump. A tunnel flow's cancel cuts its
 write on a `tunnel-N` channel, and the eight channels are shared by every flow of the tunnel,
@@ -820,7 +1085,7 @@ the fix is there and no caller changed:
 ⚠️ **The product reaches only the first two.** The agent's associations keep the default
 maximum message size of 65,536 bytes: the vendored `webrtc` passes 0
 (`crates/vendored/webrtc/src/sctp_transport/mod.rs:177`), which means the default
-(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:116`,
+(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:122`,
 `association/mod.rs:67`), and `prepare_write` refuses a larger write before it waits
 (`stream/mod.rs:350`). So every agent and tunnel send is below the large threshold and is all
 or nothing: a cut send was never sent. `send_control_notice`'s retry therefore sends its notice
@@ -846,7 +1111,7 @@ crate's in-memory bridge, with a queue of a few KiB, and close the pair at the e
 
 | Test | Holds | On master's code |
 |---|---|---|
-| `test_assoc_a_write_cut_by_its_timeout_leaves_no_gap` (`association/association_test.rs:2866`) | video fills the queue while the link holds every packet; a timeout cuts a notice on the ordered control stream; once the link moves, the next notice is read, and `buffered_amount` is what it was before the cut, then 0 | `the next notice never arrived: the peer waits for the cut notice's stream sequence number`; `buffered_amount` 1,500 once everything was acknowledged |
+| `test_assoc_a_write_cut_by_its_timeout_leaves_no_gap` (`association/association_test.rs:2872`) | video fills the queue while the link holds every packet; a timeout cuts a notice on the ordered control stream; once the link moves, the next notice is read, and `buffered_amount` is what it was before the cut, then 0 | `the next notice never arrived: the peer waits for the cut notice's stream sequence number`; `buffered_amount` 1,500 once everything was acknowledged |
 | `test_assoc_a_large_write_cut_part_way_is_never_read_in_part` (`:3002`) | a 20,000-byte write cut after its first chunks: the peer reads it whole, once, then the next message | the next message never arrived; `buffered_amount` 12,800 at rest |
 | `test_assoc_writes_cut_at_any_wait_keep_the_stream_whole` (`:3532`) | seeded: writers share one ordered stream, each write awaited or cut at a random wait (turn, lock, room, a later chunk's room): only whole messages, each writer's in order, none twice, every `Ok` write read; every task's end is read, so a panic in the write path fails the round; no large message begins while anything is owed, and the overdraft stays under the largest message | seed `0x3755`: 37 of the 47 writes that returned `Ok` were never read |
 | `test_assoc_writes_cut_on_two_threads_keep_the_queue_accounting` (`:3561`) | the same on two worker threads, and the queue's accounting exact once drained; at every sample while the writers run, the overdraft is at most (1 + the large messages that began while something was owed, as the queue counts them) times the largest message | uses the fix's accessors |
@@ -858,8 +1123,8 @@ crate's in-memory bridge, with a queue of a few KiB, and close the pair at the e
 | `test_pending_queue_a_pop_split_around_a_drop_frees_at_most_its_chunk` (`:820`) | the race that is left: a `pop` on another thread, held between what it pays and the room it gives back while a drop records its debt and reads the room, leaves at most its own chunk free while the rest is owed; a large message that begins on it and is cut adds one rest, within (1 + races) times the largest message; every later `pop` pays first; the queue drains whole, in order, to rest | uses the fix's accessors |
 
 **CI** runs these in the check "Vendored webrtc-sctp tests", the `webrtc-sctp` entry
-(`.github/workflows/ci.yml:3422`) of the `vendored-tests` job (`:3353`), which is not yet one
-of the checks the `rust` aggregator needs. The fork is not a workspace member, so no other
+(`.github/workflows/ci.yml:3473`) of the `vendored-tests` job (`:3403`), one of the
+checks the `rust` aggregator needs. The fork is not a workspace member, so no other
 `cargo test` builds it. The entry seeds the fork's standalone build with the workspace's
 `Cargo.lock`, so the tests run against the tokio the agent ships, and skips the two
 `fuzz_artifact_test` tests by name, which fail on any checkout: the crates.io tarball ships no
@@ -895,21 +1160,21 @@ writer busy. The rule was written before the counted runs, and it and every run 
 | 0.4.222, three runs | 6.4 s | 661,403 to 666,457 B | 4.6 to 4.9 s after the lock, 0.5 to 0.9 s after the cut's end | every later lock and unlock shows within 2 s, on one stream from start to end |
 
 **What a person saw on 0.4.221 was a reconnect, not a chip that stays wrong.** The lock
-notice (`rc:host_locked`, `agents/roomlerd/src/peer.rs:11065`) was lost, and nothing the agent
+notice (`rc:host_locked`, `agents/roomlerd/src/peer.rs:11503`) was lost, and nothing the agent
 sent on the control channel after it was read. On this guest a locked session sends no video.
 The viewer's media watchdog spares only an agent that said it cannot capture or that it waits
-(`ui/src/composables/useRemoteControl.ts:5148`), and no such word could arrive. So it asked
-for a keyframe 6 s after the last picture and built a new connection at 10 s (`:339-341`,
-`:700-702`): 15.5 s after the lock. The new connection showed "Host locked".
+(`ui/src/composables/useRemoteControl.ts:6034`), and no such word could arrive. So it asked
+for a keyframe 6 s after the last picture and built a new connection at 10 s (`:358-360`,
+`:719-721`): 15.5 s after the lock. The new connection showed "Host locked".
 
 **The defect needs three things at once**, which is why it was rare, and why a one-way test
 never shows it:
 
 | Condition | Why | Anchor |
 |---|---|---|
-| the video writer is waiting for room in the pending queue | with a wide congestion window the DC pump stops at its own 1 MiB mark first (on a relayed session under `ROOMLERD_INFLIGHT_BUDGET=on`, at the in-flight budget instead, and the mark sheds nothing: [rate-control.md](rate-control.md#the-budget-acts-under-on-d46-b3)) and the queue is empty: a notice then only waits its turn, which was the first cut of every run. A retransmission timeout collapses the window, so the next stall meets a waiting writer | `agents/roomlerd/src/peer.rs:4390`, `:5370`, `crates/vendored/webrtc-sctp/src/association/association_internal.rs:2642` |
-| the stall is in both directions | the viewer's clock probe arrives twice a second. The agent's echo is a send with no timeout: it waits in the full queue and holds the channel's send turn, so the timed notice behind it is cut before it takes a sequence number. With the incoming packets cut too, no probe arrives and nothing covers the notice | `ui/src/composables/useRemoteControl.ts:6637`, `:2272`, `agents/roomlerd/src/peer.rs:11730`, `crates/vendored/webrtc/src/data_channel/mod.rs:403` |
-| the stall outlasts the notice's first attempt | the lock state is polled every 2 s and an attempt has a budget of 2 s, so an attempt can start up to 2 s after the lock and is cut 2 s later | `agents/roomlerd/src/peer.rs:1572`, `:6404`, `agents/roomlerd/src/lock_state.rs:1261` |
+| the video writer is waiting for room in the pending queue | with a wide congestion window the DC pump stops at its own 1 MiB mark first (on a relayed session under `ROOMLERD_INFLIGHT_BUDGET=on`, at the in-flight budget instead, and the mark sheds nothing: [rate-control.md](rate-control.md#the-budget-acts-under-on-d46-b3)) and the queue is empty: a notice then only waits its turn, which was the first cut of every run. A retransmission timeout collapses the window, so the next stall meets a waiting writer | `agents/roomlerd/src/peer.rs:4476`, `:5457`, `crates/vendored/webrtc-sctp/src/association/association_internal.rs:2681` |
+| the stall is in both directions | the viewer's clock probe arrives twice a second. The agent's echo is a send with no timeout: it waits in the full queue and holds the channel's send turn, so the timed notice behind it is cut before it takes a sequence number. With the incoming packets cut too, no probe arrives and nothing covers the notice | `ui/src/composables/useRemoteControl.ts:7652`, `:2293`, `agents/roomlerd/src/peer.rs:12173`, `crates/vendored/webrtc/src/data_channel/mod.rs:403` |
+| the stall outlasts the notice's first attempt | the lock state is polled every 2 s and an attempt has a budget of 2 s, so an attempt can start up to 2 s after the lock and is cut 2 s later | `agents/roomlerd/src/peer.rs:1552`, `:6579`, `agents/roomlerd/src/lock_state.rs:1299` |
 
 A real path failure cuts both directions. The second row is read from the source: two runs on
 0.4.221 with only the agent's outgoing packets cut, and a waiting writer, delivered every
@@ -1102,6 +1367,52 @@ bound — and must be reported as `pc_failed` no earlier than 20 s in),
 `the_reclaim_drops_a_parked_quic_peer_whose_connection_ended`
 (`agents/roomlerd/src/signaling.rs`).
 
+### ⚠️ The client hears its data channels end, and dials again (#5211)
+
+The exit's reap covers a client that is gone. The reverse was open: on `webrtc-dc-v1` the
+**client** listened to its control channel alone. An SCTP association can end on an error at one
+end while ICE and DTLS stay up, and it says nothing to the other end when it does (no ABORT, no
+SHUTDOWN). The exit then sees a live client and goes on accepting each forward request over the
+control plane, so no request times out and the P7 backstop never trips. The forward hung for
+good: new connections were accepted, `roomler flows` showed the flow up, and no log line said
+otherwise.
+
+Now the client's peer watches itself (`TunnelPeer::watch_end`,
+`crates/tunnel-core/src/transport/webrtc_dc.rs`), with the exit's two signals under the exit's
+names, and `Carrier::dead` (`crates/tunnel-core/src/driver.rs`) resolves on the first one.
+
+| What ends | The client hears | The exit hears |
+|---|---|---|
+| a control socket drops, the client's or the exit's (every server roll) | `dc_closed`: the exit closes its peer, and that sends a DTLS `close_notify`. The next dial waits for the next control socket | the server's terminate, or the loss of its own socket |
+| the client's association alone, on an error | `dc_closed`, in milliseconds | nothing; the client's terminate tells it |
+| the exit's association alone, on an error | what the exit's reap sends: `dc_closed` by its `close_notify`, or the terminate | `dc_closed`, in milliseconds |
+| ICE or DTLS fails | `pc_failed` (ICE: after ~30 s of silence) | `pc_failed` |
+| the client ends the session itself (`roomler kill`, a drained carrier) | nobody listens any more: the carrier is gone | `dc_closed`, or the terminate first |
+
+From there it is the path of every other lost carrier. The client logs `data channels ended` with
+the session and the signal, and sends `rc:tunnel.terminate { io_error }`. The daemon's listener
+holds new connections (the standalone `roomler forward` closes its port until it has dialled
+again), and dropping the carrier ends its live flows (#2129) and closes the peer. The
+flow's one supervisor opens the next session after its usual backoff (1 s, doubling to 30 s, back
+to 1 s after a session that ran 30 s). When both ends notice, the carrier is dead once, so there
+is one new session. A killed flow has no supervisor, so it opens none.
+
+⚠️ `Disconnected` is not a signal here either: ICE recovers from it by itself.
+
+Connections that were live are cut, and the app connects again to the same port: a TCP stream
+cannot move to a new session. **What the app sees is a reset, not an end of stream**, so a
+download cut half-way does not pass for a whole one; the target behind the exit sees the same.
+Only a stream whose end had already been written to the app closes as ever, with every byte of
+it (the section on #2129, below). A remote-desktop session shares the SCTP crate and not this
+path.
+
+Locked by `driver::tests::a_dc_carrier_is_dead_when_its_association_ends` (the client's half:
+nothing comes over the control plane, and its peer connection still reads `connected`),
+`transport::webrtc_dc::tests::a_silent_remote_is_heard_when_ice_fails_not_before` (`pc_failed`),
+`driver::tests::dropping_a_dc_carrier_ends_its_udp_association`, and
+`tunnel::client_mgr::tests::a_forward_whose_data_path_ended_dials_again_once_and_a_killed_one_never`
+(the daemon's flow against an echoing exit).
+
 ### A new open ends the session it replaces, as a close does (#4649)
 
 A tunnel client's socket holds one session at a time: `roomler` opens one on each
@@ -1113,7 +1424,7 @@ refused for it.
 | The end of the session it replaces | Where |
 |---|---|
 | its exit is told `rc:tunnel.terminate` with reason `client_shutdown` (a close relays the client's own reason), and `close_connection: false` unless the server is ending the socket ([below](#a-session-the-server-ends-itself-closes-its-quic-connection-at-the-exit-4542)) | `Held::terminate` (`crates/modules/network/src/tunnel.rs:819`) |
-| it leaves the session map and the by-exit index, so the directory heartbeat drops its token and its record ends with its TTL | `end_session` (`crates/modules/network/src/tunnel.rs:2219`), the heartbeat (`crates/modules/network/src/lib.rs:417-433`) |
+| it leaves the session map and the by-exit index, so the directory heartbeat drops its token and its record ends with its TTL | `end_session` (`crates/modules/network/src/tunnel.rs:2219`), the heartbeat (`crates/modules/network/src/lib.rs:428-444`) |
 | its close is audited, `peer_close` | `audit_peer_close` (`crates/modules/network/src/tunnel.rs:2184`) |
 
 An open the admission rule refuses ([below](#one-rule-admits-a-tunnel-client-4574))
@@ -1127,7 +1438,7 @@ twice on one socket, then once more past a refusal, then closes it.
 A WebRTC tunnel peer is welded to the control connection it was offered on: its flows
 signal over that socket. So when the connection ends, by any of its nineteen exits, the
 sweep closes every one of them (`close_all_tunnel_peers`,
-`agents/roomlerd/src/signaling.rs:7968`). A QUIC peer is not part of this: at every end
+`agents/roomlerd/src/signaling.rs:8187`). A QUIC peer is not part of this: at every end
 it leaves the map ended (`AgentQuicPeer::end`, which is synchronous), or parked where R3's
 switch is on and the exit is not a shutdown, a goodbye or a key rotation (#4721).
 
@@ -1138,8 +1449,8 @@ the device stayed unreachable for up to N × 5 s more than its network required:
 remote-desktop viewer as for everything else that reaches it through its control socket.
 
 Since P5-0 the closes run on tasks of their own, and each exit gets one of three sweeps
-(`TunnelSweep`, `agents/roomlerd/src/signaling.rs:7892`; the rule is `tunnel_sweep_at`,
-`:7925`, a match with no wildcard arm, so an exit added later does not compile until it
+(`TunnelSweep`, `agents/roomlerd/src/signaling.rs:8111`; the rule is `tunnel_sweep_at`,
+`:8144`, a match with no wildcard arm, so an exit added later does not compile until it
 is placed):
 
 | Sweep | Exits | The closes | The loop |
@@ -1170,11 +1481,11 @@ flowchart LR
 **A hand-over** (FR-22 P5b,
 [remote-control.md §12.1.8](remote-control.md#1218-the-control-sockets-hand-over-after-a-network-change-fr-22-part-5))
 ends the connection too, by the exit `handover`, whose sweep is `Together`
-(`agents/roomlerd/src/signaling.rs:7943-7944`). Its WebRTC tunnel peers close at the take
-(`:3284`), although the next connection needs no dial: it starts on the replacement socket
+(`agents/roomlerd/src/signaling.rs:8162-8163`). Its WebRTC tunnel peers close at the take
+(`:3318`), although the next connection needs no dial: it starts on the replacement socket
 that is already open. Its QUIC peers are parked for that connection where R3's switch,
-`ROOMLERD_TUNNEL_PEERS_SURVIVE_REATTACH`, is on (`tunnel_peers_survive_enabled`, `:8372`),
-and ended where it is off, its default (`park_survived_quic_peers`, called at `:3285`).
+`ROOMLERD_TUNNEL_PEERS_SURVIVE_REATTACH`, is on (`tunnel_peers_survive_enabled`, `:8591`),
+and ended where it is off, its default (`park_survived_quic_peers`, called at `:3319`).
 Where FR-158's switch, `ROOMLERD_TUNNEL_SESSIONS_SURVIVE_REATTACH`, is on and the connection
 holds a window, the kept table takes the quic-v1 sessions the device serves as their exit
 first, and the next connection's hello claims them
@@ -1187,12 +1498,12 @@ by silence. The wait holds where the stop waits for the loop: the primary org's 
 a stop the daemon decided itself (an update, a rollback, a requested restart) and before
 exit 7. ⚠️ A stop from the operating system (a signal, a service stop) waits 200 ms for
 the loops and then goes on to end the runtime, whatever a loop is still doing
-(`agents/roomlerd/src/app.rs:6155` and `:6166`). No wait in the loop extends that. What
+(`agents/roomlerd/src/app.rs:6562` and `:6573`). No wait in the loop extends that. What
 P5-0 changes there: once the sweep is reached every close starts at once, where before
 each stood behind the one before it.
 
 **Why a sleep closes in turn.** Before a sleep the loop reports its goodbye as sent
-before it closes anything (`agents/roomlerd/src/signaling.rs:2882`), and that report is
+before it closes anything (`agents/roomlerd/src/signaling.rs:2915`), and that report is
 what the sleep was being held for (`say_goodbye`,
 `agents/roomlerd/src/sleep_notice.rs:269`). The closes come after it, so the suspend
 can land inside one. Where the
@@ -1204,7 +1515,7 @@ step and it goes on at the wake. The closes before a sleep still run one at a ti
 P5-0 left them. That order is no longer what keeps a caught peer from leaking, and it
 did not change with #4593 (which is about the ceiling
 itself). The loop still does not wait:
-the next dial is held until the wake either way (`agents/roomlerd/src/signaling.rs:1604`),
+the next dial is held until the wake either way (`agents/roomlerd/src/signaling.rs:1635`),
 and after it the dial does not stand behind the closes that are left.
 
 ⚠️ **A task is what starts a close.** `AgentTunnelPeer::close`
@@ -1216,13 +1527,13 @@ whose close never started keeps its flows and their sockets, and the `Drop` net 
 is the best case.
 
 ⚠️ **No way out skips the sweep (#4592).** The two maps of tunnel peers belong to the
-org's loop (`run`, `agents/roomlerd/src/signaling.rs:1292`) and are lent to each
+org's loop (`run`, `agents/roomlerd/src/signaling.rs:1323`) and are lent to each
 connection, as the session table is (FR-138). After every connection the loop closes
 what the connection left in them (`close_stranded_tunnel_peers`,
-`agents/roomlerd/src/signaling.rs:7989`, called at `:1718`). An exit arm that ran
+`agents/roomlerd/src/signaling.rs:8208`, called at `:1749`). An exit arm that ran
 left nothing, and then this does nothing. A way out that ran no arm leaves its peers in
 the maps: that is every error that leaves `connect_once` through `?`, such as a failed
-send of a remote-control answer (`agents/roomlerd/src/signaling.rs:6234`). They close
+send of a remote-control answer (`agents/roomlerd/src/signaling.rs:6434`). They close
 there, together and off the loop as after a transient exit, behind one warning that
 names the count: `a connection ended without its exit arm; closing the tunnel peers it
 left`. The QUIC peers are parked or ended as a transient exit does.
@@ -1233,10 +1544,10 @@ life. An exit arm added later that forgets its sweep is caught by the same net.
 
 ⚠️ **A peer's own "closed" report can reach the next connection's loop, and is dropped
 there.** The reap channel of #1754 is one per org loop
-(`agents/roomlerd/src/signaling.rs:1389`), so that a report that lands in a reconnect
+(`agents/roomlerd/src/signaling.rs:1420`), so that a report that lands in a reconnect
 gap is not lost. With the closes off the loop, the report of a peer the sweep closed can
 arrive after the next connection started. No map there holds its session, so the reap
-arm reads "already gone" (`agents/roomlerd/src/signaling.rs:3893`). That rests on one
+arm reads "already gone" (`agents/roomlerd/src/signaling.rs:3927`). That rests on one
 fact: a tunnel client offers a session id once (`crates/tunnel-core/src/driver.rs:1192`).
 
 **What this does not change.** A remote-control session that cannot be kept at a
@@ -1261,7 +1572,7 @@ taken out: no close starts) and `tunnel_peers_of_an_exit_that_ran_its_arm_leave_
 The two #1754 sections free the per-session *peer* when a session ends. They do
 not free a *flow* still live at that moment — and that is the same leak again,
 one layer in. A `webrtc-dc-v1` session torn down mid-flow left the flow's
-[`run_flow`](../crates/tunnel-core/src/forward.rs) `forward.rs:661` hanging
+[`run_flow`](../crates/tunnel-core/src/forward.rs) `forward.rs:675` hanging
 **forever** on both ends: `pump_dc_to_tcp` ends only when its mailbox closes,
 and the one sender lives in the DC's `on_message` closure that the flow's own
 `dc: Arc<RTCDataChannel>` keeps alive; `pump_tcp_to_dc` ends only on a `read`
@@ -1274,11 +1585,11 @@ getting no EOF.
 
 **The rule: when a WebRTC-DC session ends, its live flows end — both halves,
 promptly.** A session-scoped cancellation —
-[`FlowCanceller`](../crates/tunnel-core/src/forward.rs) `forward.rs:530` →
+[`FlowCanceller`](../crates/tunnel-core/src/forward.rs) `forward.rs:544` →
 [`FlowCancel`] `forward.rs:559` — is handed to every `run_flow`, which `select`s
-it against its two pumps. When it fires both pumps are aborted: dropping each
-pump's `TcpStream` half closes the local socket in **both** directions (the app
-or the dst sees EOF/RST, no CLOSE-WAIT), and `run_flow` returns, releasing this
+it against its two pumps. When it fires both pumps stop: each drops its half of the
+`TcpStream`, which closes the local socket in **both** directions (no CLOSE-WAIT), and
+`run_flow` returns, releasing this
 flow's DC reference so the peer's sockets are freed once the peer is closed. The
 flow's `rc:tunnel.tcp.closed` reason is **`ServerTerminated`** — the session was
 torn down, which is neither a clean `Eof` nor a socket `IoError`. A flow's handle can
@@ -1286,17 +1597,31 @@ also carry the flow's own end (`FlowCancel::with_end`, FR-163), which stops that
 alone the same way while its session goes on
 ([below](#a-live-flow-ends-when-the-forward-gate-does-not-admit-it-fr-163)).
 
+⚠️ **A flow cut at this end closes its local socket with a reset, on either carrier (#5211,
+#5226).** tokio's write half sends a FIN when it is dropped, so an app that reads until the
+end took a cut transfer for a whole one, and so did a target taking an upload. A cut that
+comes from the flow's other end is not a reset in every case:
+[What the end of a flow looks like to the program](#what-the-end-of-a-flow-looks-like-to-the-program-5211-5226).
+
 ⚠️ **A mailbox close alone is not enough.** The demux's in-band
 `HALF_CLOSE_MAGIC` path ends only `pump_dc_to_tcp`; `pump_tcp_to_dc` stays parked
 on an idle `read`. Cancellation is what drives **both** halves — an idle app or a
 target holding a half-open connection would otherwise still pin the flow.
+
+⚠️ **A closed mailbox is not the stream's end; the marker is (#5226).** A cut closes the
+mailbox too, since `run_flow` returns and its caller unregisters the flow, and
+`pump_dc_to_tcp` can hear that before it hears the cancel: it looks for the cancel once a poll,
+and one poll writes chunk after chunk. So the demux says it when the peer's marker closes a
+mailbox (`end_at_marker` sets `FlowStats::peer_ended` before it drops the sender), and the pump
+writes an end only then. Every other way a mailbox closes is a cut and resets the socket. A
+marker with the cut right behind it is still the end, for it comes behind every byte.
 
 Where it fires:
 
 | End | Trigger | Where |
 |---|---|---|
 | exit | `AgentTunnelPeer::close` — the one method every real teardown reaches: the `rc:tunnel.terminate` arm, the #1754 reap, and the WS-disconnect sweep (`close_all_tunnel_peers`) | [`peer.rs:354`](../agents/roomlerd/src/tunnel/peer.rs), the handle passed to the flow at [`acceptor.rs:259`](../agents/roomlerd/src/tunnel/acceptor.rs) |
-| client | the DC carrier being dropped (`kill_flow`, the session dying, a re-upgrade drain reaching zero, the standalone CLI's session end) — a `CancelOnDrop` in `Plane::Dc` fires it from `Drop` | [`driver.rs:494`](../crates/tunnel-core/src/driver.rs) · installed at `driver.rs:1288` |
+| client | the DC carrier being dropped (`kill_flow`, the session dying, a re-upgrade drain reaching zero, the standalone CLI's session end) — a `CancelOnDrop` in `Plane::Dc` fires it from `Drop`; a SOCKS5 UDP association ends on it too (#5211) | [`driver.rs:494`](../crates/tunnel-core/src/driver.rs) · installed at `driver.rs:1288` |
 
 ⚠️ **The exclusion is `close`, not the loop exit.** The cancel is tied to
 `AgentTunnelPeer::close`, so a peer that is **kept** — never closed, e.g. one
@@ -1310,11 +1635,84 @@ never cuts an established connection.
 
 Locked by lib tests, each shown red with a one-line `// NC2129-*` negative
 control: `forward::tests::a_live_flow_ends_on_both_ends_when_its_session_is_cancelled`
-(a real two-peer DC flow, both ends idle, cancelled → both see EOF within 2 s),
+(a real two-peer DC flow, both ends idle, cancelled → both see a reset within 2 s),
 `driver::tests::dropping_a_dc_carrier_ends_its_live_connection` (the client
 carrier drop), and `tunnel::peer::tests::closing_the_peer_ends_its_live_flows`
 with its exclusion control `a_kept_peer_keeps_its_live_flows`
-(`agents/roomlerd/src/tunnel/peer.rs`).
+(`agents/roomlerd/src/tunnel/peer.rs`). The reset is held by
+`forward::tests::a_cut_flow_ends_in_an_error_not_in_an_end_of_stream` and
+`a_cut_download_of_a_half_closed_app_is_the_sessions_end`, its limit by
+`a_stream_that_had_ended_stays_whole_when_its_session_is_cancelled`. A cut in the middle of one
+poll of the pump has its own pair, `a_cut_right_behind_a_chunk_is_not_taken_for_the_end` and
+`an_end_with_the_cut_right_behind_it_stays_the_end`, and a flow let go with no cancel at all has
+`a_flow_let_go_without_a_cancel_is_cut_too`.
+
+### What the end of a flow looks like to the program (#5211, #5226)
+
+A program that reads until the end of the stream (a download without a length, `cat` over a
+pipe, a database dump; at the target, an upload into a file) takes a normal end for the whole.
+So a flow writes a normal end once it has come to the far program's own end, and closes the
+socket with a reset where it was cut before that. The ⚠️ cells still read as a whole stream:
+
+| What ends the flow | `webrtc-dc-v1` | `quic-v1` (the default), `quic-derp-v1` |
+|---|---|---|
+| the far program ends its stream | end of stream, behind every byte | the same |
+| the session ends or its connection is lost: a server roll, the loss of the exit's control socket, a stop at the other end | reset | reset; ⚠️ in a brief race end of stream at the target, where the client's daemon stops during an upload that has no answer yet (below) |
+| the daemon at this end stops, updates or is killed | reset | reset |
+| this one flow is ended at this end (FR-163) | reset | reset |
+| this one flow is ended at its other end alone (FR-163) | ⚠️ end of stream: the in-band end marker is the one word a data channel has | reset; ⚠️ end of stream where the client ended it before the exit had answered a byte, which for an upload into a file is the whole upload |
+| the far program resets its connection | ⚠️ end of stream, by the same marker | reset; ⚠️ end of stream with no byte at the target, where the app resets before it has sent one |
+| the forward is refused, or its session ends before it opened | ⚠️ end of stream with no byte; a SOCKS5 client is told of a refusal first | the same |
+
+- **The socket resets from the flow's start, and the end takes that off** (`UntilEnd`,
+  `crates/tunnel-core/src/forward.rs`: linger 0, then none just before the end is written).
+  A cut is not always something a task hears: a runtime that is let go polls none of its tasks
+  again, a stop that runs out of its budget cuts their drops off too
+  (`agents/roomlerd/src/runtime_exit.rs`, #2718), and a killed process runs nothing. There the
+  kernel closes the socket.
+- **On QUIC every read error is a cut** (`pump_flow_quic`): quinn hands out what had arrived,
+  the end included, before it says that the connection is gone. The flow's other half stops with
+  it, or a program that only waits for more would wait for ever.
+- **Each direction is cut for itself, and what counts is the end written to the local socket.**
+  An upload whose end had been written to the target's socket stays whole at the target, while
+  the app, whose answer was still to come, gets the reset. An end that has only come as far as
+  the exit is not enough: the session's stop ends the exit's flow at once, so an upload that
+  still waits there behind a slow target gets the reset, although every byte had arrived on that
+  host. On QUIC the client's flow is not stopped with its session: it writes out what had
+  arrived, the end included.
+- ⚠️ **The price: a reset throws away what the program had not read yet**, also the tail of an
+  answer that was complete on a connection that stays open. The daemon cannot tell that one from
+  a cut one. It is loud, and a retry heals it. A stream whose end was written keeps every byte,
+  with the kernel's own exception: a flow that goes while its program is still sending closes on
+  unread bytes, and that is a reset.
+- **Each end decides for its own program.** An end on a release without this writes a normal end
+  there, whatever the other end runs, and a flow it ends alone (FR-163) reaches the other end as
+  a finished stream.
+- ⚠️ **A client's QUIC stream that is dropped is reset only once the exit has answered a byte**
+  (`SendUntilEnd`); until then it is finished. A reset discards what the exit has not read, and
+  an exit from before #4501 ends the whole session over a stream that fails before its `flow_id`
+  preamble. An answer proves that the preamble was read; bytes sent do not. This is not only the
+  start of a flow: an upload whose target answers at its end or never (`nc -N` into a file) is in
+  this state for its whole length, and one that the client ends alone then (FR-163) reads as whole
+  at the target. A stop of the client's daemon during such an upload can do the same: while its
+  tasks are being dropped the connection may still send the stream's end. That race is brief, and
+  it was read in tokio and quinn, not reproduced; without it the exit loses the connection and
+  resets. The exit's stream carries no preamble, so the exit always resets.
+- **An app whose own connection fails resets the client's stream at once after its first byte**,
+  answered or not. Before its first byte the stream is finished (#4501), also when the answer is
+  already flowing: the target reads a normal end with no byte. Nothing is cut short there, but the
+  target does not hear of the reset.
+
+Locked by `forward::tests` (`crates/tunnel-core/src/forward.rs`):
+`a_cut_quic_flow_ends_in_an_error_not_in_an_end_of_stream`,
+`a_quic_stream_that_had_ended_stays_whole_when_its_session_is_cut`,
+`an_upload_that_had_ended_stays_whole_and_its_open_answer_is_cut`,
+`a_reset_at_one_end_of_a_quic_flow_is_a_reset_at_the_other`,
+`a_flow_let_go_with_its_runtime_is_cut_on_either_carrier`,
+`a_flow_whose_process_is_killed_is_cut`,
+`a_quic_flow_ended_alone_is_cut_at_its_other_end_too` and
+`a_quic_flow_ended_before_its_answer_keeps_its_preamble`; the data channels' own are named in the
+section above.
 
 ### A session the server ends itself closes its QUIC connection at the exit (#4542)
 
@@ -1324,7 +1722,7 @@ exit's QUIC peers (#4721). A terminate the other half sends does not (FR-158 kee
 sessions).
 
 The server says which it is on the frame. `rc:tunnel.terminate` carries an additive
-flag (`crates/remote_control/src/signaling.rs:3348`):
+flag (`crates/remote_control/src/signaling.rs:3362`):
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -1363,8 +1761,8 @@ sequenceDiagram
 ```
 
 **What the exit does.** The `ServerMsg::TunnelTerminate` arm
-(`agents/roomlerd/src/signaling.rs:6902`) hands the QUIC half to
-`terminate_quic_session` (`:8190`), through `terminate_tunnel_quic_session` (`:8240`): a
+(`agents/roomlerd/src/signaling.rs:7102`) hands the QUIC half to
+`terminate_quic_session` (`:8409`), through `terminate_tunnel_quic_session` (`:8459`): a
 session claimed from the exit's kept table and not yet answered leaves the table first, and
 its terminate is handled as one with the flag (FR-158 P3a,
 [below](#the-exit-keeps-its-sessions-for-the-window-p3a)):
@@ -1378,21 +1776,21 @@ its terminate is handled as one with the flag (FR-158 P3a,
   The endpoint's UDP socket, and on the relayed flavours the TURN allocation, go once
   the closed connection drains. A peer R3 parked and reclaimed is ended the same way;
 - **without it**, `AgentQuicPeer::close`, and the session's `SessionLink` is kept in
-  `ENDED_QUIC_SESSIONS` (`agents/roomlerd/src/signaling.rs:8164`) for 60 s
+  `ENDED_QUIC_SESSIONS` (`agents/roomlerd/src/signaling.rs:8383`) for 60 s
   (`ENDED_SESSION_TTL`, at most 64 sessions a tenant, the oldest first out). A
   terminate with the flag that arrives after one without still reaches the session
   through it and ends it.
 
 A `SessionLink` (`agents/roomlerd/src/tunnel/quic_peer.rs:89`) holds a `Weak` to the
 connection and the stop every flow runs under (`run_flow_quic_until`,
-`crates/tunnel-core/src/forward.rs:859`, for TCP; a `select` for UDP,
+`crates/tunnel-core/src/forward.rs:885`, for TCP; a `select` for UDP,
 `agents/roomlerd/src/tunnel/acceptor.rs:642`), so a kept link holds no socket. A
 forward still waiting for its stream (`take_flow`,
 `agents/roomlerd/src/tunnel/quic_peer.rs:622` and `:635`) returns when the session
 ends.
 
 **The reap.** A #1754 reap (`ReapSignal::QuicConnEnded`) goes through `reap_quic_peer`
-(`agents/roomlerd/src/signaling.rs:8222`, from the reap arm at `:3910`) to
+(`agents/roomlerd/src/signaling.rs:8441`, from the reap arm at `:3944`) to
 `AgentQuicPeer::reap` (`agents/roomlerd/src/tunnel/quic_peer.rs:678`): when the
 connection itself has ended (`close_reason()` is set), it ends the session as above.
 When the connection is still up, it only closes the peer and keeps the session's link.
@@ -1435,7 +1833,7 @@ it on, whatever the setting says ([FR-158](fr/FR-158-tunnel-session-outlives-con
 |---|---|---|---|
 | **The window**, `rc.tunnel_resume_secs` (`ROOMLER__RC__TUNNEL_RESUME_SECS`), in seconds | the server's config, read at boot (`crates/config/src/settings.rs:1142`); at most 120 s is announced (`capped_window`, `crates/modules/fleet/src/resume_scope.rs:496`) | 0: nothing is announced or recorded, the sweep does not run, a socket loss ends every session as before, a claim is refused with nothing read, and a device's removal reads nothing | 0, with the roll that restarts the pods |
 | **The resume scope**, FR-138's list (`GET` / `PUT /api/admin/rc-resume-scope`) | `rc_resume_scope` | empty | a `PUT` without the device or org: each connection it covered is told a window of 0, which withdraws it |
-| **The device's switch**, `tunnel_sessions_survive_reattach` (`ROOMLERD_TUNNEL_SESSIONS_SURVIVE_REATTACH`), which the hello says as the verb `tunnel-resume` in `AgentCaps.rpc` | the device's config, read at each connection's hello (`tunnel_sessions_survive_enabled`, `agents/roomlerd/src/signaling.rs:8380`); the device's own, never pushed ([remote-config.md](remote-config.md#6-shape)) | off | off on the device, then a restart: a connection without the verb is never told a window |
+| **The device's switch**, `tunnel_sessions_survive_reattach` (`ROOMLERD_TUNNEL_SESSIONS_SURVIVE_REATTACH`), which the hello says as the verb `tunnel-resume` in `AgentCaps.rpc` | the device's config, read at each connection's hello (`tunnel_sessions_survive_enabled`, `agents/roomlerd/src/signaling.rs:8599`); the device's own, never pushed ([remote-config.md](remote-config.md#6-shape)) | off | off on the device, then a restart: a connection without the verb is never told a window |
 
 **Which sessions are kept** (`keepable`, `crates/modules/network/src/tunnel_resume.rs:212`): a quic-v1 session that
 is live (its exit said `rc:tunnel.quic.ready`), opened by a device (a tunnel client's sessions are not kept), whose two
@@ -1451,7 +1849,7 @@ scope change sets the cell and tells the device again (`reannounce_tunnel`, `res
 `Hub::announce_tunnel_window`, `crates/modules/fleet/src/hub/resume.rs:400`), and a teardown reads its own
 connection's window. The scope's `GET` and `PUT` answer `tunnel_window_secs` beside `window_secs`.
 
-**The record.** `tunnel_sessions` (`TunnelSessionRecord`, `crates/remote_control/src/models.rs:5619`) holds one row
+**The record.** `tunnel_sessions` (`TunnelSessionRecord`, `crates/remote_control/src/models.rs:5756`) holds one row
 per kept session, `_id` the session id, inserted when the exit says ready (`on_quic_ready`, `tunnel_resume.rs:522`,
 from the exit's frame before it is relayed). The insert is spawned, so the relay never waits on MongoDB:
 
@@ -1670,44 +2068,44 @@ run on the pod's two maps with what it starts recorded (`Spawns`, `tunnel_resume
 
 The exit device keeps the quic-v1 sessions it serves through the loss of its control socket, in its org loop's kept
 table (`KeptTunnels`, `agents/roomlerd/src/tunnel/kept.rs:207`, owned by `run`,
-`agents/roomlerd/src/signaling.rs:1477`, and lent to each connection), claims them in its next hello, and takes back
+`agents/roomlerd/src/signaling.rs:1508`, and lent to each connection), claims them in its next hello, and takes back
 what the server answers. The client's half is P3b ([below](#the-client-keeps-its-sessions-for-the-window-p3b)): with
 both, a session is kept through either device's redial and through a roll. The server keeps a session only while both
 devices' connections hold a window, so the client device turns its switch on too.
 
-The switch is read once a connection, at its hello (`signaling.rs:2462`), and the window is the last
+The switch is read once a connection, at its hello (`signaling.rs:2493`), and the window is the last
 `rc:agent.tunnel_resume_window` that connection heard (`set_window`, `kept.rs:279`): at most 120 s (`WINDOW_CAP`,
 `agents/roomlerd/src/session_table.rs:71`), withdrawn by 0, and ignored with the switch off. What a connection's end
 does to the sessions it serves as their exit is decided by the exit's kind, FR-138's (`ConnExit::kind`,
 `session_table.rs:227`), in `detach` (`kept.rs:404`), called from `park_survived_quic_peers`
-(`signaling.rs:8442`) at each arm's park, and from `run` (`signaling.rs:1711`) for an exit that skipped its arm:
+(`signaling.rs:8672`) at each arm's park, and from `run` (`signaling.rs:1742`) for an exit that skipped its arm:
 
 | The connection ends | The switch on and a window | Otherwise |
 |---|---|---|
-| on a transient exit (an RX deadline, an unanswered keepalive, a read or write error, the server's close, a pong's RTT, a rekey) or a net-change one (a net-change probe or its reprobe, a failed ping, a hand-over) | each live quic-v1 session, direct or over TURN, is kept until now plus the window; a quic-derp-v1 session, and one whose QUIC connection already ended (#1754), ends | the table takes nothing: R3's park runs as before (`park_quic_peers`, `signaling.rs:8458`) |
-| on a terminal exit (a shutdown, a goodbye, a key rotation, a sleep, a resume from suspend) | every session the table holds ends, and every session of the connection (`end_all`, `kept.rs:461`, at the shutdown, goodbye and key-rotation arms, `signaling.rs:2858`, `:6389`, `:7717`) | what the table holds ends; the connection's sessions end or park as before |
-| by an exit that skipped its arm (a `?`) | every session of the connection ends | the connection's sessions close as before (`close_stranded_tunnel_peers`, `signaling.rs:7989`) |
+| on a transient exit (an RX deadline, an unanswered keepalive, a read or write error, the server's close, a pong's RTT, a rekey) or a net-change one (a net-change probe or its reprobe, a failed ping, a hand-over) | each live quic-v1 session, direct or over TURN, is kept until now plus the window; a quic-derp-v1 session, and one whose QUIC connection already ended (#1754), ends | the table takes nothing: R3's park runs as before (`park_quic_peers`, `signaling.rs:8688`) |
+| on a terminal exit (a shutdown, a goodbye, a key rotation, a sleep, a resume from suspend) | every session the table holds ends, and every session of the connection (`end_all`, `kept.rs:461`, at the shutdown, goodbye and key-rotation arms, `signaling.rs:2954`, `:6602`, `:7947`) | what the table holds ends; the connection's sessions end or park as before |
+| by an exit that skipped its arm (a `?`) | every session of the connection ends | the connection's sessions close as before (`close_stranded_tunnel_peers`, `signaling.rs:8219`) |
 
 In each row, a session claimed by the ending connection and not yet answered waits again with the deadline it was
 kept with, window or not, unless the exit is terminal or its QUIC connection ended: a deadline is set once, at the
 first detach (FR-138's M3).
 
-**The claim** (`begin_connection`, `kept.rs:239`, at the hello, `signaling.rs:2465`). The hello says
+**The claim** (`begin_connection`, `kept.rs:239`, at the hello, `signaling.rs:2496`). The hello says
 `tunnel-resume` while the switch is on (`apply_tunnel_resume_word`, `kept.rs:88`, by equality, from
-`Announcer::caps`, `signaling.rs:9154`) and names every kept session once, oldest session id first, as
-`{session_id, role: exit}` (`kept_tunnels`, `signaling.rs:2544`). Before the hello the device ends what can no longer
+`Announcer::caps`, `signaling.rs:9392`) and names every kept session once, oldest session id first, as
+`{session_id, role: exit}` (`kept_tunnels`, `signaling.rs:2577`). Before the hello the device ends what can no longer
 be claimed: everything when it reads its switch off, and otherwise each session past its deadline or whose QUIC
 connection ended, and each past the first 256 (`MAX_CLAIMS`, `kept.rs:56`, the server's `MAX_TUNNEL_CLAIMS`). What
 the hello claimed is back in the connection's map before the connection reads its first frame (`adopt`, `kept.rs:299`,
-at `signaling.rs:2737`), each with the deadline it was kept with, and waits there for its answer:
+at `signaling.rs:2770`), each with the deadline it was kept with, and waits there for its answer:
 
 | The device hears | The exit |
 |---|---|
-| `rc:tunnel.resumed`, before the deadline | settles the claim: its timer stops, and the session goes on with no deadline until its next detach (`resumed`, `kept.rs:324`, from `answer_tunnel_resumed`, `signaling.rs:8265`) |
+| `rc:tunnel.resumed`, before the deadline | settles the claim: its timer stops, and the session goes on with no deadline until its next detach (`resumed`, `kept.rs:324`, from `answer_tunnel_resumed`, `signaling.rs:8495`) |
 | `rc:tunnel.resumed` after the deadline, or for a session the device no longer holds | ends the session, and answers `rc:tunnel.terminate` |
 | `rc:tunnel.resumed` again, for a session it settled | nothing |
-| `rc:tunnel.terminate`, a refused claim among them | the claim leaves the table, and the session ends with its QUIC connection closed, whatever `close_connection` says (`settle`, `kept.rs:359`, from `terminate_tunnel_quic_session`, `signaling.rs:8240`) |
-| nothing by the deadline | the session's timer ends it, whether or not a control socket is up, and only then reports `kept_deadline` on the org loop's reap channel (`Kept::new`, `kept.rs:124`; `ReapSignal::KeptDeadline`, `agents/roomlerd/src/tunnel/reap.rs:53`): a claim still in the connection's map leaves it, and the server is told, as at a #1754 reap. The reap arm skips the report for a claim settled or ended meanwhile (`reaped`, `kept.rs:377`, from `signaling.rs:3885`) |
+| `rc:tunnel.terminate`, a refused claim among them | the claim leaves the table, and the session ends with its QUIC connection closed, whatever `close_connection` says (`settle`, `kept.rs:359`, from `terminate_tunnel_quic_session`, `signaling.rs:8470`) |
+| nothing by the deadline | the session's timer ends it, whether or not a control socket is up, and only then reports `kept_deadline` on the org loop's reap channel (`Kept::new`, `kept.rs:124`; `ReapSignal::KeptDeadline`, `agents/roomlerd/src/tunnel/reap.rs:53`): a claim still in the connection's map leaves it, and the server is told, as at a #1754 reap. The reap arm skips the report for a claim settled or ended meanwhile (`reaped`, `kept.rs:377`, from `signaling.rs:3985`) |
 
 **Either order.** The exit can hear the answer, its connection's window and a forward request the server held while
 it was away in any order ([the claim](#the-claim-p2b)). A forward for a claimed session finds the session in the map
@@ -1771,7 +2169,7 @@ With P3a's exit, a session is kept through either device's redial and through a 
 
 The switch is the device's own, the one P3a reads (`tunnel_sessions_survive_reattach`): read once a connection,
 before its hello, it is handed to the hub too (`begin_connection`, `client_mgr.rs:479`, from `connect_once`,
-`agents/roomlerd/src/signaling.rs:2468`). The window is the connection's last `rc:agent.tunnel_resume_window`, which
+`agents/roomlerd/src/signaling.rs:2499`). The window is the connection's last `rc:agent.tunnel_resume_window`, which
 the hub reads on its way to the exit's arm (`set_window`, `client_mgr.rs:554`, from the hub's intercept, `:1278`): at
 most 120 s (`WINDOW_CAP`), withdrawn by 0, and ignored with the switch off. The hub holds what it keeps in one table
 (`Keep`, `client_mgr.rs:170`), each session away, claimed or resumed (`Held`, `:186`).
@@ -1788,7 +2186,7 @@ runs:
 
 A session resumed after an earlier loss is kept again with a new deadline, and one no flow names any more ends.
 
-**The connection's end** (`connection_ended`, `client_mgr.rs:614`, from `run`, `signaling.rs:1715`, with the exit
+**The connection's end** (`connection_ended`, `client_mgr.rs:614`, from `run`, `signaling.rs:1746`, with the exit
 `run` took):
 
 | The connection ended | The hub |
@@ -1800,7 +2198,7 @@ A session resumed after an earlier loss is kept again with a new deadline, and o
 **The claim.** Before the hello the hub ends what can no longer be claimed: everything when it reads the switch off,
 and otherwise each session past its deadline or whose source ended, and each past the room the exit's claims leave in
 the hello's 256 (`MAX_CLAIMS`, `agents/roomlerd/src/tunnel/kept.rs:56`). The hello names the rest once each, oldest
-session id first, after the exit's (`kept_tunnels`, `signaling.rs:2552`), and each waits for its answer:
+session id first, after the exit's (`kept_tunnels`, `signaling.rs:2585`), and each waits for its answer:
 
 | The hub hears | What happens |
 |---|---|
@@ -1876,7 +2274,7 @@ Locked by lib tests in `agents/roomlerd/src/tunnel/client_mgr.rs`:
 `every_way_out_of_the_clients_kept_table_ends_its_session`, beside P1b's three, which hold the path with the switch
 off; in `crates/tunnel-core/src/driver.rs`: `a_request_lost_with_its_socket_does_not_count_toward_the_backstop` and
 `a_timeout_on_the_socket_it_went_out_on_still_counts`. A macOS CI step runs the hub's cells
-(`.github/workflows/ci.yml:1762`). And the integration cells in `crates/tests/src/tunnel_survival_tests.rs`, with both
+(`.github/workflows/ci.yml:1810`). And the integration cells in `crates/tests/src/tunnel_survival_tests.rs`, with both
 switches on (`Switches::On`, `:172`): cell A, `an_in_flight_tunnel_connection_survives_a_rolled_pod` (`:401`), a roll
 with three connections opening as the pod goes down, and cell C,
 `an_in_flight_tunnel_connection_survives_its_clients_control_socket_cycling` (`:495`), in each of which the forward
@@ -1960,19 +2358,19 @@ sequenceDiagram
     S->>C: relayed
 ```
 
-The channel (`signaling.rs:1398`) has the #1754 reap channel's shape: created in
+The channel (`signaling.rs:1429`) has the #1754 reap channel's shape: created in
 `signaling::run` **per org loop** — a process-global sender would land a secondary
 org's peer in the primary's maps — borrowed into every `connect_once`, a sender
 retained for the loop's life so the receiver never closes. The in-flight
 bookkeeping is `PendingQuicSetups` (`agents/roomlerd/src/tunnel/quic_setup.rs`),
-fresh per connection (`agents/roomlerd/src/signaling.rs:2746`) like the session maps, and free of I/O
+fresh per connection (`agents/roomlerd/src/signaling.rs:2779`) like the session maps, and free of I/O
 so tests drive it directly:
 
 | While a setup is in flight… | Rule | Where |
 |---|---|---|
-| `rc:tunnel.quic.candidate` for the session | **buffered** on the entry (≤ 16), permitted on the peer the moment it lands, **before** the ready goes out — without its TURN permission coturn drops the client's opening Initials, so a dropped candidate is a session that silently never connects | `agents/roomlerd/src/signaling.rs:6851-6859`, `quic_setup.rs:243` |
-| `rc:tunnel.terminate` for the session | **cancel**: the result is `close()`d, never inserted (a peer in no map is closed by nobody — the #1754 class) | `agents/roomlerd/src/signaling.rs:6894`, `quic_setup.rs:258` |
-| the result belongs to an attempt this connection does not hold — it finished after the control WS reconnected, or after a cancel-and-retry | **late**: `close()`d. Every attempt carries a process-unique id, checked on completion, so a stale result never evicts a newer attempt for the same session | `quic_setup.rs:272`, `agents/roomlerd/src/signaling.rs:3939` |
+| `rc:tunnel.quic.candidate` for the session | **buffered** on the entry (≤ 16), permitted on the peer the moment it lands, **before** the ready goes out — without its TURN permission coturn drops the client's opening Initials, so a dropped candidate is a session that silently never connects | `agents/roomlerd/src/signaling.rs:7051-7059`, `quic_setup.rs:243` |
+| `rc:tunnel.terminate` for the session | **cancel**: the result is `close()`d, never inserted (a peer in no map is closed by nobody — the #1754 class) | `agents/roomlerd/src/signaling.rs:7094`, `quic_setup.rs:258` |
+| the result belongs to an attempt this connection does not hold — it finished after the control WS reconnected, or after a cancel-and-retry | **late**: `close()`d. Every attempt carries a process-unique id, checked on completion, so a stale result never evicts a newer attempt for the same session | `quic_setup.rs:272`, `agents/roomlerd/src/signaling.rs:3973` |
 | a second `rc:tunnel.quic.setup` for a session whose first is live | **refused** (`AlreadyPending`, a warn, no ready): the server sends one setup per open, the first attempt already answers the session, and a second ~20 s allocation per duplicate would be an amplifier. After a cancel a new attempt may start; the old one's result is late | `quic_setup.rs:210` |
 | more than 64 setups in flight on one connection | **refused** (`AtCapacity`, a warn, no ready — the client soft-falls back exactly as after a failed allocation). Each in-flight setup is one task and one allocation, so the cap is a socket bound: above the largest legitimate burst (every client daemon re-opening every declared route to this exit after a server roll), two orders of magnitude under the port-range exhaustion above | `quic_setup.rs:61` |
 | the control WS ends | the entry map dies with the connection (one log line names how many were in flight); the results reach the next connection and are closed there. The #1754 teardown and R3 parking of the **maps** are unchanged | `quic_setup.rs:335` |
@@ -2097,7 +2495,7 @@ established beside the first, promoted, the first drained.
 | Piece | What it is | Where |
 |---|---|---|
 | `establish_tunnel_session` | everything a session did up to (not including) its bind — hello/open, the transport handshake, the DC pool open or the QUIC connection authenticated, the dispatcher task, the keepalive, the #1754 terminate guard — returning `Establishment::Established(carrier)`, or the same `QuicSetupFailed` soft-fall the ladder always keyed on | [`driver.rs:963`](../crates/tunnel-core/src/driver.rs) |
-| `Carrier` | **one type for both transports** — they differ only in the plane they pump on, everything else (sink, session id, target, reply registry, the P7 backstop, the dispatcher, the guard) is the same object. `carry(tcp, peer_addr)` spawns exactly the per-connection task the accept loop used to; `active()` counts connections in flight; `dead()` is the accept loop's old exit arms (the dispatcher exited · the P7 backstop tripped · QUIC `conn.closed()`), sending the same `io_error` terminate the loops sent; **dropping it is the old end of the session function** — dispatcher aborted, peer closed, terminate sent | [`driver.rs:453`](../crates/tunnel-core/src/driver.rs) · `carry` `:614` · `dead` `:778` |
+| `Carrier` | **one type for both transports** — they differ only in the plane they pump on, everything else (sink, session id, target, reply registry, the P7 backstop, the dispatcher, the guard) is the same object. `carry(tcp, peer_addr)` spawns exactly the per-connection task the accept loop used to; `active()` counts connections in flight; `dead()` is the accept loop's old exit arms (the dispatcher exited · the P7 backstop tripped · QUIC `conn.closed()`) and, since #5211, the end of the data channels, sending the same `io_error` terminate the loops sent; **dropping it is the old end of the session function** — dispatcher aborted, peer closed, terminate sent | [`driver.rs:453`](../crates/tunnel-core/src/driver.rs) · `carry` `:614` · `dead` `:778` |
 | `FlowListener` | the flow's port: bound **once**, an accept task hands each connection to the current carrier — or **holds** it while there is none — under one lock, so "no carrier ⇒ hold" and "install ⇒ drain the hold" cannot interleave to strand one, and (#1816) the hand-off itself — `carry`, which counts the connection — runs under that lock too, so it cannot interleave with a promotion's swap | [`flow_listener.rs:90`](../crates/tunnel-core/src/flow_listener.rs) · `install` `:150` · `offer` `:197` |
 | `HoldPolicy` | the hold's bounds: at most **64** connections, each for at most **30 s**; past either bound the connection is **closed** (the client sees EOF), never refused | [`flow_listener.rs:67`](../crates/tunnel-core/src/flow_listener.rs) |
 | the daemon's flow | binds once when its supervisor starts (a failed bind retries on the same ladder a failed session did), runs the transport ladder to a carrier, installs it, waits for `dead()`, clears, backs off — the port bound throughout | [`client_mgr.rs:1986`](../agents/roomlerd/src/tunnel/client_mgr.rs) `run_flow_supervisor` · `:2179` `run_flow_cycle` |
@@ -2342,7 +2740,7 @@ originator is matched as the person it acts for, its `owner_user_id`:
 | A device opening forwards over its own device socket: `forward --daemon`, a declared route, a supervised SOCKS5 listener ([tunnel-install.md](tunnel-install.md#declared-routes-daemon-supervised--p6)) | the device's owner, as read when the device's socket connected | a role the device's owner holds in the org | `AgentId` = this device; a `TunnelClientId` never matches it | yes |
 
 The roles come from `forward_role_ids` (`crates/modules/network/src/tunnel.rs:1466`),
-through `TenantDao::member_live_role_ids` (`crates/services/src/dao/tenant.rs:868`),
+through `TenantDao::member_live_role_ids` (`crates/services/src/dao/tenant.rs:988`),
 the same read every gate that matches a role makes
 ([permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used)):
 
@@ -2477,11 +2875,11 @@ each once per pass (`Reads`, `flows.rs:606`):
 
 | What it reads | The flow ends when | The read |
 |---|---|---|
-| a device origin's row | the row is gone, or fleet's rule for a device refuses it: deleted or quarantined (`refusal_reason`, as [step 3b](#a-devices-own-open-is-answered-from-its-own-row-4639) applies it) | one read for every device of the pass, exits and origins (`find_by_ids_on_the_primary`, `crates/services/src/dao/agent.rs:564`) |
-| a tunnel client's row | the row is gone, the admission rule refuses it with the generation its socket was admitted at ([one rule](#one-rule-admits-a-tunnel-client-4574)), or its owner is not a member of its org | `find_any_in_tenant_on_the_primary` (`crates/services/src/dao/tunnel_client.rs:388`); the membership, `is_member_on_the_primary` (`crates/services/src/dao/tenant.rs:646`) |
+| a device origin's row | the row is gone, or fleet's rule for a device refuses it: deleted or quarantined (`refusal_reason`, as [step 3b](#a-devices-own-open-is-answered-from-its-own-row-4639) applies it) | one read for every device of the pass, exits and origins (`find_by_ids_on_the_primary`, `crates/services/src/dao/agent.rs:579`) |
+| a tunnel client's row | the row is gone, the admission rule refuses it with the generation its socket was admitted at ([one rule](#one-rule-admits-a-tunnel-client-4574)), or its owner is not a member of its org | `find_any_in_tenant_on_the_primary` (`crates/services/src/dao/tunnel_client.rs:388`); the membership, `is_member_on_the_primary` (`crates/services/src/dao/tenant.rs:766`) |
 | the exit's row | the row is gone, deleted or quarantined | the devices' read above |
 | the org's live policies, and the subject, built by the gate's own builder (`forward_subject`, `crates/modules/network/src/tunnel.rs:1567`) | `check_forward_request` (`crates/tunnel-core/src/policy.rs:230`) refuses the flow: its host is longer than 255 bytes, or no live policy admits its subject to that exit, destination and protocol | `list_active_for_tenant_on_the_primary` (`crates/services/src/dao/tunnel_policy.rs:71`) |
-| the owner's roles in that org, only when a live policy names a role | as the row above | `member_live_role_ids_on_the_primary` (`tenant.rs:879`) |
+| the owner's roles in that org, only when a live policy names a role | as the row above | `member_live_role_ids_on_the_primary` (`tenant.rs:999`) |
 | the owner's membership of that org, only when a live policy names the owner | as the row above: a `UserId` subject matches the owner only while a member ([above](#who-a-forward-is-matched-as-3635)) | `is_member_on_the_primary` |
 
 - **Nothing transient decides.** A socket's presence, the exit's presence, a kept
@@ -2521,13 +2919,13 @@ The device ends the flow when the frame arrives.
 `crates/modules/fleet/src/hub/access.rs:296`):
 
 1. `rc:tunnel.tcp.end` or `rc:tunnel.udp.end` `{session_id, flow_id}`
-   (`ServerMsg::TcpFlowEnd`, `UdpFlowEnd`, `crates/remote_control/src/signaling.rs:3679`,
-   `:3688`) is sent to the flow's exit, and to its origin when the origin is another
+   (`ServerMsg::TcpFlowEnd`, `UdpFlowEnd`, `crates/remote_control/src/signaling.rs:3821`,
+   `:3830`) is sent to the flow's exit, and to its origin when the origin is another
    device, each through its connection, to this pod or to another (below).
 2. It goes only to a device of the org whose policies decide the flow, on a connection
    that advertises `tunnel-flow-end` (`RpcCap::TunnelFlowEnd`,
-   `crates/remote_control/src/models.rs:1309`), read at registration and at each caps
-   announcement (`crates/modules/fleet/src/socket.rs:452`, `:1062`) and matched by
+   `crates/remote_control/src/models.rs:1360`), read at registration and at each caps
+   announcement (`crates/modules/fleet/src/socket.rs:452`, `:1092`) and matched by
    equality. A connection without the verb is sent nothing, with a DEBUG line, and the
    flow goes on there.
 3. Once per connection: the send and the connection's memory of it are one step under
@@ -2601,15 +2999,15 @@ sequenceDiagram
     Note over P: each end sent is counted, and the flow's line written once
 ```
 
-**On the device** (the arm, `agents/roomlerd/src/signaling.rs:7815`; `end_tunnel_flow`,
-`:8324`): the flow ends at every end this process is of it, with `server_terminated`,
+**On the device** (the arm, `agents/roomlerd/src/signaling.rs:8045`; `end_tunnel_flow`,
+`:8554`): the flow ends at every end this process is of it, with `server_terminated`,
 and its session and the session's other flows go on.
 
 | The device is the flow's | What it does |
 |---|---|
-| exit, on webrtc-dc-v1 | stops the flow's pumps, closes its socket to the destination, sends the flow's in-band end marker so the other end of the flow closes too (`send_half_close`, `crates/tunnel-core/src/forward.rs:1398`), and reports the close, `rc:tunnel.tcp.closed` or `rc:tunnel.udp.closed` with `server_terminated` (`handle_forward_request`, `handle_udp_forward_request`, `agents/roomlerd/src/tunnel/acceptor.rs:164`, `:454`) |
-| exit, on quic-v1 | stops the flow's pumps and drops its stream, whose send half then finishes and whose receive half stops, closes its socket to the destination, and reports the close the same way (`handle_forward_request_quic`, `handle_udp_forward_request_quic`, `acceptor.rs:303`, `:576`) |
-| origin: `forward --daemon`, a declared route, a supervised SOCKS5 listener | ends the local connection or UDP flow, closes the exit's end on the data path as the exit closes the origin's, and reports the close (`crates/tunnel-core/src/driver.rs:1341`, `:2381`; UDP, `crates/tunnel-core/src/udp.rs:280`, `:368`) |
+| exit, on webrtc-dc-v1 | stops the flow's pumps, closes its socket to the destination, sends the flow's in-band end marker so the other end of the flow closes too (`send_half_close`, `crates/tunnel-core/src/forward.rs:1476`), and reports the close, `rc:tunnel.tcp.closed` or `rc:tunnel.udp.closed` with `server_terminated` (`handle_forward_request`, `handle_udp_forward_request`, `agents/roomlerd/src/tunnel/acceptor.rs:164`, `:454`) |
+| exit, on quic-v1 | stops the flow's pumps and drops its stream, whose send half is then reset (a UDP flow's finishes) and whose receive half stops, closes its socket to the destination, and reports the close the same way (`handle_forward_request_quic`, `handle_udp_forward_request_quic`, `acceptor.rs:303`, `:576`) |
+| origin: `forward --daemon`, a declared route, a supervised SOCKS5 listener | ends the local connection or UDP flow, closes the exit's end on the data path as the exit closes the origin's, and reports the close (`crates/tunnel-core/src/driver.rs:1395`, `:2435`; UDP, `crates/tunnel-core/src/udp.rs:280`, `:368`) |
 
 An end that comes before the exit has dialed means no dial: each of the four handlers
 looks at the flow's end before it dials and races the dial against it (`unless_ended`,
@@ -2624,18 +3022,18 @@ it dialed closes.
 
 - **The registry** (`crates/tunnel-core/src/live_flows.rs`). Each flow a process
   carries is held by session, flow id and protocol, with its own end (`FlowEnd`,
-  `crates/tunnel-core/src/forward.rs:597`), which joins its session's cancel
-  (`FlowCancel::with_end`, `forward.rs:570`): the flow stops as it stops at its
+  `crates/tunnel-core/src/forward.rs:611`), which joins its session's cancel
+  (`FlowCancel::with_end`, `forward.rs:584`): the flow stops as it stops at its
   session's end. An exit holds a flow from the arm that reads its request, before the
-  handler runs (`exit_flow`, `agents/roomlerd/src/signaling.rs:8302`), and a client's
+  handler runs (`exit_flow`, `agents/roomlerd/src/signaling.rs:8532`), and a client's
   driver from before it asks for the flow, so an end that follows the server's answer
   finds it. A flow leaves the registry when its handler returns. An end latches: a
   flow still dialing ends as it starts. An end for a flow the process does not carry,
   or one already ended, changes nothing (a DEBUG line); one that ends a flow writes an
-  INFO line, `rc:tunnel flow ended at the server's word` (`signaling.rs:8339`).
+  INFO line, `rc:tunnel flow ended at the server's word` (`signaling.rs:8569`).
 - **The verb.** Every build advertises `tunnel-flow-end`
-  (`agents/roomlerd/src/encode/caps.rs:5022`), and `ROOMLERD_ACCESS_ENDS=0` withdraws it
-  at each announcement (`apply_flow_end_word`, `agents/roomlerd/src/signaling.rs:8946`),
+  (`agents/roomlerd/src/encode/caps.rs:5184`), and `ROOMLERD_ACCESS_ENDS=0` withdraws it
+  at each announcement (`apply_flow_end_word`, `agents/roomlerd/src/signaling.rs:9166`),
   read as it is for `ssh-revoke`
   ([roomler-ssh.md](roomler-ssh.md#a-granted-session-ends-with-its-persons-access-fr-163)).
   While the switch is off, a frame that still arrives ends nothing, with a WARN, and
@@ -2646,8 +3044,8 @@ on a pod that holds no record of its flows. After `rc:tunnel.resumed`, an exit w
 verb answers a claim it settles, and a repeated answer, with `rc:tunnel.flows
 {session_id, flows}`: the flows of that session it carries as its exit and that are
 not ended, each with its flow id, protocol and destination, at most 4096
-(`report_tunnel_flows`, `agents/roomlerd/src/signaling.rs:8288`; `ClientMsg::TunnelFlows`,
-`crates/remote_control/src/signaling.rs:1983`). The server takes the report only to end
+(`report_tunnel_flows`, `agents/roomlerd/src/signaling.rs:8518`; `ClientMsg::TunnelFlows`,
+`crates/remote_control/src/signaling.rs:2082`). The server takes the report only to end
 flows (`take_report`, `crates/modules/network/src/flows.rs:1113`, from the device
 socket's arm, `crates/modules/network/src/agent_socket.rs:171`):
 
@@ -2662,7 +3060,7 @@ socket's arm, `crates/modules/network/src/agent_socket.rs:171`):
 - with `rc.device_access_ends` off, nothing is read.
 
 A server that does not know the tag ignores the frame and keeps the connection
-(`crates/modules/fleet/src/socket.rs:1187`).
+(`crates/modules/fleet/src/socket.rs:1229`).
 
 **The lines and the switch.** Each pod writes one INFO line per recorded flow, the
 first time it has that flow's end sent, through its own hub or another pod's,
@@ -2685,12 +3083,12 @@ does not depend on it.
 | `hub::access::tests::a_flow_is_told_once_per_connection` (`crates/modules/fleet/src/hub/access.rs:695`), `…::a_flow_whose_send_failed_is_told_at_the_next_pass` (`:768`) | the connection's memory of the flows it was told |
 | `dao::agent::tests::an_access_pass_reads_a_forwards_devices_on_the_primary`, `dao::tunnel_client::tests::an_access_pass_reads_a_forwards_tunnel_client_on_the_primary`, `dao::tenant::tests::an_access_pass_reads_a_membership_on_the_primary`, `dao::tunnel_policy::tests::an_access_pass_reads_an_orgs_policies_on_the_primary` | each of the pass's reads goes to the primary under a connection string that prefers otherwise |
 | `flows::tests::a_device_on_another_pod_is_asked_for_there_once_a_pass_with_all_its_flows`, `…::a_device_with_no_record_or_one_naming_this_pod_is_asked_for_nowhere`, `…::an_ask_that_fails_is_one_warn_a_pass_and_is_asked_again_at_the_next`, `…::the_asked_pod_tells_through_its_hub_and_decides_nothing` (`crates/modules/network/src/flows/tests.rs:1189`, `:1271`, `:1320`, `:1396`) | a device on another pod asked for there once a pass, with all its flows, an exit and a device origin alike, and each end counted and its line written once; a device with no record, or one naming this pod, asked for nowhere; a pod that does not answer, and records that cannot be read, one WARN a pass each and asked again at the next; the asked pod's answer, told through its hub for the org the ask names, nothing with the switch off, and a body that is not an ask refused |
-| `live_flows::tests` (`crates/tunnel-core/src/live_flows.rs:207`), `forward::tests::a_flows_own_end_resolves_its_handle_alone` (`crates/tunnel-core/src/forward.rs:2356`), `driver::tests::a_clients_flow_ended_alone_ends_at_the_exit_and_its_session_goes_on`, `…::a_clients_quic_flow_ended_alone_ends_and_its_session_goes_on` (`crates/tunnel-core/src/driver.rs:4351`, `:4414`) | the registry; a flow's own end resolves its handle alone; a client's flow ended alone closes at the exit on both data planes while its session goes on |
+| `live_flows::tests` (`crates/tunnel-core/src/live_flows.rs:207`), `forward::tests::a_flows_own_end_resolves_its_handle_alone` (`crates/tunnel-core/src/forward.rs:2527`), `driver::tests::a_clients_flow_ended_alone_ends_at_the_exit_and_its_session_goes_on`, `…::a_clients_quic_flow_ended_alone_ends_and_its_session_goes_on` (`crates/tunnel-core/src/driver.rs:4598`, `:4661`) | the registry; a flow's own end resolves its handle alone; a client's flow ended alone closes at the exit on both data planes while its session goes on |
 | `udp::tests::an_origins_dc_udp_flow_ends_at_the_servers_end`, `…::an_origins_quic_udp_flow_ends_at_the_servers_end` (`crates/tunnel-core/src/udp.rs:685`, `:728`) | an origin's UDP flow ends at the server's end, with `server_terminated`, on both data planes |
-| `tunnel::peer::tests::the_dc_handlers_end_a_flow_at_its_own_end_and_the_session_goes_on` (`agents/roomlerd/src/tunnel/peer.rs:985`), `tunnel::acceptor::tests::the_quic_handlers_end_a_flow_at_its_own_end_and_the_session_goes_on` (`agents/roomlerd/src/tunnel/acceptor.rs:915`) | the exit's four handlers end one flow at its own end, with `server_terminated`, while a TCP flow of the session carries bytes |
-| `tunnel::acceptor::tests::an_ended_flow_is_not_dialed_and_an_end_during_its_dial_drops_it`, `…::a_quic_tcp_flow_ended_before_its_accept_is_refused_and_never_dialed`, `…::a_quic_udp_flow_ended_before_its_accept_is_refused_and_never_accepted` (`agents/roomlerd/src/tunnel/acceptor.rs:1125`, `:1267`, `:1347`), `tunnel::peer::tests::a_dc_tcp_flow_ended_before_its_accept_is_refused_and_never_dialed`, `…::a_dc_udp_flow_ended_before_its_accept_is_refused_and_never_accepted` (`agents/roomlerd/src/tunnel/peer.rs:1235`, `:1330`) | a flow whose end came first is never dialed and is refused, on each of the four handlers, and an end during the dial drops it, while a flow not ended dials once |
-| `tunnel::peer::tests::a_dc_tcp_flow_ended_after_its_dial_is_refused_and_its_connection_closed`, `…::a_dc_udp_flow_ended_after_its_dial_is_refused_and_never_accepted` (`agents/roomlerd/src/tunnel/peer.rs:1601`, `:1733`) | on webrtc-dc-v1, a flow whose end comes after its dial, while its handler waits for the pool, is refused when the pool opens and never accepted, and the TCP connection it dialed closes, while a flow not ended is accepted |
-| `signaling::announce_tests::the_flow_end_word_follows_the_switch`, `…::a_flow_end_ends_its_flow_at_every_end_and_nothing_with_the_switch_off` (`agents/roomlerd/src/signaling.rs:15449`, `:15490`), `signaling::tests::tunnel_keep::a_resumed_session_that_goes_on_is_answered_with_its_exit_flows` (`:14135`) | the verb and its switch; the arm; the report after `rc:tunnel.resumed` |
+| `tunnel::peer::tests::the_dc_handlers_end_a_flow_at_its_own_end_and_the_session_goes_on` (`agents/roomlerd/src/tunnel/peer.rs:1023`), `tunnel::acceptor::tests::the_quic_handlers_end_a_flow_at_its_own_end_and_the_session_goes_on` (`agents/roomlerd/src/tunnel/acceptor.rs:915`) | the exit's four handlers end one flow at its own end, with `server_terminated`, while a TCP flow of the session carries bytes |
+| `tunnel::acceptor::tests::an_ended_flow_is_not_dialed_and_an_end_during_its_dial_drops_it`, `…::a_quic_tcp_flow_ended_before_its_accept_is_refused_and_never_dialed`, `…::a_quic_udp_flow_ended_before_its_accept_is_refused_and_never_accepted` (`agents/roomlerd/src/tunnel/acceptor.rs:1125`, `:1267`, `:1347`), `tunnel::peer::tests::a_dc_tcp_flow_ended_before_its_accept_is_refused_and_never_dialed`, `…::a_dc_udp_flow_ended_before_its_accept_is_refused_and_never_accepted` (`agents/roomlerd/src/tunnel/peer.rs:1273`, `:1368`) | a flow whose end came first is never dialed and is refused, on each of the four handlers, and an end during the dial drops it, while a flow not ended dials once |
+| `tunnel::peer::tests::a_dc_tcp_flow_ended_after_its_dial_is_refused_and_its_connection_closed`, `…::a_dc_udp_flow_ended_after_its_dial_is_refused_and_never_accepted` (`agents/roomlerd/src/tunnel/peer.rs:1639`, `:1771`) | on webrtc-dc-v1, a flow whose end comes after its dial, while its handler waits for the pool, is refused when the pool opens and never accepted, and the TCP connection it dialed closes, while a flow not ended is accepted |
+| `signaling::announce_tests::the_flow_end_word_follows_the_switch`, `…::a_flow_end_ends_its_flow_at_every_end_and_nothing_with_the_switch_off` (`agents/roomlerd/src/signaling.rs:16271`, `:16312`), `signaling::tests::tunnel_keep::a_resumed_session_that_goes_on_is_answered_with_its_exit_flows` (`:14909`) | the verb and its switch; the arm; the report after `rc:tunnel.resumed` |
 
 ### A retired agent-session grant is refused (FR-137)
 
@@ -2701,7 +3099,7 @@ know. Dropped from the wire, such an open would parse as the device's own and
 reach whatever the device may reach. So:
 
 - `net_grant` stays on `ClientMsg::TunnelOpen`, parse-only
-  (`crates/remote_control/src/signaling.rs:1404`), and no build sends it;
+  (`crates/remote_control/src/signaling.rs:1409`), and no build sends it;
 - the server refuses any open that carries one, at step 3c
   (`crates/modules/network/src/tunnel.rs:1121`), before a tunnel session exists
   (step 4, `:1229`), with `rc:error {code: net_grant_refused}`
@@ -2726,7 +3124,7 @@ is theirs.
 
 | id | what it is | who sends it |
 |---|---|---|
-| `machine_id` | a hash of the client's name, the `HOSTNAME` variable (`COMPUTERNAME` on Windows, `unknown` when it is not set), the OS and the architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1587`) | every client; every server keys by it |
+| `machine_id` | a hash of the client's name, the `HOSTNAME` variable (`COMPUTERNAME` on Windows, `unknown` when it is not set), the OS and the architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1634`) | every client; every server keys by it |
 | `instance_id` | 32 lowercase hex characters the install made at random and keeps on its machine ([FR-159](fr/FR-159-tunnel-client-identity.md) D1) | an FR-159 client, beside `machine_id` (D2): `roomler enroll` and the setup wizard from FR-159's P2 on ([below](#a-tunnel-clients-own-id-fr-159)) |
 
 The `machine_id` is a guess at the machine. Where `HOSTNAME` is not set, two machines
@@ -2734,7 +3132,7 @@ enrolled under one name in one org send one hash, and the second lands on the fi
 row (#4479). The `instance_id` is the install's own. A row keeps the `machine_id` it was
 made with for good, because the client's overlay node is keyed by it, and it holds an
 `instance_id` once an FR-159 client has claimed it (`TunnelClient`,
-`crates/remote_control/src/models.rs:3937`). A row an FR-159 client creates takes its
+`crates/remote_control/src/models.rs:4266`). A row an FR-159 client creates takes its
 `instance_id` as its `machine_id` too (`create_row`, `routes/tunnel.rs:490`), so no legacy hash
 ever finds it.
 
@@ -2806,6 +3204,13 @@ When the update matches nothing the DAO reads the row again to tell why:
 | holds this request's own `instance_id` (one config enrolling twice at once) | `Revived` | the row, revived within the scope: never a second insert, which the unique index would refuse |
 | holds none, and the scope no longer holds (removed meanwhile) | `OutOfScope` | 409 `REMOVED_TUNNEL_CLIENT`, as a revival that lost its scope is |
 
+**A claim is for good.** Removing a client keeps its row's `instance_id`, and so does a revival by
+the `machine_id` alone. So when a machine that was set back to an earlier state is enrolled with
+an older client, it can get its removed row back, and its next enrollment with an FR-159 client
+still makes a second row: the row holds an id that the machine lost with its folder (the outcome
+table, "that row holds another `instance_id`"). The client names the row it leaves behind; remove
+that one. Read on Windows on 2026-12-26.
+
 **A row two machines share splits** over their two enrollments. The other machine keeps
 working on the row with the token it has (D3), and moves to a row of its own at its own
 next enrollment:
@@ -2860,9 +3265,9 @@ function, `enroll_ids` (`agents/roomler-cli/src/identity.rs:90`). The wizard pas
 tunnel dependency.
 
 - **`machine_id`** is the legacy hash, byte for byte (`legacy_machine_id`,
-  `agents/roomler-cli/src/cli.rs:1598`), pinned by a test to values computed from the
+  `agents/roomler-cli/src/cli.rs:1645`), pinned by a test to values computed from the
   derivation before FR-159. Its two environment reads stay in `cli.rs` (`hostname_lossy`,
-  `:1617`), by design: they are part of the hash.
+  `:1664`), by design: they are part of the hash.
 - **`instance_id`** is kept in a file of its own beside the config,
   `<config file name>.instance-id` (`id_file_path`, `identity.rs:73`): `config.toml.instance-id`,
   or beside the path `--config` names. Not inside `config.toml`: every released writer of that
@@ -2929,7 +3334,7 @@ makes no file.
 | no id: the switch is off, the file cannot be read, the OS gives no random bytes, or the file cannot be written | `Enrolling without this client's own id, as an older client does`, and why (`identity.rs:53`) |
 | a file made on another machine or before this machine was renamed, or not an id, is replaced | the file, and why a new id is made |
 | a request that carried an id is answered without `keyed_by`, or with `keyed_by: machine_id` | the server keyed the client the old way (an older server, or its switch is off); the client keeps its id, and its next enrollment against a server that reads it claims the row (`keyed_note`, `:351`) |
-| a new id, where the config it replaces held another row's credential | that row, named by the old token's `sub`, read without verifying it, stays in the organization's list: remove it there if no other machine uses it (`left_behind`, `:379`). The line says the client enrolled with an id of its own only when the answer's `keyed_by` is `instance_id` |
+| a new id, where the config it replaces held another row's credential | that row, named by the old token's `sub`, read without verifying it, stays in the organization's list: remove it there if no other machine uses it (`left_behind`, `:379`). The line says the client enrolled with an id of its own only when the answer's `keyed_by` is `instance_id`. The row is in the list of the organization the replaced config was enrolled in, which can be another one than the new row's |
 
 `roomler enroll` prints each line. The wizard shows the first, the second and the fourth as
 preflight warnings, and logs the third.
@@ -2965,7 +3370,7 @@ or said not to be used, the two places are compared (`one_place`, `config.rs:279
   config keeps it. Once the profile has synced, the others find none, and each one enrolled
   there is a client of its own.
 - **An uninstall** with `install.ps1 -Uninstall` keeps the client's `config` folder and removes
-  the rest of its install folder (`scripts/install.ps1:595-603`).
+  the rest of its install folder (`scripts/install.ps1:622-650`).
 
 | switch | off means |
 |---|---|
@@ -2979,6 +3384,19 @@ The tests: `identity.rs`'s; the move's in `config.rs`, each in a test's own fold
 request and answer in `tunnel_enroll.rs`; `a_windows_machine_names_itself_from_the_os` in
 `machine.rs`; and the wizard's `every_override_the_wizard_reads_is_refused_when_elevated`
 (`launch.rs:777`), which scans `identity.rs` and `config.rs`.
+
+**Read in the field,** by the rows of the organization's list (`GET
+/api/tenant/{tenant_id}/tunnel-client`):
+
+| what | before FR-159 | with the client's own id |
+|---|---|---|
+| two Linux machines, one name, `HOSTNAME` not set | one row for both | two rows |
+| one Linux machine, `HOSTNAME` set and then not set | two rows | one row |
+| a client from before FR-159, updated and enrolled again (Linux; macOS; Windows through the wizard) | a guard, no failing read | the same row |
+| two machines that shared one row, both enrolled again | one row | two rows, and the first to enroll keeps the old one |
+| two Windows machines with names of their own, one enrolled again | a guard, no failing read | two rows, then two |
+
+The releases and the runs are in [FR-159](fr/FR-159-tunnel-client-identity.md)'s field log.
 
 ## What ends a tunnel client
 
@@ -3110,11 +3528,11 @@ which reads the deletion before the status.
   archive does for each of its devices, and the daemon stops on the goodbye: it exits 7
   for its primary org, and a secondary org's loop ends. A deleted or quarantined device
   that connects hears `rc:goodbye` at its connect
-  (`crates/modules/fleet/src/socket.rs:2133-2140`), and one whose row is gone is refused
-  401 before the upgrade (`:2056-2064`). No server path quarantines a device's row
+  (`crates/modules/fleet/src/socket.rs:2159-2166`), and one whose row is gone is refused
+  401 before the upgrade (`:2082-2090`). No server path quarantines a device's row
   while it is connected: the one writer of a device's `quarantined` is a re-enrolment
   that carries it over from a quarantined tombstone
-  (`crates/services/src/dao/agent.rs:377-378`). A temporary device's removal deletes its
+  (`crates/services/src/dao/agent.rs:389-390`). A temporary device's removal deletes its
   row outright, so its open in that window is answered `origin_lookup_failed`.
 - **A server that predates this** answers a refused row and an unreadable one alike,
   `origin_unavailable`, which every client retries.
@@ -3157,7 +3575,7 @@ the process: the next dial meets the upgrade's goodbye, and that ends it.
 server removed (`AGENT_DELETED_EXIT_CODE`, `agents/roomlerd/src/watchdog.rs:121`); a
 daemon cell pins the two together
 (`a_refused_tunnel_client_exits_with_the_status_of_a_removed_row`,
-`agents/roomlerd/src/tunnel/client_mgr.rs:4453`). A service unit that runs `roomler
+`agents/roomlerd/src/tunnel/client_mgr.rs:4792`). A service unit that runs `roomler
 forward` names it the way the daemon's units do, `RestartPreventExitStatus=7`, and is
 not restarted against a server that already said no. Every other failure exits 1, and
 a forward that runs never ends by itself. The last line, on stderr, names the refusal
@@ -3239,7 +3657,7 @@ it opens once more at the next control socket the daemon is given (`Stop`,
 between its row's write and the daemon's stop on the goodbye
 ([step 3b](#a-devices-own-open-is-answered-from-its-own-row-4639)), and a deleted or
 quarantined device that connects hears `rc:goodbye` at its connect
-(`crates/modules/fleet/src/socket.rs:2133-2140`), on which the daemon exits 7 for its
+(`crates/modules/fleet/src/socket.rs:2159-2166`), on which the daemon exits 7 for its
 primary org, and a secondary org's loop ends. So a re-armed flow serves again only on
 a control socket whose row the server admits. The supervisor's `Err` arm reads the
 classifier (`client_mgr.rs:2110`):
@@ -3260,7 +3678,7 @@ stateDiagram-v2
 | | What it does | Where |
 |---|---|---|
 | the stop | the flow reads refused, with the reason: `failed` in `roomler flows`, `FAILED: <reason>` in `route ls`, and no countdown. Its port closes, and a re-upgrade probe in flight and the carriers draining end, as a stopped flow's do | `client_mgr.rs:2110` |
-| the trigger | the next control socket the daemon is given: `publish_sink`, which the signaling loop calls on every accepted connection. `wait_for_next_socket` waits for a socket published after the one the refused open went out on, so one published while the refusal was being read counts, and a flow opens once on each socket, never twice on one | `client_mgr.rs:449`, `agents/roomlerd/src/signaling.rs:2615`, `client_mgr.rs:2525` |
+| the trigger | the next control socket the daemon is given: `publish_sink`, which the signaling loop calls on every accepted connection. `wait_for_next_socket` waits for a socket published after the one the refused open went out on, so one published while the refusal was being read counts, and a flow opens once on each socket, never twice on one | `client_mgr.rs:449`, `agents/roomlerd/src/signaling.rs:2648`, `client_mgr.rs:2525` |
 | refused again | the flow stops again and waits for the next socket: one open for each socket, never a loop | the same arm |
 | more than one org | each org's control socket publishes to that org's own hub ([multi-org.md](multi-org.md)), so a socket starts its own org's flows only | |
 | a daemon restart | starts every flow, as it always did | |
@@ -3305,8 +3723,8 @@ no route writes its `status` after that: only a write to the database sets
 60 s check. Whether the client is connected is derived on
 every read from its live tunnel socket, the way an agent's presence is derived from
 its hub registration (Phase A-1). ONE function does it,
-`derive_tunnel_client_presence` (`crates/modules/fleet/src/agent.rs:2952`), beside
-`derive_agent_presence` (`:2750`), and every list that shows a tunnel client calls
+`derive_tunnel_client_presence` (`crates/modules/fleet/src/agent.rs:3020`), beside
+`derive_agent_presence` (`:2851`), and every list that shows a tunnel client calls
 it: the unified device list and a device's own listing
 (`crates/api/src/routes/device.rs:226`, `crates/api/src/routes/agent_self.rs`), and
 `GET …/tunnel-client` with the PUT's answer
@@ -3327,8 +3745,8 @@ flowchart TD
 
 | What the read finds | `presence` | `is_online` |
 |---|---|---|
-| a socket of the client is live on this pod (`TunnelClientSockets`, `agent.rs:2790`) | `online` | `true` |
-| else, a fresh record of it from any pod (`tunnel_client_presence_batch`, `agent.rs:2918`) | `online` | `true` |
+| a socket of the client is live on this pod (`TunnelClientSockets`, `agent.rs:2891`) | `online` | `true` |
+| else, a fresh record of it from any pod (`tunnel_client_presence_batch`, `agent.rs:3019`) | `online` | `true` |
 | else, the directory answered | `offline` | `false` |
 | else (no Redis, an error, or the 200 ms budget spent), and `last_seen_at` is fresh | `stale` | `false` |
 | else | `offline` | `false` |
@@ -3342,7 +3760,7 @@ after a clean close, so read on its own it would show every client that just clo
 or just enrolled, as `stale`. A directory that answered knows the sockets; the trail
 stands in only for one that did not, and then it is never green: with Redis down, a
 pod reads a client connected to the other pod as `stale` (`tunnel_client_presence`,
-`agent.rs:2982`, and its table test).
+`agent.rs:3083`, and its table test).
 
 ### The record its sockets write
 
@@ -3358,15 +3776,15 @@ live client nor its trail.
 | connect | `last_seen_at` is touched (the check's first run is a full period away); the socket takes a seat on this pod; a client new to this pod gets its token there; the record is claimed with `claim_if_newer`, newest wins by the time each pod minted its token | `handle_tunnel_client_socket` (`crates/modules/network/src/tunnel.rs:197-204`), `PresenceRecord::open` (`:2921`) |
 | every 60 s | the check that re-reads the row and its owner's membership and applies the upgrade's rule to them, `tunnel_admission::admission` (`crates/modules/network/src/tunnel_admission.rs:91`), the rule each `rc:tunnel.open` and the client's HTTP routes ask too ([above](#one-rule-admits-a-tunnel-client-4574)), with the generation the socket was admitted at: a socket the rule refuses is told `rc:tunnel.revoked` with the rule's reason, once its exit is told, and closed; a socket it admits touches `last_seen_at` and refreshes the record with `refresh_if_mine`, the token read live: ours or gone is set again, another pod's is left alone | `spawn_revocation_check` (`crates/modules/network/src/tunnel.rs:2808`), its refresh at `:2852` and, when the row or the membership could not be read, `:2881` |
 | close, 90 s with no frame, or a write past its deadline ([below](#a-socket-that-goes-silent-is-ended-4571)) | the check is aborted and awaited, then the seat leaves; the client's LAST socket on this pod releases the record, compare-and-delete, so an old pod's late close never takes a newer socket's record | `:592-598`, `PresenceRecord::close` (`:2345`) |
-| pod shutdown | every token this pod holds is taken, so no refresh writes it back, then released | `NetworkState::shutdown` (`crates/modules/network/src/lib.rs:1049`) |
+| pod shutdown | every token this pod holds is taken, so no refresh writes it back, then released | `NetworkState::shutdown` (`crates/modules/network/src/lib.rs:1058`) |
 
 - ⚠️ **The client's sockets on one pod share one token**, as an agent's hub slot holds
-  one (`TunnelClientSockets::sit`, `agent.rs:2808`). Two `roomler` processes on one
+  one (`TunnelClientSockets::sit`, `agent.rs:2909`). Two `roomler` processes on one
   machine hold two sockets, and the newer one often closes first (a short `roomler
   ssh` beside a long-lived forward). With a token per socket, that close would delete
   the record the other socket stands behind, and every other pod would read the client
   offline until the next refresh, up to 60 s. Shared, the first close releases nothing;
-  the last one releases the record (`leave`, `:2868`).
+  the last one releases the record (`leave`, `:2969`).
 - ⚠️ **The release waits for the check.** `refresh_if_mine` writes a missing key back:
   that is how a record lost to a Redis blip heals within one check. A refresh still in
   flight after the release would bring the record back for its whole TTL, so the
@@ -3496,11 +3914,11 @@ socket as a lost link, and the client dials again, as after any lost link.
 |---|---|---|
 | The queue | 4,096 frames, and 16 MiB of them, for each socket. tokio allocates its slots 32 at a time as it fills | `OUTBOUND_CAP`, `OUTBOUND_BYTES`, `channel` (`crates/modules/network/src/tunnel/queue.rs:49`, `:60`, `:69`) |
 | The handle | one type for both registries: the overlay's `overlay_nodes_by_id` holds a tunnel client's own, by its id, and the session map `tunnel_clients_by_session` a session's originator's, by the session's id. Its two constructors, one for each kind of connection, set what a full queue does. A push puts its frame on the queue and returns at once, queued, full or closed | `OriginQueue` (`crates/modules/network/src/tunnel/queue.rs:96`), `tunnel_client` (`:227`), `device_origin` (`:247`), `send` (`:279`) |
-| Who pushes | what the session's exit relays; an overlay push to a tunnel-client node; the terminate for each session of an exit whose socket drops | `relay_into` (`crates/modules/network/src/agent_arms.rs:745`), `push_to_client_node` (`crates/modules/network/src/overlay.rs:2373`), `terminate_agent_sessions_now` (`crates/modules/network/src/tunnel.rs:3372`) |
+| Who pushes | what the session's exit relays; an overlay push to a tunnel-client node; the terminate for each session of an exit whose socket drops | `relay_into` (`crates/modules/network/src/agent_arms.rs:745`), `push_to_client_node` (`crates/modules/network/src/overlay.rs:2508`), `terminate_agent_sessions_now` (`crates/modules/network/src/tunnel.rs:3372`) |
 | A tunnel client's full queue | the first push that finds it full (4,096 frames, or a frame past 16 MiB on a queue that holds anything) ends the socket, once: the write side is ended, and the read loop leaves through the teardown a lost link takes. Every later push finds the socket ended. One INFO line names the client, the session when the frame is a session's, and the bound (`full`, `frames` or `bytes`): `a frame for the tunnel-client WS found its queue full; ending it as a lost link` | `ClientEnd::send` (`crates/modules/network/src/tunnel/queue.rs:326`), `ClientEnd::end` (`:357`), the loop's arm for the write side (`crates/modules/network/src/tunnel.rs:363`) |
 | A device origin's full queue | a session a device originates (`Principal::Agent`) has the device's own agent socket's queue, the Hub's (64 frames). A full one drops the frame, as the Hub's own sends to a device do, and the device's socket stays. One WARN line a second at most for each session, with the count since the last: `a frame for a session the device originates found its socket's queue full; dropped` | `DropLine::dropped` (`crates/modules/network/src/tunnel/queue.rs:380`), the handle the agent socket builds (`crates/modules/network/src/agent_socket.rs:301`), `send_to_agent` (`crates/modules/fleet/src/hub.rs:3528-3536`) |
 | A closed queue | the connection has ended or is ending: nothing is queued, and nothing more ends. The relay's line is at DEBUG | `Pushed::Closed` (`crates/modules/network/src/tunnel/queue.rs:127`) |
-| The overlay's count | a push that found a tunnel-client node's queue full counts as `queue_full` in its pass's line, one that found it closed as `not_here` | `Delivery::QueueFull` (`crates/modules/network/src/overlay.rs:2269`) |
+| The overlay's count | a push that found a tunnel-client node's queue full counts as `queue_full` in its pass's line, one that found it closed as `not_here` | `Delivery::QueueFull` (`crates/modules/network/src/overlay.rs:2586`) |
 
 Why these numbers. The largest burst queued for one tunnel client at once: `roomler` holds at most 256 frames for the server (`WS_OUT_CHANNEL_DEPTH`,
 `agents/roomler-cli/src/forward.rs:62`), so at most 256 forward requests go out
@@ -3575,7 +3993,8 @@ to a running `roomlerd` without any token:
 | `ConfigGet` · `ConfigSet` | The config surface, grouped (FR-84 D2) |
 | `RestartDaemon` | "Apply now" — restart only under a proven supervisor (FR-84 D3) |
 | `EncoderCaps` · `Devices` · `Mesh` | What the companion's Overview and Devices pages show (FR-84 D4, D5) |
-| `LiveWork` · `AskForUpdate` | A Mac's update gate (FR-151). `{"t":"live_work"}` answers `{"t":"live_work","d":{…}}`: what an install that restarts this daemon would cut (`rc_sessions`, `ssh_connections`, `exec_runs`, `work` for transfers and recordings, `tunnel_flows` since FR-156 P1, absent from an older daemon's answer and read as none, `net_transition`) and `ask_age_secs`, the age of the newest update ask it recorded. The root update helper reads it from both halves before it installs. `{"t":"ask_for_update"}` records the person's own ask ("Apply update", a `roomlerd self-update` run as the person) and answers `{"t":"update_ask_recorded"}`; a daemon that runs as root refuses it. Neither is served on the person socket (`crates/localapi/src/lib.rs:1924`, `:1932`; `person_may`, `:3895`; [installation.md](installation.md#macos-the-root-update-helpers-gate-fr-151)) |
+| `UpdateHolds` | The releases this daemon does not install now, each with its reason: one that is installed while its `roomlerd.exe` waits, and one held back because it failed here (#5132, #5125). `closed` says that the daemon cannot read the machine's record of the second kind. Asked by the companion and `self-update` on Windows before an install. Not on the person socket ([update-outcome.md §11](update-outcome.md#11-a-release-that-is-installed-and-waits-for-its-file-5132)) |
+| `LiveWork` · `AskForUpdate` | A Mac's update gate (FR-151). `{"t":"live_work"}` answers `{"t":"live_work","d":{…}}`: what an install that restarts this daemon would cut (`rc_sessions`, `ssh_connections`, `exec_runs`, `work` for transfers and recordings, `tunnel_flows` since FR-156 P1, absent from an older daemon's answer and read as none, `net_transition`) and `ask_age_secs`, the age of the newest update ask it recorded. The root update helper reads it from both halves before it installs. `{"t":"ask_for_update"}` records the person's own ask ("Apply update", a `roomlerd self-update` run as the person) and answers `{"t":"update_ask_recorded"}`; a daemon that runs as root refuses it. Neither is served on the person socket (`crates/localapi/src/lib.rs:1942`, `:1950`; `person_may`, `:3913`; [installation.md](installation.md#macos-the-root-update-helpers-gate-fr-151)) |
 
 ⚠️ **On Windows the pipe keeps a pool of listening instances** (`localapi_pipe_pool`,
 default 4; `1` is the pre-FR-84 single instance). With one instance, a client that
@@ -3610,7 +4029,7 @@ client; a second use answers 401 `This enrollment token has already been used`, 
 a retryable 503 means the server could not check, with the token still good. The
 client's `machine_id` is a hash of `--name`, the `HOSTNAME` environment variable
 (`COMPUTERNAME` on Windows, `unknown` where it is not set), the OS and the
-architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1587`), so running
+architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1634`), so running
 `enroll` again with the same name, in the same environment, re-enrolls the same client.
 The variable is often not set on Linux and macOS, and two machines enrolled there under
 one name then send one id, so the server takes the second for the first (#4479);
@@ -3661,8 +4080,8 @@ has the builder and its refusals.
   download connects within 30 s, as the setup wizard's download does, so a
   handshake that never finishes ends in half a minute, not ten.
 - **The self-update keeps the daemon's own wholes**: 30 s for its update check
-  (`fetch_releases_from`, `agents/roomlerd/src/updater.rs:950`) and 600 s for its
-  download (`download_asset`, `:1445`). The largest tunnel artifact, the macOS
+  (`fetch_releases_from`, `agents/roomlerd/src/updater.rs:954`) and 600 s for its
+  download (`download_asset`, `:1449`). The largest tunnel artifact, the macOS
   tarball (13.0 MiB at tunnel-v0.4.215), arrives within 600 s at an average of
   23 KB/s.
 - **The roster's is the shortest**, because a connection waits on it: a SOCKS

@@ -15,7 +15,7 @@
 use anyhow::{Context, Result};
 use futures::{SinkExt, StreamExt};
 use roomler_ai_remote_control::{
-    models::{AgentCaps, DisplayInfo, EndReason, OsKind, ProtocolKind, RpcCap},
+    models::{AgentCaps, EndReason, OsKind, ProtocolKind, RpcCap},
     signaling::{
         AgentCloseReason, ClientMsg, CloseReason, LIMIT_NO_COMMON_CODEC, LIMIT_NO_REQUEST,
         ServerMsg,
@@ -335,7 +335,7 @@ pub(crate) async fn close_within_budget(
 
 /// FR-27 — how long to wait for the tray's start before deciding this host has
 /// no on-screen prompt surface. #3983: the road to the tray is asked after it,
-/// not inside it (`companion::up_for_a_question`, which asserts that both stay
+/// not inside it (`companion::verdict_for_a_question`, which asserts that both stay
 /// under `CONSENT_VERDICT_GRACE`, `crates/remote_control/src/consent.rs:149`).
 /// Bounded because the probe shells out (`launchctl`, `loginctl`, `systemd-run`,
 /// `tasklist`) and the attended prompt is already counting down against a 30 s
@@ -871,6 +871,10 @@ pub struct OrgCtx {
     /// `tunnel_sessions_survive_reattach` from the environment once per
     /// connection: an in-process test cannot set the environment for one loop.
     tunnel_keep: Option<bool>,
+    /// #3471 — where the hellos of this loop look at the computer: production's
+    /// is this computer ([`crate::host_looks::HERE`]), a test passes its own
+    /// ([`Self::with_host_looks`]).
+    host_looks: &'static crate::host_looks::HostLooks,
     /// FR-155 P3-2 — this loop's re-key ([`crate::credential_rotation`]):
     /// inert unless `run_cmd` gave it one ([`Self::with_rekey`]), which root's
     /// daemon on a Mac does for each `[[orgs]]` loop.
@@ -905,6 +909,7 @@ impl OrgCtx {
             path_wake: crate::ws_connect::path_wake_from_config(),
             rc_gather: Gather::AllInterfaces,
             tunnel_keep: None,
+            host_looks: &crate::host_looks::HERE,
             rekey: Default::default(),
             key_orders: crate::key_order::KeyOrders::inert(),
             write_kept: Default::default(),
@@ -930,6 +935,7 @@ impl OrgCtx {
             path_wake: crate::ws_connect::path_wake_from_config(),
             rc_gather: Gather::AllInterfaces,
             tunnel_keep: None,
+            host_looks: &crate::host_looks::HERE,
             rekey: Default::default(),
             key_orders: crate::key_order::KeyOrders::inert(),
             write_kept: Default::default(),
@@ -978,6 +984,13 @@ impl OrgCtx {
     /// a daemon reads `tunnel_sessions_survive_reattach` per connection.
     pub fn with_tunnel_keep(mut self, on: bool) -> Self {
         self.tunnel_keep = Some(on);
+        self
+    }
+
+    /// #3471 — where the hellos look at the computer (`host_looks`, the
+    /// field), for a test's slow one. Production never calls it.
+    pub fn with_host_looks(mut self, looks: &'static crate::host_looks::HostLooks) -> Self {
+        self.host_looks = looks;
         self
     }
 
@@ -1126,10 +1139,10 @@ impl ConnectedGuard {
         // case the exemption was actually written for. The version passed
         // here is this binary's own, so it is a fact and not a claim.
         //
-        // Multi-org P1: PRIMARY-only. The notify subsystem has no per-org
-        // sentinel files, so a healthy SECONDARY connect must not clear a
-        // sentinel the (possibly still-broken) primary raised.
-        if clear_attention {
+        // Multi-org P1: PRIMARY-only. There are no per-org sentinel files, so a healthy
+        // SECONDARY connect must not clear what the (possibly still-broken) primary raised.
+        // Never in a unit test, which would clear what an installed daemon raised here.
+        if clear_attention && !cfg!(test) {
             crate::notify::clear_attention_on_healthy_connect_from(env!("CARGO_PKG_VERSION"));
         }
         Self { flag, lost_at_ms }
@@ -1150,7 +1163,7 @@ impl Drop for ConnectedGuard {
 
 /// Aborts a task when dropped: ties a helper task (FR-103's renewal) to the
 /// loop that owns it, on every return path.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -1276,6 +1289,37 @@ fn picks_for_the_offer(
     picks
 }
 
+/// FR-167 D33 — a session's pick with `cell_table` on, at its offer: the
+/// transport the request negotiated while the answer in force still offers it
+/// (#3280's rule), and the binding `cell_table::pick` reads for it from the
+/// rows. The browser's list is the request's; a session a daemon picked for
+/// and handed to this GUI worker carries none, and binds the codec the daemon
+/// picked or nothing.
+fn binding_at_the_offer(
+    setup: &SessionSetup,
+    preference: crate::encode::EncoderPreference,
+    in_force: impl FnOnce() -> roomler_ai_remote_control::models::AgentCaps,
+) -> (
+    Option<String>,
+    Result<crate::encode::cell_table::Binding, crate::encode::cell_table::NoCell>,
+) {
+    use crate::encode::cell_table::{SessionPath, pick, session_chroma};
+    let now = in_force();
+    let transport = setup
+        .transport
+        .clone()
+        .filter(|t| now.transports.iter().any(|have| have == t));
+    let browser = setup
+        .codec
+        .browser_caps
+        .clone()
+        .unwrap_or_else(|| vec![setup.codec.chosen.clone()]);
+    let path = SessionPath::of(transport.as_deref());
+    let chroma = session_chroma(path, setup.chroma.as_deref());
+    let bound = pick(path, &browser, preference, chroma, &now);
+    (transport, bound)
+}
+
 /// Drive the signaling loop forever. Returns only on fatal error (e.g.
 /// auth rejection) or shutdown signal.
 /// B1 — the CURRENT connection's RTT-sample sink. Each overlay start
@@ -1337,6 +1381,8 @@ pub async fn run(
     // config reloaded from the file (a runtime org join) holds the owner's
     // `ssh_enabled` and not that this run's start could not mint the host key.
     remote_cfg.carry_run_state(&mut cfg);
+    // #3471 — before the wait for the probe: a busy computer takes its time.
+    ctx.host_looks.begin(&cfg);
     // #2551 — the encoder capability probe runs at the process's first
     // `caps::detect()` (memoized after). That used to be the hello's, inside
     // `connect_once` with the pump already counting. On a probe-cache miss
@@ -1356,7 +1402,10 @@ pub async fn run(
     // for it in its connection (`crate::held_requests`).
     let caps_waited = std::time::Instant::now();
     if crate::encode::caps::start_probing(live_on_this_host(rc_sessions.clone())) {
-        if !crate::encode::caps::first_answer_within(crate::encode::caps::FIRST_ANSWER_WAIT).await {
+        // #5369 — a stop ends this wait, and the loop's top ends the loop.
+        let answer =
+            crate::encode::caps::first_answer_within(crate::encode::caps::FIRST_ANSWER_WAIT);
+        if let Ok(false) = unless_stopped(&mut shutdown, Box::pin(answer)).await {
             info!(
                 waited_ms = caps_waited.elapsed().as_millis() as u64,
                 "caps probe: no answer yet; connecting with the encoders that need no driver, \
@@ -1797,7 +1846,8 @@ pub async fn run(
                 // sentinel is primary-only; a secondary org's auth death
                 // is surfaced via the LocalAPI `OrgStatus` + logs.
                 if auth_failures == 3 && ctx.is_primary {
-                    match notify::raise_attention_with_reason(notify::REASON_AUTH, AUTH_NOTICE) {
+                    let notice = auth_notice(re_enroll_from(remote_cfg.config_path()));
+                    match notify::raise_attention_with_reason(notify::REASON_AUTH, &notice) {
                         Ok(path) => warn!(
                             path = %path.display(),
                             "wrote needs-attention sentinel"
@@ -1846,7 +1896,8 @@ pub async fn run(
                 // systemd never restarts exit 7.
                 let after =
                     crate::service::Install::detect(remote_cfg.config_path()).after_removal();
-                let body = goodbye_notice(reason, &message, after);
+                let from = re_enroll_from(remote_cfg.config_path());
+                let body = goodbye_notice(reason, &message, from, after);
                 match notify::raise_attention_machine_aware_with_reason(
                     notify::REASON_GOODBYE,
                     &body,
@@ -1869,6 +1920,8 @@ pub async fn run(
                 // P5/A2 — a fatal goodbye is a PERMANENT stop (the row is gone);
                 // no restart will run the boot reconciler, so drop any exit-node
                 // split-default now or the host stays blackholed until reboot.
+                // #4853 — and a lock that waits is taken before any of it.
+                crate::lock_on_end::before_exit("removed");
                 crate::purge_exit_routes();
                 crate::run_end::exit_removed();
             }
@@ -1944,6 +1997,8 @@ pub async fn run(
                     write_replaced_sentinel(&message, displacements);
                     // P5/A2 — bypasses RAII; drop any exit-node split-default so
                     // a duel-losing instance doesn't leave the host blackholed.
+                    // #4853 — and a lock that waits is taken before it.
+                    crate::lock_on_end::before_exit("duel_lost");
                     crate::purge_exit_routes();
                     crate::run_end::exit_duel_lost();
                 }
@@ -1989,6 +2044,11 @@ pub async fn run(
                 // next connection starts on the socket that is open.
                 backoff = Duration::from_secs(1);
                 handed = Some(*replacement);
+            }
+            Err(ConnectError::Stopped) => {
+                // #5369 — nothing was learnt of the server, the path or the
+                // token, so nothing is noted. The loop's top ends the loop.
+                info!("shutdown signalled while connecting; the attempt ends unfinished");
             }
             Err(ConnectError::Transient(e)) => {
                 // A5 — first failure of this outage stamps the clock the
@@ -2157,15 +2217,35 @@ fn write_replaced_sentinel(message: &str, displacements: usize) {
 }
 
 /// FR-133 — what this loop's sentinels say, held here so a test reads each one whole.
-pub(crate) const AUTH_NOTICE: &str = "roomlerd: re-enrollment required.\n\nThe server is rejecting this \
-    device's token. Either the device was removed or re-enrolled elsewhere, or its token expired and \
-    could not be renewed. Run:\n\n\troomlerd re-enroll --token <new-jwt>\n\nwith a fresh enrollment \
-    JWT from the admin UI to restore service.";
-pub(crate) fn goodbye_notice(reason: AgentCloseReason, message: &str, after: &str) -> String {
+/// `from` is [`re_enroll_from`]'s, in both that name `roomlerd re-enroll`.
+pub(crate) fn auth_notice(from: &str) -> String {
+    format!(
+        "roomlerd: re-enrollment required.\n\nThe server is rejecting this \
+         device's token. Either the device was removed or re-enrolled elsewhere, or its token expired and \
+         could not be renewed. Run{from}:\n\n\troomlerd re-enroll --token <new-jwt>\n\nwith a fresh enrollment \
+         JWT from the admin UI to restore service."
+    )
+}
+/// #4763 — where the command has to run, for a daemon that runs on the config at
+/// `config_path`: only an administrator refreshes the machine-wide one.
+pub(crate) fn re_enroll_from(config_path: &std::path::Path) -> &'static str {
+    #[cfg(target_os = "windows")]
+    if config_path == crate::config::machine_global_config_path() {
+        return " from an elevated prompt (Run as administrator)";
+    }
+    let _ = config_path;
+    ""
+}
+pub(crate) fn goodbye_notice(
+    reason: AgentCloseReason,
+    message: &str,
+    from: &str,
+    after: &str,
+) -> String {
     let why = notify::goodbye_words(reason);
     format!(
         "roomlerd: server-side close — {why}.\n\n{message}\n\nThe daemon will not reconnect. Re-enrol \
-         with a fresh enrollment JWT from the admin UI:\n\n\troomlerd re-enroll --token <new-jwt>\n\n{after}"
+         with a fresh enrollment JWT from the admin UI{from}:\n\n\troomlerd re-enroll --token <new-jwt>\n\n{after}"
     )
 }
 pub(crate) fn replaced_notice(message: &str, displacements: usize) -> String {
@@ -2260,6 +2340,11 @@ enum ConnectError {
     /// path.
     #[error("ended for the re-key; the look before the next connection asks")]
     Rekey,
+    /// #5369 — the order to stop came before this connection served
+    /// ([`unless_stopped`]). Never an `Ok`: that arm takes the notice of a
+    /// refused token away.
+    #[error("stopped before the connection served")]
+    Stopped,
     #[error(transparent)]
     Transient(#[from] anyhow::Error),
 }
@@ -2348,6 +2433,7 @@ async fn connect_once(
     // same hello every connection says.
     handed: Option<crate::handover::Replacement>,
 ) -> Result<(), ConnectError> {
+    let mut way = crate::host_looks::Way::begin(ctx.pump, crate::host_looks::DIAL);
     let (mut ws, token) = if let Some(replacement) = handed {
         info!(
             server = %cfg.ws_url(),
@@ -2373,8 +2459,10 @@ async fn connect_once(
         // that hears it once more in the query (`ws_connect::dial`), and the
         // arms below read the last answer.
         // FR-138 — and the dial serves what the last connection kept meanwhile.
+        // #5369 — and it ends at the order to stop.
         let dial = crate::ws_connect::dial(&control, WS_CONNECT_TIMEOUT);
-        let dialled = serving_kept(dial, peers, side, kill_rx, idle_rx, &indicator).await;
+        let dial = unless_stopped(&mut shutdown, Box::pin(dial));
+        let dialled = serving_kept(dial, peers, side, kill_rx, idle_rx, &indicator).await?;
         let (ws, response) = match dialled {
             Ok(Ok(pair)) => pair,
             Ok(Err(e)) => {
@@ -2405,6 +2493,7 @@ async fn connect_once(
         debug!(status = ?response.status(), "ws upgrade complete");
         (ws, token)
     };
+    way.next("setup");
     // FR-156 P2b1b — the address this control socket reached, a dialled one
     // or the hand-over's: netstate looks up the route toward it, and a move
     // of that route is a move of the control path.
@@ -2442,6 +2531,20 @@ async fn connect_once(
         );
     }
 
+    // #3471 — the hello's looks at this computer run on threads of their own.
+    // It waits 2 s for them at most, and what the last connection kept is
+    // served meanwhile, as at the dial.
+    way.next(crate::host_looks::LOOKS);
+    let (displays, advertised_routes) = serving_kept(
+        unless_stopped(&mut shutdown, Box::pin(ctx.host_looks.for_hello(cfg))),
+        peers,
+        side,
+        kill_rx,
+        idle_rx,
+        &indicator,
+    )
+    .await?;
+    way.next("setup.kept");
     // Say hello.
     // #3439 — subscribed before the generation is read, so an answer that lands
     // after this wakes the loop, which announces it at once.
@@ -2483,6 +2586,7 @@ async fn connect_once(
     // passes it: the primary, and on a one-row Mac every org (FR-43 P3b).
     // Each such loop subscribes to what the worker says after the hello before
     // the hello reads its words.
+    way.next("setup.caps");
     let announcer = Announcer {
         agent_id: &cfg.agent_id,
         ssh_enabled: cfg.ssh_on_this_run(),
@@ -2499,6 +2603,8 @@ async fn connect_once(
             crate::supervision::current(),
             cfg.macos_one_row,
         ),
+        // FR-167 D33 — the hello's arm of `cell_table`, read at each send.
+        media: Some(remote_cfg),
     };
     let announced::Hello {
         caps: hello_caps,
@@ -2507,6 +2613,7 @@ async fn connect_once(
     } = announcer.hello(delegation.host());
     let hello_permissions = hello_caps.permissions.clone();
     let hello_session_policy = hello_caps.session_policy;
+    way.next("setup.keys");
     let (arch, arch_emulated) = crate::arch::native();
     let hello = ClientMsg::AgentHello {
         machine_name: cfg.machine_name.clone(),
@@ -2515,13 +2622,14 @@ async fn connect_once(
         arch,
         arch_emulated,
         agent_version: env!("CARGO_PKG_VERSION").to_string(),
-        displays: stub_displays(),
+        displays,
         caps: Box::new(hello_caps),
         // Tunnel mesh subnet-router: advertise the CIDRs this host offers to
         // route — explicit `advertise_routes` config unioned with auto-detected
         // local subnets. Admin-gated server-side (untrusted until an admin
-        // approves them into this agent's `routes`).
-        advertised_routes: crate::subnet_detect::local_advertised_routes(cfg),
+        // approves them into this agent's `routes`). #3471 — left out while the
+        // subnets are not known.
+        advertised_routes,
         // Multi-region relay PoPs: advertise the probe capability so the
         // server may push `rc:relay.regions` (it never sends the variant to
         // an agent that didn't flag it — our deserializer would error).
@@ -2552,18 +2660,20 @@ async fn connect_once(
             .chain(kept_client_tunnels)
             .collect(),
     };
+    way.next("setup.send");
     // FR-138 P2a-2 (L8) — the send can take `WS_SEND_TIMEOUT`, and what the
     // last connection kept is served meanwhile: its deadlines, its ends.
     serving_kept(
-        send_msg(&mut ws, &hello),
+        unless_stopped(&mut shutdown, Box::pin(send_msg(&mut ws, &hello))),
         peers,
         side,
         kill_rx,
         idle_rx,
         &indicator,
     )
-    .await
+    .await?
     .context("sending hello")?;
+    way.next("setup");
     // rc.58: explicit tick on hello — the 25 s keepalive timer hasn't
     // fired yet, and a slow first server response (no inbound frame
     // for 30+ s) would otherwise leave the pump's `last_tick` at the
@@ -2658,22 +2768,26 @@ async fn connect_once(
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     watchdog::stage(ctx.pump, "setup.overlay");
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-    let mut overlay_evt_tx = serving_kept(
-        crate::overlay::maybe_start(
-            cfg,
-            ctx.token.clone(),
-            outbound_tx.clone(),
-            overlay_view_tx.clone(),
-            derp_ticket.slot(),
-            crate::ssh::SessionServices {
-                power_activity: Some(crate::power::shared_activity().clone()),
-                asker: crate::ssh::Asker::Here {
-                    broker: consent_broker.clone(),
-                    indicator: indicator.clone(),
-                    companion: crate::companion::Companion::System,
+    let overlay = serving_kept(
+        unless_stopped(
+            &mut shutdown,
+            Box::pin(crate::overlay::maybe_start(
+                cfg,
+                &crate::overlay::LAN,
+                ctx.token.clone(),
+                outbound_tx.clone(),
+                overlay_view_tx.clone(),
+                derp_ticket.slot(),
+                crate::ssh::SessionServices {
+                    power_activity: Some(crate::power::shared_activity().clone()),
+                    asker: crate::ssh::Asker::Here {
+                        broker: consent_broker.clone(),
+                        indicator: indicator.clone(),
+                        companion: crate::companion::Companion::System,
+                    },
+                    activity: crate::ssh::ActivitySink::new(cfg, outbound_tx.clone()),
                 },
-                activity: crate::ssh::ActivitySink::new(cfg, outbound_tx.clone()),
-            },
+            )),
         ),
         peers,
         side,
@@ -2682,6 +2796,16 @@ async fn connect_once(
         &indicator,
     )
     .await;
+    // #5369 — the server has the device on its books since the hello, so a
+    // stop here ends the socket as every stop does (#4780).
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    let mut overlay_evt_tx = match overlay {
+        Ok(evt_tx) => evt_tx,
+        Err(stopped) => {
+            close_control_socket(&mut ws).await;
+            return Err(stopped);
+        }
+    };
     // #4690 — a session the device ended while this connection came up (its
     // deadline, or the person, in `serving_kept`) leaves no setup for an offer
     // on it.
@@ -2926,6 +3050,7 @@ async fn connect_once(
                     );
                     overlay_evt_tx = crate::overlay::maybe_start(
                         cfg,
+                        &crate::overlay::LAN,
                         ctx.token.clone(),
                         outbound_tx.clone(),
                         overlay_view_tx.clone(),
@@ -2946,6 +3071,7 @@ async fn connect_once(
                 let mono_gap = skew_mono.elapsed();
                 skew_wall = std::time::SystemTime::now();
                 skew_mono = std::time::Instant::now();
+                #[allow(clippy::unchecked_time_subtraction, reason = "wall_gap > mono_gap in this block")]
                 if wall_gap > mono_gap + RESUME_SKEW_MIN {
                     warn!(
                         napped_s = (wall_gap - mono_gap).as_secs(),
@@ -3520,6 +3646,8 @@ async fn connect_once(
                             video_cells = c.video_cells.len(),
                             last_install = c.last_install.as_ref().map_or("-", |w| w.status.as_str()),
                             crash_health = c.crash_health.as_ref().map_or("-", |w| w.state.as_str()),
+                            held_release = c.held_release.as_ref().map_or("-", |w| w.version.as_str()),
+                            held_file = c.held_file.as_ref().map_or("-", |w| w.version.as_str()),
                             "announcing changed capabilities on the heartbeat (FR-43 P2c)"
                         );
                         Box::new(c)
@@ -3860,7 +3988,7 @@ async fn connect_once(
                 crate::gpu_clock::on_sessions_changed(peers.len());
                 setups.end(&sid);
                 crate::extauth::end_session(remote_cfg, sid);
-                indicator.hide_session(sid.to_hex());
+                indicator.hide_session(sid.to_hex(), crate::lock_on_end::End::AtOnce);
                 watchdog::tick(ctx.pump);
             }
             Some(reap) = tunnel_reap_rx.recv() => {
@@ -4368,6 +4496,7 @@ fn report_config_status(
     revision: u64,
     outcome: roomler_ai_remote_control::models::ConfigOutcome,
     detail: Option<&str>,
+    held: Vec<String>,
 ) {
     use roomler_ai_remote_control::models::ConfigReport;
 
@@ -4384,6 +4513,7 @@ fn report_config_status(
         outcome,
         live: Vec::new(),
         needs_restart: Vec::new(),
+        held,
         detail,
     };
     if outbound_tx.try_send(msg).is_err() {
@@ -4550,7 +4680,14 @@ pub(crate) async fn answer_config_push(
         },
     };
     drop(parked);
-    report_applied(outbound_tx, revision, applied);
+    // FR-167 D23 — read after the apply: the list the report speaks of is
+    // the one just written, and a kill push has lifted its holds.
+    report_applied(
+        outbound_tx,
+        revision,
+        applied,
+        remote_cfg.canary_held().await,
+    );
 }
 
 /// FR-155 P3b (W13) — the wait for the one-row lock on behalf of the parked
@@ -4582,24 +4719,61 @@ async fn write_parked_push(remote_cfg: crate::remote_config::RemoteConfigService
             continue;
         };
         parked.waiter = false;
+        // FR-167 D23 (review F9) — gate 4 is read again, live: the person at
+        // the machine may have revoked the opt-in while this push waited for
+        // the lock, and a revocation that a parked push outlived would be the
+        // slower half of the device's last word.
+        if !remote_cfg.remote_config_enabled() {
+            drop(permit);
+            info!(
+                revision = push.revision,
+                "rc:agent.config — the opt-in was revoked while the push waited for the one-row \
+                 lock: nothing is written"
+            );
+            report_config_status(
+                &push.outbound,
+                push.revision,
+                roomler_ai_remote_control::models::ConfigOutcome::NotOptedIn,
+                None,
+                remote_cfg.canary_held().await,
+            );
+            return;
+        }
         info!(
             revision = push.revision,
             "rc:agent.config — the one-row lock is free: the parked push is written now (FR-155 P3b)"
         );
         let applied = remote_cfg.apply_under(&push.desired, &permit).await;
         drop(permit);
-        report_applied(&push.outbound, push.revision, applied);
+        report_applied(
+            &push.outbound,
+            push.revision,
+            applied,
+            remote_cfg.canary_held().await,
+        );
         return;
     }
 }
 
-/// The report of one push's reconcile ([`answer_config_push`]).
+/// The report of one push's reconcile ([`answer_config_push`]). `held` is
+/// FR-167 D23's: the `rc_media_canary` entries the crash guard holds that the
+/// list names, said apart from `live` on every answer (a `failed` one
+/// included, review F7).
 fn report_applied(
     outbound_tx: &mpsc::Sender<ClientMsg>,
     revision: u64,
     applied: Result<crate::remote_config::Applied, String>,
+    held: Vec<String>,
 ) {
     use roomler_ai_remote_control::models::ConfigOutcome;
+    if !held.is_empty() {
+        warn!(
+            revision,
+            ?held,
+            "rc:agent.config — rc_media_canary names entries the crash guard holds: every \
+             session refuses them until the list stops naming them (FR-167 D23)"
+        );
+    }
     match applied {
         Ok(applied) if applied.is_noop() => {
             debug!(revision, "rc:agent.config — already matches; nothing to do");
@@ -4607,7 +4781,7 @@ fn report_applied(
             // not answered look identical otherwise, and the steady
             // state of this feature is "everything already matches" —
             // so the common case would be the one with no evidence.
-            report_config_status(outbound_tx, revision, ConfigOutcome::Noop, None);
+            report_config_status(outbound_tx, revision, ConfigOutcome::Noop, None, held);
         }
         Ok(applied) => {
             // Two lists, deliberately never one: `exec_enabled` is in
@@ -4637,6 +4811,7 @@ fn report_applied(
                     .iter()
                     .map(|k| k.to_string())
                     .collect(),
+                held,
                 detail: None,
             };
             if outbound_tx.try_send(msg).is_err() {
@@ -4645,11 +4820,14 @@ fn report_applied(
         }
         Err(e) => {
             warn!(revision, %e, "rc:agent.config apply failed");
+            // FR-167 D23 (review F7) — a failed write leaves the file's list
+            // in force, and what the guard holds of it still matters.
             report_config_status(
                 outbound_tx,
                 revision,
                 ConfigOutcome::Failed,
                 Some(e.as_str()),
+                held,
             );
         }
     }
@@ -5585,8 +5763,9 @@ async fn handle_server_msg(
                 .then(|| consent_broker.request_with_mode(&session_hex, effective_mode));
             // #3857, #3888 — what the consent task below finishes for a
             // prompt: the native panel's verdict, whether the marker landed,
-            // the companion's start this loop started if no panel is up, and
-            // the marker's word for a notification once one is up.
+            // the companion's start if no panel is up, and the marker's word
+            // for a notification once one is up. #2029 — or, on their way,
+            // the panel and the marker too.
             let mut surfaces = None;
             if will_prompt {
                 // FR-27 — NATIVE surface first, companion as the fallback.
@@ -5647,105 +5826,28 @@ async fn handle_server_msg(
                 // FR-149 P1 — on a one-row Mac's root daemon, the screen
                 // worker's panel first, `PANEL_WITHIN` at most: the wait
                 // #4063's probe had here, never added to it.
-                let shown = indicator.show_prompt(view.clone()).await;
-                let native = shown.native;
-                let prompt = crate::consent::PendingPrompt {
-                    kind: crate::consent::PromptKind::RemoteControl,
-                    asked_by: &controller_name,
-                    permissions: permissions.wire_names(),
-                    detail: privacy_line,
-                    // The marker is written EITHER WAY — it is the
-                    // machine-readable record that a decision is outstanding,
-                    // and `roomlerd consent --list` must show a
-                    // natively-prompted session too. This field is what stops
-                    // the companion from ALSO popping a panel and asking the
-                    // same question twice.
-                    surface: if native {
-                        crate::consent::PromptSurface::Native
-                    } else {
-                        crate::consent::PromptSurface::Companion
-                    },
-                    // Multi-org — the desktop modal renders this so the
-                    // operator can tell WHICH organization is asking. On a
-                    // device enrolled in two orgs, "Alice wants to control
-                    // this machine" is not enough to decide on. Absent for a
-                    // single-org device (nothing useful to add).
-                    org: asking_org.clone().unwrap_or_default(),
-                    timeout: host_window,
-                };
-
-                let mut marker = true;
-                // FR-149 P1 — and read on the session panel's books after it
-                // (`session_panel::write_marker`).
-                if let Err(e) = crate::indicator::session_panel::write_marker(
-                    consent_broker,
-                    &session_hex,
-                    &prompt,
-                    &shown,
-                ) {
-                    // Only fatal to the SURFACE when the companion was the
-                    // plan: with a native panel already up, a human can still
-                    // answer — the marker's loss costs the CLI listing, not
-                    // the prompt (`rc_surfaces_up`).
-                    marker = false;
-                    tracing::warn!(session = %session_hex, %e, native, "could not write the .pending consent marker");
-                }
-
-                let mut behind = None;
-                let mut mark_up: Option<Box<dyn FnOnce() + Send>> = None;
-                if !native {
-                    // FR-27 — the marker only helps if something is READING it.
-                    // Nothing used to start the companion, so a device set to
-                    // "Prompt on host" whose operator had quit the menu-bar app
-                    // showed nothing, waited out its window, and reported a deny.
-                    //
-                    // Its verdict is what separates "nobody answered" from
-                    // "there is nobody to ask, and there never was" — two
-                    // outcomes with different fixes, and the caller cannot tell
-                    // them apart afterwards. Bounded so a wedged `launchctl` /
-                    // `systemd-run` cannot eat the prompt window; a timeout
-                    // means we could not confirm a surface, which is the same
-                    // answer as not having one.
-                    //
-                    // #3888 — STARTED here; the consent task's surfaces read its
-                    // verdict, then put up FR-93 P6f's notification where the
-                    // companion cannot show the question (#3857), beside the
-                    // prompt's window, which since #4000 waits for neither. The
-                    // start asks logind, the process list or launchd; we read on.
-                    // #4000 — the window's end: a marker rewritten later keeps it.
-                    let ends = view.expires_at;
-                    behind = Some((crate::companion::start_for_prompt().await, view));
-                    // The marker says so once a notification is up.
-                    mark_up = marker.then(|| {
-                        let (broker, hex) = (consent_broker.clone(), session_hex.clone());
-                        let (asked_by, permissions, detail, org) = (
-                            controller_name.clone(),
-                            prompt.permissions.clone(),
-                            prompt.detail.clone(),
-                            prompt.org.clone(),
-                        );
-                        Box::new(move || {
-                            let shown = crate::consent::PendingPrompt {
-                                kind: crate::consent::PromptKind::RemoteControl,
-                                asked_by: &asked_by,
-                                permissions,
-                                detail,
-                                org,
-                                timeout: ends.saturating_duration_since(std::time::Instant::now()),
-                                surface: crate::consent::PromptSurface::Notification,
-                            };
-                            if let Err(e) = broker.write_prompt_while_asking(&hex, &shown) {
-                                tracing::warn!(session = %hex, %e, "could not mark the consent prompt as shown by a notification");
-                            }
-                        }) as Box<dyn FnOnce() + Send>
-                    });
-                }
-                surfaces = Some(RcSurfaces {
-                    shown,
-                    marker,
-                    behind,
-                    mark_up,
-                });
+                //
+                // #2029 — a panel that opens its display for the question can
+                // take 2 s to say that it is not up, so there the panel, the
+                // marker and what is behind them go up in the consent task's
+                // surfaces, and this loop reads on. The panel's place is
+                // taken here (`start_prompt`). Everywhere else this loop
+                // waits for them, as it did.
+                let going_up = rc_panel_first(
+                    indicator.start_prompt(view.clone()),
+                    view,
+                    controller_name.clone(),
+                    host_window,
+                    indicator.clone(),
+                    consent_broker.clone(),
+                );
+                surfaces = Some(
+                    beside_the_loop_or_on_it(
+                        crate::indicator::panel_opens_for_a_question(),
+                        going_up,
+                    )
+                    .await,
+                );
                 // FR-34 — a LOCKED host has the panel on the (currently
                 // invisible) secure desktop, so the operator must UNLOCK the
                 // machine before they can see and approve it. That is the
@@ -5875,13 +5977,113 @@ async fn handle_server_msg(
                     .carry_decode_errors(carried_decode_errors);
             }
 
+            // FR-135 §7.1 — which media paths this session runs, old or new:
+            // the ONE read of `rc_media_legacy` and `rc_media_canary`, so the
+            // session never changes path mid-flight and a push applies from the
+            // next session. One log line when either key spoke, none otherwise.
+            // FR-167 D33 — decided BEFORE the pick: with `cell_table` on, the
+            // pick reads the cell table's rows.
+            // FR-167 D23 — behind the crash guard: a held entry is refused
+            // `crashed`, and the record of the canary entries this session
+            // runs is written BEFORE the peer is built. The paths carry its
+            // mark, and the peer, the pump and the capture stage each hold a
+            // clone: the record goes the teardown's grace after the last of
+            // them drops (review F6), and paths never handed to a peer drop
+            // it here. The write flushes a file and its name (review F1), so
+            // it runs off this task's worker (review F8; never
+            // `block_in_place`, which panics on a current-thread runtime).
+            let media_paths = {
+                let cfg = remote_cfg.clone();
+                let delegated_media_legacy = setup.meta.7.clone();
+                // FR-167 D33 — the hello's arm for this session, read once:
+                // the arm of the last hello this process sent, and only where
+                // that hello, under the preference every pick reads, carries
+                // the transport this session negotiated. A viewer of an OFF
+                // hello that asked a DataChannel the ON hello lacks runs OFF
+                // (`cell_table:hello`), served as OFF serves it, never refused
+                // `no_common_codec` (the #5038 review's M1 (c) and m2).
+                let hello = crate::encode::cell_table::arm::hello()
+                    && crate::encode::cell_table::hello_on_carries(
+                        // #3439 — never a wait on the probe inside this loop.
+                        &crate::encode::caps::answer_now(),
+                        encoder_preference,
+                        setup.transport.as_deref(),
+                    );
+                tokio::task::spawn_blocking(move || {
+                    cfg.media_paths_for_session(
+                        session_id,
+                        delegated_media_legacy.as_deref(),
+                        hello,
+                    )
+                })
+                .await
+            };
+            let media_paths = match media_paths {
+                Ok(paths) => paths,
+                Err(e) => {
+                    // No decision was made, so no path can be run: the guard's
+                    // record may or may not be written, and neither the
+                    // legacy list nor the default is the session's answer.
+                    warn!(%session_id, %e, "the session's media paths were not decided; terminating");
+                    let _ = reply_for_session(
+                        ws,
+                        delegated,
+                        &ClientMsg::Terminate {
+                            session_id,
+                            reason: EndReason::Error,
+                            limit: None,
+                        },
+                    )
+                    .await;
+                    #[cfg(feature = "recording")]
+                    crate::recording::remote::session_ended(session_id);
+                    setups.end(&session_id);
+                    return Ok(());
+                }
+            };
+            media_paths.log(session_id);
+
             // Read back what `rc:session.request` picked. Y.3: the transport too.
-            let (chosen_codec, negotiated_transport) = picks_for_the_offer(
-                &setup,
-                session_id,
-                // #3439 — never a wait on the probe inside this loop.
-                crate::encode::caps::answer_now,
-            );
+            // FR-167 D33 — with `cell_table` on, the pick is the cell table's,
+            // made here once the transport is known: a DataChannel binds its
+            // transport's codec (Dv1), the RTP track a codec with a row its
+            // open walks, never Media Foundation's (D3). No row is a refusal
+            // by name below. Off, the request's pick stands as before. R10b:
+            // the binding goes on to the peer, whose DataChannel pump and
+            // stage openers read it (`peer::dc_on`, `cell_table::bound`).
+            let (chosen_codec, negotiated_transport, unbound, binding) = if media_paths
+                .is_new(crate::media_paths::MediaPath::CellTable)
+            {
+                let (transport, bound) = binding_at_the_offer(
+                    &setup,
+                    encoder_preference,
+                    // #3439 — never a wait on the probe inside this loop.
+                    crate::encode::caps::answer_now,
+                );
+                match bound {
+                    Ok(binding) => {
+                        info!(
+                            %session_id,
+                            codec = binding.codec_name(),
+                            transport = ?transport,
+                            rows = ?binding.rows.iter().map(|r| r.id.wire()).collect::<Vec<_>>(),
+                            was = %setup.codec.chosen,
+                            "rc:sdp.offer — the session binds the cell table's rows (FR-167 D33)"
+                        );
+                        let codec = binding.codec_name().to_string();
+                        (codec, transport, None, Some(binding))
+                    }
+                    Err(no) => (setup.codec.chosen.clone(), transport, Some(no), None),
+                }
+            } else {
+                let (codec, transport) = picks_for_the_offer(
+                    &setup,
+                    session_id,
+                    // #3439 — never a wait on the probe inside this loop.
+                    crate::encode::caps::answer_now,
+                );
+                (codec, transport, None, None)
+            };
             // #2231 — the RTP video track's codec, read from this offer: on a
             // DataChannel transport it moves to VP8 when the browser cannot
             // take the pump's codec, so the answer does not fail on a track
@@ -5913,7 +6115,8 @@ async fn handle_server_msg(
                 rc_overlay,
                 idle_secs,
                 lock_ask,
-                delegated_media_legacy,
+                // Read above, where the session's media paths are decided.
+                _delegated_media_legacy,
             ) = meta;
             info!(
                 %session_id,
@@ -5947,17 +6150,37 @@ async fn handle_server_msg(
             // `Error`, and the viewer asked again into the same failure.
             // Refuse before building the peer, naming the cause the viewer
             // reads as final. The session ends here, and its setup with it below.
-            if crate::peer::rtp_track_unanswerable(
-                &track_codec,
-                negotiated_transport.as_deref(),
-                &sdp,
-            ) {
-                warn!(
-                    %session_id,
-                    codec = %track_codec,
-                    offered = ?crate::peer::offered_video_codecs(&sdp),
-                    "rc:sdp.offer — the browser offers no codec the RTP track can send; refusing"
-                );
+            // FR-167 D33 — with `cell_table` on, a session whose path has no
+            // row it opens here is refused the same way, by the same name.
+            let refused = match &unbound {
+                Some(no) => {
+                    warn!(
+                        %session_id,
+                        why = ?no,
+                        transport = ?negotiated_transport,
+                        offered = ?crate::peer::offered_video_codecs(&sdp),
+                        "rc:sdp.offer — no cell table row serves this session's path here \
+                         (FR-167 D33); refusing"
+                    );
+                    true
+                }
+                None if crate::peer::rtp_track_unanswerable(
+                    &track_codec,
+                    negotiated_transport.as_deref(),
+                    &sdp,
+                ) =>
+                {
+                    warn!(
+                        %session_id,
+                        codec = %track_codec,
+                        offered = ?crate::peer::offered_video_codecs(&sdp),
+                        "rc:sdp.offer — the browser offers no codec the RTP track can send; refusing"
+                    );
+                    true
+                }
+                None => false,
+            };
+            if refused {
                 let _ = reply_for_session(
                     ws,
                     delegated,
@@ -5976,12 +6199,6 @@ async fn handle_server_msg(
                 return Ok(());
             }
 
-            // FR-135 §7.1 — which media paths this session runs, old or new:
-            // the ONE read of `rc_media_legacy` and `rc_media_canary`, so the
-            // session never changes path mid-flight and a push applies from the
-            // next session. One log line when either key spoke, none otherwise.
-            let media_paths = remote_cfg.media_paths_with(delegated_media_legacy.as_deref());
-            media_paths.log(session_id);
             // FR-138 — a session this connection may keep through its loss
             // holds one sender for everything (its link), which the table
             // points at each new connection. A delegated session keeps the
@@ -6029,6 +6246,7 @@ async fn handle_server_msg(
                 // loop that holds it (the clone drops with the peer).
                 carrier_ready_tx.clone(),
                 media_paths,
+                binding,
                 // #4611 — every interface, as `OrgCtx::primary`/`secondary`
                 // set it; loopback only in a test that asked for it.
                 ctx.rc_gather,
@@ -6196,7 +6414,18 @@ async fn handle_server_msg(
             // "Being viewed by X" is only true once pixels actually flow.
             // FR-99 P3b, FR-164 — the start first, with the device's lock ask
             // and `auto`'s reading off the runtime: `show_session_full` takes it.
-            crate::lock_on_end::read_start(session_id, lock_ask).await;
+            // #4853 — and whose session it is: a lock that waits for another
+            // controller falls here, before this one's answer leaves. An
+            // outside viewer (FR-52) is nobody a lock waits for.
+            let controller =
+                record_meta
+                    .filter(|_| !external)
+                    .map(|meta| crate::lock_on_end::Controller {
+                        org: crate::delegate::org_key(ctx.is_primary, &ctx.label)
+                            .map(str::to_string),
+                        user: meta.controller_user_id,
+                    });
+            crate::lock_on_end::read_start(session_id, lock_ask, controller).await;
             indicator.show_session_full(
                 session_id,
                 banner_name,
@@ -6222,9 +6451,13 @@ async fn handle_server_msg(
                 // (dropping a WebRTC peer frees none of its sockets) and take
                 // down the banner just raised for it (found in review).
                 // FR-99 P3: a session that never went live has no say in
-                // locking the screen.
+                // locking the screen. #4853: a live one whose re-offer this
+                // answered lost its socket, which is a drop.
                 crate::lock_on_end::session_aborted(session_id);
-                indicator.hide_session(session_id.to_hex());
+                indicator.hide_session(
+                    session_id.to_hex(),
+                    crate::lock_on_end::End::Dropped(std::time::Instant::now()),
+                );
                 close_within_budget(peer.close(), session_id, "answer_send_failed").await;
                 // #3468, from review — the session ends here, for a recording it held too.
                 #[cfg(feature = "recording")]
@@ -6309,6 +6542,14 @@ async fn handle_server_msg(
             // its recording lives — P1e-mac.)
             #[cfg(feature = "recording")]
             crate::recording::remote::session_ended(session_id);
+            // #4853 — whether the session was lost or ended, for the lock its
+            // end may owe: weighed while the table still holds it.
+            let how = crate::lock_on_end::by_server(
+                reason,
+                limit.as_deref(),
+                peers.held(&session_id),
+                std::time::Instant::now(),
+            );
             // FR-138 — a kept session too: the server refused its claim.
             if let Some(peer) = peers.take(&session_id, "terminate") {
                 // FR-101 P3 — the audit's last sample, before the close.
@@ -6339,7 +6580,7 @@ async fn handle_server_msg(
             // (FR-52 P4 — an external session's binding already ended ahead
             // of the delegation branch, which a delegated Terminate never
             // gets past.)
-            indicator.hide_session(session_id.to_hex());
+            indicator.hide_session(session_id.to_hex(), how);
         }
 
         ServerMsg::Error {
@@ -6653,8 +6894,8 @@ async fn handle_server_msg(
         }
 
         // rc:tunnel.sdp.offer — controller's offer for the WebRTC peer. Build an AgentTunnelPeer,
-        // accept the offer, ship the answer back as `rc:tunnel.sdp.answer`. The peer trickles its
-        // own ICE via the outbound channel and gathers where the loop's sessions do (#4631).
+        // which accepts the offer and ships the answer back as `rc:tunnel.sdp.answer`, its own ICE
+        // behind it, via the outbound channel. It gathers where the loop's sessions do (#4631).
         ServerMsg::TunnelSdpOffer { session_id, sdp } => {
             match crate::tunnel::peer::AgentTunnelPeer::accept_offer(
                 session_id,
@@ -6666,14 +6907,8 @@ async fn handle_server_msg(
             )
             .await
             {
-                Ok((peer, answer_sdp)) => {
+                Ok((peer, _answer)) => {
                     tunnel_peers.insert(session_id, Arc::new(peer));
-                    let _ = outbound_tx
-                        .send(ClientMsg::TunnelSdpAnswer {
-                            session_id,
-                            sdp: answer_sdp,
-                        })
-                        .await;
                     info!(%session_id, "agent tunnel peer constructed; SDP answer sent");
                 }
                 Err(e) => {
@@ -7009,7 +7244,16 @@ async fn handle_server_msg(
                     "rc:agent.config ignored — only the primary enrollment may \
                      change machine-wide config"
                 );
-                report_config_status(outbound_tx, revision, ConfigOutcome::NotPrimary, None);
+                // FR-167 D23 (review F7) — no `held` here, on purpose: the
+                // crash guard is machine-wide state, and a secondary org's
+                // admin must not read the primary enrollment's.
+                report_config_status(
+                    outbound_tx,
+                    revision,
+                    ConfigOutcome::NotPrimary,
+                    None,
+                    Vec::new(),
+                );
                 return Ok(());
             }
             // Gate 4, and the reason this feature does not erode it: the
@@ -7031,7 +7275,17 @@ async fn handle_server_msg(
                 // the server already knows it pushed and got nothing. What it
                 // does not know is WHY, and that difference is the whole gap
                 // between "update this device" and "go set one key on it".
-                report_config_status(outbound_tx, revision, ConfigOutcome::NotOptedIn, None);
+                // FR-167 D23 (review F7) — with what the crash guard holds: the
+                // device's own list still runs at each session's open, so a
+                // held entry matters here too. (Read on a blocking thread: a
+                // lift it allows writes the record, review 2 P2.)
+                report_config_status(
+                    outbound_tx,
+                    revision,
+                    ConfigOutcome::NotOptedIn,
+                    None,
+                    remote_cfg.canary_held().await,
+                );
                 return Ok(());
             }
             // Opted in and primary: reconcile against the file on DISK.
@@ -7211,58 +7465,40 @@ async fn handle_server_msg(
                     session_hex: request_id.clone(),
                     title: "Command execution request".into(),
                     lead: format!("{caller} wants to run a command on this device."),
-                    detail: detail.clone(),
+                    detail,
                     permissions: String::new(),
-                    org: org.clone(),
+                    org,
                     expires_at: std::time::Instant::now() + crate::consent::DEFAULT_PROMPT_TIMEOUT,
                 };
                 // FR-149 P1 — the screen worker's panel first on a one-row
-                // Mac's root daemon, as for a screen-control request.
-                let on_screen = indicator.show_prompt(view.clone()).await;
-                let native = on_screen.native;
-                let prompt = crate::consent::PendingPrompt {
-                    kind: crate::consent::PromptKind::Exec,
-                    asked_by: &caller,
-                    permissions: String::new(),
-                    detail,
-                    org,
-                    timeout: crate::consent::DEFAULT_PROMPT_TIMEOUT,
-                    surface: if native {
-                        crate::consent::PromptSurface::Native
-                    } else {
-                        crate::consent::PromptSurface::Companion
-                    },
-                };
-                let marker = match crate::indicator::session_panel::write_marker(
-                    consent_broker,
-                    &request_id,
-                    &prompt,
-                    &on_screen,
-                ) {
-                    Ok(_) => true,
-                    Err(e) => {
-                        tracing::warn!(%request_id, %e, native, "could not write the .pending consent marker for this command");
-                        false
-                    }
-                };
-                if native {
-                    info!(%request_id, native, panel = on_screen.panel(), "consent prompt surface (exec)");
-                    let _ = surface_tx.send(Shown::Yes);
-                } else {
-                    // FR-93 P6f — and where the companion cannot show it, a
-                    // desktop notification. In the background, as the
-                    // companion's start always was here: the command waits on
-                    // the broker below, not on its surfaces, and its answer
-                    // reads what they came to (#3982). The marker is not
-                    // rewritten for the notification, because by the time it
-                    // is up the question may be over, and a marker written
-                    // then would outlive it.
-                    let ind = indicator.clone();
-                    tokio::spawn(async move {
-                        let _ =
-                            surface_tx.send(exec_surfaces_up(marker, &ind, view, on_screen).await);
-                    });
-                }
+                // Mac's root daemon, as for a screen-control request. #2029 —
+                // and beside this loop where one opens its display for the
+                // question, as there.
+                let going_up = panel_and_marker(
+                    indicator.start_prompt(view.clone()),
+                    view.clone(),
+                    crate::consent::PromptKind::Exec,
+                    caller.clone(),
+                    crate::consent::DEFAULT_PROMPT_TIMEOUT,
+                    indicator.clone(),
+                    consent_broker.clone(),
+                );
+                let asked = beside_the_loop_or_on_it(
+                    crate::indicator::panel_opens_for_a_question(),
+                    going_up,
+                )
+                .await;
+                // FR-93 P6f — and where the companion cannot show it, a
+                // desktop notification. In the background, as the companion's
+                // start always was here: the command waits on the broker
+                // below, not on its surfaces, and its answer reads what they
+                // came to (#3982). The marker is not rewritten for the
+                // notification, because by the time it is up the question may
+                // be over, and a marker written then would outlive it.
+                let ind = indicator.clone();
+                tokio::spawn(async move {
+                    let _ = surface_tx.send(exec_surfaces(asked.await, &ind, view).await);
+                });
             }
 
             let outbound = outbound_tx.clone();
@@ -7663,6 +7899,28 @@ async fn handle_server_msg(
             );
             if !delivered {
                 debug!(%request_id, "rc:rpc.response for an unknown request — caller gave up");
+            }
+        }
+
+        // FR-168 — the answer to an update push THIS device's root CLI asked
+        // for (`roomler update push`). Handed to the LocalAPI call parked on
+        // it; an unknown id means that caller already gave up.
+        ServerMsg::UpdateResponse {
+            request_id,
+            refused,
+            reason,
+            results,
+        } => {
+            let delivered = crate::update_push::deliver_response(
+                &request_id,
+                crate::update_push::UpdatePushAnswer {
+                    refused,
+                    reason,
+                    results,
+                },
+            );
+            if !delivered {
+                debug!(%request_id, "rc:update.response for an unknown request — caller gave up");
             }
         }
 
@@ -8859,16 +9117,6 @@ fn detect_os() -> OsKind {
     }
 }
 
-fn stub_displays() -> Vec<DisplayInfo> {
-    // Real enumeration via `crate::displays::enumerate` (scrap-backed on
-    // Windows / Linux / macOS). Falls back to a single 1920×1080 entry
-    // on builds without `scrap-capture` or hosts where enumeration
-    // fails. Kept named `stub_displays` for continuity with the
-    // pre-0.1.31 call site; can be renamed once the rest of the
-    // hello-preamble stubs are audited.
-    crate::displays::enumerate()
-}
-
 /// What [`access_ends`] reads, after one of `tunnel_core::env::PREFIXES`.
 const ACCESS_ENDS_SWITCH: &str = "ACCESS_ENDS";
 
@@ -9041,11 +9289,23 @@ struct Announced {
     /// promotion clearing a count is news on the next beat. Host-wide, so
     /// every org's connection says the same.
     crash_health: Option<roomler_ai_remote_control::models::CrashHealth>,
+    /// #5125 — the release this host leaves alone, from the same cache: held or
+    /// cleared, it is news on the next beat. Host-wide.
+    held_release: Option<roomler_ai_remote_control::models::HeldRelease>,
+    /// #5132 — the installed release whose file waits, from the same cache. Host-wide.
+    held_file: Option<roomler_ai_remote_control::models::HeldFile>,
     /// FR-156 P2b — the report's word for the push the updater answers
     /// ([`crate::updater::update_wait_word`]), on the primary enrollment's
     /// connection only: a secondary never acts on a push (Decision 15). A new
     /// state is news on the next beat.
     update_wait: Option<roomler_ai_remote_control::models::UpdateWaitWord>,
+    /// FR-167 D33 — the hello's arm of `cell_table`, from the two keys
+    /// ([`RemoteConfigServices::cell_table_hello`](crate::remote_config::RemoteConfigServices::cell_table_hello)):
+    /// on, the caps' six probed fields are rendered from the cell table's rows
+    /// with no Media Foundation row (D3). A pushed flip is news on the next
+    /// beat, and the sessions after it follow the beat
+    /// (`encode::cell_table::arm`).
+    cell_table: bool,
 }
 
 /// #3992 — what a connection's announcements are built from and that stays the
@@ -9073,6 +9333,10 @@ struct Announcer<'a> {
     /// on every other platform, where no connection says one (D1). A
     /// connection that holds the host says the host's word instead.
     gui_worker: Option<roomler_ai_remote_control::models::GuiWorkerBrief>,
+    /// FR-167 D33 — where the hello's arm of `cell_table` is read, and whose
+    /// sends [`crate::encode::cell_table::arm`] keeps: the run loop's remote
+    /// config. `None` (the tests) reads it off and keeps nothing.
+    media: Option<&'a crate::remote_config::RemoteConfigServices>,
 }
 
 impl Announcer<'_> {
@@ -9096,8 +9360,8 @@ impl Announcer<'_> {
             ),
             None => (None, None, None, None),
         };
-        // FR-67 P5 / #3332 — the host's two health words, one hold of the
-        // refresher's cache, so the pair is always one read's.
+        // FR-67 P5 / #3332 / #5125 — the host's health words, one hold of the
+        // refresher's cache, so they are always one read's.
         let health = crate::health_words::current();
         Announced {
             caps_generation,
@@ -9134,11 +9398,16 @@ impl Announcer<'_> {
             }),
             last_install: health.last_install,
             crash_health: health.crash_health,
+            held_release: health.held_release,
+            held_file: health.held_file,
             update_wait: if self.is_primary {
                 crate::updater::update_wait_word()
             } else {
                 None
             },
+            cell_table: self
+                .media
+                .is_some_and(crate::remote_config::RemoteConfigServices::cell_table_hello),
         }
     }
 
@@ -9166,6 +9435,21 @@ impl Announcer<'_> {
         if let Some((permissions, has_input)) = &words.permissions {
             caps.permissions = Some(permissions.clone());
             caps.has_input_permission = *has_input;
+        }
+        // FR-167 D33 — with the hello's arm on, the six probed fields are the
+        // rows' (`cell_table::hello_on`), and the arm of what is about to be
+        // sent is kept for the sessions that follow it.
+        if words.cell_table {
+            // R10b — under the preference `run` resolved, the one every
+            // session's pick reads (Dv14's DataChannel half).
+            crate::encode::cell_table::hello_on(
+                &caps,
+                crate::encode::resolved_preference().unwrap_or_default(),
+            )
+            .write_into(&mut caps);
+        }
+        if self.media.is_some() {
+            crate::encode::cell_table::arm::announced(words.cell_table);
         }
         caps
     }
@@ -9284,6 +9568,10 @@ fn stub_caps(multi_org_tun: bool, is_primary: bool, words: &Announced) -> AgentC
     // `Announcer::now`, never from disk on this loop.
     caps.last_install = words.last_install.clone();
     caps.crash_health = words.crash_health.clone();
+    // #5125 — with them, the release this host leaves alone.
+    caps.held_release = words.held_release.clone();
+    // #5132 — and the installed one whose file waits.
+    caps.held_file = words.held_file.clone();
     // FR-156 P2b — the report's word for the operator's push (Decision 15),
     // read for the primary enrollment only (`Announcer::now`), so a beat that
     // carries caps keeps it (W17).
@@ -9720,10 +10008,200 @@ async fn end_in_gap<P: TablePeer>(
     #[cfg(feature = "recording")]
     crate::recording::remote::host_ended(sid);
     table.queue_end(end.terminate(sid));
-    indicator.hide_session(sid.to_hex());
+    indicator.hide_session(sid.to_hex(), crate::lock_on_end::End::AtOnce);
 }
 
-/// #3857, #3888 — what the WS loop hands an RC prompt's consent task: what
+/// #2029 — a question's surfaces from its panel on (`going_up`): `beside` the
+/// WS loop, which gets them unpolled for the question's own task to wait for,
+/// or on the loop, which goes on once they are where they were before #2029
+/// when it did: the panel asked, the marker written, the companion's start
+/// begun. Beside it only where the panel opens its display for the question
+/// ([`crate::indicator::panel_opens_for_a_question`], Linux): on an X server
+/// that hangs that takes 2 s, and this loop serves every session. Windows and
+/// macOS keep the order they had.
+pub(crate) async fn beside_the_loop_or_on_it<T: Send + 'static>(
+    beside: bool,
+    going_up: impl std::future::Future<Output = T> + Send + 'static,
+) -> futures::future::BoxFuture<'static, T> {
+    if beside {
+        Box::pin(going_up)
+    } else {
+        Box::pin(std::future::ready(going_up.await))
+    }
+}
+
+/// What [`panel_and_marker`] came to.
+pub(crate) struct PanelAndMarker {
+    /// Whether a panel is up, and which, or why none.
+    pub(crate) shown: crate::indicator::session_panel::Prompted,
+    /// The `.pending` marker landed: the companion has a question to read.
+    pub(crate) marker: bool,
+    /// The question ended before its marker was written. Nothing of it is
+    /// left on the screen or on the disk, and nothing more goes up for it.
+    pub(crate) over: bool,
+}
+
+/// An RC or an exec question's first surfaces: the panel's answer (`panel`,
+/// [`ViewerIndicator::start_prompt`]), then the marker, which says whether a
+/// panel shows it.
+///
+/// #2029 — beside the WS loop the question can end first: answered through
+/// `roomlerd consent`, withdrawn by a `Terminate` or a cancel, or with its
+/// control socket gone. Whoever ends it takes it off the broker's books and
+/// then hides it, so a panel that came up is taken down here when the
+/// question was off the books by then, and by that hide when it was not yet.
+/// The marker is written only while the question is on the books, and under
+/// their lock, so none is left behind.
+pub(crate) async fn panel_and_marker(
+    panel: futures::future::BoxFuture<'static, crate::indicator::session_panel::Prompted>,
+    view: crate::indicator::PromptView,
+    kind: crate::consent::PromptKind,
+    asked_by: String,
+    window: Duration,
+    indicator: ViewerIndicator,
+    broker: crate::consent::ConsentBroker,
+) -> PanelAndMarker {
+    let shown = panel.await;
+    let id = &view.session_hex;
+    let native = shown.native;
+    // The marker names the question's own end. A panel that took its time to
+    // say that it is not up took it off the window.
+    let left = view
+        .expires_at
+        .saturating_duration_since(std::time::Instant::now());
+    let timeout = if window.saturating_sub(left) < Duration::from_secs(1) {
+        window
+    } else {
+        left
+    };
+    let prompt = crate::consent::PendingPrompt {
+        kind,
+        asked_by: &asked_by,
+        permissions: view.permissions.clone(),
+        // The redacted command for exec, what approving grants for RC.
+        detail: view.detail.clone(),
+        // The marker is written EITHER WAY — it is the machine-readable
+        // record that a decision is outstanding, and `roomlerd consent
+        // --list` must show a natively-prompted session too. This field is
+        // what stops the companion from ALSO popping a panel and asking the
+        // same question twice.
+        surface: if native {
+            crate::consent::PromptSurface::Native
+        } else {
+            crate::consent::PromptSurface::Companion
+        },
+        // Multi-org — the desktop modal renders this so the operator can tell
+        // WHICH organization is asking. On a device enrolled in two orgs,
+        // "Alice wants to control this machine" is not enough to decide on.
+        // Absent for a single-org device (nothing useful to add).
+        org: view.org.clone(),
+        timeout,
+    };
+    // FR-149 P1 — and read on the session panel's books after it
+    // (`session_panel::write_marker`).
+    let (marker, over) = match crate::indicator::session_panel::write_marker(
+        &broker, id, &prompt, &shown,
+    ) {
+        Ok(written) => (written, !written),
+        Err(e) => {
+            // Only fatal to the SURFACE when the companion was the plan: with
+            // a native panel already up, a human can still answer — the
+            // marker's loss costs the CLI listing, not the prompt
+            // (`rc_surfaces_up`).
+            tracing::warn!(session = %id, ?kind, %e, native, "could not write the .pending consent marker");
+            (false, !broker.is_asking(id))
+        }
+    };
+    if over {
+        indicator.hide_prompt(id);
+    }
+    PanelAndMarker {
+        shown,
+        marker,
+        over,
+    }
+}
+
+/// An RC question's surfaces up to the companion's start: its panel and its
+/// marker ([`panel_and_marker`]), then, with no panel up, the companion.
+pub(crate) async fn rc_panel_first(
+    panel: futures::future::BoxFuture<'static, crate::indicator::session_panel::Prompted>,
+    view: crate::indicator::PromptView,
+    asked_by: String,
+    window: Duration,
+    indicator: ViewerIndicator,
+    broker: crate::consent::ConsentBroker,
+) -> RcSurfaces {
+    let PanelAndMarker {
+        shown,
+        marker,
+        over,
+    } = panel_and_marker(
+        panel,
+        view.clone(),
+        crate::consent::PromptKind::RemoteControl,
+        asked_by.clone(),
+        window,
+        indicator,
+        broker.clone(),
+    )
+    .await;
+    let mut behind = None;
+    let mut mark_up: Option<Box<dyn FnOnce() + Send>> = None;
+    if !shown.native && !over {
+        // FR-27 — the marker only helps if something is READING it. Nothing
+        // used to start the companion, so a device set to "Prompt on host"
+        // whose operator had quit the menu-bar app showed nothing, waited out
+        // its window, and reported a deny.
+        //
+        // Its verdict is what separates "nobody answered" from "there is
+        // nobody to ask, and there never was" — two outcomes with different
+        // fixes, and the caller cannot tell them apart afterwards. Bounded so
+        // a wedged `launchctl` / `systemd-run` cannot eat the prompt window;
+        // a timeout means we could not confirm a surface, which is the same
+        // answer as not having one.
+        //
+        // #3888 — STARTED here; the consent task's surfaces read its verdict,
+        // then put up FR-93 P6f's notification where the companion cannot
+        // show the question (#3857), beside the prompt's window, which since
+        // #4000 waits for neither. The start asks logind, the process list or
+        // launchd, and nothing here waits for it.
+        // #4000 — the window's end: a marker rewritten later keeps it.
+        let ends = view.expires_at;
+        // The marker says so once a notification is up.
+        mark_up = marker.then(|| {
+            let (hex, permissions, detail, org) = (
+                view.session_hex.clone(),
+                view.permissions.clone(),
+                view.detail.clone(),
+                view.org.clone(),
+            );
+            Box::new(move || {
+                let shown = crate::consent::PendingPrompt {
+                    kind: crate::consent::PromptKind::RemoteControl,
+                    asked_by: &asked_by,
+                    permissions,
+                    detail,
+                    org,
+                    timeout: ends.saturating_duration_since(std::time::Instant::now()),
+                    surface: crate::consent::PromptSurface::Notification,
+                };
+                if let Err(e) = broker.write_prompt_while_asking(&hex, &shown) {
+                    tracing::warn!(session = %hex, %e, "could not mark the consent prompt as shown by a notification");
+                }
+            }) as Box<dyn FnOnce() + Send>
+        });
+        behind = Some((crate::companion::start_for_prompt().await, view));
+    }
+    RcSurfaces {
+        shown,
+        marker,
+        behind,
+        mark_up,
+    }
+}
+
+/// #3857, #3888 — what an RC prompt's consent task finishes: what
 /// shows the question, and what is still on its way. The rest goes up
 /// ([`rc_surfaces_up`]) beside the prompt's window, which since #4000 does not
 /// wait for it.
@@ -9757,6 +10235,9 @@ pub(crate) struct RcSurfaces {
 /// question whose control socket closed meanwhile (#2416), and one started as
 /// it was withdrawn is taken down here. A question that ended before the
 /// verdict says so in its line (#4016).
+///
+/// #3962 — a question still asked that nothing showed, and that nothing still
+/// on its way may show, is said to the hub here, once ([`tell_nothing_showed_it`]).
 pub(crate) async fn rc_surfaces_up(
     surfaces: RcSurfaces,
     indicator: &ViewerIndicator,
@@ -9773,9 +10254,13 @@ pub(crate) async fn rc_surfaces_up(
     let native = shown.native;
     let mut companion = None;
     let mut notified = false;
+    // #3962 — a tray that is only late, or up behind a closed road.
+    let mut may_yet_show = false;
     if let Some((starting, view)) = behind {
-        let up = starting.up().await;
+        let tray = starting.verdict().await;
+        let up = tray.up();
         companion = Some(up);
+        may_yet_show = tray.may_yet_show();
         // FR-93 P6f — the last on-screen surface: a desktop notification with
         // Approve and Deny, where the companion cannot show the question (none
         // installed: a system daemon on Fedora, openSUSE, Arch, aarch64; or no
@@ -9809,6 +10294,9 @@ pub(crate) async fn rc_surfaces_up(
             have_surface,
             "consent prompt surface"
         );
+        if !have_surface && !may_yet_show {
+            tell_nothing_showed_it(session_hex, outbound);
+        }
     } else {
         info!(
             session = %session_hex, native, panel, session_panel, why, ?companion, notified,
@@ -9817,6 +10305,26 @@ pub(crate) async fn rc_surfaces_up(
         );
     }
     have_surface
+}
+
+/// #3962 — the notice that nothing on this device showed the question of
+/// `session_hex`: the hub tells the viewer whose question it is, which until
+/// then heard it only when the window ended. Words alone. The question stays
+/// on the broker's books with the window it has, `roomlerd consent` still
+/// answers it, and the `rc:consent` at its end is the one it always was. A
+/// server that does not know the notice drops it, so it needs no capability.
+/// Never waited for: a full queue loses it, and the viewer hears it at the end.
+fn tell_nothing_showed_it(session_hex: &str, outbound: &mpsc::Sender<ClientMsg>) {
+    let Ok(session_id) = bson::oid::ObjectId::parse_str(session_hex) else {
+        return;
+    };
+    let told = outbound
+        .try_send(ClientMsg::ConsentNoSurface { session_id })
+        .is_ok();
+    info!(
+        session = %session_hex, told,
+        "nothing on this device could show the question; it stands its window for `roomlerd consent` (#3962)"
+    );
 }
 
 /// #3857 — FR-93 P6f's notification for an RC prompt: only where the
@@ -9867,9 +10375,10 @@ pub(crate) async fn notification_shown(
 /// #4000 — an RC prompt's surfaces as its consent task reads them: whether
 /// one showed the question ([`rc_surfaces_up`]), or `true` where none is asked
 /// (an auto-grant, whose answer is ready at once). It owns what it reads, so it
-/// can run on a task of its own.
-async fn rc_surfaces_verdict(
-    surfaces: Option<RcSurfaces>,
+/// can run on a task of its own. #2029 — on Linux the panel and the marker are
+/// among them ([`beside_the_loop_or_on_it`]).
+pub(crate) async fn rc_surfaces_verdict(
+    surfaces: Option<impl std::future::Future<Output = RcSurfaces> + Send>,
     indicator: ViewerIndicator,
     broker: crate::consent::ConsentBroker,
     session_hex: String,
@@ -9879,7 +10388,7 @@ async fn rc_surfaces_verdict(
         return true;
     };
     rc_surfaces_up(
-        surfaces,
+        surfaces.await,
         &indicator,
         || broker.is_asking(&session_hex),
         &session_hex,
@@ -9975,6 +10484,37 @@ pub(crate) async fn rc_consent_task(
     }
 }
 
+/// An exec question's surfaces once its panel has answered (`asked`,
+/// [`panel_and_marker`]): the panel, else what is behind it
+/// ([`exec_surfaces_up`]). A question that ended before a panel showed it
+/// (#2029) starts nothing more, and is said to have been shown by nothing.
+pub(crate) async fn exec_surfaces(
+    asked: PanelAndMarker,
+    indicator: &ViewerIndicator,
+    view: crate::indicator::PromptView,
+) -> Shown {
+    let PanelAndMarker {
+        shown,
+        marker,
+        over,
+    } = asked;
+    if shown.native {
+        info!(
+            request_id = %view.session_hex, native = true, panel = shown.panel(),
+            "consent prompt surface (exec)"
+        );
+        return Shown::Yes;
+    }
+    if over {
+        info!(
+            request_id = %view.session_hex, native = false, have_surface = false,
+            "consent prompt surface (exec), after its question had ended (#2029)"
+        );
+        return Shown::No(shown.why_not_shown(crate::consent::NoSurface::NothingUp));
+    }
+    exec_surfaces_up(marker, indicator, view, shown).await
+}
+
 /// #3982 — the surfaces of an exec question that no native panel showed, in
 /// SSH's order: the desktop companion, started if it is not running
 /// ([`crate::companion::ensure_running_verdict`]), which shows the question
@@ -10039,10 +10579,10 @@ pub(crate) fn shown_by_now(mut verdict: tokio::sync::oneshot::Receiver<Shown>) -
 /// surfaces came to, never waited for. Not known yet (still going up, or a
 /// task that ended with no verdict) counts as shown, so the question reads as
 /// the person's `timeout` and not `no_prompt_surface`. That takes surfaces
-/// slower than the window, which a 30 s or 300 s window and a chain of 11 s at
-/// most never are, and is logged so the field can see it. #4016 — only where a
-/// surface was `asked`: an auto-grant asks none, and its answer is ready before
-/// the task that sends the verdict has run.
+/// slower than a 30 s or 300 s window, which a chain of 13 s at most (#2029's
+/// 2 s for an X server that hangs among them) never is, and it is logged so
+/// the field can see it. #4016 — only where a surface was `asked`: an
+/// auto-grant asks none, and its answer is ready before the verdict's task ran.
 fn rc_shown_by_now(
     mut verdict: tokio::sync::oneshot::Receiver<bool>,
     session_hex: &str,
@@ -10216,6 +10756,42 @@ where
         }
     })
 }
+
+/// #5369 — `wait`, one of [`connect_once`]'s on the way to a socket that
+/// serves, or [`run`]'s first one, unless the order to stop comes first or was
+/// there before it. Then
+/// `wait` is dropped where it is, and the attempt has failed
+/// ([`ConnectError::Stopped`]). Before, the loop heard a stop only once its
+/// socket served, so a server that took the connection and never answered
+/// held it for [`WS_CONNECT_TIMEOUT`].
+///
+/// A dial dropped so tells no memory anything: an address is distrusted, a
+/// carrier noted and a token marked only on an answer or a failure.
+///
+/// ⚠️ Inside [`serving_kept`], never around it: a kept session's close that has
+/// begun there runs to its end. And only around a wait that may be dropped
+/// half done: one that changes something on the host first needs an owner
+/// that takes it back.
+///
+/// The wait comes boxed: this and [`serving_kept`] would each hold it once
+/// more by value, and the loop's future with it, which a debug build then
+/// moves over a thread's stack of 2 MiB.
+async fn unless_stopped<F: std::future::Future>(
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    wait: std::pin::Pin<Box<F>>,
+) -> Result<F::Output, ConnectError> {
+    tokio::select! {
+        // The stop first: an answer that comes with it starts nothing more.
+        biased;
+        Ok(_) = shutdown.wait_for(|stop| *stop) => Err(ConnectError::Stopped),
+        out = wait => Ok(out),
+    }
+}
+
+/// #5369 — the order to stop while the loop connects, through [`run`].
+#[cfg(test)]
+#[path = "stop_dial_cells.rs"]
+mod stop_dial_cells;
 
 #[cfg(test)]
 mod tests {
@@ -10431,6 +11007,143 @@ mod tests {
                 panic!("a worker does not ask its own answer")
             }),
             ("av1".to_string(), Some("data-channel-hevc".to_string())),
+        );
+    }
+
+    /// FR-167 D33 — with `cell_table` on, the offer binds the cell table's
+    /// rows: a DataChannel its transport's codec, whatever the request's union
+    /// picked (Dv1); the RTP track a codec with a row its open walks, never
+    /// Media Foundation's (D3); no row is a `NoCell`, which the offer refuses
+    /// by name. A GUI worker's session binds the codec the daemon picked.
+    ///
+    /// R10b's DataChannel rule (Dv14's DataChannel half): `software` keeps a
+    /// DataChannel's software rows alone, and the ON hello carries only the
+    /// transports that keeps a row for. An offer for one it does not carry
+    /// runs OFF before this pick (`hello_on_carries`, `cell_table:hello`; the
+    /// #5038 review's M1 (c)).
+    #[test]
+    fn an_on_offer_binds_the_rows_of_its_path() {
+        use crate::encode::EncoderPreference::{Auto, Software};
+        use crate::encode::cell_table::{NoCell, hello_on_carries};
+        use roomler_ai_remote_control::models::{
+            AgentCaps,
+            ChromaFormat::{Yuv420, Yuv444},
+            VideoBackend, VideoCell, VideoCodec,
+        };
+        use roomler_ai_remote_control::permissions::Permissions;
+        let cell = |codec, backend, hw| VideoCell::new(codec, backend, &[Yuv420], hw);
+        let caps = AgentCaps {
+            codecs: vec!["h264".into(), "av1".into()],
+            transports: vec![
+                "data-channel-h264".into(),
+                "data-channel-av1".into(),
+                "data-channel-vp9-444".into(),
+            ],
+            video_cells: vec![
+                cell(VideoCodec::H264, VideoBackend::Openh264, false),
+                cell(VideoCodec::H264, VideoBackend::MediaFoundation, true),
+                cell(VideoCodec::Av1, VideoBackend::MediaFoundation, true),
+                cell(VideoCodec::Av1, VideoBackend::Nvenc, true),
+                cell(VideoCodec::H264, VideoBackend::Nvenc, true),
+                VideoCell::new(
+                    VideoCodec::Vp9,
+                    VideoBackend::Libvpx,
+                    &[Yuv420, Yuv444],
+                    false,
+                ),
+            ],
+            ..Default::default()
+        };
+        let every = Some(vec![
+            "av1".to_string(),
+            "h265".to_string(),
+            "h264".to_string(),
+        ]);
+        let bind = |chosen: &str, browser: Option<Vec<String>>, transport, preference| {
+            let setup = a_setup(chosen, browser, transport, Permissions::VIEW, false);
+            let (transport, bound) = binding_at_the_offer(&setup, preference, || caps.clone());
+            (
+                transport,
+                bound.map(|b| {
+                    let rows: Vec<&str> = b.rows.iter().map(|r| r.id.wire()).collect();
+                    (b.codec_name(), rows)
+                }),
+            )
+        };
+
+        // Dv1: the request's union picked AV1; the H.264 channel binds H.264.
+        assert_eq!(
+            bind("av1", every.clone(), Some("data-channel-h264"), Auto),
+            (
+                Some("data-channel-h264".to_string()),
+                Ok(("h264", vec!["h264_nvenc:yuv420"]))
+            )
+        );
+        // RTP binds H.264 on OpenH264's row: Media Foundation's is retired (D3).
+        assert_eq!(
+            bind("h264", every.clone(), None, Auto),
+            (None, Ok(("h264", vec!["h264_openh264:yuv420"])))
+        );
+        // AV1 opened on RTP through Media Foundation alone, so a browser that
+        // decodes AV1 alone has no row: refused by name, never a dark track.
+        assert_eq!(
+            bind("av1", Some(vec!["av1".to_string()]), None, Auto),
+            (None, Err(NoCell::NoCommonCodec))
+        );
+        // `software` filters both paths' rows (Dv14). The H.264 channel's
+        // rows are FFmpeg's, all hardware: no row, so the ON hello does not
+        // carry it, and its offer runs OFF before this pick. The VP9 channel
+        // keeps libvpx's software rows, and binds.
+        assert_eq!(
+            bind("h264", every.clone(), Some("data-channel-h264"), Software),
+            (
+                Some("data-channel-h264".to_string()),
+                Err(NoCell::NoRow {
+                    transport: "data-channel-h264"
+                })
+            )
+        );
+        assert!(!hello_on_carries(
+            &caps,
+            Software,
+            Some("data-channel-h264")
+        ));
+        assert!(hello_on_carries(&caps, Auto, Some("data-channel-h264")));
+        let (vp9, bound) = bind("vp9", every.clone(), Some("data-channel-vp9-444"), Software);
+        assert_eq!(vp9.as_deref(), Some("data-channel-vp9-444"));
+        let (codec, rows) = bound.expect("libvpx's software rows bind");
+        assert_eq!(codec, "vp9");
+        assert!(
+            !rows.is_empty() && rows.iter().all(|r| r.starts_with("vp9_libvpx:")),
+            "{rows:?}"
+        );
+        assert!(hello_on_carries(
+            &caps,
+            Software,
+            Some("data-channel-vp9-444")
+        ));
+        assert_eq!(
+            bind("h264", every.clone(), None, Software),
+            (None, Ok(("h264", vec!["h264_openh264:yuv420"])))
+        );
+        assert!(hello_on_carries(&caps, Software, None), "the RTP track");
+        assert!(
+            hello_on_carries(&caps, Software, Some("data-channel-hevc")),
+            "a transport the answer no longer offers is the RTP track's"
+        );
+        // A transport the answer no longer offers falls to the RTP track's rows.
+        assert_eq!(
+            bind("h265", every.clone(), Some("data-channel-hevc"), Auto),
+            (None, Ok(("h264", vec!["h264_openh264:yuv420"])))
+        );
+        // A GUI worker's session carries no browser list: its channel binds
+        // the daemon's codec, its transport's.
+        assert_eq!(
+            bind("av1", None, Some("data-channel-av1"), Auto),
+            (
+                Some("data-channel-av1".to_string()),
+                Ok(("av1", vec!["av1_nvenc:yuv420"]))
+            )
         );
     }
 
@@ -10931,6 +11644,7 @@ mod tests {
             // the helper the arm would call.
             mpsc::channel(1).0,
             crate::media_paths::MediaPaths::default(),
+            None,
             Gather::LoopbackOnly,
         )
         .await
@@ -11341,6 +12055,48 @@ mod tests {
                 .count(),
             1,
             "a delegated session's, by the function that ends it"
+        );
+    }
+
+    /// #2029 — remote control's arm and exec's ask the build whether a
+    /// question's surfaces go up beside the loop, and never answer it
+    /// themselves. A fixed `false` would hold every session's signalling for
+    /// the 2 s of an X server that hangs, and a fixed `true` would take their
+    /// order from Windows and macOS. What each answer does is shown in
+    /// `companion::tray_start_tests`; the arms need a live socket, so they are
+    /// read as source.
+    #[test]
+    fn both_arms_ask_the_build_whether_surfaces_go_up_beside_the_loop() {
+        let code: String = include_str!("signaling.rs")
+            .split("\nmod tests {")
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        for (arm, going_up) in [
+            (
+                "remote control",
+                "letgoing_up=rc_panel_first(indicator.start_prompt(",
+            ),
+            (
+                "exec",
+                "letgoing_up=panel_and_marker(indicator.start_prompt(",
+            ),
+        ] {
+            let after = code.split(going_up).nth(1);
+            let handed_on = after
+                .and_then(|after| after.split("beside_the_loop_or_on_it(").nth(1))
+                .unwrap_or_else(|| panic!("{arm}: its surfaces go up through the one function"));
+            assert!(
+                handed_on.starts_with("crate::indicator::panel_opens_for_a_question(),going_up"),
+                "{arm}: {}",
+                &handed_on[..60]
+            );
+        }
+        assert_eq!(
+            code.matches("beside_the_loop_or_on_it(").count(),
+            2,
+            "a third caller is not read here"
         );
     }
 
@@ -12095,16 +12851,98 @@ mod tests {
     }
 
     /// #4000 — the `rc:consent` an RC prompt's task sends, as the hub reads it.
+    /// #3962 — past the notice that nothing showed the question, which is no
+    /// answer.
     async fn said_to_the_hub(
         hub: &mut mpsc::Receiver<ClientMsg>,
         by: Duration,
     ) -> (bool, Option<String>) {
-        match tokio::time::timeout(by, hub.recv()).await {
-            Ok(Some(ClientMsg::Consent {
-                granted, reason, ..
-            })) => (granted, reason),
-            Ok(other) => panic!("not an rc:consent: {other:?}"),
-            Err(_) => panic!("no rc:consent within {by:?}"),
+        let deadline = tokio::time::Instant::now() + by;
+        loop {
+            match tokio::time::timeout_at(deadline, hub.recv()).await {
+                Ok(Some(ClientMsg::Consent {
+                    granted, reason, ..
+                })) => return (granted, reason),
+                Ok(Some(notice)) if notice.wire_tag() == "rc:consent.no_surface" => {}
+                Ok(other) => panic!("not an rc:consent: {other:?}"),
+                Err(_) => panic!("no rc:consent within {by:?}"),
+            }
+        }
+    }
+
+    /// #3962 — a question nothing on the device showed: the hub is told at
+    /// once, and the question goes on as if it had not been. An answer
+    /// `roomlerd consent` gives minutes later counts (the broker's
+    /// `record_decision`, its road), and one nobody gives ends the question
+    /// when its window is out and not before, as `no_prompt_surface`.
+    ///
+    /// Red before #3962: nothing was said until the question ended.
+    #[tokio::test(start_paused = true)]
+    async fn a_question_nothing_showed_is_said_at_once_and_keeps_its_window() {
+        use crate::consent::{ConsentBroker, Mode};
+        use roomler_ai_remote_control::consent::ConsentDenyReason;
+        let window = Duration::from_secs(300);
+        let mode = Mode::Prompt { timeout: window };
+        for answer in [Some(true), Some(false), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let broker = ConsentBroker::new(mode, dir.path().to_path_buf()).unwrap();
+            let id = bson::oid::ObjectId::new();
+            let hex = id.to_hex();
+            let (outbound, mut hub) = mpsc::channel::<ClientMsg>(4);
+            let asked = tokio::time::Instant::now();
+            let prompt = broker.request_with_mode(&hex, mode);
+            let surfaces_up = rc_surfaces_verdict(
+                Some(std::future::ready(RcSurfaces {
+                    shown: crate::indicator::session_panel::Prompted::plain(false),
+                    marker: true,
+                    behind: None,
+                    mark_up: None,
+                })),
+                ViewerIndicator::disabled(),
+                broker.clone(),
+                hex.clone(),
+                outbound.clone(),
+            );
+            tokio::spawn(rc_consent_task(
+                prompt,
+                surfaces_up,
+                true,
+                ViewerIndicator::disabled(),
+                outbound,
+                id,
+                hex.clone(),
+                None,
+                mode,
+            ));
+
+            let notice = tokio::time::timeout(window * 2, hub.recv())
+                .await
+                .expect("the hub hears of the question")
+                .expect("its socket is open");
+            assert_eq!(notice.wire_tag(), "rc:consent.no_surface", "{notice:?}");
+            assert!(asked.elapsed() < Duration::from_secs(1), "at once");
+            assert!(broker.is_asking(&hex), "{answer:?}: the question stands");
+
+            if let Some(allow) = answer {
+                tokio::time::sleep(Duration::from_secs(200)).await;
+                assert!(broker.is_asking(&hex), "and stands 200 s on");
+                assert!(broker.record_decision(&hex, allow), "it takes the answer");
+                let (granted, reason) = said_to_the_hub(&mut hub, Duration::from_secs(1)).await;
+                assert_eq!((granted, reason), (allow, None), "the answer counts");
+            } else {
+                let (granted, reason) = said_to_the_hub(&mut hub, window * 2).await;
+                assert!(!granted);
+                assert_eq!(
+                    reason.as_deref(),
+                    Some(ConsentDenyReason::NoPromptSurface.wire()),
+                    "as before"
+                );
+                let took = asked.elapsed();
+                assert!(
+                    took >= window && took < window + Duration::from_secs(1),
+                    "at the window's end, not at the notice: {took:?}"
+                );
+            }
         }
     }
 
@@ -12293,7 +13131,7 @@ mod tests {
         let id = bson::oid::ObjectId::new();
         let hex = id.to_hex();
         let (outbound, mut hub) = mpsc::channel::<ClientMsg>(4);
-        let surfaces: Option<RcSurfaces> = None;
+        let surfaces: Option<std::future::Ready<RcSurfaces>> = None;
         let surfaces_asked = surfaces.is_some();
         let surfaces_up = rc_surfaces_verdict(
             surfaces,
@@ -12434,7 +13272,7 @@ mod tests {
                 mark_up: None,
             };
             let verdict = rc_surfaces_verdict(
-                Some(surfaces),
+                Some(std::future::ready(surfaces)),
                 ViewerIndicator::disabled(),
                 broker.clone(),
                 hex.clone(),
@@ -14672,6 +15510,7 @@ mod announce_tests {
             tunnel_resume: false,
             handover: false,
             gui_worker: None,
+            media: None,
         }
     }
 
@@ -15245,7 +16084,9 @@ mod announce_tests {
     #[test]
     fn a_changed_health_word_is_news_on_the_next_beat_once() {
         use crate::health_words::{Words, restore_after_test, set_for_test};
-        use roomler_ai_remote_control::models::{CrashHealth, LastInstallWord};
+        use roomler_ai_remote_control::models::{
+            CrashHealth, HeldFile, HeldRelease, LastInstallWord,
+        };
         let _probe = crate::encode::caps::loop_fixture();
         let _restore = restore_after_test();
         let at_work = LastInstallWord {
@@ -15267,6 +16108,7 @@ mod announce_tests {
         set_for_test(Words {
             last_install: Some(at_work.clone()),
             crash_health: Some(crashing.clone()),
+            ..Words::default()
         });
         let announcer = primary();
         let mut hello = announcer.hello(None);
@@ -15294,6 +16136,7 @@ mod announce_tests {
         set_for_test(Words {
             last_install: Some(verified.clone()),
             crash_health: Some(crashing.clone()),
+            ..Words::default()
         });
         let beat = announcer
             .beat(&mut hello.last, None)
@@ -15317,12 +16160,55 @@ mod announce_tests {
         set_for_test(Words {
             last_install: Some(verified.clone()),
             crash_health: Some(ok.clone()),
+            ..Words::default()
         });
         let beat = announcer
             .beat(&mut hello.last, None)
             .expect("the promotion is news");
         assert_eq!(beat.crash_health.as_ref(), Some(&ok));
         assert!(announcer.beat(&mut hello.last, None).is_none(), "once");
+
+        // #5125 — a release held back, on every org's row, and cleared.
+        let held = HeldRelease {
+            version: "0.4.241".into(),
+            cause: HeldRelease::INSTALL_FAILED.into(),
+            tries: 2,
+            since_unix: Some(1_795_100_000),
+        };
+        for word in [Some(held), None] {
+            set_for_test(Words {
+                last_install: Some(verified.clone()),
+                crash_health: Some(ok.clone()),
+                held_release: word.clone(),
+                ..Words::default()
+            });
+            let beat = announcer
+                .beat(&mut hello.last, None)
+                .expect("held or cleared, it is news");
+            assert_eq!(beat.held_release, word);
+            assert_eq!(secondary.hello(None).caps.held_release, word);
+            assert!(announcer.beat(&mut hello.last, None).is_none(), "once");
+        }
+
+        // #5132 — an installed release whose file waits: held, let go, gone in.
+        for file in [Some("held"), Some("free"), None] {
+            let word = file.map(|file| HeldFile {
+                version: "0.4.241".into(),
+                file: file.into(),
+            });
+            set_for_test(Words {
+                last_install: Some(verified.clone()),
+                crash_health: Some(ok.clone()),
+                held_file: word.clone(),
+                ..Words::default()
+            });
+            let beat = announcer
+                .beat(&mut hello.last, None)
+                .expect("what the file does is news");
+            assert_eq!(beat.held_file, word);
+            assert_eq!(secondary.hello(None).caps.held_file, word);
+            assert!(announcer.beat(&mut hello.last, None).is_none(), "once");
+        }
     }
 
     /// FR-156 W17 — the report's word for a push rides the hello and every
@@ -16616,6 +17502,81 @@ mod one_row_write_tests {
             statuses(&mut rx),
             [(3, ConfigOutcome::Applied)],
             "and answered, once"
+        );
+        assert_eq!(
+            lock.alive.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "let go"
+        );
+    }
+
+    /// FR-167 D23 (review F7) — a failed write's report says what the crash
+    /// guard holds, as an applied one does: the file's list stays in force.
+    #[tokio::test]
+    async fn a_failed_report_carries_what_the_guard_holds() {
+        let (tx, mut rx) = mpsc::channel(4);
+        report_applied(
+            &tx,
+            7,
+            Err("disk full".to_string()),
+            vec!["capture_wait:crashed".to_string()],
+        );
+        match rx.try_recv() {
+            Ok(ClientMsg::ConfigStatus {
+                revision,
+                outcome,
+                held,
+                ..
+            }) => {
+                assert_eq!((revision, outcome), (7, ConfigOutcome::Failed));
+                assert_eq!(held, ["capture_wait:crashed"]);
+            }
+            other => panic!("a config report: {other:?}"),
+        }
+    }
+
+    /// FR-167 D23 (review F9) — a push parked while another run holds the
+    /// one-row lock, whose opt-in the person at the machine revokes while it
+    /// waits, writes nothing once the lock is free and is answered
+    /// `not_opted_in`: gate 4 is read again, live, before the write.
+    #[tokio::test(start_paused = true)]
+    async fn a_parked_push_whose_opt_in_was_revoked_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.exec_enabled = false;
+        cfg.remote_config_enabled = true;
+        crate::config::save(&path, &cfg).unwrap();
+        let lock = FakeLock::new();
+        let svc = crate::remote_config::RemoteConfigServices::new(
+            path.clone(),
+            Arc::new(tokio::sync::Mutex::new(())),
+            false,
+            true,
+        )
+        .with_write_gate(gate(&lock));
+        let (tx, mut rx) = mpsc::channel(16);
+        lock.hold_elsewhere(true);
+        let before = std::fs::read(&path).unwrap();
+
+        answer_config_push(&svc, 1, &exec(true), &tx).await;
+        tokio::time::sleep(RETRY_EVERY * 2).await;
+        assert_eq!(statuses(&mut rx), [], "parked, not answered");
+
+        // The person revokes the delegation while the push waits.
+        cfg.remote_config_enabled = false;
+        svc.adopt_local(&cfg);
+        lock.hold_elsewhere(false);
+        tokio::time::sleep(RETRY_EVERY * 2).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before, "nothing written");
+        assert!(!crate::config::load(&path).unwrap().exec_enabled);
+        assert_eq!(
+            statuses(&mut rx),
+            [(1, ConfigOutcome::NotOptedIn)],
+            "answered as the live gate says"
         );
         assert_eq!(
             lock.alive.load(std::sync::atomic::Ordering::SeqCst),

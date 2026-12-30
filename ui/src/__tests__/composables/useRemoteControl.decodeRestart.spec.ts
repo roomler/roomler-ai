@@ -22,7 +22,7 @@ import { createPinia, setActivePinia } from 'pinia'
 vi.mock('@/api/client', () => ({ api: { get: vi.fn(async () => ({ ice_servers: [] })) } }))
 
 import { decodeErrorStage, decodeErrorWireMessage, useRemoteControl } from '@/composables/useRemoteControl'
-import { rememberedCellFailures } from '@/composables/videoCells'
+import { rememberCellFailure, rememberedCellFailures } from '@/composables/videoCells'
 import type { Agent, AgentCapabilities } from '@/stores/agents'
 import { useWsStore } from '@/stores/ws'
 
@@ -156,6 +156,8 @@ class FakeWorker {
     const later = (m: Msg) => setTimeout(() => this.say(m), 0)
     if (msg.type === 'init-canvas') later({ type: 'decoder-configured', codec: msg.codec, pref: 'no-preference', colorSpace: null })
     if (msg.type === 'video-channel') later({ type: 'video-channel-attached' })
+    // #5043 (`rc.connect` v4) — the page's ask for the counts, answered as they stand.
+    if (msg.type === 'counts') later({ type: 'dc-counts', bytes: this.bytes, kf: [...this.kf] })
     if (msg.type === 'restart-decode') {
       this.restarts++
       later({ type: 'request-keyframe' })
@@ -190,7 +192,7 @@ class FakeOffscreenCanvas {
   ) {}
 }
 
-function makeRig() {
+function makeRig(c: AgentCapabilities = caps()) {
   setActivePinia(createPinia())
   const ws = useWsStore()
   const sent: Msg[] = []
@@ -214,7 +216,7 @@ function makeRig() {
   ws.getDialedTid = () => TENANT
   ws.status = 'connected'
   globalThis.fetch = vi.fn(async () => ({})) as unknown as typeof fetch
-  const agent = ref({ id: AGENT, capabilities: caps() } as unknown as Agent)
+  const agent = ref({ id: AGENT, capabilities: c } as unknown as Agent)
   const rc = useRemoteControl(agent, { userId: () => null })
   const pc = () => FakePc.all[FakePc.all.length - 1]!
   const ch = (label: string) => pc().channels.find((c) => c.label === label)!
@@ -454,19 +456,22 @@ describe.each([RELAYED, MOVED])('FR-148 P4b-6 step 6b — the decode path restar
     const [cell] = cellOf()
     expect(cell).toMatch(/^vp9:yuv4(20|44)$/)
     expect(lines()).toContain(
-      `[rc] vp9-444 decoder cannot take this stream (${cell}, ${codec}) - ${DC} banned for this page, renegotiating`,
+      `[rc] vp9-444 decoder cannot take this stream (${cell}, ${codec}) - ${cell} banned for this page, renegotiating`,
     )
     expect(lines().filter((l) => l.includes(RECREATE))).toEqual([])
     expect(r.sentOf('rc:terminate')).toHaveLength(1)
     expect(FakePc.all[0]!.closed).toBe(true)
     expect(w.terminated).toBe(true)
     // And renegotiates: every request after the verdict asks for another
-    // transport (with no answer from a server, the page asks again at 4 s).
+    // cell (with no answer from a server, the page asks again at 4 s). The
+    // verdict covers its own cell only (#5043): the codec's other chroma is
+    // another decoder path, so the redial runs it.
     await flush(5_000)
     const requests = r.sentOf('rc:session.request')
     expect(requests.length).toBeGreaterThanOrEqual(2)
-    expect(requests[0]!.preferred_transport).toBe(DC)
-    expect(requests.slice(1).map((q) => q.preferred_transport)).not.toContain(DC)
+    expect([requests[0]!.preferred_transport, requests[0]!.chroma_pref]).toEqual([DC, 'yuv444'])
+    expect(cell).toBe('vp9:yuv444')
+    for (const q of requests.slice(1)) expect([q.preferred_transport, q.chroma_pref]).toEqual([DC, 'yuv420'])
   })
 
   it('cell 7: restarts whose key frames never land whole hand over to the re-create after 3', async () => {
@@ -587,15 +592,16 @@ describe.each([RELAYED, MOVED])('FR-148 P4b-6 step 6b — the decode path restar
     expect(r.sentOf('rc:terminate')).toEqual([])
   })
 
-  it('guard: a failure before the first frame bans the transport and renegotiates', async () => {
+  it('guard: a failure before the first frame bans the cell and renegotiates', async () => {
     const r = await live(false)
     const w = r.w()
     w.say({ type: 'decoder-error', error: 'Unsupported configuration' })
     await flush()
     expect(w.of('restart-decode')).toEqual([])
     expect(w.terminated).toBe(true)
-    expect(lines()).toContain(`[rc] ${DC} banned for this page (decoder failed before first frame) - reconnecting on the next-best transport`)
-    expect(cellOf()).toHaveLength(1)
+    // The one rank bans the cell, not its codec (#5043).
+    expect(cellOf()).toEqual(['vp9:yuv444'])
+    expect(lines()).toContain('[rc] vp9:yuv444 banned for this page (decoder failed before first frame) - reconnecting on the next-best transport')
     expect(r.sentOf('rc:terminate')).toHaveLength(1)
   })
 
@@ -622,5 +628,335 @@ describe.each([RELAYED, MOVED])('FR-148 P4b-6 step 6b — the decode path restar
     expect(w.terminated).toBe(true)
     expect(r.rc.dcActive.value).toBe(false)
     expect(r.sentOf('rc:terminate')).toEqual([])
+  })
+})
+
+// #5043 — `rc.connect` v4: an attempt that never painted says why it ended,
+// how the watchdog classed its stall, and what its data channel delivered to
+// the decode worker. #5043's attempts 4 and 5 were re-created at the 10th
+// second with nothing in their records to tell a decoder that held frames
+// from bytes that never came.
+describe('#5043 — rc.connect v4 says why an attempt that never painted ended', () => {
+  /** Every `rc.connect` record the page posted, oldest first. */
+  const records = () =>
+    (globalThis.fetch as unknown as { mock: { calls: unknown[][] } }).mock.calls
+      .filter((c) => c[0] === '/api/log/browser')
+      .map((c) => JSON.parse(String((c[1] as RequestInit).body)).lines[0].fields as Msg)
+
+  it('bytes that stop: tick 10 re-creates it as a transport stall, and the record says so and what came', async () => {
+    const r = await live(false)
+    // Nothing out of the decoder: the session never painted.
+    r.w().frames = 0
+    r.w().stats()
+    await flush(1_000)
+    for (let i = 0; i < 14 && records().length === 0; i++) await stall(r, 1, false)
+    const [f] = records()
+    expect(f).toBeDefined()
+    expect([f!.v, f!.outcome, f!.stall, f!.recreate, f!.dc_bytes, f!.dc_kf]).toEqual([
+      5,
+      'retried',
+      'transport',
+      'stall',
+      10_000,
+      0,
+    ])
+  })
+
+  it('a decoder that fails before its first frame: the record says decoder_failed, and what came', async () => {
+    const r = await live(false)
+    r.w().frames = 0
+    r.w().stats()
+    await flush(1)
+    r.w().say({ type: 'decoder-error', error: 'Unsupported configuration' })
+    await flush()
+    const [f] = records()
+    expect(f).toBeDefined()
+    // Its stall, if the watchdog had counted a second of one, is that second's class.
+    expect([f!.outcome, f!.recreate, f!.dc_bytes]).toEqual(['retried', 'decoder_failed', 10_000])
+  })
+
+  it('bytes that move with no frame out, each restart fed a whole key frame: the verdict, a decode stall', async () => {
+    const r = await live(false)
+    const w = r.w()
+    w.frames = 0
+    for (let i = 0; i < 40 && records().length === 0; i++) {
+      const asked = w.of('restart-decode').length
+      await stall(r, 1)
+      if (w.of('restart-decode').length > asked) {
+        await answer()
+        w.kf[0]++
+      }
+    }
+    const [f] = records()
+    expect(f).toBeDefined()
+    expect([f!.outcome, f!.stall, f!.recreate, f!.dc_kf]).toEqual(['retried', 'decode', 'codec_verdict', 3])
+    expect(f!.dc_bytes).toBeGreaterThan(0)
+  })
+  // #5045's review, M1: the counts come from more than the worker's stats,
+  // which go out at most once a second and only on a chunk or a frame.
+  it('a painted attempt: the record carries the counts its first frame says, a whole key frame among them', async () => {
+    const r = await live(false)
+    r.w().say({ type: 'first-frame', width: 1920, height: 1080, bytes: 52_000, kf: [1, 0] })
+    await flush()
+    const [f] = records()
+    expect(f).toBeDefined()
+    expect([f!.outcome, f!.dc_bytes, f!.dc_kf]).toEqual(['first_frame', 52_000, 1])
+  })
+
+  it("bytes that stop between two stats windows: the record carries the burst's tail, by the page's ask", async () => {
+    const r = await live(false)
+    const w = r.w()
+    w.frames = 0
+    // The worker's one stats window, then the rest of the burst, a key frame
+    // whole among it, and nothing after it: the real worker posts no stats
+    // without a chunk or a frame, so only the page's ask can hear the tail.
+    w.stats()
+    await flush(1)
+    w.bytes += 6_500
+    w.kf = [1, 0]
+    for (let i = 0; i < 14 && records().length === 0; i++) await flush(1_000)
+    const [f] = records()
+    expect(f).toBeDefined()
+    expect([f!.outcome, f!.stall, f!.recreate, f!.dc_bytes, f!.dc_kf]).toEqual(['retried', 'transport', 'stall', 16_500, 1])
+  })
+
+  it('a data-channel path that counted nothing reads 0; absent is an attempt with no such path', async () => {
+    const r = await live(false)
+    r.w().frames = 0
+    for (let i = 0; i < 14 && records().length === 0; i++) await flush(1_000)
+    const [f] = records()
+    expect(f).toBeDefined()
+    expect([f!.outcome, f!.recreate, f!.dc_bytes, f!.dc_kf]).toEqual(['retried', 'stall', 0, 0])
+  })
+
+  // #5045's review, m2: each attempt says its own, and a painted one says no class.
+  it('each attempt says its own: a stalled one with bytes, then one its signalling bound abandons', async () => {
+    const r = await live(false)
+    r.w().frames = 0
+    r.w().stats()
+    for (let i = 0; i < 14 && records().length === 0; i++) await stall(r, 1, false)
+    expect(records()[0]).toMatchObject({ outcome: 'retried', recreate: 'stall', stall: 'transport', dc_bytes: 10_000 })
+    // The redial's request goes out, and nothing answers it.
+    for (let i = 0; i < 180 && records().length < 2; i++) await flush(1_000)
+    const f = records()[1]
+    expect(f).toBeDefined()
+    expect(f).toMatchObject({ outcome: 'abandoned', recreate: 'signalling_bound', dc_bytes: 0 })
+    expect(f).not.toHaveProperty('stall')
+  })
+
+  it('an attempt that paints after stalled ticks records neither a class nor a reason', async () => {
+    const r = await live(false)
+    r.w().frames = 0
+    await stall(r, 2)
+    r.w().say({ type: 'first-frame', width: 1920, height: 1080 })
+    await flush()
+    const [f] = records()
+    expect(f).toBeDefined()
+    expect(f!.outcome).toBe('first_frame')
+    expect(f).not.toHaveProperty('stall')
+    expect(f).not.toHaveProperty('recreate')
+  })
+
+  // #5045's review, n8: where the classifier stops running mid-attempt, its
+  // last class goes with it, so the re-create cannot carry an earlier tick's.
+  it("a data-channel path stopped mid-attempt by the device's plan: the re-create at tick 10 carries no class", async () => {
+    const r = await live(false)
+    r.w().frames = 0
+    r.w().stats()
+    // Bytes that stop, so the classifier has a class by the fourth second.
+    await stall(r, 4, false)
+    // The device sends over the track: the page shows `<video>` and stops the path.
+    r.ch('control').onmessage!({
+      data: JSON.stringify({ t: 'rc:media-plan', epoch: 1, transport: 'webrtc', codec: 'h264', ladder: [] }),
+    })
+    expect(r.rc.dcActive.value).toBe(false)
+    for (let i = 0; i < 20 && records().length === 0; i++) await flush(1_000)
+    const [f] = records()
+    expect(f).toBeDefined()
+    expect(f).toMatchObject({ outcome: 'retried', recreate: 'stall' })
+    expect(f).not.toHaveProperty('stall')
+  })
+
+  // #5045's review, n7: a path whose setup fails returns no worker, so the
+  // attempt has no data-channel path and its record carries no count.
+  it('a data-channel path whose channel cannot be made is no path: the record carries no count, not 0', async () => {
+    const make = FakePc.prototype.createDataChannel
+    vi.spyOn(FakePc.prototype, 'createDataChannel').mockImplementation(function (this: FakePc, label: string) {
+      if (label === 'video-bytes') throw new Error('no channel')
+      return make.call(this, label)
+    })
+    const r = makeRig()
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    r.deliver({ t: 'rc:session.created', session_id: S1, agent_id: AGENT })
+    r.deliver({ t: 'rc:ready', session_id: S1 })
+    await flush()
+    r.deliver({ t: 'rc:sdp.answer', session_id: S1, sdp: 'v=0\r\n' })
+    await flush()
+    r.pc().setState('connected')
+    r.ch('control').open()
+    r.ch('input').open()
+    await flush(1_000)
+    expect(r.rc.phase.value).toBe('connected')
+    expect(r.rc.dcActive.value).toBe(false)
+    for (let i = 0; i < 20 && records().length === 0; i++) await flush(1_000)
+    const [f] = records()
+    expect(f).toBeDefined()
+    expect(f).toMatchObject({ outcome: 'retried', recreate: 'stall' })
+    expect(f).not.toHaveProperty('dc_bytes')
+    expect(f).not.toHaveProperty('dc_kf')
+  })
+})
+
+// #5043 — a failed cell is that cell, on this page and across page loads. The
+// device above is the issue's host class: VP9 (libvpx, both chromas) is its
+// only data-channel codec, and OpenH264 serves the RTP track. Each chroma of a
+// codec is its own decoder path (Android's Chrome: VP9 profile 0 on the
+// platform's decoder, profile 1 in software), so a 4:2:0 failure must not take
+// 4:4:4 with it, and a 4:4:4 failure must not take 4:2:0 (cell 6 above).
+describe('#5043 — a failure covers its own cell, remembered or banned on this page', () => {
+  /** Connect and bring the session up to its data channel, before any frame. */
+  async function upTo(r: Rig) {
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    r.deliver({ t: 'rc:session.created', session_id: S1, agent_id: AGENT })
+    r.deliver({ t: 'rc:ready', session_id: S1 })
+    await flush()
+    r.deliver({ t: 'rc:sdp.answer', session_id: S1, sdp: 'v=0\r\n' })
+    await flush()
+    r.pc().setState('connected')
+    r.ch('control').open()
+    r.ch('input').open()
+    await flush(1_000)
+    expect(r.rc.dcActive.value).toBe(true)
+  }
+
+  it('a VP9 4:2:0 failure remembered on an earlier visit: connect runs VP9 4:4:4, and the picker greys 4:2:0 only', async () => {
+    rememberCellFailure(AGENT, 'vp9', 'yuv420', navigator.userAgent)
+    const r = makeRig()
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    const [q] = r.sentOf('rc:session.request')
+    expect([q!.preferred_transport, q!.chroma_pref]).toEqual([DC, 'yuv444'])
+    expect(r.rc.cellVerdicts.value.vp9.yuv420).toMatchObject({ ok: false, reason: 'failedBefore' })
+    expect(r.rc.cellVerdicts.value.vp9.yuv444.ok).toBe(true)
+  })
+
+  it('a VP9 4:2:0 decoder that fails before its first frame: the redial runs VP9 4:4:4, and says why', async () => {
+    const r = makeRig()
+    r.rc.codecChoice.value = 'vp9-420'
+    await upTo(r)
+    const first = r.sentOf('rc:session.request')
+    expect(first.map((q) => [q.preferred_transport, q.chroma_pref])).toEqual([[DC, 'yuv420']])
+    r.w().say({ type: 'decoder-error', error: 'Unsupported configuration' })
+    await flush(5_000)
+    expect(cellOf()).toEqual(['vp9:yuv420'])
+    const later = r.sentOf('rc:session.request').slice(1)
+    expect(later.length).toBeGreaterThanOrEqual(1)
+    for (const q of later) expect([q.preferred_transport, q.chroma_pref]).toEqual([DC, 'yuv444'])
+    expect(r.rc.rankNote.value).toMatchObject({ codec: 'vp9', chroma: 'yuv444', reason: 'failedBefore' })
+    expect(r.rc.cellVerdicts.value.vp9.yuv420).toMatchObject({ ok: false, reason: 'failedBefore' })
+    expect(r.rc.cellVerdicts.value.vp9.yuv444.ok).toBe(true)
+  })
+})
+
+describe('#5043 — a ban-driven redial is not dead air', () => {
+  /** A host with every data-channel cell an NVENC box and libvpx give: HEVC
+   *  4:2:0 and 4:4:4, AV1, H.264 and VP9 4:2:0 and 4:4:4, beside the RTP track. */
+  function everyCell(): AgentCapabilities {
+    return {
+      codecs: ['h264', 'hevc', 'av1', 'vp9'],
+      has_input_permission: true,
+      supports_clipboard: true,
+      supports_file_transfer: true,
+      max_simultaneous_sessions: 2,
+      hw_encoders: ['openh264-sw', 'ffmpeg-h264_nvenc', 'ffmpeg-hevc_nvenc', 'ffmpeg-av1_nvenc', 'libvpx-vp9-444-sw'],
+      transports: ['webrtc', 'data-channel-h264', 'data-channel-hevc', 'data-channel-av1', DC],
+      video_cells: [
+        { codec: 'h264', backend: 'openh264', chroma: ['yuv420'], hw: false },
+        { codec: 'h264', backend: 'nvenc', chroma: ['yuv420'], hw: true },
+        { codec: 'hevc', backend: 'nvenc', chroma: ['yuv420', 'yuv444'], hw: true },
+        { codec: 'av1', backend: 'nvenc', chroma: ['yuv420'], hw: true },
+        { codec: 'vp9', backend: 'libvpx', chroma: ['yuv420', 'yuv444'], hw: false },
+      ],
+      video: ['chunk-framing'],
+    } as unknown as AgentCapabilities
+  }
+  const sid = (i: number) => (i === 0 ? S1 : `69f00000000000000000${(0xe0 + i).toString(16)}00`)
+  /** Bring the session the last request asked for up to its data channel, before any frame. */
+  async function up(r: Rig, id: string) {
+    r.deliver({ t: 'rc:session.created', session_id: id, agent_id: AGENT })
+    r.deliver({ t: 'rc:ready', session_id: id })
+    await flush()
+    r.deliver({ t: 'rc:sdp.answer', session_id: id, sdp: 'v=0\r\n' })
+    await flush()
+    r.pc().setState('connected')
+    r.ch('control').open()
+    r.ch('input').open()
+    await flush(1_000)
+  }
+  /** Wait, in 250 ms steps up to `maxMs`, for the next session request. */
+  async function nextRequest(r: Rig, maxMs = 600_000) {
+    const before = r.sentOf('rc:session.request').length
+    let waited = 0
+    while (r.sentOf('rc:session.request').length === before && waited < maxMs) {
+      await flush(250)
+      waited += 250
+    }
+    expect(r.sentOf('rc:session.request').length, `a request within ${maxMs} ms`).toBe(before + 1)
+    return { q: r.sentOf('rc:session.request').at(-1)!, waited }
+  }
+  /** Fail each data-channel session before its first frame, from the request
+   *  in flight, until the page asks for the RTP track. The rows it ran, in order. */
+  async function failEveryDcRow(r: Rig, first = 0) {
+    const ran: string[] = []
+    let q = r.sentOf('rc:session.request').at(-1)!
+    for (let i = first; i < first + 12 && q.preferred_transport; i++) {
+      ran.push(`${q.preferred_transport}/${q.chroma_pref ?? '-'}`)
+      await up(r, sid(i))
+      r.w().say({ type: 'decoder-error', error: 'Unsupported configuration' })
+      await flush()
+      q = (await nextRequest(r)).q
+    }
+    expect(q.preferred_transport, 'the last request is the RTP track').toBeUndefined()
+    return ran
+  }
+  const backingOff = () => lines().filter((l) => l.includes('backing off'))
+
+  // Master's transport bans on this host, read on a1733ddf4a: four rows (HEVC
+  // 4:4:4, AV1, H.264, VP9 4:4:4), their redials on the dead-air ladder's floors
+  // 0, 0, 30 and 60 s, and the RTP request 94.75 s after connect. The one rank's
+  // six rows at the head before this fix waited 510 s of floors.
+  const MASTER_MS = 94_750
+
+  it('every data-channel cell fails before its first frame: the RTP attempt comes no later than on master, and no ban waits on the dead-air ladder', async () => {
+    const r = makeRig(everyCell())
+    const t0 = Date.now()
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    const ran = await failEveryDcRow(r)
+    const elapsed = Date.now() - t0
+    expect(ran).toEqual([
+      'data-channel-hevc/yuv444',
+      'data-channel-av1/-',
+      'data-channel-hevc/-',
+      'data-channel-h264/-',
+      `${DC}/yuv444`,
+      `${DC}/yuv420`,
+    ])
+    expect(backingOff()).toEqual([])
+    expect(elapsed).toBeLessThanOrEqual(MASTER_MS)
+  })
+
+  it("#5043's host class: after a frameless re-create, VP9 4:2:0 and then 4:4:4 fail before their first frames, and the RTP redial waits on no floor", async () => {
+    const r = makeRig()
+    r.rc.codecChoice.value = 'vp9-420'
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    await up(r, S1)
+    // No frame out and no bytes: the watchdog re-creates it, one cycle of dead
+    // air. The fake worker starts with one frame out, which would read as
+    // media and reset the streak, so this session has none.
+    r.w().frames = 0
+    await stall(r, 12, false)
+    await nextRequest(r)
+    const ran = await failEveryDcRow(r, 1)
+    expect(ran).toEqual([`${DC}/yuv420`, `${DC}/yuv444`])
+    expect(backingOff()).toEqual([])
   })
 })

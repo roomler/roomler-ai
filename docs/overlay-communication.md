@@ -77,7 +77,7 @@ graph TB
 | Direction | Message | Purpose |
 |---|---|---|
 | node → server | `rc:overlay.join` | pubkey, LAN endpoints, MTU, capability flags; the routes it offers and, when it withholds them, why (FR-97 P0b, #3562); whether an exit serves IPv6 (`exit_serves_v6`, #3562) |
-| node → server | `rc:overlay.endpoints` | trickle current relay candidates |
+| node → server | `rc:overlay.endpoints` | trickle current relay candidates, and with them whom each was allocated for (`relay_for`, #5309) |
 | node → server | `rc:overlay.srflx` | trickle STUN-learned public mapping + NAT type |
 | node → server | `rc:overlay.relay_request` | ask for coturn credentials for a peer |
 | node → server | `rc:overlay.leave` | drop out of the mesh |
@@ -110,7 +110,7 @@ numbers. On `rc:overlay.join` the server looks the machine up by
   capability vector, the warm relay. So a node that joins again mid-session
   (a control-WS Reattach, or an exit whose setup changed its offer, #3562)
   follows the join with what it wiped (`rejoin_plan`,
-  `crates/tunnel-core/src/overlay/runtime.rs:4684`), and an exit's re-offer
+  `crates/tunnel-core/src/overlay/runtime.rs:4742`), and an exit's re-offer
   reaches the admin row and every peer at once
   ([`overlay-exit-nodes.md`](./overlay-exit-nodes.md#the-offer-follows-the-setup-3562)).
   The rehydrate updates a node only while that node is live: both of its
@@ -118,7 +118,7 @@ numbers. On `rc:overlay.join` the server looks the machine up by
   and of the release's compare-and-swap, so a node released since the lookup
   is answered `None`, nothing is written, and the join takes a fresh lease as
   below (`OverlayNodeDao::rehydrate`,
-  `crates/services/src/dao/overlay_node.rs:289`, #4674).
+  `crates/services/src/dao/overlay_node.rs:293`, #4674).
 - **no live node** → `allocate_host` pops the head of `free_hosts` (FIFO, so an
   address gets the longest possible cool-down before reuse) and falls back to
   bumping `next_host` when the pool is empty. Both branches are single atomic
@@ -175,8 +175,8 @@ together:
   node, and before it builds the netmap or fans the node, a join reads its
   owner's row (the agent's or the tunnel client's) and its org again, on the
   primary, and applies its start's two gates once more
-  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3680`,
-  called at `:647`). A removed or missing owner row, one that cannot be read,
+  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3858`,
+  called at `:654`). A removed or missing owner row, one that cannot be read,
   or an archived org releases the node through the one writer above, and the
   join sends nothing else. An org that cannot be read admits, as at the start.
 - **A device's removal releases the machine's node again after its row.**
@@ -186,7 +186,7 @@ together:
   then releases the device's live node on that machine again, through the same
   writer (`crates/modules/network/src/hooks.rs:85`). It reads the node on the
   primary (`release_overlay_node_for`,
-  `crates/modules/network/src/overlay.rs:1973`) and normally finds none. A
+  `crates/modules/network/src/overlay.rs:2066`) and normally finds none. A
   failure there is logged at `warn` and the removal goes on; its answer stays
   the first release's lease. A tunnel client's removal tombstones its row
   before it releases (`end_tunnel_client`), and an archive sets the org's flag
@@ -254,9 +254,33 @@ WireGuard device, the TUN and every carrier running, one runtime per tenant
 re-attaches it (`OverlayEvent::Reattach`, `:275`) instead of starting another,
 the runtime joins again, and the full netmap the server answers that join with
 is the reconcile: whatever the runtime still holds that the netmap no longer
-lists is pruned (`crates/tunnel-core/src/overlay/runtime.rs:4223`). What the
+lists is pruned (`crates/tunnel-core/src/overlay/runtime.rs:4286`). What the
 device's own peer list says in between is in
 [§8](#the-peer-list-while-the-control-socket-is-down-4367).
+
+**Each connect also looks whether the LAN is still the one the direct sockets
+are bound to, and nothing waits for that look** (#3471, `tell_lan` in the same
+file). On a busy Windows computer listing the interfaces took over a minute, and
+it stood on the signalling loop, right behind the hello. Now it runs on a thread
+of its own, and its answer goes to the runtime as `OverlayEvent::LanFound`,
+behind the re-attach and whenever it comes. It is compared with the set the last
+bind read (`CarrierPlane::follow_lan`), never with the last connect's: the LAN
+can move between the bind and the first answer, and the network monitor moves
+the sockets as well (on Linux by a rule of its own:
+[overlay-nat-traversal.md](overlay-nat-traversal.md), "A changed LAN address on
+Linux").
+
+| The look found | What happens |
+|---|---|
+| the set the last bind read | nothing |
+| another one, also where that bind found no LAN address | the direct sockets are bound anew: once, for all organisations together |
+| either, before the runtime has its first netmap | it is kept, and compared as the runtime's loop starts |
+| nothing, it failed | nothing: "not known" is never read as "no addresses" |
+| no answer | nothing yet, and one line in the log after 10 s. The next connect waits for the look that runs and then for one more, so there is one thread, and one task for each organisation |
+
+A bind for one organisation is told to every runtime that has its netmap. One
+that is still waiting for it compares its sockets with the plane's when it gets
+there (`CarrierPlane::holds`), and moves to the new ones.
 
 ---
 
@@ -315,7 +339,7 @@ datagrams before the daemon reads them, and TCP inside the tunnel reads every
 drop as congestion: CPU idle, throughput low. So every direct carrier socket
 asks for **7 MiB each way** as it is bound. That is `tune_carrier`
 (`crates/tunnel-core/src/overlay/sockbuf.rs:145`), called from the one seam that
-binds them all, `bind_direct_socket` (`direct.rs:1570`).
+binds them all, `bind_direct_socket` (`direct.rs:1743`).
 
 ```mermaid
 flowchart LR
@@ -374,7 +398,7 @@ only on a typed carrier death. Best latency first, server-dependency last.
 
 ```mermaid
 flowchart TD
-    START["Peer appears in netmap"] --> LAN{"Shares one of<br/>our /24s?"}
+    START["Peer appears in netmap"] --> LAN{"On one of<br/>our LANs?"}
     LAN -->|yes| T1["TIER 1 · LAN direct<br/>UDP on the interface socket"]
     LAN -->|no| PUB{"Peer NIC holds<br/>a public IP?"}
     PUB -->|yes| T2["TIER 2 · direct-to-public<br/>UDP via egress socket"]
@@ -400,7 +424,7 @@ flowchart TD
 
 | # | Tier | Carrier | Wins when | Flag — `ROOMLERD_OVERLAY_…` |
 |---|---|---|---|---|
-| 1 | LAN direct | UDP, interface socket | peer shares a /24 | `DIRECT` (**on**) |
+| 1 | LAN direct | UDP, interface socket | peer is on our LAN: the same /24, or our own prefix down to /16 | `DIRECT` (**on**) |
 | 2 | direct-to-public | UDP, egress socket | peer's NIC is public | `PUBLIC_DIRECT` (off) |
 | 3 | srflx hole-punch | UDP, punch socket | both NAT'd, not both symmetric | `SRFLX` (**on**, rc.200) |
 | 4 | single-relay | 1 coturn alloc + raw dialer, QUIC | ≥1 side UDP-capable | `RELAY_SINGLE` (**on**, rc.200) |
@@ -516,6 +540,37 @@ sequenceDiagram
 Single-relay **forces** the QUIC carrier: a raw relay carrier discards the recv
 source, so the anchor couldn't reply to a symmetric dialer's coturn-observed
 port — only quinn's server consumes the observed path.
+
+**An address reaches the peer it is for** (#5309). An anchor holds one allocation a
+peer, and nobody answers on it but that peer. Its list was flat, though: every peer got all of
+it, dialled one, and often reached another peer's allocation. So the message may say in
+`relay_for` whom each address was allocated for, and the server leaves the ones that are for
+others out of a peer's row (`crates/modules/network/src/relay_marks.rs`):
+
+```mermaid
+flowchart LR
+    A["anchor<br/>R1 is for B, R2 is for C"] -->|"candidates: R1, R2<br/>relay_for: R1→B, R2→C"| S["server"]
+    S -->|"R1"| B["peer B"]
+    S -->|"R2"| C["peer C"]
+    S -->|"neither"| D["peer D"]
+```
+
+| An address in the node's list | Who is shown it |
+|---|---|
+| marked for one peer or several | those peers |
+| unmarked: an older node, a LAN address, a standing (warm) allocation nobody was lent yet | every peer that may see the node, as before |
+| marked only for nodes that are not in the network now (removed, joined again as a new node, another organization's, never there) | every peer that may see the node |
+
+- It holds for the full netmap, for every delta and for the standing allocation's own field,
+  whatever the ACL's posture is.
+- A mark hides one of the sender's own addresses, and that is all it can do. The recipient is
+  not told that one was left out, nor for whom it is.
+- At most as many marks as addresses are kept. An address that would lose one to that bound loses
+  them all and is everybody's again, so it is never hidden from a peer it was marked for.
+- The marks are stored with the addresses in one write and go with them at a re-join. Whether a
+  marked node is in the network is asked when a row is made for a peer, not when the message comes.
+- An older server ignores the field. Agents send it from the release that carries their half of
+  #5309; until then nothing changes.
 
 The signal for "is my peer UDP-capable?" is beautifully cheap: **does it have
 `srflx_endpoints` in the netmap?** A successful STUN round-trip *is* proof that
@@ -652,7 +707,7 @@ does instead:
 
 - The overlay runtime asks firewalld, then ufw, what governs its adapter,
   once the adapter is up and every ten minutes
-  ([`runtime.rs:2230`](../crates/tunnel-core/src/overlay/runtime.rs#L2230),
+  ([`runtime.rs:2263`](../crates/tunnel-core/src/overlay/runtime.rs#L2263),
   [`hostfw.rs:220`](../crates/tunnel-core/src/overlay/hostfw.rs#L220)), off
   the run loop.
 - The answer is `HostFirewallStatus`
@@ -778,7 +833,7 @@ relay ends a socket that has gone silent.
 
 | What | How | Where |
 |---|---|---|
-| The keepalive | a WebSocket Ping every 30 s from the socket's write task, the first at once. Unchanged since #509 | `DERP_KEEPALIVE` (`crates/modules/network/src/derp.rs:100`), the write task (`:831`) |
+| The keepalive | a WebSocket Ping every 30 s from the socket's write task, the first at once. Unchanged since #509 | `DERP_KEEPALIVE` (`crates/modules/network/src/derp.rs:100`), the write task (`:835`) |
 | The deadline | the read loop ends a socket that has delivered no frame for 3 periods, 90 s. Any frame resets it before it is matched: data, the node's own Ping, its Pong to the server's, a text frame, a Close. Its clock starts again where the read loop starts, so the server's own reads after the registration frame never count as the node's silence | `DERP_SILENT_PERIODS` (`:107`), `keepalive` (`:111`), `read_frames` (`:967`); the resets at `:843-845` and `:987-989` |
 | The registration | the registration frame is awaited under the same deadline, armed at the upgrade (`:601-602`). A frame that has arrived is read first, then the socket budget's end (FR-162 P3), and the deadline last | `registration_frame` (`:927`), called at `:639` |
 | The end | a lost link. The loop ends as it does at a failed read, and the socket's teardown runs as it always has. One INFO line says why ([real-time.md § DERP](real-time.md#derp)) | `:882`, the teardown `:893-909` |
@@ -800,7 +855,7 @@ daemon's socket (`crates/tunnel-core/src/driver.rs:1861`) and dials none of its 
 
 | Daemon | What it sends on an idle link | Where |
 |---|---|---|
-| since agent-v0.3.0-rc.203, the first that dials `/derp` | its registration frame at once, then a Pong to each of the server's Pings: it reads its socket for the socket's whole life | `agents/roomlerd/src/derp.rs:441-454`, `:583-586` |
+| since agent-v0.3.0-rc.203, the first that dials `/derp` | its registration frame at once, then a Pong to each of the server's Pings: it reads its socket for the socket's whole life | `agents/roomlerd/src/derp.rs:441-454`, `:584-587` |
 | since agent-v0.3.0-rc.293 | a Ping of its own every 25 s too, and it dials again after 80 s with no inbound frame | `DERP_KEEPALIVE`, `DERP_RX_DEADLINE` (`agents/roomlerd/src/derp.rs:56`, `:61`) |
 
 30 s is the server's Ping, kept as it is: ten periods inside the 300 s idle timeout of
@@ -819,7 +874,7 @@ deadline on a PoP's `/derp` socket, with the same numbers, in its own code:
 
 | What | How | Where |
 |---|---|---|
-| The keepalive | a Ping every 30 s from the socket's write task, the first one period in | `DERP_KEEPALIVE` (`crates/derp-relay/src/main.rs:1283`), the write task (`:1388-1405`), its Ping (`:1398`) |
+| The keepalive | a Ping every 30 s from the socket's write task, the first one period in | `DERP_KEEPALIVE` (`crates/derp-relay/src/main.rs:1290`), the write task (`:1395-1412`), its Ping (`:1405`) |
 | The deadline | 3 periods, 90 s, armed at the upgrade. Any frame resets it before it is matched, the registration frame's included | `DERP_SILENT_PERIODS` (`:1290`), `keepalive` (`:1297`), armed at `:1318-1320`; the resets at `:1339-1341` and `:1424-1426` |
 | The registration | awaited under the deadline: a frame that has arrived is read first, the deadline last. A socket with no frame by then is dropped with nothing written to it | `:1327-1337` |
 | The read loop | the write task's end and a generation floor's end (FR-155 P1e) are heard first, then the frames, and the deadline last. Its end is a lost link, and the teardown that was there runs: the registry entry goes only while it is still this socket's (`remove_if(same_channel)`), so a newer registration of the key stays, and the socket leaves the list of connections the floors read | `:1407-1453`, the teardown `:1455-1462` |
@@ -828,7 +883,7 @@ Its first Ping goes one period in, not at once: a daemon dials a regional relay 
 since agent-v0.3.0-rc.302 (`spawn_regional`, `agents/roomlerd/src/derp.rs:343`), so
 every node there pings every 25 s on its own and answers each Ping, about six frames
 in each deadline. The relay's tests run the keepalive at 1 s through
-`RelayState::ping_every` (`crates/derp-relay/src/main.rs:886`), which only a test sets: `main` builds its state
+`RelayState::ping_every` (`crates/derp-relay/src/main.rs:893`), which only a test sets: `main` builds its state
 with `RelayState::new`, which sets 30 s, and no environment variable or file can set
 it, so a PoP always runs 30 s and 90 s. Each end writes one INFO line
 ([real-time.md § DERP](real-time.md#derp)), and a PoP takes the change on its own roll
@@ -882,9 +937,9 @@ flowchart LR
 
 | Lever | Where | What it does |
 |---|---|---|
-| Age bound | `crates/tunnel-core/src/transport/derp.rs:72` (`queue_max_age`), checked by the WS writer at `agents/roomlerd/src/derp.rs:555` | The writer drops a frame that waited longer than `ROOMLERD_DERP_QUEUE_MAX_AGE_MS` (default 100) instead of sending it. That bounds the queue in time whatever the link rate: 512 frames are 33 ms at 160 Mbit/s and 1.8 s at 3 Mbit/s. `0` turns the check off, the behaviour before FR-18 |
+| Age bound | `crates/tunnel-core/src/transport/derp.rs:72` (`queue_max_age`), checked by the WS writer at `agents/roomlerd/src/derp.rs:556` | The writer drops a frame that waited longer than `ROOMLERD_DERP_QUEUE_MAX_AGE_MS` (default 100) instead of sending it. That bounds the queue in time whatever the link rate: 512 frames are 33 ms at 160 Mbit/s and 1.8 s at 3 Mbit/s. `0` turns the check off, the behaviour before FR-18 |
 | Send-buffer cap | `cap_send_buffer` (`agents/roomlerd/src/derp.rs:77`), called once per connect (`:438`) | Asks for `SO_SNDBUF` = 256 KiB (`DERP_SNDBUF_BYTES`, `:40`), above the bandwidth-delay product of these paths (3 Mbit/s × 200 ms is about 75 KB) and far below the megabytes that autotuning grows. Without it, a frame the age check let through could still sit for seconds in the kernel. The cap has no switch of its own |
-| Counter | `DerpMux::note_stale_drop` (`crates/tunnel-core/src/transport/derp.rs:456`) | `dropped_stale` counts what the age bound shed. The keepalive tick logs it, with the mux's three other drop counts, when any of them changed (`agents/roomlerd/src/derp.rs:527`): *"overlay derp: carrier frames dropped (stale, full, backpressure, unrouted)"*, which keeps the `dropped_stale` and `since_last` of FR-18's shed line, *"overlay derp: shed stale carrier frames (queue age bound)"* ([every drop on the relay path](#every-drop-on-the-relay-path-and-where-it-reports-fr-148-d52)) |
+| Counter | `DerpMux::note_stale_drop` (`crates/tunnel-core/src/transport/derp.rs:456`) | `dropped_stale` counts what the age bound shed. The keepalive tick logs it, with the mux's three other drop counts, when any of them changed (`agents/roomlerd/src/derp.rs:528`): *"overlay derp: carrier frames dropped (stale, full, backpressure, unrouted)"*, which keeps the `dropped_stale` and `since_last` of FR-18's shed line, *"overlay derp: shed stale carrier frames (queue age bound)"* ([every drop on the relay path](#every-drop-on-the-relay-path-and-where-it-reports-fr-148-d52)) |
 
 ⚠️ **A successful set is not a cap.** The OS may apply less than was asked and
 still return success, so the daemon reads the size back with
@@ -917,11 +972,11 @@ buffer"* (`SndbufCap::log`, `agents/roomlerd/src/derp.rs:171`). It carries
 | no TCP socket under the WebSocket | WARN | *"… left at the OS default — unrecognised TLS wrapper"* |
 
 The verdict per OS and the line's fields are pinned by unit tests
-(`agents/roomlerd/src/derp.rs:1265`, `:1414`). Two more use a real loopback
+(`agents/roomlerd/src/derp.rs:1266`, `:1415`). Two more use a real loopback
 socket. In one, the cap reaches the socket under the WebSocket and reads back
-as the kernel under the test applies it (`agents/roomlerd/src/derp.rs:1343`).
+as the kernel under the test applies it (`agents/roomlerd/src/derp.rs:1344`).
 In the other, a socket filled until the kernel takes no more keeps the size its
-cap read back (`agents/roomlerd/src/derp.rs:1371`). CI runs them on Linux and
+cap read back (`agents/roomlerd/src/derp.rs:1372`). CI runs them on Linux and
 Windows.
 
 ⚠️ **To read the cap on a host, grep its log for `overlay derp: send buffer`.**
@@ -994,12 +1049,12 @@ receiving node's line tells `backpressure` and `unrouted`.
 | Where | It drops a frame when | Counted in | Reported on |
 |---|---|---|---|
 | sending node, `DerpConn::send_to` (`crates/tunnel-core/src/transport/derp.rs:307`) | the shared outbound queue already holds 512 frames (`OUTBOUND_QUEUE`, `:55`) | `dropped_full` (`:308`), one count for every conn of the mux | the drop line |
-| sending node, the WS writer (`agents/roomlerd/src/derp.rs:555`) | the frame waited past the age bound (above) | `dropped_stale` (`DerpMux::note_stale_drop`, `crates/tunnel-core/src/transport/derp.rs:456`) | the drop line |
-| relay, both: central `forward_frame` (`crates/modules/network/src/derp.rs:1064`), regional (`crates/derp-relay/src/main.rs:1600`) | a bulk frame of an org past its plan's monthly relay (FR-115) | `derp_allowance_shaped_total` | INFO, at most one per network and source per 30 s (central) or per network per 10 s (regional) |
-| central relay only (`crates/modules/network/src/derp.rs:1046`, `:1086`) | the overlay ACL denies the pair; a tunnel-leg frame over its rate | `derp_acl_denied_total` (#4805); `derp_tunnel_shaped_total` | INFO `derp: dropped a frame the overlay ACL denies`, and the shaper's INFO, each at most one per network and source per 30 s |
-| relay, both: central (`crates/modules/network/src/derp.rs:1106`), regional (`crates/derp-relay/src/main.rs:1611`) | no registration for (network, dst) here: the peer is offline, or registered on another pod or relay | `derp_miss_total` | INFO, at most one per network and destination per 30 s; on the central relay also its census line each minute (`crates/modules/network/src/derp.rs:327`) |
-| relay, both: central (`crates/modules/network/src/derp.rs:1130`), regional (`crates/derp-relay/src/main.rs:1634`) | the destination's send queue refused it: full (a lagging or half-open consumer), or closed by a socket on its way out | `derp_full_total` | WARN, at most one per network and destination per 30 s; the central relay's census line |
-| receiving node, `DerpMux::deliver` (`crates/tunnel-core/src/transport/derp.rs:622`) | the mux holds no route for the frame's source | `dropped_unrouted` (`:623`), and `DERP_INBOUND_UNROUTED`; the runtime is told to follow that peer onto DERP | the drop line; `NodeStatus.derp_inbound_drops`, which `roomler status` prints |
+| sending node, the WS writer (`agents/roomlerd/src/derp.rs:556`) | the frame waited past the age bound (above) | `dropped_stale` (`DerpMux::note_stale_drop`, `crates/tunnel-core/src/transport/derp.rs:456`) | the drop line |
+| relay, both: central `forward_frame` (`crates/modules/network/src/derp.rs:1068`), regional (`crates/derp-relay/src/main.rs:1607`) | a bulk frame of an org past its plan's monthly relay (FR-115) | `derp_allowance_shaped_total` | INFO, at most one per network and source per 30 s (central) or per network per 10 s (regional) |
+| central relay only (`crates/modules/network/src/derp.rs:1050`, `:1090`) | the overlay ACL denies the pair; a tunnel-leg frame over its rate | `derp_acl_denied_total` (#4805); `derp_tunnel_shaped_total` | INFO `derp: dropped a frame the overlay ACL denies`, and the shaper's INFO, each at most one per network and source per 30 s |
+| relay, both: central (`crates/modules/network/src/derp.rs:1110`), regional (`crates/derp-relay/src/main.rs:1618`) | no registration for (network, dst) here: the peer is offline, or registered on another pod or relay | `derp_miss_total` | INFO, at most one per network and destination per 30 s; on the central relay also its census line each minute (`crates/modules/network/src/derp.rs:327`) |
+| relay, both: central (`crates/modules/network/src/derp.rs:1134`), regional (`crates/derp-relay/src/main.rs:1641`) | the destination's send queue refused it: full (a lagging or half-open consumer), or closed by a socket on its way out | `derp_full_total` | WARN, at most one per network and destination per 30 s; the central relay's census line |
+| receiving node, `DerpMux::deliver` (`crates/tunnel-core/src/transport/derp.rs:622`) | the mux holds no route for the frame's source | `dropped_unrouted` (`:623`), and `DERP_INBOUND_UNROUTED`; the runtime is told, and asks the carrier it holds that peer on before it follows the peer onto DERP ([verify, then follow](overlay-nat-traversal.md#verify-then-follow-the-demote-follow-is-make-before-break-fr-139)) | the drop line; `NodeStatus.derp_inbound_drops`, which `roomler status` prints |
 | receiving node, `DerpMux::deliver` (`crates/tunnel-core/src/transport/derp.rs:603`, `:611`) | a routed consumer's queue (256 frames, `INBOUND_QUEUE`, `:80`) is full, or closed since a better tier replaced the carrier | `dropped_backpressure` (`:604`, `:617`), and `DERP_INBOUND_BACKPRESSURE` | the drop line; `NodeStatus.derp_inbound_drops` |
 
 In no count, so in no line: a frame shorter than 32 bytes, at either relay or
@@ -1011,7 +1066,7 @@ nothing outside `derp.rs`, so it is not on the drop line either.
 (`DerpMux::drops`, `crates/tunnel-core/src/transport/derp.rs:468`) on every
 keepalive tick, every 25 s from the connect (`DERP_KEEPALIVE`,
 `agents/roomlerd/src/derp.rs:56`), and writes one INFO line when any of them
-moved since the line before (`DropLine::due`, `:232`, called at `:527`). A
+moved since the line before (`DropLine::due`, `:232`, called at `:531`). A
 carrier that drops nothing stays silent. A node with a regional relay writes
 one line per socket, each under its own `relay`. The counts are the mux's for
 its life, so a reconnect keeps them, and a line's moves read across it.
@@ -1043,7 +1098,7 @@ another pod/relay)"* and *"derp: dropped a frame on a full destination queue
 (slow or half-open consumer)"*, each with `network_id`, `src` and `dst` (each
 key as its first 8 hex characters) and the running total. A regional relay writes
 the same two as *"derp-relay: dropped a frame …"*, with `network`, `src`, `dst`
-and its own totals (`ForwardDrops`, `crates/derp-relay/src/main.rs:1504`). It has
+and its own totals (`ForwardDrops`, `crates/derp-relay/src/main.rs:1511`). It has
 no periodic census line, so its totals are on these lines alone
 ([the regional relay's doc](../scripts/relay-pop/README.md#the-drop-lines-fr-148-d52)).
 A drop on a relay is in no node's line: a T3 that no node's count explains
@@ -1053,7 +1108,7 @@ needs the relay's log of the same minutes.
 the regional relay's two forward drops keep their lines by one rule, held in
 two copies: the central relay's `drop_log_due`
 (`crates/modules/network/src/derp/drop_lines.rs:43`) and the regional relay's
-(`crates/derp-relay/src/main.rs:1551`), with the same constants. A cause's book
+(`crates/derp-relay/src/main.rs:1558`), with the same constants. A cause's book
 holds, for at most 4,096 keys, when each last had a line, and a key's line is
 due at most once per 30 s. A key that finds its book full waits for a sweep,
 which runs at most once per 30 s and removes the keys whose last line is older
@@ -1069,7 +1124,7 @@ network and the node that sent the frame. Its overlay-ACL line,
 
 ⚠️ **Since rc.400 the always-on floor opens `/derp` on every node at startup**
 (`ROOMLERD_OVERLAY_DERP_FLOOR`, default on;
-`crates/tunnel-core/src/overlay/runtime.rs:2713`), so that DERP can carry every
+`crates/tunnel-core/src/overlay/runtime.rs:2749`), so that DERP can carry every
 fresh pair from birth while better tiers upgrade over it. A DERP verdict from the
 server opens it mid-run too (below). The lazy rule below is what a node does with
 the floor switched off.
@@ -1100,7 +1155,7 @@ with the floor off the other two did nothing: the stamp's probe never started, a
 establishing pair waited in `derping` with no carrier and no deadline. The relay
 coordinator now holds the opener, and the first DERP verdict that finds no mux opens
 it, once (`RelayCoordinator::open_derp_mux_for_verdict`,
-`crates/tunnel-core/src/overlay/relay_link.rs:835`).
+`crates/tunnel-core/src/overlay/relay_link.rs:876`).
 
 ```mermaid
 flowchart TD
@@ -1118,14 +1173,26 @@ flowchart TD
 - **The mux starts connecting, not alive** (`DerpMux::begin_connecting`,
   `crates/tunnel-core/src/transport/derp.rs:688`). No carrier is built on it until its
   WS registers, and the registration wakes the walk (`MuxEvent::Recovered`), so a
-  stamped pair moves within a tick of `/derp` coming up. The startup mux is unchanged:
-  it is born alive, and floors are built at birth.
+  stamped pair moves within a tick of `/derp` coming up. The startup mux is born
+  alive, and floors are built at birth.
+- **The startup mux has a minute to register** (#5321,
+  `DerpMux::down_unless_registered`). A connect that fails marks no mux down, only a
+  socket that closes does, so on a network that stops `/derp` from the start it used to
+  read up for good: every peer sat on a floor that carried nothing, and the server was
+  never told. After `DERP_WS_DOWN_EVIDENCE` without a registration it reads down, with
+  the outage counted from the start. The floors on it go with the next sweep, up to 30 s
+  later where the last one was given up just before (`RELAY_REFRESH_COOLDOWN`), and
+  relay requests report `derp_mux_failed` at once. A registration that comes after all
+  wakes the walk. A slow start, or one while the server is being rolled, costs nothing
+  within the minute, and after it no more than the same outage costs a daemon that was
+  running. Regional muxes have no such bound (below). The switch is
+  `ROOMLERD_OVERLAY_DERP_START_BOUND` (§9).
 - **A WS that never registers reads down from the moment it was opened.** After
-  `DERP_WS_DOWN_EVIDENCE` (60 s, `relay_link.rs:118`) the verdict is one this node
-  cannot serve (`derp_servable`, `:870`): the pair takes the tier it would have had
+  `DERP_WS_DOWN_EVIDENCE` (60 s, `relay_link.rs:123`) the verdict is one this node
+  cannot serve (`derp_servable`, `:911`): the pair takes the tier it would have had
   without the verdict, and its relay requests report `derp_mux_failed`
-  (`derp_evidence_failed`, `:930`). A single-relay dialer asks the server for nothing
-  (its anchor does), so it sends one request only to report (`request`, `:1704`). The
+  (`derp_evidence_failed`, `:971`). A single-relay dialer asks the server for nothing
+  (its anchor does), so it sends one request only to report (`request`, `:1931`). The
   grant that answers it is dropped, as PR-B2's warm leg drops its own; the re-stamp is
   what moves the anchor back to TURN, and the dialer dials the anchor's relayed address
   as before.
@@ -1133,6 +1200,63 @@ flowchart TD
   keeps TURN and its capability verdict while its org is over the relay allowance, and
   the report re-stamps that node's pairs at once
   ([plans-and-limits.md](plans-and-limits.md), *The relay allowance*).
+- **A P7 pin ends on both ends** (#5321). When an end of a pinned pair reports so, the
+  server drops the pin, stamps both rows anew and sends the other end a pin of no length
+  (`rc:overlay.force_derp` with `ttl_ms: 0`), which ends the copy it holds. That end's
+  own `/derp` works, so it used to wait there for the rest of the half hour. The push can
+  miss it (its socket gone, half-open or full), so its next join within that half hour
+  says it once more, unless it has asked for a relay since
+  (`repush_forced_pairs_on_join`). No pair is pinned while either end's report stands:
+  30 minutes, or until that end's `/derp` registers again, or until it asks for a relay
+  with its `/derp` up (`handle_overlay_relay_request`,
+  `crates/modules/network/src/overlay.rs`). A dialer never asks while its `/derp` works,
+  so for it the registration is the way out. A report that arrives less than 45 s behind
+  the registration was sent before it: it is not kept, and it ends no pin, whose rest
+  answers the request it came with.
+- **The pin is back with that end's `/derp`** (#5321, `resume_pins`, `overlay.rs`). The
+  end that reported hears nothing of the end of the pin, since a push would take the place
+  of the relay it has just asked for. So it keeps its copy, and goes back to `/derp` on it
+  once its `/derp` is up. The other end therefore gets the pin back once that `/derp` has
+  registered and answered a Ping that the server sent on it: one that registers and carries
+  nothing back brings none.
+  - **After how long:** the first Ping goes out right behind the registration, so after one
+    round trip. Where that Ping or its Pong gets lost, the next one goes 30 s later. The
+    WebSocket layer answers it, in every daemon that dials `/derp`, with the bytes that the
+    Ping carried. Those are the socket's own, so no other Pong counts (`Answer`,
+    `derp.rs`).
+  - **When:** for the rest of its half hour and never longer, and once per pin. Not while
+    either end's report stands, and not while the pair has an org relay session, whose link
+    only a push would take down.
+  - **How:** by the DERP verdict. An agent moves a live relay link by that only once the
+    peer answers over `/derp`. Two seconds after the half hour, both ends get the verdict of
+    their own tier (`restamp_when_over`): an end counts its copy from when that arrived, so
+    the copy runs out one network trip behind the server's pin.
+  - **To an end too old for a verdict:** by the pin itself, to both ends. It names the
+    relay that it was for, which a verdict does not.
+  - **At a join** of either end meanwhile, nothing is pushed: that end may have kept a live
+    relay link, and its netmap has the verdict. Only a pin that was pushed is told of
+    again, as every ordinary one is.
+  - **A relay request that crosses it** has its grant if it came first, with the verdict
+    behind it, and the rest of the pin if it came second.
+- **The last word on a pair is the verdict that stands** (#5321, `push_stamped`,
+  `overlay.rs`). A node's netmap at its join, and the rows that it gets back after a change
+  of its own, take database reads to put together. A pin that comes back or ends meanwhile
+  tells the node before they go out. So the verdicts of such a list are read as it is sent,
+  with no read behind them. A verdict also takes in what the two rows say (addresses,
+  capability), and that is as old as the rest of the list: a peer whose own row changes
+  meanwhile can be in it as it was before, until the next change of either row, 20 minutes
+  at most.
+- **What that leaves.** A pin is the memory of one pod since its start: one that has
+  restarted can neither end a pin nor bring it back, and a `/derp` that registers on the
+  other pod brings back none. Nor does the end of an org relay session: only the next
+  `/derp` that answers does. A second outage of that `/derp` inside the same half hour
+  ends the pin for good. The pair then keeps its relay link while that lives; when it dies,
+  the end that reported goes to `/derp` on its copy, and the other one meets it on its
+  floor, or, with the floor off, behind the first frame it gets from there.
+- **What bounds the asking while a report stands** is the asking end, not the server:
+  from its third dead relay link in a row it waits 60, 120, 240 and then 300 s before the
+  next request (`relay_death_backoff`, `relay_link.rs`), so about 12 an hour. A peer it
+  hears lifts that wait, and then `RELAY_REFRESH_COOLDOWN` (30 s) is the bound.
 - **Only the central mux is bounded.** A pair pinned to a regional relay keeps the pin
   through a regional outage, as before: falling back without the evidence would only
   make the server push the pin again.
@@ -1265,7 +1389,7 @@ them when the rule is compiled
 ([permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used)).
 Each compile (a node's netmap, a delta fan, the DERP allow table, an org-relay
 decision) reads the org's role ids once and reuses them for every node it resolves
-(`CompileRoles`, `crates/modules/network/src/overlay.rs:2775`), so a role the org
+(`CompileRoles`, `crates/modules/network/src/overlay.rs:2910`), so a role the org
 has deleted, or one of another org, never matches.
 
 When someone is given a role or loses one, or a role is deleted, the org's nodes are
@@ -1288,6 +1412,69 @@ match this node`), and an org-relay grant that needs them is refused.
   next sweep rebuilds within ~5 s instead of waiting out the ~20 s rx-flat
   heuristic. `DerpConn` returns an error the moment its WS is down for exactly
   this reason.
+* **A give-up ends on the floor** (#5213) — the sweep that removes a dead carrier,
+  direct or relayed, puts the `/derp` floor in its place before it returns
+  (`install_floor`, the establish walk's own way in) and asks for a better relay
+  beside it. The floor is built from what the node holds, so it waits for neither
+  the server nor the peer. A single-relay dialer has to wait for its anchor's
+  address, and it had no carrier until the next walk, up to 30 s. The other end
+  loses nothing by following: this end's session on the dead path went with the
+  carrier. Where its own carrier was silent too, the first follow in 30 minutes also
+  costs it no more than its own give-up would have: 60 s without that tier, not the 3
+  minutes without any direct tier of the relayed-instead holdoff
+  ([what a follow books](overlay-nat-traversal.md#what-a-follow-books)). So where only one
+  end can dial, a single blip costs the same whichever end gave up first. If that path
+  works after all, its handshake is answered on a probe beside the floor. With `/derp`
+  down, or for a peer without a floor, only the request goes out. The walk that then
+  installs a carrier logs `a walk ended this peer's time without a carrier`, with what
+  started it (`trigger`) and how long that was (`bare_ms`).
+* **A relay link is tried beside a `/derp` link that carries** (#5312). "Ready" is one
+  end's word: the end that owns the TURN address is ready when its allocation is, long
+  before anybody dials it. The link took `/derp`'s place all the same, and the pair was
+  dark until the peer's next `/derp` frame brought it back: about 5 s with traffic, up to
+  25 s without, once at every start where both ends are on their floor. Now:
+
+  ```mermaid
+  flowchart TD
+      R["a relay link is ready"] --> D{"does /derp carry the peer?"}
+      D -->|"no /derp link, or a dead one"| I["it goes in at once"]
+      D -->|"yes"| T["tried beside it<br/>/derp keeps the traffic"]
+      T -->|"the peer's WireGuard handshake on it"| M["the pair moves"]
+      T -->|"nobody within its window"| S["the pair stays on /derp<br/>no strike, no second try"]
+      T -->|"a direct probe wants the slot"| S
+      T -->|"/derp unanswered, or down,<br/>15 s after the link was ready"| I
+      style M fill:#d7f8d7
+      style S fill:#d7f8d7
+  ```
+
+  QUIC on the relay is not the proof: coturn lets in by IP address, so another device
+  behind the peer's NAT can complete it. The window is the QUIC rendezvous' 90 s, and a
+  link that met somebody has 45 s more for the handshake. A link without QUIC is asked at
+  once, and has the 45 s. A try costs what the link cost before: one TURN allocation, held
+  for that long, and one address in the node's list, which it leaves within 5 s of the try's
+  end (one list for all the tries that ended since the last). It books nothing against the
+  peer or its paths, and none of `/derp`'s own clocks sees it. A first try that ended, for a
+  direct probe too, is not made again: the pair rests on `/derp` until it is coordinated
+  anew. The two ends move a moment apart, so for 15 s after it the peer's `/derp` frames are
+  asked about on the new link before this end follows them back
+  ([verify, then follow](overlay-nat-traversal.md#verify-then-follow-the-demote-follow-is-make-before-break-fr-139)).
+  An older release still goes over at once, at its own end. Where it owns the address and
+  nobody dials it, it is dark until this end's next `/derp` frame, up to 25 s, as before: the
+  repair takes two ends that have it. Where both ends get the link, they agree within a few
+  seconds, on the relay or on `/derp`. The code is `runtime/relay_try.rs`, and the switch is
+  `ROOMLERD_OVERLAY_RELAY_MBB` (§9).
+* **The regrade off `/derp` is made the same way** (#5312). When a relay becomes the better
+  tier of a pair that is established on `/derp` (its reflexive address arrived, or the
+  server's pin ran out), the pair is coordinated anew while `/derp` carries it
+  (`regrade_beside`), and the link that comes of it is tried beside `/derp`. It used to
+  drop the working link first. A regrade ends after 120 s without a link, when `/derp` is
+  the best tier again, or when the server pins the pair. One that got no link, or that
+  nobody answered, books the strike of a regrade the server overruled: the next one needs a
+  reason (the pair's addresses or capabilities changed), or two hours. Two regrades of a
+  pair are never less than 10 minutes apart, and the 120 s begin again after a direct probe,
+  during which nobody looks. A regrade tries one address. The anchor's list does not say
+  which of its addresses is for whom, so that one can be another device's or a dead one, and
+  the pair then stays on `/derp` until a later regrade.
 * **Strategy recompute** — a peer's `srflx_endpoints` arrive on a *later* trickle
   than its join, so during that window a UDP-capable peer briefly looks
   UDP-blocked. The relay coordinator therefore stores the strategy each link was
@@ -1355,8 +1542,8 @@ match this node`), and an org-relay grant that needs them is refused.
   while the router read online. A wave now also restores them:
   - **What is defended.** Per installed peer, the subnets its crypto-router
     entry holds (what install routed, `WgDevice::peer_subnets`, read on the
-    select loop at `crates/tunnel-core/src/overlay/runtime.rs:3600` and
-    `crates/tunnel-core/src/overlay/runtime.rs:3800`) that the network map
+    select loop at `crates/tunnel-core/src/overlay/runtime.rs:3637` and
+    `crates/tunnel-core/src/overlay/runtime.rs:3859`) that the network map
     still approves (`defended_subnets_of`,
     `crates/tunnel-core/src/overlay/runtime/route_guard.rs:138`). An approved
     subnet that no install has routed yet is not defended: an OS route with
@@ -1365,16 +1552,16 @@ match this node`), and an org-relay grant that needs them is refused.
     route either: the next carrier install does, as before.
   - **Never a default route.** The set goes through install's own P5/A1
     filter (`installable_subnets`, `route_guard.rs:114`, which install applies
-    at `route_guard.rs:709`), so no prefix of length 0 or 1 enters it. An exit
+    at `route_guard.rs:714`), so no prefix of length 0 or 1 enters it. An exit
     node's `0.0.0.0/0` approval and the `/1` halves an exit client's
     crypto-router holds stay with the exit path, which re-asserts them inline.
   - **Once per CIDR**, however many routers claim it (`defended_routes`,
     `route_guard.rs:166`): one OS route serves them all, and the
     crypto-router's tie-break picks the carrier. The wave hands each one
     (`route_guard.rs:252`) to `TunIo::defend_subnet_route`
-    (`crates/tunnel-core/src/overlay/tun.rs:140`), whose default does nothing:
+    (`crates/tunnel-core/src/overlay/tun.rs:150`), whose default does nothing:
     the userspace netstack has no OS routes, and `SplitTun` forwards the call
-    to its OS device (`crates/tunnel-core/src/overlay/split_tun.rs:345`).
+    to its OS device (`crates/tunnel-core/src/overlay/split_tun.rs:351`).
   - **It fills a hole and never displaces a route that holds the prefix**, on
     every OS. Multi-org gives each org its own adapter
     ([multi-org.md](multi-org.md)), and two orgs may approve the same subnet,
@@ -1396,8 +1583,8 @@ match this node`), and an org-relay grant that needs them is refused.
     make an INFO a flood. A holder is named once, when it starts, by one INFO,
     `overlay: another route holds this subnet's prefix …`, whose `holder`
     field is the interface that holds it, or `unnamed` when the OS did not say
-    (Linux and macOS: `say_subnet_held`, `tun.rs:6283`, called from
-    `subnet_restored`, `tun.rs:6237`). It is named again only after our route
+    (Linux and macOS: `say_subnet_held`, `tun.rs:6297`, called from
+    `subnet_restored`, `tun.rs:6251`). It is named again only after our route
     was back in between. On Windows a route that keeps going missing gets
     #1328's WARN and stand-down instead.
   - **Kill switch:** `ROOMLERD_OVERLAY_SUBNET_GUARD=0` (default on,
@@ -1412,24 +1599,24 @@ match this node`), and an org-relay grant that needs them is refused.
     policy, not the guard's.
   - **Both INFO lines reach the log on every packaged host** (#4380). They
     are said on a target of their own, `tunnel_core::overlay::route_guard`
-    (`ROUTE_GUARD_LOG`, `crates/tunnel-core/src/overlay/mod.rs:121`), which
+    (`ROUTE_GUARD_LOG`, `crates/tunnel-core/src/overlay/mod.rs:127`), which
     the daemon's log filter keeps at INFO whatever `RUST_LOG` says
     (`crates/agent-core/src/logging.rs:533`), as FR-110 does for `sockbuf`
     ([fleet-rpc.md](fleet-rpc.md)). The Linux package's units and the macOS
     package's LaunchAgent set `RUST_LOG=roomlerd=info,warn`, which drops every
     other `tunnel_core` INFO and, until #4380, dropped these two as well; the
     Windows service sets no `RUST_LOG` (the default keeps `tunnel_core` at
-    INFO), and the macOS root daemon sets `info`. No other line uses the
-    target, so nothing else of `tunnel_core` comes with them. The kill
+    INFO), and the macOS root daemon sets `info`. Only #5318's line (below) uses
+    the target too, so nothing else of `tunnel_core` comes with them. The kill
     switch's line is said on every OS, the holder's on Linux and macOS only.
 
   How each OS restores one:
 
   | OS | The guard reads | It writes | A route that already holds the prefix |
   |---|---|---|---|
-  | Linux | `ip [-6] route show exact <cidr> dev <if>`, our device only (`linux_subnet_show_args`, `tun.rs:626`; `linux_route_shown`, `tun.rs:8071`) | install's argv with `replace` → `add`, only when ours is not listed (`linux_subnet_restore_writes`, `tun.rs:610`) | holds install's exact key (the prefix at metric 0 in the main table), so it refuses the `add` with EEXIST (`File exists`), the quiet held answer. A refused netlink write is answered to the writer alone, so no route monitor sees it |
-  | macOS | install's exact `route -n get`, read three ways as #4117 reads the utun's block: ours, another interface's, absent (`utun_block_held`, `tun.rs:1188`) | install's `add` alone, never its `delete`, and only when nothing holds the prefix (`bsd_subnet_restore_writes`, `tun.rs:724`; `bsd_subnet_restore`, `tun.rs:8449`) | is never added over. `route` exits 0 when the kernel refuses a write, and the refused add still reaches every routing-socket listener as `RTM_ADD … errno 17`, which the route monitor counts (`classify_bsd_monitor_line`, below), so an add over a holder would arm the next wave, be refused, and arm the one after |
-  | Windows | `winroute::ensure` on our adapter's LUID: the row install makes, on-link at metric 1 (`SystemTun::defend_subnet_route`, `tun.rs:6607`; `ensure`, `tun.rs:3122`) | that row, only when it is missing | is another interface's row, which Windows keys apart from ours, so nothing touches it |
+  | Linux | `ip [-6] route show exact <cidr> dev <if>`, our device only (`linux_subnet_show_args`, `tun.rs:636`; `linux_route_shown`, `tun.rs:8114`) | install's argv with `replace` → `add`, only when ours is not listed (`linux_subnet_restore_writes`, `tun.rs:620`) | holds install's exact key (the prefix at metric 0 in the main table), so it refuses the `add` with EEXIST (`File exists`), the quiet held answer. A refused netlink write is answered to the writer alone, so no route monitor sees it |
+  | macOS | install's exact `route -n get`, read three ways as #4117 reads the utun's block: ours, another interface's, absent (`utun_block_held`, `tun.rs:1198`) | install's `add` alone, never its `delete`, and only when nothing holds the prefix (`bsd_subnet_restore_writes`, `tun.rs:734`; `bsd_subnet_restore`, `tun.rs:8529`) | is never added over. `route` exits 0 when the kernel refuses a write, and the refused add still reaches every routing-socket listener as `RTM_ADD … errno 17`, which the route monitor counts (`classify_bsd_monitor_line`, below), so an add over a holder would arm the next wave, be refused, and arm the one after |
+  | Windows | `winroute::ensure` on our adapter's LUID: the row install makes, on-link at metric 1 (`SystemTun::defend_subnet_route`, `tun.rs:6650`; `ensure`, `tun.rs:3132`) | that row, only when it is missing | is another interface's row, which Windows keys apart from ours, so nothing touches it |
 
   Windows restores through `ensure`, not install's `add_cidr_route`, because
   only `ensure` carries #1328's stand-down: a subnet is a peer-class route, so
@@ -1454,10 +1641,10 @@ match this node`), and an org-relay grant that needs them is refused.
   So the child usually exits before the daemon's run loop has heard the stop,
   and #1867's WARN used to go out on every restart. The daemon now marks its
   stop as the first thing each arm of `run`'s shutdown `select!` does
-  (`roomlerd::note_stopping`, `agents/roomlerd/src/app.rs:6113`, `:6149`,
-  `:6161`). After the child exits, the supervisor waits out the first part of
+  (`roomlerd::note_stopping`, `agents/roomlerd/src/app.rs:6520`, `:6556`,
+  `:6568`). After the child exits, the supervisor waits out the first part of
   the backoff, at most 1 s (`STOP_GRACE`,
-  `crates/tunnel-core/src/overlay/netstate.rs:1725`), before it says anything:
+  `crates/tunnel-core/src/overlay/netstate.rs:1742`), before it says anything:
 
   | The child exits | Logged | Respawned |
   |---|---|---|
@@ -1485,7 +1672,7 @@ match this node`), and an org-relay grant that needs them is refused.
   channel closed — monitor stopping (subscribers degrade to timers)` or its
   `mid-burst` twin, so a restart still logged one WARN from netstate. When
   its feed closes, the network monitor now reads the mark (`feed_closed`,
-  `crates/tunnel-core/src/overlay/netstate.rs:1062`), on every OS:
+  `crates/tunnel-core/src/overlay/netstate.rs:1072`), on every OS:
 
   | The feed closes | Logged |
   |---|---|
@@ -1503,11 +1690,21 @@ match this node`), and an org-relay grant that needs them is refused.
   `ip route get` on Linux, and on Windows a route-table read that can also
   repair a LAN route (`lan_repair`). It used to run inline on a tokio worker,
   so every burst of a carrier flap held a worker for the whole sample. It now
-  runs under `spawn_blocking` (`crates/tunnel-core/src/overlay/netstate.rs:924`),
+  runs under `spawn_blocking` (`crates/tunnel-core/src/overlay/netstate.rs:934`),
   the monitor's log lines carry `sample_ms`, and a sample over 1 s is a WARN.
   A sample that panics still stops the monitor, as it did inline: the panic
   hook records one crash, and a sampler that panicked on every burst would
   otherwise record one per burst.
+* **So do the registration with the OS and the first sample** (#3471,
+  `netstate::start`). They ran inline in whatever asked for the monitor first,
+  which is the signalling loop just before its first connect, and every other
+  caller waited for them on its own worker: 45 s once, on a loaded guest. Now
+  `netstate::handle` returns at once, and a start over 30 s is a WARN. A
+  subscription taken before the monitor is up hears its first delta;
+  `snapshot()` is `None` until then, which its readers (a wake's log line, the
+  desktop app's facts, a peer's network line) already took for a host without
+  the monitor; and where the OS refuses the registration, the subscriptions
+  close and their owners go back to their timers.
 * **Evict a competing route only when it wins, and stop when it is futile**
   (#1405, Windows). AnyConnect mirrors our prefixes onto its miniport: every
   peer `/32`, the floor `/24`s, and the derived ULA `/96`. It re-adds a
@@ -1557,6 +1754,11 @@ Measured before the fix (agent 0.4.203, two lab devices, the issue's AC2):
 | DERP-held | 900 s | 8 stalls of 13.7–15.5 s, the first at +93 s, then every ~104.5 s; 169 refusals over 835 s |
 | either | none, or forward | no refusals (12 controls) |
 
+The LAN row was read before FR-139. Since then the peer asks its LAN carrier before it
+follows ([verify, then follow](overlay-nat-traversal.md#verify-then-follow-the-demote-follow-is-make-before-break-fr-139)).
+That question is a handshake of its own, which the stepped device's fresh `Tunn` accepts, so
+the pair keeps LAN (from the code, not measured).
+
 The stall comes back because the device's own refused initiation keeps
 retrying for 90 s (`REKEY_ATTEMPT_TIME`, boringtun `src/noise/timers.rs:21`).
 Then `clear_all` (`timers.rs:142`) also drops the session that was working.
@@ -1593,7 +1795,7 @@ sequenceDiagram
     B->>A: data
 ```
 
-What each initiation gets (`process_inbound`, `wg.rs:2713-2776`):
+What each initiation gets (`process_inbound`, `wg.rs:2720-2783`):
 
 | Initiation | B's `Tunn` | The shadow | The working session |
 |---|---|---|---|
@@ -1641,8 +1843,8 @@ counters. When boringtun's own handshake expiry marks a carrier dead, the
 rebuild WARN now says so (`overlay: relay carrier's WireGuard handshake expired
 (its own initiation went unanswered for 90 s …)`), where it used to blame a
 `/derp` WS that never closed
-(`crates/tunnel-core/src/overlay/runtime/establish.rs:634`, `:750`, and the
-direct carrier's line at `:713`).
+(`crates/tunnel-core/src/overlay/runtime/establish.rs:684`, `:800`, and the
+direct carrier's line at `:763`).
 
 ### Only the daemon holds the TUN device
 
@@ -1653,12 +1855,89 @@ an installer the old daemon started is still running.
 
 | Platform | How | Window in which a fork on another thread gets a copy |
 |---|---|---|
-| Linux | the daemon opens `/dev/net/tun` itself, close-on-exec in the `open`, attaches it with `TUNSETIFF`, and hands the descriptor to the `tun` crate, then applies the address, netmask, MTU and up as tun's own create would (`create_device`, `crates/tunnel-core/src/overlay/tun.rs:4344`) | none |
+| Linux | the daemon opens `/dev/net/tun` itself, close-on-exec in the `open`, attaches it with `TUNSETIFF`, and hands the descriptor to the `tun` crate, then applies the address, netmask, MTU and up as tun's own create would (`create_device`, `crates/tunnel-core/src/overlay/tun.rs:4354`) | none |
 | macOS | a utun is a socket, and macOS takes no close-on-exec flag at `socket()`, so the descriptor is marked on the line after the create | create → mark. The long-lived children and every child that runs a caller's code sweep everything above stderr ([`roomler-ssh.md`](roomler-ssh.md#interactive-sessions-p4a-unix-p4b-windows)) |
 | Windows | Wintun has no descriptor to inherit | — |
 
-`tun_kernel_tests` (`agents/roomlerd/src/overlay.rs:1411`) checks it against a
-real kernel in CI, as root.
+`tun_kernel_tests` (`agents/roomlerd/src/overlay.rs`) checks it against a real
+kernel in CI, as root, and the next section too.
+
+### A TUN that is taken away while the daemon runs (#5253)
+
+On Linux another program with the right to do so can delete the overlay's
+interface: `ip link del`, a network manager, a script that removes what it does
+not know. The mesh then comes back by itself. The runtime's read of the device
+ends, the runtime ends with it, and the control connection's keepalive (every
+25 s) starts a new one, which makes a new device. Through 0.4.260 the mesh stayed
+down until the daemon was restarted, while `roomler peers` went on listing every
+peer. Three things have to hold, and each was missing:
+
+| What | Where | Without it |
+|---|---|---|
+| The read ends when the interface is gone | `LinuxTun::recv` (`crates/tunnel-core/src/overlay/tun.rs`) waits for `READABLE` or `ERROR`. The kernel reports EPOLLERR on the descriptor and nothing else, and the `tun` crate's own read waits for `READABLE` alone | the read waits for good, and nothing else tells the runtime |
+| The end comes through every device in between | `SplitTun` (`split_tun.rs`) hands the OS device's error on in the queue its packets go through | on a host that serves roomler SSH the in-process stack keeps the queue open, and the read waits for good |
+| The dead device is not used again | `SystemTun::is_alive` asks the descriptor the same question, once. The daemon keeps its devices for the life of the process and reuses one only while that says yes (`reusable`, `agents/roomlerd/src/overlay.rs`) | the next runtime gets the same dead device and ends at its first read, every 25 s |
+
+One WARN says it, `overlay: the TUN's read failed`, and the keepalive's
+`overlay runtime exited mid-session` follows. With several organizations each has
+its own device, so only the one whose device went away starts again. The node
+joins with the key it has and keeps its overlay address.
+
+| What happened to the interface | The read | The mesh |
+|---|---|---|
+| deleted | ends at once | back on a new device after the next keepalive |
+| its link is down (`ip link set … down`) | waits on | carries nothing, and goes on when the link is up again: the kernel puts the block's route back, the route guard the peers'. Packets that come in meanwhile are refused by the kernel (EIO) and lost; through 0.4.260 the first one ended the inbound path until a restart. The IPv6 address and its route come back too ([below](#an-interface-that-was-down-has-its-ipv6-address-again-5318)) |
+| its address was removed | waits on | stays without it until the next bring-up. Nothing watches the address |
+
+A macOS utun lives as long as the descriptor the daemon holds. On Windows a read
+of a Wintun adapter that is being removed answers with an error (`wintun.h`,
+`ERROR_HANDLE_EOF`), and `is_alive` has asked for the adapter since rc.280. Neither
+was tried for #5253.
+
+### An interface that was down has its IPv6 address again (#5318)
+
+Linux takes an interface's IPv6 addresses away when its link goes down, and
+puts none back when it comes up. The IPv4 ones it keeps. Through 0.4.262 a down
+of a few seconds therefore left a device without its overlay IPv6 address until
+the daemon's next start. Every other device still got that address first for its
+name, and waited on it.
+
+Now the kernel puts it back itself. At the bring-up the daemon sets
+`keep_addr_on_down` (Linux 4.6) for its own interface (`keep_v6_over_a_down`,
+`crates/tunnel-core/src/overlay/tun.rs:13280`). There is no event to hear and no
+timer, so two quick downs and ups are not missed either.
+
+| Gone while the link is down | Put back when it is up again by |
+|---|---|
+| the block's IPv4 route | the kernel |
+| the IPv6 address and its route, which is the road to every peer's IPv6 | the kernel, since #5318 |
+| the peers' `/32` routes and the router peers' subnets | the route guard's next wave |
+
+The IPv4 address and the MTU stay through it.
+
+| | On the host |
+|---|---|
+| Written | `/proc/sys/net/ipv6/conf/<interface>/keep_addr_on_down`, from 0 to 1, once a device. The name is the kernel's answer for the daemon's own TUN descriptor (`ask_to_keep_v6`, `tun.rs:13296`) |
+| Taken back at a stop | nothing is left to take back: the value goes with the interface, and the interface with the daemon, after a crash too |
+| Never touched | `all`, `default`, and any other interface. A value that is not 0, which is an administrator's |
+
+| Where, or when | What happens |
+|---|---|
+| A container with `/proc/sys` read-only (Docker's default) | the kernel cannot be told. One INFO line at the bring-up, `overlay: the kernel was not told to keep the IPv6 address …` with the reason, on the route guard's target, which the packaged log keeps, and a down takes the address until the daemon's next start |
+| The daemon without root | it makes no TUN, so nothing is written. `CAP_NET_ADMIN`, which a TUN needs, is enough for the value too |
+| A kernel before 4.6 | as in the container |
+| Another program made the TUN beforehand (`ip tuntap add`) | the same line. That interface outlives the daemon, and so would the value and a kept address |
+| `keep_addr_on_down` is -1 for `all` or `default` | the administrator's word stands, and nothing is said |
+| The device's overlay address changes, or an organization leaves, while the link is down | the old interface goes, and its address with it |
+| IPv6 is off on the host at the bring-up | the bring-up's WARN `derived-IPv6 assign failed`, once, and the mesh runs on IPv4 |
+| Somebody takes the address away while the link is up | it stays away, also after a later down and up |
+
+⚠️ **What is left.** `disable_ipv6` set to 1 and back to 0 takes the address too,
+and so does an MTU set below 1280 and back. The kernel keeps nothing over either
+one, and the address is back only with the daemon's next start.
+
+`down_up_tun_kernel_tests` (`agents/roomlerd/src/overlay.rs`) checks the tables
+against a real kernel in CI, as root, each cell in a network namespace of its own.
 
 ### A Mac's utun: its own address as peer, and the block routed on it (#4117)
 
@@ -1680,10 +1959,10 @@ guard, above), which is why a mesh with peers kept working.
 
 The bring-up now gives the first address the shape wg-quick gives a utun on
 macOS, routes the block on it while the gate below allows it, and reads both
-back (`shape_utun_v4`, `crates/tunnel-core/src/overlay/tun.rs:8526`, called
-from `up_with` at `tun.rs:5921`). Every route-guard wave then decides the
+back (`shape_utun_v4`, `crates/tunnel-core/src/overlay/tun.rs:8617`, called
+from `up_with` at `tun.rs:5935`). Every route-guard wave then decides the
 block's route again, with the function the bring-up used
-(`decide_utun_block`, `tun.rs:8399`):
+(`decide_utun_block`, `tun.rs:8474`):
 
 ```mermaid
 flowchart TD
@@ -1702,9 +1981,9 @@ flowchart TD
 
 | Step | Command (argv from) | Skipped when | What the kernel does (measured on a macOS 26 CI runner) |
 |---|---|---|---|
-| The address as its own peer, with the block's mask | `ifconfig <utun> inet <self> <self> netmask <mask> alias` (`utun_self_peer_args`, `tun.rs:924`) | the `inet` line already reads `--> <self> netmask <mask>` (`parse_bsd_inet_line`, `tun.rs:871`) | changes the address in place and adds a host route for it on the utun (`UH`). The block still has no route |
-| The block on the utun | `route -n add -inet -net <block> -prefixlen <plen> -interface <utun>` (`bsd_block_add_args`, `tun.rs:959`) | the gate withholds, or `route -n get -inet -net <block> -prefixlen <plen>` answers a route for exactly the block, on the utun or on any other interface | adds `100.65/22 utun4 USc`: every address of the block now routes on the utun, and each peer's `/32` still wins for that peer |
-| Read both back | `ifconfig <utun>` and the block's `route -n get` (`utun_v4_problems`, `tun.rs:1009`) | — | — |
+| The address as its own peer, with the block's mask | `ifconfig <utun> inet <self> <self> netmask <mask> alias` (`utun_self_peer_args`, `tun.rs:934`) | the `inet` line already reads `--> <self> netmask <mask>` (`parse_bsd_inet_line`, `tun.rs:881`) | changes the address in place and adds a host route for it on the utun (`UH`). The block still has no route |
+| The block on the utun | `route -n add -inet -net <block> -prefixlen <plen> -interface <utun>` (`bsd_block_add_args`, `tun.rs:969`) | the gate withholds, or `route -n get -inet -net <block> -prefixlen <plen>` answers a route for exactly the block, on the utun or on any other interface | adds `100.65/22 utun4 USc`: every address of the block now routes on the utun, and each peer's `/32` still wins for that peer |
+| Read both back | `ifconfig <utun>` and the block's `route -n get` (`utun_v4_problems`, `tun.rs:1019`) | — | — |
 
 After it, the `inet` line reads `inet <self> --> <self> netmask <block mask>`,
 `netstat -rn -f inet` lists the block and `<self>` on the utun, and `route -n
@@ -1713,31 +1992,31 @@ them when the utun closes, with the daemon or on a re-address, so a bring-up
 never finds an old one.
 
 **The gate** is the one Windows' block floor has, `floor_safe`
-(`tun.rs:264`): the block is routed on the utun only while no address of
+(`tun.rs:274`): the block is routed on the utun only while no address of
 another interface and no default gateway sits inside it, and a read that
-fails withholds (`utun_block_gate`, `tun.rs:1106`).
+fails withholds (`utun_block_gate`, `tun.rs:1116`).
 
 | Input | Read from | Withholds when |
 |---|---|---|
-| Every IPv4 address of every other interface | `getifaddrs`, through the `if-addrs` crate (`bsd_non_overlay_v4_now`, `tun.rs:8345`). Left out: loopback's, this utun's, and those of every utun this daemon created, by the name the kernel gave each one (`own_adapters`; `bsd_non_overlay_v4`, `tun.rs:1255`) | one of them sits inside the block; or the list cannot be read, or does not show this utun |
-| The default gateway | `route -n get -inet default`, read again for every decision (`bsd_default_gateway_v4_now`, `tun.rs:8363`). When the default route has no next hop, as a full-tunnel VPN's interface route has none, the IPv4 uplink the overlay holds for its exit pins (`utun_gate_gateway`, `tun.rs:1139`). The bring-up holds none yet | it sits inside the block; or `route` cannot run |
+| Every IPv4 address of every other interface | `getifaddrs`, through the `if-addrs` crate (`bsd_non_overlay_v4_now`, `tun.rs:8420`). Left out: loopback's, this utun's, and those of every utun this daemon created, by the name the kernel gave each one (`own_adapters`; `bsd_non_overlay_v4`, `tun.rs:1265`) | one of them sits inside the block; or the list cannot be read, or does not show this utun |
+| The default gateway | `route -n get -inet default`, read again for every decision (`bsd_default_gateway_v4_now`, `tun.rs:8438`). When the default route has no next hop, as a full-tunnel VPN's interface route has none, the IPv4 uplink the overlay holds for its exit pins (`utun_gate_gateway`, `tun.rs:1149`). The bring-up holds none yet | it sits inside the block; or `route` cannot run |
 
 "Ours" is never a name prefix: another product's utun is named the same way.
 A sibling org's utun carries an address inside this one's block whenever the
 two blocks nest or are the same (the legacy `/10`), and counting it would
 withhold the block, which is the trap #1237 was on Windows. So `up_with`
 registers each utun as soon as the kernel has named it, before its own
-decision runs (`tun.rs:5919`); the registration at the end of `up_with` stays.
+decision runs (`tun.rs:5933`); the registration at the end of `up_with` stays.
 
-**The decision** (`utun_block_step`, `tun.rs:1233`) takes the gate and the
-block's own lookup (`utun_block_held`, `tun.rs:1188`), and writes at most once:
+**The decision** (`utun_block_step`, `tun.rs:1243`) takes the gate and the
+block's own lookup (`utun_block_held`, `tun.rs:1198`), and writes at most once:
 
 | The gate | The block's own lookup answers | Written |
 |---|---|---|
 | allows | no route for exactly the block | `route -n add -inet -net <block> -prefixlen <plen> -interface <utun>` |
 | allows | the block on this utun | nothing |
 | allows | the block on another interface | nothing: it is never added over |
-| withholds | the block on this utun | `route -n delete -inet -net <block> -prefixlen <plen>` (`bsd_block_delete_args`, `tun.rs:1048`) |
+| withholds | the block on this utun | `route -n delete -inet -net <block> -prefixlen <plen>` (`bsd_block_delete_args`, `tun.rs:1058`) |
 | withholds | no route for exactly the block, or the block on another interface | nothing: a delete names only the block's key and mask, so it is written only after the lookup has shown our own route |
 | either | `route` could not run | nothing |
 
@@ -1751,14 +2030,14 @@ interface holds would be refused, and a refused add still reaches every
 routing-socket listener (measured on the runner: `RTM_ADD: Add Route: …
 errno 17`). The daemon's route monitor counts an `RTM_ADD` whatever its errno
 (`classify_bsd_monitor_line`,
-`crates/tunnel-core/src/overlay/netstate.rs:1446`), so a wave that retried the
+`crates/tunnel-core/src/overlay/netstate.rs:1467`), so a wave that retried the
 add would start the next wave every time.
 
 * **Every wave decides again.** The route guard's wave runs
   `defend_block_floor` on every platform
   (`crates/tunnel-core/src/overlay/runtime/route_guard.rs:268`). Windows keeps
   its block floors there; a Mac has none, and its arm is this decision for
-  the utun's block, on the blocking pool (`tun.rs:6663`, `tun.rs:6771`). A
+  the utun's block, on the blocking pool (`tun.rs:6706`, `tun.rs:6814`). A
   Mac that joins a network with an address or a gateway inside the block
   loses the block's route on the next wave, and gets it back on the first wave
   after it leaves. A route something else deleted, such as a VPN that reaps
@@ -1778,7 +2057,7 @@ add would start the next wave every time.
   what the lookup found and what `route` complained about.
 * **A wave that finds the table as decided writes nothing.** Its reads are the
   interface list and two `route -n get` lookups, and the monitor does not count
-  a lookup (`RTM_GET`, `netstate.rs:1454`), so a steady state does not start
+  a lookup (`RTM_GET`, `netstate.rs:1475`), so a steady state does not start
   the next wave. On a Mac, `roomler status`'s `pulled=` does not climb with
   `tick=` (the ⚠️ note above).
 * **What a withhold leaves.** The address stays its own peer with its own host
@@ -1794,7 +2073,7 @@ add would start the next wave every time.
   is its own peer and the block routes on it`. macOS `route` exits 0 when the
   kernel refuses a write (`route: writing to routing socket: File exists`,
   measured), so the read-back decides, never an exit status (`run_bringup`,
-  `tun.rs:8485`).
+  `tun.rs:8576`).
 * **Another product may route the CGNAT range.** Another mesh on the same Mac
   can hold `100.64.0.0/10`. A per-org block is usually narrower than that, so
   its route is added beside the other one and wins by longest prefix. A route
@@ -1813,7 +2092,7 @@ add would start the next wave every time.
 * **Kill switch:** `ROOMLERD_OVERLAY_UTUN_BLOCK_ROUTE=0` leaves the utun as the
   `tun` crate made it, as through 0.4.228, logs `overlay: utun left as
   created`, and no wave decides anything for the block
-  (`utun_block_route_enabled`, `tun.rs:8185`). It is read from the daemon's
+  (`utun_block_route_enabled`, `tun.rs:8228`). It is read from the daemon's
   environment; there is no `config.toml` key.
 
 The `macos_kernel_tests` run as root against a real utun in the CI step `macOS
@@ -1821,21 +2100,21 @@ overlay against a real utun`:
 
 | Test | Asserts |
 |---|---|
-| `the_first_address_is_its_own_peer_and_the_block_routes_on_the_utun` (`tun.rs:10258`) | the shape |
-| `a_block_another_product_holds_is_left_alone_and_the_bring_up_stands` (`tun.rs:10331`) | a route for exactly the block on `lo0` stays there, and the address still gets its shape and its host route |
-| `the_kill_switch_leaves_the_utun_as_the_tun_crate_made_it` (`tun.rs:10417`) | 0.4.228's shape, and no wave routes the block |
-| `a_peer_route_comes_and_goes_beside_the_block_route` (`tun.rs:10469`) | a peer's `/32` beside the block |
-| `an_address_inside_the_block_withholds_the_block_route_at_bring_up` (`tun.rs:10530`) | an `lo0` alias inside the block withholds at the bring-up, with one WARN naming it; the address keeps its shape and its host route |
-| `a_wave_takes_our_block_route_back_while_an_address_sits_inside_and_restores_it` (`tun.rs:10581`) | the alias added after the bring-up: the next wave deletes our route, one WARN for two waves; the alias gone: the next wave routes the block again, one INFO |
-| `a_reaped_block_route_is_restored_by_the_next_wave` (`tun.rs:10645`) | a deleted block route is back after one wave |
-| `a_withhold_never_deletes_another_products_route_for_the_block` (`tun.rs:10692`) | with the block on `lo0` and an address inside it, the wave withholds and the `lo0` route stays |
-| `no_utun_of_ours_withholds_a_siblings_block` (`tun.rs:10811`) | three utuns of ours, one block nested in another and two sharing one, withhold nothing |
-| `a_wave_that_finds_the_block_route_as_decided_writes_nothing` (`tun.rs:10854`) | three waves write nothing under `route -n monitor`, routed and withheld alike |
-| `a_subnet_route_is_restored_when_missing_and_never_added_over_a_holder` (`tun.rs:11047`) | #4279: a deleted subnet route is back after one restore; while `lo0` holds exactly the prefix, three restores write nothing (no `RTM_ADD` under `route -n monitor`, not even a refused one, with a positive control) and name the holder once; the holder gone, the next restore routes it on the utun |
+| `the_first_address_is_its_own_peer_and_the_block_routes_on_the_utun` (`tun.rs:10349`) | the shape |
+| `a_block_another_product_holds_is_left_alone_and_the_bring_up_stands` (`tun.rs:10422`) | a route for exactly the block on `lo0` stays there, and the address still gets its shape and its host route |
+| `the_kill_switch_leaves_the_utun_as_the_tun_crate_made_it` (`tun.rs:10508`) | 0.4.228's shape, and no wave routes the block |
+| `a_peer_route_comes_and_goes_beside_the_block_route` (`tun.rs:10560`) | a peer's `/32` beside the block |
+| `an_address_inside_the_block_withholds_the_block_route_at_bring_up` (`tun.rs:10621`) | an `lo0` alias inside the block withholds at the bring-up, with one WARN naming it; the address keeps its shape and its host route |
+| `a_wave_takes_our_block_route_back_while_an_address_sits_inside_and_restores_it` (`tun.rs:10672`) | the alias added after the bring-up: the next wave deletes our route, one WARN for two waves; the alias gone: the next wave routes the block again, one INFO |
+| `a_reaped_block_route_is_restored_by_the_next_wave` (`tun.rs:10736`) | a deleted block route is back after one wave |
+| `a_withhold_never_deletes_another_products_route_for_the_block` (`tun.rs:10783`) | with the block on `lo0` and an address inside it, the wave withholds and the `lo0` route stays |
+| `no_utun_of_ours_withholds_a_siblings_block` (`tun.rs:10902`) | three utuns of ours, one block nested in another and two sharing one, withhold nothing |
+| `a_wave_that_finds_the_block_route_as_decided_writes_nothing` (`tun.rs:10945`) | three waves write nothing under `route -n monitor`, routed and withheld alike |
+| `a_subnet_route_is_restored_when_missing_and_never_added_over_a_holder` (`tun.rs:11138`) | #4279: a deleted subnet route is back after one restore; while `lo0` holds exactly the prefix, three restores write nothing (no `RTM_ADD` under `route -n monitor`, not even a refused one, with a positive control) and name the holder once; the holder gone, the next restore routes it on the utun |
 
 The parsers, the argv builders, the gate and the decision are pure and tested
-on every platform (`utun_shape_tests`, `tun.rs:1276`; `utun_block_gate_tests`,
-`tun.rs:1486`), with the line the lab Mac printed on 0.4.228 as a fixture.
+on every platform (`utun_shape_tests`, `tun.rs:1286`; `utun_block_gate_tests`,
+`tun.rs:1496`), with the line the lab Mac printed on 0.4.228 as a fixture.
 
 ### A Mac answers its own overlay address (#4125)
 
@@ -1844,19 +2123,20 @@ address. With #4117's shape the address's host route is on the utun, so a
 packet the Mac sends to its own overlay address goes into the utun, and the
 daemon reads it. No peer holds that address, so on #4117's code `ping <self>`
 on the Mac got no answer, and neither did the Mac's own lookups of overlay
-names: MagicDNS listens on `<self>:53`
-(`crates/tunnel-core/src/overlay/runtime.rs:2532`), and macOS sends the overlay
-zone there (`runtime.rs:2572`, then
-`crates/tunnel-core/src/overlay/dns.rs:566`). Linux and Windows deliver such a
+names: MagicDNS listened on `<self>:53`, and since #5308 a query to that port is
+handed to it ([magicdns.md](magicdns.md#macos-port-53-is-the-virtual-machines-5308))
+(`crates/tunnel-core/src/overlay/runtime.rs:2572`), and macOS sends the overlay
+zone there (`runtime.rs:2607`, then
+`crates/tunnel-core/src/overlay/dns.rs:692`). Linux and Windows deliver such a
 packet through their kernel's local route for the address, and the daemon
 never sees it.
 
 The utun's read path now hands such a packet back to the OS. It writes the
 packet back into the same utun, unchanged but for the checksum of an IPv6 TCP
-or UDP packet (below), and the kernel takes it as inbound and delivers it, as
-it delivers a peer's packet (`past_own_packets`,
-`crates/tunnel-core/src/overlay/tun.rs:8308`, called from `read_packet` at
-`tun.rs:6309`). A reply to it is a packet to the same address, so it takes the
+or UDP packet and the port of a DNS query (below). The kernel takes it as
+inbound and delivers it, as it delivers a peer's packet (`past_own_packets`,
+`crates/tunnel-core/src/overlay/tun.rs:8351`, called from `read_packet` at
+`tun.rs:6328`). A reply to it is a packet to the same address, so it takes the
 same way back:
 
 ```mermaid
@@ -1873,17 +2153,17 @@ flowchart TD
 
 | Rule | What the read path does |
 |---|---|
-| Which packets | those whose destination is the utun's own address (`utun_hands_back`, `tun.rs:9371`), read as `Router::dst_of_ip_packet` reads it (`crates/tunnel-core/src/overlay/router.rs:475`): an IPv4 destination, or the IPv4 a derived overlay IPv6 carries. So the node's derived IPv6 is handed back too, and no other IPv6 is |
-| As it came | no TTL or hop-limit change: the node is not routing it. The one change is the checksum of an IPv6 TCP or UDP packet, finished before the write (below) |
+| Which packets | those whose destination is the utun's own address (`utun_hands_back`, `tun.rs:9462`), read as `Router::dst_of_ip_packet` reads it (`crates/tunnel-core/src/overlay/router.rs:475`): an IPv4 destination, or the IPv4 a derived overlay IPv6 carries. So the node's derived IPv6 is handed back too, and no other IPv6 is |
+| As it came | no TTL or hop-limit change: the node is not routing it. Two things change: the checksum of an IPv6 TCP or UDP packet, finished before the write (below), and, while MagicDNS runs, port 53 of a DNS query to this address and the port of its answer ([#5308](magicdns.md#macos-port-53-is-the-virtual-machines-5308)) |
 | Never forwarded | a handed-back packet never reaches the outbound path |
 | A failed write | drops the packet, and it is never written again. The write is the device's own non-blocking one, without the wait for writability that the write of a peer's packet has, so a write the kernel does not take at once fails as well, and a hand-back never holds up the read. A DEBUG line, at most once a minute, reads `overlay: a packet to this node's own overlay address could not be handed back to the OS; dropped`, with the count of failed writes |
 | Cost | one comparison per packet read, with no allocation and no lock. A handed-back IPv6 TCP or UDP packet is also summed once, for its checksum |
 | Platforms | macOS only. Linux and Windows read as before |
 
 * **The utun's own address** is the one it was brought up with, read once, at
-  the bring-up (`SelfDelivery`, `tun.rs:8213`, from `up_with` at
-  `tun.rs:6148`). It does not change while the utun lives: a runtime whose
-  netmap names another address exits for a rebuild (`runtime.rs:4188`), and
+  the bring-up (`SelfDelivery`, `tun.rs:8256`, from `up_with` at
+  `tun.rs:6162`). It does not change while the utun lives: a runtime whose
+  netmap names another address exits for a rebuild (`runtime.rs:4251`), and
   the daemon reuses a utun only for the same address. Each utun hands back only
   its own address; a sibling org's utun hands back its own.
 * **IPv6.** macOS routes the derived IPv6 as a local address, and still, on
@@ -1898,21 +2178,21 @@ flowchart TD
   dropped and counted `with bad checksum`; a TCP connection whose segments
   are written back as they came gets no answer. The hand-back therefore
   computes that checksum again, in full, before the write
-  (`finish_v6_transport_checksum`, `tun.rs:9394`, called at
-  `tun.rs:8313`): an IPv6 packet whose Next Header is TCP or UDP and whose
+  (`finish_v6_transport_checksum`, `tun.rs:9485`, called at
+  `tun.rs:8356`): an IPv6 packet whose Next Header is TCP or UDP and whose
   lengths agree gets it over the pseudo-header and the whole segment with the
   field zeroed, and a UDP checksum of 0 is written as `0xffff`. A complete
   checksum computes to itself, so there is no test for "unfinished". Anything
   else goes back as it came: ICMPv6, whose checksum the kernel computes
   itself, a packet with an extension header, and every IPv4 packet, whose
   checksum macOS finishes (measured).
-* **The count.** `SystemTun::self_delivered` (`tun.rs:8332`) counts the packets
+* **The count.** `SystemTun::self_delivered` (`tun.rs:8375`) counts the packets
   a utun has handed back. The first one logs ONE INFO, `overlay: a packet to
   this node's own overlay address was handed back to the OS; the next ones are
   counted, not logged`. There is no line per packet.
 * **Kill switch:** `ROOMLERD_OVERLAY_UTUN_SELF_DELIVERY=0` stops the hand-back:
   such a packet is then read like any other and gets no answer, as with #4117
-  alone (`utun_self_delivery_enabled`, `tun.rs:8196`). It is read
+  alone (`utun_self_delivery_enabled`, `tun.rs:8239`). It is read
   once, at the bring-up, which then logs `overlay: packets to this node's own
   overlay address are not handed back to the OS
   (ROOMLERD_OVERLAY_UTUN_SELF_DELIVERY=0)`. It is independent of
@@ -1925,21 +2205,21 @@ utun in #4117's shape, in the CI step `macOS overlay against a real utun`:
 
 | Test | Asserts |
 |---|---|
-| `a_datagram_to_its_own_address_is_delivered_and_answered` (`tun.rs:11844`) | a UDP datagram the Mac sends to `<self>:53` reaches a socket bound there, and its reply comes back |
-| `a_ping_to_its_own_address_is_answered` (`tun.rs:11883`) | `ping -c 3 -t 5 <self>` gets its 3 answers, two hand-backs per echo |
-| `a_handed_back_packet_is_delivered_once_and_never_read_again` (`tun.rs:11924`) | one datagram is one hand-back and its reply one more; no packet to `<self>` comes out of the read, nothing more comes into the utun in the 2 s after, and one INFO is logged |
-| `the_kill_switch_hands_nothing_back` (`tun.rs:12025`) | switched off, the datagram is read from the utun and never delivered, and the bring-up's INFO says so |
-| `a_datagram_to_its_own_derived_v6_is_delivered_and_answered` (`tun.rs:12095`) | the same datagram to the derived IPv6 reaches a socket bound to `[<self v6>]:53`, and its reply comes back. The route macOS answers for the address, and what `ping6 -c 3` to it gets, are printed |
-| `a_handed_back_v6_datagram_is_delivered_once_and_never_read_again` (`tun.rs:12176`) | for that datagram, one hand-back and one more for its reply; no packet to the address comes out of the read, and nothing more comes into the utun in the 2 s after |
-| `measure_what_the_utun_reads_for_a_datagram_to_its_own_derived_v6` (`tun.rs:12249`) | with the hand-back off: the checksum of that datagram as the utun reads it, beside the IPv4 one's, and whether macOS delivers it when it is written back in as read, with its checksum finished, or from a peer's derived address. Printed; it asserts only that both datagrams are read |
-| `the_resolver_on_its_own_address_answers_a_lookup_from_the_mac` (`tun.rs:12329`) | the overlay's resolver, bound to `<self>:53` as the runtime binds it, answers a lookup the Mac sends it |
-| `a_tcp_connection_to_its_own_derived_v6_carries_bytes_both_ways` (`tun.rs:12483`) | a TCP connection from the Mac to a listener on the derived IPv6 carries a few bytes each way, and its segments are handed back. How much of a 64 KiB write arrives within 3 s is printed |
-| `a_tcp_connection_to_its_own_address_carries_bytes_both_ways` (`tun.rs:12513`) | the same over the IPv4 address, as a control |
+| `a_datagram_to_its_own_address_is_delivered_and_answered` (`tun.rs:11935`) | a UDP datagram the Mac sends to `<self>:53` reaches a socket bound there, and its reply comes back |
+| `a_ping_to_its_own_address_is_answered` (`tun.rs:11974`) | `ping -c 3 -t 5 <self>` gets its 3 answers, two hand-backs per echo |
+| `a_handed_back_packet_is_delivered_once_and_never_read_again` (`tun.rs:12015`) | one datagram is one hand-back and its reply one more; no packet to `<self>` comes out of the read, nothing more comes into the utun in the 2 s after, and one INFO is logged |
+| `the_kill_switch_hands_nothing_back` (`tun.rs:12116`) | switched off, the datagram is read from the utun and never delivered, and the bring-up's INFO says so |
+| `a_datagram_to_its_own_derived_v6_is_delivered_and_answered` (`tun.rs:12186`) | the same datagram to the derived IPv6 reaches a socket bound to `[<self v6>]:53`, and its reply comes back. The route macOS answers for the address, and what `ping6 -c 3` to it gets, are printed |
+| `a_handed_back_v6_datagram_is_delivered_once_and_never_read_again` (`tun.rs:12267`) | for that datagram, one hand-back and one more for its reply; no packet to the address comes out of the read, and nothing more comes into the utun in the 2 s after |
+| `measure_what_the_utun_reads_for_a_datagram_to_its_own_derived_v6` (`tun.rs:12340`) | with the hand-back off: the checksum of that datagram as the utun reads it, beside the IPv4 one's, and whether macOS delivers it when it is written back in as read, with its checksum finished, or from a peer's derived address. Printed; it asserts only that both datagrams are read |
+| `the_resolver_on_its_own_address_answers_a_lookup_from_the_mac` (`tun.rs:12420`) | the overlay's resolver, bound to `<self>:53` as the runtime binds it, answers a lookup the Mac sends it |
+| `a_tcp_connection_to_its_own_derived_v6_carries_bytes_both_ways` (`tun.rs:12574`) | a TCP connection from the Mac to a listener on the derived IPv6 carries a few bytes each way, and its segments are handed back. How much of a 64 KiB write arrives within 3 s is printed |
+| `a_tcp_connection_to_its_own_address_carries_bytes_both_ways` (`tun.rs:12605`) | the same over the IPv4 address, as a control |
 
 The rules are pure and tested on every platform: the hand-back's
-(`utun_self_delivery_tests`, `tun.rs:9443`), and the checksum's, against
+(`utun_self_delivery_tests`, `tun.rs:9534`), and the checksum's, against
 checksums the tests compute another way (`v6_transport_checksum_tests`,
-`tun.rs:9560`).
+`tun.rs:9651`).
 
 ### The peer list while the control socket is down (#4367)
 
@@ -1950,14 +2230,14 @@ to a third, with a live SSH session on it, while `roomler peers` on each printed
 `(no peers)`. The LocalAPI's answer returned nothing whenever the primary's
 control socket was down, under a rule written before the runtime outlived it.
 
-Each org's list is now decided by that org's own control socket (`fn peers`,
-`agents/roomlerd/src/localapi_state.rs:1246`, through `Listing`, `:2673`):
+Each org's list is now decided by that org's own control socket and runtime (`fn peers`,
+`agents/roomlerd/src/localapi_state.rs:1264`, through `Listing`, `:2753`):
 
 | That org's control socket | Its overlay runtime | Listed |
 |---|---|---|
-| up | any | the live list, unmarked |
+| up | running | the live list, unmarked |
 | down | running | what its mesh still holds, each peer marked `control_down` |
-| down | gone: never started since the daemon's start, the overlay off, or ended on its own | none |
+| up or down | gone: never started since the daemon's start, the overlay off, or ended on its own (#4461) | none |
 | down | the org ended: disabled, or its loop stopped for good | none |
 
 - **The data plane decides, never the last list the server sent.** A runtime's
@@ -1965,20 +2245,26 @@ Each org's list is now decided by that org's own control socket (`fn peers`,
   `overlay::runtime_alive` (`agents/roomlerd/src/overlay.rs:122`): the tenant's
   runtime slot exists and its event channel is open. The daemon builds its
   LocalAPI state only with that probe (`DaemonState::for_daemon`,
-  `localapi_state.rs:604`, from `agents/roomlerd/src/app.rs:5394`); the
+  `localapi_state.rs:612`, from `agents/roomlerd/src/app.rs:5739`); the
   constructor without one is test-only.
-- **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1080`) is
+- **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1088`) is
   additive. Its `since_ms` is when this device lost that socket, stamped by the
   connection's guard before its flag drops
   (`agents/roomlerd/src/signaling.rs:1139`); the server's last frame came at most
   the socket's 80 s receive deadline before. In a kept row `connection`,
   `stalled`, `rtt_ms` and `last_seen_ms` stay live, and `online` is the server's
   word from before the loss, never rewritten. A token refused at the upgrade is
-  kept and marked too: any HTTP 401 there refuses it (`signaling.rs:2382`), and a
+  kept and marked too: any HTTP 401 there refuses it (`signaling.rs:2413`), and a
   middlebox the machine trusts can answer one while the mesh runs on.
 - **Several orgs.** Each org's rows carry their own mark and time: the primary's
   outage no longer hides a secondary's live peers, and a secondary's outage no
-  longer lists its peers as live.
+  longer lists its peers as live. An org has one view for the daemon's life
+  (`org_view`, `localapi_state.rs:593`), its loop spawned again included: the
+  runtime may be the one the loop before started, re-attached with its view, so a
+  new view could stay empty while the old one holds the live peers (#4461). The
+  view is kept by the org's tenant, as its runtime is, and the org's row gives
+  the name: `org rm` frees a label while the daemon runs on and ends no runtime,
+  so by its label the next org to take it was shown the left org's peers.
 - **What reads it.** `roomler peers` prints the rows as it always did, then one
   line per org whose socket is down and which columns are live
   (`control_down_lines`, `agents/roomler-cli/src/localclient.rs:3418`):
@@ -1991,7 +2277,7 @@ Each org's list is now decided by that org's own control socket (`fn peers`,
   `--json` carries the mark on each kept peer, and the desktop app draws a kept
   peer's dot amber ([desktop-companion.md](desktop-companion.md#the-companions-side)).
   A remote-control session's relay-tier cap (`overlay_remote_is_relay_tier`,
-  `agents/roomlerd/src/peer.rs:2302`) and the carrier readers of FR-128 and
+  `agents/roomlerd/src/peer.rs:2334`) and the carrier readers of FR-128 and
   FR-148 read the live carrier instead of an unknown peer: a session on a relay
   stays capped through the outage rather than going uncapped at its next 5 s
   recheck.
@@ -2017,6 +2303,11 @@ prefix is still honoured.
 | `…_RELAY_SINGLE` | on | single-relay tier |
 | `…_DERP` | **on** since rc.203 | DERP tier |
 | `…_DERP_FLOOR` | **on** since rc.400 | the always-on floor: every node opens its central `/derp` socket at startup, and DERP carries each fresh pair while better tiers upgrade over it (§6); off = open `/derp` only when UDP-blocked, or when a force-DERP push asks |
+| `…_FOLLOW_MBB` | **on** (FR-139) | a `/derp` frame from a peer held on another carrier is verified on that carrier before the pair follows it onto DERP, and a resume clears the relayed-instead holdoff ([verify, then follow](overlay-nat-traversal.md#verify-then-follow-the-demote-follow-is-make-before-break-fr-139)); off = the follow at once, and a holdoff that outlives a resume. It acts on its own node only |
+| `…_RELAY_MBB` | **on** (#5312) | a relay link that is ready while `/derp` carries the pair is tried beside it, and takes its place on the peer's handshake, a regrade's too (§8); off = it takes the place at once, and a regrade drops `/derp` first, as before. It acts on its own node only |
+| `…_DATA_PROOF` | **on** (#3618) | a direct carrier that never brought a data packet is asked before the one-way count gives it up, and the address of one that answers is passed by for 15 minutes: from its tier's second loss in an hour on, and in place of a direct path that works from the first ([a path that passes handshakes and loses data](overlay-nat-traversal.md#a-path-that-passes-handshakes-and-loses-data)); off = 60 s each time. It acts on its own node only |
+| `…_DERP_QUIET` | **on** (FR-139) | the `/derp` writer drops a carrier frame that was queued before its socket registered, for a carrier a direct one has replaced since: a restart's stray frame, which an older peer follows ([verify, then follow](overlay-nat-traversal.md#verify-then-follow-the-demote-follow-is-make-before-break-fr-139)); off = it goes out |
+| `…_DERP_START_BOUND` | **on** (#5321) | the `/derp` socket of the start reads down when it has not registered within 60 s, so its floors give way to a relay and the server is told (§6); off = it reads up until a socket it had closes. It acts on its own node only |
 | `…_ORG_RELAY` | off | ride a tenant-owned org relay when the server mints a session for a pair (FR-19 P4b); serving is `RELAY_SERVER_ENABLED` |
 | `…_PATHMON` | **on** | path-monitor telemetry (`on`/`shadow`/`off`). Selection is always monitor-driven since rc.282 — non-`on` values only silence the 10-min decision summaries |
 | `…_ROUTE_EVENTS` | **on** | event-driven route guard: OS route-change subscription driving immediate re-asserts; off = 2 s blind tick only |
@@ -2026,7 +2317,7 @@ prefix is still honoured.
 | `…_NETSTACK_SOCKS` | unset | userspace netstack + SOCKS5 instead of an OS TUN |
 | `…_SOCKBUF` | **on** (FR-110) | every direct carrier socket asks for 7 MiB receive and send buffers (§2); off = the OS default |
 | `…_UTUN_BLOCK_ROUTE` | **on** (#4117) | macOS: the utun's first address is its own peer, and the overlay block is routed on the utun while no other interface's address and no default gateway sits inside the block, decided again on every route-guard wave (§8); off = the utun as the `tun` crate made it, as through 0.4.228, and no wave decides anything for the block. Environment only |
-| `…_UTUN_SELF_DELIVERY` | **on** (#4125) | macOS: the utun's read path hands a packet the Mac sends to its own overlay address, IPv4 or derived IPv6, back to the OS, so it is answered (§8); off = it is read like any other packet and gets no answer, as with #4117 alone. Environment only |
+| `…_UTUN_SELF_DELIVERY` | **on** (#4125) | macOS: the utun's read path hands a packet the Mac sends to its own overlay address, IPv4 or derived IPv6, back to the OS, so it is answered (§8); off = it is read like any other packet and gets no answer, as with #4117 alone, and the MagicDNS resolver is on port 53. Environment only |
 
 One DERP knob sits outside that prefix: the queue's age bound,
 `ROOMLERD_DERP_QUEUE_MAX_AGE_MS`, default 100, where `0` turns the check off

@@ -326,6 +326,32 @@
             >
               {{ installChipFor(agentFor(item)!)!.text }}
             </FactChip>
+            <!-- #5125 — the one release this device leaves alone, and why. -->
+            <FactChip
+              v-if="item.kind === 'agent' && agentFor(item) && heldChip(agentFor(item)!.capabilities)"
+              size="x-small"
+              variant="tonal"
+              class="mt-1"
+              prepend-icon="mdi-package-variant-remove"
+              :color="heldChip(agentFor(item)!.capabilities)!.color"
+              :explain="heldChip(agentFor(item)!.capabilities)!.tooltip"
+              data-testid="agent-held-chip"
+            >
+              {{ heldChip(agentFor(item)!.capabilities)!.text }}
+            </FactChip>
+            <!-- #5132 — the release that is installed and waits for its file. -->
+            <FactChip
+              v-if="item.kind === 'agent' && agentFor(item) && waitingChip(agentFor(item)!.capabilities)"
+              size="x-small"
+              variant="tonal"
+              class="mt-1"
+              prepend-icon="mdi-restart"
+              :color="waitingChip(agentFor(item)!.capabilities)!.color"
+              :explain="waitingChip(agentFor(item)!.capabilities)!.tooltip"
+              data-testid="agent-waiting-chip"
+            >
+              {{ waitingChip(agentFor(item)!.capabilities)!.text }}
+            </FactChip>
             <!-- FR-156 P2a — an update push: sent and not answered yet, or
                  the device's own word for it (waits, installing, dropped). -->
             <FactChip
@@ -520,6 +546,18 @@
                   {{ w.label }}
                 </FactChip>
               </div>
+              <!-- FR-157 P3 — a connected Mac with no screen worker, and why. -->
+              <FactChip
+                v-if="screenWorkerChipFor(agentFor(item)!)"
+                size="x-small"
+                variant="tonal"
+                class="mt-1"
+                :color="screenWorkerChipFor(agentFor(item)!)!.color"
+                :explain="screenWorkerChipFor(agentFor(item)!)!.tooltip"
+                data-testid="agent-screen-worker-chip"
+              >
+                {{ screenWorkerChipFor(agentFor(item)!)!.label }}
+              </FactChip>
             </template>
             <span v-else class="text-caption text-medium-emphasis">—</span>
           </template>
@@ -762,6 +800,30 @@
                   >
                     {{ installChipFor(agentFor(item)!)!.text }}
                   </FactChip>
+                  <!-- #5125 — the one release this device leaves alone, and why. -->
+                  <FactChip
+                    v-if="heldChip(agentFor(item)!.capabilities)"
+                    size="x-small"
+                    variant="tonal"
+                    prepend-icon="mdi-package-variant-remove"
+                    :color="heldChip(agentFor(item)!.capabilities)!.color"
+                    :explain="heldChip(agentFor(item)!.capabilities)!.tooltip"
+                    data-testid="agent-held-chip"
+                  >
+                    {{ heldChip(agentFor(item)!.capabilities)!.text }}
+                  </FactChip>
+                  <!-- #5132 — the release that is installed and waits for its file. -->
+                  <FactChip
+                    v-if="waitingChip(agentFor(item)!.capabilities)"
+                    size="x-small"
+                    variant="tonal"
+                    prepend-icon="mdi-restart"
+                    :color="waitingChip(agentFor(item)!.capabilities)!.color"
+                    :explain="waitingChip(agentFor(item)!.capabilities)!.tooltip"
+                    data-testid="agent-waiting-chip"
+                  >
+                    {{ waitingChip(agentFor(item)!.capabilities)!.text }}
+                  </FactChip>
                   <!-- FR-156 P2a — the same push marker as the table view's. -->
                   <FactChip
                     v-if="pushChipFor(agentFor(item)!)"
@@ -843,6 +905,17 @@
                     :explain="w.tooltip"
                   >
                     {{ w.label }}
+                  </FactChip>
+                  <!-- FR-157 P3 — a connected Mac with no screen worker, and why. -->
+                  <FactChip
+                    v-if="screenWorkerChipFor(agentFor(item)!)"
+                    size="x-small"
+                    variant="tonal"
+                    :color="screenWorkerChipFor(agentFor(item)!)!.color"
+                    :explain="screenWorkerChipFor(agentFor(item)!)!.tooltip"
+                    data-testid="agent-screen-worker-chip"
+                  >
+                    {{ screenWorkerChipFor(agentFor(item)!)!.label }}
                   </FactChip>
                 </template>
                 <v-chip
@@ -971,6 +1044,18 @@
                         <dt>Update</dt>
                         <dd data-testid="agent-install-sentence">
                           {{ installSentence(agentFor(item)!.capabilities?.last_install) }}
+                        </dd>
+                      </template>
+                      <template v-if="heldSentence(agentFor(item)?.capabilities)">
+                        <dt>Held back</dt>
+                        <dd data-testid="agent-held-sentence">
+                          {{ heldSentence(agentFor(item)?.capabilities) }}
+                        </dd>
+                      </template>
+                      <template v-if="waitingSentence(agentFor(item)?.capabilities)">
+                        <dt>Waits for a restart</dt>
+                        <dd data-testid="agent-waiting-sentence">
+                          {{ waitingSentence(agentFor(item)?.capabilities) }}
                         </dd>
                       </template>
                       <template v-if="agentFor(item) && codecChips(agentFor(item)!).length > 0">
@@ -1210,6 +1295,12 @@
     :tenant-id="tenantId"
     :agent="execPolicyTarget"
   />
+  <CliOriginDialog
+    v-if="cliOriginTarget"
+    v-model="cliOriginDialogOpen"
+    :tenant-id="tenantId"
+    :agent="cliOriginTarget"
+  />
   <SshPolicyDialog
     v-if="sshPolicyTarget"
     v-model="sshPolicyDialogOpen"
@@ -1303,6 +1394,24 @@
           <ul class="ml-4">
             <li v-for="x in wontUpdateHere" :key="x.a.id">
               <strong>{{ deviceLabel(x.a) }}</strong> — {{ refusalShort(x.code) }}
+            </li>
+          </ul>
+        </div>
+        <!-- #5125 — they take the update when it is a newer release. -->
+        <div v-if="holdingBack.length > 0" class="mt-3" data-testid="update-all-held">
+          {{ holdingBack.length }} will take only a release newer than one that failed there:
+          <ul class="ml-4">
+            <li v-for="x in holdingBack" :key="x.a.id">
+              <strong>{{ deviceLabel(x.a) }}</strong> — {{ heldShort(x.held) }}
+            </li>
+          </ul>
+        </div>
+        <!-- #5132 — and so do these: the release they have waits for its file. -->
+        <div v-if="waitingForRestart.length > 0" class="mt-3" data-testid="update-all-waiting">
+          {{ waitingForRestart.length }} have a release installed that waits for a restart of Windows:
+          <ul class="ml-4">
+            <li v-for="x in waitingForRestart" :key="x.a.id">
+              <strong>{{ deviceLabel(x.a) }}</strong> — {{ x.version }}
             </li>
           </ul>
         </div>
@@ -1623,6 +1732,7 @@
 
 <script setup lang="ts">
 import { ref, computed, onBeforeUnmount, onMounted, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { useDisplay } from 'vuetify'
 import {
@@ -1633,11 +1743,13 @@ import {
   type LockOnEnd,
   type RcOverlayMode,
 } from '@/stores/agents'
-import { codecChips, permissionWarnings } from './agentCodecChips'
+import { codecChips, permissionWarnings, screenWorkerChip } from './agentCodecChips'
 import { keepBusyBriefTitle } from '@/composables/keepBusy'
 import { credentialChip } from '@/utils/credentialExpiry'
 import { updateStallChip } from '@/utils/updateStall'
 import { crashChip, crashSentence, installChip, installSentence } from '@/utils/deviceHealth'
+import { waitingChip, waitingSentence } from '@/utils/heldFile'
+import { heldChip, heldSentence, heldShort } from '@/utils/heldRelease'
 import { reportedVersion, versionLabel } from '@/utils/deviceVersion'
 import { refusalShort, updateRefusal } from '@/utils/updateRefusal'
 import {
@@ -1652,6 +1764,7 @@ import AgentCrashesDialog from './AgentCrashesDialog.vue'
 import AgentLogsDialog from './AgentLogsDialog.vue'
 import DeviceConsoleDialog from './DeviceConsoleDialog.vue'
 import ExecPolicyDialog from './ExecPolicyDialog.vue'
+import CliOriginDialog from './CliOriginDialog.vue'
 import SshPolicyDialog from './SshPolicyDialog.vue'
 import ExternalAccessDialog from './ExternalAccessDialog.vue'
 import { useCapabilitiesStore } from '@/stores/capabilities'
@@ -1686,6 +1799,7 @@ import DeviceActionsMenu, { type DeviceAction } from './DeviceActionsMenu.vue'
 import DeviceAccessPolicyFields from './DeviceAccessPolicyFields.vue'
 import { policySummary, rcOverlayFields, rcOverlayMode } from './devicePolicy'
 import FactChip from '@/components/common/FactChip.vue'
+import { shortId } from '@/utils/shortId'
 
 const props = defineProps<{ tenantId: string }>()
 
@@ -1708,6 +1822,7 @@ const mayReadDiagnostics = computed(() =>
 // route.query.
 const route = useRoute()
 const router = useRouter()
+const { t } = useI18n()
 
 // ── Unified server-driven grid state ─────────────────────────────
 const gridSearch = ref('')
@@ -1835,14 +1950,16 @@ function agentFor(row: DeviceRow): Agent | undefined {
  *  reachability truth the presence column renders (`is_online`, patched live
  *  by `applyPresence`). */
 function stallChip(a: Agent) {
-  return updateStallChip(a.agent_version, a.is_online, a.os, agentStore.releases)
+  const { held_release: held, held_file: waiting } = a.capabilities ?? {}
+  return updateStallChip(a.agent_version, a.is_online, a.os, agentStore.releases, Date.now(), held, waiting)
 }
 
 /** FR-67 P5 — the last install's marker for a device, or `null`: the device's
  *  own word (`capabilities.last_install`), shown beside presence and never
  *  instead of it. */
 function installChipFor(a: Agent) {
-  return installChip(a.capabilities?.last_install)
+  const caps = a.capabilities
+  return installChip(caps?.last_install, Date.now(), caps?.held_release, caps?.held_file)
 }
 
 /** #3332 — the crash marker for a device, or `null`: the host's crash ladder
@@ -1851,12 +1968,19 @@ function crashChipFor(a: Agent) {
   return crashChip(a.capabilities?.crash_health)
 }
 
+/** FR-157 P3 — the marker of a connected Mac whose screen worker is not
+ *  attached, or `null`: the Mac's own word (`capabilities.gui_worker`). */
+function screenWorkerChipFor(a: Agent) {
+  return screenWorkerChip(a, t)
+}
+
 /** FR-156 P2a — the row's marker for an update push, or `null`: the push this
  *  page sent the device (`sentPushes`) and the device's own word for it
  *  (`capabilities.update_wait`), shown beside presence and never instead of
  *  it. "Sent, no answer yet" until a word names the push. */
 function pushChipFor(a: Agent) {
-  return pushChip(a.capabilities?.update_wait, agentStore.sentPushes[a.id], Date.now())
+  const caps = a.capabilities
+  return pushChip(caps?.update_wait, agentStore.sentPushes[a.id], Date.now(), caps)
 }
 
 /** FR-27 — the companion version to display, or `''` when there is nothing
@@ -1925,6 +2049,7 @@ function onDeviceAction(row: DeviceRow, action: DeviceAction) {
     case 'join-org': return void openJoinOrg(a)
     case 'reassign': return openReassign(a)
     case 'exec-policy': return openExecPolicy(a)
+    case 'cli-origin': return openCliOrigin(a)
     case 'ssh-policy': return openSshPolicy(a)
     case 'external-access': return openExternalAccess(a)
     case 'remote-config': return openRemoteConfig(a)
@@ -1943,13 +2068,16 @@ function cardHasChips(row: DeviceRow): boolean {
     credentialChip(a.token_expires_at) ||
     stallChip(a) ||
     installChipFor(a) ||
+    heldChip(a.capabilities) ||
+    waitingChip(a.capabilities) ||
     pushChipFor(a) ||
     crashChipFor(a) ||
     remoteConfigChip(a) ||
     keyRotationChip(a) ||
     companionSkew(row) ||
     a.keep_busy?.on ||
-    permissionWarnings(a).length > 0
+    permissionWarnings(a).length > 0 ||
+    screenWorkerChipFor(a)
   )
 }
 
@@ -2495,6 +2623,24 @@ const wontUpdateHere = computed(() =>
     .filter((x) => x.code !== null),
 )
 
+// #5125 — devices that leave a release alone: named before the click too, and never
+// greyed out, because a newer release installs on them like on any other.
+const holdingBack = computed(() =>
+  agentStore.agents.flatMap((a) => {
+    const held = a.capabilities?.held_release
+    return held?.version && updateRefusal(a.capabilities) === null ? [{ a, held }] : []
+  }),
+)
+
+// #5132 — devices whose installed release waits for its file: named before the click,
+// and not greyed out either.
+const waitingForRestart = computed(() =>
+  agentStore.agents.flatMap((a) => {
+    const version = a.capabilities?.held_file?.version
+    return version && updateRefusal(a.capabilities) === null ? [{ a, version }] : []
+  }),
+)
+
 function updateBlockedText(a: Agent | undefined | null): string | undefined {
   const code = updateRefusal(a?.capabilities)
   return code ? refusalShort(code) : undefined
@@ -2558,6 +2704,15 @@ function openExecPolicy(a: Agent) {
   execPolicyDialogOpen.value = true
 }
 
+// FR-168 — the device's origin flags.
+const cliOriginDialogOpen = ref(false)
+const cliOriginTarget = ref<Agent | null>(null)
+
+function openCliOrigin(a: Agent) {
+  cliOriginTarget.value = a
+  cliOriginDialogOpen.value = true
+}
+
 const sshPolicyDialogOpen = ref(false)
 const sshPolicyTarget = ref<Agent | null>(null)
 
@@ -2612,6 +2767,15 @@ function remoteConfigChip(
         icon: 'mdi-restart-alert',
         text: 'restart needed',
         tooltip: 'Config saved on the device but not yet in effect.',
+      }
+    // FR-167 D23 — the crash guard holds a canary entry: someone decides
+    // whether it comes back, so the row says so.
+    case 'held':
+      return {
+        color: 'warning',
+        icon: 'mdi-shield-alert-outline',
+        text: 'canary held',
+        tooltip: `The device's crash guard holds ${(a.remote_config?.report?.held ?? []).join(', ') || 'a canary entry'}: its sessions run that media path's old code until the list stops naming it.`,
       }
     case 'refused':
       return {
@@ -2761,19 +2925,6 @@ async function copyAgentId(id: string) {
   } catch (err) {
     console.warn('copyAgentId: clipboard write failed', err)
   }
-}
-
-/**
- * Truncate a hex id to a 6-char prefix + ellipsis for inline display.
- * The full id is always available via the cell's `title` attribute
- * (long-press / hover tooltip) and the Copy button puts the full
- * value on the clipboard. Inline truncation keeps the Agents table
- * from blowing past the Actions column on mid-width viewports.
- */
-function shortId(id: string): string {
-  if (!id) return '—'
-  if (id.length <= 8) return id
-  return `${id.slice(0, 6)}…`
 }
 
 function confirmDelete(a: Agent) {

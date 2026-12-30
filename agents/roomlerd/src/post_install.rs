@@ -30,6 +30,11 @@
 //!
 //! ## Why the watcher runs from a staged COPY on Windows
 //!
+//! (#5122: an update FROM a release that has it uses no Restart Manager
+//! and ends nobody but the service. What follows is about the updates
+//! from older ones, whose own package decides, and the copy also keeps
+//! the watcher from holding a file the installer replaces.)
+//!
 //! Mapped pages survive the overwrite, but Windows Installer's
 //! RestartManager doesn't care about pages — it enumerates the
 //! *processes holding the files being replaced* and shuts down the
@@ -62,13 +67,17 @@
 //!
 //! ## Lifecycle
 //!
-//! 1. Updater downloads installer.
+//! 1. Updater downloads installer. Windows: it then makes the staged
+//!    COPY of the EXE for step 3, before anything of the install
+//!    begins: an update begins with its copy, or not at all
+//!    (`updater::spawn_update_with_watch`).
 //! 2. Updater spawns msiexec / dpkg / installer(8) as a child.
 //! 3. Updater spawns `roomlerd post-install-watch
 //!    --installer-pid <pid> --installer-path <path>
-//!    --expected-version <tag>` — on Windows from a staged COPY of
-//!    the EXE with `--origin-exe <install-dir exe>` appended (see
-//!    "Why the watcher runs from a staged COPY" above).
+//!    --expected-version <tag>` — on Windows from the staged COPY
+//!    with `--origin-exe <install-dir exe>` appended (see
+//!    "Why the watcher runs from a staged COPY" above), and which
+//!    process the updater is ([`starter`]).
 //! 4. Updater exits the parent agent so the OS releases its EXE
 //!    file lock.
 //! 5. Watcher polls the installer PID until it exits or 10 min
@@ -109,12 +118,39 @@
 //!   chain is checked by the OS at install time; we trust that.
 
 use anyhow::{Context, Result};
+#[cfg(target_os = "windows")]
+use roomler_node_core::no_wait::{self, Deadline};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tunnel_core::localapi::{InstallDaemon, LastInstallStatus};
+
+/// #5098 — the per-Machine service an update left unregistered, registered
+/// again.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) mod missing_service;
+
+/// #5098 — the SystemContext mode a failed per-Machine update turned off, turned
+/// on again.
+#[cfg(any(target_os = "windows", test))]
+mod rolled_back_mode;
+
+/// #5098 — a worker that starts soon after a failed update leaves its first
+/// check to the timer.
+mod failed_lately;
+pub(crate) use failed_lately::first_check_held;
+#[cfg(target_os = "windows")]
+pub(crate) use failed_lately::last_update;
+
+/// #5362 — the process that started this watcher, which a per-user relaunch waits
+/// for.
+pub mod starter;
+
+/// #3808 — the record of an install root makes on a Mac.
+pub(crate) mod mac_record;
+use mac_record::{RECORD_FILE, machine_record};
 
 /// Wall-clock budget for waiting on the installer to finish.
 /// Conservative — the longest-observed install in the field is
@@ -130,6 +166,22 @@ pub const POST_INSTALL_SETTLE: Duration = Duration::from_secs(2);
 /// on it: [`INSTALLER_BUDGET`], twice on a Windows wedge retry, and the service
 /// settle. Past this nothing is going to write a verdict.
 pub const WATCHER_LIFETIME: Duration = Duration::from_secs(25 * 60);
+
+/// How long an update asks for files that another program has open: the updater for
+/// all that it replaces, and the watcher before each start of the installed binary
+/// (`roomler_node_core::no_wait`). Past it the step is not made, and that is what the
+/// log and the record say.
+#[cfg(target_os = "windows")]
+pub(crate) const HELD_WAIT: Duration = Duration::from_secs(5);
+
+/// After each of the two `taskkill` runs that end a wedged installer.
+#[cfg(target_os = "windows")]
+const RECOVERY_PAUSE: Duration = Duration::from_secs(5);
+
+/// How long the installed binary gets for its `--version`: what comes after it is
+/// the look at the service, and that has to come.
+#[cfg(target_os = "windows")]
+const VERSION_BUDGET: Duration = Duration::from_secs(60);
 
 /// Persistent record of the most recent install attempt. Written
 /// to `<log_dir>/last-install.json`. The new agent reads this at
@@ -155,6 +207,23 @@ pub struct InstallOutcome {
     /// began. Absent from a record of an older watcher, which still parses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watcher: Option<InstallWatcher>,
+    /// #5098 — the per-Machine service was missing after the install, and what
+    /// the watcher did about it. Absent when it was there, and from a record of
+    /// an older watcher, which still parses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_service: Option<MissingService>,
+}
+
+/// #5098 — a per-Machine install that left no `Roomler` service, as the watcher
+/// found it ([`missing_service`]). Names of `Environment` entries, never a value.
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq, Clone)]
+pub struct MissingService {
+    /// The service is registered again: by this watcher, or by somebody else
+    /// meanwhile, which `steps` says.
+    pub registered: bool,
+    /// What the watcher did, and each answer, in order; or why it left it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<String>,
 }
 
 /// #4302 — the watcher process behind a record. Written with the `InProgress`
@@ -199,12 +268,13 @@ pub enum InstallStatus {
     WatcherStopped,
 }
 
-/// Resolve the path of the persistent install-outcome JSON file.
+/// Resolve the path this process writes its install record to: its own log
+/// dir, and as root on a Mac the machine's record ([`machine_record`]).
 /// Returns `None` only when [`crate::logging::log_dir`] does (i.e.
 /// the platform doesn't expose a data dir or `logging::init()`
 /// hasn't run).
 pub fn outcome_path() -> Option<PathBuf> {
-    crate::logging::log_dir().map(|d| d.join("last-install.json"))
+    mac_record::record_to_write(crate::logging::log_dir(), mac_record::roots_to_write())
 }
 
 /// Persist the outcome to `<log_dir>/last-install.json`, whole: see
@@ -258,7 +328,7 @@ fn write_outcome_at(path: &Path, outcome: &InstallOutcome) -> Result<()> {
 
 /// #4302 — the pauses before each try of a record's rename. A file just written
 /// can be held for a moment by a scanner, which refuses the rename.
-const RECORD_RENAME_PAUSES: [Duration; 3] = [
+pub(crate) const RECORD_RENAME_PAUSES: [Duration; 3] = [
     Duration::ZERO,
     Duration::from_millis(10),
     Duration::from_millis(40),
@@ -271,6 +341,13 @@ const RECORD_RENAME_PAUSES: [Duration; 3] = [
 /// deletion), the record is written in place, as before.
 fn write_record_file(path: &Path, outcome: &InstallOutcome) -> Result<()> {
     let json = serde_json::to_string_pretty(outcome).context("serialising install outcome")?;
+    // #3808 — the machine's record is for every account to read, whatever this
+    // process's umask is: `sudo` keeps the person's.
+    #[cfg(unix)]
+    if let (Some(folder), true) = (path.parent(), machine_record().as_deref() == Some(path)) {
+        return crate::held_release::write_for_every_account(folder, RECORD_FILE, json.as_bytes())
+            .with_context(|| format!("writing {}", path.display()));
+    }
     // FR-145 P2 — in a process that holds its `service-logs`, by handle: a
     // fresh file below the held folder, renamed onto the record, with the same
     // pauses. Never written in place: by handle nothing writes into whatever
@@ -318,7 +395,7 @@ fn fresh_record_path(path: &Path) -> PathBuf {
     let write = RECORD_WRITES.fetch_add(1, Ordering::Relaxed);
     let name = path
         .file_name()
-        .map_or_else(|| "last-install.json".into(), |n| n.to_string_lossy());
+        .map_or_else(|| RECORD_FILE.into(), |n| n.to_string_lossy());
     path.with_file_name(format!("{name}.{}-{write}.tmp", std::process::id()))
 }
 
@@ -329,8 +406,17 @@ fn fresh_record_path(path: &Path) -> PathBuf {
 /// its own dir, the worker's settle never found a record: read on a per-machine
 /// guest, the record stayed `InProgress` past the clean-run threshold. The watcher is
 /// always the outgoing release's code, so the reader is the side that can be fixed.
+///
+/// #3808 — and on a Mac the machine's record ([`machine_record`]), which either half
+/// may read. Root never looks in a person's folder.
 fn outcome_paths() -> Vec<PathBuf> {
-    record_paths_in(crate::logging::log_dir(), crate::logging::profile_log_dir())
+    // A unit test has no record of its own here, and the one that is there is an
+    // installed daemon's.
+    if cfg!(test) {
+        return Vec::new();
+    }
+    let own = record_paths_in(crate::logging::log_dir(), crate::logging::profile_log_dir());
+    mac_record::beside(own, machine_record())
 }
 
 /// [`outcome_paths`] from its two directories: each once, own first.
@@ -363,8 +449,20 @@ fn newest_record_path(paths: &[PathBuf]) -> Option<PathBuf> {
 /// The record in one file.
 fn read_outcome_at(path: &Path) -> Result<InstallOutcome> {
     let raw =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        crate::logging::read_text(path).with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))
+}
+
+/// Whether `e` says that another program has a record open. That is not "no
+/// record" and not "one that does not read": whoever asks has its own answer.
+fn is_in_use(e: &anyhow::Error) -> bool {
+    #[cfg(windows)]
+    return roomler_node_core::no_wait::comes_from_held(e);
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        false
+    }
 }
 
 /// The record most recently written among `paths`, with its file. The newest file
@@ -427,7 +525,18 @@ pub fn watch(
     expected_version: String,
     origin_exe: Option<PathBuf>,
     already_exited: bool,
+    starter: Option<starter::Starter>,
 ) -> Result<InstallOutcome> {
+    // #5362 — first of all, while it most likely still runs: from here on its number
+    // is nobody else's.
+    #[cfg(target_os = "windows")]
+    let starter = starter
+        .filter(|_| {
+            install_flavour(origin_exe.as_deref()) == crate::updater::WindowsInstallFlavour::PerUser
+        })
+        .and_then(starter::Starter::open);
+    #[cfg(not(target_os = "windows"))]
+    let _ = starter;
     let started_unix = unix_now();
     let mut outcome = InstallOutcome {
         installer_pid,
@@ -442,6 +551,7 @@ pub fn watch(
         note: String::new(),
         daemon: None,
         watcher: None,
+        missing_service: None,
     };
     // #4302 — which process this is, and which files of the install folder it
     // holds: an update that replaces one of them may end the watcher before its
@@ -487,6 +597,9 @@ pub fn watch(
         );
         WaitOutcome::Exited(0)
     };
+    // #5125 — the install and its one retry each used up their time.
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut wedged_twice = false;
     match exit {
         WaitOutcome::Exited(code) => {
             outcome.installer_exit_code = Some(code);
@@ -502,6 +615,10 @@ pub fn watch(
                 outcome.status = InstallStatus::InstallerFailed;
                 outcome.note = format!("installer exited with {code}");
                 tracing::error!(exit = code, "installer failed");
+                #[cfg(target_os = "windows")]
+                if code == crate::held_files::ANOTHER_INSTALL_RUNS {
+                    crate::held_files::never_began();
+                }
             }
         }
         WaitOutcome::AlreadyGone => {
@@ -520,13 +637,15 @@ pub fn watch(
             // and retry the staged installer once — see the module
             // docs, step 5.
             #[cfg(target_os = "windows")]
-            recover_wedged_install(
-                installer_pid,
-                &installer_path,
-                &expected_version,
-                origin_exe.as_deref(),
-                &mut outcome,
-            );
+            {
+                wedged_twice = recover_wedged_install(
+                    installer_pid,
+                    &installer_path,
+                    &expected_version,
+                    origin_exe.as_deref(),
+                    &mut outcome,
+                );
+            }
             #[cfg(not(target_os = "windows"))]
             {
                 outcome.status = InstallStatus::Timeout;
@@ -544,6 +663,17 @@ pub fn watch(
         }
     }
     outcome.finished_unix = Some(unix_now());
+    // #5125 — before the service is seen to below: the daemon that starts there reads
+    // whether this release is one to leave alone.
+    {
+        #[cfg(target_os = "windows")]
+        let per_machine = install_flavour(origin_exe.as_deref())
+            == crate::updater::WindowsInstallFlavour::PerMachine;
+        #[cfg(not(target_os = "windows"))]
+        let per_machine = true;
+        let store = crate::held_release::Store::of(per_machine);
+        tell_the_held_release(&store, &outcome, wedged_twice);
+    }
     // Last act on Windows perMachine: whatever the verdict, never
     // leave the host's SCM service stopped. The settle can take up to
     // SERVICE_SETTLE_BUDGET, so the install's own verdict is on disk
@@ -551,15 +681,82 @@ pub fn watch(
     // perUser (FR-150 P1b): the daemon runs, or the record says why not.
     #[cfg(target_os = "windows")]
     {
+        let flavour = install_flavour(origin_exe.as_deref());
+        // #5098 — first of all: what the record of the last SystemContext switch
+        // says now is the rollback's word, and a person's a moment later.
+        let failed = rolled_back_mode::rolled_back_install(
+            flavour == crate::updater::WindowsInstallFlavour::PerMachine,
+            &outcome,
+            missing_service::handed_over(),
+            missing_service::last_switch,
+        );
         let _ = write_outcome(&outcome);
         ensure_service_running(
             &mut outcome,
-            install_flavour(origin_exe.as_deref()),
+            flavour,
             origin_exe.as_deref(),
+            failed.as_ref(),
+            starter,
         );
     }
     let _ = write_outcome(&outcome);
     Ok(outcome)
+}
+
+/// #5125 — a verdict in the record of the release this device leaves alone: an MSI
+/// that failed counts as [`crate::held_release::msi_try_counts`] says, and one that
+/// went through is over, a held file (3010) or not. Off Windows a watcher reads no
+/// exit code, and the new binary's own version is what says it went through.
+fn tell_the_held_release(
+    store: &crate::held_release::Store,
+    outcome: &InstallOutcome,
+    wedged_twice: bool,
+) {
+    let code = outcome.installer_exit_code;
+    let went_through = if cfg!(target_os = "windows") {
+        code.is_some_and(installer_went_through)
+    } else {
+        outcome.status == InstallStatus::SucceededVerified
+    };
+    crate::held_release::watched_install_ended(
+        store,
+        &outcome.expected_version,
+        outcome.started_unix,
+        crate::held_release::msi_try_counts(code, wedged_twice),
+        went_through,
+        &outcome.note,
+    );
+}
+
+/// #5122 — what the updater found at a later check, added to the last install's
+/// record where that is about `release`: a `roomlerd.exe` still held, say. Once for
+/// the same words, and never while a watcher can be at work on the record. The
+/// status stays the watcher's, so the devices page says what it said.
+pub(crate) fn note_on_last_install(release: &str, words: &str) {
+    note_on_last_install_in(&outcome_paths(), release, words);
+}
+
+/// [`note_on_last_install`] over given record files. Whether it was written.
+fn note_on_last_install_in(paths: &[PathBuf], release: &str, words: &str) -> bool {
+    let Ok(Some((path, mut outcome))) = read_newest_outcome(paths) else {
+        return false;
+    };
+    let about = crate::updater::parse_version(&outcome.expected_version);
+    if about.is_none()
+        || about != crate::updater::parse_version(release)
+        || outcome.status == InstallStatus::InProgress
+        || outcome.note.contains(words)
+    {
+        return false;
+    }
+    outcome.note = with_note(&outcome.note, words);
+    match write_outcome_at(&path, &outcome) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "could not add to the last install's record");
+            false
+        }
+    }
 }
 
 /// #4302 — the console control events Windows hands a handler (`wincon.h`).
@@ -830,11 +1027,32 @@ fn verify_new_binary(
     let exe = origin
         .map(|p| p.to_path_buf())
         .or_else(|| std::env::current_exe().ok());
-    if let Some(p) = &exe {
+    #[cfg(target_os = "windows")]
+    let renamed = renamed_daemon_candidate(install_flavour(origin));
+    #[cfg(not(target_os = "windows"))]
+    let renamed: Option<PathBuf> = None;
+    verify_binary_at(
+        outcome,
+        expected_version,
+        exe.as_deref(),
+        renamed.as_deref(),
+    );
+}
+
+/// [`verify_new_binary`] with both places handed in: `exe`, and where the install
+/// folder's rename put it (Windows only).
+fn verify_binary_at(
+    outcome: &mut InstallOutcome,
+    expected_version: &str,
+    exe: Option<&Path>,
+    renamed: Option<&Path>,
+) {
+    #[cfg(not(target_os = "windows"))]
+    let _ = renamed;
+    if let Some(p) = exe {
         outcome.new_binary_path = Some(p.display().to_string());
-        match std::process::Command::new(p).arg("--version").output() {
-            Ok(out) if out.status.success() => {
-                let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        match version_said_by(p) {
+            Ok(version) => {
                 outcome.new_binary_version = Some(version.clone());
                 if version_matches(&version, expected_version) {
                     outcome.status = InstallStatus::SucceededVerified;
@@ -846,31 +1064,69 @@ fn verify_new_binary(
                         p.display()
                     );
                     #[cfg(target_os = "windows")]
-                    try_renamed_dir_fallback(outcome, expected_version, Some(p), origin);
+                    try_renamed_dir_fallback(outcome, expected_version, Some(p), renamed);
                 }
             }
-            Ok(out) => {
+            // One that another program has open too: the installer went through,
+            // and nothing says that this is not the release.
+            Err(why) => {
                 outcome.status = InstallStatus::SucceededUnverified;
-                outcome.note = format!(
-                    "new binary `--version` exited {}",
-                    out.status.code().unwrap_or(-1)
-                );
+                outcome.note = why;
                 #[cfg(target_os = "windows")]
-                try_renamed_dir_fallback(outcome, expected_version, Some(p), origin);
-            }
-            Err(e) => {
-                outcome.status = InstallStatus::SucceededUnverified;
-                outcome.note = format!("could not exec new binary --version: {e}");
-                #[cfg(target_os = "windows")]
-                try_renamed_dir_fallback(outcome, expected_version, Some(p), origin);
+                try_renamed_dir_fallback(outcome, expected_version, Some(p), renamed);
             }
         }
     } else {
         outcome.status = InstallStatus::SucceededUnverified;
         outcome.note = "could not resolve own current_exe path".into();
         #[cfg(target_os = "windows")]
-        try_renamed_dir_fallback(outcome, expected_version, None, origin);
+        try_renamed_dir_fallback(outcome, expected_version, None, renamed);
     }
+}
+
+/// What `exe --version` says, or why that is not known, in the record's words.
+/// Within [`VERSION_BUDGET`], and never waiting for another program that has
+/// `exe` open ([`run_and_read`]).
+#[cfg(target_os = "windows")]
+fn version_said_by(exe: &Path) -> Result<String, String> {
+    let stdout = std::process::Stdio::piped();
+    let (answer, said) = run_and_read(exe, &["--version"], VERSION_BUDGET, stdout);
+    match answer {
+        Ok(()) => Ok(said.trim().to_string()),
+        Err(why) => Err(format!("new binary `--version`: {why}")),
+    }
+}
+
+/// What `exe --version` says, or why that is not known, in the record's words.
+#[cfg(not(target_os = "windows"))]
+fn version_said_by(exe: &Path) -> Result<String, String> {
+    match std::process::Command::new(exe).arg("--version").output() {
+        Ok(out) if out.status.success() => {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        }
+        Ok(out) => Err(format!(
+            "new binary `--version` exited {}",
+            out.status.code().unwrap_or(-1)
+        )),
+        Err(e) => Err(format!("could not exec new binary --version: {e}")),
+    }
+}
+
+/// The one retry of an installer this watcher has just killed, through `spawn`.
+///
+/// #5122 — it names no release, so the run never gets `REINSTALL=ALL`. A kill
+/// between the product's registration and the commit leaves the product in the
+/// registry, but Windows Installer undoes that install first, and Microsoft says of
+/// `REINSTALL` for a product that is not installed that nothing is installed then.
+/// The removal of the old product would still run. Where the kill came after the
+/// commit, this run replaces nothing, and the next check finishes it.
+#[cfg(target_os = "windows")]
+fn retry_killed_installer(
+    installer_path: &Path,
+    origin: Option<&Path>,
+    spawn: impl FnOnce(&Path, crate::updater::WindowsInstallFlavour, Option<&str>) -> Result<u32>,
+) -> Result<u32> {
+    spawn(installer_path, install_flavour(origin), None)
 }
 
 /// Windows wedge recovery: the initial msiexec sat past
@@ -887,6 +1143,9 @@ fn verify_new_binary(
 /// because the retry re-enters Windows Installer, which rolls back /
 /// completes any suspended state before installing (observed in all
 /// three manual recoveries).
+///
+/// The answer is #5125's: whether the retry was wedged too, and ended. No other way
+/// to end here says what this release does to the device.
 #[cfg(target_os = "windows")]
 fn recover_wedged_install(
     wedged_pid: u32,
@@ -894,7 +1153,7 @@ fn recover_wedged_install(
     expected_version: &str,
     origin: Option<&std::path::Path>,
     outcome: &mut InstallOutcome,
-) {
+) -> bool {
     tracing::error!(
         wedged_pid,
         budget_s = INSTALLER_BUDGET.as_secs(),
@@ -910,9 +1169,9 @@ fn recover_wedged_install(
         "taskkill.exe",
         &["/F", "/T", "/PID", &wedged_pid.to_string()],
     );
-    std::thread::sleep(Duration::from_secs(5));
+    std::thread::sleep(RECOVERY_PAUSE);
     run_recovery_cmd("taskkill.exe", &["/F", "/IM", "msiexec.exe"]);
-    std::thread::sleep(Duration::from_secs(5));
+    std::thread::sleep(RECOVERY_PAUSE);
 
     // #2107 — the one log that names the action this attempt stopped in.
     let kept_note = crate::logging::log_dir()
@@ -932,18 +1191,27 @@ fn recover_wedged_install(
     // staged-copy watcher's own path would classify PerUser and take
     // the non-elevated msiexec path, which a perMachine MSI rejects
     // (the 2026-05-15 wizard-class 1625 failure).
-    let retry_pid =
-        match crate::updater::spawn_installer_as_flavour(installer_path, install_flavour(origin)) {
-            Ok(pid) => pid,
-            Err(e) => {
-                outcome.status = InstallStatus::Timeout;
-                outcome.note = format!("installer wedged; retry spawn failed: {e:#}{kept_note}");
-                tracing::error!(error = %e, "retry spawn after wedge failed");
-                return;
-            }
-        };
+    //
+    // #5113 — it reads the live SystemContext switch again, and is not told
+    // what it was before the first try: off by now can be a person's doing,
+    // and stays off. It can also be the first try's own rollback, where the
+    // MSI's DLL did not load; that mode is lost (docs/installation.md).
+    let retry_pid = match retry_killed_installer(
+        installer_path,
+        origin,
+        crate::updater::spawn_installer_as_flavour,
+    ) {
+        Ok(pid) => pid,
+        Err(e) => {
+            outcome.status = InstallStatus::Timeout;
+            outcome.note = format!("installer wedged; retry spawn failed: {e:#}{kept_note}");
+            tracing::error!(error = %e, "retry spawn after wedge failed");
+            return false;
+        }
+    };
     outcome.installer_pid = retry_pid;
     let _ = write_outcome(outcome);
+    let mut wedged_twice = false;
     match wait_for_pid(retry_pid, INSTALLER_BUDGET) {
         WaitOutcome::Exited(code) if installer_went_through(code) => {
             outcome.installer_exit_code = Some(code);
@@ -983,6 +1251,7 @@ fn recover_wedged_install(
                 INSTALLER_BUDGET.as_secs()
             );
             tracing::error!("retry after wedge also timed out");
+            wedged_twice = true;
         }
         WaitOutcome::Error(e) => {
             outcome.status = InstallStatus::Timeout;
@@ -991,6 +1260,7 @@ fn recover_wedged_install(
         }
     }
     outcome.note.push_str(&kept_note);
+    wedged_twice
 }
 
 /// #2107 — a wedged attempt's log, copied out of the staging dir: the startup sweep
@@ -1001,37 +1271,57 @@ fn keep_wedged_log(log: &std::path::Path, dir: &std::path::Path) -> Option<PathB
     if !log.is_file() {
         return None;
     }
-    let kept = dir.join("msi-wedged.log");
+    let (kept, before) = (dir.join("msi-wedged.log"), dir.join("msi-wedged.prev.log"));
     // FR-145 P2 — in a process that holds its `service-logs`, by handle: the
     // slot before by the file's own handle, the copy written whole.
+    // The retry waits behind this, so a log that another program has open is left.
     #[cfg(windows)]
-    if let Some((held, name)) = crate::logging::held_logs::held_file(&kept) {
-        let bytes = std::fs::read(log).ok()?;
-        let _ = held.rename_file(name, "msi-wedged.prev.log");
-        held.write_file(name, &bytes).ok()?;
-        return Some(kept);
+    {
+        let soon = || Deadline::after(LOG_ASKS);
+        let bytes = no_wait::read(log, soon()).ok()?;
+        if let Some((held, name)) = crate::logging::held_logs::held_file(&kept) {
+            let _ = held.rename_file(name, "msi-wedged.prev.log");
+            held.write_file(name, &bytes).ok()?;
+        } else {
+            let _ = no_wait::rename_by_path(&kept, &before, soon());
+            no_wait::write(&kept, &bytes, soon()).ok()?;
+        }
     }
-    let _ = std::fs::rename(&kept, dir.join("msi-wedged.prev.log"));
-    std::fs::copy(log, &kept).ok()?;
+    #[cfg(not(windows))]
+    {
+        let _ = std::fs::rename(&kept, before);
+        std::fs::copy(log, &kept).ok()?;
+    }
     Some(kept)
 }
 
+/// How long each step of [`keep_wedged_log`] asks for a log that another program has
+/// open: there are three.
+#[cfg(windows)]
+const LOG_ASKS: Duration = Duration::from_millis(500);
+
 /// The program a recovery step runs: the tool's full path in the system folder,
-/// like the daemon's other system tools (FR-129, `appdirs::system32_tool`).
+/// like the daemon's other system tools (FR-129, `no_wait::windows_tool`).
 #[cfg(target_os = "windows")]
 fn recovery_program(tool: &str) -> PathBuf {
-    crate::appdirs::system32_tool(tool)
+    no_wait::windows_tool(tool)
 }
 
 /// Spawn a recovery shell-out, log its exit code, never fail the
 /// watcher on it. taskkill exit codes are informational here (128 =
-/// no such process — already gone, which is fine).
+/// no such process — already gone, which is fine). There is one try of each, so
+/// a tool that another program has open is asked for as a file of ours is
+/// ([`HELD_WAIT`]).
 #[cfg(target_os = "windows")]
 fn run_recovery_cmd(cmd: &str, args: &[&str]) {
-    match std::process::Command::new(recovery_program(cmd))
-        .args(args)
-        .output()
-    {
+    use std::os::windows::process::CommandExt;
+    // FR-169 — a console of its own with no window, whatever console the
+    // watcher has (#4302 gives it one with no window; a tool started from a
+    // process with none would open one on the signed-in person's screen).
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut tool = std::process::Command::new(recovery_program(cmd));
+    tool.args(args).creation_flags(CREATE_NO_WINDOW);
+    match no_wait::output_kept(&mut tool, Deadline::after(HELD_WAIT)) {
         Ok(out) => {
             tracing::info!(cmd, ?args, code = out.status.code(), "recovery command ran");
         }
@@ -1060,10 +1350,12 @@ fn ensure_service_running(
     outcome: &mut InstallOutcome,
     flavour: crate::updater::WindowsInstallFlavour,
     origin: Option<&Path>,
+    failed: Option<&rolled_back_mode::FailedInstall>,
+    starter: Option<starter::Held>,
 ) {
     if flavour != crate::updater::WindowsInstallFlavour::PerMachine {
         if watcher_relaunch_wanted(std::env::var(WATCHER_RELAUNCH_ENV).ok().as_deref()) {
-            settle_user_daemon(outcome, origin);
+            settle_user_daemon(outcome, origin, starter);
         } else {
             start_user_daemon_after_a_failure(outcome);
         }
@@ -1071,11 +1363,24 @@ fn ensure_service_running(
     }
     let name = crate::win_service::NEW_SERVICE_NAME;
     let began = std::time::Instant::now();
-    let settle = settle_service(
+    // #5098 — and a service the install left unregistered is registered again,
+    // when the updater read it registered before the install.
+    let mut host = missing_service::Registrar {
+        scm: ScmService { name },
+    };
+    let before = missing_service::handed_over();
+    let wanted = watcher_relaunch_wanted(std::env::var(WATCHER_RELAUNCH_ENV).ok().as_deref());
+    let (settle, missing) = missing_service::settle_or_register(
         name,
-        &mut ScmService { name },
+        &mut host,
+        before.as_ref(),
+        wanted,
         || began.elapsed(),
         std::thread::sleep,
+        |so_far| {
+            outcome.missing_service = Some(so_far.clone());
+            let _ = write_outcome(outcome);
+        },
     );
     tracing::info!(
         service = name,
@@ -1084,12 +1389,53 @@ fn ensure_service_running(
         seen = %settle.trail(),
         "post-install service check"
     );
-    if !outcome.note.is_empty() {
-        outcome.note.push_str("; ");
+    outcome.note = with_note(
+        &outcome.note,
+        &service_note(name, &settle, missing.as_ref()),
+    );
+    outcome.missing_service = missing;
+
+    // #5098 — and a service that stayed registered through a rollback may have
+    // lost the mode it ran in.
+    if let Some(failed) = failed.filter(|_| outcome.missing_service.is_none()) {
+        let again = rolled_back_mode::put_the_mode_back(
+            name,
+            &mut host,
+            wanted,
+            failed,
+            || began.elapsed(),
+            std::thread::sleep,
+            |said| {
+                if let Some(said) = said {
+                    tracing::info!(service = name, said, "post-install SystemContext check");
+                    outcome.note = with_note(&outcome.note, &said);
+                }
+                let _ = write_outcome(outcome);
+            },
+        );
+        if let Some(settle) = again {
+            outcome.note = with_note(&outcome.note, &service_note(name, &settle, None));
+        }
     }
-    outcome
-        .note
-        .push_str(&format!("service {name}: {}", settle.describe()));
+}
+
+/// What the record's note says of the service: how it ended, and (#5098) that the
+/// install had left none.
+#[cfg(any(target_os = "windows", test))]
+fn service_note(name: &str, settle: &ServiceSettle, missing: Option<&MissingService>) -> String {
+    let ended = format!("service {name}: {}", settle.describe());
+    match missing {
+        None => ended,
+        Some(missing) => format!(
+            "{ended}; it was missing after the install and {} ({})",
+            if missing.registered {
+                "is registered again"
+            } else {
+                "was not registered again"
+            },
+            missing.steps.join("; ")
+        ),
+    }
 }
 
 /// #3292 — a per-user daemon has left for this installer, and only a successful
@@ -1150,6 +1496,10 @@ fn user_daemon_needs_a_start(status: &InstallStatus) -> bool {
 /// FR-150 P1b's kill switch: `ROOMLERD_WATCHER_RELAUNCH=0` in the daemon's
 /// environment, which the watcher inherits, keeps the per-user arm master's:
 /// a start only after a failure ([`start_user_daemon_after_a_failure`]).
+/// #5098: and the per-Machine arm registers no missing service. There it counts
+/// in the service's own `Environment` as well
+/// ([`missing_service::ServiceBefore`]): an attended worker's watcher does not
+/// inherit that block.
 pub const WATCHER_RELAUNCH_ENV: &str = "ROOMLERD_WATCHER_RELAUNCH";
 
 /// Past the first one-shot, which fires 60 s after `RegisterAutostart`
@@ -1160,6 +1510,13 @@ const USER_DAEMON_FIRST_WAIT: Duration = Duration::from_secs(120);
 /// How long the daemon gets to come up after each rung's start.
 #[cfg(any(target_os = "windows", test))]
 const USER_DAEMON_RUNG_WAIT: Duration = Duration::from_secs(30);
+
+/// #5378 — when the first rung asks the task a second time, within its
+/// [`USER_DAEMON_RUNG_WAIT`]. The daemon a rollback started has ended by then: it
+/// leaves before it does anything, and was gone about a second after the first
+/// request where that was read.
+#[cfg(any(target_os = "windows", test))]
+const USER_DAEMON_ASK_AGAIN: Duration = Duration::from_secs(3);
 
 /// How often the ladder looks.
 #[cfg(any(target_os = "windows", test))]
@@ -1179,6 +1536,9 @@ fn watcher_relaunch_wanted(value: Option<&str>) -> bool {
 /// host in the tests.
 #[cfg(any(target_os = "windows", test))]
 trait UserDaemonHandle {
+    /// #5362 — the process that started this watcher has ended, now or within
+    /// `budget`. So it has where the watcher was told of none ([`starter`]).
+    fn starter_ended(&mut self, budget: Duration) -> bool;
     /// A daemon for this config holds its stop event.
     fn up(&mut self) -> bool;
     /// `service start`: a `/Run` of the account's task.
@@ -1228,19 +1588,69 @@ fn rung_answer(rung: &str, answer: Result<(), String>) -> String {
 /// `service start`; the launcher itself. The first rung after which a daemon
 /// holds its stop event ends the ladder, and every rung taken is in the
 /// answer.
+///
+/// #5362 — an install that did not go through can be over before the process that
+/// began it, a daemon that is leaving. So that one is waited for first, for
+/// [`starter::WAITED_FOR`] at most, and while it runs no daemon counts as up:
+/// `so_far` gets that for the record after [`starter::ENDS_WITHIN`], and once more
+/// right before a daemon is started (`failed_lately`'s rule). Past the whole wait
+/// the task is registered again, for its own starts, which come later.
+///
+/// #5378 — the task answers "started" to a start it drops, and it drops every one
+/// while a daemon of its own is still ending: the one a rollback started, which
+/// leaves again (`daemon_error::InstallInFlight`). So where the task took the first
+/// rung's start and no daemon is up after [`USER_DAEMON_ASK_AGAIN`], it is asked once
+/// more, within the same wait. A daemon that is only slow to come up is the task's one
+/// instance (`IgnoreNew`), and the task drops that second start.
 #[cfg(any(target_os = "windows", test))]
 fn relaunch_user_daemon(
     went_through: bool,
     host: &mut impl UserDaemonHandle,
     elapsed: impl Fn() -> Duration,
     sleep: impl Fn(Duration),
+    mut so_far: impl FnMut(&InstallDaemon),
 ) -> InstallDaemon {
     let running = |how: &str, rungs: Vec<String>| InstallDaemon {
         running: true,
         how: Some(how.to_string()),
         rungs,
     };
+    let down = |rungs: &[String]| InstallDaemon {
+        running: false,
+        how: None,
+        rungs: rungs.to_vec(),
+    };
     let mut rungs = Vec::new();
+    if !went_through && !host.starter_ended(starter::ENDS_WITHIN) {
+        rungs.push(format!(
+            "the program that began the update has not ended after {} s",
+            starter::ENDS_WITHIN.as_secs()
+        ));
+        so_far(&down(&rungs));
+        #[allow(
+            clippy::unchecked_time_subtraction,
+            reason = "two constants, 240 s and 32 s"
+        )]
+        if !host.starter_ended(starter::WAITED_FOR - starter::ENDS_WITHIN) {
+            rungs.push(format!(
+                "nor after {} s, so no daemon can be started yet",
+                starter::WAITED_FOR.as_secs()
+            ));
+            let registered = host.register();
+            let starts_later = registered.is_ok();
+            rungs.push(rung_answer("service install", registered));
+            if starts_later {
+                rungs.push(
+                    "the task starts the daemon by itself within 10 minutes, once that program \
+                     has ended"
+                        .into(),
+                );
+            }
+            return down(&rungs);
+        }
+        rungs.push(format!("it ended after {} s", elapsed().as_secs()));
+        so_far(&down(&rungs));
+    }
     let first_wait = if went_through {
         USER_DAEMON_FIRST_WAIT
     } else {
@@ -1257,8 +1667,20 @@ fn relaunch_user_daemon(
     }
     let not_up = || format!("not up {} s later", USER_DAEMON_RUNG_WAIT.as_secs());
 
-    rungs.push(rung_answer("service start", host.start()));
-    if came_up(host, USER_DAEMON_RUNG_WAIT, &elapsed, &sleep) {
+    let asked = host.start();
+    let taken = asked.is_ok();
+    rungs.push(rung_answer("service start", asked));
+    let until = elapsed() + USER_DAEMON_RUNG_WAIT;
+    if taken && !came_up(host, USER_DAEMON_ASK_AGAIN, &elapsed, &sleep) {
+        rungs.push(rung_answer(
+            &format!(
+                "service start again after {} s",
+                USER_DAEMON_ASK_AGAIN.as_secs()
+            ),
+            host.start(),
+        ));
+    }
+    if came_up(host, until.saturating_sub(elapsed()), &elapsed, &sleep) {
         return running(InstallDaemon::STARTED_THROUGH_THE_TASK, rungs);
     }
     rungs.push(not_up());
@@ -1275,10 +1697,163 @@ fn relaunch_user_daemon(
         return running(InstallDaemon::OUTSIDE_ITS_TASK, rungs);
     }
     rungs.push(not_up());
-    InstallDaemon {
-        running: false,
-        how: None,
-        rungs,
+    down(&rungs)
+}
+
+/// One verb of the installed binary, in a console of its own with no window (FR-169:
+/// a console program started from a process with none opens one on the signed-in
+/// person's screen), for at most `budget`: past it the child is ended. Where another
+/// program has `exe` or a library beside it open, it is asked for again first, for at
+/// most [`HELD_WAIT`] and no longer than `budget`: then nothing is started
+/// ([`NotDone::in_use`]). `Err` says
+/// why it did not start, how long it was given, or its exit code with the last line
+/// it wrote.
+#[cfg(target_os = "windows")]
+fn run_bounded(exe: &Path, args: &[&str], budget: Duration) -> Result<(), NotDone> {
+    run_and_read(exe, args, budget, std::process::Stdio::null()).0
+}
+
+/// Why a verb of the installed binary was not done.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NotDone {
+    /// Another program had the binary open, and nothing was started: the step is
+    /// still to be made.
+    in_use: bool,
+    /// In the record's words.
+    why: String,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl From<String> for NotDone {
+    fn from(why: String) -> Self {
+        Self { in_use: false, why }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl std::fmt::Display for NotDone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+/// [`run_bounded`], and what the child wrote on its stdout, when `stdout` is a
+/// pipe: also what it wrote before it was ended. It runs in the folder of its own
+/// exe. This process has the libraries there open until the child has ended.
+#[cfg(target_os = "windows")]
+fn run_and_read(
+    exe: &Path,
+    args: &[&str],
+    budget: Duration,
+    stdout: std::process::Stdio,
+) -> (Result<(), NotDone>, String) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(stdout)
+        .stderr(std::process::Stdio::piped());
+    if let Some(dir) = exe.parent().filter(|dir| dir.is_absolute()) {
+        cmd.current_dir(dir);
+    }
+    let until = Deadline::after(budget.min(HELD_WAIT));
+    let libraries = crate::held_files::LOADED_AT_ITS_START;
+    let folder = exe.parent().unwrap_or(exe);
+    let kept = no_wait::keep(exe, no_wait::Use::Start, until)
+        .and_then(|program| Ok((program, no_wait::keep_open(folder, &libraries, until)?)));
+    let (kept, _libraries) = match kept {
+        Ok(kept) => kept,
+        Err(e) => {
+            let not = NotDone {
+                in_use: true,
+                why: format!("{} was not started: {e}", exe.display()),
+            };
+            return (Err(not), String::new());
+        }
+    };
+    let started = cmd.spawn();
+    drop(kept);
+    let mut child = match started {
+        Ok(child) => child,
+        Err(e) => {
+            let why = format!("could not run {}: {e}", exe.display());
+            return (Err(why.into()), String::new());
+        }
+    };
+    let out = child.stdout.take().map(ReadAside::start);
+    let err = child.stderr.take().map(ReadAside::start);
+    let began = std::time::Instant::now();
+    let ended = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if began.elapsed() < budget => std::thread::sleep(Duration::from_millis(250)),
+            Ok(None) => {
+                let _ = child.kill();
+                break Err(format!("no answer in {} s", budget.as_secs()).into());
+            }
+            Err(e) => break Err(format!("waiting for it: {e}").into()),
+        }
+    };
+    let said = out.map(ReadAside::said).unwrap_or_default();
+    let answer = ended.and_then(|status| {
+        if status.success() {
+            return Ok(());
+        }
+        let wrote = err.map(ReadAside::said).unwrap_or_default();
+        let last = wrote
+            .lines()
+            .map(str::trim)
+            .rfind(|l| !l.is_empty())
+            .unwrap_or("");
+        Err(format!("exit {}: {last}", status.code().unwrap_or(-1)).into())
+    });
+    (answer, said)
+}
+
+/// A child's pipe, read on a thread of its own as it fills: a full one would hold
+/// the child up, and a process the child started can keep it open after the child
+/// has ended.
+#[cfg(target_os = "windows")]
+struct ReadAside {
+    thread: std::thread::JoinHandle<()>,
+    so_far: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+#[cfg(target_os = "windows")]
+impl ReadAside {
+    /// How long [`Self::said`] waits for the pipe's end.
+    const REST: Duration = Duration::from_secs(2);
+
+    fn start(mut pipe: impl std::io::Read + Send + 'static) -> Self {
+        let so_far = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let into = so_far.clone();
+        let thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut all) = into.lock() {
+                    all.extend_from_slice(&buf[..n]);
+                }
+            }
+        });
+        Self { thread, so_far }
+    }
+
+    /// Everything the child wrote, once it has ended.
+    fn said(self) -> String {
+        let began = std::time::Instant::now();
+        while !self.thread.is_finished() && began.elapsed() < Self::REST {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.so_far
+            .lock()
+            .map(|all| String::from_utf8_lossy(&all).into_owned())
+            .unwrap_or_default()
     }
 }
 
@@ -1293,11 +1868,17 @@ struct UserDaemon {
     /// copy in the staging folder, and a task registered from it would name a
     /// launcher in `%TEMP%`.
     exe: PathBuf,
+    /// #5362 — the process that started this watcher.
+    starter: Option<starter::Held>,
 }
 
 #[cfg(target_os = "windows")]
 impl UserDaemon {
-    fn resolve(origin: Option<&Path>, new_binary: Option<&str>) -> Result<Self> {
+    fn resolve(
+        origin: Option<&Path>,
+        new_binary: Option<&str>,
+        starter: Option<starter::Held>,
+    ) -> Result<Self> {
         let config = crate::config::default_config_path()?;
         let stop_event = crate::win_service::stop_event::user_stop_event_name(
             &crate::instance_lock::instance_id(&config),
@@ -1307,12 +1888,20 @@ impl UserDaemon {
             (None, Some(n)) => PathBuf::from(n),
             (None, None) => std::env::current_exe()?,
         };
-        Ok(Self { stop_event, exe })
+        Ok(Self {
+            stop_event,
+            exe,
+            starter,
+        })
     }
 }
 
 #[cfg(target_os = "windows")]
 impl UserDaemonHandle for UserDaemon {
+    fn starter_ended(&mut self, budget: Duration) -> bool {
+        self.starter.as_ref().is_none_or(|it| it.ended(budget))
+    }
+
     fn up(&mut self) -> bool {
         crate::win_service::stop_event::user_stop_event_held(&self.stop_event)
     }
@@ -1322,43 +1911,7 @@ impl UserDaemonHandle for UserDaemon {
     }
 
     fn register(&mut self) -> Result<(), String> {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut child = std::process::Command::new(&self.exe)
-            .args(["service", "install"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("could not run {}: {e}", self.exe.display()))?;
-        let began = std::time::Instant::now();
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if began.elapsed() < USER_REGISTER_BUDGET => {
-                    std::thread::sleep(Duration::from_millis(250))
-                }
-                Ok(None) => {
-                    let _ = child.kill();
-                    return Err(format!("no answer in {} s", USER_REGISTER_BUDGET.as_secs()));
-                }
-                Err(e) => return Err(format!("waiting for it: {e}")),
-            }
-        };
-        if status.success() {
-            return Ok(());
-        }
-        let mut said = String::new();
-        if let Some(mut err) = child.stderr.take() {
-            let _ = std::io::Read::read_to_string(&mut err, &mut said);
-        }
-        let last = said
-            .lines()
-            .map(str::trim)
-            .rfind(|l| !l.is_empty())
-            .unwrap_or("");
-        Err(format!("exit {}: {last}", status.code().unwrap_or(-1)))
+        run_bounded(&self.exe, &["service", "install"], USER_REGISTER_BUDGET).map_err(|e| e.why)
     }
 
     fn launch(&mut self) -> Result<(), String> {
@@ -1374,6 +1927,7 @@ impl UserDaemonHandle for UserDaemon {
         crate::win_service::companion_spawn::spawn_detached_no_inherit(
             &exe,
             &["run", "--supervisor", "task"],
+            Deadline::after(HELD_WAIT),
         )
         .map(|_| ())
         .map_err(|e| format!("{e:#}"))
@@ -1382,9 +1936,14 @@ impl UserDaemonHandle for UserDaemon {
 
 /// FR-150 P1b — the per-user arm: the ladder, and its answer in the record.
 #[cfg(target_os = "windows")]
-fn settle_user_daemon(outcome: &mut InstallOutcome, origin: Option<&Path>) {
+fn settle_user_daemon(
+    outcome: &mut InstallOutcome,
+    origin: Option<&Path>,
+    starter: Option<starter::Held>,
+) {
     let went_through = !user_daemon_needs_a_start(&outcome.status);
-    let mut host = match UserDaemon::resolve(origin, outcome.new_binary_path.as_deref()) {
+    let resolved = UserDaemon::resolve(origin, outcome.new_binary_path.as_deref(), starter);
+    let mut host = match resolved {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(error = %format!("{e:#}"), "the per-user daemon cannot be looked at: the relaunch is master's");
@@ -1398,6 +1957,14 @@ fn settle_user_daemon(outcome: &mut InstallOutcome, origin: Option<&Path>) {
         &mut host,
         || began.elapsed(),
         std::thread::sleep,
+        |so_far| {
+            tracing::warn!(
+                rungs = so_far.rungs.join("; "),
+                "post-install: the program that began the update is slow to end (#5362)"
+            );
+            outcome.daemon = Some(so_far.clone());
+            let _ = write_outcome(outcome);
+        },
     );
     let rungs = found.rungs.join("; ");
     if found.running {
@@ -1409,7 +1976,7 @@ fn settle_user_daemon(outcome: &mut InstallOutcome, origin: Option<&Path>) {
     } else {
         tracing::warn!(
             rungs,
-            "post-install: NO per-user daemon runs after the install, and every rung was taken (FR-150)"
+            "post-install: NO per-user daemon runs after the install (FR-150)"
         );
     }
     outcome.daemon = Some(found);
@@ -1471,11 +2038,29 @@ enum ServiceLook {
     /// PAUSED, PAUSE_PENDING or CONTINUE_PENDING — the host accepts no
     /// pause, so somebody else's transition, waited out like the others.
     Paused,
-    /// No such service: a flavour that never registers one, or an
-    /// uninstall that removed it meanwhile.
+    /// No such service: an uninstall removed it, or (#5098) the install left
+    /// none.
     Missing,
+    /// Deleted, and still held by its host or by a handle somewhere (1072):
+    /// there to open, gone once that lets go. Nothing to settle or to start.
+    Marked,
     /// The SCM would not answer this token, or could not be reached.
     Unreadable,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl ServiceLook {
+    /// A service by that name is registered, whatever it is doing.
+    fn registered(self) -> bool {
+        match self {
+            Self::Running
+            | Self::Stopped
+            | Self::StartPending
+            | Self::StopPending
+            | Self::Paused => true,
+            Self::Missing | Self::Marked | Self::Unreadable => false,
+        }
+    }
 }
 
 /// Why the watcher stopped watching.
@@ -1506,7 +2091,7 @@ impl ServiceVerdict {
             Self::RunningBriefly => "running, but not yet held for the stability window",
             Self::Stopped => "STOPPED — could not start it",
             Self::Unsettled => "still changing state when the watch ended",
-            Self::NotInstalled => "not installed (non-SCM flavour)",
+            Self::NotInstalled => "NOT REGISTERED",
             Self::Unreadable => "unreadable (the SCM would not answer this context)",
             Self::Disabled => "disabled — not starting",
             Self::Denied => "access denied (watcher context lacks SERVICE_START)",
@@ -1540,7 +2125,9 @@ fn next_service_step(
 ) -> ServiceStep {
     let spent = elapsed >= SERVICE_SETTLE_BUDGET;
     match look {
-        ServiceLook::Missing => ServiceStep::Done(ServiceVerdict::NotInstalled),
+        ServiceLook::Missing | ServiceLook::Marked => {
+            ServiceStep::Done(ServiceVerdict::NotInstalled)
+        }
         ServiceLook::Unreadable => ServiceStep::Done(ServiceVerdict::Unreadable),
         ServiceLook::Running if running_for >= SERVICE_STABLE_FOR => {
             ServiceStep::Done(ServiceVerdict::Running)
@@ -1716,12 +2303,28 @@ impl ServiceHandle for ScmService {
         };
         let service = match manager.open_service(self.name, ServiceAccess::QUERY_STATUS) {
             Ok(s) => s,
-            // ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE.
-            Err(e) if matches!(win32_code(&e), Some(1060 | 1072)) => return ServiceLook::Missing,
+            // ERROR_SERVICE_DOES_NOT_EXIST.
+            Err(e) if win32_code(&e) == Some(1060) => return ServiceLook::Missing,
+            // ERROR_SERVICE_MARKED_FOR_DELETE.
+            Err(e) if win32_code(&e) == Some(1072) => return ServiceLook::Marked,
             Err(_) => return ServiceLook::Unreadable,
         };
         match service.query_status() {
             Ok(status) => match status.current_state {
+                // #5098 — the SCM opens an entry an earlier delete marked, and
+                // reports the state its host is in (`lifecycle::Scm::open`). Asked
+                // only of one that is stopping or stopped, which is what a delete
+                // that waited for the stop leaves; a context that may not ask (it
+                // needs CHANGE_CONFIG) keeps the state it read. A host that did not
+                // stop in time is deleted all the same
+                // (`lifecycle::Retired::DeletedWhileRunning`) and reads Running
+                // until it exits. Not asked there: a healthy update reads Running
+                // every half second, and asking is a change that changes nothing.
+                ServiceState::Stopped | ServiceState::StopPending
+                    if crate::win_service::marked_for_delete(self.name) == Some(true) =>
+                {
+                    ServiceLook::Marked
+                }
                 ServiceState::Running => ServiceLook::Running,
                 ServiceState::Stopped => ServiceLook::Stopped,
                 ServiceState::StartPending => ServiceLook::StartPending,
@@ -1773,29 +2376,24 @@ fn try_renamed_dir_fallback(
     outcome: &mut InstallOutcome,
     expected_version: &str,
     own: Option<&std::path::Path>,
-    origin: Option<&std::path::Path>,
+    renamed: Option<&std::path::Path>,
 ) {
-    let Some(candidate) = renamed_daemon_candidate(install_flavour(origin)) else {
+    let Some(candidate) = renamed else {
         return;
     };
-    if Some(candidate.as_path()) == own || !candidate.is_file() {
+    if Some(candidate) == own || !candidate.is_file() {
         return;
     }
-    if let Ok(out) = std::process::Command::new(&candidate)
-        .arg("--version")
-        .output()
-        && out.status.success()
+    if let Ok(version) = version_said_by(candidate)
+        && version_matches(&version, expected_version)
     {
-        let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if version_matches(&version, expected_version) {
-            outcome.new_binary_path = Some(candidate.display().to_string());
-            outcome.new_binary_version = Some(version.clone());
-            outcome.status = InstallStatus::SucceededVerified;
-            outcome.note = format!(
-                "new binary verified at renamed install dir {} ({version}); watcher ran from the pre-rename path",
-                candidate.display()
-            );
-        }
+        outcome.new_binary_path = Some(candidate.display().to_string());
+        outcome.new_binary_version = Some(version.clone());
+        outcome.status = InstallStatus::SucceededVerified;
+        outcome.note = format!(
+            "new binary verified at renamed install dir {} ({version}); watcher ran from the pre-rename path",
+            candidate.display()
+        );
     }
 }
 
@@ -1962,15 +2560,54 @@ fn watcher_words(watcher: &InstallWatcher) -> String {
 
 /// #3302 — [`settle_unreported`] on the record on disk. Returns how long to wait
 /// before looking again, when a watcher could still be at work on it.
-pub fn settle_record(running_version: &str) -> Option<Duration> {
+pub fn settle_record(running_version: &str) -> Option<Again> {
     settle_record_in(&outcome_paths(), running_version, unix_now())
 }
 
+/// When a record that [`settle_record`] left as it was is looked at again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Again {
+    /// It is too young to be settled for this long.
+    After(Duration),
+    /// Another program has it open.
+    OnceFree,
+}
+
+/// How long before a record that another program had open is looked at again: each look
+/// that finds it so doubles the pause, up to the longest.
+const LOOK_AGAIN: Duration = Duration::from_secs(60);
+const LOOK_AGAIN_MOST: Duration = Duration::from_secs(60 * 60);
+
+/// Goes on with a settle until the record needs none: `first` is what
+/// [`settle_record`] answered, and `look` asks it again. A record that stays in use is
+/// never given up, for nothing else in this daemon's life settles it.
+pub async fn until_settled(first: Option<Again>, mut look: impl FnMut() -> Option<Again>) {
+    let (mut next, mut pause, mut said) = (first, LOOK_AGAIN, false);
+    while let Some(again) = next {
+        let wait = match again {
+            Again::After(wait) => wait,
+            Again::OnceFree => {
+                if !std::mem::replace(&mut said, true) {
+                    tracing::warn!(
+                        "another program has the install record open: it is not settled now, and \
+                         is looked at again until it is free"
+                    );
+                }
+                let longer = (pause * 2).min(LOOK_AGAIN_MOST);
+                std::mem::replace(&mut pause, longer)
+            }
+        };
+        tokio::time::sleep(wait).await;
+        next = look();
+    }
+}
+
 /// [`settle_record`] over given files, at a given time.
-fn settle_record_in(paths: &[PathBuf], running_version: &str, now_unix: u64) -> Option<Duration> {
+fn settle_record_in(paths: &[PathBuf], running_version: &str, now_unix: u64) -> Option<Again> {
     let (path, mut outcome) = match read_newest_outcome(paths) {
         Ok(Some(found)) => found,
         Ok(None) => return None,
+        Err(e) if is_in_use(&e) => return Some(Again::OnceFree),
         Err(e) => {
             tracing::warn!(error = %format!("{e:#}"), "could not read the install record");
             return None;
@@ -1978,7 +2615,7 @@ fn settle_record_in(paths: &[PathBuf], running_version: &str, now_unix: u64) -> 
     };
     match settle_unreported(&mut outcome, running_version, now_unix) {
         Settle::HasVerdict => None,
-        Settle::TooSoon(wait) => Some(wait),
+        Settle::TooSoon(wait) => Some(Again::After(wait)),
         Settle::Settled => {
             match write_outcome_at(&path, &outcome) {
                 Ok(_) => tracing::warn!(
@@ -1986,6 +2623,7 @@ fn settle_record_in(paths: &[PathBuf], running_version: &str, now_unix: u64) -> 
                     expected = %outcome.expected_version,
                     "the install's watcher left no verdict; settled its record"
                 ),
+                Err(e) if is_in_use(&e) => return Some(Again::OnceFree),
                 Err(e) => {
                     tracing::warn!(error = %format!("{e:#}"), "could not settle the install record")
                 }
@@ -2153,13 +2791,49 @@ impl InstallStatus {
 /// ([`outcome_paths`], #3302) and `path` names the file the record came from,
 /// or, with none, the first place it looked.
 pub fn last_install_status() -> LastInstallStatus {
-    let paths = outcome_paths();
-    let path = newest_record_path(&paths).or_else(|| paths.first().cloned());
+    static LAST: std::sync::Mutex<Option<LastInstallStatus>> = std::sync::Mutex::new(None);
+    status_or_last(&outcome_paths(), &LAST)
+}
+
+/// What the record says, or `last`, what it said before, while another program
+/// has it open.
+fn status_or_last(
+    paths: &[PathBuf],
+    last: &std::sync::Mutex<Option<LastInstallStatus>>,
+) -> LastInstallStatus {
+    let (read, path) = read_for_status(paths);
+    let in_use = read.as_ref().is_err_and(is_in_use);
+    let mut last = last
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match &*last {
+        Some(said) if in_use => said.clone(),
+        _ => {
+            let says = summarize(read, path.as_deref());
+            if !in_use {
+                *last = Some(says.clone());
+            }
+            says
+        }
+    }
+}
+
+/// [`last_install_status`] over given record files.
+#[cfg(test)]
+fn last_install_status_in(paths: &[PathBuf]) -> LastInstallStatus {
+    let (read, path) = read_for_status(paths);
+    summarize(read, path.as_deref())
+}
+
+/// The newest record among `paths` and its file; with none, the first place
+/// looked at.
+fn read_for_status(paths: &[PathBuf]) -> (Result<Option<InstallOutcome>>, Option<PathBuf>) {
+    let path = newest_record_path(paths).or_else(|| paths.first().cloned());
     let read = match &path {
         Some(p) if p.exists() => read_outcome_at(p).map(Some),
         _ => Ok(None),
     };
-    summarize(read, path.as_deref())
+    (read, path)
 }
 
 /// Pure half of [`last_install_status`]: one word from what the read
@@ -2242,7 +2916,7 @@ pub fn log_at_startup() {
         match status {
             s if s == LastInstallStatus::ABSENT => tracing::info!(
                 path,
-                "last install: no record — this daemon's updater has not installed anything yet"
+                "last install: no record — no update has left one here yet"
             ),
             s if s == LastInstallStatus::IN_PROGRESS => tracing::info!(
                 expected,
@@ -2338,6 +3012,64 @@ mod tests {
         assert!(matches!(out, WaitOutcome::Exited(1603)), "{out:?}");
     }
 
+    /// #5125 — which verdicts the record of the held release takes: two runs that ended
+    /// 1603 hold the release, no other end counts, and an install that went through
+    /// clears it, one that waits for the next boot (3010) too.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_verdicts_that_hold_a_release_back() {
+        use crate::held_release::{Store, held};
+        let latest = "agent-v99.0.1";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::at(dir.path());
+        let mut started = 1_795_000_000;
+        let mut verdict = |code: Option<i32>, status, wedged_twice| {
+            started += 100;
+            let outcome = InstallOutcome {
+                installer_exit_code: code,
+                status,
+                ..unreported(latest, started)
+            };
+            tell_the_held_release(&store, &outcome, wedged_twice);
+            let records = store.records();
+            (
+                records.first().map_or(0, |r| r.tries),
+                held(&records, latest, env!("CARGO_PKG_VERSION")).is_some(),
+            )
+        };
+        let failed = InstallStatus::InstallerFailed;
+        assert_eq!(verdict(Some(1618), failed.clone(), false), (0, false));
+        assert_eq!(verdict(Some(1602), failed.clone(), false), (0, false));
+        assert_eq!(verdict(Some(1603), failed.clone(), false), (1, false));
+        // Between two tries: another installer, an end nobody read, one wedge, a
+        // watcher that was stopped.
+        for (code, status) in [
+            (Some(1618), failed.clone()),
+            (None, InstallStatus::SucceededUnverified),
+            (None, InstallStatus::Timeout),
+            (None, InstallStatus::WatcherStopped),
+        ] {
+            assert_eq!(
+                verdict(code, status.clone(), false),
+                (1, false),
+                "{status:?}"
+            );
+        }
+        assert_eq!(verdict(Some(1603), failed.clone(), false), (2, true));
+        assert_eq!(verdict(Some(1618), failed.clone(), false), (2, true));
+        assert_eq!(
+            verdict(Some(3010), InstallStatus::SucceededUnverified, false),
+            (0, false),
+            "installed, with one file for the boot"
+        );
+        assert_eq!(verdict(None, InstallStatus::Timeout, true), (1, false));
+        assert_eq!(verdict(None, InstallStatus::Timeout, true), (2, true));
+        assert_eq!(
+            verdict(Some(0), InstallStatus::SucceededVerified, false),
+            (0, false)
+        );
+    }
+
     fn unreported(expected: &str, started_unix: u64) -> InstallOutcome {
         InstallOutcome {
             installer_pid: 42,
@@ -2352,6 +3084,7 @@ mod tests {
             note: String::new(),
             daemon: None,
             watcher: None,
+            missing_service: None,
         }
     }
 
@@ -2566,6 +3299,32 @@ mod tests {
         );
     }
 
+    /// #5122 — a later check that leaves a held file alone says so in the record
+    /// of the update that found it held, once, and in no other record.
+    #[test]
+    fn what_a_later_check_waits_for_goes_into_the_record_of_that_release() {
+        let a = tempfile::tempdir().unwrap();
+        let paths = record_paths_in(Some(a.path().to_path_buf()), None);
+        assert!(!note_on_last_install_in(&paths, "agent-v0.4.255", "held"));
+        let mut o = unreported("agent-v0.4.255", 1000);
+        write_outcome_at(&paths[0], &o).unwrap();
+        assert!(
+            !note_on_last_install_in(&paths, "agent-v0.4.255", "held"),
+            "a watcher can still be at work on it"
+        );
+        o.status = InstallStatus::SucceededUnverified;
+        o.installer_exit_code = Some(3010);
+        o.note = "reports 0.4.254".into();
+        write_outcome_at(&paths[0], &o).unwrap();
+        assert!(!note_on_last_install_in(&paths, "agent-v0.4.256", "held"));
+        assert!(note_on_last_install_in(&paths, "agent-v0.4.255", "held"));
+        assert!(!note_on_last_install_in(&paths, "agent-v0.4.255", "held"));
+        let (_, after) = read_newest_outcome(&paths).unwrap().unwrap();
+        assert_eq!(after.note, "reports 0.4.254; held");
+        o.note = after.note.clone();
+        assert_eq!(after, o, "nothing but the note");
+    }
+
     #[test]
     fn no_record_anywhere_is_nothing_to_settle() {
         let a = tempfile::tempdir().unwrap();
@@ -2576,11 +3335,140 @@ mod tests {
     }
 
     /// What the record holds its life by: the watcher's real budgets must fit in it.
+    /// Its verdict is in the record before it looks at the service, so what it does
+    /// for a service that is missing, or in the wrong mode, has a second one. Both
+    /// together end before anybody takes the folder with the watcher's own copy for
+    /// a leftover.
     #[cfg(target_os = "windows")]
     #[test]
     fn the_watchers_life_covers_its_budgets() {
-        let budgets = INSTALLER_BUDGET * 2 + SERVICE_SETTLE_BUDGET + POST_INSTALL_SETTLE;
+        // The version is asked for in one place, or in two (the renamed folder).
+        let version = (HELD_WAIT + VERSION_BUDGET) * 2;
+        // Between the two installs `taskkill` twice, each with its pause, and
+        // the start of `msiexec`; and `taskkill` for one that wedges again.
+        let retry = (HELD_WAIT + RECOVERY_PAUSE) * 2 + LOG_ASKS * 3 + HELD_WAIT * 2;
+        let verdict = INSTALLER_BUDGET * 2 + retry + POST_INSTALL_SETTLE + version;
+        let budgets = verdict + SERVICE_SETTLE_BUDGET;
+        assert_eq!(budgets, Duration::from_millis(1_483_500));
         assert!(budgets < WATCHER_LIFETIME, "{budgets:?}");
+
+        let after = missing_service::longest_after_the_verdict();
+        assert_eq!(after, Duration::from_secs(1452));
+        assert!(after < WATCHER_LIFETIME, "{after:?}");
+        let whole = verdict + after;
+        assert!(whole < crate::updater::STALE_STAGING_DIR_AGE, "{whole:?}");
+
+        // #5362 — on a per-user install, the process that began it, then each rung.
+        // The installed binary and the launcher are asked for first; `schtasks` too,
+        // for `no_wait::START_WAIT` a call, which this leaves out.
+        let rungs = USER_DAEMON_RUNG_WAIT * 3 + USER_REGISTER_BUDGET + HELD_WAIT * 2;
+        let after = starter::WAITED_FOR + rungs;
+        assert!(after < WATCHER_LIFETIME, "{after:?}");
+    }
+
+    /// The limit `name` in `source`: the package's DLL and the launcher are programs
+    /// of their own, so theirs are read where they stand.
+    #[cfg(target_os = "windows")]
+    fn limit_in(source: &str, name: &str) -> Duration {
+        let value = source.split(&format!("const {name}: ")).nth(1);
+        let secs = value
+            .and_then(|value| value.split(';').next()?.split("from_secs(").nth(1))
+            .and_then(|secs| secs.split(')').next()?.parse().ok());
+        Duration::from_secs(secs.unwrap_or_else(|| panic!("{name} is not there")))
+    }
+
+    /// The per-Machine package's steps, each at its own limit, are over within the
+    /// time that the watcher gives an update's installer. Every sum is exact, so a
+    /// limit that changes shows here.
+    ///
+    /// ⚠️ These are the limits of our own steps alone. Windows Installer's own time,
+    /// its look at the files and the copying, comes on top, so the room that is left
+    /// is small: whoever adds a step or a second takes it from somewhere. Whoever needs
+    /// room takes it from the two 120 s of the restart, and not from the 30 s.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn an_updates_installer_has_the_time_for_its_steps() {
+        use crate::win_service::lifecycle::STOP_WAIT_BOUND;
+        let secs = Duration::from_secs;
+        let wxs = include_str!("../wix-perMachine/main.wxs");
+        let launcher = include_str!("../../roomlerdw/src/main.rs");
+        let [asks, asks_longer] = ["ASKS_FOR", "THEY_ASK_FOR"].map(|name| limit_in(launcher, name));
+        let dll = include_str!("../../roomler-msi-ca/src/stop_first.rs");
+        let dll = |names: &[&str]| -> Duration { names.iter().map(|n| limit_in(dll, n)).sum() };
+
+        // `StopServiceFirst`, then `StopServiceForUpgrade`: its launcher, the stop,
+        // and the files that another program has open.
+        let first = dll(&["LAUNCHER_BOUND", "AGAIN_BOUND", "STOP_BOUND", "START_BOUND"]);
+        let stop = asks_longer + STOP_WAIT_BOUND + crate::held_files::LET_GO_BOUND;
+        let old_files_go = first + stop;
+        assert_eq!(old_files_go, secs(274));
+        assert!(old_files_go * 2 <= INSTALLER_BUDGET);
+
+        // `CleanupLegacyPerUser`, `RegisterService`, and one of the three SystemContext
+        // steps, for their conditions leave room for one: it stops the service, where
+        // it still runs, and starts it.
+        for (step, when) in [
+            ("EnableSystemContext", "ENABLE_SYSTEM_CONTEXT=\"1\""),
+            ("DisableSystemContext", "ENABLE_SYSTEM_CONTEXT=\"0\""),
+            ("KeepSystemContext", "NOT ENABLE_SYSTEM_CONTEXT"),
+        ] {
+            let runs = wxs.split(&format!("<Custom Action='{step}'")).nth(1);
+            let runs = runs.and_then(|runs| runs.split_once('>')?.1.split('<').next());
+            let when = format!("{when} AND NOT (REMOVE=\"ALL\")");
+            assert_eq!(runs.map(str::trim), Some(when.as_str()), "{step}");
+        }
+        let restart = secs(crate::app::DEFAULT_RESTART_TIMEOUT_SECS);
+        // Not in it: `RegisterService` waits twice more (`MARKED_WAIT_BOUND`), for a
+        // service of the old name and for an entry that is being deleted. Only an old
+        // product from before `StopServiceForUpgrade` leaves either, and its removal
+        // has no such step.
+        let whole = old_files_go + asks + asks_longer * 2 + restart * 2;
+        assert_eq!(whole, secs(579));
+        assert!(whole < INSTALLER_BUDGET);
+
+        // One that fails as late as it can is rolled back after that, and is not over
+        // in time: `RollbackSystemContext`, the old product's `RestartServiceOnRollback`,
+        // each with a start that may still be under way, and `StartServiceAfterError`.
+        // The watcher ends such an installer and runs the package once more
+        // ([`recover_wedged_install`]).
+        let again = "ExeCommand='restart-service --timeout-secs ";
+        let again = wxs
+            .split(again)
+            .nth(1)
+            .and_then(|s| s.split('\'').next()?.parse().ok());
+        let again = secs(again.expect("the rollback's restart has a limit"));
+        let back = dll(&["STOP_BOUND", "START_BOUND"]);
+        let rolled_back = whole + (asks_longer + restart * 3) + (asks_longer + again * 3) + back;
+        assert_eq!(rolled_back, secs(1251));
+        assert!(rolled_back > INSTALLER_BUDGET);
+    }
+
+    /// The same for the per-user package, whose steps leave most of that time. What
+    /// `schtasks` takes has no limit of its own.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_per_user_updates_installer_has_the_time_for_its_steps() {
+        use crate::service::user_task::{LAUNCHER_CHECK_EVERY, LAUNCHER_CHECK_LOOKS};
+        use crate::service::windows::USER_STOP_GRACE;
+        let secs = Duration::from_secs;
+        let launcher = include_str!("../../roomlerdw/src/main.rs");
+        let [asks, asks_longer] = ["ASKS_FOR", "THEY_ASK_FOR"].map(|name| limit_in(launcher, name));
+        // The old product's `UnregisterAutostart`, then `CleanupLegacyPerMachine`,
+        // `StopOldDaemon` and `RegisterAutostart`.
+        let registers = LAUNCHER_CHECK_EVERY * LAUNCHER_CHECK_LOOKS;
+        let whole = asks * 2 + (asks_longer + USER_STOP_GRACE) + (asks_longer + registers);
+        assert_eq!(whole, secs(95));
+        // Where it goes through, `CleanOldFolder` comes after the commit (#5330).
+        let ends = include_str!("../../roomlerdw/src/ends.rs");
+        let goes_through = whole + asks + limit_in(ends, "OLD_FOLDER_BOUND");
+        assert_eq!(goes_through, secs(190));
+        assert!(goes_through < INSTALLER_BUDGET);
+        // Failed as late as it can, which is before the commit: `AutostartBackOnRollback`
+        // registers once more, and `DaemonBackOnRollback` starts. Windows Installer starts `roomlerd.exe` itself
+        // there, so no launcher asks.
+        let rolled_back = whole + registers;
+        assert_eq!(rolled_back, secs(105));
+        assert!(rolled_back * 5 <= INSTALLER_BUDGET);
     }
 
     // P4b: pure path derivation behind the folder-rename fallback.
@@ -2637,6 +3525,27 @@ mod tests {
             WindowsInstallFlavour::PerUser
         );
         assert_eq!(install_flavour(None), WindowsInstallFlavour::PerUser);
+    }
+
+    /// #5122 — the retry after a kill installs the MSI whatever the registry says
+    /// now: named a release, it could go out with `REINSTALL=ALL` for a product whose
+    /// suspended install Windows Installer undoes first, and install nothing.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_retry_of_a_killed_installer_names_no_release() {
+        use crate::updater::WindowsInstallFlavour;
+        let msi = Path::new(r"C:\staged\r.msi");
+        let pid = retry_killed_installer(
+            msi,
+            Some(Path::new(r"C:\Program Files\Roomler\roomlerd.exe")),
+            |path, flavour, release| {
+                assert_eq!(path, msi);
+                assert_eq!(flavour, WindowsInstallFlavour::PerMachine);
+                assert_eq!(release, None, "it could ask for REINSTALL=ALL");
+                Ok(7)
+            },
+        );
+        assert_eq!(pid.expect("spawned"), 7);
     }
 
     /// FR-67 P1 — the watcher must not wait for an install that already
@@ -2736,6 +3645,7 @@ mod tests {
                 note: String::new(),
                 daemon: None,
                 watcher: None,
+                missing_service: None,
             })),
             Some(path),
         );
@@ -2768,6 +3678,7 @@ mod tests {
                 note: "new binary at /usr/bin/roomlerd reports roomlerd 0.4.172".into(),
                 daemon: None,
                 watcher: None,
+                missing_service: None,
             })),
             Some(path),
         );
@@ -2885,6 +3796,55 @@ mod tests {
         }
     }
 
+    /// The wedged log, or the copy kept before it, is in use: the retry's way goes on
+    /// soon, nothing is said to be kept that is not, and the next one is kept.
+    #[cfg(windows)]
+    #[test]
+    fn a_wedged_log_in_use_holds_nothing_up() {
+        use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+        let tmp = tempfile::tempdir().unwrap();
+        let (log, dir) = (tmp.path().join("x.msi.log"), tmp.path().join("logs"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let slot = dir.join("msi-wedged.log");
+        let keep = || {
+            let (log, dir) = (log.clone(), dir.clone());
+            within(LOG_ASKS * 6, move || keep_wedged_log(&log, &dir)).expect("it waits")
+        };
+        std::fs::write(&log, "first").unwrap();
+        assert_eq!(keep().as_ref(), Some(&slot));
+        std::fs::write(&log, "second").unwrap();
+        for in_use in [&log, &slot] {
+            let holder = Holder::of(in_use, Kind::Batch);
+            assert_eq!(keep(), None, "{in_use:?}");
+            drop(holder);
+            assert_eq!(std::fs::read_to_string(&slot).unwrap(), "first");
+        }
+        assert_eq!(keep().as_ref(), Some(&slot));
+        assert_eq!(std::fs::read_to_string(&slot).unwrap(), "second");
+    }
+
+    /// The record is in use at look after look: it is asked for until it is free, ever
+    /// less often, and a record too young is waited out as it says.
+    #[tokio::test(start_paused = true)]
+    async fn a_record_is_looked_at_until_it_is_settled() {
+        let young = Again::After(Duration::from_secs(7));
+        let mut answers = [Some(Again::OnceFree); 8].to_vec();
+        answers.extend([Some(young), None]);
+        let mut answers = answers.into_iter();
+        let start = tokio::time::Instant::now();
+        let mut looks = Vec::new();
+        let first = answers.next().unwrap();
+        until_settled(first, || {
+            looks.push(start.elapsed().as_secs());
+            answers.next().expect("no look after it is settled")
+        })
+        .await;
+        let waits: Vec<u64> = std::iter::once(looks[0])
+            .chain(looks.windows(2).map(|w| w[1] - w[0]))
+            .collect();
+        assert_eq!(waits, [60, 120, 240, 480, 960, 1920, 3600, 3600, 7]);
+    }
+
     /// #2107 — the copy is what outlives the staging sweep, and the slot before it
     /// is what a second wedge on the next update does not cost.
     #[test]
@@ -2980,6 +3940,7 @@ mod tests {
             note: "ok".into(),
             daemon: None,
             watcher: None,
+            missing_service: None,
         };
         let json = serde_json::to_string(&outcome).unwrap();
         assert!(json.contains("\"installer_pid\":1234"));
@@ -3003,6 +3964,7 @@ mod tests {
             note: "".into(),
             daemon: None,
             watcher: None,
+            missing_service: None,
         };
         let json = serde_json::to_string(&outcome).unwrap();
         assert!(json.contains("\"finished_unix\":null"));
@@ -3304,6 +4266,8 @@ mod tests {
     fn missing_or_unreadable_ends_at_once() {
         for (look, verdict) in [
             (ServiceLook::Missing, ServiceVerdict::NotInstalled),
+            // #5098 — an entry marked for deletion is no service to wait for.
+            (ServiceLook::Marked, ServiceVerdict::NotInstalled),
             (ServiceLook::Unreadable, ServiceVerdict::Unreadable),
         ] {
             let clock = Rc::new(Cell::new(Duration::ZERO));
@@ -3412,6 +4376,13 @@ mod tests {
     /// (`"install"`: by itself, the install's own one-shot, counted from the
     /// start). `start` answers as the task does: refused while there is no
     /// task, until `register` puts one back.
+    ///
+    /// #5362 — the process that started the watcher ends at `starter_ends`. Where
+    /// that is the daemon (`leaves`), its task drops every start until then.
+    ///
+    /// #5378 — the task runs one instance: it drops a start, and says it took it,
+    /// while a rollback's daemon is still ending (until `rollbacks_ends`) and once it
+    /// has started one. The launcher is outside the task and starts one each time.
     struct ScriptedUser {
         clock: Rc<Cell<Duration>>,
         by: Option<&'static str>,
@@ -3420,6 +4391,25 @@ mod tests {
         task: bool,
         refuse_register: bool,
         asked: Vec<&'static str>,
+        starter_ends: Duration,
+        leaves: Leaves,
+        starter_waits: Vec<Duration>,
+        rollbacks_ends: Duration,
+        /// How long the task takes to answer a start.
+        answers_after: Duration,
+        /// How many daemons the ladder's own starts began.
+        begun: u32,
+    }
+
+    /// #5362 — whether the process that started the watcher is the daemon.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Leaves {
+        /// It is the `self-update` command, or nobody's number was handed over.
+        No,
+        /// A daemon that holds its stop event until it ends: an update's.
+        Up,
+        /// One that never had it: the crash-loop rollback begins before it does.
+        Unseen,
     }
 
     impl ScriptedUser {
@@ -3434,7 +4424,24 @@ mod tests {
                 task: true,
                 refuse_register: false,
                 asked: Vec::new(),
+                starter_ends: Duration::ZERO,
+                leaves: Leaves::No,
+                starter_waits: Vec::new(),
+                rollbacks_ends: Duration::ZERO,
+                answers_after: Duration::ZERO,
+                begun: 0,
             }
+        }
+
+        /// Started by a process that ends `ends_s` after the install.
+        fn started_by(mut self, leaves: Leaves, ends_s: u64) -> Self {
+            self.leaves = leaves;
+            self.starter_ends = Duration::from_secs(ends_s);
+            self
+        }
+
+        fn is_leaving(&self) -> bool {
+            self.leaves != Leaves::No && self.clock.get() < self.starter_ends
         }
 
         fn step(&mut self, s: &'static str) {
@@ -3446,14 +4453,29 @@ mod tests {
     }
 
     impl UserDaemonHandle for ScriptedUser {
+        fn starter_ended(&mut self, budget: Duration) -> bool {
+            self.starter_waits.push(budget);
+            let now = self.clock.get();
+            let until = now + budget;
+            self.clock.set(self.starter_ends.clamp(now, until));
+            self.starter_ends <= until
+        }
         fn up(&mut self) -> bool {
-            self.up_at.is_some_and(|t| self.clock.get() >= t)
+            (self.leaves == Leaves::Up && self.is_leaving())
+                || self.up_at.is_some_and(|t| self.clock.get() >= t)
         }
         fn start(&mut self) -> Result<(), String> {
+            let now = self.clock.get();
+            self.clock.set(now + self.answers_after);
+            if self.is_leaving() || now < self.rollbacks_ends || self.up_at.is_some() {
+                self.asked.push("start");
+                return Ok(());
+            }
             if !self.task {
                 self.asked.push("start");
                 return Err("no auto-start task is registered".into());
             }
+            self.begun += 1;
             self.step("start");
             Ok(())
         }
@@ -3467,20 +4489,33 @@ mod tests {
             Ok(())
         }
         fn launch(&mut self) -> Result<(), String> {
+            self.begun += 1;
             self.step("launch");
             Ok(())
         }
     }
 
     fn run_ladder(went_through: bool, host: &mut ScriptedUser) -> (InstallDaemon, Duration) {
+        let (found, took, so_far) = run_ladder_and_its_record(went_through, host);
+        assert_eq!(so_far, [], "nothing is slow here");
+        (found, took)
+    }
+
+    /// The ladder, and each thing it had written before its answer.
+    fn run_ladder_and_its_record(
+        went_through: bool,
+        host: &mut ScriptedUser,
+    ) -> (InstallDaemon, Duration, Vec<InstallDaemon>) {
         let (now, tick) = (host.clock.clone(), host.clock.clone());
+        let mut written = Vec::new();
         let found = relaunch_user_daemon(
             went_through,
             host,
             move || now.get(),
             move |d| tick.set(tick.get() + d),
+            |so_far| written.push(so_far.clone()),
         );
-        (found, host.clock.get())
+        (found, host.clock.get(), written)
     }
 
     /// FR-150 P1b — the install's own one-shot brings the daemon back: no
@@ -3515,9 +4550,13 @@ mod tests {
         assert!(found.running);
         assert_eq!(
             found.rungs,
-            ["not up 120 s after the install", "service start: asked"]
+            [
+                "not up 120 s after the install",
+                "service start: asked",
+                "service start again after 3 s: asked",
+            ]
         );
-        assert_eq!(host.asked, ["start"]);
+        assert_eq!(host.asked, ["start", "start"]);
         assert_eq!(took, Duration::from_secs(125));
 
         // `service install`: the task was gone (C12), registered again.
@@ -3577,6 +4616,7 @@ mod tests {
             [
                 "not up 120 s after the install",
                 "service start: asked",
+                "service start again after 3 s: asked",
                 "not up 30 s later",
                 "service install: asked",
                 "service start: asked",
@@ -3585,8 +4625,87 @@ mod tests {
                 "not up 30 s later",
             ]
         );
-        assert_eq!(host.asked, ["start", "register", "start", "launch"]);
+        assert_eq!(
+            host.asked,
+            ["start", "start", "register", "start", "launch"]
+        );
         assert_eq!(took, Duration::from_secs(120 + 3 * 30));
+    }
+
+    /// #5378 — the first start meets the daemon a rollback started, which is still
+    /// ending, and the task drops it. The second one, 3 s later, starts the new daemon:
+    /// not the next rung, 30 s later. One that ends later than that has the next rung,
+    /// as before.
+    #[test]
+    fn a_start_that_met_a_daemon_still_ending_is_asked_for_again() {
+        for ends in [1, 3] {
+            let mut host = ScriptedUser::new(Some("start"), 2);
+            host.rollbacks_ends = Duration::from_secs(ends);
+            let (found, took) = run_ladder(false, &mut host);
+            assert_eq!(
+                found,
+                InstallDaemon {
+                    running: true,
+                    how: Some(InstallDaemon::STARTED_THROUGH_THE_TASK.into()),
+                    rungs: vec![
+                        "service start: asked".into(),
+                        "service start again after 3 s: asked".into(),
+                    ],
+                },
+                "{ends}"
+            );
+            assert_eq!(host.asked, ["start", "start"], "{ends}");
+            assert_eq!(host.begun, 1, "{ends}");
+            assert_eq!(took, Duration::from_secs(3 + 2), "{ends}");
+        }
+
+        let mut host = ScriptedUser::new(Some("start"), 2);
+        host.rollbacks_ends = Duration::from_secs(4);
+        let (found, took) = run_ladder(false, &mut host);
+        assert!(found.running, "{found:?}");
+        assert_eq!(host.asked, ["start", "start", "register", "start"]);
+        assert_eq!(host.begun, 1);
+        assert_eq!(took, Duration::from_secs(30 + 2));
+    }
+
+    /// #5378 — the first start began a daemon that is only slow to come up: it is
+    /// asked for again, and one daemon runs. One that is up by then is not asked for
+    /// again.
+    #[test]
+    fn a_daemon_that_is_slow_to_come_up_is_not_started_twice() {
+        for (slow, asked) in [
+            (0, &["start"][..]),
+            (3, &["start"]),
+            (4, &["start", "start"]),
+            (30, &["start", "start"]),
+        ] {
+            let mut host = ScriptedUser::new(Some("start"), slow);
+            let (found, took) = run_ladder(false, &mut host);
+            assert_eq!(host.begun, 1, "{slow}: {:?}", host.asked);
+            assert_eq!(host.asked, asked, "{slow}");
+            assert!(found.running, "{slow}: {found:?}");
+            assert_eq!(
+                found.how.as_deref(),
+                Some(InstallDaemon::STARTED_THROUGH_THE_TASK),
+                "{slow}"
+            );
+            assert_eq!(took, Duration::from_secs(slow), "{slow}");
+        }
+    }
+
+    /// #5378 — the second start is within the first one's wait, its own time too: no
+    /// rung is over later than before.
+    #[test]
+    fn the_second_start_takes_no_time_of_its_own() {
+        for answers in [0, 2, 26] {
+            let mut host = ScriptedUser::new(None, 0);
+            host.answers_after = Duration::from_secs(answers);
+            let (found, took) = run_ladder(false, &mut host);
+            assert!(!found.running, "{found:?}");
+            let starts = host.asked.iter().filter(|s| **s == "start").count();
+            assert_eq!(starts, 3);
+            assert_eq!(took, Duration::from_secs(2 * answers + 3 * 30), "{answers}");
+        }
     }
 
     /// FR-150 P1b — an install that did not go through waits for no one-shot:
@@ -3608,6 +4727,140 @@ mod tests {
         assert_eq!(found.how.as_deref(), Some(InstallDaemon::BY_THE_TASK));
         assert!(host.asked.is_empty(), "{:?}", host.asked);
         assert_eq!(took, Duration::ZERO);
+    }
+
+    /// #5362 — the daemon that began the update is up at the first look and gone at
+    /// 3 s: it is not the one that stays, and the task starts another. The same for
+    /// the rollback's, which holds no stop event while it leaves: a start before its
+    /// end would be dropped.
+    #[test]
+    fn the_daemon_that_leaves_is_not_the_one_that_stays() {
+        for leaves in [Leaves::Up, Leaves::Unseen] {
+            let mut host = ScriptedUser::new(Some("start"), 2).started_by(leaves, 3);
+            let (found, took) = run_ladder(false, &mut host);
+            assert_eq!(
+                found,
+                InstallDaemon {
+                    running: true,
+                    how: Some(InstallDaemon::STARTED_THROUGH_THE_TASK.into()),
+                    rungs: vec!["service start: asked".into()],
+                }
+            );
+            assert_eq!(host.asked, ["start"]);
+            assert_eq!(took, Duration::from_secs(5));
+        }
+    }
+
+    /// #5362 — the `self-update` command leaves, and the daemon beside it stays: it
+    /// is found, and no second one is started.
+    #[test]
+    fn a_daemon_beside_the_self_update_command_is_found() {
+        let mut host = ScriptedUser::new(Some("install"), 0).started_by(Leaves::No, 2);
+        let (found, took) = run_ladder(false, &mut host);
+        assert_eq!(found.how.as_deref(), Some(InstallDaemon::BY_THE_TASK));
+        assert!(found.running && found.rungs.is_empty(), "{found:?}");
+        assert!(host.asked.is_empty(), "{:?}", host.asked);
+        assert_eq!(took, Duration::from_secs(2));
+    }
+
+    /// #5362 — a daemon that takes longer to leave than its own steps may never
+    /// counts as running. The record says so meanwhile, and again right before the
+    /// start, which comes when it has ended.
+    #[test]
+    fn a_daemon_that_leaves_late_is_followed_by_another() {
+        let mut host = ScriptedUser::new(Some("start"), 2).started_by(Leaves::Up, 45);
+        let (found, took, so_far) = run_ladder_and_its_record(false, &mut host);
+        let slow = "the program that began the update has not ended after 32 s";
+        assert_eq!(
+            found,
+            InstallDaemon {
+                running: true,
+                how: Some(InstallDaemon::STARTED_THROUGH_THE_TASK.into()),
+                rungs: vec![
+                    slow.into(),
+                    "it ended after 45 s".into(),
+                    "service start: asked".into(),
+                ],
+            }
+        );
+        assert_eq!(took, Duration::from_secs(47));
+        let written: Vec<_> = so_far.iter().map(|d| (d.running, d.rungs.len())).collect();
+        assert_eq!(written, [(false, 1), (false, 2)], "{so_far:?}");
+        assert_eq!(so_far[0].rungs, [slow]);
+    }
+
+    /// #5362 — one that never leaves: the wait ends, no daemon is said to run, and
+    /// the task is registered again, whose own starts come later.
+    #[test]
+    fn a_daemon_that_never_leaves_is_not_said_to_run() {
+        let never = u64::MAX;
+        for refused in [false, true] {
+            let mut host = ScriptedUser::new(Some("start"), 2).started_by(Leaves::Up, never);
+            host.refuse_register = refused;
+            let (found, took, so_far) = run_ladder_and_its_record(false, &mut host);
+            assert!(!found.running && found.how.is_none(), "{found:?}");
+            assert!(so_far.iter().all(|d| !d.running), "{so_far:?}");
+            let mut rungs = vec![
+                "the program that began the update has not ended after 32 s",
+                "nor after 240 s, so no daemon can be started yet",
+            ];
+            if refused {
+                rungs.push("service install: exit 1: Access is denied");
+            } else {
+                rungs.push("service install: asked");
+                rungs.push(
+                    "the task starts the daemon by itself within 10 minutes, once that program \
+                     has ended",
+                );
+            }
+            assert_eq!(found.rungs, rungs);
+            assert_eq!(host.asked, ["register"]);
+            assert_eq!(took, starter::WAITED_FOR);
+        }
+    }
+
+    /// #5362 — an install that went through waits for nobody: not one look, step or
+    /// second more than before, whoever began it.
+    #[test]
+    fn an_install_that_went_through_does_not_wait_for_its_starter() {
+        let mut host = ScriptedUser::new(Some("install"), 70).started_by(Leaves::Unseen, u64::MAX);
+        let (found, took) = run_ladder(true, &mut host);
+        assert_eq!(found.how.as_deref(), Some(InstallDaemon::BY_THE_TASK));
+        assert!(found.rungs.is_empty(), "{found:?}");
+        assert!(host.starter_waits.is_empty(), "{:?}", host.starter_waits);
+        assert_eq!(took, Duration::from_secs(70));
+    }
+
+    /// #5362 — each daemon that is started leaves at once
+    /// (`daemon_error::leaves_for_an_install`): an install runs, and this update's
+    /// verdict could not be written, or a person has begun an install of ours since.
+    /// The record is right that none runs, and a one-shot of the task that a rung
+    /// registered brings it back after the ladder.
+    #[test]
+    fn beside_another_install_the_tasks_own_start_comes_after_the_ladder() {
+        let mut host = ScriptedUser::new(Some("register"), 180).started_by(Leaves::Up, 3);
+        let (found, took) = run_ladder(false, &mut host);
+        assert!(!found.running, "{found:?}");
+        assert_eq!(
+            host.asked,
+            ["start", "start", "register", "start", "launch"]
+        );
+        assert_eq!(took, Duration::from_secs(3 + 3 * 30));
+        host.clock.set(Duration::from_secs(3 + 30 + 180));
+        assert!(host.up());
+    }
+
+    /// #5362 — the first wait is what a daemon's own steps may take, one after the
+    /// other. The 15 s are `signaling`'s for a socket that takes no write.
+    #[test]
+    fn the_first_wait_covers_the_steps_of_a_daemon_that_leaves() {
+        let steps = crate::signaling::PEER_CLOSE_BUDGET
+            + Duration::from_secs(15)
+            + crate::runtime_exit::OTHER_LOOPS_BUDGET
+            + crate::run_end::MARK_BUDGET
+            + crate::runtime_exit::SHUTDOWN_BUDGET
+            + crate::EXIT_DNS_PURGE_WAIT;
+        assert_eq!(starter::ENDS_WITHIN, steps);
     }
 
     /// FR-150 P1b's kill switch: `0` keeps master's arm, anything else the
@@ -3660,6 +4913,32 @@ mod tests {
         assert_eq!(summary.daemon, None);
         let summary = summarize(Ok(Some(outcome)), Some(path.as_path()));
         assert_eq!(summary.daemon.map(|d| d.running), Some(false));
+    }
+
+    /// #5098 — the record's `missing_service` field round-trips through the file,
+    /// a record of an older watcher parses without it, and what a client gets of
+    /// the record is as it was: the words are in its note.
+    #[test]
+    fn the_records_missing_service_round_trips_and_an_old_record_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("last-install.json");
+        let mut outcome = unreported("agent-v0.4.253", 1000);
+        outcome.status = InstallStatus::InstallerFailed;
+        write_outcome_at(&path, &outcome).unwrap();
+        let without = std::fs::read_to_string(&path).unwrap();
+        assert!(!without.contains("missing_service"), "{without}");
+        assert_eq!(read_outcome_at(&path).unwrap().missing_service, None);
+
+        outcome.missing_service = Some(MissingService {
+            registered: true,
+            steps: vec!["service install --as-service: done".into()],
+        });
+        outcome.note = "installer exited with 1603; service Roomler: running".into();
+        write_outcome_at(&path, &outcome).unwrap();
+        assert_eq!(read_outcome_at(&path).unwrap(), outcome);
+        let summary = summarize(Ok(Some(outcome)), Some(path.as_path()));
+        assert_eq!(summary.status, LastInstallStatus::INSTALLER_FAILED);
+        assert!(summary.note.unwrap().ends_with("service Roomler: running"));
     }
 
     /// #4302 — the record's `watcher` field round-trips through the file, an empty
@@ -4149,5 +5428,276 @@ mod tests {
         assert_eq!(read("msi-wedged.log"), "second wedge");
         assert_eq!(read("msi-wedged.prev.log"), "first wedge");
         println!("{CHECKED}");
+    }
+
+    #[cfg(target_os = "windows")]
+    fn cmd_exe() -> PathBuf {
+        PathBuf::from(std::env::var("SystemRoot").unwrap()).join(r"System32\cmd.exe")
+    }
+
+    /// #5098 — a verb of the installed binary runs in that binary's own folder,
+    /// whatever folder the watcher runs in.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_verb_runs_in_the_folder_of_its_own_exe() {
+        let exe = cmd_exe();
+        let (answer, said) = run_and_read(
+            &exe,
+            &["/c", "cd"],
+            Duration::from_secs(60),
+            std::process::Stdio::piped(),
+        );
+        assert_eq!(answer, Ok(()));
+        let folder = exe.parent().unwrap().display().to_string();
+        assert!(said.trim().eq_ignore_ascii_case(&folder), "{said:?}");
+    }
+
+    /// #5098 — what a child said before it was ended is read, though a process it
+    /// started still holds its stdout, and so are its error and its exit code.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn what_a_child_said_before_it_was_ended_is_read() {
+        let began = std::time::Instant::now();
+        let (answer, said) = run_and_read(
+            &cmd_exe(),
+            &["/c", "echo Service registered: x& ping -n 60 127.0.0.1 >&2"],
+            Duration::from_secs(5),
+            std::process::Stdio::piped(),
+        );
+        assert_eq!(answer, Err("no answer in 5 s".to_string().into()));
+        assert!(said.starts_with("Service registered: x"), "{said:?}");
+        assert!(began.elapsed() < Duration::from_secs(40));
+
+        let refused = run_bounded(
+            &cmd_exe(),
+            &["/c", "echo first>&2& echo access is denied>&2& exit 7"],
+            Duration::from_secs(60),
+        );
+        assert_eq!(refused, Err("exit 7: access is denied".to_string().into()));
+    }
+
+    // ----- the installed binary while another program has it open -----
+
+    #[cfg(target_os = "windows")]
+    use roomler_node_core::no_wait::test_support::{Holder, Kind, done_beside, within};
+
+    /// What a step that must not wait for another program may take besides the
+    /// time it asks for.
+    #[cfg(target_os = "windows")]
+    const AT_ONCE: Duration = Duration::from_secs(5);
+
+    /// While another program has the record open, a status answers at once what
+    /// it said before; with nothing said before, that the record did not read.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_status_says_what_it_said_while_the_record_is_in_use() {
+        for kind in Kind::STOP_A_READ {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = [dir.path().join(RECORD_FILE)];
+            write_outcome_at(&paths[0], &unreported("agent-v0.4.221", 1000)).unwrap();
+            let last = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let ask = |last: &std::sync::Arc<std::sync::Mutex<_>>| {
+                let (paths, last) = (paths.clone(), last.clone());
+                move || status_or_last(&paths, &last)
+            };
+            let before = ask(&last)();
+            assert_eq!(before.expected_version.as_deref(), Some("agent-v0.4.221"));
+
+            let holder = Holder::of(&paths[0], kind);
+            let said = done_beside(Some(&holder), AT_ONCE, ask(&last));
+            assert_eq!(said.as_ref(), Some(&before), "{kind:?}");
+            let nothing_yet = std::sync::Arc::default();
+            let said = done_beside(Some(&holder), AT_ONCE, ask(&nothing_yet))
+                .unwrap_or_else(|| panic!("{kind:?}: waited for the other program"));
+            assert_ne!(said.status, before.status, "{kind:?}");
+            assert!(nothing_yet.lock().unwrap().is_none(), "{kind:?}");
+
+            drop(holder);
+            write_outcome_at(&paths[0], &unreported("agent-v0.4.222", 2000)).unwrap();
+            let now = ask(&last)();
+            assert_eq!(now.expected_version.as_deref(), Some("agent-v0.4.222"));
+        }
+    }
+
+    /// A record that another program has open is not waited for. Whoever settles
+    /// it looks again.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_record_in_use_is_settled_at_a_later_look() {
+        for kind in Kind::STOP_A_READ {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(RECORD_FILE);
+            write_outcome_at(&path, &unreported("agent-v0.4.221", 1000)).unwrap();
+            let holder = Holder::of(&path, kind);
+            let settle = {
+                let paths = [path.clone()];
+                move || settle_record_in(&paths, "0.4.221", 1400)
+            };
+            let said = done_beside(Some(&holder), AT_ONCE, settle.clone())
+                .unwrap_or_else(|| panic!("{kind:?}: waited for the other program"));
+            assert_eq!(said, Some(Again::OnceFree), "{kind:?}");
+            drop(holder);
+            assert_eq!(settle(), None);
+            let settled = read_outcome_at(&path).unwrap();
+            assert_eq!(settled.status, InstallStatus::SucceededVerified, "{kind:?}");
+        }
+    }
+
+    /// A new binary that another program has open cannot be asked for its version.
+    /// The installer went through, so the verdict is "unverified", with the reason,
+    /// and the watcher goes on to the service. No second install and no forced end
+    /// comes of it: neither the verdict nor the record of #5125 counts a failure.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_new_binary_in_use_is_unverified_and_the_watcher_goes_on() {
+        for kind in Kind::STOP_A_READ {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = dir.path().join("roomlerd.exe");
+            std::fs::write(&exe, "no program").unwrap();
+            let _holder = Holder::of(&exe, kind);
+            let looked_at = within(HELD_WAIT + AT_ONCE, move || {
+                let mut outcome = unreported("agent-v0.4.300", 1000);
+                verify_binary_at(&mut outcome, "agent-v0.4.300", Some(&exe), None);
+                outcome
+            });
+            let outcome =
+                looked_at.unwrap_or_else(|| panic!("{kind:?}: waited for the other program"));
+            assert_eq!(outcome.status, InstallStatus::SucceededUnverified);
+            let said = "another program has it open";
+            assert!(outcome.note.contains(said), "{kind:?}: {}", outcome.note);
+            assert_eq!(outcome.new_binary_version, None);
+            assert!(!user_daemon_needs_a_start(&outcome.status));
+            assert!(!crate::held_release::msi_try_counts(Some(0), false));
+        }
+    }
+
+    /// The binary at its own place answers with another version, and the one in the
+    /// renamed folder is in use: the first answer stands, and the watcher goes on.
+    /// Free, the second is the verdict.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_binary_in_use_in_the_renamed_folder_leaves_the_first_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        // A script stands in for each binary: Windows starts it by its full path.
+        let (own, renamed) = (dir.path().join("own.cmd"), dir.path().join("renamed.cmd"));
+        std::fs::write(&own, "@echo roomlerd 0.4.299\r\n").unwrap();
+        std::fs::write(&renamed, "@echo roomlerd 0.4.300\r\n").unwrap();
+        let look = {
+            let (own, renamed) = (own.clone(), renamed.clone());
+            move || {
+                let mut outcome = unreported("agent-v0.4.300", 1000);
+                let expected = outcome.expected_version.clone();
+                verify_binary_at(&mut outcome, &expected, Some(&own), Some(&renamed));
+                outcome
+            }
+        };
+        let holder = Holder::of(&renamed, Kind::Batch);
+        let outcome = within(VERSION_BUDGET + HELD_WAIT + AT_ONCE, look.clone())
+            .expect("waited for the other program");
+        assert_eq!(outcome.status, InstallStatus::SucceededUnverified);
+        assert_eq!(
+            outcome.new_binary_version.as_deref(),
+            Some("roomlerd 0.4.299")
+        );
+        drop(holder);
+        let outcome = look();
+        assert_eq!(
+            outcome.status,
+            InstallStatus::SucceededVerified,
+            "{outcome:?}"
+        );
+        assert_eq!(outcome.new_binary_path, Some(renamed.display().to_string()));
+    }
+
+    /// A binary in use is waited for no longer than its verb may take, and then
+    /// nothing is started.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_verb_of_a_binary_in_use_ends_within_its_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("verb.cmd");
+        let ran = dir.path().join("ran");
+        std::fs::write(&exe, "@echo ran> ran\r\n").unwrap();
+        let holder = Holder::of(&exe, Kind::Rwh);
+        let verb = exe.clone();
+        let budget = Duration::from_millis(300);
+        let began = std::time::Instant::now();
+        let answer = within(HELD_WAIT, move || run_bounded(&verb, &["x"], budget));
+        assert!(began.elapsed() < HELD_WAIT, "{:?}", began.elapsed());
+        let not = answer.expect("waited for the other program").unwrap_err();
+        assert!(not.in_use && not.why.contains("was not started"), "{not}");
+        assert!(!ran.exists(), "it was started");
+        drop(holder);
+        assert_eq!(run_bounded(&exe, &["x"], Duration::from_secs(60)), Ok(()));
+        assert!(ran.exists());
+    }
+
+    /// The same of each library beside it.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_verb_asks_for_the_libraries_of_its_binary_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("verb.cmd");
+        let ran = dir.path().join("ran");
+        std::fs::write(&exe, "@echo ran> ran\r\n").unwrap();
+        for library in crate::held_files::LOADED_AT_ITS_START {
+            let library = dir.path().join(library);
+            std::fs::write(&library, "a library").unwrap();
+            let holder = Holder::of(&library, Kind::Batch);
+            let verb = exe.clone();
+            let budget = Duration::from_millis(300);
+            let answer = within(HELD_WAIT, move || run_bounded(&verb, &["x"], budget));
+            let not = answer.expect("waited for the other program").unwrap_err();
+            assert!(not.in_use && not.why.contains("was not started"), "{not}");
+            assert!(not.why.contains(&library.display().to_string()), "{not}");
+            assert!(!ran.exists(), "it was started");
+            drop(holder);
+        }
+        assert_eq!(run_bounded(&exe, &["x"], Duration::from_secs(60)), Ok(()));
+        assert!(ran.exists());
+    }
+
+    /// The binary is kept open for its start alone. Its child is started with handle
+    /// inheritance (its output is a pipe) and does not have it either: no handle of
+    /// ours is left on the file.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_binary_that_runs_is_not_kept_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("runs.exe");
+        std::fs::copy(cmd_exe().with_file_name("PING.EXE"), &exe).unwrap();
+        let verb = exe.clone();
+        let child = std::thread::spawn(move || {
+            run_and_read(
+                &verb,
+                &["-n", "60", "127.0.0.1"],
+                Duration::from_secs(15),
+                std::process::Stdio::piped(),
+            )
+        });
+        // Windows opens the file of a program that runs for nobody to write.
+        let runs = || {
+            let open = std::fs::OpenOptions::new().write(true).open(&exe);
+            open.is_err_and(|e| e.raw_os_error() == Some(32))
+        };
+        // Seldom asked: an open to write at the very moment of the start would be
+        // in its way.
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while {
+            std::thread::sleep(Duration::from_millis(500));
+            !runs()
+        } {
+            assert!(std::time::Instant::now() < end, "it never started");
+        }
+        // A scanner can have a file this new open for a while, too.
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while let Err(e) = Holder::try_of(&exe, Kind::Batch).map(drop) {
+            let now = std::time::Instant::now();
+            assert!(now < end, "somebody still has it open: {e}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(runs(), "the child was there to have it");
+        let (answer, _) = child.join().unwrap();
+        assert_eq!(answer, Err("no answer in 15 s".to_string().into()));
     }
 }

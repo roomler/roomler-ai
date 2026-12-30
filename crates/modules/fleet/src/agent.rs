@@ -1122,41 +1122,24 @@ pub async fn self_rotate(
         settled_at: None,
     };
     let last_rotation_before = DateTime::from_millis(now.timestamp_millis() - ROTATION_INTERVAL_MS);
-    let committed = state
-        .agents
-        .rotate_token(
-            caller.tenant_id,
-            caller.agent_id,
-            caller.generation,
-            &rotation,
-            last_rotation_before,
-            expires.timestamp(),
-        )
-        .await
-        .map_err(|e| ApiError::Internal(format!("token rotation: {e}")))?;
+    // FR-155 P1e — the commit and the work it starts (the sweep, the control
+    // event, the `first` row, the hook, the row's mark) run in one task of
+    // their own, to their end, which this request only awaits: no commit is
+    // left without its work because the request dropped before the database
+    // had answered it (#4467). The answer is minted once the work has ended
+    // (`rotation_work`).
+    let committed = tokio::spawn(crate::rotation_work::commit(
+        state.clone(),
+        caller,
+        audit.client_ip.clone(),
+        rotation.clone(),
+        last_rotation_before,
+        expires.timestamp(),
+    ))
+    .await
+    .map_err(|e| ApiError::Internal(format!("token rotation: {e}")))?
+    .map_err(|e| ApiError::Internal(format!("token rotation: {e}")))?;
     if committed {
-        // FR-155 P1e — the work the commit starts (the sweep, the control
-        // event, the `first` row, the hook, the row's mark) runs in a task of
-        // its own, to its end, and the answer is minted once it has ended
-        // (`rotation_work`). This pod's answers asked again wait for it from
-        // here on.
-        let running = state
-            .rotations_in_flight
-            .start(caller.tenant_id, caller.agent_id, next_gen);
-        let work = tokio::spawn(crate::rotation_work::run(
-            state.clone(),
-            caller,
-            audit.client_ip.clone(),
-            rotation.key_sha256.clone(),
-            running,
-        ));
-        if let Err(e) = work.await {
-            tracing::error!(
-                tenant_id = %caller.tenant_id, agent_id = %caller.agent_id,
-                generation = next_gen, error = %e,
-                "fr-155: the work of a rotation's commit ended in an error; the new token is answered"
-            );
-        }
         let agent_token = state
             .auth
             .renew_agent_token(caller.agent_id, caller.tenant_id, next_gen, Some(ttl))
@@ -1455,6 +1438,10 @@ pub struct AgentResponse {
     /// where the difference has teeth.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exec_policy: Option<crate::agent_exec::ExecPolicyBody>,
+    /// FR-168 — the origin's flags (`PUT …/cli-origin`), or `None` while
+    /// every flag is off, as [`Self::exec_policy`] is reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_origin: Option<crate::update_push::CliOriginView>,
     /// FR-94 — an administrator anchored this Windows device for SYSTEM
     /// exec: when, and by whom (a user id). Absent on every unanchored device.
     /// Plain strings, like every id and timestamp here.
@@ -1757,6 +1744,15 @@ pub struct RemoteConfigView {
     pub report: Option<ConfigReportView>,
     /// Where this stands, resolved server-side — see [`RemoteConfigState`].
     pub state: RemoteConfigState,
+    /// FR-167 D23 (#4991, review F3) — managed keys the device's agent cannot
+    /// read, so the push does nothing there in either direction, whatever
+    /// the report says: `rc_media_canary` on an agent whose last hello did not
+    /// say `media-canary` (matched by equality). Such an agent drops the field
+    /// unread and answers `noop`; the kill there is `rc_media_legacy`. A note
+    /// beside the state rather than a state of its own: the rest of the
+    /// document did apply. Absent when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ignored: Vec<&'static str>,
 }
 
 /// Where a device's remote config stands. One enum rather than three booleans
@@ -1773,6 +1769,13 @@ pub enum RemoteConfigState {
     /// tell an operator SSH is open while the device still refuses every
     /// session.
     NeedsRestart,
+    /// FR-167 D23 — confirmed, but the device HOLDS BACK an `rc_media_canary`
+    /// entry the list names (`report.held`): its daemon did not survive a
+    /// session that ran it, and every session refuses it until the list stops
+    /// naming it. Beats `needs_restart` and `applied`: the entry is managed,
+    /// written and not in force, and the next move is the operator's (take it
+    /// off the list; putting it back is a new add, `ADMINISTRATOR`'s).
+    Held,
     /// The device refused — see `report.outcome` for which refusal. Both of
     /// them have a concrete next action, which is why they are surfaced rather
     /// than folded into "not applied".
@@ -1827,6 +1830,15 @@ pub struct DesiredConfigView {
     /// `""` is a request to clear the device's key. Absent = not managed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rc_media_legacy: Option<String>,
+    /// FR-167 D23 — the media paths turned on early, as pushed; `none` is a
+    /// list with no entries, `""` a request to clear the device's key, and
+    /// absent is not managed: three different requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rc_media_canary: Option<String>,
+    /// #4947 — the IPv6 host switch: `on`, `off`, or `""` (a request to clear
+    /// the device's key). Absent = not managed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ice_host_ipv6: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1855,6 +1867,8 @@ impl From<roomler_ai_remote_control::models::DesiredConfig> for DesiredConfigVie
             color_description: d.color_description,
             zero_copy_deny: d.zero_copy_deny,
             rc_media_legacy: d.rc_media_legacy,
+            rc_media_canary: d.rc_media_canary,
+            ice_host_ipv6: d.ice_host_ipv6,
             updated_by: d.updated_by.map(|i| i.to_hex()),
             updated_at: d.updated_at.map(fmt_dt),
         }
@@ -1870,6 +1884,10 @@ pub struct ConfigReportView {
     pub outcome: roomler_ai_remote_control::models::ConfigOutcome,
     pub live: Vec<String>,
     pub needs_restart: Vec<String>,
+    /// FR-167 D23 — `rc_media_canary` entries the device holds back,
+    /// `<path>:<why>`. Absent when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     pub reported_at: String,
@@ -1896,9 +1914,13 @@ fn remote_config_view(
     let current = report.as_ref().filter(|r| r.revision == desired.revision);
     let state = match current.map(|r| r.outcome) {
         Some(ConfigOutcome::Applied | ConfigOutcome::Noop) => {
+            // FR-167 D23 — a held canary entry beats both: it is managed and
+            // refused by every session, and only the operator can lift it.
             // `needs_restart` beats `applied`: the half that is merely written
             // down is the half an operator will otherwise act on wrongly.
-            if current.is_some_and(|r| !r.needs_restart.is_empty()) {
+            if current.is_some_and(|r| !r.held.is_empty()) {
+                RemoteConfigState::Held
+            } else if current.is_some_and(|r| !r.needs_restart.is_empty()) {
                 RemoteConfigState::NeedsRestart
             } else {
                 RemoteConfigState::Applied
@@ -1912,6 +1934,14 @@ fn remote_config_view(
         None if !caps.has_rpc(RpcCap::ConfigReport) => RemoteConfigState::ReportsUnsupported,
         None => RemoteConfigState::Pending,
     };
+    // FR-167 D23 (review F3) — a canary list the agent cannot read: taking
+    // entries away is still the operator's right (200, ruling (f)), but it
+    // changes nothing there, and the screen must not read it as done.
+    let ignored = if desired.rc_media_canary.is_some() && !caps.has_rpc(RpcCap::MediaCanary) {
+        vec!["rc_media_canary"]
+    } else {
+        Vec::new()
+    };
     Some(RemoteConfigView {
         desired: desired.into(),
         report: report.map(|r| ConfigReportView {
@@ -1919,10 +1949,12 @@ fn remote_config_view(
             outcome: r.outcome,
             live: r.live,
             needs_restart: r.needs_restart,
+            held: r.held,
             detail: r.detail,
             reported_at: fmt_dt(r.reported_at),
         }),
         state,
+        ignored,
     })
 }
 
@@ -2258,7 +2290,9 @@ pub async fn delete_agent(
 #[derive(Debug, Deserialize, Default)]
 pub struct TriggerUpdateRequest {
     /// Optional release tag to pin (e.g. `agent-v0.3.0-rc.260`); omitted =
-    /// latest. Forwarded verbatim to the agent.
+    /// latest. FR-168: a pin in the release grammar goes to the agent as its
+    /// release tag (`update_push::web_pin`: `0.4.251` as `agent-v0.4.251`,
+    /// the tag the device looks the release up by); any other as asked.
     #[serde(default)]
     pub pin: Option<String>,
     /// A pin that is strictly OLDER than what the agent runs is refused with
@@ -2375,7 +2409,9 @@ pub struct TriggerUpdateResult {
     pub refused: Option<String>,
     /// FR-67 P7 — the refusal as a stable code a client branches on:
     /// `pin_downgrade`, `version_unreported` (#3565: a pin to a device that
-    /// has not reported its version yet), `primary_org` or `auto_update_off`.
+    /// has not reported its version yet), `primary_org`, `auto_update_off` or
+    /// `held_back` (#5125: the push names no release, and the newest one is the
+    /// one this device leaves alone).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused_code: Option<&'static str>,
 }
@@ -2400,11 +2436,32 @@ impl TriggerUpdateResult {
 /// would ignore (a secondary enrollment) or drop (auto-update off) it. A
 /// frame sent anyway reached the socket, so it counted as `delivered`, while
 /// the device logged `rc:agent.update ignored` and stayed where it was.
-fn device_refusal(
+///
+/// #5125 — a release the device holds back refuses only a push that names none
+/// (`pin`) while the newest one known here (`newest`, [`newest_for_the_held`]) is
+/// that one. Refused on the strength of the word alone, "Update all" would skip a
+/// held device on the day the release that fixes it is out.
+pub(crate) fn device_refusal(
     caps: &roomler_ai_remote_control::models::AgentCaps,
+    pin: Option<&str>,
+    newest: Option<&str>,
 ) -> Option<(&'static str, String)> {
     caps.update_refusal()
-        .map(|r| (r.code(), r.reason().to_string()))
+        .filter(|r| r.about_this_push(pin, newest, release_ord))
+        .map(|r| (r.code(), r.reason().into_owned()))
+}
+
+/// #5125 — the newest daemon release, read only when a push needs it: it names no
+/// release, and one of its targets holds one back.
+pub(crate) async fn newest_for_the_held(
+    state: &FleetState,
+    pin: Option<&str>,
+    mut targets: impl Iterator<Item = &roomler_ai_remote_control::models::AgentCaps>,
+) -> Option<String> {
+    if pin.is_some() || !targets.any(|caps| caps.held_release.is_some()) {
+        return None;
+    }
+    crate::releases::newest_daemon(state).await
 }
 
 /// FR-156 P2a — the deadline a push names when its body names none, 15 min
@@ -2432,12 +2489,12 @@ pub(crate) fn push_deadline(asked: Option<u32>, update_wait: bool) -> u32 {
 
 /// FR-156 P2a — one push request, as it goes to every target it reaches: the
 /// pin, the deadline and the push's id, the same for each.
-struct Push {
-    pin: Option<String>,
-    deadline_secs: u32,
+pub(crate) struct Push {
+    pub(crate) pin: Option<String>,
+    pub(crate) deadline_secs: u32,
     /// Minted once per request (an ObjectId's hex: unique without a lookup),
     /// so the word a device sends back names this push and no other.
-    push_id: String,
+    pub(crate) push_id: String,
 }
 
 impl Push {
@@ -2449,7 +2506,18 @@ impl Push {
         }
     }
 
-    fn frame(&self) -> roomler_ai_remote_control::signaling::ServerMsg {
+    /// FR-168 — a push whose deadline its caller resolved: the CLI leg's,
+    /// which is the periodic budget whatever the switch (D2). The leg sends
+    /// it only where `rc.update_wait` is on, so the switch's 0 never applies.
+    pub(crate) fn with_deadline(pin: Option<String>, deadline_secs: u32) -> Self {
+        Self {
+            pin,
+            deadline_secs,
+            push_id: ObjectId::new().to_hex(),
+        }
+    }
+
+    pub(crate) fn frame(&self) -> roomler_ai_remote_control::signaling::ServerMsg {
         roomler_ai_remote_control::signaling::ServerMsg::UpdateNow {
             pin: self.pin.clone(),
             deadline_secs: Some(self.deadline_secs),
@@ -2457,10 +2525,10 @@ impl Push {
         }
     }
 
-    /// The push to one target: `send` takes the frame and says whether it
-    /// reached a live socket of the device's; the target's result comes back.
-    /// It waits only if it was delivered and the device advertises
-    /// `update-wait`, matched by equality (`AgentCaps::has_rpc`).
+    /// One target's push as the routes made it before FR-168's batch
+    /// (`update_push::web_result` is the routes' own now), for the tests.
+    /// It waits only if delivered and `update-wait` is advertised (equality).
+    #[cfg(test)]
     fn to(
         &self,
         aid: ObjectId,
@@ -2516,25 +2584,43 @@ pub async fn trigger_agent_update(
     // update order for a removed device has nowhere to go (#1821).
     let agent = state.agents.find_live_in_tenant(tid, aid).await?;
 
+    // FR-168 — a pin in the release grammar as its release tag, once, before
+    // the guard, the row and the frame: a bare `0.4.251` went out as asked
+    // and the device, which looks the release up by its exact tag, dropped it.
+    let pin = crate::update_push::web_pin(body.pin);
+
+    // FR-168 P1 — this push's `update_audit` row, refusals included.
+    let row = crate::update_push::web_row(tid, auth.user_id, aid, pin.as_deref(), body.force);
+
     // FR-2: refuse a stale pin that would downgrade, unless forced.
     // #3565: a pin to a row with no reported version is refused unless forced.
-    if let Some(pin) = body.pin.as_deref()
+    if let Some(pin) = pin.as_deref()
         && !body.force
-        && let Some((_, reason)) = pin_refusal(pin, agent.reported_version())
+        && let Some((code, reason)) = pin_refusal(pin, agent.reported_version())
     {
+        crate::update_push::record_web_refusal(&state, row, code).await;
         return Err(ApiError::Conflict(reason));
     }
     // FR-67 P7: refuse what the device said it would not act on. `force`
     // does not override this: it overrides OUR downgrade guard, and the
     // device ignores or drops the frame whatever the server sends.
-    if let Some((_, reason)) = device_refusal(&agent.capabilities) {
+    let newest =
+        newest_for_the_held(&state, pin.as_deref(), std::iter::once(&agent.capabilities)).await;
+    if let Some((code, reason)) =
+        device_refusal(&agent.capabilities, pin.as_deref(), newest.as_deref())
+    {
+        crate::update_push::record_web_refusal(&state, row, code).await;
         return Err(ApiError::Conflict(reason));
     }
 
-    let push = Push::new(body.pin, body.deadline_secs, state.settings.rc.update_wait);
-    let result = push.to(aid, &agent.capabilities, |frame| {
-        state.rc_hub.send_to_agent(aid, frame).is_ok()
-    });
+    let push = Push::new(pin, body.deadline_secs, state.settings.rc.update_wait);
+    // The row first, pending, as the CLI leg writes it; then the send; then
+    // the row completed with what the send did. Both web routes share the
+    // CLI leg's `update_push::push_all` (review r1), so the two roads keep
+    // one order: every row of a request in one write before any frame, and
+    // the pending rows completed after, one write per outcome.
+    let result =
+        crate::update_push::push_web_one(&state, tid, row, &push, aid, &agent.capabilities).await;
     tracing::info!(
         admin = %auth.user_id, agent = %aid, pin = ?push.pin, delivered = result.delivered,
         deadline_secs = push.deadline_secs, push_id = %push.push_id, waits = result.waits,
@@ -2645,13 +2731,31 @@ pub async fn trigger_agents_update(
         }
     };
 
-    let push = Push::new(body.pin, body.deadline_secs, state.settings.rc.update_wait);
-    let mut results = Vec::with_capacity(targets.len());
-    let mut delivered = 0usize;
+    // FR-168 — the pin as `update_push::web_pin` makes it (a pin in the
+    // release grammar as its release tag), so the guard, every row and the
+    // frame below read `push.pin` in the one form.
+    let push = Push::new(
+        crate::update_push::web_pin(body.pin),
+        body.deadline_secs,
+        state.settings.rc.update_wait,
+    );
+    // FR-168 P1 — each target's `update_audit` row, refusals included, is
+    // decided here, and `update_push::push_web` writes every row in one
+    // write before any frame is sent, then completes the pushes' rows after
+    // their sends, one write per outcome: the CLI leg's order (review r1: a
+    // row, a Redis read and a completion per target, one target after
+    // another, was some 3,000 round trips on a fleet push).
+    let newest = newest_for_the_held(
+        &state,
+        push.pin.as_deref(),
+        targets.iter().map(|(_, _, caps)| caps),
+    )
+    .await;
+    let mut decided = Vec::with_capacity(targets.len());
     let mut refused = 0usize;
-    // FR-156 P2a — how many of the delivered targets wait for their live work.
-    let mut waits = 0usize;
     for (aid, version, caps) in &targets {
+        let row =
+            crate::update_push::web_row(tid, auth.user_id, *aid, push.pin.as_deref(), body.force);
         // FR-2: skip (never fail the batch) targets a stale pin would
         // downgrade. #3565: skip, unless forced, targets with no reported
         // version.
@@ -2660,27 +2764,24 @@ pub async fn trigger_agents_update(
             && let Some((code, reason)) = pin_refusal(pin, version.as_deref())
         {
             refused += 1;
-            results.push(TriggerUpdateResult::refused(*aid, code, reason));
+            let result = TriggerUpdateResult::refused(*aid, code, reason);
+            decided.push(crate::update_push::web_refused(row, code, result));
             continue;
         }
         // FR-67 P7: skip (never fail the batch) a device that said it would
         // ignore or drop the push, and say why, rather than count it delivered.
-        if let Some((code, reason)) = device_refusal(caps) {
+        if let Some((code, reason)) = device_refusal(caps, push.pin.as_deref(), newest.as_deref()) {
             refused += 1;
-            results.push(TriggerUpdateResult::refused(*aid, code, reason));
+            let result = TriggerUpdateResult::refused(*aid, code, reason);
+            decided.push(crate::update_push::web_refused(row, code, result));
             continue;
         }
-        let result = push.to(*aid, caps, |frame| {
-            state.rc_hub.send_to_agent(*aid, frame).is_ok()
-        });
-        if result.delivered {
-            delivered += 1;
-        }
-        if result.waits {
-            waits += 1;
-        }
-        results.push(result);
+        decided.push(crate::update_push::web_pending(row, &push, *aid, caps));
     }
+    let results = crate::update_push::push_web(&state, tid, decided, &push).await;
+    let delivered = results.iter().filter(|r| r.delivered).count();
+    // FR-156 P2a — how many of the delivered targets wait for their live work.
+    let waits = results.iter().filter(|r| r.waits).count();
     tracing::info!(
         admin = %auth.user_id, tenant = %tid,
         requested = targets.len(), delivered, refused, pin = ?push.pin,
@@ -3053,6 +3154,7 @@ fn to_agent_response(
         capabilities: caps_as_served(a.capabilities, state.settings.rc.gui_worker_read),
         relay_home: a.relay_home,
         exec_policy: configured_only(a.exec_policy),
+        cli_origin: configured_only(a.cli_origin),
         exec_anchor: a.exec_anchor.map(|x| ExecAnchorView {
             anchored_at: fmt_dt(x.anchored_at),
             anchored_by: x.anchored_by.to_hex(),
@@ -3309,6 +3411,7 @@ mod remote_config_state_tests {
             outcome,
             live: vec![],
             needs_restart: needs_restart.iter().map(|s| s.to_string()).collect(),
+            held: vec![],
             detail: None,
             reported_at: bson::DateTime::now(),
         }
@@ -3417,6 +3520,89 @@ mod remote_config_state_tests {
             state(desired(1), None, &caps(&[RpcCap::Exec])),
             Some(RemoteConfigState::PushUnsupported)
         );
+    }
+
+    /// FR-167 D23 — a held canary entry is never reported as applied, nor
+    /// as a restart away: it beats both, on an `applied` report and a `noop`
+    /// one, and only for the revision the report is about.
+    #[test]
+    fn a_held_canary_entry_is_never_reported_as_applied() {
+        let held = |outcome, needs_restart: &[&str]| {
+            let mut r = report(1, outcome, needs_restart);
+            r.held = vec!["capture_wait:crashed".into()];
+            r
+        };
+        for outcome in [ConfigOutcome::Applied, ConfigOutcome::Noop] {
+            for needs_restart in [&[][..], &["ssh_enabled"][..]] {
+                assert_eq!(
+                    state(desired(1), Some(held(outcome, needs_restart)), &modern()),
+                    Some(RemoteConfigState::Held),
+                    "{outcome:?} {needs_restart:?}"
+                );
+            }
+        }
+        let mut stale = held(ConfigOutcome::Applied, &[]);
+        stale.revision = 0;
+        assert_eq!(
+            state(desired(1), Some(stale), &modern()),
+            Some(RemoteConfigState::Pending),
+            "an older revision's held list decides nothing"
+        );
+        let view = remote_config_view(desired(1), Some(held(ConfigOutcome::Noop, &[])), &modern())
+            .unwrap();
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["state"], "held", "{json}");
+        assert_eq!(
+            json["report"]["held"],
+            serde_json::json!(["capture_wait:crashed"]),
+            "{json}"
+        );
+        let quiet = remote_config_view(
+            desired(1),
+            Some(report(1, ConfigOutcome::Noop, &[])),
+            &modern(),
+        )
+        .unwrap();
+        let json = serde_json::to_value(&quiet).unwrap();
+        assert!(json["report"].get("held").is_none(), "{json}");
+    }
+
+    /// FR-167 D23 (review F3) — a managed canary list on an agent whose hello
+    /// lacks `media-canary` carries the `ignored` note: such an agent drops
+    /// the field unread and answers `noop`, so a take-away there reads
+    /// `applied` and changes nothing. The state stays what the report says
+    /// (the rest of the document did apply); the note says the list did not.
+    /// The verb is matched by equality, and the note is absent wherever the
+    /// agent reads the key or the request does not manage it.
+    #[test]
+    fn a_canary_list_an_agent_cannot_read_is_noted_ignored() {
+        let with_canary = |v: &str| DesiredConfig {
+            rc_media_canary: Some(v.to_string()),
+            ..desired(1)
+        };
+        let noop = || Some(report(1, ConfigOutcome::Noop, &[]));
+        for v in ["none", "", "capture_wait"] {
+            let view = remote_config_view(with_canary(v), noop(), &modern()).unwrap();
+            assert_eq!(view.state, RemoteConfigState::Applied, "{v:?}");
+            assert_eq!(view.ignored, vec!["rc_media_canary"], "{v:?}");
+            let json = serde_json::to_value(&view).unwrap();
+            assert_eq!(json["ignored"], serde_json::json!(["rc_media_canary"]));
+        }
+        // A longer verb that starts with the right one is not it.
+        let mut near = modern();
+        near.rpc.push("media-canary-v2".into());
+        let view = remote_config_view(with_canary("none"), noop(), &near).unwrap();
+        assert_eq!(view.ignored, vec!["rc_media_canary"]);
+
+        let mut reads = modern();
+        reads.rpc.push(RpcCap::MediaCanary.wire().to_string());
+        let view = remote_config_view(with_canary("none"), noop(), &reads).unwrap();
+        assert!(view.ignored.is_empty());
+        let json = serde_json::to_value(&view).unwrap();
+        assert!(json.get("ignored").is_none(), "{json}");
+        // Not managed: nothing to note, on any agent.
+        let view = remote_config_view(desired(1), noop(), &modern()).unwrap();
+        assert!(view.ignored.is_empty());
     }
 
     /// `config` is a PREFIX of `config-report`. A device advertising only

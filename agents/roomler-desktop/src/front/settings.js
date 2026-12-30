@@ -32,7 +32,7 @@
           ? 'System daemon (root)' + (s.service_running ? ' · running' : ' · stopped')
           : s.service_kind === 'scheduledTask'
             ? 'Per-user auto-start' + (s.service_running ? ' · running' : '')
-            : 'not installed',
+            : s.service_kind === 'unknown' ? 'not known' : 'not installed',
     );
     setText('st-log-dir', s.log_dir);
     setText('st-config-dir', s.config_dir);
@@ -327,6 +327,21 @@
     return sel;
   }
 
+  /* A choice that was not saved goes back to the one in force (#5214): were it
+   * still chosen, choosing it again would change nothing, and save nothing. Not
+   * while another change waits for its answer: the last answer settles it. */
+  function saveOnChange(sel, key, row) {
+    let saved = sel.value;
+    let waiting = 0;
+    sel.addEventListener('change', async () => {
+      const chosen = sel.value;
+      waiting += 1;
+      if (await applyCfg(key, chosen, row)) saved = chosen;
+      waiting -= 1;
+      if (!waiting) sel.value = saved;
+    });
+  }
+
   function cfgRow(entry) {
     const row = document.createElement('div');
     row.className = 'cfg-row';
@@ -393,7 +408,7 @@
         ],
         val || 'false',
       );
-      sel.addEventListener('change', () => void applyCfg(entry.key, sel.value, row));
+      saveOnChange(sel, entry.key, row);
       controls.appendChild(sel);
     } else if (entry.kind === 'tribool') {
       const sel = makeSelect(
@@ -404,7 +419,7 @@
         ],
         val,
       );
-      sel.addEventListener('change', () => void applyCfg(entry.key, sel.value, row));
+      saveOnChange(sel, entry.key, row);
       controls.appendChild(sel);
     } else if (entry.kind.startsWith('enum:')) {
       const opts = entry.kind
@@ -412,7 +427,7 @@
         .split('|')
         .map((v) => ({ value: v, label: v }));
       const sel = makeSelect(opts, val || opts[0].value);
-      sel.addEventListener('change', () => void applyCfg(entry.key, sel.value, row));
+      saveOnChange(sel, entry.key, row);
       controls.appendChild(sel);
     } else if (entry.kind === 'json') {
       const ta = document.createElement('textarea');

@@ -1,6 +1,11 @@
 # FR-91: Scheduled blog publishing — a post goes live without rolling `roomler2`
 
-**Issue:** [#1880](https://github.com/gjovanov/roomler-ai/issues/1880) · **Status:** P0–P2 live since
+**CLOSED 2026-12-26** (#1880), by the operator's ruling of that day: the lane is live since 2026-10-09 and stays, and the
+reads still owed are dropped. Read in part: AC4 (the minute, through a new post), AC8 (a real sign-up by an organic
+reader) and AC9 (the full smoke after each edge reload). **Never tried: the kill switch (AC5) and an outage of the
+bucket (AC6).** Reopen it when one of the two is needed and does not do what this spec says.
+
+**Issue:** [#1880](https://github.com/gjovanov/roomler-ai/issues/1880) · **Status before the close:** P0–P2 live since
 2026-10-09; P2b, P3 + P4 merged 2026-11-02 and on production, the lane's copy of the carry read GREEN on 2026-11-22
 (AC8, §8) · **Owner:** web / public site + deploy · **Anchors:** master `507f1398e` ·
 **Builds on:** [FR-87](FR-87-blog-and-google-indexing.md) (the blog, its gates, IndexNow),

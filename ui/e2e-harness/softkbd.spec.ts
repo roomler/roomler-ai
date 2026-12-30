@@ -253,6 +253,47 @@ test.describe('soft keyboard open, hardware keyboard — the chords with a secon
   })
 })
 
+test.describe('a key is let go at its press, whatever becomes of its release', () => {
+  // Chrome for Android with Gboard reports a hardware Backspace's press and
+  // never its release: here the key simply stays down in the browser.
+  test('a Backspace whose release never comes: one press, let go', async ({ page }) => {
+    await openSoftKeyboard(page)
+    await page.keyboard.down('Backspace')
+    const sent = await frames(page)
+    note('soft open, no release', 'Backspace', sent)
+    await expectOneOwner(page, sent, { 'hid:0x2a': 'listener' }, 'Backspace, no release')
+    await page.keyboard.up('Backspace')
+    expect(await frames(page), 'the release that comes after all').toHaveLength(2)
+  })
+
+  test('a held Backspace: one press for each keydown of the browser', async ({ page }) => {
+    await openSoftKeyboard(page)
+    for (let i = 0; i < 4; i++) await page.keyboard.down('Backspace')
+    const sent = await frames(page)
+    note('soft open, held', 'Backspace', sent)
+    expect(sent.map((f) => f.t === 'key' && f.down)).toEqual([true, false, true, false, true, false, true, false])
+  })
+
+  test('Ctrl+Backspace: Ctrl is down around it', async ({ page }) => {
+    await openSoftKeyboard(page)
+    await page.keyboard.down('Control')
+    await page.keyboard.down('Backspace')
+    await page.keyboard.up('Control')
+    const sent = await frames(page)
+    note('soft open, no release', 'Control+Backspace', sent)
+    expect(sent.map((f) => f.t === 'key' && [f.code, f.down])).toEqual([[0xe0, true], [0x2a, true], [0x2a, false], [0xe0, false]])
+  })
+
+  test('a held letter is the text of its input events, and no key', async ({ page }) => {
+    await openSoftKeyboard(page)
+    for (let i = 0; i < 3; i++) await page.keyboard.down('a')
+    await page.keyboard.up('a')
+    const sent = await frames(page)
+    note('soft open, held', 'a', sent)
+    expect(sent).toEqual(Array(3).fill({ via: 'soft-keyboard', t: 'key_text', text: 'a' }))
+  })
+})
+
 test.describe("the soft keyboard's own paths still reach the host once", () => {
   test('text typed by the OS keyboard (insertText: an input event, no keydown)', async ({ page }) => {
     await openSoftKeyboard(page)
@@ -484,6 +525,46 @@ test.describe('a files paste has ONE owner, the drawer open or shut (#2910)', ()
     const sent = await frames(page)
     note('drawer open, no Ctrl+V', 'paste, 1 file', sent)
     expect(sent, describeFrames(sent)).toEqual([{ via: 'drawer', t: 'upload', files: 1 }])
+  })
+})
+
+test.describe("the toolbar's button for the soft keyboard (#5277)", () => {
+  const button = (page: Page, says: 'Show' | 'Hide') =>
+    page.getByRole('button', { name: `${says} soft keyboard` })
+
+  for (const by of ['finger', 'mouse'] as const) {
+    test(`by ${by}: "Show" opens it, "Hide" closes it, and "Show" opens it again`, async ({ page }) => {
+      await open(page)
+      const press = (says: 'Show' | 'Hide') =>
+        by === 'finger' ? button(page, says).tap() : button(page, says).click()
+      await press('Show')
+      await expect(page.locator(CAPTURE)).toBeFocused()
+      await press('Hide')
+      // A field that was closed by its blur is opened again by the click.
+      await page.waitForTimeout(200)
+      await expect(page.locator(CAPTURE)).toHaveCount(0)
+      await expect(button(page, 'Show')).toBeVisible()
+      await press('Show')
+      await expect(page.locator(CAPTURE)).toBeFocused()
+    })
+  }
+
+  for (const key of ['Enter', 'Space']) {
+    test(`${key} on the button opens it`, async ({ page }) => {
+      await open(page)
+      await button(page, 'Show').focus()
+      await page.keyboard.press(key)
+      await expect(page.locator(CAPTURE)).toBeFocused()
+      await expect(button(page, 'Hide')).toBeVisible()
+    })
+  }
+
+  test('a click with no pointer, as a screen reader makes it, closes it', async ({ page }) => {
+    await open(page)
+    await openSoftKeyboard(page)
+    await button(page, 'Hide').evaluate((el: HTMLElement) => el.click())
+    await expect(page.locator(CAPTURE)).toHaveCount(0)
+    await expect(button(page, 'Show')).toBeVisible()
   })
 })
 

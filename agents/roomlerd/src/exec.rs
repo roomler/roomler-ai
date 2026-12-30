@@ -56,6 +56,8 @@ use tokio::sync::{Mutex, Semaphore, oneshot};
 use tracing::{info, warn};
 
 use roomler_ai_remote_control::models::exec_limits;
+#[cfg(windows)]
+use roomler_node_core::no_wait::{self, Deadline};
 
 /// Bytes for a command's stdin, in order; dropping the sender is end-of-input.
 /// Roomler SSH feeds a client's stdin through this. Fleet RPC passes none, so
@@ -593,11 +595,52 @@ const CMD_UTF8_PREFIX: &str = "chcp 65001>nul&";
 /// so the injection story is unchanged.
 #[cfg(windows)]
 fn utf8_wrapped(shell_program: &str, command: &str) -> String {
-    if shell_program.eq_ignore_ascii_case("cmd.exe") {
+    if is_cmd(shell_program) {
         format!("{CMD_UTF8_PREFIX}{command}")
     } else {
         format!("{PS_UTF8_PREFIX}{command}")
     }
+}
+
+/// Whether `program`, a name or a path, is `cmd.exe`.
+#[cfg(windows)]
+fn is_cmd(program: &str) -> bool {
+    std::path::Path::new(program)
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("cmd.exe"))
+}
+
+/// `command` as the ONE argument `program` reads after its `-Command` or
+/// `/C`: what both spawns put on the child's command line, so that a command
+/// means the same whoever it runs as. The two shells read that line by two
+/// rules. The caller refuses a NUL, which would end the line.
+#[cfg(windows)]
+fn shell_argument(program: &str, command: &str) -> String {
+    // `cmd /C` has no escape for a quote. The line holds `&` and `>` (the
+    // UTF-8 prefix), and then it drops the first quote and the last one and
+    // runs the text between them as it stands.
+    if is_cmd(program) {
+        return format!("\"{command}\"");
+    }
+    // PowerShell takes an argv: a quote is `\"`, and the backslashes before a
+    // quote, the closing one too, are doubled.
+    let mut out = String::with_capacity(command.len() + 8);
+    out.push('"');
+    let mut backslashes = 0;
+    for c in command.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes + 1));
+                backslashes = 0;
+            }
+            _ => backslashes = 0,
+        }
+        out.push(c);
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes));
+    out.push('"');
+    out
 }
 
 fn resolve_shell(requested: &str) -> Result<(&'static str, Vec<&'static str>), String> {
@@ -636,6 +679,35 @@ fn resolve_shell(requested: &str) -> Result<(&'static str, Vec<&'static str>), S
             )),
         }
     }
+}
+
+/// The file of `program`, a shell that [`resolve_shell`] gave: what a start
+/// names, so that it can be kept open across it. `None`: PowerShell 7, and no
+/// folder of this process's `PATH` has it.
+#[cfg(windows)]
+fn shell_file(program: &str) -> Option<String> {
+    let file = match program {
+        "pwsh.exe" => no_wait::on_the_path(program)?,
+        ours => no_wait::windows_tool(ours),
+    };
+    Some(file.display().to_string())
+}
+
+/// `cmd` started. On Windows its program is named by a full path, and its file
+/// is kept open for the start ([`no_wait::keep_program`]): an error that
+/// [`no_wait::is_held`] says that another program has it, and nothing was
+/// started.
+pub(crate) fn start_kept(
+    cmd: &mut tokio::process::Command,
+) -> std::io::Result<tokio::process::Child> {
+    #[cfg(windows)]
+    let _kept = no_wait::keep_program(cmd.as_std().get_program(), Deadline::for_a_start())?;
+    cmd.spawn()
+}
+
+/// The answer to a command whose shell this device does not have.
+fn not_installed(program: &str) -> ExecOutcome {
+    ExecOutcome::failed(format!("shell {program:?} is not installed on this device"))
 }
 
 /// Literal secrets every exec's output is swept for. Process-wide because a
@@ -796,6 +868,17 @@ impl RunAs {
             Self::Daemon => "daemon".into(),
             Self::ConsoleUser => "console_user".into(),
             Self::Named(a) => format!("named:{a}"),
+        }
+    }
+
+    /// Who this is, for a sentence a person reads at their terminal (#3929).
+    /// The account's name is the configuration's text, so it is escaped, as
+    /// #3815 escapes it in the logs.
+    pub fn in_words(&self) -> String {
+        match self {
+            Self::Daemon => "the daemon identity".into(),
+            Self::ConsoleUser => "the signed-in user".into(),
+            Self::Named(a) => format!("the local account {a:?}"),
         }
     }
 
@@ -2163,7 +2246,7 @@ impl ExecEngine {
     /// Run one command to completion (or timeout / cancel). Its stdin is
     /// empty (NUL / `/dev/null`), which is what Fleet RPC has always given.
     pub async fn run(&self, req: ExecRequest, redactor: &Redactor) -> ExecOutcome {
-        self.run_fed(req, redactor, None).await
+        self.run_fed(req, redactor, None, None).await
     }
 
     /// [`run`](Self::run), with the command's stdin fed from `stdin` when it
@@ -2177,11 +2260,17 @@ impl ExecEngine {
     /// redaction and tree-kill. Output is still buffered, so a command that
     /// PROMPTS waits for input the caller cannot see; `ssh -n` is the answer
     /// for commands that must not read stdin.
+    ///
+    /// `abort` ends the run as [`cancel`](Self::cancel) does, wherever it is:
+    /// Roomler SSH passes its channel's, so a client that leaves ends its
+    /// command on this path as on the streamed one (#4612). Fleet RPC has no
+    /// client to leave, and passes none.
     pub async fn run_fed(
         &self,
         req: ExecRequest,
         redactor: &Redactor,
         stdin: Option<StdinFeed>,
+        abort: Option<tokio_util::sync::CancellationToken>,
     ) -> ExecOutcome {
         // FR-55 — hold the machine awake for as long as this command runs.
         // Dropped on EVERY return below (timeout, refusal, spawn failure, a
@@ -2197,6 +2286,10 @@ impl ExecEngine {
             Ok(v) => v,
             Err(e) => return ExecOutcome::failed(e),
         };
+        // As in `run_streamed`: nothing starts for a caller that left.
+        if abort.as_ref().is_some_and(|a| a.is_cancelled()) {
+            return ExecOutcome::failed("the caller went away before the command started");
+        }
 
         // Refuse rather than queue: a caller blocked on a deadline would
         // rather get a fast "busy" than a slow timeout.
@@ -2229,7 +2322,16 @@ impl ExecEngine {
 
         let started = std::time::Instant::now();
         let cancel = async move {
-            let _ = cancel_rx.await;
+            let left = async {
+                match abort {
+                    Some(abort) => abort.cancelled_owned().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                _ = cancel_rx => {}
+                () = left => {}
+            }
         };
         let mut outcome = self
             .spawn_and_wait(
@@ -2402,6 +2504,19 @@ impl ExecEngine {
         let command = utf8_wrapped(program, &req.command);
         #[cfg(not(windows))]
         let command = req.command.clone();
+        // A NUL ends a Windows command line: the rest of the command would be
+        // dropped, and what was left would run.
+        #[cfg(windows)]
+        if command.contains('\0') {
+            return ExecOutcome::failed("the command holds a NUL character");
+        }
+
+        #[cfg(windows)]
+        let Some(file) = shell_file(program) else {
+            return not_installed(program);
+        };
+        #[cfg(not(windows))]
+        let file = program;
 
         // Console-user sessions cannot go through `tokio::process`: on Windows
         // the identity is chosen at `CreateProcessAsUserW` time, so the token
@@ -2419,7 +2534,7 @@ impl ExecEngine {
                 win_console::StartIn::Dir(req.cwd.clone())
             };
             return win_console::run(
-                program,
+                &file,
                 args,
                 &command,
                 start_in,
@@ -2432,11 +2547,15 @@ impl ExecEngine {
             .await;
         }
 
-        let mut cmd = tokio::process::Command::new(program);
-        cmd.args(args)
-            // The caller's command is ONE argv element. Nothing in it can
-            // escape into our own argv.
-            .arg(&command)
+        let mut cmd = tokio::process::Command::new(file);
+        cmd.args(args);
+        // The caller's command is ONE argument. Nothing in it can escape into
+        // our own argv.
+        #[cfg(windows)]
+        cmd.raw_arg(shell_argument(program, &command));
+        #[cfg(not(windows))]
+        cmd.arg(&command);
+        cmd
             // A pipe only when someone feeds it; otherwise NUL, as ever, so a
             // command that reads stdin sees end-of-input at once.
             .stdin(if stdin.is_some() {
@@ -2494,13 +2613,9 @@ impl ExecEngine {
         #[cfg(unix)]
         tunnel_core::child::inherit_only_stdio_async(&mut cmd);
 
-        let mut child = match cmd.spawn() {
+        let mut child = match start_kept(&mut cmd) {
             Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return ExecOutcome::failed(format!(
-                    "shell {program:?} is not installed on this device"
-                ));
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return not_installed(program),
             Err(e) => return ExecOutcome::failed(format!("failed to start {program:?}: {e}")),
         };
         let pid = child.id();
@@ -2547,6 +2662,18 @@ impl ExecEngine {
             }
         };
         tokio::pin!(timeout);
+        // #5457 — while the daemon stops, a session's client that leaves (the carrier goes
+        // with the daemon) does not end its programs: the stop does, politely first.
+        #[cfg(unix)]
+        let cancel = {
+            let in_a_session = job.is_some();
+            async move {
+                cancel.await;
+                if in_a_session {
+                    crate::session_stop::settled().await;
+                }
+            }
+        };
         tokio::pin!(cancel);
 
         // On Unix a session's shell is left uncollected here, its status
@@ -2858,13 +2985,24 @@ where
 /// die, and `TerminateProcess` on the parent alone leaves grandchildren behind.
 #[cfg(windows)]
 async fn kill_tree_pid(pid: u32) {
-    let _ = tokio::process::Command::new("taskkill.exe")
-        .args(["/T", "/F", "/PID", &pid.to_string()])
+    // No console of its own: started from a process without one, it would open a
+    // window (#5098).
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = tokio::process::Command::new(no_wait::windows_tool("taskkill.exe"));
+    cmd.args(["/T", "/F", "/PID", &pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
+        .stderr(Stdio::null());
+    match start_kept(&mut cmd) {
+        Ok(mut child) => {
+            let _ = child.wait().await;
+        }
+        // The caller ends the program it started by itself.
+        Err(e) => {
+            warn!(pid, error = %e, "taskkill did not start; what the command started may run on")
+        }
+    }
 }
 
 async fn kill_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
@@ -3079,7 +3217,7 @@ mod tests {
         tx.send(b"stdin-ok".to_vec()).await.unwrap();
         drop(tx); // end-of-input
         let out = engine()
-            .run_fed(req(cat_stdin()), &Redactor::default(), Some(rx))
+            .run_fed(req(cat_stdin()), &Redactor::default(), Some(rx), None)
             .await;
         assert_eq!(out.error, None, "stderr was: {}", out.stderr);
         assert!(
@@ -3100,7 +3238,7 @@ mod tests {
         crate::busy::EXEC_RUNS_HERE.with(|h| *h.borrow_mut() = Some(runs.clone()));
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         let (engine, redactor) = (engine(), Redactor::default());
-        let run = engine.run_fed(req(cat_stdin()), &redactor, Some(rx));
+        let run = engine.run_fed(req(cat_stdin()), &redactor, Some(rx), None);
         tokio::pin!(run);
         let counted = async {
             while runs.load(Ordering::Relaxed) == 0 {
@@ -3240,7 +3378,7 @@ mod tests {
         let (_tx, rx) = tokio::sync::mpsc::channel(4);
         let started = std::time::Instant::now();
         let out = engine()
-            .run_fed(request, &Redactor::default(), Some(rx))
+            .run_fed(request, &Redactor::default(), Some(rx), None)
             .await;
         assert_eq!(out.error, None, "stderr was: {}", out.stderr);
         assert!(out.stdout.contains("hello"), "stdout was: {:?}", out.stdout);
@@ -4135,10 +4273,8 @@ mod win_console {
 
     /// Build the command line `CreateProcessAsUserW` receives.
     ///
-    /// Quoting matters more here than in the ordinary path: there is no argv
-    /// array, only one string the child re-parses. The command itself is
-    /// wrapped in double quotes with any embedded `"` doubled, which is what
-    /// both `cmd` and PowerShell expect for a single argument.
+    /// There is no argv array here, only one string the child re-parses. The
+    /// command is one argument of it ([`super::shell_argument`]).
     pub(super) fn build_cmdline(program: &str, args: &[&str], command: &str) -> String {
         let mut s = String::with_capacity(program.len() + command.len() + 32);
         s.push('"');
@@ -4149,9 +4285,7 @@ mod win_console {
             s.push_str(a);
         }
         s.push(' ');
-        s.push('"');
-        s.push_str(&command.replace('"', "\"\""));
-        s.push('"');
+        s.push_str(&super::shell_argument(program, command));
         s
     }
 
@@ -4375,7 +4509,9 @@ mod win_console {
 
         let (process, pid, out_t, err_t, stdin_pipe, job) = match spawned {
             Ok(Ok(v)) => v,
-            Ok(Err(e)) => return ExecOutcome::failed(format!("spawn as console user failed: {e}")),
+            Ok(Err(e)) => {
+                return ExecOutcome::failed(format!("spawn as console user failed: {e:#}"));
+            }
             Err(e) => return ExecOutcome::failed(format!("spawn task panicked: {e}")),
         };
 
@@ -4496,16 +4632,136 @@ mod win_console {
         /// There is no argv array here — only a string the child re-parses — so
         /// an embedded quote that escaped the wrapper would let the caller's
         /// text become additional ARGUMENTS to the shell rather than its
-        /// command. Doubling is what both cmd and PowerShell expect.
+        /// command. PowerShell has an escape for one; `cmd /C` takes the text
+        /// between the first quote and the last. What the shells make of these
+        /// lines is the two cells below.
         #[test]
         fn embedded_quotes_cannot_break_out_of_the_argument() {
-            let line = build_cmdline("cmd", &["/c"], r#"echo "a" & whoami"#);
-            assert_eq!(line, r#""cmd" /c "echo ""a"" & whoami""#);
-            // The payload stays inside exactly one quoted run: count the quote
-            // characters after the program+flags and confirm they pair up.
-            let payload = &line[line.find("/c ").unwrap() + 3..];
-            assert!(payload.starts_with('"') && payload.ends_with('"'));
-            assert_eq!(payload.matches('"').count() % 2, 0);
+            assert_eq!(
+                build_cmdline("cmd.exe", &["/C"], r#"echo "a" & whoami"#),
+                r#""cmd.exe" /C "echo "a" & whoami""#
+            );
+            assert_eq!(
+                build_cmdline("powershell.exe", &["-Command"], r#"echo "C:\a\" \"#),
+                r#""powershell.exe" -Command "echo \"C:\a\\\" \\""#
+            );
+        }
+
+        /// A NUL would cut the line short, and the shell would run what was
+        /// left of the command.
+        #[tokio::test]
+        async fn a_command_with_a_nul_is_refused_on_both_roads() {
+            for run_as in [crate::exec::RunAs::Daemon, crate::exec::RunAs::ConsoleUser] {
+                let mut req = request("powershell", "Write-Output a\0b");
+                req.run_as = run_as;
+                let out = crate::exec::ExecEngine::new()
+                    .run(req, &crate::exec::Redactor::default())
+                    .await;
+                assert_eq!(
+                    out.error.as_deref(),
+                    Some("the command holds a NUL character")
+                );
+                assert_eq!(out.stdout, "");
+            }
+        }
+
+        fn request(shell: &str, command: &str) -> crate::exec::ExecRequest {
+            crate::exec::ExecRequest {
+                request_id: "quoting".into(),
+                shell: shell.into(),
+                command: command.into(),
+                timeout_ms: 60_000,
+                max_output_bytes: 0,
+                cwd: None,
+                caller: "test".into(),
+                run_as: crate::exec::RunAs::Daemon,
+                start_in_home: false,
+                session_owned: false,
+            }
+        }
+
+        /// What `shell` says to `command` on each road: from the very line
+        /// `CreateProcessAsUserW` would get (a real child; only the account is
+        /// this test's own), and from the engine's spawn as the daemon.
+        async fn on_both_roads(shell: &str, command: &str) -> [(&'static str, String, String); 2] {
+            use std::os::windows::process::CommandExt;
+            let (program, args) = crate::exec::resolve_shell(shell).unwrap();
+            let file = crate::exec::shell_file(program).unwrap();
+            let line = build_cmdline(&file, &args, &crate::exec::utf8_wrapped(program, command));
+            let rest = line.strip_prefix(&format!("\"{file}\" ")).unwrap();
+            let person = std::process::Command::new(&file)
+                .raw_arg(rest)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let daemon = crate::exec::ExecEngine::new()
+                .run(request(shell, command), &crate::exec::Redactor::default())
+                .await;
+            assert_eq!(daemon.error, None);
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+            [
+                ("console_user", text(&person.stdout), text(&person.stderr)),
+                (
+                    "daemon",
+                    daemon.stdout.replace("\r\n", "\n"),
+                    daemon.stderr.replace("\r\n", "\n"),
+                ),
+            ]
+        }
+
+        /// A command means the same whoever it runs as: each shell gets it as
+        /// it was sent, its quotes, spaces and backslashes included.
+        #[tokio::test]
+        async fn each_shell_gets_the_command_as_it_was_sent() {
+            let mut wrong = Vec::new();
+            for (shell, command, said) in [
+                ("powershell", r#""a b"; 'c d'"#, "a b\nc d\n"),
+                ("powershell", r#"("x" * 5)"#, "xxxxx\n"),
+                (
+                    "powershell",
+                    r#"Write-Output "two  spaces""#,
+                    "two  spaces\n",
+                ),
+                ("powershell", r#"Write-Output "C:\a b\""#, "C:\\a b\\\n"),
+                ("powershell", r"'x' + 'y\'; # \", "xy\\\n"),
+                ("powershell", "", ""),
+                ("cmd", r#"echo "a b""#, "\"a b\"\n"),
+                ("cmd", r#"echo "two  spaces""#, "\"two  spaces\"\n"),
+                ("cmd", r#"echo "a|b" ^& c"#, "\"a|b\" & c\n"),
+                ("cmd", r#"echo "C:\a b\""#, "\"C:\\a b\\\"\n"),
+                ("cmd", r"echo a\", "a\\\n"),
+                ("cmd", "", ""),
+            ] {
+                for (road, stdout, stderr) in on_both_roads(shell, command).await {
+                    if stdout != said {
+                        let why = stderr.lines().next().unwrap_or_default();
+                        wrong.push(format!(
+                            "{shell} as {road}: {command:?} said {stdout:?}, not {said:?} {why}"
+                        ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
+
+        /// Text that looks like a shell's own argument stays the command: at
+        /// its start, and behind a quote that would close the argument.
+        #[tokio::test]
+        async fn nothing_sent_becomes_an_argument_of_the_shell() {
+            // `Write-Output 'ran'`, as `-EncodedCommand` takes it.
+            const RAN: &str = "VwByAGkAdABlAC0ATwB1AHQAcAB1AHQAIAAnAHIAYQBuACcA";
+            for command in [
+                format!("-EncodedCommand {RAN}"),
+                format!(r#"" -EncodedCommand {RAN}; # ""#),
+                format!(r#"\" -EncodedCommand {RAN}; # \""#),
+            ] {
+                for (road, stdout, _) in on_both_roads("powershell", &command).await {
+                    assert_ne!(stdout.trim(), "ran", "{road}: {command:?}");
+                }
+            }
+            for (road, stdout, _) in on_both_roads("cmd", r#"echo "a" /K echo b"#).await {
+                assert_eq!(stdout, "\"a\" /K echo b\n", "{road}");
+            }
         }
 
         /// FR-97 P4b — `sftp-server` runs itself: its quoted path, no shell, no
@@ -4549,6 +4805,7 @@ mod session_job {
     use std::future::Future;
     use std::path::Path;
 
+    use roomler_node_core::no_wait::{self, Deadline};
     use tracing::warn;
     use windows_sys::Win32::Foundation::HANDLE;
 
@@ -4583,7 +4840,8 @@ mod session_job {
 
     /// [`supervisor::spawn_in_session_captured`], in a job when `session_owned`,
     /// with [`start`]'s fallback: a process that could not join its job never
-    /// ran, so starting it again has no double effect.
+    /// ran, so starting it again has no double effect. A program that another
+    /// program has open is the answer of both ([`no_wait::keep_program_of`]).
     ///
     /// # Safety
     /// `token` must be a live primary token, kept alive across the call.
@@ -4594,6 +4852,7 @@ mod session_job {
         cwd: Option<&Path>,
         with_stdin: bool,
     ) -> anyhow::Result<(CapturedChild, Option<JobObject>)> {
+        let until = Deadline::for_a_start();
         if session_owned {
             let started = JobObject::kill_on_close().and_then(|job| {
                 // SAFETY: the caller's promise about `token`.
@@ -4605,18 +4864,21 @@ mod session_job {
                         &[],
                         with_stdin,
                         &job,
+                        until,
                     )
                 }?;
                 Ok((child, job))
             });
             match started {
                 Ok((child, job)) => return Ok((child, Some(job))),
+                Err(e) if no_wait::comes_from_held(&e) => return Err(e),
                 Err(e) => warn!(%e, "{NO_JOB}"),
             }
         }
         // SAFETY: the caller's promise about `token`.
-        let child =
-            unsafe { supervisor::spawn_in_session_captured(token, cmdline, cwd, with_stdin) }?;
+        let child = unsafe {
+            supervisor::spawn_in_session_captured(token, cmdline, cwd, with_stdin, until)
+        }?;
         Ok((child, None))
     }
 
@@ -4696,7 +4958,9 @@ mod session_job {
 /// unreaped zombie keeps its pid reserved, and the group's id with it, so a
 /// `killpg` cannot land on a group the kernel has since handed to someone else
 /// (the rule `virtual_desktop.rs`'s teardown keeps). [`exited`] waits without
-/// collecting, and `spawn_and_wait` collects the shell after [`finish`].
+/// collecting, and `spawn_and_wait` collects the shell after [`finish`]. A stop of the
+/// daemon signals it too, for as long as the group is in its register
+/// (`crate::session_stop`, #5457).
 #[cfg(unix)]
 mod session_job {
     use std::future::Future;
@@ -4704,8 +4968,7 @@ mod session_job {
 
     use tracing::warn;
 
-    /// Worded as Windows' `NO_JOB`, so a fleet log search finds both.
-    const NO_GROUP: &str = "ssh: the session's command does not lead its own process group — descendants may outlive it";
+    use crate::session_stop::{self, Open};
 
     /// How long the output may take to reach its end once the group is ended.
     /// What was in the group is gone within milliseconds of a SIGKILL. A
@@ -4716,23 +4979,20 @@ mod session_job {
     /// The session's process group, by the id of the shell that leads it.
     pub(super) struct Group {
         pgid: i32,
+        /// #5457 — the group among those a stop of the daemon ends.
+        open: Open,
     }
 
-    /// The group the command leads. `process_group(0)` made it at the spawn; a
-    /// command in any other group runs without the guarantee, as a Windows
-    /// command whose job could not be made does, and says so.
+    /// The group the command leads. `process_group(0)` made it at the spawn, or
+    /// the spawn failed. Its shell may have ended by now. Never `None`: that is
+    /// Windows' shape, where a job may not be made.
     pub(super) fn start(child: &tokio::process::Child) -> Result<Option<Group>, String> {
         let Some(pid) = child.id() else {
             return Err("the process is gone before it ran".to_string());
         };
-        let pid = pid as i32;
-        // SAFETY: `getpgid(2)` only reads, on our own child, not yet collected.
-        let pgid = unsafe { libc::getpgid(pid) };
-        if pid <= 1 || pgid != pid {
-            warn!(pid, pgid, "{NO_GROUP}");
-            return Ok(None);
-        }
-        Ok(Some(Group { pgid }))
+        let pgid = pid as i32;
+        let open = session_stop::open_group(pgid);
+        Ok(Some(Group { pgid, open }))
     }
 
     /// End every process in the group. Called only while its leader is not
@@ -4751,6 +5011,8 @@ mod session_job {
                 warn!(%e, "ssh: could not end the session's process group");
             }
         }
+        // Its leader may be collected from here on.
+        group.open.close();
     }
 
     /// The command's exit. With a group the shell is left uncollected
@@ -4763,39 +5025,8 @@ mod session_job {
         let Some(group) = group else {
             return child.wait().await.map(Some);
         };
-        let pid = group.pgid;
-        tokio::task::spawn_blocking(move || wait_exit(pid))
-            .await
-            .map_err(std::io::Error::other)??;
+        session_stop::exited(group.pgid).await?;
         Ok(None)
-    }
-
-    /// Block until our child `pid` has exited, and leave it waitable. The
-    /// thread is the command's for its whole run, as `win_console`'s waiter
-    /// is, and the per-device permit bounds how many there are.
-    fn wait_exit(pid: i32) -> std::io::Result<()> {
-        loop {
-            // SAFETY: `siginfo_t` is plain data that `waitid` fills in;
-            // all-zero is a valid value for it.
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            // SAFETY: `waitid(2)` on our own child, with a live out-pointer.
-            // `WNOWAIT` leaves it waitable, so `Child::wait` collects it later.
-            let rc = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOWAIT,
-                )
-            };
-            if rc == 0 {
-                return Ok(());
-            }
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() != Some(libc::EINTR) {
-                return Err(e);
-            }
-        }
     }
 
     /// Stops the run's two readers when the run stops waiting on them
@@ -4815,7 +5046,8 @@ mod session_job {
     /// Windows' `finish` does with the job.
     ///
     /// A command that ended by itself, its output at its end, keeps what it
-    /// left running: nothing signals its group after this. A client gone ends
+    /// left running: nothing signals its group after this, and a stop of the
+    /// daemon that has begun ends it first (`Open::leave`). A client gone ends
     /// the group. After that the run waits for its output at most
     /// [`DRAIN_WITHIN`]: what left the group may hold the pipes past it, and
     /// is not the session's to end. With no group the wait is as it always
@@ -4838,7 +5070,10 @@ mod session_job {
         }
         tokio::pin!(readers);
         tokio::select! {
-            out = &mut readers => (out, None),
+            out = &mut readers => {
+                group.open.leave().await;
+                (out, None)
+            }
             _ = cancel => {
                 end(Some(&group));
                 (drained(readers).await, Some("cancelled by the caller".to_string()))
@@ -4859,6 +5094,45 @@ mod session_job {
                 T::default()
             }
         }
+    }
+}
+
+/// #5457 — a session's group is its command's from the spawn on, whatever its shell has
+/// done since. On macOS too, where CI's lane takes these by their name (`session_stop`).
+#[cfg(all(test, unix))]
+mod session_stop_group_tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    use super::session_job;
+
+    /// `ssh node 'sleep 600 & exit'`, with a shell that has ended before the engine
+    /// writes its group down. A client that goes ends what it left, and a stop of the
+    /// daemon does: both go by this group. macOS' `getpgid` does not know such a shell.
+    #[tokio::test]
+    async fn the_group_of_a_shell_that_left_at_once_is_ended() {
+        let mut shell = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 60 & echo started"])
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(shell.stdout.take().unwrap());
+        let mut said = String::new();
+        out.read_line(&mut said).await.unwrap();
+        assert_eq!(said, "started\n");
+        let leader = shell.id().unwrap() as i32;
+        crate::session_stop::exited(leader).await.unwrap();
+
+        let job = session_job::start(&shell).unwrap();
+        session_job::end(job.as_ref());
+        // The program has the pipe alone by now, so this ends when it does.
+        tokio::time::timeout(Duration::from_secs(10), out.read_to_string(&mut said))
+            .await
+            .expect("what the shell left runs on")
+            .unwrap();
+        shell.wait().await.unwrap();
     }
 }
 
@@ -5173,7 +5447,7 @@ mod session_group_tests {
         let mut run = {
             let req = session(leaves(&dir, "sleep 1000"), "t3361-buffered");
             let eng = eng.clone();
-            tokio::spawn(async move { eng.run_fed(req, &Redactor::default(), None).await })
+            tokio::spawn(async move { eng.run_fed(req, &Redactor::default(), None, None).await })
         };
         let pids = said(&dir.join("pids"), 2, &run).await;
         let (shell, left) = (pids[0], Proc::of(pids[1]));
@@ -5312,7 +5586,7 @@ mod session_group_tests {
             let mut req = session(leaves(&dir, "sleep 1000"), "t3361-fleet");
             req.session_owned = false;
             let eng = eng.clone();
-            tokio::spawn(async move { eng.run_fed(req, &Redactor::default(), None).await })
+            tokio::spawn(async move { eng.run_fed(req, &Redactor::default(), None, None).await })
         };
         let pids = said(&dir.join("pids"), 2, &run).await;
         let (shell, left) = (pids[0], Proc::of(pids[1]));
@@ -7688,5 +7962,52 @@ mod mac_console_lookup_tests {
             me,
             "console_user ran as the person at the screen"
         );
+    }
+}
+
+/// How the programs that are not ours are started.
+#[cfg(all(test, windows))]
+mod start_tests {
+    use super::*;
+    use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+
+    /// Nothing is started of a program that another one has open, and nothing
+    /// waits for that one.
+    #[tokio::test]
+    async fn a_program_in_use_is_not_waited_for() {
+        for kind in Kind::STOP_A_READ {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let program = dir.path().join("shell.exe");
+            std::fs::copy(no_wait::windows_tool("where.exe"), &program).expect("copy a program");
+            let _holder = Holder::of(&program, kind);
+            let runtime = tokio::runtime::Handle::current();
+            let started = within(std::time::Duration::from_secs(5), move || {
+                let _in_it = runtime.enter();
+                let mut cmd = tokio::process::Command::new(program);
+                cmd.arg("/?").stdout(Stdio::null()).stderr(Stdio::null());
+                start_kept(&mut cmd).map(drop)
+            });
+            let e = started
+                .unwrap_or_else(|| panic!("{kind:?}: waited for the other program"))
+                .expect_err("it is in use");
+            assert!(no_wait::is_held(&e), "{kind:?}: {e}");
+        }
+    }
+
+    /// Each shell is named by the full path of its file, on the line that the
+    /// console user's is started with too.
+    #[test]
+    fn a_shell_is_named_by_its_full_path() {
+        for shell in ["", "powershell", "cmd"] {
+            let (program, args) = resolve_shell(shell).expect("a shell of Windows");
+            let file = shell_file(program).expect("Windows has it");
+            let path = std::path::Path::new(&file);
+            assert!(path.is_absolute() && path.is_file(), "{file}");
+            assert_eq!(is_cmd(&file), shell == "cmd", "{file}");
+            assert_eq!(is_cmd(program), shell == "cmd", "{program}");
+            let line = win_console::build_cmdline(&file, &args, "x");
+            assert!(line.starts_with(&format!("\"{file}\" ")), "{line}");
+        }
+        assert!(!is_cmd(r"C:\cmd.exe\pwsh.exe"));
     }
 }

@@ -16,7 +16,9 @@
 //! | `kf_ask_to_queued_ms`, `kf_asks`, `kf_asks_gapped` | N12 | how long a viewer's keyframe ask waits, and how many the 500 ms gap drops |
 //! | `idr_causes` | cause-tagged IDR | why a session pays for each keyframe |
 //! | `dc_lock_ms` | §2.5 | the data-channel mutex wait that `send_wait` does not contain |
+//! | `sink_wait_ms` | R7 | the same wait on `dc_sink`, as the encode stage's park before capture (`media_sink`), per encoded frame |
 //! | `maxrate_bps`, `window_ms` | R12's red, L03 | the ceiling in force, and the window's real length |
+//! | `frames_unencoded` | FR-167 #5036 | every frame captured and not encoded, by the stage that dropped it ([`Unencoded`]) |
 //!
 //! Histograms, not means, because a p99 over a second at 120 fps is about one
 //! sample, and the session summary has to fold them. Each is twelve log-2
@@ -178,6 +180,74 @@ impl IdrCause {
     pub const COUNT: usize = 6;
 }
 
+/// FR-167 #5036 — why a frame the FFmpeg pump captured was not encoded. The
+/// index is the slot in `frames_unencoded`, and the order is wire: a new slot
+/// is appended, never inserted, as `idr_causes`' are.
+///
+/// The first five count a frame the pump's pass held, a capture or a
+/// keepalive, and left with, so each window closes on the heartbeat's own
+/// counters: Δ`frames_captured` + `frames_keepalive` = Δ`frames_encoded` + the
+/// five. [`Unencoded::Replaced`] and [`Unencoded::Reopened`] count frames the
+/// pump never held: the stage's captures are Δ`frames_captured` + the two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unencoded {
+    /// rc.188's viewer-rate skip under the governor's `skip_divisor`: this
+    /// window's part of the session's `frames_skipped_decode`.
+    Viewer = 0,
+    /// FR-59 P4's drain: the pass took the frame and slept instead.
+    Drain = 1,
+    /// `frame_step` gave the frame no target (FR-70 M3a.4).
+    Stale = 2,
+    /// No encoder was open for the frame.
+    NoEncoder = 3,
+    /// The encoder refused the frame (rc.443's ladder).
+    EncodeError = 4,
+    /// The capture stage's slot replaced a frame the pump had not taken (R4b,
+    /// `capture_stage`), counted when the pump takes the frame that replaced it.
+    Replaced = 5,
+    /// A reopen of the capture stage drained its slot: the frame waiting there
+    /// and every one it replaced (`Stage::take_drained`), read at the heartbeat.
+    Reopened = 6,
+}
+
+impl Unencoded {
+    pub const COUNT: usize = 7;
+}
+
+/// FR-167 #5036 — `n` frames the pump did not encode, for `why`, in the
+/// window when the session has one (`None` with `stats` on its old path). One
+/// call just before each of the pump's ways out, so a cell reads that every
+/// one counts.
+pub fn unencoded(window: &mut Option<MediaWindow>, why: Unencoded, n: u32) {
+    if let Some(w) = window.as_mut() {
+        w.on_unencoded(why, n);
+    }
+}
+
+/// FR-167 #5036 — the pump dropped the frame it held for the plan, the link or
+/// the viewer: FR-119's trial pauses first, since such a frame is no evidence
+/// of this host's rate (`RateState::pause`), then the window counts it.
+pub fn dropped(
+    rate: &mut Option<crate::encode::frame_rate::RateState>,
+    window: &mut Option<MediaWindow>,
+    why: Unencoded,
+) {
+    if let Some(state) = rate.as_mut() {
+        state.pause();
+    }
+    unencoded(window, why, 1);
+}
+
+/// FR-167 #5036 — the mean of `us` microseconds over `n`, in milliseconds, and
+/// 0.0 over none, as the heartbeat's other means read on a window without one.
+pub fn avg_ms(us: u64, n: u64) -> f64 {
+    if n == 0 {
+        0.0
+    } else {
+        us as f64 / n as f64 / 1000.0
+    }
+}
+
 /// One heartbeat's worth of the window, taken whole.
 #[derive(Clone, Debug, Default)]
 pub struct WindowReport {
@@ -190,11 +260,16 @@ pub struct WindowReport {
     pub handoff_gap: LogHist,
     pub kf_ask_to_queued: LogHist,
     pub dc_lock: LogHist,
+    /// FR-135 R7 — the sink's park of each encoded frame's pass (`dc_sink`).
+    pub sink_wait: LogHist,
     pub idr_causes: [u32; IdrCause::COUNT],
     /// FR-135 R4b (§6.9) — the capture rungs a capture stage took: a reopen
     /// onto another backend, or onto none. Counted, not printed: the heartbeat
     /// gained one field in R4b, `capture_stage`.
     pub capture_rungs: u32,
+    /// FR-167 #5036 — the frames the pump captured and did not encode, by
+    /// [`Unencoded`] slot, in this window.
+    pub frames_unencoded: [u32; Unencoded::COUNT],
 }
 
 /// The pump's window. One per pump instance; nothing else touches it.
@@ -209,8 +284,10 @@ pub struct MediaWindow {
     last_handoff: Option<Instant>,
     kf_ask_to_queued: LogHist,
     dc_lock: LogHist,
+    sink_wait: LogHist,
     idr_causes: [u32; IdrCause::COUNT],
     capture_rungs: u32,
+    frames_unencoded: [u32; Unencoded::COUNT],
     /// The session fold's own clock and count, apart from the heartbeat's.
     fold: Fold,
 }
@@ -245,8 +322,10 @@ impl MediaWindow {
             last_handoff: None,
             kf_ask_to_queued: LogHist::default(),
             dc_lock: LogHist::default(),
+            sink_wait: LogHist::default(),
             idr_causes: [0; IdrCause::COUNT],
             capture_rungs: 0,
+            frames_unencoded: [0; Unencoded::COUNT],
             fold: Fold {
                 since: now,
                 real_frames: 0,
@@ -296,6 +375,12 @@ impl MediaWindow {
         self.dc_lock.add(waited);
     }
 
+    /// FR-135 R7 — an encoded frame's pass parked `waited` for the sink
+    /// (`dc_sink`), the old path's [`Self::on_dc_lock`] moved before capture.
+    pub fn on_sink_wait(&mut self, waited: Duration) {
+        self.sink_wait.add(waited);
+    }
+
     /// A keyframe was forced, for `cause`.
     pub fn on_force(&mut self, cause: IdrCause) {
         let slot = &mut self.idr_causes[cause as usize];
@@ -306,6 +391,13 @@ impl MediaWindow {
     #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
     pub fn on_capture_rungs(&mut self, n: u32) {
         self.capture_rungs = self.capture_rungs.saturating_add(n);
+    }
+
+    /// FR-167 #5036 — `n` frames the pump held, or the capture stage replaced
+    /// or drained, and did not encode, for `why` ([`unencoded`]).
+    pub fn on_unencoded(&mut self, why: Unencoded, n: u32) {
+        let slot = &mut self.frames_unencoded[why as usize];
+        *slot = slot.saturating_add(n);
     }
 
     /// A key-flagged packet entered the channel's queue, `waited` after the
@@ -326,8 +418,10 @@ impl MediaWindow {
             handoff_gap: self.handoff_gap,
             kf_ask_to_queued: self.kf_ask_to_queued,
             dc_lock: self.dc_lock,
+            sink_wait: self.sink_wait,
             idr_causes: self.idr_causes,
             capture_rungs: self.capture_rungs,
+            frames_unencoded: self.frames_unencoded,
         };
         self.started = now;
         self.frames_keepalive = 0;
@@ -337,8 +431,10 @@ impl MediaWindow {
         self.handoff_gap = LogHist::default();
         self.kf_ask_to_queued = LogHist::default();
         self.dc_lock = LogHist::default();
+        self.sink_wait = LogHist::default();
         self.idr_causes = [0; IdrCause::COUNT];
         self.capture_rungs = 0;
+        self.frames_unencoded = [0; Unencoded::COUNT];
         report
     }
 
@@ -500,6 +596,86 @@ mod tests {
         w.on_capture_rungs(2);
         assert_eq!(w.take(t0 + Duration::from_secs(2)).capture_rungs, 3);
         assert_eq!(w.take(t0 + Duration::from_secs(4)).capture_rungs, 0);
+    }
+
+    /// FR-167 #5036 — each frame the pump did not encode is one count in its
+    /// slot of the window it happened in, `n` at once for the stage's take, and
+    /// the next window starts at none. With no window (`stats` old) a count is
+    /// nothing. The slots' order is wire: a reader indexes the list by it.
+    #[test]
+    fn frames_unencoded_count_by_slot_in_their_window() {
+        assert_eq!(
+            [
+                Unencoded::Viewer as usize,
+                Unencoded::Drain as usize,
+                Unencoded::Stale as usize,
+                Unencoded::NoEncoder as usize,
+                Unencoded::EncodeError as usize,
+                Unencoded::Replaced as usize,
+                Unencoded::Reopened as usize,
+            ],
+            [0, 1, 2, 3, 4, 5, 6]
+        );
+        assert_eq!(Unencoded::COUNT, 7);
+        let t0 = Instant::now();
+        let mut window = Some(MediaWindow::new(t0));
+        for _ in 0..3 {
+            unencoded(&mut window, Unencoded::Viewer, 1);
+        }
+        unencoded(&mut window, Unencoded::Drain, 1);
+        unencoded(&mut window, Unencoded::Stale, 1);
+        unencoded(&mut window, Unencoded::EncodeError, 1);
+        unencoded(&mut window, Unencoded::Replaced, 4);
+        unencoded(&mut window, Unencoded::Replaced, 0);
+        unencoded(&mut window, Unencoded::Reopened, 2);
+        let w = window.as_mut().unwrap();
+        let r = w.take(t0 + Duration::from_secs(2));
+        assert_eq!(r.frames_unencoded, [3, 1, 1, 0, 1, 4, 2]);
+        let r = w.take(t0 + Duration::from_secs(4));
+        assert_eq!(r.frames_unencoded, [0; Unencoded::COUNT]);
+        w.on_unencoded(Unencoded::NoEncoder, u32::MAX);
+        w.on_unencoded(Unencoded::NoEncoder, 1);
+        assert_eq!(
+            w.take(t0 + Duration::from_secs(6)).frames_unencoded[Unencoded::NoEncoder as usize],
+            u32::MAX,
+            "saturates"
+        );
+        let mut none: Option<MediaWindow> = None;
+        unencoded(&mut none, Unencoded::Viewer, 1);
+        assert!(none.is_none());
+    }
+
+    /// FR-167 #5036 (#5039's review, m4) — the pump's three drops that pause
+    /// FR-119's trial count one frame each in their slot, with a trial's state
+    /// or without one, and with no window count nothing.
+    #[test]
+    fn a_dropped_frame_pauses_the_trial_and_counts_once() {
+        let t0 = Instant::now();
+        let mut window = Some(MediaWindow::new(t0));
+        let mut rate = Some(crate::encode::frame_rate::RateState::new(120, Vec::new()));
+        dropped(&mut rate, &mut window, Unencoded::Stale);
+        dropped(&mut rate, &mut window, Unencoded::Drain);
+        dropped(&mut None, &mut window, Unencoded::Viewer);
+        dropped(&mut None, &mut window, Unencoded::Viewer);
+        let r = window.as_mut().unwrap().take(t0 + Duration::from_secs(2));
+        assert_eq!(r.frames_unencoded, [2, 1, 1, 0, 0, 0, 0]);
+        let mut none: Option<MediaWindow> = None;
+        dropped(&mut rate, &mut none, Unencoded::Stale);
+        assert!(none.is_none());
+    }
+
+    /// FR-167 #5036 — the heartbeat's per-frame means: over the frames, and
+    /// 0.0 over none, never the window's whole time.
+    #[test]
+    fn a_mean_in_milliseconds_reads_zero_over_no_frames() {
+        assert_eq!(avg_ms(0, 0), 0.0);
+        assert_eq!(avg_ms(123_456, 0), 0.0);
+        assert_eq!(avg_ms(10_000, 4), 2.5);
+        // 1.2 s of asks in a window that captured 226 frames and encoded 194:
+        // 5.31 ms a frame captured, where `avg_capture_ms` divides the same
+        // time by the frames encoded.
+        assert!((avg_ms(1_200_000, 226) - 5.3097).abs() < 1e-3);
+        assert!((avg_ms(1_200_000, 194) - 6.1856).abs() < 1e-3);
     }
 
     #[test]

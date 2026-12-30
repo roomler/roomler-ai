@@ -38,7 +38,7 @@
 //!   writes a temporary file and renames it into place. That run then counts
 //!   as a crash, as each of these ends did before #4292.
 //! - **Bring a config back.** It reads the file with
-//!   `config::read_if_present`, never with `config::load`, which restores a
+//!   `config::read_if_free`, never with `config::load`, which restores a
 //!   missing or unreadable file from its last good copy and writes that copy
 //!   back. A removal that arrives after an uninstall took the file away must
 //!   not put the enrollment back. With nothing to read, nothing is written; the
@@ -110,6 +110,9 @@ struct Book {
     lock: OnceLock<WriteLock>,
     /// FR-155 P3b — the run's one-row gate, taken before `lock`.
     gate: OnceLock<Gate>,
+    /// FR-167 D23 — the run's crash guard of `rc_media_canary`: a deliberate
+    /// end is a clean stop for it too.
+    canary: OnceLock<crate::canary_guard::CanaryGuard>,
 }
 
 static BOOK: OnceLock<Book> = OnceLock::new();
@@ -123,7 +126,17 @@ pub fn open(config_path: &Path) {
         path: config_path.to_path_buf(),
         lock: OnceLock::new(),
         gate: OnceLock::new(),
+        canary: OnceLock::new(),
     });
+}
+
+/// FR-167 D23 — the run's crash guard, whose sessions' records a deliberate
+/// end clears as a clean stop does: an end of the daemon's own choosing is
+/// no crash under a canary entry.
+pub fn share_canary_guard(guard: &crate::canary_guard::CanaryGuard) {
+    if let Some(book) = BOOK.get() {
+        let _ = book.canary.set(guard.clone());
+    }
 }
 
 /// The daemon-wide write lock, so that a mark never lands between another
@@ -165,14 +178,49 @@ pub fn mark_deliberate_end(why: &str) -> Marked {
         MARK_BUDGET,
     );
     say(&marked, why);
+    // FR-167 D23 (review F5) — last, just before the exit: the sessions'
+    // media code runs on through the mark, and a crash in it until here is a
+    // crash under their entries. Its own small file, so it waits on none of
+    // the marks' locks: the end is deliberate whatever the mark came to.
+    if let Some(guard) = book.canary.get() {
+        guard.clean_stop();
+    }
     marked
+}
+
+/// FR-167 D23 (review F5) — `main`, after the daemon's runtime has shut down:
+/// a stop the graceful door asked for clears the crash guard's session
+/// records when the runtime ended within its budget (`runtime_ended`), and
+/// keeps them when a blocking task was left behind
+/// ([`crate::canary_guard::CanaryGuard::finish_clean_stop`]).
+pub fn finish_clean_stop(runtime_ended: bool) {
+    let Some(guard) = BOOK.get().and_then(|b| b.canary.get()) else {
+        return;
+    };
+    match guard.finish_clean_stop(runtime_ended) {
+        Some(true) => {
+            tracing::info!("FR-167 D23: a clean stop cleared the rc_media_canary guard's sessions")
+        }
+        Some(false) => tracing::warn!(
+            "FR-167 D23: a blocking task outlived the runtime's budget; the rc_media_canary \
+             guard keeps its sessions' records, and the next start holds their entries"
+        ),
+        None => {}
+    }
 }
 
 /// End the process with `code`, for a reason of its own: mark the run clean
 /// ([`mark_deliberate_end`]), write the log's last lines, then exit. Nothing
 /// that a failed mark can do keeps the process from exiting.
+///
+/// #5457 — a deliberate end is a stop to what the open SSH sessions run: it ends beside
+/// the mark (`session_stop`).
 pub fn exit_deliberately(code: i32, why: &str) -> ! {
+    #[cfg(unix)]
+    crate::session_stop::begin();
     mark_deliberate_end(why);
+    #[cfg(unix)]
+    crate::session_stop::finish();
     // `exit` drops nothing, and the file layer writes from its own thread.
     crate::logging::finish();
     std::process::exit(code)
@@ -201,9 +249,13 @@ pub fn exit_duel_lost() -> ! {
 /// macOS asked the app to quit, and the delegate lets AppKit exit 0: a
 /// log-out's quit from `loginwindow`, or a quit with no supervisor to start
 /// the daemon again (`macos_quit`'s table). AppKit exits as soon as the
-/// delegate answers, so this only marks.
+/// delegate answers, so this only marks, and ends what the open SSH sessions run (#5457).
 pub fn mark_quit_by_macos() {
+    #[cfg(unix)]
+    crate::session_stop::begin();
     mark_deliberate_end("macOS asked roomlerd to quit, and AppKit exits 0");
+    #[cfg(unix)]
+    crate::session_stop::finish();
 }
 
 /// Mark the run clean in the config at `path`, holding `lock` when one is
@@ -242,8 +294,10 @@ pub(crate) fn mark_within(
 
 /// Mark the run clean in the file as it is now.
 fn mark(path: PathBuf) -> Marked {
-    let Some(mut cfg) = config::read_if_present(&path) else {
-        return Marked::NoConfig;
+    let mut cfg = match config::read_if_free(&path) {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => return Marked::NoConfig,
+        Err(e) => return Marked::SaveFailed(format!("{e:#}")),
     };
     if !cfg.last_run_unhealthy {
         return Marked::AlreadyClean;
@@ -562,6 +616,25 @@ mod tests {
             Marked::NoConfig
         );
         assert!(!path.exists(), "the mark must not reinstate the config");
+    }
+
+    /// The config is in use at the end: that is said as a mark that was not saved, never
+    /// as a device with no config, and nothing is written.
+    #[cfg(windows)]
+    #[test]
+    fn a_config_in_use_is_no_missing_config() {
+        use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+        let dir = tempfile::tempdir().unwrap();
+        let path = enrolled(dir.path());
+        start_a_run(&path, NOW);
+        let before = std::fs::read(&path).unwrap();
+        let holder = Holder::of(&path, Kind::Batch);
+        let of = path.clone();
+        let marked = within(Duration::from_secs(10), move || mark(of)).expect("it waits");
+        assert!(matches!(marked, Marked::SaveFailed(_)), "{marked:?}");
+        drop(holder);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(mark(path.clone()), Marked::Clean, "it is free");
     }
 
     /// A live file that does not parse is left for the next start's `load`,

@@ -37,7 +37,7 @@
 //! `std::fs` or `tokio::fs`, one of [`TYPE_WRITES`] (`File::create`,
 //! `OpenOptions::new`, `DirBuilder::new`, `tempfile`'s
 //! `Builder::tempdir_in` and `NamedTempFile::persist`, …),
-//! `machine_tree::create_fresh`, or one of the Win32 calls in
+//! one of [`OUR_WRITES`], or one of the Win32 calls in
 //! [`OS_WRITES`]; called, or passed as a value; by its path, imported by
 //! name, or renamed; and a call of a method of [`METHOD_WRITES`]
 //! (`.tempdir_in`, `.persist`, …), whatever its receiver; in a macro's
@@ -121,9 +121,10 @@ const FS_WRITES: &[&str] = &[
 ];
 
 /// A type's or a crate's calls that open, make or place an entry by its path:
-/// `std`'s, `tempfile`'s, and `tracing_appender`'s rolling log, which opens
-/// each of its files by path. A builder whose last call takes the path
-/// (`OpenOptions`, `DirBuilder`) counts where it is made.
+/// `std`'s, `tempfile`'s, `tracing_appender`'s rolling log, which opens each of
+/// its files by path, and `no_wait`'s (its `open_itself` is in [`OUR_WRITES`]).
+/// A builder whose last call takes the path (`OpenOptions`, `DirBuilder`) counts
+/// where it is made.
 const TYPE_WRITES: &[(&str, &str)] = &[
     ("File", "create"),
     ("File", "create_new"),
@@ -154,6 +155,18 @@ const TYPE_WRITES: &[(&str, &str)] = &[
     ("rolling", "hourly"),
     ("rolling", "minutely"),
     ("rolling", "never"),
+    ("no_wait", "write"),
+    ("no_wait", "write_aside"),
+    ("no_wait", "open_in_place"),
+    ("no_wait", "rename"),
+    ("no_wait", "rename_by_path"),
+    ("no_wait", "remove_by_path"),
+    ("roomler_no_wait", "write"),
+    ("roomler_no_wait", "write_aside"),
+    ("roomler_no_wait", "open_in_place"),
+    ("roomler_no_wait", "rename"),
+    ("roomler_no_wait", "rename_by_path"),
+    ("roomler_no_wait", "remove_by_path"),
 ];
 
 /// `tempfile`'s methods that make or place an entry by a path they are
@@ -190,8 +203,10 @@ const OS_WRITES: &[&str] = &[
     "SetNamedSecurityInfoW",
 ];
 
-/// `machine_tree`'s new file by path: the by-path branches' own helper.
-const CREATE_FRESH: &str = "create_fresh";
+/// Our own by path: `machine_tree`'s new file, the by-path branches' own
+/// helper, and `no_wait`'s open of an entry as itself, with the access its
+/// caller names.
+const OUR_WRITES: &[&str] = &["create_fresh", "open_itself"];
 
 /// Why a row's writes stay by path.
 #[derive(Clone, Copy, Debug)]
@@ -327,7 +342,7 @@ const BY_PATH: &[Row] = &[
     (
         "crates/agent-core/src/machine_tree.rs",
         "win::open_as",
-        &["OpenOptions::new"],
+        &["open_itself"],
         Why::Switch(
             "an open by path, asked for the owner and the DACL only by `open_by_walk` with the \
              switch at 0; every other caller reads",
@@ -437,12 +452,12 @@ const BY_PATH: &[Row] = &[
     (
         "agents/roomlerd/src/post_install.rs",
         "keep_wedged_log",
-        &["fs::rename", "fs::copy"],
+        &["no_wait::rename_by_path", "no_wait::write"],
         Why::Switch(HOLDS_NO_LOGS),
     ),
     (
         "agents/roomlerd/src/updater.rs",
-        "record_update_attempt",
+        "write_attempt_marker",
         &["fs::create_dir_all", "fs::write"],
         Why::Switch(HOLDS_NO_LOGS),
     ),
@@ -488,9 +503,32 @@ const BY_PATH: &[Row] = &[
     (
         "agents/roomlerd/src/supervision.rs",
         "write_record_in",
+        &[],
+        Why::Switch(
+            "no write by path of its own: it writes through `write_whole_in`, whose row is the \
+             by-path branch; watched, because its callers hand it the service's record",
+        ),
+    ),
+    // FR-167 D23 — the restart record's writer, shared with the canary
+    // guard's record (`canary_guard`), which its callers hand a file beside
+    // the machine config.
+    (
+        "agents/roomlerd/src/supervision.rs",
+        "write_whole_in",
         &["File::create", "fs::rename", "fs::remove_file"],
         Why::Switch(
             "with the switch at 0, or a record outside the machine folder (a person's daemon)",
+        ),
+    ),
+    // FR-167 D23, review F1 — `write_whole_in`'s durable rename by path, for
+    // the canary guard's record.
+    (
+        "agents/roomlerd/src/supervision.rs",
+        "rename_durably",
+        &["MoveFileExW"],
+        Why::Switch(
+            "write_whole_in's by-path branch for a record whose rename must be flushed: with the \
+             switch at 0, or a record outside the machine folder (a person's daemon)",
         ),
     ),
     (
@@ -825,7 +863,7 @@ impl Imports {
                 });
                 if let Some(module) = module {
                     Some(format!("{module}::{one}"))
-                } else if OS_WRITES.contains(&one.as_str()) || one == CREATE_FRESH {
+                } else if [OS_WRITES, OUR_WRITES].concat().contains(&one.as_str()) {
                     Some(one.clone())
                 } else {
                     None
@@ -836,7 +874,7 @@ impl Imports {
                     Some(format!("fs::{last}"))
                 } else if TYPE_WRITES.contains(&(module.as_str(), last.as_str())) {
                     Some(format!("{module}::{last}"))
-                } else if OS_WRITES.contains(&last.as_str()) || last == CREATE_FRESH {
+                } else if [OS_WRITES, OUR_WRITES].concat().contains(&last.as_str()) {
                     Some(last.clone())
                 } else {
                     None
@@ -913,7 +951,7 @@ fn fixtures_only(meta: &syn::Meta) -> bool {
 }
 
 /// Is the thing these attributes sit on in a Windows product build?
-fn product(attrs: &[syn::Attribute]) -> bool {
+pub(crate) fn product(attrs: &[syn::Attribute]) -> bool {
     compiled(attrs, Build::Windows)
         && !attrs.iter().any(|attr| {
             attr.path().is_ident("cfg")
@@ -1084,7 +1122,7 @@ fn returns_path(sig: &syn::Signature) -> bool {
 }
 
 /// The name of the type an `impl` is for.
-fn self_type(ty: &syn::Type) -> String {
+pub(crate) fn self_type(ty: &syn::Type) -> String {
     match ty {
         syn::Type::Path(p) => p
             .path
@@ -1765,6 +1803,19 @@ fn the_gate_sees_each_write_by_path_in_the_machine_folder() {
             "fn f() {\n    let d = service_log_dir();\n    RollingFileAppender::builder().build(d);\n}\n",
             3,
             "RollingFileAppender::builder",
+            "f",
+        ),
+        // The calls that answer at once are writes by path like any other.
+        (
+            "use crate::no_wait::{self, Deadline};\nfn f() {\n    let d = service_log_dir();\n    no_wait::write(&d.join(\"x\"), b\"\", Deadline::one_ask());\n}\n",
+            4,
+            "no_wait::write",
+            "f",
+        ),
+        (
+            "use roomler_no_wait::remove_by_path;\nfn f() {\n    let d = machine_global_dir();\n    remove_by_path(&d.join(\"x\"), until);\n}\n",
+            4,
+            "roomler_no_wait::remove_by_path",
             "f",
         ),
         // In a macro's arguments, in a closure, and passed as a value.

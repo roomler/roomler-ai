@@ -15,6 +15,17 @@
       </v-btn>
     </div>
 
+    <!-- #5410 — the call's media connection failed, and the store joins again. -->
+    <div
+      v-if="conferenceStore.mediaLink !== 'up'"
+      class="text-caption mb-1"
+      :class="conferenceStore.mediaLink === 'lost' ? 'text-error' : 'text-warning'"
+      role="status"
+      data-testid="media-link-notice"
+    >
+      {{ conferenceStore.mediaLink === 'lost' ? 'Connection lost. Leave and join again.' : 'Reconnecting…' }}
+    </div>
+
     <!-- Mini video grid (max 4 tiles) — click anywhere to return to call -->
     <div class="mini-grid mb-2" @click="returnToCall" style="cursor: pointer;">
       <!-- Local stream -->
@@ -81,6 +92,7 @@ import { computed, ref, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { useConferenceStore } from '@/stores/conference'
 import { useRoomStore } from '@/stores/rooms'
 import { useCallControls } from '@/composables/useCallControls'
+import { shortId } from '@/utils/shortId'
 
 const conferenceStore = useConferenceStore()
 const roomStore = useRoomStore()
@@ -118,7 +130,7 @@ const { returnToCall, hangUp: handleHangup } = useCallControls()
  *  `getDisplayName`) — the tile used to show a 6-character user-id prefix. */
 function participantName(userId: string): string {
   const p = roomStore.participants.find((x) => x.user_id === userId)
-  return p?.display_name || userId.slice(0, 8)
+  return p?.display_name || shortId(userId)
 }
 
 // Attach local stream to video element

@@ -211,6 +211,7 @@ export async function installMocks(context: BrowserContext, unmocked: Set<string
         [`${T}/invite`]: page(invites),
         [`${T}/file`]: page(files),
         [`${T}/room`]: rooms,
+        [`${T}/room/unread-counts`]: { counts: {} },
         [`${T}/room/${ROOM}`]: roomFull,
         [`${T}/room/${ROOM}/message`]: messages,
         [`${T}/room/${ROOM}/member`]: { items: members.map((m) => ({ ...m, id: m.user_id })), total: members.length },

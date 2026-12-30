@@ -134,6 +134,20 @@ pub const NET_GRANT_REFUSED: &str = "net_grant_refused";
 /// reword.
 pub const LIMIT_NO_COMMON_CODEC: &str = "no_common_codec";
 
+/// #2781 — the `limit` an agent's `rc:terminate` names, with `reason`
+/// `Error`, when no network path can carry the session: the device reached no
+/// relay, no STUN server saw an address of it, no pair's check was answered,
+/// and its policy keeps remote desktop off the mesh, which leaves the policy as
+/// a way out. It is one attempt's finding, and a short fault reads the same: a
+/// viewer says why and asks again within bounds (docs/remote-control.md
+/// §11.7.1). Honoured and dropped as [`LIMIT_NO_COMMON_CODEC`] is. It says
+/// nothing about the network but that. Wire-stable, do not reword.
+pub const LIMIT_NO_PATH_MESH_OFF: &str = "no_path_mesh_off";
+
+/// #2781 — [`LIMIT_NO_PATH_MESH_OFF`] where the policy let the session use the
+/// mesh, and the mesh carried nothing either. Wire-stable, do not reword.
+pub const LIMIT_NO_PATH: &str = "no_path";
+
 /// #4690 — the `limit` an agent's `rc:terminate` names, with `reason`
 /// `Error`, when an offer reaches it for a session it holds no request for:
 /// a session's peer is built only from the setup its `rc:request` resolved.
@@ -141,6 +155,27 @@ pub const LIMIT_NO_COMMON_CODEC: &str = "no_common_codec";
 /// one, so the session ends as the plain `Error`, which a viewer reads as a
 /// reason to ask again with a fresh request. Wire-stable, do not reword.
 pub const LIMIT_NO_REQUEST: &str = "no_request";
+
+/// #4853 (FR-164) — the `limit` of an `rc:terminate` whose session was LOST
+/// and hung up by nobody, with `reason` `ControllerHangup`: the page redials
+/// and gives up the session it lost, or the server saw the page's socket go.
+/// Without it the device cannot tell either from the person's Disconnect,
+/// which sends the same reason, and `lock_on_end` would lock under a
+/// controller who is coming back.
+///
+/// It goes from the page's redial to the server and from the server to the
+/// DEVICE, and nowhere else: no audit row, no viewer, no text. The hub honours
+/// it only from a controller and only with `ControllerHangup`
+/// (`controller_end_word`); an older server drops it, and an older device
+/// takes no meaning from it: the end is then a hang-up like any other.
+/// Wire-stable, do not reword.
+pub const LIMIT_REDIAL: &str = "redial";
+
+/// FR-138 — the `limit` a session held for its viewer ends with when its
+/// window ends with no rejoin, with `reason` `ControllerHangup`: on the
+/// device's `rc:terminate` and in the audit. #4853 — the device reads it as a
+/// lost session, as it reads [`LIMIT_REDIAL`]. Wire-stable, do not reword.
+pub const LIMIT_HOLD_EXPIRED: &str = "hold_expired";
 
 /// FR-100 P1a — the length of a device key on the wire: the standard, padded
 /// base64 of a 65-byte uncompressed P-256 point.
@@ -565,9 +600,13 @@ pub enum ClientMsg {
         /// Subnet CIDRs the agent advertises it can route for the tunnel mesh
         /// subnet-router (from its `advertise_routes` config). Admin-gated —
         /// stored as untrusted suggestions until approved into `Agent.routes`.
-        /// `#[serde(default)]` keeps pre-feature agents (no field) compatible.
-        #[serde(default)]
-        advertised_routes: Vec<String>,
+        ///
+        /// #3471 — `None`, and no field on the wire, is "not known yet": the
+        /// computer had not listed its interfaces in time. Never an empty list
+        /// in its place, which says that there are none. A pre-feature agent
+        /// sends no field either.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        advertised_routes: Option<Vec<String>>,
         /// Multi-region relay PoPs: the agent can receive
         /// [`ServerMsg::RelayRegions`] and answer with
         /// [`ClientMsg::RelayProbeReport`]. Capability-gates the push — a
@@ -865,6 +904,33 @@ pub enum ClientMsg {
         timeout_ms: u64,
     },
 
+    /// FR-168 — device-originated update push to OTHER devices: the
+    /// `roomler update push` CLI leg, the shape of [`Self::RpcExecRequest`].
+    /// The CLI asks its daemon over the system socket, and the daemon asks
+    /// here over its own control socket, so the CLI holds no user credential.
+    ///
+    /// The server reads the principal from THIS device's live row (its
+    /// `owner_user_id`), asks `MANAGE_AGENTS` of that person at each use,
+    /// and needs [`crate::models::CliOrigin::update_push`] on this device.
+    /// Each target is named and resolved live within this socket's org; the
+    /// push goes only to a device that will wait for its live work, with
+    /// the periodic budget as its deadline. Answered with
+    /// [`ServerMsg::UpdateResponse`].
+    #[serde(rename = "rc:update.request")]
+    UpdateRequest {
+        /// Client-minted correlation id, echoed on the response.
+        request_id: String,
+        /// The targets, each an agent id (hex) or a device name. Named only:
+        /// there is no "every device" form, and an empty list pushes nothing.
+        #[serde(default)]
+        targets: Vec<String>,
+        /// A release to pin (`0.4.251`, `agent-v0.4.251`); absent = latest.
+        /// The server refuses a pin it cannot order against the device, and
+        /// a downgrade, with no way to force either.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pin: Option<String>,
+    },
+
     /// Device-originated roomler-SSH against ANOTHER device — the
     /// `roomler ssh` CLI leg, the twin of [`Self::RpcExecRequest`].
     ///
@@ -1044,6 +1110,11 @@ pub enum ClientMsg {
         /// see [`crate::models::ConfigReport::needs_restart`].
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         needs_restart: Vec<String>,
+        /// FR-167 D23 — `rc_media_canary` entries the device holds back,
+        /// `<path>:<why>` — see [`crate::models::ConfigReport::held`]. Absent
+        /// from an older daemon's frame, and ignored by an older server.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        held: Vec<String>,
         /// Why, for `failed`. Redacted and capped by the device; re-clamped on
         /// receipt.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1148,6 +1219,20 @@ pub enum ClientMsg {
         #[serde(with = "oid_hex")]
         session_id: ObjectId,
         host_locked: bool,
+    },
+
+    /// #3962 — nothing on the device could show this consent question, so
+    /// nobody there sees it: no panel, no app, no notification. Sent once,
+    /// as soon as the device knows, and never while a surface is only slow.
+    /// It is no answer and moves no timer: the question keeps its window, and
+    /// someone at the device can still approve it with `roomlerd consent`.
+    /// An older server drops it, and the viewer hears it when the window
+    /// ends, as before. No cause: a busy panel's would tell a viewer that
+    /// someone else is asking.
+    #[serde(rename = "rc:consent.no_surface")]
+    ConsentNoSurface {
+        #[serde(with = "oid_hex")]
+        session_id: ObjectId,
     },
 
     // ─── controller → server ─────────────────────────────────────────
@@ -1321,10 +1406,14 @@ pub enum ClientMsg {
         /// (with `IdleTimeout`) when the agent ended a session that sat idle
         /// past its `Request.idle_secs`; #2251 — or `no_common_codec` (with
         /// `Error`, [`LIMIT_NO_COMMON_CODEC`]) when the offer carried no
-        /// codec its RTP video track can send. The hub honours each only from
+        /// codec its RTP video track can send; #2781 — or `no_path_mesh_off` or
+        /// `no_path` (with `Error`) when no network path can carry the
+        /// session. The hub honours each only from
         /// the agent and only with its reason, and names it on the
         /// `rc:terminate` it sends both ends. Absent otherwise; an older
         /// server ignores it and still ends the session on the reason.
+        /// #4853 — from a CONTROLLER one word, `redial` ([`LIMIT_REDIAL`], with
+        /// `ControllerHangup`): the page gave up a session it lost.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<String>,
     },
@@ -1760,7 +1849,16 @@ pub enum ClientMsg {
     /// Node trickles updated connectivity candidates; the server fans a
     /// delta to permitted peers.
     #[serde(rename = "rc:overlay.endpoints")]
-    OverlayEndpoints { candidates: Vec<String> },
+    OverlayEndpoints {
+        candidates: Vec<String>,
+        /// #5309 — whom the relay addresses among `candidates` were allocated
+        /// for. It comes with the addresses, never in a message after them, so
+        /// there is no moment in which one is everybody's. Additive both ways:
+        /// an older node sends none (its list stays everybody's), an older
+        /// server ignores it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        relay_for: Vec<RelayFor>,
+    },
 
     /// Node trickles its server-reflexive (srflx) candidates — its public
     /// `ip:port` discovered via STUN on its own traffic sockets (NAT-traversal
@@ -2061,6 +2159,7 @@ impl ClientMsg {
             ClientMsg::DerpTicketRequest { .. } => "rc:relay.derp_ticket_request",
             ClientMsg::RpcResult { .. } => "rc:rpc.result",
             ClientMsg::RpcExecRequest { .. } => "rc:rpc.request",
+            ClientMsg::UpdateRequest { .. } => "rc:update.request",
             ClientMsg::SshRequest { .. } => "rc:ssh.request",
             ClientMsg::SshActivity { .. } => "rc:ssh.activity",
             ClientMsg::RecordingActivity { .. } => "rc:recording.activity",
@@ -2072,6 +2171,7 @@ impl ClientMsg {
             ClientMsg::SdpAnswer { .. } => "rc:sdp.answer",
             ClientMsg::Consent { .. } => "rc:consent",
             ClientMsg::ConsentPending { .. } => "rc:consent.pending",
+            ClientMsg::ConsentNoSurface { .. } => "rc:consent.no_surface",
             ClientMsg::SessionRequest { .. } => "rc:session.request",
             ClientMsg::SdpOffer { .. } => "rc:sdp.offer",
             ClientMsg::SessionRejoin { .. } => "rc:session.rejoin",
@@ -2122,9 +2222,11 @@ impl ClientMsg {
             | ClientMsg::AgentSleeping { .. }
             | ClientMsg::RpcResult { .. }
             | ClientMsg::RpcExecRequest { .. }
+            | ClientMsg::UpdateRequest { .. }
             | ClientMsg::ConfigStatus { .. }
             | ClientMsg::Consent { .. }
             | ClientMsg::ConsentPending { .. }
+            | ClientMsg::ConsentNoSurface { .. }
             | ClientMsg::Ping { .. } => Owner::Fleet,
             ClientMsg::SessionRequest { .. }
             | ClientMsg::SdpOffer { .. }
@@ -2200,6 +2302,7 @@ pub const CLIENT_MSG_OWNERS: &[(&str, Owner)] = &[
     ("rc:relay.derp_ticket_request", Owner::Network),
     ("rc:rpc.result", Owner::Fleet),
     ("rc:rpc.request", Owner::Fleet),
+    ("rc:update.request", Owner::Fleet),
     ("rc:ssh.request", Owner::Network),
     ("rc:ssh.activity", Owner::Network),
     ("rc:ssh.grant_ack", Owner::Network),
@@ -2209,6 +2312,7 @@ pub const CLIENT_MSG_OWNERS: &[(&str, Owner)] = &[
     ("rc:sdp.answer", Owner::Remote),
     ("rc:consent", Owner::Fleet),
     ("rc:consent.pending", Owner::Fleet),
+    ("rc:consent.no_surface", Owner::Fleet),
     ("rc:session.request", Owner::Remote),
     ("rc:sdp.offer", Owner::Remote),
     ("rc:session.rejoin", Owner::Remote),
@@ -2386,6 +2490,7 @@ mod namespace_tests {
     fn the_prefix_is_not_the_owner() {
         assert_eq!(owner_of("rc:consent"), Some(Owner::Fleet));
         assert_eq!(owner_of("rc:consent.pending"), Some(Owner::Fleet));
+        assert_eq!(owner_of("rc:consent.no_surface"), Some(Owner::Fleet));
         assert_eq!(owner_of("rc:relay.probe_report"), Some(Owner::Network));
         assert_eq!(owner_of("rc:agent.key_rotated"), Some(Owner::Network));
         // FR-121 — agent-sent and `rc:agent.*`, yet only a remote session
@@ -2706,6 +2811,17 @@ pub enum ServerMsg {
         host_locked: bool,
     },
 
+    /// #3962 — relayed from the agent's [`ClientMsg::ConsentNoSurface`] to the
+    /// viewer whose question it is, once a session: nothing on the device
+    /// could show the question. The wait goes on, and what ends it is the
+    /// answer or the window, as before. An older viewer has no handler and
+    /// drops it.
+    #[serde(rename = "rc:consent.no_surface")]
+    ConsentNoSurface {
+        #[serde(with = "oid_hex")]
+        session_id: ObjectId,
+    },
+
     #[serde(rename = "rc:ready")]
     Ready {
         #[serde(with = "oid_hex")]
@@ -2725,7 +2841,12 @@ pub enum ServerMsg {
         /// `reason` `IdleTimeout`, the variant every reader already knows.
         /// #2251 — or `no_common_codec` with `reason` `Error`: the device can
         /// send none of the codecs the browser offered, so asking again fails
-        /// the same way. Lets a viewer say which, and not retry that one.
+        /// the same way. #2781 — or `no_path_mesh_off` or `no_path`, likewise
+        /// with `Error`: no network path from the device can carry it. Lets a
+        /// viewer say which, not retry the first, and ask again within bounds
+        /// for the other two. #4853 — to the DEVICE alone also `redial`
+        /// ([`LIMIT_REDIAL`]) or `hold_expired` ([`LIMIT_HOLD_EXPIRED`]), with
+        /// `ControllerHangup`: the viewer was lost, and nobody hung up.
         /// Absent otherwise; older readers ignore it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<String>,
@@ -3202,6 +3323,26 @@ pub enum ServerMsg {
         error: Option<String>,
     },
 
+    /// FR-168 — answer to a device's [`ClientMsg::UpdateRequest`]: the
+    /// `roomler update push` CLI leg. Either the whole request was refused
+    /// (`refused`, with `reason`, and no results), or each named target has
+    /// its result, refusals included. A caller is blocked on this frame, so
+    /// every request is answered.
+    #[serde(rename = "rc:update.response")]
+    UpdateResponse {
+        request_id: String,
+        /// The request's refusal as a stable code: `disabled`, `forbidden`,
+        /// `origin_not_allowed`, `rate_limited`, `too_many_targets`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<String>,
+        /// The refusal's words, for a person.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// One result a named target, in the order named.
+        #[serde(default)]
+        results: Vec<crate::models::UpdatePushResult>,
+    },
+
     // ─── server → tunnel-client / agent (rc:tunnel.*) ────────────────
     /// Server → client: peer-channel is up. `dc_pool_size` confirms
     /// the negotiated DC pool size (8 in v1) so the client knows
@@ -3517,8 +3658,8 @@ pub enum ServerMsg {
     OverlayForceDerp {
         #[serde(with = "oid_hex")]
         peer_node_id: ObjectId,
-        /// How long the pin lasts, in ms (server-side TTL mirrored so both
-        /// ends expire together).
+        /// How long the pin lasts, in ms (the server's TTL, so both ends expire
+        /// together). `0` ends the one this end holds (#5321).
         ttl_ms: u64,
         /// Multi-region DERP: the REGIONAL relay both ends must dial for this
         /// pair (server-computed from the pair's relay homes, pushed
@@ -3700,6 +3841,18 @@ pub struct IceServer {
     pub username: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential: Option<String>,
+}
+
+/// #5309 — one relay address of a node and the peer it was allocated for:
+/// nobody answers on it but that peer. In `rc:overlay.endpoints`, and stored
+/// with the addresses it came with ([`crate::models::OverlayNode::relay_for`]).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct RelayFor {
+    /// One of the message's `candidates`.
+    pub endpoint: String,
+    /// The peer's overlay node.
+    #[serde(with = "oid_hex")]
+    pub node_id: ObjectId,
 }
 
 /// Phase B (overlay v3) — the MEASURED capability vector on the wire
@@ -4447,7 +4600,7 @@ mod tests {
             agent_version: "0.3.0".into(),
             displays: vec![],
             caps: Box::new(AgentCaps::default()),
-            advertised_routes: vec!["192.168.1.0/24".into()],
+            advertised_routes: Some(vec!["192.168.1.0/24".into()]),
             supports_relay_regions: true,
             ssh_host_pubkey: String::new(),
             peer_auth_key: String::new(),
@@ -4460,23 +4613,25 @@ mod tests {
         match serde_json::from_str::<ClientMsg>(&s).unwrap() {
             ClientMsg::AgentHello {
                 advertised_routes, ..
-            } => assert_eq!(advertised_routes, vec!["192.168.1.0/24".to_string()]),
+            } => assert_eq!(advertised_routes, Some(vec!["192.168.1.0/24".to_string()])),
             other => panic!("wrong variant: {other:?}"),
         }
 
-        // Old (pre-feature) agent: the same hello minus the field must
-        // deserialize with advertised_routes defaulted to [] (wire back-compat).
+        // A pre-feature agent, and one whose computer has not listed its
+        // interfaces yet (#3471): no field, which reads as "not said", and
+        // which such an agent writes as no field again. Never as `null`: an
+        // older server takes a list or nothing there.
         let mut obj = serde_json::to_value(&m).unwrap();
         obj.as_object_mut().unwrap().remove("advertised_routes");
-        match serde_json::from_value::<ClientMsg>(obj).unwrap() {
+        let unsaid = serde_json::from_value::<ClientMsg>(obj.clone()).unwrap();
+        assert!(matches!(
+            unsaid,
             ClientMsg::AgentHello {
-                advertised_routes, ..
-            } => assert!(
-                advertised_routes.is_empty(),
-                "a hello without advertised_routes must default to none"
-            ),
-            other => panic!("wrong variant: {other:?}"),
-        }
+                advertised_routes: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&unsaid).unwrap(), obj);
     }
 
     /// P8 wire lock. The tag and the `kind` spellings are a compatibility
@@ -4907,7 +5062,7 @@ mod tests {
             agent_version: "0.3.0".into(),
             displays: vec![],
             caps: Box::new(AgentCaps::default()),
-            advertised_routes: vec![],
+            advertised_routes: Some(vec![]),
             supports_relay_regions: true,
             ssh_host_pubkey: KEY.into(),
             peer_auth_key: String::new(),
@@ -4951,7 +5106,7 @@ mod tests {
             agent_version: "0.3.0".into(),
             displays: vec![],
             caps: Box::new(AgentCaps::default()),
-            advertised_routes: vec![],
+            advertised_routes: Some(vec![]),
             supports_relay_regions: true,
             ssh_host_pubkey: String::new(),
             peer_auth_key: String::new(),
@@ -5001,7 +5156,7 @@ mod tests {
             agent_version: "0.4.145".into(),
             displays: vec![],
             caps: Box::new(AgentCaps::default()),
-            advertised_routes: vec![],
+            advertised_routes: Some(vec![]),
             supports_relay_regions: true,
             ssh_host_pubkey: String::new(),
             peer_auth_key,
@@ -5358,7 +5513,7 @@ mod tests {
             agent_version: "0.4.142".into(),
             displays: vec![],
             caps: Box::new(AgentCaps::default()),
-            advertised_routes: vec![],
+            advertised_routes: Some(vec![]),
             supports_relay_regions: true,
             ssh_host_pubkey: String::new(),
             peer_auth_key: String::new(),
@@ -5396,7 +5551,7 @@ mod tests {
             agent_version: "0.4.142".into(),
             displays: vec![],
             caps: Box::new(AgentCaps::default()),
-            advertised_routes: vec![],
+            advertised_routes: Some(vec![]),
             supports_relay_regions: false,
             ssh_host_pubkey: String::new(),
             peer_auth_key: String::new(),
@@ -6537,8 +6692,8 @@ mod tests {
         // `rc:goodbye` frame, the old agent's `serde_json::from_str`
         // returns `Err` and the existing `Err(e) => debug!(…,
         // "ignoring non-rc:* frame")` arm at
-        // `agents/roomlerd/src/signaling.rs:333` swallows it
-        // silently — no panic, no fatal exit.
+        // line 333 of that agent's `signaling.rs` (as it was in
+        // agent-v0.3.0-rc.52) swallows it silently — no panic, no fatal exit.
         //
         // We simulate the rc.52 ServerMsg shape via a stripped local
         // enum + the same `#[serde(tag = "t")]` attribute the real
@@ -8412,6 +8567,133 @@ mod tests {
         }
     }
 
+    /// FR-168 — the update leg's two frames on the wire: the request names
+    /// its targets and an optional pin, and the answer carries either the
+    /// request's refusal or one result a target. A frame from a newer end
+    /// with a field this build does not know still decodes.
+    #[test]
+    fn update_request_and_response_roundtrip() {
+        let m = ClientMsg::UpdateRequest {
+            request_id: "u1".into(),
+            targets: vec!["6750a1b2c3d4e5f6a7b8c9d0".into(), "winhost-a".into()],
+            pin: None,
+        };
+        assert_eq!(m.wire_tag(), "rc:update.request");
+        assert_eq!(m.namespace(), Owner::Fleet);
+        let s = serde_json::to_string(&m).unwrap();
+        assert!(s.contains(r#""t":"rc:update.request""#), "{s}");
+        assert!(!s.contains("pin"), "no pin, no key: {s}");
+        match serde_json::from_str::<ClientMsg>(&s).unwrap() {
+            ClientMsg::UpdateRequest { targets, pin, .. } => {
+                assert_eq!(targets.len(), 2);
+                assert_eq!(pin, None);
+            }
+            other => panic!("expected UpdateRequest, got {other:?}"),
+        }
+        // A request with no targets key reads as none: nothing is pushed.
+        match serde_json::from_str::<ClientMsg>(r#"{"t":"rc:update.request","request_id":"u2"}"#)
+            .unwrap()
+        {
+            ClientMsg::UpdateRequest { targets, .. } => assert!(targets.is_empty()),
+            other => panic!("expected UpdateRequest, got {other:?}"),
+        }
+
+        let r = ServerMsg::UpdateResponse {
+            request_id: "u1".into(),
+            refused: None,
+            reason: None,
+            results: vec![
+                crate::models::UpdatePushResult {
+                    target: "winhost-a".into(),
+                    agent_id: Some("6750a1b2c3d4e5f6a7b8c9d0".into()),
+                    name: Some("winhost-a".into()),
+                    delivered: true,
+                    waits: true,
+                    push_id: Some("6750a1b2c3d4e5f6a7b8c9d1".into()),
+                    deadline_secs: Some(25_200),
+                    ..Default::default()
+                },
+                crate::models::UpdatePushResult {
+                    target: "nobody".into(),
+                    refused: Some("not_found".into()),
+                    reason: Some("no device named \"nobody\" in this org".into()),
+                    ..Default::default()
+                },
+            ],
+        };
+        let s = serde_json::to_string(&r).unwrap();
+        assert!(s.contains(r#""t":"rc:update.response""#), "{s}");
+        match serde_json::from_str::<ServerMsg>(&s).unwrap() {
+            ServerMsg::UpdateResponse {
+                refused, results, ..
+            } => {
+                assert_eq!(refused, None);
+                assert_eq!(results.len(), 2);
+                assert!(results[0].delivered && results[0].waits);
+                assert_eq!(results[0].not_delivered, None);
+                assert_eq!(results[1].refused.as_deref(), Some("not_found"));
+                assert_eq!(results[1].agent_id, None);
+            }
+            other => panic!("expected UpdateResponse, got {other:?}"),
+        }
+        // A newer server's result field this build has never heard of.
+        let newer = r#"{"t":"rc:update.response","request_id":"u3","refused":"disabled","reason":"off","results":[],"retry_after_secs":60}"#;
+        match serde_json::from_str::<ServerMsg>(newer).unwrap() {
+            ServerMsg::UpdateResponse { refused, .. } => {
+                assert_eq!(refused.as_deref(), Some("disabled"))
+            }
+            other => panic!("expected UpdateResponse, got {other:?}"),
+        }
+    }
+
+    /// FR-168 P0 (Review r1, carried open) — an `rc:request` with a field
+    /// this build does not know, as P3 will add `via` to name a field grant,
+    /// still decodes as the session request it is. `ServerMsg` has no
+    /// `deny_unknown_fields`, so an agent that predates the field ignores it
+    /// and must not refuse the session over it.
+    #[test]
+    fn an_rc_request_with_an_unknown_via_decodes() {
+        let req = ServerMsg::Request {
+            session_id: ObjectId::parse_str("507f1f77bcf86cd799439011").unwrap(),
+            controller_user_id: ObjectId::parse_str("507f1f77bcf86cd799439012").unwrap(),
+            controller_name: "Alice".into(),
+            permissions: Permissions::VIEW,
+            consent_timeout_secs: 30,
+            browser_caps: vec![],
+            preferred_transport: None,
+            chroma_pref: None,
+            chunk_framing: None,
+            audio_enabled: false,
+            consent_mode: None,
+            host_prompt_timeout_secs: None,
+            input_mode: None,
+            tenant_name: None,
+            rc_overlay: false,
+            rc_overlay_auto: None,
+            session_policy: None,
+            idle_secs: None,
+            lock_on_end: None,
+            external: None,
+        };
+        let mut v = serde_json::to_value(&req).unwrap();
+        v["via"] = serde_json::json!({
+            "kind": "field_grant",
+            "grant_id": "507f1f77bcf86cd799439013",
+            "label": "0.4.251",
+        });
+        match serde_json::from_value::<ServerMsg>(v).unwrap() {
+            ServerMsg::Request {
+                session_id,
+                permissions,
+                ..
+            } => {
+                assert_eq!(session_id.to_hex(), "507f1f77bcf86cd799439011");
+                assert_eq!(permissions, Permissions::VIEW);
+            }
+            other => panic!("expected Request, got {other:?}"),
+        }
+    }
+
     #[test]
     fn rpc_caps_absent_on_older_agents() {
         // An agent that predates Fleet RPC sends no `rpc` key at all; the
@@ -8431,13 +8713,22 @@ mod tests {
     fn overlay_endpoints_and_leave_roundtrip() {
         let e = ClientMsg::OverlayEndpoints {
             candidates: vec!["198.51.100.7:51820".into()],
+            relay_for: vec![],
         };
         let s = serde_json::to_string(&e).unwrap();
-        assert!(s.contains(r#""t":"rc:overlay.endpoints""#));
+        // #5309 — a message without marks is the one every server knows.
+        assert_eq!(
+            s,
+            r#"{"t":"rc:overlay.endpoints","candidates":["198.51.100.7:51820"]}"#
+        );
         assert!(matches!(
             serde_json::from_str::<ClientMsg>(&s).unwrap(),
-            ClientMsg::OverlayEndpoints { .. }
+            ClientMsg::OverlayEndpoints { relay_for, .. } if relay_for.is_empty()
         ));
+
+        let s = r#"{"t":"rc:overlay.endpoints","candidates":["198.51.100.7:51820"],"relay_for":[{"endpoint":"198.51.100.7:51820","node_id":"507f1f77bcf86cd799439014"}]}"#;
+        let marked: ClientMsg = serde_json::from_str(s).unwrap();
+        assert_eq!(serde_json::to_string(&marked).unwrap(), s);
 
         let l = ClientMsg::OverlayLeave {};
         let s = serde_json::to_string(&l).unwrap();
@@ -9535,7 +9826,7 @@ mod fr138_wire_tests {
                 rpc: vec!["rc-resume".into()],
                 ..Default::default()
             }),
-            advertised_routes: vec![],
+            advertised_routes: Some(vec![]),
             supports_relay_regions: true,
             ssh_host_pubkey: String::new(),
             peer_auth_key: String::new(),
@@ -9956,5 +10247,40 @@ mod fr163_flow_end_wire_tests {
             } => assert_eq!((back, read), (session_id, flows)),
             other => panic!("wrong variant: {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod consent_no_surface_tests {
+    use super::*;
+
+    /// #3962 — the notice that nothing on the device could show a consent
+    /// question, from the device to the server and from the server to that
+    /// viewer: one tag, the session, and nothing else. No cause: a busy
+    /// panel's would say that someone else is asking.
+    #[test]
+    fn the_notice_names_its_session_and_nothing_else_both_ways() {
+        let wire = serde_json::json!({
+            "t": "rc:consent.no_surface",
+            "session_id": "64b1f0aa12cd34ef56ab78cd",
+        });
+        let up: ClientMsg = serde_json::from_value(wire.clone()).expect("the server reads it");
+        assert_eq!(up.wire_tag(), "rc:consent.no_surface");
+        assert_eq!(up.namespace(), Owner::Fleet);
+        assert_eq!(serde_json::to_value(&up).unwrap(), wire);
+        let down: ServerMsg = serde_json::from_value(wire.clone()).expect("the viewer is told");
+        assert_eq!(serde_json::to_value(&down).unwrap(), wire);
+    }
+
+    /// An older end does not know the tag, and its parse says so: the server's
+    /// device loop then drops the frame and reads on
+    /// (`crates/modules/fleet/src/socket.rs`, "ignoring non-rc:* message on
+    /// agent socket"). A tag no build knows stands in for it.
+    #[test]
+    fn a_tag_an_end_does_not_know_is_a_parse_error_and_nothing_else() {
+        let newer =
+            r#"{"t":"rc:consent.from_a_newer_device","session_id":"64b1f0aa12cd34ef56ab78cd"}"#;
+        assert!(serde_json::from_str::<ClientMsg>(newer).is_err());
+        assert!(serde_json::from_str::<ServerMsg>(newer).is_err());
     }
 }

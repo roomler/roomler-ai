@@ -87,7 +87,7 @@
                 <span class="text-no-wrap">{{ personName(p) }}</span>
                 <!-- Two accounts can carry one name: the id tells them apart. -->
                 <v-chip size="x-small" variant="tonal" class="ml-1" :title="`Account ${p.user_id}`">
-                  outside · {{ p.user_id.slice(-6) }}
+                  outside · {{ shortId(p.user_id) }}
                 </v-chip>
               </td>
               <td v-if="!xs" data-label="Device" class="text-no-wrap">{{ deviceName(p.agent_id) }}</td>
@@ -143,6 +143,7 @@ import { useOpenRows } from '@/composables/useOpenRows'
 import { usePhoneSlice } from '@/composables/usePhoneSlice'
 import { fmtWhen, type ExternalPrincipal } from '@/utils/externalAudit'
 import { canBarExternalPerson, canLetBackExternalPerson } from '@/utils/permissions'
+import { shortId } from '@/utils/shortId'
 
 const props = defineProps<{ tenantId: string }>()
 const emit = defineEmits<{ changed: [] }>()
@@ -164,7 +165,7 @@ const mayLetBack = computed(() =>
 )
 
 function deviceName(id: string): string {
-  return agentLabel(id, id.slice(0, 8))
+  return agentLabel(id, shortId(id))
 }
 
 function personName(p: ExternalPrincipal): string {

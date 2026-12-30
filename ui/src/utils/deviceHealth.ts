@@ -18,6 +18,9 @@
  * must never put a marker on a healthy device.
  */
 
+import type { HeldFile } from '@/utils/heldFile'
+import { isHeld, type HeldRelease } from '@/utils/heldRelease'
+
 /** `AgentCaps.last_install` (crates/remote_control/src/models.rs). */
 export interface LastInstallWord {
   status: string
@@ -132,12 +135,18 @@ export function installSentence(
 
 /** The install marker for a device, or `null` when there is nothing to look
  *  at: no word, no install on record, a verified one, or a word this page does
- *  not know. */
+ *  not know. Nor where it is about the release the device holds back (`held`,
+ *  #5125) or the one whose file waits (`waiting`, #5132): the marker of either says
+ *  what became of it, and what is left to do. */
 export function installChip(
   w: LastInstallWord | null | undefined,
   now: number = Date.now(),
+  held?: HeldRelease | null,
+  waiting?: HeldFile | null,
 ): HealthChip | null {
   if (!w) return null
+  const told = [held, waiting].some((it) => isHeld(it, w.expected_version))
+  if (w.status !== 'InProgress' && told) return null
   if (w.status === 'InProgress') {
     return w.never_reported
       ? { text: 'update never reported', color: 'warning', tooltip: installSentence(w, now) }
@@ -195,7 +204,7 @@ export function crashSentence(
         'The crash ladder tripped and could not roll back (rollback_failed): ' +
         `${accused || 'the running build'} crash-looped and is still the one running.` +
         `${lastSaid} Install a good release on it by hand` +
-        `${good ? ` (its last good one was ${good})` : ''}.`
+        `${good && good !== accused ? ` (its last good one was ${good})` : ''}.`
       )
     }
     default:

@@ -31,17 +31,48 @@
 //! an error on the next command, which the pump's existing error ladder turns
 //! into a rebuild — no new failure mode.
 //!
+//! # A call that does not come back (#5115)
+//!
+//! A hardware encoder's call runs vendor code, and one never returned: the
+//! pump waited for it for good, and so did the join of whoever ended the
+//! session, which kept the screen's capture held. So a hardware encoder's
+//! thread has [`ANSWER_WITHIN`] to answer a command, and as long to end. Past
+//! it the handle leaves it behind: the channel is closed, nobody joins the
+//! thread, and every command from then on is refused as
+//! [`EncoderSpent`](crate::encode::EncoderSpent), which the ladder answers with
+//! a new encoder at once.
+//!
+//! ⚠️ What a thread left behind holds stays held until its call returns: the
+//! encoder, the frame it was given and, while the call spins, a core. A thread
+//! cannot be ended from outside: `TerminateThread` would leave the vendor
+//! runtime's and the heap's locks taken in a daemon that runs on. If the call
+//! does return, the thread finds its channel closed and drops the encoder.
+//!
 //! Generic over [`EncoderOps`] so it unit-tests on the default build with a
 //! fake; the FFmpeg encoder implements the trait behind its feature.
 
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use tokio::sync::oneshot;
 
 use crate::capture::Frame;
+use crate::encode::EncoderSpent;
 use crate::encode::charge::Gate;
+
+/// #5115 — how long a hardware encoder's thread may take to answer one command,
+/// and to end once its channel is closed, before it is left behind.
+///
+/// ⚠️ Above the longest healthy command, which holds an open: a rate move on a
+/// rebuild-bound backend and a frame from a new capture device both reopen the
+/// encoder on this thread, 2.9 s at the most measured. The slowest single
+/// encode measured is 0.5 s. And below `media_share`'s 10 s, with room for the
+/// open that follows: past those a joiner evicts the pipeline as a corpse
+/// (`media_share` has the cell). A healthy thread left behind by mistake costs
+/// the session one reopen and leaks nothing.
+pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 
 /// Properties of a built encoder that the pump reads synchronously and often.
 /// Stable for the encoder's lifetime (an adoption keeps dims and backend, or
@@ -162,6 +193,10 @@ pub struct EncoderThread<E: EncoderOps> {
     /// #4513 — [`EncoderOps::is_fresh`], as the last reply carried it.
     fresh: bool,
     name: String,
+    /// #5115 — [`ANSWER_WITHIN`]; `None` waits for as long as it takes.
+    within: Option<Duration>,
+    /// Closed by the thread as it ends, its encoder dropped.
+    ended: Receiver<()>,
 }
 
 impl<E: EncoderOps> EncoderThread<E> {
@@ -172,15 +207,28 @@ impl<E: EncoderOps> EncoderThread<E> {
     /// and receives the encoder only once it exists, so the caller can fall
     /// back to using it inline rather than losing an open it paid for.
     pub fn spawn(enc: E, label: &str) -> std::result::Result<Self, (E, std::io::Error)> {
+        // A software encoder has no driver to hang in, and a slow frame of one
+        // on a busy host is a slow frame: its wait has no bound.
+        Self::spawn_within(enc, label, E::HARDWARE.then_some(ANSWER_WITHIN))
+    }
+
+    fn spawn_within(
+        enc: E,
+        label: &str,
+        within: Option<Duration>,
+    ) -> std::result::Result<Self, (E, std::io::Error)> {
         let caps = enc.caps();
         let maxrate_bps = enc.current_maxrate_bps();
         let fresh = enc.is_fresh();
         let (tx, rx) = std::sync::mpsc::sync_channel::<Cmd<E>>(CMD_DEPTH);
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<E>(1);
+        let (ended_tx, ended) = std::sync::mpsc::sync_channel::<()>(0);
         let name = format!("rc-enc-{label}");
         let join = match std::thread::Builder::new()
             .name(name.clone())
             .spawn(move || {
+                // Dropped last, a panic's unwinding included.
+                let _ended = ended_tx;
                 // FR-112 P1 — ask for this thread's clock before anything else:
                 // on Linux, threads the encoder creates later (libvpx's workers,
                 // at the first encode) inherit it. macOS and Windows do not
@@ -206,6 +254,8 @@ impl<E: EncoderOps> EncoderThread<E> {
             maxrate_bps,
             fresh,
             name,
+            within,
+            ended,
         })
     }
 
@@ -229,10 +279,10 @@ impl<E: EncoderOps> EncoderThread<E> {
     }
 
     fn send(&self, cmd: Cmd<E>) -> Result<()> {
-        let tx = self
-            .tx
-            .as_ref()
-            .ok_or_else(|| anyhow!("encoder thread already closed"))?;
+        // Only `leave_behind` and the drop close the channel.
+        let tx = self.tx.as_ref().ok_or_else(|| {
+            EncoderSpent("the encoder's thread was left behind: it takes no more commands".into())
+        })?;
         // `send` blocks only when CMD_DEPTH commands are queued, which the
         // await-every-command pump never reaches; `try_send` first so a
         // dead thread (disconnected) is reported rather than blocked on.
@@ -245,10 +295,32 @@ impl<E: EncoderOps> EncoderThread<E> {
         }
     }
 
-    async fn ask<T>(&self, cmd: Cmd<E>, rx: oneshot::Receiver<T>) -> Result<T> {
+    async fn ask<T>(&mut self, cmd: Cmd<E>, rx: oneshot::Receiver<T>) -> Result<T> {
         self.send(cmd)?;
-        rx.await
-            .map_err(|_| anyhow!("encoder thread dropped the command (it died mid-command)"))
+        let answer = match self.within {
+            None => rx.await,
+            Some(within) => match tokio::time::timeout(within, rx).await {
+                Ok(answer) => answer,
+                Err(_) => return Err(self.leave_behind(within).into()),
+            },
+        };
+        answer.map_err(|_| anyhow!("encoder thread dropped the command (it died mid-command)"))
+    }
+
+    /// #5115 — the thread did not answer: close its channel and let go of it.
+    fn leave_behind(&mut self, within: Duration) -> EncoderSpent {
+        self.tx = None;
+        self.join = None;
+        tracing::error!(
+            thread = %self.name,
+            encoder = self.caps.name,
+            within_ms = within.as_millis() as u64,
+            "#5115: the encoder did not answer in time; its thread is left behind, and holds the encoder until its call returns"
+        );
+        EncoderSpent(format!(
+            "the encoder did not answer within {} ms, and its thread was left behind",
+            within.as_millis()
+        ))
     }
 
     /// [`Self::ask`] for a command that takes the encoder `&mut`: its reply
@@ -291,13 +363,13 @@ impl<E: EncoderOps> EncoderThread<E> {
         Ok(adopted)
     }
 
-    pub async fn rebuild_spec(&self, bps: u32) -> Result<Option<E::RebuildSpec>> {
+    pub async fn rebuild_spec(&mut self, bps: u32) -> Result<Option<E::RebuildSpec>> {
         let (tx, rx) = oneshot::channel();
         self.ask(Cmd::RebuildSpec(bps, tx), rx).await
     }
 
     pub async fn rebuild_spec_at(
-        &self,
+        &mut self,
         width: u32,
         height: u32,
         fps: u32,
@@ -308,7 +380,7 @@ impl<E: EncoderOps> EncoderThread<E> {
             .await
     }
 
-    pub async fn rate_stats(&self) -> Result<E::Stats> {
+    pub async fn rate_stats(&mut self) -> Result<E::Stats> {
         let (tx, rx) = oneshot::channel();
         self.ask(Cmd::RateStats(tx), rx).await
     }
@@ -319,8 +391,9 @@ impl<E: EncoderOps> EncoderThread<E> {
         self.ask_fresh(Cmd::With(Box::new(f), tx), rx).await
     }
 
-    /// Has the thread exited (an encoder panic)? The next command would fail
-    /// either way; this lets a caller notice without sending one.
+    /// Has the thread exited (an encoder panic) or been left behind (#5115)?
+    /// The next command would fail either way; this lets a caller notice
+    /// without sending one.
     pub fn is_alive(&self) -> bool {
         self.join.as_ref().is_some_and(|j| !j.is_finished())
     }
@@ -333,9 +406,19 @@ impl<E: EncoderOps> Drop for EncoderThread<E> {
         // thread that panicked yields `Err`, which there is nothing to do
         // about here — the panic was already reported when it happened.
         self.tx.take();
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
+        let Some(join) = self.join.take() else {
+            return;
+        };
+        // #5115 — a session can end while its encoder's call is stuck. This
+        // runs on a runtime worker, before the pump lets go of its capture, so
+        // it waits no longer than a command would.
+        if let Some(within) = self.within
+            && self.ended.recv_timeout(within) == Err(RecvTimeoutError::Timeout)
+        {
+            self.leave_behind(within);
+            return;
         }
+        let _ = join.join();
     }
 }
 
@@ -878,6 +961,207 @@ mod tests {
         assert!(!t.is_alive());
         assert!(t.request_keyframe().await.is_err());
         assert!(t.encode(frame(2)).await.is_err());
+    }
+
+    /// #5115 — an encoder whose encode does not return until the test lets it:
+    /// the driver call that spins.
+    struct Stuck {
+        entered: std::sync::mpsc::Sender<()>,
+        gate: Receiver<()>,
+        dropped_on: Arc<Mutex<Option<String>>>,
+    }
+
+    impl Drop for Stuck {
+        fn drop(&mut self) {
+            let name = std::thread::current().name().unwrap_or("?").to_string();
+            *self.dropped_on.lock().unwrap() = Some(name);
+        }
+    }
+
+    impl EncoderOps for Stuck {
+        type Rebuilt = ();
+        type RebuildSpec = ();
+        type Stats = ();
+
+        fn encode_sync(&mut self, _frame: &Frame) -> Result<Vec<crate::encode::EncodedPacket>> {
+            let _ = self.entered.send(());
+            let _ = self.gate.recv();
+            Ok(Vec::new())
+        }
+        fn set_bitrate(&mut self, _bps: u32) {}
+        fn request_keyframe(&mut self) {}
+        fn adopt_rebuilt(&mut self, _rebuilt: ()) -> bool {
+            false
+        }
+        fn rebuild_spec(&self, _bps: u32) -> Option<()> {
+            None
+        }
+        fn caps(&self) -> EncoderCaps {
+            EncoderCaps {
+                name: "stuck",
+                supports_dynamic_bitrate: false,
+                reconfig_forces_idr: false,
+                chroma444: false,
+            }
+        }
+        fn current_maxrate_bps(&self) -> u32 {
+            200_000
+        }
+        fn rate_stats(&self) {}
+        fn is_fresh(&self) -> bool {
+            true
+        }
+    }
+
+    /// The bound the stuck cells run with, and what a cell waits before it
+    /// calls a wait endless.
+    const BOUND: Duration = Duration::from_millis(300);
+    const ENDLESS: Duration = Duration::from_secs(5);
+
+    /// #5115 — the freeze itself: the encode call never returns. The pump's
+    /// wait ends at the bound with the error the ladder answers with a rebuild,
+    /// the stuck thread is joined by nobody, and the session's next frame goes
+    /// through a new encoder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_encoder_that_never_answers_is_left_behind_and_the_session_goes_on() {
+        let (entered, _entered) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let dropped_on = Arc::new(Mutex::new(None));
+        let stuck = Stuck {
+            entered,
+            gate,
+            dropped_on: dropped_on.clone(),
+        };
+        let mut t = EncoderThread::spawn_within(stuck, "stuck", Some(BOUND))
+            .ok()
+            .expect("spawn");
+        // Declared after `t`, so a cell that fails here frees the thread before
+        // it joins it, and fails instead of hanging.
+        let release = release;
+
+        let e = tokio::time::timeout(ENDLESS, t.encode(frame(1)))
+            .await
+            .expect("the wait for a call that never returns has no end")
+            .expect_err("a call that never returned has no packets");
+        let mut ladder = crate::encode::EncodeErrorLadder::default();
+        assert_eq!(
+            ladder.on_error(&e),
+            crate::encode::EncodeErrorAction::Rebuild,
+            "{e}"
+        );
+
+        // Whatever the pump still asks of it is refused at once, by the same
+        // kind of error, and the drop waits for nothing.
+        let asked = std::time::Instant::now();
+        let again = t.encode(frame(2)).await.unwrap_err();
+        assert!(again.is::<crate::encode::EncoderSpent>(), "{again}");
+        assert!(t.request_keyframe().await.is_err());
+        assert!(!t.is_alive());
+        drop(t);
+        assert!(asked.elapsed() < BOUND, "{:?}", asked.elapsed());
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut next = EncoderHandle::new(fake(&log, &Arc::new(Mutex::new(None))), true, "next");
+        assert!(next.is_fresh(), "its first frame is a key frame");
+        assert_eq!(next.encode(&frame(3)).await.unwrap()[0].data, vec![3]);
+
+        // A call that does return in the end leaks nothing: the thread finds
+        // its channel closed and ends its encoder itself.
+        assert_eq!(*dropped_on.lock().unwrap(), None);
+        drop(release);
+        let until = std::time::Instant::now() + ENDLESS;
+        while dropped_on.lock().unwrap().is_none() && std::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            dropped_on.lock().unwrap().as_deref(),
+            Some("rc-enc-stuck"),
+            "the encoder ends on its own thread"
+        );
+    }
+
+    /// #5115 — the capture is free again: a session that ends while its
+    /// encoder's call is stuck drops what it holds beside the encoder. The pump
+    /// declares its capturer before its encoder, so the encoder's drop runs
+    /// first, and a join with no end there kept the screen's seat for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_that_ends_on_a_stuck_call_lets_its_capture_go() {
+        let (entered, has_entered) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let stuck = Stuck {
+            entered,
+            gate,
+            dropped_on: Arc::new(Mutex::new(None)),
+        };
+        let capture = Arc::new(());
+        let seat = Arc::downgrade(&capture);
+        let pump = tokio::spawn(async move {
+            let _capturer = capture;
+            let mut encoder = EncoderHandle::Threaded(
+                EncoderThread::spawn_within(stuck, "ends", Some(BOUND))
+                    .ok()
+                    .expect("spawn"),
+            );
+            let _ = encoder.encode(&frame(1)).await;
+            std::future::pending::<()>().await;
+        });
+        let release = release;
+        has_entered.recv().expect("the encode reached the encoder");
+        pump.abort();
+        let until = std::time::Instant::now() + ENDLESS;
+        while seat.upgrade().is_some() && std::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            seat.upgrade().is_none(),
+            "the session is over and its capture is still held"
+        );
+        drop(release);
+    }
+
+    /// #5115 — who has a bound: an encoder a vendor's driver works for. A
+    /// software encoder's slow frame is waited for, as before.
+    #[tokio::test]
+    async fn only_a_hardware_encoder_has_a_bound() {
+        struct Software;
+        impl EncoderOps for Software {
+            type Rebuilt = ();
+            type RebuildSpec = ();
+            type Stats = ();
+            const HARDWARE: bool = false;
+            fn encode_sync(&mut self, _: &Frame) -> Result<Vec<crate::encode::EncodedPacket>> {
+                Ok(Vec::new())
+            }
+            fn set_bitrate(&mut self, _: u32) {}
+            fn request_keyframe(&mut self) {}
+            fn adopt_rebuilt(&mut self, _: ()) -> bool {
+                false
+            }
+            fn rebuild_spec(&self, _: u32) -> Option<()> {
+                None
+            }
+            fn caps(&self) -> EncoderCaps {
+                EncoderCaps {
+                    name: "software",
+                    supports_dynamic_bitrate: true,
+                    reconfig_forces_idr: false,
+                    chroma444: false,
+                }
+            }
+            fn current_maxrate_bps(&self) -> u32 {
+                1
+            }
+            fn rate_stats(&self) {}
+            fn is_fresh(&self) -> bool {
+                false
+            }
+        }
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let dropped_on = Arc::new(Mutex::new(None));
+        let hardware = EncoderThread::spawn(fake(&log, &dropped_on), "hw");
+        assert_eq!(hardware.ok().unwrap().within, Some(ANSWER_WITHIN));
+        let software = EncoderThread::spawn(Software, "sw");
+        assert_eq!(software.ok().unwrap().within, None);
     }
 
     /// M1b — an operation the trait does not name (`set_speed` on the VP9

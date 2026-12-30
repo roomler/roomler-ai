@@ -525,26 +525,110 @@ const BITRATE_LADDER_BPS: &[u32] = &[
 /// and always-compiled, so it unit-tests on the default `cargo test --lib` even
 /// though the FFmpeg encoder that consumes it is CI-only on the dev box.
 pub fn coarsen_bitrate(bps: u32) -> u32 {
-    let first = BITRATE_LADDER_BPS[0];
-    let last = BITRATE_LADDER_BPS[BITRATE_LADDER_BPS.len() - 1];
-    if bps <= first {
-        return first;
-    }
-    if bps >= last {
-        return last;
-    }
-    let mut best = first;
-    let mut best_dist = bps.abs_diff(best);
-    for &rung in &BITRATE_LADDER_BPS[1..] {
-        let d = bps.abs_diff(rung);
-        // Strictly-smaller so ties resolve to the LOWER rung (we iterate
-        // ascending) — a mild conservative bias on a congested link.
-        if d < best_dist {
-            best = rung;
-            best_dist = d;
+    Ladder::Legacy.coarsen(bps)
+}
+
+/// FR-135 R12 (§6.6) — the rungs a `high_refresh` session climbs: today's
+/// ladder, then 32, 40, 50, 65, 80, 100, 130 and 160 M.
+///
+/// A direct session's ceiling above 60 fps runs far past 25 M: the agent asked
+/// 96.7 Mbit/s for AV1 at 144 and 2560×1600 (FR-119 AC5). Every target above
+/// 25 M snapped to the last rung of [`BITRATE_LADDER_BPS`], so a session that
+/// dipped and recovered climbed back to 25 M and stayed there for good (#3050).
+/// The new rungs are 1.23× to 1.3× apart, about today's top steps (1.25×), so
+/// a move crosses a rung about as often above 25 M as below it.
+const BITRATE_LADDER_HIGH_BPS: &[u32] = &[
+    100_000,
+    150_000,
+    200_000,
+    300_000,
+    400_000,
+    550_000,
+    750_000,
+    1_000_000,
+    1_500_000,
+    2_000_000,
+    3_000_000,
+    4_500_000,
+    6_000_000,
+    8_000_000,
+    12_000_000,
+    16_000_000,
+    20_000_000,
+    25_000_000,
+    32_000_000,
+    40_000_000,
+    50_000_000,
+    65_000_000,
+    80_000_000,
+    100_000_000,
+    130_000_000,
+    160_000_000,
+];
+
+/// FR-135 R12 — which ladder a session's encoder and its plan snap a target to,
+/// decided once, where the session opens, from its `high_refresh` media path
+/// ([`Ladder::of`]). A session never changes ladder mid-flight.
+///
+/// The encoder's in-place reconfigure, its background replacement and FR-70's
+/// `Plan` all snap on the session's ladder, so the plan and the pump keep
+/// agreeing rung for rung (`plan_divergences`) on either one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Ladder {
+    /// Today's ladder, topping at 25 M: `rc_media_legacy=high_refresh`, and
+    /// every session until R12's flip.
+    #[default]
+    Legacy,
+    /// [`BITRATE_LADDER_HIGH_BPS`], topping at 160 M.
+    High,
+}
+
+impl Ladder {
+    /// The ladder of a session whose `high_refresh` path is `on`
+    /// (`MediaPaths::is_new(MediaPath::HighRefresh)`, read once where its pump
+    /// starts, by `PlanKnobs::for_session`).
+    pub fn of(high_refresh: bool) -> Self {
+        if high_refresh {
+            Self::High
+        } else {
+            Self::Legacy
         }
     }
-    best
+
+    /// The rungs, ascending.
+    pub fn rungs(self) -> &'static [u32] {
+        match self {
+            Self::Legacy => BITRATE_LADDER_BPS,
+            Self::High => BITRATE_LADDER_HIGH_BPS,
+        }
+    }
+
+    /// Snap `bps` to this ladder's nearest rung, as [`coarsen_bitrate`] does on
+    /// today's: below the first rung is the first, above the last is the last,
+    /// and a tie goes to the lower rung.
+    pub fn coarsen(self, bps: u32) -> u32 {
+        let rungs = self.rungs();
+        let first = rungs[0];
+        let last = rungs[rungs.len() - 1];
+        if bps <= first {
+            return first;
+        }
+        if bps >= last {
+            return last;
+        }
+        let mut best = first;
+        let mut best_dist = bps.abs_diff(best);
+        for &rung in &rungs[1..] {
+            let d = bps.abs_diff(rung);
+            // Strictly-smaller so ties resolve to the LOWER rung (we iterate
+            // ascending) — a mild conservative bias on a congested link.
+            if d < best_dist {
+                best = rung;
+                best_dist = d;
+            }
+        }
+        best
+    }
 }
 
 #[cfg(test)]
@@ -1079,5 +1163,118 @@ mod tests {
         assert_eq!(bps, 1_800_000);
         assert!(nine.more(), "the ninth is not kept, and the record says so");
         assert!(!nine.contains(Cause::Ceiling(CeilingSource::Opener)));
+    }
+
+    /// FR-135 R12 — off, the ladder is today's, value for value: the legacy
+    /// arm of [`Ladder`], which [`coarsen_bitrate`] now is, against the walk
+    /// `coarsen_bitrate` had before R12 (kept here as it was), at every
+    /// 1 kbit/s from 0 to 200 M, so a session without `high_refresh` snaps
+    /// exactly as before.
+    #[test]
+    fn the_legacy_ladder_is_today_s_at_every_rate() {
+        fn before_r12(bps: u32) -> u32 {
+            let first = BITRATE_LADDER_BPS[0];
+            let last = BITRATE_LADDER_BPS[BITRATE_LADDER_BPS.len() - 1];
+            if bps <= first {
+                return first;
+            }
+            if bps >= last {
+                return last;
+            }
+            let mut best = first;
+            let mut best_dist = bps.abs_diff(best);
+            for &rung in &BITRATE_LADDER_BPS[1..] {
+                let d = bps.abs_diff(rung);
+                if d < best_dist {
+                    best = rung;
+                    best_dist = d;
+                }
+            }
+            best
+        }
+        assert_eq!(Ladder::default(), Ladder::Legacy);
+        assert_eq!(Ladder::of(false), Ladder::Legacy);
+        assert_eq!(Ladder::Legacy.rungs(), BITRATE_LADDER_BPS);
+        assert_eq!(Ladder::Legacy.rungs().last(), Some(&25_000_000));
+        for bps in (0..=200_000_000).step_by(1_000) {
+            assert_eq!(coarsen_bitrate(bps), before_r12(bps), "{bps}");
+            assert_eq!(Ladder::Legacy.coarsen(bps), before_r12(bps), "{bps}");
+        }
+    }
+
+    /// FR-135 R12 (#3050) — on, the ladder agrees with today's at and below
+    /// 25 M, adds §6.6's eight rungs above it, and reaches 160 M: a target
+    /// the law grants above 25 M is no longer held at 25 M.
+    #[test]
+    fn the_high_ladder_adds_rungs_above_25_m_and_changes_nothing_below() {
+        assert_eq!(Ladder::of(true), Ladder::High);
+        let legacy = BITRATE_LADDER_BPS;
+        assert_eq!(
+            &BITRATE_LADDER_HIGH_BPS[..legacy.len()],
+            legacy,
+            "today's ladder is the high ladder's prefix"
+        );
+        assert_eq!(
+            &BITRATE_LADDER_HIGH_BPS[legacy.len()..],
+            &[
+                32_000_000,
+                40_000_000,
+                50_000_000,
+                65_000_000,
+                80_000_000,
+                100_000_000,
+                130_000_000,
+                160_000_000
+            ],
+            "FR-135 §6.6's rungs"
+        );
+        assert!(
+            BITRATE_LADDER_HIGH_BPS.windows(2).all(|w| w[0] < w[1]),
+            "ascending"
+        );
+        assert_eq!(Ladder::High.rungs().last(), Some(&160_000_000));
+        // At and below today's top the two ladders snap alike; above the
+        // midpoint between 25 M and 32 M they part.
+        for bps in (0..=28_500_000).step_by(1_000) {
+            assert_eq!(Ladder::High.coarsen(bps), coarsen_bitrate(bps), "{bps}");
+        }
+        // The field's case: a recovered direct session whose ceiling is far
+        // above 25 M climbs to the rung under it (#3050), and a target past the
+        // top lands on the top.
+        assert_eq!(coarsen_bitrate(96_700_000), 25_000_000, "today: held");
+        assert_eq!(Ladder::High.coarsen(96_700_000), 100_000_000);
+        assert_eq!(Ladder::High.coarsen(43_000_000), 40_000_000);
+        assert_eq!(Ladder::High.coarsen(29_000_000), 32_000_000);
+        assert_eq!(Ladder::High.coarsen(500_000_000), 160_000_000);
+        for &rung in BITRATE_LADDER_HIGH_BPS {
+            assert_eq!(Ladder::High.coarsen(rung), rung, "{rung} is a fixed point");
+        }
+        // The midpoint between two of the new rungs ties to the lower one.
+        assert_eq!(Ladder::High.coarsen(36_000_000), 32_000_000);
+    }
+
+    /// FR-135 R12 — the high ladder is monotonic, and its steps above 25 M are
+    /// 1.23× to 1.3×, against today's finest of 1.25× (16 → 20 → 25 M), so a
+    /// move crosses a rung about as often there as it does below: each
+    /// crossing is an in-place reconfigure on NVENC, and a rebuild on QSV and
+    /// AMF. The bound below is 1.2×, so a rung added between two of these
+    /// fails here.
+    #[test]
+    fn the_high_ladder_is_monotonic_and_spaced_as_today_s() {
+        let mut prev = 0;
+        for bps in (0..=170_000_000).step_by(10_000) {
+            let c = Ladder::High.coarsen(bps);
+            assert!(c >= prev, "{c} < {prev} at {bps}");
+            prev = c;
+        }
+        let legacy = BITRATE_LADDER_BPS.len();
+        for w in BITRATE_LADDER_HIGH_BPS[legacy - 1..].windows(2) {
+            assert!(
+                u64::from(w[1]) * 100 >= u64::from(w[0]) * 120,
+                "{} -> {} is finer than 1.2x",
+                w[0],
+                w[1]
+            );
+        }
     }
 }

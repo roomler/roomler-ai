@@ -125,6 +125,10 @@ pub struct LiveSession {
     /// Hub's own sessions apart.
     pub external: bool,
 
+    /// #3962 — this session's viewer was told that nothing on the device could
+    /// show its question (`rc:consent.no_surface`): once a session.
+    pub no_surface_told: bool,
+
     /// FR-138 — the row's fencing number (`RemoteSession::attach_seq`) as this
     /// hub holds it: 0 for a session created here, the committed number for
     /// one a claim resumed here. Every write the hub decides on its own (a
@@ -188,6 +192,7 @@ impl LiveSession {
             max_duration: None,
             idle_secs: None,
             external: false,
+            no_surface_told: false,
             attach_seq: 0,
             resume_secs: None,
             controller_gen: 0,
@@ -287,6 +292,7 @@ impl LiveSession {
             max_duration: None,
             idle_secs: None,
             external: false,
+            no_surface_told: false,
             attach_seq,
             resume_secs: None,
             controller_gen: 0,

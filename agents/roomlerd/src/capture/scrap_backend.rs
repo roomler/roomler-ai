@@ -84,6 +84,11 @@ pub struct ScrapCapture {
     origin: (i32, i32),
     /// FR-119 P2b-3 — the captured display's refresh rate, read at the open.
     refresh_hz: Option<u16>,
+    /// FR-135 R12 (FR-167 #4996) — opened for a stage's pace (the `one_clock`
+    /// path, FR-167 D34): no gate of its own (`gate::pull_gates`), and on
+    /// macOS, which opens paced only on `high_refresh`, the worker waits on
+    /// the stream's delivery instead of polling for it.
+    paced_by_stage: bool,
 }
 
 /// FR-85 P1d — where a display sits in screen coordinates. DXGI's first
@@ -103,6 +108,16 @@ fn display_origin(_d: &Display) -> (i32, i32) {
 
 impl ScrapCapture {
     pub fn primary(target_fps: u32, downscale: DownscalePolicy) -> Result<Self> {
+        Self::primary_paced(target_fps, downscale, false)
+    }
+
+    /// [`Self::primary`], opened to be paced by the capture stage when
+    /// `paced_by_stage` (FR-135 R12, `capture::pace::Open::paced_by_stage`).
+    pub fn primary_paced(
+        target_fps: u32,
+        downscale: DownscalePolicy,
+        paced_by_stage: bool,
+    ) -> Result<Self> {
         // macOS: a missing Screen Recording grant does NOT fail
         // Capturer::new — CGDisplayStream opens fine and delivers
         // wallpaper-only frames, which reads as "black screen" with an
@@ -113,9 +128,9 @@ impl ScrapCapture {
             tracing::warn!(
                 "macOS Screen Recording permission MISSING — capture will deliver blank/wallpaper-only frames. \
                  Turn on roomlerd under System Settings → Privacy & Security → Screen & System Audio Recording, \
-                 then restart the agent: macOS applies it to a freshly started process only (its own Quit & \
-                 Reopen, Restart in the Roomler menu-bar app, or launchctl kickstart -k \
-                 gui/$UID/com.roomler.agent) (#3164)"
+                 {} (#3164)",
+                // #3751 — by this Mac's layout: the LaunchAgent's restart, or the daemon's.
+                crate::supervision::restart_after_grant_here()
             );
         }
 
@@ -446,6 +461,7 @@ impl ScrapCapture {
                         start,
                         downscale,
                         zero_copy,
+                        paced_by_stage,
                     );
                     // #3671 — the grab's wait for its reply is what finds a
                     // server that went away, and the frame it returned is
@@ -504,18 +520,21 @@ impl ScrapCapture {
         let refresh_hz = None;
         tracing::info!(?refresh_hz, "scrap capture: the display's refresh rate");
 
+        // FR-135 R12 — the open's gates by the move's rule.
+        let (target_frame_period, slot_first) = super::gate::pull_gates(paced_by_stage, target_fps);
         Ok(Self {
             cmd_tx,
             width,
             height,
             monitor: 0,
-            target_frame_period: super::gate::legacy_period(target_fps),
+            target_frame_period,
             last_frame_at: None,
-            slot_first: super::gate::pull_gate(target_fps),
+            slot_first,
             desired,
             unchanged,
             origin,
             refresh_hz,
+            paced_by_stage,
         })
     }
 
@@ -595,6 +614,9 @@ fn whole_frame(
     (buf.to_vec().into(), width, height, stride)
 }
 
+// FR-135 R12 — the eighth is the Mac's wake (`wake_on_delivery`); each is a
+// fact of this capture's open, read on the worker for every grab.
+#[allow(clippy::too_many_arguments)]
 fn capture_one_blocking(
     cap: &mut Capturer,
     width: u32,
@@ -603,11 +625,22 @@ fn capture_one_blocking(
     start: Instant,
     downscale: DownscalePolicy,
     zero_copy: bool,
+    wake_on_delivery: bool,
 ) -> CaptureReply {
     // Give the compositor a budget — if nothing is ready within ~100 ms we
     // return None and let the async side decide whether to retry.
     let deadline = Instant::now() + Duration::from_millis(100);
+    #[cfg(not(target_os = "macos"))]
+    let _ = wake_on_delivery;
     loop {
+        // FR-135 R12 (FR-167 #4996) — on the `high_refresh` path a Mac waits in
+        // the stream's slot for its handler's delivery, at most the rest of the
+        // budget, and the take below finds it: no 2 ms poll. Elsewhere, and off
+        // that path, the loop is as it was.
+        #[cfg(target_os = "macos")]
+        if wake_on_delivery {
+            cap.wait_within(deadline.saturating_duration_since(Instant::now()));
+        }
         match cap.frame() {
             Ok(buf) => {
                 let stride = frame_stride(&buf, width, height);
@@ -673,12 +706,20 @@ impl ScreenCapture for ScrapCapture {
     /// The macOS stream itself is unthrottled, so a 120 Hz panel delivers what
     /// this asks for.
     fn set_target_fps(&mut self, fps: u32) {
-        self.target_frame_period = super::gate::legacy_period(fps);
-        self.slot_first = super::gate::pull_gate(fps);
+        // FR-135 R12 — the move's gates by the open's rule; none on the
+        // stage's path.
+        (self.target_frame_period, self.slot_first) =
+            super::gate::pull_gates(self.paced_by_stage, fps);
     }
 
     fn backend(&self) -> &'static str {
         "scrap"
+    }
+
+    /// FR-135 R12 — opened for a stage's pace (`one_clock`, FR-167 D34): the
+    /// stage's cadence is this capture's one gate.
+    fn paced_by_stage(&self) -> bool {
+        self.paced_by_stage
     }
 
     fn refresh_hz(&self) -> Option<u16> {
@@ -721,6 +762,10 @@ impl ScreenCapture for ScrapCapture {
         } else if let Some(last) = self.last_frame_at {
             let elapsed = last.elapsed();
             if elapsed < self.target_frame_period {
+                #[allow(
+                    clippy::unchecked_time_subtraction,
+                    reason = "elapsed < target_frame_period, one read of the clock"
+                )]
                 tokio::time::sleep(self.target_frame_period - elapsed).await;
             }
         }

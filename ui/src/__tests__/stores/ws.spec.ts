@@ -602,6 +602,24 @@ describe('useWsStore', () => {
     })
   })
 
+  describe('the wait for one message', () => {
+    it('#5302: a wait that another one replaced does not end that one', async () => {
+      const store = useWsStore()
+      store.connect()
+      mockWsInstance.simulateOpen()
+      mockWsInstance.simulateConnected()
+      const first = store.waitForMessage('media:produce_result', 1_000)
+      const over = expect(first).rejects.toThrow('did not answer in time')
+      vi.advanceTimersByTime(600)
+      const second = store.waitForMessage('media:produce_result', 1_000)
+      vi.advanceTimersByTime(600)
+      await over
+      mockWsInstance.simulateMessage({ type: 'media:produce_result', data: { id: 'p2' } })
+      vi.advanceTimersByTime(600)
+      await expect(second).resolves.toEqual({ id: 'p2' })
+    })
+  })
+
   describe('ping interval', () => {
     it('should send ping every 30 seconds after connecting', () => {
       const store = useWsStore()

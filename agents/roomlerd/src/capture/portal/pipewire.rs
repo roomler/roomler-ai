@@ -662,7 +662,7 @@ struct Shared {
     first_frame: Option<FrameReport>,
     /// Where copied frames go, when streaming. `None` = P3c-i's
     /// count-and-report mode.
-    frame_tx: Option<std::sync::mpsc::SyncSender<(super::wire::FrameHeader, Vec<u8>)>>,
+    frame_tx: Option<super::newest::NewestSender<(super::wire::FrameHeader, Vec<u8>)>>,
     /// Frames thrown away because the consumer was behind. Counted rather than
     /// silent: a capture dropping most of what it produces is a very different
     /// problem from one producing nothing.
@@ -776,8 +776,9 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
             // ⚠️ DROP when the consumer is behind; never block. This runs on
             // PipeWire's own thread, so waiting here stalls the compositor's
             // producer — and a capture pipeline wants the NEWEST frame, not a
-            // queue of stale ones.
-            if tx.try_send((h, bytes)).is_err() {
+            // queue of stale ones. #5149 — so the oldest one waiting goes: on
+            // a desktop that goes still now, this one is the last for minutes.
+            if tx.send((h, bytes)).is_some() {
                 shared.dropped += 1;
             }
         }
@@ -1068,7 +1069,7 @@ fn negotiate_blocking(
     node_id: u32,
     max_fps: u32,
     want_frames: u32,
-    frame_tx: Option<std::sync::mpsc::SyncSender<(super::wire::FrameHeader, Vec<u8>)>>,
+    frame_tx: Option<super::newest::NewestSender<(super::wire::FrameHeader, Vec<u8>)>>,
     state: Option<Arc<std::sync::atomic::AtomicI32>>,
 ) -> Result<(NegotiatedFormat, Option<FrameReport>), PwError> {
     let lib = Lib::load()?;
@@ -1176,9 +1177,9 @@ fn negotiate_blocking(
 /// A running capture: the agreed format, plus frames as they arrive.
 pub struct StreamHandle {
     pub format: NegotiatedFormat,
-    /// ⚠️ Bounded and lossy by design — see the `try_send` in `on_process`.
+    /// ⚠️ Bounded and lossy by design — see the `send` in `on_process`.
     /// A closed channel means the PipeWire loop stopped.
-    pub frames: std::sync::mpsc::Receiver<(super::wire::FrameHeader, Vec<u8>)>,
+    pub frames: super::newest::NewestReceiver<(super::wire::FrameHeader, Vec<u8>)>,
     /// FR-93 P5c — the stream's `pw_stream_state` as its loop last reported
     /// it ([`PW_STREAM_STATE_STREAMING`] while frames can flow).
     pub state: Arc<std::sync::atomic::AtomicI32>,
@@ -1197,7 +1198,7 @@ pub struct StreamHandle {
 pub fn stream(source: PwSource, node_id: u32, max_fps: u32) -> Result<StreamHandle, PwError> {
     // Depth 2: enough that a brief hiccup in the writer costs no frame, small
     // enough that what arrives is always nearly current.
-    let (frame_tx, frames) = std::sync::mpsc::sync_channel(2);
+    let (frame_tx, frames) = super::newest::newest(2);
     let (err_tx, err_rx) = std::sync::mpsc::channel();
     // FR-93 P5c — the stream's state, for a caller that must tell a stream
     // whose source vanished (paused, no error) from an idle one.

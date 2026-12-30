@@ -434,7 +434,7 @@ async fn read(
     for by in bys {
         rows.extend(dao.read_daily_by(source, by, from, to).await?);
     }
-    rows.retain(|r| r.dims.get("repo").map(String::as_str) == Some(repo));
+    rows.retain(|r| r.dims.get("repo").is_some_and(|d| same_repo(d, repo)));
     let (mut ok, mut truncated) = (HashSet::new(), HashSet::new());
     for p in dao.pulls_between(source, from, to).await? {
         if p.status == PullStatus::Ok {
@@ -527,10 +527,37 @@ pub async fn section(state: &AppState, day: NaiveDate) -> Result<GithubSection, 
     Ok(GithubSection { counters, traffic })
 }
 
+/// The project's repository, and its name until it moved on 2026-12-08. The
+/// puller stores each day under the name it was asked with, so the days from
+/// before the setting followed the move carry the old one.
+const PROJECT_REPO: &str = "roomler/roomler-ai";
+const PROJECT_REPO_BEFORE: &str = "gjovanov/roomler-ai";
+
+/// Pure: whether a stored row's `repo` is the repository asked about, under
+/// its name or the one it had. A day is replaced whole, so it never holds both.
+fn same_repo(stored: &str, asked: &str) -> bool {
+    let now = |r| match r {
+        PROJECT_REPO_BEFORE => PROJECT_REPO,
+        r => r,
+    };
+    now(stored) == now(asked)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use roomler_ai_services::dao::growth::daily_row;
+
+    /// The days stored before the repository moved stay in its series, and no
+    /// other repository's do.
+    #[test]
+    fn a_day_stored_under_the_old_name_is_the_same_repository() {
+        assert!(same_repo("gjovanov/roomler-ai", "roomler/roomler-ai"));
+        assert!(same_repo("roomler/roomler-ai", "gjovanov/roomler-ai"));
+        assert!(same_repo("o/r", "o/r"));
+        assert!(!same_repo("o/r", "roomler/roomler-ai"));
+        assert!(!same_repo("gjovanov/roomler-ai-docs", "roomler/roomler-ai"));
+    }
 
     fn d(s: &str) -> NaiveDate {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()

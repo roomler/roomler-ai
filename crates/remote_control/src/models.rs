@@ -406,6 +406,11 @@ pub struct AgentCaps {
     ///   SYSTEM worker on a host whose policy lets services send it; a viewer
     ///   sends it only to an agent advertising it.
     ///
+    /// * `reliable-keys` — #3316: the agent takes a session's keys and buttons
+    ///   on a second `input` channel, reliable and ordered, and holds the
+    ///   motion on the first to their order. A viewer opens it only for an
+    ///   agent advertising it.
+    ///
     /// Empty / unset = a pre-P6 agent → the P3 single-holder rule stays.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input: Vec<String>,
@@ -506,6 +511,28 @@ pub struct AgentCaps {
     /// `waits` alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_wait: Option<UpdateWaitWord>,
+    /// #5125 — the release this device leaves alone ([`HeldRelease`]): its
+    /// install failed there twice, or the device rolled back from it. It acts on
+    /// a newer release, and on a push that names exactly this one, so
+    /// `update_mode` stays `self`. Live and host-wide, like `crash_health`. A
+    /// CLAIM by the host.
+    ///
+    /// `None` = it holds nothing back, or an agent older than the word. The
+    /// server pushes to both as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_release: Option<HeldRelease>,
+    /// #5132 — a release that is installed on this device while its `roomlerd.exe` is
+    /// still the one before it ([`HeldFile`]). Unlike [`Self::held_release`] nothing
+    /// failed and nothing is refused: the file goes in with a restart of Windows, or
+    /// once the program that has it open lets go. Said whether or not anybody pushed,
+    /// live and host-wide, like `crash_health`. A CLAIM by the host.
+    ///
+    /// The server does not refuse a push for it: the device looks at the file as the
+    /// push arrives, and answers [`UpdateWaitWord::WAITS_FOR_RESTART`] or finishes.
+    ///
+    /// `None` = nothing waits, or an agent older than the word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_file: Option<HeldFile>,
     /// VP9 chroma format the agent will emit on the
     /// `data-channel-vp9-444` transport. Values: `"yuv444"` (default,
     /// current behaviour, VP9 profile 1) for sharpest text via
@@ -552,8 +579,8 @@ pub struct AgentCaps {
     ///   `unavailable: {code, reason}` when there is no desktop to manage.
     ///   Advertised whenever the platform has a backend, so the viewer can
     ///   show WHY rather than hide the button. ⚠️ The hello is a boot-time
-    ///   snapshot: `status` without `list` can simply mean nobody had logged
-    ///   in yet when the daemon started; only the live reply can say.
+    ///   snapshot: `status` without `list` can mean nobody had logged in yet, or
+    ///   that the daemon did not ask (#5360); only the live reply can say.
     ///
     /// Empty / unset (older agents, macOS) → the browser hides the Apps menu.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -732,26 +759,49 @@ pub struct AgentCaps {
 /// see [`AgentCaps::update_refusal`]. The server refuses such a push up front
 /// (a 409, or a `refused` row in a bulk update) rather than counting a frame
 /// the device will ignore as an update delivered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateRefusal {
     /// A secondary enrollment: only the machine's primary drives its updater.
     PrimaryOrg,
     /// `auto_update = false` on the device.
     AutoUpdateOff,
+    /// #5125 — the device leaves this one release alone. Unlike the other two it
+    /// is about a release, not about every push: [`Self::about_this_push`].
+    HeldBack(HeldRelease),
 }
 
 impl UpdateRefusal {
     /// The stable code a client branches on.
-    pub fn code(self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::PrimaryOrg => "primary_org",
             Self::AutoUpdateOff => "auto_update_off",
+            Self::HeldBack(_) => HeldRelease::CODE,
         }
     }
 
+    /// #5125 — whether it refuses a push of `pin`, the newest release the caller
+    /// knows being `newest`. A held release refuses only a push that names no
+    /// release while that one is the newest: a pin to it is an admin's word that it
+    /// is to be tried again, any other release installs, and where the newest one is
+    /// not known the device answers for itself. `order` reads a release's version.
+    pub fn about_this_push<V: PartialEq>(
+        &self,
+        pin: Option<&str>,
+        newest: Option<&str>,
+        order: impl Fn(&str) -> Option<V>,
+    ) -> bool {
+        let Self::HeldBack(held) = self else {
+            return true;
+        };
+        let known = newest.and_then(&order).zip(order(&held.version));
+        pin.is_none() && known.is_some_and(|(newest, held)| newest == held)
+    }
+
     /// What an admin is told, including the way out.
-    pub fn reason(self) -> &'static str {
-        match self {
+    pub fn reason(&self) -> std::borrow::Cow<'static, str> {
+        let fixed = match self {
+            Self::HeldBack(held) => return held.reason().into(),
             Self::PrimaryOrg => {
                 "this device takes its updates from another organization: only the \
                  machine's primary enrollment drives its self-updater, so an update \
@@ -765,7 +815,8 @@ impl UpdateRefusal {
                  update ordered from here. Switch it on at the device (`roomler config \
                  set auto_update true`, or its Roomler settings), then restart its daemon"
             }
-        }
+        };
+        fixed.into()
     }
 }
 
@@ -1307,6 +1358,20 @@ pub enum RpcCap {
     /// while the device's own switch is on (`ROOMLERD_ACCESS_ENDS`, default
     /// on). Equality-matched, locked by test.
     TunnelFlowEnd,
+    /// FR-167 D23 — this device takes a pushed `rc_media_canary`
+    /// (`DesiredConfig::rc_media_canary`) behind its gates, and keeps the
+    /// crash guard that holds back an entry its daemon did not survive.
+    /// Advertised by every build that has both. The server refuses a push
+    /// that ADDS an entry for a device whose last hello did not advertise it
+    /// (`media_canary_unsupported`): a daemon without it drops the field
+    /// unread and would report the push applied. A push that only takes
+    /// entries away needs no verb, so a device that rolled back to an older
+    /// agent can still have its list taken away.
+    ///
+    /// ⚠️ Equality-matched like every verb here. `media-plan` shares its
+    /// `media-` start, and neither is a prefix of the other; a longer verb
+    /// that starts with `media-canary` is not it. Locked by test.
+    MediaCanary,
 }
 
 impl RpcCap {
@@ -1347,11 +1412,12 @@ impl RpcCap {
             Self::UpdateWait => "update-wait",
             Self::SshRevoke => "ssh-revoke",
             Self::TunnelFlowEnd => "tunnel-flow-end",
+            Self::MediaCanary => "media-canary",
         }
     }
 
     /// Every verb THIS build knows about.
-    pub const ALL: [RpcCap; 29] = [
+    pub const ALL: [RpcCap; 30] = [
         Self::Exec,
         Self::Originate,
         Self::Ssh,
@@ -1381,6 +1447,7 @@ impl RpcCap {
         Self::UpdateWait,
         Self::SshRevoke,
         Self::TunnelFlowEnd,
+        Self::MediaCanary,
     ];
 
     /// Parse a wire verb. `None` for anything unrecognised — see
@@ -1478,11 +1545,13 @@ impl AgentCaps {
     /// FR-67 P7 — why this enrollment will not act on an `rc:agent.update`
     /// pushed from this organization, or `None` when it will — or when it
     /// does not say (an older agent, or a value this server does not know).
+    /// #5125 — last, the release it holds back, which is no refusal of every
+    /// push: ask [`UpdateRefusal::about_this_push`].
     pub fn update_refusal(&self) -> Option<UpdateRefusal> {
         match self.update_mode.as_deref() {
             Some("primary_org") => Some(UpdateRefusal::PrimaryOrg),
             Some("off") => Some(UpdateRefusal::AutoUpdateOff),
-            _ => None,
+            _ => self.held_release.clone().map(UpdateRefusal::HeldBack),
         }
     }
 
@@ -1982,6 +2051,77 @@ pub enum ExecMode {
     On,
 }
 
+/// FR-168 — what root on this device may ask the server to do in its owner's
+/// name, through the device's own control socket: the origin's half of a CLI
+/// leg (`docs/fleet-rpc.md`, the update leg). Off by default, every field.
+///
+/// Exec's shape: [`ExecPolicy::can_originate`] blesses an origin for
+/// `roomler exec`, and this blesses one for the acts below. Without it, one
+/// compromised laptop of an admin's could push the admin's whole fleet.
+/// ⚠️ A flag means something only on a SYSTEM install, whose agent token only
+/// root or SYSTEM can read. On an attended install the person signed in can
+/// read the token and act as the origin, so the device page warns against
+/// setting it there.
+///
+/// Not `OriginPolicy`: `roomler_core::origin` already names the cookie-origin
+/// rule. A revive replaces the row (`AgentDao::revive`), so a re-enrolled
+/// device starts with every flag off.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliOrigin {
+    /// `roomler update push` may push an update, as this device's owner, to
+    /// the devices the owner may push from a browser (`MANAGE_AGENTS`,
+    /// re-checked at every use). Set and cleared by a `MANAGE_AGENTS` holder
+    /// (`PUT …/agent/{aid}/cli-origin`).
+    #[serde(default)]
+    pub update_push: bool,
+}
+
+/// FR-168 — one named target's answer to a device's `rc:update.request`
+/// ([`crate::signaling::ServerMsg::UpdateResponse`]). Strings, not enums,
+/// for the additive-wire reason: a newer server's refusal reaches an older
+/// CLI as a code it prints, never as a parse failure. Every field has a
+/// default.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdatePushResult {
+    /// The target as the request named it: a hex id or a device name.
+    #[serde(default)]
+    pub target: String,
+    /// The device it resolved to, within the origin's org. Absent when it
+    /// resolved to none (`not_found`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// That device's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// A live socket of the device's on the answering pod took the frame.
+    #[serde(default)]
+    pub delivered: bool,
+    /// When `delivered` is false and nothing refused the push: `offline` (no
+    /// pod holds the device's socket) or `other_pod` (one does, not the one
+    /// that answered: a roll's window, retried after 60 s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_delivered: Option<String>,
+    /// The device waits for its live work, up to the push's deadline, before
+    /// it installs: delivered, and it advertises `update-wait`.
+    #[serde(default)]
+    pub waits: bool,
+    /// The push's id, which the device's `update_wait` word names. Set when
+    /// a frame was sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_id: Option<String>,
+    /// The deadline the frame carried, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_secs: Option<u32>,
+    /// Why nothing was sent, as a stable code: a refusal (`not_found`, `self_not_alone`,
+    /// `pin_unordered`, `pin_downgrade`, `primary_org`, `auto_update_off`, `held_back`,
+    /// `would_cut`), or `up_to_date`, not one: the device already runs the pinned release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+    /// The refusal's words, for a person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Per-device remote-execution policy — gate 3 of four (see
 /// `docs/fleet-rpc.md`). Deliberately NOT folded into [`AccessPolicy`]:
 /// that grants screen-view, and "may watch your screen" must never be the
@@ -2378,14 +2518,108 @@ impl UpdateWaitWord {
     pub const DONE: &'static str = "done";
     /// The device will not act on the push: auto-update is off on it, or the check, download or install start the push asked for failed.
     pub const DROPPED: &'static str = "dropped";
+    /// #5125 — the push named no release, and the newest one is the one this
+    /// device leaves alone ([`Self::version`], [`AgentCaps::held_release`]).
+    pub const HELD_BACK: &'static str = HeldRelease::CODE;
+    /// #5132 — the release ([`Self::version`]) is installed already, and its
+    /// `roomlerd.exe` waits: for a restart of Windows, or for the program that has the
+    /// old one open ([`AgentCaps::held_file`]). Another push changes nothing. The word
+    /// reads by itself, because a page older than it shows it as it came.
+    pub const WAITS_FOR_RESTART: &'static str = "waits_for_restart";
     /// Every state a daemon may send, in wire spelling.
-    pub const STATES: [&'static str; 5] = [
+    pub const STATES: [&'static str; 7] = [
         Self::WAITING,
         Self::INSTALLING,
         Self::UP_TO_DATE,
         Self::DONE,
         Self::DROPPED,
+        Self::HELD_BACK,
+        Self::WAITS_FOR_RESTART,
     ];
+}
+
+/// #5132 — a release that is installed while the device still runs the one before it,
+/// as its caps carry it ([`AgentCaps::held_file`]): on Windows, another program had
+/// `roomlerd.exe` open while it was updated (`msiexec` ended 3010).
+///
+/// Only words and versions, as [`LastInstallWord`]. Strings, not enums, and a default
+/// for every field, for the additive-wire reason.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct HeldFile {
+    /// The installed release, as a plain version (`0.4.255`).
+    #[serde(default)]
+    pub version: String,
+    /// One of [`Self::WORDS`]: whether another program has the old file open now. A
+    /// word a reader does not know still means that the release waits.
+    #[serde(default)]
+    pub file: String,
+}
+
+impl HeldFile {
+    /// Another program has it open.
+    pub const HELD: &'static str = "held";
+    /// No longer: the device's next check puts the new one in, at most once a day.
+    pub const FREE: &'static str = "free";
+    /// The device's daemon has no right to ask (an attended install).
+    pub const UNKNOWN: &'static str = "unknown";
+    /// Every word a daemon may send, in wire spelling.
+    pub const WORDS: [&'static str; 3] = [Self::HELD, Self::FREE, Self::UNKNOWN];
+}
+
+/// #5125 — the release a device leaves alone, as its caps carry it
+/// ([`AgentCaps::held_release`]): its install failed there twice, or the device
+/// went back from it. A newer release installs as usual, and so does a push that
+/// names this one. A device can leave several alone; it tells of the newest.
+///
+/// Only words, versions, counts and unix times, as [`LastInstallWord`]. Strings,
+/// not enums, and a default for every field, for the additive-wire reason.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct HeldRelease {
+    /// The release, as a plain version (`0.4.256`).
+    #[serde(default)]
+    pub version: String,
+    /// One of [`Self::CAUSES`]. A word a reader does not know still means held.
+    #[serde(default)]
+    pub cause: String,
+    /// Its failed installs that counted.
+    #[serde(default)]
+    pub tries: u32,
+    /// Since when, unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_unix: Option<u64>,
+}
+
+impl HeldRelease {
+    /// The refusal's code, and the push state of the same meaning.
+    pub const CODE: &'static str = "held_back";
+    pub const INSTALL_FAILED: &'static str = "install_failed";
+    pub const ROLLED_BACK: &'static str = "rolled_back";
+    /// The device's root update helper had installed it, and found an older one in its
+    /// place. Who put that back it does not know, so no crash loop is claimed.
+    pub const PUT_BACK: &'static str = "put_back";
+    /// Every cause a daemon may send, in wire spelling.
+    pub const CAUSES: [&'static str; 3] = [Self::INSTALL_FAILED, Self::ROLLED_BACK, Self::PUT_BACK];
+
+    /// What an admin is told, including the way out that works on every such device: at
+    /// the device itself. Never to order the same update again, which it declines. An
+    /// update that names the version is a way out too, but not on every device nor from
+    /// everywhere: whoever refuses adds it where it knows that one would be taken.
+    fn reason(&self) -> String {
+        let version = &self.version;
+        let what = match self.cause.as_str() {
+            Self::ROLLED_BACK => {
+                "it crash-looped there and the device rolled itself back".to_string()
+            }
+            Self::INSTALL_FAILED => format!("its install failed there {} times", self.tries),
+            Self::PUT_BACK => "an older release was put back there after it".to_string(),
+            _ => "it had trouble with it".to_string(),
+        };
+        format!(
+            "this device holds {version} back: {what}. It takes the next release by itself. To \
+             have it try {version} all the same, run `roomlerd self-update --retry-held` on the \
+             device"
+        )
+    }
 }
 
 /// FR-92 P5b — what a device says about its keep busy, on every heartbeat.
@@ -2779,6 +3013,11 @@ pub struct Agent {
     /// pre-feature row deserialises to [`ExecMode::Off`].
     #[serde(default)]
     pub exec_policy: ExecPolicy,
+    /// FR-168 — what root on this device may ask in its owner's name over
+    /// its control socket (the origin's flags). `#[serde(default)]` → every
+    /// row before FR-168 reads every flag off.
+    #[serde(default)]
+    pub cli_origin: CliOrigin,
     /// FR-94 — an administrator anchored this Windows device, so its SYSTEM
     /// service holds a credential of its own (`POST /api/agent/anchor`). Who
     /// and when. The credential itself is never stored. `None` on every
@@ -3340,11 +3579,57 @@ pub struct DesiredConfig {
     /// each session's open, so it applies from the next session with no
     /// restart.
     ///
-    /// ⚠️ `rc_media_canary`, the key that turns a path's new code ON early, is
-    /// ABSENT and stays absent: turning a path on is a decision made on the
-    /// device or by a release, as `zero_copy` is (FR-132 decision 1).
+    /// `rc_media_canary`, the key that turns a path's new code ON early, is
+    /// the field below, and an entry it ADDS needs `ADMINISTRATOR` (FR-167
+    /// D23), not `MANAGE_AGENTS` alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rc_media_legacy: Option<String>,
+    /// FR-167 D23 — the media paths whose NEW code a session runs before the
+    /// path's built-in default does (`rc_media_canary`): comma-separated path
+    /// names, or `none`, in `rc_media_legacy`'s shape and checked the same way
+    /// (`check_media_path_list`). `rc_media_legacy` beats it on the device.
+    ///
+    /// ⚠️ Unlike every key above, this one turns code ON: code not yet proven
+    /// in the field, in a SYSTEM or root process. So the push is split in two
+    /// (`remote_config::decide` in the fleet module), FR-132 decision 1's two
+    /// halves:
+    /// - a request that ADDS a name the stored list lacks ([`Self::adds_media_canary`])
+    ///   needs `ADMINISTRATOR`, and a device whose last hello advertised
+    ///   [`RpcCap::MediaCanary`]: a daemon without the verb drops the field
+    ///   unread and would report the push applied;
+    /// - a shorter list, `none`, a clear or unmanaged needs `MANAGE_AGENTS`
+    ///   alone, as `rc_media_legacy` does: it can only take new code away;
+    /// - the same names need nothing beyond the write's own bit.
+    ///
+    /// ⚠️ `None` and `none` are different requests, everywhere: `None` is not
+    /// managed (the device keeps its own value), `none` is managed with no
+    /// entries (no canaries, whatever the device's owner set). Blank clears
+    /// the device's key.
+    ///
+    /// LIVE on the device, read at each session's open, behind the device's
+    /// own gates (the primary org, `remote_config_enabled`). An entry whose
+    /// session the daemon did not survive is held back by the device's crash
+    /// guard until the list stops naming it (`docs/remote-config.md`).
+    /// Temporary: FR-167's AC16 removes the key at R15.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rc_media_canary: Option<String>,
+    /// #4947 — the IPv6 host switch (`ice_host_ipv6`): whether the device's
+    /// sessions and data-channel tunnels offer ICE host candidates on its IPv6
+    /// addresses. A tribool pushed as a word, as `color_description` is: `on`
+    /// pins `true`, `off`, or blank, which CLEARS the key back to its built-in
+    /// default (on), which follows each release. `MANAGE_AGENTS` alone:
+    /// it is no gate, and `off` only removes host candidates on IPv6 addresses
+    /// (on Windows, what agents before #4949 offered). `on` or a blank also
+    /// undoes an `off` the owner set on the device, the ground on which
+    /// `ssh_exec_streaming` is absent above. This key is no kill switch for a
+    /// data path: a session's data flows either way. The operator kept both
+    /// directions behind `remote_config_enabled`, as for `exec_enabled` (the
+    /// ruling of 2026-12-14); `ROOMLERD_ICE_HOST_IPV6=0` beats every push. The
+    /// control socket, Fleet RPC, SSH and the overlay never read it, so a push
+    /// cannot cut a device off. The server reads the word with
+    /// [`parse_pushed_tribool`]; a push applies at a restart (`needs_restart`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ice_host_ipv6: Option<String>,
     /// Bumped on every write. The agent reports the revision it has applied,
     /// so "asked for" and "actually running" can be told apart in the UI —
     /// without it, a device that refused the config and one that never heard
@@ -3371,6 +3656,25 @@ impl DesiredConfig {
             && self.color_description.is_none()
             && self.zero_copy_deny.is_none()
             && self.rc_media_legacy.is_none()
+            && self.rc_media_canary.is_none()
+            && self.ice_host_ipv6.is_none()
+    }
+
+    /// FR-167 D23 — does this request ADD an `rc_media_canary` entry to the
+    /// list `current` (the stored request) holds? A name the request lists
+    /// and the stored list does not, compared as sets of whole names read as
+    /// the device reads them ([`media_path_names`]), so order, spacing and a
+    /// repeat change nothing, and `a` → `b` adds `b`.
+    ///
+    /// From not managed (`None`) to a list adds every name in it: the server
+    /// does not know what the device's own file holds, so it never counts a
+    /// name as already on. A shorter list, `none`, a clear and not managed add
+    /// nothing.
+    pub fn adds_media_canary(&self, current: &Self) -> bool {
+        let stored = media_path_names(current.rc_media_canary.as_deref());
+        media_path_names(self.rc_media_canary.as_deref())
+            .iter()
+            .any(|name| !stored.contains(name))
     }
 
     /// Whether this request touches the Fleet-RPC grant. Drives the
@@ -3423,6 +3727,12 @@ impl DesiredConfig {
             zero_copy_deny: _,
             // FR-135 — neither: it only sends a session back to old code.
             rc_media_legacy: _,
+            // FR-167 D23 — neither: an added entry is `decide`'s own arm,
+            // which asks `ADMINISTRATOR` ([`Self::adds_media_canary`]).
+            rc_media_canary: _,
+            // #4947 — neither: the IPv6 host switch only chooses whether a
+            // session offers host candidates on IPv6 addresses.
+            ice_host_ipv6: _,
             revision: _,
             updated_by: _,
             updated_at: _,
@@ -3497,6 +3807,20 @@ pub fn check_media_path_list(v: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// FR-167 D23 — the whole names a media-path list holds, read as the device
+/// reads one (`roomlerd`'s `media_paths::parse`): comma-separated, each entry
+/// trimmed, blank entries and `none` skipped, matched later by equality. Not
+/// managed (`None`), blank and `none` all hold no name; the request still tells
+/// them apart, this set does not. Names, not paths: whether a name is a path is
+/// the device build's to say.
+pub fn media_path_names(v: Option<&str>) -> std::collections::BTreeSet<&str> {
+    v.unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty() && *entry != "none")
+        .collect()
 }
 
 /// The spelling the server stores and pushes for what [`parse_pushed_tribool`]
@@ -3577,6 +3901,18 @@ pub struct ConfigReport {
     /// while the UI insisted it was open.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs_restart: Vec<String>,
+    /// FR-167 D23 — `rc_media_canary` entries the device HOLDS BACK, each as
+    /// `<path>:<why>` (`capture_wait:crashed`): named by the list, and turned
+    /// on by no session. `crashed` is the crash guard's: the daemon did not
+    /// survive a session that ran the entry, and every session refuses it
+    /// until the list stops naming it.
+    ///
+    /// ⚠️ Kept apart from `live` for the reason `needs_restart` is: a held
+    /// entry is written, managed and not in force, and a dialog that showed
+    /// the push applied would hide the one thing its operator has to act on.
+    /// Capped on the device and re-clamped on receipt ([`Self::MAX_HELD`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<String>,
     /// Why, for [`ConfigOutcome::Failed`]. Capped — see [`Self::MAX_DETAIL`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -3589,6 +3925,30 @@ impl ConfigReport {
     /// Bound on `detail`, applied on the device AND re-clamped on receipt — a
     /// limit that exists only on the reporting side is not a limit.
     pub const MAX_DETAIL: usize = 400;
+    /// Bound on `held`'s entries: a list holds at most 32 path names
+    /// ([`check_media_path_list`]).
+    pub const MAX_HELD: usize = 32;
+    /// Bound on one `held` entry, in characters: a path name of at most 32
+    /// and its reason.
+    pub const MAX_HELD_ENTRY: usize = 64;
+
+    /// FR-167 D23 — `held` as the server keeps it: at most [`Self::MAX_HELD`]
+    /// entries of at most [`Self::MAX_HELD_ENTRY`] characters each, with no
+    /// control character (a newline would forge a log line wherever an entry
+    /// is printed). The device is the untrusted side, so its own cap does not
+    /// count.
+    pub fn clamp_held(held: Vec<String>) -> Vec<String> {
+        held.into_iter()
+            .take(Self::MAX_HELD)
+            .map(|entry| {
+                entry
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(Self::MAX_HELD_ENTRY)
+                    .collect()
+            })
+            .collect()
+    }
 }
 
 /// FR-40 — an operator's standing request that a device retire its overlay
@@ -4026,6 +4386,15 @@ pub struct VisibleDeviceRow {
     /// The caller itself.
     #[serde(default)]
     pub is_self: bool,
+    /// FR-168 — the device's word for an update push (FR-156's
+    /// [`UpdateWaitWord`], as its caps carry it), so a release script that
+    /// pushed with `roomler update push` reads `waiting` and what it waits
+    /// for instead of blocking. Given only to a caller whose own row carries
+    /// [`CliOrigin::update_push`]: the word names a peer's live work in
+    /// `Busy`'s words, which no other device needs. Absent otherwise, and on
+    /// every row whose caps carry no word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_wait: Option<UpdateWaitWord>,
 }
 
 /// The page `GET /api/agent/self/devices` answers with.
@@ -4081,7 +4450,30 @@ mod visible_device_tests {
             asleep_since: None,
             ephemeral: false,
             is_self: false,
+            update_wait: None,
         }
+    }
+
+    /// FR-168 — a row carries the device's update word only when the route
+    /// put one there, and absent reads back as absent: an older daemon that
+    /// parses this row never meets the field, and a newer one reads a row
+    /// without it as no word.
+    #[test]
+    fn a_visible_row_carries_the_update_word_only_when_given() {
+        let v = serde_json::to_value(row()).unwrap();
+        assert!(v.get("update_wait").is_none(), "{v}");
+        let mut r = row();
+        r.update_wait = Some(UpdateWaitWord {
+            push_id: "6750a1b2c3d4e5f6a7b8c9d0".into(),
+            state: UpdateWaitWord::WAITING.into(),
+            waits_for: vec!["1 remote-control session(s)".into()],
+            until_unix: Some(1_796_000_900),
+            version: Some("0.4.251".into()),
+        });
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["update_wait"]["state"], "waiting", "{v}");
+        let back: VisibleDeviceRow = serde_json::from_value(v).unwrap();
+        assert_eq!(back, r);
     }
 
     /// FR-55 P4 — a peer learns THAT a device is asleep and since when, the
@@ -5935,9 +6327,22 @@ pub struct ExecAuditEvent {
     pub request_id: String,
     /// `cli` | `ui` | `api`.
     pub source: String,
+    /// The shell, as resolved: at most [`Self::SHELL_BYTES`] bytes of it.
     pub shell: String,
-    /// The command verbatim, as submitted.
+    /// The command as submitted, up to its first [`Self::COMMAND_BYTES`]
+    /// bytes (cut on a character boundary). [`Self::command_bytes`] and
+    /// [`Self::command_sha256`] describe the whole of it, so a cut command
+    /// still ties to what was asked. Whole on a row written before them.
     pub command: String,
+    /// The length in bytes of the whole command. More than `command`'s own
+    /// length when the row keeps only its start; 0 on a row written before
+    /// the field, and on a row that names no command.
+    #[serde(default)]
+    pub command_bytes: u64,
+    /// SHA-256 (lowercase hex) of the whole command. Empty on a row written
+    /// before the field, and on a row that names no command.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command_sha256: String,
     pub at: DateTime,
     /// `None` when the request never ran or ended before its result (see
     /// [`Self::denied`]), or the agent failed to report one.
@@ -5976,6 +6381,17 @@ impl ExecAuditEvent {
     /// Cap on the persisted output sample. Keeps a busy fleet's audit
     /// collection bounded while retaining enough to read at a glance.
     pub const SAMPLE_BYTES: usize = 4096;
+    /// Cap on the persisted command, for the same reason: what a row keeps
+    /// is bounded whatever a request carries. The device still receives the
+    /// whole command; only the record of it is cut.
+    pub const COMMAND_BYTES: usize = 4096;
+    /// Cap on the persisted shell name. Every shell a device runs is a short
+    /// word (`powershell` is the longest), so only a name no device runs is
+    /// ever cut.
+    pub const SHELL_BYTES: usize = 64;
+    /// Cap on a request id the row takes from outside the server (a SYSTEM
+    /// service's claim names one in its path). The server's own are 24.
+    pub const REQUEST_ID_BYTES: usize = 64;
 }
 
 /// FR-94 — the record that an administrator anchored a Windows device for
@@ -7726,6 +8142,13 @@ pub struct OverlayNode {
     /// trickle from the relay coordinator.
     #[serde(default)]
     pub endpoints: Vec<String>,
+    /// #5309 — whom the relay addresses among [`Self::endpoints`] were
+    /// allocated for. Written with them in one update and cleared with them at
+    /// a re-join. A peer's netmap leaves out an address that is for others
+    /// only; empty (an older node) shows every address to every peer. Never
+    /// sent to anybody.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relay_for: Vec<crate::signaling::RelayFor>,
     /// rc.135 — DIRECT LAN candidates, set from the agent's JOIN (kept in a
     /// SEPARATE bucket so the relay-endpoint trickle — which REPLACES
     /// `endpoints` — can't clobber them). The netmap a peer receives unions
@@ -8775,6 +9198,8 @@ mod tests {
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
             rc_media_legacy: Some("media_plan".into()),
+            rc_media_canary: Some("capture_wait".into()),
+            ice_host_ipv6: Some("off".into()),
             revision: 7,
             updated_by: None,
             updated_at: None,
@@ -8823,6 +9248,8 @@ mod tests {
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
             rc_media_legacy: Some("media_plan".into()),
+            rc_media_canary: Some("capture_wait".into()),
+            ice_host_ipv6: Some("off".into()),
             revision: 7,
             updated_by: None,
             updated_at: None,
@@ -8855,6 +9282,8 @@ mod tests {
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
             rc_media_legacy: Some("media_plan".into()),
+            rc_media_canary: Some("capture_wait".into()),
+            ice_host_ipv6: Some("off".into()),
             revision: 7,
             updated_by: None,
             updated_at: None,
@@ -8907,6 +9336,8 @@ mod tests {
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
             rc_media_legacy: Some("media_plan".into()),
+            rc_media_canary: Some("capture_wait".into()),
+            ice_host_ipv6: Some("off".into()),
             revision: 7,
             updated_by: None,
             updated_at: None,
@@ -8952,6 +9383,8 @@ mod tests {
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
             rc_media_legacy: Some("media_plan".into()),
+            rc_media_canary: Some("capture_wait".into()),
+            ice_host_ipv6: Some("off".into()),
             revision: 7,
             updated_by: None,
             updated_at: None,
@@ -9016,6 +9449,18 @@ mod tests {
         assert!(plain.get("unavailable").is_none(), "{plain}");
         let old: AgentCaps = serde_json::from_value(plain).unwrap();
         assert!(old.unavailable.is_empty());
+    }
+
+    /// #3316 — an input word this server does not know costs nothing: it goes
+    /// from the hello to the row and to the viewer beside the others, in order.
+    #[test]
+    fn an_input_word_this_server_does_not_know_is_kept_beside_the_others() {
+        let mut caps = serde_json::to_value(AgentCaps::default()).unwrap();
+        let words = serde_json::json!(["arbiter", "reliable-keys", "a-word-from-tomorrow"]);
+        caps["input"] = words.clone();
+        let hello: AgentCaps = serde_json::from_value(caps).unwrap();
+        let row: AgentCaps = bson::from_bson(bson::to_bson(&hello).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(row).unwrap()["input"], words);
     }
 
     /// FR-67 P7 — the hello's `update_mode`: absent on the wire when unset (an
@@ -9210,8 +9655,201 @@ mod tests {
     fn the_update_wait_states_are_locked() {
         assert_eq!(
             UpdateWaitWord::STATES,
-            ["waiting", "installing", "up_to_date", "done", "dropped"]
+            [
+                "waiting",
+                "installing",
+                "up_to_date",
+                "done",
+                "dropped",
+                "held_back",
+                "waits_for_restart"
+            ]
         );
+    }
+
+    /// #5132 — the installed release whose file waits, on every road the caps take, as
+    /// `the_caps_keep_the_held_release`. It refuses nothing.
+    #[test]
+    fn the_caps_keep_the_held_file() {
+        let sent = caps_json_with(serde_json::json!({
+            "update_mode": "self",
+            "held_file": { "version": "0.4.256", "file": "held" },
+        }));
+        let caps: AgentCaps = serde_json::from_value(sent.clone()).unwrap();
+        assert_eq!(caps.update_refusal(), None);
+        let stored: AgentCaps = bson::from_bson(bson::to_bson(&caps).unwrap()).unwrap();
+        let served = serde_json::to_value(&stored).unwrap();
+        assert_eq!(served["held_file"], sent["held_file"], "{served}");
+
+        let none = serde_json::to_value(AgentCaps::default()).unwrap();
+        assert!(none.get("held_file").is_none(), "{none}");
+        let old: AgentCaps = serde_json::from_value(none).unwrap();
+        assert_eq!(old.held_file, None);
+
+        let newer: AgentCaps = serde_json::from_value(caps_json_with(serde_json::json!({
+            "held_file": { "version": "0.4.256", "file": "something-new", "by": 1 },
+        })))
+        .unwrap();
+        assert_eq!(newer.held_file.unwrap().version, "0.4.256");
+        assert_eq!(HeldFile::WORDS, ["held", "free", "unknown"]);
+    }
+
+    /// #5125 — the server rolls apart from the devices. One from before the held
+    /// release reads the hello and the beat that carry it as it reads a word this
+    /// build has never heard of: no frame is lost, and every word it knew before is
+    /// what it would be without the new one, the push's answer among them.
+    #[test]
+    fn a_word_an_older_server_does_not_know_costs_the_report_nothing() {
+        use crate::signaling::ClientMsg;
+        let known = caps_json_with(serde_json::json!({
+            "update_mode": "self",
+            "rpc": ["exec", "update-wait"],
+            "last_install": {
+                "status": "InstallerFailed", "expected_version": "agent-v0.4.256",
+                "started_unix": 1_796_000_000u64, "finished_unix": 1_796_000_060u64,
+            },
+            "crash_health": { "state": "ok", "crashes": 0, "window_secs": 600 },
+            "update_wait": { "push_id": "p1", "state": "held_back", "version": "0.4.256" },
+        }));
+        let hello = |caps: serde_json::Value| {
+            serde_json::json!({
+                "t": "rc:agent.hello", "machine_name": "box", "os": "windows",
+                "agent_version": "0.4.255", "displays": [], "caps": caps,
+            })
+        };
+        let beat = |caps: serde_json::Value| {
+            serde_json::json!({
+                "t": "rc:agent.heartbeat", "rss_mb": 0, "cpu_pct": 0.0,
+                "active_sessions": 0, "caps": caps,
+            })
+        };
+        let read = |frame: serde_json::Value| {
+            let msg: ClientMsg = serde_json::from_value(frame).expect("the frame is read");
+            serde_json::to_value(msg).unwrap()
+        };
+        let mut newer = known.clone();
+        newer["a_later_word"] = serde_json::json!({
+            "version": "0.4.256", "cause": "install_failed", "tries": 2,
+        });
+        for (with, without) in [
+            (read(hello(newer.clone())), read(hello(known.clone()))),
+            (read(beat(newer.clone())), read(beat(known.clone()))),
+        ] {
+            assert_eq!(with, without);
+            for word in [
+                "update_mode",
+                "rpc",
+                "last_install",
+                "crash_health",
+                "update_wait",
+            ] {
+                assert_eq!(with["caps"][word], known[word], "{word}");
+            }
+        }
+    }
+
+    /// #5125 — the held release on every road the caps take: the hello's JSON, the
+    /// server's BSON, the page's JSON. Absent where nothing is held, so an older
+    /// server and page read the caps they know; an older agent's caps, and a shape
+    /// only a newer one sends, both parse.
+    #[test]
+    fn the_caps_keep_the_held_release() {
+        let sent = caps_json_with(serde_json::json!({
+            "update_mode": "self",
+            "held_release": {
+                "version": "0.4.256", "cause": "install_failed", "tries": 2,
+                "since_unix": 1_796_000_900u64,
+            },
+        }));
+        let caps: AgentCaps = serde_json::from_value(sent.clone()).unwrap();
+        let stored: AgentCaps = bson::from_bson(bson::to_bson(&caps).unwrap()).unwrap();
+        let served = serde_json::to_value(&stored).unwrap();
+        assert_eq!(served["held_release"], sent["held_release"], "{served}");
+
+        let none = serde_json::to_value(AgentCaps::default()).unwrap();
+        assert!(none.get("held_release").is_none(), "{none}");
+        let old: AgentCaps = serde_json::from_value(none).unwrap();
+        assert_eq!((old.update_refusal(), old.held_release), (None, None));
+
+        let newer: AgentCaps = serde_json::from_value(caps_json_with(serde_json::json!({
+            "held_release": { "version": "0.4.256", "cause": "something-new", "by": 1 },
+        })))
+        .unwrap();
+        let refusal = newer
+            .update_refusal()
+            .expect("an unknown cause still holds");
+        assert!(refusal.reason().contains("0.4.256"));
+        assert_eq!(
+            HeldRelease::CAUSES,
+            ["install_failed", "rolled_back", "put_back"]
+        );
+    }
+
+    /// #5125 — a held release refuses a push that names none while it is the newest,
+    /// and nothing else. The other refusals are about every push.
+    #[test]
+    fn a_held_release_refuses_only_a_push_that_would_bring_it() {
+        let order = |v: &str| {
+            v.trim_start_matches("agent-v")
+                .split('.')
+                .map(|n| n.parse::<u64>().ok())
+                .collect::<Option<Vec<_>>>()
+        };
+        let caps = |mode: &str, cause: &str| AgentCaps {
+            update_mode: Some(mode.into()),
+            held_release: Some(HeldRelease {
+                version: "0.4.256".into(),
+                cause: cause.into(),
+                tries: 2,
+                since_unix: Some(1_796_000_900),
+            }),
+            ..Default::default()
+        };
+        let held = caps("self", HeldRelease::INSTALL_FAILED)
+            .update_refusal()
+            .expect("held");
+        assert_eq!(held.code(), "held_back");
+        let refuses = |pin, newest| held.about_this_push(pin, newest, order);
+        assert!(refuses(None, Some("agent-v0.4.256")));
+        assert!(
+            !refuses(None, Some("agent-v0.4.257")),
+            "a newer one installs"
+        );
+        assert!(
+            !refuses(None, Some("agent-v0.4.255")),
+            "the held one was pulled"
+        );
+        assert!(!refuses(None, None), "not known: the device answers");
+        assert!(!refuses(None, Some("a-tag")));
+        assert!(!refuses(Some("agent-v0.4.256"), Some("agent-v0.4.256")));
+
+        // What an admin reads: why, and the two ways on, both true of every such device.
+        // Never "push again", and not the push that names a version: a device whose root
+        // helper installs is not sent one from the CLI.
+        for (cause, why) in [
+            (HeldRelease::INSTALL_FAILED, "failed there 2 times"),
+            (HeldRelease::ROLLED_BACK, "rolled itself back"),
+            (HeldRelease::PUT_BACK, "an older release was put back there"),
+        ] {
+            let said = caps("self", cause).update_refusal().unwrap().reason();
+            assert!(said.contains(why), "{said}");
+            assert!(said.contains("next release by itself"), "{said}");
+            assert!(
+                said.contains("run `roomlerd self-update --retry-held` on the device"),
+                "{said}"
+            );
+            assert!(!said.contains("--pin"), "{said}");
+            assert!(!said.to_lowercase().contains("again"), "{said}");
+        }
+
+        // A device that takes no push at all says that first.
+        for (mode, code) in [("off", "auto_update_off"), ("primary_org", "primary_org")] {
+            let refusal = caps(mode, HeldRelease::ROLLED_BACK)
+                .update_refusal()
+                .unwrap();
+            assert_eq!(refusal.code(), code);
+            assert!(refusal.about_this_push(Some("agent-v0.4.256"), None, order));
+        }
     }
 
     /// FR-156 P2a — a push's report survives every road the caps take, as
@@ -9303,6 +9941,7 @@ mod tests {
         assert_eq!(RpcCap::LocalRelay.wire(), "local-relay");
         assert_eq!(RpcCap::RcOverlayAuto.wire(), "rc-overlay-auto");
         assert_eq!(RpcCap::MediaPlan.wire(), "media-plan");
+        assert_eq!(RpcCap::MediaCanary.wire(), "media-canary");
     }
 
     /// FR-137 S-B4 — FR-90's 21 verbs are retired and RESERVED. A 0.4.199
@@ -10844,6 +11483,8 @@ mod tests {
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
             rc_media_legacy: Some("media_plan".into()),
+            rc_media_canary: Some("capture_wait".into()),
+            ice_host_ipv6: Some("off".into()),
             revision: 1,
             updated_by: Some(ObjectId::new()),
             updated_at: Some(DateTime::now()),
@@ -10911,6 +11552,9 @@ mod tests {
             "lock_from_session",
             // FR-164 P2a — and how its lock readings wait.
             "lock_one_flight",
+            // #4853 — and whether its lock waits for a dropped session's
+            // controller.
+            "lock_on_end_grace",
             // FR-108 — whether a controller may switch this device's display.
             // A server that could set it could take every screen it reaches.
             "display_match",
@@ -10931,14 +11575,13 @@ mod tests {
              is the device's decision, or a release's. Got keys: {keys:?}"
         );
         assert!(keys.contains(&"zero_copy_deny"), "{keys:?}");
-        // FR-135 §7.1 — the same split for the media paths: the key that sends
-        // a session back to old code is pushable, and the key that turns new
-        // code on early is not. Whole keys again, never a prefix.
-        assert!(
-            !keys.contains(&"rc_media_canary"),
-            "rc_media_canary must never be pushable by the server: turning a media path's \
-             new code on is the device's decision, or a release's. Got keys: {keys:?}"
-        );
+        // FR-135 §7.1 — the key that sends a session back to old code is
+        // pushable. FR-167 D23 — and since then the key that turns new code
+        // on early is too, inside its own line rather than `zero_copy`'s: an
+        // ADDED entry is ADMINISTRATOR's (`adds_media_canary`, the fleet's
+        // `decide`), the device keeps its gates, and its crash guard holds an
+        // entry the daemon died under. Whole keys again, never a prefix.
+        assert!(keys.contains(&"rc_media_canary"), "{keys:?}");
         assert!(keys.contains(&"rc_media_legacy"), "{keys:?}");
         assert!(
             !keys.iter().any(|k| k.contains("restart")),
@@ -11043,6 +11686,42 @@ mod tests {
         assert_eq!(old.zero_copy_deny, None, "absent = not managed");
         let unmanaged = serde_json::to_string(&DesiredConfig::default()).unwrap();
         assert!(!unmanaged.contains("zero_copy"), "{unmanaged}");
+    }
+
+    /// #4947 — the IPv6 host switch (`ice_host_ipv6`) is a pushed tribool, as
+    /// `color_description` is. Each word the server stores travels to the
+    /// device as that word, a clear (`""`) is a request rather than "not
+    /// managed", an absent key stays absent, and no word is an exec or an SSH
+    /// change, so pushing it asks for no grant bit. Read from JSON, as a frame
+    /// arrives at a device.
+    #[test]
+    fn the_ipv6_host_switch_travels_as_a_pushed_word_and_grants_nothing() {
+        let mut failed: Vec<String> = Vec::new();
+        for word in ["off", "on", ""] {
+            let push: DesiredConfig = serde_json::from_value(serde_json::json!({
+                "ice_host_ipv6": word,
+                "revision": 2,
+            }))
+            .expect("a frame's document");
+            let json = serde_json::to_value(&push).expect("serialises");
+            if json.get("ice_host_ipv6") != Some(&serde_json::json!(word)) {
+                failed.push(format!("{word:?} travels as that word: {json}"));
+            }
+            if push.is_empty() {
+                failed.push(format!("{word:?} is a request, a clear included"));
+            }
+            if push.touches_exec()
+                || push.touches_ssh()
+                || !push.same_ssh_as(&DesiredConfig::default())
+            {
+                failed.push(format!("{word:?} is neither an exec nor an SSH change"));
+            }
+        }
+        let unmanaged = serde_json::to_value(DesiredConfig::default()).expect("serialises");
+        if unmanaged.get("ice_host_ipv6").is_some() {
+            failed.push(format!("absent stays absent (not managed): {unmanaged}"));
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     // ── #1630: an audit row must read back through the driver's own pair ───
@@ -12804,5 +13483,59 @@ mod fr163_ssh_revoke_tests {
             );
         }
         assert!(end.has_rpc(RpcCap::TunnelFlowEnd));
+    }
+
+    /// FR-167 D23 (the hub's condition c) — `media-canary` is matched by
+    /// EQUALITY only. Its absence is what refuses an added `rc_media_canary`
+    /// entry (`media_canary_unsupported`): a device whose agent drops the
+    /// field unread would report the push applied, with no crash guard. So a
+    /// LONGER verb that starts with it (a later agent's `media-canary-v2`)
+    /// does not count, `media-plan` (which shares `media-`) is neither it nor
+    /// it, and no other verb reads as it.
+    #[test]
+    fn media_canary_matches_by_equality_only() {
+        assert_eq!(RpcCap::MediaCanary.wire(), "media-canary");
+        assert_eq!(RpcCap::from_wire("media-canary"), Some(RpcCap::MediaCanary));
+        assert!(!RETIRED_RPC_VERBS.contains(&"media-canary"));
+
+        let canary = caps(&["media-canary"]);
+        for other in RpcCap::ALL {
+            if other == RpcCap::MediaCanary {
+                continue;
+            }
+            assert!(
+                !canary.has_rpc(other),
+                "`media-canary` must not read as {}",
+                other.wire()
+            );
+            assert!(
+                !caps(&[other.wire()]).has_rpc(RpcCap::MediaCanary),
+                "`{}` must not read as media-canary",
+                other.wire()
+            );
+        }
+        for near in [
+            "media-canary-v2",
+            "media-canary2",
+            "media-canary ",
+            " media-canary",
+            "media-canaryx",
+            "MEDIA-CANARY",
+            "media-canar",
+            "media-",
+            "media",
+            "canary",
+            "media_canary",
+            "rc_media_canary",
+        ] {
+            assert!(
+                !caps(&[near]).has_rpc(RpcCap::MediaCanary),
+                "{near:?} must not read as media-canary"
+            );
+            assert_eq!(RpcCap::from_wire(near), None, "{near:?}");
+        }
+        assert!(caps(&["media-plan", "media-canary-v2"]).has_rpc(RpcCap::MediaPlan));
+        assert!(!caps(&["media-plan", "media-canary-v2"]).has_rpc(RpcCap::MediaCanary));
+        assert!(canary.has_rpc(RpcCap::MediaCanary));
     }
 }

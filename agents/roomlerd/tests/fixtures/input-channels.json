@@ -1,0 +1,43 @@
+{
+  "about": "#3316: one drag, a scroll, Enter and a letter, then a press and a release in relative mode, as a viewer sends them and as they reach the host. Read by ui/src/__tests__/composables/useRemoteControl.inputChannels.spec.ts (what the viewer sends) and agents/roomlerd/src/input/two_channels_tests.rs (what the device does with it), so each side of all four pairs is held against the other's.",
+  "device_words": {
+    "new": ["arbiter", "exclusive", "ghost-cursor", "reliable-keys"],
+    "old": ["arbiter", "exclusive", "ghost-cursor"]
+  },
+  "two_channels": [
+    ["motion", { "t": "mouse_move", "x": 0.25, "y": 0.5, "mon": 0, "edge": 0 }],
+    ["keys", { "t": "mouse_button", "btn": "left", "down": true, "x": 0.25, "y": 0.5, "mon": 0, "edge": 1 }],
+    ["motion", { "t": "mouse_move", "x": 0.75, "y": 0.5, "mon": 0, "edge": 1 }],
+    ["keys", { "t": "mouse_button", "btn": "left", "down": false, "x": 0.75, "y": 0.5, "mon": 0, "edge": 2 }],
+    ["motion", { "t": "mouse_wheel", "dx": 0, "dy": 3, "mode": "line", "edge": 2 }],
+    ["keys", { "t": "key", "code": 40, "down": true, "mods": 0 }],
+    ["keys", { "t": "key", "code": 40, "down": false, "mods": 0 }],
+    ["keys", { "t": "key_text", "text": "a" }]
+  ],
+  "one_channel": [
+    { "t": "mouse_move", "x": 0.25, "y": 0.5, "mon": 0 },
+    { "t": "mouse_button", "btn": "left", "down": true, "x": 0.25, "y": 0.5, "mon": 0 },
+    { "t": "mouse_move", "x": 0.75, "y": 0.5, "mon": 0 },
+    { "t": "mouse_button", "btn": "left", "down": false, "x": 0.75, "y": 0.5, "mon": 0 },
+    { "t": "mouse_wheel", "dx": 0, "dy": 3, "mode": "line" },
+    { "t": "key", "code": 40, "down": true, "mods": 0 },
+    { "t": "key", "code": 40, "down": false, "mods": 0 },
+    { "t": "key_text", "text": "a" }
+  ],
+  "relative": {
+    "two_channels": [
+      ["motion", { "t": "mouse_rel", "dx": 5, "dy": 0, "edge": 0, "n": 1 }],
+      ["motion", { "t": "mouse_rel", "dx": 7, "dy": 1, "edge": 0, "n": 2 }],
+      ["keys", { "t": "mouse_press", "btn": "left", "edge": 1, "counts": [[1, 5, 0], [2, 7, 1]] }],
+      ["motion", { "t": "mouse_rel", "dx": 3, "dy": 0, "edge": 1, "n": 3 }],
+      ["keys", { "t": "mouse_release", "btn": "left", "edge": 2, "counts": [[3, 3, 0]] }]
+    ],
+    "one_channel": [
+      { "t": "mouse_rel", "dx": 5, "dy": 0 },
+      { "t": "mouse_rel", "dx": 7, "dy": 1 },
+      { "t": "mouse_press", "btn": "left" },
+      { "t": "mouse_rel", "dx": 3, "dy": 0 },
+      { "t": "mouse_release", "btn": "left" }
+    ]
+  }
+}

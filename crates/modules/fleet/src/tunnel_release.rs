@@ -125,20 +125,7 @@ pub async fn installer_proxy(
 
     // FR-129 C2b — a connect and an idle-read bound, never a total deadline:
     // the archive streams at the person's pace (`crate::asset_stream` says why).
-    let client = crate::asset_stream::client()?;
-    let upstream = client
-        .get(&asset.browser_download_url)
-        .send()
-        .await
-        .map_err(|e| ApiError::Internal(format!("upstream archive fetch failed: {e}")))?;
-
-    let status = upstream.status();
-    if !status.is_success() {
-        return Err(ApiError::Internal(format!(
-            "upstream archive fetch returned {}",
-            status
-        )));
-    }
+    let upstream = crate::asset_stream::open(&asset.browser_download_url, "archive").await?;
     let content_length = upstream.content_length();
     let content_type = content_type_for(&asset.name);
 

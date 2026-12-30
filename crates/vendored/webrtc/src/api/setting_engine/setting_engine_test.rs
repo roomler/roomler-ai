@@ -33,6 +33,25 @@ fn test_sctp_max_receive_buffer_size_roundtrip() -> Result<()> {
     Ok(())
 }
 
+// Roomler patch (#5043) — locks the SCTP packet-size setter/getter as the
+// rwnd one above is locked. The default of 0 keeps webrtc-sctp's fixed 1,228
+// for every peer that never calls it (the tunnel's and the overlay's).
+// Consumed by RTCSctpTransport::start (src/sctp_transport/mod.rs).
+#[test]
+fn test_sctp_max_packet_size_roundtrip() -> Result<()> {
+    let mut s = SettingEngine::default();
+    assert_eq!(
+        s.get_sctp_max_packet_size(),
+        0,
+        "default must be 0 so webrtc-sctp's INITIAL_MTU applies"
+    );
+    s.set_sctp_max_packet_size(1191);
+    assert_eq!(s.get_sctp_max_packet_size(), 1191);
+    s.set_sctp_max_packet_size(0);
+    assert_eq!(s.get_sctp_max_packet_size(), 0);
+    Ok(())
+}
+
 // Roomler patch (#4549) — an engine left at its defaults, as a deployed
 // agent's is, has the ICE agent bind its server-reflexive and relay sockets
 // where upstream does (`ServerSocketBind::Unspecified`: 0.0.0.0 or [::]),

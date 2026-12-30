@@ -188,7 +188,14 @@ pub(super) fn dispatch_for_external(enigo: &mut Enigo, msg: InputMsg) -> Result<
 /// Generic over enigo's two traits only so a test can record which calls an
 /// event makes (`tests::a_release_never_moves_the_pointer`); production
 /// passes the one concrete `Enigo`.
+///
+/// #3701 — noted here too: the arbiter only queues the event for this thread,
+/// and the first one can wait for longer than presence's slack.
 fn dispatch<E: Mouse + Keyboard>(enigo: &mut E, msg: InputMsg) -> Result<()> {
+    super::noted(msg.is_input(), || emit(enigo, msg))
+}
+
+fn emit<E: Mouse + Keyboard>(enigo: &mut E, msg: InputMsg) -> Result<()> {
     match msg {
         InputMsg::MouseMove { x, y, mon } => {
             // rc.227 — coarse layout sampling (every 32nd event) so a
@@ -596,7 +603,7 @@ fn wheel_to_steps(dx: f32, dy: f32, mode: WheelMode) -> (i32, i32) {
 /// (0x39 CapsLock == VK_9 → `9`). Every usage the browser's `kbdCodeToHid`
 /// can emit must therefore have an arm here or be a documented per-platform
 /// drop — locked by `browser_emitted_hid_usages_map_or_are_documented_drops`.
-fn hid_to_key(code: u32) -> Option<Key> {
+pub(super) fn hid_to_key(code: u32) -> Option<Key> {
     // HID usage codes from "Keyboard/Keypad" Page (0x07).
     match code {
         // Letters: HID 0x04..=0x1d → 'a'..='z'.
@@ -747,6 +754,11 @@ impl InputInjector for EnigoInjector {
 
     fn buttons_held(&mut self) -> Result<bool> {
         super::px_round_trip(&self.tx, |reply| Job::Px(PxJob::Buttons(reply)))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_an_x_client(&self) -> bool {
+        true
     }
 
     #[cfg(target_os = "linux")]
@@ -1190,6 +1202,20 @@ mod tests {
                 format!("key {ctrl:?} Release"),
             ]
         );
+    }
+
+    /// #3701 — an event is noted on the thread that injects it: the arbiter
+    /// only queued it, and the note it left then can be too old by now.
+    #[test]
+    fn an_event_is_noted_where_it_is_injected() {
+        let before = crate::keep_busy::NOTED_HERE.get();
+        let up = InputMsg::Key {
+            code: 0x06,
+            down: false,
+            mods: 0,
+        };
+        dispatch(&mut Recorder::default(), up).unwrap();
+        assert_eq!(crate::keep_busy::NOTED_HERE.get(), before + 2);
     }
 
     /// #1945 — the arbiter's release-all lets go where the pointer IS. A

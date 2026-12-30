@@ -67,7 +67,7 @@ flowchart LR
 The engine is one std thread, `keep-busy`. It never touches the OS injector
 itself. It asks the input arbiter to read or move the pointer: the one injector,
 created lazily and cached, and opened again while it has no permission
-(`agents/roomlerd/src/input/arbiter.rs:1668` `keep_busy_op`; #2066).
+(`agents/roomlerd/src/input/arbiter.rs:2139` `keep_busy_op`; #2066).
 
 | Rule | Where |
 |---|---|
@@ -85,7 +85,7 @@ they follow that injector to the new server with no daemon restart
 ([`remote-control.md` §6.1c](remote-control.md#61c-the-injector-follows-the-virtual-desktop-3918)).
 While the desktop is down a tick fails quietly: keep busy's own X connection
 drops and is tried again every 5 s (`X11Host::conn`,
-`agents/roomlerd/src/keep_busy/host_x11.rs:323`; `RECONNECT_EVERY`, `:45`),
+`agents/roomlerd/src/keep_busy/host_x11.rs:335`; `RECONNECT_EVERY`, `:48`),
 both at `DEBUG`; the engine finds no session, so its state reads locked or no
 session, which is what the viewer and the tray show, and it asks the arbiter
 nothing. A move that reaches the arbiter before keep busy's connection noticed
@@ -125,7 +125,7 @@ Each running tick (`engine.rs` `detect`, L877) pauses on the first of these:
 | Host | Clock | Reading |
 |---|---|---|
 | Windows | `GetLastInputInfo` (`host_win.rs` L45) | an exact tick, on the system timer (10–16 ms) |
-| X11 | `MIT-SCREEN-SAVER` `ms_since_user_input` (`host_x11.rs` L55) | an **interval** |
+| X11 | `MIT-SCREEN-SAVER` `ms_since_user_input` (`host_x11.rs` L58) | an **interval** |
 | macOS | `CGEventSourceSecondsSinceLastEventType`, the session's combined state | an **interval** |
 | GNOME through uinput (P9) | Mutter's `org.gnome.Mutter.IdleMonitor.GetIdletime`, asked by a helper inside the person's session (`session_helper.rs`) | an **interval**, round trip included |
 
@@ -241,7 +241,7 @@ show that one sentence.
 | **No jumps.** Each loop starts at the pointer, and a changing pattern (Shuffle, Wander, Lissajous) continues from where the last loop ended. The one exception is a blind host (GNOME through uinput), which resumes where it stopped | — |
 | **Never the first to create the injector before a display exists.** A boot-time restore waits for an unlocked session, and an injector the OS has not granted is answered for and not cached | The arbiter caches the injector, and a Noop only until it opens another (#2066). Creating it too early would cost a controller its first input until that retry |
 | **The viewer never re-asserts keep busy on connect**, unlike display-match | A reconnecting tab must not undo the person's Stop |
-| **Wayland is refused from the display itself** (`host_x11.rs` `session`, L389): the `XWAYLAND` extension, or monitors named `XWAYLAND*`. The GNOME host is asked instead (`host_linux.rs`) | XTest there moves only Xwayland's own pointer, so a calibration could pass while nothing real moves |
+| **Wayland is refused**, and without a connection where it can be told (`host_x11.rs` `conn`, L335, asks `xwayland::is_xwayland` at every try, [`linux-capture.md`](linux-capture.md) §1.4). Where nothing tells, the display itself is asked: the `XWAYLAND` extension, or monitors named `XWAYLAND*`, and that connection is let go at once. The GNOME host is asked instead (`host_linux.rs`) | XTest there moves only Xwayland's own pointer, so a calibration could pass while nothing real moves. And on GNOME the connection is what starts an Xwayland (#2029) |
 
 ## 5. Patterns
 
@@ -734,6 +734,8 @@ The step runs with `--test-threads=1`: in parallel, another test's pointer move
   (noise and unknown verbs ignored), and when the GNOME host may run.
 - `keep_busy/host_linux.rs`: only what X11 cannot reach goes to GNOME, and the
   better reason shows.
+- `keep_busy/host_x11.rs`: on a Wayland desktop it says so without a connection,
+  also when that session follows an X11 one while keep busy is on (#2029).
 - `keep_busy/engine.rs`, a **blind** fake host: calibration on the clock alone
   (`detector` = `clock`), a warp is not a person, a person is, and a resume
   starts where it stopped.

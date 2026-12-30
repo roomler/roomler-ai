@@ -47,7 +47,10 @@
 //! Absolute numbers here are from an unoptimised build on a CI runner. The
 //! field numbers come from L4 in the real viewer; this file is the gate that
 //! catches a regression in the pipeline, and proves it can.
-
+#![allow(
+    clippy::unchecked_time_subtraction,
+    reason = "tests take times apart and back-date on purpose (#4640)"
+)]
 #![cfg(all(feature = "openh264-encoder", feature = "synthetic-frame-source"))]
 
 use std::collections::{BTreeMap, HashMap};
@@ -758,6 +761,8 @@ async fn run_cell(cell: Cell) -> Result<Run> {
         mpsc::channel(1).0,
         // FR-135 §7.1 — neither key set: every built-in default.
         roomlerd::media_paths::MediaPaths::default(),
+        // FR-167 D33 (R10b) — `cell_table` off: no binding.
+        None,
         // #4611 — the session is on the L0 hook's vnet, with mDNS off: a
         // loopback filter would leave the vnet no address.
         Gather::AllInterfaces,
@@ -1186,6 +1191,7 @@ fn l0_capture_to_decode_latency_sees_the_network_and_the_pipeline() {
         transport: Some(Policy {
             replay_window: 0,
             gcm_only: false,
+            ..Policy::default()
         }),
         ..cell("legacy", 0, 0, 0)
     };
@@ -1195,6 +1201,7 @@ fn l0_capture_to_decode_latency_sees_the_network_and_the_pipeline() {
         transport: Some(Policy {
             replay_window: 0,
             gcm_only: true,
+            ..Policy::default()
         }),
         ..cell("unguarded", 0, 0, 0)
     };

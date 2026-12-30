@@ -39,6 +39,8 @@ mod desktop_log;
 mod editor;
 mod first_run;
 mod full_screen;
+#[cfg(target_os = "linux")]
+mod helpers;
 mod panels;
 #[cfg(target_os = "linux")]
 mod pin;
@@ -47,6 +49,11 @@ mod tray;
 use tauri::{AppHandle, Manager, Runtime};
 
 fn main() {
+    // #3972 — before anything else: a fork, which only a process of one thread
+    // may go on from. It ends the tray's own WebKit helpers after the tray.
+    #[cfg(target_os = "linux")]
+    helpers::end_with_the_tray();
+
     // #2286 — FIRST, before GTK starts and before any thread exists: on GNOME
     // the companion runs under Xwayland, the only way its banner can sit at
     // the top of the screen there.
@@ -217,9 +224,9 @@ fn main() {
             }
         })
         .setup(move |app| {
-            // Install the tray icon + menu. The main window starts
-            // hidden (visible:false in tauri.conf.json); operator
-            // opens it from the tray menu.
+            #[cfg(windows)] // #5204 — first: this process stays as the app.
+            service_state::say_that_it_asks_itself();
+            // The tray icon + menu; the main window starts hidden (tauri.conf.json).
             tray::install(app.handle())?;
             // #4419 — before the main window is first shown: on a Mac its
             // full-screen behaviour is set, never left to AppKit's guess.
@@ -240,10 +247,10 @@ fn main() {
                     state.first_run_done,
                 ));
             }
-            // Phase 3 — watch the shared consent dir; when the agent drops a new
-            // `.pending` marker (a remote session awaiting approval), surface the
-            // window so the operator sees the Approve/Deny modal the SPA renders
-            // from `cmd_get_pending_consents`.
+            // #5339 — on a Mac: an app opened for a question is not opened again.
+            relaunch::at_start(app.handle(), first_run::for_a_prompt(&launch, &action));
+            // The prompt and the banner come up from this loop: it asks the
+            // daemon who waits for an answer and who sees the screen.
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(consent_watch_loop(handle));
             Ok(())
@@ -271,14 +278,14 @@ fn show_main_window<R: Runtime>(app: &AppHandle<R>, decision: first_run::SecondL
     };
     first_run::open_window(
         decision,
-        // The name is whitelisted to ascii-alphanumeric by the parser before
-        // it goes near eval; the router maps anything unknown to Overview.
+        // The parser lets ASCII letters and digits alone near this eval.
         |view| {
             let _ = window.eval(format!("window.location.hash = '#/{view}'"));
         },
         || {
             let _ = window.show();
             let _ = window.set_focus();
+            relaunch::opened_by_the_person(app); // #5339
         },
     );
 }
@@ -531,14 +538,22 @@ impl SessionWatch {
 }
 
 /// FR-93 P6h — the banner is for a session that sees the screen. One whose
-/// capture still waits on the desktop's own dialog (`asking`) shares nothing
-/// yet: saying "Being viewed" then is untrue, and on a desktop that centres
-/// new windows the banner lands on the dialog the person has to answer.
+/// capture still waits on the desktop's own dialog (`asking`), or that was given
+/// nothing yet (`nothing_yet`, #5345), shares nothing: "Being viewed" is untrue
+/// then, and where new windows are centred it lands on the dialog to answer.
 /// A bare start on macOS asks by the same rule (#3887,
 /// `first_run::something_to_show`).
 fn wants_banner(live: &[roomler_localapi::RcSessionInfo]) -> bool {
-    live.iter().any(|s| !s.asking)
+    live.iter().any(|s| !s.asking && !s.nothing_yet)
 }
+
+// #5204 — here and not above: the docs point at lines of this file.
+#[cfg(any(windows, test))]
+mod service_state;
+// #5339 — and here.
+mod relaunch;
+#[cfg(test)]
+mod relaunch_tests;
 
 #[cfg(test)]
 mod tests {
@@ -564,6 +579,32 @@ mod tests {
             wants_banner(&[session(true), session(false)]),
             "one session that sees the screen is enough"
         );
+    }
+
+    /// #5345 — a session is on the list before its first picture. The banner
+    /// waits for one that was given nothing yet, and for one whose dialog is up,
+    /// and one of them that sees the screen is enough. An older daemon's row says
+    /// neither, and has the banner from the start.
+    #[test]
+    fn the_banner_waits_for_a_session_that_was_given_nothing_yet() {
+        let session = |asking, nothing_yet| roomler_localapi::RcSessionInfo {
+            session_id: "0".repeat(24),
+            asking,
+            nothing_yet,
+            ..Default::default()
+        };
+        for (rows, banner) in [
+            (vec![session(false, true)], false),
+            (vec![session(true, true)], false),
+            (vec![session(false, true), session(true, false)], false),
+            (vec![session(false, true), session(false, false)], true),
+            (vec![session(false, false)], true),
+        ] {
+            assert_eq!(wants_banner(&rows), banner, "{rows:?}");
+        }
+        let older: roomler_localapi::RcSessionInfo =
+            serde_json::from_value(serde_json::json!({"session_id": "0".repeat(24)})).unwrap();
+        assert!(wants_banner(&[older]));
     }
 
     use std::io::{Error, ErrorKind};

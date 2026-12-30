@@ -305,6 +305,48 @@
 #     that waited in no queue. Nothing the association sends changes.
 #     `span_word_test` in gauges.rs holds its tests (the least across SACKs
 #     lands in each word, whole; a take of one word leaves the other).
+#   - src/association/mod.rs and src/association/association_internal.rs
+#     (#5043): `Config::max_packet_size`, the largest packet the association
+#     sends, headers and padding included. Upstream had no way to send a
+#     smaller packet, and 1,228 of SCTP is 1,265 B of UDP under AES-GCM DTLS:
+#     37 B over a 1,280 B IPv6 path through TURN, where every full DATA
+#     packet is dropped, and retransmitted at the same size, while
+#     everything small passes. Unset (0), nothing changes, byte for byte:
+#     upstream's `INITIAL_MTU` (1,228) and upstream's count in the bundler
+#     and in fast retransmit (the FR-148 P4b-1 golden in deadline_test.rs
+#     holds it, and a second one, #5063, what 1,188 sends: the size every
+#     association of the agent's sets, its tunnels since #5063). Set, the size is held to `MIN_PACKET_SIZE` (512) ..=
+#     `INITIAL_MTU` and rounded down to a multiple of 4 (1,191 asked =
+#     1,188, so a full chunk's data is 1,160 and its packet 1,188), and
+#     `exact_packets` makes the bundler and fast retransmit count each
+#     chunk's header and padding (`data_chunk_wire_size`): upstream counted
+#     the next chunk's data alone, so a bundle can pass the limit by its
+#     16 B header and the padding (1,150 + 50 B marshal to 1,248). Every
+#     example's and test's `Config` names the new field (0). Its tests, in
+#     src/association/association_internal/association_internal_test.rs:
+#     unset is upstream's and keeps its over-bundle, a set size is whole
+#     words within bounds, a chunk that would pass the size starts the next
+#     packet, no bundle and no fast retransmission marshals past it.
+#   - src/chunk/chunk_payload_data.rs, src/association/association_internal.rs,
+#     src/association/mod.rs and src/error.rs (#5211): a chunk's stamp
+#     (`since`) is on tokio's clock, not the wall clock's. Upstream measured
+#     the round trip with `SystemTime` and made a negative one
+#     `ErrInvalidSystemTime` (gone), which `handle_inbound` returned and the
+#     read loop took as its end: a wall clock set back by more than the round
+#     trip in flight, between a chunk's send and the SACK that measured it,
+#     closed the association and every stream on it. The gauges'
+#     acknowledgement delay, the pacer's round trip and a stream's
+#     `maxPacketLifeTime` read the same stamp, and a step forward stood in
+#     each of them as time that had passed. tokio's `Instant`, not std's: the
+#     round trip sets the timeout of a tokio timer and the pacer's tokio
+#     deadline, and a test's paused clock moves all of them together. In a
+#     running program the two are one clock. A stamp that lies after now still
+#     gives no measurement (`ChunkPayloadData::age`), and its acknowledgement
+#     goes on. src/association/association_internal/association_internal_test.rs
+#     holds its tests (such a chunk acknowledged by the cumulative TSN and by a
+#     gap block, each where its round trip is measured, and a message sent
+#     after it); the ones above that state a chunk's age do so on a paused
+#     clock moved on, never by an instant before now (#4640).
 
 [package]
 edition = "2021"

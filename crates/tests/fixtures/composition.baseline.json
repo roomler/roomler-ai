@@ -325,6 +325,10 @@
       "methods": "POST"
     },
     {
+      "path": "/api/invite/{code}/ask",
+      "methods": "POST"
+    },
+    {
       "path": "/api/log/browser",
       "methods": "POST"
     },
@@ -507,6 +511,10 @@
     {
       "path": "/api/tenant/{tenant_id}/agent/{agent_id}",
       "methods": "DELETE,GET,HEAD,PUT"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/agent/{agent_id}/cli-origin",
+      "methods": "PUT"
     },
     {
       "path": "/api/tenant/{tenant_id}/agent/{agent_id}/connect-code",
@@ -757,6 +765,10 @@
       "methods": "GET,HEAD"
     },
     {
+      "path": "/api/tenant/{tenant_id}/room/unread-counts",
+      "methods": "GET,HEAD"
+    },
+    {
       "path": "/api/tenant/{tenant_id}/room/{room_id}",
       "methods": "DELETE,GET,HEAD,PUT"
     },
@@ -959,6 +971,10 @@
     {
       "path": "/api/tenant/{tenant_id}/unarchive",
       "methods": "POST"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/update-audit",
+      "methods": "GET,HEAD"
     },
     {
       "path": "/api/tunnel-client/agents",
@@ -2034,6 +2050,17 @@
         ]
       },
       {
+        "collection": "pod_processes",
+        "indexes": [
+          {
+            "key": {
+              "seen_at": 1
+            },
+            "expireAfterSeconds": 2592000
+          }
+        ]
+      },
+      {
         "collection": "privacy_activity",
         "indexes": [
           {
@@ -2282,6 +2309,23 @@
               "purpose": "text",
               "tags": "text"
             }
+          }
+        ]
+      },
+      {
+        "collection": "server_alerts",
+        "indexes": [
+          {
+            "key": {
+              "name": 1,
+              "ts": 1
+            }
+          },
+          {
+            "key": {
+              "ts": 1
+            },
+            "expireAfterSeconds": 2592000
           }
         ]
       },
@@ -3005,6 +3049,35 @@
               "expires_at": 1
             },
             "expireAfterSeconds": 0
+          }
+        ]
+      },
+      {
+        "collection": "update_audit",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "target": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "tenant_id": 1,
+              "push_id": 1
+            }
+          },
+          {
+            "key": {
+              "at": 1
+            },
+            "expireAfterSeconds": 7776000
           }
         ]
       },
@@ -4097,6 +4170,17 @@
         ]
       },
       {
+        "collection": "pod_processes",
+        "indexes": [
+          {
+            "key": {
+              "seen_at": 1
+            },
+            "expireAfterSeconds": 2592000
+          }
+        ]
+      },
+      {
         "collection": "privacy_activity",
         "indexes": [
           {
@@ -4345,6 +4429,23 @@
               "purpose": "text",
               "tags": "text"
             }
+          }
+        ]
+      },
+      {
+        "collection": "server_alerts",
+        "indexes": [
+          {
+            "key": {
+              "name": 1,
+              "ts": 1
+            }
+          },
+          {
+            "key": {
+              "ts": 1
+            },
+            "expireAfterSeconds": 2592000
           }
         ]
       },
@@ -5072,6 +5173,35 @@
         ]
       },
       {
+        "collection": "update_audit",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "target": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "tenant_id": 1,
+              "push_id": 1
+            }
+          },
+          {
+            "key": {
+              "at": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
         "collection": "used_tokens",
         "indexes": [
           {
@@ -5154,6 +5284,7 @@
     "rc:relay.derp_ticket_request",
     "rc:rpc.result",
     "rc:rpc.request",
+    "rc:update.request",
     "rc:ssh.request",
     "rc:recording.activity",
     "rc:privacy.activity",
@@ -5165,6 +5296,7 @@
     "rc:sdp.answer",
     "rc:consent",
     "rc:consent.pending",
+    "rc:consent.no_surface",
     "rc:session.request",
     "rc:sdp.offer",
     "rc:session.rejoin",
@@ -5208,6 +5340,7 @@
     "rc:sdp.answer",
     "rc:ice",
     "rc:consent.pending",
+    "rc:consent.no_surface",
     "rc:ready",
     "rc:terminate",
     "rc:agent.resume_window",
@@ -5230,6 +5363,7 @@
     "rc:ssh.revoke",
     "rc:ssh.response",
     "rc:rpc.response",
+    "rc:update.response",
     "rc:tunnel.opened",
     "rc:tunnel.tcp.forward",
     "rc:tunnel.tcp.accept",
@@ -5277,6 +5411,7 @@
     "rc:agent.local_relay": "remote",
     "rc:agent.sleeping": "fleet",
     "rc:consent": "fleet",
+    "rc:consent.no_surface": "fleet",
     "rc:consent.pending": "fleet",
     "rc:extauth.finish": "remote",
     "rc:extauth.ke2": "remote",
@@ -5325,6 +5460,7 @@
     "rc:tunnel.udp.accept": "network",
     "rc:tunnel.udp.closed": "network",
     "rc:tunnel.udp.reject": "network",
-    "rc:tunnel.udp.request": "network"
+    "rc:tunnel.udp.request": "network",
+    "rc:update.request": "fleet"
   }
 }

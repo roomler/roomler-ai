@@ -207,7 +207,7 @@ teardown are not lost.
   - Verify the surface (`virsh screenshot`, the HUD, the audit row), not the log line that claims it.
   - An exec sweep is a biased sample; the server holds the denominator.
   - Never restart a daemon on a machine someone is using.
-- Implementation agents for this program run on the top model tier at maximum effort (CLAUDE.md §3).
+- Implementation agents for this program run on the top model tier: Opus at xhigh effort, the ceiling since 2026-12-15 (CLAUDE.md §3).
 
 ## 5. Decisions the operator owns
 

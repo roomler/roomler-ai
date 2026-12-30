@@ -9,6 +9,7 @@ paths:
   - "crates/tcp-turn-conn/**"
   - "crates/localapi/**"
   - "crates/agent-core/**"
+  - "crates/no-wait/**"
   - "crates/modules/network/**"
   - "crates/modules/fleet/**"
   - "crates/remote_control/src/models.rs"
@@ -52,11 +53,45 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
   - Its agent row comes back as a new device (#3627). Before the row is live, `agent_revived` releases a lease the removal left, through `release_overlay_node` (the same order), and takes the device out of the tunnel policies. Evict = "force a new lease", not a ban.
 - ⚠️ Client-side teardown is keyed by pubkey, never by IP.
 
+#### The OS TUN (`docs/overlay-communication.md`, "A TUN that is taken away")
+
+- ⚠️ **Only the read says that the TUN is gone** (#5253): the runtime ends on it, and the control connection's keepalive starts a new one. Three things carry that, and without any one of them the mesh stays down until a restart, with its peers still listed.
+  - A `TunIo` ends its read when its device is gone.
+  - A device around another one (`SplitTun`) hands that end on.
+  - `SystemTun::is_alive` says no for such a device, or the process-lifetime cache gives it to the next runtime.
+- ⚠️ **The kernel puts the IPv6 address back after a down, not the daemon** (#5318): the bring-up sets `keep_addr_on_down` for our own interface.
+  - Never for `all` or `default`, and not on a TUN another program made: that one outlives the daemon, with the value and the address.
+- A refused WRITE is one lost packet, never the device's end: a Linux TUN refuses every one while its link is down.
+
+#### A changed LAN address on Linux (`docs/overlay-nat-traversal.md`, #5336)
+
+- ⚠️ **The lines of `ip -o monitor route addr link` hold no class, and `label` must not be asked for**: it would open the arm of the forced pokes (`lifecycle::netchange_action`) for every container that comes or goes.
+  - The snapshots say which address changed (`overlay/lan_follow.rs`), and the sockets are bound anew only when no address *worth* a socket is left that has one. A rebuild cuts every direct carrier of every organisation, so a wider rule is a storm on container hosts, cluster nodes and VPN clients.
+  - ⚠️ The filter cuts both ways: an address that wrongly counts as worth a socket is "one left", and keeps a host off its LAN. A new kind needs its cell in both directions.
+
 #### Overlay exit nodes (`docs/overlay-exit-nodes.md`, default-OFF)
 
 - **An admin approval writes `is_exit_node` and adds `/0` to `approved_routes`.** The route list is the data-plane signal, not the flag alone.
 - **Core invariant = never self-wedge**: pin `/32`/`/128` carrier + control exemptions first, then install the split-default, else WITHHOLD.
+  - ⚠️ The task that reads the adapter and its pump start before the first `reconcile_exit_routing` (#5255). That call puts the default route into the adapter and then makes a DNS change, for minutes on a busy PC.
+- ⚠️ **What must be undone on a stop starts with the stop, never in a `Drop` the runtime runs** (#5050): the runtime is let go within 3 s and the service host ends the worker at 8 s, so a Windows router's revert behind the DNS reverts never came. The stop's PowerShell outlives a worker that is ended, so it clears the ledger itself, and it gives way to the next start by the RUN in the record: the names in the two records are the same.
+  - A new step a Windows router takes on the host enters `STOP` (`overlay/nat/stop.rs`) and is in the host ledger BEFORE it changes anything. One recorded after reads as the administrator's own setting to the next start, and stays on for good.
+  - ⚠️ Its script outlives the daemon, so it looks for the daemon before each change, and a read-back that fails is never "nothing left": the ledger keeps the entry. Nor is an adapter with no IPv4 interface: unplugged, it still has an index, and it may forward again once it is back.
+- ⚠️ **A DNS rule of ours on Windows is known by its comment, never by its namespace** (#5223, `overlay/dns/ours.rs`, `docs/overlay-exit-nodes.md`): another program's rule can be for the same one.
+  - The purge starts its `powershell` only where the registry shows such a rule. Whatever does not read is a doubt, and a doubt runs it: never turn an error there into "nothing left".
+  - A new change of the rules holds `ours::CHANGES` while its program runs, and none starts once a stop has begun: a late one outlives the daemon and works against the next start's.
+  - ⚠️ **None begins beside a purge, and nobody waits for one** (#3291): the overlay's bring-up and its loop are among the callers. `run_cmd` says `Step::NotStarted`, and `changes_go_on` pulls the tick that makes the change.
+  - Its program is started through `run_change`, which puts it on the next start's record while it runs (#5236): a stop can come in the middle of it. The stop then starts a purge that waits for that program (`purge_behind_running_changes`), for no start need follow. Never start that one while a DNS change of this process can still begin: it would take that rule out.
 - ⚠️ An exit reroutes the host's own inbound-reply traffic, so it breaks un-exempted SSH. Never run the exit field-test on a prod cluster node.
+
+- ⚠️ **A step whose program was not started has not happened** (`start::Step::is_due`, or an error of `output_kept`): its record stays, no log line says it was done, and somebody in this process tries it again (`start::Again`, `start::later`, `nat::try_again_later`). A new caller that throws that answer away drops the only record of what is still on the host.
+
+#### MagicDNS on a Mac (`docs/magicdns.md`, "macOS: port 53 is the virtual machines'")
+
+- ⚠️ **No socket of ours on UDP port 53, on any address** (#5308): macOS takes that port on every address for its virtual machines' names, leaves no log line we found when it is refused, and never tries again. The guests then have no DNS while we run.
+  - The resolver is on 953 (`ServerPort` in both store keys) and 954, and the utun hands port 53 of our address to 954 (`dns_hand_over.rs`). `/etc/resolv.conf` names an address and no port, so 53 has to stay answered.
+  - The hand-over sits inside `SystemTun`. A peer that sees this device may ask on port 53, as before: the ACL's port rules do not apply to the device itself. A peer's packet to 953 or 954 is dropped there, so there is one door.
+  - A device around the utun forwards `TunIo::dns_hand_over` (`SplitTun`), or the resolver takes port 53 again.
 
 #### Multi-org (`docs/multi-org.md`)
 
@@ -87,6 +122,10 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
   - Not an elegance choice: binding `overlay:22` fails EADDRINUSE wherever sshd covers `0.0.0.0:22`, and a corp-managed laptop cannot have sshd at all. Interception also leaves nothing for an EDR agent to terminate.
 - **Four default-deny gates; `ssh_enabled` alone grants nothing.** A session needs a server grant (`roomler ssh`) or a key in `ssh_authorized_keys`, the break-glass route, empty by default (#4325).
 - ⚠️ **`-R` is deliberately not implemented**: it would make the device bind a listening socket, the one thing this design exists to avoid.
+- ⚠️ **russh awaits a server handler inside the connection's read loop, so nothing slow may be awaited in one** (a person's answer #4620, a forward's dial #4641): it holds every channel of the connection, a shell included.
+  - The handler decides (policy, allowlist, ceiling); a task waits, and it ends with its channel (the abort) or its session (`Handler::end`).
+- ⚠️ **A granted session ends at its set time and as its access ends, with its commands, shells, transfers and forwards** (`SessionEnd::fire`, `agents/roomlerd/src/ssh_end.rs`): a new way to end one goes through it, and a new thing a session runs hangs on `SessionEnd::part`.
+  - ⚠️ A Unix shell's pid is the id of its group and of its session, so the end signals by it only while the shell is not reaped (`PtyProcess::end`): after that the number may be another process's.
 - ⚠️ **`direct-tcpip` reads `forward_acl` default-DENY, the opposite sense to the tunnel path that shares the struct.** A tunnel flow was already authorized by the server, but an SSH channel has no server in the path at all, so empty must mean nowhere or every session is a silent open pivot.
 - ⚠️ **A key-list session with an unset `ssh_account_mode` authenticates and then runs nothing**, rather than quietly taking SYSTEM/root. An unparseable mode is a refusal, never a fallback.
 - ⚠️ **On Windows a session's command runs in a kill-on-close job, and a Fleet RPC command never does** (`ExecRequest::session_owned`, #3303).
@@ -94,6 +133,11 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
   - A Fleet RPC command may stop that daemon (`roomler exec … self-update`) and has to outlive it, so a job there would kill its own updater.
   - A one-shot that ends by itself has its job let go, or `ssh node 'Start-Process msiexec …'` would kill the installer's client a moment after it started, and a client gone that early rolls the install back (1603).
   - Neither is a simplification to make: `docs/roomler-ssh.md` § What outlives a session.
+- ⚠️ **On Linux and macOS a deliberate stop ends what the open sessions run, in ONE place** (`session_stop.rs`, #5457): `note_stopping` begins it, `runtime_exit::shut_down` waits for it, and `run_end` says both for the ends with no stop.
+  - A new way out of the daemon goes through one of those, and a new thing that a session runs enters the register.
+  - An entry leaves the register BEFORE its leader is collected: after that the number may be another process's.
+  - Under a systemd unit of ours it does nothing. The unit gives a program 90 s, and a kill after 1 s would take them away.
+  - A Fleet RPC command never enters it, and a command that stops the daemon and has work left goes on in a session of its own (`in_its_own_session`).
 - ⚠️ **An interactive pump can't hear its client go**: a shell at a prompt writes nothing that could fail.
   - So `channel_close` and `Handler::drop` fire an abort for a shell as they do for a command, and on it the pump returns without `wait`, which drops the pty. Awaiting `wait` there keeps the shell alive for as long as the daemon lives (#3303).
 - ⚠️ **Session CONTENT is never recorded**: recording a terminal means shipping whatever the operator typed (passwords into `sudo`, `mysql -p`) off the host, which is the exact property this pillar exists to provide.
@@ -173,6 +217,19 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 - ⚠️ Never check a path, then act on it.
 - ⚠️ **`machine_folder_gate` (a test in `crates/agent-core`) fails on a new write by path in the machine folder.** One that must stay by path gets a `BY_PATH` row naming its file, its function, its writes and its reason, never a folder or a module (FR-145 D8).
 - The walk, the seals, the leaf policy and the gate: `docs/security-baseline.md`.
+
+#### Another program that has a file open
+
+⚠️ **On Windows our program never waits for another program that has a file open** (`crates/no-wait/src/lib.rs`).
+
+- An open in the machine folder, and one of our own program's file, goes through `no_wait` or `HeldPath`. It answers at once or by its deadline, and "held" is an answer of its own: never "absent", "refused" or a failure that counts.
+- ⚠️ **What waits for a held file waits alone**, in a task or a thread of its own, and nothing else is made to wait behind it (`companion::host_startup_with`, `once_clean`).
+- ⚠️ **"Held" is no "no" that lasts.** What is kept from an answer (a `Once`, a cached flag, a withdrawn route offer, a value that is then written) is kept only from a real one, and the question is asked again: `nat::Unproven::NotAsked`, `StraySweep`, `NetdSwitch`, `until_settled`.
+- ⚠️ **A config in use is neither missing nor damaged** (`config::is_in_use`): no load takes its `.prev`, which can be an older enrollment. A caller that writes the file, or keeps the answer, reads with `read_if_free`, never `read_if_present` or `load(..).ok()`. What was just saved is handed on, not read back (`org_join::SpawnOrg`).
+- ⚠️ **What a file is read, written or appended through is open twice (`no_wait::Twice`, `beside`), and a delete, a rename or a DACL set by its handle goes through `no_wait::change`.** One of those that is "held" has left the file as it was. Drop the second open before a change: it counts as another program's there.
+- ⚠️ **A start of a program, ours or not, opens its file first and keeps it open across the start** (`no_wait::spawn_kept`, `output_kept`, or `no_wait::keep` around another call), so the program is named by its full path (`no_wait::windows_tool` for one of Windows). In `tunnel-core` that is `crate::start`: `system_command` with `output_kept` or `spawn_kept`. `program_gate` (a test in `crates/agent-core`) fails on a new start without it. One that needs none gets a `WITHOUT_KEEP` row naming its file, its function and its reason.
+- ⚠️ **The service host keeps `roomlerd.exe` and its libraries open while it runs (`supervisor/our_program.rs`, `no_wait::keep_open`), and those opens share everything.** One that did not share deletion would leave an update waiting for a restart of Windows. A library that the package brings goes into `held_files::PROGRAM_FILES`, and is kept with the others.
+- ⚠️ A test that has such a file open itself calls what it tests through `test_support::within`, which has a time limit.
 
 #### Request bounds
 

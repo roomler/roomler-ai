@@ -28,8 +28,12 @@ use tokio::sync::watch;
 mod devices;
 pub use devices::{
     DeviceRowLite, DevicesPage, DevicesQuery, DirectoryError, MeshAgentLite, MeshCenter,
-    MeshEdgeEndLite, MeshEdgeLite, MeshNodeLite, MeshView,
+    MeshEdgeEndLite, MeshEdgeLite, MeshNodeLite, MeshView, UpdateWaitLite,
 };
+
+// FR-168 — `roomler update push`: the verb's answer, one row a target.
+mod update_push;
+pub use update_push::UpdatePushRow;
 
 // #1363 — MagicDNS's measured outcome and the words every client prints for
 // it, in one place so the CLI and the companion cannot disagree.
@@ -106,6 +110,11 @@ pub struct ExitNodeStatus {
     /// with a daemon/CLI that predates DNS steering.
     #[serde(default)]
     pub dns_steered: bool,
+    /// While not `active`: that steer is still in Windows' store, because what takes
+    /// it out was not started yet, so names still go to the exit's resolver. It is
+    /// tried again. From an older daemon: false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dns_steer_stays: bool,
     /// FR-97 P0c-3 — `Some(port)` when this node runs the userspace netstack.
     /// It installs no OS routes, so the exit carries only what its SOCKS5
     /// front on `127.0.0.1:<port>` dials: IPv4 destinations, including names
@@ -329,6 +338,16 @@ pub struct NodeStatus {
     /// LIVE consumer stopped draining.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub derp_inbound_drops: Option<(u64, u64)>,
+    /// FR-139 — `(stay, moved, gone, legacy)`: how the demote-follows that
+    /// those unrouted frames started have ended, cumulative for this process.
+    /// `None` from older daemons.
+    ///
+    /// `stay` climbing at a peer's restart is the follow doing its job: the
+    /// peer still answered on the carrier it is held on. `moved` without a
+    /// network move on either end is what to look into. `legacy` counts the
+    /// follows taken at once, with `ROOMLERD_OVERLAY_FOLLOW_MBB=0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_verdicts: Option<(u64, u64, u64, u64)>,
     /// PR-B1 tripwire — direct-socket binds that walked off the stable base
     /// port this run (`tunnel_core::evidence::DIRECT_BIND_WALKS`). Nonzero on a
     /// host with a configured stable port = external squatter OR an
@@ -488,6 +507,16 @@ pub struct NodeStatus {
     /// Collapsing any two of them recreates that bug one layer up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_install: Option<LastInstallStatus>,
+    /// #3373 — what needs a person's attention, as THIS daemon holds it: the
+    /// companion of a machine-wide install cannot rely on the daemon's file.
+    /// Read from disk on every answer.
+    ///
+    /// ⚠️ Three states stay apart: `None` is a daemon that cannot say (it
+    /// predates the field, or did not trust its own file), and its companion
+    /// reads files as before; `Some` with nothing `held` is a daemon that needs
+    /// nobody; `Some` with a note is one that does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention: Option<AttentionReport>,
     /// FR-43 P3c — the GUI worker a Mac's root daemon supervises, as the
     /// delegation channel sees it. What `roomlerd one-row` verifies after its
     /// restart. `None` off macOS, from the worker itself, and from an older
@@ -525,6 +554,38 @@ pub struct NodeStatus {
     /// daemon's `overlay_ip` as a `/32` instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlay_v4_blocks: Vec<String>,
+    /// #4947 (review R2) — the IPv6 host switch this daemon's sessions and
+    /// tunnel peers follow (`tunnel_core::transport::host_v6::switch_on`):
+    /// `true` on, `false` off. A two-row Mac's per-user half takes it from its
+    /// root half's status (the feed that brings `overlay_v4_blocks`): an off
+    /// there wins over its own on (review F1-1). Absent from a daemon older
+    /// than the field: the half then reads its own alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ice_host_ipv6: Option<bool>,
+}
+
+/// #3373 — what [`NodeStatus::attention`] reports.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttentionReport {
+    /// `None`: nothing needs attention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<AttentionNote>,
+}
+
+/// One needs-attention notice, as the daemon's `needs-attention.txt` holds it.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttentionNote {
+    /// The text a person reads.
+    pub message: String,
+    /// Its code (`auth_rejected`, `server_goodbye`, …). `None`: written before
+    /// the codes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// For `rollback_failed`, the version that crashed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_version: Option<String>,
+    /// The daemon's file.
+    pub path: String,
 }
 
 /// #3781 — what [`NodeStatus::companion_too_old`] reports.
@@ -688,9 +749,9 @@ impl LastInstallStatus {
     pub const UNREADABLE: &'static str = "Unreadable";
 
     /// An `InProgress` record older than this never got its verdict. The
-    /// watcher's whole life is bounded: 10 min on the installer (twice on a
-    /// Windows wedge retry), 2 min settling the Windows service. Nothing is
-    /// still writing a record this old.
+    /// watcher has 10 min on the installer (twice on a Windows wedge retry)
+    /// and writes its verdict then, before it settles the Windows service. No
+    /// watcher still writes one for a record this old.
     pub const STALE_AFTER_SECS: u64 = 25 * 60;
 
     /// A record with no verdict yet — fresh or stale alike.
@@ -843,14 +904,18 @@ fn is_zero_u32(v: &u32) -> bool {
 pub struct DnsStatus {
     /// The magic domain in effect (e.g. `tenant.roomler.net`).
     pub magic_domain: String,
-    /// The local resolver holds `<overlay-ip>:53` (the split-DNS target)
-    /// right now. #1363: it follows the resolver for the whole session, so a
+    /// The local resolver is bound right now, on `<overlay-ip>:53` or a Mac's
+    /// two ports (#5308). #1363: it follows the resolver all session, so a
     /// resolver that lost its socket and is rebinding reads `false`.
     pub resolver_bound: bool,
     /// The OS steer for the magic domain was WRITTEN (Windows: the NRPT rule
     /// was added; reverted on daemon exit). Not evidence that it is in
     /// effect: a policy-managed NRPT discards a written rule (#1363).
     pub os_steer_active: bool,
+    /// The steer is still to be written: an earlier DNS change is at work, or its
+    /// program was not started. The daemon tries it again, so this is no failure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub os_steer_due: bool,
     /// Upstream resolver non-overlay queries forward to.
     pub upstream: String,
     /// AAAA (derived overlay IPv6) answers are enabled.
@@ -1160,7 +1225,9 @@ pub struct TierWhy {
     pub eligible: bool,
     /// When not eligible, which gate refused: `peer-relays-instead` |
     /// `lan-captured` (FR-33 — this host's route to the peer's LAN prefix
-    /// leaves via another adapter, a VPN split-prefix capture) | `penalty`.
+    /// leaves via another adapter, a VPN split-prefix capture) | `loses-data`
+    /// (#3618 — every address of the tier is passed by, see
+    /// [`Self::lost_data_s`]) | `penalty`.
     /// Resolved in the same order the selector tests them, so it cannot
     /// contradict `eligible`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1183,6 +1250,15 @@ pub struct TierWhy {
     /// Consecutive failures booked against this tier.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub fails: u32,
+    /// #3618 — the device passes an address of the peer's by in this tier, for so many
+    /// seconds more: its path passed a handshake and lost the data. Where several are, the
+    /// first that is dialled again. The tier's other addresses are dialled as ever, so the
+    /// tier can be eligible all the same. `None` too from a daemon that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_data_s: Option<u64>,
+    /// The address, without its port. There is one exactly when there are seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_data_ip: Option<String>,
 }
 
 /// rc.276 — per-carrier forensic fields (see [`PeerInfo::debug`]). Built for
@@ -1515,6 +1591,16 @@ pub struct RcSessionInfo {
     /// sets it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asking: bool,
+    /// #5345 — nothing of this computer was given to this session yet, no picture,
+    /// no sound, no file, and nothing its viewer did by hand reached it. It is listed
+    /// before its first picture, and where the desktop asks the person at the
+    /// screen first, its own dialog comes before that. The banner waits for it as
+    /// it does for `asking`, which only an open that has waited 2 s sets. False
+    /// whenever the daemon is not sure. Additive: an older companion ignores it
+    /// and shows the banner from the session's start, an older daemon never sets
+    /// it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nothing_yet: bool,
 }
 
 /// A string that must never reach a log, wrapped so the compiler carries that
@@ -1786,6 +1872,25 @@ pub enum Request {
         #[serde(default)]
         timeout_ms: u64,
     },
+    /// FR-168 — push an update to OTHER devices of this device's org, as
+    /// this device's owner: `roomler update push`. The daemon relays it over
+    /// its own control socket (`rc:update.request`), so the CLI holds no user
+    /// credential, as with [`Request::ExecRemote`].
+    ///
+    /// The bar is `ExecRemote`'s: [`person_may`] refuses it, so only the
+    /// system socket (root, SYSTEM or the daemon's own administrators)
+    /// reaches it. The verb acts with the owner's right, and a person on the
+    /// host must not borrow it. The server applies every other gate: its
+    /// switch, the owner's `MANAGE_AGENTS`, this device's
+    /// `cli_origin.update_push`, and each target's. Returns
+    /// [`Response::UpdatePush`].
+    UpdatePush {
+        /// The targets, each a device name or a hex agent id. Named only.
+        targets: Vec<String>,
+        /// A release to pin; absent = latest.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pin: Option<String>,
+    },
     /// Roomler SSH (P6b) — ask the server for a single-use session grant on
     /// ANOTHER device, so `roomler ssh <device>` can dial it.
     ///
@@ -1930,6 +2035,94 @@ pub enum Request {
     /// root daemon's record is only ever an operator's push. Returns
     /// [`Response::UpdateAskRecorded`]. Never on the person socket.
     AskForUpdate,
+    /// #5132 — the releases this daemon does not install now, and why: one that is
+    /// installed while its `roomlerd.exe` waits, and one that is held back because it
+    /// failed here (#5125). A person's process on a per-Machine Windows install can
+    /// find out neither by itself: it may not ask for the file, and not read the
+    /// service's record. The desktop app and `roomlerd self-update` ask before they
+    /// offer or start an install. READ-ONLY and cheap: the record, a few registry reads,
+    /// and one look at the file where a release waits. All of it is the disk's, so the
+    /// daemon does it off the threads that serve it, one look at a time. Returns
+    /// [`Response::UpdateHolds`]. A daemon older than the verb answers an unknown verb
+    /// ([`is_unknown_verb`]), and the asker goes on as before it. Not on the person
+    /// socket ([`person_may`]).
+    UpdateHolds,
+}
+
+/// #5132 — [`Request::UpdateHolds`]'s answer. Every field defaults, so an answer that
+/// says nothing holds nothing.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpdateHoldsInfo {
+    /// The version this daemon runs.
+    #[serde(default)]
+    pub running: String,
+    /// One entry a release. Empty: it installs whatever is newer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holds: Vec<UpdateHold>,
+    /// The machine keeps a record of releases held back that this daemon's account may
+    /// not read either, as on an attended install, whose daemon is the signed-in
+    /// person's: `holds` may lack one, and [`Self::CLOSED`] says so to a person.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
+}
+
+/// One release a daemon does not install now ([`UpdateHoldsInfo`]).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpdateHold {
+    /// The release, as a plain version (`0.4.256`).
+    #[serde(default)]
+    pub version: String,
+    /// [`Self::WAITS_FOR_RESTART`] or [`Self::HELD_BACK`], in the words that answer an
+    /// update push. A state its reader does not know still means: not now.
+    #[serde(default)]
+    pub state: String,
+    /// For [`Self::WAITS_FOR_RESTART`]: whether another program has the old file open,
+    /// [`Self::HELD`], [`Self::FREE`] or [`Self::UNKNOWN`]. Empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file: String,
+    /// What to tell a person: why, and what comes next. A sentence without its full
+    /// stop.
+    #[serde(default)]
+    pub why: String,
+}
+
+impl UpdateHold {
+    /// It is installed, and its `roomlerd.exe` waits for a restart of Windows.
+    pub const WAITS_FOR_RESTART: &'static str = "waits_for_restart";
+    /// It failed on this device, which leaves it alone.
+    pub const HELD_BACK: &'static str = "held_back";
+    /// Another program has the old file open.
+    pub const HELD: &'static str = "held";
+    /// Nobody has: an install of this release puts the new one in.
+    pub const FREE: &'static str = "free";
+    /// The daemon has no right to ask either.
+    pub const UNKNOWN: &'static str = "unknown";
+
+    /// Whether an install would put nothing in: the file is held, or may be. A word
+    /// this build does not know is no word that it is free.
+    pub fn waits_for_restart(&self) -> bool {
+        self.state == Self::WAITS_FOR_RESTART && self.file != Self::FREE
+    }
+}
+
+impl UpdateHoldsInfo {
+    /// What a person is told where nobody who answered may read the machine's record.
+    pub const CLOSED: &'static str = "This account cannot read which releases this device's \
+                                      service leaves alone because they failed here; an \
+                                      administrator can.";
+
+    /// What this daemon says of `version` where it does not install it now.
+    pub fn of(&self, version: &str) -> Option<&UpdateHold> {
+        self.holds.iter().find(|hold| {
+            let finishes = hold.state == UpdateHold::WAITS_FOR_RESTART && !hold.waits_for_restart();
+            hold.version == version && !finishes
+        })
+    }
+
+    /// The installed release that waits for a restart of Windows.
+    pub fn waiting(&self) -> Option<&UpdateHold> {
+        self.holds.iter().find(|hold| hold.waits_for_restart())
+    }
 }
 
 /// FR-151 — [`Request::LiveWork`]'s answer: what an install that restarts
@@ -2206,6 +2399,18 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// FR-168 — answer to [`Request::UpdatePush`]: the request's refusal
+    /// (`refused`, `reason`, no rows), or one row a named target, its
+    /// refusal included. A server that never answered is an `Error`.
+    UpdatePush {
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default)]
+        results: Vec<UpdatePushRow>,
+    },
     /// Answer to [`Request::SshSession`]. Either every dial field is present
     /// or `error` is — a caller must never be left with half a connection.
     SshSession {
@@ -2236,6 +2441,8 @@ pub enum Response {
     LiveWork(LiveWorkInfo),
     /// FR-151 — answer to [`Request::AskForUpdate`]: the ask is recorded.
     UpdateAskRecorded,
+    /// #5132 — answer to [`Request::UpdateHolds`].
+    UpdateHolds(UpdateHoldsInfo),
     /// FR-85 — the recorder's state, answering [`Request::RecordStart`],
     /// [`Request::RecordStop`] and [`Request::RecordStatus`].
     Recording(RecordingState),
@@ -3441,6 +3648,14 @@ pub trait LocalApiState: Send + Sync {
         }
     }
 
+    /// FR-168 — relay an update push over this daemon's agent WS and await
+    /// the server's answer. Default: no server connection, so no push.
+    async fn update_push(&self, _targets: &[String], _pin: Option<&str>) -> Response {
+        Response::Error {
+            message: "this node cannot push updates (no server connection)".into(),
+        }
+    }
+
     /// Ask the server for a single-use SSH grant on another device (P6b).
     /// Default: this node has no server connection, so it cannot originate.
     async fn ssh_session(&self, _node: &str, _public_key: &str, _session_secs: u64) -> Response {
@@ -3542,6 +3757,12 @@ pub trait LocalApiState: Send + Sync {
     /// `None` = not reported here (mocks, non-daemon impls), answered as an
     /// `Error`, which the update helper counts as live work.
     fn live_work(&self) -> Option<LiveWorkInfo> {
+        None
+    }
+    /// #5132 — the releases this daemon does not install now ([`Request::UpdateHolds`]).
+    /// Async: it reads the disk, which can be slow. `None` = not reported here (mocks,
+    /// non-daemon impls), or not known in time; answered as an `Error`.
+    async fn update_holds(&self) -> Option<UpdateHoldsInfo> {
         None
     }
     /// FR-151 — record the person's own ask for an update
@@ -3765,6 +3986,18 @@ pub const CONSOLE_PERSON_KEYS: &[ConsoleKey] = &[
         why_not_person_socket: "how the device's lock readings wait, a kill switch for every \
                                 part that reads the lock, not the person's own screen or \
                                 session: on a root-mode install it stays root's",
+    },
+    // #4853 — whether the device's lock waits after a dropped session, and
+    // that wait's kill switch: set where `lock_one_flight` is, by whom it is.
+    ConsoleKey {
+        keys: KeyMatch::Exact("lock_on_end_grace"),
+        fr: "FR-164",
+        refusal: "only the person at this device's screen can change whether its lock waits for \
+                  a dropped session's controller",
+        person_socket: &[],
+        why_not_person_socket: "whether the device's lock waits after a drop, a kill switch and \
+                                not the policy: `lock_on_end` is the person's there, and on a \
+                                root-mode install this stays root's",
     },
     // FR-108 — whether a controller's display match may switch this
     // console's display mode: it is the console person whose screen would
@@ -3994,6 +4227,8 @@ pub fn person_may(req: &Request) -> bool {
         | Request::ExternalPasswordStatus
         | Request::TailLog { .. }
         | Request::ExecRemote { .. }
+        // FR-168 — acts with the device owner's right, as `ExecRemote` does.
+        | Request::UpdatePush { .. }
         | Request::SshSession { .. }
         // FR-151 — the root update helper's read of live work, and the record
         // of a person's own ask for an update. The first lists the root
@@ -4003,6 +4238,9 @@ pub fn person_may(req: &Request) -> bool {
         // helper asks the system socket, and a person asks their own daemon.
         | Request::LiveWork
         | Request::AskForUpdate
+        // #5132 — asked on Windows, which has no person socket: its pipe serves the
+        // signed-in person. On Linux and a Mac a person reads root's record itself.
+        | Request::UpdateHolds
         | Request::RestartDaemon { .. } => false,
     }
 }
@@ -4021,6 +4259,9 @@ pub fn person_may(req: &Request) -> bool {
 /// a control and with the administrator's command, and the CLI's `config ls`
 /// marks them. The marks are the daemon's own truth about THIS connection,
 /// so no client keeps a list of its own.
+///
+/// FR-168 — a `Devices` page loses each row's `update_wait`: the word names
+/// a peer's live work, and only the root CLI that pushes needs it.
 pub fn person_view(resp: Response) -> Response {
     match resp {
         Response::Peers(mut peers) => {
@@ -4041,6 +4282,16 @@ pub fn person_view(resp: Response) -> Response {
                 }
             }
             Response::ConfigEntries(entries)
+        }
+        // FR-168 review r1 — a device's update word names its live work (what
+        // a restart would cut, in `Busy`'s words). The server gives it only
+        // to a device flagged to push, for the root CLI's `roomler update
+        // push`; the person at a flagged device does not read the fleet's.
+        Response::Devices(mut page) => {
+            for r in &mut page.items {
+                r.update_wait = None;
+            }
+            Response::Devices(page)
         }
         other => other,
     }
@@ -4223,6 +4474,7 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
         | Request::ExternalPasswordStatus
         | Request::TailLog { .. }
         | Request::ExecRemote { .. }
+        | Request::UpdatePush { .. }
         | Request::SshSession { .. }
         | Request::RecordStart { .. }
         | Request::RecordStop
@@ -4235,6 +4487,7 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
         | Request::Devices { .. }
         | Request::Mesh { .. }
         | Request::ConsentRelaying
+        | Request::UpdateHolds
         | Request::RestartDaemon { .. } => Response::Error {
             message: "this verb must be served on the async path".into(),
         },
@@ -4475,6 +4728,9 @@ where
                     command,
                     timeout_ms,
                 }) => state.exec_remote(&node, &shell, &command, timeout_ms).await,
+                Ok(Request::UpdatePush { targets, pin }) => {
+                    state.update_push(&targets, pin.as_deref()).await
+                }
                 Ok(Request::SshSession {
                     node,
                     public_key,
@@ -4525,6 +4781,13 @@ where
                     state.devices(&org, &query).await
                 }
                 Ok(Request::Mesh { org }) => state.mesh(&org).await,
+                // #5132 — read-only.
+                Ok(Request::UpdateHolds) => match state.update_holds().await {
+                    Some(info) => Response::UpdateHolds(info),
+                    None => Response::Error {
+                        message: "what holds an update is not reported on this node now".into(),
+                    },
+                },
                 // FR-84 D3 — the daemon decides (and records) here; it leaves only
                 // after the answer below is on the wire.
                 Ok(Request::RestartDaemon { reason }) => state.restart_daemon(&reason).await,
@@ -6358,6 +6621,14 @@ pub async fn connect_unix_stream_served_by_root(
 }
 
 impl Client {
+    /// A client over `stream`, whatever carries it. Whose daemon is at the other end is
+    /// the caller's to know: [`connect`] checks that, and this does not.
+    pub fn over(
+        stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    ) -> Self {
+        Self::new(Box::new(stream))
+    }
+
     fn new(stream: Box<dyn ClientStream>) -> Self {
         Self {
             stream: tokio::io::BufReader::new(stream),
@@ -6850,6 +7121,15 @@ impl Client {
         }
     }
 
+    /// #5132 — the releases the daemon does not install now. An older daemon is `Err`,
+    /// with the message [`is_unknown_verb`] recognises.
+    pub async fn update_holds(&mut self) -> std::io::Result<UpdateHoldsInfo> {
+        match self.request(&Request::UpdateHolds).await? {
+            Response::UpdateHolds(info) => Ok(info),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
     /// FR-151 — record this person's own ask for an update in their daemon.
     /// A refusal, or an older daemon, is `Err`.
     pub async fn ask_for_update(&mut self) -> std::io::Result<()> {
@@ -7327,10 +7607,12 @@ mod tests {
             v6_active: true,
             v6_withheld_reason: None,
             dns_steered: true,
+            dns_steer_stays: false,
             socks5_port: None,
         };
         let json = serde_json::to_string(&os_tun).unwrap();
         assert!(!json.contains("socks5_port"), "{json}");
+        assert!(!json.contains("dns_steer_stays"), "{json}");
         assert!(!json.contains("v6_withheld_reason"), "{json}");
         let older: ExitNodeStatus = serde_json::from_str(
             r#"{"selector":"exit","active":true,"v6_active":true,"dns_steered":true}"#,
@@ -7458,7 +7740,9 @@ mod tests {
                 retired_env_present: Some(Vec::new()),
                 files_dir: None,
                 last_install: None,
+                attention: None,
                 derp_inbound_drops: None,
+                follow_verdicts: None,
                 netcheck: None,
                 pid: None,
                 started_at_ms: None,
@@ -7466,6 +7750,7 @@ mod tests {
                 gui_worker: None,
                 companion_too_old: None,
                 overlay_v4_blocks: Vec::new(),
+                ice_host_ipv6: None,
             }
         }
         fn peers(&self) -> Vec<PeerInfo> {
@@ -7790,6 +8075,37 @@ mod tests {
         assert_eq!(round, unavailable);
     }
 
+    /// #3618 — the address that lost data is additive in both directions: a row of an older
+    /// daemon has none, a row without one is the row an older daemon sends, and an older
+    /// reader takes a row that has one.
+    #[test]
+    fn tier_why_lost_data_wire_compat() {
+        let old =
+            r#"{"tier":"lan","eligible":true,"base":400.0,"q":0.0,"penalty":0.0,"score":400.0}"#;
+        let t: TierWhy = serde_json::from_str(old).unwrap();
+        assert_eq!((t.lost_data_s, t.lost_data_ip.as_deref()), (None, None));
+        assert_eq!(serde_json::to_string(&t).unwrap(), old);
+        let held = TierWhy {
+            eligible: false,
+            blocked_by: Some("loses-data".into()),
+            lost_data_s: Some(174),
+            lost_data_ip: Some("192.0.2.7".into()),
+            ..t
+        };
+        let wire = serde_json::to_string(&held).unwrap();
+        assert_eq!(serde_json::from_str::<TierWhy>(&wire).unwrap(), held);
+        #[derive(serde::Deserialize)]
+        struct OldRow {
+            tier: String,
+            blocked_by: Option<String>,
+        }
+        let r: OldRow = serde_json::from_str(&wire).expect("an older reader takes it");
+        assert_eq!(
+            (r.tier.as_str(), r.blocked_by.as_deref()),
+            ("lan", Some("loses-data"))
+        );
+    }
+
     /// F/A — `why` and `probes` are wire-compatible in BOTH directions, which
     /// is the property a mixed fleet actually depends on: an old daemon sends
     /// neither field (a current CLI must read that as "unknown", not as "no
@@ -7818,6 +8134,8 @@ mod tests {
                 penalty: 0.0,
                 score: 400.0,
                 fails: 0,
+                lost_data_s: None,
+                lost_data_ip: None,
             }],
             relayed_instead_s: Some(174),
             relayed_instead_strikes: 3,
@@ -8545,6 +8863,27 @@ mod tests {
         ));
     }
 
+    /// #5345 — `nothing_yet` is additive both ways: a row of an older daemon says
+    /// nothing of it and reads as given, and a companion that does not know the
+    /// word reads the rest of the row, where `asking` means what it meant.
+    #[test]
+    fn a_session_given_nothing_yet_is_additive_both_ways() {
+        let older: RcSessionInfo =
+            serde_json::from_str(r#"{"session_id":"a","asking":true}"#).unwrap();
+        assert!(older.asking && !older.nothing_yet);
+        let row = RcSessionInfo {
+            session_id: "a".into(),
+            nothing_yet: true,
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&row).unwrap();
+        assert_eq!(wire["nothing_yet"], true);
+        assert!(wire.get("asking").is_none(), "it does not ask: {wire}");
+        assert_eq!(serde_json::from_value::<RcSessionInfo>(wire).unwrap(), row);
+        let given = serde_json::to_value(RcSessionInfo::default()).unwrap();
+        assert!(given.get("nothing_yet").is_none(), "{given}");
+    }
+
     /// FR-84 D4 — `NodeStatus.files_dir` is additive: absent when the
     /// daemon has none to report, and an old status line without it still
     /// parses.
@@ -8638,6 +8977,34 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&frozen).unwrap()).unwrap();
         assert_eq!(back, frozen);
         assert_ne!(back.status, absent.status, "the two words never collapse");
+    }
+
+    /// #3373 — `NodeStatus.attention` is additive, and its three states survive
+    /// the wire: no key (a daemon that cannot say), nothing held, and a note.
+    #[test]
+    fn node_status_attention_keeps_cannot_say_nothing_and_a_note_apart() {
+        let mut st = Mock.status();
+        let without = serde_json::to_string(&st).unwrap();
+        assert!(!without.contains("attention"), "{without}");
+        let back: NodeStatus = serde_json::from_str(&without).unwrap();
+        assert_eq!(back.attention, None, "no key = a daemon that cannot say");
+
+        let note = AttentionNote {
+            message: "roomlerd: re-enrollment required.".into(),
+            reason: Some("auth_rejected".into()),
+            failed_version: None,
+            path: "/root/needs-attention.txt".into(),
+        };
+        for held in [None, Some(note)] {
+            st.attention = Some(AttentionReport { held });
+            let with = serde_json::to_string(&st).unwrap();
+            let back: NodeStatus = serde_json::from_str(&with).unwrap();
+            assert_eq!(back.attention, st.attention, "{with}");
+            // The person at a system install is who it is for.
+            let seen = person_view(Response::Status(Box::new(st.clone())));
+            assert_eq!(seen, Response::Status(Box::new(st.clone())));
+        }
+        assert!(person_may(&Request::Status));
     }
 
     /// FR-150 P1b — `daemon` is additive: a record without it parses and
@@ -10065,6 +10432,11 @@ mod tests {
                 "only the person at this device's screen can change how its lock readings wait",
             ),
             (
+                "lock_on_end_grace",
+                "only the person at this device's screen can change whether its lock waits for a \
+                 dropped session's controller",
+            ),
+            (
                 "display_match",
                 "only the person at this device's screen can change whether a remote session \
                  may switch this display",
@@ -10650,6 +11022,12 @@ mod tests {
             // which must never reach a root daemon from a person.
             Request::LiveWork,
             Request::AskForUpdate,
+            Request::UpdateHolds,
+            // FR-168 — an update push acts with the device owner's right.
+            Request::UpdatePush {
+                targets: vec!["winhost-a".into()],
+                pin: None,
+            },
         ];
         for req in refused {
             assert!(!person_may(&req), "the person socket must refuse {req:?}");
@@ -10705,6 +11083,96 @@ mod tests {
         }
         match ask_scoped(Scope::Full, r#"{"t":"ask_for_update"}"#).await {
             Response::Error { message } => assert!(message.contains("not served"), "{message}"),
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    /// #5132 — `update_holds` on the wire, and what each entry means to an asker: a
+    /// release that waits for its file, and one that is held back (#5125).
+    #[tokio::test]
+    async fn update_holds_round_trips() {
+        assert_eq!(
+            serde_json::to_string(&Request::UpdateHolds).unwrap(),
+            r#"{"t":"update_holds"}"#
+        );
+        let waits = |file: &str| UpdateHold {
+            version: "0.4.255".into(),
+            state: UpdateHold::WAITS_FOR_RESTART.into(),
+            file: file.into(),
+            why: "another program has the file open".into(),
+        };
+        let back = UpdateHold {
+            version: "0.4.256".into(),
+            state: UpdateHold::HELD_BACK.into(),
+            why: "0.4.256 is held back".into(),
+            ..Default::default()
+        };
+        let with = |file: &str| UpdateHoldsInfo {
+            running: "0.4.254".into(),
+            holds: vec![waits(file), back.clone()],
+            ..Default::default()
+        };
+        let j = serde_json::to_string(&Response::UpdateHolds(with("held"))).unwrap();
+        assert_eq!(
+            j,
+            r#"{"t":"update_holds","d":{"running":"0.4.254","holds":[{"version":"0.4.255","state":"waits_for_restart","file":"held","why":"another program has the file open"},{"version":"0.4.256","state":"held_back","why":"0.4.256 is held back"}]}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Response>(&j).unwrap(),
+            Response::UpdateHolds(with("held"))
+        );
+        for file in [UpdateHold::HELD, UpdateHold::UNKNOWN, "a later word"] {
+            let info = with(file);
+            assert_eq!(info.waiting(), Some(&waits(file)), "{file}");
+            assert_eq!(info.of("0.4.255"), Some(&waits(file)), "{file}");
+        }
+        // Let go: an install of it puts the file in, so nothing keeps it.
+        let free = with(UpdateHold::FREE);
+        assert_eq!((free.waiting(), free.of("0.4.255")), (None, None));
+        // The held-back one is no release that waits, and says nothing of another.
+        assert_eq!(free.of("0.4.256"), Some(&back));
+        assert_eq!(free.of("0.4.257"), None);
+        // A state this build does not know: the daemon does not install it either.
+        let later: UpdateHoldsInfo =
+            serde_json::from_str(r#"{"holds":[{"version":"0.4.256","state":"x","by":1}]}"#)
+                .unwrap();
+        assert!(later.of("0.4.256").is_some() && later.waiting().is_none());
+        // Nothing held: said short, and an empty answer reads as that.
+        assert_eq!(
+            serde_json::to_string(&Response::UpdateHolds(UpdateHoldsInfo {
+                running: "0.4.255".into(),
+                ..Default::default()
+            }))
+            .unwrap(),
+            r#"{"t":"update_holds","d":{"running":"0.4.255"}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Response>(r#"{"t":"update_holds","d":{}}"#).unwrap(),
+            Response::UpdateHolds(UpdateHoldsInfo::default())
+        );
+        // A daemon that may not read the machine's record says so. An older one says
+        // nothing of it, and that is no word that the record is closed.
+        let closed = UpdateHoldsInfo {
+            closed: true,
+            ..Default::default()
+        };
+        let j = serde_json::to_string(&closed).unwrap();
+        assert_eq!(j, r#"{"running":"","closed":true}"#);
+        assert_eq!(serde_json::from_str::<UpdateHoldsInfo>(&j).unwrap(), closed);
+        let older = r#"{"running":"0.4.255"}"#;
+        assert!(
+            !serde_json::from_str::<UpdateHoldsInfo>(older)
+                .unwrap()
+                .closed
+        );
+        // A daemon that does not know the verb, in serde's own words.
+        let old = serde_json::from_str::<Request>(r#"{"t":"update_holds_x"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(is_unknown_verb(&old), "{old}");
+        // The trait's default: not reported.
+        match ask_scoped(Scope::Full, r#"{"t":"update_holds"}"#).await {
+            Response::Error { message } => assert!(message.contains("not reported"), "{message}"),
             other => panic!("expected an error, got {other:?}"),
         }
     }
@@ -10945,6 +11413,8 @@ mod tests {
             ("lock_from_session", "FR-164", false),
             // FR-164 P2a — likewise how its lock readings wait.
             ("lock_one_flight", "FR-164", false),
+            // #4853 — and whether its lock waits after a drop.
+            ("lock_on_end_grace", "FR-164", false),
             ("display_match", "FR-108", true),
             ("peer_auth", "FR-100 P1c", true),
             ("rc_clipboard", "FR-101 P2b", true),
@@ -12374,6 +12844,48 @@ mod tests {
         assert_eq!(person_view(status.clone()), status);
     }
 
+    /// FR-168 review r1 — a device's update word names its live work (what a
+    /// restart would cut, in `Busy`'s words), and the server gives it only to
+    /// a device flagged to push, for the root CLI that pushes. The person
+    /// socket serves the device list without it; every other field of the
+    /// page passes as it is.
+    #[test]
+    fn person_view_drops_the_update_words() {
+        let word = UpdateWaitLite {
+            push_id: "6750a1b2c3d4e5f6a7b8c9d0".into(),
+            state: "waiting".into(),
+            waits_for: vec!["1 remote-control session(s)".into()],
+            ..Default::default()
+        };
+        let page = DevicesPage {
+            org: "primary".into(),
+            items: vec![
+                DeviceRowLite {
+                    id: "0123456789abcdef01234567".into(),
+                    name: "bravo-box".into(),
+                    update_wait: Some(word.clone()),
+                    ..Default::default()
+                },
+                DeviceRowLite {
+                    id: "76543210fedcba9876543210".into(),
+                    is_self: true,
+                    update_wait: Some(word),
+                    ..Default::default()
+                },
+            ],
+            total: 2,
+            ..Default::default()
+        };
+        let Response::Devices(seen) = person_view(Response::Devices(Box::new(page.clone()))) else {
+            panic!("a Devices answer stays a Devices answer");
+        };
+        let mut want = page;
+        for r in &mut want.items {
+            r.update_wait = None;
+        }
+        assert_eq!(*seen, want);
+    }
+
     /// FR-97 P2g — the Mac person socket's directory must be a real
     /// directory, root's, and writable by nobody else, or root's bind-then-
     /// chown there could be raced.
@@ -13250,6 +13762,18 @@ mod tests {
             let r = ask(ClientPeer::UNKNOWN, line).await;
             assert!(
                 matches!(&r, Response::Error { message } if message.starts_with(AT_THE_SCREEN) && message.contains("how its lock readings wait")),
+                "{line} → {r:?}"
+            );
+        }
+        // #4853 — and whether its lock waits for a dropped session's
+        // controller: its own words, never `lock_on_end`'s.
+        for line in [
+            r#"{"t":"config_set","d":{"key":"lock_on_end_grace","value":"false"}}"#,
+            r#"{"t":"config_set","d":{"key":"lock_on_end_grace"}}"#,
+        ] {
+            let r = ask(ClientPeer::UNKNOWN, line).await;
+            assert!(
+                matches!(&r, Response::Error { message } if message.starts_with(AT_THE_SCREEN) && message.contains("dropped session's controller")),
                 "{line} → {r:?}"
             );
         }
@@ -14718,5 +15242,40 @@ mod tests {
         let later = wire.replacen('{', r#"{"a_key_from_a_later_daemon":[1,2],"#, 1);
         let read: NodeStatus = serde_json::from_str(&later).unwrap();
         assert_eq!(read.overlay_v4_blocks, served.overlay_v4_blocks);
+    }
+
+    /// #4947 (review R2) — `ice_host_ipv6` is additive both ways. A root half
+    /// older than the field sends no key, which reads as not said, so a
+    /// two-row Mac's per-user half keeps its own read; a newer one says on or
+    /// off; and a per-user half older than the field skips the key.
+    #[test]
+    fn ice_host_ipv6_is_additive_both_ways() {
+        let old = r#"{"node_id":"d","name":"mac-d","version":"0.4.240","mode":"service","connected":true}"#;
+        let st: NodeStatus = serde_json::from_str(old).unwrap();
+        assert_eq!(st.ice_host_ipv6, None, "an older root half: not said");
+        assert!(
+            !serde_json::to_string(&st)
+                .unwrap()
+                .contains("ice_host_ipv6")
+        );
+        for said in [false, true] {
+            let served = NodeStatus {
+                ice_host_ipv6: Some(said),
+                ..st.clone()
+            };
+            let wire = serde_json::to_string(&served).unwrap();
+            assert!(
+                wire.contains(&format!(r#""ice_host_ipv6":{said}"#)),
+                "{wire}"
+            );
+            let back: NodeStatus = serde_json::from_str(&wire).unwrap();
+            assert_eq!(back.ice_host_ipv6, Some(said));
+            #[derive(Deserialize)]
+            struct Before {
+                node_id: String,
+            }
+            let older: Before = serde_json::from_str(&wire).unwrap();
+            assert_eq!(older.node_id, "d", "an older reader skips the key");
+        }
     }
 }

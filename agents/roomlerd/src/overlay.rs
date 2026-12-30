@@ -20,6 +20,7 @@
 //! Default-OFF regardless: `overlay_enabled` config **and** a build carrying
 //! the relevant feature are both required to join the mesh.
 
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use roomler_ai_remote_control::signaling;
@@ -39,9 +40,10 @@ use tunnel_core::overlay::tun::SystemTun;
 use tunnel_core::overlay::tun::TunIo;
 
 use crate::config::AgentConfig;
+use crate::host_looks::Look;
 
-/// Overlay MTU. 1280 (the IPv6 minimum) is safe under WireGuard + coturn
-/// overhead on any path.
+/// Overlay MTU: 1280, the IPv6 minimum. A full packet is 1340 to 1382 B on the wire,
+/// by carrier, so an uplink below that carries it in fragments or not at all (#2819).
 const OVERLAY_MTU: u16 = 1280;
 
 /// rc.307 (B) — everything a spawned runtime's behavior was derived from.
@@ -58,39 +60,49 @@ struct RuntimeFingerprint {
     exit_node: Option<String>,
     tenant_id: String,
     server_url: String,
-    /// The local LAN interface IP set (sorted). The config-derived fields
-    /// above are process-immutable (config changes restart the daemon), so
-    /// this is the ONE input that actually changes at runtime: after a
-    /// network move the persistent runtime's per-interface sockets are bound
-    /// to dead addresses and its punch socket STUNs from a corpse — a
-    /// changed set forces the full rebuild a move needs. IP set only (not
-    /// ifindexes): Windows renumbers ifindexes on adapter events without the
-    /// addresses changing, and the sockets are bound to addresses.
-    lan_ips: Vec<String>,
 }
 
-impl RuntimeFingerprint {
-    /// R4 — do the fields that REQUIRE a runtime respawn all match?
-    /// `lan_ips` is deliberately excluded: it is the one runtime-variable
-    /// input, and a changed set is handled by an IN-PLACE direct-plane
-    /// rebuild (`OverlayEvent::RebuildDirect`) instead of the old
-    /// spawn-a-second-runtime path — which never told the first runtime,
-    /// left both holding direct sockets, and made the new one walk the
-    /// stable-port band, forfeiting the very 5-tuple stability rc.307/308
-    /// exist to provide.
-    fn same_shape(&self, other: &Self) -> bool {
-        self.wg_public_key == other.wg_public_key
-            && self.netstack_port == other.netstack_port
-            && self.advertised_routes == other.advertised_routes
-            && self.exit_node == other.exit_node
-            && self.tenant_id == other.tenant_id
-            && self.server_url == other.server_url
-    }
-}
+/// This computer's LAN addresses. The IPs only, not the ifindexes: Windows
+/// renumbers those on adapter events without the addresses changing, and the
+/// direct sockets are bound to addresses.
+pub(crate) static LAN: Look<Vec<Ipv4Addr>> = Look::new("the LAN addresses", || {
+    let found = tunnel_core::overlay::direct::read_lan_interfaces()?;
+    Some(found.into_iter().map(|(ip, _)| ip).collect())
+});
 
 struct RuntimeSlot {
     fingerprint: RuntimeFingerprint,
+    /// [`tell_lan`] of the newest connect, which ends the one before it.
+    lan_look: Option<crate::signaling::AbortOnDrop>,
     evt_tx: mpsc::Sender<OverlayEvent>,
+}
+
+/// #3471 — tells a runtime what the look at the LAN addresses found, once more
+/// looks have ended than `before`. The LAN is the ONE input that changes while
+/// a runtime lives (the fingerprint is process-immutable: config changes restart
+/// the daemon). After a network move its direct sockets are bound to dead
+/// addresses, and it binds them anew in place (`OverlayEvent::LanFound`).
+///
+/// - In a task of its own: on a busy computer a look can take over a minute,
+///   and one can hang for good. It holds neither the connect, nor the runtime
+///   of a tenant that is switched off.
+/// - The runtime compares, not this: only the sockets' owner knows what they
+///   are bound to by now. The set of the last connect does not say it: a move
+///   can come between the bind and the first answer, and the network monitor
+///   moves the sockets too.
+fn tell_lan(
+    lan: &'static Look<Vec<Ipv4Addr>>,
+    before: u64,
+    evt_tx: &mpsc::Sender<OverlayEvent>,
+) -> Option<crate::signaling::AbortOnDrop> {
+    let evt_tx = evt_tx.downgrade();
+    let tell = async move {
+        let found = lan.after_or_say(before).await;
+        if let (Some(lan_ips), Some(evt_tx)) = (found, evt_tx.upgrade()) {
+            let _ = evt_tx.send(OverlayEvent::LanFound { lan_ips }).await;
+        }
+    };
+    Some(crate::signaling::AbortOnDrop(tokio::spawn(tell)))
 }
 
 /// rc.307 (B) — the process-lifetime runtime slots. The overlay runtime used
@@ -111,8 +123,8 @@ static RUNTIME_SLOTS: std::sync::Mutex<std::collections::BTreeMap<String, Runtim
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// #4367 — does this tenant's overlay runtime still run? The LocalAPI's
-/// `peers` answer asks it for an org whose control socket is down, before it
-/// lists what that org's mesh holds: the runtime outlives the socket, but its
+/// `peers` answer asks it before it lists what an org's mesh holds, that org's
+/// control socket up or down (#4461): the runtime outlives the socket, but its
 /// view (a watch) keeps the last list it published after the runtime ends, so
 /// "the view has peers" is no proof that the data plane still holds them.
 ///
@@ -203,12 +215,26 @@ fn shared_carrier_plane()
     )
 }
 
+fn fingerprint_of(cfg: &AgentConfig, keypair: &WgKeypair) -> RuntimeFingerprint {
+    RuntimeFingerprint {
+        wg_public_key: keypair.public_base64(),
+        netstack_port: netstack_socks_port(cfg),
+        advertised_routes: cfg.effective_overlay_advertised_routes(),
+        exit_node: cfg.overlay_exit_node.clone(),
+        tenant_id: cfg.tenant_id.clone(),
+        server_url: cfg.server_url.clone(),
+    }
+}
+
 /// If overlay is enabled, spawn the node runtime (relay mode) and return
 /// the channel its control events arrive on. `None` when overlay is
 /// disabled or the node has no persisted WG key (generated at startup in
 /// `main`, so a missing one here means a misconfiguration).
-pub async fn maybe_start(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn maybe_start(
     cfg: &AgentConfig,
+    // #3471 — the look at the LAN addresses: [`LAN`], or a test's own.
+    lan: &'static Look<Vec<Ipv4Addr>>,
     // FR-103 — this enrollment's LIVE token. The DERP dialer below outlives
     // the connection that built it (the runtime persists across reconnects),
     // so it reads this per dial rather than keeping a copy.
@@ -242,35 +268,17 @@ pub async fn maybe_start(
 
     // rc.307 (B) — re-attach the persistent runtime when nothing that shaped
     // it changed. Take the sender clone OUTSIDE the lock before awaiting.
-    let fingerprint = RuntimeFingerprint {
-        wg_public_key: keypair.public_base64(),
-        netstack_port: netstack_socks_port(cfg),
-        advertised_routes: cfg.effective_overlay_advertised_routes(),
-        exit_node: cfg.overlay_exit_node.clone(),
-        tenant_id: cfg.tenant_id.clone(),
-        server_url: cfg.server_url.clone(),
-        lan_ips: {
-            let mut ips: Vec<String> = tunnel_core::overlay::direct::gather_lan_interfaces()
-                .into_iter()
-                .map(|(ip, _)| ip.to_string())
-                .collect();
-            ips.sort();
-            ips
-        },
-    };
+    let fingerprint = fingerprint_of(cfg, &keypair);
+    // #3471 — asked for here and never waited for: [`tell_lan`].
+    let looks = lan.begin_anew();
     let existing = {
         let slots = RUNTIME_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
         slots
             .get(&cfg.tenant_id)
-            .filter(|s| s.fingerprint.same_shape(&fingerprint))
-            .map(|s| {
-                (
-                    s.evt_tx.clone(),
-                    s.fingerprint.lan_ips == fingerprint.lan_ips,
-                )
-            })
+            .filter(|s| s.fingerprint == fingerprint)
+            .map(|s| s.evt_tx.clone())
     };
-    if let Some((evt_tx, lan_ips_same)) = existing {
+    if let Some(evt_tx) = existing {
         match evt_tx
             .send(OverlayEvent::Reattach {
                 outbound: outbound.clone(),
@@ -278,26 +286,16 @@ pub async fn maybe_start(
             .await
         {
             Ok(()) => {
-                if lan_ips_same {
-                    info!("overlay: re-attached the persistent node runtime (carriers intact)");
-                } else {
-                    // R4 — the LAN IP set moved while the runtime persisted:
-                    // reattach (control plane) + rebuild the direct plane in
-                    // place (data plane). Replaces the old fresh-spawn path,
-                    // which raced the surviving runtime for the stable ports.
-                    info!(
-                        "overlay: re-attached the persistent runtime; LAN addresses changed — requesting a direct-plane rebuild"
-                    );
-                    let _ = evt_tx.send(OverlayEvent::RebuildDirect).await;
-                    // Store the NEW set so the next reconnect compares
-                    // against what the rebuild actually bound.
-                    if let Some(s) = RUNTIME_SLOTS
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get_mut(&cfg.tenant_id)
-                    {
-                        s.fingerprint = fingerprint.clone();
-                    }
+                info!("overlay: re-attached the persistent node runtime (carriers intact)");
+                // R4 — the LAN IP set may have moved while the runtime
+                // persisted: behind the reattach (control plane), what the look
+                // finds (data plane).
+                if let Some(s) = RUNTIME_SLOTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&cfg.tenant_id)
+                {
+                    s.lan_look = tell_lan(lan, looks, &evt_tx);
                 }
                 return Some(evt_tx);
             }
@@ -413,6 +411,10 @@ pub async fn maybe_start(
             None
         };
 
+    // #4461 — a fresh runtime holds no peer yet, and the channel may still hold
+    // the last list of the one before it.
+    peer_view.send_replace(OverlayView::default());
+
     let rt = OverlayRuntime::new_relay(keypair, outbound, tun_factory, OVERLAY_MTU)
         // FR-40 — the epoch persisted next to the key, bumped per rotation;
         // sent as `key_epoch` on the join.
@@ -459,6 +461,7 @@ pub async fn maybe_start(
             cfg.tenant_id.clone(),
             RuntimeSlot {
                 fingerprint,
+                lan_look: tell_lan(lan, looks, &evt_tx),
                 evt_tx: evt_tx.clone(),
             },
         );
@@ -551,13 +554,25 @@ fn netstack_socks_port(cfg: &AgentConfig) -> Option<u16> {
 /// clean process exit leaves the adapter installed — the next process opens
 /// it by name or re-forms the same identity via the rc.279 stable GUID.
 #[cfg(feature = "overlay-l3")]
-#[allow(clippy::type_complexity)]
-static SYSTUN_CACHE: std::sync::Mutex<
-    Option<(
-        (std::net::Ipv4Addr, std::net::Ipv4Addr, u16),
-        Arc<SystemTun>,
-    )>,
-> = std::sync::Mutex::new(None);
+static SYSTUN_CACHE: std::sync::Mutex<Option<CachedTun>> = std::sync::Mutex::new(None);
+
+/// What a TUN was brought up for: its address, netmask and MTU.
+#[cfg(feature = "overlay-l3")]
+type TunParams = (std::net::Ipv4Addr, std::net::Ipv4Addr, u16);
+
+/// A TUN kept for the life of the process, with what it was brought up for.
+#[cfg(feature = "overlay-l3")]
+type CachedTun = (TunParams, Arc<SystemTun>);
+
+/// The cached device, where it was brought up for `params` and the OS still
+/// has its interface (#5253): a runtime built on a deleted one ends at its
+/// first read, and so does the next.
+#[cfg(feature = "overlay-l3")]
+fn reusable(cached: Option<&CachedTun>, params: TunParams) -> Option<Arc<SystemTun>> {
+    cached
+        .filter(|(built_for, dev)| *built_for == params && dev.is_alive())
+        .map(|(_, dev)| dev.clone())
+}
 
 /// OS-TUN factory (`overlay-l3`). The agent is privileged, so the device +
 /// routes come up directly in `SystemTun::up`. Kill-switch for the cache:
@@ -570,12 +585,9 @@ fn systun_tun_factory() -> Option<TunFactory> {
             return SystemTun::up(ip, nm, mtu).map(|t| Arc::new(t) as Arc<dyn TunIo>);
         }
         let mut cache = SYSTUN_CACHE.lock().unwrap();
-        if let Some((params, dev)) = cache.as_ref()
-            && *params == (ip, nm, mtu)
-            && dev.is_alive()
-        {
+        if let Some(dev) = reusable(cache.as_ref(), (ip, nm, mtu)) {
             info!("overlay: reusing the process-lifetime TUN device (reconnect)");
-            return Ok(dev.clone() as Arc<dyn TunIo>);
+            return Ok(dev as Arc<dyn TunIo>);
         }
         // Param change (re-IP) or dead device: release the old one BEFORE the
         // new create so the adapter's device-install lock frees up (the
@@ -639,18 +651,8 @@ fn release_netstack(_org_key: &str) {}
 /// explicit org removal owns real deletion, never a loop end, so an ESET-y
 /// host never sees device churn on reconnects).
 #[cfg(feature = "overlay-l3")]
-#[allow(clippy::type_complexity)]
-static ORG_TUN_CACHE: std::sync::Mutex<
-    Option<
-        std::collections::BTreeMap<
-            String,
-            (
-                (std::net::Ipv4Addr, std::net::Ipv4Addr, u16),
-                Arc<SystemTun>,
-            ),
-        >,
-    >,
-> = std::sync::Mutex::new(None);
+static ORG_TUN_CACHE: std::sync::Mutex<Option<std::collections::BTreeMap<String, CachedTun>>> =
+    std::sync::Mutex::new(None);
 
 /// Multi-org v2 — a per-org adapter name that FITS the OS limit. Linux caps
 /// interface names at `IFNAMSIZ-1` = 15 usable chars, and the base `IF_NAME`
@@ -695,12 +697,9 @@ fn per_org_systun_factory(org_key: String, is_primary: bool) -> Option<TunFactor
         }
         let mut cache = ORG_TUN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let map = cache.get_or_insert_with(Default::default);
-        if let Some((params, dev)) = map.get(&org_key)
-            && *params == (ip, nm, mtu)
-            && dev.is_alive()
-        {
+        if let Some(dev) = reusable(map.get(&org_key), (ip, nm, mtu)) {
             info!(org = %org_key, "overlay: reusing this org's process-lifetime TUN device (reconnect)");
-            return Ok(dev.clone() as Arc<dyn TunIo>);
+            return Ok(dev as Arc<dyn TunIo>);
         }
         // Param change (re-IP) or dead device: release the old handle BEFORE
         // the new create (frees the adapter's device-install lock; the
@@ -1208,22 +1207,15 @@ mod fingerprint_tests {
             exit_node: None,
             tenant_id: "t1".into(),
             server_url: "https://roomler.ai".into(),
-            lan_ips: vec!["192.168.68.5".into()],
         }
     }
 
-    /// R4 — the respawn/rebuild split: a lan_ips-only difference is
-    /// same-shape (⇒ reattach + in-place plane rebuild, never a second
-    /// runtime), while any process-immutable field difference is not
-    /// (⇒ the old fresh-spawn path).
+    /// R4 — a difference in any process-immutable field is a fresh runtime.
+    /// The LAN addresses are none of them (#3471): a roam re-attaches, and the
+    /// runtime binds its sockets anew in place.
     #[test]
-    fn lan_ips_change_is_same_shape_immutable_fields_are_not() {
+    fn a_changed_immutable_field_is_another_fingerprint() {
         let a = base();
-        let mut roamed = base();
-        roamed.lan_ips = vec!["10.20.30.40".into()];
-        assert!(a.same_shape(&roamed), "a roam must not respawn the runtime");
-        assert!(a != roamed, "but it is still a fingerprint difference");
-
         for mutate in [
             |f: &mut RuntimeFingerprint| f.wg_public_key = "other".into(),
             |f: &mut RuntimeFingerprint| f.netstack_port = Some(1080),
@@ -1234,10 +1226,7 @@ mod fingerprint_tests {
         ] {
             let mut m = base();
             mutate(&mut m);
-            assert!(
-                !a.same_shape(&m),
-                "an immutable-field change must force a respawn"
-            );
+            assert!(a != m, "an immutable-field change must force a respawn");
         }
     }
 }
@@ -1409,9 +1398,11 @@ mod socket_inherit_tests {
 /// networking" step). Anywhere else the test says by name that it skipped.
 #[cfg(all(test, target_os = "linux", feature = "overlay-l3"))]
 mod tun_kernel_tests {
+    use super::reusable;
     use std::net::Ipv4Addr;
     use std::os::fd::RawFd;
-    use tunnel_core::overlay::tun::{SystemTun, TunOptions};
+    use std::sync::Arc;
+    use tunnel_core::overlay::tun::{SystemTun, TunIo, TunOptions};
 
     const NAME: &str = "tun_kernel_tests::the_overlay_tun_reaches_no_child";
 
@@ -1499,6 +1490,94 @@ mod tun_kernel_tests {
         );
         drop(tun);
     }
+
+    fn ip(args: &[&str]) {
+        let done = std::process::Command::new("ip")
+            .args(args)
+            .status()
+            .expect("ip runs");
+        assert!(done.success(), "ip {args:?}: {done}");
+    }
+
+    /// Reads as the overlay runtime does, until the device ends.
+    fn read_to_its_end(tun: Arc<SystemTun>) -> tokio::task::JoinHandle<std::io::Error> {
+        tokio::spawn(async move {
+            loop {
+                if let Err(e) = tun.read_packet().await {
+                    return e;
+                }
+            }
+        })
+    }
+
+    /// #5253 — an interface deleted under the daemon (`ip link del`) ends the
+    /// read that waits on it, and its device is not handed to the runtime that
+    /// follows. The other org's device, and one whose link is only down, are
+    /// left alone.
+    #[tokio::test]
+    async fn a_deleted_tun_ends_its_read_and_is_not_used_again() {
+        const NAME: &str = "tun_kernel_tests::a_deleted_tun_ends_its_read_and_is_not_used_again";
+        if std::env::var("ROOMLER_TUN_KERNEL_TEST").as_deref() != Ok("1") {
+            eprintln!("SKIPPED {NAME}: set ROOMLER_TUN_KERNEL_TEST=1 and run as root");
+            return;
+        }
+        let mask = Ipv4Addr::new(255, 255, 255, 0);
+        let up = |name: &str, addr: Ipv4Addr| {
+            let mut opts = TunOptions::legacy(addr, mask, 1280);
+            opts.name = name.into();
+            SystemTun::up_with(opts).map(Arc::new)
+        };
+        let (gone_ip, kept_ip) = (
+            Ipv4Addr::new(100, 127, 251, 1),
+            Ipv4Addr::new(100, 127, 252, 1),
+        );
+        let gone = match up("rltest-gone", gone_ip) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("SKIPPED {NAME}: no TUN can be created here ({e})");
+                return;
+            }
+        };
+        let kept = up("rltest-kept", kept_ip).expect("the second org's TUN");
+        let gone_read = read_to_its_end(gone.clone());
+        let kept_read = read_to_its_end(kept.clone());
+        let cached = ((gone_ip, mask, 1280), gone.clone());
+        let same = |dev: Option<Arc<SystemTun>>| dev.is_some_and(|d| Arc::ptr_eq(&d, &gone));
+
+        // Down and up again: the same device, still read.
+        ip(&["link", "set", "rltest-gone", "down"]);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!gone_read.is_finished(), "a link that is down is not gone");
+        assert!(same(reusable(Some(&cached), cached.0)));
+        ip(&["link", "set", "rltest-gone", "up"]);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!gone_read.is_finished());
+
+        ip(&["link", "del", "rltest-gone"]);
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), gone_read)
+            .await
+            .expect("the interface is deleted and the read waits on")
+            .expect("the reader");
+        eprintln!("{NAME}: the read ended with: {end}");
+        assert!(
+            reusable(Some(&cached), cached.0).is_none(),
+            "the deleted device would be used again"
+        );
+
+        // The next runtime's device takes the name, though the old one is
+        // still held.
+        let next = up("rltest-gone", gone_ip).expect("the name is free again");
+        let cached = ((gone_ip, mask, 1280), next.clone());
+        assert!(reusable(Some(&cached), cached.0).is_some());
+        assert!(
+            reusable(Some(&cached), (kept_ip, mask, 1280)).is_none(),
+            "another address needs another device"
+        );
+
+        assert!(!kept_read.is_finished(), "the other org's read goes on");
+        assert!(kept.is_alive());
+        kept_read.abort();
+    }
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -1569,8 +1648,8 @@ mod runtime_alive_tests {
                         exit_node: None,
                         tenant_id: tenant.into(),
                         server_url: "https://example.invalid".into(),
-                        lan_ips: Vec::new(),
                     },
+                    lan_look: None,
                     evt_tx,
                 },
             );
@@ -1587,4 +1666,723 @@ mod runtime_alive_tests {
             .remove(tenant);
         assert!(!runtime_alive(tenant), "the overlay was turned off");
     }
+}
+
+/// #3471 — the look at the LAN addresses on a connect.
+#[cfg(test)]
+mod lan_look_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+
+    pub(super) fn services(dir: &std::path::Path) -> crate::ssh::SessionServices {
+        crate::ssh::SessionServices {
+            power_activity: None,
+            asker: crate::ssh::Asker::Here {
+                broker: crate::consent::ConsentBroker::new(
+                    crate::consent::Mode::AutoGrant,
+                    dir.join("consent"),
+                )
+                .expect("a consent folder"),
+                indicator: crate::indicator::ViewerIndicator::disabled(),
+                companion: crate::companion::Companion::Fixed(false),
+            },
+            activity: None,
+        }
+    }
+
+    /// A device whose running overlay is a channel the cell reads.
+    struct Node {
+        cfg: AgentConfig,
+        dir: tempfile::TempDir,
+        events: mpsc::Receiver<OverlayEvent>,
+    }
+
+    impl Node {
+        /// The slots are process-global: each cell has a `tenant` of its own.
+        fn new(tenant: &str) -> Self {
+            Self::with_room(tenant, 8)
+        }
+
+        fn with_room(tenant: &str, room: usize) -> Self {
+            let mut cfg = crate::config::test_fixture();
+            let keypair = WgKeypair::generate();
+            cfg.tenant_id = tenant.into();
+            cfg.overlay_enabled = true;
+            cfg.overlay_wg_secret_key = Some(keypair.secret_base64());
+            let (evt_tx, events) = mpsc::channel(room);
+            let slot = RuntimeSlot {
+                fingerprint: fingerprint_of(&cfg, &keypair),
+                lan_look: None,
+                evt_tx,
+            };
+            RUNTIME_SLOTS.lock().unwrap().insert(tenant.into(), slot);
+            let dir = tempfile::tempdir().unwrap();
+            Self { cfg, dir, events }
+        }
+
+        /// The overlay's part of a connect. `false`: the overlay is off.
+        async fn connects(&self, lan: &'static Look<Vec<Ipv4Addr>>) -> bool {
+            let (outbound, _) = mpsc::channel(1);
+            maybe_start(
+                &self.cfg,
+                lan,
+                crate::token_slot::TokenSlot::new("token"),
+                outbound,
+                watch::channel(OverlayView::default()).0,
+                Default::default(),
+                services(self.dir.path()),
+            )
+            .await
+            .is_some()
+        }
+
+        /// What the runtime is told next.
+        async fn told(&mut self) -> String {
+            self.told_within(Duration::from_secs(10)).await
+        }
+
+        /// What it is told beyond that: longer than any look of a cell.
+        async fn told_more(&mut self) -> String {
+            self.told_within(Duration::from_millis(700)).await
+        }
+
+        async fn told_within(&mut self, wait: Duration) -> String {
+            match tokio::time::timeout(wait, self.events.recv()).await {
+                Ok(Some(OverlayEvent::Reattach { .. })) => "re-attach".into(),
+                Ok(Some(OverlayEvent::LanFound { lan_ips })) => format!("on {lan_ips:?}"),
+                Ok(Some(_)) => "something else".into(),
+                Ok(None) => "no sender is left".into(),
+                Err(_) => "nothing".into(),
+            }
+        }
+    }
+
+    /// A look that never returns holds no connect. Five of them leave one
+    /// thread and one task behind, and the runtime is told nothing. It does
+    /// not keep the overlay of an organisation that is switched off: with no
+    /// sender left, its runtime ends.
+    #[tokio::test]
+    async fn a_lan_look_that_never_returns_holds_no_connect() {
+        static ASKED: AtomicU32 = AtomicU32::new(0);
+        static NEVER: Look<Vec<Ipv4Addr>> = Look::new("the LAN addresses", || {
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(30));
+            None
+        });
+        let mut node = Node::new("t-3471-never");
+        for _ in 0..5 {
+            let began = Instant::now();
+            assert!(node.connects(&NEVER).await);
+            let took = began.elapsed();
+            assert!(took < Duration::from_secs(1), "the connect stood {took:?}");
+            assert_eq!(node.told().await, "re-attach");
+            assert_eq!(node.told_more().await, "nothing");
+        }
+        assert_eq!(ASKED.load(Ordering::SeqCst), 1, "looks");
+        let tasks = tokio::runtime::Handle::current().metrics();
+        assert_eq!(tasks.num_alive_tasks(), 1, "tasks that wait for it");
+        node.cfg.overlay_enabled = false;
+        assert!(!node.connects(&NEVER).await);
+        assert_eq!(node.told().await, "no sender is left");
+    }
+
+    /// A look that hangs is one line in the log, however many connects find it.
+    #[test]
+    fn a_hung_look_at_the_lan_is_one_line() {
+        static NEVER: Look<Vec<Ipv4Addr>> = Look::new("the LAN addresses", || {
+            std::thread::sleep(Duration::from_secs(30));
+            None
+        });
+        let connects = async {
+            let node = Node::new("t-3471-line");
+            for _ in 0..3 {
+                assert!(node.connects(&NEVER).await);
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+            RUNTIME_SLOTS.lock().unwrap().remove("t-3471-line");
+        };
+        let log = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(log.clone()).finish();
+        // Tokio's time is paused, so the minutes take none.
+        let mut paused = tokio::runtime::Builder::new_current_thread();
+        let paused = paused.enable_all().start_paused(true).build().unwrap();
+        roomler_log_capture::with_default(subscriber, || paused.block_on(connects));
+        let text = log.saw("a look at this computer has not answered");
+        let lines = text.lines().filter(|l| l.contains("has not answered"));
+        assert_eq!(lines.count(), 1, "{text}");
+    }
+
+    /// The runtime's channel is full as the look answers, so the task waits in
+    /// its send, with a sender of the runtime in hand. The runtime ends all the
+    /// same when its organisation is switched off, and when a new one takes its
+    /// place, which is not told by the old one's look.
+    #[tokio::test]
+    async fn a_task_that_waits_for_room_keeps_no_runtime() {
+        static LAN: Look<Vec<Ipv4Addr>> = Look::new("the LAN addresses", || {
+            Some(vec![Ipv4Addr::new(198, 51, 100, 7)])
+        });
+        for replaced in [false, true] {
+            let mut node = Node::with_room("t-3471-room", 1);
+            assert!(node.connects(&LAN).await);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut new = replaced.then(|| Node::new("t-3471-room"));
+            if !replaced {
+                node.cfg.overlay_enabled = false;
+                assert!(!node.connects(&LAN).await);
+            }
+            assert_eq!(node.told().await, "re-attach");
+            assert_eq!(node.told().await, "no sender is left", "{replaced}");
+            if let Some(new) = &mut new {
+                assert_eq!(new.told_more().await, "nothing");
+            }
+        }
+        RUNTIME_SLOTS.lock().unwrap().remove("t-3471-room");
+    }
+
+    /// A connect that finds a look running does not take its answer, which may
+    /// be from before the change: it looks once more.
+    #[tokio::test]
+    async fn a_connect_does_not_take_an_answer_from_before_it() {
+        static SAYS: Mutex<Ipv4Addr> = Mutex::new(Ipv4Addr::new(192, 0, 2, 5));
+        static LAN: Look<Vec<Ipv4Addr>> = Look::new("the LAN addresses", || {
+            let read = *SAYS.lock().unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            Some(vec![read])
+        });
+        let mut node = Node::new("t-3471-joined");
+        assert!(node.connects(&LAN).await);
+        assert_eq!(node.told().await, "re-attach");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        *SAYS.lock().unwrap() = Ipv4Addr::new(198, 51, 100, 7);
+        assert!(node.connects(&LAN).await);
+        assert_eq!(node.told().await, "re-attach");
+        assert_eq!(node.told().await, "on [198.51.100.7]");
+        assert_eq!(node.told_more().await, "nothing");
+        RUNTIME_SLOTS.lock().unwrap().remove("t-3471-joined");
+    }
+
+    /// Each connect tells the runtime what its look found, once, behind the
+    /// re-attach, late or not. The same set too: the runtime knows what its
+    /// sockets are bound to, the last connect does not. A look that failed is
+    /// not known, which is neither "no addresses" nor the last answer.
+    #[tokio::test]
+    async fn each_connect_tells_the_runtime_what_its_look_found() {
+        static SAYS: Mutex<Option<Ipv4Addr>> = Mutex::new(None);
+        static LAN: Look<Vec<Ipv4Addr>> = Look::new("the LAN addresses", || {
+            std::thread::sleep(Duration::from_millis(100));
+            SAYS.lock().unwrap().map(|ip| vec![ip])
+        });
+        let home = Some(Ipv4Addr::new(192, 0, 2, 5));
+        let away = Some(Ipv4Addr::new(198, 51, 100, 7));
+        let mut node = Node::new("t-3471-tells");
+        let looks = [None, home, None, home, home, away];
+        for (at, says) in looks.into_iter().enumerate() {
+            *SAYS.lock().unwrap() = says;
+            assert!(node.connects(&LAN).await);
+            assert_eq!(node.told().await, "re-attach", "connect {at}");
+            if let Some(ip) = says {
+                assert_eq!(node.told().await, format!("on [{ip}]"), "connect {at}");
+            }
+            assert_eq!(node.told_more().await, "nothing", "connect {at}: {says:?}");
+        }
+        RUNTIME_SLOTS.lock().unwrap().remove("t-3471-tells");
+    }
+}
+
+#[cfg(all(test, feature = "overlay-netstack"))]
+mod fresh_view_tests {
+    use super::*;
+
+    /// #4461 — a fresh runtime starts from an empty view: the org's channel may
+    /// hold the last one of a runtime that ended. One that is re-attached
+    /// keeps what it published, for it still carries those peers.
+    ///
+    /// The runtimes this starts never run: a current-thread test polls no
+    /// spawned task before it ends, so nothing binds and nothing joins.
+    #[tokio::test]
+    async fn a_fresh_runtime_clears_the_view_and_a_reattached_one_keeps_it() {
+        // A tenant and a port no other test uses: both maps are process-global.
+        let tenant = "t-4461-fresh-view";
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::test_fixture();
+        cfg.tenant_id = tenant.into();
+        cfg.overlay_enabled = true;
+        cfg.overlay_wg_secret_key = Some(WgKeypair::generate().secret_base64());
+        cfg.netstack_socks_port = Some(41084);
+        let services = lan_look_tests::services(dir.path());
+        let (view, _) = watch::channel(OverlayView::default());
+        let (outbound, _outbound_rx) = mpsc::channel(8);
+        let start = || {
+            maybe_start(
+                &cfg,
+                &LAN,
+                crate::token_slot::TokenSlot::new("token"),
+                outbound.clone(),
+                view.clone(),
+                Default::default(),
+                services.clone(),
+            )
+        };
+        let published = OverlayView {
+            self_ip: Some("100.64.0.9".into()),
+            ..Default::default()
+        };
+
+        view.send_replace(published.clone());
+        start().await.expect("a fresh runtime");
+        assert_eq!(view.borrow().self_ip, None, "the last runtime's view");
+
+        view.send_replace(published);
+        start().await.expect("the same runtime, re-attached");
+        assert!(
+            view.borrow().self_ip.is_some(),
+            "a running mesh keeps its view"
+        );
+
+        RUNTIME_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(tenant);
+        release_org(tenant);
+    }
+}
+
+/// #5318 — what is left of the overlay's IPv6 after its interface was down, on
+/// a real kernel. Root and the opt-in as for `tun_kernel_tests`, whose CI step
+/// runs these too, by their names. Each cell works in a network and a mount
+/// namespace its own thread makes, so no interface and no setting of the host
+/// it runs on is touched.
+#[cfg(all(test, target_os = "linux", feature = "overlay-l3"))]
+mod down_up_tun_kernel_tests {
+    use super::{Arc, per_org_systun_factory, release_org, systun_tun_factory};
+    use std::net::Ipv4Addr;
+    use tunnel_core::overlay::router::derive_overlay_v6;
+    use tunnel_core::overlay::runtime::TunFactory;
+    use tunnel_core::overlay::tun::{IF_NAME, TunIo};
+
+    const CONF: &str = "/proc/sys/net/ipv6/conf";
+    const MASK: Ipv4Addr = Ipv4Addr::new(255, 255, 252, 0);
+    /// What the bring-up says where the address will not outlive a down.
+    const NOT_KEPT: &str = "was not told to keep the IPv6 address";
+    /// The target the daemon's log keeps at INFO on every packaged host.
+    const KEPT_LOG: &str = " INFO tunnel_core::overlay::route_guard: ";
+
+    /// Runs `cell` in namespaces of its own, or says by name that it did not.
+    fn alone(name: &str, cell: impl AsyncFnOnce() + Send + 'static) {
+        if std::env::var("ROOMLER_TUN_KERNEL_TEST").as_deref() != Ok("1") {
+            eprintln!(
+                "SKIPPED down_up_tun_kernel_tests::{name}: set ROOMLER_TUN_KERNEL_TEST=1 and run as root"
+            );
+            return;
+        }
+        let ran = std::thread::spawn(move || {
+            // SAFETY: two flags and no memory. Only the calling thread moves,
+            // with whatever it starts.
+            let left = unsafe { libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWNS) };
+            assert_eq!(left, 0, "unshare: {}", std::io::Error::last_os_error());
+            // No mount made here may reach the host's own tree.
+            sh("mount --make-rprivate /");
+            let up = sh("ip -o link show up");
+            assert!(up.is_empty(), "not a new namespace: {up}");
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(cell());
+        });
+        if let Err(panic) = ran.join() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// Runs one command, its words split at the spaces, and answers its output.
+    fn sh(command: &str) -> String {
+        let mut words = command.split_whitespace();
+        let out = std::process::Command::new(words.next().unwrap())
+            .args(words)
+            .output()
+            .unwrap_or_else(|e| panic!("{command}: {e}"));
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{command}: {said}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// `keep_addr_on_down` of one folder below [`CONF`].
+    fn keep(of: &str) -> String {
+        let path = format!("{CONF}/{of}/keep_addr_on_down");
+        let read = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        read.trim().to_string()
+    }
+
+    /// The addresses of `dev` beyond the link, IPv4 first.
+    fn addresses(dev: &str) -> Vec<String> {
+        let listed = sh(&format!("ip -o addr show dev {dev} scope global"));
+        let address = |line: &str| line.split_whitespace().nth(3).unwrap().to_string();
+        listed.lines().map(address).collect()
+    }
+
+    /// The device the kernel sends a packet for `peer`'s IPv6 address to, or
+    /// what it says instead.
+    fn road(peer: Ipv4Addr) -> String {
+        let out = std::process::Command::new("ip")
+            .args(["-6", "route", "get", &derive_overlay_v6(peer).to_string()])
+            .output()
+            .expect("ip runs");
+        let said = String::from_utf8_lossy(if out.status.success() {
+            &out.stdout
+        } else {
+            &out.stderr
+        })
+        .into_owned();
+        match said.split_once(" dev ") {
+            Some((_, dev)) => dev.split_whitespace().next().unwrap().to_string(),
+            None => said,
+        }
+    }
+
+    fn down_and_up(dev: &str) {
+        sh(&format!("ip link set {dev} down"));
+        sh(&format!("ip link set {dev} up"));
+    }
+
+    /// An organisation's device, brought up as its runtime brings one up.
+    fn bring_up(factory: &TunFactory, ip: Ipv4Addr) -> Arc<dyn TunIo> {
+        factory(ip, MASK, 1280).expect("the bring-up")
+    }
+
+    fn org(key: &str, primary: bool) -> TunFactory {
+        per_org_systun_factory(key.into(), primary).unwrap()
+    }
+
+    /// What an organisation's device brought up for `ip` holds.
+    fn both(ip: Ipv4Addr) -> [String; 2] {
+        [format!("{ip}/22"), format!("{}/118", derive_overlay_v6(ip))]
+    }
+
+    /// What the route guard's waves do with the device, over and over.
+    async fn waves(tun: &Arc<dyn TunIo>, own: Ipv4Addr, peer: Ipv4Addr) {
+        for _ in 0..3 {
+            tun.add_peer_route(peer).await.ok();
+            tun.defend_self_route(own).await;
+            tun.defend_block_floor().await;
+            tun.verify_peer_path_ownership(&[peer]).await;
+        }
+    }
+
+    /// What this thread says until the scope drops.
+    fn listen() -> (roomler_log_capture::Captured, roomler_log_capture::Scope) {
+        let said = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(said.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        (said, roomler_log_capture::set_default(subscriber))
+    }
+
+    /// The lines at INFO or above about the overlay's IPv6 address, but the one
+    /// that says it is there. A namespace has no default route, which a line of
+    /// its own says.
+    fn about_ipv6(said: &str) -> Vec<&str> {
+        said.lines()
+            .filter(|l| l.contains("IPv6") && !l.contains("DEBUG"))
+            .filter(|l| !l.contains("derived IPv6 assigned") && !l.contains("default route"))
+            .collect()
+    }
+
+    /// The issue's own case, for the devices of two organisations: down and up,
+    /// and twice in a row faster than anything of ours could look.
+    #[test]
+    fn a_link_that_was_down_has_its_ipv6_address_and_road_again() {
+        alone(
+            "a_link_that_was_down_has_its_ipv6_address_and_road_again",
+            async || {
+                let orgs = [
+                    ("t5318a00", true, [100, 64, 0, 9], [100, 64, 0, 77]),
+                    ("t5318b11", false, [100, 80, 0, 9], [100, 80, 0, 77]),
+                ]
+                .map(|(key, primary, own, peer)| {
+                    let own = Ipv4Addr::from(own);
+                    let tun = bring_up(&org(key, primary), own);
+                    let dev = tun.os_name().unwrap();
+                    (key, dev, own, Ipv4Addr::from(peer), tun)
+                });
+                let there = |when: &str| {
+                    for (_, dev, own, peer, _) in &orgs {
+                        assert_eq!(addresses(dev), both(*own), "{dev}, {when}");
+                        assert_eq!(road(*peer), *dev, "{dev}, {when}");
+                    }
+                };
+                assert_ne!(orgs[0].1, orgs[1].1);
+                there("after the bring-up");
+                for (_, dev, ..) in &orgs {
+                    sh(&format!("ip link set {dev} down"));
+                }
+                for (_, dev, _, peer, _) in &orgs {
+                    let road = road(*peer);
+                    assert!(road.contains("unreachable"), "{dev} is down: {road}");
+                }
+                for (_, dev, ..) in &orgs {
+                    sh(&format!("ip link set {dev} up"));
+                }
+                there("after a down and up");
+                for (_, dev, ..) in &orgs {
+                    down_and_up(dev);
+                    down_and_up(dev);
+                }
+                there("after two at once");
+                for (key, ..) in &orgs {
+                    release_org(key);
+                }
+            },
+        );
+    }
+
+    /// The value is written for our own interface alone: another program's TUN,
+    /// a link that is no TUN, `all` and `default` read as before, and the
+    /// others lose their address on a down as they always did. With our device
+    /// goes what we wrote.
+    #[test]
+    fn nothing_that_is_not_ours_is_written() {
+        alone("nothing_that_is_not_ours_is_written", async || {
+            sh("ip tuntap add dev tun9 mode tun");
+            sh("ip link add nic9 type dummy");
+            for (dev, own) in [("tun9", "fd00:9::1/64"), ("nic9", "fd00:a::1/64")] {
+                sh(&format!("ip link set {dev} up"));
+                sh(&format!("ip addr add {own} dev {dev} nodad"));
+            }
+            let names = || {
+                let mut names: Vec<String> = std::fs::read_dir(CONF)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect();
+                names.sort();
+                names
+            };
+            let others = names();
+            let theirs = || others.iter().map(|o| keep(o)).collect::<Vec<_>>();
+            assert!(others.contains(&"all".into()) && others.contains(&"tun9".into()));
+            let links = || sh("ip -o addr show dev tun9") + &sh("ip -o addr show dev nic9");
+            let before = links();
+
+            let own = Ipv4Addr::new(100, 64, 4, 9);
+            let tun = bring_up(&org("t5318c22", true), own);
+            waves(&tun, own, Ipv4Addr::new(100, 64, 4, 77)).await;
+            assert_eq!(keep(IF_NAME), "1");
+            assert_eq!(theirs(), vec!["0"; others.len()], "{others:?}");
+            assert_eq!(links(), before);
+            for dev in ["tun9", "nic9"] {
+                assert_eq!(addresses(dev).len(), 1, "{dev}");
+                down_and_up(dev);
+                assert!(addresses(dev).is_empty(), "{dev} is not ours to keep");
+            }
+            assert_eq!(addresses(IF_NAME), both(own));
+
+            drop(tun);
+            release_org("t5318c22");
+            assert_eq!(names(), others, "ours goes with its device");
+            assert_eq!(theirs(), vec!["0"; others.len()], "{others:?}");
+        });
+    }
+
+    /// An administrator who takes the address away while the link is up is
+    /// obeyed: no wave writes it again, and no down and up brings it back.
+    #[test]
+    fn an_address_taken_away_by_hand_stays_away() {
+        alone("an_address_taken_away_by_hand_stays_away", async || {
+            let own = Ipv4Addr::new(100, 64, 8, 9);
+            let peer = Ipv4Addr::new(100, 64, 8, 77);
+            let tun = bring_up(&org("t5318d33", true), own);
+            assert_eq!(addresses(IF_NAME), both(own));
+            let v6 = format!("{}/118", derive_overlay_v6(own));
+            sh(&format!("ip -6 addr del {v6} dev {IF_NAME}"));
+            waves(&tun, own, peer).await;
+            assert_eq!(addresses(IF_NAME), [format!("{own}/22")]);
+            down_and_up(IF_NAME);
+            waves(&tun, own, peer).await;
+            assert_eq!(addresses(IF_NAME), [format!("{own}/22")]);
+            drop(tun);
+            release_org("t5318d33");
+        });
+    }
+
+    /// The device's address changes while its link is down (a new lease, a new
+    /// enrolment): the kept one does not outlive it. And an organisation that
+    /// leaves takes its own away.
+    #[test]
+    fn an_address_that_changed_while_the_link_was_down_is_gone() {
+        alone(
+            "an_address_that_changed_while_the_link_was_down_is_gone",
+            async || {
+                let key = "t5318e44";
+                let [old, new] = [9, 10].map(|last| Ipv4Addr::new(100, 64, 12, last));
+                // The one device of a daemon with one organisation has the whole /96.
+                for (shape, factory, plen) in [
+                    ("an organisation's own", org(key, true), 118),
+                    ("the one device", systun_tun_factory().unwrap(), 96),
+                ] {
+                    let both = |ip| {
+                        [
+                            format!("{ip}/22"),
+                            format!("{}/{plen}", derive_overlay_v6(ip)),
+                        ]
+                    };
+                    let tun = bring_up(&factory, old);
+                    sh(&format!("ip link set {IF_NAME} down"));
+                    assert_eq!(addresses(IF_NAME), both(old), "{shape}: kept over the down");
+                    // The runtime ends on the other address, and the next one
+                    // brings its device up.
+                    drop(tun);
+                    let tun = bring_up(&factory, new);
+                    assert_eq!(addresses(IF_NAME), both(new), "{shape}");
+                    sh(&format!("ip link set {IF_NAME} up"));
+                    down_and_up(IF_NAME);
+                    assert_eq!(addresses(IF_NAME), both(new), "{shape}, down and up");
+
+                    drop(tun);
+                    release_org(key);
+                    let left = std::path::Path::new(CONF).join(IF_NAME).exists();
+                    assert_eq!(left, shape == "the one device", "{shape}");
+                }
+            },
+        );
+    }
+
+    /// IPv6 is switched off on the host: the bring-up goes on with IPv4 and says
+    /// so in one line, and nothing after it says or tries anything.
+    #[test]
+    fn with_ipv6_off_one_line_says_so() {
+        alone("with_ipv6_off_one_line_says_so", async || {
+            std::fs::write(format!("{CONF}/default/disable_ipv6"), "1").unwrap();
+            let own = Ipv4Addr::new(100, 64, 16, 9);
+            let (said, _scope) = listen();
+            let tun = bring_up(&org("t5318f55", true), own);
+            waves(&tun, own, Ipv4Addr::new(100, 64, 16, 77)).await;
+            down_and_up(IF_NAME);
+            waves(&tun, own, Ipv4Addr::new(100, 64, 16, 77)).await;
+            assert_eq!(addresses(IF_NAME), [format!("{own}/22")]);
+            let text = said.text();
+            let lines = about_ipv6(&text);
+            assert_eq!(lines.len(), 1, "{text}");
+            assert!(lines[0].contains("derived-IPv6 assign failed"), "{text}");
+            drop(tun);
+            release_org("t5318f55");
+        });
+    }
+
+    /// Where the kernel cannot be told, the bring-up goes on, the address is
+    /// there, and one line at INFO says what a down will do. A container has
+    /// `/proc/sys` read-only; a kernel before 4.6 does not have the file.
+    #[test]
+    fn a_kernel_that_cannot_be_told_is_one_quiet_line() {
+        for (case, own) in [("read-only", 9u8), ("no file", 10), ("no IPv6 folder", 11)] {
+            alone(
+                "a_kernel_that_cannot_be_told_is_one_quiet_line",
+                async move || {
+                    match case {
+                        "read-only" => {
+                            sh("mount --bind /proc/sys /proc/sys");
+                            sh("mount -o remount,bind,ro /proc/sys");
+                        }
+                        _ => {
+                            sh(&format!("mount -t tmpfs none {CONF}"));
+                            if case == "no file" {
+                                std::fs::create_dir(format!("{CONF}/{IF_NAME}")).unwrap();
+                            }
+                        }
+                    }
+                    let own = Ipv4Addr::new(100, 64, 20, own);
+                    let (said, _scope) = listen();
+                    let tun = bring_up(&org("t5318a66", true), own);
+                    assert_eq!(addresses(IF_NAME), both(own), "{case}");
+                    down_and_up(IF_NAME);
+                    waves(&tun, own, Ipv4Addr::new(100, 64, 20, 77)).await;
+                    // As before #5318, and said once.
+                    assert_eq!(addresses(IF_NAME), [format!("{own}/22")], "{case}");
+                    let text = said.saw("derived IPv6 assigned");
+                    let lines = about_ipv6(&text);
+                    // With no IPv6 at all the address's own line is the one.
+                    let due = usize::from(case != "no IPv6 folder");
+                    assert_eq!(lines.len(), due, "{case}: {text}");
+                    for line in lines {
+                        assert!(line.contains(NOT_KEPT), "{case}: {text}");
+                        assert!(line.contains(KEPT_LOG), "{case}: {text}");
+                    }
+                    let made = std::path::Path::new(CONF).join(IF_NAME);
+                    let made = made.join("keep_addr_on_down").exists();
+                    assert_eq!(made, case == "read-only", "{case}: a file was made");
+                    drop(tun);
+                    release_org("t5318a66");
+                },
+            );
+        }
+    }
+
+    /// A TUN somebody made for us beforehand outlives the daemon, and so would
+    /// the value and a kept address: it is left as it is.
+    #[test]
+    fn a_device_that_outlives_the_daemon_is_not_told() {
+        alone(
+            "a_device_that_outlives_the_daemon_is_not_told",
+            async || {
+                sh(&format!("ip tuntap add dev {IF_NAME} mode tun"));
+                let own = Ipv4Addr::new(100, 64, 24, 9);
+                let (said, _scope) = listen();
+                let tun = bring_up(&org("t5318b77", true), own);
+                assert_eq!(addresses(IF_NAME), both(own));
+                assert_eq!(keep(IF_NAME), "0");
+                let text = said.text();
+                assert_eq!(about_ipv6(&text).len(), 1, "{text}");
+                assert!(about_ipv6(&text)[0].contains(NOT_KEPT), "{text}");
+                assert!(about_ipv6(&text)[0].contains(KEPT_LOG), "{text}");
+                drop(tun);
+                release_org("t5318b77");
+                // It is still there, and a down cleans it as it always did.
+                sh(&format!("ip link set {IF_NAME} down"));
+                assert_eq!(addresses(IF_NAME), [format!("{own}/22")]);
+            },
+        );
+    }
+
+    /// An administrator's own word for every new interface stands.
+    #[test]
+    fn an_administrators_word_stands() {
+        alone("an_administrators_word_stands", async || {
+            std::fs::write(format!("{CONF}/default/keep_addr_on_down"), "-1").unwrap();
+            let own = Ipv4Addr::new(100, 64, 28, 9);
+            let (said, _scope) = listen();
+            let tun = bring_up(&org("t5318c88", true), own);
+            assert_eq!(addresses(IF_NAME), both(own));
+            assert_eq!(keep(IF_NAME), "-1");
+            let text = said.saw("derived IPv6 assigned");
+            assert!(about_ipv6(&text).is_empty(), "{text}");
+            drop(tun);
+            release_org("t5318c88");
+        });
+    }
+}
+
+/// #5369 — a running node for `cfg`'s org that takes nothing: its queue is
+/// full, so a re-attach waits for room. The node lives as long as the queue's
+/// end that this returns.
+#[cfg(test)]
+pub(crate) fn a_node_that_takes_nothing(cfg: &mut AgentConfig) -> mpsc::Receiver<OverlayEvent> {
+    let keypair = WgKeypair::generate();
+    cfg.overlay_enabled = true;
+    cfg.overlay_wg_secret_key = Some(keypair.secret_base64());
+    let (evt_tx, events) = mpsc::channel(1);
+    let filler = OverlayEvent::LanFound {
+        lan_ips: Vec::new(),
+    };
+    assert!(evt_tx.try_send(filler).is_ok(), "room for one");
+    let slot = RuntimeSlot {
+        fingerprint: fingerprint_of(cfg, &keypair),
+        lan_look: None,
+        evt_tx,
+    };
+    RUNTIME_SLOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(cfg.tenant_id.clone(), slot);
+    events
 }

@@ -1,0 +1,43 @@
+[package]
+name = "roomler-no-wait"
+license = "MPL-2.0"
+publish = false
+version.workspace = true
+edition.workspace = true
+description = "Opens of a file that never wait for another program that has it open (Windows), for the daemon and all it links, the launcher and the per-Machine MSI's custom actions."
+
+# A plain rlib on bindings alone, like roomler-boot-ops: roomler-msi-ca links it into
+# the DLL that msiexec loads, built with `+crt-static` in a target dir of its own. So
+# what only the daemon's crates want is behind the two features below.
+[lib]
+name = "roomler_no_wait"
+path = "src/lib.rs"
+
+[features]
+# `test_support`, for the tests of the crates that use this one.
+test-fixtures = []
+# `comes_from_held`: `is_held` of an `anyhow::Error`.
+anyhow = ["dep:anyhow"]
+# The one WARN of a file that could not be opened ahead of its use.
+tracing = ["dep:tracing"]
+
+[target.'cfg(windows)'.dependencies]
+anyhow = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+windows-sys = { version = "0.59", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_SystemInformation",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+anyhow = { workspace = true }
+tempfile = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

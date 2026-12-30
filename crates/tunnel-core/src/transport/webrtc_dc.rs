@@ -20,12 +20,12 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use webrtc::api::APIBuilder;
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
-use webrtc::ice::agent::agent_config::ServerSocketBind;
+use webrtc::ice::agent::agent_config::{IpFilterFn, ServerSocketBind};
 use webrtc::ice::mdns::MulticastDnsMode;
 use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
 use webrtc::ice_transport::ice_server::RTCIceServer;
@@ -33,6 +33,8 @@ use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+
+pub use super::host_v6::HostV6;
 
 /// Number of pre-negotiated DataChannels per peer. Plan §"Performance
 /// levers" #4 locks this at 8; the multiplex framing in `crate::mux`
@@ -49,6 +51,39 @@ pub const POOL_BASE_STREAM_ID: u16 = 100;
 /// Mbps over 100 ms RTT. Locked here, enforced via the vendored
 /// fork's SettingEngine setter.
 pub const SCTP_RECV_BUFFER_BYTES: u32 = 8 * 1024 * 1024;
+
+/// #5063 — the largest SCTP packet a tunnel peer sends: 1,188 B, the whole
+/// 4-byte words within what a 1,280 B IPv6 path carries through TURN, less the
+/// IPv6 (40), UDP (8) and ChannelData (4) headers and what an AES-128-GCM DTLS
+/// record adds (13 + 8 + 16), the first suite two of these peers offer.
+/// webrtc-sctp's own is 1,228, and up to 20 more for a bundle: on such a path
+/// every full packet is lost, and sent again at the same size, while the
+/// handshakes and every small packet pass, so a forward opens and then hangs.
+/// Each end sizes what it sends itself.
+pub const SCTP_PACKET: u32 = (1_280 - (40 + 8 + 4) - (13 + 8 + 16)) & !3;
+
+/// Why a peer's data path ended ([`TunnelPeer::watch_end`]). The words are the
+/// exit's for the same two events (`agents/roomlerd/src/tunnel/reap.rs`), so
+/// that the two ends' logs read alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerEnd {
+    /// A channel of the pool closed. The pool's channels live and die with the
+    /// SCTP association, so this is also how the association's end is heard,
+    /// with ICE and DTLS still up.
+    DcClosed,
+    /// The peer connection failed: ICE gave the remote up (about 30 s of
+    /// silence), or DTLS failed. Nothing restarts either here.
+    PcFailed,
+}
+
+impl PeerEnd {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PeerEnd::DcClosed => "dc_closed",
+            PeerEnd::PcFailed => "pc_failed",
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum PeerError {
@@ -124,11 +159,18 @@ impl TunnelPeer {
         ice_servers: Vec<RTCIceServer>,
         gather: Gather,
     ) -> Result<Self, PeerError> {
+        Self::over(Self::setting_engine(gather).await, ice_servers).await
+    }
+
+    /// The engine of a tunnel peer. Apart from [`Self::over`], so that a cell
+    /// can put this very engine on a virtual network and measure what it sends.
+    async fn setting_engine(gather: Gather) -> SettingEngine {
         let mut setting_engine = SettingEngine::default();
         // The vendored fork's lock-in test guarantees this setter
         // round-trips. If the API ever drops, this line stops
         // compiling — caught at build time, not at runtime.
         setting_engine.set_sctp_max_receive_buffer_size(SCTP_RECV_BUFFER_BYTES);
+        setting_engine.set_sctp_max_packet_size(SCTP_PACKET);
         // mDNS is a BROWSER privacy feature: Chrome hides its LAN host
         // candidates behind `.local` names so a page can't learn your private
         // IP. Both ends of a tunnel are our own agents exchanging real
@@ -140,10 +182,25 @@ impl TunnelPeer {
         // Windows — the same unreliability `roomlerd`'s
         // `mdns_resolve` module exists to route around.
         setting_engine.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
-        if gather == Gather::LoopbackOnly {
-            confine_to_loopback(&mut setting_engine);
+        // #4947 — the IPv6 addresses Chrome would gather on, under the device's
+        // switch ([`HostV6::now`], read once here). A test's peer is confined
+        // to loopback instead.
+        match gather {
+            Gather::AllInterfaces => {
+                if let Some(filter) = host_ip_filter(HostV6::now().await) {
+                    setting_engine.set_ip_filter(filter);
+                }
+            }
+            Gather::LoopbackOnly => confine_to_loopback(&mut setting_engine),
         }
+        setting_engine
+    }
 
+    /// The peer and its pool of channels on `setting_engine`.
+    async fn over(
+        setting_engine: SettingEngine,
+        ice_servers: Vec<RTCIceServer>,
+    ) -> Result<Self, PeerError> {
         let api = APIBuilder::new()
             .with_setting_engine(setting_engine)
             .build();
@@ -260,6 +317,45 @@ impl TunnelPeer {
         Ok(())
     }
 
+    /// #5211 — hear the end of this peer's data path: the receiver holds the
+    /// first cause, latched, and stays `None` while the peer serves. Call it
+    /// before the handshake, so no channel opens unwatched. Not for a peer that
+    /// installs its own handlers on the pool, as the exit's does: a channel and
+    /// a peer connection hold one of each.
+    ///
+    /// `Disconnected` is not an end: ICE recovers from it by itself. This
+    /// peer's own `close` is heard too (its channels close), so a caller that
+    /// ends the session itself stops listening first. The handlers hold the
+    /// sender alone, never the peer: a handler that held it would keep it.
+    pub fn watch_end(&self) -> watch::Receiver<Option<PeerEnd>> {
+        fn first(tx: &watch::Sender<Option<PeerEnd>>, end: PeerEnd) {
+            tx.send_if_modified(|heard| {
+                let news = heard.is_none();
+                if news {
+                    *heard = Some(end);
+                }
+                news
+            });
+        }
+        let (tx, rx) = watch::channel(None);
+        let tx = Arc::new(tx);
+        for dc in &self.dc_pool {
+            let tx = Arc::clone(&tx);
+            dc.on_close(Box::new(move || {
+                first(&tx, PeerEnd::DcClosed);
+                Box::pin(async {})
+            }));
+        }
+        self.pc
+            .on_peer_connection_state_change(Box::new(move |state| {
+                if state == RTCPeerConnectionState::Failed {
+                    first(&tx, PeerEnd::PcFailed);
+                }
+                Box::pin(async {})
+            }));
+        rx
+    }
+
     /// Convenience: send a small message on a specific DC. Caller
     /// retains responsibility for backpressure (see `crate::forward`
     /// for the watermark-driven pump that wraps this).
@@ -346,6 +442,34 @@ impl Drop for TunnelPeer {
     }
 }
 
+/// #4947 (review S2) — the device's switch for host candidates on its IPv6
+/// addresses, by suffix: `ROOMLERD_ICE_HOST_IPV6`, or the config key
+/// `ice_host_ipv6`. On, the default, ICE gathers host candidates on the IPv6
+/// addresses Chrome would gather on ([`HostV6`]), on every OS. Off, neither a
+/// remote-desktop session (roomlerd's `RcOverlay::local_ip_filter`) nor a
+/// tunnel peer ([`TunnelPeer::new_with`]) gathers one on an IPv6 address: what
+/// a Windows agent offered before #4947. A server-reflexive or relay candidate
+/// is not a host candidate, and the switch leaves both as they are. A Windows
+/// service and a supervised Mac hand it on to their worker with the other
+/// device switches ([`crate::env::LIVE_WORK_SWITCHES`]).
+pub const IPV6_HOST_SWITCH: &str = "ICE_HOST_IPV6";
+
+/// [`IPV6_HOST_SWITCH`] as this process reads it: an environment variable,
+/// then the config key, then on.
+pub fn ipv6_hosts() -> bool {
+    crate::env::flag(IPV6_HOST_SWITCH, true)
+}
+
+/// The IP filter a tunnel peer gathers its host candidates through:
+/// [`HostV6::keeps`], the same selection a remote-desktop session's filter
+/// reads; none while [`HostV6::Unread`], as before (a failed read on Windows is
+/// [`HostV6::UnreadNone`]: no IPv6 address). A tunnel peer has no other filter.
+pub fn host_ip_filter(host_v6: HostV6) -> Option<IpFilterFn> {
+    host_v6
+        .filters()
+        .then(|| Box::new(move |ip| host_v6.keeps(ip)) as IpFilterFn)
+}
+
 // Compile-time lock — if the vendored SCTP rwnd setter is ever
 // removed (e.g. upstream bump), this call stops compiling and the
 // build fails loud. Easier-to-grep than a runtime check.
@@ -370,6 +494,9 @@ const _: () = {
 //   * crates/remote_control/src/signaling.rs comment block
 //   * crates/vendored/webrtc/Cargo.toml patch notes
 const _: () = assert!(SCTP_RECV_BUFFER_BYTES == 8 * 1024 * 1024);
+
+#[cfg(test)]
+mod packet_tests;
 
 #[cfg(test)]
 mod tests {
@@ -436,6 +563,60 @@ mod tests {
             .expect("offerer pool error");
         b.expect("answerer pool timeout")
             .expect("answerer pool error");
+    }
+
+    /// #5211 — a remote that falls silent is heard as `pc_failed` when ICE
+    /// gives it up, and not when the pair first reads `disconnected`, which a
+    /// live remote crosses during a blip. ICE's two limits are cut from 5 and
+    /// 25 s to 1 and 3 s.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silent_remote_is_heard_when_ice_fails_not_before() {
+        let secs = Duration::from_secs;
+        let mut engine = TunnelPeer::setting_engine(Gather::LoopbackOnly).await;
+        engine.set_ice_timeouts(
+            Some(secs(1)),
+            Some(secs(3)),
+            Some(Duration::from_millis(200)),
+        );
+        let client = TunnelPeer::over(engine, vec![]).await.unwrap();
+        let mut ended = client.watch_end();
+        let exit = TunnelPeer::new(vec![]).await.unwrap();
+        for (from, to) in [(&client, &exit), (&exit, &client)] {
+            let to = to.peer_connection();
+            from.on_local_ice_candidate(move |c| {
+                let to = Arc::clone(&to);
+                Box::pin(async move {
+                    if let Some(init) = c.and_then(|c| c.to_json().ok()) {
+                        let _ = to.add_ice_candidate(init).await;
+                    }
+                })
+            });
+        }
+        let offer = client.create_offer().await.unwrap();
+        let answer = exit.accept_offer(&offer.sdp).await.unwrap();
+        client.accept_answer(&answer.sdp).await.unwrap();
+        for peer in [&client, &exit] {
+            tokio::time::timeout(secs(30), peer.wait_pool_open())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(*ended.borrow(), None, "nothing ends while the pair is up");
+
+        // Its sockets go, without a word of DTLS or SCTP before.
+        let silent_from = std::time::Instant::now();
+        let dtls = exit.peer_connection().sctp().transport();
+        dtls.ice_transport().stop().await.unwrap();
+
+        let end = *tokio::time::timeout(secs(20), ended.wait_for(Option::is_some))
+            .await
+            .expect("a silent remote is heard")
+            .expect("the peer holds the sender");
+        let took = silent_from.elapsed();
+        assert_eq!(end, Some(PeerEnd::PcFailed));
+        assert!(took >= secs(2), "not at the first silence: {took:?}");
+        client.close().await;
+        exit.close().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -522,5 +703,339 @@ mod tests {
         assert!(peer.dc(POOL_SIZE + 1).is_none());
         assert!(peer.dc(0).is_some());
         assert!(peer.dc(POOL_SIZE - 1).is_some());
+    }
+
+    /// #4947 — the addresses webrtc-ice gathers host candidates on, as it
+    /// reads them on Windows. webrtc-util 0.10.0 builds each IPv6 address of
+    /// the OS's list from `in6_addr` read as eight native-endian 16-bit
+    /// groups (`src/ifaces/ffi/windows/mod.rs:267`), so on Windows every
+    /// group came out byte-reversed; the fork's `local_interfaces` puts each
+    /// back, and gathers no link-local address
+    /// (`crates/vendored/webrtc-ice/src/util/mod.rs`). Nothing here binds.
+    #[cfg(windows)]
+    mod windows_host_addresses {
+        use std::collections::HashSet;
+        use std::net::{IpAddr, SocketAddr};
+        use std::sync::Arc;
+
+        use webrtc::ice::agent::agent_config::IpFilterFn;
+        use webrtc::ice::network_type::NetworkType;
+        use webrtc::ice::util::local_interfaces;
+        use webrtc::util::vnet::interface::Interface;
+        use webrtc::util::vnet::net::Net;
+
+        const BOTH: [NetworkType; 2] = [NetworkType::Udp4, NetworkType::Udp6];
+
+        fn ip(s: &str) -> IpAddr {
+            s.parse().expect("an address")
+        }
+
+        fn link_local_or_reversed(a: &IpAddr) -> bool {
+            matches!(a, IpAddr::V6(v6)
+                if v6.segments()[0] & 0xffc0 == 0xfe80 || v6.segments()[0] == 0x80fe)
+        }
+
+        /// Every check that does not hold, by name: one run shows them all.
+        fn failed<const N: usize>(checks: [(bool, &'static str); N]) -> Vec<&'static str> {
+            checks
+                .into_iter()
+                .filter(|(held, _)| !held)
+                .map(|(_, what)| what)
+                .collect()
+        }
+
+        /// The loopback pseudo-interface holds `::1` on every Windows host, so
+        /// its bytes are known. Listed reversed it read `::100`, which is not
+        /// loopback: the loopback rule let it through to a bind that failed
+        /// with 10049 (WSAEADDRNOTAVAIL), as did every other IPv6 address,
+        /// a link-local `fe80::…` listed as `80fe::…` among them.
+        #[tokio::test]
+        async fn the_os_list_holds_each_ipv6_address_as_the_host_does() {
+            let net = Arc::new(Net::new(None));
+            let with = local_interfaces(&net, &None, &None, &BOTH, true).await;
+            let without = local_interfaces(&net, &None, &None, &BOTH, false).await;
+            let failed = failed([
+                (
+                    with.contains(&ip("::1")),
+                    "the IPv6 loopback is listed as ::1",
+                ),
+                (
+                    !with.contains(&ip("::100")),
+                    "nothing is listed byte-reversed: ::1 as ::100",
+                ),
+                (
+                    with.contains(&ip("127.0.0.1")),
+                    "the IPv4 loopback is listed as before",
+                ),
+                (
+                    !without.iter().any(|a| a.is_loopback() || *a == ip("::100")),
+                    "the loopback rule judges the address the host holds",
+                ),
+                (
+                    !without.iter().any(link_local_or_reversed),
+                    "no link-local address is gathered, in either byte order",
+                ),
+            ]);
+            assert!(
+                failed.is_empty(),
+                "{failed:#?}\nwith loopback: {with:?}\nwithout: {without:?}"
+            );
+        }
+
+        /// #4947 (review N3) — the same proof as `::1`'s, for each IPv6
+        /// address this host has: `if-addrs` reads each `in6_addr` as its
+        /// bytes (if-addrs 0.15.0 `src/sockaddr.rs:71`), and each address it
+        /// reads is in the list ICE gathers from, none of them byte-reversed.
+        /// One way only: if-addrs lists an address once its duplicate-address
+        /// check is done, webrtc-util every address but a deprecated one, so a
+        /// tentative address can be in the list and not in if-addrs' (and
+        /// fails its bind with 10049, as before #4947).
+        #[cfg(feature = "overlay")]
+        #[tokio::test]
+        async fn each_ipv6_address_the_host_holds_is_listed_as_it_holds_it() {
+            let net = Arc::new(Net::new(None));
+            let listed = local_interfaces(&net, &None, &None, &BOTH, true).await;
+            let held: HashSet<IpAddr> = if_addrs::get_if_addrs()
+                .expect("the host's addresses")
+                .into_iter()
+                .map(|i| i.ip())
+                .filter(|a| a.is_ipv6() && !link_local_or_reversed(a))
+                .collect();
+            let reversed = |a: &IpAddr| match a {
+                IpAddr::V6(v6) => IpAddr::V6(v6.segments().map(u16::swap_bytes).into()),
+                v4 => *v4,
+            };
+            let missing: Vec<&IpAddr> = held.iter().filter(|a| !listed.contains(a)).collect();
+            let swapped: Vec<&IpAddr> = listed
+                .iter()
+                .filter(|a| !held.contains(a) && held.contains(&reversed(a)))
+                .collect();
+            let failed = failed([
+                (held.contains(&ip("::1")), "if-addrs reads the loopback ::1"),
+                (missing.is_empty(), "each address the host holds is listed"),
+                (swapped.is_empty(), "none is listed byte-reversed"),
+            ]);
+            // Counts, never the addresses: a CI log is public.
+            assert!(
+                failed.is_empty(),
+                "{failed:#?}\n{} of {} held missing, {} listed reversed",
+                missing.len(),
+                held.len(),
+                swapped.len()
+            );
+        }
+
+        /// The overlay's own ULA, listed the way webrtc-util hands a Windows
+        /// interface's addresses over, reaches the gather's address filter in
+        /// its real form, so the footprint keeps it out. That is the rule a
+        /// session's filter applies to an IPv6 address (`RcOverlay::keeps_local`
+        /// reads `overlay_footprint::is_overlay_addr_now`). Every other address
+        /// comes back as the host holds it, and with no filter, as a device
+        /// that lets remote desktop ride the overlay has, so does the ULA.
+        #[tokio::test]
+        async fn the_overlay_ula_stays_out_of_the_host_addresses() {
+            // Each as the OS's list hands it over, every group byte-reversed.
+            let listed = [
+                "72fd:6f6f:6c6d::4164:2204", // the overlay's fd72:6f6f:6d6c::6441:422
+                "fd::100",                   // a home router's ULA, fd00::1
+                "120:b80d::700",             // a global address, 2001:db8::7
+            ];
+            let addrs = listed
+                .iter()
+                .map(|a| Interface::convert(SocketAddr::new(ip(a), 0), None).expect("a /128"))
+                .collect();
+            let net = Arc::new(Net::Ifs(vec![Interface::new(String::new(), addrs)]));
+
+            let off_the_mesh: IpFilterFn =
+                Box::new(|a| !crate::overlay_footprint::is_overlay_addr_now(a));
+            let got = local_interfaces(&net, &None, &Some(off_the_mesh), &BOTH, false).await;
+            let unfiltered = local_interfaces(&net, &None, &None, &BOTH, false).await;
+            let ula = ip("fd72:6f6f:6d6c::6441:422");
+            let failed = failed([
+                (
+                    !got.contains(&ula) && !got.contains(&ip(listed[0])),
+                    "the overlay's ULA is filtered out, in either byte order",
+                ),
+                (
+                    got == HashSet::from([ip("fd00::1"), ip("2001:db8::7")]),
+                    "every other address comes back as the host holds it",
+                ),
+                (
+                    unfiltered.contains(&ula),
+                    "with no filter the ULA comes back as the host holds it",
+                ),
+            ]);
+            assert!(
+                failed.is_empty(),
+                "{failed:#?}\nfiltered: {got:?}\nunfiltered: {unfiltered:?}"
+            );
+        }
+    }
+
+    /// #4947 (review S2) — the tunnel peer's address filter under the device's
+    /// IPv6 host switch. With the flags unread it filters nothing, as before,
+    /// except on Windows, where a failed read offers no IPv6 address (review
+    /// N5). Off, it keeps every IPv4 address, the overlay's own included, and
+    /// no IPv6 one: a global, a ULA, the overlay's ULA, a Teredo address, the
+    /// loopback. As Chrome, it keeps the selection's IPv6 addresses only. The
+    /// switch's spelling is a device's setting, so it is locked here, and so
+    /// is its default, read with no variable set. Review R2 and F1-1: an off
+    /// wins from either side, a root half's over this process's own read and
+    /// this process's over a root half's on, and a root half that said
+    /// nothing leaves the own read; this is the only test that notes one, so
+    /// nothing else races it.
+    #[tokio::test]
+    async fn the_ipv6_host_switch_decides_a_tunnel_peers_host_addresses() {
+        use crate::env::test_env;
+        let ip = |s: &str| -> std::net::IpAddr { s.parse().expect("an address") };
+        let v4 = ["192.0.2.10", "100.64.0.29", "127.0.0.1"].map(ip);
+        let v6 = [
+            "2001:db8::7",
+            "fd00::1",
+            "fd72:6f6f:6d6c::6441:422",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "::1",
+        ]
+        .map(ip);
+        let mut failed: Vec<String> = Vec::new();
+        let mut check = |held: bool, what: String| {
+            if !held {
+                failed.push(what);
+            }
+        };
+        check(
+            host_ip_filter(HostV6::Unread).is_none(),
+            "unread: a tunnel peer filters no address, as before".into(),
+        );
+        // Review N5: a read that fails offers no IPv6 host candidate on
+        // Windows, what every Windows agent offered before #4947; on Linux and
+        // macOS it filters nothing, what they offered before.
+        match host_ip_filter(HostV6::from_read(true, || None)) {
+            None => check(
+                !cfg!(windows),
+                "a failed read on Windows: a tunnel peer has a filter".into(),
+            ),
+            Some(keep) => {
+                check(
+                    cfg!(windows),
+                    "a failed read off Windows: a tunnel peer filters nothing".into(),
+                );
+                for a in v4 {
+                    check(keep(a), format!("a failed read: the IPv4 {a} is kept"));
+                }
+                for a in v6 {
+                    check(
+                        !keep(a),
+                        format!("a failed read on Windows: the IPv6 {a} gets none"),
+                    );
+                }
+            }
+        }
+        match host_ip_filter(HostV6::Off) {
+            None => check(false, "off: a tunnel peer has a filter".into()),
+            Some(keep) => {
+                for a in v4 {
+                    check(keep(a), format!("off: the IPv4 {a} is kept"));
+                }
+                for a in v6 {
+                    check(
+                        !keep(a),
+                        format!("off: the IPv6 {a} gets no host candidate"),
+                    );
+                }
+            }
+        }
+        // As Chrome: one global /64 holding a stable and a temporary address.
+        use crate::transport::host_v6::{AdapterType, Listed, OsRead};
+        let listed = |a: &str, temporary: bool| Listed {
+            name: "eth0".into(),
+            ip: a.parse().expect("an address"),
+            prefix_len: 64,
+            temporary,
+            deprecated: false,
+            kind: AdapterType::Ethernet,
+        };
+        let read = OsRead {
+            listed: vec![listed("2001:db8::7", false), listed("2001:db8::99", true)],
+            dropped: vec![],
+        };
+        match host_ip_filter(HostV6::from_read(true, || Some(read))) {
+            None => check(false, "as Chrome: a tunnel peer has a filter".into()),
+            Some(keep) => {
+                check(
+                    keep(ip("2001:db8::99")),
+                    "as Chrome: the temporary address is kept".into(),
+                );
+                check(
+                    !keep(ip("2001:db8::7")),
+                    "as Chrome: the stable one beside it is not".into(),
+                );
+                for a in v4 {
+                    check(keep(a), format!("as Chrome: the IPv4 {a} is kept"));
+                }
+            }
+        }
+        check(
+            IPV6_HOST_SWITCH == "ICE_HOST_IPV6",
+            "the switch is ROOMLERD_ICE_HOST_IPV6".into(),
+        );
+        // The only test that sets this suffix, so nothing else races it; a
+        // peer another test builds meanwhile is confined to loopback, whose
+        // filter replaces this one.
+        let _restore = test_env::Saved::cleared(IPV6_HOST_SWITCH);
+        check(ipv6_hosts(), "unset, IPv6 host candidates are on".into());
+        // SAFETY: this is the only test that touches this suffix.
+        unsafe { test_env::set(IPV6_HOST_SWITCH, "0") };
+        check(
+            !ipv6_hosts(),
+            "ROOMLERD_ICE_HOST_IPV6=0 turns them off".into(),
+        );
+        check(
+            HostV6::now().await == HostV6::Off,
+            "=0: the read gives no IPv6 host candidate".into(),
+        );
+        use crate::transport::host_v6::{machine_switch, note_machine_switch, switch_on};
+        // Review F1-1: off wins. An off this process reads stands under a
+        // root half that says on, as the root half's off stands under its on.
+        note_machine_switch(Some(true));
+        check(
+            machine_switch() == Some(true) && !switch_on(),
+            "=0, the root half said on: this process's own off stands".into(),
+        );
+        check(
+            HostV6::now().await == HostV6::Off,
+            "=0, the root half said on: no IPv6 host candidate".into(),
+        );
+        note_machine_switch(Some(false));
+        check(!switch_on(), "=0, the root half said off: off".into());
+        note_machine_switch(None);
+        check(
+            machine_switch().is_none() && !switch_on(),
+            "=0, a root half that said nothing: the own read".into(),
+        );
+        // SAFETY: as above.
+        unsafe { test_env::set(IPV6_HOST_SWITCH, "1") };
+        check(ipv6_hosts(), "=1 keeps them on".into());
+        // Every OS the daemon ships on reads its flags (`host_v6::os_read`).
+        let shipped = cfg!(any(windows, target_os = "linux", target_os = "macos"));
+        if shipped {
+            check(
+                matches!(HostV6::now().await, HostV6::AsChrome(_)),
+                "=1: the read selects as Chrome does on this OS".into(),
+            );
+        }
+        note_machine_switch(Some(false));
+        check(
+            HostV6::now().await == HostV6::Off,
+            "=1, the root half said off: no IPv6 host candidate".into(),
+        );
+        note_machine_switch(Some(true));
+        check(switch_on(), "=1, the root half said on: on".into());
+        note_machine_switch(None);
+        check(
+            switch_on() && (!shipped || matches!(HostV6::now().await, HostV6::AsChrome(_))),
+            "=1, the root half's word gone: the own read again".into(),
+        );
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 }

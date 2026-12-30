@@ -171,9 +171,12 @@ function makeRig(files: string[] = ['upload', 'download', 'download-folder', 're
     fromDevice(m: Msg) {
       filesCh().onmessage?.({ data: JSON.stringify(m) })
     },
-    /** A download's binary chunk from the device. */
-    bytesFromDevice(data: ArrayBuffer | Blob) {
-      filesCh().onmessage?.({ data })
+    /** A download's binary chunk from the device, as a browser whose channels
+     *  default to Blobs hands it over: a Blob until the page asks otherwise. */
+    bytesFromDevice(n: number) {
+      const ch = filesCh()
+      const data = new Uint8Array(n)
+      ch.onmessage?.({ data: ch.binaryType === 'arraybuffer' ? data.buffer : new Blob([data]) })
     },
     /** What the page sent the device on the `files` channel, by type. */
     wire(t: string): Msg[] {
@@ -513,26 +516,205 @@ describe('#3726 — an upload row', () => {
   })
 })
 
-describe('#3726 — a download row', () => {
-  /** A save target as `showSaveFilePicker` hands it over, counting its calls. */
-  function saveTarget() {
-    const t = { writes: 0, closed: 0, aborted: 0 }
-    ;(window as unknown as { showSaveFilePicker: unknown }).showSaveFilePicker = async () => ({
-      createWritable: async () => ({
-        write: async () => {
-          t.writes += 1
-        },
-        close: async () => {
-          t.closed += 1
-        },
-        abort: async () => {
-          t.aborted += 1
-        },
-      }),
-    })
-    return t
+/** A save target as `showSaveFilePicker` hands it over, counting its calls. */
+function saveTarget() {
+  const t = { writes: 0, closed: 0, aborted: 0 }
+  ;(window as unknown as { showSaveFilePicker: unknown }).showSaveFilePicker = async () => ({
+    createWritable: async () => ({
+      write: async () => {
+        t.writes += 1
+      },
+      close: async () => {
+        t.closed += 1
+      },
+      abort: async () => {
+        t.aborted += 1
+      },
+    }),
+  })
+  return t
+}
+
+describe('#3738 — an upload’s Cancel reaches the device', () => {
+  it('sends one files:cancel, behind every chunk that went before it', async () => {
+    const r = makeRig()
+    await live(r)
+    const { id } = await startUpload(r, 16 * MiB)
+    r.rc.cancelTransfer(id)
+    r.rc.cancelTransfer(id)
+    r.drain(16 * MiB)
+    await flush(100)
+    expect(r.wire('files:cancel')).toEqual([{ t: 'files:cancel', id }])
+    expect(r.files().sent.at(-1)).toBe(JSON.stringify({ t: 'files:cancel', id }))
+  })
+
+  it('an upload still waiting for its turn was never begun: the device is told nothing', async () => {
+    const r = makeRig()
+    await live(r)
+    await startUpload(r, 16 * MiB, 'first.bin')
+    void r.rc.uploadFiles([new File([new Uint8Array(3)], 'second.bin')])
+    await flush()
+    const second = (r.rc.transfers.value as Row[]).find((t) => t.name === 'second.bin')!
+    expect(second.status).toBe('queued')
+    r.rc.cancelTransfer(second.id)
+    await flush(100)
+    expect(r.wire('files:cancel')).toEqual([])
+  })
+
+  it('a Cancel while the channel is down is sent once it is back', async () => {
+    const r = makeRig()
+    await live(r)
+    const { id } = await startUpload(r, 16 * MiB)
+    r.files().close()
+    await flush(20)
+    r.rc.cancelTransfer(id)
+    expect(r.wire('files:cancel')).toEqual([])
+    r.files().open()
+    await flush(2_000)
+    expect(r.wire('files:cancel')).toEqual([{ t: 'files:cancel', id }])
+    expect(r.wire('files:resume')).toEqual([])
+  })
+
+  it('a Cancel on one file of a folder stops the folder: no later file starts, what is not of it does', async () => {
+    const r = makeRig()
+    await live(r)
+    const f = (name: string) => new File([new Uint8Array(3)], name)
+    const outcome = r.rc.uploadFiles([
+      { file: f('a.bin'), relPath: 'pics/a.bin' },
+      { file: f('b.bin'), relPath: 'pics/b.bin' },
+      { file: f('c.bin'), relPath: 'pics/sub/c.bin' },
+      f('loose.bin'),
+    ])
+    await flush()
+    r.rc.cancelTransfer(r.wire('files:begin')[0].id)
+    await flush(100)
+    expect(r.wire('files:begin').map((m) => m.rel_path ?? m.name)).toEqual(['pics/a.bin', 'loose.bin'])
+    r.fromDevice({ t: 'files:complete', id: r.wire('files:begin')[1].id, path: '/home/u/Downloads/loose.bin', bytes: 3 })
+    expect((await outcome).map((o) => (o.ok ? 'ok' : o.cancelled ? 'cancelled' : o.error))).toEqual([
+      'cancelled',
+      'cancelled',
+      'cancelled',
+      'ok',
+    ])
+  })
+
+  it('a failure in a folder does not stop it (control)', async () => {
+    const r = makeRig()
+    await live(r)
+    const f = (name: string) => new File([new Uint8Array(3)], name)
+    void r.rc.uploadFiles([
+      { file: f('a.bin'), relPath: 'pics/a.bin' },
+      { file: f('b.bin'), relPath: 'pics/b.bin' },
+    ])
+    await flush()
+    r.fromDevice({ t: 'files:error', id: r.wire('files:begin')[0].id, message: 'disk full' })
+    await flush(100)
+    expect(r.wire('files:begin').map((m) => m.rel_path)).toEqual(['pics/a.bin', 'pics/b.bin'])
+  })
+})
+
+describe('#3739 — a download is done only with every byte', () => {
+  async function startDownload(r: Rig, size: number | null) {
+    let settled: unknown = 'pending'
+    r.rc.downloadFile('/home/u/a.bin', 'a.bin').then(
+      (v) => (settled = v),
+      (e) => (settled = e),
+    )
+    await flush()
+    const id = r.wire('files:get').at(-1)!.id as string
+    r.fromDevice({ t: 'files:offer', id, name: 'a.bin', size })
+    return { id, settled: () => settled }
   }
 
+  /** What the Blob path (no save dialog) hands the browser to save. */
+  function savedBlobs(): Blob[] {
+    const saved: Blob[] = []
+    URL.createObjectURL = vi.fn((b: Blob) => {
+      saved.push(b)
+      return 'blob:x'
+    }) as unknown as typeof URL.createObjectURL
+    URL.revokeObjectURL = vi.fn()
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    return saved
+  }
+
+  it('an end right behind the last chunk saves the whole file', async () => {
+    const r = makeRig()
+    await live(r)
+    const saved = savedBlobs()
+    const d = await startDownload(r, 128 * KiB)
+    r.bytesFromDevice(64 * KiB)
+    r.bytesFromDevice(64 * KiB)
+    r.fromDevice({ t: 'files:eof', id: d.id, bytes: 128 * KiB })
+    await flush()
+    expect(saved.map((b) => b.size)).toEqual([128 * KiB])
+    expect(d.settled()).toEqual({ name: 'a.bin', bytes: 128 * KiB })
+    expect(r.row(d.id)).toMatchObject({ status: 'complete' })
+  })
+
+  for (const [what, size, sent] of [
+    ['shorter than the size the device offered', 128 * KiB, 64 * KiB],
+    ['shorter than what the device sent', 128 * KiB, 128 * KiB],
+    ['of unknown size, shorter than what the device sent', null, 128 * KiB],
+  ] as const) {
+    it(`${what}: an error that says so, and nothing is saved`, async () => {
+      const r = makeRig()
+      await live(r)
+      const saved = savedBlobs()
+      const d = await startDownload(r, size)
+      r.bytesFromDevice(64 * KiB)
+      r.fromDevice({ t: 'files:eof', id: d.id, bytes: sent })
+      await flush()
+      expect(saved).toEqual([])
+      expect((d.settled() as Error).message).toBe('the file is incomplete: 65536 of 131072 bytes arrived')
+      expect(r.row(d.id)).toMatchObject({ status: 'error' })
+    })
+  }
+
+  it('a short download into a chosen file: the save target is aborted, never closed', async () => {
+    const r = makeRig()
+    await live(r)
+    const save = saveTarget()
+    const d = await startDownload(r, 128 * KiB)
+    r.bytesFromDevice(64 * KiB)
+    r.fromDevice({ t: 'files:eof', id: d.id, bytes: 64 * KiB })
+    await flush()
+    expect(save).toEqual({ writes: 1, closed: 0, aborted: 1 })
+    expect(r.row(d.id)).toMatchObject({ status: 'error' })
+  })
+
+  it('a file that grew while it was read is whole', async () => {
+    const r = makeRig()
+    await live(r)
+    const save = saveTarget()
+    const d = await startDownload(r, 64 * KiB)
+    r.bytesFromDevice(64 * KiB)
+    r.bytesFromDevice(1 * KiB)
+    r.fromDevice({ t: 'files:eof', id: d.id, bytes: 65 * KiB })
+    await flush()
+    expect(save).toEqual({ writes: 2, closed: 1, aborted: 0 })
+    expect(r.row(d.id)).toMatchObject({ status: 'complete' })
+  })
+
+  it('a save dialog the person closed is a cancel; a dialog that failed is not', async () => {
+    const r = makeRig()
+    await live(r)
+    const w = window as unknown as { showSaveFilePicker: unknown }
+    w.showSaveFilePicker = async () => {
+      throw new DOMException('The user aborted a request.', 'AbortError')
+    }
+    const why = (p: Promise<unknown>) => p.then(() => null, isTransferCancelled)
+    expect(await why(r.rc.downloadFile('/home/u/a.bin'))).toBe(true)
+    expect(await why(r.rc.downloadFolder('/home/u/pics'))).toBe(true)
+    w.showSaveFilePicker = async () => {
+      throw new DOMException('not allowed', 'NotAllowedError')
+    }
+    expect(await why(r.rc.downloadFile('/home/u/a.bin'))).toBe(false)
+    expect(r.wire('files:get')).toEqual([])
+  })
+})
+
+describe('#3726 — a download row', () => {
   for (const [what, start, ask] of [
     ['a file', (r: Rig) => r.rc.downloadFile('/home/u/big.iso', 'big.iso'), 'files:get'],
     ['a folder', (r: Rig) => r.rc.downloadFolder('/home/u/pics', 'pics.zip'), 'files:get-folder'],
@@ -549,8 +731,8 @@ describe('#3726 — a download row', () => {
       await flush()
       const id = r.wire(ask).at(-1)!.id as string
       r.fromDevice({ t: 'files:offer', id, name: 'big', size: what === 'a file' ? 8 * MiB : null })
-      r.bytesFromDevice(new ArrayBuffer(64 * KiB))
-      r.bytesFromDevice(new ArrayBuffer(64 * KiB))
+      r.bytesFromDevice(64 * KiB)
+      r.bytesFromDevice(64 * KiB)
       expect(save.writes).toBe(2)
       expect(r.row(id)).toMatchObject({ status: 'running', bytes: 128 * KiB })
       r.rc.cancelTransfer(id)
@@ -563,8 +745,7 @@ describe('#3726 — a download row', () => {
       // The view words it as a cancel, never as "Download failed".
       expect(isTransferCancelled(settled)).toBe(true)
       // What the device had sent before it stopped: dropped, never written, never thrown.
-      expect(() => r.bytesFromDevice(new ArrayBuffer(64 * KiB))).not.toThrow()
-      expect(() => r.bytesFromDevice(new Blob([new Uint8Array(64 * KiB)]))).not.toThrow()
+      expect(() => r.bytesFromDevice(64 * KiB)).not.toThrow()
       r.fromDevice({ t: 'files:progress', id, bytes: 256 * KiB })
       r.fromDevice({ t: 'files:eof', id, bytes: 8 * MiB })
       r.fromDevice({ t: 'files:error', id, message: 'stopped' })
@@ -584,9 +765,7 @@ describe('#3726 — a download row', () => {
     await flush()
     const id = r.wire('files:get').at(-1)!.id as string
     r.fromDevice({ t: 'files:offer', id, name: 'a.bin', size: 1 * MiB })
-    // Chunks that arrive as Blobs are read in a later turn; the device's
-    // progress for them is read at once.
-    for (let i = 0; i < 4; i++) r.bytesFromDevice(new Blob([new Uint8Array(64 * KiB)]))
+    for (let i = 0; i < 4; i++) r.bytesFromDevice(64 * KiB)
     r.fromDevice({ t: 'files:progress', id, bytes: 256 * KiB })
     await flush()
     const read = seen(id)

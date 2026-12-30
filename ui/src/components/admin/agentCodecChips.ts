@@ -84,3 +84,55 @@ export function permissionWarnings(a: Agent): PermissionWarning[] {
   }
   return out
 }
+
+export interface ScreenWorkerChip {
+  label: string
+  /** `warning` where a person has to act on the Mac, else `default`. */
+  color: 'warning' | 'default'
+  tooltip: string
+}
+
+/** vue-i18n's `t`, as far as this module needs it. */
+export type Translate = (key: string, named: Record<string, unknown>) => string
+
+/** The reasons this page has words for (`GuiWorkerBrief::REASONS`), in
+ *  `locales/en.json` under `devices.screenWorker`. */
+const SCREEN_WORKER_REASONS = [
+  'no-console-user',
+  'launchd-owns',
+  'starting',
+  'gave-up',
+  'supervisor-off',
+]
+
+/**
+ * FR-157 P3 — a connected Mac whose screen worker is not attached, with the
+ * reason its daemon gives, or `null`.
+ *
+ * Silent for `unsupervised` (the healthy two-row Mac), `attached`, a state
+ * this page does not know, and no word at all: an older agent, another OS, or
+ * the server's read switched off. Silent for a device that is not online too,
+ * because its row keeps the last word it said.
+ *
+ * D6 — a warning where nothing starts the worker until a person acts:
+ * `gave-up`, `supervisor-off`, and `launchd-owns` on one row. Two rows are
+ * different there: launchd running the person's half is how they work.
+ * A reason this page does not know is quoted and never guessed at.
+ */
+export function screenWorkerChip(a: Agent, t: Translate): ScreenWorkerChip | null {
+  const word = a.capabilities?.gui_worker
+  if (a.os !== 'macos' || !a.is_online || word?.state !== 'not-attached') return null
+  const say = (key: string, named: Record<string, unknown> = {}) => t(`devices.screenWorker.${key}`, named)
+  const { reason } = word
+  if (!reason || !SCREEN_WORKER_REASONS.includes(reason)) {
+    const why = reason ? ` ${say('unknownReason', { reason })}` : ''
+    return { label: say('notAttached'), color: 'default', tooltip: say('meaning') + why }
+  }
+  const oneRowLaunchd = reason === 'launchd-owns' && !!word.one_row
+  const act = reason === 'gave-up' || reason === 'supervisor-off' || oneRowLaunchd
+  return {
+    label: say('notAttachedWhy', { why: say(`why.${reason}`) }),
+    color: act ? 'warning' : 'default',
+    tooltip: `${say('meaning')} ${say(`explain.${reason}${oneRowLaunchd ? '-one-row' : ''}`)}`,
+  }
+}

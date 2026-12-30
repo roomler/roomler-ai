@@ -27,11 +27,20 @@ export function useCallControls() {
     }
   }
 
+  /**
+   * The media first, whatever the server answers: a page still in the call
+   * joins it again by itself when its media fails (#5410), and sent the camera
+   * and the microphone of a person whose leave had failed or hung.
+   */
   async function hangUp() {
-    if (conferenceStore.tenantId && conferenceStore.roomId) {
-      await roomStore.leaveCall(conferenceStore.tenantId, conferenceStore.roomId)
+    const { tenantId, roomId } = conferenceStore
+    conferenceStore.leaveRoom('person')
+    if (!tenantId || !roomId) return
+    try {
+      await roomStore.leaveCall(tenantId, roomId)
+    } catch (e) {
+      console.warn('[call] the server did not take the leave', e)
     }
-    conferenceStore.leaveRoom()
   }
 
   return { returnToCall, hangUp }

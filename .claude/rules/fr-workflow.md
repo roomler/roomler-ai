@@ -56,3 +56,22 @@ paths:
    - It is a phase row and an acceptance criterion in every spec, ticked before the close.
    - ⚠️ Enforced by the same `scripts/fr-verification-debt.sh`. A spec bound by this rule (its issue opened, or it closed, after the rule reached master: #1401, 2026-09-05T20:49Z) must carry the docs criterion, recognised by its `docs/README.md` index-row commitment.
      - Without it the ticked-box check cannot see the docs: FR-81 had every box ticked and nothing public documenting it.
+
+## Closing a bug (operator, 2026-12-23)
+
+A bug has no criteria to tick, so the area of the fix says what closes its issue:
+
+| The fix is in | It closes on |
+|---|---|
+| the server, the UI, the docs or the tooling | its merged PR, when that PR shows the test failing on master first |
+| capture, encode, input, transport, the overlay, tunnels or an installer | a field read on a release that carries it |
+
+- **A review finding is fixed in the same PR, or dropped with one line in the PR's body.**
+
+Three things follow from the rule. They are not the operator's words:
+
+- **The field read is shown failing first,** on the release before the fix, as an FR's criterion is.
+- **A fix that touches both rows takes the second.** Its cause may sit in the server while its symptom is on a device.
+- **No failing test, no close with the PR.** A fix no test can reach says so in the PR, and closes on a read.
+
+An FR is untouched by this: its criteria are field-verified.

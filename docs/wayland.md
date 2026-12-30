@@ -48,9 +48,11 @@ flowchart TD
   has read the live sessions from the daemon, within 6 s of the capture
   opening. A companion that cannot reach the daemon, or that stops reading for
   longer than that, gets the notification instead, and the daemon's log names
-  which one said it. The companion reaches a root daemon through a socket in the
-  person's own runtime directory, and that socket now follows them through a
-  log-out and log-in by itself
+  which one said it. Since #4204 the open asks the same: a companion that runs
+  and has not read the live sessions in the last 6 s does not count, and with
+  no notification server that shows buttons nothing is captured. The companion
+  reaches a root daemon through a socket in the person's own runtime directory,
+  and that socket now follows them through a log-out and log-in by itself
   ([`desktop-companion.md`](desktop-companion.md) §12.5).
 - **Every refusal names itself.** A Wayland desktop that no arm may capture
   says so, never a black stream and never "headless"
@@ -133,7 +135,7 @@ Two messages carry it (`useRemoteControl.ts`, `mediaWaitingCopy`).
 | `rc:media-unavailable` | `backend_error`: *"…reading the scanout needs CAP_SYS_ADMIN (root)…"* (the same release; before it, the session re-created itself with no reason) | `drm_capture` is set on a per-user install, which cannot read the scanout | `roomler config clear drm_capture`: the desktop's own screencast takes over |
 | `rc:media-waiting` | `person_at_screen` | the desktop portal is asking the person at the screen to share it (or to allow remote control) | someone at the computer answers; the viewer waits for the dialog's deadline instead of reconnecting |
 | `rc:media-waiting` | `screen_unlock` | GNOME's screen is locked, and GNOME shares no locked screen | unlock it at the computer; the picture comes back by itself |
-| `rc:media-waiting` | `display_wake` | the display is off, so DRM has no scanout to read | move the viewer's mouse, or any input at the computer |
+| `rc:media-waiting` | `display_wake` | the display is off, so DRM has no scanout to read | move the viewer's mouse, or any input at the computer. On a system install that captures by itself, a click or a key from the viewer only wakes the display until the picture is there, and for a moment after it (#3696) |
 | `rc:media-waiting` | `session_away` (0.4.136) | the computer shows the login screen or another user's session, and a per-user install shares only its own user's | switch back to that session at the computer |
 | `rc:media-waiting` | `host_sleep` (FR-93 P5h) | the computer is going to sleep; the viewer then loses the connection | wake the computer; the viewer reconnects by itself, and the new session names what still holds the picture back (often the lock) |
 
@@ -155,7 +157,11 @@ prompt surfaces are FR-27's chain ([`remote-control.md`](remote-control.md)
 
 A per-user daemon whose own panel cannot open (no Xwayland) starts the
 companion for the prompt from P6b, through the user's own systemd manager. On
-0.4.135 that launch waited on polkit and failed after 25 s.
+0.4.135 that launch waited on polkit and failed after 25 s. Since #2029 the daemon's
+start no longer starts an Xwayland, neither for its panel nor for the list of
+screens in its hello ([`linux-capture.md`](linux-capture.md) §1.4): the panel connects for a
+question alone, and on Wayland only to an Xwayland that runs already
+([`remote-control.md`](remote-control.md#112-consent) §11.2).
 
 Where neither a panel nor the companion can show the question, the daemon posts
 it as the desktop's own notification (P6f), from inside the person's session, at
@@ -222,4 +228,5 @@ ones that decide this page:
 | — | `ROOMLERD_SESSION_WATCH` | on | the user-switch notice (`session_away`); off = the last frame stays, with no reason |
 | — | `ROOMLERD_SLEEP_NOTICE` | on | the sleep notice (`host_sleep`) and the logind delay inhibitor that gives it time; off = a sleeping computer says nothing, as before P5h |
 | — | `ROOMLERD_NOTIFY_CONSENT` | on | a consent question no panel or companion can show goes to the desktop's notification (P6f); off = `no_prompt_surface` there, as before |
+| — | `ROOMLERD_CONSENT_PANEL_PER_QUESTION` | on | the daemon's own X11 panel connects to its display for a question and closes the connection after it (#2029); off = the behaviour before this change: it connects when the daemon starts and holds that connection, which keeps an Xwayland running. A change takes a restart |
 | — | `ROOMLERD_VIEWING_NOTICE` | on | a session on the DRM arm, which no compositor indicator shows, starts the companion, else posts a being-viewed notification with Disconnect (P6g). Since #2531 the banner counts only once the companion has read the session within 6 s, and the notification goes up when it has not, or when it stops reading; off = nothing at the screen, as before |

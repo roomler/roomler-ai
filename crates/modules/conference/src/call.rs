@@ -18,6 +18,7 @@ use serde::Deserialize;
 use roomler_core::{ApiError, extractors::auth::AuthUser};
 
 use crate::ConferenceState;
+use crate::media::answer::NotAnswered;
 
 // ── Call endpoints ──────────────────────────────────────────────
 
@@ -38,7 +39,8 @@ pub async fn call_start(
     // call/start (retry, second pod, second user) neither resets
     // actual_start_time nor creates a duplicate call_sessions doc.
     let call_id = ObjectId::new();
-    if let Some(started_at) = state.rooms.start_call(rid, call_id).await?
+    let began = start_call_after_an_orphan(&state, rid, call_id).await?;
+    if let Some(started_at) = began
         && state.settings.stats.enabled
         && let Err(e) = state
             .stats
@@ -55,10 +57,17 @@ pub async fn call_start(
     let rtp_capabilities = match crate::media_cluster::resolve_media_route(&state, &rid, true).await
     {
         crate::media_cluster::MediaRoute::Local { .. } => {
-            let caps =
-                state.room_manager.create_room(rid).await.map_err(|e| {
+            let caps = match state.room_manager.create_room(rid).await {
+                // #5302 — the worker did not answer in time. The call has begun
+                // all the same, and this start is the only one that tells its
+                // members: it goes on without capabilities, as one whose room
+                // another pod owns does, and the first join asks for the
+                // router again.
+                Err(e) if e.is::<NotAnswered>() => serde_json::Value::Null,
+                caps => caps.map_err(|e| {
                     ApiError::Internal(format!("Failed to create media room: {}", e))
-                })?;
+                })?,
+            };
             // The room may have been deleted while this start was on its way,
             // after its delete looked for a call to end, and the router built
             // here would outlive it. Look again now that it exists, as a join
@@ -84,12 +93,22 @@ pub async fn call_start(
         }
     };
 
-    // Notify all room members about the call
-    let member_ids = state
-        .rooms
-        .find_member_user_ids(rid)
-        .await
-        .unwrap_or_default();
+    // Notify all room members about the call: only the start that began it
+    // (#5041). A start of a call already in progress, which a page rejoining
+    // after its socket came back sends, and so does every person's own Join,
+    // still claims or routes the media room above, which a roll needs: the
+    // room is pod-local, and goes with its pod. But it is no
+    // call starting, and it must not give every member's page a "Call
+    // started" snackbar, a bell row, and the offline ones a web push.
+    let member_ids = if began.is_some() {
+        state
+            .rooms
+            .find_member_user_ids(rid)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     if !member_ids.is_empty() {
         let room = state.rooms.base.find_by_id_in_tenant(tid, rid).await.ok();
         let room_name = room.map(|r| r.name).unwrap_or_default();
@@ -305,9 +324,21 @@ pub async fn finalize_call_leave_db(
     user_id: ObjectId,
     connection_id: Option<&str>,
 ) -> Result<bool, ApiError> {
+    finalize_call_leave_at(state, rid, user_id, connection_id, bson::DateTime::now()).await
+}
+
+/// [`finalize_call_leave_db`] with the leave's own time, for a session whose
+/// pod is gone (`maintenance::end_call_sessions_of_gone_pods`).
+pub(crate) async fn finalize_call_leave_at(
+    state: &ConferenceState,
+    rid: ObjectId,
+    user_id: ObjectId,
+    connection_id: Option<&str>,
+    at: bson::DateTime,
+) -> Result<bool, ApiError> {
     let outcome = state
         .rooms
-        .leave_participant(rid, user_id, connection_id)
+        .leave_participant_at(rid, user_id, connection_id, at)
         .await?;
     // Stats PR-2 — book the closed sessions' seconds into the live call,
     // clamped to the call window (a stale orphan closed by the legacy
@@ -363,38 +394,76 @@ pub(crate) async fn settle_call_after_departure(
         }
     } else if status.as_deref() == Some("in_progress") {
         let ended_call = state.rooms.end_call(rid).await?;
-        if let Some(call_id) = ended_call
-            && state.settings.stats.enabled
-            && let Err(e) = state.stats.close_call_session(call_id, "last_left").await
-        {
-            tracing::debug!(room = %rid, %e, "call session close failed (last_left)");
-        }
-        // C-4 — the media island may live on another pod.
-        crate::media_cluster::close_room_everywhere(
-            state,
-            &rid,
-            crate::media_cluster::CloseReason::Ended,
-        )
-        .await;
-
-        if !member_ids.is_empty() {
-            let event = serde_json::json!({
-                "type": "room:call_ended",
-                "data": {
-                    "room_id": rid.to_hex(),
-                }
-            });
-            roomler_core::ws::dispatcher::broadcast_with_redis(
-                &state.ws_storage,
-                &state.redis_pubsub,
-                &member_ids,
-                &event,
-            )
-            .await;
-        }
+        after_the_last_left(state, rid, ended_call, LAST_LEFT, &member_ids).await;
     }
 
     Ok(())
+}
+
+/// The call of `rid` has just ended because nobody is left in it: close its
+/// stats record and its media, and tell the room's members.
+pub(crate) async fn after_the_last_left(
+    state: &ConferenceState,
+    rid: ObjectId,
+    ended_call: Option<ObjectId>,
+    reason: &str,
+    member_ids: &[ObjectId],
+) {
+    if let Some(call_id) = ended_call
+        && state.settings.stats.enabled
+        && let Err(e) = state.stats.close_call_session(call_id, reason).await
+    {
+        tracing::debug!(room = %rid, %e, reason, "call session close failed");
+    }
+    // C-4 — the media island may live on another pod.
+    crate::media_cluster::close_room_everywhere(
+        state,
+        &rid,
+        crate::media_cluster::CloseReason::Ended,
+    )
+    .await;
+
+    if !member_ids.is_empty() {
+        let event = serde_json::json!({
+            "type": "room:call_ended",
+            "data": {
+                "room_id": rid.to_hex(),
+            }
+        });
+        roomler_core::ws::dispatcher::broadcast_with_redis(
+            &state.ws_storage,
+            &state.redis_pubsub,
+            member_ids,
+            &event,
+        )
+        .await;
+    }
+}
+
+/// #5056 — finish the leaves that were cut between their writes: a pod that
+/// stops drops the sweep it is in, and the database can refuse the second
+/// write of a leave whose first it took. The session is closed then, so no
+/// later leave comes, and the call would stay in progress until the next
+/// start, or for good when its count stayed up. Each call that people were in
+/// and nobody has been in for [`ORPHANED_AFTER`] ends here as its last leave
+/// would have ended it, in one conditional write, so that of two pods one
+/// tells the room. Returns how many this pod ended.
+pub(crate) async fn finish_cut_leaves(state: &ConferenceState) -> Result<u64, ApiError> {
+    let empty_since = empty_since_now();
+    let mut ended = 0;
+    for rid in state.rooms.calls_nobody_is_left_in(empty_since).await? {
+        let Some(call) = state.rooms.end_orphaned_call(rid, empty_since).await? else {
+            continue;
+        };
+        let member_ids = state
+            .rooms
+            .find_member_user_ids(rid)
+            .await
+            .unwrap_or_default();
+        after_the_last_left(state, rid, call.call_id, LAST_LEFT, &member_ids).await;
+        ended += 1;
+    }
+    Ok(ended)
 }
 
 /// Stats PR-2 — attribute just-closed session seconds to the room's live
@@ -526,4 +595,71 @@ pub async fn participants(
         .collect();
 
     Ok(Json(items))
+}
+
+/// #5048 — how long a call in progress must have held nobody before a start
+/// ends it and begins a new one. Measured from the later of the call's start
+/// and the last close of a session in its room, so a pod roll's rejoin, which
+/// finds the call empty for the seconds its pages take to come back, is never
+/// taken for an orphan.
+pub const ORPHANED_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The `stats.call_sessions` end reason of a call its last person left.
+const LAST_LEFT: &str = "last_left";
+
+/// The `stats.call_sessions` end reason of a call a start ended as an orphan.
+pub const ORPHANED: &str = "orphaned";
+
+/// [`ORPHANED_AFTER`] ago.
+pub(crate) fn empty_since_now() -> bson::DateTime {
+    let window = i64::try_from(ORPHANED_AFTER.as_millis()).unwrap_or(i64::MAX);
+    let now = bson::DateTime::now().timestamp_millis();
+    bson::DateTime::from_millis(now.saturating_sub(window))
+}
+
+/// `call/start`'s transition (stats PR-2), after ending the call it finds
+/// orphaned (#5048).
+///
+/// A call can stay `in_progress` with nobody in it: a start whose join never
+/// came, a last leave whose end never ran (the pod went between the two), a
+/// room leave whose owner pod did not answer (`revoke.rs`). Since #5047 the
+/// room hears "a call started" only on the transition, so the next start
+/// found such a call in progress and began it again in silence. Now a start
+/// that finds the call held by nobody for [`ORPHANED_AFTER`] ends it first,
+/// in one conditional write (`RoomDao::end_orphaned_call`), and closes its
+/// stats record as [`ORPHANED`]. The transition that follows tells the room
+/// once. Of two pods racing, one ends the call and one start wins the
+/// transition.
+///
+/// The rest of an end is left out on purpose. No `room:call_ended`: the start
+/// that follows at once says the call is on, and a page rejoining that room
+/// would take an end as its leave (`ui/src/stores/ws.ts`, `room:call_ended`).
+/// And the media room stays: the start claims or routes it, and the new call
+/// takes it over.
+///
+/// A check that fails is logged, and the start goes on as before it.
+async fn start_call_after_an_orphan(
+    state: &ConferenceState,
+    rid: ObjectId,
+    call_id: ObjectId,
+) -> Result<Option<bson::DateTime>, ApiError> {
+    match state.rooms.end_orphaned_call(rid, empty_since_now()).await {
+        Ok(Some(orphan)) => {
+            tracing::info!(
+                room = %rid, call = ?orphan.call_id, started_at = ?orphan.started_at,
+                "call/start: ended a call left in progress with nobody in it"
+            );
+            if let Some(ended) = orphan.call_id
+                && state.settings.stats.enabled
+                && let Err(e) = state.stats.close_call_session(ended, ORPHANED).await
+            {
+                tracing::debug!(room = %rid, %e, "call session close failed (orphaned)");
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(room = %rid, %e, "call/start: the orphaned-call check failed; starting as before");
+        }
+    }
+    Ok(state.rooms.start_call(rid, call_id).await?)
 }

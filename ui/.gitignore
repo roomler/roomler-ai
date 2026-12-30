@@ -40,5 +40,6 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 /playwright-report-phone/
 /test-results-harness/
 /playwright-report-harness/
+/test-results-browser-class/
 /blob-report/
 /playwright/.cache/

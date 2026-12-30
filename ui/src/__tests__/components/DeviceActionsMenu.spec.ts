@@ -126,6 +126,7 @@ describe('DeviceActionsMenu', () => {
       'Add to another organization',
       'Reassign owner',
       'Execution policy',
+      'Update push from this device',
       'SSH policy',
       'External access',
       'Device configuration',

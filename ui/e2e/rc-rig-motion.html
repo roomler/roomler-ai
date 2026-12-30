@@ -1,0 +1,96 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Copyright (C) 2026 G ROX EOOD -->
+<!DOCTYPE html>
+<!--
+  FR-167 lane L6 (#4989): the rig's motion source. Opened full screen on the device being read, it repaints
+  every animation frame, so the capture always has a new frame and a session's windows read moving by the
+  daemon's own rule (FR-135 §2.1: 5 or more real frames a second). A still screen reads still, and a pointer
+  that moves over one damages nothing on any arm (docs/rc-field-rig.md, § The rig), so the motion has to be
+  on the screen.
+
+  Query: ?hz=N      repaint at most N times a second (default: every frame the browser draws)
+         ?area=F    animate this fraction of the screen's height, 0.1 to 1 (default 1)
+         ?minutes=M stop after M minutes, so a forgotten window does not keep a host busy (default 60)
+
+  The title shows the paint rate it reached, read every 2 s.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>rc rig motion</title>
+    <style>
+      html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+      canvas { display: block; width: 100vw; height: 100vh; }
+    </style>
+  </head>
+  <body>
+    <canvas id="c"></canvas>
+    <script>
+      'use strict';
+      const q = new URLSearchParams(location.search);
+      // An absent parameter is NaN, never 0: Number(null) is 0, which would clamp every default to its minimum.
+      const arg = (k) => (q.get(k) === null || q.get(k) === '' ? NaN : Number(q.get(k)));
+      const clamp = (x, lo, hi, d) => (Number.isFinite(x) ? Math.min(hi, Math.max(lo, x)) : d);
+      const hz = clamp(arg('hz'), 1, 1000, 0);
+      const area = clamp(arg('area'), 0.1, 1, 1);
+      const minutes = clamp(arg('minutes'), 1, 24 * 60, 60);
+      const endAt = performance.now() + minutes * 60000;
+      // Eight bars at 75 % (the colour bars a decode check reads), scrolling, so every frame changes every column.
+      const bars = ['#bfbfbf', '#bfbf00', '#00bfbf', '#00bf00', '#bf00bf', '#bf0000', '#0000bf', '#101010'];
+      const c = document.getElementById('c');
+      const g = c.getContext('2d', { alpha: false });
+      let frames = 0;
+      let painted = 0;
+      let last = 0;
+      let rateAt = performance.now();
+      function size() {
+        c.width = Math.round(innerWidth * devicePixelRatio);
+        c.height = Math.round(innerHeight * devicePixelRatio);
+      }
+      addEventListener('resize', size);
+      size();
+      function draw(now) {
+        if (now >= endAt) {
+          g.fillStyle = '#000';
+          g.fillRect(0, 0, c.width, c.height);
+          g.fillStyle = '#fff';
+          g.font = `${Math.round(c.height / 20)}px sans-serif`;
+          g.fillText('rc rig motion: stopped', c.width / 20, c.height / 2);
+          document.title = 'rc rig motion: stopped';
+          return;
+        }
+        requestAnimationFrame(draw);
+        if (hz && now - last < 1000 / hz - 1) return;
+        last = now;
+        frames++;
+        painted++;
+        const w = c.width;
+        const h = Math.round(c.height * area);
+        const bw = w / bars.length;
+        const shift = (frames * 7) % w;
+        // Each bar twice, a screen apart: with the shift in [0, w) the two copies cover the whole width.
+        for (let i = 0; i < bars.length; i++) {
+          g.fillStyle = bars[i];
+          const x0 = Math.floor(i * bw - shift);
+          g.fillRect(x0, 0, Math.ceil(bw) + 1, h);
+          g.fillRect(x0 + w, 0, Math.ceil(bw) + 1, h);
+        }
+        // A block that bounces, and the frame count: content no two frames share.
+        const s = Math.round(h / 6);
+        const x = Math.abs(((frames * 11) % (2 * (w - s))) - (w - s));
+        const y = Math.abs(((frames * 5) % (2 * (h - s))) - (h - s));
+        g.fillStyle = '#ffffff';
+        g.fillRect(x, y, s, s);
+        g.fillStyle = '#000';
+        g.font = `${Math.round(s / 3)}px monospace`;
+        g.fillText(String(frames), x + 8, y + s / 2);
+        if (now - rateAt >= 2000) {
+          document.title = `rc rig motion ${((painted * 1000) / (now - rateAt)).toFixed(1)} Hz`;
+          painted = 0;
+          rateAt = now;
+        }
+      }
+      requestAnimationFrame(draw);
+    </script>
+  </body>
+</html>

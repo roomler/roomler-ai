@@ -134,26 +134,28 @@
               </div>
             </td>
             <td data-label="Sources">
-              <v-chip
+              <IdChip
                 v-for="(s, i) in p.sources"
                 :key="`s-${i}`"
                 size="x-small"
                 variant="tonal"
                 class="mr-1 mb-1"
+                :id="'id' in s ? s.id : undefined"
               >
                 {{ selectorLabel(s) }}
-              </v-chip>
+              </IdChip>
             </td>
             <td data-label="Via">
-              <v-chip
+              <IdChip
                 v-for="(t, i) in p.via"
                 :key="`t-${i}`"
                 size="x-small"
                 variant="tonal"
                 class="mr-1 mb-1"
+                :id="'id' in t ? t.id : undefined"
               >
                 {{ targetLabel(t) }}
-              </v-chip>
+              </IdChip>
             </td>
             <td data-label="Destinations">
               <div v-for="(d, i) in p.destinations" :key="`d-${i}`" class="text-caption">
@@ -418,8 +420,10 @@ import {
 import { useOverlayRoutesStore } from '@/stores/overlayRoutes'
 import { useNodeLabel } from '@/composables/useNodeLabel'
 import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
+import IdChip from '@/components/common/IdChip.vue'
 import { useRoleStore } from '@/stores/role'
 import { useMembersStore, type Member } from '@/stores/members'
+import { shortId } from '@/utils/shortId'
 
 const props = defineProps<{ tenantId: string }>()
 const store = useOverlayAclStore()
@@ -643,12 +647,8 @@ async function doDelete() {
 }
 
 /** An id no list here holds (a node or role since removed, a member who left)
- *  reads as its kind and these first 6 characters, as on the Tunnel ACL tab,
- *  never as the bare kind: two of them must not read the same (#4190). */
-function shortId(id: string): string {
-  return id.length > 8 ? `${id.slice(0, 6)}…` : id
-}
-
+ *  reads as its kind and its short id, as on the Tunnel ACL tab, never as the
+ *  bare kind: two of them must not read the same (#4190, #4214). */
 function selectorLabel(s: OverlaySelector): string {
   if (s.kind === 'all_nodes') return 'All nodes'
   if (s.kind === 'node_id') {

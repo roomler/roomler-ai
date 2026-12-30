@@ -95,8 +95,8 @@ pub enum NotRead {
     /// to it, not damaged. The caller adds what to do, which is per platform.
     Denied(String),
     /// A file in the machine folder that was not the machine's as found could
-    /// not be kept aside (`MergeBase::Stopped`). The text names the file and
-    /// what to do.
+    /// not be kept aside, or another program has the config open
+    /// (`MergeBase::Stopped`). The text names the file and what to do.
     Stopped(String),
 }
 
@@ -134,7 +134,8 @@ pub struct Existing {
 ///
 /// At the machine-global location on Windows, a file in the machine folder
 /// that was not the machine's as found and could not be kept aside is
-/// [`NotRead::Stopped`]: the caller stops before the enroll spends the token.
+/// [`NotRead::Stopped`], and so is a config that another program has open, at any
+/// location: the caller stops before the enroll spends the token.
 pub fn read_existing(path: &Path) -> Result<Existing, NotRead> {
     match roomlerd::config::read_merge_base(&path.to_path_buf()) {
         MergeBase::Absent => Ok(Existing {
@@ -162,7 +163,7 @@ pub fn read_existing(path: &Path) -> Result<Existing, NotRead> {
             )))
         }
         MergeBase::Stopped { reason } => {
-            tracing::warn!(path = %path.display(), %reason, "the machine folder holds a file that was not the machine's as found, and it is not moved; the install stops");
+            tracing::warn!(path = %path.display(), %reason, "the config there can now be neither carried over nor kept aside; the install stops");
             Err(NotRead::Stopped(format!("{reason}.")))
         }
         MergeBase::NotPrivate { reason } => {

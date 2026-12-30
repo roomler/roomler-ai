@@ -37,7 +37,7 @@ use tracing::{debug, info, trace, warn};
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 
-use quinn::{RecvStream, SendStream};
+use quinn::{ReadError, RecvStream, SendStream, WriteError};
 
 use crate::mux;
 
@@ -158,6 +158,10 @@ pub struct FlowStats {
     /// pumps beside their adds ([`FlowStats::moved`]), and listed in
     /// [`flows`] for the runner's life. Heard when the flow is made.
     pub moved_at: Arc<crate::liveness::Stamp>,
+    /// #5226 — the peer's end marker closed this flow's mailbox
+    /// ([`end_at_marker`]). A mailbox that closes without it is a flow that was
+    /// cut, or let go for any other reason, and its stream has no end.
+    pub(crate) peer_ended: AtomicBool,
 }
 
 /// FR-156 P1 — the flows that run in this process: the exit side's handlers,
@@ -342,6 +346,16 @@ const _: () = assert!(CHUNK_BYTES > mux::FLOW_ID_HEADER_BYTES);
 /// one set of atomics.
 type FlowMap = Arc<Mutex<HashMap<u32, (mpsc::Sender<Bytes>, Arc<FlowStats>)>>>;
 
+/// The peer's end marker for `flow_id` arrived: close its mailbox, and say
+/// that this is the stream's end. Said before the sender goes, so whoever reads
+/// the mailbox to its end finds it said. No other way a mailbox closes says it.
+async fn end_at_marker(flows: &FlowMap, flow_id: u32) {
+    if let Some((mailbox, stats)) = flows.lock().await.remove(&flow_id) {
+        stats.peer_ended.store(true, Ordering::SeqCst);
+        drop(mailbox);
+    }
+}
+
 /// Owns one `RTCDataChannel` and routes inbound messages to per-flow
 /// `mpsc::Receiver<Bytes>`. Install once per DC right after the pool
 /// is open; `register` before sending the first `TcpForwardAccept`
@@ -393,7 +407,7 @@ impl FlowDemux {
                 // closes the mailbox.
                 if payload == HALF_CLOSE_MAGIC {
                     trace!(flow_id, "tunnel flow half-close marker received");
-                    flows.lock().await.remove(&flow_id);
+                    end_at_marker(&flows, flow_id).await;
                     return;
                 }
                 let entry = {
@@ -645,13 +659,13 @@ async fn latched(flag: &AtomicBool, notify: &Notify) {
 /// `bufferedAmountLow`-driven backpressure) and one for DC→TCP.
 /// **Both halves are awaited** so half-close semantics survive an
 /// echo-style flow that writes 1 MiB then needs to read 1 MiB back
-/// from the peer. Outbound EOF triggers `on_local_eof(flow_id)` —
-/// the caller relays a wire-level `TcpHalfClose` so the peer's
-/// dispatch unregisters the flow on its [`FlowDemux`], which causes
-/// THIS side's `pump_dc_to_tcp` to see None on `recv()` and shut
-/// down its local TCP write half. (Previously this used an in-band
-/// `HALF_CLOSE_MAGIC = [0xFF]` sentinel multiplexed through the DC;
-/// T2.10 lifts that into the wire-level message.)
+/// from the peer. A local EOF sends the in-band [`HALF_CLOSE_MAGIC`]
+/// marker behind the last chunk: the peer's [`FlowDemux`] closes the
+/// flow's mailbox at it ([`end_at_marker`]), and the peer's
+/// `pump_dc_to_tcp`, once it has written every chunk before it, shuts
+/// its local write half. `on_local_eof(flow_id)` is for the audit alone:
+/// the `TcpHalfClose` the caller relays closes no mailbox at the peer,
+/// and neither does a `TcpClosed`.
 ///
 /// `cancel` is the session's [`FlowCancel`] (#2129): when the session ends
 /// with this flow still live, it resolves and both halves are stopped at
@@ -688,6 +702,7 @@ pub async fn run_flow(
     .await;
 
     let (read_half, write_half) = tcp.into_split();
+    let local = UntilEnd::new(write_half, flow_id);
 
     // rc.66/rc.78 instrumentation: per-flow byte counters with a
     // periodic logger that prints {tcp_read, dc_send, dc_recv,
@@ -726,29 +741,35 @@ pub async fn run_flow(
 
     // Spawn DC → TCP.
     let stats_for_recv = Arc::clone(&stats);
+    let cut = cancel.clone();
     let mut dc_to_tcp = tokio::spawn(async move {
-        pump_dc_to_tcp(write_half, &mut from_dc, flow_id, stats_for_recv).await
+        pump_dc_to_tcp_until_cut(local, &mut from_dc, flow_id, stats_for_recv, cut).await
     });
 
     // #2129 — race the two pumps against the session's cancellation. The
     // pumps end themselves on EOF / error; cancellation is the path for a
     // session that ends while this flow is live, where neither pump can end
     // on its own (one waits on a mailbox its own DC pins, the other on an
-    // idle `read`). On cancel, abort both — dropping each pump's TcpStream
-    // half closes the local socket in BOTH directions, so the app/target
-    // sees EOF or RST with no CLOSE-WAIT left behind — and return, releasing
-    // this flow's DC reference.
+    // idle `read`). On cancel, both stop: each drops its half of the local
+    // socket, which closes it with no CLOSE-WAIT left behind, by a reset
+    // where the stream into it was cut (#5211). Then return, releasing this
+    // flow's DC reference.
     let (r1, r2) = tokio::select! {
         pair = async {
-            let r1 = (&mut tcp_to_dc).await.unwrap_or(CloseReason::IoError);
             let r2 = (&mut dc_to_tcp).await.unwrap_or(CloseReason::IoError);
+            if matches!(r2, CloseReason::ServerTerminated) {
+                // Cut, whether or not the cancel says so: the socket closes only
+                // when both halves are gone, and an idle app would wait for ever.
+                return (r2, r2);
+            }
+            let r1 = (&mut tcp_to_dc).await.unwrap_or(CloseReason::IoError);
             (r1, r2)
         } => pair,
         _ = cancel.cancelled() => (CloseReason::ServerTerminated, CloseReason::ServerTerminated),
     };
-    // Cancelled → stop both halves now; finished → both are already no-ops.
+    // Cancelled → stop this half now; finished → a no-op. The other hears the
+    // same cancel itself.
     tcp_to_dc.abort();
-    dc_to_tcp.abort();
 
     // Log the final tallies before the logger task is aborted, so
     // the operator gets a one-shot summary of the flow's lifetime
@@ -765,8 +786,13 @@ pub async fn run_flow(
     );
     logger_handle.abort();
 
-    if matches!(r1, CloseReason::ServerTerminated) {
-        // #2129 — the session ended out from under a live flow.
+    if [&r1, &r2]
+        .iter()
+        .any(|r| matches!(r, CloseReason::ServerTerminated))
+    {
+        // #2129 — the session ended out from under a live flow. Either half may
+        // say it: with the other already at its end, the cut one can finish the
+        // pair before the cancel's own arm is polled.
         CloseReason::ServerTerminated
     } else if matches!(r1, CloseReason::Eof) && matches!(r2, CloseReason::Eof) {
         CloseReason::Eof
@@ -892,9 +918,16 @@ enum BeforeFirstByte {
 }
 
 /// The two halves of [`run_flow_quic`] and [`run_flow_quic_until`].
+///
+/// A read error of the QUIC stream is a cut, whatever it says (the connection
+/// closed or was lost, the far end reset the stream): quinn hands out what
+/// arrived before it, the end included, so an error means that the end did not
+/// arrive. The local socket then closes with a reset ([`UntilEnd`]), and the
+/// other half stops with it: the socket closes only when both are gone, and a
+/// program that only waits for more would wait for ever.
 async fn pump_flow_quic(
     tcp: TcpStream,
-    mut send: SendStream,
+    send: SendStream,
     mut recv: RecvStream,
     flow_id: u32,
     stats: Arc<FlowStats>,
@@ -906,7 +939,16 @@ async fn pump_flow_quic(
     let _gauge = stats.session.clone().map(FlowGauge::new);
     // FR-156 P1: listed in the process's flows for as long as this runs.
     let _listed = flows().list(Arc::clone(&stats.moved_at));
-    let (mut read_half, mut write_half) = tcp.into_split();
+    let (mut read_half, write_half) = tcp.into_split();
+    let mut local = UntilEnd::new(write_half, flow_id);
+    // The exit's stream carries no preamble, so a reset is safe there at once.
+    let may_reset = matches!(before_first_byte, BeforeFirstByte::Reset);
+    let may_reset = Arc::new(AtomicBool::new(may_reset));
+    let mut send = SendUntilEnd {
+        send,
+        may_reset: Arc::clone(&may_reset),
+        ended: false,
+    };
     let logger_handle = spawn_flow_logger(flow_id, Arc::clone(&stats));
 
     // TCP → QUIC send.
@@ -918,7 +960,7 @@ async fn pump_flow_quic(
             match read_half.read(&mut buf).await {
                 Ok(0) => {
                     // Local read half EOF → clean FIN on the QUIC stream.
-                    let _ = send.finish();
+                    send.finish();
                     return CloseReason::Eof;
                 }
                 Ok(n) => {
@@ -928,9 +970,12 @@ async fn pump_flow_quic(
                         .fetch_add(n as u64, Ordering::Relaxed);
                     stats_send.moved();
                     stats_send.add_session_out(n as u64);
-                    if let Err(e) = send.write_all(&buf[..n]).await {
+                    if let Err(e) = send.send.write_all(&buf[..n]).await {
                         debug!(flow_id, %e, "quic pump: stream write error");
-                        return CloseReason::IoError;
+                        return match e {
+                            WriteError::ConnectionLost(_) => CloseReason::ServerTerminated,
+                            _ => CloseReason::IoError,
+                        };
                     }
                     // quinn's write_all returns once the bytes are
                     // accepted into the (flow-controlled) send buffer —
@@ -942,12 +987,8 @@ async fn pump_flow_quic(
                 Err(e) => {
                     debug!(flow_id, %e, "quic pump: TCP read error");
                     match before_first_byte {
-                        BeforeFirstByte::Finish if !first_byte_read => {
-                            let _ = send.finish();
-                        }
-                        _ => {
-                            let _ = send.reset(0u32.into());
-                        }
+                        BeforeFirstByte::Finish if !first_byte_read => send.finish(),
+                        _ => send.reset(),
                     }
                     return CloseReason::IoError;
                 }
@@ -957,16 +998,18 @@ async fn pump_flow_quic(
 
     // QUIC recv → TCP write.
     let stats_recv = Arc::clone(&stats);
+    let outbound = tcp_to_quic.abort_handle();
     let quic_to_tcp = tokio::spawn(async move {
         let mut buf = vec![0u8; CHUNK_BYTES];
         loop {
             match recv.read(&mut buf).await {
                 Ok(Some(n)) => {
+                    may_reset.store(true, Ordering::Relaxed);
                     stats_recv
                         .dc_recv_bytes
                         .fetch_add(n as u64, Ordering::Relaxed);
                     stats_recv.moved();
-                    if let Err(e) = write_half.write_all(&buf[..n]).await {
+                    if let Err(e) = local.write_all(&buf[..n]).await {
                         debug!(flow_id, %e, "quic pump: TCP write error");
                         return CloseReason::IoError;
                     }
@@ -978,14 +1021,18 @@ async fn pump_flow_quic(
                 Ok(None) => {
                     // Peer finished the stream (FIN) — shut the local
                     // write half so downstream sees EOF.
-                    if let Err(e) = write_half.shutdown().await {
+                    if let Err(e) = local.finish().await {
                         debug!(flow_id, %e, "quic pump: TCP shutdown after EOF failed");
                     }
                     return CloseReason::Eof;
                 }
                 Err(e) => {
-                    debug!(flow_id, %e, "quic pump: stream read error");
-                    return CloseReason::IoError;
+                    debug!(flow_id, %e, "quic pump: the flow is cut");
+                    outbound.abort();
+                    return match e {
+                        ReadError::ConnectionLost(_) => CloseReason::ServerTerminated,
+                        _ => CloseReason::IoError,
+                    };
                 }
             }
         }
@@ -1005,6 +1052,11 @@ async fn pump_flow_quic(
     };
     let reason = match ended {
         Some((CloseReason::Eof, CloseReason::Eof)) => CloseReason::Eof,
+        // The session ended out from under the flow, as [`run_flow`] says it.
+        // The exit closes the connection before its flows hear the stop.
+        Some((CloseReason::ServerTerminated, _) | (_, CloseReason::ServerTerminated)) => {
+            CloseReason::ServerTerminated
+        }
         Some(_) => CloseReason::IoError,
         None => {
             for half in &halves {
@@ -1350,8 +1402,25 @@ async fn pump_tcp_to_dc(
     }
 }
 
+/// [`pump_dc_to_tcp`], cut by `cancel` (#5211): the local socket then closes
+/// with a reset, as [`UntilEnd`] has it.
+async fn pump_dc_to_tcp_until_cut(
+    mut local: UntilEnd,
+    from_dc: &mut mpsc::Receiver<Bytes>,
+    flow_id: u32,
+    stats: Arc<FlowStats>,
+    cancel: FlowCancel,
+) -> CloseReason {
+    tokio::select! {
+        // The cut first: a mailbox that never runs dry must not hold it off.
+        biased;
+        () = cancel.cancelled() => CloseReason::ServerTerminated,
+        ended = pump_dc_to_tcp(&mut local, from_dc, flow_id, stats) => ended,
+    }
+}
+
 async fn pump_dc_to_tcp(
-    mut write_half: tokio::net::tcp::OwnedWriteHalf,
+    local: &mut UntilEnd,
     from_dc: &mut mpsc::Receiver<Bytes>,
     flow_id: u32,
     stats: Arc<FlowStats>,
@@ -1359,12 +1428,21 @@ async fn pump_dc_to_tcp(
     loop {
         let chunk = match from_dc.recv().await {
             Some(c) => c,
+            // #5226 — closed, but not by the peer's marker: the flow was let go
+            // before its end. A cut does that: [`run_flow`] returns, and its
+            // caller unregisters the flow. This can hear it before the cancel,
+            // because the `select!` around it looks for one only when it is
+            // polled, and one poll writes chunk after chunk.
+            None if !stats.peer_ended.load(Ordering::SeqCst) => {
+                debug!(flow_id, "tunnel pump: the flow was let go before its end");
+                return CloseReason::ServerTerminated;
+            }
             None => {
                 // Mailbox closed (FlowDemux saw the peer's
                 // half-close marker). Shutdown the local TCP write
                 // half so downstream sees FIN. Failure to shutdown
                 // (e.g. peer already RST'd) is non-fatal.
-                if let Err(e) = write_half.shutdown().await {
+                if let Err(e) = local.finish().await {
                     debug!(flow_id, %e, "tunnel pump TCP shutdown after EOF failed");
                 }
                 return CloseReason::Eof;
@@ -1378,7 +1456,7 @@ async fn pump_dc_to_tcp(
             .mailbox_depth
             .store(from_dc.len() as u64, Ordering::Relaxed);
         let chunk_len = chunk.len();
-        if let Err(e) = write_half.write_all(&chunk).await {
+        if let Err(e) = local.write_all(&chunk).await {
             debug!(flow_id, %e, "tunnel pump TCP write error");
             return CloseReason::IoError;
         }
@@ -1425,6 +1503,99 @@ pub async fn run_flow_quic_stoppable(
         BeforeFirstByte::Finish,
     )
     .await
+}
+
+/// The write half of a flow's local socket, which closes with a reset until the
+/// end of the stream into it was written ([`Self::finish`]) (#5211, #5226).
+///
+/// Whoever reads that socket until the end (a download without a length, an
+/// upload into a file) takes a normal end for the whole, so a flow that is cut
+/// must not close with one. The reset is the socket's own from the start
+/// (linger 0), and the end takes it off: a flow is also cut where no code of
+/// ours runs any more, by a runtime that is let go, a stop that runs out of its
+/// budget, a process that is killed, and there the kernel closes the socket.
+///
+/// The price of a reset is what the program had not read yet. A stream whose
+/// end was written is whole, and its socket closes as ever, with every byte.
+struct UntilEnd(Option<tokio::net::tcp::OwnedWriteHalf>);
+
+impl UntilEnd {
+    fn new(half: tokio::net::tcp::OwnedWriteHalf, flow_id: u32) -> Self {
+        let tcp: &TcpStream = half.as_ref();
+        if let Err(e) = tcp.set_zero_linger() {
+            debug!(flow_id, %e, "tunnel pump: a cut of this flow will not be a reset");
+        }
+        Self(Some(half))
+    }
+
+    async fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        match &mut self.0 {
+            Some(half) => half.write_all(bytes).await,
+            None => Err(std::io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+
+    /// The stream's end arrived: write it, and close as ever from here on.
+    async fn finish(&mut self) -> std::io::Result<()> {
+        let Some(mut half) = self.0.take() else {
+            return Ok(());
+        };
+        // Before the shutdown: with both directions shut, macOS takes no
+        // socket option any more, and the close would throw the tail away.
+        let tcp: &TcpStream = half.as_ref();
+        let lingers = socket2::SockRef::from(tcp).set_linger(None);
+        half.shutdown().await.and(lingers)
+    }
+}
+
+impl Drop for UntilEnd {
+    fn drop(&mut self) {
+        if let Some(half) = self.0.take() {
+            // Dropped as it is, tokio's half sends a FIN, the very end this
+            // must not be.
+            half.forget();
+        }
+    }
+}
+
+/// The QUIC stream a flow's local side goes out on. quinn finishes a stream that
+/// is dropped, and the far end takes that for the whole, so a stream dropped
+/// before its end was sent (a flow ended alone, FR-163) is reset (#5226).
+struct SendUntilEnd {
+    send: SendStream,
+    /// Whether a reset can harm nothing at the far end. It discards what the far
+    /// end has not read, and an exit from before #4501 ends the whole session
+    /// over a stream that fails before its `flow_id` preamble. A byte of the
+    /// exit's answer is the proof that the preamble was read: an exit of any
+    /// release reads it before the stream reaches whoever writes the answer. A
+    /// byte sent is no proof. Until then a dropped stream is finished, as before,
+    /// and the target takes a cut upload for the whole. Where the target answers
+    /// only at the end (an upload into a file) that is the whole upload, not its
+    /// first moment: for a flow the client ends alone, and in a brief race for a
+    /// stop of the client's daemon, whose connection may still send the end while
+    /// the tasks are being dropped. A reset there could cost a whole session.
+    may_reset: Arc<AtomicBool>,
+    ended: bool,
+}
+
+impl SendUntilEnd {
+    fn finish(&mut self) {
+        self.ended = true;
+        let _ = self.send.finish();
+    }
+
+    fn reset(&mut self) {
+        self.ended = true;
+        let _ = self.send.reset(0u32.into());
+    }
+}
+
+impl Drop for SendUntilEnd {
+    fn drop(&mut self) {
+        if !self.ended && self.may_reset.load(Ordering::Relaxed) {
+            self.reset();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1688,14 +1859,14 @@ pub(crate) mod tests {
         client_cancel.cancel();
         exit_cancel.cancel();
 
-        let (c_reason, e_reason, app_eof, tgt_eof) =
+        let (c_reason, e_reason, app_cut, tgt_cut) =
             tokio::time::timeout(Duration::from_secs(2), async {
                 let c = (&mut client_flow).await.unwrap();
                 let e = (&mut exit_flow).await.unwrap();
                 let mut b = [0u8; 1];
-                let app_eof = matches!(app.read(&mut b).await, Ok(0) | Err(_));
-                let tgt_eof = matches!(target.read(&mut b).await, Ok(0) | Err(_));
-                (c, e, app_eof, tgt_eof)
+                let app_cut = app.read(&mut b).await.is_err();
+                let tgt_cut = target.read(&mut b).await.is_err();
+                (c, e, app_cut, tgt_cut)
             })
             .await
             .expect("both flows must end within 2 s of cancellation");
@@ -1709,12 +1880,12 @@ pub(crate) mod tests {
             "exit flow reports the session teardown, got {e_reason:?}"
         );
         assert!(
-            app_eof,
-            "the app must see EOF/RST on the client's local socket"
+            app_cut,
+            "the app must see a reset on the client's local socket (#5211)"
         );
         assert!(
-            tgt_eof,
-            "the target must see EOF/RST on the exit's dst socket"
+            tgt_cut,
+            "the target must see a reset on the exit's dst socket (#5211)"
         );
     }
 
@@ -2528,8 +2699,8 @@ pub(crate) mod tests {
             .await
             .expect("the target hears the end within 2 s");
         assert!(
-            matches!(target_closed, Ok(0) | Err(_)),
-            "the target's socket is closed, got {target_closed:?}"
+            target_closed.is_err(),
+            "the target's socket is closed as cut (#5211), got {target_closed:?}"
         );
         let app_closed = tokio::time::timeout(Duration::from_secs(2), apps[0].read(&mut b))
             .await
@@ -2564,5 +2735,792 @@ pub(crate) mod tests {
         exit_cancel.cancel();
         offerer.close().await;
         answerer.close().await;
+    }
+
+    /// #5211 — a transfer cut by its session's end does not look complete, at
+    /// either end. An app and a target that read until the end of the stream
+    /// (a download without a length, an upload into a file) get an error, not
+    /// the end of a shorter stream.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cut_flow_ends_in_an_error_not_in_an_end_of_stream() {
+        let (offerer, answerer) = open_dc_pair().await;
+        let cancels = [FlowCanceller::new(), FlowCanceller::new()];
+        let noop: HalfCloseSink = Arc::new(|_fid: u32| {});
+        // Of each end, the socket the cell holds: the app, then the target.
+        let mut held = Vec::new();
+        for (peer, cancel) in [&offerer, &answerer].into_iter().zip(&cancels) {
+            let dc = peer.dc(0).unwrap();
+            let demux = FlowDemux::install(Arc::clone(&dc), None).await;
+            let (near, far) = tcp_pair().await;
+            let (from_dc, stats) = demux.register(1).await;
+            tokio::spawn(run_flow(
+                far,
+                dc,
+                1,
+                from_dc,
+                noop.clone(),
+                stats,
+                cancel.handle(),
+            ));
+            held.push((near, demux));
+        }
+        let [(app, _), (target, _)] = &mut held[..] else {
+            unreachable!("two ends")
+        };
+        // Half-way through a transfer, in both directions.
+        let mut got = [0u8; 4];
+        for upload in [true, false] {
+            let (from, to) = match upload {
+                true => (&mut *app, &mut *target),
+                false => (&mut *target, &mut *app),
+            };
+            from.write_all(b"part").await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), to.read_exact(&mut got))
+                .await
+                .expect("the bytes arrive")
+                .unwrap();
+        }
+
+        for cancel in &cancels {
+            cancel.cancel();
+        }
+        for (who, held) in [("app", app), ("target", target)] {
+            let mut rest = Vec::new();
+            let end = tokio::time::timeout(Duration::from_secs(2), held.read_to_end(&mut rest))
+                .await
+                .unwrap_or_else(|_| panic!("the {who} hears the end within 2 s"));
+            assert!(end.is_err(), "the {who} takes the cut for the end: {end:?}");
+        }
+        offerer.close().await;
+        answerer.close().await;
+    }
+
+    /// A chunk that runs its closure when it is dropped: right behind its write,
+    /// in the same poll of the pump.
+    struct ThenChunk<F: Fn()>(F);
+
+    impl<F: Fn()> AsRef<[u8]> for ThenChunk<F> {
+        fn as_ref(&self) -> &[u8] {
+            b"part"
+        }
+    }
+
+    impl<F: Fn()> Drop for ThenChunk<F> {
+        fn drop(&mut self) {
+            (self.0)()
+        }
+    }
+
+    /// Run a flow's pump over one chunk, with `then` between the chunk's write
+    /// and the pump's next look at the mailbox: whatever `then` does falls into
+    /// one poll, which looked for the cancel at its start. `then` gets the
+    /// demux's flows, the flow's id and its session. What the app reads until
+    /// its stream ends.
+    async fn app_reads_when_a_chunk_is_followed_by(
+        then: fn(&FlowMap, u32, &FlowCanceller),
+    ) -> std::io::Result<Vec<u8>> {
+        let peer = TunnelPeer::new(vec![]).await.unwrap();
+        let demux = FlowDemux::install(peer.dc(0).unwrap(), None).await;
+        let (mut app, far) = tcp_pair().await;
+        let (read_half, write_half) = far.into_split();
+        let (mut from_dc, stats) = demux.register(1).await;
+        let session = FlowCanceller::new();
+        let cut = session.handle();
+        let flows = Arc::clone(&demux.flows);
+        let chunk = Bytes::from_owner(ThenChunk(move || then(&flows, 1, &session)));
+        let mailbox = demux.flows.lock().await[&1].0.clone();
+        mailbox.send(chunk).await.unwrap();
+        drop(mailbox);
+
+        let local = UntilEnd::new(write_half, 1);
+        pump_dc_to_tcp_until_cut(local, &mut from_dc, 1, stats, cut).await;
+        drop(read_half);
+        let mut got = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(2), app.read_to_end(&mut got))
+            .await
+            .expect("the app hears the end within 2 s");
+        peer.close().await;
+        end.map(|_| got)
+    }
+
+    /// The demux's step for the peer's end marker, whole, as its handler runs it.
+    fn the_marker_arrives(flows: &FlowMap, flow_id: u32) {
+        use futures::FutureExt;
+        end_at_marker(flows, flow_id)
+            .now_or_never()
+            .expect("nobody else holds the flows");
+    }
+
+    /// A cut as the session's end makes it: the cancel, and then [`run_flow`]'s
+    /// caller unregisters the flow.
+    fn the_session_is_cut(flows: &FlowMap, flow_id: u32, session: &FlowCanceller) {
+        session.cancel();
+        flows.try_lock().unwrap().remove(&flow_id);
+    }
+
+    /// #5226 — a session cut while the pump is at work, between two chunks of one
+    /// poll: the closed mailbox is all the pump hears of it, and it must not take
+    /// that for the stream's end.
+    #[tokio::test]
+    async fn a_cut_right_behind_a_chunk_is_not_taken_for_the_end() {
+        let read = app_reads_when_a_chunk_is_followed_by(the_session_is_cut).await;
+        assert!(
+            read.is_err(),
+            "the app takes a cut stream for whole: {read:?}"
+        );
+    }
+
+    /// #5226 — the other side of the cell above: the peer's end marker came, and
+    /// the session is cut right behind it, in the same poll. Every byte and the
+    /// end were there, so the stream is whole.
+    #[tokio::test]
+    async fn an_end_with_the_cut_right_behind_it_stays_the_end() {
+        let read = app_reads_when_a_chunk_is_followed_by(|flows, flow_id, session| {
+            the_marker_arrives(flows, flow_id);
+            the_session_is_cut(flows, flow_id, session);
+        })
+        .await;
+        assert_eq!(read.expect("the stream had ended"), b"part");
+    }
+
+    /// #5226 — a flow whose mailbox goes without the peer's marker and without a
+    /// cancel (here its id is registered again) is cut as well, and does not
+    /// leave its idle app waiting.
+    #[tokio::test]
+    async fn a_flow_let_go_without_a_cancel_is_cut_too() {
+        let peer = TunnelPeer::new(vec![]).await.unwrap();
+        let dc = peer.dc(0).unwrap();
+        let demux = FlowDemux::install(Arc::clone(&dc), None).await;
+        let (mut app, far) = tcp_pair().await;
+        let (from_dc, stats) = demux.register(1).await;
+        let session = FlowCanceller::new();
+        let noop: HalfCloseSink = Arc::new(|_fid: u32| {});
+        let flow = tokio::spawn(run_flow(far, dc, 1, from_dc, noop, stats, session.handle()));
+        let _next = demux.register(1).await;
+
+        let mut got = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(2), app.read_to_end(&mut got))
+            .await
+            .expect("the app hears the end within 2 s");
+        assert!(end.is_err(), "cut, not ended: {end:?}");
+        assert!(matches!(flow.await.unwrap(), CloseReason::ServerTerminated));
+        peer.close().await;
+    }
+
+    /// #5211 — an app that had closed its own half (its request is out, it only
+    /// reads) hears the cut the same way, and the flow still says its session
+    /// ended, whichever of its two halves stops first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cut_download_of_a_half_closed_app_is_the_sessions_end() {
+        let (offerer, answerer) = open_dc_pair().await;
+        let demux = FlowDemux::install(offerer.dc(0).unwrap(), None).await;
+        for flow_id in 1..=40 {
+            let (from_dc, stats) = demux.register(flow_id).await;
+            let cancel = FlowCanceller::new();
+            let (mut app, client_tcp) = tcp_pair().await;
+            let half_closed = Arc::new(Notify::new());
+            let heard = Arc::clone(&half_closed);
+            let flow = tokio::spawn(run_flow(
+                client_tcp,
+                offerer.dc(0).unwrap(),
+                flow_id,
+                from_dc,
+                Arc::new(move |_fid: u32| heard.notify_one()),
+                stats,
+                cancel.handle(),
+            ));
+            app.shutdown().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), half_closed.notified())
+                .await
+                .expect("the flow reads the app's end");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+
+            cancel.cancel();
+            let mut rest = Vec::new();
+            let (reason, end) = tokio::time::timeout(Duration::from_secs(2), async {
+                (flow.await.unwrap(), app.read_to_end(&mut rest).await)
+            })
+            .await
+            .expect("the flow and its app hear the end within 2 s");
+            assert!(end.is_err(), "flow {flow_id}: cut, not ended: {end:?}");
+            assert!(
+                matches!(reason, CloseReason::ServerTerminated),
+                "flow {flow_id} reports its session's end, got {reason:?}"
+            );
+        }
+        offerer.close().await;
+        answerer.close().await;
+    }
+
+    /// #5211 — the other side of the cell above: a stream whose end was already
+    /// written is whole, whatever ends the session after it. The app reads late,
+    /// and gets every byte and the end of the stream.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stream_that_had_ended_stays_whole_when_its_session_is_cancelled() {
+        const LEN: usize = 32 * 1024;
+        let (offerer, answerer) = open_dc_pair().await;
+        let demux = FlowDemux::install(offerer.dc(0).unwrap(), None).await;
+        let (from_dc, stats) = demux.register(1).await;
+        let cancel = FlowCanceller::new();
+        let (mut app, client_tcp) = tcp_pair().await;
+        let flow = tokio::spawn(run_flow(
+            client_tcp,
+            offerer.dc(0).unwrap(),
+            1,
+            from_dc,
+            Arc::new(|_fid: u32| {}),
+            Arc::clone(&stats),
+            cancel.handle(),
+        ));
+        // The exit's half of a download: the bytes, then its end.
+        let exit_dc = answerer.dc(0).unwrap();
+        let bytes = Bytes::from(mux::encode(1, &[7u8; LEN]));
+        exit_dc.send(&bytes).await.unwrap();
+        send_half_close(&exit_dc, 1).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while demux.is_registered(1).await
+                || stats.tcp_write_bytes.load(Ordering::Relaxed) < LEN as u64
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the download reaches the app's socket");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!flow.is_finished(), "the app has not closed its half");
+
+        cancel.cancel();
+        let reason = tokio::time::timeout(Duration::from_secs(2), flow)
+            .await
+            .expect("the flow ends with its session")
+            .unwrap();
+        assert!(matches!(reason, CloseReason::ServerTerminated));
+        let mut got = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(2), app.read_to_end(&mut got))
+            .await
+            .expect("the app reads to the end");
+        assert!(matches!(end, Ok(LEN)), "all of it and its end: {end:?}");
+        offerer.close().await;
+        answerer.close().await;
+    }
+
+    // ── #5226: a flow that is cut, on either carrier ───────────────────────
+
+    /// What a session's end closes the connection with
+    /// (`agents/roomlerd/src/tunnel/quic_peer.rs`, `SessionLink::end`).
+    const SESSION_END: (u32, &[u8]) = (2, b"session ended");
+
+    /// Enough for the flow's own socket to hold it behind a program that does
+    /// not read ([`slow_reader_pair`]).
+    const WAITING: usize = 128 * 1024;
+
+    /// A connected TCP pair whose near end takes little in, so what a flow
+    /// writes at the far end waits in the flow's own socket.
+    async fn slow_reader_pair() -> (TcpStream, TcpStream) {
+        let listener = tokio::net::TcpListener::bind(loopback()).await.unwrap();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let near = socket
+            .connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (far, _) = listener.accept().await.unwrap();
+        // The driver asks for this much on the app's socket (`tune_local_socket`).
+        let _ = socket2::SockRef::from(&far).set_send_buffer_size(4 * 1024 * 1024);
+        (near, far)
+    }
+
+    /// What `who` reads until its stream ends.
+    async fn to_the_end(who: &str, held: &mut TcpStream) -> std::io::Result<usize> {
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(30), held.read_to_end(&mut rest))
+            .await
+            .unwrap_or_else(|_| panic!("the {who} hears the end within 30 s"))
+    }
+
+    /// Wait until `stats` counts `len` bytes written to the local socket, and
+    /// a moment more, for the end behind them.
+    async fn written_to_the_socket(stats: &FlowStats, len: usize) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while stats.tcp_write_bytes.load(Ordering::Relaxed) < len as u64 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the bytes reach the local socket");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    /// One forward over QUIC on the runners its two ends use. The cell holds
+    /// the app, the target and each end's stop.
+    struct QuicForward {
+        app: TcpStream,
+        target: TcpStream,
+        client: tokio::task::JoinHandle<CloseReason>,
+        exit: tokio::task::JoinHandle<CloseReason>,
+        client_end: FlowEnd,
+        exit_end: FlowEnd,
+        exit_stats: Arc<FlowStats>,
+    }
+
+    impl QuicForward {
+        /// Flow `flow_id` between `app` and `target`, each a (held, flow's) pair.
+        async fn open(
+            (client_conn, exit_conn): (&quinn::Connection, &quinn::Connection),
+            flow_id: u32,
+            (app, client_tcp): (TcpStream, TcpStream),
+            (target, exit_tcp): (TcpStream, TcpStream),
+        ) -> Self {
+            let (send, recv) = crate::transport::quic::open_flow(client_conn, flow_id)
+                .await
+                .unwrap();
+            let (named, exit_send, exit_recv) = crate::transport::quic::accept_flow(exit_conn)
+                .await
+                .unwrap();
+            assert_eq!(named, flow_id);
+            let (client_end, exit_end) = (FlowEnd::new(), FlowEnd::new());
+            let exit_stats = Arc::new(FlowStats::default());
+            let stop = client_end.clone();
+            let client = tokio::spawn(async move {
+                let stats = Arc::new(FlowStats::default());
+                run_flow_quic_stoppable(client_tcp, send, recv, flow_id, stats, stop.ended()).await
+            });
+            let (stop, stats) = (exit_end.clone(), Arc::clone(&exit_stats));
+            let exit = tokio::spawn(async move {
+                run_flow_quic_until(exit_tcp, exit_send, exit_recv, flow_id, stats, stop.ended())
+                    .await
+            });
+            QuicForward {
+                app,
+                target,
+                client,
+                exit,
+                client_end,
+                exit_end,
+                exit_stats,
+            }
+        }
+
+        /// Half-way through a transfer, in both directions.
+        async fn carries_both_ways(&mut self) {
+            let mut got = [0u8; 4];
+            for upload in [true, false] {
+                let (from, to) = match upload {
+                    true => (&mut self.app, &mut self.target),
+                    false => (&mut self.target, &mut self.app),
+                };
+                from.write_all(b"part").await.unwrap();
+                tokio::time::timeout(Duration::from_secs(5), to.read_exact(&mut got))
+                    .await
+                    .expect("the bytes arrive")
+                    .unwrap();
+                assert_eq!(&got, b"part");
+            }
+        }
+    }
+
+    /// #5226 — over QUIC too, a transfer cut by its session's end does not look
+    /// complete, at either end. The session ends as an exit ends one: the
+    /// connection closes, then the exit's flows stop. Both programs only wait
+    /// for more, so the whole socket has to go, and not one half of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cut_quic_flow_ends_in_an_error_not_in_an_end_of_stream() {
+        let (client_conn, exit_conn, _endpoints) = quic_pair().await;
+        let (app, target) = (tcp_pair().await, tcp_pair().await);
+        let mut flow = QuicForward::open((&client_conn, &exit_conn), 1, app, target).await;
+        flow.carries_both_ways().await;
+
+        exit_conn.close(SESSION_END.0.into(), SESSION_END.1);
+        flow.exit_end.end();
+        for (who, held) in [("app", &mut flow.app), ("target", &mut flow.target)] {
+            let end = to_the_end(who, held).await;
+            assert!(end.is_err(), "the {who} takes the cut for the end: {end:?}");
+        }
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            (flow.client.await.unwrap(), flow.exit.await.unwrap())
+        });
+        let reasons = ended.await.expect("both flows end");
+        assert!(
+            matches!(
+                reasons,
+                (CloseReason::ServerTerminated, CloseReason::ServerTerminated)
+            ),
+            "{reasons:?}"
+        );
+    }
+
+    /// #5226 — a connection that is gone is the session's end, and the flow says
+    /// so by itself. The exit closes the connection before it stops its flows, so
+    /// a flow can be over before the stop reaches it: here none comes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lost_connection_is_the_sessions_end_for_a_quic_flow() {
+        let (client_conn, exit_conn, _endpoints) = quic_pair().await;
+        let (app, target) = (tcp_pair().await, tcp_pair().await);
+        let mut flow = QuicForward::open((&client_conn, &exit_conn), 1, app, target).await;
+        flow.carries_both_ways().await;
+        exit_conn.close(SESSION_END.0.into(), SESSION_END.1);
+        for (end, flow) in [("exit", flow.exit), ("client", flow.client)] {
+            let reason = tokio::time::timeout(Duration::from_secs(5), flow)
+                .await
+                .expect("the flow ends with its connection")
+                .unwrap();
+            assert!(
+                matches!(reason, CloseReason::ServerTerminated),
+                "the {end}'s flow: {reason:?}"
+            );
+        }
+    }
+
+    /// #5226 — the limit of the reset: a download whose end had reached the
+    /// client is whole, whatever ends its session a moment later. The app reads
+    /// late, and gets every byte and the end of the stream.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_quic_stream_that_had_ended_stays_whole_when_its_session_is_cut() {
+        // More than the sockets hold: the rest waits in the QUIC stream, and is
+        // still handed out when the connection is gone. The shorter one waits
+        // in the flow's socket, and there the flow itself is stopped as well.
+        for (len, stopped) in [(4 * 1024 * 1024, false), (WAITING, true)] {
+            let (client_conn, exit_conn, _endpoints) = quic_pair().await;
+            let (client_send, client_recv) = crate::transport::quic::open_flow(&client_conn, 1)
+                .await
+                .unwrap();
+            let (_, mut exit_send, _exit_recv) = crate::transport::quic::accept_flow(&exit_conn)
+                .await
+                .unwrap();
+            let (mut app, client_tcp) = slow_reader_pair().await;
+            let (stats, end) = (Arc::new(FlowStats::default()), FlowEnd::new());
+            let (flow_stats, stop) = (Arc::clone(&stats), end.clone());
+            let flow = tokio::spawn(async move {
+                let stop = stop.ended();
+                run_flow_quic_stoppable(client_tcp, client_send, client_recv, 1, flow_stats, stop)
+                    .await
+            });
+
+            exit_send.write_all(&vec![7u8; len]).await.unwrap();
+            exit_send.finish().unwrap();
+            let read = tokio::time::timeout(Duration::from_secs(30), exit_send.stopped()).await;
+            assert!(
+                matches!(read, Ok(Ok(None))),
+                "every byte and the end are at the client: {read:?}"
+            );
+            if stopped {
+                written_to_the_socket(&stats, len).await;
+            }
+
+            exit_conn.close(SESSION_END.0.into(), SESSION_END.1);
+            tokio::time::timeout(Duration::from_secs(5), client_conn.closed())
+                .await
+                .expect("the client hears the session's end");
+            if stopped {
+                end.end();
+                let reason = tokio::time::timeout(Duration::from_secs(5), flow).await;
+                assert!(
+                    matches!(reason, Ok(Ok(CloseReason::ServerTerminated))),
+                    "the flow and its socket are gone: {reason:?}"
+                );
+            }
+            let end = to_the_end("app", &mut app).await;
+            assert!(
+                matches!(end, Ok(n) if n == len),
+                "all {len} bytes and their end: {end:?}"
+            );
+        }
+    }
+
+    /// #5226 — the two directions of a flow are cut each for itself. The upload
+    /// had ended, so the target keeps every byte of it and its end; the answer
+    /// was still to come, so the app gets an error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upload_that_had_ended_stays_whole_and_its_open_answer_is_cut() {
+        let (client_conn, exit_conn, _endpoints) = quic_pair().await;
+        let (app, target) = (tcp_pair().await, slow_reader_pair().await);
+        let mut flow = QuicForward::open((&client_conn, &exit_conn), 1, app, target).await;
+        flow.app.write_all(&vec![7u8; WAITING]).await.unwrap();
+        flow.app.shutdown().await.unwrap();
+        written_to_the_socket(&flow.exit_stats, WAITING).await;
+
+        exit_conn.close(SESSION_END.0.into(), SESSION_END.1);
+        flow.exit_end.end();
+        tokio::time::timeout(Duration::from_secs(5), flow.exit)
+            .await
+            .expect("the exit's flow ends")
+            .unwrap();
+        let end = to_the_end("target", &mut flow.target).await;
+        assert!(
+            matches!(end, Ok(WAITING)),
+            "the whole upload and its end: {end:?}"
+        );
+        let end = to_the_end("app", &mut flow.app).await;
+        assert!(end.is_err(), "the app takes the cut for the end: {end:?}");
+    }
+
+    /// #5226 — a program that goes away with a reset in the middle (a service
+    /// that is killed, an app that gives its upload up) is a reset at the other
+    /// end as well, while the session goes on: QUIC carries that word.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reset_at_one_end_of_a_quic_flow_is_a_reset_at_the_other() {
+        let (client_conn, exit_conn, _endpoints) = quic_pair().await;
+        for (flow_id, who) in [(1, "app"), (2, "target")] {
+            let (app, target) = (tcp_pair().await, tcp_pair().await);
+            let conns = (&client_conn, &exit_conn);
+            let mut flow = QuicForward::open(conns, flow_id, app, target).await;
+            flow.carries_both_ways().await;
+            let (gone, mut held) = match who {
+                "app" => (flow.target, flow.app),
+                _ => (flow.app, flow.target),
+            };
+            gone.set_zero_linger().unwrap();
+            drop(gone);
+            let end = to_the_end(who, &mut held).await;
+            assert!(
+                end.is_err(),
+                "the {who} takes the reset for the end: {end:?}"
+            );
+        }
+        assert!(client_conn.close_reason().is_none(), "the session goes on");
+    }
+
+    /// #5226 — the daemon at this end stops: its runtime lets every task go
+    /// where it stands and polls none of them again. A flow on either carrier
+    /// is cut by it, and one whose end had been written is whole.
+    #[test]
+    fn a_flow_let_go_with_its_runtime_is_cut_on_either_carrier() {
+        use std::io::Read;
+
+        /// The program's end of a flow, outside every runtime, and the flow's.
+        async fn program() -> (std::net::TcpStream, TcpStream) {
+            let listener = tokio::net::TcpListener::bind(loopback()).await.unwrap();
+            let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            near.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            (near, listener.accept().await.unwrap().0)
+        }
+
+        const LEN: usize = 32 * 1024;
+        for carrier in ["webrtc-dc-v1", "quic-v1"] {
+            let daemon = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let (mut cut, mut whole) = daemon.block_on(async {
+                let ((mut cut, cut_tcp), (whole, whole_tcp)) = (program().await, program().await);
+                let whole_stats;
+                if carrier == "quic-v1" {
+                    let (client_conn, exit_conn, endpoints) = quic_pair().await;
+                    let mut exit_ends = Vec::new();
+                    let mut stats = Vec::new();
+                    for (flow_id, tcp) in [(1, cut_tcp), (2, whole_tcp)] {
+                        let (send, recv) = crate::transport::quic::open_flow(&client_conn, flow_id)
+                            .await
+                            .unwrap();
+                        let (_, send_back, exit_recv) =
+                            crate::transport::quic::accept_flow(&exit_conn)
+                                .await
+                                .unwrap();
+                        exit_ends.push((send_back, exit_recv));
+                        stats.push(Arc::new(FlowStats::default()));
+                        let stats = Arc::clone(stats.last().unwrap());
+                        tokio::spawn(run_flow_quic(tcp, send, recv, flow_id, stats));
+                    }
+                    exit_ends[0].0.write_all(b"part").await.unwrap();
+                    exit_ends[1].0.write_all(&[7u8; LEN]).await.unwrap();
+                    exit_ends[1].0.finish().unwrap();
+                    whole_stats = stats.pop().unwrap();
+                    // They live as long as the runtime, as the daemon's do.
+                    tokio::spawn(async move {
+                        let _kept = (client_conn, exit_conn, endpoints, exit_ends);
+                        std::future::pending::<()>().await
+                    });
+                } else {
+                    let (offerer, answerer) = open_dc_pair().await;
+                    let demux = FlowDemux::install(offerer.dc(0).unwrap(), None).await;
+                    let session = FlowCanceller::new();
+                    let mut stats = Vec::new();
+                    for (flow_id, tcp) in [(1, cut_tcp), (2, whole_tcp)] {
+                        let (from_dc, flow_stats) = demux.register(flow_id).await;
+                        stats.push(Arc::clone(&flow_stats));
+                        tokio::spawn(run_flow(
+                            tcp,
+                            offerer.dc(0).unwrap(),
+                            flow_id,
+                            from_dc,
+                            Arc::new(|_fid: u32| {}),
+                            flow_stats,
+                            session.handle(),
+                        ));
+                    }
+                    let exit_dc = answerer.dc(0).unwrap();
+                    for (flow_id, bytes) in [(1, &b"part"[..]), (2, &[7u8; LEN][..])] {
+                        let framed = Bytes::from(mux::encode(flow_id, bytes));
+                        exit_dc.send(&framed).await.unwrap();
+                    }
+                    send_half_close(&exit_dc, 2).await;
+                    whole_stats = stats.pop().unwrap();
+                    tokio::spawn(async move {
+                        let _kept = (offerer, answerer, demux, session);
+                        std::future::pending::<()>().await
+                    });
+                }
+                written_to_the_socket(&whole_stats, LEN).await;
+                let mut got = [0u8; 4];
+                cut.read_exact(&mut got).unwrap();
+                assert_eq!(&got, b"part");
+                (cut, whole)
+            });
+
+            // As the daemon lets its runtime go (`runtime_exit::shut_down`).
+            daemon.shutdown_timeout(Duration::from_secs(3));
+
+            let mut got = Vec::new();
+            let end = whole.read_to_end(&mut got);
+            assert!(
+                matches!(end, Ok(LEN)),
+                "{carrier}: every byte and the end: {end:?}"
+            );
+            use std::io::ErrorKind::{TimedOut, WouldBlock};
+            let end = cut.read_to_end(&mut got);
+            assert!(
+                matches!(&end, Err(e) if !matches!(e.kind(), TimedOut | WouldBlock)),
+                "{carrier}: the app takes its daemon's stop for the end: {end:?}"
+            );
+        }
+    }
+
+    /// #5226 — a daemon that is killed runs nothing more, not even a drop, and
+    /// the kernel alone closes its sockets. A stop that runs out of its budget
+    /// (`runtime_exit`, #2718) and a watchdog's exit end the same way. This
+    /// test runs itself again as that daemon.
+    #[test]
+    fn a_flow_whose_process_is_killed_is_cut() {
+        use std::io::Read;
+        const DAEMON: &str = "ROOMLER_TEST_KILLED_FLOW_PORT";
+        const THIS: &str = "forward::tests::a_flow_whose_process_is_killed_is_cut";
+
+        if let Ok(port) = std::env::var(DAEMON) {
+            let port: u16 = port.parse().unwrap();
+            let daemon = tokio::runtime::Runtime::new().unwrap();
+            daemon.block_on(async {
+                let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                let (client_conn, exit_conn, _endpoints) = quic_pair().await;
+                let (send, recv) = crate::transport::quic::open_flow(&client_conn, 1)
+                    .await
+                    .unwrap();
+                let (_, mut exit_send, _exit_recv) =
+                    crate::transport::quic::accept_flow(&exit_conn)
+                        .await
+                        .unwrap();
+                exit_send.write_all(b"part").await.unwrap();
+                run_flow_quic(tcp, send, recv, 1, Arc::new(FlowStats::default())).await;
+            });
+            return;
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut daemon = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", THIS, "--nocapture"])
+            .env(DAEMON, listener.local_addr().unwrap().port().to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let asked = std::time::Instant::now();
+        let mut app = loop {
+            match listener.accept() {
+                Ok((app, _)) => break app,
+                Err(_) if asked.elapsed() < Duration::from_secs(30) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => {
+                    let _ = daemon.kill();
+                    panic!("the daemon opens no flow: {e}");
+                }
+            }
+        };
+        app.set_nonblocking(false).unwrap();
+        app.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut got = [0u8; 4];
+        let read = app.read_exact(&mut got);
+        daemon.kill().unwrap();
+        daemon.wait().unwrap();
+        read.expect("the flow carries bytes before the kill");
+
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        let end = app.read_to_end(&mut Vec::new());
+        assert!(
+            matches!(&end, Err(e) if !matches!(e.kind(), TimedOut | WouldBlock)),
+            "the app takes the kill for the end: {end:?}"
+        );
+    }
+
+    /// #5226 — one flow ended alone while its session goes on (FR-163) is cut
+    /// at its other end too, whichever end hears of it first: quinn finishes a
+    /// stream that is dropped, and the other end read that as the whole.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_quic_flow_ended_alone_is_cut_at_its_other_end_too() {
+        let (client_conn, exit_conn, _endpoints) = quic_pair().await;
+        let conns = (&client_conn, &exit_conn);
+        let (app, target) = (tcp_pair().await, tcp_pair().await);
+        let mut other = QuicForward::open(conns, 1, app, target).await;
+        for (flow_id, ended_by) in [(2, "exit"), (3, "client")] {
+            let (app, target) = (tcp_pair().await, tcp_pair().await);
+            let mut flow = QuicForward::open(conns, flow_id, app, target).await;
+            flow.carries_both_ways().await;
+            match ended_by {
+                "exit" => flow.exit_end.end(),
+                _ => flow.client_end.end(),
+            }
+            for (who, held) in [("app", &mut flow.app), ("target", &mut flow.target)] {
+                let end = to_the_end(who, held).await;
+                assert!(
+                    end.is_err(),
+                    "ended by the {ended_by}, the {who} takes it for the end: {end:?}"
+                );
+            }
+        }
+        assert!(client_conn.close_reason().is_none());
+        other.carries_both_ways().await;
+    }
+
+    /// #5226, #4501 — a client's flow ended alone before the exit answered a
+    /// byte finishes its stream. Its preamble may still be unread, a reset
+    /// would take it away, and an exit on an older release ends the whole
+    /// session over a stream that fails before its preamble.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_quic_flow_ended_before_its_answer_keeps_its_preamble() {
+        let (client_conn, exit_conn, _endpoints) = quic_pair().await;
+        let (send, recv) = crate::transport::quic::open_flow(&client_conn, 9)
+            .await
+            .unwrap();
+        let (mut app, client_tcp) = tcp_pair().await;
+        let (stats, end) = (Arc::new(FlowStats::default()), FlowEnd::new());
+        let (flow_stats, stop) = (Arc::clone(&stats), end.clone());
+        let flow = tokio::spawn(async move {
+            run_flow_quic_stoppable(client_tcp, send, recv, 9, flow_stats, stop.ended()).await
+        });
+        app.write_all(b"part").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while stats.dc_send_bytes.load(Ordering::Relaxed) < 4 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the app's bytes go out");
+        end.end();
+        flow.await.unwrap();
+
+        // The exit comes to the stream only now, as one that is busy does.
+        let (_exit_send, mut exit_recv) =
+            tokio::time::timeout(Duration::from_secs(5), exit_conn.accept_bi())
+                .await
+                .expect("the stream reaches the exit")
+                .unwrap();
+        let read = tokio::time::timeout(Duration::from_secs(5), exit_recv.read_to_end(64))
+            .await
+            .expect("the stream ends");
+        assert_eq!(
+            read.map_err(|e| e.to_string()),
+            Ok([&9u32.to_le_bytes()[..], b"part"].concat())
+        );
     }
 }

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use dtls::extension::extension_use_srtp::SrtpProtectionProfile;
 use ice::agent::agent_config::{CarrierRank, InterfaceFilterFn, IpFilterFn, ServerSocketBind};
+use ice::agent::relay_report::RelayReport;
 use ice::mdns::MulticastDnsMode;
 use ice::network_type::NetworkType;
 use ice::udp_network::UDPNetwork;
@@ -52,6 +53,9 @@ pub struct Candidates {
     /// server-reflexive and relay gathers. `Unspecified`, the default, binds
     /// as upstream does.
     pub server_socket_bind: ServerSocketBind,
+    /// Roomler patch (#2781): where the ICE agent's relay gather notes what
+    /// each TURN URL came to. `None`, the default: nobody reads it.
+    pub relay_report: Option<Arc<RelayReport>>,
 }
 
 #[derive(Default, Clone)]
@@ -96,6 +100,10 @@ pub struct SettingEngine {
     /// native peers to keep single-stream DC throughput link-bound at
     /// high BDP. Roomler patch — not in upstream webrtc-rs 0.12.
     pub(crate) sctp_max_receive_buffer_size: u32,
+    /// The largest SCTP packet the association sends, padding included.
+    /// 0 = webrtc-sctp's fixed 1,228 (`INITIAL_MTU`). Roomler patch (#5043)
+    /// on a patch of the vendored webrtc-sctp (`Config::max_packet_size`).
+    pub(crate) sctp_max_packet_size: u32,
 }
 
 impl SettingEngine {
@@ -123,6 +131,23 @@ impl SettingEngine {
     /// Roomler patch — consumed by `RTCSctpTransport::start`.
     pub(crate) fn get_sctp_max_receive_buffer_size(&self) -> u32 {
         self.sctp_max_receive_buffer_size
+    }
+
+    /// set_sctp_max_packet_size sets the largest SCTP packet the data
+    /// channels' association sends, its headers and padding included. 0 (the
+    /// default) keeps webrtc-sctp's fixed 1,228. Over DTLS the UDP payload is
+    /// this plus the record's overhead (37 B with AES-128-GCM), so 1,191 fits
+    /// a 1,280 B IPv6 path through TURN, as libwebrtc's `kSctpMtu` does.
+    /// Roomler patch (#5043) — not in upstream webrtc-rs 0.12.
+    pub fn set_sctp_max_packet_size(&mut self, bytes: u32) {
+        self.sctp_max_packet_size = bytes;
+    }
+
+    /// get_sctp_max_packet_size returns the configured SCTP packet size. 0
+    /// means webrtc-sctp's own. Roomler patch (#5043) — consumed by
+    /// `RTCSctpTransport::start`.
+    pub(crate) fn get_sctp_max_packet_size(&self) -> u32 {
+        self.sctp_max_packet_size
     }
 
     /// detach_data_channels enables detaching data channels. When enabled
@@ -231,6 +256,13 @@ impl SettingEngine {
     /// `Loopback`; nothing else does.
     pub fn set_ice_server_socket_bind(&mut self, bind: ServerSocketBind) {
         self.candidates.server_socket_bind = bind;
+    }
+
+    /// Roomler patch (#2781): hands the ICE agent the report its relay gather
+    /// writes (`ice::agent::relay_report::RelayReport`), carried to the agent
+    /// the way the IP filter is.
+    pub fn set_ice_relay_report(&mut self, report: Arc<RelayReport>) {
+        self.candidates.relay_report = Some(report);
     }
 
     /// set_nat_1to1_ips sets a list of external IP addresses of 1:1 (D)NAT

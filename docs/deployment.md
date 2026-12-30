@@ -37,14 +37,19 @@ One multi-stage `Dockerfile`:
 
 1. `rust:1.95-bookworm` (the toolchain `rust-toolchain.toml` pins) — builds
    `roomler-ai-api` (+ `derp-relay`) in three layers (FR-73 P1b): `chef` (toolchain +
-   `cargo-chef`), `planner` (the dependency recipe from the manifests) and `builder`
-   (`cargo chef cook` = every dependency, the mediasoup C++ worker included, as ONE
-   cached layer; then the real build over only the Rust sources — a UI-only change
-   never touches a Rust layer). Two build args select the composition (FR-69 P8):
+   `cargo-chef`), `planner` (the dependency recipe from the manifests) and `builder`, whose
+   first half is the stage `skeleton` (`cargo chef cook` = every dependency, the mediasoup
+   C++ worker included, as ONE cached layer; then the real build over only the Rust
+   sources: a UI-only change never touches a Rust layer). Two build args select the composition (FR-69 P8):
    `PROFILE` (`full` | `collab` | `remote` | `mesh` | `access`, the Cargo feature
    aggregate the api crate is built with) and `SAAS` (`1` adds the hosted service's
    billing + newsletter module). **The hosted build passes `PROFILE=full SAAS=1`** —
    also the defaults; the self-host publish workflow passes `SAAS=0` and asserts it.
+   The stage `manifests`, also on `skeleton`, is a pull request's check and no part of the
+   image: cargo resolves the manifests the dependency build reads and compiles nothing. CI's
+   job `image-manifests` builds it when a PR touches a `Cargo.toml`, `Cargo.lock`, a vendored
+   fork or the `Dockerfile`, and only reads `buildcache-hosted`. No PR lane compiles the
+   image, so read its run after the merge (#4640).
 2. `oven/bun:${BUN_VERSION}` — builds the Vue SPA. The build argument defaults to
    [`.bun-version`](../.bun-version), bun's one record, which every workflow's `setup-bun`
    step reads too, so the image builds with the bun CI tested and prints `bun --version` in
@@ -74,9 +79,9 @@ flowchart LR
         P["push hosted-&lt;date&gt;-&lt;sha7&gt;<br/>move <b>hosted</b> · attest provenance"]
         GE --> B --> L --> S --> P
     end
-    G[("ghcr.io/gjovanov/roomler-ai<br/>public · no pull secret")]
-    PR["promote.yml (dispatch)<br/>resolve the tag · refuse non-hosted<br/>pre-pull on the nodes, wait 30 s<br/>bump newTag in the deploy repo"]
-    D["deploy repo · k8s/overlays/prod<br/>newName: ghcr.io/gjovanov/roomler-ai<br/>newTag: hosted-…"]
+    G[("ghcr.io/roomler/roomler-ai<br/>public · no pull secret")]
+    PR["promote.yml (dispatch)<br/>resolve the tag and its package · refuse non-hosted<br/>pre-pull on the nodes, wait 30 s<br/>bump newTag (and newName) in the deploy repo"]
+    D["deploy repo · k8s/overlays/prod<br/>newName: ghcr.io/roomler/roomler-ai<br/>newTag: hosted-…"]
     A["ArgoCD (webhook, automated + selfHeal)"]
     K["cluster: RollingUpdate<br/>maxSurge 0 / maxUnavailable 1<br/>pull ≈ 3 s per node (81 MB)"]
     F["field-verify from the fleet<br/>pods · online agents · an RC session<br/>an overlay pair · a tunnel"]
@@ -87,6 +92,14 @@ flowchart LR
     style G fill:#e8f0fe
     style PR fill:#fff4e5
 ```
+
+⚠️ **Two packages since 2026-12-08.** The repository moved to the `roomler` organisation at
+20:45Z that day, and GHCR keeps a package with its owner. So a tag built since then is only in
+`ghcr.io/roomler/roomler-ai`, and an older one only in `ghcr.io/gjovanov/roomler-ai`. `promote`
+finds the package that holds the tag (`.github/workflows/promote.yml:118-131`) and moves
+`newName` to it in the same commit as `newTag` (`.github/workflows/promote.yml:244-260`). The
+move forward ran on 2026-12-09, and a roll back across it has not run yet. By hand, change both
+lines or neither: either alone points the cluster at an image that does not exist.
 
 | Step | Who | Measured (first day) |
 |---|---|---|
@@ -268,7 +281,7 @@ so until it ships a roll still ends a session at its client.
 
 The platform user analytics records the **country** a browser session came from: the server
 resolves the client's address once, at the `/ws` upgrade, and then drops it, so no IP is ever
-stored (`crates/core/src/user_analytics.rs:189`). That lookup needs a MaxMind-format database.
+stored (`crates/core/src/user_analytics.rs:226`). That lookup needs a MaxMind-format database.
 While the build host built the image, it dropped MaxMind's GeoLite2 into `files/geoip/` by hand
 before each `docker build`. The GitHub lane that replaced it on 2026-09-05 (FR-73) never did, so
 every image it built read every country as `unknown` (`geoip: false`), which nobody noticed until
@@ -298,7 +311,7 @@ flowchart LR
 |---|---|---|
 | Fetch + verify | `scripts/fetch-geoip.sh:116` (`fetch`), `:162` (`stage`) | TLS from DB-IP's host; gzip CRC, 1–128 MiB, MaxMind metadata naming `DBIP-Country-Lite`. Writes the file 0644 and a provenance note with its SHA-256. **Every failure exits 0 with a warning**, and every wait is bounded: a host that accepts and then stalls costs 110 s (measured), not the job's timeout |
 | Both image lanes | `hosted-image.yml:128`, `publish-selfhost-image.yml:151` | Run the fetch before `docker build`, into the build context, as a step with `continue-on-error` and an 8-minute timeout, so nothing in it can fail a build. Nothing in the Dockerfile downloads, so the layer is keyed by the file's content and a failed fetch can never be cached as an empty layer |
-| Bake + default | `Dockerfile:155` (`COPY`), `Dockerfile:161` (`ENV`) | The image names its own database; the deployment sets nothing |
+| Bake + default | `Dockerfile:178` (`COPY`), `Dockerfile:184` (`ENV`) | The image names its own database; the deployment sets nothing |
 | Load | `crates/core/src/user_analytics.rs:100` | Logs `geoip database loaded` with the database's type and build date, or warns once and degrades. An **empty** value is an explicit off, with no warning |
 | Smoke | `hosted-image.yml:229`, `publish-selfhost-image.yml:264` | When the fetch staged a database: the server must log `geoip database loaded` for `DBIP-Country-Lite`, and a non-root user must be able to read the file. When it staged none: a warning, never a failure |
 | Payload | `crates/api/src/routes/stats.rs:1364` | `geoip_database`: the loaded database's own `database_type`, or `null` |
@@ -370,7 +383,7 @@ nesting), loaded via the `config` crate. The ones that matter first:
 | `ROOMLER__MEDIASOUP__ANNOUNCED_IP_MAP` | `<node_ip>=<public_ip>,…` — per-pod announced IP resolution for multi-node clusters |
 | `ROOMLER__STRIPE__*` / `ROOMLER__CLAUDE__*` / `ROOMLER__S3__*` / SMTP / OAuth | Integrations |
 | `ROOMLER__STATS__GEOIP_MMDB` | The country database for the user analytics. **The image already sets it** to the DB-IP database it carries; set it only to use your own `.mmdb`, or to empty to turn lookups off. See [the country database](#the-country-database-the-image-carries-1896) |
-| `ROOMLER__RC__GUI_WORKER_READ` | Whether the server reads a Mac's screen-worker word ([FR-157](fr/FR-157-screen-worker-on-the-row.md), `capabilities.gui_worker`): the `gui_workers` counts in the org and platform overviews, the device list's `?gui_worker=` filter and the word in the device list's rows ([api.md](api.md)). `false`, the default: the overviews carry no `gui_workers`, the rows leave the word out and the filter is answered 400 with this switch's name, so nothing a response says changes. The word is stored either way ([`settings.rs:1152`](../crates/config/src/settings.rs#L1152)). It stays off until FR-157's field cells read green |
+| `ROOMLER__RC__GUI_WORKER_READ` | Whether the server reads a Mac's screen-worker word ([FR-157](fr/FR-157-screen-worker-on-the-row.md), `capabilities.gui_worker`): the `gui_workers` counts in the org and platform overviews, the device list's `?gui_worker=` filter and the word in the device list's rows ([api.md](api.md)). `true`, the default since the release after 0.4.262 (`false` up to it). `false` turns the read off: the overviews carry no `gui_workers`, the rows leave the word out and the filter is answered 400 with this switch's name. The word is stored either way ([`settings.rs:1152`](../crates/config/src/settings.rs#L1152)). On in production since 2026-12-26; FR-157's field cells read green with it on 2026-12-27 |
 | `ROOMLER__RC__SESSION_RESUME_SECS` | How long a live remote session may outlive its device's control socket, in seconds: 0 (the default) is off, and at most 120 s is announced. Only devices in the resume scope are told it. See [a roll and a live remote session](#a-roll-and-a-live-remote-session-fr-138) |
 | `ROOMLER__RC__TUNNEL_RESUME_SECS` | How long a live quic-v1 tunnel session may outlive either device's control socket, in seconds ([FR-158](fr/FR-158-tunnel-session-outlives-control-sockets.md) P2): 0 (the default) is off, and at most 120 s is announced. Only devices in the resume scope that say `tunnel-resume` are told it. See [a roll and a live tunnel session](#a-roll-and-a-live-tunnel-session-fr-158) |
 | `ROOMLER__WS__SOCKET_BUDGET` | How far a pod's socket budget goes ([FR-162](fr/FR-162-socket-budget-per-identity.md)): `off`, `shadow` (the default) or `act`. At `shadow` a pod counts the sockets each identity holds, shows the counts to a platform admin at `/api/cluster/status` (`local.sockets`) and writes one `stats_sockets` document an hour ([production-mongo-reads.md](production-mongo-reads.md) §11). No socket is refused and none is ended. At `act` a pod also ends a device's oldest socket that has said no hello, when the device holds more of them than `ROOMLER__WS__SOCKET_BUDGET_DEVICE`: it drops the socket and writes nothing to it, so a daemon that still holds one paces its next dial by its reconnect ladder. A socket that has said its hello is never ended. A tunnel client's socket that holds no session and no admitted overlay join is ended the same way, over `ROOMLER__WS__SOCKET_BUDGET_TUNNEL_CLIENT` or at the end of `ROOMLER__WS__SOCKET_BUDGET_TUNNEL_CLIENT_WAIT_SECS`, and only where those are set. So is a device's relay socket that has sent no registration frame, over `ROOMLER__WS__SOCKET_BUDGET_RELAY` or at the end of `ROOMLER__WS__SOCKET_BUDGET_RELAY_WAIT_SECS`, and never the registration in place. A person's sockets are counted as seats against `ROOMLER__WS__SOCKET_BUDGET_PERSON`: with a number given, `act` ends the idle seat open longest for one page more, never a seat that carries a call or a remote-control session ([real-time.md](real-time.md#a-persons-sockets-are-the-seats-of-their-pages-fr-162-p2)). No other role's socket is ended ([real-time.md](real-time.md#the-sockets-an-identity-holds-on-a-pod-fr-162)). ⚠️ Turn `act` on only after a day of `shadow` records shows `would_end_then_worked` at 0 for devices, and take the number from `shadow` hours (FR-162 AC1 and D1). At `off` nothing is counted and nothing is written. A word that names no level is read as `off`, with one warning at boot (`from_setting`, `crates/core/src/ws/budget.rs:591`). Read at boot |
@@ -529,6 +542,61 @@ the runtime. A dump that fell back to the temp dir dies with the container and i
 | `ROOMLER__DIAG__STALL_THRESHOLD_SECS` | `10` | floor 2; well inside the ~105 s kill budget |
 | `ROOMLER__DIAG__STALL_DUMP_DIR` | `/var/lib/roomler/diag` | the `diag` emptyDir in `roomler-ai-deploy`'s base deployment. Falls back to the temp dir |
 
+## Reading the server's alerts
+
+Some log lines carry an `alert` field: something happened that a person should know about, and the
+field's value names it. A busy pod's log keeps a line for hours and ends with the pod, so each of
+these lines is also a row of the collection `server_alerts`, for 30 days (#3959). Nothing files or
+pages on them. The count of each name since a time, across all pods and rolls, by the reading rules
+of [Reading production Mongo](#reading-production-mongo):
+
+```js
+db.server_alerts.aggregate([
+  { $match: { ts: { $gte: ISODate("2026-12-24T00:00:00Z") } } },
+  { $group: { _id: "$name", count: { $sum: "$n" }, first: { $min: "$ts" }, last: { $max: "$ts" } } },
+])
+```
+
+⚠️ Sum `n`, never count the rows. A row is `{ name, ts, n, ids }`. Every 15 s a pod writes at most
+five rows of one name, one an alert, and one more that counts the rest (`n`), without ids and with
+the time of the last.
+
+```mermaid
+flowchart LR
+    L["a log line with an alert field"] --> P["the log, as RUST_LOG says"]
+    L --> N["noted in memory: name, time, ids"]
+    N -->|"every 15 s, and once as the pod stops"| D[("server_alerts, 30 days")]
+    D -. "no answer: the rows stay noted" .-> N
+```
+
+| `alert` | What happened |
+|---|---|
+| `membership_seat_unreached`, `seat_check_ended`, `seat_check_guard_admits`, `seat_check_odd_document`, `seat_check_switch_unknown` | The seats of a call: each line, what is expected and what a higher count means are in [real-time.md](real-time.md), "The log, read by hand" |
+| `rc_access_unreached` | A pod was not told, or did not answer, that somebody's access to devices changed; its own re-check ends what is no longer admitted |
+| `membership_key_revoke` | The enrollment keys of somebody who left an org could not be revoked |
+| `membership_tunnel_end` | The tunnel clients of somebody who left an org could not all be ended |
+| `update_audit_write` | The audit rows of an update push could not be written; the push went on |
+| `overlay_join_refused` | A device's join of the overlay was refused |
+| `overlay_block_carve_failed` | An org got no address block of its own and shares the default range |
+| `overlay_block_grown` | An org's network filled its blocks and got one more: expected as orgs grow |
+| `overlay_block_registry_pressure` | The registry of address blocks is nearly used up |
+| `redis_subscriber_deaf` | A pod's Redis subscription stopped hearing its own probe, and was made again |
+
+- **How a line gets in** (`crates/api/src/alert_record.rs`): a `tracing` layer beside the one that
+  prints the log reads the field, so a call site does nothing for it, and a `RUST_LOG` that hides
+  the line does not hide its row. A line at TRACE is not seen.
+- **An alert never waits for its row.** The layer notes it in memory, and a task writes. While the
+  database is away the rows stay noted, bounded in number, with every further alert counted.
+- **What a row holds**: each field of the line that is an ObjectId, under the field's name, without a
+  person's. No text of the line, nor an id inside one, since an error can hold an address or a
+  person's id. For that, find the line by the row's time
+  while the log still has it.
+- **What it can miss**: up to 15 s of alerts of a pod that crashes; those of the last seconds of an
+  orderly stop, after its last write; and those noted while the database was away, when the pod stops
+  before it is back.
+- A new `alert` name is a constant of the code and gets a row in the table above:
+  `alert_record_tests::every_alert_the_server_can_write_is_in_the_docs` fails without it.
+
 ## Scaling beyond one pod
 
 The multi-pod design is settled and documented in
@@ -641,7 +709,11 @@ same fix.
 Every `agent-v*`, `tunnel-v*` and `setup-v*` release cut since #599, merged
 2026-08-23, carries a `.sha256` and a GPG `.asc` for each artifact. Its SLSA
 provenance is a GitHub attestation, not a release asset: check it with
-`gh attestation verify <file> --repo gjovanov/roomler-ai`. ⚠️ Those cut
+`gh attestation verify <file> --repo roomler/roomler-ai`. ⚠️ One cut before the
+repository moved to the `roomler` organisation at 2026-12-08 20:45Z (the last:
+`agent-v0.4.246`) verifies only with `--owner gjovanov --signer-repo
+gjovanov/roomler-ai`, since GitHub keeps an attestation with the owner it was made
+under (#4914, [`code-signing.md` §7](code-signing.md#7-verifying-a-release)). ⚠️ Those cut
 before #599 have only `.sha256`, and the tunnel lane cut nothing between
 `tunnel-v0.3.0-rc.266` of 2026-07-28 and `tunnel-v0.4.149` of 2026-10-21, so
 until 10-21 its newest release had no `.asc` and no provenance. Releases are
@@ -652,6 +724,31 @@ roll — verify one by its tag, `git ls-remote origin 'refs/tags/setup-v<V>'`
 (the agent-v<V> commit; the tag is lightweight, so a `^{}` pattern lists nothing), and `gh release view setup-v<V> --json assets`. The
 recipe, the re-run after a failure, and why the release no longer records a
 `targetCommitish` (#2013) are in the `ship-it` skill §6.
+
+⚠️ **An agent release lists the pull requests merged since the previous agent
+release (#4973).** GitHub's `generate_release_notes` starts its list at the newest
+release tag on the tagged commit's ancestry. Each `agent-v*` tag sits on its own
+bump commit off master, so that tag stayed `tunnel-v0.4.215` and every round's list
+held every PR merged since: `agent-v0.4.246`'s body was 124,211 characters with its
+notes, against GitHub's limit of 125,000, and at `agent-v0.4.247` the edit that put
+the notes above the list was refused with HTTP 422. Past the limit,
+`softprops/action-gh-release` cuts the body at 124,999 characters: the list loses
+its tail, its compare link with it, and no notes fit above it. So the `release`
+job's step "Release notes since the previous agent release"
+(`.github/workflows/release-agent.yml:3838`)
+runs `scripts/release-notes-prev.sh`, and "Create release" publishes what it wrote
+(`body_path`, `release-agent.yml:3858`):
+
+| Case | The body | Where |
+|---|---|---|
+| A tag | GitHub's list with `previous_tag_name` = the highest **version** among the published (non-draft) `agent-v*` releases below the tag, read from the API. Never the newest by date, never a `setup-v*`, `tunnel-v*` or `seed-cache` release; a final ranks above every rc of its own version | `scripts/release-notes-prev.sh:101`, `:107` |
+| A publishing dispatch, whose tag does not exist yet | The same, with `target_commitish` = the run's commit. It is sent only then, never for a tag that exists (#2013) | `scripts/release-notes-prev.sh:127`, `:135` |
+| A call fails, or the list is over 100,000 characters | One line, `**Full Changelog**: https://github.com/<repo>/compare/<previous>...<tag>`, and a `::warning::`. The step stays green. The 25,000 characters left are room for the notes the cutter puts above the list | `scripts/release-notes-prev.sh:61`, `:152` |
+
+Measured from neo16 against the real API on 2026-12-14: `agent-v0.4.247` lists from
+`agent-v0.4.246`, 7,259 characters and 43 PRs, and `agent-v0.4.246` from
+`agent-v0.4.245`. The old range, `tunnel-v0.4.215...agent-v0.4.247`, is 121,282
+characters, and the script gives the one-line body for it.
 
 ## Reading production Mongo
 

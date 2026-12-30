@@ -1,0 +1,14 @@
+Info 1603.The file C:\Program Files\Roomler\roomlerd.exe is being held in use by the following process: Name: roomlerd, Id: 8836, Window Title: '(not determined yet)'.  Close that application and retry.
+roomler_msi_ca: list: 9 files stay installed
+roomler_msi_ca: list: pending from before this install: *1\??\C:\Program Files\Roomler\TBM6BDF.tmp onto *1\??\C:\Program Files\Roomler\roomlerd.exe
+MSI (s) (B0:10) [19:09:15:901]: Executing op: FileCopy(SourceName=roomlerd.exe,DestName=roomlerd.exe,Attributes=512,FileSize=60601856,PerTick=65536,,VerifyMedia=1,,,,,CheckCRC=0,Version=0.4.9103.0,Language=1033,InstallMode=58982400,,,,,,,)
+MSI (s) (B0:10) [19:09:15:901]: File: C:\Program Files\Roomler\roomlerd.exe;	Overwrite;	Won't patch;	Existing file is a lower version
+Info 1603.The file C:\Program Files\Roomler\roomlerd.exe is being held in use.  Close that application and retry.
+roomler_msi_ca: spare: checking the boot-time deletes for 9 files that stay
+roomler_msi_ca: spare: kept the delete of *1\??\C:\Program Files\Roomler\roomlerd.exe in PendingFileRenameOperations: a later operation puts a file there
+roomler_msi_ca: spare: kept the delete of *1\??\C:\Program Files\Roomler\roomlerd.exe in PendingFileRenameOperations: a later operation puts a file there
+roomler_msi_ca: spare: PendingFileRenameOperations holds no delete of a file that stays (3 operations)
+roomler_msi_ca: spare: PendingFileRenameOperations2 is not set
+MSI (s) (B0:10) [19:09:17:805]: PROPERTY CHANGE: Adding ReplacedInUseFiles property. Its value is '1'.
+MSI (s) (B0:10) [19:09:17:922]: MainEngineThread is returning 3010
+MSI (c) (78:68) [19:09:17:935]: MainEngineThread is returning 3010

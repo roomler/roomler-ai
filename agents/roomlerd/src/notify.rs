@@ -88,10 +88,55 @@ pub fn raise_attention_machine_aware_with_reason(reason: &str, message: &str) ->
     Ok(written)
 }
 
+/// #3373 — every reasoned notice of the daemon goes where its reader looks. This
+/// name hides `roomler_node_core`'s writer, which writes in the profile of the
+/// account it runs as: a SystemContext worker's refused token was written to
+/// SYSTEM's own, where no person, administrator or scanner looks.
+pub use self::raise_attention_machine_aware_with_reason as raise_attention_with_reason;
+
+/// #3373 — what needs attention, for the status answer: this daemon's own notice,
+/// from where it writes them. `None`: it cannot say. One left in another place, by
+/// an earlier install, is not this daemon's.
+pub fn attention_to_tell() -> Option<tunnel_core::localapi::AttentionReport> {
+    let (path, machine_global) = attention_path_for_worker()?;
+    let held = own_attention(&path, machine_global)
+        .inspect_err(|why| {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(reason = %why, "the attention file is not told to the desktop app");
+            });
+        })
+        .ok()?;
+    Some(told(held))
+}
+
+fn own_attention(
+    path: &std::path::Path,
+    machine_global: bool,
+) -> Result<Option<AttentionInfo>, String> {
+    #[cfg(target_os = "windows")]
+    if machine_global {
+        return read_machine_attention();
+    }
+    let _ = machine_global;
+    Ok(read_attention_at(path))
+}
+
+fn told(held: Option<AttentionInfo>) -> tunnel_core::localapi::AttentionReport {
+    tunnel_core::localapi::AttentionReport {
+        held: held.map(|info| tunnel_core::localapi::AttentionNote {
+            message: info.message,
+            reason: info.reason,
+            failed_version: info.failed_version,
+            path: info.path.display().to_string(),
+        }),
+    }
+}
+
 /// #3289 — `rollback_failed` by the same route, with the accused build. A worker
 /// in SystemContext used to write this one to its own profile, where nobody looks.
-/// The machine path is read by an administrator or a fleet scanner (#3373); the
-/// file itself is sealed for Users to read (FR-145 P3a), while its folder lets
+/// The machine path is read by an administrator or a fleet scanner, and the daemon
+/// tells it to the companion (#3373, [`attention_to_tell`]); the file itself is sealed for Users to read (FR-145 P3a), while its folder lets
 /// no one but SYSTEM and Administrators list it.
 /// `failed_version` is what lets a later build's healthy connect clear it (FR-53).
 pub fn raise_rollback_attention(message: &str, failed_version: &str) -> Result<PathBuf> {
@@ -123,6 +168,35 @@ pub fn goodbye_words(reason: AgentCloseReason) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3373 — the name the signalling loop raises a refused token by is the
+    /// worker-aware writer, the one the goodbye and the duplicate take. Never
+    /// called here: it would write this computer's real file.
+    #[test]
+    fn a_refused_token_is_written_where_the_other_reasons_are() {
+        type Writer = fn(&str, &str) -> Result<PathBuf>;
+        let named: Writer = crate::notify::raise_attention_with_reason;
+        let aware: Writer = raise_attention_machine_aware_with_reason;
+        assert!(std::ptr::fn_addr_eq(named, aware));
+        let loops = include_str!("signaling.rs");
+        assert!(loops.contains("notify::raise_attention_with_reason(notify::REASON_AUTH"));
+    }
+
+    /// #3373 — the daemon tells its own file, whole, and tells "nothing" apart.
+    #[test]
+    fn the_daemon_tells_its_own_notice_or_that_there_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(ATTENTION_FILENAME);
+        let none = own_attention(&path, false).unwrap();
+        assert_eq!(told(none).held, None);
+        raise_attention_at_full(dir.path(), REASON_ROLLBACK, "it crashed", Some("0.4.250"))
+            .unwrap();
+        let note = told(own_attention(&path, false).unwrap()).held.unwrap();
+        assert_eq!(note.message, "it crashed");
+        assert_eq!(note.reason.as_deref(), Some(REASON_ROLLBACK));
+        assert_eq!(note.failed_version.as_deref(), Some("0.4.250"));
+        assert_eq!(note.path, path.display().to_string());
+    }
 
     #[test]
     fn attention_path_for_worker_does_not_panic() {

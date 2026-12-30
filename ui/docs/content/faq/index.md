@@ -142,7 +142,7 @@ releases](/docs/security/signed-releases/).
 
 Yes. The server is AGPL-3.0 and the daemon that runs on your machines is MPL-2.0.
 The source is at
-[github.com/gjovanov/roomler-ai](https://github.com/gjovanov/roomler-ai).
+[github.com/roomler/roomler-ai](https://github.com/roomler/roomler-ai).
 
 ## Can it record remote sessions for compliance?
 
@@ -153,7 +153,7 @@ need session recording, this is a genuine gap.
 
 ## Where do I report a problem?
 
-[github.com/gjovanov/roomler-ai/issues](https://github.com/gjovanov/roomler-ai/issues).
+[github.com/roomler/roomler-ai/issues](https://github.com/roomler/roomler-ai/issues).
 Include `roomler status` output — and for a connectivity problem, from both ends.
 Security issues should be reported privately; see
-[`SECURITY.md`](https://github.com/gjovanov/roomler-ai/blob/master/SECURITY.md).
+[`SECURITY.md`](https://github.com/roomler/roomler-ai/blob/master/SECURITY.md).

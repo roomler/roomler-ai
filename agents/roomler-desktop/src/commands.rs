@@ -8,7 +8,9 @@
 //! Ok and rejects with the String on Err. The HTML/JS layer in
 //! `src/front/` consumes these via `window.__TAURI__.core.invoke`.
 
-use roomler_localapi::{self as localapi, ConsentRequest, FlowInfo, NodeStatus, PeerInfo};
+use roomler_localapi::{
+    self as localapi, AttentionNote, ConsentRequest, FlowInfo, NodeStatus, PeerInfo,
+};
 use roomler_node_core::config::{self, AgentConfig};
 use roomler_node_core::enrollment::{self, EnrollInputs};
 use roomler_node_core::{logging, notify};
@@ -43,7 +45,7 @@ pub struct StatusReport {
     /// `"scmService"` (Windows' SCM service) · `"scheduledTask"` (a per-user
     /// Scheduled Task, or a Mac's LaunchAgent) · `"systemDaemon"` (#2871: a
     /// Linux `roomlerd.service` or a Mac's `com.roomler.daemon` root daemon)
-    /// · `"none"`.
+    /// · `"none"` · `"unknown"` (#5204: Windows did not say).
     pub service_kind: String,
     pub attention: Option<String>,
     /// S1b — the sentinel's human message + machine reason, so the
@@ -66,21 +68,61 @@ pub struct StatusReport {
 ///
 /// ASYNC so the blocking service-state probe runs OFF the main (UI) thread:
 /// Tauri runs synchronous commands on the main thread, and `status.js` polls
-/// this every 10 s. `probe_service_state()` spawns + waits on the console-mode
-/// agent CLI TWICE, so a synchronous `cmd_status` froze the whole webview for a
-/// couple of seconds every 10 s (field-observed on rc.156). Off-loading it to
-/// the blocking pool keeps the tray responsive.
+/// this every 10 s. `probe_service_state()` waits on the agent CLI on Linux and
+/// macOS, and on Windows' service manager, so a synchronous `cmd_status` froze
+/// the whole webview for a couple of seconds every 10 s (field-observed on
+/// rc.156). Off-loading it to the blocking pool keeps the tray responsive.
 #[tauri::command]
 pub async fn cmd_status() -> StatusReport {
     let mut report = tokio::task::spawn_blocking(status_report)
         .await
         .unwrap_or_else(|_| status_report());
+    // #3373 — asked on every poll, so a daemon that hangs may not hold the page.
+    const WITHIN: Duration = Duration::from_secs(5);
+    let answer = tokio::time::timeout(WITHIN, daemon_node_status())
+        .await
+        .ok()
+        .flatten();
     // #1701 — the file said "not enrolled"; ask the daemon before believing it.
     if !report.enrolled {
-        let answer = daemon_node_status().await;
         take_daemon_word(&mut report, answer.as_ref());
     }
+    static LAST_TOLD: Mutex<Option<AttentionNote>> = Mutex::new(None);
+    let mut last = LAST_TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    take_daemon_attention(&mut report, answer.as_ref(), &mut last);
     report
+}
+
+/// #3373 — what needs attention, as the daemon says it, over the files this
+/// person reads: on a machine-wide install the daemon's file is not theirs, and a
+/// file of their own can be an earlier install's. "Nothing" clears the banner.
+///
+/// A daemon that cannot say leaves what the files said. With no answer the last
+/// notice it told stays (`last`), because a service that stopped over it answers
+/// nobody. Its file is read again where this person may, so that a later reason
+/// is not hidden by the older one.
+fn take_daemon_attention(
+    report: &mut StatusReport,
+    answer: Option<&NodeStatus>,
+    last: &mut Option<AttentionNote>,
+) {
+    if let Some(status) = answer {
+        *last = status.attention.as_ref().and_then(|told| told.held.clone());
+        if status.attention.is_none() {
+            return;
+        }
+    } else {
+        let Some(told) = last else {
+            return;
+        };
+        if let Some(now) = notify::read_attention_at(Path::new(&told.path)) {
+            told.message = now.message;
+            told.reason = now.reason;
+        }
+    }
+    report.attention = last.as_ref().map(|note| note.path.clone());
+    report.attention_message = last.as_ref().map(|note| note.message.clone());
+    report.attention_reason = last.as_ref().and_then(|note| note.reason.clone());
 }
 
 /// #1701 — `answer`, the daemon's `status`, settles a report whose files hold
@@ -441,6 +483,48 @@ fn active_config(is_scm: bool) -> Result<ActiveConfig, String> {
     }
 }
 
+/// #5214 — what a command that writes the config answers where Windows did not say
+/// which service this device has.
+const SERVICE_NOT_KNOWN: &str =
+    "Windows did not say which service this device has. Please try again.";
+
+/// #5214 — [`active_config`] for a command that WRITES it, by the kind of this device's
+/// service ([`kind_to_write`]), `None` where the question itself failed. Every
+/// writer gets its config here, and an enroll before it sends its token, which works
+/// once.
+fn config_to_write(kind: Option<&str>) -> Result<ActiveConfig, String> {
+    active_config(is_the_services(kind, cfg!(windows))?)
+}
+
+/// Pure: whether the config to write is the machine's service's. Not known is an error on
+/// Windows: taken for "no service", as a page that only reads takes it, the write would go
+/// to the person's own config, which the service never reads. Elsewhere there is one
+/// config, whatever the kind.
+pub(crate) fn is_the_services(kind: Option<&str>, windows: bool) -> Result<bool, String> {
+    match kind {
+        None | Some("unknown") if windows => Err(SERVICE_NOT_KNOWN.to_string()),
+        kind => Ok(kind == Some("scmService")),
+    }
+}
+
+/// The kind of this device's service for a command that writes the config: `"unknown"`
+/// only where the service manager itself did not answer, and no task told either.
+#[cfg(windows)]
+fn kind_to_write() -> String {
+    crate::service_state::here_to_write()
+}
+
+#[cfg(not(windows))]
+fn kind_to_write() -> String {
+    probe_service_state().0
+}
+
+/// [`kind_to_write`], asked off the async runtime's worker threads, as the question waits
+/// on the OS. `None` where it failed.
+async fn service_kind() -> Option<String> {
+    tokio::task::spawn_blocking(kind_to_write).await.ok()
+}
+
 /// [`active_config`] with the machine config under `tree` and the person's
 /// own at `per_user`. A per-user install never looks at the machine config.
 /// A machine-wide service's companion uses the machine config only when this
@@ -710,6 +794,16 @@ pub async fn cmd_enroll(
     token: String,
     device_name: String,
 ) -> Result<StatusReport, String> {
+    enroll_as(service_kind().await.as_deref(), server, token, device_name).await
+}
+
+/// [`cmd_enroll`] on a device with this `kind` of service ([`service_kind`]).
+async fn enroll_as(
+    kind: Option<&str>,
+    server: String,
+    token: String,
+    device_name: String,
+) -> Result<StatusReport, String> {
     let trimmed_token = token.trim().to_string();
     let trimmed_name = device_name.trim().to_string();
     if trimmed_token.is_empty() {
@@ -722,10 +816,7 @@ pub async fn cmd_enroll(
     // unconditional per-user write meant "re-enroll" via Onboarding on an
     // SCM install landed in a file the daemon ignores — manufacturing the
     // exact split-brain the Settings banner warns about.
-    let is_scm = tokio::task::spawn_blocking(|| probe_service_state().0 == "scmService")
-        .await
-        .unwrap_or(false);
-    let path = active_config(is_scm)?.path().clone();
+    let path = config_to_write(kind)?.path().clone();
     let machine_id = roomler_node_core::machine::derive_machine_id(&path);
     let cfg = enrollment::enroll(EnrollInputs {
         server_url: &server,
@@ -796,12 +887,7 @@ pub async fn cmd_re_enroll(token: String) -> Result<StatusReport, String> {
     if trimmed.is_empty() {
         return Err("Enrollment token is empty".to_string());
     }
-    // The flavour probe shells out to the agent CLI — keep it off the async
-    // runtime's worker thread.
-    let is_scm = tokio::task::spawn_blocking(|| probe_service_state().0 == "scmService")
-        .await
-        .unwrap_or(false);
-    let active = active_config(is_scm)?;
+    let active = config_to_write(service_kind().await.as_deref())?;
     let path = active.path().clone();
     let machine_global = is_machine_global(&path);
     let existing = re_enroll_base(&active)?;
@@ -1276,8 +1362,7 @@ fn config_set_blocking(
     key: String,
     value: Option<String>,
 ) -> Result<localapi::ConfigEntry, String> {
-    let is_scm = probe_service_state().0 == "scmService";
-    let active = active_config(is_scm)?;
+    let active = config_to_write(Some(&kind_to_write()))?;
     let path = active.path();
     let machine_global = is_machine_global(path);
     let mut cfg = active.load()?.ok_or_else(|| no_config_here(path))?;
@@ -2481,8 +2566,7 @@ fn set_device_name_blocking(name: String) -> Result<StatusReport, String> {
     if trimmed.is_empty() {
         return Err("Device name is empty".to_string());
     }
-    let is_scm = probe_service_state().0 == "scmService";
-    let active = active_config(is_scm)?;
+    let active = config_to_write(Some(&kind_to_write()))?;
     let path = active.path();
     let machine_global = is_machine_global(path);
     let mut cfg = active.load()?.ok_or_else(|| no_config_here(path))?;
@@ -2502,18 +2586,170 @@ pub fn cmd_default_device_name() -> String {
         .unwrap_or_else(|_| "my-device".to_string())
 }
 
-/// Spawn `roomlerd self-update --check-only` and parse the
-/// stdout — looks for the "Update available" sentinel line and
-/// extracts the version pair.
+/// What the Updates card draws: its text, and what its second button is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UpdateAnswer {
+    pub text: String,
+    /// The release "Install update" installs, as the check named it (empty where it
+    /// named none). `None` = nothing to install.
+    pub offer: Option<String>,
+    /// #5132 — the release is installed, and its `roomlerd.exe` waits for a restart of
+    /// Windows. The button says that and starts nothing: another install would take the
+    /// device offline and put no file in.
+    pub restart: bool,
+}
+
+/// Spawn `roomlerd self-update --check-only`, and ask the device service which release
+/// it does not install now ([`update_answer`]).
 ///
 /// #2936 — `async`, the wait on a blocking thread: a synchronous command runs
 /// on the app's main thread, and this one spawns `roomlerd` and waits for a
 /// network round-trip, which froze the window for the whole check.
 #[tauri::command]
-pub async fn cmd_check_update() -> Result<String, String> {
-    tokio::task::spawn_blocking(check_update_blocking)
-        .await
-        .map_err(|e| format!("task join: {e}"))?
+pub async fn cmd_check_update() -> Result<UpdateAnswer, String> {
+    let check = tokio::task::spawn_blocking(check_update_blocking);
+    let holds = update_holds().await;
+    let said = check.await.map_err(|e| format!("task join: {e}"))?;
+    update_answer(said, holds.as_ref())
+}
+
+/// How long the service has for [`update_holds`]: a record and a few registry reads.
+const UPDATE_HOLDS_READ: Duration = Duration::from_secs(2);
+
+/// #5132 — the releases the service does not install now, and why. This app runs as the
+/// signed-in person, and on a per-Machine Windows install that person may neither look
+/// at the held file nor read the service's record. Elsewhere `self-update` reads what
+/// the service does, and nothing is asked.
+async fn update_holds() -> Option<localapi::UpdateHoldsInfo> {
+    if !cfg!(windows) {
+        return None;
+    }
+    holds_over(connect_service()).await
+}
+
+/// [`update_holds`], over whatever `connects` to the service.
+async fn holds_over(
+    connects: impl Future<Output = std::io::Result<localapi::Client>>,
+) -> Option<localapi::UpdateHoldsInfo> {
+    let ask = async {
+        let mut service = connects.await?;
+        service.request(&localapi::Request::UpdateHolds).await
+    };
+    match tokio::time::timeout(UPDATE_HOLDS_READ, ask).await {
+        Ok(reply) => holds_said(reply),
+        Err(_) => None,
+    }
+}
+
+/// Pure: what the service's reply says. `None` where it says nothing: an older service,
+/// which does not know the question, a stopped one, a failed read. The app then does as
+/// it did before it asked.
+fn holds_said(reply: std::io::Result<localapi::Response>) -> Option<localapi::UpdateHoldsInfo> {
+    match reply {
+        Ok(localapi::Response::UpdateHolds(info)) => Some(info),
+        Ok(other) => {
+            let e = not_the_summary(other);
+            tracing::debug!(%e, "the device service does not say which release it leaves alone");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// The release `self-update --check-only` found, from its "Update available" line:
+/// `Update available: 0.4.254 -> agent-v0.4.255`. Empty where the line names none.
+fn offered(said: &str) -> Option<String> {
+    let line = said
+        .lines()
+        .find(|line| line.to_ascii_lowercase().contains("update available"))?;
+    let latest = line.split_once("->").map_or("", |(_, latest)| latest);
+    // What `self-update` adds behind the version is not the version (#5125).
+    let latest = latest.split([',', ' ']).find(|word| !word.is_empty());
+    let latest = latest.unwrap_or("").trim_end_matches('.');
+    Some(
+        latest
+            .trim_start_matches(|c: char| !c.is_ascii_digit())
+            .to_string(),
+    )
+}
+
+/// Pure: the card for what the check `said` and what the service `holds`. A release
+/// newer than those is offered all the same: that one goes in, as `self-update` decides
+/// too.
+fn update_answer(
+    said: Result<String, String>,
+    holds: Option<&localapi::UpdateHoldsInfo>,
+) -> Result<UpdateAnswer, String> {
+    let offer = said.as_deref().ok().and_then(offered);
+    let said = said.map(|said| with_what_is_not_known(said, holds));
+    if let Some(offer) = &offer {
+        return Ok(match left_alone(offer, holds) {
+            Some(answer) => answer,
+            None => UpdateAnswer {
+                text: said?,
+                offer: Some(offer.clone()),
+                restart: false,
+            },
+        });
+    }
+    let Some(waiting) = holds.and_then(|holds| holds.waiting()) else {
+        return said.map(|text| UpdateAnswer {
+            text,
+            offer: None,
+            restart: false,
+        });
+    };
+    let text = match said {
+        // It says so itself.
+        Ok(said) if said.contains(&waiting.version) => said,
+        // It could not check, or found nothing. What waits here is known all the same.
+        Ok(said) | Err(said) => format!("{}\n{said}", sentence(waiting)),
+    };
+    Ok(UpdateAnswer {
+        text,
+        offer: None,
+        restart: true,
+    })
+}
+
+/// What the check `said`, and that the service cannot read which releases the machine
+/// holds back, where it told so: what is on offer may be one of them. `self-update` says
+/// that itself, and one of before this does not when the service answered it.
+fn with_what_is_not_known(said: String, holds: Option<&localapi::UpdateHoldsInfo>) -> String {
+    const CLOSED: &str = localapi::UpdateHoldsInfo::CLOSED;
+    if holds.is_some_and(|holds| holds.closed) && !said.contains(CLOSED) {
+        format!("{said}\n{CLOSED}")
+    } else {
+        said
+    }
+}
+
+/// Pure: the card for `offer` where the service does not install that release now: it
+/// is installed already and waits for a restart of Windows, or it is held back because
+/// it failed on this device. Neither is an update to install as if it were new.
+fn left_alone(offer: &str, holds: Option<&localapi::UpdateHoldsInfo>) -> Option<UpdateAnswer> {
+    let holds = holds?;
+    let hold = if offer.is_empty() {
+        holds.waiting()
+    } else {
+        holds.of(offer)
+    }?;
+    let restart = hold.waits_for_restart();
+    Some(UpdateAnswer {
+        text: sentence(hold),
+        offer: None,
+        restart,
+    })
+}
+
+/// The service's own sentence. For a release held back it names the way out too.
+fn sentence(hold: &localapi::UpdateHold) -> String {
+    let why = hold.why.trim_end_matches('.');
+    if why.is_empty() {
+        format!("This device does not install {} now.", hold.version)
+    } else {
+        format!("{why}.")
+    }
 }
 
 fn check_update_blocking() -> Result<String, String> {
@@ -2529,7 +2765,24 @@ fn check_update_blocking() -> Result<String, String> {
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(answer_of(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Pure: what a check `printed`, without the lines of its log, which it prints in the
+/// same stream. The card has room for the answer, not for how the process started.
+fn answer_of(printed: &str) -> String {
+    let logged = |line: &str| {
+        let line = line.as_bytes();
+        // `2026-12-24T00:29:09.639271Z  INFO ...`
+        line.len() > 11
+            && line[..10].iter().enumerate().all(|(at, b)| match at {
+                4 | 7 => *b == b'-',
+                _ => b.is_ascii_digit(),
+            })
+            && line[10] == b'T'
+    };
+    let said: Vec<&str> = printed.lines().filter(|line| !logged(line)).collect();
+    said.join("\n").trim().to_string()
 }
 
 /// Trigger the actual self-update. On perMachine installs this
@@ -2545,13 +2798,41 @@ fn check_update_blocking() -> Result<String, String> {
 /// invocation queues the root update helper (`com.roomler.update`) and prints
 /// where to watch. Discarding that left the button looking like it had done
 /// nothing — on the one platform where it had in fact done the right thing.
+///
+/// #5132 — `offer` is the release the button was shown for. The service is asked again
+/// first, because the check may be hours old: where that release is installed by now and
+/// waits for its file, or has failed here since, nothing is started.
 #[tauri::command]
-pub fn cmd_apply_update() -> Result<String, String> {
+pub async fn cmd_apply_update(offer: String) -> Result<UpdateAnswer, String> {
+    apply_update(offer, update_holds(), apply_update_blocking).await
+}
+
+/// [`cmd_apply_update`]: `install` runs only where what the service `holds` leaves it to.
+async fn apply_update(
+    offer: String,
+    holds: impl Future<Output = Option<localapi::UpdateHoldsInfo>>,
+    install: impl FnOnce() -> Result<String, String> + Send + 'static,
+) -> Result<UpdateAnswer, String> {
+    if let Some(answer) = left_alone(&offer, holds.await.as_ref()) {
+        return Ok(answer);
+    }
+    let text = tokio::task::spawn_blocking(install)
+        .await
+        .map_err(|e| format!("task join: {e}"))??;
+    // The button stays, as it did: an install that was declined can be tried again.
+    Ok(UpdateAnswer {
+        text,
+        offer: Some(offer),
+        restart: false,
+    })
+}
+
+fn apply_update_blocking() -> Result<String, String> {
     let exe = agent_exe_path()?;
     #[cfg(windows)]
     {
-        // Detached — the daemon hands off to msiexec and exits; blocking the
-        // tray's event loop on that would freeze the UI mid-install.
+        // Detached — the daemon hands off to msiexec and exits, and nothing it
+        // says after that is for this card.
         no_window_command(&exe)
             .arg("self-update")
             .spawn()
@@ -2932,8 +3213,8 @@ pub fn cmd_request_permission(which: String) -> Result<(), String> {
 }
 
 /// Open the daemon's log directory in the OS file manager. ASYNC because
-/// resolving the directory probes the service flavour (shells out to the
-/// daemon CLI) — that must stay off the UI thread.
+/// resolving the directory probes the service flavour (asks the OS, and
+/// waits for it) — that must stay off the UI thread.
 #[tauri::command]
 pub async fn cmd_open_log_dir() -> Result<(), String> {
     tokio::task::spawn_blocking(open_log_dir_blocking)
@@ -4026,9 +4307,8 @@ fn load_if_there(path: &PathBuf) -> Result<Option<AgentConfig>, String> {
 
 /// A `Command` that never flashes a console window on Windows. The tray is a GUI
 /// app (`windows_subsystem = "windows"`), so a plain `std::process::Command`
-/// spawning the console-mode `roomlerd` pops a console each time — and
-/// `cmd_status` polls the service state every 10 s, so without this the tray
-/// flashes a terminal every 10 s. No-op on non-Windows.
+/// spawning the console-mode `roomlerd` pops a console each time, on the
+/// person's desktop. No-op on non-Windows.
 pub(crate) fn no_window_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new(program);
@@ -4040,10 +4320,19 @@ pub(crate) fn no_window_command(program: impl AsRef<std::ffi::OsStr>) -> Command
     cmd
 }
 
+/// The device service's (kind, running), as [`StatusReport`] has them. #5204 — on
+/// Windows this app asks for itself and starts nothing: each run of `roomlerd` has our
+/// files open, every 10 s, where an update needs them alone.
+#[cfg(windows)]
+fn probe_service_state() -> (String, bool) {
+    crate::service_state::here()
+}
+
 /// Probe service state via the agent's own `service status` CLI.
-/// Returns (kind, running). `kind` is "scheduledTask" on perUser and
-/// "scmService" on perMachine; "systemDaemon" for a Linux or macOS root
-/// daemon (#2871). "none" when nothing is registered.
+/// Returns (kind, running). `kind` is "scheduledTask" for a Mac's LaunchAgent and
+/// "systemDaemon" for a Linux or macOS root daemon (#2871). "none" when nothing is
+/// registered.
+#[cfg(not(windows))]
 fn probe_service_state() -> (String, bool) {
     let Ok(exe) = agent_exe_path() else {
         return ("none".to_string(), false);
@@ -4070,6 +4359,7 @@ fn probe_service_state() -> (String, bool) {
 
 /// What `roomlerd service status --as-service` answered: its
 /// `Roomler: <InstalledStatus:?>` line.
+#[cfg(any(not(windows), test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScmAnswer {
     Running,
@@ -4086,6 +4376,7 @@ enum ScmAnswer {
 /// host looked like a running per-user task: a SystemContext install (its
 /// config under %PROGRAMDATA%) read the per-user config and showed "Not
 /// enrolled", and the Welcome offered a perMachine host userspace mode.
+#[cfg(any(not(windows), test))]
 fn answer_line(stdout: &str, prefix: &str) -> Option<String> {
     stdout.lines().rev().find_map(|line| {
         let lower = line.trim().to_ascii_lowercase();
@@ -4095,6 +4386,7 @@ fn answer_line(stdout: &str, prefix: &str) -> Option<String> {
     })
 }
 
+#[cfg(any(not(windows), test))]
 fn scm_answer(stdout: &str) -> Option<ScmAnswer> {
     // `println!("{}: {:?}", NEW_SERVICE_NAME, status)` — "Roomler: Running".
     let state = answer_line(stdout, "roomler:")?;
@@ -4115,6 +4407,7 @@ fn scm_answer(stdout: &str) -> Option<ScmAnswer> {
 /// had booted out (P2d) showed **"Service: not installed"** on the Overview
 /// while its root daemon ran and served the mesh (measured on 0.4.169), and
 /// every Linux system install read the same.
+#[cfg(any(not(windows), test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SystemAnswer {
     Running,
@@ -4125,6 +4418,7 @@ enum SystemAnswer {
     NotInstalled,
 }
 
+#[cfg(any(not(windows), test))]
 fn system_answer(stdout: &str) -> Option<SystemAnswer> {
     let rest = answer_line(stdout, "com.roomler.daemon:")
         .or_else(|| answer_line(stdout, "roomlerd.service:"))?;
@@ -4145,6 +4439,7 @@ fn system_answer(stdout: &str) -> Option<SystemAnswer> {
 /// `service status` prints `Auto-start: installed | not installed | unknown`
 /// (`AutostartStatus`'s Display) — it never says "running". Whether the
 /// task's daemon runs is not in its answer, so it is not claimed.
+#[cfg(any(not(windows), test))]
 fn classify_service_state(task: Option<&str>, scm: Option<&str>) -> (String, bool) {
     // One `--as-service` answer, read for both shapes: `Roomler:` is Windows'
     // SCM service, the unit line is a Unix root daemon (#2871). A host prints
@@ -4412,6 +4707,80 @@ mod tests {
         assert_eq!(r.tenant_id.as_deref(), Some("6a975e17971e2d55ddcdedb2"));
         assert_eq!(r.server_url.as_deref(), Some("https://roomler.ai"));
         assert_eq!(r.device_name.as_deref(), Some("vmtest-w-ins-sys-104457"));
+    }
+
+    /// #3373 — one reason and message of the daemon's, at `path`.
+    fn told(path: &Path, message: &str) -> NodeStatus {
+        let mut status = daemon_status("6ab7", Some("t"));
+        status.attention = Some(roomler_localapi::AttentionReport {
+            held: Some(AttentionNote {
+                message: message.into(),
+                reason: Some("server_goodbye".into()),
+                failed_version: None,
+                path: path.display().to_string(),
+            }),
+        });
+        status
+    }
+
+    /// #3373 — the banner's source: what the daemon says, else the files. Each
+    /// row with and without a notice in the person's own folder.
+    #[test]
+    fn the_banner_shows_the_daemons_attention_before_a_file_of_this_persons() {
+        let gone = Path::new("/no/such/needs-attention.txt");
+        let mut nothing = daemon_status("6ab7", Some("t"));
+        nothing.attention = Some(Default::default());
+        let older = daemon_status("6ab7", Some("t"));
+        assert_eq!(older.attention, None);
+        let daemons = told(gone, "the daemon's");
+        for own in [None, Some("the person's")] {
+            for (answer, want) in [
+                (Some(&daemons), Some("the daemon's")),
+                (Some(&nothing), None),
+                (Some(&older), own),
+                (None, own),
+            ] {
+                let mut r = report(true);
+                r.attention = own.map(|_| "own.txt".into());
+                r.attention_message = own.map(String::from);
+                take_daemon_attention(&mut r, answer, &mut None);
+                assert_eq!(r.attention_message.as_deref(), want, "own: {own:?}");
+                assert_eq!(r.attention.is_some(), want.is_some());
+            }
+        }
+    }
+
+    /// #3373 — a daemon that told a notice and then stopped: it stays through the
+    /// polls that reach nobody, over a file of this person's, and goes with the
+    /// next answer that has none, or that cannot say.
+    #[test]
+    fn what_the_daemon_told_stays_while_it_does_not_answer() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let file = dir.path().join(notify::ATTENTION_FILENAME);
+        let mut last = None;
+        let mut poll = |answer: Option<&NodeStatus>| {
+            let mut r = report(true);
+            r.attention_message = Some("the person's".into());
+            take_daemon_attention(&mut r, answer, &mut last);
+            (r.attention_message, r.attention_reason)
+        };
+        let goodbye = Some("server_goodbye".to_string());
+        let first = (Some("removed".to_string()), goodbye);
+        assert_eq!(poll(Some(&told(&file, "removed"))), first);
+        assert_eq!(poll(None), first);
+        assert_eq!(poll(None), first, "however long");
+        // It wrote another reason before it stopped, and this person may read it.
+        notify::raise_attention_at_with_reason(dir.path(), "auth_rejected", "refused").unwrap();
+        let second = (Some("refused".to_string()), Some("auth_rejected".into()));
+        assert_eq!(poll(None), second);
+        let mut nothing = daemon_status("6ab7", Some("t"));
+        nothing.attention = Some(Default::default());
+        assert_eq!(poll(Some(&nothing)), (None, None));
+        let own = (Some("the person's".to_string()), None);
+        assert_eq!(poll(None), own, "nothing is remembered");
+        poll(Some(&told(&file, "removed")));
+        assert_eq!(poll(Some(&daemon_status("6ab7", Some("t")))), own);
+        assert_eq!(poll(None), own);
     }
 
     #[test]
@@ -6636,6 +7005,405 @@ mod tests {
         assert!(js.contains("paintDns(st.dns, dv.dns_health);"), "{js}");
         for own in ["resolver DOWN", "OS steer failed", "steered but bypassed"] {
             assert!(!js.contains(own), "{own}");
+        }
+    }
+
+    /// What the service says it does not install now, on a device that runs 0.4.254.
+    fn holding(version: &str, state: &str, file: &str, why: &str) -> localapi::UpdateHoldsInfo {
+        localapi::UpdateHoldsInfo {
+            running: "0.4.254".into(),
+            holds: vec![localapi::UpdateHold {
+                version: version.into(),
+                state: state.into(),
+                file: file.into(),
+                why: why.into(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// 0.4.255 is installed there and waits for its file.
+    fn waits_over(file: &str) -> localapi::UpdateHoldsInfo {
+        let why = "0.4.255 is installed, but another program has the file open";
+        holding(
+            "0.4.255",
+            localapi::UpdateHold::WAITS_FOR_RESTART,
+            file,
+            why,
+        )
+    }
+
+    /// 0.4.255 failed there.
+    fn holds_back() -> localapi::UpdateHoldsInfo {
+        let why = "0.4.255 is held back: its install failed 2 times on this device. A newer \
+                   release installs by itself; to try this one all the same, run `roomlerd \
+                   self-update --retry-held` on this device";
+        holding("0.4.255", localapi::UpdateHold::HELD_BACK, "", why)
+    }
+
+    /// What `self-update --check-only` prints for a newer release.
+    fn finds(latest: &str) -> Result<String, String> {
+        Ok(format!(
+            "Update available: 0.4.254 -> {latest}\n(skipping install — --check-only)"
+        ))
+    }
+
+    /// The card shows the answer, not the log lines before it.
+    #[test]
+    fn a_checks_log_lines_are_not_its_answer() {
+        let printed = "2026-12-24T00:29:09.639353Z  INFO DPI awareness configured\r\n\
+             2026-12-24T00:29:09.640431Z  INFO config: resolved load path\r\n\
+             Staying on 0.4.255: 0.4.256 is held back: its install failed 2 times.\r\n\
+             (a second line)\r\n";
+        assert_eq!(
+            answer_of(printed),
+            "Staying on 0.4.255: 0.4.256 is held back: its install failed 2 times.\n\
+             (a second line)"
+        );
+        assert_eq!(
+            answer_of("Up to date (current: 0.4.256)\n"),
+            "Up to date (current: 0.4.256)"
+        );
+        // A date in the answer itself stays.
+        assert_eq!(answer_of("2026-12-24 is a day"), "2026-12-24 is a day");
+        assert_eq!(answer_of(""), "");
+    }
+
+    /// #5132 — a release that is installed and waits for its file is no update to
+    /// install: the card says why, and its button is the restart, also where the check
+    /// failed or the `roomlerd` it ran does not ask yet. A file that is free and a
+    /// release after the installed one leave the offer.
+    #[test]
+    fn an_installed_release_that_waits_is_a_restart_not_an_install() {
+        use localapi::UpdateHold as H;
+        let why = "0.4.255 is installed, but another program has the file open.";
+        for file in [H::HELD, H::UNKNOWN] {
+            let holds = waits_over(file);
+            let says_so = format!("Staying on 0.4.254: {why}");
+            for (said, text) in [
+                (finds("agent-v0.4.255"), why.to_string()),
+                (Ok(says_so.clone()), says_so),
+                (
+                    Ok("Update check skipped: no network".to_string()),
+                    format!("{why}\nUpdate check skipped: no network"),
+                ),
+                (Err("exited 1".to_string()), format!("{why}\nexited 1")),
+            ] {
+                let want = UpdateAnswer {
+                    text,
+                    offer: None,
+                    restart: true,
+                };
+                assert_eq!(update_answer(said, Some(&holds)), Ok(want), "{file}");
+            }
+        }
+        for (latest, holds) in [
+            ("0.4.256", waits_over(H::HELD)),
+            ("0.4.255", waits_over(H::FREE)),
+        ] {
+            let answer = update_answer(finds(latest), Some(&holds)).unwrap();
+            assert_eq!(answer.offer.as_deref(), Some(latest));
+            assert!(!answer.restart && answer.text.starts_with("Update available"));
+        }
+    }
+
+    /// #5132 — nor is a release that the service holds back because it failed here
+    /// (#5125), whose record the signed-in person cannot read: the card says that and
+    /// why, names the way to try it all the same, and has no "Install update". The next
+    /// release is offered as ever.
+    #[test]
+    fn a_release_held_back_on_this_device_is_not_offered_as_new() {
+        let holds = holds_back();
+        let answer = update_answer(finds("agent-v0.4.255"), Some(&holds)).unwrap();
+        assert_eq!((&answer.offer, answer.restart), (&None, false));
+        assert!(
+            answer
+                .text
+                .starts_with("0.4.255 is held back: its install failed 2 times")
+        );
+        assert!(answer.text.contains("self-update --retry-held"));
+        assert!(!answer.text.contains("Update available"), "{}", answer.text);
+        let answer = update_answer(finds("agent-v0.4.256"), Some(&holds)).unwrap();
+        assert_eq!(answer.offer.as_deref(), Some("0.4.256"));
+        // A `roomlerd` that was told says it itself, once.
+        let said = "Staying on 0.4.254: 0.4.255 is held back".to_string();
+        let answer = update_answer(Ok(said.clone()), Some(&holds)).unwrap();
+        assert_eq!(
+            (answer.text, answer.offer, answer.restart),
+            (said, None, false)
+        );
+        // A reason from a later service is a reason too.
+        let later = holding("0.4.255", "a_later_word", "", "");
+        let answer = update_answer(finds("0.4.255"), Some(&later)).unwrap();
+        assert_eq!((&answer.offer, answer.restart), (&None, false));
+        assert!(answer.text.contains("does not install 0.4.255 now"));
+    }
+
+    /// #5132 — a service older than the question answers that it does not know it, and
+    /// one that is stopped answers nothing. The card is then what the check printed, as
+    /// before.
+    #[test]
+    fn an_older_service_leaves_the_update_card_as_it_was() {
+        let unknown = "bad request: unknown variant `update_holds`, expected one of `status`";
+        let error = localapi::Response::Error {
+            message: unknown.into(),
+        };
+        let stopped = std::io::Error::from(std::io::ErrorKind::NotFound);
+        for reply in [Ok(error), Err(stopped)] {
+            assert_eq!(holds_said(reply), None);
+        }
+        let holds = waits_over("held");
+        let reply = localapi::Response::UpdateHolds(holds.clone());
+        assert_eq!(holds_said(Ok(reply)), Some(holds));
+
+        // `self-update` then says that it could not read the record. The version is the
+        // version all the same: the click asks the service for it.
+        let closed = "Update available: 0.4.254 -> agent-v0.4.255, unless this device's service \
+                      leaves it alone. This account cannot read which releases.";
+        let answer = update_answer(Ok(closed.to_string()), None).unwrap();
+        assert_eq!(answer.offer.as_deref(), Some("0.4.255"));
+        assert_eq!(answer.text, closed);
+
+        let answer = update_answer(finds("agent-v0.4.255"), None).unwrap();
+        assert_eq!(answer.offer.as_deref(), Some("0.4.255"));
+        assert_eq!(Ok(answer.text), finds("agent-v0.4.255"));
+        let said = "Up to date (current: 0.4.255, latest: 0.4.255)".to_string();
+        for holds in [None, Some(&localapi::UpdateHoldsInfo::default())] {
+            let answer = update_answer(Ok(said.clone()), holds).unwrap();
+            assert_eq!(
+                (&answer.text, answer.offer, answer.restart),
+                (&said, None, false)
+            );
+            assert_eq!(update_answer(Err("e".into()), holds), Err("e".to_string()));
+        }
+        assert_eq!(left_alone("0.4.255", None), None);
+    }
+
+    /// #5132 — the click asks again: what was on offer at the check can be installed and
+    /// waiting by now, or have failed. Then nothing starts.
+    #[test]
+    fn a_click_starts_no_install_of_a_release_that_waits_or_is_held_back() {
+        use localapi::UpdateHold as H;
+        for file in [H::HELD, H::UNKNOWN] {
+            for offer in ["0.4.255", ""] {
+                let answer = left_alone(offer, Some(&waits_over(file))).expect(file);
+                assert!(answer.restart && answer.offer.is_none());
+                assert!(answer.text.contains("another program"), "{}", answer.text);
+            }
+        }
+        let answer = left_alone("0.4.255", Some(&holds_back())).expect("held back");
+        assert!(!answer.restart && answer.offer.is_none());
+        for holds in [waits_over(H::HELD), holds_back()] {
+            assert_eq!(left_alone("0.4.256", Some(&holds)), None);
+        }
+        assert_eq!(left_alone("0.4.255", Some(&waits_over(H::FREE))), None);
+    }
+
+    /// The service at the other end of a client: it answers the one question with
+    /// `answer`, and counts it.
+    async fn a_service(
+        answer: localapi::Response,
+        asked: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    ) -> std::io::Result<localapi::Client> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (client, service) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(service);
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                assert_eq!(line, r#"{"t":"update_holds"}"#);
+                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let said = serde_json::to_string(&answer).unwrap() + "\n";
+                write.write_all(said.as_bytes()).await.unwrap();
+            }
+        });
+        Ok(localapi::Client::over(client))
+    }
+
+    /// #5132 — the click itself: it asks the service before it starts anything, and starts
+    /// nothing over a release that waits or is held back. A file that was let go, a service
+    /// that has nothing to say, or none at all, and the install starts once.
+    #[tokio::test]
+    async fn the_click_asks_the_service_before_it_installs() {
+        use localapi::UpdateHold as H;
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        let holds = |info| localapi::Response::UpdateHolds(info);
+        let unknown = localapi::Response::Error {
+            message: "bad request: unknown variant `update_holds`".into(),
+        };
+        for (answer, installs) in [
+            (Some(holds(waits_over(H::HELD))), 0),
+            (Some(holds(waits_over(H::UNKNOWN))), 0),
+            (Some(holds(holds_back())), 0),
+            (Some(holds(waits_over(H::FREE))), 1),
+            (Some(holds(localapi::UpdateHoldsInfo::default())), 1),
+            (Some(unknown), 1),
+            (None, 1),
+        ] {
+            let case = format!("{answer:?}");
+            let asked = std::sync::Arc::new(AtomicU32::new(0));
+            let started = std::sync::Arc::new(AtomicU32::new(0));
+            let (seen, runs) = (asked.clone(), started.clone());
+            let answers = answer.is_some();
+            let connects = async move {
+                match answer {
+                    Some(answer) => a_service(answer, seen).await,
+                    None => Err(std::io::ErrorKind::NotFound.into()),
+                }
+            };
+            let card = apply_update("0.4.255".into(), holds_over(connects), move || {
+                runs.fetch_add(1, SeqCst);
+                Ok("Update started.".into())
+            });
+            let card = card.await.expect("a card");
+            assert_eq!(asked.load(SeqCst), u32::from(answers), "{case}");
+            assert_eq!(started.load(SeqCst), installs, "{case}: {card:?}");
+            assert_eq!(card.offer.is_some(), installs == 1, "{case}: {card:?}");
+        }
+        // And it is this that the button runs.
+        let own = include_str!("commands.rs");
+        let click = own.split("pub async fn cmd_apply_update(").nth(1).unwrap();
+        let click = click.split("\n}").next().unwrap();
+        assert!(
+            click.contains("apply_update(offer, update_holds(), apply_update_blocking).await"),
+            "{click}"
+        );
+    }
+
+    /// #5132 — a service that may not read the machine's record either says so, and the
+    /// card passes it on, once: what is on offer may be a release the machine holds back.
+    #[test]
+    fn a_service_that_cannot_read_the_record_is_told_of() {
+        const CLOSED: &str = localapi::UpdateHoldsInfo::CLOSED;
+        let closed = localapi::UpdateHoldsInfo {
+            closed: true,
+            ..Default::default()
+        };
+        let up_to_date = || Ok("Up to date (current: 0.4.255, latest: 0.4.255)".to_string());
+        for said in [finds("agent-v0.4.255"), up_to_date()] {
+            let open = update_answer(said.clone(), Some(&Default::default())).unwrap();
+            assert!(!open.text.contains(CLOSED), "{}", open.text);
+            let answer = update_answer(said.clone(), Some(&closed)).unwrap();
+            assert_eq!(answer.text, format!("{}\n{CLOSED}", said.unwrap()));
+            assert_eq!(answer.offer, open.offer);
+            // `self-update` says it itself where it was told.
+            let again = update_answer(Ok(answer.text.clone()), Some(&closed)).unwrap();
+            assert_eq!(again.text, answer.text);
+        }
+    }
+
+    /// #5132 — the page draws that answer: the button says what is left to do, is
+    /// disabled, and the install it was shown for goes with the click.
+    #[test]
+    fn the_updates_card_says_restart_and_starts_nothing() {
+        let js = include_str!("front/overview.js");
+        let js = js.split_whitespace().collect::<Vec<_>>().join(" ");
+        for line in [
+            "btn.textContent = restart ? 'Restart Windows to finish' : 'Install update';",
+            "btn.disabled = restart;",
+            "btn.hidden = !restart && offer === null;",
+            "answer = await invoke('cmd_check_update');",
+            "pushOutput(paintApply(answer) + '\\n' + checkedAt());",
+            "paintApply(await invoke('cmd_apply_update', { offer }))",
+        ] {
+            assert!(js.contains(line), "overview.js: {line}");
+        }
+    }
+
+    /// #5214 — a command that writes refuses where Windows did not say which service this
+    /// device has, or the question failed; the three answers go on as ever, and so does
+    /// everything on the other platforms.
+    #[test]
+    fn a_config_is_written_only_where_windows_said_whose_it_is() {
+        let said = [
+            (Some("scmService"), true),
+            (Some("scheduledTask"), false),
+            (Some("none"), false),
+        ];
+        for (kind, services) in said {
+            assert_eq!(is_the_services(kind, true), Ok(services), "{kind:?}");
+        }
+        for kind in [Some("unknown"), None] {
+            let refused = is_the_services(kind, true).unwrap_err();
+            let want = "Windows did not say which service this device has. Please try again.";
+            assert_eq!(refused, want, "{kind:?}");
+        }
+        for kind in [Some("systemDaemon"), Some("scheduledTask"), Some("none")] {
+            assert_eq!(is_the_services(kind, false), Ok(false), "{kind:?}");
+        }
+        assert_eq!(is_the_services(None, false), Ok(false));
+    }
+
+    /// #5214 — and every command that writes the config asks that first: before the save,
+    /// and before it sends a token, which works once. One more writer has to come here.
+    /// It reads the sources, so it does not see one that calls a bare `save(` or
+    /// `enroll(` after a `use` of it.
+    #[test]
+    fn every_writer_of_the_config_asks_whose_it_is_first() {
+        // A file's code: neither its tests nor its comments.
+        let code_of = |src: &str| {
+            let code = src.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+            let lines = code.lines();
+            let lines = lines.filter(|line| !line.trim_start().starts_with("//"));
+            lines.collect::<Vec<_>>().join("\n")
+        };
+        let writes = ["config::save(", "enrollment::enroll("];
+        let code = code_of(&include_str!("commands.rs").replace("\r\n", "\n"));
+        let mut writers = Vec::new();
+        for body in code.split("\n}\n") {
+            let Some(first) = writes.iter().filter_map(|w| body.find(w)).min() else {
+                continue;
+            };
+            let (_, name) = body.split_once("fn ").unwrap();
+            let name = name.split('(').next().unwrap().to_string();
+            let asks = body.find("= config_to_write(");
+            assert!(asks.is_some_and(|at| at < first), "{name} asks first");
+            assert!(!body.contains("active_config("), "{name}");
+            writers.push(name);
+        }
+        let want = [
+            "enroll_as",
+            "cmd_re_enroll",
+            "config_set_blocking",
+            "set_device_name_blocking",
+        ];
+        assert_eq!(writers, want);
+        // And no other file of the app writes it.
+        let mut read = Vec::new();
+        let mut folders = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    let source = code_of(&source.replace("\r\n", "\n"));
+                    let file = path.file_name().unwrap().to_str().unwrap().to_string();
+                    let found = writes.iter().any(|w| source.contains(w));
+                    assert_eq!(found, file == "commands.rs", "{file}");
+                    read.push(file);
+                }
+            }
+        }
+        for file in ["commands.rs", "main.rs", "tray.rs"] {
+            assert!(read.iter().any(|f| f == file), "{file} was read");
+        }
+    }
+
+    /// #5214 — the token of a refused enroll is still good: nothing asked the server.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_refused_enroll_sends_no_token() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        for kind in [Some("unknown"), None] {
+            let enroll = enroll_as(kind, url.clone(), "token".into(), "a device".into());
+            let said = tokio::time::timeout(Duration::from_secs(2), enroll).await;
+            assert!(server.accept().is_err(), "{kind:?}: the server was asked");
+            let said = said.expect("it answers at once");
+            assert_eq!(said.err().as_deref(), Some(SERVICE_NOT_KNOWN), "{kind:?}");
         }
     }
 

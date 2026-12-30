@@ -1,11 +1,17 @@
 use quartz;
-use std::{io, ops, mem};
+use std::{io, ops};
 use std::marker::PhantomData;
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::FrameSlot;
 
 pub struct Capturer {
     inner: quartz::Capturer,
-    frame: Arc<Mutex<Option<quartz::Frame>>>
+    // ROOMLER PATCH (FR-135 R12): the slot the stream's handler fills, with a
+    // wake (`FrameSlot`), so a caller can wait for a delivery instead of
+    // polling for it (`wait_within`).
+    frame: Arc<FrameSlot<quartz::Frame>>
 }
 
 impl Capturer {
@@ -33,7 +39,7 @@ impl Capturer {
     }
 
     fn build(display: Display, out_w: usize, out_h: usize) -> io::Result<Capturer> {
-        let frame = Arc::new(Mutex::new(None));
+        let frame = Arc::new(FrameSlot::new());
 
         let f = frame.clone();
         let inner = quartz::Capturer::new(
@@ -79,9 +85,7 @@ impl Capturer {
                 ..Default::default()
             },
             move |inner| {
-                if let Ok(mut f) = f.lock() {
-                    *f = Some(inner);
-                }
+                f.put(inner);
             }
         ).map_err(|_| io::Error::from(io::ErrorKind::Other))?;
 
@@ -97,26 +101,15 @@ impl Capturer {
     }
 
     pub fn frame<'a>(&'a mut self) -> io::Result<Frame<'a>> {
-        match self.frame.try_lock() {
-            Ok(mut handle) => {
-                let mut frame = None;
-                mem::swap(&mut frame, &mut handle);
+        self.frame.try_take().map(|frame| Frame(frame, PhantomData))
+    }
 
-                match frame {
-                    Some(frame) =>
-                        Ok(Frame(frame, PhantomData)),
-
-                    None =>
-                        Err(io::ErrorKind::WouldBlock.into())
-                }
-            }
-
-            Err(TryLockError::WouldBlock) =>
-                Err(io::ErrorKind::WouldBlock.into()),
-
-            Err(TryLockError::Poisoned(..)) =>
-                Err(io::ErrorKind::Other.into())
-        }
+    /// ROOMLER PATCH (FR-135 R12): wait until the stream has delivered a
+    /// frame `frame()` can take, at most `within`: whether one is waiting.
+    /// The stream's handler wakes it, so a caller that found the slot empty
+    /// waits for the delivery itself instead of polling.
+    pub fn wait_within(&self, within: Duration) -> bool {
+        self.frame.wait_within(within)
     }
 }
 

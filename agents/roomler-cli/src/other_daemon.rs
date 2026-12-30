@@ -27,6 +27,43 @@ pub(crate) enum Hint {
     Config,
 }
 
+/// #3762 — a Mac's system half, seen from a daemon whose status carries no
+/// network of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SystemHalf {
+    /// The daemon that answered is the only one here.
+    Absent,
+    /// A second daemon runs. Whose mesh the machine is on stays unsaid.
+    Runs,
+    /// It is installed, and does not answer: stopped, or between two starts.
+    Silent,
+}
+
+/// launchd's job file for the root daemon (roomlerd's `service::MACOS_PLIST`).
+const SYSTEM_HALFS_JOB: &str = "/Library/LaunchDaemons/com.roomler.daemon.plist";
+
+/// Is the system half installed on this Mac? The file stays while the daemon is
+/// stopped, and anyone may see that it is there.
+pub(crate) fn system_half_installed() -> bool {
+    cfg!(target_os = "macos") && Path::new(SYSTEM_HALFS_JOB).exists()
+}
+
+/// Which of the three: `runs` when a second daemon answers here, `privileged`
+/// the account of the one that answered the person, `installed` whether the
+/// system half's job file is there.
+///
+/// A one-row Mac has the same file, for its one daemon. That one answers as
+/// root, so it is never told that it waits for itself. The screen worker that
+/// answers the person there names no enrollment while root is away, so nothing
+/// is said of one.
+pub(crate) fn system_half(runs: bool, privileged: Option<bool>, installed: bool) -> SystemHalf {
+    match (runs, privileged, installed) {
+        (true, _, _) => SystemHalf::Runs,
+        (false, Some(false), true) => SystemHalf::Silent,
+        _ => SystemHalf::Absent,
+    }
+}
+
 /// The note's lines, a blank one first, or none at all.
 ///
 /// `other` is the root daemon's socket when this host runs a second daemon
@@ -208,6 +245,31 @@ mod tests {
                 on_this_host(hint, Some(false)),
                 the_words_before(hint),
                 "{hint:?}"
+            );
+        }
+    }
+
+    /// #3762 — only a per-user daemon on a Mac with the system half's job file,
+    /// where nothing else answers, waits for that half. A one-row Mac's daemon
+    /// has the file too and answers as root; a daemon that does not say its
+    /// account is taken for nothing.
+    #[test]
+    fn only_a_per_user_half_waits_for_a_silent_system_half() {
+        use SystemHalf::{Absent, Runs, Silent};
+        for (runs, privileged, installed, half) in [
+            (false, Some(false), true, Silent),
+            (false, Some(true), true, Absent),
+            (false, None, true, Absent),
+            (false, Some(false), false, Absent),
+            (false, Some(true), false, Absent),
+            (true, Some(false), true, Runs),
+            (true, Some(false), false, Runs),
+            (true, None, true, Runs),
+        ] {
+            assert_eq!(
+                system_half(runs, privileged, installed),
+                half,
+                "runs={runs} privileged={privileged:?} installed={installed}"
             );
         }
     }

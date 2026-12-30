@@ -51,7 +51,7 @@ use crate::forward::{
 use crate::signaling_link::{TunnelSignalingSink, TunnelSignalingSource};
 use crate::transport::quic::{self, QuicConnection, QuicPeer};
 use crate::transport::relay;
-use crate::transport::webrtc_dc::{Gather, TunnelPeer};
+use crate::transport::webrtc_dc::{Gather, PeerEnd, TunnelPeer};
 use crate::transport::{TRANSPORT_QUIC_DERP_V1, TRANSPORT_QUIC_V1, TRANSPORT_WEBRTC_DC_V1};
 
 /// A `JoinHandle` that aborts its task when dropped.
@@ -517,6 +517,8 @@ enum Plane {
     Dc {
         /// Kept so the peer lives exactly as long as the carrier.
         _peer: Arc<TunnelPeer>,
+        /// #5211 — the end of the peer's data path, for [`Carrier::dead`].
+        ended: watch::Receiver<Option<PeerEnd>>,
         demuxes: Arc<Vec<FlowDemux>>,
         rr_counter: Arc<AtomicUsize>,
         /// #2129 — cancels this carrier's live DC flows when the carrier is
@@ -651,7 +653,7 @@ impl Carrier {
                                 (host, port, true)
                             }
                             Ok(crate::socks5::Socks5Request::UdpAssociate) => {
-                                if let Err(e) = crate::udp::handle_associate(
+                                let associate = crate::udp::handle_associate(
                                     tcp,
                                     session_id,
                                     crate::udp::AssocCarrier::Dc { demuxes },
@@ -659,10 +661,20 @@ impl Carrier {
                                     sink,
                                     flow_counter_for_udp,
                                     session,
-                                )
-                                .await
-                                {
-                                    warn!(%peer_addr, %e, "socks5 UDP associate ended with error");
+                                );
+                                // #5211 — it ends with the carrier, as a TCP
+                                // connection does: dropped, it closes the
+                                // app's control connection. A flow of it goes
+                                // when its idle timer does.
+                                tokio::select! {
+                                    ended = associate => {
+                                        if let Err(e) = ended {
+                                            warn!(%peer_addr, %e, "socks5 UDP associate ended with error");
+                                        }
+                                    }
+                                    () = cancel.cancelled() => {
+                                        debug!(%peer_addr, "socks5 UDP associate ended with its session");
+                                    }
                                 }
                                 return;
                             }
@@ -770,11 +782,13 @@ impl Carrier {
     /// — the far side went silent; the stale-permit re-check is kept); or the
     /// QUIC connection itself died (quinn's keepalive/idle-timeout noticed the
     /// peer is gone while the WS control plane outlived it — without this the
-    /// session would keep taking connections whose flows can never open). The
-    /// latter two send the `rc:tunnel.terminate { io_error }` the loops sent,
-    /// a best-effort server-side reap so an old server doesn't carry a zombie
-    /// entry until the WS drops. Cancel-safe: nothing is consumed before it
-    /// resolves, so a `select!` may drop and re-create it freely.
+    /// session would keep taking connections whose flows can never open); or
+    /// the data channels ended (#5211), which an exit that still answers on
+    /// the control plane otherwise hides for good. All but the first send the
+    /// `rc:tunnel.terminate { io_error }` the loops sent, a best-effort
+    /// server-side reap so an old server doesn't carry a zombie entry until the
+    /// WS drops. Cancel-safe: nothing is consumed before it resolves, so a
+    /// `select!` may drop and re-create it freely.
     pub async fn dead(&self) {
         let mut dispatcher_done = self.dispatcher_done.clone();
         tokio::select! {
@@ -804,6 +818,20 @@ impl Carrier {
                     })
                     .await;
             }
+            end = self.channels_ended() => {
+                warn!(
+                    session_id = %self.session_id,
+                    signal = end.as_str(),
+                    "data channels ended; ending webrtc-dc session to reconnect (#5211)"
+                );
+                let _ = self
+                    .sink
+                    .send(ClientMsg::TunnelTerminate {
+                        session_id: self.session_id,
+                        reason: CloseReason::IoError,
+                    })
+                    .await;
+            }
         }
     }
 
@@ -820,14 +848,28 @@ impl Carrier {
         }
     }
 
-    /// The plane's own death signal: QUIC has one (`conn.closed()`); the DC
-    /// pool has none (its death surfaces through the dispatcher — the exit's
-    /// #1754 reap terminates the session — or the P7 backstop).
+    /// QUIC's own death signal, `conn.closed()`. The DC pool's is
+    /// [`Self::channels_ended`].
     async fn plane_lost(&self) -> quinn::ConnectionError {
         match &self.plane {
             Plane::Quic { conn, .. } => conn.closed().await,
             Plane::Dc { .. } => std::future::pending().await,
         }
+    }
+
+    /// #5211 — the DC pool's own death signal ([`TunnelPeer::watch_end`]). The
+    /// exit hears nothing when the association ends at this end alone, and goes
+    /// on answering forward requests, so neither the dispatcher nor the P7
+    /// backstop would ever end the session.
+    async fn channels_ended(&self) -> PeerEnd {
+        if let Plane::Dc { ended, .. } = &self.plane {
+            let mut ended = ended.clone();
+            let heard = ended.wait_for(Option::is_some).await.ok().and_then(|e| *e);
+            if let Some(end) = heard {
+                return end;
+            }
+        }
+        std::future::pending().await
     }
 }
 
@@ -1150,17 +1192,27 @@ async fn establish_webrtc(
     let peer = TunnelPeer::new_with(rtc_ice_servers, gather)
         .await
         .context("constructing TunnelPeer")?;
+    let ended = peer.watch_end();
 
     // Trickle ICE upstream.
+    // #5224 — a candidate waits until the offer has gone: ahead of it, it finds
+    // no peer at the exit and is dropped there. They come here one at a time, so
+    // the wait keeps their order. An establish that ends without an offer drops
+    // the sender, and the candidates with it.
+    let (offer_sent, offer_gone) = watch::channel(false);
     {
         let outbound = sink.clone();
         peer.on_local_ice_candidate(move |c| {
             let outbound = outbound.clone();
+            let mut offer_gone = offer_gone.clone();
             Box::pin(async move {
                 let Some(c) = c else {
                     debug!("ICE gathering complete (local)");
                     return;
                 };
+                if offer_gone.wait_for(|gone| *gone).await.is_err() {
+                    return;
+                }
                 let init = match c.to_json() {
                     Ok(i) => i,
                     Err(e) => {
@@ -1195,6 +1247,7 @@ async fn establish_webrtc(
     })
     .await
     .context("send TunnelSdpOffer")?;
+    offer_sent.send_replace(true);
 
     // Spawn the WS dispatcher. It handles every inbound ServerMsg
     // from this point on (SdpAnswer, Ice, TcpForwardAccept/Reject,
@@ -1287,6 +1340,7 @@ async fn establish_webrtc(
         _dispatcher: dispatcher_task,
         plane: Plane::Dc {
             _peer: peer_for_dispatch,
+            ended,
             demuxes,
             rr_counter: Arc::new(AtomicUsize::new(0)),
             // #2129 — dropping this carrier ends its live DC flows.
@@ -2563,6 +2617,85 @@ mod tests {
         }
     }
 
+    /// #5224 — a control plane that takes a while over the offer, and then takes
+    /// it or, with `refuses`, does not. It answers nothing.
+    struct SlowOffer {
+        tx: mpsc::UnboundedSender<ClientMsg>,
+        refuses: bool,
+    }
+
+    #[async_trait]
+    impl TunnelSignalingSink for SlowOffer {
+        async fn send(&self, msg: ClientMsg) -> anyhow::Result<()> {
+            if matches!(msg, ClientMsg::TunnelSdpOffer { .. }) {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                anyhow::ensure!(!self.refuses, "the offer does not go");
+            }
+            self.tx.send(msg).context("the test listens")
+        }
+    }
+
+    struct SilentSource;
+
+    #[async_trait]
+    impl TunnelSignalingSource for SilentSource {
+        async fn recv(&mut self) -> Option<ServerMsg> {
+            std::future::pending().await
+        }
+    }
+
+    /// What a client puts on the control plane as it builds its data channels
+    /// over a [`SlowOffer`], for two seconds, and whether it is still at it.
+    async fn what_a_client_sends(refuses: bool) -> (Vec<&'static str>, bool) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TunnelSignalingSink> = Arc::new(SlowOffer { tx, refuses });
+        let session_id = ObjectId::new();
+        let mut client = tokio::spawn(establish_webrtc(
+            Box::new(SilentSource),
+            sink.clone(),
+            session_id,
+            vec![],
+            Target::Static {
+                host: "127.0.0.1".into(),
+                port: 1,
+            },
+            Arc::new(SessionThroughput::default()),
+            TerminateOnDrop::new(sink, session_id),
+            Gather::LoopbackOnly,
+        ));
+        let ended = tokio::time::timeout(Duration::from_secs(2), &mut client).await;
+        client.abort();
+        let mut sent = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            sent.push(match msg {
+                ClientMsg::TunnelSdpOffer { .. } => "offer",
+                ClientMsg::TunnelIce { .. } => "candidate",
+                ClientMsg::TunnelTerminate { .. } => "terminate",
+                other => panic!("not of a handshake: {other:?}"),
+            });
+        }
+        (sent, ended.is_err())
+    }
+
+    /// #5224 — the exit has a peer for a session once it has the offer, and
+    /// drops a candidate that comes ahead of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clients_candidates_go_after_its_offer() {
+        let (sent, waits) = what_a_client_sends(false).await;
+        assert!(waits, "the client waits for its answer");
+        assert_eq!(sent.first(), Some(&"offer"), "{sent:?}");
+        assert!(sent.contains(&"candidate"), "{sent:?}");
+    }
+
+    /// #5224 — the wait ends with the attempt: no candidate of a session whose
+    /// offer never went comes out later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_whose_offer_does_not_go_sends_no_candidate() {
+        let (sent, waits) = what_a_client_sends(true).await;
+        assert!(!waits, "the attempt ends");
+        assert!(!sent.contains(&"candidate"), "{sent:?}");
+    }
+
     /// #1754 — a live [`TerminateOnDrop`] that is simply dropped sends exactly
     /// one `rc:tunnel.terminate` (reason `ClientShutdown`) for its session. This
     /// is the early-`?`-return / normal-completion path: the driver returns and
@@ -3651,6 +3784,7 @@ mod tests {
         session_id: ObjectId,
     ) -> (Carrier, TestControl, Arc<TunnelPeer>, TunnelPeer) {
         let offerer = TunnelPeer::new(vec![]).await.unwrap();
+        let ended = offerer.watch_end();
         let answerer = TunnelPeer::new(vec![]).await.unwrap();
         let answerer_pc = answerer.peer_connection();
         offerer.on_local_ice_candidate(move |c| {
@@ -3742,6 +3876,7 @@ mod tests {
             _dispatcher: dispatcher,
             plane: Plane::Dc {
                 _peer: Arc::clone(&peer),
+                ended,
                 demuxes,
                 rr_counter: Arc::new(AtomicUsize::new(0)),
                 cancel: CancelOnDrop::new(),
@@ -3812,15 +3947,127 @@ mod tests {
         let eof = tokio::time::timeout(Duration::from_secs(2), app.read(&mut b))
             .await
             .expect("dropping the carrier must end the live connection within 2 s");
-        assert!(
-            matches!(eof, Ok(0) | Err(_)),
-            "the app sees EOF or RST, not live bytes: {eof:?}"
-        );
+        assert!(eof.is_err(), "cut, not ended (#5211): {eof:?}");
 
         // Keep the exit peer alive until here, so only the carrier drop could
         // have ended the flow.
         drop(_exit_peer);
         drop(_client_peer);
+    }
+
+    /// #5211 — the client's own SCTP association ends under a live connection,
+    /// and nothing is said on the control plane. `stop` closes the client's
+    /// DTLS with it, so the exit hears a `close_notify` here, which the field's
+    /// fault does not send. The client's half is what this holds: its peer
+    /// connection goes on reading `connected`, so only its channels can tell.
+    /// The carrier must read dead at once and tell the server, and its drop
+    /// must end the connection and close the peer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dc_carrier_is_dead_when_its_association_ends() {
+        use tokio::io::AsyncReadExt;
+        use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+
+        let session_id = ObjectId::new();
+        let (carrier, mut ctl, client_peer, _exit_peer) = dc_carrier_for_test(session_id).await;
+        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut app = tokio::net::TcpStream::connect(local.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (tcp, peer_addr) = local.accept().await.unwrap();
+        carrier.carry(tcp, peer_addr);
+        let flow_id = match next_client_msg(&mut ctl.sink_rx, "TcpForwardRequest").await {
+            ClientMsg::TcpForwardRequest { flow_id, .. } => flow_id,
+            other => panic!("expected TcpForwardRequest, got {other:?}"),
+        };
+        ctl.src_tx
+            .send(ServerMsg::TcpForwardAccept {
+                session_id,
+                flow_id,
+                dc_index: 0,
+            })
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), carrier.dead())
+                .await
+                .is_err(),
+            "the carrier serves while its association lives"
+        );
+
+        client_peer.peer_connection().sctp().stop().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), carrier.dead())
+            .await
+            .expect("the carrier reads dead once its association ended");
+        assert!(
+            client_peer.is_connected(),
+            "the peer connection's state does not tell"
+        );
+        loop {
+            match next_client_msg(&mut ctl.sink_rx, "TunnelTerminate").await {
+                ClientMsg::TunnelTerminate {
+                    session_id: sid,
+                    reason,
+                } => {
+                    assert_eq!((sid, reason), (session_id, CloseReason::IoError));
+                    break;
+                }
+                // The flow may have seen its channel go first.
+                ClientMsg::TcpClosed { .. } | ClientMsg::TcpHalfClose { .. } => {}
+                other => panic!("expected TunnelTerminate, got {other:?}"),
+            }
+        }
+
+        // What a dead carrier's owner does with it.
+        drop(carrier);
+        let mut b = [0u8; 1];
+        let end = tokio::time::timeout(Duration::from_secs(2), app.read(&mut b))
+            .await
+            .expect("the live connection ends with its carrier");
+        assert!(end.is_err(), "cut, not ended: {end:?}");
+        let pc = client_peer.peer_connection();
+        drop(client_peer);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pc.connection_state() != RTCPeerConnectionState::Closed {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the peer is closed, not only dropped");
+    }
+
+    /// #5211 — a SOCKS5 UDP association of a DC carrier ends with the carrier,
+    /// as its TCP connections do (#2129): the app sees its control connection
+    /// close, and does not send datagrams into a session that is gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_a_dc_carrier_ends_its_udp_association() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut carrier, _ctl, _client_peer, _exit_peer) =
+            dc_carrier_for_test(ObjectId::new()).await;
+        carrier.target = Target::Socks5;
+        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut app = tokio::net::TcpStream::connect(local.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (tcp, peer_addr) = local.accept().await.unwrap();
+        carrier.carry(tcp, peer_addr);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::socks5::client_udp_associate(&mut app),
+        )
+        .await
+        .expect("the relay answers")
+        .expect("UDP ASSOCIATE is granted");
+        assert_eq!(carrier.active(), 1, "the association is in flight");
+
+        drop(carrier);
+
+        let mut b = [0u8; 1];
+        let end = tokio::time::timeout(Duration::from_secs(2), app.read(&mut b))
+            .await
+            .expect("the association's control connection closes with the carrier");
+        assert!(matches!(end, Ok(0) | Err(_)), "EOF or RST, got {end:?}");
     }
 
     /// #4639 — the open's two refusals leave the driver typed, so a client

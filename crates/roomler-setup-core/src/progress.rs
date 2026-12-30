@@ -247,8 +247,8 @@ pub enum ProgressEvent {
 pub struct StepRow {
     /// The step's name (`"resolve"`, …, as in `Error`), or `"warning"`.
     pub step: String,
-    /// `"pending"`, `"running"`, `"done"`, `"failed"` or `"not_reached"`, and
-    /// `"warning"` for a warning's row.
+    /// `"pending"`, `"running"`, `"done"`, `"failed"`, `"later"` or
+    /// `"not_reached"`, and `"warning"` for a warning's row.
     pub state: String,
     /// What the person reads: what the step does, or the warning's words.
     pub label: String,

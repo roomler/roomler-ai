@@ -91,10 +91,10 @@ dist/
 files/geoip/*
 !files/geoip/README.md
 
-# Code-signing operator state + local key material (scripts/signing/).
-# The state file holds only public identifiers, but dev-cert/ holds a real
-# private key -- never commit either.
-scripts/signing/.roomler-signing.json
+# Code-signing local key material (scripts/signing/): dev-cert/ holds a real
+# private key, and apple/ is never committed either. The state file beside
+# them, .roomler-signing.json, holds only public identifiers and is tracked on
+# purpose (scripts/signing/README.md, "State"), so it is not listed here.
 scripts/signing/dev-cert/
 scripts/signing/apple/
 # gpg/: everything is secret EXCEPT the public key, which must be committed

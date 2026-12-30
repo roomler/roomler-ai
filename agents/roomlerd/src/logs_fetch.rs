@@ -27,7 +27,6 @@
 
 use anyhow::{Context, Result, anyhow};
 use std::path::PathBuf;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 
 /// Default tail size when the browser doesn't specify `lines`. Sized
 /// to a few seconds of busy-period output — enough to capture the
@@ -325,14 +324,20 @@ fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
 ///
 /// Public for unit testing — production callers go through `fetch_tail`.
 pub async fn read_tail_lines(path: &std::path::Path, count: usize) -> Result<(Vec<String>, bool)> {
-    let mut file = tokio::fs::OpenOptions::new()
-        .read(true)
-        .open(path)
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || tail_lines(&path, count))
         .await
+        .context("the log's reader ended")?
+}
+
+/// [`read_tail_lines`], on a thread that may block. A log that another program
+/// has open is an error ([`crate::logging::open_to_read`]).
+fn tail_lines(path: &std::path::Path, count: usize) -> Result<(Vec<String>, bool)> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = crate::logging::open_to_read(path)
         .with_context(|| format!("opening {}", path.display()))?;
     let total_len = file
         .metadata()
-        .await
         .with_context(|| format!("stat {}", path.display()))?
         .len();
 
@@ -346,8 +351,8 @@ pub async fn read_tail_lines(path: &std::path::Path, count: usize) -> Result<(Ve
         let read_at = pos.saturating_sub(CHUNK);
         let read_len = (pos - read_at) as usize;
         let mut chunk = vec![0u8; read_len];
-        file.seek(SeekFrom::Start(read_at)).await?;
-        file.read_exact(&mut chunk).await?;
+        file.seek(SeekFrom::Start(read_at))?;
+        file.read_exact(&mut chunk)?;
         // Count newlines in this chunk (excluding a possibly-final
         // newline of the file itself — we treat any newline as a
         // line separator).
@@ -374,6 +379,32 @@ pub async fn read_tail_lines(path: &std::path::Path, count: usize) -> Result<(Ve
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    /// A log that another program has open is said to be, and not waited for.
+    #[cfg(windows)]
+    #[test]
+    fn a_log_in_use_is_not_waited_for() {
+        use roomler_node_core::no_wait::test_support::{Holder, Kind, done_beside};
+        for kind in Kind::STOP_A_READ {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("t.log");
+            std::fs::write(&path, "a line\n").unwrap();
+            let holder = Holder::of(&path, kind);
+            let later = std::time::Duration::from_secs(3);
+            let said = done_beside(Some(&holder), later, move || {
+                tokio::runtime::Runtime::new()
+                    .expect("a runtime")
+                    .block_on(read_tail_lines(&path, 10))
+            });
+            let e = said
+                .unwrap_or_else(|| panic!("{kind:?}: waited for the other program"))
+                .expect_err("it is in use");
+            assert!(
+                format!("{e:#}").contains("another program has it open"),
+                "{e:#}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn read_tail_lines_small_file_no_truncation() {

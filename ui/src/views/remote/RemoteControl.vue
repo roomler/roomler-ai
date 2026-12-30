@@ -313,7 +313,11 @@
            during a connected session — the phone use case is the
            main driver but desktop operators have asked for it too
            (the field-test host use case where the user types the host's
-           username during an unlock from another PC). -->
+           username during an unlock from another PC).
+           #5277 — while it is open, a press does not take the focus from the
+           keyboard's own field: that blur closed it, and the click of the same
+           press opened it again. A click with no press (Enter, Space, a screen
+           reader) is as before. -->
       <v-btn
         v-if="rc.phase.value === 'connected'"
         icon
@@ -323,6 +327,7 @@
         :color="mobileKeyboardOpen ? 'primary' : undefined"
         :aria-label="mobileKeyboardOpen ? 'Hide soft keyboard' : 'Show soft keyboard'"
         :title="mobileKeyboardOpen ? 'Hide keyboard' : 'Show keyboard'"
+        @pointerdown="mobileKeyboardOpen && $event.preventDefault()"
         @click="mobileKeyboardOpen = !mobileKeyboardOpen"
       >
         <v-icon>mdi-keyboard</v-icon>
@@ -852,7 +857,7 @@
                   icon
                   size="x-small"
                   variant="text"
-                  title="Cancel"
+                  :title="t.kind === 'upload' && t.name.includes('/') ? 'Cancel this folder' : 'Cancel'"
                   @click="rc.cancelTransfer(t.id)"
                 >
                   <v-icon>mdi-close-circle-outline</v-icon>
@@ -984,6 +989,15 @@
       style="display: none"
       @change="onFilePicked"
     />
+    <!-- #3740 — a whole folder, for Settings' button and the files drawer's. -->
+    <input
+      ref="folderInput"
+      type="file"
+      webkitdirectory
+      style="display: none"
+      data-testid="rc-folder-input"
+      @change="onFolderPicked"
+    />
 
     <!-- Viewer. Wrapped in a Material-elevation v-card so the
          render pane reads as a window into another machine —
@@ -1096,6 +1110,27 @@
             {{ t('remote.session.endedByHost.reconnect') }}
           </v-btn>
         </template>
+        <!-- #2781 - the device's network lets nothing through. The alert above
+             says why and what helps; trying again is the person's to ask for,
+             since this page no longer does it on its own. -->
+        <template v-else-if="rc.endedBy.value === 'no_path'">
+          <v-icon size="96" color="warning">mdi-lan-disconnect</v-icon>
+          <p class="text-h6 mt-2" data-testid="rc-no-path">
+            {{ t('remote.session.noPath.title') }}
+          </p>
+          <v-btn
+            color="primary"
+            variant="flat"
+            size="small"
+            class="mt-3"
+            prepend-icon="mdi-refresh"
+            :disabled="!canConnect"
+            data-testid="rc-no-path-retry"
+            @click="startSession"
+          >
+            {{ t('remote.session.noPath.retry') }}
+          </v-btn>
+        </template>
         <template v-else>
           <v-icon size="96" color="grey-lighten-1">mdi-desktop-classic</v-icon>
           <p class="text-body-1 mt-2">
@@ -1178,6 +1213,36 @@
         </v-dialog>
       </div>
 
+      <!-- #2781 - the device named no network path, and this page asks again by
+           itself, half a minute later at most. The notice above says why and
+           what helps. Ahead of the two stages below, which say what a session
+           before the redial left (the computer sleeps, no picture): the device
+           has spoken since, and only here can the person ask at once. -->
+      <div
+        v-else-if="rc.phase.value === 'reconnecting' && rc.noPathRetrying.value"
+        class="empty-state"
+        data-testid="rc-no-path-waiting"
+      >
+        <v-icon size="96" color="warning">mdi-lan-disconnect</v-icon>
+        <p class="text-h6 mt-2">{{ t('remote.session.noPath.title') }}</p>
+        <p class="text-body-2 text-medium-emphasis">{{ t('remote.session.noPath.waiting') }}</p>
+        <div class="d-flex justify-center ga-2 mt-3">
+          <v-btn
+            color="primary"
+            variant="flat"
+            size="small"
+            prepend-icon="mdi-refresh"
+            data-testid="rc-no-path-retry-now"
+            @click="rc.retryNow()"
+          >
+            {{ t('remote.session.noPath.retry') }}
+          </v-btn>
+          <v-btn variant="tonal" size="small" data-testid="rc-no-path-cancel" @click="leave()">
+            Cancel
+          </v-btn>
+        </div>
+      </div>
+
       <!-- FR-93 P5j — the computer said it was going to sleep, and this viewer
            is redialling it. Before, every attempt read "Requesting session…" or
            "Connection lost" for as long as the computer slept. -->
@@ -1242,6 +1307,14 @@
       >
         <v-progress-circular indeterminate size="64" />
         <p class="text-body-1 mt-4">{{ phaseLabel }}</p>
+        <!-- #3962 — nobody at the device sees the question, and it still waits. -->
+        <p
+          v-if="rc.consentNoSurface.value"
+          class="text-body-2 mt-2"
+          data-testid="rc-consent-no-surface"
+        >
+          {{ t('remote.session.consentNoSurface') }}
+        </p>
       </div>
 
       <!-- S3 — previously the 'reconnecting' and 'error' phases fell
@@ -2052,6 +2125,15 @@
           >
             {{ clipboardRefusal }}
           </div>
+          <!-- #2947: on a phone the denial is said here, not in a notice. -->
+          <div
+            v-if="rc.clipboardGranted.value && !clipboardRefusal && clipboardAutoSyncOn && coarsePointer && rc.clipboardSyncBlocked.value"
+            class="text-caption text-medium-emphasis mt-n1 mb-2 ml-1"
+            data-testid="rc-clipboard-autosync-blocked"
+          >
+            The browser does not let this page read your clipboard, so what you copy here is not sent to the device by
+            itself. To allow it in Chrome: menu, Page info, Permissions, Clipboard.
+          </div>
           <!-- FR-13 (#789): mac hosts only — Ctrl chords translate to Cmd
                (copy/paste work); switch OFF to send literal Ctrl for
                terminal work (SIGINT etc). -->
@@ -2102,6 +2184,20 @@
               Upload file → remote
             </v-btn>
             <v-btn
+              v-if="folderPickable"
+              block
+              variant="tonal"
+              prepend-icon="mdi-folder-upload"
+              :loading="uploadBusy"
+              :disabled="!!filesRefusal"
+              :title="filesRefusal ?? undefined"
+              class="mb-2"
+              data-testid="rc-folder-upload"
+              @click="pickFolder()"
+            >
+              Upload folder → remote
+            </v-btn>
+            <v-btn
               block
               variant="tonal"
               prepend-icon="mdi-folder-open"
@@ -2132,17 +2228,16 @@
                  greyed button with no tooltip was the one place that reason
                  could not reach. The entry shows for `list` (a desktop was
                  there at hello time) and for `status` (the agent will answer
-                 honestly either way). -->
+                 honestly either way). `status` alone is also what a device says
+                 that did not ask, because on Wayland the question would start an
+                 X server (#5360): the hint then says what a click does, and
+                 gives no reason. -->
             <v-btn
-              v-if="agentSupportsApps"
+              v-if="appsButton.shown"
               block
               variant="tonal"
               prepend-icon="mdi-apps"
-              :title="
-                agentAppsCaps.includes('list')
-                  ? 'List, focus or launch apps on the controlled host'
-                  : 'Remote apps were not available when roomlerd on this device announced itself — open to see why'
-              "
+              :title="appsButton.hint"
               class="mb-2"
               @click="openAppsDialog(); settingsOpen = false"
             >
@@ -2483,6 +2578,19 @@
           <v-icon>mdi-upload</v-icon>
         </v-btn>
         <input ref="drawerFileInput" type="file" multiple hidden @change="onDrawerFilePicked" />
+        <v-btn
+          v-if="filesTouchOnly && folderPickable"
+          icon
+          variant="text"
+          size="small"
+          :disabled="dirLoading || drawerUploadDestPath() === undefined"
+          title="Upload a folder here"
+          aria-label="Upload a folder here"
+          data-testid="files-upload-folder-here"
+          @click="pickFolder(drawerUploadDestPath())"
+        >
+          <v-icon>mdi-folder-upload</v-icon>
+        </v-btn>
         <v-text-field
           v-model="dirPathInput"
           density="compact"
@@ -2612,6 +2720,7 @@ import {
   thisDevicesFromPick,
 } from '@/composables/useRemoteControl'
 import { offersBreakGlass } from '@/composables/breakGlass'
+import { remoteAppsButton } from '@/composables/remoteAppsButton'
 import { createLatest } from '@/composables/remoteDirListing'
 import {
   PICKER_CHROMAS,
@@ -2628,6 +2737,7 @@ import {
 } from '@/composables/videoCells'
 import { useI18n } from 'vue-i18n'
 import { useSnackbar } from '@/composables/useSnackbar'
+import { canPickFolder, downloadsOutcomeMessage, pickedFolderEntries, type DownloadOutcome } from '@/composables/fileTransfers'
 import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
 import {
   describeRecordReason,
@@ -3200,6 +3310,25 @@ async function onFilePicked(ev: Event) {
   }
 }
 
+// #3740 — a folder picked instead of dropped: a phone, a tablet and the
+// keyboard have nothing to drag. It takes a drop's queue and names
+// (`pickedFolderEntries`), into Downloads or the drawer's folder on screen.
+const folderInput = ref<HTMLInputElement | null>(null)
+const folderPickable = canPickFolder()
+let folderPickDest: string | undefined
+function pickFolder(destPath?: string) {
+  folderPickDest = destPath
+  folderInput.value?.click()
+}
+async function onFolderPicked(ev: Event) {
+  const input = ev.target as HTMLInputElement | null
+  const { entries, note } = pickedFolderEntries(input?.files ?? [])
+  if (input) input.value = '' // allow re-picking the same folder
+  if (filesRefusal.value) return showError(filesRefusal.value)
+  if (note) showSnackbar(note, 'warning', 10000)
+  await uploadMany(entries, folderPickDest)
+}
+
 // --- staging quick-access ---
 //
 // A SENTINEL, not a path. The agent resolves it against its own layout
@@ -3432,7 +3561,7 @@ function downloadLabel(entry: { name: string; is_dir: boolean }): string {
   return agentSupportsDownload.value ? `Download ${entry.name}` : 'Download needs roomlerd 0.3.0+'
 }
 
-async function downloadEntry(entry: { name: string; is_dir: boolean }) {
+async function downloadEntry(entry: { name: string; is_dir: boolean }): Promise<DownloadOutcome> {
   // Reuse `nextDirPath`'s separator logic via a small wrapper:
   // for file entries the helper returns null (it's "next dir to
   // navigate to", not "next host path"), so flip is_dir=true and
@@ -3444,7 +3573,7 @@ async function downloadEntry(entry: { name: string; is_dir: boolean }) {
     currentDirPath.value,
     isRootsView.value,
   )
-  if (fullPath === null) return
+  if (fullPath === null) return 'failed'
   try {
     if (entry.is_dir) {
       const r = await rc.downloadFolder(fullPath, `${entry.name}.zip`)
@@ -3453,10 +3582,16 @@ async function downloadEntry(entry: { name: string; is_dir: boolean }) {
       const r = await rc.downloadFile(fullPath, entry.name)
       showSuccess(`Downloaded ${r.name} (${formatFileSize(r.bytes)})`)
     }
+    return 'done'
   } catch (e) {
-    // #3726 — the Transfers row's Cancel, which the person chose.
-    if (isTransferCancelled(e)) showSnackbar(`Download cancelled: ${entry.is_dir ? `${entry.name}.zip` : entry.name}`, 'info', 4000)
-    else showError(`Download failed: ${(e as Error).message}`)
+    // #3726 — the Transfers row's Cancel, or the save dialog closed (#3739):
+    // the person chose it.
+    if (isTransferCancelled(e)) {
+      showSnackbar(`Download cancelled: ${entry.is_dir ? `${entry.name}.zip` : entry.name}`, 'info', 4000)
+      return 'cancelled'
+    }
+    showError(`Download failed: ${(e as Error).message}`)
+    return 'failed'
   }
 }
 
@@ -3630,25 +3765,13 @@ function onWindowKeyDownForDrawer(ev: KeyboardEvent) {
 async function downloadEntries(
   entries: { name: string; is_dir: boolean }[]
 ) {
-  let success = 0
-  let failed = 0
-  for (const entry of entries) {
-    try {
-      await downloadEntry(entry)
-      success++
-    } catch (e) {
-      failed++
-      void e
-    }
-  }
+  const outcomes: DownloadOutcome[] = []
+  for (const entry of entries) outcomes.push(await downloadEntry(entry))
   if (entries.length > 1) {
-    if (failed === 0) {
-      showSuccess(`Downloaded ${success} entries`)
-    } else if (success === 0) {
-      showError(`All ${failed} downloads failed`)
-    } else {
-      showError(`Downloaded ${success}/${entries.length} — ${failed} failed`)
-    }
+    const said = downloadsOutcomeMessage(outcomes)
+    if (said.level === 'success') showSuccess(said.text)
+    else if (said.level === 'info') showSnackbar(said.text, 'info', 4000)
+    else showError(said.text)
   }
 }
 
@@ -3852,10 +3975,13 @@ function toggleClipboardAutoSync() {
 // One-shot hint when Chrome denies clipboard-read for the auto-sync
 // engine (the latch only fires on a REAL permission denial, not focus
 // races). Manual buttons keep working — their reads are gesture-anchored.
+// Not on a phone (#2947): a notice lies over the picture and the on-screen
+// controls there, and Android's Chrome has no such icon. Settings says it,
+// under the switch.
 watch(
   () => rc.clipboardSyncBlocked.value,
   (blocked) => {
-    if (blocked) {
+    if (blocked && !coarsePointer) {
       showError(
         'Clipboard auto-sync needs clipboard permission — click the clipboard icon in Chrome\'s address bar, or use the manual toolbar buttons.',
       )
@@ -5222,10 +5348,10 @@ const agentSupportsBrowse = computed(() => agentFilesCaps.value.includes('browse
 // `unavailable: {code, reason}`. The entry shows for either and the DIALOG
 // carries the truth, because the hello is a boot-time snapshot: `list`
 // missing from it can mean nobody had logged in yet when the daemon started,
-// and only the live reply can say.
-const agentAppsCaps = computed<string[]>(() => agent.value?.capabilities?.apps ?? [])
-const agentSupportsApps = computed(
-  () => agentAppsCaps.value.includes('list') || agentAppsCaps.value.includes('status'),
+// or that it did not ask, because the question would start an X server
+// (#5360), and only the live reply can say.
+const appsButton = computed(() =>
+  remoteAppsButton(agent.value?.capabilities?.apps ?? []),
 )
 const agentSupportsDownload = computed(() =>
   agentFilesCaps.value.includes('download') || agentFilesCaps.value.includes('download-folder')

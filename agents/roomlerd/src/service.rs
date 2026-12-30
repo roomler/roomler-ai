@@ -398,7 +398,7 @@ pub fn repair_session_wants_at_start() {
 /// `service status --as-service`, `None` for everything else (any other
 /// spelling takes the normal path, full startup included).
 ///
-/// The companion runs both every 10 s (`probe_service_state`). They ask the
+/// The companion runs both every 10 s, on Windows up to 0.4.259 (#5204). They ask the
 /// SERVICE MANAGER one question, so the daemon answers them before any of its
 /// own startup — DPI and timer requests, the companion scan, the legacy-tree
 /// migration, the persistent log file — which is read here, ahead of clap and
@@ -569,7 +569,7 @@ pub mod system {
     /// The `service status --as-service` answer on Linux and macOS.
     ///
     /// ⚠️ It names its own unit and never reads `Roomler: …`: the companion
-    /// polls this command every 10 s on every OS and reads a `Roomler:` line
+    /// polls this command every 10 s there, and reads a `Roomler:` line
     /// as WINDOWS' SCM service (`scm_answer` in roomler-desktop). A Unix host
     /// answering in that shape would be shown as one. Pinned by a test.
     pub fn status_line(os: Os, loaded: &str, enabled: &str) -> String {
@@ -725,24 +725,29 @@ pub fn stop_system() -> Result<String> {
 #[cfg(target_os = "windows")]
 pub(crate) mod user_task;
 #[cfg(target_os = "windows")]
-pub(crate) use windows::Schtasks;
+pub(crate) use windows::{Schtasks, autostart_runs};
 
 #[cfg(target_os = "windows")]
-mod windows {
+pub(crate) mod windows {
     use super::user_task;
     use super::*;
     use std::path::PathBuf;
-    use std::process::Command;
+    use std::process::{Command, Output};
 
-    /// Every `schtasks` spawn, without a console window: FR-84 D6's wizard
+    /// Every run of `schtasks`, without a console window: FR-84 D6's wizard
     /// calls [`start`] in-process, and a GUI process has no console for a
     /// child to share — each spawn would flash one.
-    fn schtasks() -> Command {
+    ///
+    /// One that another program has open is not run, and that is an error, as
+    /// any other start that fails: each caller has its own answer to a question
+    /// that could not be asked, and none is "no such task".
+    fn schtasks(args: &[&str]) -> std::io::Result<Output> {
+        use roomler_node_core::no_wait::{self, Deadline};
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut cmd = Command::new(crate::appdirs::system32_tool("schtasks.exe"));
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd
+        let mut cmd = Command::new(no_wait::windows_tool("schtasks.exe"));
+        cmd.args(args).creation_flags(CREATE_NO_WINDOW);
+        no_wait::output_kept(&mut cmd, Deadline::for_a_start())
     }
 
     /// #3801 — the SID of the account this process runs as, from its token:
@@ -766,19 +771,7 @@ mod windows {
         /// one. A query this process is refused, a document that does not
         /// parse and a name the system cannot resolve are `None`: not its own.
         fn principal(&self, name: &str) -> Option<String> {
-            let out = schtasks()
-                .args(["/Query", "/TN", name, "/XML"])
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let user = user_task::principal_user_id(&user_task::console_text(&out.stdout))?;
-            if user_task::is_sid(&user) {
-                Some(user)
-            } else {
-                account_sid(&user)
-            }
+            principal_of(name).ok().flatten()
         }
 
         fn names(&self) -> Option<Vec<String>> {
@@ -804,6 +797,50 @@ mod windows {
         fn may_replace(&self, name: &str) -> Option<bool> {
             task_file_may_be_replaced(name)
         }
+    }
+
+    /// [`Schtasks`]' `principal`. An error: `schtasks` was not run, so the question
+    /// was not asked.
+    fn principal_of(name: &str) -> std::io::Result<Option<String>> {
+        let out = schtasks(&["/Query", "/TN", name, "/XML"])?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let user = user_task::principal_user_id(&user_task::console_text(&out.stdout));
+        Ok(user.and_then(|user| {
+            if user_task::is_sid(&user) {
+                Some(user)
+            } else {
+                account_sid(&user)
+            }
+        }))
+    }
+
+    /// #5330 — the programs this account's autostart task runs, from the task's
+    /// own file under `System32\Tasks`: that is UTF-16, while `schtasks` writes
+    /// a definition in the console's code page, which has no letters for many a
+    /// folder's name. `Ok` and empty: the account has no such task.
+    pub(crate) fn autostart_runs() -> Result<Vec<String>> {
+        let account = own_account()?;
+        let Some(name) = user_task::own_autostart(&Schtasks, &account) else {
+            user_task::none_is_own(principal_of, &account)?;
+            return Ok(Vec::new());
+        };
+        task_runs(&name)
+    }
+
+    /// The programs the task `name` runs, from its own file ([`autostart_runs`]).
+    fn task_runs(name: &str) -> Result<Vec<String>> {
+        use roomler_node_core::no_wait::{self, Deadline};
+        let file = crate::appdirs::system32_tool(&format!(r"Tasks\{name}"));
+        let xml = no_wait::read(&file, Deadline::for_a_start())
+            .context("reading the task's definition")?;
+        let commands = user_task::commands(&user_task::console_text(&xml));
+        anyhow::ensure!(
+            !commands.is_empty(),
+            "the task's definition names no program"
+        );
+        Ok(commands)
     }
 
     /// FR-150 P1a — may this account, from a medium token, replace and delete
@@ -869,40 +906,65 @@ mod windows {
     /// account's task, and `Roomler start-<SID>`'s when a daemon should start
     /// (`start_soon` is not empty). With `own_descriptor` off, the task's
     /// definition before FR-150 and no start task.
+    ///
+    /// #4160 — both name `account`, the SID from this process's token, as who
+    /// they run as. A name built from `%USERDOMAIN%` and `%USERNAME%` is
+    /// whatever started this process says it is: under OpenSSH on a workgroup
+    /// computer it was `WORKGROUP\<user>`, an account Windows does not have.
     fn definitions(
         name: &str,
         command: &str,
-        user: &str,
         account: &str,
         start_soon: &str,
         now: chrono::DateTime<chrono::Utc>,
         own_descriptor: bool,
     ) -> (String, Option<String>) {
-        let xml = render_task_xml(name, command, user, start_soon);
+        let xml = render_task_xml(name, command, account, start_soon);
         if !own_descriptor {
             return (xml, None);
         }
-        let descriptor = task_descriptor(account);
-        let start = (!start_soon.is_empty()).then(|| {
-            with_descriptor(
-                &render_start_task_xml(&user_task::start_task(account), command, user, now),
-                &descriptor,
-            )
-        });
-        (with_descriptor(&xml, &descriptor), start)
+        let start = (!start_soon.is_empty()).then(|| start_definition(command, account, now));
+        (with_descriptor(&xml, &task_descriptor(account)), start)
     }
+
+    /// The definition of `account`'s start task, which has `command` start the daemon.
+    fn start_definition(
+        command: &str,
+        account: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> String {
+        with_descriptor(
+            &render_start_task_xml(&user_task::start_task(account), command, account, now),
+            &task_descriptor(account),
+        )
+    }
+
+    /// The accounts Windows keeps for its services: LocalSystem, LocalService and
+    /// NetworkService. #4160 — nobody signs in as one, so none has a per-user task.
+    const SERVICE_ACCOUNTS: [&str; 3] = ["S-1-5-18", "S-1-5-19", "S-1-5-20"];
 
     /// `enrolled`: a config exists, so a started daemon has something to do. A
     /// fresh MSI has none, and starts nothing until `enroll` and `service start`.
     pub fn install(enrolled: bool) -> Result<()> {
+        install_for(&mut Schtasks, &own_account()?, enrolled)
+    }
+
+    /// [`install`] for `account`, the one this process runs as, in `lib`.
+    fn install_for(lib: &mut impl user_task::Library, account: &str, enrolled: bool) -> Result<()> {
+        if SERVICE_ACCOUNTS.contains(&account) {
+            bail!(
+                "this ran as {account}, an account Windows keeps for its services, and such an \
+                 account has no per-user task. Run `roomlerd service install` as the person this \
+                 device is for, or `roomlerd service install --as-service` from an elevated \
+                 prompt for the machine-wide service"
+            );
+        }
         let exe = std::env::current_exe().context("locating current exe")?;
-        let user = current_user_qualified().context("resolving current user")?;
-        let account = own_account()?;
         let own_descriptor = own_descriptor_wanted();
         let mut command = task_command(&exe);
         if command != exe
             && applocker_exe_policy_in_force()
-            && launcher_is_blocked(&command, &user, &account, own_descriptor)
+            && launcher_is_blocked(&command, account, own_descriptor)
         {
             eprintln!(
                 "This machine's AppLocker policy does not let {} start, so the task runs {} \
@@ -921,23 +983,15 @@ mod windows {
         } else {
             String::new()
         };
-        let name = user_task::autostart(&account);
-        let (xml, start) = definitions(
-            &name,
-            &exe_str,
-            &user,
-            &account,
-            &start_soon,
-            now,
-            own_descriptor,
-        );
+        let name = user_task::autostart(account);
+        let (xml, start) = definitions(&name, &exe_str, account, &start_soon, now, own_descriptor);
         // #3801: the account's own task, then a legacy one of its own retired,
         // never another account's. FR-150 P1a: a task its account cannot
         // replace registered again from an elevated token, and the start task
         // left when the replace is refused.
         user_task::register(
-            &mut Schtasks,
-            &account,
+            lib,
+            account,
             &user_task::Registration {
                 xml: &xml,
                 own_descriptor,
@@ -950,17 +1004,15 @@ mod windows {
     fn create_task(name: &str, xml: &str) -> Result<()> {
         let xml_path = write_temp_xml(xml).context("writing temp XML")?;
 
-        let result = schtasks()
-            .args([
-                "/Create",
-                "/TN",
-                name,
-                "/XML",
-                xml_path.to_string_lossy().as_ref(),
-                "/F",
-            ])
-            .output()
-            .context("running schtasks /Create /XML")?;
+        let result = schtasks(&[
+            "/Create",
+            "/TN",
+            name,
+            "/XML",
+            xml_path.to_string_lossy().as_ref(),
+            "/F",
+        ])
+        .context("running schtasks /Create /XML")?;
 
         if !result.status.success() {
             let stderr = String::from_utf8_lossy(&result.stderr);
@@ -996,10 +1048,7 @@ mod windows {
                  or start the service from an elevated prompt)"
             );
         };
-        let output = schtasks()
-            .args(["/Run", "/TN", name.as_str()])
-            .output()
-            .context("running schtasks /Run")?;
+        let output = schtasks(&["/Run", "/TN", name.as_str()]).context("running schtasks /Run")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             bail!(
@@ -1015,7 +1064,7 @@ mod windows {
     /// asked: the SCM host's budget for its worker is 8 s, and this stop has
     /// the same work to do (an ephemeral device's unenroll among it), with
     /// margin.
-    const USER_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
+    pub(crate) const USER_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
     /// FR-97 P4d — ask the per-user daemon of `config_path` to leave through
     /// its own stop event (`win_service::stop_event`), wait for it to go, and
@@ -1088,17 +1137,53 @@ mod windows {
     /// person's log, which records each step since P1a, would read every
     /// healthy update as a failed one (#4128's C10). The MSI ignores this
     /// step's exit code either way.
+    ///
+    /// #5330 — an update that fails after this step brings back the old version's
+    /// files, and the MSI's rollback steps bring back its task and its daemon, but
+    /// only in the default folder: Windows Installer has no record of another. For a
+    /// version elsewhere the start is left here, ahead of the stop
+    /// ([`user_task::keep_a_start`]), on a device with a config. The update that
+    /// goes through deletes it when it registers the task. `ROOMLERD_TASK_SD=0`
+    /// leaves none, as a registration then neither makes a start task nor deletes
+    /// one. A start that could not be left does not keep the update from its stop.
     pub fn stop_for_upgrade(config_path: &Path) -> Result<String> {
         use crate::win_service::stop_event::{user_stop_event_held, user_stop_event_name};
         let name = user_stop_event_name(&crate::instance_lock::instance_id(config_path));
-        if user_task::nothing_to_stop(&Schtasks, &own_account()?, user_stop_event_held(&name)) {
+        let account = own_account()?;
+        if user_task::nothing_to_stop(&Schtasks, &account, user_stop_event_held(&name)) {
             return Ok(
                 "No daemon for this config holds a stop event this process can see, and this \
                  account has no task to end: nothing to stop before the upgrade."
                     .into(),
             );
         }
+        if config_path.exists() && own_descriptor_wanted() {
+            match keep_a_start(&account) {
+                Ok(Some(program)) => tracing::info!(
+                    task = %user_task::start_task(&account),
+                    program = %program,
+                    "the older version is in a folder of its own: if this update fails, the start \
+                     task starts its daemon again"
+                ),
+                Ok(None) => {}
+                Err(e) => tracing::warn!(
+                    error = %format!("{e:#}"),
+                    "no start could be left for the older version: if this update fails, its \
+                     daemon is down until the next sign-in or `roomlerd service start`"
+                ),
+            }
+        }
         stop(config_path)
+    }
+
+    /// [`user_task::keep_a_start`] for this process's account and folder.
+    fn keep_a_start(account: &str) -> Result<Option<String>> {
+        let exe = std::env::current_exe().context("locating current exe")?;
+        let own = exe.parent().context("this program is in no folder")?;
+        let now = chrono::Utc::now();
+        user_task::keep_a_start(&mut Schtasks, account, own, task_runs, |program| {
+            start_definition(program, account, now)
+        })
     }
 
     /// The Terminal Services session this process runs in. 0 is the services
@@ -1131,10 +1216,7 @@ mod windows {
     /// (`agents/roomlerdw`). The hard stop's, and the per-user clean-up's
     /// before it deletes the task (#3885).
     fn end_named(name: &str) -> Result<()> {
-        let output = schtasks()
-            .args(["/End", "/TN", name])
-            .output()
-            .context("running schtasks /End")?;
+        let output = schtasks(&["/End", "/TN", name]).context("running schtasks /End")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             bail!(
@@ -1147,10 +1229,8 @@ mod windows {
     }
 
     fn delete_task(name: &str) -> Result<()> {
-        let output = schtasks()
-            .args(["/Delete", "/TN", name, "/F"])
-            .output()
-            .context("running schtasks /Delete")?;
+        let output =
+            schtasks(&["/Delete", "/TN", name, "/F"]).context("running schtasks /Delete")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             // Task not found → idempotent uninstall, treat as success.
@@ -1197,9 +1277,7 @@ mod windows {
     /// `Roomler-<SID>`, is about 55: a search of the table for the whole name
     /// misses a task that is there.
     fn query_one(name: &str) -> std::io::Result<std::process::Output> {
-        schtasks()
-            .args(["/Query", "/TN", name, "/FO", "CSV", "/NH"])
-            .output()
+        schtasks(&["/Query", "/TN", name, "/FO", "CSV", "/NH"])
     }
 
     /// Does `query_one`'s answer name the task `name`, whole?
@@ -1228,10 +1306,7 @@ mod windows {
     /// name (#3801), so a text search for it proves nothing. `None` when the
     /// listing fails.
     fn listed_tasks() -> Option<Vec<String>> {
-        let out = schtasks()
-            .args(["/Query", "/FO", "CSV", "/NH"])
-            .output()
-            .ok()?;
+        let out = schtasks(&["/Query", "/FO", "CSV", "/NH"]).ok()?;
         out.status
             .success()
             .then(|| user_task::listed_names(&user_task::console_text(&out.stdout)))
@@ -1318,26 +1393,10 @@ mod windows {
         }
     }
 
-    /// Resolve the current user as `DOMAIN\username` (or `COMPUTERNAME\
-    /// username` on a non-domain-joined machine). The Task Scheduler
-    /// `Principal.UserId` field expects exactly that form, and so does
-    /// `LogonTrigger.UserId` if we want the trigger scoped to one
-    /// account rather than every interactive logon on the box.
-    fn current_user_qualified() -> Result<String> {
-        let user = std::env::var("USERNAME").context("reading %USERNAME%")?;
-        let domain = std::env::var("USERDOMAIN")
-            .or_else(|_| std::env::var("COMPUTERNAME"))
-            .unwrap_or_default();
-        Ok(if domain.is_empty() {
-            user
-        } else {
-            format!("{domain}\\{user}")
-        })
-    }
-
-    /// #3292 — what the task runs: the windowless launcher the per-user MSI puts
-    /// beside this EXE. Without one (the per-machine folder, a developer's build)
-    /// it is this EXE, as it always was, and a console window with it. The launcher
+    /// #3292 — what the task runs: the windowless launcher the MSI puts beside
+    /// this EXE (both MSIs since FR-169). Without one (a developer's build, a
+    /// per-Machine install from before FR-169) it is this EXE, as it always was,
+    /// and a console window with it. The launcher
     /// starts its own sibling, so `current_exe` is `roomlerd.exe` either way when
     /// an MSI's custom action runs this through the launcher.
     fn task_command(exe: &Path) -> PathBuf {
@@ -1372,19 +1431,14 @@ mod windows {
     /// The check is a task of the account's own (`user_task::launcher_check`, #3801),
     /// registered only for the seconds this runs. One that a killed install leaves
     /// behind starts nothing that matters, and the account's next one replaces it.
-    fn launcher_is_blocked(launcher: &Path, user: &str, account: &str, own: bool) -> bool {
-        let task = user_task::launcher_check(account);
+    fn launcher_is_blocked(launcher: &Path, account: &str, own: bool) -> bool {
+        let (task, xml) = launcher_check(launcher, account, own);
         let task = task.as_str();
-        let mut xml = render_launcher_check_xml(task, &launcher.to_string_lossy(), user);
-        if own {
-            // FR-150 P1a: one a killed install leaves is the account's to replace.
-            xml = with_descriptor(&xml, &task_descriptor(account));
-        }
         let Ok(path) = write_temp_xml(&xml) else {
             return false;
         };
         let ok = |args: &[&str]| {
-            let out = schtasks().args(args).output().ok();
+            let out = schtasks(args).ok();
             out.filter(|o| o.status.success())
         };
         let created = ok(&[
@@ -1398,8 +1452,8 @@ mod windows {
         let _ = std::fs::remove_file(&path);
         let mut result = None;
         if created.is_some() && ok(&["/Run", "/TN", task]).is_some() {
-            for _ in 0..20 {
-                std::thread::sleep(std::time::Duration::from_millis(500));
+            for _ in 0..user_task::LAUNCHER_CHECK_LOOKS {
+                std::thread::sleep(user_task::LAUNCHER_CHECK_EVERY);
                 result = ok(&["/Query", "/TN", task, "/V", "/FO", "CSV", "/NH"])
                     .and_then(|o| last_result(&String::from_utf8_lossy(&o.stdout)));
                 if result.is_some_and(|r| r != TASK_HAS_NOT_RUN) {
@@ -1409,6 +1463,17 @@ mod windows {
         }
         let _ = ok(&["/Delete", "/TN", task, "/F"]);
         result == Some(BLOCKED_BY_POLICY)
+    }
+
+    /// The launcher check's name and definition: `account`'s own, as the real task is.
+    fn launcher_check(launcher: &Path, account: &str, own: bool) -> (String, String) {
+        let task = user_task::launcher_check(account);
+        let mut xml = render_launcher_check_xml(&task, &launcher.to_string_lossy(), account);
+        if own {
+            // FR-150 P1a: one a killed install leaves is the account's to replace.
+            xml = with_descriptor(&xml, &task_descriptor(account));
+        }
+        (task, xml)
     }
 
     /// The real task with one change: what it asks the launcher to do.
@@ -1458,7 +1523,8 @@ mod windows {
     const START_TASK_LIFETIME_SECS: i64 = 3600;
 
     /// FR-150 P1a — `Roomler start-<SID>` (`user_task::start_task`): what a
-    /// self-update leaves when the account's task could not be replaced. A
+    /// self-update leaves when the account's task could not be replaced, and,
+    /// ahead of its end, for an older version in another folder (#5330). A
     /// medium process may run a task it cannot replace (#4128's C2), so its
     /// action is the launcher with `service start`, a `/Run` of the account's
     /// task: the daemon runs under its own task, whose `IgnoreNew` drops the
@@ -1494,7 +1560,7 @@ mod windows {
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Author>roomlerd</Author>
-    <Description>Roomler Daemon — starts this account's Roomler task after an update that could not register it again, then deletes itself.</Description>
+    <Description>Roomler Daemon — starts this account's Roomler task after an update that failed or could not register it again, then deletes itself.</Description>
     <URI>\{name_xml}</URI>
   </RegistrationInfo>
   <Triggers>
@@ -1768,15 +1834,8 @@ mod windows {
         #[test]
         fn the_task_names_its_own_descriptor() {
             let soon = start_soon_triggers(at_noon());
-            let (xml, start) = definitions(
-                TASK,
-                "C:\\P\\roomlerdw.exe",
-                "DOM\\u",
-                SID,
-                &soon,
-                at_noon(),
-                true,
-            );
+            let (xml, start) =
+                definitions(TASK, "C:\\P\\roomlerdw.exe", SID, &soon, at_noon(), true);
             let descriptor = format!(
                 "<SecurityDescriptor>O:{SID}D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{SID})\
                  </SecurityDescriptor>"
@@ -1789,26 +1848,48 @@ mod windows {
             // Everything else is the task as it was.
             assert_eq!(
                 xml.replacen(&format!("    {descriptor}\n"), "", 1),
-                render_task_xml(TASK, "C:\\P\\roomlerdw.exe", "DOM\\u", &soon)
+                render_task_xml(TASK, "C:\\P\\roomlerdw.exe", SID, &soon)
             );
             let start = start.expect("a start task on an enrolled device");
             assert_eq!(start.matches(&descriptor).count(), 1, "{start}");
-            // No config, no start task.
-            let (_, start) = definitions(
-                TASK,
-                "C:\\P\\roomlerdw.exe",
-                "DOM\\u",
-                SID,
-                "",
-                at_noon(),
-                true,
-            );
-            assert!(start.is_none());
-            let check = with_descriptor(
-                &render_launcher_check_xml(CHECK, "C:\\P\\roomlerdw.exe", "DOM\\u"),
-                &task_descriptor(SID),
-            );
+            let (_, check) = launcher_check(Path::new("C:\\P\\roomlerdw.exe"), SID, true);
             assert_eq!(check.matches(&descriptor).count(), 1, "{check}");
+            // #4160: they run as the account, by its SID.
+            for xml in [&xml, &start, &check] {
+                assert_eq!(
+                    user_task::principal_user_id(xml).as_deref(),
+                    Some(SID),
+                    "{xml}"
+                );
+            }
+            assert!(
+                xml.contains(&format!(
+                    "<LogonTrigger>\n      <Enabled>true</Enabled>\n      <UserId>{SID}</UserId>"
+                )),
+                "{xml}"
+            );
+            // No config, no start task.
+            let (_, start) = definitions(TASK, "C:\\P\\roomlerdw.exe", SID, "", at_noon(), true);
+            assert!(start.is_none());
+        }
+
+        /// #4160 — `service install` run as one of Windows' service accounts
+        /// registers nothing, and says what to run instead. A person's account
+        /// registers its task.
+        #[test]
+        fn a_service_account_gets_no_per_user_task() {
+            for account in ["S-1-5-18", "S-1-5-19", "S-1-5-20"] {
+                let mut lib = user_task::fake::Library::new(account, true);
+                let said = install_for(&mut lib, account, true).map_err(|e| format!("{e:#}"));
+                assert!(lib.asked.is_empty(), "{account}: {:?}", lib.asked);
+                let said = said.expect_err(account);
+                for word in [account, "as the person", "service install --as-service"] {
+                    assert!(said.contains(word), "{account}: {said}");
+                }
+            }
+            let mut lib = user_task::fake::Library::new(SID, false);
+            install_for(&mut lib, SID, false).expect("a person's account");
+            assert!(lib.asked_for(&user_task::autostart(SID)), "{:?}", lib.asked);
         }
 
         /// FR-150 P1a — `ROOMLERD_TASK_SD=0`: the task's definition before
@@ -1816,21 +1897,37 @@ mod windows {
         #[test]
         fn the_switch_registers_masters_task() {
             let soon = start_soon_triggers(at_noon());
-            let (xml, start) = definitions(
-                TASK,
-                "C:\\P\\roomlerdw.exe",
-                "DOM\\u",
-                SID,
-                &soon,
-                at_noon(),
-                false,
-            );
+            let (xml, start) =
+                definitions(TASK, "C:\\P\\roomlerdw.exe", SID, &soon, at_noon(), false);
             assert_eq!(
                 xml,
-                render_task_xml(TASK, "C:\\P\\roomlerdw.exe", "DOM\\u", &soon)
+                render_task_xml(TASK, "C:\\P\\roomlerdw.exe", SID, &soon)
             );
             assert!(!xml.contains("SecurityDescriptor"), "{xml}");
             assert!(start.is_none());
+        }
+
+        /// #5330 — the start left for an older version elsewhere is the start task's
+        /// definition with that version's program: the account's own, with its
+        /// descriptor, and no other argument than a refused registration's has.
+        #[test]
+        fn the_start_kept_for_an_older_version_is_the_start_task_with_its_program() {
+            let older = r"D:\R & D\Roomler\roomlerdw.exe";
+            let start = start_definition(older, SID, at_noon());
+            let soon = start_soon_triggers(at_noon());
+            let (_, refused) = definitions(TASK, older, SID, &soon, at_noon(), true);
+            assert_eq!(Some(&start), refused.as_ref());
+            assert_eq!(user_task::commands(&start), [older]);
+            assert_eq!(
+                user_task::principal_user_id(&start).as_deref(),
+                Some(SID),
+                "{start}"
+            );
+            assert!(start.contains(&task_descriptor(SID)), "{start}");
+            assert!(
+                start.contains("<RunLevel>LeastPrivilege</RunLevel>"),
+                "{start}"
+            );
         }
 
         /// FR-150 P1a — `Roomler start-<SID>`: the task's three one-shots, each
@@ -2609,6 +2706,18 @@ mod macos {
         }
     }
 
+    /// #5457 — it stops the daemon and has work left after it, and may have been typed in a
+    /// session of that very daemon, which ends with it: a reload cut there leaves the Mac
+    /// with no daemon. So a copy in a session of its own does it, and this process leaves
+    /// with that one's exit code.
+    fn goes_on_outside_the_session() -> Result<()> {
+        match crate::session_stop::goes_on_in_a_copy() {
+            Ok(None) => Ok(()),
+            Ok(Some(code)) => std::process::exit(code),
+            Err(e) => Err(e).context("starting this command in a session of its own"),
+        }
+    }
+
     pub fn install_system() -> Result<String> {
         let source = std::path::Path::new(system::MACOS_PLIST_SOURCE);
         if let Some(why) = system::install_refusal(
@@ -2619,6 +2728,7 @@ mod macos {
         ) {
             bail!("{why}");
         }
+        goes_on_outside_the_session()?;
         // The marker first: it is what keeps the job across the next .pkg
         // upgrade, whose postinstall removes the LaunchDaemon without it.
         std::fs::create_dir_all("/etc/roomler").context("creating /etc/roomler")?;
@@ -2676,6 +2786,7 @@ mod macos {
                 "deregistering the system service needs root: run `sudo roomlerd service uninstall --as-service`"
             );
         }
+        goes_on_outside_the_session()?;
         let was_loaded = job_state().is_some();
         bootout_and_wait();
         let mut done = Vec::new();
@@ -2904,7 +3015,7 @@ mod tests {
         );
     }
 
-    /// The companion polls `service status --as-service` on every OS and
+    /// The companion polls `service status --as-service` there and
     /// reads a `Roomler:` line as WINDOWS' SCM service (`scm_answer` in
     /// roomler-desktop). A Unix answer must never take that shape.
     #[test]

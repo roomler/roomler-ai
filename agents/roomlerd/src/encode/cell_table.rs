@@ -12,8 +12,12 @@
 //! two the six fields a probe answers: `hw_encoders`, `codecs`, `transports`,
 //! `vp9_chroma`, `hevc_chroma` and `video_cells` ([`ProbedFields`]).
 //!
-//! **It drives nothing.** `caps::compute_caps_with` keeps writing the real
-//! hello, through `caps::assemble`, from the same [`ProbeFindings`]. The table
+//! **With `cell_table` off (the default) it drives nothing.**
+//! `caps::compute_caps_with` keeps writing the real hello, through
+//! `caps::assemble`, from the same [`ProbeFindings`]. With it on (FR-167 D33,
+//! R10a), the hello is [`hello_on`], a session's codec is [`pick`]'s at its
+//! offer, and the RTP track's open walks the binding's rows
+//! ([`open_rtp_rows`]); [`arm`] says when a session may run that arm. The table
 //! derives beside it: a gate over platform fixtures, written from fleet records or modelled
 //! (`tests/fixtures/cell-table.hellos.json`) proves the two byte-identical, and
 //! [`shadow`] compares them once per process where the hello is built. On a
@@ -33,8 +37,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use roomler_ai_remote_control::models::{ChromaFormat, VideoBackend, VideoCell, VideoCodec};
 use serde::{Deserialize, Serialize};
 
+pub mod arm;
+pub mod bound;
+mod dispatch;
+mod open;
+mod pick;
 #[cfg(test)]
 mod tests;
+
+pub use dispatch::{DcArm, Dispatched, dispatch, mixes_families, rows_of};
+pub use open::{Attempt, RtpOpen, Tried, note_kind, open_rtp_rows};
+pub use pick::{
+    Binding, NoCell, SessionPath, codec_of_name, pick, proven_here, session_chroma, unsaid_chroma,
+};
 
 // ── The columns ──────────────────────────────────────────────────────────
 
@@ -760,6 +775,17 @@ impl ProbedFields {
             video_cells: caps.video_cells.clone(),
         }
     }
+
+    /// FR-167 D33 — these six fields, written over `caps`' own: the hello an
+    /// ON process sends. Nothing else in `caps` changes.
+    pub fn write_into(self, caps: &mut roomler_ai_remote_control::models::AgentCaps) {
+        caps.hw_encoders = self.hw_encoders;
+        caps.codecs = self.codecs;
+        caps.transports = self.transports;
+        caps.vp9_chroma = self.vp9_chroma;
+        caps.hevc_chroma = self.hevc_chroma;
+        caps.video_cells = self.video_cells;
+    }
 }
 
 // ── The overlay ──────────────────────────────────────────────────────────
@@ -1027,6 +1053,160 @@ pub fn derive(table: &[CellSpec], proofs: &[CellProof], knobs: &ProbeKnobs) -> P
         out.vp9_chroma = knobs.vp9_chroma.clone();
     }
     out
+}
+
+// ── R10 (FR-167 D33): the hello with `cell_table` on ──────────────────────
+
+/// The rows an ON hello, pick and open read: every row but Media
+/// Foundation's (D3). The probe keeps opening Media Foundation in both arms
+/// until R10's delete PR, so an OFF session keeps it exactly as before.
+pub fn rows_on() -> Vec<CellSpec> {
+    CELLS
+        .iter()
+        .filter(|r| r.family != Family::MediaFoundation)
+        .copied()
+        .collect()
+}
+
+/// The rows an advertised cell stands for: its encoder's, in the cell's
+/// chroma forms.
+fn rows_of_cell(cell: &VideoCell) -> impl Iterator<Item = &'static CellSpec> + '_ {
+    CELLS.iter().filter(move |r| {
+        cell.codec == r.codec.wire()
+            && cell.backend == r.backend.wire()
+            && cell.chroma.iter().any(|c| c == r.chroma.wire())
+    })
+}
+
+/// The overlay the answer in force proves. The daemon holds the answer
+/// (`AgentCaps`, written by the probe child), never the probe's findings, so
+/// its proof is the answer's `video_cells`: each advertised encoder with every
+/// form that opened, which a learned deny and a withdrawn form have already
+/// left out. A row whose `hw` the probe decides takes the cell's.
+pub fn proofs_of_answer(caps: &roomler_ai_remote_control::models::AgentCaps) -> Vec<CellProof> {
+    caps.video_cells
+        .iter()
+        .flat_map(|cell| {
+            rows_of_cell(cell).map(|row| CellProof {
+                id: row.id.wire().to_string(),
+                proof: match row.family {
+                    Family::Openh264 => Proof::Built,
+                    Family::MediaFoundation => Proof::Activated,
+                    Family::Ffmpeg | Family::Libvpx => Proof::Opened,
+                },
+                hw: (row.hw == HwTruth::ByProbe).then_some(cell.hw),
+                phase: match (row.family, row.chroma) {
+                    (Family::Ffmpeg, ChromaFormat::Yuv444) => Phase::Yuv444,
+                    _ => Phase::Base,
+                },
+            })
+        })
+        .collect()
+}
+
+/// The knobs the answer in force carries. The QSV build flag is the `hw` of
+/// any cell that reads it (a QSV row, or Dv6's borrowed flag on FFmpeg's
+/// VP9): with no such cell it decides nothing. `ROOMLERD_ALLOW_SW_HEAVY` is
+/// read by Media Foundation's rows alone, which an ON hello leaves out.
+pub fn knobs_of_answer(caps: &roomler_ai_remote_control::models::AgentCaps) -> ProbeKnobs {
+    ProbeKnobs {
+        qsv_hw: caps
+            .video_cells
+            .iter()
+            .find(|cell| {
+                rows_of_cell(cell).any(|r| r.hw == HwTruth::ByBuild || r.legacy.hw_from_qsv_build)
+            })
+            .is_some_and(|cell| cell.hw),
+        allow_sw_heavy: false,
+        vp9_chroma: caps.vp9_chroma.clone(),
+    }
+}
+
+/// FR-167 D33 — the hello's six probed fields with `cell_table` on: rendered
+/// by [`derive`] from [`rows_on`] and the answer in force. It is the OFF
+/// hello less exactly Media Foundation's part (its `video_cells`, its
+/// `mf-*-hw` labels, and a codec in `codecs` that only Media Foundation
+/// gave), which `the_on_hello_is_the_off_hello_less_media_foundation` holds
+/// on every recorded host; on a host with no Media Foundation row the two are
+/// the same bytes.
+///
+/// `preference` is the one `run` resolved, which every session's pick reads
+/// (Dv14). Under it the hello keeps only the DataChannel transports the pick
+/// binds (R10b, FR-167 D33's amendment): under `software` FFmpeg's, all
+/// hardware, go, and `data-channel-vp9-444` stays on libvpx's rows. Under
+/// `auto` and `hardware` nothing goes, so the recorded column is `auto`'s.
+///
+/// A transport goes with every `hw_encoders` name the viewer reads as that
+/// transport ([`viewer_reads_as`]; the #5038 review's M1): the viewer offers
+/// `data-channel-hevc` for an `ffmpeg-hevc_*` name whatever `transports`
+/// says, and the pick would then refuse what the viewer asked for.
+///
+/// It only ever drops, so the ON hello stays a subset of the OFF one, which is
+/// `arm`'s precondition.
+pub fn hello_on(
+    caps: &roomler_ai_remote_control::models::AgentCaps,
+    preference: crate::encode::EncoderPreference,
+) -> ProbedFields {
+    let mut fields = derive(&rows_on(), &proofs_of_answer(caps), &knobs_of_answer(caps));
+    let (kept, dropped): (Vec<String>, Vec<String>) =
+        fields
+            .transports
+            .drain(..)
+            .partition(|t| match SessionPath::of(Some(t)) {
+                SessionPath::Rtp => true,
+                path => pick(path, &[], preference, None, caps).is_ok(),
+            });
+    fields.transports = kept;
+    fields
+        .hw_encoders
+        .retain(|e| !dropped.iter().any(|t| viewer_reads_as(e, t)));
+    fields
+}
+
+/// FR-167 D33 (R10b, the #5038 review's M1) — does the viewer read the
+/// `hw_encoders` name `encoder` as the agent offering the DataChannel
+/// `transport`? The mirror of `agentOffersDcTransport`'s fallback
+/// (`ui/src/composables/videoCells.ts`), which the viewer reads whenever a
+/// transport is missing from `transports`: an `ffmpeg-av1_*` name offers
+/// `data-channel-av1`, an `ffmpeg-hevc_*` one `data-channel-hevc`, and
+/// `libvpx-vp9-444-sw` `data-channel-vp9-444`. `data-channel-h264` has none:
+/// its transport and its encoders shipped together.
+/// `the_viewer_port_reads_the_viewers_own_code` holds it against a port of
+/// the viewer's code, and `every_advertised_transport_binds_under_every_preference`
+/// reads the ON hello through that port.
+pub fn viewer_reads_as(encoder: &str, transport: &str) -> bool {
+    match transport {
+        DC_AV1 => encoder.starts_with("ffmpeg-av1_"),
+        DC_HEVC => encoder.starts_with("ffmpeg-hevc_"),
+        DC_VP9_444 => encoder == "libvpx-vp9-444-sw",
+        _ => false,
+    }
+}
+
+/// FR-167 D33 (R10b, the #5038 review's M1 (c) and m2) — does the ON hello
+/// for `preference` carry the path a session negotiated `transport` for? The
+/// RTP track always does, and so does a transport the answer in force no
+/// longer offers, which the offer moves to the RTP track (#3280). A
+/// DataChannel transport the ON hello lacks came from a viewer of the OFF
+/// hello (a page opened before the arm turned, a secondary org's session
+/// before its own beat), and that session runs OFF, refused
+/// `cell_table:hello` (`RemoteConfigServices::media_paths_for_session`): it is
+/// served as OFF serves it, never refused `no_common_codec`.
+pub fn hello_on_carries(
+    caps: &roomler_ai_remote_control::models::AgentCaps,
+    preference: crate::encode::EncoderPreference,
+    transport: Option<&str>,
+) -> bool {
+    let Some(transport) = transport.filter(|t| caps.transports.iter().any(|have| have == t)) else {
+        return true;
+    };
+    match SessionPath::of(Some(transport)) {
+        SessionPath::Rtp => true,
+        SessionPath::Dc(_) => hello_on(caps, preference)
+            .transports
+            .iter()
+            .any(|have| have == transport),
+    }
 }
 
 // ── The divergences ──────────────────────────────────────────────────────

@@ -13,7 +13,10 @@
 //! No real companion is ever launched: the handler's `Companion` answer is
 //! fixed per test. One process-wide recorder and gate set, so the tests run
 //! one at a time.
-
+#![allow(
+    clippy::unchecked_time_subtraction,
+    reason = "tests take times apart and back-date on purpose (#4640)"
+)]
 #![cfg(all(
     feature = "recording",
     feature = "openh264-encoder",
@@ -30,6 +33,7 @@ use roomler_ai_remote_control::models::RecordingActivityKind;
 use roomler_ai_remote_control::signaling::ClientMsg;
 use roomlerd::consent::{ConsentBroker, Mode};
 use roomlerd::indicator::ViewerIndicator;
+use roomlerd::lock_on_end::End;
 use roomlerd::rc_sessions::RcSessionRegistry;
 use roomlerd::recording::manager::{GRACE_POLL, RecordingManager};
 use roomlerd::recording::remote::{self, Companion, SessionCtx};
@@ -523,7 +527,8 @@ impl Rig {
         // down can fail ("sending reset packet in non-Established state"),
         // which is a drop, not a test failure.
         let _ = self.pcs.1.close().await;
-        self.indicator.hide_session(self.session_id.to_hex());
+        self.indicator
+            .hide_session(self.session_id.to_hex(), End::AtOnce);
         let _ = self.pcs.0.close().await;
         Ok(())
     }
@@ -2201,7 +2206,7 @@ async fn a_recorder_whose_session_ended_as_it_launched_stops_cell() -> Result<()
     };
     let in_the_launch = launching && {
         remote::session_ended(a.session_id);
-        a.indicator.hide_session(a.session_id.to_hex());
+        a.indicator.hide_session(a.session_id.to_hex(), End::AtOnce);
         !s.manager.state().active
     };
     let mut seen = Vec::new();
@@ -2429,7 +2434,7 @@ async fn a_session_the_loop_ends_is_detached_though_its_channel_stays_open_cell(
     // The loop ends the session; its peer is never closed.
     let dropped = tokio::time::Instant::now();
     remote::session_ended(a.session_id);
-    a.indicator.hide_session(a.session_id.to_hex());
+    a.indicator.hide_session(a.session_id.to_hex(), End::AtOnce);
 
     let mut b = b.attach();
     let (v, why) = status_since(&mut b, dropped).await?;
@@ -2993,7 +2998,7 @@ async fn ended_in_the_launch(end: InTheLaunch) -> Result<()> {
         tokio::time::sleep(Duration::from_millis(1000)).await;
         // The person at the device sends the controller away.
         remote::host_ended(a.session_id);
-        a.indicator.hide_session(a.session_id.to_hex());
+        a.indicator.hide_session(a.session_id.to_hex(), End::AtOnce);
         // The controller comes back on a new session.
         let mut b = rig(on_device()).await?;
         b.send(json!({"t": "rc:record.status"})).await?;
@@ -3101,7 +3106,7 @@ async fn held_by_the_grace(then: Then) -> Result<()> {
     if then == Then::HostDisconnects {
         // The person at the device sends the controller away.
         remote::host_ended(a.session_id);
-        a.indicator.hide_session(a.session_id.to_hex());
+        a.indicator.hide_session(a.session_id.to_hex(), End::AtOnce);
     }
     // The controller comes back on a new session, within the grace.
     let mut b = b.attach();

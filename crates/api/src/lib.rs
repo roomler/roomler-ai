@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unchecked_time_subtraction,
+        reason = "tests take times apart and back-date on purpose (#4640)"
+    )
+)]
+pub mod alert_record;
 pub mod cluster;
 pub mod compose;
 pub mod core_state;
@@ -223,7 +231,8 @@ pub fn build_router(state: AppState) -> Router {
     // Public invite routes (no auth required for info, auth required for accept)
     let public_invite_routes = Router::new()
         .route("/{code}", get(routes::invite::get_invite_info))
-        .route("/{code}/accept", post(routes::invite::accept_invite));
+        .route("/{code}/accept", post(routes::invite::accept_invite))
+        .route("/{code}/ask", post(routes::invite::ask_for_invite));
 
     // Role routes (under tenant)
     let role_routes = Router::new()

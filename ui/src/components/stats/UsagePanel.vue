@@ -101,7 +101,7 @@
               </thead>
               <tbody>
                 <tr v-for="(c, i) in detail.calls" :key="i">
-                  <td class="font-weight-medium">{{ c.room_name || c.room_id.slice(-6) }}</td>
+                  <td class="font-weight-medium">{{ c.room_name || shortId(c.room_id) }}</td>
                   <td v-if="scope === 'platform'" data-label="Org">{{ c.tenant_name || '—' }}</td>
                   <td data-label="From">{{ fmtTime(c.started_at) }}</td>
                   <td data-label="Until">{{ c.ended_at ? fmtTime(c.ended_at) : 'still in call' }}</td>
@@ -127,7 +127,7 @@
               </thead>
               <tbody>
                 <tr v-for="(t, i) in detail.tunnels" :key="i">
-                  <td class="font-weight-medium">{{ t.agent_display_name || t.agent_name || t.agent_id?.slice(-6) || '—' }}</td>
+                  <td class="font-weight-medium">{{ t.agent_display_name || t.agent_name || shortId(t.agent_id) }}</td>
                   <td v-if="scope === 'platform'" data-label="Org">{{ t.tenant_name || '—' }}</td>
                   <td data-label="From">{{ fmtTime(t.started_at) }}</td>
                   <td data-label="Until">{{ fmtTime(t.ended_at) }}</td>
@@ -166,6 +166,7 @@ import UsageTimeline from './UsageTimeline.vue'
 import { useStatsStore } from '@/stores/stats'
 import type { UsagePayload, UsageDetailPayload } from '@/stores/stats'
 import { formatBytes, formatMinutes, formatDuration } from '@/utils/format'
+import { shortId } from '@/utils/shortId'
 
 const props = defineProps<{
   scope: 'org' | 'platform'

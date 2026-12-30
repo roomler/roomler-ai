@@ -595,6 +595,30 @@
     st.timer = setTimeout(() => void refresh(), delay);
   }
 
+  /* ── the device service came back (#3765) ───────────────────────── */
+
+  // The failures a restart of the device service gives while it comes up.
+  const RESTARTING = ['daemon_unreachable', 'daemon_error', 'server_unreachable'];
+  // What the last device view said of the service, and of its server.
+  let was = { up: false, connected: false };
+
+  /** The 2 s device view sees the service come back long before the list's and
+   *  the graph's own timers do. So both ask again when it answers, and when it
+   *  has its server; and once more after a first failure, for a try that met a
+   *  service still coming up. Past that, their timers and backoff stand. */
+  function askWhenBack(dv) {
+    const up = !!dv.available;
+    const connected = up && !!(dv.status && dv.status.connected);
+    const back = (up && !was.up) || (connected && !was.connected);
+    was = { up, connected };
+    if (!up) return;
+    for (const [card, ask] of [[st, refresh], [mesh, refreshMesh]]) {
+      if (back) card.failures = 0;
+      const again = !!card.error && card.failures < 2 && RESTARTING.includes(card.error.code);
+      if (back || again) void ask();
+    }
+  }
+
   /* ── the list: what to show ─────────────────────────────────────── */
 
   /** The pre-FR-84 table as rows: this device, then the peers it reaches
@@ -1050,11 +1074,12 @@
       if (!dv) return;
       if (!dv.available || st.mode === 'legacy' || !st.lastPage) {
         paint();
-        return;
+      } else {
+        paintOrgs(dv);
+        grid.patchLive();
+        paintNotes(currentRows(dv)); // keeps "N min ago" / "retrying in" current
       }
-      paintOrgs(dv);
-      grid.patchLive();
-      paintNotes(currentRows(dv)); // keeps "N min ago" / "retrying in" current
+      askWhenBack(dv);
     });
 
     document.addEventListener('roomler:view', (ev) => {

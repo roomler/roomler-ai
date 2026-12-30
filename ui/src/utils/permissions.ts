@@ -492,3 +492,18 @@ export function canGrantDeviceSsh(mask: number | null, isOwner: boolean): boolea
   if (mask === null) return false
   return hasPermission(mask, byKeys(['MANAGE_AGENTS', 'SSH_DEVICE']))
 }
+
+/** FR-167 D23 — may this caller ADD an `rc_media_canary` entry? An added name
+ *  runs a media path's new code in a SYSTEM or root process before its field
+ *  proof, so it is `ADMINISTRATOR`'s alone (the owner holds it). No bit of its
+ *  own, and never `MANAGE_AGENTS` with anything: a device admin holding every
+ *  other bit is still refused. Taking names away is any device admin's, as
+ *  `rc_media_legacy` is, so this gates an add only.
+ *
+ *  Mirrors `remote_config::decide` server-side, FAIL-CLOSED on `mask === null`
+ *  as {@link canGrantDeviceExec} is. */
+export function canAddMediaCanary(mask: number | null, isOwner: boolean): boolean {
+  if (isOwner) return true
+  if (mask === null) return false
+  return maskHas(mask, ADMINISTRATOR)
+}

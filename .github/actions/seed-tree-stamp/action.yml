@@ -28,6 +28,13 @@ inputs:
       LD_LIBRARY_PATH for the version check only.
     required: false
     default: ''
+  embeds:
+    description: >-
+      Optional: binaries, one per line, that must contain expect-version when
+      cargo reused the seed's build. For a program CI must not start, such as
+      the setup wizard, which opens a window and waits.
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
@@ -37,6 +44,7 @@ runs:
         BIN: ${{ inputs.binary }}
         WANT: ${{ inputs.expect-version }}
         LIBS: ${{ inputs.library-path }}
+        EMBEDS: ${{ inputs.embeds }}
       run: |
         set -uo pipefail
         if [ -n "${ROOMLER_SEED_REUSED_TREE:-}" ]; then
@@ -66,6 +74,18 @@ runs:
                 fi
                 ;;
             esac
+          fi
+          # The same outcome for a program CI must not start: read, never run.
+          if [ -n "$WANT" ]; then
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              if LC_ALL=C grep -aqF "$WANT" "$f"; then
+                echo "reused build '${f}' embeds '${WANT}': OK"
+              else
+                echo "::error title=Reused build is not ${WANT}::'${f}' does not contain '${WANT}'. Set the repository variable SEED_REUSE_SAME_TREE=off and re-run, which rebuilds from source."
+                exit 1
+              fi
+            done <<< "$EMBEDS"
           fi
           # Packaging after this step should see ordinary timestamps again,
           # exactly as when nothing was reused.

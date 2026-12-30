@@ -402,14 +402,17 @@ describe('api client', () => {
         expect(mockShowError).toHaveBeenCalledWith('Could not reach the server. Please try again.')
       })
 
-      it('a refresh answered 403 is a rejection too', async () => {
+      // The server refuses a refresh with a 401 and nothing else. A 403 there
+      // is a proxy's block page.
+      it('a refresh answered 403 keeps the session', async () => {
         mockFetch
           .mockResolvedValueOnce(mockJsonResponse(401, {}, false))
           .mockResolvedValueOnce(mockJsonResponse(403, {}, false))
 
         await expect(api.get('/tenant/123/room')).rejects.toThrow()
-        expect(signedIn()).toBeNull()
-        expect(mockRouter.push).toHaveBeenCalledWith({ name: 'login' })
+        expect(signedIn()).toBe('1')
+        expect(mockRouter.push).not.toHaveBeenCalled()
+        expect(mockShowError).toHaveBeenCalledWith('Could not reach the server. Please try again.')
       })
     })
 

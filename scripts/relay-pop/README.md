@@ -45,6 +45,7 @@ mid-2026 — re-quote at signup.
    the build host — `cargo build -p derp-relay --release`):
    ```bash
    scp -r scripts/relay-pop root@<pop>:/opt/relay-pop
+   ssh root@<pop> mkdir -p /opt/relay-pop/bin
    scp target/release/derp-relay root@<pop>:/opt/relay-pop/bin/derp-relay
    ssh root@<pop> chmod +x /opt/relay-pop/bin/derp-relay
    ```
@@ -175,13 +176,37 @@ no request header (`log_format pop` in `nginx-pop.conf.tpl`). nginx's error log
 still names the whole request line when it cannot reach the relay, so a ticket
 in a URL can land there while `derp-relay` is down; a ticket lives 24 h.
 
-**Taking a new template or binary onto a PoP.** Copy the kit and the binary as in
-step 2 of the bring-up, then re-run `bash /opt/relay-pop/provision.sh`. It renders
+**Taking a new template onto a PoP.** Copy the kit's files,
+`scp scripts/relay-pop/* root@<pop>:/opt/relay-pop/` (step 2's `scp -r` onto a folder
+that is there makes a second one inside it), then re-run
+`bash /opt/relay-pop/provision.sh`. It renders
 `nginx-pop.conf` again and, when the render changed, checks it with `nginx -t` and
 reloads nginx. A reload keeps the live DERP sockets and TURN-over-TLS splices on the
-old workers until they close. A new `derp-relay` binary takes effect with
-`docker compose -f docker-compose.pop.yml restart derp-relay`, which drops the
-PoP's DERP sockets; the nodes reconnect at once.
+old workers until they close. Do it in a maintenance slot all the same: the script
+runs `apt-get install`, which can upgrade Docker and restart every container,
+`up -d` re-creates each service whose definition or environment changed, and coturn
+restarts when its rendered config changed.
+
+**Taking a new `derp-relay` binary onto a PoP in use.** Put it beside the old one,
+rename it over the old one, then restart the relay:
+
+```bash
+scp target/release/derp-relay root@<pop>:/opt/relay-pop/bin/derp-relay.new
+ssh root@<pop> 'cd /opt/relay-pop && chmod +x bin/derp-relay.new &&
+  mv bin/derp-relay.new bin/derp-relay &&
+  docker compose -f docker-compose.pop.yml restart derp-relay'
+```
+
+| Step | Why |
+|---|---|
+| never copy onto `bin/derp-relay` itself | while the relay runs, the copy is refused (text file busy) and the old binary stays. While it does not run, a copy cut short leaves half a file for its next start |
+| the rename | it is one step, so every start finds a whole binary. The running relay keeps the old one: the compose file mounts this single file, and a mount keeps the file it started with |
+| the restart | only a start takes the new file. `provision.sh` does not do it: its `up -d` leaves a service alone whose definition and environment are unchanged. The restart drops the PoP's DERP sockets, and the nodes reconnect at once |
+
+With a new kit too, the order is: the binary's copy and rename, the kit,
+`provision.sh`, then the restart. Leave the restart out only where `provision.sh`
+re-created `derp-relay` (its last output, `docker compose ps`, shows it created
+seconds ago): it runs the new binary then, and a restart would drop the sockets twice.
 
 ## Generation floors (FR-155 P1e)
 
@@ -203,12 +228,12 @@ the WG public key, so a PoP learns no new identifier and logs no agent id.
 
 | Part | Where | What it does |
 |---|---|---|
-| The push | `POST /stats/floors`, under the prefix nginx already proxies (`floors_push`, `crates/derp-relay/src/main.rs:1000`) | the API's live floors as one EdDSA JWT signed with the ticket key (audience `derp-floors`), with the set's `ttl`, three polls. `204` when merged, `401` when it does not verify, `400` when the body is not text. A refused set changes nothing |
-| The merge | `Floors::merge` (`crates/derp-relay/src/main.rs:367`) | entry by entry, by the higher generation and the later `until`, so an older, repeated or partial set lowers no floor and ends none sooner. A floor holds while `now <= until` on the PoP's clock; the API sets `until` past every ticket below the floor |
-| The refusal | the upgrade (`crates/derp-relay/src/main.rs:1247-1257`) and the registration (`admit`, `:509`) | a ticket below its key's floor, or one without `gen` for a key with a floor, is answered `401` at the upgrade, as a ticket that does not verify is, and refused at the registration, under the key's registry entry. A refusal writes nothing, and the registration in place stays and keeps relaying |
-| The end | `end_below` (`crates/derp-relay/src/main.rs:537`) | a set that raises a floor ends each live connection below it, through the socket's own close |
-| The higher generation | `admit` (`crates/derp-relay/src/main.rs:509`) | while a set is live (one arrived within its `ttl`), a registration below the generation of the one in place for its key is refused. An equal or a higher one replaces it. With no live set, a re-registration is last-writer-wins, as before P1e |
-| A restart | `DERP_FLOORS_FILE` (`crates/derp-relay/src/main.rs:959-969`): `/var/lib/derp-relay/floors.json` in the container, `/opt/relay-pop/state/floors.json` on the host | every change is written to `floors.json.tmp` and renamed over the file, which the start reads, so a PoP holds its floors before the API's first push |
+| The push | `POST /stats/floors`, under the prefix nginx already proxies (`floors_push`, `crates/derp-relay/src/main.rs:1007`) | the API's live floors as one EdDSA JWT signed with the ticket key (audience `derp-floors`), with the set's `ttl`, three polls. `204` when merged, `401` when it does not verify, `400` when the body is not text. A refused set changes nothing |
+| The merge | `Floors::merge` (`crates/derp-relay/src/main.rs:374`) | entry by entry, by the higher generation and the later `until`, so an older, repeated or partial set lowers no floor and ends none sooner. A floor holds while `now <= until` on the PoP's clock; the API sets `until` past every ticket below the floor |
+| The refusal | the upgrade (`crates/derp-relay/src/main.rs:1254-1264`) and the registration (`admit`, `:516`) | a ticket below its key's floor, or one without `gen` for a key with a floor, is answered `401` at the upgrade, as a ticket that does not verify is, and refused at the registration, under the key's registry entry. A refusal writes nothing, and the registration in place stays and keeps relaying |
+| The end | `end_below` (`crates/derp-relay/src/main.rs:544`) | a set that raises a floor ends each live connection below it, through the socket's own close |
+| The higher generation | `admit` (`crates/derp-relay/src/main.rs:516`) | while a set is live (one arrived within its `ttl`), a registration below the generation of the one in place for its key is refused. An equal or a higher one replaces it. With no live set, a re-registration is last-writer-wins, as before P1e |
+| A restart | `DERP_FLOORS_FILE` (`crates/derp-relay/src/main.rs:966-976`): `/var/lib/derp-relay/floors.json` in the container, `/opt/relay-pop/state/floors.json` on the host | every change is written to `floors.json.tmp` and renamed over the file, which the start reads, so a PoP holds its floors before the API's first push |
 
 A PoP that hears no API keeps admitting every ticket at or above its key's floor,
 and every ticket for a key with none. With the switch off the API pushes no set,
@@ -271,8 +296,8 @@ looked for here ([every drop on the relay path](../../docs/overlay-communication
 so a line here matches the nodes' lines and the central relay's. A total counts
 every drop of its cause since the process started, logged or not; a line
 between two others says how many fell between. The two forward drops are
-counted and paced in `ForwardDrops` (`crates/derp-relay/src/main.rs:1504`,
-pacing `drop_log_due`, `:1551`); each cause keeps the last line's time for at
+counted and paced in `ForwardDrops` (`crates/derp-relay/src/main.rs:1511`,
+pacing `drop_log_due`, `:1558`); each cause keeps the last line's time for at
 most 4,096 network and destination pairs, and a pair past that waits for a
 sweep, at most one a window. The central relay keeps the lines of its own drop
 causes by the same rule and constants, in a copy of its own (`drop_log_due`,
@@ -310,3 +335,20 @@ redeploy — grants fall back to the default region within the 10-min sticky
 window; agents keep their probe tables and simply re-home on the next push.
 Global off-switch: `ROOMLER__RELAY__REGIONS_ENABLED=false` restores the
 single-region behaviour byte-for-byte.
+
+## How `provision.sh` takes a new nginx config (#3656)
+
+`provision.sh` renders `nginx-pop.conf.tpl` and compares the result with
+`nginx-pop.conf` and with `nginx-pop.conf.applied`, the sha256 of the config nginx
+last took from the script. The file on disk alone does not say what nginx
+runs: a run that was cut short, or an older script, can have written it without a
+reload.
+
+| The rendered config | `provision.sh` |
+|---|---|
+| is on disk, and nginx took it | does nothing |
+| differs from either one, and passes `nginx -t` in a container of its own | writes it and reloads nginx (`nginx: reloaded with the new config`); on a fresh host `up -d` starts nginx on it |
+| does not pass | keeps the old file and the running nginx, and warns, on every run until the template is mended. On a fresh host it stops with an error and starts nothing |
+
+The first run of this script on a PoP that has no `nginx-pop.conf.applied` reloads
+nginx once, whether the config changed or not.

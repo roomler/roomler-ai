@@ -9,6 +9,8 @@ import { isKeepBusyPattern, type KeepBusyPattern } from '@/composables/keepBusy'
 import type { AgentReleaseBrief } from '@/utils/updateStall'
 import type { PowerBrief, SleepView } from '@/utils/devicePresence'
 import type { CrashHealth, LastInstallWord } from '@/utils/deviceHealth'
+import type { HeldFile } from '@/utils/heldFile'
+import type { HeldRelease } from '@/utils/heldRelease'
 import type { ExternalAuditEntry, ExternalPrincipal } from '@/utils/externalAudit'
 import { sentPush, type PushResult, type SentPush, type UpdateWaitWord } from '@/utils/updateWait'
 
@@ -228,6 +230,12 @@ export interface AgentCapabilities {
   last_install?: LastInstallWord
   /** #3332 — the crash ladder's state on the host. Absent on older agents. */
   crash_health?: CrashHealth
+  /** #5125 — the release this device leaves alone. Absent with none, and on older
+   *  agents. See utils/heldRelease.ts. */
+  held_release?: HeldRelease
+  /** #5132 — the release that is installed while the device still runs the one before
+   *  it. Absent with none, and on older agents. See utils/heldFile.ts. */
+  held_file?: HeldFile
   /** FR-156 — the device's report of the last update push it took: the push
    *  it answers and its state for it. Only the machine's primary enrollment
    *  carries it; absent on older agents. See utils/updateWait.ts. */
@@ -269,6 +277,11 @@ export interface AgentCapabilities {
    *  capture and input are impossible regardless of grants. It is not
    *  a device with missing permissions — it is not a capture target. */
   permissions?: string[]
+  /** FR-157 — a Mac's word for its screen worker: attached, or not and why.
+   *  Absent from an older agent, from every other platform, and from every
+   *  device while the server's `ROOMLER__RC__GUI_WORKER_READ` is off: say
+   *  nothing then. The devices list reads it through `screenWorkerChip`. */
+  gui_worker?: GuiWorkerBrief
   supports_clipboard: boolean
   supports_file_transfer: boolean
   max_simultaneous_sessions: number
@@ -318,7 +331,7 @@ export interface AgentCapabilities {
    *  reason}`. The viewer shows the Apps entry for 'list' OR 'status' and
    *  lets the live reply say what is true now — the hello is a boot-time
    *  snapshot, so 'status' without 'list' can just mean nobody had logged in
-   *  yet when the daemon started. Empty / unset on older agents, and on macOS
+   *  yet when the daemon started, or that it did not ask (#5360). Empty / unset on older agents, and on macOS
    *  agents before FR-97 P2c — the browser hides the Apps menu. Mirrors `AgentCaps.apps` in
    *  `crates/remote_control/src/models.rs`. */
   apps?: string[]
@@ -342,8 +355,9 @@ export interface AgentCapabilities {
   /** P6 input arbitration, FR-92 and FR-109. Known values, matched by
    *  equality: 'arbiter', 'exclusive', 'ghost-cursor', 'keep-busy' (this
    *  agent can run keep busy here and its owner allows it, so the viewer
-   *  offers the Keep busy menu), and 'mouse-rel' (it takes `mouse_rel` and
-   *  `mouse_press`, so the viewer offers relative mouse). Mirrors
+   *  offers the Keep busy menu), 'mouse-rel' (it takes `mouse_rel` and
+   *  `mouse_press`, so the viewer offers relative mouse), and 'reliable-keys'
+   *  (#3316: it takes keys and buttons on a channel of their own). Mirrors
    *  `AgentCaps.input`. */
   input?: string[]
   /** FR-77 — every cell (codec × chroma format) the host can produce, one
@@ -379,6 +393,18 @@ export interface VideoCell {
   hw: boolean
 }
 
+/** FR-157 — `GuiWorkerBrief` (crates/remote_control/src/models.rs). A CLAIM
+ *  by the device, shown, never enforced on. */
+export interface GuiWorkerBrief {
+  /** `unsupervised` · `attached` · `not-attached`, and only ever added to. */
+  state: string
+  /** With `not-attached`: `no-console-user` · `launchd-owns` · `starting` ·
+   *  `gave-up` · `supervisor-off`, and only ever added to. */
+  reason?: string
+  /** The Mac runs as one row (`macos_one_row`). Absent when it does not. */
+  one_row?: boolean
+}
+
 /** FR-92 P5b — what a device says about its keep busy on each heartbeat. A
  *  CLAIM by the device, shown, never enforced on. `phase` and `reason` are the
  *  agent's own wire words; an unknown one from a newer agent is printed as is. */
@@ -399,6 +425,12 @@ export interface KeepBusyBrief {
 export interface EnrollingProgram {
   name: string
   version: string
+}
+
+/** FR-168 — a device's origin flags (`PUT …/agent/{id}/cli-origin`). */
+export interface CliOrigin {
+  /** `roomler update push` from this device's root CLI, as its owner. */
+  update_push: boolean
 }
 
 export interface Agent {
@@ -483,6 +515,12 @@ export interface Agent {
    *  feature. Either way consumers must read it as `mode: 'off'`, never as
    *  permissive. */
   exec_policy?: ExecPolicy
+  /** FR-168 — what this device's root CLI may originate. Absent while every
+   *  flag is off (the server omits the default), so read absent as OFF. */
+  cli_origin?: CliOrigin
+  /** FR-102 P3 — how the device was installed, as its enrollment said. A
+   *  self-claim; absent on a row from before the install trace. */
+  install?: { method: string; scope: 'system' | 'per-user' | 'attended' | 'unknown' | string }
   /** FR-94 — present when an administrator anchored this Windows device, so
    *  its commands run as SYSTEM through its service. Who and when; the
    *  credential never leaves the device. */
@@ -658,6 +696,12 @@ export type RemoteConfigState =
    *  `applied`: doing so tells an operator SSH is open while the device still
    *  refuses every session. */
   | 'needs_restart'
+  /** FR-167 D23 — confirmed, but the device's crash guard holds
+   *  `rc_media_canary` entries (`report.held`): a session ran them when the
+   *  daemon last ended without a clean stop, and every session refuses them
+   *  until the list stops naming them. NEVER merge this into `applied`: the
+   *  list reads in force while those paths run their old code. */
+  | 'held'
   /** The device said no — `report.outcome` says which no. */
   | 'refused'
   /** The device tried and failed; `report.detail` says why. */
@@ -685,6 +729,9 @@ export interface ConfigReport {
   live: string[]
   /** Keys written to disk, waiting on a restart. */
   needs_restart: string[]
+  /** FR-167 D23 — `rc_media_canary` entries the device's crash guard holds,
+   *  `<path>:crashed`. Absent when none, and from a daemon before D23. */
+  held?: string[]
   detail?: string
   reported_at: string
 }
@@ -724,9 +771,21 @@ export interface DesiredConfig {
   /** FR-135 §7.1 — the media paths a session runs on their OLD code (path
    *  names such as `media_plan`, or `none`), every FR-135 phase's kill switch;
    *  MANAGE_AGENTS only, live from the device's next session. `''` is a request
-   *  to clear the device's key. `rc_media_canary`, which turns new code on
-   *  early, is never pushable. */
+   *  to clear the device's key. It beats `rc_media_canary`. */
   rc_media_legacy?: string
+  /** FR-167 D23 — the media paths a session runs on their NEW code before the
+   *  release turns them on (the canary), live from the device's next session.
+   *  A request that ADDS a name to the stored list needs ADMINISTRATOR and a
+   *  device whose hello says `media-canary`; one that takes names away (a
+   *  shorter list, `none`, `''`, or not managed) needs MANAGE_AGENTS alone.
+   *  `none` (managed, no entries) and `undefined` (not managed) stay two
+   *  requests. */
+  rc_media_canary?: string
+  /** #4947 — the IPv6 host switch: whether the device's sessions and tunnels
+   *  offer host candidates on its IPv6 addresses; MANAGE_AGENTS only. `''` is
+   *  a request to CLEAR the device's key (back to its built-in default, on),
+   *  which is not the same as leaving it unmanaged (`undefined`). */
+  ice_host_ipv6?: PushedTribool
   updated_by?: string
   updated_at?: string
 }
@@ -736,6 +795,11 @@ export interface RemoteConfig {
   desired: DesiredConfig
   report?: ConfigReport
   state: RemoteConfigState
+  /** FR-167 D23 — managed keys this device's daemon cannot read, so it does
+   *  nothing with them in either direction (today only `rc_media_canary`, on a
+   *  daemon whose hello lacks `media-canary`). A note beside `state`, never a
+   *  state: the rest of the request did apply. Absent when none. */
+  ignored?: string[]
 }
 
 /** FR-40 — where a device's overlay-key rotation stands. Resolved ONCE on the
@@ -1186,6 +1250,11 @@ export const useAgentStore = defineStore('agents', () => {
     for (const u of updates) {
       const a = agents.value.find((x) => x.id === u.agent_id)
       if (!a) continue
+      // FR-157 — the screen worker's word is of the connection that said it.
+      // One read before this device came back online is not the new one's.
+      if (u.presence === 'online' && !a.is_online && a.capabilities?.gui_worker) {
+        a.capabilities = { ...a.capabilities, gui_worker: undefined }
+      }
       a.presence = u.presence
       a.is_online = u.presence === 'online'
       // FR-55 P4 — the reason rides the offline row it came with.
@@ -1399,7 +1468,8 @@ export const useAgentStore = defineStore('agents', () => {
    *  `triggerUpdate`. MANAGE_AGENTS. A row the server did not push carries
    *  `refused` (a sentence) and `refused_code`: `pin_downgrade` (FR-2),
    *  `version_unreported` (#3565: a pin to a row with no reported version,
-   *  unless forced), `primary_org` or `auto_update_off` (FR-67 P7). */
+   *  unless forced), `primary_org` or `auto_update_off` (FR-67 P7), `held_back`
+   *  (#5125: the newest release is the one the device leaves alone). */
   async function triggerUpdateAll(tenantId: string, deadlineSecs?: number): Promise<BulkUpdateResponse> {
     const resp = await api.post<BulkUpdateResponse>(
       `/tenant/${tenantId}/agent/update`,
@@ -1593,6 +1663,15 @@ export const useAgentStore = defineStore('agents', () => {
     await api.put(`/tenant/${tenantId}/agent/${agentId}/exec-policy`, policy)
     const idx = agents.value.findIndex((a) => a.id === agentId)
     if (idx !== -1) agents.value[idx]!.exec_policy = policy
+  }
+
+  /** FR-168 — set a device's origin flags. MANAGE_AGENTS server-side; the
+   *  answer is the flags as stored, which the row takes. */
+  async function setCliOrigin(tenantId: string, agentId: string, flags: Partial<CliOrigin>) {
+    const stored = await api.put<CliOrigin>(`/tenant/${tenantId}/agent/${agentId}/cli-origin`, flags)
+    const idx = agents.value.findIndex((a) => a.id === agentId)
+    if (idx !== -1) agents.value[idx]!.cli_origin = stored.update_push ? stored : undefined
+    return stored
   }
 
   /** FR-94 — revoke a Windows device's SYSTEM service without removing the
@@ -2285,6 +2364,7 @@ export const useAgentStore = defineStore('agents', () => {
     orgExecRequireSystem,
     setOrgExecRequireSystem,
     updateExecPolicy,
+    setCliOrigin,
     unanchorDevice,
     orgSshEnabled,
     fetchOrgSshEnabled,

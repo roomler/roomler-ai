@@ -70,6 +70,11 @@ pub mod pace;
 /// at the cadence and hands the newest frame over a one-frame slot.
 pub mod stage;
 
+/// FR-135 R12 (FR-167 #4996) — the stage's last wait before its tick, on a
+/// high-resolution timer, where the stage paces the capture (`one_clock`,
+/// which `high_refresh` stands on: FR-167 D34).
+pub mod hires_wait;
+
 /// FR-119 P2b-3 — the captured display's refresh rate, per OS.
 pub mod refresh;
 
@@ -93,6 +98,17 @@ pub mod pointer;
     any(feature = "mf-encoder", feature = "wgc-capture")
 ))]
 pub mod gpu_frame;
+
+/// FR-167 R5 — two D3D11 devices on one adapter, and the keyed-mutex slots a
+/// frame crosses between them: the capture writes on one, the encoder reads on
+/// the other. Gated as the SYSTEM-context DXGI arm it serves.
+#[cfg(all(
+    target_os = "windows",
+    feature = "system-context",
+    feature = "mf-encoder",
+    feature = "scrap-capture"
+))]
+pub(crate) mod gpu_shared;
 
 /// FR-135 R17 — the CPU buffers the SYSTEM-context arm's COPY-queue readback
 /// fills, which come back when their frame is dropped.
@@ -707,6 +723,23 @@ pub trait ScreenCapture: Send {
     /// actually delivers: the honest verdict, and the one cached.
     fn set_target_fps(&mut self, _fps: u32) {}
 
+    /// FR-135 R12 (FR-167 #4996) — this capture was opened to be paced by the
+    /// capture stage's [`stage::FrameCadence`], the one gate (`gate::Pacer`):
+    /// it keeps no gate of its own, hands over what it holds when asked, and the
+    /// stage waits for its ticks on a high-resolution timer
+    /// ([`hires_wait`]). Set at the open from [`pace::Open::paced_by_stage`],
+    /// which only a DataChannel pump's paced open that a stage paces sets, on
+    /// the `one_clock` path (FR-167 D34, which `high_refresh` stands on;
+    /// `pace::dc_open`'s `staged`); a stage that could not start lets such a
+    /// capture go (`stage::start`), and so does a pump's own loop
+    /// (`stage::at_own_loop`). `false`, the default,
+    /// is every capture as it was, and every
+    /// backend with no gate of its own to drop (DRM, the portal, mutter) answers
+    /// it: the stage's cadence already paces their asks.
+    fn paced_by_stage(&self) -> bool {
+        false
+    }
+
     /// FR-119 P2b — this backend in a rate class (`frame_rate::ClassKey`): a
     /// rate proven on one backend is no evidence for another.
     fn backend(&self) -> &'static str {
@@ -1095,7 +1128,7 @@ fn x11_hint_with(
     } else if root && no_surface {
         "This computer is showing an X11 desktop, and it is not captured by itself because \
          nobody at the screen could be told they are being viewed: the session on screen has no \
-         desktop companion and no notification service. Install the desktop companion (the \
+         working desktop companion and no notification service. Install the desktop companion (the \
          install script does), or on the host an administrator can run sudo roomler config set \
          drm_capture true and sudo roomler config set uinput true, then sudo roomler restart. \
          That capture reads the screen below the desktop, the lock screen included. Remote \
@@ -1118,25 +1151,98 @@ fn x11_hint_with(
 /// The `wayland_not_enabled` sentence, by install type: only a root daemon can
 /// read the scanout (DRM) or create a uinput device. A per-user daemon in its
 /// own Wayland session captures by itself (mutter on GNOME, else the portal,
-/// FR-93 P2), so it reads this only when the operator switched that off: the
-/// kill switch, or a capture key set.
+/// FR-93 P2), so it reads this only when the operator switched that off (the
+/// kill switch, or a capture key set), or at the login screen (#3730).
 ///
 /// ⚠️ A hint goes on the wire as a JSON literal, unescaped
 /// (`capture_unavailable_payload`): no double quote, no backslash.
 fn wayland_hint(root: bool) -> &'static str {
+    use std::sync::atomic::Ordering::Relaxed;
     wayland_hint_with(
         root,
-        NO_SURFACE.load(std::sync::atomic::Ordering::Relaxed),
+        wayland_off(
+            capture_key("PORTAL_CAPTURE"),
+            capture_key("MUTTER_CAPTURE") || capture_key("WINDOW_CAPTURE"),
+            NO_SURFACE.load(Relaxed),
+            AT_LOGIN_SCREEN.load(Relaxed),
+        ),
         crate::files::follows_the_screen(),
     )
 }
 
-/// [`wayland_hint`], with the last system plan's "no surface" passed in.
+/// One of [`CAPTURE_KEYS`] is on, as the cascade and the hint both read it.
+fn capture_key(name: &str) -> bool {
+    tunnel_core::env::flag(name, false)
+}
+
+/// #3730 — why nothing captures the Wayland screen, as the hint says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaylandOff {
+    /// It is switched off here: by a switch, or by a key set to off.
+    SwitchedOff,
+    /// A key is on that captures nothing alone.
+    KeyNeedsPortal,
+    /// FR-95 AC3 — nobody at the screen could be told.
+    NoSurface,
+    /// The login screen is up, on an install that captures by itself once a
+    /// person is signed in (FR-95 D-c: never the login screen).
+    LoginScreen,
+}
+
+/// #3730 — the reason, from what was read. A key first: whoever signs in, it
+/// still captures nothing. `portal`: `portal_capture` is on.
+/// `portal_mode`: `mutter_capture` or `window_capture` is, and each of them
+/// only says how `portal_capture` captures.
+fn wayland_off(
+    portal: bool,
+    portal_mode: bool,
+    no_surface: bool,
+    at_login_screen: bool,
+) -> WaylandOff {
+    if portal_mode && !portal {
+        WaylandOff::KeyNeedsPortal
+    } else if no_surface {
+        WaylandOff::NoSurface
+    } else if at_login_screen {
+        WaylandOff::LoginScreen
+    } else {
+        WaylandOff::SwitchedOff
+    }
+}
+
+/// [`wayland_hint`], with the reason passed in.
 /// #3711 — and whether file transfer works only as the person signed in at
-/// the screen (`files::follows_the_screen`): a Wayland login screen reaches
-/// the keys-only sentence too, with nobody signed in. "No surface" finds a
-/// person's session on screen, so it still works there.
-fn wayland_hint_with(root: bool, no_surface: bool, follows_the_screen: bool) -> &'static str {
+/// the screen (`files::follows_the_screen`): the login screen has nobody
+/// signed in, and the sentences about switches and keys may find it up too.
+/// "No surface" finds a person's session on screen, so it still works there.
+fn wayland_hint_with(root: bool, off: WaylandOff, follows_the_screen: bool) -> &'static str {
+    macro_rules! login_screen {
+        () => {
+            "This computer is showing its login screen, and a system \
+             install does not capture a Wayland login screen by itself. Reconnect once someone \
+             has signed in at the screen. To see the login screen too, on the host an \
+             administrator can run sudo roomler config set drm_capture true and sudo roomler \
+             config set uinput true, then sudo roomler restart. "
+        };
+    }
+    macro_rules! key_needs_portal {
+        ($sudo:literal) => {
+            concat!(
+                "This computer is showing a Wayland desktop, and the capture key set on this \
+                 device captures nothing alone: mutter_capture and window_capture only say how \
+                 portal_capture captures, and portal_capture is not on. On the host, run ",
+                $sudo,
+                "roomler config set portal_capture true, or let roomlerd choose by clearing the \
+                 key (",
+                $sudo,
+                "roomler config clear mutter_capture, ",
+                $sudo,
+                "roomler config clear window_capture), then ",
+                $sudo,
+                "roomler restart. "
+            )
+        };
+    }
     // The root keys-only sentence, with either ending below.
     macro_rules! switched_off {
         () => {
@@ -1147,21 +1253,51 @@ fn wayland_hint_with(root: bool, no_surface: bool, follows_the_screen: bool) -> 
              included. "
         };
     }
-    if root && no_surface {
+    if root && off == WaylandOff::NoSurface {
         "This computer is showing a Wayland desktop, and it is not captured by itself because \
          nobody at the screen could be told they are being viewed: the session on screen has no \
-         desktop companion and no notification service. Install the desktop companion (the \
+         working desktop companion and no notification service. Install the desktop companion (the \
          install script does), or on the host an administrator can run sudo roomler config set \
          drm_capture true and sudo roomler config set uinput true, then sudo roomler restart. \
          That capture reads the screen below the desktop, the lock screen included. Remote \
          shell and file transfer still work."
-    } else if root && follows_the_screen {
-        concat!(switched_off!(), files_follow_the_screen!())
     } else if root {
+        match (off, follows_the_screen) {
+            (WaylandOff::LoginScreen, true) => {
+                concat!(login_screen!(), files_follow_the_screen!())
+            }
+            (WaylandOff::LoginScreen, false) => {
+                concat!(
+                    login_screen!(),
+                    "Remote shell and file transfer still work."
+                )
+            }
+            (WaylandOff::KeyNeedsPortal, true) => {
+                concat!(key_needs_portal!("sudo "), files_follow_the_screen!())
+            }
+            (WaylandOff::KeyNeedsPortal, false) => {
+                concat!(
+                    key_needs_portal!("sudo "),
+                    "Remote shell and file transfer still work."
+                )
+            }
+            (_, true) => concat!(switched_off!(), files_follow_the_screen!()),
+            (_, false) => {
+                concat!(
+                    switched_off!(),
+                    "Remote shell and file transfer still work."
+                )
+            }
+        }
+    } else if off == WaylandOff::KeyNeedsPortal {
         concat!(
-            switched_off!(),
+            key_needs_portal!(""),
             "Remote shell and file transfer still work."
         )
+    } else if off == WaylandOff::LoginScreen {
+        "This computer is showing its login screen, and roomlerd captures the desktop of the \
+         person it runs for, who is not signed in at the screen. Reconnect once they have signed \
+         in there. Remote shell and file transfer still work."
     } else {
         "This computer is showing a Wayland desktop, and capturing it is switched off on this \
          device. On the host, run roomler config clear wayland_auto, and roomler config clear for \
@@ -1243,6 +1379,25 @@ pub(crate) enum SeatKind {
 /// screen and nobody to tell them: the hint names that, not only the keys.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 static NO_SURFACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// #3730 — the last Wayland screen refused was the login screen
+/// ([`WaylandOff::LoginScreen`]).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+static AT_LOGIN_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// #3730 — whether this daemon captures a person's Wayland desktop by itself
+/// once they are signed in at the screen: the switches, the keys and the build
+/// that [`system_plan`] and [`wayland_plan`] ask, without who is there now.
+#[cfg(target_os = "linux")]
+fn captures_a_person_by_itself(root: bool) -> bool {
+    let built = cfg!(feature = "portal-capture") && (!root || cfg!(feature = "drm-capture"));
+    built
+        && wayland_aware()
+        && wayland_auto()
+        && (!root || wayland_auto_system())
+        && !capture_keys_set()
+        && !crate::virtual_desktop::requested()
+}
 
 /// FR-113 D4 — the last system plan found a person's X11 desktop that does not
 /// report its lock to logind: the hint names that, not only the keys.
@@ -1362,7 +1517,13 @@ enum SystemPlan {
     /// DRM and uinput as if their keys were set, bound to this logind
     /// session: the screen is read only while it is on screen, unlocked
     /// (`seat_guard`).
-    Auto { session: String },
+    Auto {
+        session: String,
+        /// #3696 — a viewer's input may wake this session's display while the
+        /// open waits for it: a Wayland session, whose desktop reports its lock.
+        /// An X11 seat's wait stays as it was: nobody measured one.
+        wakes: bool,
+    },
 }
 
 /// FR-113 P1 — the kinds of session on screen [`system_plan`] may switch on
@@ -1435,6 +1596,7 @@ fn system_plan(
     if surface(&person) {
         SystemPlan::Auto {
             session: person.session,
+            wakes: !person.x11 && person.lock_reported,
         }
     } else {
         SystemPlan::NoSurface
@@ -1458,9 +1620,9 @@ struct Person {
     /// FR-113 — an X11 session (logind `Type=x11`), not a Wayland one.
     x11: bool,
     /// FR-113 D4 — the session's desktop reports its lock to logind
-    /// (`LockedHint`), so the seat guard can see it. Always true on Wayland,
-    /// as FR-95 shipped; on X11, a lock-reporting shell runs for the person
-    /// ([`lock_reporting_shell`]).
+    /// (`LockedHint`), so the seat guard can see it: a lock-reporting shell runs
+    /// for the person ([`lock_reporting_shell`]). Asked by the X11 rule, and by
+    /// the wake of a dark display (#3696).
     lock_reported: bool,
 }
 
@@ -1515,20 +1677,19 @@ fn person_on_screen() -> Option<Person> {
     let id = seat_guard::on_screen()?.id;
     crate::keep_busy::logind::show(&id)
         .filter(|s| s.is_user() && (s.kind == "wayland" || s.kind == "x11"))
-        .map(|s| {
-            let x11 = s.kind == "x11";
-            Person {
-                lock_reported: !x11 || lock_reporting_shell(s.uid),
-                x11,
-                session: s.id,
-                uid: s.uid,
-            }
+        .map(|s| Person {
+            lock_reported: lock_reporting_shell(s.uid),
+            x11: s.kind == "x11",
+            session: s.id,
+            uid: s.uid,
         })
 }
 
 /// FR-113 D4 — the shells whose screen lockers set logind's `LockedHint`:
 /// GNOME Shell (its screen shield, on Xorg as on Wayland) and KDE's session
-/// manager (`ksmserver`, which drives kscreenlocker). logind cannot name the
+/// manager (`ksmserver`, which drives kscreenlocker; on Wayland KWin does, and
+/// `ksmserver` runs beside it: Plasma's core target starts it on both, read in
+/// plasma-workspace 5.27 and its master of 2026-12-25). logind cannot name the
 /// desktop (its `Desktop` is empty for GDM's auto-login session, measured on
 /// Ubuntu 24.04), so the person's own processes are asked. Anything else on
 /// X11 (xscreensaver, i3lock, slock, light-locker inside a session, older
@@ -2009,6 +2170,10 @@ fn open_through_wait<T>(
             return Err((wait.gave_up)(HOST_WAIT_MAX.as_secs() / 60, &err));
         }
         if !told {
+            #[allow(
+                clippy::unchecked_time_subtraction,
+                reason = "waited >= HOST_WAIT_MAX returned above"
+            )]
             tell(HOST_WAIT_MAX - waited);
             told = true;
         }
@@ -2026,6 +2191,303 @@ fn open_through_wait<T>(
                 break;
             }
         }
+    }
+}
+
+/// FR-93 P3e — a DRM open that finds the display off waits for it to wake
+/// ([`open_through_wait`] with [`DISPLAY_OFF`]), the controller told why.
+///
+/// #3696 — `bound` is the person's Wayland session a system install's
+/// automatic capture is bound to. For the length of the wait that capture has a
+/// [`seat_guard::WakingMark`]: a controller's input may then wake the display
+/// while that session is on screen, unlocked. Without the mark that input was
+/// dropped, because the capture is counted as viewing only once it is open, and
+/// the wait for the display then waited for someone at the computer. What the
+/// controller is told follows the same guard at every look: that its input
+/// wakes the display, or that the screen is locked or away, where it does not.
+/// While another automatic capture is viewing, input goes through whole, this
+/// controller's too, and the sentence says no more than that it wakes the
+/// display. With `None` (a DRM capture switched on by hand, a session whose plan
+/// says no `wakes`) there is no mark, and one sentence, as before.
+///
+/// The mark is handed on with the capture: an open is no picture yet
+/// (`DrmCapture::guarded`).
+#[cfg(all(target_os = "linux", feature = "drm-capture"))]
+pub(crate) fn open_through_dark<T>(
+    bound: Option<&str>,
+    open: impl FnMut() -> Result<T, String>,
+    display_is_off: impl Fn() -> Option<bool>,
+    abandoned: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tell: impl Fn(OpenWait),
+    sleep: impl FnMut(std::time::Duration),
+    now: impl Fn() -> std::time::Instant,
+) -> Result<(T, Option<seat_guard::WakingMark>), String> {
+    let gives_up_at = now() + HOST_WAIT_MAX;
+    let told = std::cell::Cell::new(None);
+    let say = |gives_up_in: std::time::Duration| {
+        let why = bound.map_or(WaitFor::DisplayWake, |session| {
+            seat_guard::now(session)
+                .wait()
+                .unwrap_or(if seat_guard::viewing() {
+                    WaitFor::DisplayWake
+                } else {
+                    WaitFor::GuardDark
+                })
+        });
+        if told.replace(Some(why)) != Some(why) {
+            tracing::info!(
+                waits_s = gives_up_in.as_secs(),
+                ?why,
+                "capture: the display is off, so DRM has no scanout to read; waiting for it to \
+                 wake, the controller told why (FR-93 P3e)"
+            );
+            tell(OpenWait { gives_up_in, why });
+        }
+    };
+    let mut mark = None;
+    let opened = open_through_wait(
+        DISPLAY_OFF,
+        open,
+        || {
+            let off = display_is_off();
+            if off == Some(true) && told.get().is_some() {
+                say(gives_up_at.saturating_duration_since(now()));
+            }
+            off
+        },
+        || abandoned.load(std::sync::atomic::Ordering::Relaxed),
+        |gives_up_in| {
+            mark = bound.map(|s| seat_guard::WakingMark::new(s, abandoned.clone()));
+            say(gives_up_in);
+        },
+        sleep,
+        &now,
+    )?;
+    Ok((opened, mark.map(seat_guard::WakingMark::opened)))
+}
+
+/// #3696 — the open that waits for a dark display, with the automatic uinput
+/// over a plain file: what reaches the kernel at each look of the wait.
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "drm-capture",
+    feature = "uinput-input"
+))]
+mod dark_open_tests {
+    use super::seat_guard::{OnScreen, Seat};
+    use super::{WaitFor, open_through_dark};
+    use crate::input::uinput_backend::on_paper::{self, Written};
+    use crate::input::{Button, InputInjector, InputMsg};
+    use std::cell::{Cell, RefCell};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    const PERSON: &str = "3696-open";
+
+    /// The wait of a capture bound to `bound`, on a display that wakes at its
+    /// `lit_at`-th look, `each` run as it sleeps before each look (from 1):
+    /// what the open came to, and what the controller was told, in order.
+    fn waits(
+        bound: Option<&str>,
+        gone: &Arc<AtomicBool>,
+        lit_at: usize,
+        mut each: impl FnMut(usize),
+    ) -> (Result<&'static str, String>, Vec<WaitFor>) {
+        let look = Cell::new(0);
+        let start = Instant::now();
+        let told = RefCell::new(Vec::new());
+        let opened = open_through_dark(
+            bound,
+            || {
+                if look.get() < lit_at {
+                    Err("no plane is bound to a CRTC with a live framebuffer".into())
+                } else {
+                    Ok("the picture")
+                }
+            },
+            || Some(look.get() < lit_at),
+            gone.clone(),
+            |wait| told.borrow_mut().push(wait.why),
+            |_| {
+                look.set(look.get() + 1);
+                each(look.get());
+            },
+            || start + Duration::from_secs(look.get() as u64),
+        );
+        // Its mark ends here: the handover is `drm_backend`'s to test.
+        (opened.map(|(t, _mark)| t), told.into_inner())
+    }
+
+    /// One of everything a controller sends, each to a place of its own.
+    fn everything(n: usize) -> Vec<InputMsg> {
+        let x = n as f32 / 100.0;
+        vec![
+            InputMsg::MouseMove { x, y: 0.5, mon: 0 },
+            InputMsg::MouseButton {
+                btn: Button::Left,
+                down: true,
+                x,
+                y: 0.6,
+                mon: 0,
+            },
+            InputMsg::Key {
+                code: 0x28,
+                down: true,
+                mods: 0,
+            },
+            InputMsg::KeyText { text: "a".into() },
+        ]
+    }
+
+    /// #3696 — the gate reads the seat at each input, not when the wait began.
+    /// The person's own unlocked session is dark: a controller's input wakes
+    /// it. From the moment that session locks, and for the login screen,
+    /// another person's session, a logout and a seat nobody vouches for,
+    /// nothing at all reaches the kernel, in the same wait; and unlocked again,
+    /// it wakes again. Before the fix nothing did in any of them, and the
+    /// display stayed off for as long as nobody touched the computer.
+    #[test]
+    fn a_dark_display_is_woken_while_its_person_is_on_screen_unlocked_and_never_otherwise() {
+        let seat = Seat::unlocked(PERSON);
+        let (mut inj, mut paper) = on_paper::automatic();
+        let mut sends = |n: usize| -> Written {
+            for msg in everything(n) {
+                inj.inject(msg).expect("inject");
+            }
+            paper.new_events()
+        };
+        assert_eq!(sends(99), [], "nothing waits yet");
+        let on = |id: &str, class: &str, closing: bool| {
+            Some(OnScreen {
+                id: id.into(),
+                class: class.into(),
+                locked: false,
+                closing,
+            })
+        };
+        let mut seen = Vec::new();
+        let (opened, _) = waits(Some(PERSON), &Arc::default(), 8, |look| {
+            match look {
+                2 => seat.locks(true),
+                3 => seat.shows(on("c1", "greeter", false)),
+                4 => seat.shows(on("7", "user", false)),
+                5 => seat.shows(on(PERSON, "user", true)),
+                6 => seat.shows(None),
+                _ => seat.shows(on(PERSON, "user", false)),
+            }
+            let written = sends(look);
+            assert!(!on_paper::presses_or_scrolls(&written), "{written:?}");
+            seen.push((look, on_paper::wakes(&written), written.is_empty()));
+        });
+        assert_eq!(opened, Ok("the picture"));
+        let (woke, nothing) = (true, true);
+        assert_eq!(
+            seen,
+            [
+                (1, woke, !nothing),
+                (2, !woke, nothing),
+                (3, !woke, nothing),
+                (4, !woke, nothing),
+                (5, !woke, nothing),
+                (6, !woke, nothing),
+                (7, woke, !nothing),
+                (8, woke, !nothing),
+            ]
+        );
+        assert_eq!(sends(98), [], "nobody holds the wait's mark any more");
+    }
+
+    /// #3696 — a wait whose session has ended wakes nothing from that moment
+    /// on, a second before the wait itself notices.
+    #[test]
+    fn a_wait_whose_session_has_ended_wakes_nothing() {
+        let _seat = Seat::unlocked(PERSON);
+        let (mut inj, mut paper) = on_paper::automatic();
+        let gone = Arc::new(AtomicBool::new(false));
+        let mut woke = Vec::new();
+        let (opened, _) = waits(Some(PERSON), &gone, 100, |look| {
+            if look == 2 {
+                gone.store(true, Ordering::Relaxed);
+            }
+            for msg in everything(look) {
+                inj.inject(msg).expect("inject");
+            }
+            woke.push(on_paper::wakes(&paper.new_events()));
+        });
+        assert_eq!(woke, [true, false]);
+        assert!(
+            opened.expect_err("nobody waits").contains("has ended"),
+            "the wait ends with its session"
+        );
+    }
+
+    /// #3696 — the controller reads what its input does at that moment: that it
+    /// wakes the display, or that the screen is locked or away, where it does
+    /// nothing. Told once for each, as a running capture's waits are.
+    #[test]
+    fn what_the_controller_is_told_follows_the_seat() {
+        let seat = Seat::unlocked(PERSON);
+        let (_, told) = waits(Some(PERSON), &Arc::default(), 8, |look| match look {
+            2 => seat.locks(true),
+            4 => seat.shows(None),
+            6 => seat.shows(Some(OnScreen {
+                id: PERSON.into(),
+                class: "user".into(),
+                locked: false,
+                closing: false,
+            })),
+            _ => {}
+        });
+        assert_eq!(
+            told,
+            [
+                WaitFor::GuardDark,
+                WaitFor::GuardLocked,
+                WaitFor::GuardAway,
+                WaitFor::GuardDark,
+            ]
+        );
+    }
+
+    /// #3696 — while another automatic capture is viewing, a second viewer's
+    /// input goes through whole, though its own capture still waits. So it is
+    /// not told that a click or a key only wakes, until that capture is gone.
+    #[test]
+    fn beside_a_capture_that_is_viewing_nobody_is_told_that_input_only_wakes() {
+        let seat = Seat::unlocked(PERSON);
+        seat.is_viewed(true);
+        let (mut inj, mut paper) = on_paper::automatic();
+        let mut whole = Vec::new();
+        let (opened, told) = waits(Some(PERSON), &Arc::default(), 4, |look| {
+            seat.is_viewed(look < 3);
+            for msg in everything(look) {
+                inj.inject(msg).expect("inject");
+            }
+            whole.push(on_paper::presses_or_scrolls(&paper.new_events()));
+        });
+        assert_eq!(opened, Ok("the picture"));
+        assert_eq!(whole, [true, true, false, false]);
+        assert_eq!(told, [WaitFor::DisplayWake, WaitFor::GuardDark]);
+    }
+
+    /// #3696 — a DRM capture an operator switched on is bound to nobody: it
+    /// waits as before, with its one sentence, and opens no way in for the
+    /// automatic input. (The input an operator switched on asks no seat.)
+    #[test]
+    fn a_capture_switched_on_by_hand_waits_as_before() {
+        let seat = Seat::unlocked(PERSON);
+        let (mut inj, mut paper) = on_paper::automatic();
+        let (opened, told) = waits(None, &Arc::default(), 4, |look| {
+            seat.locks(look == 2);
+            for msg in everything(look) {
+                inj.inject(msg).expect("inject");
+            }
+        });
+        assert_eq!(opened, Ok("the picture"));
+        assert_eq!(told, [WaitFor::DisplayWake]);
+        assert_eq!(paper.new_events(), []);
     }
 }
 
@@ -2721,14 +3183,7 @@ fn x_has_xwayland_monitor(
 }
 
 /// Ask the X server on `display` one question. `None` when no Unix socket
-/// reaches it, or it refuses us.
-///
-/// ⚠️ Unix sockets ONLY — Xwayland is a local server. `x11rb::connect` falls
-/// back to TCP `localhost:6000+N` when the socket is missing, and where a
-/// localhost connect to a closed port hangs instead of being refused (WSL2's
-/// mirrored networking, with systemd's /tmp hiding WSLg's X0 socket) that
-/// fallback stalled this probe for over a minute, measured, in front of every
-/// capture open. A display reached over TCP is simply not probed.
+/// reaches it, or it refuses us ([`x_connect_local`]).
 #[cfg(all(
     target_os = "linux",
     any(feature = "scrap-capture", feature = "enigo-input")
@@ -2738,35 +3193,101 @@ pub(crate) fn x_server_query(
     ask: impl FnOnce(&x11rb::rust_connection::RustConnection, x11rb::protocol::xproto::Window) -> bool,
 ) -> Option<bool> {
     use x11rb::connection::Connection as _;
+    let (conn, screen) = x_connect_local(display, |_| Ok::<_, ()>(())).ok()?;
+    let root = conn.setup().roots.get(screen)?.root;
+    Some(ask(&conn, root))
+}
+
+/// Why [`x_connect_local`] has no connection.
+#[cfg(all(
+    target_os = "linux",
+    any(
+        feature = "scrap-capture",
+        feature = "enigo-input",
+        feature = "viewer-indicator-x11"
+    )
+))]
+#[cfg_attr(not(feature = "viewer-indicator-x11"), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) enum NoXServer<Why> {
+    /// A server was reached, and the caller does not take it.
+    NotTaken(Why),
+    /// None was reached, or it refused this client.
+    Failed(String),
+}
+
+/// Connect to the X server on `display` over its Unix sockets, the abstract
+/// name and then the file, as an X client does. `takes` is asked of each
+/// connection first, and after an `Err` the next one is tried: what comes
+/// back is the first connection that the caller takes.
+///
+/// ⚠️ Unix sockets ONLY — Xwayland is a local server. `x11rb::connect` falls
+/// back to TCP `localhost:6000+N` when the socket is missing, and where a
+/// localhost connect to a closed port hangs instead of being refused (WSL2's
+/// mirrored networking, with systemd's /tmp hiding WSLg's X0 socket) that
+/// fallback stalled the capture's probe for over a minute, measured, in front
+/// of every capture open. A display reached over TCP is simply not probed, and
+/// has no consent panel (`indicator::x11`).
+#[cfg(all(
+    target_os = "linux",
+    any(
+        feature = "scrap-capture",
+        feature = "enigo-input",
+        feature = "viewer-indicator-x11"
+    )
+))]
+pub(crate) fn x_connect_local<Why>(
+    display: &str,
+    takes: impl Fn(&std::os::unix::net::UnixStream) -> Result<(), Why>,
+) -> Result<(x11rb::rust_connection::RustConnection, usize), NoXServer<Why>> {
+    use std::os::linux::net::SocketAddrExt as _;
+    use std::os::unix::net::{SocketAddr, UnixStream};
     use x11rb::reexports::x11rb_protocol::parse_display::{ConnectAddress, parse_display};
     use x11rb::reexports::x11rb_protocol::xauth::get_auth;
     use x11rb::rust_connection::{DefaultStream, RustConnection};
 
-    let parsed = parse_display(Some(display)).ok()?;
+    type Way = fn(&str) -> std::io::Result<UnixStream>;
+    let by_name: Way = |path| UnixStream::connect_addr(&SocketAddr::from_abstract_name(path)?);
+    let by_file: Way = |path| UnixStream::connect(path);
+
+    let failed = |e: &dyn std::fmt::Display| NoXServer::Failed(e.to_string());
+    let parsed = parse_display(Some(display)).map_err(|e| failed(&e))?;
+    let mut none = failed(&"the display names no local socket");
     for addr in parsed.connect_instruction() {
-        if !matches!(addr, ConnectAddress::Socket(_)) {
-            continue;
-        }
-        let Ok((stream, (family, address))) = DefaultStream::connect(&addr) else {
+        let ConnectAddress::Socket(path) = &addr else {
             continue;
         };
-        // The same auth lookup x11rb's own connect does; Xwayland under GNOME
-        // and KDE requires the session's cookie.
-        let (auth_name, auth_data) = get_auth(family, &address, parsed.display)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let conn = RustConnection::connect_to_stream_with_auth_info(
-            stream,
-            parsed.screen.into(),
-            auth_name,
-            auth_data,
-        )
-        .ok()?;
-        let root = conn.setup().roots.get(usize::from(parsed.screen))?.root;
-        return Some(ask(&conn, root));
+        for connect in [by_name, by_file] {
+            let stream = match connect(path) {
+                Ok(stream) => stream,
+                Err(e) => {
+                    if !matches!(none, NoXServer::NotTaken(_)) {
+                        none = failed(&e);
+                    }
+                    continue;
+                }
+            };
+            if let Err(why) = takes(&stream) {
+                none = NoXServer::NotTaken(why);
+                continue;
+            }
+            let (stream, (family, address)) =
+                DefaultStream::from_unix_stream(stream).map_err(|e| failed(&e))?;
+            // The same auth lookup x11rb's own connect does; Xwayland under
+            // GNOME and KDE requires the session's cookie.
+            let (auth_name, auth_data) = get_auth(family, &address, parsed.display)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let screen = usize::from(parsed.screen);
+            return RustConnection::connect_to_stream_with_auth_info(
+                stream, screen, auth_name, auth_data,
+            )
+            .map(|conn| (conn, screen))
+            .map_err(|e| failed(&e));
+        }
     }
-    None
+    Err(none)
 }
 
 /// FR-80 — the reason a session will produce no pixels, carried by the
@@ -2929,6 +3450,17 @@ pub(crate) fn classify_capture_failure(
             x11_auto_system(),
             wayland_arm_error.is_some(),
             seat_kind,
+        );
+        // #3730 — the seat shows a Wayland session that is nobody's: the login
+        // screen. Asked only where signing in is what starts the capture.
+        AT_LOGIN_SCREEN.store(
+            code == CaptureUnavailableCode::WaylandNotEnabled
+                && !wayland_display
+                && captures_a_person_by_itself(running_as_root())
+                && crate::companion::is_login_screen(
+                    &crate::companion::graphical_session_matching(None, true),
+                ),
+            std::sync::atomic::Ordering::Relaxed,
         );
         let detail = match (code, wayland_arm_error) {
             (CaptureUnavailableCode::BackendError, Some(err)) if aware => err.to_string(),
@@ -3130,13 +3662,20 @@ pub enum WaitFor {
     /// nothing, and the viewer otherwise saw its picture stop with no reason.
     HostSleep,
     /// FR-95 P2 — the person a system install's automatic capture is bound to
-    /// locked their screen: it reads nothing and injects nothing until the
-    /// unlock. `screen_unlock` on the wire, with the system install's words.
+    /// locked their screen: it reads nothing and injects nothing but a release
+    /// until the unlock. `screen_unlock` on the wire, with the system install's words.
     GuardLocked,
     /// FR-95 P2 — the person it is bound to is not on screen (the login
     /// screen, another person's session). `session_away` on the wire, with
     /// the system install's words.
     GuardAway,
+    /// #3696 — the open of a system install's automatic capture waits for a
+    /// display that is off, and the person it is bound to is on screen,
+    /// unlocked, with no other automatic capture viewing. The viewer's input
+    /// wakes the display and does nothing else until the picture is there, and
+    /// for a moment after it. `display_wake` on the wire, with words that say
+    /// so.
+    GuardDark,
 }
 
 /// FR-93 P6c — a capture error that means the person at the screen stopped
@@ -3231,6 +3770,13 @@ pub(crate) fn open_abandoned() -> bool {
             .as_ref()
             .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
     })
+}
+
+/// #3696 — [`open_abandoned`]'s flag itself, for a reader on another thread.
+/// With no open behind this thread it is one that nobody sets.
+#[cfg(all(target_os = "linux", feature = "drm-capture"))]
+fn open_abandoned_flag() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    PARK_ABANDONED.with(|a| a.borrow().clone().unwrap_or_default())
 }
 
 /// Sets the flag when dropped: the pump's open future going away, mid-wait or
@@ -3388,7 +3934,14 @@ fn open_with(
     #[cfg(all(target_os = "windows", feature = "wgc-capture"))]
     {
         if !capture_env_prefers_scrap() {
-            match wgc_backend::WgcCapture::primary_with(_target_fps, _downscale, _pointer) {
+            // FR-135 R12 — paced by the capture stage where one paces it
+            // (`one_clock`, which `high_refresh` stands on: FR-167 D34).
+            match wgc_backend::WgcCapture::primary_paced(
+                _target_fps,
+                _downscale,
+                _pointer,
+                _open.paced_by_stage,
+            ) {
                 Ok(c) => {
                     tracing::info!(
                         width = c.width(),
@@ -3513,7 +4066,7 @@ fn open_with(
     ))]
     let auto_system = if running_as_root() {
         match system_plan_now() {
-            SystemPlan::Auto { session } => Some(session),
+            SystemPlan::Auto { session, wakes } => Some((session, wakes)),
             SystemPlan::AsConfigured | SystemPlan::NoSurface | SystemPlan::LockUnreported => None,
         }
     } else {
@@ -3524,7 +4077,7 @@ fn open_with(
         feature = "drm-capture",
         not(feature = "portal-capture")
     ))]
-    let auto_system: Option<String> = None;
+    let auto_system: Option<(String, bool)> = None;
 
     #[cfg(all(target_os = "linux", feature = "drm-capture"))]
     {
@@ -3546,10 +4099,6 @@ fn open_with(
             };
             let open = || {
                 drm_backend::DrmCapture::primary(_target_fps, _downscale, idle_skip)
-                    .map(|c| match auto_system.clone() {
-                        Some(session) => c.guarded(session),
-                        None => c,
-                    })
                     .map_err(|e| format!("{e:#}"))
             };
             // FR-93 P3e — a display the compositor switched off has no scanout
@@ -3557,29 +4106,26 @@ fn open_with(
             // rather than falling through to arms that cannot serve this host
             // either. The recorder and capture-smoke fail at once, as before.
             let opened = if drm_backend::wake_wait_enabled() && open_has_session() {
-                open_through_wait(
-                    DISPLAY_OFF,
+                open_through_dark(
+                    // #3696 — the plan's word on the session it is bound to.
+                    auto_system
+                        .as_ref()
+                        .and_then(|(session, wakes)| wakes.then_some(session.as_str())),
                     open,
                     drm_backend::display_is_off,
-                    open_abandoned,
-                    |gives_up_in| {
-                        tracing::info!(
-                            waits_s = gives_up_in.as_secs(),
-                            "capture: the display is off, so DRM has no scanout to read; waiting \
-                             for it to wake, the controller told why (FR-93 P3e)"
-                        );
-                        tell_open_waiting(OpenWait {
-                            gives_up_in,
-                            why: WaitFor::DisplayWake,
-                        });
-                    },
+                    open_abandoned_flag(),
+                    tell_open_waiting,
                     std::thread::sleep,
                     std::time::Instant::now,
                 )
             } else {
-                open()
-            };
-            match (opened, auto_system.as_deref()) {
+                open().map(|c| (c, None))
+            }
+            .map(|(c, waking)| match &auto_system {
+                Some((session, _)) => c.guarded(session.clone(), waking),
+                None => c,
+            });
+            match (opened, auto_system.as_ref().map(|(session, _)| session)) {
                 (Ok(c), None) => {
                     tracing::info!(
                         width = c.width(),
@@ -3639,7 +4185,7 @@ fn open_with(
     // the hosts DRM cannot reach at all.
     #[cfg(all(target_os = "linux", feature = "portal-capture"))]
     {
-        if tunnel_core::env::flag("PORTAL_CAPTURE", false) {
+        if capture_key("PORTAL_CAPTURE") {
             match portal::pending::open(_target_fps) {
                 Ok(c) => {
                     tracing::info!(
@@ -3718,7 +4264,7 @@ fn open_with(
     #[cfg(all(not(target_os = "linux"), feature = "scrap-capture"))]
     let wayland_arm_failure: Option<&str> = None;
     #[cfg(feature = "scrap-capture")]
-    let reason = match scrap_open(_target_fps, _downscale) {
+    let reason = match scrap_open(_target_fps, _downscale, _open.paced_by_stage) {
         Ok(c) => {
             tracing::info!(
                 width = c.width(),
@@ -4087,9 +4633,9 @@ mod frame_tests {
 mod wayland_reason_tests {
     use super::CaptureUnavailableCode::{self, *};
     use super::{
-        FILES_FOLLOW_THE_SCREEN, MAC_PERMISSION_HINT, SeatKind, linux_no_pixels_code,
+        FILES_FOLLOW_THE_SCREEN, MAC_PERMISSION_HINT, SeatKind, WaylandOff, linux_no_pixels_code,
         mac_no_display_hint, no_display_hint, wayland_hint, wayland_hint_with,
-        wayland_not_enabled_detail, x11_hint, x11_hint_with, x11_not_enabled_detail,
+        wayland_not_enabled_detail, wayland_off, x11_hint, x11_hint_with, x11_not_enabled_detail,
         xwayland_verdict,
     };
 
@@ -4341,8 +4887,10 @@ mod wayland_reason_tests {
         for follows in [true, false] {
             hints.push(no_display_hint(follows));
             for root in [true, false] {
+                for off in EVERY_WAYLAND_OFF {
+                    hints.push(wayland_hint_with(root, off, follows));
+                }
                 for no_surface in [true, false] {
-                    hints.push(wayland_hint_with(root, no_surface, follows));
                     for no_lock_report in [true, false] {
                         hints.push(x11_hint_with(root, no_surface, no_lock_report, follows));
                     }
@@ -4381,7 +4929,9 @@ mod wayland_reason_tests {
             [
                 no_display_hint(follows),
                 x11_hint_with(true, false, false, follows),
-                wayland_hint_with(true, false, follows),
+                wayland_hint_with(true, WaylandOff::SwitchedOff, follows),
+                wayland_hint_with(true, WaylandOff::KeyNeedsPortal, follows),
+                wayland_hint_with(true, WaylandOff::LoginScreen, follows),
             ]
         };
         for hint in maybe_nobody(true) {
@@ -4408,7 +4958,7 @@ mod wayland_reason_tests {
              and file transfer still work."
         );
         assert_eq!(
-            wayland_hint_with(true, false, false),
+            wayland_hint_with(true, WaylandOff::SwitchedOff, false),
             "This computer is showing a Wayland desktop, and capturing it is switched off on this \
              device. On the host an administrator can run sudo roomler config set drm_capture true \
              and sudo roomler config set uinput true, then sudo roomler restart. That capture reads \
@@ -4420,12 +4970,68 @@ mod wayland_reason_tests {
             for hint in [
                 x11_hint_with(true, true, false, follows),
                 x11_hint_with(true, false, true, follows),
-                wayland_hint_with(true, true, follows),
+                wayland_hint_with(true, WaylandOff::NoSurface, follows),
                 x11_hint_with(false, false, false, follows),
-                wayland_hint_with(false, false, follows),
+                wayland_hint_with(false, WaylandOff::SwitchedOff, follows),
+                wayland_hint_with(false, WaylandOff::KeyNeedsPortal, follows),
+                wayland_hint_with(false, WaylandOff::LoginScreen, follows),
             ] {
                 assert!(hint.ends_with(STILL), "{hint}");
             }
+        }
+    }
+
+    const EVERY_WAYLAND_OFF: [WaylandOff; 4] = [
+        WaylandOff::SwitchedOff,
+        WaylandOff::KeyNeedsPortal,
+        WaylandOff::NoSurface,
+        WaylandOff::LoginScreen,
+    ];
+
+    /// #3730 — the sentence names its cause. Only the one about a switch says
+    /// that capture is switched off: at the login screen nothing is, and with
+    /// `mutter_capture` alone a person had switched something on.
+    #[test]
+    fn a_wayland_hint_names_why_nothing_is_captured() {
+        // portal, a mode of it, no surface, the login screen.
+        assert_eq!(
+            wayland_off(false, true, true, true),
+            WaylandOff::KeyNeedsPortal
+        );
+        assert_eq!(wayland_off(false, false, true, true), WaylandOff::NoSurface);
+        assert_eq!(
+            wayland_off(false, false, false, true),
+            WaylandOff::LoginScreen
+        );
+        assert_eq!(
+            wayland_off(false, false, false, false),
+            WaylandOff::SwitchedOff
+        );
+        assert_eq!(
+            wayland_off(true, true, false, false),
+            WaylandOff::SwitchedOff,
+            "a mode with its portal is complete"
+        );
+
+        for root in [true, false] {
+            for off in EVERY_WAYLAND_OFF {
+                let hint = wayland_hint_with(root, off, true);
+                let switched_off = off == WaylandOff::SwitchedOff
+                    // The surface is the system half's question alone.
+                    || (off == WaylandOff::NoSurface && !root);
+                assert_eq!(hint.contains("switched off"), switched_off, "{hint}");
+                assert_eq!(
+                    hint.contains("login screen"),
+                    off == WaylandOff::LoginScreen,
+                    "{hint}"
+                );
+                assert!(root || !hint.contains("sudo"), "{hint}");
+            }
+            let login = wayland_hint_with(root, WaylandOff::LoginScreen, true);
+            assert!(login.contains("Reconnect once"), "{login}");
+            let key = wayland_hint_with(root, WaylandOff::KeyNeedsPortal, true);
+            assert!(key.contains("config set portal_capture true"), "{key}");
+            assert!(key.contains("config clear mutter_capture"), "{key}");
         }
     }
 
@@ -4503,7 +5109,7 @@ mod wayland_reason_tests {
 /// logind, and one with nobody on screen never starts the probe.
 #[cfg(test)]
 mod system_auto_tests {
-    use super::{AutoKinds, Person, SystemPlan, system_plan, wayland_hint_with};
+    use super::{AutoKinds, Person, SystemPlan, WaylandOff, system_plan, wayland_hint_with};
 
     /// Both halves on: the default.
     const BOTH: AutoKinds = AutoKinds {
@@ -4582,7 +5188,8 @@ mod system_auto_tests {
                 told(true)
             ),
             SystemPlan::Auto {
-                session: "3".into()
+                session: "3".into(),
+                wakes: false
             }
         );
         let x11_off = AutoKinds {
@@ -4639,9 +5246,33 @@ mod system_auto_tests {
         assert_eq!(
             system_plan(true, true, BOTH, false, false, alice(), told(true)),
             SystemPlan::Auto {
-                session: "3".into()
+                session: "3".into(),
+                wakes: true
             }
         );
+    }
+
+    /// #3696 — which session's dark display a viewer's input may wake: a
+    /// Wayland one, whose desktop reports its lock, as the X11 rule asks. The
+    /// answer is the bound session's own, from the read that bound it.
+    #[test]
+    fn a_wake_is_for_a_wayland_session_whose_desktop_reports_its_lock() {
+        let wakes = |x11: bool, lock_reported: bool| {
+            let person = Person {
+                session: "3".into(),
+                uid: 1000,
+                x11,
+                lock_reported,
+            };
+            match system_plan(true, true, BOTH, false, false, || Some(person), |_| true) {
+                SystemPlan::Auto { wakes, .. } => Some(wakes),
+                _ => None,
+            }
+        };
+        assert_eq!(wakes(false, true), Some(true));
+        assert_eq!(wakes(false, false), Some(false));
+        assert_eq!(wakes(true, true), Some(false));
+        assert_eq!(wakes(true, false), None, "refused, as before (D4)");
     }
 
     /// AC3 — nobody to tell: nothing switches on, and the hint says why.
@@ -4651,19 +5282,60 @@ mod system_auto_tests {
             system_plan(true, true, BOTH, false, false, alice(), told(false)),
             SystemPlan::NoSurface
         );
-        let hint = wayland_hint_with(true, true, true);
+        let hint = wayland_hint_with(true, WaylandOff::NoSurface, true);
         assert!(hint.contains("being viewed"), "{hint}");
         assert!(hint.contains("desktop companion"), "{hint}");
         assert!(hint.contains("drm_capture"), "{hint}");
         assert!(
-            !wayland_hint_with(true, false, true).contains("being viewed"),
+            !wayland_hint_with(true, WaylandOff::SwitchedOff, true).contains("being viewed"),
             "the keys-only hint stays as it was"
         );
         assert_eq!(
-            wayland_hint_with(false, true, true),
-            wayland_hint_with(false, false, true),
+            wayland_hint_with(false, WaylandOff::NoSurface, true),
+            wayland_hint_with(false, WaylandOff::SwitchedOff, true),
             "a per-user install's hint is not the system half's"
         );
+    }
+
+    /// #4204 — at the open, a companion that runs is a way to tell the person
+    /// only while it reads the live sessions. One that never read them, or not
+    /// within `TOLD_WITHIN`, leaves it to the notification probe, and a desktop
+    /// whose server shows no buttons then switches nothing on.
+    #[cfg(all(target_os = "linux", feature = "portal-capture"))]
+    #[test]
+    fn a_companion_that_runs_and_does_not_read_is_no_way_to_tell() {
+        use crate::indicator::notify::tellable;
+        use crate::rc_sessions::TOLD_WITHIN;
+        use std::time::{Duration, Instant};
+        let read = Instant::now();
+        let plan = |runs: bool, last_read: Option<Instant>, now: Instant, buttons: bool| {
+            system_plan(true, true, BOTH, false, false, alice(), |_| {
+                tellable(runs, last_read, now, || buttons)
+            })
+        };
+        let on = SystemPlan::Auto {
+            session: "3".into(),
+            wakes: true,
+        };
+        let late = read + TOLD_WITHIN + Duration::from_millis(1);
+        // It runs, and cannot reach the daemon: the probe decides.
+        assert_eq!(plan(true, None, read, false), SystemPlan::NoSurface);
+        assert_eq!(plan(true, None, read, true), on);
+        // It read once, and then no more: the same.
+        assert_eq!(plan(true, Some(read), late, false), SystemPlan::NoSurface);
+        assert_eq!(plan(true, Some(read), late, true), on);
+        // It runs and reads: counted, and the probe never starts.
+        assert_eq!(
+            system_plan(true, true, BOTH, false, false, alice(), |_| {
+                tellable(true, Some(read), read + TOLD_WITHIN, || {
+                    panic!("the probe ran beside a companion that reads")
+                })
+            }),
+            on
+        );
+        // It read a moment ago and is gone: not counted either.
+        assert_eq!(plan(false, Some(read), read, false), SystemPlan::NoSurface);
+        assert_eq!(plan(false, Some(read), read, true), on);
     }
 
     /// AC4 — the greeter, a text console, nobody signed in: never by default,
@@ -4716,7 +5388,8 @@ mod system_auto_tests {
         assert_eq!(
             system_plan(true, true, BOTH, false, false, bob_on_x11(), told(true)),
             SystemPlan::Auto {
-                session: "5".into()
+                session: "5".into(),
+                wakes: false
             }
         );
         assert_eq!(
@@ -4741,7 +5414,8 @@ mod system_auto_tests {
         assert_eq!(
             system_plan(true, true, x11_off, false, false, alice(), told(true)),
             SystemPlan::Auto {
-                session: "3".into()
+                session: "3".into(),
+                wakes: true
             }
         );
         let wayland_off = AutoKinds {
@@ -4759,7 +5433,8 @@ mod system_auto_tests {
                 told(true)
             ),
             SystemPlan::Auto {
-                session: "5".into()
+                session: "5".into(),
+                wakes: false
             }
         );
     }
@@ -5239,39 +5914,12 @@ mod xwayland_probe_tests {
     /// fallback can see this one.
     #[test]
     fn an_old_xwayland_is_known_by_its_monitors() {
-        use x11rb::connection::Connection as _;
-        use x11rb::protocol::randr::{ConnectionExt as _, MonitorInfo};
-        use x11rb::protocol::xproto::ConnectionExt as _;
-        use x11rb::wrapper::ConnectionExt as _;
         let Some(display) = xvfb_display() else {
             return;
         };
-        let (conn, screen) = x11rb::connect(Some(&display)).expect("the Xvfb");
-        let root = conn.setup().roots[screen].root;
-        conn.randr_query_version(1, 5).unwrap().reply().unwrap();
-        let name = conn
-            .intern_atom(false, b"XWAYLAND0")
-            .unwrap()
-            .reply()
-            .unwrap()
-            .atom;
-        let monitor = MonitorInfo {
-            name,
-            primary: false,
-            automatic: false,
-            x: 0,
-            y: 0,
-            width: 64,
-            height: 64,
-            width_in_millimeters: 10,
-            height_in_millimeters: 10,
-            outputs: Vec::new(),
-        };
-        conn.randr_set_monitor(root, monitor).unwrap();
-        conn.sync().unwrap();
-        let seen = x_server_is_xwayland(&display);
-        conn.randr_delete_monitor(root, name).unwrap();
-        conn.sync().unwrap();
+        let seen = crate::xwayland::stand_in::as_an_old_xwayland(&display, || {
+            x_server_is_xwayland(&display)
+        });
         assert!(seen, "an XWAYLAND0 monitor did not read as Xwayland");
         assert!(
             !x_server_is_xwayland(&display),
@@ -5317,7 +5965,11 @@ mod xwayland_probe_tests {
 /// costs no wait at all and says the same `no_display`, with what is true of
 /// this process.
 #[cfg(feature = "scrap-capture")]
-fn scrap_open(target_fps: u32, downscale: DownscalePolicy) -> Result<scrap_backend::ScrapCapture> {
+fn scrap_open(
+    target_fps: u32,
+    downscale: DownscalePolicy,
+    paced_by_stage: bool,
+) -> Result<scrap_backend::ScrapCapture> {
     // Only macOS has a process that can never capture; elsewhere every
     // process opens as before.
     #[cfg(target_os = "macos")]
@@ -5325,7 +5977,7 @@ fn scrap_open(target_fps: u32, downscale: DownscalePolicy) -> Result<scrap_backe
     #[cfg(not(target_os = "macos"))]
     let in_session = || true;
     open_in_session(in_session, || {
-        scrap_backend::ScrapCapture::primary(target_fps, downscale)
+        scrap_backend::ScrapCapture::primary_paced(target_fps, downscale, paced_by_stage)
     })
 }
 

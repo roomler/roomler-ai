@@ -154,6 +154,10 @@ pub struct ViewerIndicator {
     /// `ConsentSender` for an answer to go to.
     #[cfg(all(target_os = "linux", feature = "portal-capture"))]
     notify: Option<notify::Prompts>,
+    /// #2029 — a test's own panel that opens for a question, asked before the
+    /// platform's, on every lane ([`x11_ask::stand_in`]).
+    #[cfg(test)]
+    per_question: Option<x11_ask::Panel<x11_ask::stand_in::Screens>>,
 }
 
 impl ViewerIndicator {
@@ -176,6 +180,8 @@ impl ViewerIndicator {
             registry,
             kill_tx: Some(kill_tx),
             recordings: Default::default(),
+            #[cfg(test)]
+            per_question: None,
         })
     }
 
@@ -194,6 +200,8 @@ impl ViewerIndicator {
             recordings: Default::default(),
             #[cfg(all(target_os = "linux", feature = "portal-capture"))]
             notify: None,
+            #[cfg(test)]
+            per_question: None,
         }
     }
 
@@ -254,11 +262,12 @@ impl ViewerIndicator {
     ///
     /// `native` is `false` when this build/platform/session has no native
     /// surface — the ordinary answer on a headless host, under a root daemon
-    /// with no `DISPLAY` (a Wayland desktop's per-user daemon shows the X11
-    /// panel through Xwayland, `x11.rs`), and in a build without the per-OS
-    /// feature — or when its panel shows another question (#4164, `busy`).
-    /// The caller then falls back to the desktop companion, and only reports
-    /// `no_prompt_surface` when that fails too.
+    /// with no `DISPLAY`, on a Wayland desktop where no Xwayland runs (a
+    /// per-user daemon there shows the X11 panel only through one that does,
+    /// `x11.rs`), and in a build without the per-OS feature — or when its
+    /// panel shows another question (#4164, `busy`). The caller then falls
+    /// back to the desktop companion, and only reports `no_prompt_surface`
+    /// when that fails too.
     ///
     /// Answers arrive on the `ConsentSender` given at construction, never by
     /// resolving consent here: the broker stays the single decision point.
@@ -269,9 +278,68 @@ impl ViewerIndicator {
     /// asked. Everywhere else this is the daemon's own panel, at once, as
     /// before. The answer carries `native` and the fields of the caller's
     /// per-prompt line ([`session_panel::Prompted`]).
+    ///
+    /// #2029 — on Linux the X11 panel connects to its display for the
+    /// question, so the answer can take `x11_ask::UP_WITHIN`, 2 s, where the
+    /// X server hangs, and milliseconds where it does not.
     pub async fn show_prompt(&self, view: PromptView) -> session_panel::Prompted {
-        let own = view.clone();
-        session_panel::chain(&session_panel::TheRoad, &view, || self.own_panel(own)).await
+        self.start_prompt(view).await
+    }
+
+    /// #2029 — [`Self::show_prompt`], started now and waited for later, as
+    /// [`Self::start_notification_prompt`] is. The X11 panel's place on the
+    /// screen is taken before this returns, so questions get it in the order
+    /// they are asked, and a [`Self::hide_prompt`] from here on keeps this one
+    /// off the screen however far its panel has got. No other platform's panel
+    /// is asked before the answer is waited for: a caller that waits right
+    /// away, as each did before #2029, asks it as it did.
+    pub fn start_prompt(
+        &self,
+        view: PromptView,
+    ) -> futures::future::BoxFuture<'static, session_panel::Prompted> {
+        #[cfg(test)]
+        if let Some(panel) = &self.per_question {
+            return Self::once_answered(panel.start(view.clone()), view);
+        }
+        #[cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
+        {
+            #[cfg(test)]
+            let asking = own_panel_stand_in::now()
+                .map_or_else(|| self.inner.start(view.clone()), x11_ask::Asking::Told);
+            #[cfg(not(test))]
+            let asking = self.inner.start(view.clone());
+            Self::once_answered(asking, view)
+        }
+        #[cfg(not(all(target_os = "linux", feature = "viewer-indicator-x11")))]
+        {
+            let ind = self.clone();
+            Box::pin(async move {
+                let own = view.clone();
+                session_panel::chain(&session_panel::TheRoad, &view, || ind.own_panel(own)).await
+            })
+        }
+    }
+
+    /// #2029 — nothing but `panel`: a test's own that opens for a question.
+    #[cfg(test)]
+    pub(crate) fn asking_on(panel: x11_ask::stand_in::Screens, consent_tx: ConsentSender) -> Self {
+        Self {
+            per_question: Some(x11_ask::Panel::new(panel, consent_tx)),
+            ..Self::disabled()
+        }
+    }
+
+    /// The chain for a panel asked already ([`x11_ask::Asking`]). It is this
+    /// daemon's own, and Linux has no session panel to ask before it.
+    #[cfg(any(test, all(target_os = "linux", feature = "viewer-indicator-x11")))]
+    fn once_answered(
+        asking: x11_ask::Asking,
+        view: PromptView,
+    ) -> futures::future::BoxFuture<'static, session_panel::Prompted> {
+        Box::pin(async move {
+            let own = asking.answer().await;
+            session_panel::chain(&session_panel::TheRoad, &view, || own).await
+        })
     }
 
     /// FR-93 P6f — the last on-screen surface: the question as a desktop
@@ -346,6 +414,10 @@ impl ViewerIndicator {
             host.hide_panel(session_hex);
         }
         self.inner.dismiss(session_hex);
+        #[cfg(test)]
+        if let Some(panel) = &self.per_question {
+            panel.dismiss(session_hex);
+        }
         #[cfg(all(target_os = "linux", feature = "portal-capture"))]
         if let Some(n) = &self.notify {
             n.dismiss(session_hex);
@@ -406,7 +478,10 @@ impl ViewerIndicator {
     /// outlives it for the re-attach grace, and nothing may stop saying
     /// "recording" while a recording runs: the banner (native and listed)
     /// stays, marked reconnecting, until [`Self::end_recording`].
-    pub fn hide_session(&self, session_id: String) {
+    ///
+    /// #4853 — `how` the session ended, for the lock its end may owe: every
+    /// caller says whether it was dropped or ended.
+    pub fn hide_session(&self, session_id: String, how: crate::lock_on_end::End) {
         // FR-93 P6g — a being-viewed notification comes down with its session,
         // a recording's grace or not: nobody is viewing any more.
         #[cfg(all(target_os = "linux", feature = "portal-capture"))]
@@ -416,7 +491,7 @@ impl ViewerIndicator {
         if let Ok(oid) = bson::oid::ObjectId::parse_str(&session_id) {
             // FR-99 P3 — the session is over whether or not a recording keeps
             // its banner: the last end locks, when the decisions say so.
-            crate::lock_on_end::session_ended(oid);
+            crate::lock_on_end::session_ended(oid, how);
             let recording = self
                 .recordings
                 .lock()
@@ -454,6 +529,8 @@ impl ViewerIndicator {
     /// #4164 — this daemon's own panel's answer for `view`: up, or why not.
     /// A test stands it in for its own task (`own_panel_stand_in`): no
     /// lane can hold a platform panel busy where the callers' tests run.
+    /// The X11 panel's is [`Self::start_prompt`]'s own.
+    #[cfg(not(all(target_os = "linux", feature = "viewer-indicator-x11")))]
     fn own_panel(&self, view: PromptView) -> Result<(), NotShown> {
         #[cfg(test)]
         if let Some(answer) = own_panel_stand_in::now() {
@@ -578,6 +655,41 @@ use win::Inner;
 #[cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
 mod x11;
 
+/// #2029 — whether an X display has a session, this account's or anyone's, from logind.
+#[cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
+mod x11_session;
+
+/// #2029 — the account an X server runs as, read outside this process's user
+/// namespace.
+#[cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
+mod x11_server;
+
+/// Answers `socket-peer-uid` when that is this process's command line, and
+/// says whether it was ([`x11_server`]). `daemon_main` asks before it does
+/// anything of a daemon's. Never so in a build without the X11 panel.
+pub fn answer_peer_uid_query() -> bool {
+    #[cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
+    return x11_server::answer_query();
+    #[cfg(not(all(target_os = "linux", feature = "viewer-indicator-x11")))]
+    false
+}
+
+/// #2029 — the X11 panel's connection, opened for a question and closed after
+/// it. Its cells run on every lane.
+#[cfg(any(test, all(target_os = "linux", feature = "viewer-indicator-x11")))]
+pub(crate) mod x11_ask;
+
+/// #2029 — whether this build's panel opens for a question, which can take up
+/// to [`x11_ask::UP_WITHIN`], so that a question's surfaces go up beside the
+/// signalling loop: the X11 panel's, unless its kill switch
+/// (`ROOMLERD_CONSENT_PANEL_PER_QUESTION=0`) gives back the panel that
+/// connects at the daemon's start. No other platform's panel does, and their
+/// loops wait for it as they did.
+pub(crate) fn panel_opens_for_a_question() -> bool {
+    cfg!(all(target_os = "linux", feature = "viewer-indicator-x11"))
+        && tunnel_core::env::flag("CONSENT_PANEL_PER_QUESTION", true)
+}
+
 /// FR-27 — the macOS consent panel. Prompt only, same split as X11.
 ///
 /// `pub` because `app.rs` calls [`mac::run_main_loop`]: the main thread has
@@ -675,8 +787,8 @@ impl NoPanel {
 #[derive(Clone, Default)]
 struct Inner {
     /// `None` = no native panel on this host. NOT the same as "this build has
-    /// none": an X11 backend that found no display lands here too, and both
-    /// mean the same thing to the caller.
+    /// none": an X11 backend on the daemon's own virtual desktop lands here
+    /// too, and both mean the same thing to the caller.
     native: Option<NativePanel>,
 }
 
@@ -717,8 +829,19 @@ impl Inner {
     fn set_privacy(&self, _session_id: &str, _on: bool, _controller_name: &str) -> bool {
         false
     }
+    /// #2029 — put `view` on the X11 panel, or say why not. A refusal is what
+    /// routes the caller to the companion, as [`Self::prompt`]'s is.
+    #[cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
+    fn start(&self, view: PromptView) -> x11_ask::Asking {
+        self.native
+            .as_ref()
+            .map_or(x11_ask::Asking::Told(Err(NotShown::NoPanel)), |n| {
+                n.start(view)
+            })
+    }
     /// A refusal here is what routes the caller to the companion — never a
     /// swallowed prompt. No panel on this host is [`NotShown::NoPanel`].
+    #[cfg(not(all(target_os = "linux", feature = "viewer-indicator-x11")))]
     fn prompt(&self, view: PromptView) -> Result<(), NotShown> {
         self.native
             .as_ref()
@@ -803,6 +926,7 @@ mod tests {
     }
 
     use super::initials_of;
+    use crate::lock_on_end::End;
 
     #[test]
     fn initials_two_tokens() {
@@ -857,8 +981,8 @@ mod tests {
         ind.show_session_full(b, "Watch".into(), "VIEW".into(), String::new());
         assert!(ind.set_recording(a, true).listed);
 
-        ind.hide_session(b.to_hex());
-        ind.hide_session(a.to_hex());
+        ind.hide_session(b.to_hex(), End::AtOnce);
+        ind.hide_session(a.to_hex(), End::AtOnce);
         let listed = reg.list();
         assert_eq!(
             listed.len(),
@@ -887,7 +1011,7 @@ mod tests {
         let listed = reg.list();
         assert_eq!(listed.len(), 1);
         assert!(!listed[0].recording && !listed[0].reconnecting);
-        ind.hide_session(a.to_hex());
+        ind.hide_session(a.to_hex(), End::AtOnce);
         assert!(reg.list().is_empty());
     }
 

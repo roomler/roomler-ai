@@ -54,7 +54,7 @@ So: **one daemon, many orgs**. Everything below follows from that.
 
 A `roomlerd run` takes a guard that belongs to the machine, not to its config, before anything
 above: before the start's purge of the overlay's routes, the LocalAPI pipe and the first connect
-(`start_gate`, `agents/roomlerd/src/app.rs:4103`; the guard is
+(`start_gate`, `agents/roomlerd/src/app.rs:4434`; the guard is
 `agents/roomlerd/src/machine_guard.rs`). A run that finds it held leaves there, whatever config it
 loaded and elevated or not, and marks, saves and counts nothing.
 
@@ -86,13 +86,13 @@ loaded and elevated or not, and marks, saves and counts nothing.
   machine's guard, which already makes it the only privileged daemon on the machine, so the
   config's single-instance lock no longer decides whether that worker runs, and the worker still
   takes the lock, so every other start finds it as before (`config_lock`,
-  `agents/roomlerd/src/app.rs:4167`; the rule is `machine_guard::relaxes_config_lock`).
+  `agents/roomlerd/src/app.rs:4498`; the rule is `machine_guard::relaxes_config_lock`).
 - A start that can neither take nor read the guard runs without it and logs
   `machine guard unavailable; running without it` at WARN: a machine left with no daemon is the one
   answer the guard must never give.
 - A daemon that runs unprivileged holds no guard, so a privileged start beside it still runs. That
   is a per-user install's daemon on Linux, and two daemons on Windows: every per-user install's,
-  because its scheduled task runs at `LeastPrivilege` (`agents/roomlerd/src/service.rs:1506`), and
+  because its scheduled task runs at `LeastPrivilege` (`agents/roomlerd/src/service.rs:1572`), and
   the service's user-context worker whenever the service starts it with the person's standard
   rights: a standard user, `ROOMLERD_ELEVATE_WORKER=0`, or SystemContext waiting for a machine
   enrollment (`user_arm_elevates`, `agents/roomlerd/src/win_service/supervisor.rs:1053`). None of
@@ -181,9 +181,9 @@ it could not keep one.
 ⚠️ **An ephemeral primary is never swapped out** (#4370). While the primary
 enrollment is ephemeral, `set-primary` refuses, whatever label it is given:
 `promote_org_to_primary` checks it before anything else
-(`crates/agent-core/src/config.rs:2443-2456`), and the file stays as it was,
+(`crates/agent-core/src/config.rs:2453-2466`), and the file stays as it was,
 since `org_cmd` saves only after its arm succeeds
-(`agents/roomlerd/src/app.rs:3729-3736`). The swap would put the ephemeral row
+(`agents/roomlerd/src/app.rs:4060-4067`). The swap would put the ephemeral row
 beside another org, which #4352 rules out. An `[[orgs]]` entry has no
 `ephemeral`, so the swap would leave:
 - **the moved row** in `[[orgs]]`, where the device no longer knows it is
@@ -346,7 +346,7 @@ sequenceDiagram
 
 | `reason` | the server sends it when | `roomler status` says |
 |---|---|---|
-| `address_space_exhausted` | every ordinal of the block is leased and the pool is empty: `allocate_host` answers `Validation` ([`overlay.rs:567-570`](../crates/modules/network/src/overlay.rs#L567-L570)) | retrying will not help; an operator has to act |
+| `address_space_exhausted` | every ordinal of the block is leased and the pool is empty: `allocate_host` answers `Validation` ([`overlay.rs:574-577`](../crates/modules/network/src/overlay.rs#L574-L577)) | retrying will not help; an operator has to act |
 | `network_unavailable` | the tenant's network row cannot be read or created, or an allocated ordinal falls outside the network's address space | retrying will not help; an operator has to act |
 | `store_unavailable` | any other allocation failure: a store fault | transient — a retry may succeed |
 | `unknown` | a reason this build does not know, from a newer server | retrying will not help; an operator has to act |
@@ -357,11 +357,11 @@ either case: its signalling loop reconnects on its own ladder, and a retry at th
 refusal would race it.
 
 - **The wire.** `rc:overlay.join_refused { reason, detail }`
-  ([`signaling.rs:3591-3597`](../crates/remote_control/src/signaling.rs#L3591-L3597)) goes only to a
+  ([`signaling.rs:3605-3611`](../crates/remote_control/src/signaling.rs#L3605-L3611)) goes only to a
   node whose join set `supports_join_refusal`
-  ([`signaling.rs:1722`](../crates/remote_control/src/signaling.rs#L1722)). An older node keeps the
+  ([`signaling.rs:1727`](../crates/remote_control/src/signaling.rs#L1727)). An older node keeps the
   old silence, and the server's ERROR line, `alert = "overlay_join_refused"`
-  ([`overlay.rs:302-319`](../crates/modules/network/src/overlay.rs#L302-L319)), is then the only
+  ([`overlay.rs:309-326`](../crates/modules/network/src/overlay.rs#L309-L326)), is then the only
   trace. The frame is a new top-level variant, which an old agent drops as an unknown
   frame, so it needed no forward-compatible pre-roll.
 - **The device.** The daemon logs `overlay: the server REFUSED our join` at ERROR and
@@ -590,10 +590,18 @@ shared with the per-device demux (`wg.rs`) and the MagicDNS resolver (#2213).
 Only real OS sockets use it: a relay carrier reports a CLOSED session as
 `ConnectionReset`, and reading on past that would spin.
 
+It reads on past 10054, an oversized datagram's 10040 and, since #4963,
+`WSAENETRESET` (10052): Windows' report of an ICMP time-exceeded, drawn by a
+datagram caught in a routing loop on its way, as while a full-tunnel VPN
+changes routes underneath. Each such report is one ICMP, consumed by the
+receive that returns it, so reading on cannot spin. std reads 10052 as
+`Uncategorized`, so the set names it by its raw code
+(`recv_error_is_transient`, `crates/tunnel-core/src/overlay/udp_recv.rs:54`).
+
 Default ON since rc.339 (after the 4-host field soak: winhost-a + fleet-host-2 +
 fleet-host-1 + buildhost, both flags, 08-08→08-10). Explicit `overlay_shared_carrier =
 false` is the kill switch: per-runtime binds, byte-identical to the
-pre-plane behavior, retained until the compensation-stack deletion.
+pre-plane behavior, retained until the compensation-stack deletion. On Linux such a host follows a changed LAN address only with its next control connection ([overlay-nat-traversal.md](overlay-nat-traversal.md), #5336).
 Rebuilds under the flag are PLANE-WIDE (P1-d): any org's trigger
 tears every org down (`Teardown`/ack, 3 s straggler timeout), the plane
 re-binds ONCE, and every org re-establishes on `Ready`.
@@ -621,7 +629,9 @@ nor `ROOMLERD_OVERLAY_TUN_PER_ORG` is read any more:
   its whole `/96` would cover every sibling's embedded range), so v6
   longest-prefix picks the right adapter;
 - the boot stray-adapter sweep structurally EXEMPTS `roomler-*` (orgs come
-  up at their own pace; a sibling's persisted adapter is not a stray);
+  up at their own pace; a sibling's persisted adapter is not a stray). It runs
+  once, at the first bring-up whose program starts: one that another program
+  has open is tried at the next (`StraySweep`, `overlay/tun.rs`);
   explicit org removal owns real adapter deletion — a loop end only drops
   the process's device handle, so an EDR-watched host never sees device
   churn on reconnects;
@@ -692,11 +702,29 @@ by a standard single-use token — an ephemeral enrollment is refused once a
 config exists — with `roomlerd org overlay <label> tun` before the daemon's ONE
 clean start) and reads the counters over a 120 s window:
 
-| Cell | Knobs | Establishes | Measured 2026-09-04 (Δ over the window) |
-|---|---|---|---|
-| `multiorg` | defaults | the healthy pair — no eviction, no spare, two adapters with disjoint `/118`s and **no `/96` row** | `evicted +0 · spared +0 · waves +80` |
-| `multiorg-narrow` | `OVERLAY_V6_DEFEND_NARROW=0` | the exemption is load-bearing: two `::/96` rows, one per adapter, both surviving — one spare per wave | `evicted +0 · spared +80 · waves +80` |
-| `multiorg-war` | `…NARROW=0` + `OVERLAY_SIBLING_EXEMPT=0` | the negative control: the pre-#1246 war reproduces — the two adapters delete each other's `/96` every wave, so one row survives | `evicted +67 · spared +0 · waves +80` |
+| Cell | Knobs | Establishes | Measured 2026-09-04 (Δ over the window) | Measured 2026-12-26 on 0.4.260 |
+|---|---|---|---|---|
+| `multiorg` | defaults | the healthy pair — no eviction, no spare, two adapters with disjoint `/118`s and **no `/96` row** | `evicted +0 · spared +0 · waves +80` | `evicted +0 · spared +0 · waves +8` |
+| `multiorg-narrow` | `OVERLAY_V6_DEFEND_NARROW=0` + the two brakes off (below) | the exemption is load-bearing: two `::/96` rows, one per adapter, both surviving — one spare per wave | `evicted +0 · spared +80 · waves +80` | `evicted +0 · spared +8 · waves +8` |
+| `multiorg-war` | `…NARROW=0` + `OVERLAY_SIBLING_EXEMPT=0` + the two brakes off (below) | the negative control: the pre-#1246 war reproduces — the two adapters delete each other's `/96` every wave, so one row survives | `evicted +67 · spared +0 · waves +80` | `evicted +80 · spared +0 · waves +80` |
+
+⚠️ **The two controls run with settings no shipped device has.** `multiorg` keeps
+every default. Two brakes that came after the cells were written take away what the
+controls count, so both controls switch them off (#2204):
+`OVERLAY_ROUTE_EVICT_WINNERS_ONLY=0` (#1405, on since 0.4.122: the guard walks the
+route table only when a foreign route wins the lookup, and a sibling's is not
+foreign, so `spared` stays 0) and `OVERLAY_ROUTE_YIELD=0` (#1328, on since 0.4.65:
+after four lost rounds the guard stands down for 60 s and longer, so the war
+pauses). With both brakes on, as shipped, 0.4.260 reads `spared +0` in
+`multiorg-narrow`, which fails, and `evicted +4` in `multiorg-war`, which passes.
+A quiet guard waves once per adapter every 30 s since 0.4.120 (#1884), hence `+8`
+where the first reading had `+80`.
+
+The cell reads `roomler status --json`, never the text, whose `route guard` line is
+printed only once a counter is above zero. First it waits until every org is on
+`tun` with two adapters up and two `route guard armed` lines in the daemon's log.
+Then it judges the difference of two readings: at least one wave per 30 s
+heartbeat, plus the pair in the table.
 
 🔑 The negative control is a **PASS when the eviction counter climbs**, never an
 expected failure — a cell whose control does not reproduce the war is not
@@ -798,6 +826,316 @@ joiner as it joins (FR-80's `rc:media-unavailable`, #3260,
 An owner whose capture waits on its host tells them that too, a later joiner
 with the time the wait has left, until its next frame (FR-93's
 `rc:media-waiting`, #3423).
+
+### 6.1 One dead viewer never starves the others (#5077, #5081)
+
+The production gate paces the whole pipeline to its slowest link, so a viewer
+that vanishes with no end (a killed browser, a dropped network) used to starve
+every other viewer of the pipeline: its data-channel send parks in SCTP flow
+control on the dead path, its queue fills, and the owner's gate stays shut
+until that session ends, tens of seconds later. The healthy viewer's own stall
+watchdog gave up after 10 s and re-dialed (field, 12-17: and when the dead
+session ended in the re-dial's gap, `lock_on_end` locked the console). Each
+side now lets go of the other within seconds:
+
+| The dead viewer is | What notices | After | What happens |
+|---|---|---|---|
+| the owner's | each follower, while it waits (`FollowerGuard::detached`, `agents/roomlerd/src/media_share.rs:1579`) | the owner fanned out nothing for 4 s (`OWNER_QUIET_RELEASE`, `:456`), read every 500 ms; before its first fan-out, 7 s (`OWNER_STARTUP_RELEASE`, `:468`, #5081) | `release_a_quiet_owner` (`:1674`): the pipeline closes to joins and leaves the registry, and every follower re-dispatches (`PipelineClosed`). One of them owns the next pipeline and the others join it ([below](#one-pump-after-a-release-and-one-for-viewers-who-connect-together-5081)), and the owner goes on alone. |
+| a follower's | the owner's gate (`Pipeline::followers_congested`, `agents/roomlerd/src/media_share.rs:812`) | that follower's queue was full at every read for 4 s (`FOLLOWER_STUCK_SPILL`, `:481`) | that follower is spilled to a pump of its own (`Spilled`), and the gate stops counting it. |
+| both, together, with a third viewer healthy (#5081: two tabs of one killed browser) | each follower's watch, as for the owner's (`release_a_quiet_owner`, `agents/roomlerd/src/media_share.rs:1707-1740`) | the owner fanned out nothing for 4 s, the dead follower's queue is still full, and some follower has room | that read spills the dead follower (`Spilled`) and lets nobody else go. The release then waits 500 ms from the spill at every follower's watch (`spilled_at_ms`, `:1741-1745`), so the owner has that long to send again. An owner that still sends nothing lets the rest go, as for the owner's, about 5 s after its last send at the latest. |
+
+- A healthy owner fans out every ~60 ms even on a still screen, because each DC
+  pump re-sends its last frame as a keepalive (`IDLE_KEEPALIVE` in
+  `agents/roomlerd/src/peer.rs`). Every `fan_out` stamps the pipeline
+  (`agents/roomlerd/src/media_share.rs:943`).
+- A joiner's quiet is counted from its join, so the wait for its first key
+  frame is never read as a quiet owner.
+- An owner that has not fanned out yet is starting, not quiet (#5081). Both DC
+  pumps own their pipeline before they detect their transport (up to 3 s of
+  polling), probe, and open their capture and encoder, and a slow path
+  (TURN over 443 behind a corporate VPN) can hold the first frame past 4 s.
+  Its followers let it go only at 7 s (`OWNER_STARTUP_RELEASE`,
+  `agents/roomlerd/src/media_share.rs:468`): the detection's 3 s, then the
+  quiet release's 4 s, as an owner that has sent gets. Not at rc.443's 10 s
+  (`PIPELINE_STALE`): that is the follower's viewer's own stall limit
+  (`RC_STALL_FAIL_TICKS`), so a release there would come as that viewer gives
+  up and re-dials, the gap the 4 s release was set below. At 7 s the
+  follower's own pump has 3 s to paint. The mark is `PipelineInner::fanned_out`
+  (`:299`), set by every `fan_out` at `:945`, with or without a follower to
+  fan out to, and read by the watch at `:1699`.
+- An owner that told its followers why it has no picture (`rc:media-unavailable`,
+  `rc:media-waiting`) keeps them while its own viewer may still see it: a pump
+  of their own would open the same capture, and on a portal host ask its
+  person a second time. Gated on the dead path of a viewer that is gone, such
+  an owner never captures the frame that would clear its notice, so before
+  #5081 it kept them until its session ended (the session watchdog's 20 s of
+  `Disconnected`, or `Failed`). Both DC pumps hand the pipeline their own peer
+  connection (`Pipeline::watch_owner_peer`, `agents/roomlerd/src/media_share.rs:578`,
+  a `Weak`), and once it reads `Disconnected` (ICE's 5 s without an answer),
+  `Failed` or `Closed`, the notice no longer holds them
+  (`a_notice_keeps_the_followers`, `:1795`, read at `:1681-1687`). A watched
+  peer that is gone, its `Weak` no longer upgrading, reads `Closed`. An owner
+  whose peer is still arriving or connected keeps them, as before. The
+  trade-off: an owner whose viewer drops out for 5 s or more while it waits
+  lets its followers go, and they run a pipeline of their own: one more
+  capture and encoder, and on a portal host without a restore token a second
+  request to its person. #5077 took the same cost for an owner that sends
+  nothing and told nothing.
+- The owner's next frame ends what it told, and its followers count its quiet
+  from that frame (`Pipeline::on_frame`, `agents/roomlerd/src/media_share.rs:1164`,
+  #5081). With the notice gone nothing else keeps them, and the owner still
+  opens its encoder for that frame, 2.9 s at the most measured. Counted from
+  their join, the whole wait read as quiet: a person at the screen who said yes
+  after 30 s would have been asked again, by the capture of a follower that had
+  just left. A frame that ends no notice changes nothing: an owner that captures
+  and sends nothing is let go.
+- A quiet owner is never let go at a read that finds a follower full (#5081).
+  Only `fan_out` fills a follower's queue, so a queue still full after 4 s in
+  which the owner sent nothing took nothing in that time: that follower is
+  stuck by the second row's own measure, and the watch spills it.
+- After a spill, by a watch or by the owner's gate, no watch lets the owner go
+  for 500 ms (`OWNER_WATCH_EVERY`). Each follower reads on its own 500 ms
+  timer, so without that wait a second follower's read could land
+  milliseconds after the first one's spill, before the owner had passed its
+  gate again, and let everyone go. An owner that was gated on that follower
+  alone passes its gate and sends again within a pass or two, well inside the
+  wait, and keeps the rest.
+- The watch spills only while some follower still has room. With every
+  follower full (the owner's tab and its only follower's killed together, no
+  third viewer) it spills and releases nobody, as before #5081: a spill would
+  serve nobody, and before the wait below it started a pump for a viewer that
+  is gone, a capture and an encoder, and on a portal host without a restore
+  token a consent dialog that nobody answers. The cost: an owner whose own
+  path stalls for 4 s or more while all its followers are dead is not freed of
+  them by the watch. Once its path drains, its gate reads them again and waits
+  up to 4 s more for its own spill (the second row).
+- That follower is the watch's to spill, not the owner's gate's. The gate reads
+  no follower on a pass that the owner's own full queue shuts (the send
+  channel's term comes first in both DC pumps, `agents/roomlerd/src/peer.rs:4736`, `:8785`).
+  On the `dc_sink` path the FFmpeg pump waits on its own sink before the gate
+  (`agents/roomlerd/src/peer.rs:8619`), and a wedged owner reads nothing. Before
+  #5081 a full follower held the release, so the owner's viewer and a
+  follower's viewer gone together starved a third, healthy viewer until the
+  owner's session ended. The R8 stage path reads its followers on every pass
+  (`FanOutSink::serve`) and has the same watch.
+- A session that leaves its pipeline, spilled or let go when the pipeline
+  closed, re-dispatches (joins a pipeline, or runs a pump of its own) only
+  while its own viewer may be served (#5081). Both DC session dispatchers
+  await `FollowerGuard::detached_for` (`agents/roomlerd/src/media_share.rs:1606`;
+  `agents/roomlerd/src/peer.rs:3916`, `:4034`), which after the detach reads
+  the session's peer every 250 ms (`until_a_pump_may_start`,
+  `agents/roomlerd/src/media_share.rs:1876`). So the spill no longer opens a
+  capture and an encoder (and on a portal host without a restore token a
+  consent dialog) for a viewer that is gone:
+  - `Disconnected` or `Failed` holds the session (`a_pump_may_start`, `:1830`).
+    A `Disconnected` peer may come back, and the session then re-dispatches;
+    if not, the session watchdog ends the session 20 to 25 s later
+    (`DISCONNECTED_GRACE`, read on a 5 s tick), and its teardown aborts the
+    wait, as it does for a `Failed` one.
+  - `Closed` never comes back: the wait ends there, `detached_for` answers
+    `None`, and the dispatcher returns with no pump and no join (#5087).
+  - A follower let go when its pipeline closed goes on at once while its peer
+    is still arriving or `Connected`, as before. One whose quiet owner was
+    let go reads its own viewer first (`until_its_viewer_answers`): the
+    owner's browser may have held both. The owner sent nothing for 4 s, so a
+    viewer that lives has acknowledged everything on `video-bytes`, and its
+    follower goes on at once. A viewer killed with the owner's leaves its last
+    frames unacknowledged, while ICE still reads it `Connected` for up to
+    1.2 s. Then the follower reads its peer and those bytes every 250 ms, for
+    2 s at the most (`SPILL_PEER_GRACE`): a peer that falls holds it as above,
+    and fewer bytes than at the reading before are the viewer's answer. Not
+    after an owner that ended or was evicted: it may have sent a moment ago,
+    and a healthy viewer then still owes its last frame.
+  - Not caught: a viewer that dies during the owner's 4 quiet seconds owes
+    nothing, so its follower runs a pump until ICE reads it down.
+  - A spilled follower whose peer still reads `Connected` reads it on for 2 s
+    (`SPILL_PEER_GRACE`, `:1863`) before its pump. A spill comes 4 s at the
+    earliest after the viewer's last packet, its queue full at every read for
+    4 s. With moving content the chunker parks within a second of the
+    viewer's end, once SCTP's 128 KiB pending queue fills
+    (`crates/vendored/webrtc-sctp/src/queue/pending_queue.rs:26`), so the
+    spill comes 4 to 5 s after it. ICE reads `Disconnected` 5 s after the last
+    packet it received, on a check loop that ticks every 200 ms, connected
+    too (`crates/vendored/webrtc-ice/src/agent/agent_internal.rs:354`,
+    `:796-799`): 5 to 5.2 s after the viewer's end, up to 1.2 s after the
+    spill. A peer that falls inside the grace holds the session as above. One
+    that stays `Connected` through it is on a path slow but alive, and gets the
+    pump of its own that a spill is for, 2 s later than before.
+  - The peer connection's state is read, not the video channel's: a data
+    channel reads `Open` on a dead path until SCTP gives up.
+  - **Field-verify the spill with moving content on the host (a video
+    playing).** On a still screen the frames are small, the chunker parks long
+    after the viewer's end, and `Disconnected` comes well before the spill,
+    so a still screen never meets the race the grace is for.
+- A follower's chunker stops at its detach, between frames
+  (`spawn_follower_chunker`, `agents/roomlerd/src/media_share.rs:2456`, the
+  read at `:2479`): before #5081 it drained up to 12 queued frames of the
+  pipeline it left onto the same channel as the session's next stream.
+- rc.443's eviction: a joiner that finds the owner silent for 10 s evicts it,
+  as before, unless the owner's open waits for the desktop's own dialog (#5345,
+  [§6.2](#62-what-each-session-is-told-whoever-runs-the-pump-5337-5345)). Since #5081 the entry leaves the registry before the followers are
+  told, as at the owner's own end. Told first, one of them could ask for the key
+  three times while the closed pipeline still held it, and run a pump of its own
+  beside the next owner's. A gated owner beats in its gate, so only the
+  follower's own watch catches it.
+- The registry's lock is never held while a pipeline's is taken (the order
+  stands at `registry`, `agents/roomlerd/src/media_share.rs:504`): the spill gate
+  takes them the other way round.
+
+#### One pump after a release, and one for viewers who connect together (#5081)
+
+Both DC session dispatchers enter a profile through `media_share::join_or_own`
+(`agents/roomlerd/src/media_share.rs:2259`): the session joins the pipeline that is there, or owns a
+new one before its pump opens anything. Who owns it is decided under the
+registry's lock. A session that finds no pipeline and then loses the key to
+another one asks to join again, three times at the most (`CLAIM_TRIES`, `:2247`).
+
+Before, the pump registered the pipeline, and libvpx's 4:4:4 pump only once its
+capture was open and its transport detected, up to 3 s after it started. Two
+sessions that came inside that time each found nothing, and each ran a capture
+and an encoder until its session ended: the followers of a released owner (field,
+12-26: 3 of 3), and two viewers who connected together.
+
+```mermaid
+sequenceDiagram
+    participant O as owner (its viewer is gone)
+    participant A as follower A
+    participant B as follower B
+    Note over O: sends nothing for 4 s
+    A->>O: the watch lets every follower go
+    par
+        A->>A: join: no pipeline. Claims the key, owns it
+    and
+        B->>A: join (or: loses the key, then joins)
+    end
+    Note over A: opens its capture and its encoder
+    A->>B: the picture, from one pump
+```
+
+- **However the owner ends before its first frame**, who joined goes on at once:
+  the pump holds the `Pipeline`, and its `Drop` (`:1238`) detaches them, on a
+  return, on its session's end during an open, and on a panic. Off Linux a
+  capture opens inline, so there a session that ends during an open lets them go
+  when that open returns.
+- **A capture that was refused is not such an end.** The owner stays, and who
+  joined, before the refusal or after it, hears the reason at once (#3260). When
+  that owner leaves, one of them opens the capture again and the others join it.
+- **The key never changes under who joined it.** A session falls back to another
+  codec before it enters. A 4:4:4 encoder that falls back to 4:2:0 keeps the key,
+  which is the profile that was asked for.
+- **A second libvpx viewer waits for the first one's connection.** The owner
+  hands out nothing until its own video channel is open. With the first viewer on
+  a slow relay and the second on the LAN, the second one's picture is black until
+  that channel opens, or for 7 s and the start of a pump of its own. Before, it
+  had its own pump from the start. The FFmpeg pump's second viewer always waited.
+- **A viewer can meet two standstills in a row.** Where the follower that owns the
+  next pipeline has a viewer that died in the seconds before the release, the
+  healthy viewer gets about 1 s of picture and then waits for a second release,
+  each standstill under 6 s.
+- **A spilled follower asks for no join.** It runs beside the pipeline that evicted
+  it.
+- **Off:** `shared_encoder = false` (`ROOMLERD_SHARED_ENCODER=0`). Nobody joins, and
+  every session runs a pump of its own.
+
+### 6.2 What each session is told, whoever runs the pump (#5337, #5345)
+
+A notice belongs to the session that sees the picture, not to the session whose
+pump makes it. The pump's capture finds something out once, and the pipeline
+tells every session on it, the owner and its followers alike. Each session has a
+`SessionNotices` (`agents/roomlerd/src/session_notices.rs:50`) that its
+dispatcher makes before it joins or owns a pipeline and holds for as long as its
+media task runs. So a session that takes the pump over still knows what it was
+told as a follower.
+
+| | A session joins | It takes the pump over | It leaves |
+|---|---|---|---|
+| **why there is no picture, or what the capture waits for** (§6) | what stands, a wait with the time it has left | what its own open comes to | – |
+| **the desktop's dialog is open**: its row in the device's list of live sessions reads `asking`, and the "Being viewed" banner stays away ([desktop-companion.md §12](desktop-companion.md#12-the-session-banner-and-the-red-frame-fr-27-p9)) | marked if the pipeline's kept notice is a dialog | the mark goes along, because the desktop's request outlives who asked, and ends when the new open returns, whatever it returns | the mark goes with the session |
+| **how far its input reaches** (`rc:input-reach`, [remote-control.md §6.1](remote-control.md#61-the-wayland-problem)) | what holds at its first picture, asked for afresh, or together with the owner where that has not been told yet | only an answer that differs from the last one it was told | – |
+
+Each session that sees the picture has its own notice on the screen.
+
+- Both pumps tell the pipeline once, right after their first open
+  (`Pipeline::opened`, `agents/roomlerd/src/media_share.rs:1101`). The RTP
+  track pump shares nothing and tells its own session.
+- An `asking` mark ends with the first captured frame, with a refusal, with any
+  other wait, and for the owner as its open returns. On the encode stage the
+  first frame sent ends it. Where a capture that ran is opened again and the
+  desktop asks, every mark ends as that open returns (`OpenWaits`,
+  `agents/roomlerd/src/media_share.rs:1211`): all of them saw the desktop
+  before, and after a refusal no picture would come to end a mark.
+- Before that mark, and 2 s into the dialog, a session's row reads `nothing_yet`
+  where the desktop asks first: it was given nothing of this computer so far, and
+  the banner stays away as with `asking`. `Pipeline::opened` ends it for every
+  session on the pipeline, and a join ends it for its own session where the pump
+  has a capture already. A join of a pump that still opens does not. It is noted
+  ahead of the first picture and never taken back, also not where the capture is
+  opened again (`agents/roomlerd/src/session_given.rs`,
+  [desktop-companion.md §12](desktop-companion.md#12-the-session-banner-and-the-red-frame-fr-27-p9)).
+- An input that reaches everything is not told, also not after an answer that
+  said otherwise: the page shows whatever it hears here as a warning. An older
+  answer that is still on its way then does not go out.
+- ⚠️ **The pipeline keeps that the owner was told how far its input reaches, not
+  what.** A permission granted or lost since makes the answer untrue, and the
+  page keeps a warning until it is closed. So the device is asked again for each
+  session that joins, once a join and off the lock (`ask_for`,
+  `agents/roomlerd/src/media_share.rs:1480`), and not before its first picture. The
+  input route can come and go with the capture (a portal's RemoteDesktop session,
+  the automatic `uinput`): asked while the capture is opened again, the device
+  would say that nothing is reached. Where the pump has said that there is no
+  picture, it is asked at once.
+- ⚠️ **A page that is loaded again shares the picture of its own old session**
+  until that one ends, 25 to 30 s after the reload: ICE reads the old viewer gone
+  after 5 s, and the watchdog ends the session. Then it takes the pump over, and
+  its own open finds out what holds. A follower that may be the owner again
+  (`may_be_its_owner_again`,
+  `agents/roomlerd/src/media_share.rs:373`: one name, and not known
+  to be two users) is left to that open. It is not told before it how far its
+  input reaches, because a warning that is untrue by then would stay on the page.
+  And 10 s or more into a dialog it takes the wait over at once: an answer in the
+  next seconds would go to the old session, and the person would be asked again.
+  A second window or device of the same person reads the same, so that late in a
+  dialog it takes the wait over too, as it always did, and the first window's open
+  ends with nothing. If the owner's viewer is still there after 10 s
+  (`MAY_COME_BACK_FOR`), these are two windows, and the second is told as anyone
+  else, while a picture goes out.
+- ⚠️ **The mark is set under the pipeline's lock, everything else is told after
+  it.** The first frame takes the same lock to end the marks. So a session that
+  joins in that moment is either marked and unmarked, or never marked, and never
+  marked after the picture. Nothing under the lock waits, sends or asks the
+  desktop:
+
+```mermaid
+sequenceDiagram
+    participant J as a session that joins
+    participant L as the pipeline, under its lock
+    participant O as the owner's pump
+    alt the join is first
+        J->>L: read the notice (a dialog): mark, and be a follower
+        O->>L: first frame: the notice ends, and every mark with it
+    else the picture is first
+        O->>L: first frame: the notice ends, and every mark with it
+        J->>L: no notice stands: no mark
+    end
+    Note over J: after the lock: rc:media-waiting, its notice on the screen
+    Note over J: at its first picture: rc:input-reach, asked for afresh
+```
+
+**An owner that waits for a person is not a corpse.** Its open holds its pump,
+which does not beat meanwhile, and rc.443 would have a joiner evict it after
+10 s and open a capture of its own. That takes the desktop's one request over
+([linux-capture.md §4.6](linux-capture.md#46-one-request-per-host-and-an-open-that-holds-no-worker-fr-93-p2d)),
+so the first viewer's open ends with nothing. While the kept notice is a dialog
+with time left, the joiner joins instead (`waits_for_the_person`,
+`agents/roomlerd/src/media_share.rs:334`):
+
+| | What bounds it |
+|---|---|
+| nobody answers | the request's own deadline, 120 s from when the desktop was asked. Who is told later is told what is left, so no joiner and no take-over puts it off |
+| the owner's session ends, or its pump panics | the pipeline goes with the pump's task: the next viewer owns one at once |
+| the owner's viewer is gone, its session not yet | its peer reads `Disconnected`, `Failed` or `Closed`, as in §6.1, and the eviction is due as before |
+| the joiner may be the owner's own page, loaded again, or is a second window of the same person | nothing: it takes the wait over, as before |
+| the person answers | the return of the open counts as a beat, and nobody who comes after it is told to wait. A pump that is silent for 10 s from then on is evicted as before, also one that has shown no picture yet. Allowed, everyone sees the one capture. Refused, everyone is told so, and nobody is let go into an open that would ask again, until a viewer who comes later than 10 s: a pump with no capture does not beat, so that one evicts it and opens its own |
 
 ## 7. P6 — InputArbiter (shipped rc.305/306, #329 + #334)
 
@@ -991,7 +1329,7 @@ too ([fleet-rpc.md](fleet-rpc.md)). An SSH prompt shows no org line yet:
   netstack`. FR-49 had made netstack the default for `enroll --overlay`, which
   made this the common case, and #2493 measured it on 0.4.143: no listener on
   the port, no peers, no log line. Now `for_org` turns a netstack secondary on
-  when it has its own port and key (`crates/agent-core/src/config.rs:2236-2238`),
+  when it has its own port and key (`crates/agent-core/src/config.rs:2246-2248`),
   and `derived_netstack` sends it to its stack rather than to the per-org TUN
   that the device-wide `overlay_multi_org` would pick
   (`agents/roomlerd/src/overlay.rs:328`). A port that is unset is **picked**:

@@ -175,6 +175,9 @@ impl RTCSctpTransport {
                     // (was hardcoded 0 = 1 MiB upstream default).
                     max_receive_buffer_size: self.setting_engine.get_sctp_max_receive_buffer_size(),
                     max_message_size: 0,
+                    // Roomler patch (#5043): the packet size from
+                    // SettingEngine (0 = webrtc-sctp's fixed 1,228).
+                    max_packet_size: self.setting_engine.get_sctp_max_packet_size(),
                     name: String::new(),
                 }) => Arc::new(association?),
             };

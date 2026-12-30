@@ -36,6 +36,18 @@ pub static DIRECT_BIND_WALKS: AtomicU64 = AtomicU64::new(0);
 pub static DERP_INBOUND_UNROUTED: AtomicU64 = AtomicU64::new(0);
 pub static DERP_INBOUND_BACKPRESSURE: AtomicU64 = AtomicU64::new(0);
 
+/// FR-139 — how the demote-follows ended: what this node did with an unrouted
+/// `/derp` frame from a peer it held on another, established carrier.
+///
+/// `STAY`: that carrier answered, so the peer never left it (a restart's stray
+/// frame reads so). `MOVED`: the peer left, and the pair followed onto DERP.
+/// `GONE`: neither path answered. `LEGACY`: a follow taken at once, with
+/// `ROOMLERD_OVERLAY_FOLLOW_MBB=0`.
+pub static FOLLOW_STAY: AtomicU64 = AtomicU64::new(0);
+pub static FOLLOW_MOVED: AtomicU64 = AtomicU64::new(0);
+pub static FOLLOW_GONE: AtomicU64 = AtomicU64::new(0);
+pub static FOLLOW_LEGACY: AtomicU64 = AtomicU64::new(0);
+
 /// A3 — peer endpoints ADOPTED via WG-style roaming: an authenticated inbound
 /// from a source other than the peer's registered endpoint repointed the
 /// carrier. Expected to tick a few times as a symmetric-NAT peer's real

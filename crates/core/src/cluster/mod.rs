@@ -10,6 +10,9 @@
 //!   deadline is the ACTIVE failure detector, directory TTLs the passive
 //!   backstop, `roomler:pod-alive:*` advisory only.
 //!
+//! And one that needs no Redis: [`process`], each process's own record in the
+//! database, which says when a pod that is gone was last alive (#5059).
+//!
 //! FR-69 P1b — moved here from `crates/api/src/cluster/` unchanged; the
 //! per-pod metrics snapshot stayed behind in the api crate because it reads
 //! module-owned counters. The api crate re-exports these three under their
@@ -19,4 +22,5 @@ pub mod bus;
 pub mod directory;
 pub mod identity;
 pub mod metrics;
+pub mod process;
 pub mod session_slots;
