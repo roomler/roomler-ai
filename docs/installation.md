@@ -1361,7 +1361,7 @@ flowchart TD
     P2 -- no --> R6["not running yet: the task is registered<br/>again, for its own starts"]
     W -- yes --> R1["running, by the task"]
     W0 -- yes --> R1
-    W -- no --> S["service start:<br/>a /Run of the account's task"]
+    W -- no --> S["service start:<br/>a /Run of the account's task,<br/>once more if none is up after 3 s"]
     W0 -- no --> S
     S --> W2{"up within 30 s?"}
     W2 -- yes --> R2["running, started through the task"]
@@ -1385,6 +1385,19 @@ flowchart TD
 - **120 s** is past the first one-shot, which fires 60 s after `RegisterAutostart`, so no start
   of the watcher's races Restart Manager's late stop (#2711). A failed install starts at the
   first rung, as #3292's start did, once the program that began the update has ended.
+- **The first rung asks twice (#5378).** After a rollback (1603) the package's own `service
+  start` can have begun a daemon while the record still said `InProgress`. That one leaves again
+  with exit code 75 (below), and it can still be ending when the watcher asks: the task then
+  drops the watcher's start and answers as if it had taken it. So where the task took the start
+  and no daemon is up 3 s later, the watcher asks once more, within the same 30 s. Before, the
+  next rung was the first to help, 30 s later. The second start begins no second daemon: the
+  account's task runs one instance at a time (`<MultipleInstancesPolicy>IgnoreNew`, held by
+  `xml_template_pins_resilience_settings`), and that instance is the launcher, which stays for
+  as long as its daemon runs. So a daemon that is only slow to come up is not started twice.
+  One whose server does not answer is slow in that way: it looks for the server before it
+  counts as up (`agents/roomlerd/src/preflight.rs`, 5 s at most).
+  The record says both: `service start: asked; service start again after 3 s: asked`. A start
+  that the task refused is not asked for again.
 - **After a failed install the watcher first waits for the program that began the update to
   end (#5362).** An installer that ends at once (1618, another install runs; 1602, declined)
   is over while the old daemon still leaves, and until then that daemon holds its stop event
@@ -1508,13 +1521,19 @@ flowchart TD
   an install (its mutex, `Global\_MSIExecute`) leaves with 75 before it takes the instance
   lock, so it holds no file the install replaces. The person's log says why: `an install of
   Roomler is running …` (`leave_if_an_install_runs`,
-  `agents/roomlerd/src/daemon_error.rs:416-442`), and since #5373 no crash record is written
-  for it. Either sign alone starts the daemon as
-  before. The new task's one-shots start it after the install, and the last, ten minutes
-  after the registration, finds the marker stale whatever install still runs: the per-user
-  MSI touches the marker in `StopOldDaemon`, before `RegisterAutostart` writes the task.
+  `agents/roomlerd/src/daemon_error.rs:440-469`), and since #5373 no crash record is written
+  for it. Since #5378 the line ends with the time and with what `last-install.json` held at that
+  moment, from the one read that decided: `At <time> the last update's record held: InProgress
+  for agent-v…, begun <time>`, `none`, or `not read (…)`. Where the `update-attempt` marker is
+  newer than the installer's end, `; an update attempt of <time> is newer than it` follows.
+  Where it is only newer than the start, the line names both who can have written it: the
+  package's own stop step, as in each per-user update that gets to it, or another update.
+  Either sign alone starts the daemon as before. The new task's one-shots start it after the
+  install, and the last, ten minutes after the registration, finds the marker stale whatever
+  install still runs: the per-user MSI touches the marker in `StopOldDaemon`, before
+  `RegisterAutostart` writes the task.
 - **It stays where that update is over (#5362).** The marker says that an update began, and
-  `last-install.json` how it ended (`last_update_failed`,
+  `last-install.json` how it ended (`last_update`,
   `agents/roomlerd/src/post_install/failed_lately.rs`). An install that runs after our update
   has failed is another one's.
 
