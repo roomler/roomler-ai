@@ -46,6 +46,8 @@ fn path(bps: u64, rtt: u64) -> Path {
 struct Session {
     fit: SettleFit,
     path: Path,
+    /// What a settle key frame weighs, bytes. The opening one is [`KEY`].
+    settled: u64,
     t0: Instant,
     ms: u64,
     handed: f64,
@@ -70,6 +72,7 @@ impl Session {
             fit: SettleFit::default(),
             window: if path.opens { 4_800.0 } else { 1e9 },
             path,
+            settled: KEY,
             t0: Instant::now(),
             ms: 0,
             handed: 0.0,
@@ -176,7 +179,7 @@ impl Session {
             self.withheld += 1;
         } else {
             self.went += 1;
-            self.key(KEY);
+            self.key(self.settled);
         }
     }
 
@@ -204,20 +207,24 @@ impl Session {
 /// A path that takes a second and more for a key frame carries a settle key
 /// frame ever more rarely, and not the session's first: the opening key frame
 /// showed what one costs. With losses that keep the window small, with a queue
-/// that stands, and at the rate where one is just past the bound (600 KB in
-/// 240 ms).
+/// that stands, at the rate where one is just past the bound (600 KB in 240 ms),
+/// and with key frames far lighter than the opening one, as an encoder's are
+/// that follow its rate: each is timed itself.
 #[test]
 fn a_thin_direct_path_carries_a_settle_key_frame_ever_more_rarely() {
     let standing = Path {
         standing: true,
         ..path(4 * M, 20)
     };
-    for (name, p) in [
-        ("4 Mbit/s", path(4 * M, 12)),
-        ("4 Mbit/s, a standing queue", standing),
-        ("20 Mbit/s", path(20 * M, 12)),
+    for (name, p, settled) in [
+        ("4 Mbit/s", path(4 * M, 12), KEY),
+        ("4 Mbit/s, a standing queue", standing, KEY),
+        ("20 Mbit/s", path(20 * M, 12), KEY),
+        ("4 Mbit/s, lighter ones", path(4 * M, 12), KEY / 3),
+        ("4 Mbit/s, light ones", path(4 * M, 12), KEY / 4),
     ] {
         let mut s = Session::connect(p);
+        s.settled = settled;
         let mut at = Vec::new();
         while s.ms < 1_800_000 {
             let went = s.went;
@@ -406,7 +413,8 @@ fn a_path_that_gets_better_lets_go() {
 
 /// While the rule holds, a key frame that is needed goes and is timed as any:
 /// a viewer's ask on a thin path keeps the rule. A lock screen's small one
-/// arrives in 40 ms there and does not lift it.
+/// arrives in 40 ms there and does not lift it, nor does a black screen's of
+/// two packets, which is there as soon as it is looked for.
 #[test]
 fn a_needed_key_frame_goes_and_a_small_one_lifts_nothing() {
     let mut s = Session::connect(path(4 * M, 12));
@@ -417,8 +425,8 @@ fn a_needed_key_frame_goes_and_a_small_one_lifts_nothing() {
     s.rest(22_000);
     s.settle();
     assert_eq!(s.settles(), (0, 2), "22 s after it, the second slow one");
-    for _ in 0..3 {
-        s.key(20_000);
+    for small in [20_000, 2_000, 2_000] {
+        s.key(small);
         s.rest(1_200);
         s.settle();
     }
@@ -579,6 +587,72 @@ fn another_path_starts_over_with_the_weight_it_knows() {
     assert!(s.fit.withholds(s.now()), "the scroll showed it");
 }
 
+/// What was under way when the pair changed was handed to the old one. Its
+/// bytes go again on the new one after a timeout, and that wait is not the new
+/// one's: the load says nothing.
+#[test]
+fn what_was_under_way_at_a_change_of_pair_says_nothing() {
+    let mut s = Session::connect(path(300 * M, 2));
+    s.path.bps = vec![(0, 0)];
+    s.key(KEY);
+    s.run(MOVING, MOVING);
+    s.fit.moved();
+    // The new pair's first acknowledgement.
+    s.heard(3);
+    s.run(1_000, MOVING);
+    assert!(!s.fit.withholds(s.now()));
+}
+
+/// Another association starts with nothing of the old one's but the weight. The
+/// verdict goes. Its window opens for the first time, whatever the old one's had
+/// grown to. Its least delay is its own, on a longer path. And its first delay
+/// counts, though it is the very one seen last: without it nothing is judged.
+#[test]
+fn another_association_has_its_own_window_and_delays() {
+    let ms = Duration::from_millis;
+    let t = Instant::now();
+    let look = |delay, acked, window| Look {
+        acked,
+        out: KEY - acked,
+        latest: Some(ms(delay)),
+        packet: 1_160,
+        window,
+        ssthresh: 4_700_000,
+        ..Look::default()
+    };
+    for (name, delay, window, took, slow) in [
+        ("its window opens", 20, 128 * 4_752, 300, false),
+        ("it is longer", 120, 4_752, 260, false),
+        ("its delay is the old one's", 20, 4_752, 200, true),
+    ] {
+        let mut fit = SettleFit::default();
+        fit.handed(t, KEY, look(20, 0, 1_000_000));
+        fit.key();
+        fit.look(t + ms(60), look(20, KEY, 1_000_000));
+        fit.slow = Some((t, HOLD_MOST));
+        fit.restarted();
+        let at = t + ms(10_000);
+        fit.handed(at, KEY, look(delay, 0, 4_752));
+        fit.key();
+        fit.look(at + ms(took), look(delay, KEY / 2, window));
+        assert_eq!(fit.withholds(at + ms(took)), slow, "{name}");
+    }
+}
+
+/// The least delay is over the last one to two minutes: the older one counts
+/// until a whole minute has gone without it.
+#[test]
+fn the_least_delay_is_kept_for_one_to_two_minutes() {
+    let t = Instant::now();
+    let mut least = Least::default();
+    let mut then = |sec, ms| {
+        least.note(t + Duration::from_secs(sec), Duration::from_millis(ms));
+        least.get().unwrap().as_millis()
+    };
+    assert_eq!([then(0, 10), then(61, 50), then(119, 60)], [10; 3]);
+    assert_eq!(then(122, 70), 50);
+}
+
 /// A key frame the send task dropped (an encoder rebuilt under it) never
 /// reaches the acknowledged count. It is no slow load, and no fast one either:
 /// it lifts nothing.
@@ -599,11 +673,12 @@ fn a_dropped_frame_says_nothing() {
         fit.handed(after(ms), KEY, look(0, counted));
         fit.key();
     };
-    for left in [0, 200] {
+    for (left, first) in [(0, 16), (200, 16), (0, 900), (200, 900)] {
         key(&mut fit, 0, KEY);
-        assert_eq!(fit.look(after(16), look(0, left)), None);
-        assert_eq!(fit.look(after(900), look(0, left)), None);
-        assert!(!fit.withholds(after(900)), "{left} left");
+        assert_eq!(fit.look(after(first), look(0, left)), None);
+        assert_eq!(fit.look(after(first + 16), look(0, left)), None);
+        assert!(fit.timed.is_none(), "{left} left, {first} ms");
+        assert!(!fit.withholds(after(916)), "{left} left, {first} ms");
     }
     // The same with its bytes still out is slow, and one dropped after it,
     // whole or behind another frame, lifts nothing.
@@ -613,7 +688,90 @@ fn a_dropped_frame_says_nothing() {
     for left in [0, 3_000] {
         key(&mut fit, 3_000, KEY);
         assert_eq!(fit.look(after(3_004), look(0, left)), None);
-        assert!(fit.withholds(after(3_004)), "{left} left");
+        assert_eq!(fit.look(after(3_020), look(0, left)), None);
+        assert!(fit.timed.is_none(), "{left} left");
+        assert!(fit.withholds(after(3_020)), "{left} left");
+    }
+}
+
+/// The encoder that was rebuilt under a dropped frame hands its own key frame
+/// 300 ms later, before the pump looks again. Its bytes do not stand in for the
+/// lost ones: it is timed from its own hand-off, and is there in 60 ms.
+#[test]
+fn a_dropped_frame_is_not_read_in_the_next_ones_bytes() {
+    let t = Instant::now();
+    let after = |ms| t + Duration::from_millis(ms);
+    let look = |acked, out| Look {
+        acked,
+        out,
+        latest: Some(Duration::from_millis(2)),
+        packet: 1_160,
+        window: 100_000,
+        ..Look::default()
+    };
+    let mut fit = SettleFit::default();
+    fit.handed(t, KEY, look(0, KEY));
+    fit.key();
+    assert_eq!(fit.look(after(16), look(0, 0)), None);
+    fit.handed(after(300), KEY, look(0, KEY));
+    fit.key();
+    assert_eq!(fit.timed.map(|l| l.at), Some(after(300)));
+    assert_eq!(fit.look(after(330), look(KEY / 2, KEY / 2)), None);
+    assert_eq!(fit.look(after(360), look(KEY, 0)), None);
+    assert!(fit.timed.is_none() && !fit.withholds(after(360)));
+}
+
+/// SCTP takes a burst off its pending count chunk by chunk, and adds it to the
+/// count in flight when the last one has gone. A look in between misses up to a
+/// window's bytes, and the next one finds them. Whichever look that is, and
+/// with a letter handed right after it, the key frame keeps its verdict: slow
+/// where it takes 400 ms, and fast, which lets go, where it takes 100.
+#[test]
+fn a_look_that_misses_a_burst_loses_no_verdict() {
+    const LETTER: u64 = 200;
+    let t = Instant::now();
+    let after = |ms| t + Duration::from_millis(ms);
+    for (took, missed, letter) in [
+        (400, CHUNK + 1, false),
+        (400, 94_000, false),
+        (400, 94_000, true),
+        (100, CHUNK + 1, false),
+        (100, 94_000, false),
+        (100, 94_000, true),
+    ] {
+        for torn in (16..took).step_by(16) {
+            let look = |ms: u64, behind| {
+                let acked = KEY * ms.min(took) / took;
+                Look {
+                    acked,
+                    out: KEY - acked + behind,
+                    latest: Some(Duration::from_millis(2)),
+                    packet: 1_160,
+                    window: 100_000,
+                    ..Look::default()
+                }
+            };
+            let mut fit = SettleFit {
+                slow: (took == 100).then_some((t, HOLD_MOST)),
+                ..SettleFit::default()
+            };
+            fit.handed(t, KEY, look(0, 0));
+            fit.key();
+            let mut behind = 0;
+            for ms in (16..took + 32).step_by(16) {
+                let mut seen = look(ms, behind);
+                if ms == torn {
+                    seen.out = seen.out.saturating_sub(missed);
+                }
+                fit.look(after(ms), seen);
+                if ms == torn && letter {
+                    behind = LETTER;
+                    fit.handed(after(ms), LETTER, look(ms, behind));
+                }
+            }
+            let holds = fit.withholds(after(took + 32));
+            assert_eq!(holds, took == 400, "{took} {missed} {letter} {torn}");
+        }
     }
 }
 
@@ -678,6 +836,34 @@ fn half_a_key_frame_says_only_what_it_shows() {
     assert!(half(&mut fit, 2_000, 160), "slow by itself");
     assert!(half(&mut fit, 3_000, 100), "a whole one would take 200 ms");
     assert!(!half(&mut fit, 4_000, 70), "a whole one takes 140 ms");
+}
+
+/// A key frame handed while another load is timed does not start the watch over.
+/// A thin path that is asked for one every 100 ms would never be judged.
+#[test]
+fn a_key_frame_behind_another_does_not_start_the_watch_over() {
+    let t = Instant::now();
+    let mut fit = SettleFit::default();
+    for n in 0..4 {
+        let at = t + Duration::from_millis(100 * n);
+        let look = Look {
+            out: KEY * (n + 1),
+            latest: Some(Duration::from_millis(12)),
+            packet: 1_160,
+            window: 48_000,
+            ..Look::default()
+        };
+        fit.look(
+            at,
+            Look {
+                out: KEY * n,
+                ..look
+            },
+        );
+        fit.handed(at, KEY, look);
+        fit.key();
+    }
+    assert!(fit.withholds(t + Duration::from_millis(300)));
 }
 
 /// No delay was ever measured: nothing to judge by, however long it takes.
@@ -884,7 +1070,7 @@ const FIELD: &[(u8, u64, u64, u64, char)] = &[
 /// window, so a short one does not say the load was fast, and here it says
 /// nothing: what goes is the most that would. A withheld key frame's window is
 /// not fed: it would not have been.
-/// 47 of the 64 settle key frames are withheld, and with them 21 of the 27
+/// 49 of the 64 settle key frames are withheld, and with them 21 of the 27
 /// waits over 300 ms that had one. The five sessions are minutes old, where the
 /// hold is still short.
 #[test]
@@ -926,6 +1112,6 @@ fn the_fields_settle_key_frames_that_held_the_picture_are_withheld() {
         fit.look(end, look(0, bytes));
         fit.timed = None;
     }
-    assert_eq!((went.len(), withheld), (17, 47), "{went:?}");
+    assert_eq!((went.len(), withheld), (15, 49), "{went:?}");
     assert_eq!((long, long_withheld), (27, 21));
 }

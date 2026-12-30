@@ -18,7 +18,8 @@
 //! frame waits. A load at least half as heavy as a key frame says something
 //! about the next one. One that took longer than [`NOTICED`] withholds the
 //! settle key frame for a while, [`HOLD_FIRST`] and longer each time it proves
-//! slow again; one that shows a key frame fits lets it go again.
+//! slow again; one that shows a key frame fits lets it go again. A key frame is
+//! timed whatever it weighs, and a light one can only say that it was slow.
 //!
 //! The time from hand-off to acknowledged is one number for every kind of
 //! thin path: one whose losses keep SCTP's window small, one with a standing
@@ -85,6 +86,15 @@ pub struct Look {
     pub ssthresh: u64,
 }
 
+impl Look {
+    /// The acknowledged count that ends all that is there. The receiver may
+    /// hold the SACK of a last lone packet for 200 ms
+    /// (`media_delivery::DELAYED_ACK_MS`), a wait no picture has.
+    fn end(&self) -> u64 {
+        (self.acked + self.out).saturating_sub(2 * self.packet)
+    }
+}
+
 /// A frame handed to the send task, with all that was ahead of it.
 #[derive(Clone, Copy, Debug)]
 struct Load {
@@ -96,6 +106,20 @@ struct Load {
     until: u64,
     /// The largest window the association had when it began.
     had: u64,
+    /// Whether the pump's last look missed more of it than one chunk.
+    missing: bool,
+}
+
+impl Load {
+    /// How much of the load a look that found bytes up to `there` missed.
+    fn missed(&self, there: u64) -> u64 {
+        self.until.saturating_sub(there)
+    }
+
+    /// Whether it is heavy enough to say how a key frame of `weight` bytes goes.
+    fn heavy(&self, weight: u64) -> bool {
+        weight > 0 && self.bytes * 2 >= weight
+    }
 }
 
 /// The verdict turned: whether settle key frames are withheld from now on,
@@ -169,33 +193,38 @@ impl SettleFit {
             at: now,
             len,
             bytes: look.out.max(len),
-            // The receiver may hold the SACK of a last lone packet for 200 ms
-            // (`media_delivery::DELAYED_ACK_MS`), a wait no picture has.
-            until: (look.acked + look.out).saturating_sub(2 * look.packet),
+            until: look.end(),
             had: self.peak,
+            missing: false,
         };
+        // Bytes the last look missed are missing here too, without this frame:
+        // the load is lost, as in `look`. An encoder rebuilt under it hands its
+        // key frame right behind, and that one's bytes would pass for them.
+        let before = load.until.saturating_sub(len);
+        if self
+            .timed
+            .is_some_and(|t| t.missing && t.missed(before) > CHUNK)
+        {
+            self.timed = None;
+        }
         self.last = Some(load);
-        self.time(load);
+        // One load at a time: a frame handed behind a heavy one is timed with
+        // what is left of it.
+        if self.timed.is_none() && load.heavy(self.weight()) {
+            self.timed = Some(load);
+        }
     }
 
-    /// The frame just handed is a key frame: its weight counts, and by it the
-    /// frame is heavy enough to be timed.
+    /// The frame just handed is a key frame: its weight counts, and it is timed
+    /// whatever it weighs beside the last ones. An opener of 600 KB is no reason
+    /// to let ones of 200 KB go unjudged behind it.
     pub fn key(&mut self) {
         let Some(load) = self.last else { return };
         self.keys.push_back(load.len);
         if self.keys.len() > KEYS {
             self.keys.pop_front();
         }
-        self.time(load);
-    }
-
-    /// One load at a time: a frame handed behind a heavy one is timed with
-    /// what is left of it.
-    fn time(&mut self, load: Load) {
-        let weight = self.weight();
-        if self.timed.is_none() && weight > 0 && load.bytes * 2 >= weight {
-            self.timed = Some(load);
-        }
+        self.timed.get_or_insert(load);
     }
 
     /// What every look says besides the load. The gauges keep a delay until the
@@ -222,11 +251,11 @@ impl SettleFit {
         // The send task starts on a frame as it is queued, so at the hand-off a
         // chunk SCTP has taken and the send task has not let go of is counted
         // twice. The load ends where the bytes that are there end.
-        let there = (look.acked + look.out).saturating_sub(2 * look.packet);
-        let short = load.until.saturating_sub(there);
-        if short <= CHUNK {
-            load.until -= short;
+        let missed = load.missed(look.end());
+        if missed <= CHUNK {
+            load.until -= missed;
         }
+        let missed_before = std::mem::replace(&mut load.missing, missed > CHUNK);
         let load = *load;
         // One delay is the path's own. Each doubling in slow start, a whole one
         // or not, took one more, and only once: the window stays open. So a
@@ -244,13 +273,20 @@ impl SettleFit {
         let withheld = self.withholds(now);
         if look.acked >= load.until {
             self.timed = None;
-            if scaled(took, weight, load.bytes) <= NOTICED {
+            // Not a light one: a tiny key frame's end, two packets short of it,
+            // is there at once, and no time at all scales up to none.
+            if load.heavy(weight) && scaled(took, weight, load.bytes) <= NOTICED {
                 self.slow = None;
             }
-        } else if short > CHUNK {
-            // More bytes went than that and never arrived: the send task dropped
-            // the frame (an encoder rebuilt under it). It says nothing.
-            self.timed = None;
+        } else if load.missing {
+            // Two looks in a row missed more than that: it never arrived, since
+            // the send task dropped the frame (an encoder rebuilt under it), and
+            // says nothing. One look alone misses bytes that are there: SCTP
+            // takes a burst off its pending count chunk by chunk, and adds it to
+            // the count in flight when the last one has gone.
+            if missed_before {
+                self.timed = None;
+            }
         } else if scaled(took, weight.min(load.bytes), load.bytes) > NOTICED {
             // Still not there: slow, whatever it comes to. A load lighter than
             // a key frame is not scaled up, so it takes the whole time itself.
