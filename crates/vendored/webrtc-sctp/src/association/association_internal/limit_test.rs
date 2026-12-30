@@ -133,7 +133,7 @@ async fn test_limit_cuts_to_what_got_through_and_climbs_while_data_waits() {
     a.sends(1_000 * MS, 200, 0, false);
     assert_eq!(a.rate(), cut, "nothing waited");
 
-    // The window lets out half of the rate: the cut goes under that.
+    // The window lets out two thirds of the rate: the cut goes under that.
     let mut a = Law::new();
     a.start();
     for _ in 0..6 {
@@ -144,9 +144,9 @@ async fn test_limit_cuts_to_what_got_through_and_climbs_while_data_waits() {
     for _ in 0..3 {
         a.sends(300 * MS, (up / PACKET * 3 / 20) as u32, 0, true);
     }
-    let half = (up / PACKET / 2) as u32;
-    a.sends(1_000 * MS, half, 100, true);
-    assert!(a.rate() < up / 2, "{up} to {}", a.rate());
+    let part = (up / PACKET * 2 / 3) as u32;
+    a.sends(1_000 * MS, part, 100, true);
+    assert!(a.rate() < up / 3 * 2, "{up} to {}", a.rate());
 }
 
 /// Near the rate that last lost it climbs by a fiftieth at a time, past it

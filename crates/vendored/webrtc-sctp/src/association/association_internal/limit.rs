@@ -497,7 +497,14 @@ impl Run {
         let part = self.rate as f64 * (1.0 - (loss - own).max(0.0));
         let least = seen.carried(now) as f64;
         let rate = (0.9 * part.max(least)).min(through.max(0.9 * least)) as u64;
-        self.rate = rate.min(self.rate).max(LEAST);
+        // At most half at a time: an outage of a moment loses all that was out,
+        // and says nothing of the rate. Such a cut is not one of the three that
+        // cure nothing: the next goes on from it.
+        let half = (self.rate / 2).max(LEAST);
+        if rate < half && half > LEAST {
+            self.cuts = self.cuts.map(|c| Cuts { n: c.n - 1, ..c });
+        }
+        self.rate = rate.min(self.rate).max(half);
     }
 
     fn climb(&mut self, now: Instant) {
