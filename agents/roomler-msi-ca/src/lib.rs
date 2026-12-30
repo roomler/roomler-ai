@@ -222,6 +222,7 @@ pub mod carry;
 pub mod look;
 pub mod restart;
 pub mod stop_first;
+pub mod sweep;
 
 #[cfg(windows)]
 pub use roomler_boot_ops::boot_values;

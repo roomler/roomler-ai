@@ -2,8 +2,8 @@
 # it does not begin where another program holds a file of ours, our own files are out of
 # its way, and it closes no program that is not ours.
 #
-# This build under other versions, on accounts of this file's own: those of two-accounts.ps1,
-# which runs before it, are still there. Runs on a throwaway
+# This build under other versions, and two published packages, on accounts of this file's
+# own: those of two-accounts.ps1, which runs before it, are still there. Runs on a throwaway
 # Windows runner, as an administrator, with no Roomler product installed.
 param([string]$Build)
 . $env:INSTALLER_RUN
@@ -145,7 +145,32 @@ try {
     Uninstall $one 'same-4-out' $new
   }
 
-  # With Restart Manager as Windows has it: this script switches nothing off. In a build
+  # How accounts lost their registration before #5367: a published update met a file that
+  # another program held, and Windows lists no Roomler any more. The next update brings it
+  # back, but Windows Installer still counts the lost one as a user of every file, and leaves
+  # them at the uninstall: that uninstall's own last step takes them (#5368). The lost one is
+  # 0.4.263 or newer here: one from before has no component that holds a file of today's.
+  Invoke-Cell 'a registration that a published update lost, then this build over it, then one uninstall' {
+    $one = New-One "smoke-5367-$script:cell"
+    $was, $loses = (Save-Published '0.4.270'), (Save-Published '0.4.271')
+    $state = Invoke-TheirMsi $one 'lost-1' '/i' $was ''
+    if ($state.Exit -ne 0) { throw "lost-1: exited $($state.Exit): this cell proves nothing" }
+    $other = Start-Other $one 'lost-2' 'roomlerd.exe' 'read'
+    # Restart Manager would close that program, and nothing would be lost. Off by the policy,
+    # for this run alone: a property does not reach the removal of the old version.
+    Disable-RestartManager
+    try { $state = Invoke-TheirMsi $one 'lost-3-update' '/i' $loses '' } finally {
+      Remove-ItemProperty -Path $installerPolicy -Name 'DisableAutomaticApplicationShutdown'
+    }
+    Stop-Other 'lost-2' $other
+    if ($state.Exit -ne 1603 -or $state.Records.Versions) { throw "lost-3-update: exited $($state.Exit), registered '$($state.Records.Versions)': this cell proves nothing" }
+    $state = Update $one 'lost-4-update' $new $sum
+    Test-Registered 'lost-4-update' $state '0.4.9602'
+    Test-NothingAside 'lost-4-update' $state
+    Uninstall $one 'lost-5-out' $new
+  }
+
+  # With Restart Manager as Windows has it: nothing here switches it off. In a build
   # without the change that program is closed, and the runner's own can be too.
   # The first update from a package without it counts too: the old version is removed by that
   # package's own settings, but it meets no file of ours that anybody has open.

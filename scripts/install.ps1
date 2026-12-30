@@ -575,7 +575,11 @@ function Uninstall-Roomler {
         else { try { Stop-Service -Name Roomler -Force -ErrorAction SilentlyContinue } catch {} }
         Say ("uninstalling '" + $p.Name + "' " + $p.Version + " (" + $p.Code + ")")
         $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList ("/x " + $p.Code + " /qn /norestart") -Wait -PassThru
-        if (Test-MsiWorked $proc.ExitCode 'finish the uninstall') { Say "uninstalled." } else { Warn ("msiexec /x exited " + $proc.ExitCode) }
+        if (Test-MsiWorked $proc.ExitCode 'finish the uninstall') { Say "uninstalled." } else {
+            Warn ("msiexec /x exited " + $proc.ExitCode)
+            # #5368: what a failed update left is registered with no package to uninstall it from.
+            if ($p.PerUser) { Warn "If this happens again, install the newest version and uninstall that one: it takes everything." }
+        }
     }
 
     # 1b) FR-84 D6: the companion's login start. The MSI's uninstall custom

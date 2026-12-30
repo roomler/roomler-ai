@@ -152,10 +152,8 @@ Start-Sleep 30
     Test-NothingAside 'runs-5-this-build' $state
     if ("$($state.Records.Versions)" -ne '0.4.9501') { Add-Wrong "runs-5-this-build: registered '$($state.Records.Versions -join ', ')', want 0.4.9501 alone" }
     if (@(Get-Daemon | Where-Object ProcessId -eq $was[0].ProcessId)) { Add-Wrong 'runs-5-this-build: the old daemon runs on' }
-    # The daemon had fetched the desktop app, which is not the package's and stays today (#5356).
-    $state = Invoke-TheirMsi $a 'runs-8-out' '/x' $new ''
-    if ($state.Names -and -not @($state.Names | Where-Object { $_ -notin 'roomler-desktop.exe', 'roomler-desktop.exe.version' })) { $state.Folder = $false }
-    Test-Gone 'runs-8-out' $state
+    # With the desktop app, which the daemon had fetched and no package brought (#5356).
+    Uninstall $a 'runs-8-out' $new
   }
 
   Invoke-Cell 'three releases with the oldest still registered, a repair, and one uninstall' {
@@ -183,26 +181,18 @@ Start-Sleep 30
     $state = Invoke-TheirMsi $one 'fails-4-update' '/i' $fails ''
     if ($state.Exit -ne 1603) { throw "fails-4-update: exited $($state.Exit): this cell proves nothing" }
     Test-Whole 'fails-4-update' $state $sums[$new]
-    # The failed version stays registered and has the same components, so the uninstall of
-    # the next one leaves the files. What is here is what docs/installation.md says of it,
-    # "What stays" under #5348: the ways that do not help, and the one by hand.
+    # The failed version stays registered and has the same components, so Windows Installer
+    # leaves the files at the uninstall of the next one. That uninstall's own last step takes
+    # them (#5368), each time, for the record of the failed version never goes.
     $null = Update $one 'fails-5-next' $last $sums[$last]
-    $state = Invoke-TheirMsi $one 'fails-6-out' '/x' $last ''
-    if ($state.Exit -ne 0 -or -not $state.Folder -or $state.Records.Tasks) { throw "fails-6-out: exit $($state.Exit), folder $($state.Folder), tasks $($state.Records.Tasks): docs/installation.md says something else" }
+    Uninstall $one 'fails-6-out' $last
     $null = Update $one 'fails-7-again' $last $sums[$last]
-    $state = Invoke-TheirMsi $one 'fails-8-out' '/x' $last ''
-    if ($state.Exit -ne 0 -or -not $state.Folder) { throw "fails-8-out: exit $($state.Exit), folder $($state.Folder): docs/installation.md says something else" }
-    $state = Invoke-Person $one 'fails-9-by-hand' @'
-$ErrorActionPreference = 'Stop'
-Remove-Item -Recurse -Force "$env:LOCALAPPDATA\Programs\Roomler", "$([Environment]::GetFolderPath('Programs'))\Roomler", 'HKCU:\Software\Roomler\Agent'
-$left = [Environment]::GetEnvironmentVariable('PATH', 'User') -split ';' | Where-Object { $_ -ne "$env:LOCALAPPDATA\Programs\Roomler\" }
-[Environment]::SetEnvironmentVariable('PATH', ($left -join ';'), 'User')
-'EXIT 0'
-'@
-    Test-Gone 'fails-9-by-hand' $state
-    $null = Update $one 'fails-10-later' $last $sums[$last]
-    $state = Invoke-TheirMsi $one 'fails-11-out' '/x' $last ''
-    if ($state.Exit -ne 0 -or -not $state.Folder) { throw "fails-11-out: exit $($state.Exit), folder $($state.Folder): docs/installation.md says something else" }
+    # Somebody else's file is not taken, and keeps the folder.
+    $null = Invoke-Person $one 'fails-8-note' 'Set-Content -LiteralPath "$env:LOCALAPPDATA\Programs\Roomler\notes.txt" -Value "a person wrote this"'
+    $state = Invoke-TheirMsi $one 'fails-9-out' '/x' $last ''
+    if ("$($state.Names)" -ne 'notes.txt') { Add-Wrong "fails-9-out: the folder has '$($state.Names -join ', ')', want notes.txt alone" }
+    $state.Folder = $false
+    Test-Gone 'fails-9-out' $state
   }
 
   # On this script's own account.
@@ -243,7 +233,13 @@ $left = [Environment]::GetEnvironmentVariable('PATH', 'User') -split ';' | Where
     if ($state.Exit -ne 1603) { throw "back-3-out-fails: exited $($state.Exit): this cell proves nothing" }
     Test-Whole 'back-3-out-fails' $state $sums[$stays]
     Test-Daemon 'back-3-out-fails' $was
-    $null = Update $me 'back-4-update' $later $sums[$later]
+    # Over a daemon that started a moment ago and has no stop event yet: its task is ended,
+    # and the files it ran from are free before the installer deletes them.
+    $was = @(Get-Daemon)[0]
+    if (-not $was) { throw 'back-3-out-fails: no daemon runs, so back-4-update proves nothing' }
+    $state = Update $me 'back-4-update' $later $sums[$later]
+    Test-NothingAside 'back-4-update' $state
+    Test-Daemon 'back-4-update' $was
   }
   Remove-Daemon 'back-5-out' $later
   foreach ($from in $p262, $new) {

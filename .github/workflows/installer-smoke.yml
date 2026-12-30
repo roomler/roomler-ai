@@ -607,6 +607,13 @@ jobs:
           $manager = @(Get-Rows "SELECT Value FROM Property WHERE Property='MSIRESTARTMANAGERCONTROL'" 1 | ForEach-Object { $_[0] })
           $windows = @(Get-Rows "SELECT Action FROM InstallUISequence WHERE Action='WindowsAskOnlyOurQuestion'" 1)
           if ("$manager" -ne 'DisableShutdown' -or $windows.Count -ne 1) { throw "MSIRESTARTMANAGERCONTROL is '$manager', with $($windows.Count) steps for a run with windows" }
+          # #5368, #5356: what an uninstall alone clears, at its end.
+          foreach ($want in @('PlanSweep', 0x41), @('SweepLeftovers', 0x641)) {
+            $name, $type = $want
+            $is = @($actions | Where-Object { $_[0] -eq $name })[0]
+            if (-not $is -or [int]$is[1] -ne $type -or $at[$name].On -ne 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE') { throw "$name is Type $($is[1]) on $($at[$name].On); want Type $type, on an uninstall that is no part of an upgrade" }
+            Write-Host "$name=$($at[$name].Seq) Type $($is[1]) on $($at[$name].On)"
+          }
           $system = @($actions | Where-Object { [int]$_[1] -band 0x800 } | ForEach-Object { $_[0] })
           if ($system) { throw "the per-User MSI runs as the system: $($system -join ', ')" }
           Write-Host "OK: none of its $($actions.Count) actions runs as the system"
@@ -3469,6 +3476,11 @@ jobs:
           'INSTALLER_RUN=' + (Join-Path $env:RUNNER_TEMP 'installer-run.ps1') | Out-File -FilePath $env:GITHUB_ENV -Append
           # As in the main job (#3810): in place before the service first starts.
           [Environment]::SetEnvironmentVariable('ROOMLERD_AUTO_UPDATE', '0', 'Machine')
+      # First, while no Roomler is on the machine.
+      - name: "An uninstall takes the desktop app, its entry for the sign-in and the firewall rule (#5356)"
+        timeout-minutes: 6
+        shell: pwsh
+        run: ./scripts/installer-smoke/desktop-app.ps1
       - name: "A held roomlerd.exe: one update, then the updater waits, and finishes by itself (#5122)"
         timeout-minutes: 15
         shell: pwsh
