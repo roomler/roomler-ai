@@ -168,7 +168,7 @@ days. So before every non-tag build, `seed-cache-restore` runs a GC step
 |---|---|---|
 | Default (companions, everything else) | 3,000 MB | `seed-cache-restore/action.yml:85` |
 | The wizard's Windows job and both its Linux jobs (wave 41) | 4,500 MB | `release-setup.yml`, the three jobs' `seed-cache-restore` steps |
-| The four daemon jobs (`.deb` ×2, MSI, `.pkg`) | 4,500 MB | `release-agent.yml:393`, `:1134`, `:1654`, `:2745` |
+| The four daemon jobs (`.deb` ×2, MSI, `.pkg`) | 4,500 MB | `release-agent.yml:393`, `:1134`, `:1654`, `:2753` |
 | The wizard's macOS universal job (two triples) | 5,000 MB | `release-setup.yml:421` |
 | CI caches in the release-asset store (`ci-seed-restore`), default | 4,000 MB | `ci-seed-restore/action.yml:43` |
 | The integration shards and `ci.yml`'s macOS overlay check, each of its three parts (FR-166) | 6,000 MB | `integration-tests.yml:198`, `ci.yml:1619` |
@@ -462,8 +462,8 @@ grep -oE 'target is [0-9]+ MB.*' job.log                          # GC line, non
 | `::warning title=Seed publish did not land::` | the save's own check failed; the next run may build cold |
 | `tag run — skipping accretion GC` | expected on every tag run |
 
-A failed rehearsal opens a GitHub issue (`release-agent.yml:3866`), and the next green one
-closes it (`:3930`).
+A failed rehearsal opens a GitHub issue (`release-agent.yml:3874`), and the next green one
+closes it (`:3938`).
 
 ## 7. The waves that built this
 

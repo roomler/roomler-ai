@@ -880,7 +880,8 @@ pub extern "system" fn ListInstalledFiles(install: MSIHANDLE) -> u32 {
 }
 
 /// #4196 — deferred, as LocalSystem, after `InstallFiles`, on every run but an
-/// uninstall: takes the boot-time deletes of the listed files out of the
+/// uninstall (#5494: in the per-user package with the rights of the person who started
+/// the run): takes the boot-time deletes of the listed files out of the
 /// session manager's pending operations ([`pending_ops::plan`]), whoever held
 /// the file when Windows Installer scheduled them. msiexec calls it with the
 /// install session's handle.
