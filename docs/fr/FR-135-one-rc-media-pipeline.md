@@ -1371,7 +1371,7 @@ Phase ids are stable names, because the ledger's `phase` column uses them. Their
 | `encode_stage` | `rtp_sink` |
 | any other | nothing |
 
-An implied entry appears in `rc:media-plan`. A canary entry whose requirement is on the old path is refused and logged. A unit test walks every combination.
+An implied entry appears in `rc:media-plan`. A canary entry whose requirement is on the old path is refused and logged. A unit test walks every combination of the paths that stand on one another, beside none of the others and beside all, and one in 251 of all combinations (every one of them until #5485: that doubled with each name).
 
 Viewer switches are stored per browser, following `roomler-rc-*`: `roomler-rc-decode-recover`, `roomler-rc-dc-worker`, `roomler-rc-rank-legacy`.
 
