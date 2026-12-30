@@ -106,7 +106,7 @@ describe('the Browsers card', () => {
     expect(removeButton(rows()[0]!).textContent).toBe('Remove')
     expect(at('btn-br-reset').textContent).toContain('Confirm')
     await click(() => at('btn-br-reset'))
-    expect(asked).toEqual([['cmd_browsers_reset', undefined]])
+    expect(asked).toEqual([['cmd_browsers_reset', {}]])
     expect(rows()).toEqual([])
     expect(at('br-rows').textContent).toBe('No browser is on the list.')
     expect(at('br-result').className).toContain('banner-ok')

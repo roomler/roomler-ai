@@ -6799,10 +6799,12 @@ pub(crate) mod tests {
                 info.problems
             );
         }
-        let alone = half(RootReply::Gone).trusted_browsers(BrowsersAsk::List);
-        assert_eq!(browsers_info(alone.await).problems, Vec::<String>::new());
-        let both = half(theirs.clone()).trusted_browsers(BrowsersAsk::Reset);
-        assert_eq!(browsers_info(both.await).removed, Some(5));
+        let alone = half(RootReply::Gone);
+        let info = browsers_info(alone.trusted_browsers(BrowsersAsk::List).await);
+        assert_eq!(info.problems, Vec::<String>::new());
+        let both = half(theirs.clone());
+        let info = browsers_info(both.trusted_browsers(BrowsersAsk::Reset).await);
+        assert_eq!(info.removed, Some(5));
 
         let worker = |root: RootReply| {
             browsers_daemon(&path)
