@@ -68,11 +68,11 @@ From run 48637958652, cargo's own `Finished … in` for the build and libtest's 
 - **Linux**, "Test agent under vp9-444" (`ci.yml:752`): 5,449 tests in 524 s on run 48637958652. 1,500 finished in the
   first 60 s and 1,541 between 90 and 150 s. Then only 21 finished in 150 s, while the six
   `media_delivery::shaped_link::tcp_shape` tests held all four test threads: two `relay_writer` cells of 220 s
-  (`agents/roomlerd/src/media_delivery.rs:13387-13396`) and four shallow-queue controls of 65 s (`:10158-10176`). The
+  (`agents/roomlerd/src/media_delivery.rs:13391-13400`) and four shallow-queue controls of 65 s (`:10162-10180`). The
   last 2,374 finished in 224 s.
 - **Windows**, "Agent unit tests on Windows (the whole --lib suite)" (`ci.yml:2206`): 5,194 tests in 459 s, with the same
   stall: 25 tests finished between 90 and 240 s.
-- Those six shape a real loopback link in real time, twenty samples of a second each (`media_delivery.rs:7450-7451`).
+- Those six shape a real loopback link in real time, twenty samples of a second each (`media_delivery.rs:7454-7455`).
   More cores do not shorten them. A shard of their own takes them out of the other tests' way.
 - Without the stall, the rest of the Linux suite takes about 374 s on four threads, and the Windows suite about 310 s.
   Split in two, each half takes about 3 min, beside the slow shard's 220 s.

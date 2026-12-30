@@ -8971,7 +8971,7 @@ The budget is 1,191 B (`SCTP_BUDGET`, `agents/roomlerd/src/rc_transport.rs:56`: 
 
 | Layer | What it does | Unset |
 |---|---|---|
-| vendored webrtc-sctp | `Config::max_packet_size` (`association/mod.rs:247`), held to 512 (`MIN_PACKET_SIZE`, `:70`)..=1,228 and stored rounded down to whole words in the association's `mtu` (`association_internal.rs:150-155`), so one full packet is `max_payload` + 28. With a size set (`exact_packets`, `:59`), the bundler (`:2365`) and fast retransmit (`:574`) count each chunk's header and padding (`data_chunk_wire_size`, `mod.rs:75`) | 1,228, and upstream's count, byte for byte: it reads the next chunk's data alone, so a bundle can pass 1,228 by that chunk's 16 B header and its padding (1,150 + 50 B marshal to 1,248) |
+| vendored webrtc-sctp | `Config::max_packet_size` (`association/mod.rs:247`), held to 512 (`MIN_PACKET_SIZE`, `:70`)..=1,228 and stored rounded down to whole words in the association's `mtu` (`association_internal.rs:150-155`), so one full packet is `max_payload` + 28. With a size set (`exact_packets`, `:59`), the bundler (`:2368`) and fast retransmit (`:574`) count each chunk's header and padding (`data_chunk_wire_size`, `mod.rs:75`) | 1,228, and upstream's count, byte for byte: it reads the next chunk's data alone, so a bundle can pass 1,228 by that chunk's 16 B header and its padding (1,150 + 50 B marshal to 1,248) |
 | vendored webrtc | `SettingEngine::set_sctp_max_packet_size` (`crates/vendored/webrtc/src/api/setting_engine/mod.rs:145`), handed to the association by `RTCSctpTransport::start` (`sctp_transport/mod.rs:180`) | 0 |
 | roomlerd | `rc_transport::Policy::sctp_packet`, set from the session's paths by `Policy::for_paths` (`rc_transport.rs:145`) after `from_env` in `AgentPeer::new` (`agents/roomlerd/src/peer.rs:525`), applied with FR-101's two settings, and logged on the session's `rc ICE: overlay` line as `sctp_packet=` (`:539`) | `rc_media_legacy=dc_packet`: 0 |
 
@@ -8991,7 +8991,7 @@ So they were Data indications of 1,188 B packets. On the agent's own relay leg a
 
 | Cell | It proves |
 |---|---|
-| `rc_transport::tests::relayed_path_mtu::the_first_key_frame_crosses_a_1280_byte_relayed_path` (`rc_transport.rs:791`) | two webrtc-rs peers on a vnet, the agent's with the session's policy for the default paths, and a router that drops every UDP datagram of the agent's over 1,228 B: an 80 kB key frame reaches the viewer within 10 s, and the path drops nothing. Red before the fix: the viewer held 0 of 80,000 B, and the path had dropped the agent's datagrams of up to 1,265 B while passing everything small |
+| `rc_transport::tests::relayed_path_mtu::the_first_key_frame_crosses_a_1280_byte_relayed_path` (`rc_transport.rs:809`) | two webrtc-rs peers on a vnet, the agent's with the session's policy for the default paths, and a router that drops every UDP datagram of the agent's over 1,228 B: an 80 kB key frame reaches the viewer within 10 s, and the path drops nothing. Red before the fix: the viewer held 0 of 80,000 B, and the path had dropped the agent's datagrams of up to 1,265 B while passing everything small |
 | `…::legacy_dc_packet_sends_the_old_packet_which_the_path_drops` (`:728`) | the kept negative control and the switch: `rc_media_legacy=dc_packet` holds the viewer at 0 B on the same path, and the largest datagram it drops is 1,265 B |
 | `…::a_second_channel_and_loss_keep_every_packet_within_the_path` (`:755`) | a second channel's 50 B messages between video messages whose last chunk is 1,100 B (upstream's count would bundle them to 1,196), and one fitting datagram in 40 lost, so fast retransmit and T3 re-bundle: the agent association's own count (FR-148 P0's gauges) shows that fast retransmit ran, every byte of both arrives, and no datagram is over the path's size |
 | `…::the_rig_carries_the_first_key_frame_on_an_open_path` | the rig delivers on a path that drops nothing |
@@ -9826,7 +9826,7 @@ system guest, idle 60 s after each of three 2-minute DRM sessions, with gdb's
 So `AgentPeer`'s drop (`agents/roomlerd/src/peer.rs:2090`) asks for a trim, and
 `agents/roomlerd/src/mem_trim.rs:33` runs `malloc_trim(0)` once, on a short-lived
 `mem-trim` thread, **5 s after the last session ended**. The delay lets the
-encoder thread finish freeing (`encode/thread.rs:421` joins it), and sessions
+encoder thread finish freeing (`encode/thread.rs:423` joins it), and sessions
 ending together cost one trim. A trim takes each arena's lock in turn and nobody
 waits for it. "glibc holds" does not fall after a trim, because the pages are
 released with `MADV_DONTNEED` while the arena keeps the address space. RSS is the
