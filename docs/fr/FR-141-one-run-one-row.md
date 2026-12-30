@@ -325,6 +325,7 @@ on the Devices page.
 - [ ] **AC13** (from FR-43, #971, merged here on 2026-12-31): the plain install command makes a Mac that is not
   enrolled yet one row, and a Mac that is enrolled keeps its layout (#4106, built and reviewed). It merges after AC1's
   and AC2's read (D2). Read in the field: two rows before, one row that streams after, and a two-row Mac that stays two.
+  With it `docs/platform-support.md` stops saying two rows by default.
 
 ## Open decisions
 
