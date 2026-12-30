@@ -942,7 +942,7 @@ one. What withholding it there costs in sharpness is little or nothing on the en
 
 ```mermaid
 flowchart LR
-  H["a frame is handed to the send task,<br/>with all still ahead of it at least<br/>half as heavy as a key frame"] --> T["time until the viewer acknowledged it,<br/>over the path's own delay"]
+  H["a key frame is handed to the send task,<br/>or a frame that is, with all still ahead of it,<br/>at least half as heavy as one"] --> T["time until the viewer acknowledged it,<br/>over the path's own delay"]
   T -->|"over 150 ms"| S["slow: settle key frames withheld,<br/>20 s, doubled each time it<br/>proves slow again, 5 min at most"]
   T -->|"a whole key frame would take<br/>150 ms at most"| F["fast: they go"]
   T -->|"between the two"| N["says nothing"]
@@ -950,12 +950,13 @@ flowchart LR
 
 | Question | Answer |
 |---|---|
-| What is timed | One load at a time, by SCTP's acknowledged count (`SettleFit`, `media_settle.rs:141`). It starts with the frame's hand-off, so the send channel, SCTP's 128 KiB pending queue and the wire are all in it. The session's opening key frame is the first load, so the first settle key frame is judged already |
+| What is timed | One load at a time, by SCTP's acknowledged count (`SettleFit`, `media_settle.rs:165`). It starts with the frame's hand-off, so the send channel, SCTP's 128 KiB pending queue and the wire are all in it. The session's opening key frame is the first load, so the first settle key frame is judged already. A key frame is timed whatever it weighs, so one of 150 KB behind an opener of 600 is judged too; one under half of the heaviest can say "slow", never "fast" |
 | Why not the send wait | It ends when SCTP takes the last byte in. A key frame of 200 KB on a path that carries 4 Mbit/s reads 0 there |
 | Why not the bytes over the goodput | FR-79's gate rejects the windows that hold such a key frame, so in the worst ones there is no goodput to divide by |
 | What is the path's own | The least acknowledgement delay of the last one to two minutes, and one more for each doubling by which slow start opens the window beyond the largest the association has had. A window that comes back after a loss is not the path's own: each key frame after a loss waits for it. Nor is one that creeps by a packet a round trip, as after the peer's COOKIE ECHO opened the association, where slow start never runs |
 | How long a slow load speaks | 20 s: the first word may be one stall's, or an opening's on a small window. Each load that proves the path slow again once that time is up speaks twice as long, to five minutes. On a path that stays at 4 Mbit/s a settle key frame goes after 32, 77, 162, 325 and 632 s, then one in five minutes |
 | What it weighs | The largest of the last four key frames, so a lock screen's small one does not pass for the desktop's |
+| A frame that never arrives | The send task drops a frame an encoder was rebuilt under. It says nothing once two looks in a row miss more than 16 KiB of it. One look alone can miss a window's bytes that are there: SCTP takes a burst off its pending count chunk by chunk, and adds it to the count in flight when the last chunk has gone |
 | When it lets go | At a load that shows a whole key frame fits, a scroll's heavy frame or a key frame that was needed, and the next slow load speaks for 20 s again; at another candidate pair or association; and when the last slow load's time is up: one settle key frame goes then and is timed itself |
 | What it never holds | Any other key frame. The four frame loops ask it (`DeliverySampler::holds_settle`, `media_delivery.rs:829`) where a motion burst ended and nowhere else |
 | Followers | The owner's path decides for all of a shared pipeline, as FR-10's switch does. A follower on a thinner path than the owner's is not read |
@@ -973,12 +974,13 @@ encoders, 2560×1600 after two seconds of scroll, one second at rest:
 | `h264_amf`, 4 Mbit/s | 39.7 dB, and 43.6 after two seconds | 41.8 dB, and 43.3 |
 | `h264_amf`, 20 Mbit/s | 44.8 dB, and stays there | 46.6 dB |
 
-QSV, VideoToolbox, VAAPI, D3D12 and Vulkan are not measured.
+QSV, VideoToolbox, VAAPI, D3D12 and Vulkan are not measured. Nor is any AV1 or HEVC encoder: what withholding
+the key frame costs in sharpness on those two codecs is not known.
 
 **What it measured.** On the vendored SCTP over a link of 4 Mbit/s, the longest letter typed after a scroll
-took 1.31 s to be acknowledged, and takes 47 to 262 ms now, over eight runs: the viewer may hold a lone
+took 1.31 s to be acknowledged, and takes 47 to 276 ms now, over nine runs: the viewer may hold a lone
 packet's acknowledgement for 200 ms (`media_settle/pump_tests.rs`). Over the ten minutes of
-2026-12-29 that #5465 reports, the rule withholds at least 47 of 64 settle key frames, and with them 21 of
+2026-12-29 that #5465 reports, the rule withholds at least 49 of 64 settle key frames, and with them 21 of
 the 27 waits over 300 ms that had one (`media_settle/tests.rs`; a replay of the send waits, not a session).
 On a link of 100 Mbit/s and 20 ms, how SCTP was opened decides:
 
