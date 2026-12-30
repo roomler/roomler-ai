@@ -86,9 +86,28 @@ impl Page {
 
     /// The page with its pane scrolled by `scroll` rows, captured at `t_us`.
     fn at(&self, scroll: usize, t_us: u64) -> Frame {
-        let mut buf = self.px[..self.w * self.h * 4].to_vec();
+        self.drawn(0, scroll, Changed::Pane, t_us)
+    }
+
+    /// The same around the pane's text with desktop number `desk` behind it,
+    /// and what of it the capture says changed.
+    fn drawn(&self, desk: usize, scroll: usize, changed: Changed, t_us: u64) -> Frame {
+        let screen = self.w * self.h * 4;
+        let desk = desk % (self.rows / self.h);
+        let mut buf = self.px[desk * screen..(desk + 1) * screen].to_vec();
         let (pw, ph) = self.pane;
         let (x0, y0) = ((self.w - pw) / 2, (self.h - ph) / 2);
+        let rect = |x: usize, y: usize, w: usize, h: usize| crate::capture::DirtyRect {
+            x: x as u32,
+            y: y as u32,
+            w: w as u32,
+            h: h as u32,
+        };
+        let damage = crate::capture::Damage::Tracked(match changed {
+            Changed::Nothing => vec![],
+            Changed::Pane => vec![rect(x0, y0, pw, ph)],
+            Changed::Page => vec![rect(0, 0, self.w, self.h)],
+        });
         let from = self.h + scroll % (self.rows - self.h - ph);
         for y in 0..ph {
             let d = ((y0 + y) * self.w + x0) * 4;
@@ -103,10 +122,18 @@ impl Page {
             data: buf.into(),
             monotonic_us: t_us,
             monitor: 0,
-            damage: crate::capture::Damage::Unknown,
+            damage,
             source: None,
         }
     }
+}
+
+/// What a picture changes of the one before.
+#[derive(Clone, Copy, PartialEq)]
+enum Changed {
+    Nothing,
+    Pane,
+    Page,
 }
 
 /// `name` as a session at 60 frames a second opens it, at `target`. `None`:
@@ -125,6 +152,8 @@ struct Shot {
     ms: f64,
     scroll: usize,
     key: bool,
+    /// The whole desktop is another one from here on.
+    turn: bool,
 }
 
 /// `secs` at `fps` from the end of `shots`, `rows` further at each frame.
@@ -135,7 +164,29 @@ fn run_at(shots: &mut Vec<Shot>, secs: f64, fps: f64, rows: usize) {
             ms: from + i as f64 * 1000.0 / fps,
             scroll: rows,
             key: false,
+            turn: false,
         });
+    }
+}
+
+/// The field's rhythm until `to`: 8.4 new pictures a second, `rows` further at
+/// each, and the last one again each 60 ms between them.
+fn run_field(shots: &mut Vec<Shot>, to: f64, rows: usize) {
+    let mut gaps = [50.0, 90.0, 130.0, 170.0, 110.0, 160.0].iter().cycle();
+    let mut ms = shots.last().map_or(0.0, |s| s.ms + 16.7);
+    while ms < to {
+        let gap = *gaps.next().unwrap();
+        let mut at = 0.0;
+        while at < gap {
+            shots.push(Shot {
+                ms: ms + at,
+                scroll: if at == 0.0 { rows } else { 0 },
+                key: false,
+                turn: false,
+            });
+            at += 60.0;
+        }
+        ms += gap;
     }
 }
 
@@ -157,16 +208,22 @@ struct Sent {
 fn play(name: &str, target: u32, page: &Page, shots: &[Shot], told: bool) -> Option<Vec<Sent>> {
     let mut e = open(name, target)?;
     let t0 = std::time::Instant::now();
-    let (mut y, mut taken) = (0, 0.0);
+    let (mut y, mut desk, mut taken) = (0, 0, 0.0);
     let sent = shots.iter().map(|s| {
         y += s.scroll;
+        desk += usize::from(s.turn);
         if s.scroll > 0 || s.key {
             taken = s.ms;
         }
+        let changed = match (s.turn, s.scroll) {
+            (true, _) => Changed::Page,
+            (_, 0) => Changed::Nothing,
+            _ => Changed::Pane,
+        };
         if s.key {
             VideoEncoder::request_keyframe(&mut e);
         }
-        let f = page.at(y, 1_000 + (taken * 1000.0) as u64);
+        let f = page.drawn(desk, y, changed, 1_000 + (taken * 1000.0) as u64);
         let gate = told.then_some(Gate {
             gated: Duration::ZERO,
             interval: Duration::from_micros(16_667),
@@ -412,34 +469,11 @@ fn a_jump_from_twenty_to_sixty_and_back_runs_over_no_path() {
 #[test]
 #[ignore = "needs a hardware encoder"]
 fn the_fields_rhythm_gains_in_its_new_pictures() {
-    let mut shots = Vec::new();
-    run_at(&mut shots, 2.0, 16.7, 0);
-    let mut gaps = [50.0, 90.0, 130.0, 170.0, 110.0, 160.0].iter().cycle();
-    let mut ms = 2000.0;
-    while ms < 8000.0 {
-        let gap = gaps.next().unwrap();
-        let mut at = 0.0;
-        while at < *gap {
-            shots.push(Shot {
-                ms: ms + at,
-                scroll: 0,
-                key: false,
-            });
-            at += 60.0;
-        }
-        let new = shots.len() - (gap / 60.0_f64).ceil() as usize;
-        shots[new].scroll = 1;
-        ms += gap;
-    }
     for (pane, rows) in [((600, 400), 80), ((1400, 800), 40)] {
         let page = Page::new(1920, 1200, pane);
-        let shots: Vec<Shot> = shots
-            .iter()
-            .map(|s| Shot {
-                scroll: s.scroll * rows,
-                ..*s
-            })
-            .collect();
+        let mut shots = Vec::new();
+        run_at(&mut shots, 2.0, 16.7, 0);
+        run_field(&mut shots, 8000.0, rows);
         for name in NVENC {
             let (Some(own), Some(share)) = (
                 play(name, TARGET, &page, &shots, false),
@@ -465,6 +499,143 @@ fn the_fields_rhythm_gains_in_its_new_pictures() {
                 "{what}: no frame waits longer than one did: {now:?}, {before:?} before"
             );
         }
+    }
+}
+
+/// The longest a frame of `from..to` is under way, over a path that carries 1.15
+/// of `target`, and the largest one's bytes.
+fn longest(sent: &[Sent], target: u32, from: f64, to: f64) -> (f64, usize) {
+    let mut sent = sent.to_vec();
+    carry(&mut sent, f64::from(target) * 1.15, 0.0, 0.0, 1);
+    let r = read(&sent, from, to);
+    (r.longest, r.largest)
+}
+
+/// The first half second of a movement: there an encoder that is given more
+/// leaves its coarsest quantizer, with a whole pane to code. A path that drops
+/// what comes in a burst loses that picture, so none is under way more than
+/// 20 ms longer than the longest at the encoder's own share.
+#[test]
+#[ignore = "needs a hardware encoder"]
+fn a_movement_starts_without_a_burst() {
+    let mut failed = Vec::new();
+    for (pane, rows, field) in [
+        ((600, 400), 80, false),
+        ((900, 600), 40, false),
+        ((1400, 800), 40, false),
+        ((600, 400), 80, true),
+        ((900, 600), 54, true),
+    ] {
+        let page = Page::new(1920, 1200, pane);
+        let mut shots = Vec::new();
+        run_at(&mut shots, 1.0, 16.7, 0);
+        let from = shots.last().unwrap().ms + 1.0;
+        if field {
+            run_field(&mut shots, 1700.0, rows);
+        } else {
+            run_at(&mut shots, 0.7, 20.0, rows);
+        }
+        for name in NVENC {
+            for target in [TARGET, 3_000_000, 5_000_000, 8_000_000] {
+                let (Some(own), Some(share)) = (
+                    play(name, target, &page, &shots, false),
+                    play(name, target, &page, &shots, true),
+                ) else {
+                    continue;
+                };
+                let (before, was) = longest(&own, target, from, from + 500.0);
+                let (now, is) = longest(&share, target, from, from + 500.0);
+                let what = format!(
+                    "{name} {}x{} {} at {target}: {before:.0} -> {now:.0} ms, {:.1} -> {:.1} KB",
+                    pane.0,
+                    pane.1,
+                    if field { "field" } else { "20" },
+                    was as f64 / 1000.0,
+                    is as f64 / 1000.0
+                );
+                println!("5484 {what}");
+                if now > before + 20.0 {
+                    failed.push(what);
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Another page in the middle of a scroll, once a second: the largest picture
+/// there is. It takes at most a quarter longer than at the encoder's own share,
+/// or one frame's 50 ms.
+#[test]
+#[ignore = "needs a hardware encoder"]
+fn a_page_turned_within_a_scroll_is_a_quarter_longer_at_most() {
+    let page = Page::new(1920, 1200, (900, 600));
+    let mut failed = Vec::new();
+    for (field, every) in [(false, 20), (true, 8)] {
+        let mut shots = Vec::new();
+        run_at(&mut shots, 1.0, 16.7, 0);
+        if field {
+            run_field(&mut shots, 7000.0, 54);
+        } else {
+            run_at(&mut shots, 6.0, 20.0, 40);
+        }
+        let new = shots.iter_mut().filter(|s| s.scroll > 0).skip(1);
+        new.skip(every - 1)
+            .step_by(every)
+            .for_each(|s| s.turn = true);
+        for name in NVENC {
+            for target in [TARGET, 5_000_000] {
+                let (Some(own), Some(share)) = (
+                    play(name, target, &page, &shots, false),
+                    play(name, target, &page, &shots, true),
+                ) else {
+                    continue;
+                };
+                let (before, was) = longest(&own, target, 1500.0, 7000.0);
+                let (now, is) = longest(&share, target, 1500.0, 7000.0);
+                let what = format!(
+                    "{name} {} at {target}: {before:.0} -> {now:.0} ms, {:.1} -> {:.1} KB",
+                    if field { "field" } else { "20" },
+                    was as f64 / 1000.0,
+                    is as f64 / 1000.0
+                );
+                println!("5484 page {what}");
+                if now > (before * 1.25).max(50.0) {
+                    failed.push(what);
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A scroll in a window that fills most of the screen: each of its pictures
+/// changes as much as a page does, and they are no pages.
+#[test]
+#[ignore = "needs a hardware encoder"]
+fn a_scroll_in_a_maximised_window_gains() {
+    let page = Page::new(1920, 1200, (1400, 1120));
+    let mut shots = Vec::new();
+    run_at(&mut shots, 1.0, 16.7, 0);
+    run_at(&mut shots, 4.0, 20.0, 40);
+    for name in NVENC {
+        let (Some(own), Some(share)) = (
+            play(name, TARGET, &page, &shots, false),
+            play(name, TARGET, &page, &shots, true),
+        ) else {
+            continue;
+        };
+        let what = format!("{name} maximised");
+        let (before, _) = over_the_path(&format!("{what}, own"), &own, 2000.0, 5000.0);
+        let (now, _) = over_the_path(&format!("{what}, share"), &share, 2000.0, 5000.0);
+        assert!(
+            now.qp_new < before.qp_new * 0.93,
+            "{what}: {now:?}, {before:?} before"
+        );
+        assert!(
+            now.longest <= before.longest.max(50.0) + 20.0,
+            "{what}: {now:?}"
+        );
     }
 }
 
