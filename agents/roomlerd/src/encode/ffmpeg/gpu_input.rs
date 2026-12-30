@@ -124,7 +124,8 @@ fn is_nvenc(name: &str) -> bool {
 
 /// FR-118 P2-2 — the pool a `name` encoder opens on, or why it opens on CPU
 /// frames. Every gate is read here, at the open: the switch (unset, the default
-/// list: FR-132 P2), the device the pump named (a GPU frame's), the cell, the
+/// list: FR-132 P2), the session's record of a GPU form that kept failing
+/// (`encode::gpu_form`), the device the pump named (a GPU frame's), the cell, the
 /// denylist, the probe's proof (P2-3), and on a marked device the proof of the
 /// route that marked it (FR-135 R17's landing, FR-167 R5's device B); then the
 /// pool itself, which fails on an adapter that is not the cell's
@@ -137,6 +138,11 @@ pub(crate) fn plan(
 ) -> Result<GpuInput, Refused> {
     if let Err(reason) = crate::capture::zero_copy_admits(name) {
         return Err(Refused::because(reason));
+    }
+    // Before the device's gate: `cpu_frames` would have the encoder reopen at
+    // the next GPU frame (`encoder::follow_capture_device`).
+    if crate::encode::gpu_form::must_give_way() {
+        return Err(Refused::because(crate::encode::gpu_form::GAVE_WAY));
     }
     let Some(device) = super::gpu_hint::current() else {
         return Err(Refused::because("cpu_frames"));
@@ -1378,6 +1384,53 @@ mod tests {
         unsafe { set("ZERO_COPY_DENY", "av1_nvenc:gpu") };
         assert_eq!(reason(Some(&warp), "av1_nvenc", false), "denied");
         // The pools themselves, the gate after the proof, have their own tests.
+    }
+
+    /// FR-132 — once a session's GPU form gave way, every cell the switch admits
+    /// opens on CPU frames as `encode_failed`, whatever the capture delivers:
+    /// `cpu_frames` for a frame in memory would reopen on the next GPU frame.
+    /// The switch's own answers still come first.
+    #[test]
+    fn a_session_whose_gpu_form_gave_way_opens_on_cpu_frames() {
+        use crate::encode::gpu_form::{self, GpuForm};
+        use tunnel_core::env::test_env::{Saved, clear, set};
+        let _guard = crate::encode::DENY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _switch = Saved::cleared("ZERO_COPY");
+        let _deny = Saved::cleared("ZERO_COPY_DENY");
+        let warp = gates_device();
+        let form = GpuForm::default();
+        let session =
+            |named, name| gpu_form::opening(Some(form.clone()), || gate(named, name, false));
+        // SAFETY: serialised by DENY_ENV_LOCK; the guards restore both.
+        unsafe { set("ZERO_COPY", "1") };
+        form.runs(true);
+        assert_eq!(
+            session(Some(&warp), "av1_qsv"),
+            "unproven",
+            "as any session"
+        );
+        form.rebuilt_after_errors();
+        for name in ["av1_qsv", "hevc_nvenc"] {
+            for named in [None, Some(&warp)] {
+                assert_eq!(session(named, name), "encode_failed", "{name}");
+            }
+        }
+        assert_eq!(
+            gate(Some(&warp), "av1_qsv", false),
+            "unproven",
+            "no session's"
+        );
+        // SAFETY: as above.
+        unsafe { set("ZERO_COPY", "0") };
+        assert_eq!(session(Some(&warp), "av1_qsv"), "switch_off");
+        // SAFETY: as above.
+        unsafe { clear("ZERO_COPY") };
+        crate::capture::with_default_cells(&["av1_qsv"], || {
+            assert_eq!(session(Some(&warp), "av1_qsv"), "encode_failed", "listed");
+            assert_eq!(session(Some(&warp), "hevc_qsv"), "default_off", "unlisted");
+        });
     }
 
     /// FR-135 R17 PR 3, T3, red first: a device the route lands frames on

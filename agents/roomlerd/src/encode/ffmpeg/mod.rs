@@ -70,15 +70,18 @@ pub use handle::EncoderHandle;
 /// Run `open` as a session's encoder open: under FR-118 P2-2's capture device,
 /// which a QSV encoder may take GPU frames from ([`gpu_hint`]), and FR-135 R12's
 /// `high_refresh` path ([`high_refresh`]), each a scope the constructor that
-/// builds the encoder reads. One call, so the pump cannot open under one scope
-/// and not the other.
+/// builds the encoder reads, with FR-132's record of whether the session's GPU
+/// form gave way (`encode::gpu_form`). One call, so the pump cannot open under
+/// one scope and not the others.
 #[cfg(feature = "ffmpeg-encoder")]
 pub(crate) fn opening<T>(
-    device: Option<gpu_hint::GpuDevice>,
+    on: gpu_hint::OpenOn,
     high_refresh_on: bool,
     open: impl FnOnce() -> T,
 ) -> T {
-    gpu_hint::opening_on(device, || high_refresh::opening(high_refresh_on, open))
+    super::gpu_form::opening(Some(on.form), || {
+        gpu_hint::opening_on(on.device, || high_refresh::opening(high_refresh_on, open))
+    })
 }
 
 /// rc.66 link probe. Returns libavcodec's compile-time version (e.g.
