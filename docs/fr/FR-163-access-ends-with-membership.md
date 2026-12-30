@@ -1,6 +1,17 @@
 # FR-163: A person's access ends with their membership or their right, on every pod
 
-**Issue:** [#4835](https://github.com/gjovanov/roomler-ai/issues/4835) · **Status:** claimed 2026-12-03. P1 is merged
+**CLOSED 2026-12-30, field-verified** (#4835) on the server image `hosted-20261229-d55e1c9` and agent 0.4.267 for Linux,
+read on a GitHub runner and not on production (D1). A removed member, a taken role, an edited role and an edited allow-list
+end the person's remote-control and SSH sessions and exec calls within 3 s, on one pod and on two. A forward follows its
+tunnel policy: it closes as fast when its person is removed or loses the role the policy names, within about a minute when
+the policy itself is edited (D5), and not at an edit of the role's rights. How it works today:
+[`security-baseline.md`](../security-baseline.md), [`fleet-rpc.md`](../fleet-rpc.md), [`roomler-ssh.md`](../roomler-ssh.md),
+[`tunnels.md`](../tunnels.md) and [`remote-control.md`](../remote-control.md).
+
+**Anchors:** master `73d01a88bf` (closed 2026-12-30): this spec is the record of the work, and its line anchors read at that
+commit, except where a section names another.
+
+**Issue:** [#4835](https://github.com/gjovanov/roomler-ai/issues/4835) · **Status before the close:** claimed 2026-12-03. P1 is merged
 (#4839). P2 is three PRs in order (D9): PR-1, exec, is merged (#4855); PR-2, SSH, is merged (#4868); PR-3,
 forwards, is merged (#4881). The device's end ships in agent-v0.4.246 and every later release. The field read ran on
 2026-12-30, with agent 0.4.267 (the field log).
