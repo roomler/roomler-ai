@@ -291,7 +291,7 @@ class Stream extends EventTarget {
 
 /** Every track the browser handed out in a cell, and the camera questions still open. */
 let tracks: Track[] = []
-let questions: (() => void)[] = []
+let questions: ((refusal?: Error) => void)[] = []
 let holdQuestions = false
 const live = () => tracks.filter((t) => t.readyState === 'live').length
 
@@ -339,8 +339,9 @@ beforeEach(async () => {
     value: {
       enumerateDevices: async () => [],
       getUserMedia: () =>
-        new Promise((resolve) => {
-          questions.push(() => {
+        new Promise((resolve, reject) => {
+          questions.push((refusal) => {
+            if (refusal) return reject(refusal)
             const both = [new Track('audio'), new Track('video')]
             tracks.push(...both)
             resolve(new Stream(both))
@@ -645,6 +646,99 @@ describe('a call that is joined twice', () => {
     expectWholeCall()
     expect(words).toEqual([])
     await leave()
+    await expectNothingLeft()
+  })
+})
+
+describe('the call ends while the browser asks for the camera', () => {
+  const refusal = () => Object.assign(new Error('Permission denied'), { name: 'NotAllowedError' })
+  const DENIED = 'Camera/microphone access denied. Please allow permissions in your browser settings.'
+  const LEFT = 'Failed to join call: The call was left.'
+
+  async function asked() {
+    holdQuestions = true
+    await callPage()
+    await join()
+    expect(questions, 'the browser asks').toHaveLength(1)
+    expect(conference.isInCall).toBe(true)
+  }
+  async function answer(refused?: Error) {
+    for (const settle of questions.splice(0)) settle(refused)
+    await go(1_000)
+  }
+  /** The server's word that the call is over, for everybody in it. */
+  async function serverEndsCall() {
+    const frame = { type: 'room:call_ended', data: { room_id: 'A' } }
+    sockets.at(-1)!.onmessage!({ data: JSON.stringify(frame) })
+    await go(10)
+    expect(conference.isInCall).toBe(false)
+  }
+
+  for (const [answered, refused] of [
+    ['allowed', undefined],
+    ['refused', refusal()],
+  ] as const) {
+    it(`hung up on the call page, and then ${answered}: nothing is said`, async () => {
+      await asked()
+      await home()
+      await callPage() // which shows the call, with its hang-up
+      await leave()
+      await answer(refused)
+      expect(words).toEqual([])
+      await expectNothingLeft()
+    })
+
+    it(`hung up from the mini view or the app bar's menu, and then ${answered}: nothing is said`, async () => {
+      await asked()
+      await home()
+      await hangUp()
+      await answer(refused)
+      expect(words).toEqual([])
+      await expectNothingLeft()
+    })
+  }
+
+  it('left for another call with "Switch", and that page left too: nothing is said', async () => {
+    await asked()
+    await home()
+    await callPage('B')
+    await join()
+    const left = hold('leave')
+    button((x) => x.dataset.testid === 'call-switch-confirm')!.click()
+    await go(100)
+    await home()
+    await answer()
+    expect(words).toEqual([])
+    await left()
+    await expectNothingLeft()
+  })
+
+  it('the camera is refused, and nobody left: the page says so', async () => {
+    await asked()
+    await answer(refusal())
+    expect(words).toEqual([DENIED])
+    await expectNothingLeft()
+  })
+
+  it('the server ended the call: the page says that the join failed', async () => {
+    await asked()
+    await serverEndsCall()
+    await answer()
+    expect(words).toEqual([LEFT])
+    await expectNothingLeft()
+  })
+
+  it('the server ended the call that was joined after a hang-up: that is said', async () => {
+    await asked()
+    await home()
+    await hangUp()
+    await answer()
+    useSnackbar().state.text = '' // the same words again would not count
+    words = []
+    await asked()
+    await serverEndsCall()
+    await answer()
+    expect(words).toEqual([LEFT])
     await expectNothingLeft()
   })
 })

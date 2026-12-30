@@ -538,13 +538,13 @@ impl SessionWatch {
 }
 
 /// FR-93 P6h — the banner is for a session that sees the screen. One whose
-/// capture still waits on the desktop's own dialog (`asking`) shares nothing
-/// yet: saying "Being viewed" then is untrue, and on a desktop that centres
-/// new windows the banner lands on the dialog the person has to answer.
+/// capture still waits on the desktop's own dialog (`asking`), or that was given
+/// nothing yet (`nothing_yet`, #5345), shares nothing: "Being viewed" is untrue
+/// then, and where new windows are centred it lands on the dialog to answer.
 /// A bare start on macOS asks by the same rule (#3887,
 /// `first_run::something_to_show`).
 fn wants_banner(live: &[roomler_localapi::RcSessionInfo]) -> bool {
-    live.iter().any(|s| !s.asking)
+    live.iter().any(|s| !s.asking && !s.nothing_yet)
 }
 
 // #5204 — here and not above: the docs point at lines of this file.
@@ -579,6 +579,32 @@ mod tests {
             wants_banner(&[session(true), session(false)]),
             "one session that sees the screen is enough"
         );
+    }
+
+    /// #5345 — a session is on the list before its first picture. The banner
+    /// waits for one that was given nothing yet, and for one whose dialog is up,
+    /// and one of them that sees the screen is enough. An older daemon's row says
+    /// neither, and has the banner from the start.
+    #[test]
+    fn the_banner_waits_for_a_session_that_was_given_nothing_yet() {
+        let session = |asking, nothing_yet| roomler_localapi::RcSessionInfo {
+            session_id: "0".repeat(24),
+            asking,
+            nothing_yet,
+            ..Default::default()
+        };
+        for (rows, banner) in [
+            (vec![session(false, true)], false),
+            (vec![session(true, true)], false),
+            (vec![session(false, true), session(true, false)], false),
+            (vec![session(false, true), session(false, false)], true),
+            (vec![session(false, false)], true),
+        ] {
+            assert_eq!(wants_banner(&rows), banner, "{rows:?}");
+        }
+        let older: roomler_localapi::RcSessionInfo =
+            serde_json::from_value(serde_json::json!({"session_id": "0".repeat(24)})).unwrap();
+        assert!(wants_banner(&[older]));
     }
 
     use std::io::{Error, ErrorKind};

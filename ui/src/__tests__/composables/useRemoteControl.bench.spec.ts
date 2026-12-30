@@ -433,3 +433,52 @@ describe('FR-167 R12 part 3 (N5) — target mode times the cursor message beside
     for (const ms of recs[0]!.cursor_rtt_ms as number[]) expect(ms).toBeGreaterThanOrEqual(0)
   })
 })
+
+describe('#4678 — the pointer is scaled over the picture the worker painted', () => {
+  /** A session whose worker painted `w` by `h`, on a stage where one CSS pixel
+   *  is one painted pixel, and where a 1600 by 900 device puts the pointer. */
+  async function pointAt(w: number, h: number) {
+    const r = makeRig()
+    await live(r)
+    r.w().say({ type: 'first-frame', width: w, height: h })
+    const stage = document.createElement('div')
+    stage.getBoundingClientRect = () => ({ left: 0, top: 0, width: w, height: h, right: w, bottom: h, x: 0, y: 0 }) as DOMRect
+    document.body.appendChild(stage)
+    const detach = r.rc.attachInput(stage)
+    const at = async (column: number, row: number) => {
+      const ev = new MouseEvent('pointermove', { bubbles: true, cancelable: true, clientX: column + 0.5, clientY: row + 0.5 })
+      Object.defineProperty(ev, 'pointerId', { value: 1 })
+      Object.defineProperty(ev, 'pointerType', { value: 'mouse' })
+      stage.dispatchEvent(ev)
+      await flush(50)
+      const m = r.ch('input').sent.map((d) => JSON.parse(String(d)) as Msg).filter((f) => f.t === 'mouse_move').at(-1)!
+      // As the agent does it: `map_normalised_to_virtual`, `input/enigo_backend.rs`.
+      return [Math.round(m.x * 1599), Math.round(m.y * 899)]
+    }
+    return {
+      at,
+      end: () => {
+        detach()
+        stage.remove()
+        r.rc.disconnect()
+      },
+    }
+  }
+
+  it('900 painted rows of a 900-row desktop: every point is the one that was aimed at', async () => {
+    const v = await pointAt(1600, 900)
+    for (const [column, row] of [[0, 0], [799, 449], [3, 891], [1200, 898], [1599, 899]] as const) {
+      expect(await v.at(column, row)).toEqual([column, row])
+    }
+    v.end()
+  })
+
+  it('908 painted rows, 8 of them padding: a point near the bottom lands 8 rows too high', async () => {
+    // What a `hevc_vaapi` stream made the page paint before the agent's repair.
+    // The page is right to trust it: the header said 908 rows were picture.
+    const v = await pointAt(1600, 908)
+    expect(await v.at(1200, 0)).toEqual([1200, 0])
+    expect(await v.at(1200, 899)).toEqual([1200, 891])
+    v.end()
+  })
+})

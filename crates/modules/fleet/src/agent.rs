@@ -1122,41 +1122,24 @@ pub async fn self_rotate(
         settled_at: None,
     };
     let last_rotation_before = DateTime::from_millis(now.timestamp_millis() - ROTATION_INTERVAL_MS);
-    let committed = state
-        .agents
-        .rotate_token(
-            caller.tenant_id,
-            caller.agent_id,
-            caller.generation,
-            &rotation,
-            last_rotation_before,
-            expires.timestamp(),
-        )
-        .await
-        .map_err(|e| ApiError::Internal(format!("token rotation: {e}")))?;
+    // FR-155 P1e — the commit and the work it starts (the sweep, the control
+    // event, the `first` row, the hook, the row's mark) run in one task of
+    // their own, to their end, which this request only awaits: no commit is
+    // left without its work because the request dropped before the database
+    // had answered it (#4467). The answer is minted once the work has ended
+    // (`rotation_work`).
+    let committed = tokio::spawn(crate::rotation_work::commit(
+        state.clone(),
+        caller,
+        audit.client_ip.clone(),
+        rotation.clone(),
+        last_rotation_before,
+        expires.timestamp(),
+    ))
+    .await
+    .map_err(|e| ApiError::Internal(format!("token rotation: {e}")))?
+    .map_err(|e| ApiError::Internal(format!("token rotation: {e}")))?;
     if committed {
-        // FR-155 P1e — the work the commit starts (the sweep, the control
-        // event, the `first` row, the hook, the row's mark) runs in a task of
-        // its own, to its end, and the answer is minted once it has ended
-        // (`rotation_work`). This pod's answers asked again wait for it from
-        // here on.
-        let running = state
-            .rotations_in_flight
-            .start(caller.tenant_id, caller.agent_id, next_gen);
-        let work = tokio::spawn(crate::rotation_work::run(
-            state.clone(),
-            caller,
-            audit.client_ip.clone(),
-            rotation.key_sha256.clone(),
-            running,
-        ));
-        if let Err(e) = work.await {
-            tracing::error!(
-                tenant_id = %caller.tenant_id, agent_id = %caller.agent_id,
-                generation = next_gen, error = %e,
-                "fr-155: the work of a rotation's commit ended in an error; the new token is answered"
-            );
-        }
         let agent_token = state
             .auth
             .renew_agent_token(caller.agent_id, caller.tenant_id, next_gen, Some(ttl))

@@ -1835,11 +1835,11 @@ a pass goes to the primary, whatever the connection string prefers: the grants
 (`granted_pairs`, [`ssh_audit.rs:100`](../crates/services/src/dao/ssh_audit.rs#L100);
 `granted_rows`, [`:153`](../crates/services/src/dao/ssh_audit.rs#L153)), the
 person's permissions and roles (`get_member_permissions_on_the_primary`,
-[`tenant.rs:808`](../crates/services/src/dao/tenant.rs#L808);
+[`tenant.rs:928`](../crates/services/src/dao/tenant.rs#L928);
 `member_live_role_ids_on_the_primary`,
-[`:879`](../crates/services/src/dao/tenant.rs#L879)) and the device's row
+[`:999`](../crates/services/src/dao/tenant.rs#L999)) and the device's row
 (`find_live_in_tenant_on_the_primary`,
-[`agent.rs:562`](../crates/services/src/dao/agent.rs#L562)). It decides at
+[`agent.rs:565`](../crates/services/src/dao/agent.rs#L565)). It decides at
 most 10 000 people and devices (`MAX_PAIRS_PER_PASS`,
 [`access.rs:82`](../crates/modules/network/src/access.rs#L82); reaching it is a
 WARN, and the rest are decided at a later pass) and reads at most 20 000 grants
@@ -1887,8 +1887,8 @@ sequenceDiagram
     S->>S: the same, over the service's own tables
 ```
 
-**On the device** (the arm, [`signaling.rs:7763`](../agents/roomlerd/src/signaling.rs#L7763);
-`revoke_grants`, [`ssh.rs:4418`](../agents/roomlerd/src/ssh.rs#L4418)):
+**On the device** (the arm, [`signaling.rs:7752`](../agents/roomlerd/src/signaling.rs#L7752);
+`revoke_grants`, [`ssh.rs:4420`](../agents/roomlerd/src/ssh.rs#L4420)):
 
 | A named grant | What the device does |
 |---|---|
@@ -1899,10 +1899,10 @@ sequenceDiagram
 
 - **The registry.** A granted session takes its place in a registry of live
   granted sessions as it authenticates (`register_live`,
-  [`ssh.rs:4353`](../agents/roomlerd/src/ssh.rs#L4353)) and gives it back when
+  [`ssh.rs:4355`](../agents/roomlerd/src/ssh.rs#L4355)) and gives it back when
   it ends (`Drop for Handler`, [`ssh.rs:2151`](../agents/roomlerd/src/ssh.rs#L2151)).
   It holds 1024 sessions (`MAX_LIVE_GRANT_SESSIONS`,
-  [`ssh.rs:4272`](../agents/roomlerd/src/ssh.rs#L4272)); a granted session past
+  [`ssh.rs:4274`](../agents/roomlerd/src/ssh.rs#L4274)); a granted session past
   it is ended as it authenticates, with `roomler-ssh: this device serves no
   more granted sessions now`.
 - **The remembered ids** keep #3558's horizon and bound (ten minutes, 256 ids).
@@ -1911,7 +1911,7 @@ sequenceDiagram
 - **A grant named again.** The server names a grant the SYSTEM service holds
   at every pass that refuses it. The worker writes its `rc:ssh.revoke` line at
   INFO when it dropped a grant or ended a session, and at debug otherwise
-  ([`signaling.rs:7771`](../agents/roomlerd/src/signaling.rs#L7771)). It
+  ([`signaling.rs:7764`](../agents/roomlerd/src/signaling.rs#L7764)). It
   writes the doorbell's answer at INFO when the service ended something, at
   debug when it ended nothing, and at WARN when a service that serves SSH for
   the device did not take the request
@@ -1924,22 +1924,22 @@ sequenceDiagram
   gone. A granted session's deadline runs from the moment it
   authenticates ([`ssh.rs:2238`](../agents/roomlerd/src/ssh.rs#L2238)).
 - **The verb.** A build with the `ssh-server` feature advertises `ssh-revoke`
-  ([`caps.rs:5051`](../agents/roomlerd/src/encode/caps.rs#L5051)), and
+  ([`caps.rs:5161`](../agents/roomlerd/src/encode/caps.rs#L5161)), and
   `ROOMLERD_ACCESS_ENDS=0` withdraws it (`access_ends`,
-  [`signaling.rs:9107`](../agents/roomlerd/src/signaling.rs#L9107);
-  `apply_revoke_word`, [`:9154`](../agents/roomlerd/src/signaling.rs#L9154)).
+  [`signaling.rs:9108`](../agents/roomlerd/src/signaling.rs#L9108);
+  `apply_revoke_word`, [`:9155`](../agents/roomlerd/src/signaling.rs#L9155)).
   The device reads its switch at each announcement, and the switch changes
   only with the daemon's environment or config, so at a restart. On a Windows
   service install it is set in the service's `Environment` value, where the
   daemon's other settings go: a worker the service host starts as the person
   runs from the person's own environment, so it reads that value as well, and
   off in either is off (`service_allows_access_ends`,
-  [`signaling.rs:9118`](../agents/roomlerd/src/signaling.rs#L9118); the reader,
-  `switch_on_in`, [`companion.rs:633`](../agents/roomlerd/src/companion.rs#L633)).
+  [`signaling.rs:9119`](../agents/roomlerd/src/signaling.rs#L9119); the reader,
+  `switch_on_in`, [`companion.rs:635`](../agents/roomlerd/src/companion.rs#L635)).
   While the switch is off, a frame that still arrives ends nothing. The server
   reads the verb from the live connection, at registration and at each caps
   announcement ([`socket.rs:446`](../crates/modules/fleet/src/socket.rs#L446),
-  [`:1060`](../crates/modules/fleet/src/socket.rs#L1060)), and matches it by
+  [`:1086`](../crates/modules/fleet/src/socket.rs#L1086)), and matches it by
   equality: `ssh` is its prefix, as it is of `ssh-consent` and `ssh-grant-ack`.
 
 **Within what time.** The pod that took a change runs its pass 750 ms after it
