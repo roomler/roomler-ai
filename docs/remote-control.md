@@ -8468,18 +8468,18 @@ is in [security-baseline.md](security-baseline.md#access-ends-with-the-membershi
 
 **Who is admitted.** Owning a device admits its owner only while they are a member of
 the device's org (`owner_admitted`, `crates/modules/remote/src/access.rs:67`): at a
-request (`resolve_session_authz`, `crates/modules/remote/src/controller.rs:924`), and at
-a resume, the device's claim and the viewer's rejoin (`access_decision`, `:1247`, which
-`resume_gate`, `:1179`, runs). An owner who is not a member is refused as any
+request (`resolve_session_authz`, `crates/modules/remote/src/controller.rs:927`), and at
+a resume, the device's claim and the viewer's rejoin (`access_decision`, `:1250`, which
+`resume_gate`, `:1182`, runs). An owner who is not a member is refused as any
 non-member is. The rule has no switch.
 
 **The device's row.** A session request is refused when its device's row is gone or
 cannot be read, and a read that fails decides nothing (`device_read`,
-`crates/modules/remote/src/controller.rs:1350`). A row that is gone gets `agent_offline`,
+`crates/modules/remote/src/controller.rs:1353`). A row that is gone gets `agent_offline`,
 the answer a device the hub does not hold gets; a read that fails gets `internal`, with
-a sentence that the access could not be checked (`GateRefusal`, `:1293`). The request's
+a sentence that the access could not be checked (`GateRefusal`, `:1296`). The request's
 membership and role reads answer the same when they fail, never `permission_denied`
-(`member_bits`, `:1370`).
+(`member_bits`, `:1373`).
 
 **What ends.** A live session that the same decision does not admit ends:
 
@@ -8490,7 +8490,7 @@ membership and role reads answer the same when they fail, never `permission_deni
 | every `rc.access_recheck_secs` (60 s) | each pod's re-check (`spawn_recheck`, `crates/modules/remote/src/access.rs:224`) | every session its hub holds |
 
 Each pass decides a session as a resume does (`access_decision`,
-`crates/modules/remote/src/controller.rs:1194`), from the database. A session it does
+`crates/modules/remote/src/controller.rs:1197`), from the database. A session it does
 not admit leaves the hub only while it names the same controller and device, and ends
 as every session the hub holds ends, fenced at the number the hub holds
 (`Hub::end_for_access`, `crates/modules/fleet/src/hub/access.rs:89`). The hub lists
@@ -8515,17 +8515,17 @@ sequenceDiagram
 **On the wire** the end is `admin_terminated`, a reason every reader knows, with the
 additive `limit` `access_ended` on `rc:terminate` and in the `session_ended` audit row
 (`LIMIT_ACCESS_ENDED`, `crates/modules/fleet/src/hub/access.rs:53`). `limit` is a
-string on the wire (`crates/remote_control/src/signaling.rs:2745`): a device logs it
+string on the wire (`crates/remote_control/src/signaling.rs:2852`): a device logs it
 and passes it on in `rc:ended`, and the viewer names only the limits it knows, so it
 says the reason's own words and does not retry (`friendlyEndReason`,
-`ui/src/composables/useRemoteControl.ts:986`; `isRetryableTerminateReason`, `:388`).
+`ui/src/composables/useRemoteControl.ts:1055`; `isRetryableTerminateReason`, `:394`).
 
 - ⚠️ **A read that fails decides nothing**: the session stands until the next pass.
 - **A pod that does not answer** is logged with `alert = rc_access_unreached`, and its
   own re-check ends the session within the period.
 - **The lines**: `rc access refused` and `rc access ended`, at INFO, with `user`,
   `agent`, `session` and `cause` (`member_removed`, `right_removed` or `recheck`).
-- **Kill switch**: `rc.access_ends` (`crates/config/src/settings.rs:1262`, default
+- **Kill switch**: `rc.access_ends` (`crates/config/src/settings.rs:1289`, default
   `true`) turns off every end above; the admission rule does not depend on it.
 
 | Test (`crates/tests/src/access_ends_with_membership_tests.rs`) | What it locks |
@@ -8547,9 +8547,9 @@ that nothing reads in production.
 `SSH_DEVICE` and on the device's SSH allow-list, and is decided again at the same
 changes and at each pod's re-check, by the network module's own pass. Its end is a
 server frame, `rc:ssh.revoke {grant_ids}` (`ServerMsg::SshRevoke`,
-`crates/remote_control/src/signaling.rs:3160`), sent only to a connection that
+`crates/remote_control/src/signaling.rs:3267`), sent only to a connection that
 advertises the verb `ssh-revoke` (`RpcCap::SshRevoke`,
-`crates/remote_control/src/models.rs:1301`); a device without it is sent nothing. The
+`crates/remote_control/src/models.rs:1352`); a device without it is sent nothing. The
 server matches the verb by equality: `ssh` is its prefix, and says only that the device
 runs an SSH server. The device ends the sessions the named grants admitted and drops
 those still pending. What ends, where, and within what time:
@@ -8561,10 +8561,10 @@ membership and roles included when a policy names them. The network module decid
 each flow its pod's gate admitted again through that gate, in the same runs as the SSH
 grants. Its end is a server frame, `rc:tunnel.tcp.end` or `rc:tunnel.udp.end
 {session_id, flow_id}` (`ServerMsg::TcpFlowEnd`, `UdpFlowEnd`,
-`crates/remote_control/src/signaling.rs:3693`, `:3702`), sent to the flow's exit, and
+`crates/remote_control/src/signaling.rs:3821`, `:3830`), sent to the flow's exit, and
 to its origin when the origin is a device, only on a connection that advertises the
 verb `tunnel-flow-end` (`RpcCap::TunnelFlowEnd`,
-`crates/remote_control/src/models.rs:1309`), matched by equality; a device without it
+`crates/remote_control/src/models.rs:1360`), matched by equality; a device without it
 is sent nothing. The device ends that one flow, with `server_terminated`, and the
 session goes on. After `rc:tunnel.resumed`, an exit with the verb names the flows it
 carries in `rc:tunnel.flows` (`ClientMsg::TunnelFlows`, `signaling.rs:2081`), which the
