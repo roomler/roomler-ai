@@ -620,7 +620,9 @@ impl AssociationInternal {
                 break;
             }
             c.immediate_sack = true;
-            behind += c.user_data.len();
+            // A writer queues first and counts then, so for a moment the count
+            // can be under what was taken, and wraps.
+            behind = behind.saturating_add(c.user_data.len());
         }
         if let Some(c) = chunks.last() {
             self.recovery.asked = c.immediate_sack;
