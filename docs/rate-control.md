@@ -9552,7 +9552,7 @@ stateDiagram-v2
 **The encoder follows.** While the limit is on, a direct session's ceiling is at most 85 % of it, and its floor with it
 (`RateGovernor::note_send_limit`, `agents/roomlerd/src/encode/governor.rs:842`; the ceiling's source reads `limit`). Without that the wait would only move from the
 path into the agent's own queue. The queue's budget is counted from the ceiling, so it shrinks with it. How the encoder
-takes a rate decides what the ceiling is (`SendLimit`, `agents/roomlerd/src/encode/send_limit.rs:29`):
+takes a rate decides what the ceiling is (`SendLimit`, `agents/roomlerd/src/encode/send_limit.rs:31`):
 
 | Encoder | Ceiling | Why |
 |---|---|---|

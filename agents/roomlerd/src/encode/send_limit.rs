@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 G ROX EOOD
 //! #5485 — what a direct session may make while loss limits what SCTP sends
 //! (`webrtc-sctp`'s `limit.rs`): made faster than it leaves, a picture only
 //! waits in this process.
