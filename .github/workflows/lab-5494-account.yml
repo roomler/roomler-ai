@@ -1,0 +1,33 @@
+# Throwaway (#5494): published packages alone, on GitHub's own Windows runners. Not for master.
+# An upgrade by hand by a person who is no administrator, in a session of its own.
+name: lab-5494-account
+on:
+  push:
+    branches: [lab/5494-account]
+permissions:
+  contents: read
+jobs:
+  p:
+    name: p ${{ matrix.name }}
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: hand, cells: "hand:2,stopped:1" }
+          - { name: moment, cells: "moment:2" }
+          - { name: fix, cells: "fix:2,fixmoment:1" }
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: lab5494 }
+      - shell: pwsh
+        run: ./lab5494/account.ps1 -Cells '${{ matrix.cells }}'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p-${{ matrix.name }}
+          path: ${{ runner.temp }}/lab5494/raw/
+          retention-days: 3
