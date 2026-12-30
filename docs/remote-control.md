@@ -1231,8 +1231,8 @@ flowchart TD
 
 | Step | Where |
 |---|---|
-| the word leaves every device answer while the switch is off | `caps_as_served`, [`fleet/src/agent.rs:3199`](../crates/modules/fleet/src/agent.rs#L3199) |
-| the list and its filter | `list_agents`, [`fleet/src/agent.rs:2002`](../crates/modules/fleet/src/agent.rs#L2002); the answers are in [api.md](api.md) |
+| the word leaves every device answer while the switch is off | `caps_as_served`, [`fleet/src/agent.rs:3182`](../crates/modules/fleet/src/agent.rs#L3182) |
+| the list and its filter | `list_agents`, [`fleet/src/agent.rs:1985`](../crates/modules/fleet/src/agent.rs#L1985); the answers are in [api.md](api.md) |
 | the counts | `gui_workers_if_read`, [`stats.rs:431`](../crates/api/src/routes/stats.rs#L431) |
 | the chip, its colour and its tooltip | `screenWorkerChip`, [`agentCodecChips.ts:122`](../ui/src/components/admin/agentCodecChips.ts#L122); the page is in [ui.md](ui.md#the-devices-lists-needs-a-person-chips) |
 

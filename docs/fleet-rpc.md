@@ -1000,7 +1000,7 @@ completed, one write per outcome (`push_all`, `update_push.rs:530`). So a
 push that left no row cannot happen even when the pod dies between the two
 writes, and a request of 1,000 targets costs a handful of round trips, not
 several thousand. A row still `pending` is such a death. The web routes write
-theirs the same way (`crates/modules/fleet/src/agent.rs:2587`, `:2742`), with
+theirs the same way (`crates/modules/fleet/src/agent.rs:2570`, `:2725`), with
 the admin as `caller` and the request's `force`; their rows keep at most 32
 characters of the pin, as the CLI's do. Both web routes send a pin in the
 release grammar as its canonical release tag too (`web_pin`,

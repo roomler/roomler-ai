@@ -4,16 +4,23 @@
 //! asked again (`docs/fr/FR-155-one-row-new-credentials.md`, "The hook
 //! `agent_credentials_rotated`").
 //!
-//! * **The work runs to its end** ([`run`]). Once `AgentDao::rotate_token`
-//!   commits G+1, `self_rotate` (`crate::agent`) spawns the work the commit
-//!   starts and awaits its handle before it mints the answer. The work is, in
-//!   order: this pod's sweep (`Hub::end_below_generation`), the control event
+//! * **The commit and its work are one task** ([`commit`]). `self_rotate`
+//!   (`crate::agent`) spawns it, and awaits its handle before it mints the
+//!   answer. The task makes the commit of G+1 (`AgentDao::rotate_token`), and
+//!   runs the work the commit starts ([`run`]). The work is, in order: this
+//!   pod's sweep (`Hub::end_below_generation`), the control event
 //!   `end_below_generation` for every other pod, the `first` audit row, the
 //!   hook `agent_credentials_rotated` with its failure path, and last the
 //!   row's mark, `token_rotation.settled_at`. A spawned task runs to its end
-//!   whatever becomes of the request that spawned it, and the route answers
-//!   only after it, so every effect comes before the device holds the token
-//!   of G+1 from the route.
+//!   whatever becomes of the request that spawned it, also of one that drops
+//!   before the database has answered the commit (#4467), and the route
+//!   answers only after it, so every effect comes before the device holds the
+//!   token of G+1 from the route.
+//! * **A commit whose answer is lost is a commit** ([`commit`]). The driver
+//!   answers an error for a write the database made when the connection ends
+//!   before the answer (it sends it again by itself only to a replica set). So
+//!   after an error the row is read once more, and if it records this very
+//!   rotation, its work runs.
 //! * **An answer asked again waits for the work** ([`wait_for_the_work`]).
 //!   `answer_again` gives the token of G+1 once the work of its commit has
 //!   ended: on this pod, by the task's own end ([`InFlight`]); on any other,
@@ -51,6 +58,12 @@
 //! rotation commits, so no work starts, and an answer asked again reads
 //! nothing new and is given at once, as before.
 //!
+//! **What is left without its work:** a commit whose pod ends before the work
+//! does, and one after whose lost answer the row could not be read. Every
+//! pod's own check still ends the device's connections below G+1, and an
+//! answer asked again is given after the bound; no `first` row and no key
+//! order is written, and the relays are told no floor.
+//!
 //! [`CommitSeam`] is where the integration cells hold the work, right after
 //! the commit. Unheld, it costs one lock per commit.
 
@@ -60,7 +73,8 @@ use std::time::Duration;
 
 use bson::oid::ObjectId;
 use dashmap::DashMap;
-use roomler_ai_remote_control::models::Agent;
+use roomler_ai_remote_control::models::{Agent, TokenRotation};
+use roomler_ai_services::dao::base::{DaoError, DaoResult};
 use tokio::sync::watch;
 
 use crate::FleetState;
@@ -138,10 +152,110 @@ impl InFlight {
     }
 }
 
+/// Commit `rotation` for `caller`'s device, and run the work the commit starts
+/// to its end (the module doc). `Ok(false)`: the update matched nothing, and
+/// nothing was changed. The route spawns it as one task and awaits it.
+///
+/// The work is recorded as running on this pod once the commit is known, not
+/// before: until then an answer asked again waits for the row's mark, as on
+/// any other pod. An update that matches nothing has no work, and the commit
+/// it lost to can have its own on another pod, so a record of it would let an
+/// answer asked again here go before that work's end.
+pub(crate) async fn commit(
+    state: FleetState,
+    caller: RotationCaller,
+    client_ip: Option<String>,
+    rotation: TokenRotation,
+    last_rotation_before: bson::DateTime,
+    token_exp_unix: i64,
+) -> DaoResult<bool> {
+    let committed = state
+        .agents
+        .rotate_token(
+            caller.tenant_id,
+            caller.agent_id,
+            caller.generation,
+            &rotation,
+            last_rotation_before,
+            token_exp_unix,
+        )
+        .await;
+    match committed {
+        Ok(true) => {}
+        Ok(false) => return Ok(false),
+        Err(e) => {
+            if !row_records(&state, &caller, &rotation).await {
+                return Err(e);
+            }
+            tracing::warn!(
+                tenant_id = %caller.tenant_id, agent_id = %caller.agent_id,
+                generation = rotation.generation, error = %e,
+                "fr-155: the database's answer to a rotation's commit was lost; the row \
+                 records the rotation, and its work runs"
+            );
+        }
+    }
+    let running =
+        state
+            .rotations_in_flight
+            .start(caller.tenant_id, caller.agent_id, rotation.generation);
+    // A task of its own only so that a panic in it is caught here: the commit
+    // is made, and its token is answered.
+    let work = tokio::spawn(run(
+        state,
+        caller,
+        client_ip,
+        rotation.key_sha256.clone(),
+        running,
+    ));
+    if let Err(e) = work.await {
+        tracing::error!(
+            tenant_id = %caller.tenant_id, agent_id = %caller.agent_id,
+            generation = rotation.generation, error = %e,
+            "fr-155: the work of a rotation's commit ended in an error; the new token is answered"
+        );
+    }
+    Ok(true)
+}
+
+/// Whether the device's row, read on the primary, records `rotation` itself:
+/// its generation, its key's hash and its time, so never a rotation that
+/// another call made with the same key. `false` also when the row cannot be
+/// read, with an error line.
+async fn row_records(
+    state: &FleetState,
+    caller: &RotationCaller,
+    rotation: &TokenRotation,
+) -> bool {
+    match state
+        .agents
+        .find_any_in_tenant_on_the_primary(caller.tenant_id, caller.agent_id)
+        .await
+    {
+        Ok(row) => {
+            row.token_gen == rotation.generation
+                && row.token_rotation.is_some_and(|made| {
+                    made.generation == rotation.generation
+                        && made.key_sha256 == rotation.key_sha256
+                        && made.at == rotation.at
+                })
+        }
+        Err(DaoError::NotFound) => false,
+        Err(e) => {
+            tracing::error!(
+                tenant_id = %caller.tenant_id, agent_id = %caller.agent_id,
+                generation = rotation.generation, error = %e,
+                "fr-155: a rotation's commit was not answered and the row cannot be read; if the \
+                 commit was made, its work does not run"
+            );
+            false
+        }
+    }
+}
+
 /// The work a commit to `running`'s generation starts, in its order (the
-/// module doc). The caller awaits it before it answers; it runs to its end
-/// either way.
-pub(crate) async fn run(
+/// module doc). [`commit`] runs it to its end.
+async fn run(
     state: FleetState,
     caller: RotationCaller,
     client_ip: Option<String>,
@@ -301,7 +415,7 @@ async fn marked_by(
                     return true;
                 }
             }
-            Err(roomler_ai_services::dao::base::DaoError::NotFound) => return true,
+            Err(DaoError::NotFound) => return true,
             Err(e) => tracing::debug!(
                 %agent_id, error = %e,
                 "fr-155: reading the row for the mark of a rotation's work; reading again"

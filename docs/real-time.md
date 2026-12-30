@@ -1636,7 +1636,7 @@ first Ping one period in, and say why in their own two lines
   within one period of `rc.presence_sweep_secs` (30 s by default, never under 5 s) and
   5 s more, whatever the token rotation says (#4704). Once a period the pod reads the
   rows of the device sockets it holds, on the primary in one query
-  (`AgentDao::row_liveness_on_the_primary`, `crates/services/src/dao/agent.rs:1742`),
+  (`AgentDao::row_liveness_on_the_primary`, `crates/services/src/dao/agent.rs:1745`),
   and each entry takes its verdict (`verdict`,
   `crates/modules/fleet/src/generation_check.rs:232`). A removed row's connection is told
   the removal's `rc:goodbye AgentDeleted` and ends `by=removed` 5 s on, through the step
@@ -1649,7 +1649,7 @@ first Ping one period in, and say why in their own two lines
   fails ends nothing, a row of another tenant is left as it is with a warning, and an end
   takes the entry only while it holds the connection the round read. The presence
   writes match only a row a registration admits, live and not quarantined
-  (`AgentDao::admitted`, `crates/services/src/dao/agent.rs:1790`): the hello's, the
+  (`AgentDao::admitted`, `crates/services/src/dao/agent.rs:1793`): the hello's, the
   teardown's `Offline`, `mark_status`, a pod's shutdown and the heartbeat's `Online`. So
   none of them changes the `status` of a removed or a quarantined row; the heartbeat
   writes its other fields on such a row as on any other. `rc.row_liveness_check`
@@ -2407,7 +2407,7 @@ device?)`. A row that is gone is answered there as the upgrade answers a removed
 
 Then, whatever the rotation says, every registration runs in one order (#4685):
 
-1. **The admit.** The Hub takes the connection (`register_agent_resuming`, `socket.rs:260`),
+1. **The admit.** The Hub takes the connection (`register_agent_resuming`, `socket.rs:262`),
    and the connection's writer starts (`:292-295`).
 2. **The row, on the primary.** The registration reads the device's row
    (`registration_row`, `socket.rs:1698`) and judges it as the upgrade does
@@ -2431,7 +2431,7 @@ writes the row before its kick, on every pod
 ([`device-credentials.md`](device-credentials.md#a-registration-reads-the-row-after-its-admit-4685)),
 so in any order of a removal and a registration the device's connection ends the same way.
 
-The hello's write of the row comes before step 1 (`socket.rs:189-206`). It matches only a row
+The hello's write of the row comes before step 1 (`socket.rs:190-208`). It matches only a row
 that is live and not quarantined (`AgentDao::update_hello`,
 `crates/services/src/dao/agent.rs:683`), so on a removed or quarantined row it writes nothing,
 and step 2 reads such a row as it was.
