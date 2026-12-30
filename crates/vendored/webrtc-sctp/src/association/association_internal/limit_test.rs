@@ -209,6 +209,30 @@ async fn test_limit_cuts_at_once_for_a_gross_loss() {
     assert!(a.rate() < up);
 }
 
+/// A moment in which nothing arrives says nothing of the rate: half goes, and
+/// no more. A path that lets through far less is found by halves, and none of
+/// those is a cut that cured nothing.
+#[tokio::test(start_paused = true)]
+async fn test_limit_cuts_at_most_half_at_a_time() {
+    let mut a = Law::new();
+    a.start();
+    for _ in 0..8 {
+        a.full(1, 0);
+    }
+    let up = a.rate();
+    assert!(up > 8 * LEAST, "{up}");
+    a.sends(400 * MS, 30, 1_000, true);
+    assert_eq!(a.rate(), up / 2, "an outage of 0.4 s");
+    for _ in 0..8 {
+        assert_eq!(a.sends(400 * MS, 30, 950, true), None);
+        assert!(a.rate() < up, "no cut is given back on the way");
+        if a.rate() == LEAST {
+            return;
+        }
+    }
+    panic!("{} is not the least", a.rate());
+}
+
 /// Ten seconds without loss, and no less, let go at 20 Mbit/s.
 #[tokio::test(start_paused = true)]
 async fn test_limit_is_calm_before_it_lets_go_at_a_fast_rate() {

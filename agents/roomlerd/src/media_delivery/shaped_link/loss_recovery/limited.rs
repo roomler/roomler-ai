@@ -598,6 +598,38 @@ async fn a_loss_that_comes_and_goes_costs_little() {
     assert!(is <= 1.1 * was, "p90: {is} ms, without it {was}");
 }
 
+/// Every 8 to 23 s nothing arrives for 0.2 to 0.6 s, on a path that drops what
+/// is over 2.5 Mbit/s for its first 15 s and nothing after: so the limit is on
+/// when the outages come.
+fn outages() -> Way {
+    Way {
+        limit: vec![(0, LIMIT), (15, FREE)],
+        depth: DEPTH,
+        own: Some(Weather {
+            clean: 0.0,
+            bad: 1.0,
+            clean_for: Duration::from_secs(15),
+            bad_for: Duration::from_millis(400),
+            reorder: 0.0,
+        }),
+    }
+}
+
+/// An outage loses all that was out, and says nothing of the rate: one takes
+/// half of it and not all but the least, at which what waited then leaves for
+/// seconds.
+#[tokio::test(start_paused = true)]
+async fn an_outage_under_the_limit_leaves_half_the_rate() {
+    let way = |_| outages();
+    let (off, _) = cell("outages", way, Screen::Busy, false, 3, 100).await;
+    let (on, runs) = cell("outages", way, Screen::Busy, true, 3, 100).await;
+    let after = |r: &Seen| r.limit[200..].to_vec();
+    let limited = runs.iter().flat_map(after).filter(|&l| l > 0.0).count();
+    assert!(limited > 1_000, "the limit is on: {limited} tenths");
+    let (was, is) = (pct(&off.alone, 99.0), pct(&on.alone, 99.0));
+    assert!(is <= 1.5 * was, "p99: {is} ms, without it {was}");
+}
+
 /// And 3 % of every packet, a minute of a limit at 2.5 Mbit/s, and the limit
 /// lifted: the rate comes back over the 3 %.
 #[tokio::test(start_paused = true)]
@@ -722,75 +754,96 @@ struct Arm {
     kbytes: u64,
 }
 
-/// The letter's wait with the agent's own rate controller in the loop
-/// ([`closed_loop`]), V1 off and on at once, on the real clock.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "minutes on the real clock: run it alone"]
-async fn the_letter_with_the_controller_in_the_loop() {
+/// How long a run of the loop is.
+const LOOPED: u64 = 90;
+type Ways<'a> = &'a [(&'a str, fn(u64) -> Way)];
+
+/// A letter's wait with the agent's own rate controller in the loop
+/// ([`closed_loop`]) on each of `ways`, from the second `from` on: V1 off and
+/// on, every run at once, on the real clock.
+async fn looped(ways: Ways<'_>, screen: Screen, from: u64) -> Vec<[Arm; 2]> {
     #[cfg(target_os = "windows")]
     let _timer = crate::win_timer::TimerResolutionGuard::request_1ms();
-    const SECS: u64 = 90;
     let tick = |at: Duration| (at.as_secs_f64() * 30.0) as usize;
-    for (name, way) in [
-        ("1.5", (|_| Way::limited(1_500_000)) as fn(u64) -> Way),
-        ("2.5", |_| Way::limited(LIMIT)),
-        ("swing", |seed| Way::swinging(seed, SECS)),
-        ("clean", |_| Way {
-            limit: vec![],
-            depth: DEPTH,
-            own: None,
-        }),
-    ] {
-        for screen in [Screen::Busy, Screen::Light] {
-            let mut runs = Vec::new();
-            for seed in 1..=6 {
-                let ticks = desk(screen, seed, SECS);
-                let mut want = vec![None; SECS as usize * 30];
-                for &(at, new) in ticks.iter().filter(|t| t.1.len > 0) {
-                    want[tick(at)] = Some((new.len, new.scroll));
-                }
-                for on in [false, true] {
-                    let path = way(seed).path(seed, &Arc::default());
-                    let run = closed_loop::over(path, want.clone(), true, Some(on));
-                    runs.push((ticks.clone(), on, tokio::spawn(run)));
-                }
+    let mut runs = Vec::new();
+    for (i, (_, way)) in ways.iter().enumerate() {
+        for seed in 1..=6 {
+            let ticks = desk(screen, seed, LOOPED);
+            let mut want = vec![None; LOOPED as usize * 30];
+            for &(at, new) in ticks.iter().filter(|t| t.1.len > 0) {
+                want[tick(at)] = Some((new.len, new.scroll));
             }
-            let mut arms = [Arm::default(), Arm::default()];
-            for (ticks, on, run) in runs {
-                let r = run.await.unwrap();
-                let arm = &mut arms[usize::from(on)];
-                for (at, new) in ticks.into_iter().filter(|t| t.1.letter) {
-                    if let Some(wait) = r.waits[tick(at)] {
-                        let of = if new.behind {
-                            &mut arm.behind
-                        } else {
-                            &mut arm.alone
-                        };
-                        of.push(wait);
-                    }
-                }
-                arm.target.extend(r.target);
-                arm.packets += r.packets;
-                arm.lost += r.lost;
-                arm.kbytes += r.kbytes;
-            }
-            for (on, arm) in [false, true].into_iter().zip(arms) {
-                println!(
-                    "V1 loop {name}, {screen:?}, on {on} | lost {:.1} % of {} | letter behind a scroll {} ms ({}), else {} ({}) | {:.2} Mbit/s | target Mbit/s p10/50/90 {:.1}/{:.1}/{:.1}",
-                    arm.lost as f64 * 100.0 / arm.packets.max(1) as f64,
-                    arm.packets,
-                    three(&arm.behind),
-                    arm.behind.len(),
-                    three(&arm.alone),
-                    arm.alone.len(),
-                    arm.kbytes as f64 * 8.0 / 1e3 / (6.0 * SECS as f64),
-                    pct(&arm.target, 10.0),
-                    pct(&arm.target, 50.0),
-                    pct(&arm.target, 90.0),
-                );
+            for on in [false, true] {
+                let path = way(seed).path(seed, &Arc::default());
+                let run = closed_loop::over(path, want.clone(), true, Some(on));
+                runs.push((i, ticks.clone(), on, tokio::spawn(run)));
             }
         }
     }
+    let mut all: Vec<[Arm; 2]> = ways.iter().map(|_| Default::default()).collect();
+    for (i, ticks, on, run) in runs {
+        let r = run.await.unwrap();
+        let arm = &mut all[i][usize::from(on)];
+        let late = |t: &(Duration, New)| t.1.letter && t.0 >= Duration::from_secs(from);
+        for (at, new) in ticks.into_iter().filter(late) {
+            if let Some(wait) = r.waits[tick(at)] {
+                let of = if new.behind {
+                    &mut arm.behind
+                } else {
+                    &mut arm.alone
+                };
+                of.push(wait);
+            }
+        }
+        arm.target.extend(r.target);
+        arm.packets += r.packets;
+        arm.lost += r.lost;
+        arm.kbytes += r.kbytes;
+    }
+    for ((name, _), arms) in ways.iter().zip(&all) {
+        for (on, arm) in [false, true].into_iter().zip(arms) {
+            println!(
+                "V1 loop {name}, {screen:?}, on {on} | lost {:.1} % of {} | letter behind a scroll {} ms ({}), else {} ({}) | {:.2} Mbit/s | target Mbit/s p10/50/90 {:.1}/{:.1}/{:.1}",
+                arm.lost as f64 * 100.0 / arm.packets.max(1) as f64,
+                arm.packets,
+                three(&arm.behind),
+                arm.behind.len(),
+                three(&arm.alone),
+                arm.alone.len(),
+                arm.kbytes as f64 * 8.0 / 1e3 / (6.0 * LOOPED as f64),
+                pct(&arm.target, 10.0),
+                pct(&arm.target, 50.0),
+                pct(&arm.target, 90.0),
+            );
+        }
+    }
+    all
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
+#[ignore = "four minutes on the real clock: run it alone"]
+async fn the_letter_with_the_controller_in_the_loop() {
+    for screen in [Screen::Busy, Screen::Light] {
+        let ways: Ways = &[
+            ("1.5", |_| Way::limited(1_500_000)),
+            ("2.5", |_| Way::limited(LIMIT)),
+            ("3.2", |_| Way::limited(3_200_000)),
+            ("swing", |seed| Way::swinging(seed, LOOPED)),
+            ("clean", |_| open(None)),
+        ];
+        looped(ways, screen, 0).await;
+    }
+}
+
+/// [`an_outage_under_the_limit_leaves_half_the_rate`] with the controller in
+/// the loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
+#[ignore = "two minutes on the real clock: run it alone"]
+async fn an_outage_under_the_limit_with_the_controller_in_the_loop() {
+    let arms = looped(&[("outages", |_| outages())], Screen::Busy, 20).await;
+    let [off, on] = &arms[0];
+    let (was, is) = (pct(&off.alone, 99.0), pct(&on.alone, 99.0));
+    assert!(is <= 1.5 * was, "p99: {is} ms, without it {was}");
 }
 
 /// How evenly the packets leave on THIS host's own clock: an encoder that
