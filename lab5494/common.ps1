@@ -119,3 +119,4 @@ function Get-Removal([string[]]$lines) {
   }
   if (-not $seen) { 'not seen' } elseif (-not $refused) { 'moved' } elseif ($lines -match 'Info 1903\..*Deleting file .*\\Roomler\\roomlerd\.exe\.') { 'left to the next start' } else { 'refused, then removed' }
 }
+$results = [System.Collections.Generic.List[object]]::new()
