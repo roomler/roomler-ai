@@ -831,8 +831,8 @@ struct Given {
     target_bps: u32,
     /// What the encoder's own field says now: `maxrate_bps`, or a frame's more.
     bps: usize,
-    /// Its reservoir is [`crate::encode::frame_share::RESERVOIR`] of the rung.
-    tight: bool,
+    /// Its reservoir, bits, where a frame has one of its own.
+    reservoir: Option<u32>,
     /// The rate moves in place and costs no key frame. Read once at the open:
     /// the escape hatch behind it is an environment read (FR-167 D28).
     moves_freely: bool,
@@ -844,7 +844,7 @@ impl Given {
             share: FrameShare::default(),
             target_bps: maxrate_bps.min(u32::MAX as usize) as u32,
             bps: maxrate_bps,
-            tight: false,
+            reservoir: None,
             moves_freely: mode == RateReconfig::InPlaceVbr
                 && !reconfig_forces_idr_for(mode, crate::encode::nvenc_assume_reconfig_idr()),
         }
@@ -852,7 +852,7 @@ impl Given {
 
     /// The encoder's fields were written for a rate move, or it is a new one.
     fn at_the_rung(&mut self, maxrate_bps: usize) {
-        (self.bps, self.tight) = (maxrate_bps, false);
+        (self.bps, self.reservoir) = (maxrate_bps, None);
     }
 }
 
@@ -2979,6 +2979,8 @@ impl FfmpegEncoder {
             target_bps: self.given.target_bps,
             maxrate_bps: self.current_maxrate_bps(),
             key: self.force_keyframe || self.is_fresh(),
+            changed: frame.damage.union_permille(frame.width, frame.height),
+            manner: crate::encode::frame_share::Manner::of(self.encoder_name),
         });
         self.tell(told);
         let packets = self.encode_sync(frame)?;
@@ -2998,21 +3000,20 @@ impl FfmpegEncoder {
         self.given.target_bps = bps;
     }
 
-    /// Write the rate the next frame is encoded at, and its reservoir: a second
-    /// of the rung, as at a rate move, or [`RESERVOIR`] of it.
-    ///
-    /// [`RESERVOIR`]: crate::encode::frame_share::RESERVOIR
+    /// Write the rate the next frame is encoded at, and its reservoir: its own,
+    /// or a second of the rung, as at a rate move.
     fn tell(&mut self, told: crate::encode::frame_share::Told) {
         let bps = told.bps as usize;
-        if (bps, told.tight) == (self.given.bps, self.given.tight) {
+        if (bps, told.reservoir) == (self.given.bps, self.given.reservoir) {
             return;
         }
-        let bufsize = if told.tight {
-            let ms = crate::encode::frame_share::RESERVOIR.as_millis() as usize;
-            (self.maxrate_bps * ms / 1000).max(1)
-        } else {
-            crate::encode::inplace_rate_bufsize(self.maxrate_bps, self.hrd_pct, self.inplace_rate)
-        };
+        let bufsize = told.reservoir.map_or_else(
+            || {
+                let (rung, pct) = (self.maxrate_bps, self.hrd_pct);
+                crate::encode::inplace_rate_bufsize(rung, pct, self.inplace_rate)
+            },
+            |bits| bits.max(1) as usize,
+        );
         // SAFETY: as `set_bitrate`'s in-place arm: `&mut self` is exclusive, and
         // FFmpeg's nvenc reads both fields at the next `send_frame`.
         unsafe {
@@ -3020,7 +3021,7 @@ impl FfmpegEncoder {
             (*ctx).rc_max_rate = bps as i64;
             (*ctx).rc_buffer_size = bufsize as std::os::raw::c_int;
         }
-        (self.given.bps, self.given.tight) = (bps, told.tight);
+        (self.given.bps, self.given.reservoir) = (bps, told.reservoir);
     }
 
     /// P4 — the synchronous encode body (the async trait fn below never

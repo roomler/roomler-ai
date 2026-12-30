@@ -11,9 +11,11 @@
 //!
 //! [`FrameShare`] decides, frame by frame, what the encoder is GIVEN: the
 //! target over the time since the last frame, where that is more than the share
-//! the encoder takes by itself. It never gives less than that share, and it
-//! leaves the target alone: every reader of the rate still reads the rung
-//! (`current_maxrate_bps`), and only the encoder's own field moves.
+//! the encoder takes by itself. A movement is led there in steps, and the first
+//! of them name a lower rate than the rung with a short reservoir, at which an
+//! NVENC spends more than at the rung ([`Manner`]). The target is left alone:
+//! every reader of the rate still reads the rung (`current_maxrate_bps`), and
+//! only the encoder's own fields move.
 //!
 //! | The rule | Why |
 //! |---|---|
@@ -22,6 +24,8 @@
 //! | At most [`FRAME_ENOUGH`] bytes | a frame of that size is not short: a fast session is given today's rate, always |
 //! | Less what earlier frames cost beyond their time ([`FrameShare::spent`]) | a key frame, or a frame the encoder overshot, is paid back first |
 //! | Only after a frame that was short ([`short`]), and never the first picture of a movement ([`STILL`]) | what a viewer waits for is as large as before |
+//! | In steps over the pictures of a movement ([`Manner`]) | the first sharp picture has the whole pane to code: at three shares at once it was a burst |
+//! | On AV1 and H.264 less for a picture that changes most of the screen ([`MOST_OF_IT`]), unless [`ROW`] before it did too | a page turned in the middle of a scroll, and not a scroll in a maximised window |
 //! | Never a key frame | its size is the reservoir's, and on a slow path it is the longest wait there is |
 //! | The time a gate held the frame back counts for nothing (D51 B4g) | a hold is the path's, and a hold that buys a larger frame is a longer hold |
 
@@ -50,21 +54,131 @@ const BEHIND_MOST: Duration = Duration::from_millis(250);
 /// the jitter of a steady capture does not move it.
 const STEPS: u64 = 2;
 
-/// The most the encoder is given, in its own rates: what a frame of
+/// A frame comes slowly when its time is this much of the encoder's interval,
+/// in tenths: the jitter of a capture at 60 is not a slower one.
+const SLOW: u64 = 13;
+
+/// The changed part of the screen, in thousandths, from which a picture is a
+/// new page and not a step of a scroll.
+pub const MOST_OF_IT: u32 = 600;
+
+/// After so many of them in a row they are a scroll, in a window as large as
+/// that. A picture the capture says nothing of is a page, always.
+const ROW: usize = 4;
+
+/// How an NVENC is led from a blurred picture to a sharp one: a step a picture
+/// of the movement, the last one for all that follow. A step is a rate, in
+/// tenths of the rung, and the encoder's reservoir at it, ms of the rung
+/// (`None`: the usual second). Three rungs is the most: what a frame of
 /// [`FRAME_MOST`] is at 60 frames a second.
-const LIFT_MOST: u64 = 3;
+///
+/// ⚠️ The reservoir is what moves it, not the rate alone. With the usual second
+/// an NVENC that is short stays at its coarsest quantizer, and at twice the rate
+/// too; a reservoir of about two frames at the rate given makes it leave it, and
+/// the size of the picture it does that with goes by the rate. So a step under
+/// the rung with a reservoir of 8 ms is sharper than the rung with a second, and
+/// the picture it starts with is 17 KB on H.264 where three rungs and 100 ms are
+/// 56. Read on the encoders of this driver, not in its documents.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Manner {
+    steps: &'static [(u64, Option<u32>)],
+    /// The step of a page, where the movement's own is not lower.
+    page: Option<(u64, Option<u32>)>,
+    /// The most of a scroll that changes [`MOST_OF_IT`].
+    wide: Option<(u64, Option<u32>)>,
+    /// A step under the rung is of this rate at most: the first sharp picture
+    /// goes by the rate, and a faster path has no more time for it.
+    low_of: u32,
+    /// Above this rung a movement starts at the encoder's own share: it is
+    /// sharper than the steps under it.
+    low_to: u32,
+}
+
+/// AV1 has no such threshold: it gains from the rate, and a small reservoir
+/// gains nothing. But it keeps a page small: turned in the middle of a scroll
+/// one is coded near the scroll's quantizer, so the sharper the scroll the
+/// larger the page, at the encoder's own share too.
+const AV1: Manner = Manner {
+    steps: &[
+        (10, None),
+        (10, None),
+        (10, None),
+        (10, None),
+        (15, Some(100)),
+        (20, Some(100)),
+        (25, Some(100)),
+        (30, Some(100)),
+    ],
+    page: Some((10, Some(8))),
+    wide: Some((15, Some(17))),
+    low_of: u32::MAX,
+    low_to: u32::MAX,
+};
+
+/// A HEVC page is smaller with the short reservoir than without the rule.
+const HEVC: Manner = Manner {
+    steps: &[
+        (5, Some(8)),
+        (5, Some(8)),
+        (5, Some(8)),
+        (6, Some(10)),
+        (7, Some(12)),
+        (8, Some(14)),
+        (10, Some(17)),
+        (12, Some(20)),
+        (15, Some(25)),
+        (20, Some(50)),
+        (25, Some(75)),
+        (30, Some(100)),
+    ],
+    page: None,
+    wide: None,
+    low_of: u32::MAX,
+    low_to: 4_500_000,
+};
+
+/// H.264 starts lowest and takes the longest: its first sharp picture costs the
+/// most of the three.
+const H264: Manner = Manner {
+    steps: &[
+        (3, Some(17)),
+        (3, Some(17)),
+        (3, Some(17)),
+        (5, Some(8)),
+        (5, Some(8)),
+        (5, Some(8)),
+        (5, Some(8)),
+        (5, Some(8)),
+        (5, Some(8)),
+        (5, Some(8)),
+        (5, Some(8)),
+        (10, Some(17)),
+        (15, Some(25)),
+        (20, Some(33)),
+    ],
+    page: Some((5, Some(17))),
+    wide: None,
+    low_of: 2_000_000,
+    low_to: u32::MAX,
+};
+
+impl Manner {
+    /// The manner of an encoder, by its FFmpeg name.
+    pub fn of(encoder: &str) -> &'static Self {
+        if encoder.starts_with("av1") {
+            &AV1
+        } else if encoder.starts_with("h264") {
+            &H264
+        } else {
+            &HEVC
+        }
+    }
+}
 
 /// A picture this long after the last one starts a movement: it is what a
 /// viewer waits for, so it is no larger than it was. The field's own pictures
 /// come about 120 ms apart, with the last one fed again between them.
 const STILL: Duration = Duration::from_millis(250);
-
-/// The encoder's reservoir while a frame is given more than its share, as a
-/// time of its rung. A frame may be as large as the reservoir holds, whatever
-/// its share: with the usual second in it, a page turned in the middle of a
-/// scroll was 69 KB on an AV1 NVENC and 61 KB on a HEVC one, and with this 54
-/// and 31 KB, against 37 and 39 KB with no lift. A smaller one gained nothing.
-pub const RESERVOIR: Duration = Duration::from_millis(100);
 
 /// What the encoder is given for each frame, and what the frames before it
 /// cost.
@@ -78,6 +192,10 @@ pub struct FrameShare {
     behind: u64,
     /// The last frame was short of bits.
     short: bool,
+    /// New pictures since the movement's first, and how many of the last ones in
+    /// a row changed [`MOST_OF_IT`].
+    pictures: usize,
+    large: usize,
 }
 
 /// One frame, as the encoder is about to take it.
@@ -96,15 +214,19 @@ pub struct Ask {
     pub maxrate_bps: u32,
     /// It will be coded as a key frame.
     pub key: bool,
+    /// How much of the screen changed, in thousandths, where the capture says
+    /// (`Damage::union_permille`). `None` is all of it.
+    pub changed: Option<u32>,
+    pub manner: &'static Manner,
 }
 
 /// What the encoder is told before it takes a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Told {
-    /// The rate: `maxrate_bps`, or more.
+    /// The rate.
     pub bps: u32,
-    /// Its reservoir: [`RESERVOIR`] of the rung, not the usual second.
-    pub tight: bool,
+    /// Its reservoir, in bits. `None`: the usual second.
+    pub reservoir: Option<u32>,
 }
 
 impl FrameShare {
@@ -125,9 +247,19 @@ impl FrameShare {
             .is_none_or(|seen| ask.pts.saturating_sub(seen) > still);
         let again = self.seen.is_some_and(|seen| ask.pts <= seen);
         self.seen = self.seen.max(Some(ask.pts));
+        self.pictures = match (starts, again) {
+            (true, _) => 0,
+            (_, true) => self.pictures,
+            _ => self.pictures.saturating_add(1),
+        };
+        self.large = match ask.changed {
+            _ if again => self.large,
+            Some(c) if c >= MOST_OF_IT => 1 + self.large.min(ROW),
+            _ => 0,
+        };
         let own = Told {
             bps: ask.maxrate_bps,
-            tight: false,
+            reservoir: None,
         };
         if ask.key || starts {
             return own;
@@ -141,19 +273,41 @@ impl FrameShare {
                 .saturating_sub(behind)
                 .min(FRAME_ENOUGH * 8);
             let told = worth.saturating_mul(1_000_000) / interval;
-            (told * STEPS / maxrate).clamp(STEPS, STEPS * LIFT_MOST)
+            (told * STEPS / maxrate).max(STEPS)
         };
-        let tight = halves(0) > STEPS;
+        if halves(0) <= STEPS || earned * 10 < interval * SLOW {
+            return own;
+        }
+        let steps = ask.manner.steps;
+        let step = steps[self.pictures.min(steps.len() - 1)];
+        let bound = if again || ask.changed.is_some_and(|c| c < MOST_OF_IT) {
+            None
+        } else if self.large > ROW {
+            ask.manner.wide
+        } else {
+            ask.manner.page
+        };
+        let (most, ms) = bound.map_or(step, |(most, ms)| (most.min(step.0), ms));
+        let low = most < 10;
+        if low && ask.maxrate_bps > ask.manner.low_to {
+            return own;
+        }
+        let of = if low {
+            maxrate.min(u64::from(ask.manner.low_of))
+        } else {
+            maxrate
+        };
+        let reservoir = ms.map(|ms| u32::try_from(of * u64::from(ms) / 1000).unwrap_or(u32::MAX));
         if !self.short {
             // The frame after a sharp one is the one an encoder overshoots
             // most. A sharp picture fed again would be spent on to no end.
-            let tight = tight && !again;
-            return Told { tight, ..own };
+            let reservoir = reservoir.filter(|_| !again);
+            return Told { reservoir, ..own };
         }
-        let bps = maxrate * halves(self.behind) / STEPS;
+        let tenths = (halves(self.behind) * 10 / STEPS).min(most);
         Told {
-            bps: u32::try_from(bps).unwrap_or(ask.maxrate_bps),
-            tight,
+            bps: u32::try_from(of * tenths / 10).unwrap_or(ask.maxrate_bps),
+            reservoir,
         }
     }
 
@@ -220,7 +374,18 @@ mod tests {
         short: bool,
         /// The last frame's reservoir was the short one.
         tight: bool,
+        manner: &'static Manner,
+        changed: Option<u32>,
     }
+
+    /// Three rungs and 100 ms at once: what the bounds are read on.
+    const AT_ONCE: Manner = Manner {
+        steps: &[(30, Some(100))],
+        page: None,
+        wide: None,
+        low_of: u32::MAX,
+        low_to: u32::MAX,
+    };
 
     impl Session {
         fn at(target: u32, maxrate: u32) -> Self {
@@ -237,6 +402,8 @@ mod tests {
                 costs: 100,
                 short: true,
                 tight: false,
+                manner: &AT_ONCE,
+                changed: None,
             };
             // The first frame, and one after it: the session is in motion.
             s.frame(0);
@@ -257,9 +424,11 @@ mod tests {
                 target_bps: self.target,
                 maxrate_bps: self.maxrate,
                 key,
+                changed: self.changed,
+                manner: self.manner,
             });
-            let (given, tight) = (told.bps, told.tight);
-            self.tight = tight;
+            let given = told.bps;
+            self.tight = told.reservoir.is_some();
             let own = u64::from(given) * micros(self.opened) / 1_000_000 / 8;
             self.share
                 .spent((own * self.costs / 100) as usize, self.short);
@@ -517,6 +686,8 @@ mod tests {
                 target_bps: target,
                 maxrate_bps: rung,
                 key: false,
+                changed: None,
+                manner: &AT_ONCE,
             });
             let bits = f64::from(if share { told.bps } else { rung }) / 60.0;
             rule.spent((bits / 8.0) as usize, true);
@@ -545,6 +716,127 @@ mod tests {
             let own = frames_a_second(target, rung, path, false);
             let share = frames_a_second(target, rung, path, true);
             assert!(share >= own - 1.0, "{target} over {path}: {own} -> {share}");
+        }
+    }
+
+    /// What the first pictures of a movement at 20 a second are told, in tenths
+    /// of the rung, where none cost anything: the steps alone.
+    fn steps_of(name: &str, target: u32, rung: u32, n: usize) -> Vec<(u32, bool)> {
+        let mut s = Session::at(target, rung);
+        (s.manner, s.changed, s.costs) = (Manner::of(name), Some(200), 0);
+        s.frame(400_000);
+        (0..n)
+            .map(|_| (s.frame(50_000) / (rung / 10), s.tight))
+            .collect()
+    }
+
+    /// A movement's pictures are led to the full share in steps. HEVC and H.264
+    /// start under the rung on a short reservoir, AV1 at its own share.
+    #[test]
+    fn a_movement_is_led_to_its_share_in_steps() {
+        for (name, first, last) in [
+            ("av1_nvenc", (10, false), (30, true)),
+            ("hevc_nvenc", (5, true), (30, true)),
+            ("h264_nvenc", (3, true), (20, true)),
+        ] {
+            let told = steps_of(name, 2_500_000, 2_000_000, 20);
+            assert_eq!((told[0], told[19]), (first, last), "{name}: {told:?}");
+            assert!(
+                told.windows(2)
+                    .all(|w| w[1].0 >= w[0].0 && w[1].0 - w[0].0 <= 5),
+                "{name}: {told:?}"
+            );
+            assert!(told[..3].iter().all(|t| t.0 <= 10), "{name}: {told:?}");
+        }
+    }
+
+    /// And every movement anew: 250 ms without a new picture end it, a picture
+    /// fed again is no step.
+    #[test]
+    fn a_new_movement_starts_the_steps_again() {
+        let mut s = Session::at(2_500_000, 2_000_000);
+        (s.manner, s.costs) = (Manner::of("hevc_nvenc"), 0);
+        for _ in 0..20 {
+            s.frame(50_000);
+        }
+        assert_eq!(s.frame(50_000), 6_000_000);
+        for _ in 0..5 {
+            s.again(60_000);
+        }
+        assert_eq!(s.frame(60_000), 2_000_000, "the first picture");
+        for _ in 0..3 {
+            assert_eq!(s.again(60_000), 1_000_000);
+        }
+        assert_eq!(s.frame(50_000), 1_000_000, "the second");
+    }
+
+    /// A step under the rung is sharper than the encoder's own share only where
+    /// that is stuck: on a faster rung HEVC starts at its own, and H.264's steps
+    /// are those of 2 Mbit/s.
+    #[test]
+    fn the_steps_under_the_rung_are_for_a_slow_path() {
+        let hevc = steps_of("hevc_nvenc", 8_000_000, 8_000_000, 5);
+        assert!(hevc.iter().all(|t| *t == (10, false)), "{hevc:?}");
+        let mut s = Session::at(8_000_000, 8_000_000);
+        (s.manner, s.changed, s.costs) = (Manner::of("h264_nvenc"), Some(200), 0);
+        s.frame(400_000);
+        assert_eq!(s.frame(50_000), 600_000);
+        for _ in 0..3 {
+            s.frame(50_000);
+        }
+        assert_eq!(s.frame(50_000), 1_000_000);
+    }
+
+    /// A page turned in the middle of a scroll: a picture that changes most of
+    /// the screen is given the encoder's own share on AV1, and half of it on
+    /// H.264. So is one the capture says nothing of. HEVC's page is smaller at
+    /// the full share, and a picture fed again is no page. After four in a row
+    /// they are a scroll.
+    #[test]
+    fn a_page_is_given_less_than_a_step_of_a_scroll() {
+        for (name, step, page, wide) in [
+            ("av1_nvenc", 6_000_000, 2_000_000, 3_000_000),
+            ("hevc_nvenc", 6_000_000, 6_000_000, 6_000_000),
+            ("h264_nvenc", 4_000_000, 1_000_000, 4_000_000),
+        ] {
+            let mut s = Session::at(2_500_000, 2_000_000);
+            (s.manner, s.changed, s.costs) = (Manner::of(name), Some(599), 0);
+            for _ in 0..20 {
+                s.frame(50_000);
+            }
+            assert_eq!(s.frame(50_000), step, "{name}");
+            for changed in [Some(600), Some(1000), None] {
+                s.changed = changed;
+                assert_eq!(s.frame(50_000), page, "{name}, {changed:?}");
+            }
+            assert_eq!(s.again(50_000), step, "{name}, fed again");
+            s.changed = Some(200);
+            s.frame(50_000);
+            s.changed = Some(600);
+            for i in 0..8 {
+                let told = if i < 4 { page } else { wide };
+                assert_eq!(s.frame(50_000), told, "{name}, {i} in a row");
+                assert_eq!(s.again(50_000), step);
+            }
+            s.changed = None;
+            for i in 0..8 {
+                assert_eq!(s.frame(50_000), page, "{name}, {i} unknown");
+            }
+            // And no more than the movement has come to.
+            s.frame(400_000);
+            let second = s.frame(50_000);
+            s.frame(400_000);
+            s.changed = Some(200);
+            assert_eq!(second, s.frame(50_000), "{name}, at the start");
+        }
+    }
+
+    /// A capture at 60 that misses its beat by a quarter is not a slower one.
+    #[test]
+    fn a_late_frame_at_sixty_is_not_given_more() {
+        let mut s = Session::at(2_500_000, 2_000_000);
+        for us in [16_667, 21_000, 12_300, 20_500, 16_667] {
+            assert_eq!(s.frame(us), 2_000_000, "{us} µs");
         }
     }
 

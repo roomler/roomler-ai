@@ -483,8 +483,9 @@ impl Staged {
     /// Take on what `older`, a frame the pump never took, stood for: its motion
     /// before this frame's own. This frame's damage then reads unknown, the
     /// answer that over-counts: it no longer says all that changed since the
-    /// frame the pump took last. Nothing on the pump reads it: the staged
-    /// branch judges the motion ([`Took::judge`]), and the encoders read none.
+    /// frame the pump took last. The staged branch judges the motion
+    /// ([`Took::judge`]); an encoder's frame share reads unknown as a whole new
+    /// page, and gives it less (#5484).
     pub fn absorb(&mut self, older: &mut Staged) {
         self.frame.damage = Damage::Unknown;
         self.replaced = self
