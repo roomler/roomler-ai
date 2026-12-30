@@ -184,8 +184,9 @@ pub async fn handle_agent_socket(
     // writes `Offline` only while no newer hello has replaced it.
     let conn_id = uuid::Uuid::new_v4().to_string();
 
-    // Persist: mark online, update hello fields on the Mongo row, while it is live
-    // and not quarantined (#4685). Best-effort: signaling still works if Mongo lags.
+    // Persist: mark online, update hello fields on the Mongo row, while it is live,
+    // not quarantined (#4685) and, with the token rotation on, still at this
+    // connection's generation (#4467). Best-effort: signaling works if Mongo lags.
     if let Err(e) = state
         .agents
         .update_hello(
@@ -199,6 +200,7 @@ pub async fn handle_agent_socket(
             &arch,
             arch_emulated,
             &conn_id,
+            state.rc_hub.token_rotation().then_some(generation),
         )
         .await
     {
@@ -272,10 +274,8 @@ pub async fn handle_agent_socket(
         // FR-155 P1b — the connection is below the lowest generation this pod
         // admits for the device: a rotation's floor, or (P1c, while the
         // rotation is on) the entry it would replace. Nothing was registered.
-        // The hello's write is left for the next hello or the presence sweep
-        // to replace: a guarded Offline write here could land after the new
-        // generation's hello, which this one may have followed, and mark a
-        // connected device off.
+        // A hello written before the rotation's commit (#4467: never after it)
+        // is left for the next hello or the presence sweep to replace.
         Err(refused) => {
             info!(
                 %agent_id, generation, floor = refused.floor,

@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use srtp::protection_profile::ProtectionProfile;
 use srtp::session::Session;
 use srtp::stream::Stream;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 use util::Conn;
 
 use crate::api::setting_engine::SettingEngine;
@@ -85,6 +85,11 @@ pub struct RTCDtlsTransport {
     pub(crate) srtp_ready_rx: Mutex<Option<mpsc::Receiver<()>>>,
 
     pub(crate) dtls_matcher: Option<MatchFunc>,
+
+    // Roomler patch (#5467): `true` from the start of `stop`, for good. Kept
+    // as a value, as the SCTP transport's (#4103), so `start` sees a stop
+    // whenever it came: before it, in its handshake, or as that one ends.
+    stopped_tx: watch::Sender<bool>,
 }
 
 impl RTCDtlsTransport {
@@ -125,6 +130,30 @@ impl RTCDtlsTransport {
             let mut f = handler.lock().await;
             f(state).await;
         }
+    }
+
+    /// Roomler patch (#5467): a state change of `start`'s. After a stop it
+    /// stores nothing, fires nothing and says so, so that Closed stays the
+    /// last state. The stop's value is held while the state is stored: `stop`
+    /// sets it before it stores Closed, so the two cannot change places. The
+    /// handler is taken first, so neither can what they fire.
+    async fn start_state_change(&self, state: RTCDtlsTransportState) -> Result<()> {
+        let handler = self.on_state_change_handler.load_full();
+        let mut handler = match &handler {
+            Some(handler) => Some(handler.lock().await),
+            None => None,
+        };
+        {
+            let stopped = self.stopped_tx.borrow();
+            if *stopped {
+                return Err(Error::ErrConnectionClosed);
+            }
+            self.state.store(state as u8, Ordering::SeqCst);
+        }
+        if let Some(f) = &mut handler {
+            f(state).await;
+        }
+        Ok(())
     }
 
     /// on_state_change sets a handler that is fired when the DTLS
@@ -205,6 +234,13 @@ impl RTCDtlsTransport {
 
         {
             let mut srtp_session = self.srtp_session.lock().await;
+            // Roomler patch (#5467): `stop` sets its value before it takes this
+            // slot, so it finds the session made here, or is read here. One
+            // stored after it would never be closed, and a task that accepts
+            // on it (the peer connection's, for undeclared media) never ends.
+            if *self.stopped_tx.borrow() {
+                return Err(Error::ErrConnectionClosed);
+            }
             *srtp_session = {
                 let se = self.srtp_endpoint.lock().await;
                 if let Some(srtp_endpoint) = &*se {
@@ -245,6 +281,10 @@ impl RTCDtlsTransport {
 
         {
             let mut srtcp_session = self.srtcp_session.lock().await;
+            // Roomler patch (#5467): as for the SRTP session above.
+            if *self.stopped_tx.borrow() {
+                return Err(Error::ErrConnectionClosed);
+            }
             *srtcp_session = {
                 let se = self.srtcp_endpoint.lock().await;
                 if let Some(srtcp_endpoint) = &*se {
@@ -343,7 +383,8 @@ impl RTCDtlsTransport {
         } else {
             return Err(Error::ErrNonCertificate);
         };
-        self.state_change(RTCDtlsTransportState::Connecting).await;
+        self.start_state_change(RTCDtlsTransportState::Connecting)
+            .await?;
 
         Ok((
             self.role().await,
@@ -369,7 +410,10 @@ impl RTCDtlsTransport {
     }
 
     /// start DTLS transport negotiation with the parameters of the remote DTLS transport
+    ///
+    /// Roomler patch (#5467): `ErrConnectionClosed` when `stop` ended it.
     pub async fn start(&self, remote_parameters: DTLSParameters) -> Result<()> {
+        let mut stopped_rx = self.stopped_tx.subscribe();
         let dtls_conn_result = if let Some(dtls_endpoint) =
             self.ice_transport.new_endpoint(Box::new(match_dtls)).await
         {
@@ -380,22 +424,26 @@ impl RTCDtlsTransport {
 
             // Connect as DTLS Client/Server, function is blocking and we
             // must not hold the DTLSTransport lock
-            if role == DTLSRole::Client {
-                dtls::conn::DTLSConn::new(
+            //
+            // Roomler patch (#5467): a stop ends the handshake. Upstream's
+            // `stop` closes only a stored connection, and none is stored
+            // before the handshake is over. A client's next retransmission then
+            // failed on the closed ICE conn, but a server that has heard
+            // nothing sends nothing, and waited for good, with the peer and
+            // its UDP socket. The dropped handshake holds the only senders its
+            // two tasks wait on (the reader's stop and the writer's queue), so
+            // both end and let go of the endpoint.
+            tokio::select! {
+                biased;
+                _ = stopped_rx.wait_for(|stopped| *stopped) => {
+                    return Err(Error::ErrConnectionClosed);
+                }
+                result = dtls::conn::DTLSConn::new(
                     dtls_endpoint as Arc<dyn Conn + Send + Sync>,
                     dtls_config,
-                    true,
+                    role == DTLSRole::Client,
                     None,
-                )
-                .await
-            } else {
-                dtls::conn::DTLSConn::new(
-                    dtls_endpoint as Arc<dyn Conn + Send + Sync>,
-                    dtls_config,
-                    false,
-                    None,
-                )
-                .await
+                ) => result,
             }
         } else {
             Err(dtls::Error::Other(
@@ -406,7 +454,8 @@ impl RTCDtlsTransport {
         let dtls_conn = match dtls_conn_result {
             Ok(dtls_conn) => dtls_conn,
             Err(err) => {
-                self.state_change(RTCDtlsTransportState::Failed).await;
+                self.start_state_change(RTCDtlsTransportState::Failed)
+                    .await?;
                 return Err(err.into());
             }
         };
@@ -432,7 +481,8 @@ impl RTCDtlsTransport {
                         log::error!("{}", err);
                     }
 
-                    self.state_change(RTCDtlsTransportState::Failed).await;
+                    self.start_state_change(RTCDtlsTransportState::Failed)
+                        .await?;
                     return Err(Error::ErrNoSRTPProtectionProfile);
                 }
             };
@@ -445,7 +495,8 @@ impl RTCDtlsTransport {
                 log::error!("{}", err);
             }
 
-            self.state_change(RTCDtlsTransportState::Failed).await;
+            self.start_state_change(RTCDtlsTransportState::Failed)
+                .await?;
             return Err(Error::ErrNoRemoteCertificate);
         }
 
@@ -463,22 +514,37 @@ impl RTCDtlsTransport {
                     log::error!("{}", close_err);
                 }
 
-                self.state_change(RTCDtlsTransportState::Failed).await;
+                self.start_state_change(RTCDtlsTransportState::Failed)
+                    .await?;
                 return Err(err);
             }
         }
 
         {
             let mut conn = self.conn.lock().await;
+            // Roomler patch (#5467): `stop` sets its value before it takes this
+            // slot, so a stop that came as the handshake ended finds the
+            // connection here, or is read here and the connection closed.
+            let stopped_now = *stopped_rx.borrow();
+            if stopped_now {
+                drop(conn);
+                let _ = dtls_conn.close().await;
+                return Err(Error::ErrConnectionClosed);
+            }
             *conn = Some(Arc::new(dtls_conn));
         }
-        self.state_change(RTCDtlsTransportState::Connected).await;
+        self.start_state_change(RTCDtlsTransportState::Connected)
+            .await?;
 
         self.start_srtp().await
     }
 
     /// stops and closes the DTLSTransport object.
     pub async fn stop(&self) -> Result<()> {
+        // Roomler patch (#5467): a value, set first and kept: before the slots
+        // below are taken, for `start`'s reads under their locks.
+        self.stopped_tx.send_replace(true);
+
         // Try closing everything and collect the errors
         let mut close_errs: Vec<Error> = vec![];
         {

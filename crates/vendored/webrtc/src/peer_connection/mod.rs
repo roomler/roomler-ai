@@ -1609,7 +1609,9 @@ impl RTCPeerConnection {
                             pc.start_transports(ice_role, dtls_role, ru, rp, fp, fp_hash)
                                 .await;
 
-                            if we_offer {
+                            // Roomler patch (#5467): a peer closed meanwhile
+                            // starts nothing more.
+                            if we_offer && !pc.is_closed.load(Ordering::SeqCst) {
                                 let _ = pc.start_rtp(false, rd).await;
                             }
                             false

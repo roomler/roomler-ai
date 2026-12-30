@@ -546,6 +546,8 @@ impl Pipeline {
     }
 
     fn take(key: PipelineKey, owner_session: bson::oid::ObjectId) -> Self {
+        // #5345 — its viewer is there now, and may be gone as the open returns.
+        crate::session_given::counts_from_now(owner_session);
         let inner = Arc::new(Mutex::new(PipelineInner {
             owner: Some(owner_session),
             last_fan_out_ms: now_ms(),
@@ -1113,6 +1115,8 @@ impl Pipeline {
         let sessions = inner.sessions();
         drop(inner);
         for session in sessions {
+            // #5345 — ahead of the first. Not for a viewer who left during the dialog.
+            crate::session_given::note_if_there(session, "a picture");
             session_notices::sees_a_picture_of(session, arm);
         }
         let inner = self.inner.clone();
@@ -2131,6 +2135,7 @@ pub fn try_join(
         return None;
     }
     let session_id = sink.session_id;
+    crate::session_given::counts_from_now(session_id); // #5345 — as for an owner.
     let (send_tx, send_rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(FOLLOWER_SEND_DEPTH);
     let detach = Arc::new(DetachState {
         notify: tokio::sync::Notify::new(),
@@ -2176,6 +2181,10 @@ pub fn try_join(
     }
     // #5337 — and what is due at the screen. Not known yet: told with the owner.
     let arm = guard.opened.flatten();
+    // #5345 — a pump that runs shows this viewer the picture from the push on.
+    if guard.opened.is_some() {
+        crate::session_given::note(session_id, "a picture that runs");
+    }
     guard.followers.push(Follower {
         sink,
         send_tx,
@@ -4219,6 +4228,54 @@ mod tests {
                 assert!(!pump.contains(own), "{name}: its pump calls {own}");
             }
         }
+    }
+
+    /// #5345 — what is given beside a shared pump is noted AHEAD of it: the RTP
+    /// track pump's picture as its open returns, the first sound, and what a
+    /// viewer changes over the control channel.
+    #[test]
+    fn what_no_pipeline_gives_is_noted_ahead_of_it() {
+        let note = "crate::session_given::note(session_id, ";
+        for (name, between) in [
+            (
+                "pub(crate) fn tell_the_screen(",
+                [
+                    "rc_sessions: &crate::rc_sessions::RcSessionRegistry,",
+                    "crate::indicator::notify::viewing(",
+                ],
+            ),
+            (
+                "async fn audio_pump(",
+                [
+                    "for packet in packets {",
+                    "audio_track.write_sample(&sample)",
+                ],
+            ),
+            (
+                "fn attach_control_handler(",
+                [
+                    "if crate::session_given::reaches_the_computer(t) {",
+                    "match t {",
+                ],
+            ),
+        ] {
+            let body = peer_fn(name);
+            let at = |text: &str| {
+                assert_eq!(body.matches(text).count(), 1, "{name} one {text}");
+                body.find(text).unwrap()
+            };
+            let (from, noted, to) = (at(between[0]), at(note), at(between[1]));
+            assert!(from < noted && noted < to, "{name}");
+        }
+        // The RTP track pump calls the first of them as its open returns.
+        let pump = peer_fn("async fn media_pump(");
+        let order = [
+            "let mut capturer = capture::open_async(",
+            "tell_the_screen(session_id, capturer.arm(), &rc_sessions);",
+            "let mut encoder: Option<Box<dyn encode::VideoEncoder>> = None;",
+        ]
+        .map(|text| pump.find(text).unwrap_or_else(|| panic!("no {text}")));
+        assert!(order.is_sorted(), "{order:?}");
     }
 
     /// #5081 — the VP9-444 pump's opening on a pipeline that has joiners
