@@ -9078,26 +9078,28 @@ mod tests {
         assert_eq!(wxs.matches("Id='MSIRESTARTMANAGERCONTROL'").count(), 1);
     }
 
-    /// #5216 — the per-Machine MSI asks for a restart only where a file waits for one:
+    /// #5216, #5494 — both MSIs ask for a restart only where a file waits for one:
     /// the step comes after `InstallFinalize`, because until its end another file can be
     /// left to the boot, and it fails no install. The lists it compares with are kept by
     /// `ListInstalledFiles`, under the same condition and before anything is scheduled.
     #[test]
-    fn the_per_machine_msi_asks_for_a_restart_only_where_a_file_waits() {
-        let wxs = include_str!("../wix-perMachine/main.wxs");
-        let words = wxs.split_whitespace().collect::<Vec<_>>().join(" ");
-        for want in [
-            "<Custom Action='DropNeedlessRestart' After='InstallFinalize'> NOT (REMOVE=\"ALL\") </Custom>",
-            "<CustomAction Id='DropNeedlessRestart' BinaryKey='RoomlerMsiCa' DllEntry='DropNeedlessRestart' \
-             Execute='immediate' Return='ignore' />",
-            "<Custom Action='ListInstalledFiles' After='InstallValidate'> NOT (REMOVE=\"ALL\") </Custom>",
-            "<Property Id='RoomlerBootListBefore' Hidden='yes' />",
+    fn the_msis_ask_for_a_restart_only_where_a_file_waits() {
+        for wxs in [
+            include_str!("../wix-perMachine/main.wxs"),
+            include_str!("../wix/main.wxs"),
         ] {
-            assert_eq!(words.matches(want).count(), 1, "{want}");
-        }
-        assert_eq!(words.matches("Action='DropNeedlessRestart'").count(), 1);
-        // Another reason for a restart than a file would be taken back with it.
-        for wxs in [wxs, include_str!("../wix/main.wxs")] {
+            let words = wxs.split_whitespace().collect::<Vec<_>>().join(" ");
+            for want in [
+                "<Custom Action='DropNeedlessRestart' After='InstallFinalize'> NOT (REMOVE=\"ALL\") </Custom>",
+                "<CustomAction Id='DropNeedlessRestart' BinaryKey='RoomlerMsiCa' DllEntry='DropNeedlessRestart' \
+                 Execute='immediate' Return='ignore' />",
+                "<Custom Action='ListInstalledFiles' After='InstallValidate'> NOT (REMOVE=\"ALL\") </Custom>",
+                "<Property Id='RoomlerBootListBefore' Hidden='yes' />",
+            ] {
+                assert_eq!(words.matches(want).count(), 1, "{want}");
+            }
+            assert_eq!(words.matches("Action='DropNeedlessRestart'").count(), 1);
+            // Another reason for a restart than a file would be taken back with it.
             for reason in [
                 "<ForceReboot",
                 "<ScheduleReboot",

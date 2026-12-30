@@ -1264,7 +1264,7 @@ also starts a daemon that crashed again (below).
 | stdout | `NUL` | Tracing only, and the rolling log has the same events |
 | The MSI's custom actions, the Start menu entry | Run through the launcher too | Each opened a terminal in the foreground |
 | The default terminal | No window with Windows Terminal or `conhost` | `CREATE_NO_WINDOW` makes no console to show. Measured a start and a repair with the default set to `conhost` |
-| A running daemon, at an upgrade or an uninstall | The MSI stops it. An uninstall: `StopDaemon`, a plain `service stop`, before `UnregisterAutostart`. An upgrade: `StopOldDaemon`, `service stop --for-upgrade`, from the new product after `InstallFiles`, so it also reaches a daemon from a release without these actions | Restart Manager does not: the daemon declines its `ENDSESSION_CLOSEAPP` on purpose ([`ephemeral-nodes.md`](./ephemeral-nodes.md)), and the log still says "Successfully shut down all applications", with no event 10002. Measured from 0.4.196 to 0.4.197 by hand: the old daemon ran on until the next sign-in, and an uninstall left it running with its files gone, both with exit 0 |
+| A running daemon, at an upgrade or an uninstall | The MSI stops it. An uninstall: `StopDaemon`, a plain `service stop`, before `UnregisterAutostart`. An upgrade: `StopOldDaemon`, `service stop --for-upgrade`, from the new product after `InstallFiles`, so it also reaches a daemon from a release without these actions. | Restart Manager does not: the daemon declines its `ENDSESSION_CLOSEAPP` on purpose ([`ephemeral-nodes.md`](./ephemeral-nodes.md)), and the log still says "Successfully shut down all applications", with no event 10002. Measured from 0.4.196 to 0.4.197 by hand: the old daemon ran on until the next sign-in, and an uninstall left it running with its files gone, both with exit 0 |
 
 **A self-update whose install succeeds brings the device back by itself.** The daemon has
 exited for the installer, and registering the task is all the MSI's custom action does. So
@@ -1578,6 +1578,23 @@ it: `Error 2613`, exit 1603, on every upgrade, healthy ones included (measured o
 candidates; ICE63 only warns). It flushes those two and nothing else, so the old product's
 removal still comes before any new file. Since #5348 the package has it only in an update. `installer-smoke` holds the order against the
 built MSI, because WiX orders actions that share a parent by itself.
+
+<a id="a-file-held-for-a-moment-in-an-upgrade-by-hand-5494"></a>
+
+**A file held for a moment in an upgrade by hand (#5494).** A person who is no administrator starts the
+package with a double click, our daemon runs, and another program, a virus scanner for one, has
+`roomlerd.exe` open for a moment just as the old version is removed. Read with an account made for it,
+signed in to a session of its own, from 0.4.266 to 0.4.267:
+
+| | Nothing held | The file open for 80 ms |
+|---|---|---|
+| The old `roomlerd.exe` | goes, although our daemon runs from it | stays: without administrator rights Windows Installer cannot move it then, and leaves nothing to the next start (`in unsafe path/junction present, skipping delete`) |
+| The copy of the new file | goes through | `Error 1310`, "Error writing to file": our own daemon runs from the file that stayed, because `StopOldDaemon` comes after `InstallFiles`. Retry does not help, Cancel ends the run with 1603 |
+| What the person has | exit 0, and the new version runs within a minute | the old version, whole and running, with its task and its commands. **Apps no longer lists it**, because the rollback of a standard account cannot restore the registration |
+
+With the daemon stopped by hand first, and nothing held, the upgrade goes through. The package does not
+stop it earlier by itself: while such a question stands on the screen, the daemon is the only way for somebody who works
+from afar to see it and to answer it. #5367 has what is left of this.
 
 <a id="a-failed-update-over-a-version-in-another-folder-5330"></a>
 
@@ -2179,8 +2196,8 @@ management tool can, now that the entry is there. It would run the old file or
 none: Windows Installer moves a running file aside, and the SystemContext action
 restarts the service on the new one.
 
-installer-smoke runs it on a hosted runner (`.github/workflows/installer-smoke.yml:1305`,
-`:2188`): an upgrade and a self-update while a
+installer-smoke runs it on a hosted runner (`.github/workflows/installer-smoke.yml:1345`,
+`:2228`): an upgrade and a self-update while a
 process holds the service open, an upgrade with Restart Manager off by policy,
 three that fail with nobody watching, and the uninstall that still deletes the
 service. The updater there is not a child of the service it stops, which only a
@@ -2373,7 +2390,7 @@ one is out (#5125, [update-outcome.md §10](update-outcome.md#10-the-release-a-d
 
 installer-smoke runs a program of its own that has `roomlerd.exe` open through an upgrade,
 a reinstall, a repair and an uninstall, and through an update from a package without the
-change as the control (`.github/workflows/installer-smoke.yml:2729`).
+change as the control (`.github/workflows/installer-smoke.yml:2769`).
 
 #### The service stops before Windows Installer looks (#5196)
 
@@ -2713,7 +2730,7 @@ checks its imports with a negative control, and checks that it carries the
 payload's signature (`.github/workflows/release-agent.yml:2203`). `ROOMLER_TEST_CA_FAIL=capture` or
 `=restore` (`main.wxs:752`) fails one of the two on purpose; installer-smoke uses
 it to show an upgrade from an older release completing through either failure
-(`.github/workflows/installer-smoke.yml:1305`). Its only effect is that nothing is
+(`.github/workflows/installer-smoke.yml:1345`). Its only effect is that nothing is
 carried.
 
 ```mermaid
@@ -2798,9 +2815,10 @@ the file to read it, sharing read only, from the old product's
 |---|---|
 | per-Machine, released 0.4.229 → 0.4.230 (a newer file version) | exit 3010 with the delete pending; after the boot `roomlerd.exe` is gone, the `Roomler` service is `STOPPED` with `AUTO_START`, and the SCM logs event 7000: the device stays offline until someone installs again |
 | per-Machine, one binary at two ProductVersions (an equal file version) | the same |
-| per-User, both shapes | unaffected: Windows Installer schedules no boot-time delete in a folder the user can write (`Warning: File …\Programs\Roomler\roomlerd.exe in unsafe path/junction present, skipping delete`), so the run ends 0 and the file stays |
+| per-User, both shapes, started without administrator rights | unaffected: Windows Installer schedules no boot-time delete in a folder the user can write (`Warning: File …\Programs\Roomler\roomlerd.exe in unsafe path/junction present, skipping delete`), so the run ends 0 and the file stays |
+| per-User, started with administrator rights | before #5494 the same as per-Machine: the delete waits, and it would hit the new file ([below](#the-per-user-package-has-both-steps-too-5494)) |
 
-**The spare.** The per-Machine MSI takes those deletes out again, with two more
+**The spare.** The per-Machine MSI, and since #5494 the per-User one, takes those deletes out again, with two more
 actions in the custom-action DLL of [#3375](#what-the-services-environment-keeps-3375)
 (declared at `agents/roomlerd/wix-perMachine/main.wxs:842` and `:848`, sequenced at
 `:895` and `:898`):
@@ -2908,12 +2926,12 @@ The MSI log says what it did, by path, in lines that start
 **How it is tested.** installer-smoke upgrades pm-6 to pm-7 (one binary, one
 version apart) while a test process holds `roomlerd.exe` open the way the lab's
 did, and fails on any boot-time delete of a file in the install folder
-(`.github/workflows/installer-smoke.yml:2024`). A runner cannot boot again, so the
+(`.github/workflows/installer-smoke.yml:2064`). A runner cannot boot again, so the
 cell reads what the next boot would run. Its positive control is the log's own
 1903 line for the file: without it the hold did nothing, and the cell fails. The
 built-MSI step checks the two actions' order, their `Return="ignore"`, the
 spare's deferred LocalSystem type and the DLL's exports
-(`installer-smoke.yml:1156`). The parsing and the plan are unit-tested on every
+(`installer-smoke.yml:1196`). The parsing and the plan are unit-tested on every
 platform (`pending_ops.rs:654`), on the value as Windows 11 writes it.
 
 ### A restart is asked for only where a file waits for it (#5216)
@@ -2951,7 +2969,8 @@ flowchart TD
 | `/qn`, `/passive`, `/norestart`: the updater, `install.ps1`, a management tool | 3010; now 0 | 3010 |
 | a repair | the same rule | the question or 3010, as [above](#only-our-own-service-is-stopped-5122) |
 | an uninstall | a file is left that is to go: the question or 3010, unchanged | the same |
-| the per-User package | Windows Installer leaves nothing to the boot there | the same |
+| the per-User package, started with administrator rights | the question and 3010, and the new file is gone after the next start; since [#5494](#the-per-user-package-has-both-steps-too-5494) neither, exit 0 | the question or 3010 |
+| the per-User package without them | Windows Installer leaves nothing to the boot there | not read |
 
 - **What came during the run counts, whosever it is.** A file that Windows Installer moved to
   `C:\Config.Msi` waits there for its delete, and a program can still run from it: that restart
@@ -2964,7 +2983,7 @@ flowchart TD
   a second time either.
 - **The package has no other reason for a restart**: no `ForceReboot`, no `ScheduleReboot`, no merge
   module, no row of the `ServiceInstall` table. The step could not tell such a reason apart, so a
-  test holds that (`the_per_machine_msi_asks_for_a_restart_only_where_a_file_waits`,
+  test holds that (`the_msis_ask_for_a_restart_only_where_a_file_waits`,
   `agents/roomlerd/src/app.rs`). A `ScheduleReboot` that an administrator adds with a transform is
   such a reason too, and its note goes as well where nothing waits.
 - The step fails no install: `Return="ignore"`, and any doubt leaves the note. It writes one line
@@ -2977,6 +2996,45 @@ flowchart TD
   runs, and that line stays where the run ends 0. Windows Installer has an event with the same words
   for the Application log (1038; not read here), so a tool that goes by it may still see a restart.
 - It counts from the first update TO a release that has it, because it is the new package's step.
+
+<a id="the-per-user-package-has-both-steps-too-5494"></a>
+
+**The per-User package has both steps too (#5494).** Windows Installer leaves nothing to the next
+start in a folder the person can write, but only where the run has no administrator rights. With
+them the per-User package had the whole fault, in every run that was read, on Windows runners with the
+file open for a moment. From 0.4.266 to 0.4.267, neither of which has the steps, and from 0.4.267 to a test
+build that has them:
+
+| How the run started | Without the steps, a delete of the new `roomlerd.exe` waits | With them |
+|---|---|---|
+| By hand, with administrator rights | 14 of 14, with the question and 3010 | 0 of 6, no question, exit 0 |
+| By the installed version's own updater, whose daemon had a full token | 6 of 6, exit 3010. The updater's record said `SucceededVerified`, and the new daemon ran | 0 of 6, exit 0 |
+
+With nothing held both ended 0 and nothing waited. Held to the end, the new package still asks (4 of 4, exit
+3010), because the new file itself waits for the next start then. Until that start the old version runs: its daemon was
+back about a minute after the end, with the steps and without them. The test build with its two steps switched off has
+the fault again (2 of 2).
+
+An ordinary account's daemon has no full token, not even an administrator's, because its task runs
+with `LeastPrivilege` (`agents/roomlerd/src/service.rs`). It has one where Windows makes no
+split token: for the built-in Administrator, as on that runner, and where User Account Control is off
+(`EnableLUA=0`, not read).
+
+- **The same DLL and the same three actions** as in the per-Machine package: `ListInstalledFiles`,
+  `SpareInstalledFiles` and `DropNeedlessRestart` (`agents/roomlerd/wix/main.wxs`).
+- **With the rights of whoever started the run, and no others.** `SpareInstalledFiles` is deferred
+  with `Impersonate="yes"`, where the per-Machine package has "no": anybody may start this package, so
+  nothing in it runs as the system. It takes out deletes of this package's own files, compared by
+  their whole path. Without administrator rights Windows refuses it the list, it writes `spare: opening
+  the Session Manager key failed (error 5); nothing spared` into the MSI log, and the run goes on.
+- **An uninstall is as it was. A repair has the steps**, as in the per-Machine package.
+- **Not in it:** the per-Machine package's care for a replacement that an EARLIER install left
+  ([#5113](#an-older-replacement-never-goes-over-a-newer-file-5113)), and its rule that a silent run
+  never restarts Windows by itself. So `/qn` or `/passive` with administrator rights and without
+  `/norestart` restarts Windows where a file waits. The updater and `install.ps1` pass `/norestart`.
+  Nor its care for a new file that is held while a ROLLBACK deletes it
+  ([#5128](#the-next-boot-leaves-roomlerdexe-in-place-after-every-run-5128-5133)): with administrator
+  rights that delete still waits for the next start, where it would hit the old file that was put back.
 
 **Our look at who holds a file cannot spare this.** Right before the removal the old product's stop
 step waits up to 30 s, as LocalSystem, for whoever has a file of ours open
@@ -3103,7 +3161,7 @@ The limits:
    before the spare.
 
 **How it is tested.** installer-smoke runs six upgrades in a row
-(`.github/workflows/installer-smoke.yml:2590`): a rollback held to its end, an upgrade
+(`.github/workflows/installer-smoke.yml:2630`): a rollback held to its end, an upgrade
 that works after it, one that works held to its end, two that fail after that, and one
 more that works. After each it replays the pending entries as `MoveFileEx` documents
 them, and asks what is at `roomlerd.exe` then. That a boot does the same was measured on a
@@ -3475,8 +3533,8 @@ step shows what it always showed (`crates/agent-core/src/logging.rs:2316`). A da
 run in a child with a log file and a console, leaves tracing at the default filter's own level,
 INFO, not TRACE (`crates/agent-core/src/logging.rs:2359`). The Windows lane runs the module
 beside `stderr_capture` (`.github/workflows/ci.yml:2105`). In `roomlerd`,
-`the_log_role_of_each_command` (`agents/roomlerd/src/app.rs:9110`) and
-`a_failed_step_ends_with_its_whole_chain_and_its_exit_code` (`agents/roomlerd/src/app.rs:9146`)
+`the_log_role_of_each_command` (`agents/roomlerd/src/app.rs:9112`) and
+`a_failed_step_ends_with_its_whole_chain_and_its_exit_code` (`agents/roomlerd/src/app.rs:9148`)
 pin the role per command and the end line of a failure.
 
 ### No installer step opens a window (FR-169)
@@ -3616,8 +3674,8 @@ What holds it:
 | Check | Where |
 |---|---|
 | every per-Machine EXE custom action names `roomlerdw_exe`, the per-user ones too except their two rollback actions, and both MSIs ship the launcher's component | `every_msi_step_runs_the_windowless_launcher`, `agents/roomlerd/src/app.rs:8790` |
-| the BUILT per-Machine MSI's `CustomAction` table: nine EXE actions, all from `roomlerdw_exe`, `EnableSystemContext` without `msidbCustomActionTypeContinue`; the built launcher hands back `--version`'s 0, an unknown verb's 2, its own 127000002 with no `roomlerd.exe` beside it, and 127000216 within 20 s beside one that is a text file | installer-smoke, `.github/workflows/installer-smoke.yml:1054` |
-| over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 3 `service uninstall`, 2 `service stop --for-upgrade`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1905` |
+| the BUILT per-Machine MSI's `CustomAction` table: nine EXE actions, all from `roomlerdw_exe`, `EnableSystemContext` without `msidbCustomActionTypeContinue`; the built launcher hands back `--version`'s 0, an unknown verb's 2, its own 127000002 with no `roomlerd.exe` beside it, and 127000216 within 20 s beside one that is a text file | installer-smoke, `.github/workflows/installer-smoke.yml:1094` |
+| over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 3 `service uninstall`, 2 `service stop --for-upgrade`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1945` |
 | a step started as the launcher starts it says `console_window=no` and leaves its whole record | `a_step_the_launcher_starts_says_its_console_has_no_window`, `crates/agent-core/src/logging.rs:2283` |
 | the launcher is in both shipping MSIs' payloads | release-agent's import audit, `.github/workflows/release-agent.yml:2108`, `:2156` |
 
@@ -5105,7 +5163,7 @@ console user are skipped and every root row runs as on any install
   it, the screen worker's config write fails with an error that names the folder,
   its owner and its mode (`agents/roomlerd/src/app.rs:4403`, `:4604`). The
   macOS release build (`viewer-indicator-macos`,
-  `.github/workflows/release-agent.yml:2916`) runs the AppKit `main`
+  `.github/workflows/release-agent.yml:2924`) runs the AppKit `main`
   (`agents/roomlerd/src/app.rs:1593`), which cannot return the error for std
   to print: its daemon thread exits 1 itself (`:1625-1627`). That thread
   writes the error on stderr as std prints it for the other `main`, `Error:`
@@ -6536,7 +6594,7 @@ daemon stops by itself: it marks the run as ended well (`terminate_signal`) and 
 exit routes and its DNS steer out of the Mac (`purge_after_daemon`, both in `app.rs`). One
 that still runs 5 s later (`exit timeout` in `launchctl print`) is killed. CI's macOS 15
 runner reads that whenever the package changes, and also that launchd starts a program
-with other bytes in the job it holds (`.github/workflows/installer-smoke.yml:4208-4260`).
+with other bytes in the job it holds (`.github/workflows/installer-smoke.yml:4252-4304`).
 
 The plist is written beside the one in place and moved over it, so a copy that fails
 leaves the old one whole.

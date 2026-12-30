@@ -1749,8 +1749,8 @@ jobs:
             exit 1
           }
 
-      # #3375: the per-Machine MSI's custom-action DLL (agents/roomler-msi-ca),
-      # which carries the Roomler service's Environment across a major upgrade.
+      # #3375: the MSIs' custom-action DLL (agents/roomler-msi-ca; the per-User one has
+      # it since #5494), which carries the service's Environment across a major upgrade.
       # msiexec takes it out of the MSI's Binary table and loads it alone, in a
       # temp folder, on every Windows device an update reaches, many with no
       # VC++ redistributable. So the CRT is linked in, or the carry fails there:
@@ -2251,6 +2251,14 @@ jobs:
             throw 'NEGATIVE CONTROL IMPOSSIBLE: roomlerd.exe imports no VC++ runtime DLL, so this audit was never shown to refuse one. Either the daemon now links the CRT statically or the dumpbin parse is wrong; both need a human.'
           }
           Write-Host "OK: the same audit refuses roomlerd.exe: $($neg[0])"
+
+          # #5494: the per-User MSI has the same DLL, byte for byte, so all of this
+          # holds for it too.
+          $user = Join-Path $out 'per-user'
+          dark.exe -nologo -x $user (Resolve-Path '${{ steps.locate.outputs.artifact }}').Path (Join-Path $user 'per-user.wxs') | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "dark.exe failed on the per-User MSI: $LASTEXITCODE" }
+          if ((Get-FileHash (Join-Path $user 'Binary\RoomlerMsiCa')).Hash -ne (Get-FileHash $dll).Hash) { throw "the per-User MSI's custom-action DLL is not the per-Machine MSI's" }
+          Write-Host "OK: the per-User MSI has the same DLL"
 
           $sig = Get-AuthenticodeSignature $dll
           $cn  = if ($sig.SignerCertificate.Subject -match 'CN=([^,]+)') { $Matches[1].Trim() } else { '<none>' }

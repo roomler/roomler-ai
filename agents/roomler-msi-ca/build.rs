@@ -77,7 +77,7 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "G ROX LTD"
-            VALUE "FileDescription", "Roomler Daemon (per-Machine MSI custom actions)"
+            VALUE "FileDescription", "Roomler Daemon (MSI custom actions)"
             VALUE "FileVersion", "{file_version_str}"
             VALUE "InternalName", "roomler_msi_ca"
             VALUE "LegalCopyright", "Copyright (C) 2026 G ROX LTD"
