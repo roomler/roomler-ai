@@ -381,6 +381,25 @@
 #     example's and test's `Config` names the field (false). Its tests are
 #     recovery_test.rs beside it; the agent's `loss_recovery` cells hold what
 #     it does on a path.
+#   - src/association/association_internal/limit.rs (new),
+#     src/association/association_internal.rs,
+#     src/association/association_internal/recovery.rs,
+#     src/association/mod.rs, src/association/gauges.rs and
+#     src/queue/pending_queue.rs (#5485): `Association::limit_by_loss`, a rate
+#     limit that loss turns on, off unless the caller asks for it and only
+#     beside `Config::loss_recovery`, whose findings it reads. A path that
+#     drops what comes faster than it lets through got a window of packets back
+#     to back: the least window, four packets, is 2.7 Mbit/s at 14 ms. On, and
+#     once a twentieth is lost, every chunk but T3-rtx's own waits for its
+#     share of a rate that follows the loss, judged against what the path
+#     loses at a lower rate. It goes where cuts do not help, at 20 Mbit/s, and
+#     after a minute without loss. The write loop also wakes at its instant,
+#     which is never set while it is off. While anything waits a message of one
+#     chunk goes ahead of another stream's next message, eight in a row at
+#     most. The gauges gain the rate and why it came and went. Not asked for,
+#     every byte and every timer is as before: both goldens in deadline_test.rs
+#     hold, untouched. Its tests are limit_test.rs beside it; the agent's
+#     `limited` cells hold what it does on a path.
 
 [package]
 edition = "2021"

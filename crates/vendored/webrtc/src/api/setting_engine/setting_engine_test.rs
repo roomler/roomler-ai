@@ -66,6 +66,19 @@ fn test_sctp_loss_recovery_roundtrip() -> Result<()> {
     Ok(())
 }
 
+// Roomler patch (#5485) — an engine that did not ask for it never limits its
+// rate by loss.
+#[test]
+fn test_sctp_loss_limit_roundtrip() -> Result<()> {
+    let mut s = SettingEngine::default();
+    assert!(!s.get_sctp_loss_limit(), "off by default");
+    s.set_sctp_loss_limit(true);
+    assert!(s.get_sctp_loss_limit());
+    s.set_sctp_loss_limit(false);
+    assert!(!s.get_sctp_loss_limit());
+    Ok(())
+}
+
 // Roomler patch (#4549) — an engine left at its defaults, as a deployed
 // agent's is, has the ICE agent bind its server-reflexive and relay sockets
 // where upstream does (`ServerSocketBind::Unspecified`: 0.0.0.0 or [::]),

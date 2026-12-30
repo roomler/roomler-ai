@@ -152,6 +152,13 @@
 #     sessions set it, tunnel-core's `TunnelPeer` does not.
 #     setting_engine_test.rs's `test_sctp_loss_recovery_roundtrip` locks the
 #     setter and the default.
+#   - src/api/setting_engine/mod.rs and src/sctp_transport/mod.rs (#5485):
+#     SettingEngine gains `sctp_loss_limit: bool` with its setter and getter,
+#     and `RTCSctpTransport::start` asks the association for its limit by loss
+#     (`Association::limit_by_loss`, a patch of the vendored webrtc-sctp).
+#     false, the default, asks for nothing. The agent's remote-desktop
+#     sessions set it. setting_engine_test.rs's
+#     `test_sctp_loss_limit_roundtrip` locks the setter and the default.
 #
 # Default behaviour is unchanged — sctp_max_receive_buffer_size
 # defaults to 0, which preserves the upstream 1 MB fallback. Only

@@ -48,7 +48,7 @@ impl Conn for NoConn {
 
 /// An established association whose first chunk will be `first`, with a wide
 /// window and no timer of its own.
-fn association(first: u32, on: bool) -> AssociationInternal {
+pub(crate) fn association(first: u32, on: bool) -> AssociationInternal {
     let mut a = AssociationInternal::new(
         Config {
             net_conn: Arc::new(NoConn),
@@ -73,7 +73,7 @@ fn association(first: u32, on: bool) -> AssociationInternal {
 }
 
 /// Queues `n` messages of `len` bytes and sends them. What left.
-async fn send(a: &mut AssociationInternal, n: usize, len: usize) -> Vec<Sent> {
+pub(crate) async fn send(a: &mut AssociationInternal, n: usize, len: usize) -> Vec<Sent> {
     for _ in 0..n {
         a.pending_queue
             .push(ChunkPayloadData {
@@ -89,9 +89,9 @@ async fn send(a: &mut AssociationInternal, n: usize, len: usize) -> Vec<Sent> {
 
 /// A chunk that left: its TSN, its transmissions, and whether it asked for its
 /// SACK.
-type Sent = (u32, u32, bool);
+pub(crate) type Sent = (u32, u32, bool);
 
-async fn gather(a: &mut AssociationInternal) -> Vec<Sent> {
+pub(crate) async fn gather(a: &mut AssociationInternal) -> Vec<Sent> {
     let (packets, _) = a.gather_outbound().await;
     packets
         .iter()
@@ -101,11 +101,11 @@ async fn gather(a: &mut AssociationInternal) -> Vec<Sent> {
         .collect()
 }
 
-fn tsns(sent: &[Sent]) -> Vec<u32> {
+pub(crate) fn tsns(sent: &[Sent]) -> Vec<u32> {
     sent.iter().map(|s| s.0).collect()
 }
 
-async fn sack(
+pub(crate) async fn sack(
     a: &mut AssociationInternal,
     cumulative: u32,
     gaps: &[(u16, u16)],
@@ -124,7 +124,7 @@ async fn sack(
     Ok(())
 }
 
-async fn pass(by: Duration) {
+pub(crate) async fn pass(by: Duration) {
     tokio::time::advance(by).await;
 }
 

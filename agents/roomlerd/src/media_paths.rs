@@ -100,6 +100,13 @@ pub enum MediaPath {
     /// T3-rtx's second. `sctp_rto` was another idea, a lower floor for that
     /// timer, and was dropped; here the floor stays.
     SctpRecovery,
+    /// #5485 — once a path loses much, what the data channels' association
+    /// sends is spaced to a rate that follows the loss, and a direct session's
+    /// ceiling follows that rate (webrtc-sctp's
+    /// `Association::limit_by_loss`). It stands on `sctp_recovery`, whose
+    /// findings it reads. Old code: the congestion window alone, whose least
+    /// is four packets a round trip, back to back.
+    SctpPace,
 }
 
 use MediaPath::*;
@@ -108,7 +115,7 @@ impl MediaPath {
     /// Every path, in §7.1's order. A path comes after every path it stands
     /// on, which [`resolve`] relies on: it decides each one after its
     /// requirements.
-    pub const ALL: [MediaPath; 18] = [
+    pub const ALL: [MediaPath; 19] = [
         Stats,
         MediaPlan,
         CaptureWait,
@@ -127,6 +134,7 @@ impl MediaPath {
         DcPacket,
         FreshPark,
         SctpRecovery,
+        SctpPace,
     ];
 
     /// The entry the two keys take, and the name `rc:media-plan` reports.
@@ -150,6 +158,7 @@ impl MediaPath {
             DcPacket => "dc_packet",
             FreshPark => "fresh_park",
             SctpRecovery => "sctp_recovery",
+            SctpPace => "sctp_pace",
         }
     }
 
@@ -174,6 +183,8 @@ impl MediaPath {
             // FR-167 D33: the cell table's DataChannel open is the stage's
             // opener, so `cell_table` stands on `encode_stage`.
             EncodeStage => &[CellTable, RtpSink],
+            // #5485: the rate follows the losses that the recovery by time finds.
+            SctpRecovery => &[SctpPace],
             _ => &[],
         }
     }
@@ -199,7 +210,7 @@ impl MediaPath {
 
     /// Sixteen names filled a `u16` (FR-167 D36); the seventeenth, D37's
     /// `fresh_park`, widened this, [`Rules`] and [`MediaPaths`]' `old` to `u32`,
-    /// which has room for fourteen more after `sctp_recovery`.
+    /// which has room for thirteen more after `sctp_pace`.
     const fn bit(self) -> u32 {
         1 << self as u32
     }
@@ -309,10 +320,15 @@ impl Rules {
     /// #5424 (FR-148) — `sctp_recovery` is built and ON by default: it repairs
     /// a fault that freezes a session for seconds on a path that loses
     /// packets, and does what the old code does on one that loses none
-    /// (`crate::rc_transport::Policy::for_paths`). It stands on nothing and
-    /// nothing stands on it. `rc_media_legacy=sctp_recovery` sends a session
+    /// (`crate::rc_transport::Policy::for_paths`). It stands on nothing, and
+    /// `sctp_pace` stands on it. `rc_media_legacy=sctp_recovery` sends a session
     /// back to webrtc-sctp's own recovery, byte for byte, and is pushable: it
     /// only takes the new code away.
+    ///
+    /// #5485 — `sctp_pace` is built and ON by default: it starts only
+    /// after a path lost much for seconds, and until then every byte and timer
+    /// is the old code's. `rc_media_legacy=sctp_pace` sends the next session
+    /// back, and is pushable: it only takes the new code away.
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
@@ -328,8 +344,13 @@ impl Rules {
             | CopyReadback.bit()
             | DcPacket.bit()
             | FreshPark.bit()
-            | SctpRecovery.bit(),
-        new_by_default: Stats.bit() | MediaPlan.bit() | DcPacket.bit() | SctpRecovery.bit(),
+            | SctpRecovery.bit()
+            | SctpPace.bit(),
+        new_by_default: Stats.bit()
+            | MediaPlan.bit()
+            | DcPacket.bit()
+            | SctpRecovery.bit()
+            | SctpPace.bit(),
     };
 }
 
@@ -923,7 +944,8 @@ mod tests {
                 "capture_wait",
                 "copy_readback",
                 "dc_packet",
-                "sctp_recovery"
+                "sctp_recovery",
+                "sctp_pace"
             ]
         );
     }
@@ -1415,6 +1437,7 @@ mod tests {
                 "high_refresh",
                 "dc_packet",
                 "sctp_recovery",
+                "sctp_pace",
             ]
         );
 
@@ -1699,10 +1722,11 @@ mod tests {
     /// every path built and on, one where a path flips before the paths it
     /// stands on, and one where `high_refresh` flips with the three under it
     /// and `one_clock` does not, so it brings `one_clock` by its default,
-    /// FR-167 D34): every legacy subset of the seventeen, against no canary, each
-    /// single canary entry, and every canary subset against no legacy. About
-    /// twelve million sessions since D37's seventeenth name (5 builds × 131,072
-    /// subsets × 19 lists), each held to the rules.
+    /// FR-167 D34): every legacy subset of the nineteen, against no canary, each
+    /// single canary entry, and every canary subset against no legacy. 55 million
+    /// sessions since #5485's nineteenth name (5 builds × 524,288 subsets × 21
+    /// lists), each held to the rules, and each name doubles them: so on every
+    /// core at once.
     #[test]
     fn every_combination_keeps_the_rules() {
         let builds = [
@@ -1898,14 +1922,21 @@ mod tests {
                 }
             }
         };
-        for mask in 0u32..=EVERY {
-            let legacy = subset(mask);
-            check(&legacy, &[]);
-            for c in MediaPath::ALL {
-                check(&legacy, &[c]);
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        std::thread::scope(|threads| {
+            for first in 0..cores as u32 {
+                threads.spawn(move || {
+                    for mask in (first..=EVERY).step_by(cores) {
+                        let legacy = subset(mask);
+                        check(&legacy, &[]);
+                        for c in MediaPath::ALL {
+                            check(&legacy, &[c]);
+                        }
+                        check(&[], &legacy);
+                    }
+                });
             }
-            check(&[], &legacy);
-        }
+        });
     }
 
     /// FR-135 R8 (#5003, review M1) — the refusals in their order, each with

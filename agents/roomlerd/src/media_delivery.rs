@@ -73,7 +73,7 @@ use bson::oid::ObjectId;
 use webrtc::ice_transport::ice_candidate_pair::RTCIceCandidatePair;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::sctp::association::delivery::{Delivery, DeliveryClock};
-use webrtc::sctp::association::gauges::{GaugeReader, Gauges};
+use webrtc::sctp::association::gauges::{GaugeReader, Gauges, LetGo};
 
 use crate::encode::governor::{GateSkip, RateGovernor};
 use crate::encode::pipe::{
@@ -619,6 +619,11 @@ pub struct QueueLine {
     /// #5424 — what the association's loss recovery did over them
     /// ([`Recovered`]); `None` where it is off (`rc_media_legacy=sctp_recovery`).
     pub recovery: Option<Recovered>,
+    /// #5485 — the rate limit that loss turns on, at the last sample's
+    /// close: its rate, how often it started, the thousandths lost then, and
+    /// why it last let go; `None` where it is off
+    /// (`rc_media_legacy=sctp_pace`).
+    pub limit: Option<(u64, u64, u32, Option<LetGo>)>,
 }
 
 /// The samples of the line being built.
@@ -655,6 +660,7 @@ impl Fold {
             line.loss.0.saturating_add(q.loss.0),
             line.loss.1.saturating_add(q.loss.1),
         );
+        line.limit = g.limit.map(|l| (l.bps, l.starts, l.start_loss, l.let_go));
         line.recovery = q.recovery.map(|r| {
             let was = line.recovery.unwrap_or_default();
             let sum = |a: u64, b: u64| a.saturating_add(b);
@@ -1672,6 +1678,10 @@ impl DeliverySampler {
         byte_gate: bool,
     ) {
         self.beside_train(governor, Instant::now());
+        // #5485 — a slot held for a moment leaves the last rate standing.
+        if let Some(g) = pc.sctp().gauges() {
+            governor.note_send_limit(g.peek().limit.map_or(0, |l| l.bps));
+        }
         let pass = match self.budget.as_mut() {
             Some(b) => b.gate(
                 pc,
@@ -1984,6 +1994,7 @@ pub fn emit(session_id: ObjectId, line: &LineReport) {
                 pending_high = $q.pending_high,
                 loss = ?$q.loss,
                 recovery = ?$q.recovery,
+                limit = ?$q.limit,
             ] $($rest)*)
         };
         ([$($fields:tt)*] budget($b:ident) $($rest:tt)*) => {
@@ -2558,6 +2569,7 @@ mod tests {
                 pending_high: 131_072,
                 loss: (0, 1),
                 recovery: Some((5, 2, 3, 1, 1)),
+                limit: Some((2_300_000, 1, 181, Some(LetGo::NotOurs))),
             }),
             budget: None,
             deadline: None,
@@ -2590,6 +2602,8 @@ mod tests {
             "loss=(0, 1)",
             // #5424 — the loss recovery's counts, where it is on.
             "recovery=Some((5, 2, 3, 1, 1))",
+            // #5485 — the rate, why it started, and why it last let go.
+            "limit=Some((2300000, 1, 181, Some(NotOurs)))",
         ] {
             let at = rest
                 .find(want)
@@ -2769,6 +2783,7 @@ mod tests {
                 pending_high = q.pending_high,
                 loss = ?q.loss,
                 recovery = ?q.recovery,
+                limit = ?q.limit,
                 "{LINE}"
             ),
             (None, None) => tracing::info!(
@@ -2799,6 +2814,7 @@ mod tests {
                 pending_high = q.pending_high,
                 loss = ?q.loss,
                 recovery = ?q.recovery,
+                limit = ?q.limit,
                 budget_held = ?b.held,
                 budget_max = b.budget_max,
                 budget_out_max = b.out_max,
@@ -4925,6 +4941,7 @@ mod tests {
                 pending_high: 131_072,
                 loss: (3, 2),
                 recovery: None,
+                limit: None,
             })
         );
     }
@@ -6022,6 +6039,9 @@ pub(crate) mod shaped_link {
     /// queue's wire time counts them.
     struct Policer {
         bps: u64,
+        /// #5485 — from each instant on, another rate; `u64::MAX` is none:
+        /// everything passes.
+        then: Vec<(Instant, u64)>,
         /// The bucket's depth, bits times 10^9.
         depth: u64,
         /// The last fill's instant, and what the bucket held after it.
@@ -6035,6 +6055,7 @@ pub(crate) mod shaped_link {
             let depth = depth_bytes.saturating_mul(8_000_000_000);
             Self {
                 bps,
+                then: Vec::new(),
                 depth,
                 bucket: StdMutex::new((link_now(), depth)),
                 drops: AtomicU64::new(0),
@@ -6048,9 +6069,11 @@ pub(crate) mod shaped_link {
             let (last, held) = *bucket;
             let ns =
                 u64::try_from(now.saturating_duration_since(last).as_nanos()).unwrap_or(u64::MAX);
-            let held = held
-                .saturating_add(ns.saturating_mul(self.bps))
-                .min(self.depth);
+            let then = self.then.iter().rev().find(|t| t.0 <= now);
+            let held = match then.map_or(self.bps, |t| t.1) {
+                u64::MAX => self.depth,
+                bps => held.saturating_add(ns.saturating_mul(bps)).min(self.depth),
+            };
             let cost = (len as u64).saturating_mul(8_000_000_000);
             let passes = held >= cost;
             *bucket = (now.max(last), if passes { held - cost } else { held });
@@ -6404,6 +6427,19 @@ pub(crate) mod shaped_link {
         /// its queue, filled at `bps` and `depth_bytes` deep ([`Policer`]).
         pub(crate) fn with_policer(mut self, bps: u64, depth_bytes: u64) -> Self {
             self.out.policer = Some(Policer::new(bps, depth_bytes));
+            self
+        }
+
+        /// #5485 — as [`Self::with_policer`], and from each instant of
+        /// `then` on it is filled at another rate.
+        pub(crate) fn with_policer_then(
+            mut self,
+            bps: u64,
+            depth_bytes: u64,
+            then: Vec<(Instant, u64)>,
+        ) -> Self {
+            let policer = Policer::new(bps, depth_bytes);
+            self.out.policer = Some(Policer { then, ..policer });
             self
         }
 
@@ -13959,6 +13995,7 @@ mod fences {
                     pending_high = $q.pending_high,
                     loss = ?$q.loss,
                     recovery = ?$q.recovery,
+                    limit = ?$q.limit,
                 ] $($rest)*)
             };
             ([$($fields:tt)*] budget($b:ident) $($rest:tt)*) => {

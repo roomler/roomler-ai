@@ -1,0 +1,838 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 G ROX EOOD
+//! #5485 — a direct path that drops what comes faster than it lets
+//! through instead of holding it. On 2026-12-29 such a path, 14 ms long, lost
+//! 15 to 30 % of an agent's packets for an hour. Spaced evenly it carried 2.8
+//! Mbit/s and lost next to nothing, and of bursts of 16 packets it dropped
+//! about half, from the fifth or sixth on.
+//!
+//! The load is a person's at a busy screen: 17 to 30 frames a second of 5 to
+//! 40 KB, a scroll now and then, letters typed all along. The encoder spends
+//! what its ceiling allows, and the pump's own gate skips a frame while too
+//! much waits.
+//!
+//! What it does not prove: the path is a model, and a picture made smaller to
+//! fit the rate is coarser, which nothing here measures.
+
+use super::*;
+use crate::encode::rate_profile::{
+    direct_gate_trips, direct_queue_budget_bytes_at, direct_queue_hard_budget_bytes_at,
+};
+use webrtc::sctp::association::gauges::{LetGo, LossLimit};
+
+/// The limit, and how much it takes at once: five packets.
+const LIMIT: u64 = 2_500_000;
+const DEPTH: u64 = 6_000;
+const FREE: u64 = u64::MAX;
+/// The target a direct session's ladder reached in the field, and today's
+/// queue and wait bounds.
+const CEILING: u32 = 48_000_000;
+const QUEUE_MS: u64 = 150;
+
+/// A path of 14 ms.
+#[derive(Clone)]
+struct Way {
+    /// The limit from each second on; none at all where empty.
+    limit: Vec<(u64, u64)>,
+    depth: u64,
+    /// What it loses whatever is sent.
+    own: Option<Weather>,
+}
+
+impl Way {
+    fn limited(bps: u64) -> Self {
+        Self {
+            limit: vec![(0, bps)],
+            depth: DEPTH,
+            own: None,
+        }
+    }
+
+    /// Between 1 and 3 Mbit/s, another every 20 to 30 s.
+    fn swinging(seed: u64, secs: u64) -> Self {
+        let mut s = seed ^ 0x3_7171;
+        let (mut at, mut limit) = (0, Vec::new());
+        while at < secs {
+            limit.push((at, 1_000_000 + draw(&mut s) % 2_000_000));
+            at += 20 + draw(&mut s) % 11;
+        }
+        Self {
+            limit,
+            depth: DEPTH,
+            own: None,
+        }
+    }
+
+    fn path(&self, seed: u64, tap: &Arc<Tap>) -> Path {
+        let noise = Noise {
+            seed,
+            jitter: JITTER,
+            stall: Duration::ZERO,
+            stall_every: Duration::ZERO,
+        };
+        let (a, b) = shaped_noisy(BPS.max(50_000_000), ONE_WAY, DEEP, noise);
+        let mut a = a.tapped(Arc::clone(tap));
+        if let Some(&(_, bps)) = self.limit.first() {
+            let start = link_now();
+            let then = self.limit[1..].iter();
+            let then = then.map(|&(at, bps)| (start + Duration::from_secs(at), bps));
+            a = a.with_policer_then(bps, self.depth, then.collect());
+        }
+        let a = Air::new(a, self.own, seed);
+        Path::air(a, Air::new(b, None, seed ^ 0xbacc))
+    }
+}
+
+/// What the screen shows new at a tick.
+#[derive(Debug, Clone, Copy, Default)]
+struct New {
+    /// The bytes it takes; 0: nothing moved.
+    len: usize,
+    /// A letter typed, and whether within a second of a scroll.
+    letter: bool,
+    scroll: bool,
+    behind: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Screen {
+    /// Every tick 5 to 40 KB, small ones the most.
+    Busy,
+    /// Letters, and nothing between them.
+    Light,
+    /// More than any rate lets through: an encoder that spends all it may.
+    Endless,
+}
+
+/// `secs` seconds of a screen at 17 to 30 ticks a second: a letter every 120
+/// to 300 ms, and every 6 to 12 s a scroll of 1 to 3 s.
+fn desk(screen: Screen, seed: u64, secs: u64) -> Vec<(Duration, New)> {
+    let mut s = seed ^ 0x2912_2210;
+    let between = |s: &mut u64, a: u64, b: u64| a + draw(s) % (b - a);
+    let mut at = Duration::ZERO;
+    let mut letter = ms(500);
+    let mut scroll = (ms(between(&mut s, 4_000, 8_000)), Duration::ZERO);
+    let mut ticks = Vec::new();
+    while at < Duration::from_secs(secs) {
+        let mut new = New::default();
+        if at >= scroll.0 + scroll.1 && scroll.1 > Duration::ZERO {
+            scroll.1 = Duration::ZERO;
+            scroll.0 = at + ms(between(&mut s, 6_000, 12_000));
+        } else if at >= scroll.0 && scroll.1.is_zero() {
+            scroll.1 = ms(between(&mut s, 1_000, 3_000));
+        }
+        new.scroll = !scroll.1.is_zero();
+        new.len = match screen {
+            Screen::Endless => 1_000_000,
+            _ if new.scroll => between(&mut s, 15_000, 40_000) as usize,
+            Screen::Busy => (5_000.0 + 35_000.0 * unit(&mut s).powi(4)) as usize,
+            Screen::Light => 0,
+        };
+        if at >= letter {
+            letter = at + ms(between(&mut s, 120, 300));
+            new.letter = true;
+            new.len += between(&mut s, 400, 2_200) as usize;
+        }
+        ticks.push((at, new));
+        at += Duration::from_micros(between(&mut s, 33_000, 59_000));
+    }
+    // Which letters come within a second after a scroll.
+    let mut last: Option<Duration> = None;
+    for (at, new) in &mut ticks {
+        if new.scroll {
+            last = Some(*at);
+        }
+        new.behind = last.is_some_and(|l| *at <= l + Duration::from_secs(1));
+    }
+    ticks
+}
+
+/// What one run showed.
+#[derive(Debug, Default)]
+struct Seen {
+    /// ms from each letter to the first frame at the viewer that shows it:
+    /// those within a second of a scroll, and the others.
+    behind: Vec<f64>,
+    alone: Vec<f64>,
+    never: usize,
+    skipped: usize,
+    /// Every sent frame's bytes, and when each packet left, and its data.
+    bytes: u64,
+    out: Vec<(Duration, u64)>,
+    packets: u64,
+    lost: u64,
+    t3: u64,
+    /// The limit at each tenth of a second, Mbit/s; 0 for none.
+    limit: Vec<f64>,
+    end: Option<LossLimit>,
+    /// ms from its write to its arrival of each small message on a stream of
+    /// its own.
+    small: Vec<f64>,
+    secs: f64,
+}
+
+/// A person at `ticks` over `way`, with the limit by loss `on` or off.
+async fn at_the_desk(way: &Way, ticks: Vec<(Duration, New)>, seed: u64, on: bool) -> Seen {
+    let tap = Arc::new(Tap::default());
+    let path = way.path(seed, &tap);
+    on_a_path(path, &tap, ticks, on).await
+}
+
+async fn on_a_path(path: Path, tap: &Tap, ticks: Vec<(Duration, New)>, on: bool) -> Seen {
+    let n = ticks.len();
+    let secs = ticks.last().map_or(0.0, |t| t.0.as_secs_f64());
+    // The small messages come behind the frames in one table.
+    let smalls = (secs * 4.0) as usize;
+    let came = Arc::new(StdMutex::new(vec![None; n + smalls]));
+    let (agent, viewer) = associate(path.agent, path.viewer, Arc::clone(&came), true).await;
+    if on {
+        agent.limit_by_loss().await;
+    }
+    let (video, other) = (
+        agent
+            .open_stream(1, PayloadProtocolIdentifier::Binary)
+            .await
+            .unwrap(),
+        agent
+            .open_stream(2, PayloadProtocolIdentifier::Binary)
+            .await
+            .unwrap(),
+    );
+    let gauges = agent.gauges();
+    let limit_now = {
+        let gauges = gauges.clone();
+        move || {
+            gauges
+                .peek()
+                .limit
+                .map_or(0, |l| u32::try_from(l.bps).unwrap_or(u32::MAX))
+        }
+    };
+    let start = link_now();
+    let mut seen = Seen {
+        secs,
+        ..Seen::default()
+    };
+    // The send task, six frames deep.
+    let (tx, mut rx) = mpsc::channel::<(usize, usize)>(6);
+    let head: Arc<StdMutex<Option<Instant>>> = Arc::default();
+    let inflight = Arc::new(AtomicU64::new(0));
+    let sender = {
+        let (video, head) = (Arc::clone(&video), Arc::clone(&head));
+        let inflight = Arc::clone(&inflight);
+        tokio::spawn(async move {
+            while let Some((k, len)) = rx.recv().await {
+                *head.lock().unwrap() = Some(link_now());
+                if !write_frame(&video, k, len).await {
+                    return;
+                }
+                *head.lock().unwrap() = None;
+                inflight.fetch_sub(len as u64, Ordering::Relaxed);
+            }
+        })
+    };
+    let small = tokio::spawn(async move {
+        let mut at = Vec::new();
+        for i in 0..smalls {
+            let due = start + ms(250) * i as u32;
+            tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
+            at.push(link_now());
+            if !write_frame(&other, n + i, 60).await {
+                break;
+            }
+        }
+        at
+    });
+    let limits: Arc<StdMutex<Vec<f64>>> = Arc::default();
+    let watch = {
+        let (limit_now, limits) = (limit_now.clone(), Arc::clone(&limits));
+        tokio::spawn(async move {
+            loop {
+                limits.lock().unwrap().push(f64::from(limit_now()) / 1e6);
+                tokio::time::sleep(ms(100)).await;
+            }
+        })
+    };
+    let mut sent = Vec::new();
+    let mut owed = 0_usize;
+    let mut encoded = start;
+    for (k, &(at, new)) in ticks.iter().enumerate() {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(start + at)).await;
+        owed = owed.max(new.len);
+        if owed == 0 {
+            continue;
+        }
+        let limit = limit_now();
+        let ceiling = match limit {
+            0 => CEILING,
+            bps => CEILING.min((u64::from(bps) * 85 / 100) as u32),
+        };
+        let wait = head.lock().unwrap().map_or(0.0, |h| {
+            link_now().saturating_duration_since(h).as_secs_f64() * 1e3
+        });
+        let skip = direct_gate_trips(
+            inflight.load(Ordering::Relaxed) as usize,
+            direct_queue_budget_bytes_at(ceiling, QUEUE_MS),
+            direct_queue_hard_budget_bytes_at(ceiling, 100, QUEUE_MS),
+            wait,
+            QUEUE_MS,
+        );
+        if skip || tx.capacity() == 0 {
+            seen.skipped += 1;
+            continue;
+        }
+        let now = link_now();
+        let span = (now - encoded).min(Duration::from_secs(1)).max(ms(33));
+        encoded = now;
+        let most = f64::from(ceiling) * span.as_secs_f64() / 8.0;
+        let len = owed.min(most as usize).max(HEAD);
+        if tx.try_send((k, len)).is_ok() {
+            inflight.fetch_add(len as u64, Ordering::Relaxed);
+            sent.push((k, len));
+            owed = 0;
+        }
+    }
+    drop(tx);
+    let _ = tokio::time::timeout(Duration::from_secs(20), sender).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let g = gauges.peek();
+    seen.end = g.limit;
+    seen.t3 = g.t3_expiries;
+    watch.abort();
+    seen.limit = std::mem::take(&mut limits.lock().unwrap());
+    let small_at = small.await.unwrap();
+    let _ = agent.close().await;
+    let _ = viewer.close().await;
+    let came = came.lock().unwrap().clone();
+    let flown = (path.sent)();
+    seen.packets = flown.iter().filter(|p| !p.data.is_empty()).count() as u64;
+    seen.lost = flown
+        .iter()
+        .filter(|p| p.lost && !p.data.is_empty())
+        .count() as u64;
+    seen.bytes = sent.iter().map(|s| s.1 as u64).sum();
+    let data = |p: &Tapped| p.data.iter().map(|d| u64::from(d.len)).sum::<u64>();
+    let out = tap.sent();
+    let out = out.iter().filter(|p| !p.data.is_empty());
+    seen.out = out
+        .map(|p| (p.at.saturating_duration_since(start), data(p)))
+        .collect();
+    // The first frame at or after each letter to be at the viewer.
+    let mut shows: Option<Instant> = None;
+    for k in (0..n).rev() {
+        shows = came[k].map_or(shows, |at| Some(shows.map_or(at, |s| s.min(at))));
+        let (at, new) = ticks[k];
+        if !new.letter {
+            continue;
+        }
+        match shows {
+            Some(t) => {
+                let wait = t.saturating_duration_since(start + at).as_secs_f64() * 1e3;
+                if new.behind {
+                    seen.behind.push(wait);
+                } else {
+                    seen.alone.push(wait);
+                }
+            }
+            None => seen.never += 1,
+        }
+    }
+    for (i, at) in small_at.into_iter().enumerate() {
+        if let Some(t) = came[n + i] {
+            let wait = t.saturating_duration_since(at).as_secs_f64() * 1e3;
+            seen.small.push(wait);
+        }
+    }
+    seen
+}
+
+fn three(v: &[f64]) -> String {
+    format!(
+        "{:.0} / {:.0} / {:.0}",
+        pct(v, 50.0),
+        pct(v, 90.0),
+        pct(v, 99.0)
+    )
+}
+
+/// Runs of one cell, pooled.
+struct Cell {
+    lost: f64,
+    behind: Vec<f64>,
+    alone: Vec<f64>,
+    small: Vec<f64>,
+}
+
+/// `seeds` runs of `secs` of a screen over a way.
+async fn cell(
+    name: &str,
+    way: impl Fn(u64) -> Way,
+    screen: Screen,
+    on: bool,
+    seeds: u64,
+    secs: u64,
+) -> (Cell, Vec<Seen>) {
+    let mut runs = Vec::new();
+    for seed in 1..=seeds {
+        runs.push(at_the_desk(&way(seed), desk(screen, seed, secs), seed, on).await);
+    }
+    let pool = |f: fn(&Seen) -> &Vec<f64>| -> Vec<f64> {
+        runs.iter().flat_map(|r| f(r).iter().copied()).collect()
+    };
+    let sum = |f: fn(&Seen) -> u64| runs.iter().map(f).sum::<u64>();
+    let c = Cell {
+        lost: sum(|r| r.lost) as f64 / sum(|r| r.packets).max(1) as f64,
+        behind: pool(|r| &r.behind),
+        alone: pool(|r| &r.alone),
+        small: pool(|r| &r.small),
+    };
+    let limit: Vec<f64> = pool(|r| &r.limit);
+    let limited: Vec<f64> = limit.iter().copied().filter(|&l| l > 0.0).collect();
+    let secs: f64 = runs.iter().map(|r| r.secs).sum();
+    println!(
+        "V1 {name}, {screen:?}, on {on} | lost {:.1} % of {} | letter behind a scroll {} ms ({}), else {} ({}) | small {} | {:.2} Mbit/s made | skipped {} never {} T3 {} | limited {:.0} %, Mbit/s p10/50/90 {:.1}/{:.1}/{:.1} | starts {} {:?}",
+        c.lost * 100.0,
+        sum(|r| r.packets),
+        three(&c.behind),
+        c.behind.len(),
+        three(&c.alone),
+        c.alone.len(),
+        three(&c.small),
+        sum(|r| r.bytes) as f64 * 8.0 / 1e6 / secs,
+        sum(|r| r.skipped as u64),
+        sum(|r| r.never as u64),
+        sum(|r| r.t3),
+        limited.len() as f64 * 100.0 / limit.len().max(1) as f64,
+        pct(&limited, 10.0),
+        pct(&limited, 50.0),
+        pct(&limited, 90.0),
+        sum(|r| r.end.map_or(0, |l| l.starts)),
+        runs.iter()
+            .map(|r| r.end.and_then(|l| l.let_go))
+            .collect::<Vec<Option<LetGo>>>(),
+    );
+    (c, runs)
+}
+
+/// Every cell, V1 off and on: what the numbers of the PR come from.
+#[tokio::test(start_paused = true)]
+#[ignore = "a measurement"]
+async fn every_way_with_and_without() {
+    let pick = std::env::var("V1_CELLS").unwrap_or_default();
+    let secs = std::env::var("V1_SECS").ok().and_then(|v| v.parse().ok());
+    let secs = secs.unwrap_or(120);
+    let lossy = |share: f64, limit: Vec<(u64, u64)>| Way {
+        limit,
+        depth: DEPTH,
+        own: Some(losing(share)),
+    };
+    type Make = Box<dyn Fn(u64) -> Way>;
+    let ways: Vec<(&str, Make)> = vec![
+        ("1.0", Box::new(|_| Way::limited(1_000_000))),
+        ("1.5", Box::new(|_| Way::limited(1_500_000))),
+        ("2.5", Box::new(|_| Way::limited(LIMIT))),
+        ("3.2", Box::new(|_| Way::limited(3_200_000))),
+        ("swing", Box::new(move |seed| Way::swinging(seed, secs))),
+        (
+            "lifted",
+            Box::new(|_| Way {
+                limit: vec![(0, LIMIT), (30, 20_000_000)],
+                depth: DEPTH,
+                own: None,
+            }),
+        ),
+        (
+            "hiccup",
+            Box::new(|_| Way {
+                limit: vec![(0, FREE), (20, 1_000_000), (23, FREE)],
+                depth: DEPTH,
+                own: None,
+            }),
+        ),
+        ("own7", Box::new(move |_| lossy(0.07, vec![]))),
+        ("own3", Box::new(move |_| lossy(0.03, vec![]))),
+        (
+            "own3bad",
+            Box::new(move |_| lossy(0.03, vec![(0, FREE), (20, LIMIT), (80, FREE)])),
+        ),
+        (
+            "clustered",
+            Box::new(|_| Way {
+                limit: vec![],
+                depth: DEPTH,
+                own: Some(Weather::CLUSTERED),
+            }),
+        ),
+        (
+            "clean",
+            Box::new(|_| Way {
+                limit: vec![],
+                depth: DEPTH,
+                own: None,
+            }),
+        ),
+    ];
+    for (name, way) in &ways {
+        if !pick.is_empty() && !pick.split(',').any(|p| p == *name) {
+            continue;
+        }
+        for screen in [Screen::Busy, Screen::Light] {
+            for on in [false, true] {
+                let (_, runs) = cell(name, way, screen, on, 5, secs).await;
+                if on {
+                    let line: Vec<String> = runs[0]
+                        .limit
+                        .iter()
+                        .step_by(20)
+                        .map(|l| format!("{l:.1}"))
+                        .collect();
+                    println!("    run 1, every 2 s: {}", line.join(" "));
+                }
+            }
+        }
+    }
+}
+
+/// No limit at all, and what the path loses by itself.
+fn open(own: Option<Weather>) -> Way {
+    Way {
+        limit: vec![],
+        depth: DEPTH,
+        own,
+    }
+}
+
+fn mbit(r: &Seen, from: u64, to: u64) -> f64 {
+    let within = |o: &&(Duration, u64)| o.0 >= ms(from * 1_000) && o.0 < ms(to * 1_000);
+    let bytes: u64 = r.out.iter().filter(within).map(|o| o.1).sum();
+    bytes as f64 * 8.0 / (to - from) as f64 / 1e6
+}
+
+/// The red cell of #5485: over a tenth of the packets lost, and a letter typed
+/// behind a scroll waits most of a second. With the limit by loss under a
+/// twentieth is lost, and the letter waits less than half as long.
+#[tokio::test(start_paused = true)]
+async fn a_busy_screen_on_a_limited_path_loses_little() {
+    let way = |_| Way::limited(LIMIT);
+    let (off, _) = cell("2.5", way, Screen::Busy, false, 2, 60).await;
+    let (on, _) = cell("2.5", way, Screen::Busy, true, 2, 60).await;
+    assert!(off.lost > 0.1, "the red cell: {}", off.lost);
+    assert!(on.lost < 0.05, "{}", on.lost);
+    for q in [50.0, 90.0] {
+        let (was, is) = (pct(&off.behind, q), pct(&on.behind, q));
+        assert!(is < was / 2.0, "p{q}: {is} ms, without it {was}");
+        assert!(pct(&on.alone, q) <= pct(&off.alone, q));
+        assert!(pct(&on.small, q) <= pct(&off.small, q));
+    }
+}
+
+/// The field session's own numbers, 0.5 to 0.7 Mbit/s and 15 to 31 % lost: a
+/// screen of letters and scrolls on a limit of 1.5 Mbit/s. A letter with no
+/// scroll near it was never late there, and is not now.
+#[tokio::test(start_paused = true)]
+async fn the_field_session_s_loss_and_its_cure() {
+    let way = |_| Way::limited(1_500_000);
+    let (off, runs) = cell("1.5", way, Screen::Light, false, 2, 120).await;
+    let (on, _) = cell("1.5", way, Screen::Light, true, 2, 120).await;
+    let sent: u64 = runs.iter().map(|r| r.bytes).sum();
+    let sent = sent as f64 * 8.0 / 1e6 / runs.iter().map(|r| r.secs).sum::<f64>();
+    assert!((0.4..0.8).contains(&sent), "{sent} Mbit/s");
+    assert!((0.15..0.35).contains(&off.lost), "{}", off.lost);
+    assert!(on.lost < 0.05, "{}", on.lost);
+    let (was, is) = (pct(&off.behind, 90.0), pct(&on.behind, 90.0));
+    assert!(is < was / 2.0, "p90: {is} ms, without it {was}");
+    assert!(pct(&on.alone, 50.0) <= pct(&off.alone, 50.0));
+}
+
+/// Other limits, one that moves, and an encoder that spends all it may.
+#[tokio::test(start_paused = true)]
+async fn it_finds_the_rate_of_any_limit() {
+    for (name, way, screen) in [
+        ("1.5", Way::limited(1_500_000), Screen::Busy),
+        ("3.2", Way::limited(3_200_000), Screen::Busy),
+        ("swing", Way::swinging(3, 60), Screen::Busy),
+        ("2.5", Way::limited(LIMIT), Screen::Endless),
+    ] {
+        let (on, runs) = cell(name, |_| way.clone(), screen, true, 1, 60).await;
+        assert!(on.lost < 0.05, "{name}: {}", on.lost);
+        if screen == Screen::Endless {
+            let sent = mbit(&runs[0], 20, 60);
+            assert!((1.8..2.6).contains(&sent), "{sent} Mbit/s");
+        }
+    }
+}
+
+/// The limit goes from 2.5 to 20 Mbit/s: twice the rate within 15 s.
+#[tokio::test(start_paused = true)]
+async fn a_limit_that_lifts_gives_the_rate_back() {
+    let way = |_| Way {
+        limit: vec![(0, LIMIT), (30, 20_000_000)],
+        depth: 30_000,
+        own: None,
+    };
+    let (_, runs) = cell("lifted", way, Screen::Endless, true, 1, 60).await;
+    let (before, after) = (mbit(&runs[0], 20, 30), mbit(&runs[0], 40, 45));
+    assert!(after >= 2.0 * before, "{before} then {after} Mbit/s");
+}
+
+/// A loss the rate does not cause costs no rate: 7 % of every packet lost
+/// whatever is sent.
+#[tokio::test(start_paused = true)]
+async fn a_loss_that_is_the_path_s_own_costs_no_rate() {
+    let way = |_| open(Some(losing(0.07)));
+    let (_, off) = cell("own7", way, Screen::Busy, false, 1, 120).await;
+    let (_, on) = cell("own7", way, Screen::Busy, true, 1, 120).await;
+    let (was, is) = (mbit(&off[0], 60, 120), mbit(&on[0], 60, 120));
+    assert!(is >= 0.85 * was, "{was} without it, {is} Mbit/s");
+}
+
+/// The weather #5424 captured, 15 % lost for 3 s and 1 % for 5, over and over:
+/// a cut at the end of a bad stretch looks like a cure. It is no rate's loss.
+/// Up to a quarter of the rate is what the limit may cost there, and the
+/// letters that wait longest wait no longer. The median says nothing here: over
+/// three runs it was 67 ms for 53 without it, over five 99 for 110.
+#[tokio::test(start_paused = true)]
+async fn a_loss_that_comes_and_goes_costs_little() {
+    let way = |_| open(Some(Weather::CLUSTERED));
+    let (off, was) = cell("clustered", way, Screen::Busy, false, 3, 120).await;
+    let (on, is) = cell("clustered", way, Screen::Busy, true, 3, 120).await;
+    let sum = |runs: &[Seen]| runs.iter().map(|r| mbit(r, 0, 120)).sum::<f64>() / 3.0;
+    let (was, is) = (sum(&was), sum(&is));
+    assert!(is >= 0.75 * was, "{was} without it, {is} Mbit/s");
+    let (was, is) = (pct(&off.behind, 90.0), pct(&on.behind, 90.0));
+    assert!(is <= 1.1 * was, "p90: {is} ms, without it {was}");
+}
+
+/// And 3 % of every packet, a minute of a limit at 2.5 Mbit/s, and the limit
+/// lifted: the rate comes back over the 3 %.
+#[tokio::test(start_paused = true)]
+async fn the_rate_comes_back_over_the_path_s_own_loss() {
+    let way = |_| Way {
+        limit: vec![(0, FREE), (20, LIMIT), (80, FREE)],
+        depth: DEPTH,
+        own: Some(losing(0.03)),
+    };
+    let (_, off) = cell("own3bad", way, Screen::Endless, false, 1, 140).await;
+    let (_, on) = cell("own3bad", way, Screen::Endless, true, 1, 140).await;
+    let during = mbit(&on[0], 50, 80);
+    assert!(during > 1.5, "{during} Mbit/s under the limit");
+    let (was, is) = (mbit(&off[0], 110, 140), mbit(&on[0], 110, 140));
+    assert!(is >= 0.85 * was, "{was} without it, {is} Mbit/s after");
+}
+
+/// Where nothing is lost, and where only a little is, the limit changes
+/// nothing: every packet leaves when it did, with what it held.
+#[tokio::test(start_paused = true)]
+async fn a_clean_path_sees_no_difference() {
+    for own in [None, Some(losing(0.01))] {
+        let way = |_| open(own);
+        let (_, off) = cell("clean", way, Screen::Busy, false, 1, 60).await;
+        let (_, on) = cell("clean", way, Screen::Busy, true, 1, 60).await;
+        assert_eq!(on[0].end.map(|l| l.starts), Some(0));
+        assert!(off[0].out.len() > 10_000);
+        assert!(off[0].out == on[0].out, "the packets differ");
+    }
+}
+
+/// A relay over TCP drops what waited too long there. A screen that sends it
+/// more than it carries turns the limit on there too, and is no worse for it.
+#[tokio::test(start_paused = true)]
+async fn a_relay_over_tcp_is_no_worse_for_it() {
+    let mut arms = Vec::new();
+    for on in [false, true] {
+        let path = relay_path(Some(ms(400)), true);
+        let r = on_a_path(path, &Tap::default(), desk(Screen::Busy, 1, 60), on).await;
+        let bits = r.bytes as f64 * 8.0 / 1e6 / r.secs;
+        println!(
+            "V1 relay, on {on} | lost {} of {} | letter behind a scroll {} ms, else {} | {bits:.2} Mbit/s made | {:?}",
+            r.lost,
+            r.packets,
+            three(&r.behind),
+            three(&r.alone),
+            r.end
+        );
+        arms.push((r.lost, pct(&r.behind, 90.0), pct(&r.alone, 90.0)));
+    }
+    let [off, on] = arms[..] else { unreachable!() };
+    assert!(on.0 <= off.0, "{off:?} {on:?}");
+    assert!(
+        on.1 <= 1.05 * off.1 && on.2 <= 1.05 * off.2,
+        "{off:?} {on:?}"
+    );
+}
+
+/// A letter's own small picture behind a picture of 38 KB at 2.5 Mbit/s: they
+/// share a stream and stay in order, so it waits for all of it, 120 ms. A small
+/// message of another stream passes it, however much waits.
+#[tokio::test(start_paused = true)]
+async fn a_small_message_passes_a_large_picture() {
+    const PICTURES: usize = 30;
+    let desk = |big: usize| -> Vec<(Duration, New)> {
+        // The screen that turns the limit on, then a picture of `big` every
+        // second with a letter right after it.
+        let mut ticks = desk(Screen::Endless, 1, 20);
+        for i in 0..PICTURES as u64 {
+            let at = ms(22_000 + 1_000 * i);
+            let len = big;
+            ticks.push((
+                at,
+                New {
+                    len,
+                    ..New::default()
+                },
+            ));
+            ticks.push((
+                at + ms(17),
+                New {
+                    len: 1_000,
+                    letter: true,
+                    ..New::default()
+                },
+            ));
+        }
+        ticks
+    };
+    let way = Way::limited(LIMIT);
+    let mut waits = Vec::new();
+    for big in [1_000, 38_000] {
+        let r = at_the_desk(&way, desk(big), 1, true).await;
+        assert!(r.end.is_some_and(|l| l.bps > 0), "{:?}", r.end);
+        // The last come first. The first picture is what the endless screen
+        // still owed.
+        let alone = &r.alone[..PICTURES - 2];
+        let small = &r.small[r.small.len() - 4 * PICTURES..];
+        println!(
+            "V1 behind a picture of {big} B | letter {} ms | small, all along {} ms | limit {:?}",
+            three(alone),
+            three(small),
+            r.end
+        );
+        // At most the rest of one message of 16 KB is before it.
+        assert!(pct(small, 100.0) < 80.0, "{}", pct(small, 100.0));
+        waits.push(pct(alone, 50.0));
+    }
+    assert!(waits[0] < 20.0, "{waits:?}");
+    assert!((80.0..170.0).contains(&waits[1]), "{waits:?}");
+}
+
+/// What the runs of one arm add up to: the letters' waits behind a scroll and
+/// else, and the encoder's targets.
+#[derive(Default)]
+struct Arm {
+    behind: Vec<f64>,
+    alone: Vec<f64>,
+    target: Vec<f64>,
+    packets: u64,
+    lost: u64,
+    kbytes: u64,
+}
+
+/// The letter's wait with the agent's own rate controller in the loop
+/// ([`closed_loop`]), V1 off and on at once, on the real clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "minutes on the real clock: run it alone"]
+async fn the_letter_with_the_controller_in_the_loop() {
+    #[cfg(target_os = "windows")]
+    let _timer = crate::win_timer::TimerResolutionGuard::request_1ms();
+    const SECS: u64 = 90;
+    let tick = |at: Duration| (at.as_secs_f64() * 30.0) as usize;
+    for (name, way) in [
+        ("1.5", (|_| Way::limited(1_500_000)) as fn(u64) -> Way),
+        ("2.5", |_| Way::limited(LIMIT)),
+        ("swing", |seed| Way::swinging(seed, SECS)),
+        ("clean", |_| Way {
+            limit: vec![],
+            depth: DEPTH,
+            own: None,
+        }),
+    ] {
+        for screen in [Screen::Busy, Screen::Light] {
+            let mut runs = Vec::new();
+            for seed in 1..=6 {
+                let ticks = desk(screen, seed, SECS);
+                let mut want = vec![None; SECS as usize * 30];
+                for &(at, new) in ticks.iter().filter(|t| t.1.len > 0) {
+                    want[tick(at)] = Some((new.len, new.scroll));
+                }
+                for on in [false, true] {
+                    let path = way(seed).path(seed, &Arc::default());
+                    let run = closed_loop::over(path, want.clone(), true, Some(on));
+                    runs.push((ticks.clone(), on, tokio::spawn(run)));
+                }
+            }
+            let mut arms = [Arm::default(), Arm::default()];
+            for (ticks, on, run) in runs {
+                let r = run.await.unwrap();
+                let arm = &mut arms[usize::from(on)];
+                for (at, new) in ticks.into_iter().filter(|t| t.1.letter) {
+                    if let Some(wait) = r.waits[tick(at)] {
+                        let of = if new.behind {
+                            &mut arm.behind
+                        } else {
+                            &mut arm.alone
+                        };
+                        of.push(wait);
+                    }
+                }
+                arm.target.extend(r.target);
+                arm.packets += r.packets;
+                arm.lost += r.lost;
+                arm.kbytes += r.kbytes;
+            }
+            for (on, arm) in [false, true].into_iter().zip(arms) {
+                println!(
+                    "V1 loop {name}, {screen:?}, on {on} | lost {:.1} % of {} | letter behind a scroll {} ms ({}), else {} ({}) | {:.2} Mbit/s | target Mbit/s p10/50/90 {:.1}/{:.1}/{:.1}",
+                    arm.lost as f64 * 100.0 / arm.packets.max(1) as f64,
+                    arm.packets,
+                    three(&arm.behind),
+                    arm.behind.len(),
+                    three(&arm.alone),
+                    arm.alone.len(),
+                    arm.kbytes as f64 * 8.0 / 1e3 / (6.0 * SECS as f64),
+                    pct(&arm.target, 10.0),
+                    pct(&arm.target, 50.0),
+                    pct(&arm.target, 90.0),
+                );
+            }
+        }
+    }
+}
+
+/// How evenly the packets leave on THIS host's own clock: an encoder that
+/// spends all it may, on the limited path. The daemon asks Windows for a timer
+/// of 1 ms at its start, and so does this.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement on the real clock: run it alone"]
+async fn the_spacing_on_this_host() {
+    #[cfg(target_os = "windows")]
+    let _timer = std::env::var_os("V1_COARSE")
+        .is_none()
+        .then(crate::win_timer::TimerResolutionGuard::request_1ms);
+    let r = at_the_desk(&Way::limited(LIMIT), desk(Screen::Endless, 1, 60), 1, true).await;
+    // From 20 s on: the limit has started and settled.
+    let out: Vec<f64> = r.out.iter().map(|o| o.0.as_secs_f64() * 1e3).collect();
+    let out: Vec<f64> = out.into_iter().filter(|&t| t > 20_000.0).collect();
+    let gaps: Vec<f64> = out.windows(2).map(|w| w[1] - w[0]).collect();
+    // How many packets leave within 2 ms of the first of them.
+    let mut bursts = [0_usize; 9];
+    let mut i = 0;
+    while i < out.len() {
+        let n = out[i..].iter().take_while(|&&t| t < out[i] + 2.0).count();
+        bursts[n.min(8)] += n;
+        i += n;
+    }
+    let bytes: u64 = r.out.iter().filter(|o| o.0 > ms(20_000)).map(|o| o.1).sum();
+    println!(
+        "V1 spacing | {} packets, {:.2} Mbit/s, the limit p50 {:.2} | gap ms p5/50/90/99/max {:.1}/{:.1}/{:.1}/{:.1}/{:.1} | packets in groups of 1..8+ {:?} | lost {:.1} %",
+        out.len(),
+        bytes as f64 * 8.0 / (r.secs - 20.0) / 1e6,
+        pct(&r.limit[200..], 50.0),
+        pct(&gaps, 5.0),
+        pct(&gaps, 50.0),
+        pct(&gaps, 90.0),
+        pct(&gaps, 99.0),
+        pct(&gaps, 100.0),
+        &bursts[1..],
+        r.lost as f64 * 100.0 / r.packets as f64,
+    );
+}

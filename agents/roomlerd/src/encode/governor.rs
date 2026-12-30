@@ -443,6 +443,8 @@ pub struct RateGovernor {
     /// the age loop and the prior's push-back (B4a-2). Off, in shadow and on a
     /// direct session it never acts, and nothing here reads it.
     budget_path: Option<super::pipe::PathRate>,
+    /// #5485 — the rate loss limits SCTP to, bits a second; 0 for none.
+    send_limit_bps: u32,
     /// FR-148 D46 B2 — the last window's [`Take`](super::pair_memory::Take)
     /// when the gate found it valid, `None` when it did not (or before the
     /// first): what a delivery sample's push-back is filed under
@@ -665,6 +667,7 @@ impl RateGovernor {
             evidence: super::evidence::Rejections::default(),
             belief: super::pipe::Pipe::default(),
             budget_path: None,
+            send_limit_bps: 0,
             sample_take: None,
             readings_refuted: 0,
             last_reading_bps: None,
@@ -817,7 +820,7 @@ impl RateGovernor {
         if constrained {
             self.learner.effective_ceiling(plan_ceiling_bps)
         } else {
-            plan_ceiling_bps
+            self.under_the_limit(plan_ceiling_bps)
         }
     }
 
@@ -829,7 +832,21 @@ impl RateGovernor {
         if constrained {
             self.learner.ceiling_for(plan_ceiling_bps)
         } else {
-            plan_ceiling_bps
+            self.under_the_limit(plan_ceiling_bps)
+        }
+    }
+
+    /// #5485 — the rate loss limits SCTP to now, bits a second; 0 for none.
+    pub fn note_send_limit(&mut self, bps: u64) {
+        self.send_limit_bps = u32::try_from(bps).unwrap_or(u32::MAX);
+    }
+
+    /// #5485 — a direct session's ceiling, or its floor, under that rate:
+    /// what is made faster than it leaves only waits in the agent's own queue.
+    fn under_the_limit(&self, bps: u32) -> u32 {
+        match self.send_limit_bps {
+            0 => bps,
+            limit => bps.min(super::goodput::under(limit)),
         }
     }
 
@@ -1146,6 +1163,23 @@ impl RateGovernor {
         // source, and so does each floor stage: the line that reports a move
         // the bound made names the stage whose number was in force.
         let (plan_bps, mut ceiling_src) = (ceiling_bps, CeilingSource::Plan);
+        // #5485 — first, and the floor with it: `set_ceiling` raises a
+        // ceiling to its floor, and a large direct desktop's stands at 3 Mbps.
+        let (ceiling_bps, floor_bps) = if constrained || self.send_limit_bps == 0 {
+            (ceiling_bps, floor_bps)
+        } else {
+            (
+                self.under_the_limit(ceiling_bps),
+                self.under_the_limit(floor_bps),
+            )
+        };
+        let limited_bps = ceiling_bps;
+        retag(
+            &mut ceiling_src,
+            plan_bps,
+            limited_bps,
+            CeilingSource::Limit,
+        );
         let ceiling_bps = if self.measured_ceiling
             && !constrained
             && let Some(g) = self.goodput.estimate_bps(now)
@@ -1154,7 +1188,12 @@ impl RateGovernor {
         } else {
             ceiling_bps
         };
-        retag(&mut ceiling_src, plan_bps, ceiling_bps, CeilingSource::Pipe);
+        retag(
+            &mut ceiling_src,
+            limited_bps,
+            ceiling_bps,
+            CeilingSource::Pipe,
+        );
         // FR-59 P3 — the viewer's arrival rate, while it is still live.
         // Expired here rather than at the window fold because a viewer that
         // goes SILENT is silent, not congested, and the fold only runs when
@@ -3539,6 +3578,36 @@ mod tests {
             applied.bps, 8_500_000,
             "12M nominal clamped to 0.85 × 10M measured"
         );
+    }
+
+    /// #5485 — while loss limits what SCTP sends, a direct session makes 85 %
+    /// of that and no more, whatever its plan and its floor say, and it says
+    /// why. A relayed one has its own bounds.
+    #[test]
+    fn a_direct_ceiling_and_its_floor_stay_under_the_limit_by_loss() {
+        const FLOOR: u32 = 3_000_000;
+        let t0 = Instant::now();
+        let mut g = gov(t0);
+        let open = g.pre_encode_tick(CEILING, FLOOR, false, DEPTH, t0).unwrap();
+        assert_eq!(open.bps, CEILING);
+
+        g.note_send_limit(2_000_000);
+        assert_eq!(g.effective_ceiling(CEILING, false), 1_700_000);
+        assert_eq!(g.ceiling_for(CEILING, false), 1_700_000);
+        assert_eq!(g.ceiling_for(CEILING, true), CEILING, "relayed");
+        let t1 = t0 + Duration::from_secs(1);
+        let under = g.pre_encode_tick(CEILING, FLOOR, false, DEPTH, t1).unwrap();
+        assert_eq!(under.bps, 1_700_000);
+
+        // A limit over the ceiling changes nothing, nor one that let go.
+        for limit in [u64::MAX, 0] {
+            g.note_send_limit(limit);
+            assert_eq!(g.effective_ceiling(CEILING, false), CEILING);
+        }
+        let mut relayed = gov(t0);
+        relayed.note_send_limit(2_000_000);
+        let applied = relayed.pre_encode_tick(CEILING, FLOOR, true, DEPTH, t0);
+        assert_eq!(applied.unwrap().bps, CEILING);
     }
 
     /// FR-59 P1 — the whole point, end to end: on a CONSTRAINED transport

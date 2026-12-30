@@ -12,6 +12,7 @@
 
 use super::*;
 use crate::encode::governor::{GateSkip, GovernorFlags, RateGovernor};
+use crate::encode::rate_profile;
 use crate::encode::viewer_rate::{self, ViewerFeedback};
 
 const FPS: u32 = 30;
@@ -65,26 +66,51 @@ pub(super) struct Looped {
     never: usize,
     skipped: usize,
     /// The target at each second, Mbit/s.
-    target: Vec<f64>,
+    pub(super) target: Vec<f64>,
     t3: u64,
-    kbytes: u64,
+    pub(super) kbytes: u64,
+    /// Of each change, as `seen`; the agent's packets, and those lost.
+    pub(super) waits: Vec<Option<f64>>,
+    pub(super) packets: u64,
+    pub(super) lost: u64,
+    pub(super) limit: Option<webrtc::sctp::association::gauges::LossLimit>,
 }
 
 async fn looped(weather: Weather, seed: u64, on: bool, secs: usize, scroll: usize) -> Looped {
-    let n = secs * FPS as usize;
-    let want = person(seed, n, scroll);
+    let want = person(seed, secs * FPS as usize, scroll);
     let path = lossy_path(Some(weather), None, seed);
+    over(path, want, on, None).await
+}
+
+/// `want` over `path`, recovering by time where `on`. With `paced`, and only
+/// there (#5485): the limit by loss is on where it says so, and the pump's byte
+/// gate stands before the encoder as it does on a direct path.
+pub(super) async fn over(
+    path: Path,
+    want: Vec<Option<(usize, bool)>>,
+    on: bool,
+    paced: Option<bool>,
+) -> Looped {
+    let n = want.len();
     let came: Arc<StdMutex<Vec<Option<Instant>>>> = Arc::new(StdMutex::new(vec![None; n]));
     let (agent, viewer) = associate(path.agent, path.viewer, Arc::clone(&came), on).await;
     let stream = agent
         .open_stream(1, PayloadProtocolIdentifier::Binary)
         .await
         .unwrap();
+    if paced == Some(true) {
+        agent.limit_by_loss().await;
+    }
+    let gauges = agent.gauges();
     let start = Instant::now();
     let captured = move |k: usize| start + CAPTURE * k as u32;
     let feedback = Arc::new(ViewerFeedback::new());
     let sent: Arc<StdMutex<Vec<(usize, usize)>>> = Arc::default();
     let written = Arc::new(AtomicU64::new(0));
+    // The pump's ledger: bytes handed to the send task and not yet to SCTP, and
+    // the frame it writes.
+    let inflight = Arc::new(AtomicU64::new(0));
+    let head: Arc<StdMutex<Option<usize>>> = Arc::default();
     let mut governor = RateGovernor::new(
         FPS,
         SEND_DEPTH,
@@ -96,15 +122,19 @@ async fn looped(weather: Weather, seed: u64, on: bool, secs: usize, scroll: usiz
     let (tx, mut rx) = mpsc::channel::<(usize, usize)>(SEND_DEPTH);
     let sender = {
         let (stream, written, sent) = (stream, Arc::clone(&written), Arc::clone(&sent));
+        let (inflight, head) = (Arc::clone(&inflight), Arc::clone(&head));
         let sink = governor.goodput_sink();
         tokio::spawn(async move {
             while let Some((k, len)) = rx.recv().await {
+                *head.lock().unwrap() = Some(k);
                 let began = Instant::now();
                 if !write_frame(&stream, k, len).await {
                     return;
                 }
                 sent.lock().unwrap().push((k, len));
                 written.fetch_add(len as u64, Ordering::Relaxed);
+                inflight.fetch_sub(len as u64, Ordering::Relaxed);
+                *head.lock().unwrap() = None;
                 sink.record_frame(len as u64, began.elapsed(), k == 0);
             }
         })
@@ -177,7 +207,21 @@ async fn looped(weather: Weather, seed: u64, on: bool, secs: usize, scroll: usiz
         if let Some((len, _)) = *want {
             owed = Some(owed.map_or(len, |o| o.max(len)));
         }
-        if tx.capacity() == 0 {
+        governor.note_send_limit(gauges.peek().limit.map_or(0, |l| l.bps));
+        let ceiling = governor.effective_ceiling(CEILING, false);
+        let gated = paced.is_some() && {
+            let head = *head.lock().unwrap();
+            let wait = head.map_or(0.0, |k| captured(k).elapsed().as_secs_f64() * 1e3);
+            let waits = inflight.load(Ordering::Relaxed) as usize;
+            rate_profile::direct_gate_trips(
+                waits,
+                rate_profile::direct_queue_budget_bytes_at(ceiling, 150),
+                rate_profile::direct_queue_hard_budget_bytes_at(ceiling, 100, 150),
+                wait,
+                150,
+            )
+        };
+        if tx.capacity() == 0 || gated {
             governor.on_gate_skip(GateSkip::Backpressure(Instant::now()));
             r.skipped += usize::from(want.is_some());
             continue;
@@ -198,13 +242,14 @@ async fn looped(weather: Weather, seed: u64, on: bool, secs: usize, scroll: usiz
             continue;
         }
         let Some(len) = owed else { continue };
-        governor.pre_encode_tick(CEILING, floor, false, tx.capacity(), Instant::now());
+        governor.pre_encode_tick(ceiling, floor, false, tx.capacity(), Instant::now());
         let now = Instant::now();
         let span = (now - encoded_at).min(Duration::from_secs(1));
         encoded_at = now;
         let most = f64::from(governor.applied_bps()) * span.as_secs_f64() / 8.0;
         let len = len.min(most as usize).max(16);
         if tx.try_send((k, len)).is_ok() {
+            inflight.fetch_add(len as u64, Ordering::Relaxed);
             owed = None;
         }
     }
@@ -212,10 +257,15 @@ async fn looped(weather: Weather, seed: u64, on: bool, secs: usize, scroll: usiz
     let _ = tokio::time::timeout(Duration::from_secs(20), sender).await;
     tokio::time::sleep(Duration::from_secs(5)).await;
     reporter.abort();
-    r.t3 = agent.gauges().peek().t3_expiries;
+    r.t3 = gauges.peek().t3_expiries;
+    r.limit = gauges.peek().limit;
     let _ = agent.close().await;
     let _ = viewer.close().await;
+    let up = (path.sent)();
+    r.packets = up.iter().filter(|p| !p.data.is_empty()).count() as u64;
+    r.lost = up.iter().filter(|p| p.lost && !p.data.is_empty()).count() as u64;
     let came = came.lock().unwrap().clone();
+    r.waits = vec![None; n];
     for &(k, len) in sent.lock().unwrap().iter() {
         r.kbytes += len as u64 / 1_000;
         match came[k] {
@@ -230,6 +280,7 @@ async fn looped(weather: Weather, seed: u64, on: bool, secs: usize, scroll: usiz
         if let (Some((_, scroll)), Some(at)) = (want[k], shows) {
             let ms = at.saturating_duration_since(captured(k)).as_secs_f64() * 1e3;
             r.seen.push(ms);
+            r.waits[k] = Some(ms);
             if scroll {
                 r.scrolled.push(ms);
             }

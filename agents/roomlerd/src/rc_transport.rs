@@ -80,6 +80,11 @@ pub struct Policy {
     /// the environment give, is webrtc-sctp's own recovery, byte for byte:
     /// only the session's paths set it ([`Policy::for_paths`]).
     pub sctp_recovery: bool,
+    /// #5485 — once the path loses much, the session's data channels are
+    /// spaced to a rate that follows the loss (webrtc-sctp's
+    /// `Association::limit_by_loss`). As `sctp_recovery`, on which it
+    /// stands: only the session's paths set it ([`Policy::for_paths`]).
+    pub sctp_pace: bool,
 }
 
 impl Default for Policy {
@@ -89,6 +94,7 @@ impl Default for Policy {
             gcm_only: true,
             sctp_packet: 0,
             sctp_recovery: false,
+            sctp_pace: false,
         }
     }
 }
@@ -114,6 +120,7 @@ impl Policy {
             gcm_only: !legacy_suites.is_some_and(truthy),
             sctp_packet: 0,
             sctp_recovery: false,
+            sctp_pace: false,
         }
     }
 
@@ -142,6 +149,7 @@ impl Policy {
             0
         };
         self.sctp_recovery = paths.is_new(MediaPath::SctpRecovery);
+        self.sctp_pace = paths.is_new(MediaPath::SctpPace);
         self
     }
 
@@ -159,6 +167,9 @@ impl Policy {
         }
         if self.sctp_recovery {
             setting.set_sctp_loss_recovery(true);
+        }
+        if self.sctp_pace {
+            setting.set_sctp_loss_limit(true);
         }
     }
 }
@@ -258,6 +269,21 @@ mod tests {
         assert_eq!(off.sctp_packet, SCTP_PACKET);
         let old_packet = resolve(&parse(Some("dc_packet")), &Entries::default());
         assert!(on.for_paths(&old_packet).sctp_recovery);
+    }
+
+    /// #5485 — `sctp_pace` is on by default, `rc_media_legacy` takes it
+    /// away alone, and without `sctp_recovery` it is off too.
+    #[test]
+    fn the_paths_give_the_limit_by_loss_and_legacy_takes_it_away() {
+        use crate::media_paths::{Entries, parse, resolve};
+        assert!(!Policy::default().sctp_pace, "only the paths set it");
+        let on = Policy::default().for_paths(&MediaPaths::default());
+        assert!(on.sctp_pace, "on by default");
+        let off = |entry| on.for_paths(&resolve(&parse(Some(entry)), &Entries::default()));
+        let alone = off("sctp_pace");
+        assert!(!alone.sctp_pace && alone.sctp_recovery);
+        let both = off("sctp_recovery");
+        assert!(!both.sctp_pace && !both.sctp_recovery);
     }
 
     #[test]
@@ -366,6 +392,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
         use std::time::{Duration, Instant};
 
+        use bson::oid::ObjectId;
         use bytes::Bytes;
         use tokio::sync::Mutex;
         use webrtc::api::APIBuilder;
@@ -378,6 +405,8 @@ mod tests {
         use webrtc::util::vnet::router::{Router, RouterConfig};
 
         use super::*;
+        use crate::encode::governor::{GovernorFlags, RateGovernor};
+        use crate::media_delivery::DeliverySampler;
         use crate::media_paths::MediaPaths;
         use crate::test_net::vnet_setting_engine;
 
@@ -400,6 +429,8 @@ mod tests {
         /// The viewer re-creates a session whose transport delivers nothing
         /// for about this long (`rcDecodeRestart.ts`).
         const VIEWER_BOUND: Duration = Duration::from_secs(10);
+        /// A direct session's ceiling, well over what any of these cells sends.
+        const CEILING: u32 = 50_000_000;
 
         /// What the path did with the agent's datagrams.
         #[derive(Default)]
@@ -623,6 +654,11 @@ mod tests {
             /// #5424 — whether it recovers by time, and the losses it found so
             /// and the probes it sent.
             recovery: Option<(bool, u64, u64)>,
+            /// #5485 — whether it has a limit by loss, and the ceiling the
+            /// pump's own step gave a governor at [`CEILING`]: the first one
+            /// under it, else the last.
+            limit: Option<bool>,
+            ceiling: u32,
             seen: String,
         }
 
@@ -673,7 +709,16 @@ mod tests {
                     .map(|r| r.load(Ordering::SeqCst))
                     .sum::<u64>()
             };
+            // #5485 — as the pump does before each frame.
+            let mut delivery = DeliverySampler::new(true);
+            let now = Instant::now();
+            let mut governor = RateGovernor::new(30, 2, GovernorFlags::default(), 0, None, now);
+            let mut ceiling = CEILING;
             let held = loop {
+                if ceiling == CEILING {
+                    delivery.gate(&agent, &mut governor, ObjectId::new(), false, false);
+                    ceiling = governor.ceiling_for(CEILING, false);
+                }
                 if total() >= sent {
                     break Some(t0.elapsed());
                 }
@@ -694,6 +739,7 @@ mod tests {
             }
             let (fast_retransmits, t3_expiries) =
                 gauges.map_or((0, 0), |g| (g.fast_retransmits, g.t3_expiries));
+
             let run = Run {
                 held,
                 received: total(),
@@ -703,6 +749,8 @@ mod tests {
                 largest_dropped: path.largest_dropped.load(Ordering::SeqCst),
                 fast_retransmits,
                 recovery: gauges.map(|g| (g.loss_recovery, g.lost_by_time, g.probes)),
+                limit: gauges.map(|g| g.limit.is_some()),
+                ceiling,
                 seen: format!(
                     "the viewer held {} of {sent} B in {held:?}; the path passed {} of the \
                      agent's datagrams (largest {} B), dropped {} over its size (largest {} B) \
@@ -837,6 +885,32 @@ mod tests {
             let old = run(lossy(legacy)).await;
             assert!(old.held.is_some() && old.lost > 0, "{}", old.seen);
             assert_eq!(old.recovery, Some((false, 0, 0)), "{}", old.seen);
+        }
+
+        /// #5485 — the switch and the pump's step, on a session's own
+        /// association that loses a fifth: by default the limit starts, and
+        /// the ceiling goes under it; with `rc_media_legacy=sctp_pace` there
+        /// is none, and the ceiling stands.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_session_that_loses_much_is_limited_and_its_ceiling_follows() {
+            use crate::media_paths::{Entries, parse, resolve};
+            let lossy = |paths| Cell {
+                budget: Some(PATH_BUDGET),
+                paths,
+                lose_every: Some(5),
+                frames: 5,
+                message: 16 * 1_024,
+                chatter: false,
+                bound: Duration::from_secs(30),
+            };
+            let new = run(lossy(MediaPaths::default())).await;
+            assert_eq!(new.limit, Some(true), "{}", new.seen);
+            assert!(new.ceiling < CEILING, "{}", new.seen);
+            let legacy = resolve(&parse(Some("sctp_pace")), &Entries::default());
+            let old = run(lossy(legacy)).await;
+            assert!(old.lost > 0, "{}", old.seen);
+            assert_eq!(old.limit, Some(false), "{}", old.seen);
+            assert_eq!(old.ceiling, CEILING, "{}", old.seen);
         }
 
         /// The rig delivers: the same session over a path that passes every
