@@ -831,6 +831,9 @@ The docs:
 - [ ] **AC7** — Docs updated in house style (tables, the walk as a mermaid flow, `file:line` anchors):
   `docs/installation.md`, `docs/security-baseline.md`, `.claude/rules/security.md`,
   `docs/operator-systemcontext-smoke.md` and the module docs listed under Phases, linked from `docs/README.md`.
+- [ ] **AC8** (from #4917, merged here on 2026-12-31): the two design passes, D5 (file transfer) and D11 (the
+  recorder's own writes), are decided, and their writes go by handle below the held machine folder. The gate's D5 and
+  D11 rows are gone, and the gate stays green.
 
 ## Open decisions
 
@@ -927,8 +930,8 @@ Each takes its default (2026-11-12); the operator may overturn any of them.
 
 ## Out of scope
 
-- File-transfer staging (`files.rs:1694-1696` and its pipeline): its own design pass (D5).
-- The recorder's own writes inside `recordings` (its partial files, muxer and export): their own design pass (D11).
+- File-transfer staging (`files.rs:1694-1696` and its pipeline): its own design pass (D5), which is in this FR since 2026-12-31 (AC8).
+- The recorder's own writes inside `recordings` (its partial files, muxer and export): their own design pass (D11), in this FR since 2026-12-31 (AC8).
   The folder itself is held (P3b-1).
 - The person's own daemon's files in their profile, which stay as they are.
 - macOS and Linux.

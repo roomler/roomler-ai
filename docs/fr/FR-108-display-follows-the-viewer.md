@@ -1,6 +1,14 @@
 # FR-108: Display follows the viewer — never on a screen someone is using
 
-**Issue:** [#2322](https://github.com/gjovanov/roomler-ai/issues/2322) · **Status:** in progress — P0
+**CLOSED 2026-12-31** (#2322), on the operator's word of that day. P1, P1b, P1c and P2 are live and field-verified, and
+`docs/display-match.md` describes them. P3 (modes no monitor offers) and P4 (several displays) were dropped by the
+operator on 2026-12-23, so AC9 to AC12 stay open here, pinned in the debt baseline. One fault goes on in
+[#5512](https://github.com/roomler/roomler-ai/issues/5512): after the controller signs a locked Windows computer in, the
+device can take the unlock for a person and refuse to switch.
+
+**Anchors:** master `27bab9d354` (closed 2026-12-31)
+
+**Issue:** [#2322](https://github.com/gjovanov/roomler-ai/issues/2322) · **Status before the close:** in progress — P0
 measured; P1, P1b and P2 built and field-verified ([`docs/display-match.md`](../display-match.md)); P3 waits
 for the virtual display; P4 designed (3g); P1c (a recording holds the display,
 [#3467](https://github.com/gjovanov/roomler-ai/issues/3467)) shipped in 0.4.201 and field-verified on it (§8 row
@@ -287,11 +295,11 @@ monitor.
   The capture reopened and the encoder re-initialised at 946x598. The released 0.4.141 and the kill switch
   answer `unsupported` on Xvfb. It gets re-checked on the release that carries P2. **Re-checked on 0.4.143**
   (row 14), the release that carries it: the same answers on the released binary.
-- [ ] **AC8:** **Docs:** a `docs/display-match.md` page (mermaid, the answers, the owner's key), linked from
+- [x] **AC8:** **Docs:** a `docs/display-match.md` page (mermaid, the answers, the owner's key), linked from
   `docs/remote-control.md`, with a row in `docs/README.md`'s index. *(Reworded in P1: first written as a
   section inside `docs/remote-control.md`, but other specs cite that page by line number, and a page of its
   own, like `privacy-mode.md`, moves none of them. The page exists from P1 and is ticked when the last
-  phase is in it.)*
+  phase is in it.)* **Met 2026-12-31:** with P3 and P4 dropped, every phase that was built is in it.
 - [ ] **AC9 (P4a, red first):** on a host with two displays, today's viewer shows only the primary. With P4a
   the viewer lists both and shows the second, and a click on the second lands where it was clicked. Read on
   the host: a window on the second display appears in the stream, and the pointer's position after the click
