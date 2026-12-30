@@ -1944,6 +1944,34 @@ mod child {
         serde_json::from_str::<Vec<String>>(line).ok()
     }
 
+    /// Whether a 4:2:0 session of `codec` opens `backend`'s cell before any
+    /// other this host has: the first of the cascade's names, less `deny`'s,
+    /// that the base phase opened.
+    #[cfg(all(
+        target_os = "windows",
+        feature = "ffmpeg-encoder",
+        any(feature = "mf-encoder", feature = "wgc-capture")
+    ))]
+    fn opens_first(
+        caps: &AgentCaps,
+        deny: &[String],
+        codec: VideoCodec,
+        backend: VideoBackend,
+    ) -> bool {
+        let has = |b: VideoBackend| {
+            caps.typed_cells()
+                .iter()
+                .any(|c| c.codec == codec && c.backend == b)
+        };
+        crate::encode::ffmpeg::FfmpegEncoder::cascade_names(codec)
+            .iter()
+            .filter(|n| !crate::encode::cells::cell_denied(deny, n, ChromaFormat::Yuv420))
+            .filter_map(|n| VideoBackend::from_ffmpeg_name(n))
+            .map(|(_, b)| b)
+            .find(|&b| has(b))
+            == Some(backend)
+    }
+
     /// FR-118 P2-3 — the encoders whose GPU-input form the third phase should
     /// try: the base matrix's QSV and (P3) NVENC cells the GPU input covers
     /// (4:2:0) that the switch admits (`capture::zero_copy_admits`: every one
@@ -1952,6 +1980,11 @@ mod child {
     /// a build without GPU frames. A gate the probe honours is a gate only if
     /// the session honours it too: `gpu_input::plan` reads the same three at
     /// every open. `deny` is this probe's ([`cells::denied_with`]).
+    ///
+    /// FR-132 P3 — with the switch unset, a listed cell is a candidate only
+    /// where a session of its codec opens it first ([`opens_first`]): what the
+    /// probe proves is what the capture delivers GPU frames for, before any
+    /// session's codec is known.
     pub(super) fn candidates_gpu(caps: &AgentCaps, deny: &[String]) -> Vec<String> {
         #[cfg(all(
             target_os = "windows",
@@ -1968,6 +2001,8 @@ mod child {
                 let name = format!("{}_{}", cell.codec.wire(), cell.backend.wire());
                 if crate::encode::ffmpeg::gpu_input::gpu_cell(&name, false)
                     && crate::capture::zero_copy_admits(&name).is_ok()
+                    && (crate::capture::zero_copy() == crate::capture::ZeroCopy::On
+                        || opens_first(caps, deny, cell.codec, cell.backend))
                     && !crate::encode::cells::cell_denied(deny, &name, ChromaFormat::Yuv420)
                     && !crate::encode::ffmpeg::gpu_hint::is_denied(&gpu_deny, &name)
                     && !names.contains(&name)
