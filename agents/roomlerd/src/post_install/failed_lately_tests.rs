@@ -221,7 +221,7 @@ fn stays(marked_unix: u64, outcome: Option<&InstallOutcome>) -> bool {
         Supervision::WindowsTask,
         || true,
         || true,
-        || last_update_failed_by(&marker, &records, NOW),
+        || last_update_by(&marker, &records, NOW).failed,
     )
 }
 
@@ -326,7 +326,7 @@ fn a_record_that_says_nothing_lets_the_daemon_leave() {
     let marker = dir.path().join("update-attempt");
     let over = ended(InstallerFailed, Some(1618), NOW - 8, NOW - 5);
     let records = [on_disk(dir.path(), &over, NOW - 1)];
-    let failed = || last_update_failed_by(&marker, &records, NOW);
+    let failed = || last_update_by(&marker, &records, NOW).failed;
     assert!(!failed(), "no marker");
     std::fs::write(&marker, "now\n").unwrap();
     written_at(&marker, NOW - 9);
@@ -349,9 +349,84 @@ fn the_record_written_last_says_how_our_update_ended() {
         on_disk(own.path(), &over, NOW - 5),
         on_disk(profile.path(), &at_work, NOW - 3),
     ];
-    assert!(!last_update_failed_by(&marker, &records, NOW));
+    assert!(!last_update_by(&marker, &records, NOW).failed);
     written_at(&records[0], NOW - 2);
-    assert!(last_update_failed_by(&marker, &records, NOW));
+    assert!(last_update_by(&marker, &records, NOW).failed);
+}
+
+/// #5378 — a daemon that leaves says what the record held: it is the one read that
+/// decided. Times are the log's, in UTC.
+#[test]
+fn what_the_record_held_is_said_in_words() {
+    use InstallStatus::*;
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("update-attempt");
+    std::fs::write(&marker, "now\n").unwrap();
+    let said = |marked: u64, outcome: &InstallOutcome| {
+        written_at(&marker, marked);
+        let record = on_disk(dir.path(), outcome, NOW - 1);
+        let last = last_update_by(&marker, &[record], NOW);
+        (last.failed, last.held)
+    };
+    // NOW is 2027-01-16T11:46:40Z.
+    let begun = "agent-v0.4.300, begun 2027-01-16T11:46:32Z";
+
+    let at_work = record(InProgress, NOW - 8, None);
+    let held = format!("InProgress for {begun}");
+    assert_eq!(said(NOW - 8, &at_work), (false, held.clone()));
+    // Its own package's stop step writes the marker again, so this is no sign of another.
+    let marked = "; an update attempt was marked at 2027-01-16T11:46:33Z, after it began: by \
+                  its package's own stop step, or by another update";
+    assert_eq!(said(NOW - 7, &at_work), (false, format!("{held}{marked}")));
+
+    // Another one's install (1618): the same marker decides, and is named.
+    let over = ended(InstallerFailed, Some(1618), NOW - 8, NOW - 5);
+    let held =
+        format!("InstallerFailed for {begun}, ended 2027-01-16T11:46:35Z with exit code 1618");
+    assert_eq!(said(NOW - 8, &over), (true, held.clone()));
+    assert_eq!(said(NOW - 7, &over), (false, format!("{held}{marked}")));
+    let newer = "; an update attempt of 2027-01-16T11:46:36Z is newer than it";
+    assert_eq!(said(NOW - 4, &over), (false, format!("{held}{newer}")));
+
+    // After a 1603 our own package can have written it again, up to the end. Past that
+    // it is another update's.
+    let rolled_back = ended(InstallerFailed, Some(1603), NOW - 8, NOW - 5);
+    let held =
+        format!("InstallerFailed for {begun}, ended 2027-01-16T11:46:35Z with exit code 1603");
+    assert_eq!(said(NOW - 8, &rolled_back), (true, held.clone()));
+    assert_eq!(
+        said(NOW - 7, &rolled_back),
+        (true, format!("{held}{marked}"))
+    );
+    assert_eq!(
+        said(NOW - 4, &rolled_back),
+        (false, format!("{held}{newer}"))
+    );
+
+    // A year no calendar has.
+    let set_wrong = record(InProgress, u64::MAX, None);
+    let held = "InProgress for agent-v0.4.300, begun second 18446744073709551615";
+    assert_eq!(said(NOW - 8, &set_wrong), (false, held.to_string()));
+}
+
+/// #5378 — no record, and one that does not read, are said as such.
+#[test]
+fn a_record_that_is_not_there_or_does_not_read_is_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("update-attempt");
+    let path = dir.path().join("last-install.json");
+    let last = |records: &[PathBuf]| last_update_by(&marker, records, NOW);
+    let none = last(&[]);
+    assert!(!none.failed && none.held == "none", "{none:?}");
+
+    std::fs::write(&path, "{ \"status\": \"InstallerFailed\"").unwrap();
+    let no_marker = last(std::slice::from_ref(&path));
+    assert!(!no_marker.failed, "{no_marker:?}");
+    assert!(no_marker.held.starts_with("not read ("), "{no_marker:?}");
+    std::fs::write(&marker, "now\n").unwrap();
+    let half = last(std::slice::from_ref(&path));
+    assert!(!half.failed, "{half:?}");
+    assert!(half.held.starts_with("not read ("), "{half:?}");
 }
 
 /// #5362 — a daemon that stays does not begin the same update again: its first check is

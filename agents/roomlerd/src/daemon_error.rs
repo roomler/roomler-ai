@@ -352,17 +352,41 @@ pub const CONFIG_IN_USE_EXIT_CODE: i32 = 74;
 /// again. The new task's one-shots start the daemon after the install. A state
 /// of the device, like [`NoConfig`], and no fault: the daemon leaves before it
 /// counts its run, so no crash is recorded for it.
+///
+/// #5378 — its words have the time and what the last update's record held then. Main
+/// writes them on stderr as well, which puts no time to a line, and the watcher writes
+/// its verdict into that record in the same second.
 #[derive(Debug)]
-pub struct InstallInFlight;
+pub struct InstallInFlight {
+    at: chrono::DateTime<chrono::Utc>,
+    record: String,
+}
+
+impl InstallInFlight {
+    /// The daemon leaves at `at`, where the last update's record held `record`
+    /// (`post_install::last_update`).
+    pub fn at(at: chrono::DateTime<chrono::Utc>, record: String) -> Self {
+        Self { at, record }
+    }
+}
 
 impl std::fmt::Display for InstallInFlight {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
+        write!(
+            f,
             "an install of Roomler is running (an update was attempted in the last ten \
              minutes, and Windows Installer runs an install), so this daemon leaves before it \
-             holds any file the install replaces. The new task starts it after the install",
+             holds any file the install replaces. The new task starts it after the install. \
+             At {} the last update's record held: {}",
+            log_time(self.at),
+            self.record
         )
     }
+}
+
+/// A time as the daemon's log writes it, in UTC, to the second.
+pub(crate) fn log_time(at: chrono::DateTime<chrono::Utc>) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 impl std::error::Error for InstallInFlight {}
@@ -393,7 +417,7 @@ pub const INSTALL_IN_FLIGHT_EXIT_CODE: i32 = 75;
 /// #5362 — and both together are not enough either: after an update that did not
 /// go through because another program installs (1618), the marker is fresh and that
 /// install runs on. So the daemon stays where the record of that very update says
-/// that it is over (`update_failed`: `post_install::last_update_failed`). An install
+/// that it is over (`update_failed`: `post_install::last_update`). An install
 /// of ours that a person begins then is known by its stop step, which writes the
 /// marker again. Between its begin and that step a daemon can come up, as it can
 /// where no update was tried before, and the package meets it as any daemon that runs.
@@ -417,15 +441,18 @@ pub fn leave_if_an_install_runs(supervisor: Option<&str>) -> Result<(), InstallI
     #[cfg(windows)]
     {
         let supervision = crate::supervision::detect_here(supervisor, false);
+        let mut record = String::new();
         let update_failed = || {
-            let failed = crate::post_install::last_update_failed();
-            if failed {
+            let last = crate::post_install::last_update();
+            if last.failed {
                 tracing::info!(
+                    record = last.held,
                     "Windows Installer runs an install, and our last update is over and did \
                      not go through: this daemon stays (#5362)"
                 );
             }
-            failed
+            record = last.held;
+            last.failed
         };
         if leaves_for_an_install(
             supervision,
@@ -433,7 +460,7 @@ pub fn leave_if_an_install_runs(supervisor: Option<&str>) -> Result<(), InstallI
             windows_installer_running,
             update_failed,
         ) {
-            return Err(InstallInFlight);
+            return Err(InstallInFlight::at(chrono::Utc::now(), record));
         }
     }
     #[cfg(not(windows))]
@@ -621,23 +648,32 @@ mod worker_exit_tests {
 
     /// #5373 — the per-user task's daemon that leaves for an install in flight is no
     /// crash: one line says why it leaves, and no record is written, under a context
-    /// too. An error that only says the same words still has its record.
+    /// too. An error that only says the same words still has its record. #5378 — the
+    /// line has the time, and what the last update's record held.
     #[test]
     fn a_daemon_that_leaves_for_an_install_records_no_crash() {
         let mut written: Vec<String> = Vec::new();
-        let bare = anyhow::Error::from(InstallInFlight);
-        let under_a_context = anyhow::Error::from(InstallInFlight).context("starting the daemon");
+        let in_flight = || {
+            let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+            InstallInFlight::at(at, "InProgress for agent-v0.4.300".into())
+        };
+        let bare = anyhow::Error::from(in_flight());
+        let under_a_context = anyhow::Error::from(in_flight()).context("starting the daemon");
         for err in [bare, under_a_context] {
             let log = logged(|| record_worker_exit(&err, |s| written.push(s.to_owned())));
             assert!(written.is_empty(), "{written:?}");
             assert_eq!(log.lines().count(), 1, "{log}");
             assert!(log.contains("no crash record is written"), "{log}");
             assert!(log.contains("an install of Roomler is running"), "{log}");
+            let held = "At 2027-01-15T08:00:00Z the last update's record held: InProgress for \
+                        agent-v0.4.300";
+            assert!(log.contains(held), "{log}");
         }
 
-        let same_words = anyhow::anyhow!("{InstallInFlight}");
+        let words = in_flight().to_string();
+        let same_words = anyhow::anyhow!("{words}");
         record_worker_exit(&same_words, |s| written.push(s.to_owned()));
-        assert_eq!(written, [format!("worker exit: {InstallInFlight}")]);
+        assert_eq!(written, [format!("worker exit: {words}")]);
     }
 }
 
@@ -845,29 +881,32 @@ mod exit_code_tests {
             assert_eq!(asked.get(), 0, "{supervision:?}");
         }
 
-        // Its exit: 75, bare or under a context, with the line std writes.
+        // Its exit: 75, bare or under a context, with the line std writes. #5378 — the
+        // line has its own time, since stderr puts none to it.
+        let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let in_flight = || InstallInFlight::at(at, "none".into());
         assert_eq!(
-            exit_code(&InstallInFlight.into()),
+            exit_code(&in_flight().into()),
             Some(INSTALL_IN_FLIGHT_EXIT_CODE)
         );
-        let under_a_context = anyhow::Error::from(InstallInFlight).context("starting the daemon");
+        let under_a_context = anyhow::Error::from(in_flight()).context("starting the daemon");
         assert_eq!(
             exit_code(&under_a_context),
             Some(INSTALL_IN_FLIGHT_EXIT_CODE)
         );
         let mut out = Vec::new();
         let mut exited = None;
-        let res = leave_through(Err(InstallInFlight.into()), &mut out, |code| {
+        let res = leave_through(Err(in_flight().into()), &mut out, |code| {
             exited = Some(code)
         });
         let err = res.expect_err("the error comes back only because this exit returns");
         assert_eq!(exited, Some(75));
-        assert_eq!(
-            String::from_utf8(out).expect("UTF-8"),
-            format!("Error: {err:?}\n")
-        );
+        let line = String::from_utf8(out).expect("UTF-8");
+        assert_eq!(line, format!("Error: {err:?}\n"));
+        let held = "At 2027-01-15T08:00:00Z the last update's record held: none\n";
+        assert!(line.ends_with(held), "{line}");
         // Its words alone are not the type.
-        assert_eq!(exit_code(&anyhow::anyhow!("{}", InstallInFlight)), None);
+        assert_eq!(exit_code(&anyhow::anyhow!("{}", in_flight())), None);
     }
 
     /// #4280 — a `run` that found the machine's guard held leaves with the
