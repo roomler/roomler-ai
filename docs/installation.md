@@ -5987,7 +5987,7 @@ sequenceDiagram
 ```
 
 The deadline the frame carries (`push_deadline`,
-`crates/modules/fleet/src/agent.rs:2475`):
+`crates/modules/fleet/src/agent.rs:2458`):
 
 | The body's `deadline_secs` | `rc.update_wait` | The frame's `deadline_secs` |
 |---|---|---|
@@ -5998,7 +5998,7 @@ The deadline the frame carries (`push_deadline`,
 | anything | off | 0: every push at once, as before P2a |
 
 Each target's result (`TriggerUpdateResult`,
-`crates/modules/fleet/src/agent.rs:2396`; `Push::to`, `:2526`), and the line
+`crates/modules/fleet/src/agent.rs:2379`; `Push::to`, `:2509`), and the line
 the page shows for it (`pushLine`, `ui/src/utils/updateWait.ts:125`):
 
 | `delivered` | `waits` | `push_id`, `deadline_secs` | The page's line |
@@ -6027,8 +6027,8 @@ The device's word for the push (`UpdateWaitWord`,
 
 | What | Where |
 |---|---|
-| the routes | `trigger_agent_update`, `crates/modules/fleet/src/agent.rs:2553`; `trigger_agents_update`, `:2661` |
-| one push: the pin, the deadline and its id, the same for every target | `Push`, `crates/modules/fleet/src/agent.rs:2486` |
+| the routes | `trigger_agent_update`, `crates/modules/fleet/src/agent.rs:2536`; `trigger_agents_update`, `:2644` |
+| one push: the pin, the deadline and its id, the same for every target | `Push`, `crates/modules/fleet/src/agent.rs:2469` |
 | the frame | `ServerMsg::UpdateNow`, `crates/remote_control/src/signaling.rs:2884` |
 | the verb | `RpcCap::UpdateWait`, `update-wait`, `crates/remote_control/src/models.rs:1291`, matched by equality (`has_rpc`, `:1512`) |
 | the switch | `RcSettings::update_wait`, `crates/config/src/settings.rs:1242` |
