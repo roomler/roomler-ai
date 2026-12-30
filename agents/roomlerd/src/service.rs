@@ -2706,6 +2706,18 @@ mod macos {
         }
     }
 
+    /// #5457 — it stops the daemon and has work left after it, and may have been typed in a
+    /// session of that very daemon, which ends with it: a reload cut there leaves the Mac
+    /// with no daemon. So a copy in a session of its own does it, and this process leaves
+    /// with that one's exit code.
+    fn goes_on_outside_the_session() -> Result<()> {
+        match crate::session_stop::goes_on_in_a_copy() {
+            Ok(None) => Ok(()),
+            Ok(Some(code)) => std::process::exit(code),
+            Err(e) => Err(e).context("starting this command in a session of its own"),
+        }
+    }
+
     pub fn install_system() -> Result<String> {
         let source = std::path::Path::new(system::MACOS_PLIST_SOURCE);
         if let Some(why) = system::install_refusal(
@@ -2716,6 +2728,7 @@ mod macos {
         ) {
             bail!("{why}");
         }
+        goes_on_outside_the_session()?;
         // The marker first: it is what keeps the job across the next .pkg
         // upgrade, whose postinstall removes the LaunchDaemon without it.
         std::fs::create_dir_all("/etc/roomler").context("creating /etc/roomler")?;
@@ -2773,6 +2786,7 @@ mod macos {
                 "deregistering the system service needs root: run `sudo roomlerd service uninstall --as-service`"
             );
         }
+        goes_on_outside_the_session()?;
         let was_loaded = job_state().is_some();
         bootout_and_wait();
         let mut done = Vec::new();

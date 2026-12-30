@@ -3975,7 +3975,8 @@ curl -fsSL https://roomler.ai/api/setup/install.sh | sh -s -- \
   a config the unit would restart every 5 s. It warns when a per-user daemon also runs (one daemon per machine),
   and it leaves the update helper alone, because the helper steps aside by itself while the system unit is
   enabled. `service uninstall|status|start|stop --as-service` complete it; uninstall keeps the config
-  (`agents/roomlerd/src/service.rs`, `pub mod system`).
+  (`agents/roomlerd/src/service.rs`, `pub mod system`). On a Mac, install and uninstall go on in a copy
+  of the command with a session of its own, for they stop the daemon whose session they may be typed in (#5457).
 - Useful flags: `--download-only`, `--no-enroll`; and `--uninstall
   [--keep-config]` removes it all again ([below](#uninstall-every-platform)).
 - Headless servers: the daemon's virtual-desktop mode gives the machine a
@@ -5056,7 +5057,7 @@ the grant. Each surface names the restart that exists on the Mac it speaks for (
 |---|---|
 | `install.sh` | the daemon's with `--one-row`, else the LaunchAgent's (`scripts/install.sh:1205-1212`) |
 | the package's script, in `/var/log/install.log` | the daemon's where the daemon owns the screen worker, the LaunchAgent's where this install loaded it, else none (`agents/roomlerd/packaging/macos/postinstall:607-624`) |
-| roomlerd's log, at its start and at a capture's | the daemon's in a worker of the daemon and in the daemon itself, else the LaunchAgent's (`mac_restart_command`, `agents/roomlerd/src/supervision.rs:821`) |
+| roomlerd's log, at its start and at a capture's | the daemon's in a worker of the daemon and in the daemon itself, else the LaunchAgent's (`mac_restart_command`, `agents/roomlerd/src/supervision.rs:873`) |
 
 Accessibility is read live: input works from the next remote event, with no
 restart (up to 0.4.189 the first session's failed input backend was kept until

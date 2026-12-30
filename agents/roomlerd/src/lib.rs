@@ -672,8 +672,13 @@ pub fn purge_exit_routes_unless_owned(daemon_running: bool) -> bool {
 ///
 /// #4853 — and a lock that waits for a dropped session's controller is taken,
 /// a second at most: nobody is left to wait for them.
+///
+/// #5457 — and what the open SSH sessions run is asked to end, ahead of whatever here
+/// may take its time: their second runs beside it.
 pub fn note_stopping() {
     runtime_exit::begin();
+    #[cfg(unix)]
+    session_stop::begin();
     lock_on_end::note_stopping();
     #[cfg(feature = "overlay-l3")]
     say_late_dns_changes(&tunnel_core::overlay::dns::note_stopping());
@@ -746,6 +751,12 @@ mod router_stop_tests;
 /// connections.
 #[cfg(test)]
 mod session_setup_cells;
+/// #5457 — a stop ends what the open SSH sessions run, on Linux and macOS.
+#[cfg(unix)]
+pub mod session_stop;
+/// #5457 — and that end, whole, in a copy of the test binary.
+#[cfg(all(test, unix))]
+mod session_stop_cells;
 /// #4500 — how this crate's tests bind: on loopback (docs/testing.md, "How
 /// tests bind"). Its switches into production code are the identity outside
 /// the lib's own tests.

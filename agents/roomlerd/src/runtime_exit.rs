@@ -94,7 +94,15 @@ pub async fn other_loops_end<T>(
 /// orgs took 3.5 s for its DNS reverts alone, and the Windows router's revert
 /// behind them came too late. That one starts with the stop now
 /// (`tunnel_core::overlay::nat::note_stopping`).
+///
+/// #5457 — first the end of what the open SSH sessions run, while their tasks are here
+/// to collect it. Outside the budget, and with one of its own (`session_stop`).
 pub fn shut_down(rt: tokio::runtime::Runtime, budget: Duration) -> Duration {
+    #[cfg(unix)]
+    {
+        crate::session_stop::finish();
+        ended("the SSH sessions' programs");
+    }
     let started = Instant::now();
     rt.shutdown_timeout(budget);
     ended("the runtime");
@@ -325,5 +333,14 @@ mod tests {
         // The SCM host gives a worker 8 s from the stop to exit, and the
         // teardown before the runtime takes its share of that.
         assert!(SHUTDOWN_BUDGET <= Duration::from_secs(4));
+    }
+
+    /// #5457 — launchd kills a job 5 s after it asked it to stop (macOS 15), and its
+    /// sessions' programs get their time out of those.
+    #[cfg(unix)]
+    #[test]
+    fn the_budget_and_the_sessions_time_fit_inside_launchds() {
+        use crate::session_stop::{GRACE, KILLED_WITHIN};
+        assert!(GRACE + KILLED_WITHIN + SHUTDOWN_BUDGET < Duration::from_millis(4_500));
     }
 }
