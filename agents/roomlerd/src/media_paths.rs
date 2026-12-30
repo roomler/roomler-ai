@@ -822,7 +822,7 @@ mod tests {
             .collect()
     }
 
-    /// The vocabulary is eighteen whole names, each one way round, and none is a
+    /// The vocabulary is nineteen whole names, each one way round, and none is a
     /// prefix of another: the match is equality, so a prefix would still not
     /// match, but a reader of a list must not have to know that.
     #[test]
@@ -1717,16 +1717,20 @@ mod tests {
         assert!(s.any_key(), "it is still worth a log line");
     }
 
-    /// §7.1: "A unit test walks every combination." Under this build's rules and
+    /// §7.1's walk over the combinations of entries. Under this build's rules and
     /// under four builds that do not exist yet (every path built and none on,
     /// every path built and on, one where a path flips before the paths it
     /// stands on, and one where `high_refresh` flips with the three under it
     /// and `one_clock` does not, so it brings `one_clock` by its default,
-    /// FR-167 D34): every legacy subset of the nineteen, against no canary, each
-    /// single canary entry, and every canary subset against no legacy. 55 million
-    /// sessions since #5485's nineteenth name (5 builds × 524,288 subsets × 21
-    /// lists), each held to the rules, and each name doubles them: so on every
-    /// core at once.
+    /// FR-167 D34): a legacy subset against no canary and against each single
+    /// canary entry, and the same subset as a canary against no legacy, each
+    /// held to the rules.
+    ///
+    /// Which subsets: every one of each [`groups`] group, beside none of the
+    /// other paths and beside all of them, and the group resolves the same
+    /// beside both. Then one in 251 of all, whatever the groups. Every subset
+    /// of all doubled with each name, and #5485's nineteenth would have made it
+    /// 55 million sessions and a quarter of an hour in CI.
     #[test]
     fn every_combination_keeps_the_rules() {
         let builds = [
@@ -1869,6 +1873,38 @@ mod tests {
         }
     }
 
+    /// The paths by what stands on what, near or far: a path that stands on
+    /// nothing and carries nothing is a group of its own. [`resolve_with`]
+    /// reads a path's own entries and those of what it stands on, so no
+    /// group's entries reach another's.
+    fn groups() -> Vec<u32> {
+        let mut groups: Vec<u32> = Vec::new();
+        for p in MediaPath::ALL {
+            let mut group = p.requires().fold(p.bit(), |a, r| a | r.bit());
+            groups.retain(|g| {
+                let apart = g & group == 0;
+                if !apart {
+                    group |= g;
+                }
+                apart
+            });
+            groups.push(group);
+        }
+        groups
+    }
+
+    #[test]
+    fn the_groups_hold_every_path_once_and_what_it_stands_on() {
+        let groups = groups();
+        assert_eq!(groups.iter().sum::<u32>(), EVERY, "each path once");
+        for p in MediaPath::ALL {
+            let own = groups.iter().find(|g| *g & p.bit() != 0).unwrap();
+            assert!(p.requires().all(|r| own & r.bit() != 0), "{p}");
+        }
+        let pace = SctpRecovery.bit() | SctpPace.bit();
+        assert!(groups.contains(&pace) && groups.contains(&Stats.bit()));
+    }
+
     fn check_all(rules: Rules) {
         let check = |legacy: &[MediaPath], canary: &[MediaPath]| {
             let s = resolve_with(&entries(legacy), &entries(canary), rules);
@@ -1921,22 +1957,31 @@ mod tests {
                     assert!(!legacy.contains(&p) && !s.is_new(p));
                 }
             }
+            MediaPath::ALL
+                .into_iter()
+                .filter(|p| s.is_new(*p))
+                .fold(0u32, |a, p| a | p.bit())
         };
-        let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        std::thread::scope(|threads| {
-            for first in 0..cores as u32 {
-                threads.spawn(move || {
-                    for mask in (first..=EVERY).step_by(cores) {
-                        let legacy = subset(mask);
-                        check(&legacy, &[]);
-                        for c in MediaPath::ALL {
-                            check(&legacy, &[c]);
-                        }
-                        check(&[], &legacy);
-                    }
-                });
+        // What of `within` runs new code, for each list a mask goes on.
+        let walk = |mask: u32, within: u32| {
+            let paths = subset(mask);
+            let singles = MediaPath::ALL.into_iter().map(|c| (&paths[..], vec![c]));
+            [(&paths[..], vec![]), (&[][..], paths.clone())]
+                .into_iter()
+                .chain(singles.filter(|(_, c)| within & c[0].bit() != 0))
+                .map(|(legacy, canary)| check(legacy, &canary) & within)
+                .collect::<Vec<u32>>()
+        };
+        for group in groups() {
+            for mask in (0..=group).filter(|m| m & !group == 0) {
+                let alone = walk(mask, group);
+                let beside_all = walk(mask | (EVERY & !group), group);
+                assert_eq!(alone, beside_all, "{rules:?} {:?}", subset(mask));
             }
-        });
+        }
+        for mask in (0..=EVERY).step_by(251) {
+            walk(mask, EVERY);
+        }
     }
 
     /// FR-135 R8 (#5003, review M1) — the refusals in their order, each with
