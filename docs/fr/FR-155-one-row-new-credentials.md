@@ -1,6 +1,15 @@
 # FR-155: A one-row conversion gives each enrollment it moves new credentials
 
-**Issue:** [#4467](https://github.com/gjovanov/roomler-ai/issues/4467) · **Status:** claimed 2026-11-25; P1a merged
+**CLOSED 2026-12-30, field-verified** (#4467): the device's side on lab Macs, on 0.4.244 (2026-12-05) and 0.4.262
+(2026-12-28); the server's side of a commit on the server images `hosted-20261229-d55e1c9` and `hosted-20261230-e207a97`,
+on a CI runner and not on production. After a one-row conversion each enrollment it moved has a token of the next
+generation and a new overlay key, and the copies left in a person's files are refused. AC14 and AC15 were read on the
+older of the two images only. How it works today: [`device-credentials.md`](../device-credentials.md).
+
+**Anchors:** master `68a60a6e5b` (closed 2026-12-30): this spec is the record of the work, and its line anchors read at that
+commit, except where a section names another.
+
+**Issue:** [#4467](https://github.com/gjovanov/roomler-ai/issues/4467) · **Status before the close:** claimed 2026-11-25; P1a merged
 (#4470), P1b merged (#4517), P1c merged (#4530), P1d merged (#4557), P1e-1 merged (#4565, the work a commit
 starts), P1e-2 merged (#4568, the regional relays), P1f merged (#4748, the switch on by default, D5), P2 merged
 (#4618), ahead of P1f, P2b merged (#4655), P3 in four PRs: P3-1 merged (#4660: `rekey.json`'s reader and the
