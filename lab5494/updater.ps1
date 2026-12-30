@@ -6,10 +6,10 @@
 param([string]$Old = '266', [string]$New = '267', [Parameter(Mandatory)][ValidateSet('moment', 'control')][string]$Cell, [int]$Times = 3)
 . "$PSScriptRoot\common.ps1"
 $machine = $false
-Write-Host "BAR pair 0.4.$Old to 0.4.$New, per User, by the installed daemon's own updater, cell $Cell, $Times runs. Fixed before any reading:"
+Write-Host "BAR pair 0.4.$Old to $(if ($env:BUILD_VERSION -eq $New) { 'the test build of part 1' } else { "0.4.$New" }), per User, by the installed daemon's own updater, cell $Cell, $Times runs. Fixed before any reading:"
 Write-Host 'BAR a run counts only where the daemon itself started msiexec, that msiexec has a FULL token (elevated), it ended, and the new file is at the path; else VOID, made again (three voids at most)'
 Write-Host 'BAR moment: a run counts only where the old file was refused to its removal (the other program was in the way); else VOID, made again'
-Write-Host 'BAR the reading: DELETE WAITS = an entry "<path>\roomlerd.exe -> (delete)" that was not there before the update, with the new file at that path. The issue says yes with a hold and no without'
+Write-Host 'BAR the reading: DELETE WAITS = an entry "<path>\roomlerd.exe -> (delete)" that was not there before the update, with the new file at that path. The published pair says yes with a hold and no without (run 52746791543); a package with the steps has to say no in every run, exit 0'
 Write-Host 'BAR not read here: a real restart. A hosted runner does not come back from one.'
 Show-Machine
 Write-Host "MACHINE EnableLUA=$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').EnableLUA), this script runs in session $((Get-Process -Id $PID).SessionId)"
@@ -150,6 +150,7 @@ function Invoke-Cell([string]$label) {
   $lines = @(if ($log) { Get-Content -LiteralPath $log -ErrorAction SilentlyContinue })
   $removal = Get-Removal $lines
   $i = 0; $lines | ForEach-Object { $i++; if ($_ -match 'Info 190\d|Note: 1: 2329|held in use|unsafe path|Error 1[0-9]{3}|requires a system restart|MainEngineThread is returning|MSI_LUA|running elevated|Privileged') { Write-Host "${label}: log ${i}: $($_.Substring(0, [Math]::Min(260, $_.Length)))" } }
+  $our = @(Get-OurLines $lines); $our | ForEach-Object { Write-Host "${label}: our steps: $_" }
   $came | ForEach-Object { Write-Host "${label}: new, waits for the next start: $_" }
   # Is a daemon of the new version up again?
   Start-Sleep -Seconds 3
@@ -164,10 +165,10 @@ function Invoke-Cell([string]$label) {
   )
   $row = [pscustomobject]@{
     Run = $label; Exit = $r.installer_exit_code; Token = $msi.Token; OldFile = $removal; AtPath = $file
-    DeleteWaits = [bool]@($came | Where-Object { $_ -like "*$exe -> (delete)" }).Count; New = $came.Count
+    DeleteWaits = [bool]@($came | Where-Object { $_ -like "*$exe -> (delete)" }).Count; New = $came.Count; Dropped = [bool]@($our -match '^spare: dropped the delete of .*roomlerd\.exe').Count; Record = "$($r.status)"
     Runs = @($up | ForEach-Object { "$($_.Name)=$((Get-Item -LiteralPath $_.ExecutablePath).VersionInfo.ProductVersion)" }) -join ' '; Void = $why -join '; '
   }
-  Write-Host "READING ${label}: $(if ($row.Void) { "VOID: $($row.Void)" } else { "a delete of the NEW roomlerd.exe waits for the next start: $(if ($row.DeleteWaits) { 'YES' } else { 'no' }); msiexec exited $($row.Exit); the old file: $removal; running now: $($row.Runs)" })"
+  Write-Host "READING ${label}, $($called[$Old]) to $($called[$New]): $(if ($row.Void) { "VOID: $($row.Void)" } else { "a delete of the NEW roomlerd.exe waits for the next start: $(if ($row.DeleteWaits) { 'YES' } else { 'no' }); msiexec exited $($row.Exit); the old file: $removal; running now: $($row.Runs)" })"
   $row
 }
 $voids = 0; $n = 0
@@ -181,5 +182,5 @@ Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
 $results | Format-Table -AutoSize -Wrap | Out-String -Width 260 | Write-Host
 $results | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $raw 'results.json')
 $good = @($results | Where-Object { -not $_.Void })
-Write-Host "END ${Cell}: $($good.Count) counted, $voids void; a delete of the new roomlerd.exe waits in $(@($good | Where-Object DeleteWaits).Count) of $($good.Count)"
+Write-Host "END ${Cell}, $($called[$Old]) to $($called[$New]): $($good.Count) counted, $voids void; a delete of the new roomlerd.exe waits in $(@($good | Where-Object DeleteWaits).Count) of $($good.Count); exit 0 in $(@($good | Where-Object Exit -eq 0).Count); our step took the delete out in $(@($good | Where-Object Dropped).Count)"
 if ($good.Count -lt $Times) { exit 1 }

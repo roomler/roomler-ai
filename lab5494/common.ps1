@@ -41,12 +41,15 @@ function Get-Package([string]$version, [string]$flavour) {
   $path = Join-Path $dir $name
   if (Test-Path -LiteralPath $path) { return $path }
   New-Item -ItemType Directory -Path $dir -Force | Out-Null
-  foreach ($try in 1..4) {
+  if ($env:BUILD_VERSION -eq $version) {
+    & gh run download $env:BUILD_RUN --repo $env:GITHUB_REPOSITORY --name windows-msi --dir $dir 2>&1 | Out-Host
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $path)) { throw "no $name in the build $env:BUILD_RUN" }
+  } else { foreach ($try in 1..4) {
     & gh release download "agent-v0.4.$version" --repo $env:GITHUB_REPOSITORY --pattern $name --pattern "$name.sha256" --dir $dir --clobber 2>&1 | Out-Host
     if ($LASTEXITCODE -eq 0) { break }
     if ($try -eq 4) { throw "the download of $name failed" }
     Start-Sleep -Seconds 15
-  }
+  } }
   $want = ((Get-Content -LiteralPath "$path.sha256" -Raw).Trim() -split '\s+')[0]
   $is = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
   $sig = Get-AuthenticodeSignature -LiteralPath $path
@@ -58,10 +61,12 @@ function Get-Package([string]$version, [string]$flavour) {
   if (-not $exe) { throw "${name}: no roomlerd.exe taken out (msiexec /a exited $($p.ExitCode))" }
   $script:payload["$version-$flavour"] = (Get-FileHash -LiteralPath $exe.FullName).Hash
   Remove-Item -LiteralPath $image -Recurse -Force
-  Write-Host "PACKAGE $name sha256 as published, signature valid; its roomlerd.exe sha256 $($script:payload["$version-$flavour"].Substring(0,12))"
+  $script:called[$version] = "$(if ($env:BUILD_VERSION -eq $version) { 'test build of part 1' } else { "published 0.4.$version" }) [$($is.Substring(0, 12).ToLowerInvariant())]"
+  Write-Host "PACKAGE $name is the $($called[$version])$(if ($env:BUILD_VERSION -eq $version) { ", from run $env:BUILD_RUN" }), sha256 $($is.ToLowerInvariant()), signature valid; its roomlerd.exe sha256 $($script:payload["$version-$flavour"].Substring(0,12))"
   $path
 }
 $payload = @{}
+$called = @{}
 
 # Everything that waits for the next start, whosever it is.
 $bootKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
@@ -119,4 +124,5 @@ function Get-Removal([string[]]$lines) {
   }
   if (-not $seen) { 'not seen' } elseif (-not $refused) { 'moved' } elseif ($lines -match 'Info 1903\..*Deleting file .*\\Roomler\\roomlerd\.exe\.') { 'left to the next start' } else { 'refused, then removed' }
 }
+function Get-OurLines([string[]]$lines) { @($lines | Where-Object { $_ -match 'roomler_msi_ca: ' } | ForEach-Object { $_ -replace '^.*?roomler_msi_ca: ', '' }) }
 $results = [System.Collections.Generic.List[object]]::new()

@@ -1,31 +1,44 @@
-# Throwaway (#5494): published packages alone, on GitHub's own Windows runners. Not for master.
-# A per-User install with a full token takes the next version by its own updater.
+# Throwaway (#5494), on GitHub's own Windows runners. Not for master. The published packages
+# and a test build of the branch: a per-User upgrade by hand with administrator rights, and
+# one that the installed daemon makes by itself.
 name: lab-5494-updater
 on:
   push:
     branches: [lab/5494-updater]
 permissions:
   contents: read
+  actions: read
 jobs:
-  u:
-    name: u ${{ matrix.cell }} ${{ matrix.n }}
+  g:
+    name: ${{ matrix.what }} ${{ matrix.cell }} ${{ matrix.n }}
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
-        cell: [moment, control]
-        n: [1, 2]
+        include:
+          - { what: hand, cell: all, n: 1 }
+          - { what: updater, cell: moment, n: 1 }
+          - { what: updater, cell: moment, n: 2 }
+          - { what: updater, cell: control, n: 1 }
+          - { what: updater, cell: control, n: 2 }
     env:
       GH_TOKEN: ${{ github.token }}
+      BUILD_RUN: "52757620011"
+      BUILD_VERSION: "268"
     steps:
       - uses: actions/checkout@v4
         with: { sparse-checkout: lab5494 }
-      - shell: pwsh
-        run: ./lab5494/updater.ps1 -Cell ${{ matrix.cell }} -Times 3
+      - if: matrix.what == 'hand'
+        shell: pwsh
+        run: ./lab5494/hand.ps1
+      - if: matrix.what == 'updater'
+        shell: pwsh
+        run: ./lab5494/updater.ps1 -Old 267 -New 268 -Cell ${{ matrix.cell }} -Times 3
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: u-${{ matrix.cell }}-${{ matrix.n }}
+          name: g-${{ matrix.what }}-${{ matrix.cell }}-${{ matrix.n }}
           path: ${{ runner.temp }}/lab5494/raw/
           retention-days: 3
