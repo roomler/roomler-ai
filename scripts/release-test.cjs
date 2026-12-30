@@ -53,7 +53,7 @@ function world({ file = 'agents/roomlerd/src/peer.rs' } = {}) {
   sys.gh = (a, opt = {}) => {
     const arg = (k) => a[a.indexOf(k) + 1];
     const out = (v) => (opt.soft ? { ok: v !== null, out: v === null ? '' : v, err: v === null ? 'release not found' : '' } : v === null ? (() => { throw new rel.Stop(`gh ${a.join(' ')}`); })() : v);
-    if (a[0] === 'run' && a[1] === 'list') return out(JSON.stringify((w.runs[arg('--workflow')] || []).filter((r) => (!a.includes('--branch') || r.headBranch === arg('--branch')) && (!a.includes('--event') || r.event === arg('--event')))));
+    if (a[0] === 'run' && a[1] === 'list') return out(JSON.stringify((w.runs[arg('--workflow')] || []).filter((r) => (!a.includes('--branch') || r.headBranch === arg('--branch')) && (!a.includes('--event') || r.event === arg('--event')) && (!a.includes('--commit') || r.headSha === arg('--commit')))));
     if (a[0] === 'run' && a[1] === 'view') return out(JSON.stringify(arg('--json') === 'jobs' ? { jobs: w.jobs[a[2]] || [] } : Object.values(w.runs).flat().find((r) => String(r.databaseId) === a[2])));
     if (a[0] === 'workflow') { w.dispatched.push(a[2]); run(a[2], { event: 'workflow_dispatch', headBranch: arg('--ref'), headSha: git('ls-remote', 'origin', `refs/heads/${arg('--ref')}`).split('\t')[0], createdAt: '2026-01-02T00:00:00Z', updatedAt: '2026-01-02T00:20:00Z' }); return out(''); }
     if (a[0] === 'api' && a[1].includes('/artifacts')) return out(JSON.stringify({ artifacts: [{ name: 'windows-msi', digest: w.artifact || 'one', expired: false }] }));
@@ -234,6 +234,28 @@ const tests = {
     }
     sys.gh = (a, o) => (a[0] === 'api' && a.includes('--paginate') ? '[]' : gh(a, o)); await refuses(main(['plan']), /cannot be right/);
     sys.gh = gh; assert.equal(await main(['plan']), true, w.said.join('\n'));
+  },
+  'an older green run does not stand in for a newer one that the list left out': async () => {
+    const w = world(); const smoke = 'installer-smoke.yml';
+    w.put('agents/roomlerd/src/input/y', 'y\n'); const newer = w.commit('fix: more (#3)');
+    w.put('agents/roomlerd/src/input/z', 'z\n'); const base = w.commit('fix: and more (#4)'); w.git('push', '-q', 'origin', 'master');
+    w.run('ci.yml', { headSha: base }); w.run('integration-tests.yml', { headSha: base });
+    const going = w.run(smoke, { headSha: newer, status: 'in_progress', conclusion: '' });
+    const gh = sys.gh; const short = (a, o) => { const r = gh(a, o); return a[0] === 'run' && a[1] === 'list' && a.includes(smoke) && !a.includes('--commit') ? JSON.stringify(JSON.parse(r).filter((x) => x.headSha !== newer)) : r; };
+    const plan = async () => { w.said.length = 0; const ok = await main(['plan']); return [ok, w.said.join('\n')]; };
+    for (const list of [gh, short]) {
+      sys.gh = list; Object.assign(going, { status: 'in_progress', conclusion: '' });
+      let [ok, said] = await plan(); assert.equal(ok, false, said); assert.match(said, new RegExp(`WAIT installer-smoke\\.yml: run ${going.databaseId} `));
+      Object.assign(going, { status: 'completed', conclusion: 'failure' }); [ok, said] = await plan(); assert.equal(ok, false, said); assert.match(said, new RegExp(`run ${going.databaseId} .*ended failure`));
+      going.conclusion = 'success'; [ok, said] = await plan(); assert.equal(ok, true, said); assert.match(said, new RegExp(`run ${going.databaseId} .*is green`));
+    }
+    // The base's own CI missing from the list, and an older one in its place that says nothing about the base.
+    w.runs['ci.yml'].push({ ...w.runs['ci.yml'].pop(), conclusion: 'failure' });
+    sys.gh = (a, o) => { const r = gh(a, o); return a[0] === 'run' && a[1] === 'list' && a.includes('ci.yml') && !a.includes('--commit') ? JSON.stringify(JSON.parse(r).filter((x) => x.headSha !== base)) : r; };
+    { const [ok, said] = await plan(); assert.equal(ok, true, said); }
+    // No commit behind the older one has a run of its own: the older one is the newest.
+    sys.gh = gh;
+    w.runs[smoke].shift(); const [ok, said] = await plan(); assert.equal(ok, true, said);
   },
   'who cuts, with which copy, and under which number': async () => {
     const w = world();
