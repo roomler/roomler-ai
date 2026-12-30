@@ -109,8 +109,6 @@ impl Page {
     }
 }
 
-/// One frame of a scenario: when it is captured, and how far the pane scrolled.
-
 /// `name` as a session at 60 frames a second opens it, at `target`. `None`:
 /// this host has no such encoder.
 fn open(name: &str, target: u32) -> Option<FfmpegEncoder> {
