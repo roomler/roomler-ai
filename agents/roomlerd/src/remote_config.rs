@@ -559,6 +559,14 @@ impl RemoteConfigServices {
         }
     }
 
+    /// #2092 — put `policy` in force for the next offer, and nothing else
+    /// ([`Self::adopt_local`] takes a whole config): the reset of the list of
+    /// browsers, which has just saved it.
+    pub fn adopt_peer_auth(&self, policy: crate::peer_auth::PeerAuthPolicy) {
+        self.peer_auth_policy
+            .store(policy_bits(policy), Ordering::Relaxed);
+    }
+
     /// FR-22 Part 5 — the device's own hand-over level at this moment
     /// ([`crate::handover::device_level`]).
     pub fn control_ws_handover(&self) -> roomler_ai_remote_control::handover::Level {

@@ -4397,11 +4397,13 @@ Disconnect and its consent prompt. As that user:
   changes exactly the keys that are the person at the device's own call — where
   incoming files land, whether a controller may record, what a remote session may use,
   privacy mode, lock on end, display match, the browser check, external access
-  (`localapi::CONSOLE_PERSON_KEYS`, `crates/localapi/src/lib.rs:3701`). The
+  (`localapi::CONSOLE_PERSON_KEYS`, `crates/localapi/src/lib.rs:3931`). The
   device-owned switches — `exec_enabled`, `ssh_enabled`, `remote_config_enabled` — the
   overlay, SSH, the updater and the recordings folder are refused by name: `sudo
   roomler config set <key> <value>`. The companion's Device configuration page shows
   the same rows, the refused ones read-only;
+- `roomler rc browsers` answers (#2092), with `remove` and `reset`: the browsers this device
+  has met, for the person at the seat at that moment;
 - the companion's Overview shows what the device can encode (#3831): the probe's cached
   matrix, read-only. A daemon up to 0.4.222 refuses it on this socket, and a newer companion
   then says the encoders are shown to the device's administrator;

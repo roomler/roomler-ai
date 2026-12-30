@@ -113,6 +113,10 @@ struct Table {
 
 struct Pending {
     user_id: bson::oid::ObjectId,
+    /// #2092 — the person's name as the server gave it with the request, to
+    /// be shown beside their browser in the list ([`browsers`]). Display only:
+    /// the pins are keyed by `user_id`.
+    person: Option<String>,
     /// `(offer fingerprint, nonce)` while an offer that asked is unanswered.
     asked: Option<(String, String)>,
     /// FR-100 P1c — what the device concluded about the browser that made the
@@ -131,7 +135,12 @@ const PENDING_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 impl PendingOffers {
     /// An in-org session's request reached this daemon: remember who asked.
     /// An external session is never noted: FR-52's own MAC binds it.
-    pub fn note_request(&self, session_id: bson::oid::ObjectId, user_id: bson::oid::ObjectId) {
+    pub fn note_request(
+        &self,
+        session_id: bson::oid::ObjectId,
+        user_id: bson::oid::ObjectId,
+        person: &str,
+    ) {
         let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
         let now = std::time::Instant::now();
         table
@@ -153,6 +162,7 @@ impl PendingOffers {
             session_id,
             Pending {
                 user_id,
+                person: shown(person),
                 asked: None,
                 verdict: None,
                 noted_at: now,
@@ -235,13 +245,21 @@ impl PendingOffers {
         ask: Option<&roomler_ai_remote_control::signaling::PeerAuthOffer>,
         check: &OfferCheck<'_>,
     ) -> Option<Verdict> {
-        let user_id = {
+        let (user_id, person) = {
             let table = self.table.lock().unwrap_or_else(|e| e.into_inner());
-            table.sessions.get(&session_id)?.user_id
+            let pending = table.sessions.get(&session_id)?;
+            (pending.user_id, pending.person.clone())
         };
         let verdict = match check.policy {
             PeerAuthPolicy::Off => None,
-            PeerAuthPolicy::Audit => Some(judge(session_id, user_id, offer_sdp, ask, check)),
+            PeerAuthPolicy::Audit => Some(judge(
+                session_id,
+                user_id,
+                person.as_deref(),
+                offer_sdp,
+                ask,
+                check,
+            )),
         };
         if let Some(v) = verdict {
             tracing::info!(%session_id, verdict = v.wire(), "peer-auth: the browser behind this offer");
@@ -437,6 +455,7 @@ pub struct OfferCheck<'a> {
 fn judge(
     session_id: bson::oid::ObjectId,
     user_id: bson::oid::ObjectId,
+    person: Option<&str>,
     offer_sdp: &str,
     ask: Option<&roomler_ai_remote_control::signaling::PeerAuthOffer>,
     check: &OfferCheck<'_>,
@@ -470,7 +489,11 @@ fn judge(
     if !peer_auth_verify(key, &transcript, sig) {
         return Verdict::Mismatch;
     }
-    match remember(check.config_path, check.tenant_id, user_id, key) {
+    let seen = Seen {
+        person: person.map(str::to_string),
+        browser: ask.and_then(|a| a.label.as_deref()).and_then(shown),
+    };
+    match remember(check.config_path, check.tenant_id, user_id, key, &seen) {
         Ok(Pinned::Before) => Verdict::Verified,
         // Refused: this folder keeps no browser keys, said once where that
         // was found.
@@ -502,12 +525,98 @@ struct PinnedKey {
     key: String,
     /// When the device first saw it, RFC 3339.
     first_seen: String,
+    /// #2092 — when it last opened a session here, RFC 3339, written at most
+    /// once a day ([`PinnedKey::note`]). Absent from a file an older build
+    /// wrote, and until the next session: `first_seen` stands in
+    /// ([`PinnedKey::used_ms`]). This and the two below are optional and the
+    /// file's version stays 1, so an older build reads the file and only
+    /// loses them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_used: Option<String>,
+    /// #2092 — whose browser this is, as the server named the person at the
+    /// time. Display only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    person: Option<String>,
+    /// #2092 — what the browser says it is (`Chrome on Windows`): the offer's
+    /// `label`, which nothing signs. Display only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    browser: Option<String>,
 }
 
-/// A person with more browsers than this loses the oldest one's pin first.
+impl PinnedKey {
+    /// When this key was last of use, for what goes first past a cap. A time
+    /// that does not parse is the oldest there is. Compared as a number: an
+    /// RFC 3339 text with its fraction cut to the digits it needs does not
+    /// sort within one second.
+    fn used_ms(&self) -> i64 {
+        bson::DateTime::parse_rfc3339_str(self.last_used.as_deref().unwrap_or(&self.first_seen))
+            .map_or(i64::MIN, |t| t.timestamp_millis())
+    }
+
+    /// This browser opened a session at `now`: note it, and say whether the
+    /// file has to be written. Once a (UTC) day, so a session does not cost a
+    /// write; and when a name comes that the entry never had.
+    fn note(&mut self, now: &str, seen: &Seen) -> bool {
+        let same_day = self
+            .last_used
+            .as_deref()
+            .is_some_and(|last| last.get(..10) == now.get(..10));
+        let named = (self.person.is_none() && seen.person.is_some())
+            || (self.browser.is_none() && seen.browser.is_some());
+        if same_day && !named {
+            return false;
+        }
+        self.last_used = Some(now.to_string());
+        if seen.person.is_some() {
+            self.person.clone_from(&seen.person);
+        }
+        if seen.browser.is_some() {
+            self.browser.clone_from(&seen.browser);
+        }
+        true
+    }
+}
+
+/// #2092 — what a session says of the browser behind its key, for the list a
+/// person reads. Neither is proven and neither decides anything.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Seen {
+    person: Option<String>,
+    browser: Option<String>,
+}
+
+/// The most characters of a name from outside that the list keeps.
+const SHOWN_MAX: usize = 64;
+
+/// A name from outside as the list may show it: at most [`SHOWN_MAX`]
+/// characters, none of them a control character (a terminal would act on it)
+/// or one that is invisible or turns the text around. `None` when nothing is
+/// left.
+fn shown(text: &str) -> Option<String> {
+    let kept: String = text
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200b}'..='\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{feff}'
+                )
+        })
+        .take(SHOWN_MAX)
+        .collect();
+    let kept = kept.trim();
+    (!kept.is_empty()).then(|| kept.to_string())
+}
+
+/// A person with more browsers than this loses the pin of the one used
+/// longest ago first (#2092: until then the one SEEN first went, which is
+/// usually the browser they use every day).
 const MAX_KEYS_PER_USER: usize = 16;
 /// The file stays small on a device a whole org connects to: past this, the
-/// user whose newest key is oldest is forgotten first.
+/// user who has not connected for the longest is forgotten first.
 const MAX_USERS: usize = 256;
 
 /// Where `tenant_id`'s pins live: `<config dir>/peer-auth/<tenant id>.controllers.json`,
@@ -535,72 +644,238 @@ enum Pinned {
 /// Has `user_id` offered with `key` before, on this enrollment? Remembered now
 /// if not ([`Pinned::Now`]). Read once per process and kept in memory; a new
 /// key is written through, whole or not at all, BEFORE it counts as
-/// remembered.
+/// remembered. A key met before has its last use noted ([`PinnedKey::note`]),
+/// and a note that cannot be written changes nothing about the answer.
 fn remember(
     config_path: &Path,
     tenant_id: &str,
     user_id: bson::oid::ObjectId,
     key: &str,
+    seen: &Seen,
 ) -> Result<Pinned, String> {
-    static PINS: OnceLock<Mutex<HashMap<PathBuf, PinFile>>> = OnceLock::new();
     let path = pins_path(config_path, tenant_id)?;
     let folder = Folder::of(config_path, keeping_for(config_path))?;
     if folder.keeps_no_pins()? {
         return Ok(Pinned::Refused);
     }
     let name = file_name(&path);
-    let mut all = PINS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let file = match all.entry(path.clone()) {
-        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-        std::collections::hash_map::Entry::Vacant(e) => e.insert(load_pins(&folder, &name)?),
-    };
+    let mut all = pins_in_memory();
+    let file = pins_of(&mut all, &path, &folder, &name)?;
     let user = user_id.to_hex();
-    if file
+    let now = bson::DateTime::now()
+        .try_to_rfc3339_string()
+        .unwrap_or_default();
+    let known = file
         .users
         .get(&user)
-        .is_some_and(|keys| keys.iter().any(|k| k.key == key))
-    {
+        .and_then(|keys| keys.iter().position(|k| k.key == key));
+    if let Some(at) = known {
+        let mut next = file.clone();
+        let to_write = next
+            .users
+            .get_mut(&user)
+            .and_then(|keys| keys.get_mut(at))
+            .is_some_and(|k| k.note(&now, seen));
+        if to_write {
+            match write_pins(&folder, &name, &mut next) {
+                Ok(()) => *file = next,
+                Err(why) => {
+                    if first_time(format!("pins-use {} {why}", path.display())) {
+                        tracing::warn!(
+                            path = %path.display(), %why,
+                            "peer-auth: when a browser was last used is not written; it is \
+                             known as before"
+                        );
+                    }
+                }
+            }
+        }
         return Ok(Pinned::Before);
     }
     let mut next = file.clone();
-    next.version = VERSION;
-    let keys = next.users.entry(user).or_default();
+    let keys = next.users.entry(user.clone()).or_default();
     keys.push(PinnedKey {
         key: key.to_string(),
-        first_seen: bson::DateTime::now()
-            .try_to_rfc3339_string()
-            .unwrap_or_default(),
+        first_seen: now.clone(),
+        last_used: Some(now),
+        person: seen.person.clone(),
+        browser: seen.browser.clone(),
     });
-    if keys.len() > MAX_KEYS_PER_USER {
-        let excess = keys.len() - MAX_KEYS_PER_USER;
-        keys.drain(..excess);
+    // Never the one just added, which is the last.
+    while keys.len() > MAX_KEYS_PER_USER {
+        let before = &keys[..keys.len() - 1];
+        let Some(stalest) = (0..before.len()).min_by_key(|&i| before[i].used_ms()) else {
+            break;
+        };
+        keys.remove(stalest);
     }
+    // Nor the person just added.
     while next.users.len() > MAX_USERS {
         let Some(stalest) = next
             .users
             .iter()
-            .min_by(|a, b| newest(a.1).cmp(newest(b.1)))
+            .filter(|(u, _)| **u != user)
+            .min_by_key(|(_, keys)| keys.iter().map(PinnedKey::used_ms).max())
             .map(|(u, _)| u.clone())
         else {
             break;
         };
         next.users.remove(&stalest);
     }
-    let bytes = serde_json::to_vec_pretty(&next).map_err(|e| e.to_string())?;
-    folder.write(&name, &bytes)?;
+    write_pins(&folder, &name, &mut next)?;
     *file = next;
     Ok(Pinned::Now)
 }
 
-/// The newest `first_seen` among `keys`: RFC 3339 in UTC sorts as text.
-fn newest(keys: &[PinnedKey]) -> &str {
-    keys.iter()
-        .map(|k| k.first_seen.as_str())
-        .max()
-        .unwrap_or("")
+/// Every enrollment's pins this process has read, by file. One lock over all
+/// of them, held across a write: what is in memory is what is on disk.
+fn pins_in_memory() -> std::sync::MutexGuard<'static, HashMap<PathBuf, PinFile>> {
+    static PINS: OnceLock<Mutex<HashMap<PathBuf, PinFile>>> = OnceLock::new();
+    PINS.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// The pins at `path` from memory, or read now ([`load_pins`]) and kept.
+fn pins_of<'a>(
+    all: &'a mut HashMap<PathBuf, PinFile>,
+    path: &Path,
+    folder: &Folder,
+    name: &str,
+) -> Result<&'a mut PinFile, String> {
+    Ok(match all.entry(path.to_path_buf()) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => e.insert(load_pins(folder, name)?),
+    })
+}
+
+/// Write `file` as this build's version, whole or not at all.
+fn write_pins(folder: &Folder, name: &str, file: &mut PinFile) -> Result<(), String> {
+    file.version = VERSION;
+    let bytes = serde_json::to_vec_pretty(file).map_err(|e| e.to_string())?;
+    folder.write(name, &bytes)
+}
+
+// ─── #2092 — the list a person reads, and its reset ─────────────────────────
+
+/// One browser this device remembers for one person of one enrollment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remembered {
+    /// The whole key: what [`remove`] takes.
+    pub key: String,
+    /// The person's id at the server, lowercase hex.
+    pub user_id: String,
+    /// Whose it is and what it is, as [`Seen`] had them.
+    pub person: Option<String>,
+    pub browser: Option<String>,
+    /// RFC 3339.
+    pub first_seen: String,
+    pub last_used: Option<String>,
+}
+
+/// The browsers `tenant_id`'s enrollment remembers, the one used last first.
+/// Changes nothing. An error is a file this build does not read, or one that
+/// cannot be read now, and says which.
+pub fn browsers(config_path: &Path, tenant_id: &str) -> Result<Vec<Remembered>, String> {
+    let path = pins_path(config_path, tenant_id)?;
+    let folder = Folder::of(config_path, keeping_for(config_path))?;
+    if folder.keeps_no_pins()? {
+        return Ok(Vec::new());
+    }
+    let mut all = pins_in_memory();
+    let file = pins_of(&mut all, &path, &folder, &file_name(&path))?;
+    let mut found: Vec<(i64, Remembered)> = file
+        .users
+        .iter()
+        .flat_map(|(user, keys)| {
+            keys.iter().map(|k| {
+                (
+                    k.used_ms(),
+                    Remembered {
+                        key: k.key.clone(),
+                        user_id: user.clone(),
+                        person: k.person.clone(),
+                        browser: k.browser.clone(),
+                        first_seen: k.first_seen.clone(),
+                        last_used: k.last_used.clone(),
+                    },
+                )
+            })
+        })
+        .collect();
+    found.sort_by_key(|(used, _)| std::cmp::Reverse(*used));
+    Ok(found.into_iter().map(|(_, b)| b).collect())
+}
+
+/// Forget the browser with this whole key, for every person of `tenant_id`'s
+/// enrollment who used it. How many entries went; none, and nothing written,
+/// when it is not there. The file is written before the memory changes, so an
+/// error leaves both as they were.
+pub fn remove(config_path: &Path, tenant_id: &str, key: &str) -> Result<usize, String> {
+    let path = pins_path(config_path, tenant_id)?;
+    let folder = Folder::of(config_path, keeping_for(config_path))?;
+    if folder.keeps_no_pins()? {
+        return Ok(0);
+    }
+    let name = file_name(&path);
+    let mut all = pins_in_memory();
+    let file = pins_of(&mut all, &path, &folder, &name)?;
+    let mut next = file.clone();
+    let before = next.count();
+    for keys in next.users.values_mut() {
+        keys.retain(|k| k.key != key);
+    }
+    next.users.retain(|_, keys| !keys.is_empty());
+    let gone = before - next.count();
+    if gone > 0 {
+        write_pins(&folder, &name, &mut next)?;
+        *file = next;
+    }
+    Ok(gone)
+}
+
+/// Forget every browser of `tenant_id`'s enrollment. How many went, `None`
+/// when what was there could not be read: a damaged file and a newer build's
+/// are replaced too, because this is a person's own order and the way back
+/// into a device whose list is of no use. No file, and nothing is written.
+/// The file is written before the memory changes.
+pub fn reset(config_path: &Path, tenant_id: &str) -> Result<Option<usize>, String> {
+    let path = pins_path(config_path, tenant_id)?;
+    let folder = Folder::of(config_path, keeping_for(config_path))?;
+    if folder.keeps_no_pins()? {
+        return Ok(Some(0));
+    }
+    let name = file_name(&path);
+    let mut all = pins_in_memory();
+    if matches!(folder.read(&name, PINS_MAX), Ok(Found::Absent)) {
+        let had = all.remove(&path).map_or(0, |file| file.count());
+        return Ok(Some(had));
+    }
+    let had = pins_of(&mut all, &path, &folder, &name)
+        .ok()
+        .map(|file| file.count());
+    let mut empty = PinFile::default();
+    write_pins(&folder, &name, &mut empty)?;
+    all.insert(path, empty);
+    Ok(had)
+}
+
+impl PinFile {
+    fn count(&self) -> usize {
+        self.users.values().map(Vec::len).sum()
+    }
+}
+
+/// Tests of other modules: `user` offered with `key` on `tenant_id`'s
+/// enrollment, so that its list is not empty. Whether it was known.
+#[cfg(test)]
+pub(crate) fn met(
+    config_path: &Path,
+    tenant_id: &str,
+    user_id: bson::oid::ObjectId,
+    key: &str,
+) -> bool {
+    remember(config_path, tenant_id, user_id, key, &Seen::default()) == Ok(Pinned::Before)
 }
 
 /// The pins in `folder`'s file `name`. None yet is an empty set. A file that
@@ -1862,6 +2137,7 @@ mod tests {
 
     fn ask() -> PeerAuthOffer {
         PeerAuthOffer {
+            label: None,
             nonce: nonce(),
             key: None,
             sig: None,
@@ -1888,7 +2164,7 @@ mod tests {
         let cfg = config_in(&dir);
         let offers = PendingOffers::default();
         let (session, user) = (ObjectId::new(), ObjectId::new());
-        offers.note_request(session, user);
+        offers.note_request(session, user, "");
         offers.note_offer(session, OFFER_SDP, Some(&ask()));
         let signed = sign_answer(&offers, &cfg, TENANT_A, AGENT, session, ANSWER_SDP)
             .expect("an asked answer is signed");
@@ -1922,11 +2198,12 @@ mod tests {
         let sign = |offers: &PendingOffers, session| {
             sign_answer(offers, &cfg, TENANT_A, AGENT, session, ANSWER_SDP)
         };
-        offers.note_request(session, user);
+        offers.note_request(session, user, "");
 
         offers.note_offer(session, OFFER_SDP, None);
         assert!(sign(&offers, session).is_none(), "the offer did not ask");
         let bad = PeerAuthOffer {
+            label: None,
             nonce: "too-short".into(),
             key: None,
             sig: None,
@@ -1965,7 +2242,7 @@ mod tests {
             std::fs::write(dir.path().join(DIR_NAME), b"in the way").unwrap();
             let offers = PendingOffers::default();
             let (session, user) = (ObjectId::new(), ObjectId::new());
-            offers.note_request(session, user);
+            offers.note_request(session, user, "");
             offers.note_offer(session, OFFER_SDP, Some(&ask()));
             assert!(
                 sign_answer(
@@ -1989,7 +2266,7 @@ mod tests {
         let cfg = config_in(&dir);
         let offers = PendingOffers::default();
         let (session, user) = (ObjectId::new(), ObjectId::new());
-        offers.note_request(session, user);
+        offers.note_request(session, user, "");
         offers.note_offer(session, OFFER_SDP, Some(&ask()));
         let forged = || {
             Some(PeerAuthAnswer {
@@ -2062,9 +2339,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let offers = PendingOffers::default();
         let first = ObjectId::new();
-        offers.note_request(first, ObjectId::new());
+        offers.note_request(first, ObjectId::new(), "");
         for _ in 0..MAX_PENDING {
-            offers.note_request(ObjectId::new(), ObjectId::new());
+            offers.note_request(ObjectId::new(), ObjectId::new(), "");
         }
         assert_eq!(offers.table.lock().unwrap().sessions.len(), MAX_PENDING);
         offers.note_offer(first, OFFER_SDP, Some(&ask()));
@@ -2118,6 +2395,7 @@ mod tests {
             .sign(&SystemRandom::new(), &transcript)
             .unwrap();
         PeerAuthOffer {
+            label: None,
             nonce: nonce(),
             key: Some(browser.key.clone()),
             sig: Some(base64::Engine::encode(
@@ -2145,7 +2423,7 @@ mod tests {
         user: ObjectId,
         ask: &PeerAuthOffer,
     ) -> Option<Verdict> {
-        offers.note_request(session, user);
+        offers.note_request(session, user, "");
         offers.note_offer(session, OFFER_SDP, Some(ask));
         offers.judge_offer(session, OFFER_SDP, Some(ask), &check(cfg, policy))
     }
@@ -2175,7 +2453,7 @@ mod tests {
         );
         // An offer that did not even ask is judged too: nobody signed it.
         let other = ObjectId::new();
-        offers.note_request(other, ObjectId::new());
+        offers.note_request(other, ObjectId::new(), "");
         offers.note_offer(other, OFFER_SDP, None);
         assert_eq!(
             offers.judge_offer(
@@ -2286,7 +2564,7 @@ mod tests {
 
         let session = ObjectId::new();
         let ask = signed_offer(&chrome, session, user);
-        offers.note_request(session, user);
+        offers.note_request(session, user, "");
         offers.note_offer(session, "v=0\r\n", Some(&ask));
         assert_eq!(
             offers.judge_offer(
@@ -2364,7 +2642,257 @@ mod tests {
         );
     }
 
-    /// A person with more browsers than the cap loses the OLDEST one's pin.
+    // ─── #2092 — the list, and its reset ────────────────────────────────
+
+    /// `keys` as `user`'s stored browsers, each with when it was first seen
+    /// and last used.
+    fn stored(cfg: &Path, user: ObjectId, keys: &[(&str, &str, Option<&str>)]) {
+        let mut file = PinFile::default();
+        file.users.insert(
+            user.to_hex(),
+            keys.iter()
+                .map(|(key, first_seen, last_used)| PinnedKey {
+                    key: (*key).to_string(),
+                    first_seen: (*first_seen).to_string(),
+                    last_used: last_used.map(str::to_string),
+                    person: None,
+                    browser: None,
+                })
+                .collect(),
+        );
+        let folder = Folder::of(cfg, keeping_for(cfg)).unwrap();
+        let name = file_name(&pins_path(cfg, TENANT_A).unwrap());
+        write_pins(&folder, &name, &mut file).unwrap();
+    }
+
+    fn listed(cfg: &Path) -> Vec<String> {
+        browsers(cfg, TENANT_A)
+            .unwrap()
+            .into_iter()
+            .map(|b| b.key)
+            .collect()
+    }
+
+    fn day(n: usize) -> String {
+        format!("2026-11-{n:02}T08:00:00Z")
+    }
+
+    /// Past the cap the browser used longest ago goes. The one seen first,
+    /// which is usually a person's main browser, stays while it is used: the
+    /// rule before this dropped exactly that one.
+    #[test]
+    fn past_the_cap_the_browser_used_longest_ago_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config_in(&dir);
+        let user = ObjectId::new();
+        let keys: Vec<(String, String)> = (1..=MAX_KEYS_PER_USER)
+            .map(|n| (format!("key {n}"), day(n)))
+            .collect();
+        let used = day(29);
+        let mut entries: Vec<(&str, &str, Option<&str>)> = keys
+            .iter()
+            .map(|(key, seen)| (key.as_str(), seen.as_str(), None))
+            .collect();
+        // The first one seen is in use every day; the second was seen before
+        // the third and used after it.
+        entries[0].2 = Some(&used);
+        entries[1].2 = Some(&used);
+        stored(&cfg, user, &entries);
+        assert_eq!(
+            remember(&cfg, TENANT_A, user, "one more", &Seen::default()),
+            Ok(Pinned::Now)
+        );
+        let left = listed(&cfg);
+        assert_eq!(left.len(), MAX_KEYS_PER_USER);
+        assert_eq!(left[0], "one more", "used last, listed first");
+        for stays in ["key 1", "key 2", "key 4"] {
+            assert!(left.iter().any(|k| k == stays), "{stays}: {left:?}");
+        }
+        assert!(!left.iter().any(|k| k == "key 3"), "{left:?}");
+    }
+
+    /// A browser's last use is written once a day, and a name the entry never
+    /// had at once; a second session of the same day writes nothing.
+    #[test]
+    fn a_browsers_use_is_noted_once_a_day_and_its_name_when_it_comes() {
+        let seen = |person: &str, browser: &str| Seen {
+            person: shown(person),
+            browser: shown(browser),
+        };
+        let mut key = PinnedKey {
+            key: "k".into(),
+            first_seen: day(1),
+            last_used: None,
+            person: None,
+            browser: None,
+        };
+        assert!(key.note("2026-12-30T08:00:00Z", &Seen::default()));
+        assert_eq!(key.last_used.as_deref(), Some("2026-12-30T08:00:00Z"));
+        assert!(!key.note("2026-12-30T23:59:59Z", &Seen::default()));
+        assert_eq!(key.last_used.as_deref(), Some("2026-12-30T08:00:00Z"));
+        assert!(key.note("2026-12-30T12:00:00Z", &seen("Ana", "Firefox on Linux")));
+        assert_eq!(key.person.as_deref(), Some("Ana"));
+        assert_eq!(key.browser.as_deref(), Some("Firefox on Linux"));
+        assert!(!key.note("2026-12-30T13:00:00Z", &seen("Ana B", "Firefox on Linux")));
+        // The next day the name follows, and one that is not said stays.
+        assert!(key.note("2026-12-31T00:00:01Z", &seen("Ana B", "")));
+        assert_eq!(key.person.as_deref(), Some("Ana B"));
+        assert_eq!(key.browser.as_deref(), Some("Firefox on Linux"));
+        assert_eq!(key.first_seen, day(1), "never moved");
+    }
+
+    /// Whose browser it is and what it says it is, from the session to the
+    /// list. Neither is proven, so what a terminal would act on is taken out
+    /// and the rest is cut.
+    #[test]
+    fn the_list_names_the_person_and_the_browser() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config_in(&dir);
+        let offers = PendingOffers::default();
+        let (session, user) = (ObjectId::new(), ObjectId::new());
+        let chrome = browser();
+        let ask = PeerAuthOffer {
+            label: Some("Chrome\u{1b}[31m on\u{202e} Windows".into()),
+            ..signed_offer(&chrome, session, user)
+        };
+        offers.note_request(session, user, "Ana\r\nroot");
+        offers.note_offer(session, OFFER_SDP, Some(&ask));
+        let verdict = offers.judge_offer(
+            session,
+            OFFER_SDP,
+            Some(&ask),
+            &check(&cfg, PeerAuthPolicy::Audit),
+        );
+        assert_eq!(
+            verdict,
+            Some(Verdict::Unknown),
+            "the name is not in the signature, and changes no verdict"
+        );
+        let list = browsers(&cfg, TENANT_A).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].key, chrome.key);
+        assert_eq!(list[0].user_id, user.to_hex());
+        assert_eq!(list[0].person.as_deref(), Some("Anaroot"));
+        assert_eq!(list[0].browser.as_deref(), Some("Chrome[31m on Windows"));
+        assert!(list[0].last_used.is_some());
+
+        assert_eq!(shown(&"é".repeat(200)).unwrap().chars().count(), SHOWN_MAX);
+        assert_eq!(shown(" \t\u{200b} "), None);
+    }
+
+    /// A browser taken off the list is unknown again, for each person who
+    /// used it and for nobody else's; a part of its key takes nothing off.
+    #[test]
+    fn a_removed_browser_is_unknown_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config_in(&dir);
+        let (ana, bob) = (ObjectId::new(), ObjectId::new());
+        let (shared, other) = (browser().key, browser().key);
+        for (user, key) in [(ana, &shared), (bob, &shared), (ana, &other)] {
+            assert!(!met(&cfg, TENANT_A, user, key));
+        }
+        assert_eq!(remove(&cfg, TENANT_A, &shared[..40]), Ok(0));
+        assert_eq!(remove(&cfg, TENANT_A, ""), Ok(0));
+        assert_eq!(remove(&cfg, TENANT_A, &shared), Ok(2));
+        assert_eq!(listed(&cfg), [other.clone()]);
+        assert_eq!(remove(&cfg, TENANT_A, &shared), Ok(0), "already gone");
+        assert!(met(&cfg, TENANT_A, ana, &other), "still known");
+        assert!(!met(&cfg, TENANT_A, bob, &shared), "met anew");
+        // Another organization of the same device keeps its own.
+        assert!(!met(&cfg, TENANT_B, ana, &other));
+    }
+
+    /// The reset empties the file and the memory at once, for one
+    /// organization, and the device meets the next browser as it met its
+    /// first. With no file it writes none.
+    #[test]
+    fn a_reset_starts_the_list_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config_in(&dir);
+        assert_eq!(reset(&cfg, TENANT_A), Ok(Some(0)));
+        assert!(!pins_path(&cfg, TENANT_A).unwrap().exists());
+
+        let user = ObjectId::new();
+        let keys = [browser().key, browser().key];
+        for key in &keys {
+            assert!(!met(&cfg, TENANT_A, user, key));
+            assert!(!met(&cfg, TENANT_B, user, key));
+        }
+        assert_eq!(reset(&cfg, TENANT_A), Ok(Some(2)));
+        assert_eq!(listed(&cfg), Vec::<String>::new());
+        assert_eq!(browsers(&cfg, TENANT_B).unwrap().len(), 2);
+        let on_disk: PinFile =
+            serde_json::from_slice(&std::fs::read(pins_path(&cfg, TENANT_A).unwrap()).unwrap())
+                .unwrap();
+        assert_eq!((on_disk.version, on_disk.count()), (VERSION, 0));
+        assert!(!met(&cfg, TENANT_A, user, &keys[0]), "met anew");
+        assert!(met(&cfg, TENANT_A, user, &keys[0]), "and remembered");
+        assert_eq!(reset(&cfg, TENANT_A), Ok(Some(1)));
+    }
+
+    /// A list of no use is started over too: one a newer build wrote, which
+    /// everything else leaves alone, and one that is not a list at all. The
+    /// reset is a person's own order, and the way back into the device.
+    #[test]
+    fn a_reset_replaces_a_list_nothing_can_read() {
+        kept_as(plain(), || {
+            for (bytes, had) in [
+                (&br#"{"version":2,"users":{"from":"the future"}}"#[..], None),
+                (&b"not a list"[..], Some(0)),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let cfg = config_in(&dir);
+                let path = pins_path(&cfg, TENANT_A).unwrap();
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, bytes).unwrap();
+                assert_eq!(browsers(&cfg, TENANT_A).is_err(), had.is_none());
+                assert_eq!(reset(&cfg, TENANT_A), Ok(had));
+                let user = ObjectId::new();
+                assert!(!met(&cfg, TENANT_A, user, "k"));
+                assert!(met(&cfg, TENANT_A, user, "k"), "it is a list again");
+            }
+        });
+    }
+
+    /// The file an older build wrote still reads, and what this one writes
+    /// reads as the older build's shape: an update keeps the list, and so
+    /// does a rollback.
+    #[test]
+    fn the_file_reads_across_an_update_and_a_rollback() {
+        #[derive(Deserialize)]
+        struct OlderFile {
+            version: u32,
+            users: std::collections::BTreeMap<String, Vec<OlderKey>>,
+        }
+        #[derive(Deserialize)]
+        struct OlderKey {
+            key: String,
+            first_seen: String,
+        }
+        let user = "66f0c0ffee00000000000c03";
+        let older = format!(
+            r#"{{"version":1,"users":{{"{user}":[{{"key":"k","first_seen":"{}"}}]}}}}"#,
+            day(1)
+        );
+        let mut read: PinFile = serde_json::from_str(&older).unwrap();
+        let key = &mut read.users.get_mut(user).unwrap()[0];
+        assert_eq!(key.last_used, None);
+        assert!(key.note(
+            &day(2),
+            &Seen {
+                person: shown("Ana"),
+                browser: shown("Safari on macOS"),
+            }
+        ));
+        let newer = serde_json::to_string(&read).unwrap();
+        let back: OlderFile = serde_json::from_str(&newer).unwrap();
+        assert_eq!(back.version, 1);
+        assert_eq!(back.users[user][0].key, "k");
+        assert_eq!(back.users[user][0].first_seen, day(1));
+    }
+
+    /// A person with more browsers than the cap, all met just now, loses the
+    /// OLDEST one's pin.
     #[test]
     fn a_users_pins_are_bounded_oldest_first() {
         let dir = tempfile::tempdir().unwrap();
@@ -2372,7 +2900,10 @@ mod tests {
         let user = ObjectId::new();
         let keys: Vec<String> = (0..=MAX_KEYS_PER_USER).map(|_| browser().key).collect();
         for key in &keys {
-            assert_eq!(remember(&cfg, TENANT_A, user, key), Ok(Pinned::Now));
+            assert_eq!(
+                remember(&cfg, TENANT_A, user, key, &Seen::default()),
+                Ok(Pinned::Now)
+            );
         }
         let stored: PinFile =
             serde_json::from_slice(&std::fs::read(pins_path(&cfg, TENANT_A).unwrap()).unwrap())
@@ -2432,7 +2963,14 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let cfg = config_in(&dir);
-        remember(&cfg, TENANT_A, ObjectId::new(), &browser().key).unwrap();
+        remember(
+            &cfg,
+            TENANT_A,
+            ObjectId::new(),
+            &browser().key,
+            &Seen::default(),
+        )
+        .unwrap();
         let path = pins_path(&cfg, TENANT_A).unwrap();
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -2609,6 +3147,9 @@ mod tests {
                 vec![PinnedKey {
                     key: browser.key.clone(),
                     first_seen: "2026-11-01T00:00:00Z".into(),
+                    last_used: None,
+                    person: None,
+                    browser: None,
                 }],
             );
             serde_json::to_vec_pretty(&file).unwrap()
@@ -2624,7 +3165,13 @@ mod tests {
                 let cfg = config_in(&dir);
                 assert!(peer_auth_key_is_well_formed(&hello_key(&cfg, TENANT_A)));
                 assert_eq!(
-                    remember(&cfg, TENANT_A, ObjectId::new(), &browser().key),
+                    remember(
+                        &cfg,
+                        TENANT_A,
+                        ObjectId::new(),
+                        &browser().key,
+                        &Seen::default()
+                    ),
                     Ok(Pinned::Now)
                 );
                 let folder = dir.path().join(DIR_NAME);
@@ -2895,7 +3442,14 @@ mod tests {
                 let cfg = config_in(&dir);
                 let (key, said) = logged(|| {
                     let key = hello_key(&cfg, TENANT_A);
-                    remember(&cfg, TENANT_A, ObjectId::new(), &browser().key).unwrap();
+                    remember(
+                        &cfg,
+                        TENANT_A,
+                        ObjectId::new(),
+                        &browser().key,
+                        &Seen::default(),
+                    )
+                    .unwrap();
                     key
                 });
                 assert!(peer_auth_key_is_well_formed(&key));
@@ -2929,7 +3483,13 @@ mod tests {
             kept_as(Keeping::Plain(Plain::NotElevated), || {
                 assert!(peer_auth_key_is_well_formed(&hello_key(&cfg, TENANT_A)));
                 assert_eq!(
-                    remember(&cfg, TENANT_A, ObjectId::new(), &browser().key),
+                    remember(
+                        &cfg,
+                        TENANT_A,
+                        ObjectId::new(),
+                        &browser().key,
+                        &Seen::default()
+                    ),
                     Ok(Pinned::Now)
                 );
             });
@@ -3060,7 +3620,7 @@ mod tests {
                 let user = ObjectId::new();
                 kept_as(Keeping::Plain(Plain::MachineFolder), || {
                     assert_eq!(
-                        remember(&cfg, TENANT_A, user, &browser().key),
+                        remember(&cfg, TENANT_A, user, &browser().key, &Seen::default()),
                         Ok(Pinned::Now)
                     );
                     let key = hello_key(&cfg, TENANT_B);
@@ -3116,7 +3676,16 @@ mod tests {
             let cfg = tree.config();
             kept_as(Keeping::Plain(Plain::MachineFolder), || {
                 assert_eq!(hello_key(&cfg, TENANT_B), "", "no key offered");
-                assert!(remember(&cfg, TENANT_A, ObjectId::new(), &browser().key).is_err());
+                assert!(
+                    remember(
+                        &cfg,
+                        TENANT_A,
+                        ObjectId::new(),
+                        &browser().key,
+                        &Seen::default()
+                    )
+                    .is_err()
+                );
             });
             assert_eq!(
                 std::fs::read_dir(&elsewhere).unwrap().count(),

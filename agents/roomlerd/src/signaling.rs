@@ -5385,9 +5385,11 @@ async fn handle_server_msg(
             // answer, the daemon signs it. An outsider's session is bound by
             // FR-52's MAC instead, and is not noted.
             if external_consent.is_none() {
-                remote_cfg
-                    .peer_auth_offers()
-                    .note_request(session_id, controller_user_id);
+                remote_cfg.peer_auth_offers().note_request(
+                    session_id,
+                    controller_user_id,
+                    &controller_name,
+                );
             }
             // Multi-org — WHICH organization is asking. The server's display
             // name when it sent one; otherwise this loop's own org label,

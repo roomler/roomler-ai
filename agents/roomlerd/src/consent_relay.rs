@@ -59,6 +59,12 @@ pub const RELAY_WITHIN: Duration = Duration::from_secs(1);
 /// asks the seat first (on a Mac, one `stat` of `/dev/console`).
 pub const DECIDE_WITHIN: Duration = Duration::from_secs(5);
 
+/// #2092 — how long the root half has to read its list of browsers or to
+/// change it. A change takes the one-row lock first, for up to 10 s
+/// (`one_row::write::INTERACTIVE_WITHIN`), and says so when it does not get
+/// it: long enough for those words to come back.
+pub const BROWSERS_WITHIN: Duration = Duration::from_secs(15);
+
 /// The worker's refusal when the root half did not take an answer in time,
 /// or gave none: the person is told to try again, never that the question
 /// was unknown.
@@ -71,6 +77,14 @@ pub const NO_ANSWER_FROM_THE_ROOT: &str = "The answer was not taken: this Mac's 
 #[async_trait::async_trait]
 pub trait RootHalf: Send + Sync {
     async fn ask(&self, req: &Request) -> RootReply;
+
+    /// #2092 — [`Self::ask`] with a bound of the caller's own: a change the
+    /// root half may first wait to make ([`BROWSERS_WITHIN`]).
+    async fn ask_within(&self, req: &Request, within: Duration) -> RootReply {
+        tokio::time::timeout(within, self.ask(req))
+            .await
+            .unwrap_or_else(|_| RootReply::NoAnswer(format!("none within {within:?}")))
+    }
 }
 
 /// #4011 — what an ask of the root half came to. A relaying process keeps
@@ -121,6 +135,20 @@ impl RootHalf for PersonSocket {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = req;
+            RootReply::Gone
+        }
+    }
+
+    async fn ask_within(&self, req: &Request, within: Duration) -> RootReply {
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: geteuid never fails.
+            let euid = unsafe { libc::geteuid() };
+            crate::person_socket::machine_reply(euid, req, within).await
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (req, within);
             RootReply::Gone
         }
     }
@@ -207,6 +235,12 @@ impl Relay {
     /// ([`PersonSocket`]).
     pub fn to_the_root_half() -> Self {
         Self::new(std::sync::Arc::new(PersonSocket))
+    }
+
+    /// #2092 — the root half's list of browsers, read or changed
+    /// ([`BROWSERS_WITHIN`]).
+    pub async fn browsers(&self, req: &Request) -> RootReply {
+        self.root.ask_within(req, BROWSERS_WITHIN).await
     }
 
     /// [`merged`]: `own`, then the root half's questions, asked for

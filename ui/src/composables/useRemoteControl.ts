@@ -8,6 +8,7 @@ import { sdpFingerprint, transportMac, verifyTransportMac } from '@/utils/extaut
 import { withUsableIceServers } from '@/utils/iceServers'
 import {
   applyPeerAuthVerdict,
+  browserLabel,
   browserStorage,
   controllerKeyFor,
   indexedDbKeyBackend,
@@ -10110,6 +10111,7 @@ export function useRemoteControl(
             userId: peerAuthPlan.userId,
             offerFingerprint,
             pair: peerAuthKey ? await withinMs(peerAuthKey, 1500) : null,
+            label: browserLabel(navigator.userAgent, navigator.maxTouchPoints),
           })
         }
         ws.sendRaw(offerFrame)

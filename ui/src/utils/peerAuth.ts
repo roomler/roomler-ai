@@ -502,6 +502,10 @@ export async function controllerPublicKey(pair: CryptoKeyPair): Promise<string> 
  * fingerprint (none exists yet). Without a key, or when signing fails, the
  * nonce alone, which the device reads as `absent`: the offer still asks the
  * device to sign its answer either way.
+ *
+ * `label` (#2092) is what this browser calls itself in the device's list of
+ * browsers (`browserLabel`). It goes with the key only, and the signature does
+ * not cover it: the device shows it and decides nothing by it.
  */
 export async function offerAsk(args: {
   nonce: string
@@ -510,7 +514,8 @@ export async function offerAsk(args: {
   userId: string
   offerFingerprint: string
   pair: CryptoKeyPair | null
-}): Promise<{ nonce: string; key?: string; sig?: string }> {
+  label?: string
+}): Promise<{ nonce: string; key?: string; sig?: string; label?: string }> {
   const ask = { nonce: args.nonce }
   if (!args.pair) return ask
   const transcript = peerAuthTranscript(
@@ -527,10 +532,51 @@ export async function offerAsk(args: {
     const sig = new Uint8Array(
       await subtle().sign({ name: 'ECDSA', hash: 'SHA-256' }, args.pair.privateKey, transcript),
     )
-    return { nonce: args.nonce, key: await controllerPublicKey(args.pair), sig: toBase64Url(sig) }
+    return {
+      nonce: args.nonce,
+      key: await controllerPublicKey(args.pair),
+      sig: toBase64Url(sig),
+      ...(args.label ? { label: args.label } : {}),
+    }
   } catch {
     return ask
   }
+}
+
+/**
+ * This browser in a person's words (`Chrome on Windows`), for a list they read
+ * at the device. The order matters: Edge and Opera also say Chrome, and
+ * everything on Chromium also says Safari. iPadOS Safari sends a Mac's user
+ * agent, and no Mac has a touch screen. Pure.
+ */
+export function browserLabel(ua: string, maxTouchPoints = 0): string {
+  const browser = /\b(?:Edg|EdgA|EdgiOS)\//.test(ua)
+    ? 'Edge'
+    : /\bOPR\//.test(ua)
+      ? 'Opera'
+      : /\b(?:Firefox|FxiOS)\//.test(ua)
+        ? 'Firefox'
+        : /\b(?:Chrome|CriOS)\//.test(ua)
+          ? 'Chrome'
+          : /\bSafari\//.test(ua)
+            ? 'Safari'
+            : 'A browser'
+  const system = /\biPhone\b/.test(ua)
+    ? 'iPhone'
+    : /\biPad\b/.test(ua) || (/\bMacintosh\b/.test(ua) && maxTouchPoints > 1)
+      ? 'iPad'
+      : /\bAndroid\b/.test(ua)
+        ? 'Android'
+        : /\bWindows\b/.test(ua)
+          ? 'Windows'
+          : /\bMacintosh\b/.test(ua)
+            ? 'macOS'
+            : /\bCrOS\b/.test(ua)
+              ? 'ChromeOS'
+              : /\bLinux\b/.test(ua)
+                ? 'Linux'
+                : ''
+  return system ? `${browser} on ${system}` : browser
 }
 
 /** `p`, or `null` once `ms` have passed: a key store that hangs must not hold an offer back. */

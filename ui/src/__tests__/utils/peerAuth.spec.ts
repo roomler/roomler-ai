@@ -8,6 +8,7 @@ import { describe, it, expect } from 'vitest'
 import { toBase64Url } from '@/utils/extauth'
 import {
   applyPeerAuthVerdict,
+  browserLabel,
   browserStorage,
   controllerKeyFor,
   controllerPublicKey,
@@ -492,6 +493,30 @@ describe('FR-100 P2b: the browser signs its offer', () => {
     expect(await verifyPeerAuth(ask.key!, asAnswer, ask.sig!)).toBe(false)
 
     expect(await offerAsk({ ...ids, pair: null })).toEqual({ nonce: NONCE })
+
+    // #2092 — its name goes with the key, never without one, and an absent
+    // name leaves the ask as it was.
+    expect(ask).not.toHaveProperty('label')
+    const named = await offerAsk({ ...ids, pair, label: 'Chrome on Windows' })
+    expect(named.label).toBe('Chrome on Windows')
+    expect(await verifyPeerAuth(named.key!, transcript, named.sig!)).toBe(true)
+    expect(await offerAsk({ ...ids, pair: null, label: 'Chrome on Windows' })).toEqual({
+      nonce: NONCE,
+    })
+  })
+
+  it.each([
+    ['Chrome on Windows', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36', 0],
+    ['Edge on Windows', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36 Edg/149.0.0.0', 0],
+    ['Opera on Linux', 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36 OPR/120.0.0.0', 0],
+    ['Firefox on Linux', 'Mozilla/5.0 (X11; Linux x86_64; rv:145.0) Gecko/20100101 Firefox/145.0', 0],
+    ['Safari on macOS', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Safari/605.1.15', 0],
+    ['Safari on iPad', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Safari/605.1.15', 5],
+    ['Chrome on iPhone', 'Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/149.0.0.0 Mobile/15E148 Safari/604.1', 5],
+    ['Chrome on Android', 'Mozilla/5.0 (Linux; Android 16; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36', 5],
+    ['A browser', '', 0],
+  ])('names itself: %s', (label, ua, touch) => {
+    expect(browserLabel(ua, touch)).toBe(label)
   })
 
   it('gives up on a key store that never answers', async () => {

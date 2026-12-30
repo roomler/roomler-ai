@@ -1834,6 +1834,11 @@ its Redis, or a TLS-inspecting box on a signalling leg could otherwise stand in 
   refused by name at `config set` until the controller prompts exist: before them it would refuse every
   session to the device, which is a self-wedge. The policy is device-owned, console-only over the LocalAPI,
   and never pushable (`no_peer_auth_key_is_server_pushable_via_desired_config`).
+- **The list of browsers is read and started over at the device only** (#2092, `roomler rc browsers`): by the
+  person at its screen, SYSTEM, an elevated administrator, or root, never by the server and never through
+  `DesiredConfig`. The list names people, so reading it has the same gate as changing it. The names in it are
+  what the server and the browser said: cut to 64 characters, with control, invisible and direction characters
+  removed, because a terminal prints them.
 - ⚠️ **Not stopped yet.** An attacker in the signalling path who strips the nonce or the signatures gets an
   **Unverified** session, not a refusal, until P3. And whoever serves the viewer's JavaScript can make the
   browser's key sign anything (FR-100 §1).
