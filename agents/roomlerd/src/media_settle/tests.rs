@@ -972,20 +972,77 @@ fn a_new_pair_lets_go() {
     assert!(!s.holds_settle(false, true));
 }
 
+/// A source's code without its line comments and white space, so a test on its
+/// text does not depend on how it is laid out.
+fn code(text: &str) -> String {
+    text.lines()
+        .map(|line| line.split("//").next().unwrap_or_default())
+        .flat_map(str::split_whitespace)
+        .collect()
+}
+
+/// The code of one of `peer.rs`'s two data-channel pumps.
+fn pump_code(pump: &str) -> String {
+    let text = include_str!("../peer.rs").replace("\r\n", "\n");
+    let at = text.find(&format!("async fn {pump}(")).expect(pump);
+    let body = &text[at..];
+    code(&body[..body.find("\n}\n").expect("its end")])
+}
+
+const PUMPS: [&str; 2] = ["media_pump_vp9_444_dc", "media_pump_ffmpeg_dc"];
+
 /// Both pumps build their sampler for the session's media paths, which is what
-/// turns the watch on, and neither builds another. Proved on their text.
+/// turns the watch on, and neither builds another. What else they ask of it as
+/// they build it is not this test's. Proved on their text.
 #[test]
 fn both_pumps_turn_it_on() {
-    let text = include_str!("../peer.rs").replace("\r\n", "\n");
-    for pump in ["media_pump_vp9_444_dc", "media_pump_ffmpeg_dc"] {
-        let at = text.find(&format!("async fn {pump}(")).expect(pump);
-        let body = &text[at..];
-        let body = &body[..body.find("\n}\n").expect("its end")];
+    for pump in PUMPS {
+        let body = pump_code(pump);
         let built =
-            "let mut delivery = crate::media_delivery::DeliverySampler::for_paths(&media_paths);";
+            "letmutdelivery=crate::media_delivery::DeliverySampler::for_paths(&media_paths)";
         assert_eq!(body.matches(built).count(), 1, "{pump}");
         assert_eq!(body.matches("DeliverySampler::").count(), 1, "{pump}");
     }
+}
+
+/// The pumps tell the rule of each frame the send channel took, and that it is
+/// a key frame, where that is so; without either it never withholds, in
+/// silence. The encode stage does it through its controller. Proved on the
+/// text, since the pumps need a capture and an encoder.
+#[test]
+fn the_pumps_tell_the_rule_of_each_frame_handed() {
+    for pump in PUMPS {
+        let body = pump_code(pump);
+        let sends: Vec<_> = body.split("matchsend_tx.try_send(").skip(1).collect();
+        assert_eq!(sends.len(), 1, "{pump}");
+        let taken = sends[0].split_once("Ok(())=>{").expect(pump).1;
+        let taken = taken.split_once("Err(").expect(pump).0;
+        let (any, key) = taken.split_once(".is_keyframe{").expect(pump);
+        assert!(any.contains("delivery.on_handed(wire_len"), "{pump}: {any}");
+        let told = key.split('}').next().unwrap();
+        assert!(told.contains("delivery.note_key_frame()"), "{pump}: {key}");
+    }
+    let controller = code(include_str!("../encode/controller.rs"));
+    let told = "path.on_handed(ev.handedasu64,ev.key_handed)";
+    assert_eq!(controller.matches(told).count(), 1);
+    let stage = code(include_str!("../peer/encode_stage.rs"));
+    let told = stage.split("fnon_handed(&mutself,handed:u64,key:bool){");
+    let told: Vec<_> = told.skip(1).collect();
+    assert_eq!(told.len(), 1);
+    let told = told[0].split("fn").next().unwrap();
+    assert!(told.contains("self.d.on_handed(handed)"), "{told}");
+    assert!(told.contains("ifkey{self.d.note_key_frame()"), "{told}");
+}
+
+/// A frame handed while the association could not be read is no load, and none
+/// before it stands in for it: its key frame's weight is not known.
+#[test]
+fn a_frame_handed_unseen_is_not_the_one_before_it() {
+    let mut watch = SettleWatch::new(Arc::default());
+    watch.fit.handed(Instant::now(), 8_000, Look::default());
+    watch.handed(Instant::now(), KEY, true);
+    watch.key();
+    assert!(watch.fit.keys.is_empty() && watch.fit.timed.is_none());
 }
 
 /// The question is asked where a motion burst has ended and nowhere else, in

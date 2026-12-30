@@ -209,7 +209,9 @@ async fn on_link<T>(
         going: None,
         keys: Vec::new(),
     };
-    let seen = session(&mut pump).await;
+    // What never comes fails the test, and does not hang it.
+    let seen = tokio::time::timeout(Duration::from_secs(60), session(&mut pump));
+    let seen = seen.await.expect("the session waits for what never comes");
     drop(pump);
     let _ = sender.await;
     let _ = agent.close().await;
@@ -309,6 +311,10 @@ async fn three_scrolls(open: OpenPath) -> (Vec<Key>, u32, u32) {
 async fn a_fast_path_keeps_them_where_its_window_carries_one() {
     /// The path's delay, and what a runner's timers add to it.
     const PATH: Duration = Duration::from_millis(50);
+    /// The opening key frame cannot read as slow before this: the bound, the
+    /// path's 20 ms, and as much for each of the seven doublings by which the
+    /// window opens. A loaded runner takes longer, and then it may.
+    const OPENED: Duration = super::NOTICED.saturating_add(Duration::from_millis(8 * 20));
     let (slow_start, creeping) = tokio::join!(
         three_scrolls(OpenPath::InitAck),
         three_scrolls(OpenPath::CookieEcho)
@@ -316,18 +322,22 @@ async fn a_fast_path_keeps_them_where_its_window_carries_one() {
     println!("INIT ACK: {slow_start:?}");
     println!("COOKIE ECHO: {creeping:?}");
     let (keys, sent, withheld) = slow_start;
-    if keys[0].took < Duration::from_millis(400) {
+    if keys[0].took < OPENED {
         assert!(
             !keys[0].holds,
-            "the window's opening is not the path's doing"
+            "the window's opening is not the path's doing: {keys:?}"
         );
     }
-    if keys.iter().skip(1).all(|k| k.took < super::NOTICED) {
+    // An opening that did read as slow holds the first two for its 20 s.
+    if !keys[0].holds && keys.iter().skip(1).all(|k| k.took < super::NOTICED) {
         assert_eq!((sent, withheld), (3, 0), "{keys:?}");
     }
     let (keys, sent, withheld) = creeping;
     assert!(keys[0].still > Duration::from_millis(600), "{keys:?}");
-    assert_eq!((sent, withheld), (1, 2), "{keys:?}");
+    // The scrolls' times are for an opening that is over before the first ends.
+    if keys[0].took < Duration::from_secs(5) {
+        assert_eq!((sent, withheld), (1, 2), "{keys:?}");
+    }
     for key in &keys {
         // Slow where a look found it under way past the bound, fast where it was
         // there before it. Between the two either is right.
@@ -361,6 +371,8 @@ async fn a_new_association_lets_go() {
             old.gauges = new.gauges.clone();
             old.look();
             assert!(!old.delivery.holds_settle(false, true));
+            let watch = old.delivery.settle.as_ref().unwrap();
+            assert!(watch.gauges.as_ref().unwrap().same(&new.gauges));
         })
         .await;
     })
