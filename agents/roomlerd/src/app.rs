@@ -4292,7 +4292,7 @@ fn maybe_start_virtual_desktop() -> Result<Option<virtual_desktop::VirtualDeskto
 /// the session, which a hidden window hears (FR-97 P4d). Before P4d it never
 /// resolved there: `schtasks /End` and the session's end killed such a daemon
 /// without a word.
-async fn terminate_signal(stop_event: Option<&str>, config_path: &Path) {
+pub(crate) async fn terminate_signal(stop_event: Option<&str>, config_path: &Path) {
     #[cfg(unix)]
     {
         let _ = (stop_event, config_path);
@@ -4318,9 +4318,10 @@ async fn terminate_signal(stop_event: Option<&str>, config_path: &Path) {
     {
         match stop_event {
             Some(name) => {
-                // Polls the event on the runtime — never a blocking task. The
-                // other arms of this `select!` win by dropping this future, and
-                // `main()` then drops the runtime, which waits for every
+                // Polls the event on the runtime — never a blocking task.
+                // `run_cmd` keeps this future past its `select!`, where the inside
+                // arm goes on with it (#5369), and drops it as it returns. `main()`
+                // then drops the runtime, which waits for every
                 // `spawn_blocking` task to RETURN: a blocking wait here would
                 // have held process exit hostage on every non-SCM exit (an
                 // auto-update, a requested restart). Dropping the poll closes
@@ -6521,6 +6522,11 @@ async fn run_cmd(
     // arm is the auto-updater restarting the daemon, and de-enrolling there
     // would delete the device on every update.
     let mut os_initiated_stop = false;
+    // #5369 — made once and kept past the `select!`, because the internal arm
+    // listens on: a listener made there would miss a SIGTERM or a Ctrl-C that
+    // came before it.
+    let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
+    let mut system_stop = std::pin::pin!(terminate_signal(stop_event, config_path));
     tokio::select! {
         res = sig_task => {
             roomlerd::note_stopping(); // #4382: first, in every arm
@@ -6556,9 +6562,20 @@ async fn run_cmd(
             if *shutdown_rx.borrow() {
                 tracing::info!("signaling task exited via internal shutdown signal; marking graceful");
                 graceful_shutdown = true;
+                // #5369 — the primary may end first; not at an OS stop (there, why),
+                // and one that comes now ends the wait. It ends nothing else: this
+                // stays our own stop, with its exit code, and an ephemeral device
+                // stays enrolled (an installer's stop during an update is this one).
+                let stop = async {
+                    tokio::select! {
+                        _ = &mut ctrl_c => {}
+                        _ = &mut system_stop => {}
+                    }
+                };
+                roomlerd::runtime_exit::other_loops_end(&mut org_tasks, stop).await;
             }
         }
-        _ = tokio::signal::ctrl_c() => {
+        _ = &mut ctrl_c => {
             roomlerd::note_stopping(); // #4382
             tracing::info!("shutdown requested");
             graceful_shutdown = true;
@@ -6570,7 +6587,7 @@ async fn run_cmd(
         // Being asked to stop is not failing to run. See `terminate_signal`
         // for what this cost before it existed (#1040 on Unix; #1683 on the
         // Windows SCM service, where the stop arrived only as a hard kill).
-        _ = terminate_signal(stop_event, config_path) => {
+        _ = &mut system_stop => {
             roomlerd::note_stopping(); // #4382
             tracing::info!("OS/service-manager stop received; shutting down gracefully");
             graceful_shutdown = true;

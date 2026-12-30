@@ -1615,7 +1615,7 @@ fn relaunch_user_daemon(
         so_far(&down(&rungs));
         #[allow(
             clippy::unchecked_time_subtraction,
-            reason = "two constants, 240 s and 30 s"
+            reason = "two constants, 240 s and 32 s"
         )]
         if !host.starter_ended(starter::WAITED_FOR - starter::ENDS_WITHIN) {
             rungs.push(format!(
@@ -4644,7 +4644,7 @@ mod tests {
     fn a_daemon_that_leaves_late_is_followed_by_another() {
         let mut host = ScriptedUser::new(Some("start"), 2).started_by(Leaves::Up, 45);
         let (found, took, so_far) = run_ladder_and_its_record(false, &mut host);
-        let slow = "the program that began the update has not ended after 30 s";
+        let slow = "the program that began the update has not ended after 32 s";
         assert_eq!(
             found,
             InstallDaemon {
@@ -4675,7 +4675,7 @@ mod tests {
             assert!(!found.running && found.how.is_none(), "{found:?}");
             assert!(so_far.iter().all(|d| !d.running), "{so_far:?}");
             let mut rungs = vec![
-                "the program that began the update has not ended after 30 s",
+                "the program that began the update has not ended after 32 s",
                 "nor after 240 s, so no daemon can be started yet",
             ];
             if refused {
@@ -4727,6 +4727,7 @@ mod tests {
     fn the_first_wait_covers_the_steps_of_a_daemon_that_leaves() {
         let steps = crate::signaling::PEER_CLOSE_BUDGET
             + Duration::from_secs(15)
+            + crate::runtime_exit::OTHER_LOOPS_BUDGET
             + crate::run_end::MARK_BUDGET
             + crate::runtime_exit::SHUTDOWN_BUDGET
             + crate::EXIT_DNS_PURGE_WAIT;
