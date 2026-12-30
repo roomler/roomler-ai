@@ -45,6 +45,9 @@ pub(crate) mod gpu_hint;
     any(feature = "mf-encoder", feature = "wgc-capture")
 ))]
 pub(crate) mod gpu_input;
+/// #4678 — a `hevc_vaapi` header hides exactly the padding of its picture.
+#[cfg(feature = "ffmpeg-encoder")]
+pub(crate) mod hevc_window;
 /// FR-135 R12 — whether an encoder open is for a session on `high_refresh`.
 #[cfg(feature = "ffmpeg-encoder")]
 pub(crate) mod high_refresh;
