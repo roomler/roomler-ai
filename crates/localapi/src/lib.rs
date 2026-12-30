@@ -1591,6 +1591,16 @@ pub struct RcSessionInfo {
     /// sets it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asking: bool,
+    /// #5345 — nothing of this computer was given to this session yet, no picture,
+    /// no sound, no file, and nothing its viewer did by hand reached it. It is listed
+    /// before its first picture, and where the desktop asks the person at the
+    /// screen first, its own dialog comes before that. The banner waits for it as
+    /// it does for `asking`, which only an open that has waited 2 s sets. False
+    /// whenever the daemon is not sure. Additive: an older companion ignores it
+    /// and shows the banner from the session's start, an older daemon never sets
+    /// it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nothing_yet: bool,
 }
 
 /// A string that must never reach a log, wrapped so the compiler carries that
@@ -8851,6 +8861,27 @@ mod tests {
             handle(&Request::EncoderCaps, &s),
             Response::Error { .. }
         ));
+    }
+
+    /// #5345 — `nothing_yet` is additive both ways: a row of an older daemon says
+    /// nothing of it and reads as given, and a companion that does not know the
+    /// word reads the rest of the row, where `asking` means what it meant.
+    #[test]
+    fn a_session_given_nothing_yet_is_additive_both_ways() {
+        let older: RcSessionInfo =
+            serde_json::from_str(r#"{"session_id":"a","asking":true}"#).unwrap();
+        assert!(older.asking && !older.nothing_yet);
+        let row = RcSessionInfo {
+            session_id: "a".into(),
+            nothing_yet: true,
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&row).unwrap();
+        assert_eq!(wire["nothing_yet"], true);
+        assert!(wire.get("asking").is_none(), "it does not ask: {wire}");
+        assert_eq!(serde_json::from_value::<RcSessionInfo>(wire).unwrap(), row);
+        let given = serde_json::to_value(RcSessionInfo::default()).unwrap();
+        assert!(given.get("nothing_yet").is_none(), "{given}");
     }
 
     /// FR-84 D4 — `NodeStatus.files_dir` is additive: absent when the
