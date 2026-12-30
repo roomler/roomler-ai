@@ -826,10 +826,10 @@ Each is default-off, so none waits for the FR-63 read. All the field proof runs 
       none. That is the pre-P1 pair. In the code the switch stops the supervisor before it does
       anything (`macos_supervisor.rs:1713-1726`). "Byte-for-byte" is read off those surfaces;
       nothing here diffs two builds.)*
-- [~] **Docs:** `docs/installation.md` describes the one-row Mac, with a mermaid diagram of the
+- [x] **Docs:** `docs/installation.md` describes the one-row Mac, with a mermaid diagram of the
       daemon, the worker and the delegation channel, its migration and its kill switch, under
-      the `docs/README.md` index row it already has, and `docs/platform-support.md` stops
-      saying two rows. *(The layout that ships today is documented there, with the diagram, as
+      the `docs/README.md` index row it already has. Its last part, `docs/platform-support.md`
+      stops saying two rows: moved to FR-141 (#3679) AC13 on 2026-12-31, not met. *(The layout that ships today is documented there, with the diagram, as
       of 2026-10-31. This stays open until P3 changes it.)*
       *(2026-11-05: `docs/installation.md` describes the one-row Mac with its own diagram, its
       migration and its switch. `docs/platform-support.md` says two rows by default, which is
@@ -864,9 +864,6 @@ Each is default-off, so none waits for the FR-63 read. All the field proof runs 
 - P3e: a fresh Mac set up through the wizard's recommended option, with the server's
       `wizard_macos_one_row` on, is one row: moved to FR-141 (#3679) AC1 (by pairing) and AC2 (by a
       pasted token) on 2026-12-31, not met.
-- [x] Docs: [`installation.md`, macOS](../installation.md#macos) says how a Mac becomes one row, from the
-      script and from the wizard, and draws the migration and the way back; its row is in
-      [`docs/README.md`](../README.md).
 
 ## Dead hypotheses — do not re-run these
 
