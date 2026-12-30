@@ -1227,6 +1227,7 @@ where
             }
         }
         self.phases.sink_us += u64::try_from(sink_park.as_micros()).unwrap_or(u64::MAX);
+        self.gate_clock.held(sink_park);
 
         // 3. The capacity gate, over the plan's triple.
         let gate_from = Instant::now();
@@ -2254,12 +2255,21 @@ mod tests {
         capacity: Arc<AtomicUsize>,
         not_open: Arc<AtomicBool>,
         taken: Arc<AtomicUsize>,
+        /// Full until then.
+        full: Arc<Mutex<Option<Instant>>>,
     }
 
     impl PacketSink for FakeSink {
         fn state(&self) -> SinkState {
             if self.not_open.load(Ordering::Relaxed) {
                 SinkState::NotOpen
+            } else if self
+                .full
+                .lock()
+                .unwrap()
+                .is_some_and(|t| Instant::now() < t)
+            {
+                SinkState::Full
             } else {
                 SinkState::Ready
             }
@@ -2613,6 +2623,11 @@ mod tests {
         while encodes(&r) == before {
             r.pass();
         }
+        let held = told(&r).expect("on").gated;
+        assert!(held >= Duration::from_millis(15), "{held:?}");
+        // And so is the park on a full sink.
+        *r.sink.full.lock().unwrap() = Some(Instant::now() + Duration::from_millis(20));
+        r.pass();
         let held = told(&r).expect("on").gated;
         assert!(held >= Duration::from_millis(15), "{held:?}");
         // On the session's old code an encode is told nothing.

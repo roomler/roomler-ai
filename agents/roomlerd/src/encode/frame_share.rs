@@ -521,7 +521,7 @@ mod tests {
             let bits = f64::from(if share { told.bps } else { rung }) / 60.0;
             rule.spent((bits / 8.0) as usize, true);
             let waited = (sent - now).max(0.0);
-            // The pump's clock is not told of this wait.
+            clock.held(Duration::from_secs_f64(waited));
             now += waited;
             queued = (queued - (now - drained) * path).max(0.0);
             drained = now;

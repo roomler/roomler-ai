@@ -821,6 +821,15 @@ impl DeliverySampler {
         }
     }
 
+    /// #5484 — the pass waited for the network, at the DataChannel's lock or
+    /// parked on the sink: held time too ([`GateClock::held`]). Hands it back.
+    pub fn note_wait(&mut self, waited: Duration) -> Duration {
+        if let Some(c) = self.gate_clock.as_mut() {
+            c.held(waited);
+        }
+        waited
+    }
+
     /// #5484 — what the next encode is told of its time, and the held time
     /// starts over. `None`: the encoder keeps its own share.
     pub fn share(&mut self, fps: u32) -> Option<Gate> {
@@ -3995,6 +4004,11 @@ mod tests {
             ("enc.encode(", 0),
             ("delivery.note_gate(", 1),
             ("delivery.note_pause()", 1),
+            ("park = delivery.note_wait(from.elapsed());", 1),
+            (
+                "let waited = delivery.note_wait(dc_lock_from.elapsed());",
+                1,
+            ),
             ("delivery.on_frame(", 1),
             ("given_bps_since(&stage_base)", 1),
             (
@@ -4039,10 +4053,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
             s.gate_clock.as_mut().unwrap().passed(Instant::now());
             assert!(s.share(60).expect("on").gated >= Duration::from_millis(5));
+            // A wait for the network is; inside a span it is the span's.
+            let wait = Duration::from_secs(1);
+            assert_eq!(s.note_wait(wait), wait);
+            assert_eq!(s.share(60).expect("on").gated, wait);
+            s.note_gate(true, false);
+            s.note_wait(wait);
+            s.gate_clock.as_mut().unwrap().passed(Instant::now());
+            assert!(s.share(60).expect("on").gated < wait, "counted twice");
         }
         let mut s = DeliverySampler::new(true).sharing(&paths("frame_share"));
         s.note_gate(true, false);
         s.note_pause();
+        s.note_wait(Duration::from_secs(1));
         assert_eq!(s.share(60), None);
         assert_eq!(
             DeliverySampler::new(true).share(60),

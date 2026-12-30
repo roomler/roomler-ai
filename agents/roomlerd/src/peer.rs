@@ -8618,7 +8618,7 @@ async fn media_pump_ffmpeg_dc(
             let from = std::time::Instant::now();
             let state = sink.ready().await;
             PassWatch::stop(t, &mut sink_us);
-            park = from.elapsed();
+            park = delivery.note_wait(from.elapsed());
             if state == crate::media_sink::SinkState::Closed {
                 tracing::warn!(%session_id, codec_label, "FFmpeg DC pump: the sink's task gone — exiting pump");
                 return;
@@ -10586,11 +10586,10 @@ async fn media_pump_ffmpeg_dc(
         // equivalents); we set max_b_frames=0 so this is rare but
         // possible at GOP boundaries.
         // FR-65 — `dc_lock`: the send task holds this mutex for a frame's
-        // whole chunked send (its lane's `Routed` keeps the guard alive
-        // through the body), so this waits out the previous frame's send.
-        // FR-135 R7 — on `dc_sink` the encode stage takes no lock: the sink's
-        // task publishes the stash's state for rc.97's guard, and this frame's
-        // wait was the pass's park.
+        // whole chunked send (its lane's `Routed` keeps the guard alive through
+        // the body), so this waits out the previous frame's send: held (#5484).
+        // FR-135 R7 — on `dc_sink` the stage takes no lock: the sink's task
+        // publishes rc.97's guard, and this frame's wait was the pass's park.
         if let Some(sink) = dc_sink.as_ref() {
             if let Some(w) = media_window.as_mut() {
                 w.on_sink_wait(park);
@@ -10605,8 +10604,9 @@ async fn media_pump_ffmpeg_dc(
             let dc_lock_from = std::time::Instant::now();
             let dc_arc = video_bytes_dc.lock().await.clone();
             PassWatch::stop(t, &mut dc_lock_us);
+            let waited = delivery.note_wait(dc_lock_from.elapsed());
             if let Some(w) = media_window.as_mut() {
-                w.on_dc_lock(dc_lock_from.elapsed());
+                w.on_dc_lock(waited);
             }
             let Some(dc) = dc_arc else {
                 // rc.97 — DC not open yet (offer/answer/ICE/SCTP still setting
