@@ -30,6 +30,27 @@ $oldMsi = Get-Package $Old 'user'; $newMsi = Get-Package $New 'user'
 $folder = "$env:LOCALAPPDATA\Programs\Roomler"; $exe = Join-Path $folder 'roomlerd.exe'
 $cfg = Join-Path $env:APPDATA 'roomler\roomler\config\config.toml'
 $data = "$env:LOCALAPPDATA\roomler\roomler"; $record = "$data\data\logs\last-install.json"
+function Get-Ours { @(Get-CimInstance Win32_Process -OperationTimeoutSec 60 | Where-Object { $_.ExecutablePath -like "$folder\*" -and $_.Name -like 'roomlerd*' } | Sort-Object CreationDate) }
+# An enrolled device with a made-up enrollment that reaches no server.
+function Set-Config {
+  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $cfg) | Out-Null
+  $id = '0' * 23
+  'server_url = "http://127.0.0.1:9"', 'agent_token = "none"', "agent_id = `"${id}1`"", "tenant_id = `"${id}2`"", 'machine_id = "smoke"', 'machine_name = "smoke"', 'auto_update = true' | Set-Content -LiteralPath $cfg -Encoding ascii
+}
+# The launcher and the daemon, once the same two are there for 4 s.
+function Wait-Two([string]$label, [datetime]$since, [int]$seconds = 90) {
+  $clock = [Diagnostics.Stopwatch]::StartNew(); $steady = 0; $was2 = ''
+  do {
+    $two = @(Get-Ours | Where-Object { $_.CreationDate.ToUniversalTime() -ge $since })
+    $need = @($two | Where-Object Name -eq 'roomlerd.exe').Count -ge 1 -and @($two | Where-Object Name -eq 'roomlerdw.exe').Count -ge 1
+    $ids = ($two | ForEach-Object ProcessId | Sort-Object) -join ','
+    if ($need -and $ids -eq $was2) { $steady += 1 } else { $steady = 0; $was2 = $ids }
+    if ($steady -ge 4) { break }
+    Start-Sleep -Seconds 1
+  } while ($clock.Elapsed.TotalSeconds -lt $seconds)
+  Write-Host ("{0}: {1} processes of ours after {2:n1} s" -f $label, $two.Count, $clock.Elapsed.TotalSeconds)
+  $two
+}
 $lnk = "$([Environment]::GetFolderPath('Programs'))\Roomler\Roomler.lnk"
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 
@@ -64,6 +85,21 @@ function Clear-Device([string]$label) {
 function Get-Which([string]$path) { if (-not (Test-Path -LiteralPath $path)) { return 'no file' }; $h = (Get-FileHash -LiteralPath $path).Hash; if ($h -eq $payload["$New-user"]) { 'new' } elseif ($h -eq $payload["$Old-user"]) { 'old' } else { $h.Substring(0, 12) } }
 function Get-Record { try { Get-Content -LiteralPath $record -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $null } }
 
+# With which rights does the daemon run that the package's own task starts? Read once, with
+# the update check off.
+$script:way = ''
+function Read-TaskRights {
+  Start-ScheduledTask -TaskName "Roomler-$sid"
+  $d = @(Wait-Two 'the task, read once' ([DateTime]::UtcNow.AddSeconds(-1)) 60 | Where-Object Name -eq 'roomlerd.exe')[0]
+  if (-not $d) { throw 'the task started no daemon' }
+  $token = [Lab.Token]::Read($d.ProcessId)
+  $script:way = if ($token -like 'elevated*') { 'task' } else { 'launcher' }
+  Write-Host "RIGHTS the daemon that its own task starts here: $token. This script: $([Lab.Token]::Read($PID))"
+  if ($script:way -eq 'launcher') { Write-Host "RIGHTS so on this machine, with Windows' prompt on, the daemon has no full token. The cells start the same line of the task from this script, which has one: what the task gives where the prompt is off (EnableLUA=0) or the account is the built-in Administrator" }
+  Stop-ScheduledTask -TaskName "Roomler-$sid"
+  Get-Process roomlerd, roomlerdw -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Seconds 1
+}
 function Invoke-Cell([string]$label) {
   # Installed with no config and no update check, so the check comes when this script is ready.
   [Environment]::SetEnvironmentVariable('ROOMLERD_AUTO_UPDATE', '0', 'Machine')
@@ -72,16 +108,19 @@ function Invoke-Cell([string]$label) {
   if ((Get-Which $exe) -ne 'old') { throw "${label}: the old package did not put its roomlerd.exe there" }
   Get-Process roomlerd, roomlerdw -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
   Set-Config
-  (Get-Content -LiteralPath $cfg) -replace '^auto_update = false', 'auto_update = true' | Set-Content -LiteralPath $cfg -Encoding ascii
+  if (-not $script:way) { Read-TaskRights }
   [Environment]::SetEnvironmentVariable('ROOMLERD_AUTO_UPDATE', $null, 'Machine')
+  Remove-Item Env:ROOMLERD_AUTO_UPDATE -ErrorAction SilentlyContinue; $env:ROOMLERD_UPDATE_URL = "$feed/releases"
   Remove-Item -LiteralPath $data -Recurse -Force -ErrorAction SilentlyContinue
   $before = [System.Collections.Generic.List[string]]@(Get-AllPending)
   $flag = Join-Path $raw "$label.hold.txt"
   $holder = if ($Cell -eq 'moment') { Start-Helper $flag "hold `"$exe`" `"$flag`" `"gone:$lnk`" `"$raw\none`" moment" }
   $task = Get-ScheduledTask -TaskName "Roomler-$sid"
   Write-Host "${label}: its task runs as the account does, $($task.Principal.LogonType), $($task.Principal.RunLevel)"
+  $action = $task.Actions[0]
+  Write-Host "${label}: started by $($script:way): $(Split-Path -Leaf $action.Execute) $($action.Arguments)"
   $t0 = [DateTime]::UtcNow
-  Start-ScheduledTask -TaskName "Roomler-$sid"
+  if ($script:way -eq 'task') { Start-ScheduledTask -TaskName "Roomler-$sid" } else { Start-Process -FilePath $action.Execute.Trim('"') -ArgumentList $action.Arguments }
   $daemon = $null; $msi = $null; $clock = [Diagnostics.Stopwatch]::StartNew(); $r = $null
   while ($clock.Elapsed.TotalSeconds -lt 240) {
     if (-not $daemon) {
