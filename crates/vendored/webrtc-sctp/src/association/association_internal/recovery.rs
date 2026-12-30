@@ -609,8 +609,13 @@ impl AssociationInternal {
     }
 
     /// Whether a new chunk may pass the window: a probe's one.
-    pub(crate) fn passes_the_window(&mut self) -> bool {
-        std::mem::take(&mut self.recovery.one_new)
+    pub(crate) fn may_pass_the_window(&self) -> bool {
+        self.recovery.one_new
+    }
+
+    /// It passed: the next waits.
+    pub(crate) fn passed_the_window(&mut self) {
+        self.recovery.one_new = false;
     }
 
     /// Asks the peer to acknowledge these new chunks at once, where no packet
@@ -626,7 +631,9 @@ impl AssociationInternal {
                 break;
             }
             c.immediate_sack = true;
-            behind += c.user_data.len();
+            // A writer queues first and counts then, so for a moment the count
+            // can be under what was taken, and wraps.
+            behind = behind.saturating_add(c.user_data.len());
         }
         if let Some(c) = chunks.last() {
             self.recovery.asked = c.immediate_sack;
@@ -675,7 +682,8 @@ impl AssociationInternal {
         if !r.on {
             return;
         }
-        r.one_new = false;
+        // The next send's, where the rate held it (#5485).
+        r.one_new &= self.limit.wake().is_some();
         r.t3_sends = false;
         // RFC 9260 §7.2.4, rule 4: T3-rtx starts again with the first chunk
         // out, or it would expire before that copy's answer. Not at its own

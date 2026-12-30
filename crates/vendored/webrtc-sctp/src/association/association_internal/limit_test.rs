@@ -1,7 +1,9 @@
 //! roomler (#5485): the law of the rate limit alone, and what it holds on
 //! an association. What it makes of a path is the agent's `limited` cells.
 
-use super::recovery::recovery_test::{association, gather, pass, sack, send, tsns};
+use super::recovery::recovery_test::{
+    association, gather, let_one_pass, pass, sack, send, tsns,
+};
 use super::*;
 use crate::queue::pending_queue::PendingQueue;
 
@@ -209,9 +211,8 @@ async fn test_limit_cuts_at_once_for_a_gross_loss() {
     assert!(a.rate() < up);
 }
 
-/// A moment in which nothing arrives says nothing of the rate: half goes, and
-/// no more. A path that lets through far less is found by halves, and none of
-/// those is a cut that cured nothing.
+/// A path that lets through far less is found by halves, half at a time, and
+/// none of those is a cut that cured nothing.
 #[tokio::test(start_paused = true)]
 async fn test_limit_cuts_at_most_half_at_a_time() {
     let mut a = Law::new();
@@ -221,8 +222,8 @@ async fn test_limit_cuts_at_most_half_at_a_time() {
     }
     let up = a.rate();
     assert!(up > 8 * LEAST, "{up}");
-    a.sends(400 * MS, 30, 1_000, true);
-    assert_eq!(a.rate(), up / 2, "an outage of 0.4 s");
+    a.sends(400 * MS, 30, 950, true);
+    assert_eq!(a.rate(), up / 2, "a twentieth arrives");
     for _ in 0..8 {
         assert_eq!(a.sends(400 * MS, 30, 950, true), None);
         assert!(a.rate() < up, "no cut is given back on the way");
@@ -231,6 +232,92 @@ async fn test_limit_cuts_at_most_half_at_a_time() {
         }
     }
     panic!("{} is not the least", a.rate());
+}
+
+/// Nothing arrives for a while, and all does before and after: an outage, which
+/// moves nothing. It is judged once enough came after it, and as any loss where
+/// that takes a second, where it left at once, or where much is lost beside it.
+#[tokio::test(start_paused = true)]
+async fn test_limit_takes_an_outage_for_none_of_its_loss() {
+    let up = || {
+        let mut a = Law::new();
+        a.start();
+        for _ in 0..8 {
+            a.full(1, 0);
+        }
+        a
+    };
+    let mut a = up();
+    let rate = a.rate();
+    for _ in 0..4 {
+        a.sends(300 * MS, 30, 0, true);
+        let rate = a.rate();
+        a.sends(400 * MS, 30, 1_000, true);
+        assert_eq!(a.rate(), rate, "nothing says yet what it was");
+        a.sends(300 * MS, 30, 0, true);
+        assert!(a.rate() >= rate, "{rate} to {}", a.rate());
+    }
+    assert!(a.rate() > rate, "it climbs on");
+    let run = a.l.run.as_ref().unwrap();
+    assert!(a.now - run.lost_at > 2_000 * MS, "and is no loss");
+
+    for (span, lost, after, why) in [
+        (400, 1_000, (1_200, 10), "too little came in the second after it"),
+        (20, 1_000, (300, 30), "a burst that a full queue dropped"),
+        (400, 600, (300, 30), "some of it arrived"),
+        (400, 1_000, (300, 30), "a tenth is lost beside it"),
+    ] {
+        let mut a = up();
+        let rate = a.rate();
+        a.sends(300 * MS, 30, if why.starts_with("a tenth") { 200 } else { 0 }, true);
+        a.sends(span * MS, 30, lost, true);
+        a.sends(after.0 * MS, after.1, 0, true);
+        assert!(a.rate() < rate, "{why}: {rate} to {}", a.rate());
+    }
+}
+
+/// And outages start nothing, however often they come.
+#[tokio::test(start_paused = true)]
+async fn test_limit_is_not_started_by_outages() {
+    let mut a = Law::new();
+    for _ in 0..10 {
+        a.sends(800 * MS, 200, 0, true);
+        a.sends(400 * MS, 40, 1_000, true);
+        a.sends(800 * MS, 200, 0, true);
+        assert_eq!(a.l.rate(), None);
+    }
+}
+
+/// A loss too small for one period to show is loss all the same once ten
+/// seconds say so: it does not climb as on a path that loses nothing. What the
+/// path loses by itself is none.
+#[tokio::test(start_paused = true)]
+async fn test_limit_is_not_calm_while_it_loses_a_little_more() {
+    for (lost, calm) in [(45, false), (20, true)] {
+        let mut a = Law::new();
+        a.start();
+        a.l.run.as_mut().unwrap().cuts = None;
+        let mut most = Duration::ZERO;
+        for _ in 0..15 {
+            if a.full(1, lost).is_some() {
+                break;
+            }
+            most = most.max(a.now - a.l.run.as_ref().unwrap().lost_at);
+            println!("{lost}: {} {most:?}", a.rate());
+        }
+        assert_eq!(most >= CALM, calm, "{lost} in a thousand: {most:?}");
+    }
+}
+
+/// The first rate is of what arrives now, not of a load long over.
+#[tokio::test(start_paused = true)]
+async fn test_limit_forgets_what_arrived_long_ago() {
+    let fresh = Law::new().start();
+    let mut a = Law::new();
+    a.sends(900 * MS, 900, 0, true);
+    a.now += 11_000 * MS;
+    a.l.see_anew(a.now);
+    assert_eq!(a.start(), fresh);
 }
 
 /// Ten seconds without loss, and no less, let go at 20 Mbit/s.
@@ -413,6 +500,7 @@ async fn test_limit_spaces_what_leaves() {
 async fn test_limit_holds_repairs_first_and_never_t3() -> Result<()> {
     let mut a = association(1, true);
     a.limit_by_loss();
+    a.pending_queue.gauge_reader().let_limit(true);
     assert_eq!(send(&mut a, 6, 1_000).await.len(), 6, "no limit yet");
     a.limit.start_at(100_000);
     pass(15 * MS).await;
@@ -443,6 +531,24 @@ async fn test_limit_holds_the_only_chunk_too() {
     assert!(send(&mut a, 1, 1_000).await.is_empty());
     pass(a.limit_wake().expect("a wake") - Instant::now()).await;
     assert_eq!(tsns(&gather(&mut a).await), [1]);
+}
+
+/// A probe's chunk that may pass a full window waits for the rate too, and
+/// passes once it may leave: the pass is not spent on the wait.
+#[tokio::test(start_paused = true)]
+async fn test_limit_keeps_a_probe_s_pass_while_it_holds_it() {
+    let mut a = association(1, true);
+    assert_eq!(send(&mut a, 4, 1_000).await.len(), 4);
+    a.cwnd = 4_000;
+    a.limit.start_at(100_000);
+    a.limit.pay(1_000);
+    let_one_pass(&mut a);
+    assert!(send(&mut a, 2, 1_000).await.is_empty(), "the rate holds it");
+    assert!(a.may_pass_the_window(), "and it may pass yet");
+    pass(a.limit_wake().expect("a wake") - Instant::now()).await;
+    assert_eq!(tsns(&gather(&mut a).await), [5]);
+    assert!(!a.may_pass_the_window(), "one, and no more");
+    pass(1_000 * MS).await;
 }
 
 /// On an association, while the rate is limited and only then, a small message
@@ -477,6 +583,7 @@ async fn test_limit_lets_small_messages_pass_only_while_it_limits() {
 async fn test_limit_hears_what_the_recovery_finds() -> Result<()> {
     let mut a = association(1, true);
     a.limit_by_loss();
+    a.pending_queue.gauge_reader().let_limit(true);
     pass(MS).await;
     send(&mut a, 6, 1_000).await;
     pass(15 * MS).await;
@@ -508,20 +615,20 @@ async fn test_limit_hears_what_the_recovery_finds() -> Result<()> {
     Ok(())
 }
 
-/// While the caller holds it off, loss starts nothing, and what runs goes. It
-/// starts again once let.
+/// Until the caller lets it, and once it no longer does, loss starts nothing,
+/// and what runs goes.
 #[tokio::test(start_paused = true)]
-async fn test_limit_stays_off_while_the_caller_holds_it() {
+async fn test_limit_runs_only_while_the_caller_lets_it() {
     let mut a = association(1, true);
     a.limit_by_loss();
     let caller = a.pending_queue.gauge_reader();
-    for (held, now) in [
-        (true, (0, 0, None)),
-        (false, (1_600_000, 1, None)),
-        (true, (0, 1, Some(LetGo::Held))),
-        (false, (1_600_000, 2, Some(LetGo::Held))),
+    for (may, now) in [
+        (None, (0, 0, None)),
+        (Some(true), (1_600_000, 1, None)),
+        (Some(false), (0, 1, Some(LetGo::Held))),
+        (Some(true), (1_600_000, 2, Some(LetGo::Held))),
     ] {
-        caller.hold_limit(held);
+        may.inspect(|&may| caller.let_limit(may));
         // A fifth lost of a hundred while data waited.
         pass(2_000 * MS).await;
         a.limit.seen = Seen::from(Instant::now() - 2_000 * MS);
@@ -531,10 +638,10 @@ async fn test_limit_stays_off_while_the_caller_holds_it() {
         (a.limit.knows, a.limit.sighted) = (true, Some(Instant::now()));
         a.judge_the_rate(Instant::now());
         let limit = caller.peek().limit.unwrap();
-        assert_eq!((limit.bps, limit.starts, limit.let_go), now, "held {held}");
-        // What it saw of the path the caller holds it on starts nothing later.
+        assert_eq!((limit.bps, limit.starts, limit.let_go), now, "let {may:?}");
+        // What it saw while it was not let starts nothing later.
         let kept = a.limit.knows || a.limit.sighted.is_some() || a.limit.seen.all() > 0;
-        assert!(!held || !kept, "held {held}");
+        assert!(caller.limit_let() || !kept, "let {may:?}");
     }
 }
 

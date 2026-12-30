@@ -1497,6 +1497,9 @@ impl DeliverySampler {
     ) {
         let target = encoder.map(|e| e.current_maxrate_bps());
         self.deadline.note_rate(self.measured_rate_bps(), target);
+        if let Some(encoder) = encoder {
+            governor.note_rungs(encoder.rungs()); // #5485
+        }
         if self.pass.acts() {
             return;
         }
@@ -1680,7 +1683,7 @@ impl DeliverySampler {
         self.beside_train(governor, Instant::now());
         // #5485 — a slot held for a moment leaves the last rate standing.
         if let Some(g) = pc.sctp().gauges() {
-            governor.note_send_limit(limit_by_loss(&g, constrained));
+            governor.note_send_limit(limit_by_loss(&g, constrained), Instant::now());
         }
         let pass = match self.budget.as_mut() {
             Some(b) => b.gate(
@@ -1918,11 +1921,12 @@ impl DeliverySampler {
     }
 }
 
-/// #5485 — the limit by loss, bits a second, for the governor; 0 for none. A
-/// relayed session's encoder does not follow it, so there is none there: what
-/// waits for the rate would only wait in this process.
+/// #5485 — the limit by loss, bits a second, for the governor; 0 for none. Only
+/// a pump lets it, and on a direct path only, where its encoder follows: a
+/// relayed session's does not, nor does that of a pipeline a session only
+/// follows, which has no pump of its own.
 fn limit_by_loss(g: &GaugeReader, constrained: bool) -> u64 {
-    g.hold_limit(constrained);
+    g.let_limit(!constrained);
     g.peek().limit.map_or(0, |l| l.bps)
 }
 

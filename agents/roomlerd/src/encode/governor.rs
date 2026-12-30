@@ -42,6 +42,7 @@ use super::aimd::{AimdController, Cause, Causes, CeilingSource, Congestion, Floo
 use super::encode_pressure::{DownscaleTier, EncodePressure};
 use super::goodput::{GoodputEstimator, GoodputSink};
 use super::pipe::{Basis, MeasuredBy, PathNumber, PathView};
+use super::send_limit::{Rungs, SendLimit};
 use super::viewer_rate::{self, ViewerRateController};
 
 /// A bitrate target the pump must apply to the live encoder
@@ -443,8 +444,9 @@ pub struct RateGovernor {
     /// the age loop and the prior's push-back (B4a-2). Off, in shadow and on a
     /// direct session it never acts, and nothing here reads it.
     budget_path: Option<super::pipe::PathRate>,
-    /// #5485 — the rate loss limits SCTP to, bits a second; 0 for none.
-    send_limit_bps: u32,
+    /// #5485 — what a direct session may make under the rate loss limits SCTP
+    /// to.
+    send_limit: SendLimit,
     /// FR-148 D46 B2 — the last window's [`Take`](super::pair_memory::Take)
     /// when the gate found it valid, `None` when it did not (or before the
     /// first): what a delivery sample's push-back is filed under
@@ -667,7 +669,7 @@ impl RateGovernor {
             evidence: super::evidence::Rejections::default(),
             belief: super::pipe::Pipe::default(),
             budget_path: None,
-            send_limit_bps: 0,
+            send_limit: SendLimit::default(),
             sample_take: None,
             readings_refuted: 0,
             last_reading_bps: None,
@@ -820,7 +822,7 @@ impl RateGovernor {
         if constrained {
             self.learner.effective_ceiling(plan_ceiling_bps)
         } else {
-            self.under_the_limit(plan_ceiling_bps)
+            self.send_limit.under(plan_ceiling_bps)
         }
     }
 
@@ -832,22 +834,18 @@ impl RateGovernor {
         if constrained {
             self.learner.ceiling_for(plan_ceiling_bps)
         } else {
-            self.under_the_limit(plan_ceiling_bps)
+            self.send_limit.under(plan_ceiling_bps)
         }
     }
 
     /// #5485 — the rate loss limits SCTP to now, bits a second; 0 for none.
-    pub fn note_send_limit(&mut self, bps: u64) {
-        self.send_limit_bps = u32::try_from(bps).unwrap_or(u32::MAX);
+    pub fn note_send_limit(&mut self, bps: u64, now: Instant) {
+        self.send_limit.note(bps, now);
     }
 
-    /// #5485 — a direct session's ceiling, or its floor, under that rate:
-    /// what is made faster than it leaves only waits in the agent's own queue.
-    fn under_the_limit(&self, bps: u32) -> u32 {
-        match self.send_limit_bps {
-            0 => bps,
-            limit => bps.min(super::goodput::under(limit)),
-        }
+    /// #5485 — how the session's encoder takes a rate ([`SendLimit`]).
+    pub fn note_rungs(&mut self, rungs: Option<Rungs>) {
+        self.send_limit.note_rungs(rungs);
     }
 
     /// FR-35 — the learned ceiling (0 = nothing learned or seeded), for the
@@ -1165,12 +1163,12 @@ impl RateGovernor {
         let (plan_bps, mut ceiling_src) = (ceiling_bps, CeilingSource::Plan);
         // #5485 — first, and the floor with it: `set_ceiling` raises a
         // ceiling to its floor, and a large direct desktop's stands at 3 Mbps.
-        let (ceiling_bps, floor_bps) = if constrained || self.send_limit_bps == 0 {
+        let (ceiling_bps, floor_bps) = if constrained || !self.send_limit.acts() {
             (ceiling_bps, floor_bps)
         } else {
             (
-                self.under_the_limit(ceiling_bps),
-                self.under_the_limit(floor_bps),
+                self.send_limit.under(ceiling_bps),
+                self.send_limit.under(floor_bps),
             )
         };
         let limited_bps = ceiling_bps;
@@ -3591,7 +3589,7 @@ mod tests {
         let open = g.pre_encode_tick(CEILING, FLOOR, false, DEPTH, t0).unwrap();
         assert_eq!(open.bps, CEILING);
 
-        g.note_send_limit(2_000_000);
+        g.note_send_limit(2_000_000, t0);
         assert_eq!(g.effective_ceiling(CEILING, false), 1_700_000);
         assert_eq!(g.ceiling_for(CEILING, false), 1_700_000);
         assert_eq!(g.ceiling_for(CEILING, true), CEILING, "relayed");
@@ -3601,11 +3599,11 @@ mod tests {
 
         // A limit over the ceiling changes nothing, nor one that let go.
         for limit in [u64::MAX, 0] {
-            g.note_send_limit(limit);
+            g.note_send_limit(limit, t1);
             assert_eq!(g.effective_ceiling(CEILING, false), CEILING);
         }
         let mut relayed = gov(t0);
-        relayed.note_send_limit(2_000_000);
+        relayed.note_send_limit(2_000_000, t0);
         let applied = relayed.pre_encode_tick(CEILING, FLOOR, true, DEPTH, t0);
         assert_eq!(applied.unwrap().bps, CEILING);
     }
@@ -4663,7 +4661,14 @@ mod tests {
         use crate::encode::thread::stand_in::Counting;
         let start = Instant::now();
         let fresh = EncoderHandle::new(Counting::default(), false, "gate");
-        let used = EncoderHandle::new(Counting { frames: 1 }, false, "gate");
+        let used = EncoderHandle::new(
+            Counting {
+                frames: 1,
+                ladder: None,
+            },
+            false,
+            "gate",
+        );
         let none: Option<&EncoderHandle<Counting>> = None;
         let mut fresh_counter = at_divisor_3(start);
         let a_fresh_counter: Vec<bool> = (0..3)
@@ -4715,7 +4720,10 @@ mod tests {
         use crate::encode::thread::stand_in::{Counting, frame};
         for threaded in [false, true] {
             let mut g = at_divisor_3(Instant::now());
-            let long_open = Counting { frames: 90 };
+            let long_open = Counting {
+                frames: 90,
+                ladder: None,
+            };
             let mut encoder = Some(EncoderHandle::new(long_open, threaded, "done"));
             let (mut encoded, mut keys) = (Vec::new(), Vec::new());
             for pass in 0..12 {

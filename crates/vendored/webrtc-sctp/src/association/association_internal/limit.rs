@@ -29,9 +29,12 @@
 //!   goes. For [`IN_VAIN_FOR`] as much loss moves nothing, and longer each
 //!   time: a path that loses a sixth for seconds and then little shows cures
 //!   that were none.
-//! - **It lets go** at [`FAST`] once nothing was lost for [`CALM`], or a
-//!   minute after the last loss at three times what is asked of it. It then
-//!   starts again at the first sight of loss.
+//! - **An outage says nothing of the rate.** Where all of a stretch was lost
+//!   and next to nothing beside it ([`RateLimit::outage`]), the stretch counts
+//!   for nothing: a rate that is too high loses some all along.
+//! - **It lets go** at [`FAST`] once no more was lost than the path loses for
+//!   [`CALM`], or a minute after the last such loss at three times what is asked
+//!   of it. It then starts again at the first sight of loss.
 //!
 //! Repairs come first and pay as new data does; T3-rtx's own packet pays and
 //! never waits. Between two messages a small one of another stream goes ahead
@@ -56,8 +59,8 @@ const FIRST_LEAST: u64 = 125_000;
 const LEAST: u64 = 62_500;
 const FAST: u64 = 2_500_000;
 /// Any path is tried up to this, whatever little was asked of it; and up to
-/// four times what was asked once it lost nothing for [`CALM`], half as much
-/// again until then.
+/// four times what was asked once it lost no more than the path does for
+/// [`CALM`], half as much again until then.
 const TRIED: u64 = 250_000;
 const CALM: Duration = Duration::from_secs(10);
 /// How long, and over how many chunks, a rate is judged; of these a fifth
@@ -91,6 +94,15 @@ const BURST: u64 = 2;
 const LATE: Duration = Duration::from_millis(4);
 /// What a chunk costs beside its data: its header, and the packet's.
 const HEADERS: u64 = 28;
+/// An outage: this many chunks in a row lost, over as long at least, and of the
+/// next this many no more than the path loses. A burst that a full queue drops
+/// is as many, but it left at once. The next are waited for this long.
+const OUTAGE_LEAST: usize = 10;
+const OUTAGE_SPAN: Duration = Duration::from_millis(50);
+const OUTAGE_AFTER: usize = 20;
+const OUTAGE_WAIT: Duration = Duration::from_secs(1);
+/// The most chunks of one time whose fates are kept.
+const FATES: usize = 8_192;
 
 /// Why the limit went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -98,11 +110,11 @@ const HEADERS: u64 = 28;
 pub enum LetGo {
     /// The loss was not the rate's.
     NotOurs = 1,
-    /// The path carries [`FAST`] and loses nothing of its own.
+    /// The path carries [`FAST`] and loses no more than it does by itself.
     Fast = 2,
-    /// A minute without loss, and little asked.
+    /// A minute without more loss than the path's own, and little asked.
     Quiet = 3,
-    /// The caller holds it off.
+    /// The caller lets it no longer.
     Held = 4,
 }
 
@@ -154,10 +166,16 @@ impl Seen {
 
     /// Whether more was lost than a path that loses `own` loses by chance.
     fn lost_more_than(&self, own: f64) -> bool {
-        let n = f64::from(self.all());
-        let most = own * n + 2.0 * (own * (1.0 - own) * n).sqrt() + 0.02 * n;
-        self.lost >= 3 && f64::from(self.lost) > most
+        more_than(self.lost, self.all(), own, 0.02)
     }
+}
+
+/// Whether `lost` of `all` is more than `own` explains, chance included, and
+/// `slack` for what is not known of `own`.
+fn more_than(lost: u32, all: u32, own: f64, slack: f64) -> bool {
+    let n = f64::from(all);
+    let most = own * n + 2.0 * (own * (1.0 - own) * n).sqrt() + slack * n;
+    lost >= 3 && f64::from(lost) > most
 }
 
 /// A few seconds of the run: the highest rate in them, what was lost, and the
@@ -206,8 +224,13 @@ pub(crate) struct RateLimit {
     on: bool,
     packet: u64,
     seen: Seen,
-    /// What arrived while data waited: over how long, and how much.
+    /// What became of each of them: when it left, microseconds after
+    /// `seen.since`, and whether it was lost. Out of order, and to [`FATES`].
+    fates: Vec<(u32, bool)>,
+    /// What arrived while data waited: over how long, and how much, and when
+    /// that was last.
     busy: (Duration, u64),
+    busy_at: Option<Instant>,
     /// The last SACK, and whether data waited then.
     last: Option<(Instant, bool)>,
     sighted: Option<Instant>,
@@ -225,7 +248,9 @@ impl RateLimit {
             on: false,
             packet: u64::from(packet),
             seen: Seen::from(Instant::now()),
+            fates: Vec::new(),
             busy: (Duration::ZERO, 0),
+            busy_at: None,
             last: None,
             sighted: None,
             knows: false,
@@ -247,7 +272,47 @@ impl RateLimit {
             } else {
                 self.seen.came += 1;
             }
+            if self.on && self.fates.len() < FATES {
+                let us = sent_at.duration_since(self.seen.since).as_micros();
+                self.fates.push((us.min(u32::MAX.into()) as u32, lost));
+            }
         }
+    }
+
+    /// What is seen from `now` on is another time's.
+    fn see_anew(&mut self, now: Instant) {
+        self.seen = Seen::from(now);
+        self.fates.clear();
+    }
+
+    /// How many of the lost fell to an outage, which says nothing of the rate:
+    /// a stretch of which all was lost, with next to nothing lost beside it.
+    /// `None`: too little has come since to say.
+    fn outage(&mut self, now: Instant, own: f64) -> Option<u32> {
+        if (self.seen.lost as usize) < OUTAGE_LEAST || self.fates.len() == FATES {
+            return Some(0);
+        }
+        self.fates.sort_by_key(|f| f.0);
+        let mut runs = self.fates.split_inclusive(|f| !f.1).scan(0, |at, run| {
+            let lost = run.len() - usize::from(!run[run.len() - 1].1);
+            *at += run.len();
+            Some((lost, *at - run.len()))
+        });
+        let (lost, from) = runs.by_ref().max_by_key(|r| r.0).unwrap_or((0, 0));
+        if lost < OUTAGE_LEAST {
+            return Some(0);
+        }
+        let (first, last) = (self.fates[from].0, self.fates[from + lost - 1].0);
+        let rest = self.seen.lost.saturating_sub(lost as u32);
+        let beside = more_than(rest, rest + self.seen.came, own, 0.02);
+        if beside || Duration::from_micros((last - first).into()) < OUTAGE_SPAN {
+            return Some(0);
+        }
+        if self.fates.len() - from - lost >= OUTAGE_AFTER {
+            return Some(lost as u32);
+        }
+        let end = self.seen.since + Duration::from_micros(last.into());
+        (now.saturating_duration_since(end) >= OUTAGE_WAIT).then_some(0)
     }
 
     /// The peer had `n` chunks before their copies came: they were not lost.
@@ -266,6 +331,11 @@ impl RateLimit {
         if let Some((at, true)) = self.last {
             let span = now.saturating_duration_since(at);
             if waits && span <= Duration::from_millis(200) {
+                // Of another load, and maybe of another path.
+                if self.busy_at.is_some_and(|at| now - at > START_WITHIN) {
+                    self.busy = (Duration::ZERO, 0);
+                }
+                self.busy_at = Some(now);
                 self.busy.0 += span;
                 self.busy.1 += bytes;
                 if self.busy.0 >= Duration::from_secs(1) {
@@ -289,10 +359,10 @@ impl RateLimit {
         }
     }
 
-    /// The caller holds it off: what runs goes, and nothing seen now starts it
-    /// later, on what is then another path.
+    /// The caller does not let it: what runs goes, and nothing seen now starts
+    /// it later, on what is then another path.
     fn hold(&mut self, now: Instant) -> Option<Change> {
-        self.seen = Seen::from(now);
+        self.see_anew(now);
         self.sighted = None;
         self.knows = false;
         self.run.take().map(|_| Change::LetGo(LetGo::Held))
@@ -300,13 +370,16 @@ impl RateLimit {
 
     /// While nothing is limited: whether the path loses much.
     fn look(&mut self, now: Instant) -> Option<Change> {
-        let seen = self.seen;
+        let mut seen = self.seen;
         let span = now.saturating_duration_since(seen.since);
         let full = seen.all() >= START_LEAST;
         if span < START_SPAN && !(self.knows && full) {
             return None;
         }
-        self.seen = Seen::from(now);
+        if full && seen.loss() >= START_LOSS {
+            seen.lost = seen.lost.saturating_sub(self.outage(now, OWN)?);
+        }
+        self.see_anew(now);
         let sees = full && seen.waited && seen.loss() >= START_LOSS;
         if !sees || self.rests_until.is_some_and(|t| now < t) {
             return None;
@@ -342,21 +415,25 @@ impl RateLimit {
     }
 
     fn steer(&mut self, now: Instant) -> Option<Change> {
-        let (seen, run) = (self.seen, self.run.as_mut()?);
+        let mut seen = self.seen;
         let span = now.saturating_duration_since(seen.since);
-        let own = run.own(now);
+        let own = self.run.as_ref()?.own(now);
         let gross = seen.all() >= GROSS_LEAST && seen.loss() >= own + GROSS;
-        let least = match run.cuts {
+        let least = match self.run.as_ref()?.cuts {
             Some(c) => PERIOD_LEAST.max((CUT_WEIGHT / c.loss) as u32),
             None => PERIOD_LEAST,
         };
         if !gross && (seen.all() < least || span < PERIOD) {
             return None;
         }
-        self.seen = Seen::from(now);
+        if seen.lost_more_than(own) {
+            seen.lost = seen.lost.saturating_sub(self.outage(now, own)?);
+        }
+        self.see_anew(now);
+        let run = self.run.as_mut()?;
         run.remember(now, &seen);
         let more = seen.lost_more_than(own);
-        if more {
+        if more || run.loses(now, own) {
             run.lost_at = now;
         }
         // A cut cured it where the loss halved, and nothing less.
@@ -462,6 +539,15 @@ impl Run {
         }
     }
 
+    /// Whether the periods since the last loss, of [`CALM`] at most, lost more
+    /// than the path does: a loss too small for one of them to show.
+    fn loses(&self, now: Instant, own: f64) -> bool {
+        let since = self.lost_at.max(now.checked_sub(CALM).unwrap_or(self.lost_at));
+        let past = self.past.iter().filter(|b| b.at >= since);
+        let (came, lost) = past.fold((0, 0), |(c, l), b| (c + b.came, l + b.lost));
+        more_than(lost, came + lost, own, 0.01)
+    }
+
     /// The most the path carried over a period of the last minute.
     fn most(&self, now: Instant) -> u64 {
         let past = self.past.iter().filter(|b| b.fresh(now));
@@ -559,7 +645,8 @@ fn bytes_in(rate: u64, span: Duration) -> u64 {
 }
 
 impl AssociationInternal {
-    /// From now on loss may limit the rate. Without recovery by time nothing
+    /// From now on loss may limit the rate, while the reader of the gauges lets
+    /// it ([`gauges::GaugeReader::let_limit`]). Without recovery by time nothing
     /// says what is lost, and it stays off.
     pub(crate) fn limit_by_loss(&mut self) {
         if self.recovery.on() {
@@ -568,12 +655,13 @@ impl AssociationInternal {
         }
     }
 
-    /// What the last SACK, or a chunk found overdue, says about the rate.
+    /// What the last SACK says about the rate. Only a SACK calls it: in an
+    /// outage nothing is judged until the path is back.
     pub(crate) fn judge_the_rate(&mut self, now: Instant) {
         let gauges = self.pending_queue.gauges();
-        let change = match gauges.limit_held() {
-            true => self.limit.hold(now),
-            false => self.limit.judge(now),
+        let change = match gauges.limit_let() {
+            true => self.limit.judge(now),
+            false => self.limit.hold(now),
         };
         gauges.store_limit(self.limit.rate().unwrap_or(0));
         match change {

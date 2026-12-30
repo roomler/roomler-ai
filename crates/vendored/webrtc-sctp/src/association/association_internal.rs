@@ -2270,10 +2270,10 @@ impl AssociationInternal {
                 continue;
             }
 
-            // roomler (#5424): a probe's one new chunk may pass the window.
-            if self.inflight_queue.get_num_bytes() + data_len > self.cwnd as usize
-                && !self.passes_the_window()
-            {
+            // roomler (#5424): a probe's one new chunk may pass the window. It
+            // is spent as the chunk leaves: the rate may hold it yet (#5485).
+            let over = self.inflight_queue.get_num_bytes() + data_len > self.cwnd as usize;
+            if over && !self.may_pass_the_window() {
                 break; // would exceed cwnd
             }
 
@@ -2300,6 +2300,9 @@ impl AssociationInternal {
                 break;
             }
 
+            if over {
+                self.passed_the_window();
+            }
             self.rwnd -= data_len as u32;
             self.limit.pay(data_len); // roomler (#5485)
 

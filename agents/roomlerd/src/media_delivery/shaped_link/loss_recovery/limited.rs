@@ -15,9 +15,11 @@
 //! fit the rate is coarser, which nothing here measures.
 
 use super::*;
+use crate::encode::aimd::Ladder;
 use crate::encode::rate_profile::{
     direct_gate_trips, direct_queue_budget_bytes_at, direct_queue_hard_budget_bytes_at,
 };
+use crate::encode::send_limit::{Rungs, SendLimit};
 use webrtc::sctp::association::gauges::{LetGo, LossLimit};
 
 /// The limit, and how much it takes at once: five packets.
@@ -162,6 +164,8 @@ struct Seen {
     packets: u64,
     lost: u64,
     t3: u64,
+    /// The encoder's moves from one rung to another ([`OnRungs`]).
+    moves: usize,
     /// The limit at each tenth of a second, Mbit/s; 0 for none.
     limit: Vec<f64>,
     end: Option<LossLimit>,
@@ -175,7 +179,17 @@ struct Seen {
 async fn at_the_desk(way: &Way, ticks: Vec<(Duration, New)>, seed: u64, on: bool) -> Seen {
     let tap = Arc::new(Tap::default());
     let path = way.path(seed, &tap);
-    on_a_path(path, &tap, ticks, on, false).await
+    on_a_path(path, &tap, ticks, on, false, None).await
+}
+
+/// An encoder that runs on a ladder's rungs and spends all of one: the nearest
+/// to its ceiling, which is a rung itself where the ceiling's rule knows them
+/// (`Rungs`). Where a move is a key frame it moves 3 s after the last at the
+/// soonest.
+#[derive(Clone, Copy)]
+struct OnRungs {
+    known: bool,
+    key_frame: bool,
 }
 
 async fn on_a_path(
@@ -184,6 +198,7 @@ async fn on_a_path(
     ticks: Vec<(Duration, New)>,
     on: bool,
     relayed: bool,
+    rungs: Option<OnRungs>,
 ) -> Seen {
     let n = ticks.len();
     let secs = ticks.last().map_or(0.0, |t| t.0.as_secs_f64());
@@ -260,17 +275,22 @@ async fn on_a_path(
     let mut sent = Vec::new();
     let mut owed = 0_usize;
     let mut encoded = start;
+    let ladder = Ladder::Legacy;
+    let mut takes = SendLimit::default();
+    takes.note_rungs(rungs.filter(|r| r.known).map(|r| Rungs {
+        ladder,
+        key_frame: r.key_frame,
+    }));
+    // The encoder's rung, and since when.
+    let mut runs = (0, start);
     for (k, &(at, new)) in ticks.iter().enumerate() {
         tokio::time::sleep_until(tokio::time::Instant::from_std(start + at)).await;
         owed = owed.max(new.len);
         if owed == 0 {
             continue;
         }
-        let limit = limit_now();
-        let ceiling = match limit {
-            0 => CEILING,
-            bps => CEILING.min((u64::from(bps) * 85 / 100) as u32),
-        };
+        takes.note(limit_now().into(), link_now());
+        let ceiling = takes.under(CEILING);
         let wait = head.lock().unwrap().map_or(0.0, |h| {
             link_now().saturating_duration_since(h).as_secs_f64() * 1e3
         });
@@ -288,8 +308,22 @@ async fn on_a_path(
         let now = link_now();
         let span = (now - encoded).min(Duration::from_secs(1)).max(ms(33));
         encoded = now;
-        let most = f64::from(ceiling) * span.as_secs_f64() / 8.0;
-        let len = owed.min(most as usize).max(HEAD);
+        let mut spends = ceiling;
+        let mut moved = false;
+        if let Some(r) = rungs {
+            let rung = ladder.coarsen(ceiling);
+            moved = rung != runs.0 && (!r.key_frame || now - runs.1 >= Duration::from_secs(3));
+            if moved {
+                runs = (rung, now);
+                seen.moves += 1;
+            }
+            spends = runs.0;
+        }
+        let most = f64::from(spends) * span.as_secs_f64() / 8.0;
+        let mut len = owed.min(most as usize).max(HEAD);
+        if moved && rungs.is_some_and(|r| r.key_frame) {
+            len = closed_loop::KEY_FRAME;
+        }
         if tx.try_send((k, len)).is_ok() {
             inflight.fetch_add(len as u64, Ordering::Relaxed);
             sent.push((k, len));
@@ -551,12 +585,54 @@ async fn it_finds_the_rate_of_any_limit() {
         ("3.2", Way::limited(3_200_000), Screen::Busy),
         ("swing", Way::swinging(3, 60), Screen::Busy),
         ("2.5", Way::limited(LIMIT), Screen::Endless),
+        ("4.5", Way::limited(4_500_000), Screen::Endless),
     ] {
         let (on, runs) = cell(name, |_| way.clone(), screen, true, 1, 60).await;
         assert!(on.lost < 0.05, "{name}: {}", on.lost);
         if screen == Screen::Endless {
             let sent = mbit(&runs[0], 20, 60);
-            assert!((1.8..2.6).contains(&sent), "{sent} Mbit/s");
+            let of = sent * 1e6 / way.limit[0].1 as f64;
+            assert!((0.72..1.04).contains(&of), "{sent} Mbit/s on {name}");
+        }
+    }
+}
+
+/// An encoder that spends all of a rung: with the rungs known to the ceiling's
+/// rule and not, each as a move costs nothing and as it is a key frame.
+#[tokio::test(start_paused = true)]
+#[ignore = "six minutes: run it for the numbers"]
+async fn every_rung_known_and_not() {
+    for key_frame in [false, true] {
+        for (name, way) in [
+            ("1.5", (|_| Way::limited(1_500_000)) as fn(u64) -> Way),
+            ("2.5", |_| Way::limited(LIMIT)),
+            ("3.2", |_| Way::limited(3_200_000)),
+            ("4.5", |_| Way::limited(4_500_000)),
+            ("swing", |seed| Way::swinging(seed, 90)),
+        ] {
+            for known in [false, true] {
+                let mut all = Seen::default();
+                for seed in 1..=3 {
+                    let tap = Arc::new(Tap::default());
+                    let path = way(seed).path(seed, &tap);
+                    let rungs = Some(OnRungs { known, key_frame });
+                    let ticks = desk(Screen::Endless, seed, 90);
+                    let r = on_a_path(path, &tap, ticks, true, false, rungs).await;
+                    all.behind.extend(r.behind.into_iter().chain(r.alone));
+                    all.packets += r.packets;
+                    all.lost += r.lost;
+                    all.bytes += r.bytes;
+                    all.moves += r.moves;
+                }
+                println!(
+                    "V1 rungs {name}, key frame {key_frame}, known {known} | lost {:.1} % | letter {} ms ({}) | {:.2} Mbit/s | {} moves",
+                    all.lost as f64 * 100.0 / all.packets as f64,
+                    three(&all.behind),
+                    all.behind.len(),
+                    all.bytes as f64 * 8.0 / 1e6 / 270.0,
+                    all.moves,
+                );
+            }
         }
     }
 }
@@ -606,32 +682,37 @@ async fn a_loss_that_comes_and_goes_costs_little() {
 /// is over 2.5 Mbit/s for its first 15 s and nothing after: so the limit is on
 /// when the outages come.
 fn outages() -> Way {
+    outages_every(15)
+}
+
+fn outages_every(secs: u64) -> Way {
     Way {
         limit: vec![(0, LIMIT), (15, FREE)],
         depth: DEPTH,
         own: Some(Weather {
             clean: 0.0,
             bad: 1.0,
-            clean_for: Duration::from_secs(15),
+            clean_for: Duration::from_secs(secs),
             bad_for: Duration::from_millis(400),
             reorder: 0.0,
         }),
     }
 }
 
-/// An outage loses all that was out, and says nothing of the rate: one takes
-/// half of it and not all but the least, at which what waited then leaves for
-/// seconds.
+/// An outage loses all that was out, and says nothing of the rate: it counts for
+/// nothing. As a loss of the rate's it took half of it, and before that all but
+/// the least, at which what waited then left for seconds.
 #[tokio::test(start_paused = true)]
-async fn an_outage_under_the_limit_leaves_half_the_rate() {
+async fn an_outage_under_the_limit_costs_no_letter() {
     let way = |_| outages();
     let (off, _) = cell("outages", way, Screen::Busy, false, 3, 100).await;
     let (on, runs) = cell("outages", way, Screen::Busy, true, 3, 100).await;
     let after = |r: &Seen| r.limit[200..].to_vec();
     let limited = runs.iter().flat_map(after).filter(|&l| l > 0.0).count();
-    assert!(limited > 1_000, "the limit is on: {limited} tenths");
+    // Not for long: twenty Mbit/s and ten calm seconds let it go.
+    assert!(limited > 200, "the limit is on: {limited} tenths");
     let (was, is) = (pct(&off.alone, 99.0), pct(&on.alone, 99.0));
-    assert!(is <= 1.5 * was, "p99: {is} ms, without it {was}");
+    assert!(is <= was, "p99: {is} ms, without it {was}");
 }
 
 /// A relayed session's encoder does not follow the limit, so its path has none.
@@ -640,7 +721,7 @@ async fn a_relayed_session_is_never_limited() {
     for relayed in [false, true] {
         let path = Way::limited(LIMIT).path(1, &Arc::default());
         let ticks = desk(Screen::Busy, 1, 30);
-        let r = on_a_path(path, &Tap::default(), ticks, true, relayed).await;
+        let r = on_a_path(path, &Tap::default(), ticks, true, relayed, None).await;
         let starts = r.end.expect("the switch is on").starts;
         assert_eq!(starts == 0, relayed, "{starts} starts, relayed {relayed}");
         let limited = r.limit.iter().any(|&l| l > 0.0);
@@ -687,7 +768,15 @@ async fn a_relay_over_tcp_is_no_worse_for_it() {
     let mut arms = Vec::new();
     for on in [false, true] {
         let path = relay_path(Some(ms(400)), true);
-        let r = on_a_path(path, &Tap::default(), desk(Screen::Busy, 1, 60), on, false).await;
+        let r = on_a_path(
+            path,
+            &Tap::default(),
+            desk(Screen::Busy, 1, 60),
+            on,
+            false,
+            None,
+        )
+        .await;
         let bits = r.bytes as f64 * 8.0 / 1e6 / r.secs;
         println!(
             "V1 relay, on {on} | lost {} of {} | letter behind a scroll {} ms, else {} | {bits:.2} Mbit/s made | {:?}",
@@ -771,6 +860,7 @@ struct Arm {
     packets: u64,
     lost: u64,
     kbytes: u64,
+    moves: usize,
 }
 
 /// How long a run of the loop is.
@@ -780,7 +870,12 @@ type Ways<'a> = &'a [(&'a str, fn(u64) -> Way)];
 /// A letter's wait with the agent's own rate controller in the loop
 /// ([`closed_loop`]) on each of `ways`, from the second `from` on: V1 off and
 /// on, every run at once, on the real clock.
-async fn looped(ways: Ways<'_>, screen: Screen, from: u64) -> Vec<[Arm; 2]> {
+async fn looped(
+    ways: Ways<'_>,
+    screen: Screen,
+    from: u64,
+    paced: impl Fn(bool) -> closed_loop::Paced,
+) -> Vec<[Arm; 2]> {
     #[cfg(target_os = "windows")]
     let _timer = crate::win_timer::TimerResolutionGuard::request_1ms();
     let tick = |at: Duration| (at.as_secs_f64() * 30.0) as usize;
@@ -794,11 +889,22 @@ async fn looped(ways: Ways<'_>, screen: Screen, from: u64) -> Vec<[Arm; 2]> {
             }
             for on in [false, true] {
                 let path = way(seed).path(seed, &Arc::default());
-                let run = closed_loop::over(path, want.clone(), true, Some(on));
+                let paced = Some(paced(on));
+                let run = closed_loop::over(path, want.clone(), true, paced);
                 runs.push((i, ticks.clone(), on, tokio::spawn(run)));
             }
         }
     }
+    // How late this host wakes a sleeper: a run on a busy one measures the host.
+    let host = tokio::spawn(async {
+        let (start, mut late) = (Instant::now(), Vec::new());
+        while start.elapsed() < Duration::from_secs(LOOPED) {
+            let at = Instant::now();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            late.push(at.elapsed().as_secs_f64() * 1e3 - 5.0);
+        }
+        late
+    });
     let mut all: Vec<[Arm; 2]> = ways.iter().map(|_| Default::default()).collect();
     for (i, ticks, on, run) in runs {
         let r = run.await.unwrap();
@@ -818,11 +924,14 @@ async fn looped(ways: Ways<'_>, screen: Screen, from: u64) -> Vec<[Arm; 2]> {
         arm.packets += r.packets;
         arm.lost += r.lost;
         arm.kbytes += r.kbytes;
+        arm.moves += r.moves;
     }
+    let host = host.await.unwrap();
+    println!("V1 loop: the host wakes {} ms late", three(&host));
     for ((name, _), arms) in ways.iter().zip(&all) {
         for (on, arm) in [false, true].into_iter().zip(arms) {
             println!(
-                "V1 loop {name}, {screen:?}, on {on} | lost {:.1} % of {} | letter behind a scroll {} ms ({}), else {} ({}) | {:.2} Mbit/s | target Mbit/s p10/50/90 {:.1}/{:.1}/{:.1}",
+                "V1 loop {name}, {screen:?}, on {on} | lost {:.1} % of {} | letter behind a scroll {} ms ({}), else {} ({}) | {:.2} Mbit/s | target Mbit/s p10/50/90 {:.1}/{:.1}/{:.1} | {} moves",
                 arm.lost as f64 * 100.0 / arm.packets.max(1) as f64,
                 arm.packets,
                 three(&arm.behind),
@@ -833,6 +942,7 @@ async fn looped(ways: Ways<'_>, screen: Screen, from: u64) -> Vec<[Arm; 2]> {
                 pct(&arm.target, 10.0),
                 pct(&arm.target, 50.0),
                 pct(&arm.target, 90.0),
+                arm.moves,
             );
         }
     }
@@ -850,16 +960,65 @@ async fn the_letter_with_the_controller_in_the_loop() {
             ("swing", |seed| Way::swinging(seed, LOOPED)),
             ("clean", |_| open(None)),
         ];
-        looped(ways, screen, 0).await;
+        looped(ways, screen, 0, closed_loop::Paced::direct).await;
     }
 }
 
-/// [`an_outage_under_the_limit_leaves_half_the_rate`] with the controller in
+/// An encoder that spends all of its rate on a ladder's rungs, one that moves
+/// in place and one that rebuilds: with the rungs known to the governor and
+/// not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
+#[ignore = "seven minutes on the real clock: run it alone"]
+async fn an_encoder_that_spends_all_of_its_rung_in_the_loop() {
+    let ways: Ways = &[
+        ("1.5", |_| Way::limited(1_500_000)),
+        ("2.5", |_| Way::limited(LIMIT)),
+        ("4.5", |_| Way::limited(4_500_000)),
+    ];
+    for rebuilds in [false, true] {
+        for rungs in [false, true] {
+            println!("V1 rungs {rungs}, rebuilds {rebuilds}");
+            let encoder = closed_loop::Encoder::Rung { rungs, rebuilds };
+            let paced = |limit| closed_loop::Paced {
+                encoder,
+                ..closed_loop::Paced::direct(limit)
+            };
+            looped(ways, Screen::Busy, 0, paced).await;
+        }
+    }
+}
+
+/// A relayed session, with the relay's own ceiling, gate and controller: the
+/// limit as it is there, off, beside one that is let all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
+#[ignore = "two minutes on the real clock: run it alone"]
+async fn a_relayed_session_with_the_controller_in_the_loop() {
+    let ways: Ways = &[
+        ("1.5", |_| Way::limited(1_500_000)),
+        ("2.5", |_| Way::limited(LIMIT)),
+        ("outages", |_| outages_every(8)),
+        ("clean", |_| open(None)),
+    ];
+    let paced = |let_it| closed_loop::Paced {
+        relay: Some(let_it),
+        ..closed_loop::Paced::direct(true)
+    };
+    looped(ways, Screen::Busy, 0, paced).await;
+}
+
+/// [`an_outage_under_the_limit_costs_no_letter`] with the controller in
 /// the loop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
 #[ignore = "two minutes on the real clock: run it alone"]
 async fn an_outage_under_the_limit_with_the_controller_in_the_loop() {
-    let arms = looped(&[("outages", |_| outages())], Screen::Busy, 20).await;
+    let ways: Ways = &[
+        ("outages", |_| outages()),
+        ("every 8 s", |_| Way {
+            limit: vec![(0, FREE)],
+            ..outages_every(8)
+        }),
+    ];
+    let arms = looped(ways, Screen::Busy, 20, closed_loop::Paced::direct).await;
     let [off, on] = &arms[0];
     let (was, is) = (pct(&off.alone, 99.0), pct(&on.alone, 99.0));
     assert!(is <= 1.5 * was, "p99: {is} ms, without it {was}");

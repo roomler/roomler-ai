@@ -83,6 +83,8 @@ pub struct EncoderCaps {
     pub supports_dynamic_bitrate: bool,
     pub reconfig_forces_idr: bool,
     pub chroma444: bool,
+    /// The ladder its rate snaps to; `None`: it takes any (#5485).
+    pub ladder: Option<crate::encode::aimd::Ladder>,
 }
 
 /// What the thread needs from an encoder. Deliberately the pump's surface and
@@ -516,6 +518,15 @@ impl<E: EncoderOps> EncoderHandle<E> {
         self.caps().chroma444
     }
 
+    /// #5485 — how it takes a rate; `None`: any, at once.
+    pub fn rungs(&self) -> Option<crate::encode::send_limit::Rungs> {
+        let caps = self.caps();
+        caps.ladder.map(|ladder| crate::encode::send_limit::Rungs {
+            ladder,
+            key_frame: !caps.supports_dynamic_bitrate || caps.reconfig_forces_idr,
+        })
+    }
+
     pub fn current_maxrate_bps(&self) -> u32 {
         match self {
             Self::Inline(e) => e.current_maxrate_bps(),
@@ -672,6 +683,8 @@ pub(crate) mod stand_in {
     pub(crate) struct Counting {
         /// Frames taken since the open or the last adoption.
         pub(crate) frames: u64,
+        /// How it takes a rate (#5485): `None`, any.
+        pub(crate) ladder: Option<crate::encode::aimd::Ladder>,
     }
 
     impl EncoderOps for Counting {
@@ -708,6 +721,7 @@ pub(crate) mod stand_in {
                 supports_dynamic_bitrate: true,
                 reconfig_forces_idr: false,
                 chroma444: false,
+                ladder: self.ladder,
             }
         }
         fn current_maxrate_bps(&self) -> u32 {
@@ -830,6 +844,7 @@ mod tests {
                 supports_dynamic_bitrate: true,
                 reconfig_forces_idr: false,
                 chroma444: false,
+                ladder: None,
             }
         }
         fn current_maxrate_bps(&self) -> u32 {
@@ -1002,6 +1017,7 @@ mod tests {
                 supports_dynamic_bitrate: false,
                 reconfig_forces_idr: false,
                 chroma444: false,
+                ladder: None,
             }
         }
         fn current_maxrate_bps(&self) -> u32 {
@@ -1146,6 +1162,7 @@ mod tests {
                     supports_dynamic_bitrate: true,
                     reconfig_forces_idr: false,
                     chroma444: false,
+                    ladder: None,
                 }
             }
             fn current_maxrate_bps(&self) -> u32 {

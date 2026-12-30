@@ -54,6 +54,42 @@ pub(super) fn person(seed: u64, frames: usize, scroll: usize) -> Vec<Option<(usi
     out
 }
 
+/// What stands between the screen and the path (#5485): the limit by loss is
+/// on where it says so, and the pump's byte gate stands before the encoder.
+#[derive(Clone, Copy)]
+pub(super) struct Paced {
+    pub(super) limit: bool,
+    /// As on a relayed session: its ceiling, its gate and its controller, and
+    /// `Some(true)` lets the limit there all the same.
+    pub(super) relay: Option<bool>,
+    pub(super) encoder: Encoder,
+}
+
+impl Paced {
+    /// A direct session whose encoder takes any rate.
+    pub(super) fn direct(limit: bool) -> Self {
+        Self {
+            limit,
+            relay: None,
+            encoder: Encoder::Asked,
+        }
+    }
+}
+
+/// What the encoder makes of its rate.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Encoder {
+    /// What the screen asks, up to the rate, which it takes as it is.
+    Asked,
+    /// All of its rate's rung whenever anything moved. `rungs`: the governor
+    /// knows the ladder. `rebuilds`: a move is a new encoder, 3 s after the
+    /// last at the soonest, whose first picture is a key frame.
+    Rung { rungs: bool, rebuilds: bool },
+}
+
+/// A desktop's key frame, bytes.
+pub(super) const KEY_FRAME: usize = 300_000;
+
 #[derive(Debug, Default)]
 pub(super) struct Looped {
     /// ms from each change's capture to the first frame at the viewer that
@@ -74,6 +110,8 @@ pub(super) struct Looped {
     pub(super) packets: u64,
     pub(super) lost: u64,
     pub(super) limit: Option<webrtc::sctp::association::gauges::LossLimit>,
+    /// The encoder's moves from one rung to another.
+    pub(super) moves: usize,
 }
 
 async fn looped(weather: Weather, seed: u64, on: bool, secs: usize, scroll: usize) -> Looped {
@@ -82,14 +120,12 @@ async fn looped(weather: Weather, seed: u64, on: bool, secs: usize, scroll: usiz
     over(path, want, on, None).await
 }
 
-/// `want` over `path`, recovering by time where `on`. With `paced`, and only
-/// there (#5485): the limit by loss is on where it says so, and the pump's byte
-/// gate stands before the encoder as it does on a direct path.
+/// `want` over `path`, recovering by time where `on`.
 pub(super) async fn over(
     path: Path,
     want: Vec<Option<(usize, bool)>>,
     on: bool,
-    paced: Option<bool>,
+    paced: Option<Paced>,
 ) -> Looped {
     let n = want.len();
     let came: Arc<StdMutex<Vec<Option<Instant>>>> = Arc::new(StdMutex::new(vec![None; n]));
@@ -98,7 +134,15 @@ pub(super) async fn over(
         .open_stream(1, PayloadProtocolIdentifier::Binary)
         .await
         .unwrap();
-    if paced == Some(true) {
+    let relay = paced.and_then(|p| p.relay);
+    let relayed = relay.is_some();
+    let top = if relayed {
+        crate::encode::relay_max_bps()
+    } else {
+        CEILING
+    };
+    let encoder = paced.map_or(Encoder::Asked, |p| p.encoder);
+    if paced.is_some_and(|p| p.limit) {
         agent.limit_by_loss().await;
     }
     let gauges = agent.gauges();
@@ -195,6 +239,19 @@ pub(super) async fn over(
         })
     };
     let floor = crate::encode::area_min_bitrate_bps(1920, 1080, true);
+    let ladder = crate::encode::aimd::Ladder::Legacy;
+    if let Encoder::Rung {
+        rungs: true,
+        rebuilds,
+    } = encoder
+    {
+        governor.note_rungs(Some(crate::encode::send_limit::Rungs {
+            ladder,
+            key_frame: rebuilds,
+        }));
+    }
+    // The encoder's rung, and when it last moved.
+    let mut runs: Option<(u32, Instant)> = None;
     let mut r = Looped::default();
     let mut encoded_at = start;
     // A change that was skipped is in the next frame, whatever moved since.
@@ -207,19 +264,22 @@ pub(super) async fn over(
         if let Some((len, _)) = *want {
             owed = Some(owed.map_or(len, |o| o.max(len)));
         }
-        governor.note_send_limit(crate::media_delivery::limit_by_loss(&gauges, false));
-        let ceiling = governor.effective_ceiling(CEILING, false);
+        let limit = crate::media_delivery::limit_by_loss(&gauges, relay == Some(false));
+        governor.note_send_limit(limit, Instant::now());
+        let ceiling = governor.effective_ceiling(top, relayed);
         let gated = paced.is_some() && {
             let head = *head.lock().unwrap();
             let wait = head.map_or(0.0, |k| captured(k).elapsed().as_secs_f64() * 1e3);
             let waits = inflight.load(Ordering::Relaxed) as usize;
-            rate_profile::direct_gate_trips(
-                waits,
-                rate_profile::direct_queue_budget_bytes_at(ceiling, 150),
-                rate_profile::direct_queue_hard_budget_bytes_at(ceiling, 100, 150),
-                wait,
-                150,
-            )
+            relayed && waits >= rate_profile::constrained_queue_budget_bytes(ceiling)
+                || !relayed
+                    && rate_profile::direct_gate_trips(
+                        waits,
+                        rate_profile::direct_queue_budget_bytes_at(ceiling, 150),
+                        rate_profile::direct_queue_hard_budget_bytes_at(ceiling, 100, 150),
+                        wait,
+                        150,
+                    )
         };
         if tx.capacity() == 0 || gated {
             governor.on_gate_skip(GateSkip::Backpressure(Instant::now()));
@@ -233,7 +293,7 @@ pub(super) async fn over(
             || feedback.take_report(),
             || feedback.take_age(),
             || feedback.take_link(),
-            false,
+            relayed,
             |own| own,
             bytes,
         );
@@ -242,12 +302,31 @@ pub(super) async fn over(
             continue;
         }
         let Some(len) = owed else { continue };
-        governor.pre_encode_tick(ceiling, floor, false, tx.capacity(), Instant::now());
+        governor.pre_encode_tick(ceiling, floor, relayed, tx.capacity(), Instant::now());
         let now = Instant::now();
         let span = (now - encoded_at).min(Duration::from_secs(1));
         encoded_at = now;
-        let most = f64::from(governor.applied_bps()) * span.as_secs_f64() / 8.0;
-        let len = len.min(most as usize).max(16);
+        let len = match encoder {
+            Encoder::Asked => {
+                let most = f64::from(governor.applied_bps()) * span.as_secs_f64() / 8.0;
+                len.min(most as usize).max(16)
+            }
+            Encoder::Rung { rebuilds, .. } => {
+                let rung = ladder.coarsen(governor.applied_bps());
+                let (runs_at, since) = *runs.get_or_insert((rung, start));
+                let may = !rebuilds || now - since >= Duration::from_secs(3);
+                if rung != runs_at && may {
+                    runs = Some((rung, now));
+                    r.moves += 1;
+                }
+                if rebuilds && r.moves > 0 && runs == Some((rung, now)) {
+                    KEY_FRAME
+                } else {
+                    let (rung, _) = runs.unwrap();
+                    (f64::from(rung) * span.as_secs_f64() / 8.0) as usize
+                }
+            }
+        };
         if tx.try_send((k, len)).is_ok() {
             inflight.fetch_add(len as u64, Ordering::Relaxed);
             owed = None;

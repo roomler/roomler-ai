@@ -639,6 +639,13 @@ impl PendingQueue {
         popped
     }
 
+    /// roomler (#5424): the count as it is where a chunk was taken before its
+    /// writer had counted it, for the tests.
+    #[cfg(test)]
+    pub(crate) fn uncount(&self, n: usize) {
+        self.n_bytes.fetch_sub(n, Ordering::SeqCst);
+    }
+
     pub(crate) fn get_num_bytes(&self) -> usize {
         self.n_bytes.load(Ordering::SeqCst)
     }

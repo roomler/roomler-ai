@@ -91,6 +91,21 @@ pub(crate) async fn send(a: &mut AssociationInternal, n: usize, len: usize) -> V
 /// SACK.
 pub(crate) type Sent = (u32, u32, bool);
 
+/// A chunk leaves before its writer has counted it: the count wraps, and the
+/// send goes on.
+#[tokio::test(start_paused = true)]
+async fn test_recovery_a_chunk_taken_before_it_is_counted() {
+    let mut a = association(1, true);
+    a.cwnd = 4_000;
+    a.pending_queue.uncount(500);
+    assert_eq!(send(&mut a, 1, 1_000).await.len(), 1);
+}
+
+/// As a probe lets one new chunk pass a full window.
+pub(crate) fn let_one_pass(a: &mut AssociationInternal) {
+    a.recovery.one_new = true;
+}
+
 pub(crate) async fn gather(a: &mut AssociationInternal) -> Vec<Sent> {
     let (packets, _) = a.gather_outbound().await;
     packets
