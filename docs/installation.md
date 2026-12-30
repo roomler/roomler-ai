@@ -910,8 +910,8 @@ flowchart TD
 
 "Unknown" means exactly what this build's deserializer skipped: `serde_ignored` names the
 keys (`unknown_keys`, `:4169`). A key this build knows is written as this build read it: a
-value a newer build wrote that this one cannot represent — `peer_auth = "enforce"`, read as
-`audit` (`:2918`) — is rewritten to that reading, for instance after a rollback. Only the keys
+value a newer build wrote that this one cannot represent — `peer_auth = "enforce"` on a build
+from before #2092, read as `audit` (`:2918`) — is rewritten to that reading, for instance after a rollback. Only the keys
 the deserializer skipped are kept as written.
 
 ⚠️ **An array entry is found by its identity, never by its position** (`same_entry`,
@@ -4402,8 +4402,8 @@ Disconnect and its consent prompt. As that user:
   overlay, SSH, the updater and the recordings folder are refused by name: `sudo
   roomler config set <key> <value>`. The companion's Device configuration page shows
   the same rows, the refused ones read-only;
-- `roomler rc browsers` answers (#2092), with `remove` and `reset`: the browsers this device
-  has met, for the person at the seat at that moment;
+- `roomler rc browsers` answers (#2092), with `remove`, `trust` and `reset`: the browsers this device
+  has met or refused, for the person at the seat at that moment;
 - the companion's Overview shows what the device can encode (#3831): the probe's cached
   matrix, read-only. A daemon up to 0.4.222 refuses it on this socket, and a newer companion
   then says the encoders are shown to the device's administrator;

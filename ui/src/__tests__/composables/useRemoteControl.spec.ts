@@ -6141,6 +6141,27 @@ describe('#2781: noPathRetryMs, the page\'s patience with a device that names no
   })
 })
 
+describe('#2092: a device that does not let this browser in', () => {
+  const words = ['unknown_controller', 'peer_auth_absent', 'peer_auth_mismatch', 'server_lacks_peer_auth']
+
+  it('says why for each of its words, and never asks again by itself', () => {
+    const said = words.map((w) => friendlyEndReason('agent_hangup', w))
+    expect(new Set(said).size).toBe(4)
+    said.forEach((s) => expect(s).toBeTruthy())
+    words.forEach((w) => expect(isRetryableTerminateReason('agent_hangup', w)).toBe(false))
+    // Only with the device's own end, and only by the exact word.
+    words.forEach((w) => expect(friendlyEndReason('controller_hangup', w)).toBeNull())
+    expect(friendlyEndReason('agent_hangup', 'UNKNOWN_CONTROLLER')).toBeNull()
+    expect(friendlyEndReason('agent_hangup')).toBeNull()
+  })
+
+  it("names this browser's fingerprint, to compare at the device", () => {
+    const fp = '3f2a 9c01 77de 0b4e 51c8'
+    expect(friendlyEndReason('agent_hangup', 'unknown_controller', null, false, fp)).toContain(fp)
+    expect(friendlyEndReason('agent_hangup', 'unknown_controller')).not.toContain('fingerprint')
+  })
+})
+
 describe('FR-27: friendlyEndReason', () => {
   it('tells the three consent outcomes apart', () => {
     const denied = friendlyEndReason('user_denied')!

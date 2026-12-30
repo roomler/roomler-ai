@@ -5405,8 +5405,8 @@ sequenceDiagram
 - **The kill switch** is per browser: `localStorage['roomler.peerAuth.ask'] = 'off'` stops asking.
 
 > ⚠️ **What P2a does not stop yet.** An unsigned answer proceeds. An attacker in the signalling path who strips
-> the nonce or the signature gets an **Unverified** session rather than a refusal. Refusing an unsigned answer
-> from a device this browser has pinned is P3's `enforce`. And whoever serves the viewer's JavaScript can make
+> the nonce or the signature gets an **Unverified** session rather than a refusal. That is the browser's side, and
+> it has no setting for it; a device under `enforce` refuses such an offer on its own side. And whoever serves the viewer's JavaScript can make
 > the page say anything (FR-100 §1); this binding protects against the signalling path, not against the origin.
 
 > ⚠️ A device that is reinstalled with its config wiped makes a new key, and every browser that pinned the old
@@ -5428,31 +5428,71 @@ machine is a new identity until a person says otherwise.
 **The other direction: the device judges the browser (P1c).** The daemon judges the browser behind every in-org
 offer as it notes it ([`judge_offer`, `peer_auth.rs:241`](../agents/roomlerd/src/peer_auth.rs#L241)),
 and the hub records the verdict on the session's `session_started` audit row
-([`forward_answer`, `hub.rs:2681`](../crates/modules/fleet/src/hub.rs#L2681)). Nothing is refused
-before FR-100 P3; the record is what the fleet's audit week is counted over.
+([`forward_answer`, `hub.rs:2681`](../crates/modules/fleet/src/hub.rs#L2681)). Under `audit`, the
+default, nothing is refused; the record is what the fleet's audit week is counted over.
 
-| Verdict | Means | The device |
-|---|---|---|
-| `absent` | the offer carried no browser signature (every viewer before FR-100 P2b) | records it |
-| `unknown` | a signature that verifies, by a key the device had not seen for this user | **remembers the key** and records it |
-| `verified` | a signature that verifies, by a key remembered for this user; or an outsider FR-52 admitted | records it |
-| `mismatch` | a signature that does not verify over this session | records it; the session runs (audit) |
+| Verdict | Means | Under `audit` | Under `enforce` (P3b) |
+|---|---|---|---|
+| `absent` | the offer carried no browser signature (every viewer before FR-100 P2b) | recorded | refused, `peer_auth_absent`; `server_lacks_peer_auth` where the server did not say it relays signatures |
+| `unknown` | a signature that verifies, by a key the device had not seen for this user | **the key is remembered**, and recorded | refused, `unknown_controller`; the key goes among the refused ones and not on the list |
+| `verified` | a signature that verifies, by a key remembered for this user; or an outsider FR-52 admitted | recorded | the session runs |
+| `mismatch` | a signature that does not verify over this session | recorded; the session runs | refused, `peer_auth_mismatch` |
+
+**Refusing a browser the device does not know (`enforce`, P3b, #2092).**
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant H as Hub
+    participant D as Device (enforce)
+    B->>H: rc:session.request
+    H->>D: rc:request (peer_auth: true)
+    D->>H: rc:consent
+    B->>H: rc:sdp.offer (key, sig)
+    H->>D: rc:sdp.offer
+    alt on the list for this person
+        D->>H: rc:sdp.answer (verdict: verified)
+        H->>B: rc:sdp.answer
+    else not on it, unsigned, or not verifying
+        Note over D: no peer is built, nothing is remembered
+        D->>H: rc:terminate (agent_hangup, limit: the word)
+        H->>B: rc:terminate, and the word in remote_audit
+        Note over B: says why, and does not ask again by itself
+    end
+```
+
+- **Where.** In the daemon, on the offer, before a peer is built or a worker is asked, so a GUI worker never sees a
+  refused session. Consent comes before the offer: a device that asks its person asks first, and refuses after.
+- **`rc:request.peer_auth`** is the server's own word that it relays a browser's signature. It only chooses between
+  two words for an unsigned offer, and never lets one in: a server that lies about it changes the message.
+- **An outsider's session** (FR-52) is let in on the MAC the device checked, as before.
+- **It cannot be switched on over an empty list.** `roomler config set peer_auth enforce` is refused while no browser
+  is on the list, or while one of the lists cannot be read. Taken, it is live, and the answer names an organization
+  with no browser on its list, a list of one, and the ways in that ask for no browser: `exec_enabled`,
+  `ssh_enabled`, `remote_config_enabled`. A disabled organization is not counted.
+- **A list that is lost keeps refusing** (decision 5). The way back is a `trust`, or the reset, which goes back to
+  `audit`. An organization joined under `enforce`, or enrolled anew after its files were wiped, starts with an empty
+  list, so each of its sessions is refused until a browser is trusted.
+- ⚠️ **A device with no browser of its list at hand, and no remote commands or SSH, needs a visit.**
+- ⚠️ **A daemon older than P3b reads `enforce` as `audit`** and writes it back so: after a rollback the device lets
+  every browser in, and `enforce` has to be set again.
 
 - **The keys it remembers** live in `<config dir>/peer-auth/<tenant>.controllers.json`, beside the device key and
   with its protections: public keys only, 16 per user (the one used longest ago goes first), 256 users. They are
-  why a later `enforce` can refuse only a browser the device has never met. An entry also keeps when the browser was
+  why `enforce` can refuse only a browser the device has never met. An entry also keeps when the browser was
   last used, to the day, the person's name as the server gave it, and what the browser says it is (the offer's
   `label`, which no signature covers). The last two are for a person to read and decide nothing.
 - **A person at the device reads that list and starts it over** (#2092): `roomler rc browsers`,
-  `roomler rc browsers remove <key>`, `roomler rc browsers reset`, or the **Browsers** card on the desktop app's
-  Settings page.
+  `roomler rc browsers remove <key>`, `roomler rc browsers trust <key>`, `roomler rc browsers reset`, or the
+  **Browsers** card on the desktop app's Settings page.
 
   | | |
   |---|---|
   | Who may, the list included | whoever may answer a consent prompt: the person at the screen, SYSTEM and an elevated administrator on Windows; root and the daemon's own account on Unix; over the person-at-the-device socket, the person at the seat at that moment ([`refused`, `browsers.rs:115`](../crates/localapi/src/browsers.rs#L115)). Wider than `config set peer_auth`, on purpose: a computer nobody sits at must be reachable for its reset, and those accounts can edit its files anyway |
-  | `remove` | takes the whole key, off every organization's list and for every person who used that browser. The device meets it anew at its next session |
-  | `reset` | empties the list of every organization the device is in, a damaged file and one a newer build wrote included. It saves the config first, so a policy word this build does not know is gone before the list is |
-  | A Mac with two services | the person's half asks the system half too and answers for both; a half that did not do it is named, and the command ends with an error. With `sudo`, only the system half answers, and the command says so |
+  | `remove` | takes the whole key, off every organization's list and for every person who used that browser. The device meets it anew at its next session; under `enforce` it refuses it |
+  | `trust` | puts a browser `enforce` refused on the list, by its whole key. Only one of the last 16 refused since the daemon started: their signatures held, so the key is really that browser's. Compare the fingerprint with the one the refused page shows first |
+  | `reset` | empties the list of every organization the device is in, a damaged file and one a newer build wrote included. It saves the config first: `enforce`, or a policy word this build does not know, is `audit` before the list is empty. `off` stays `off` |
+  | A Mac with two services | the person's half asks the system half too and answers for both; a half that did not do it is named, and the command ends with an error. `config set peer_auth` goes to both in the same way, and names a system half that did not follow. With `sudo`, only the system half answers, and the command says so |
   | Not touched | the device's own key (no browser warns), the policy a person set, and the lists of an organization the device has left |
 - **A config does not move by itself** (#3387). A SystemContext worker runs the machine's own enrollment and
   nothing else ([`pick_config_path`, `app.rs:1173`](../agents/roomlerd/src/app.rs#L1184)), so no daemon copies a
@@ -5509,8 +5549,8 @@ before FR-100 P3; the record is what the fleet's audit week is counted over.
 
   A later change that runs this worker with standard rights must first hand the sealed folder back to the person's
   account (the SYSTEM host can), or each such device makes a new key once.
-- **The policy is the device owner's**: `roomler config set peer_auth off|audit` (default `audit`), live, and only
-  from the person at the console. It is never pushable by the server, and `enforce` is refused by name until P3.
+- **The policy is the device owner's**: `roomler config set peer_auth off|audit|enforce` (default `audit`), live, and
+  only from the person at the console. It is never pushable by the server.
   `off` stops the judging, the remembering and the record; the device still signs its answers.
 - **What the browser signs with (P2b)**: a key of its own, made on first use in IndexedDB per user, its private half
   non-extractable, so a script can sign with it while the page runs and never read it out

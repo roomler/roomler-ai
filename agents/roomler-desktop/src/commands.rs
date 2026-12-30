@@ -1367,6 +1367,14 @@ fn config_set_blocking(
     let machine_global = is_machine_global(path);
     let mut cfg = active.load()?.ok_or_else(|| no_config_here(path))?;
     roomler_node_core::config_surface::apply(&mut cfg, &key, value.as_deref())?;
+    // #2092 — with no daemon to look at the list, `enforce` could shut
+    // everyone out. The two other words let browsers in, and are written.
+    if key == "peer_auth" && cfg.peer_auth == config::PeerAuthPolicy::Enforce {
+        return Err(
+            "Start the device service first: it turns this on only while a browser is on its list."
+                .into(),
+        );
+    }
     config::save(path, &cfg).map_err(|e| explain_save_error(e, path, machine_global))?;
     roomler_node_core::config_surface::entry_for(&cfg, &key)
         .ok_or_else(|| format!("unknown config key {key:?}"))
@@ -1700,7 +1708,7 @@ fn daemon_message(message: &str) -> String {
 
 // ─── #2092 (FR-100) — the browsers this device has met ─────────────────
 
-/// One of the three asks, to the daemon. It keeps the lists, decides who may
+/// One of the four asks, to the daemon. It keeps the lists, decides who may
 /// ask and, on a Mac with two services, asks the other one itself: there is
 /// no file this app would write in its place.
 async fn browsers(ask: localapi::BrowsersAsk<'_>) -> Result<localapi::TrustedBrowsersInfo, String> {
@@ -1724,6 +1732,12 @@ pub async fn cmd_browsers() -> Result<localapi::TrustedBrowsersInfo, String> {
 #[tauri::command]
 pub async fn cmd_browser_remove(key: String) -> Result<localapi::TrustedBrowsersInfo, String> {
     browsers(localapi::BrowsersAsk::Remove { key: &key }).await
+}
+
+/// Put the refused browser with this whole key on the list.
+#[tauri::command]
+pub async fn cmd_browser_trust(key: String) -> Result<localapi::TrustedBrowsersInfo, String> {
+    browsers(localapi::BrowsersAsk::Trust { key: &key }).await
 }
 
 /// Empty the list.
@@ -3902,14 +3916,24 @@ pub async fn cmd_recordings_view() -> RecordingsView {
 /// call, which only the daemon can check (the pipe admits RDP guests too).
 /// Writing the file after it refused would open gate 3 — or set how strangers
 /// are let in — against the daemon's word.
+///
+/// #2092 — and `peer_auth`, matched exactly: the daemon takes `enforce` only
+/// while there is a browser on its list, which this app cannot see. Written
+/// into the file after that refusal, it would shut everyone out.
 fn is_daemon_owned_key(key: &str) -> bool {
-    key.starts_with("record_") || key == "files_dir" || key.starts_with("external_")
+    key.starts_with("record_")
+        || key == "files_dir"
+        || key == "peer_auth"
+        || key.starts_with("external_")
 }
 
 /// The words for a daemon-owned key's refusal.
 fn explain_daemon_owned_error(key: &str, message: &str) -> String {
     if key == "files_dir" {
         explain_files_dir_error(message)
+    } else if key == "peer_auth" {
+        // The daemon's refusal says what is missing, or who may change it.
+        daemon_message(message)
     } else if key.starts_with("external_") {
         // The daemon's refusal already says who may change it.
         message.to_string()
@@ -6103,6 +6127,8 @@ mod tests {
     #[test]
     fn a_daemon_refusal_of_files_dir_is_final() {
         assert!(is_daemon_owned_key("files_dir"));
+        assert!(is_daemon_owned_key("peer_auth"), "#2092: its list decides");
+        assert!(!is_daemon_owned_key("peer_auth_x"));
         assert!(
             !is_daemon_owned_key("files_dir_x"),
             "equality, not a prefix"

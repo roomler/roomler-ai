@@ -1830,17 +1830,21 @@ its Redis, or a TLS-inspecting box on a signalling leg could otherwise stand in 
 
 - **The browser fails closed.** A different key, or a signature that does not verify, ends the attempt
   before any media or input flows, and only the person's click trusts a changed key.
-- **The device refuses nothing yet.** `peer_auth = audit` judges, remembers and records. `enforce` (P3) is
-  refused by name at `config set` until the controller prompts exist: before them it would refuse every
-  session to the device, which is a self-wedge. The policy is device-owned, console-only over the LocalAPI,
-  and never pushable (`no_peer_auth_key_is_server_pushable_via_desired_config`).
-- **The list of browsers is read and started over at the device only** (#2092, `roomler rc browsers`): by the
+- **The device refuses only where its owner said so.** `peer_auth = audit`, the default, judges, remembers and
+  records. Under `enforce` (P3b, #2092) a session from a browser that is not on the device's list, that did not
+  sign, or whose signature does not verify ends before a peer is built, with the reason in `remote_audit`. It is
+  taken only over a list with a browser on it, because over an empty one it would refuse everyone. A list that is
+  lost keeps refusing. The policy is device-owned, console-only over the LocalAPI, and never pushable
+  (`no_peer_auth_key_is_server_pushable_via_desired_config`).
+- ⚠️ **`enforce` covers remote desktop sessions only.** `roomler exec`, Roomler SSH and remote config ask for no
+  browser; the device names those that are on when `enforce` is set.
+- **The list of browsers is read, added to and started over at the device only** (#2092, `roomler rc browsers`): by the
   person at its screen, SYSTEM, an elevated administrator, or root, never by the server and never through
   `DesiredConfig`. The list names people, so reading it has the same gate as changing it. The names in it are
   what the server and the browser said: cut to 64 characters, with control, invisible and direction characters
   removed, because a terminal prints them.
 - ⚠️ **Not stopped yet.** An attacker in the signalling path who strips the nonce or the signatures gets an
-  **Unverified** session, not a refusal, until P3. And whoever serves the viewer's JavaScript can make the
+  **Unverified** session, not a refusal, from a device under `audit`. And whoever serves the viewer's JavaScript can make the
   browser's key sign anything (FR-100 §1).
 - ⚠️ **The verdict on `session_started` is the device's word**, kept on the server's row on purpose (§11.4a):
   the hub checks the word, never the judgement behind it.

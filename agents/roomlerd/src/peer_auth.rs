@@ -46,6 +46,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+use roomler_ai_remote_control::signaling::{
+    LIMIT_PEER_AUTH_ABSENT, LIMIT_PEER_AUTH_MISMATCH, LIMIT_SERVER_LACKS_PEER_AUTH,
+    LIMIT_UNKNOWN_CONTROLLER,
+};
 use serde::{Deserialize, Serialize};
 
 /// The directory beside the config that holds one key file per enrollment.
@@ -117,6 +121,10 @@ struct Pending {
     /// be shown beside their browser in the list ([`browsers`]). Display only:
     /// the pins are keyed by `user_id`.
     person: Option<String>,
+    /// #2092 — the request said its server passes a browser's signature on
+    /// (`rc:request`'s `peer_auth`). Read only to name a refusal under
+    /// `enforce`, never to let an offer in.
+    server_vouches: bool,
     /// `(offer fingerprint, nonce)` while an offer that asked is unanswered.
     asked: Option<(String, String)>,
     /// FR-100 P1c — what the device concluded about the browser that made the
@@ -133,13 +141,15 @@ const MAX_PENDING: usize = 64;
 const PENDING_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl PendingOffers {
-    /// An in-org session's request reached this daemon: remember who asked.
-    /// An external session is never noted: FR-52's own MAC binds it.
+    /// An in-org session's request reached this daemon: remember who asked,
+    /// and whether its server passes a browser's signature on. An external
+    /// session is never noted: FR-52's own MAC binds it.
     pub fn note_request(
         &self,
         session_id: bson::oid::ObjectId,
         user_id: bson::oid::ObjectId,
         person: &str,
+        server_vouches: bool,
     ) {
         let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
         let now = std::time::Instant::now();
@@ -163,6 +173,7 @@ impl PendingOffers {
             Pending {
                 user_id,
                 person: shown(person),
+                server_vouches,
                 asked: None,
                 verdict: None,
                 noted_at: now,
@@ -234,7 +245,14 @@ impl PendingOffers {
     /// FR-100 P1c — judge the browser behind `session_id`'s offer under
     /// `check`, and keep the verdict for the answer to report. Only for an
     /// in-org session this daemon noted at its request (an outsider's is
-    /// judged by FR-52's MAC, at the answer). `None` under `peer_auth = off`.
+    /// judged by FR-52's MAC, at the answer). No verdict under
+    /// `peer_auth = off`.
+    ///
+    /// #2092 — under `enforce` also whether the offer is refused, and with
+    /// which word ([`refusal`]). An offer whose request never reached this
+    /// daemon, and that FR-52 did not admit as an outsider's, is refused too:
+    /// nothing names the person its signature would have to cover, and an
+    /// offer with no request would be the way around the check.
     ///
     /// Called right after [`Self::note_offer`], in the daemon and ahead of
     /// any delegation, for the reason `note_offer` is.
@@ -244,31 +262,50 @@ impl PendingOffers {
         offer_sdp: &str,
         ask: Option<&roomler_ai_remote_control::signaling::PeerAuthOffer>,
         check: &OfferCheck<'_>,
-    ) -> Option<Verdict> {
-        let (user_id, person) = {
+    ) -> Judgement {
+        let enforced = match check.policy {
+            PeerAuthPolicy::Off => return Judgement::default(),
+            PeerAuthPolicy::Audit => false,
+            PeerAuthPolicy::Enforce => true,
+        };
+        let noted = {
             let table = self.table.lock().unwrap_or_else(|e| e.into_inner());
-            let pending = table.sessions.get(&session_id)?;
-            (pending.user_id, pending.person.clone())
+            table
+                .sessions
+                .get(&session_id)
+                .map(|p| (p.user_id, p.person.clone(), p.server_vouches))
         };
-        let verdict = match check.policy {
-            PeerAuthPolicy::Off => None,
-            PeerAuthPolicy::Audit => Some(judge(
-                session_id,
-                user_id,
-                person.as_deref(),
-                offer_sdp,
-                ask,
-                check,
-            )),
+        let Some((user_id, person, server_vouches)) = noted else {
+            let refused = enforced && !check.external;
+            if refused {
+                tracing::warn!(%session_id, "peer-auth: an offer for a session whose request never reached this device");
+            }
+            return Judgement {
+                verdict: None,
+                refusal: refused.then_some(LIMIT_SERVER_LACKS_PEER_AUTH),
+            };
         };
-        if let Some(v) = verdict {
-            tracing::info!(%session_id, verdict = v.wire(), "peer-auth: the browser behind this offer");
-        }
+        let verdict = judge(
+            session_id,
+            user_id,
+            person.as_deref(),
+            offer_sdp,
+            ask,
+            check,
+        );
+        tracing::info!(%session_id, verdict = verdict.wire(), "peer-auth: the browser behind this offer");
         let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pending) = table.sessions.get_mut(&session_id) {
-            pending.verdict = verdict;
+            pending.verdict = Some(verdict);
         }
-        verdict
+        Judgement {
+            verdict: Some(verdict),
+            refusal: if enforced {
+                refusal(verdict, server_vouches)
+            } else {
+                None
+            },
+        }
     }
 
     /// FR-100 P1c — the verdict on `session_id`'s current offer, consumed: one
@@ -438,6 +475,36 @@ impl Verdict {
     }
 }
 
+/// #2092 — what the device decided about one offer
+/// ([`PendingOffers::judge_offer`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[must_use = "a refusal that nobody acts on lets the browser in"]
+pub struct Judgement {
+    /// What it concluded about the browser, for the answer to report. `None`
+    /// under `off`, and for an offer no in-org request was noted for.
+    pub verdict: Option<Verdict>,
+    /// Under `enforce`, the word the offer is refused with, one of
+    /// [`roomler_ai_remote_control::signaling::PEER_AUTH_REFUSALS`]. `None`:
+    /// answer it.
+    pub refusal: Option<&'static str>,
+}
+
+/// #2092 — under `enforce`, the word an offer judged `verdict` is refused
+/// with, or `None` to answer it. Only a browser on this device's list for the
+/// user is answered. One that is not is refused on every device, with nobody
+/// asked and nothing remembered (the operator, 2026-10-30), so it is refused
+/// the same way the next time. What the server says of itself only names an
+/// offer that carries no signature (`rc:request`'s `peer_auth`).
+fn refusal(verdict: Verdict, server_vouches: bool) -> Option<&'static str> {
+    match verdict {
+        Verdict::Verified => None,
+        Verdict::Unknown => Some(LIMIT_UNKNOWN_CONTROLLER),
+        Verdict::Mismatch => Some(LIMIT_PEER_AUTH_MISMATCH),
+        Verdict::Absent if server_vouches => Some(LIMIT_PEER_AUTH_ABSENT),
+        Verdict::Absent => Some(LIMIT_SERVER_LACKS_PEER_AUTH),
+    }
+}
+
 /// FR-100 P1c — what judging an offer needs beyond the offer: the device's
 /// policy at that moment, and the enrollment whose pins it reads.
 pub struct OfferCheck<'a> {
@@ -445,13 +512,18 @@ pub struct OfferCheck<'a> {
     pub config_path: &'a Path,
     pub tenant_id: &'a str,
     pub agent_id: &'a str,
+    /// #2092 — FR-52 admitted this offer as an outsider's, on a MAC this
+    /// device checked (`extauth::is_external`): not this check's to refuse.
+    pub external: bool,
 }
 
 /// The verdict on one offer: verify the browser's signature over the
 /// transcript (role `offer`, an EMPTY answer fingerprint), then look its key
-/// up among the keys this enrollment has seen for the user, remembering it if
-/// new. A key that cannot be remembered still reads `Unknown`: the signature
-/// held, but nothing vouches for the key yet.
+/// up among the keys this enrollment has seen for the user. A new one is
+/// remembered under `audit`; under `enforce` it is only noted as refused, for a
+/// person at the device to see ([`refused`]). A key that cannot be remembered
+/// or looked up still reads `Unknown`: the signature held, but nothing vouches
+/// for the key.
 fn judge(
     session_id: bson::oid::ObjectId,
     user_id: bson::oid::ObjectId,
@@ -493,21 +565,29 @@ fn judge(
         person: person.map(str::to_string),
         browser: ask.and_then(|a| a.label.as_deref()).and_then(shown),
     };
-    match remember(check.config_path, check.tenant_id, user_id, key, &seen) {
+    let new = match check.policy {
+        PeerAuthPolicy::Enforce => New::Leave,
+        PeerAuthPolicy::Audit | PeerAuthPolicy::Off => New::Remember,
+    };
+    match remember(check.config_path, check.tenant_id, user_id, key, &seen, new) {
         Ok(Pinned::Before) => Verdict::Verified,
+        Ok(Pinned::Left) => {
+            note_refused(check.config_path, check.tenant_id, user_id, key, seen);
+            Verdict::Unknown
+        }
         // Refused: this folder keeps no browser keys, said once where that
         // was found.
         Ok(Pinned::Now | Pinned::Refused) => Verdict::Unknown,
         Err(why) => {
-            tracing::warn!(%session_id, %why, "peer-auth: a browser key that cannot be remembered");
+            tracing::warn!(%session_id, %why, "peer-auth: a browser key that cannot be looked up or remembered");
             Verdict::Unknown
         }
     }
 }
 
 /// FR-100 P1c — the browser keys this enrollment has seen, per user: what
-/// `audit` remembers on first sight, so that `enforce` (P3) asks only about a
-/// browser the device has never met. Public keys only; what matters is that
+/// `audit` remembers on first sight, and what a person at the device trusts
+/// ([`trust`]): the browsers `enforce` lets in. Public keys only; what matters is that
 /// the file is the device's own memory, so it lives beside the device key, in
 /// the same directory and with the same protections.
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -636,22 +716,37 @@ enum Pinned {
     Before,
     /// New, and now remembered: `unknown`.
     Now,
+    /// New, and left at that ([`New::Leave`]): `unknown`.
+    Left,
     /// This folder keeps no browser keys (one that cannot be sealed), which
     /// was said once where that was found: `unknown`, and nothing written.
     Refused,
 }
 
-/// Has `user_id` offered with `key` before, on this enrollment? Remembered now
-/// if not ([`Pinned::Now`]). Read once per process and kept in memory; a new
+/// #2092 — what [`remember`] does with a browser key it has not met.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum New {
+    /// `audit`: trust on first use.
+    Remember,
+    /// `enforce`: write nothing. A key refused and then remembered would be
+    /// let in at the same browser's next try.
+    Leave,
+}
+
+/// Has `user_id` offered with `key` before, on this enrollment? If not, it is
+/// remembered now ([`Pinned::Now`]) or left ([`Pinned::Left`]), as `new` says.
+/// Read once per process and kept in memory; a new
 /// key is written through, whole or not at all, BEFORE it counts as
 /// remembered. A key met before has its last use noted ([`PinnedKey::note`]),
-/// and a note that cannot be written changes nothing about the answer.
+/// under `enforce` too, because the key used longest ago goes first past the
+/// cap; a note that cannot be written changes nothing about the answer.
 fn remember(
     config_path: &Path,
     tenant_id: &str,
     user_id: bson::oid::ObjectId,
     key: &str,
     seen: &Seen,
+    new: New,
 ) -> Result<Pinned, String> {
     let path = pins_path(config_path, tenant_id)?;
     let folder = Folder::of(config_path, keeping_for(config_path))?;
@@ -692,36 +787,11 @@ fn remember(
         }
         return Ok(Pinned::Before);
     }
+    if new == New::Leave {
+        return Ok(Pinned::Left);
+    }
     let mut next = file.clone();
-    let keys = next.users.entry(user.clone()).or_default();
-    keys.push(PinnedKey {
-        key: key.to_string(),
-        first_seen: now.clone(),
-        last_used: Some(now),
-        person: seen.person.clone(),
-        browser: seen.browser.clone(),
-    });
-    // Never the one just added, which is the last.
-    while keys.len() > MAX_KEYS_PER_USER {
-        let before = &keys[..keys.len() - 1];
-        let Some(stalest) = (0..before.len()).min_by_key(|&i| before[i].used_ms()) else {
-            break;
-        };
-        keys.remove(stalest);
-    }
-    // Nor the person just added.
-    while next.users.len() > MAX_USERS {
-        let Some(stalest) = next
-            .users
-            .iter()
-            .filter(|(u, _)| **u != user)
-            .min_by_key(|(_, keys)| keys.iter().map(PinnedKey::used_ms).max())
-            .map(|(u, _)| u.clone())
-        else {
-            break;
-        };
-        next.users.remove(&stalest);
-    }
+    next.add(&user, key, now, seen);
     write_pins(&folder, &name, &mut next)?;
     *file = next;
     Ok(Pinned::Now)
@@ -838,9 +908,11 @@ pub fn remove(config_path: &Path, tenant_id: &str, key: &str) -> Result<usize, S
 /// when what was there could not be read: a damaged file and a newer build's
 /// are replaced too, because this is a person's own order and the way back
 /// into a device whose list is of no use. No file, and nothing is written.
-/// The file is written before the memory changes.
+/// The file is written before the memory changes. The refused browsers go too
+/// ([`refused`]): the device meets every browser anew.
 pub fn reset(config_path: &Path, tenant_id: &str) -> Result<Option<usize>, String> {
     let path = pins_path(config_path, tenant_id)?;
+    refused_in_memory().remove(&path);
     let folder = Folder::of(config_path, keeping_for(config_path))?;
     if folder.keeps_no_pins()? {
         return Ok(Some(0));
@@ -864,6 +936,166 @@ impl PinFile {
     fn count(&self) -> usize {
         self.users.values().map(Vec::len).sum()
     }
+
+    /// Put `key` on `user`'s list, met at `now`, and forget what no longer
+    /// fits.
+    fn add(&mut self, user: &str, key: &str, now: String, seen: &Seen) {
+        let keys = self.users.entry(user.to_string()).or_default();
+        keys.push(PinnedKey {
+            key: key.to_string(),
+            first_seen: now.clone(),
+            last_used: Some(now),
+            person: seen.person.clone(),
+            browser: seen.browser.clone(),
+        });
+        // Never the one just added, which is the last.
+        while keys.len() > MAX_KEYS_PER_USER {
+            let before = &keys[..keys.len() - 1];
+            let Some(stalest) = (0..before.len()).min_by_key(|&i| before[i].used_ms()) else {
+                break;
+            };
+            keys.remove(stalest);
+        }
+        // Nor the person just added.
+        while self.users.len() > MAX_USERS {
+            let Some(stalest) = self
+                .users
+                .iter()
+                .filter(|(u, _)| *u != user)
+                .min_by_key(|(_, keys)| keys.iter().map(PinnedKey::used_ms).max())
+                .map(|(u, _)| u.clone())
+            else {
+                break;
+            };
+            self.users.remove(&stalest);
+        }
+    }
+}
+
+// ─── #2092 — the browsers `enforce` refused, and letting one in ────────────
+
+/// The refused browsers an enrollment keeps to show: the ones refused last. In
+/// memory only, so a restart forgets them, and a refused browser that tries
+/// again is back.
+const MAX_REFUSED: usize = 16;
+
+/// One browser `enforce` refused as not on the list. Its signature held, so
+/// whoever offered has the key; the names are what [`Seen`] had.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    /// The whole key: what [`trust`] takes.
+    pub key: String,
+    /// The person's id at the server, lowercase hex.
+    pub user_id: String,
+    pub person: Option<String>,
+    pub browser: Option<String>,
+    /// When it was refused last, RFC 3339.
+    pub at: String,
+}
+
+/// Every enrollment's refused browsers, by its pin file, oldest first.
+fn refused_in_memory() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Vec<Refused>>> {
+    static REFUSED: OnceLock<Mutex<HashMap<PathBuf, Vec<Refused>>>> = OnceLock::new();
+    REFUSED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// `user_id`'s browser with `key` was refused now.
+fn note_refused(
+    config_path: &Path,
+    tenant_id: &str,
+    user_id: bson::oid::ObjectId,
+    key: &str,
+    seen: Seen,
+) {
+    let Ok(path) = pins_path(config_path, tenant_id) else {
+        return;
+    };
+    let user_id = user_id.to_hex();
+    let mut all = refused_in_memory();
+    let list = all.entry(path).or_default();
+    list.retain(|r| r.key != key || r.user_id != user_id);
+    list.push(Refused {
+        key: key.to_string(),
+        user_id,
+        person: seen.person,
+        browser: seen.browser,
+        at: bson::DateTime::now()
+            .try_to_rfc3339_string()
+            .unwrap_or_default(),
+    });
+    let over = list.len().saturating_sub(MAX_REFUSED);
+    list.drain(..over);
+}
+
+/// The browsers `tenant_id`'s enrollment refused since this daemon started,
+/// the last one first.
+pub fn refused(config_path: &Path, tenant_id: &str) -> Vec<Refused> {
+    let Ok(path) = pins_path(config_path, tenant_id) else {
+        return Vec::new();
+    };
+    let all = refused_in_memory();
+    all.get(&path)
+        .map(|list| list.iter().rev().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Put the refused browser with this whole key on the list, for each person of
+/// `tenant_id`'s enrollment it was refused for. How many entries came; none,
+/// and nothing written, when no refused browser has the key. Only a refused
+/// one: the list is by person, and the refusal is what says whose it is. The
+/// whole key only, because a part of one can be made to match.
+pub fn trust(config_path: &Path, tenant_id: &str, key: &str) -> Result<usize, String> {
+    let path = pins_path(config_path, tenant_id)?;
+    let waiting: Vec<Refused> = refused(config_path, tenant_id)
+        .into_iter()
+        .filter(|r| r.key == key)
+        .collect();
+    if waiting.is_empty() {
+        return Ok(0);
+    }
+    let folder = Folder::of(config_path, keeping_for(config_path))?;
+    if folder.keeps_no_pins()? {
+        return Err(format!(
+            "{} cannot be sealed, so no browser is kept there",
+            folder.dir().display()
+        ));
+    }
+    let name = file_name(&path);
+    let now = bson::DateTime::now()
+        .try_to_rfc3339_string()
+        .unwrap_or_default();
+    let mut added = 0;
+    {
+        let mut all = pins_in_memory();
+        let file = pins_of(&mut all, &path, &folder, &name)?;
+        let mut next = file.clone();
+        for r in &waiting {
+            let known = next
+                .users
+                .get(&r.user_id)
+                .is_some_and(|keys| keys.iter().any(|k| k.key == r.key));
+            if known {
+                continue;
+            }
+            let seen = Seen {
+                person: r.person.clone(),
+                browser: r.browser.clone(),
+            };
+            next.add(&r.user_id, &r.key, now.clone(), &seen);
+            added += 1;
+        }
+        if added > 0 {
+            write_pins(&folder, &name, &mut next)?;
+            *file = next;
+        }
+    }
+    if let Some(list) = refused_in_memory().get_mut(&path) {
+        list.retain(|r| r.key != key);
+    }
+    Ok(added)
 }
 
 /// Tests of other modules: `user` offered with `key` on `tenant_id`'s
@@ -875,7 +1107,20 @@ pub(crate) fn met(
     user_id: bson::oid::ObjectId,
     key: &str,
 ) -> bool {
-    remember(config_path, tenant_id, user_id, key, &Seen::default()) == Ok(Pinned::Before)
+    let seen = Seen::default();
+    remember(config_path, tenant_id, user_id, key, &seen, New::Remember) == Ok(Pinned::Before)
+}
+
+/// Tests of other modules: `user`'s browser with `key` was refused on
+/// `tenant_id`'s enrollment.
+#[cfg(test)]
+pub(crate) fn turned_away(
+    config_path: &Path,
+    tenant_id: &str,
+    user_id: bson::oid::ObjectId,
+    key: &str,
+) {
+    note_refused(config_path, tenant_id, user_id, key, Seen::default());
 }
 
 /// The pins in `folder`'s file `name`. None yet is an empty set. A file that
@@ -2164,7 +2409,7 @@ mod tests {
         let cfg = config_in(&dir);
         let offers = PendingOffers::default();
         let (session, user) = (ObjectId::new(), ObjectId::new());
-        offers.note_request(session, user, "");
+        offers.note_request(session, user, "", true);
         offers.note_offer(session, OFFER_SDP, Some(&ask()));
         let signed = sign_answer(&offers, &cfg, TENANT_A, AGENT, session, ANSWER_SDP)
             .expect("an asked answer is signed");
@@ -2198,7 +2443,7 @@ mod tests {
         let sign = |offers: &PendingOffers, session| {
             sign_answer(offers, &cfg, TENANT_A, AGENT, session, ANSWER_SDP)
         };
-        offers.note_request(session, user, "");
+        offers.note_request(session, user, "", true);
 
         offers.note_offer(session, OFFER_SDP, None);
         assert!(sign(&offers, session).is_none(), "the offer did not ask");
@@ -2242,7 +2487,7 @@ mod tests {
             std::fs::write(dir.path().join(DIR_NAME), b"in the way").unwrap();
             let offers = PendingOffers::default();
             let (session, user) = (ObjectId::new(), ObjectId::new());
-            offers.note_request(session, user, "");
+            offers.note_request(session, user, "", true);
             offers.note_offer(session, OFFER_SDP, Some(&ask()));
             assert!(
                 sign_answer(
@@ -2266,7 +2511,7 @@ mod tests {
         let cfg = config_in(&dir);
         let offers = PendingOffers::default();
         let (session, user) = (ObjectId::new(), ObjectId::new());
-        offers.note_request(session, user, "");
+        offers.note_request(session, user, "", true);
         offers.note_offer(session, OFFER_SDP, Some(&ask()));
         let forged = || {
             Some(PeerAuthAnswer {
@@ -2339,9 +2584,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let offers = PendingOffers::default();
         let first = ObjectId::new();
-        offers.note_request(first, ObjectId::new(), "");
+        offers.note_request(first, ObjectId::new(), "", true);
         for _ in 0..MAX_PENDING {
-            offers.note_request(ObjectId::new(), ObjectId::new(), "");
+            offers.note_request(ObjectId::new(), ObjectId::new(), "", true);
         }
         assert_eq!(offers.table.lock().unwrap().sessions.len(), MAX_PENDING);
         offers.note_offer(first, OFFER_SDP, Some(&ask()));
@@ -2411,7 +2656,19 @@ mod tests {
             config_path: cfg,
             tenant_id: TENANT_A,
             agent_id: AGENT,
+            external: false,
         }
+    }
+
+    /// [`super::remember`] on a device under `audit`.
+    fn remember(
+        cfg: &Path,
+        tenant: &str,
+        user: ObjectId,
+        key: &str,
+        seen: &Seen,
+    ) -> Result<Pinned, String> {
+        super::remember(cfg, tenant, user, key, seen, New::Remember)
     }
 
     /// One in-org offer, noted and judged as the daemon does it.
@@ -2423,9 +2680,11 @@ mod tests {
         user: ObjectId,
         ask: &PeerAuthOffer,
     ) -> Option<Verdict> {
-        offers.note_request(session, user, "");
+        offers.note_request(session, user, "", true);
         offers.note_offer(session, OFFER_SDP, Some(ask));
-        offers.judge_offer(session, OFFER_SDP, Some(ask), &check(cfg, policy))
+        offers
+            .judge_offer(session, OFFER_SDP, Some(ask), &check(cfg, policy))
+            .verdict
     }
 
     #[test]
@@ -2453,15 +2712,17 @@ mod tests {
         );
         // An offer that did not even ask is judged too: nobody signed it.
         let other = ObjectId::new();
-        offers.note_request(other, ObjectId::new(), "");
+        offers.note_request(other, ObjectId::new(), "", true);
         offers.note_offer(other, OFFER_SDP, None);
         assert_eq!(
-            offers.judge_offer(
-                other,
-                OFFER_SDP,
-                None,
-                &check(&config_in(&dir), PeerAuthPolicy::Audit)
-            ),
+            offers
+                .judge_offer(
+                    other,
+                    OFFER_SDP,
+                    None,
+                    &check(&config_in(&dir), PeerAuthPolicy::Audit)
+                )
+                .verdict,
             Some(Verdict::Absent)
         );
     }
@@ -2564,15 +2825,17 @@ mod tests {
 
         let session = ObjectId::new();
         let ask = signed_offer(&chrome, session, user);
-        offers.note_request(session, user, "");
+        offers.note_request(session, user, "", true);
         offers.note_offer(session, "v=0\r\n", Some(&ask));
         assert_eq!(
-            offers.judge_offer(
-                session,
-                "v=0\r\n",
-                Some(&ask),
-                &check(&cfg, PeerAuthPolicy::Audit)
-            ),
+            offers
+                .judge_offer(
+                    session,
+                    "v=0\r\n",
+                    Some(&ask),
+                    &check(&cfg, PeerAuthPolicy::Audit)
+                )
+                .verdict,
             Some(Verdict::Mismatch),
             "no certificate for the signature to cover"
         );
@@ -2755,16 +3018,16 @@ mod tests {
             label: Some("Chrome\u{1b}[31m on\u{202e} Windows".into()),
             ..signed_offer(&chrome, session, user)
         };
-        offers.note_request(session, user, "Ana\r\nroot");
+        offers.note_request(session, user, "Ana\r\nroot", true);
         offers.note_offer(session, OFFER_SDP, Some(&ask));
-        let verdict = offers.judge_offer(
+        let judged = offers.judge_offer(
             session,
             OFFER_SDP,
             Some(&ask),
             &check(&cfg, PeerAuthPolicy::Audit),
         );
         assert_eq!(
-            verdict,
+            judged.verdict,
             Some(Verdict::Unknown),
             "the name is not in the signature, and changes no verdict"
         );
@@ -2852,6 +3115,188 @@ mod tests {
                 assert!(met(&cfg, TENANT_A, user, "k"), "it is a list again");
             }
         });
+    }
+
+    /// `browser`'s signed offer in a session of its own, on a device under
+    /// `enforce`: the word it is refused with, or `None` when it is let in.
+    fn knocks(cfg: &Path, browser: &Browser, user: ObjectId) -> Option<&'static str> {
+        let offers = PendingOffers::default();
+        let session = ObjectId::new();
+        let ask = signed_offer(browser, session, user);
+        offers.note_request(session, user, "Ana", true);
+        offers.note_offer(session, OFFER_SDP, Some(&ask));
+        offers
+            .judge_offer(
+                session,
+                OFFER_SDP,
+                Some(&ask),
+                &check(cfg, PeerAuthPolicy::Enforce),
+            )
+            .refusal
+    }
+
+    /// #2092 — under `enforce` a browser the device does not have on its list
+    /// is refused, and refused again, because nothing is written; the one it
+    /// has goes in. The right person with another browser is refused like
+    /// anyone: the list is by person and browser. A person at the device
+    /// trusts a refused one by its whole key, and takes one off again.
+    #[test]
+    fn enforce_lets_in_the_browsers_on_the_list_and_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config_in(&dir);
+        let (ana, bob) = (ObjectId::new(), ObjectId::new());
+        let (known, other) = (browser(), browser());
+        assert!(!met(&cfg, TENANT_A, ana, &known.key));
+
+        assert_eq!(knocks(&cfg, &known, ana), None);
+        let before = std::fs::read(pins_path(&cfg, TENANT_A).unwrap()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(knocks(&cfg, &other, ana), Some("unknown_controller"));
+        }
+        assert_eq!(knocks(&cfg, &known, bob), Some("unknown_controller"));
+        let after = std::fs::read(pins_path(&cfg, TENANT_A).unwrap()).unwrap();
+        assert_eq!(after, before, "a refusal writes nothing");
+        let waiting = refused(&cfg, TENANT_A);
+        assert_eq!(waiting.len(), 2, "each once: {waiting:?}");
+        assert_eq!(waiting[0].user_id, bob.to_hex(), "the last one first");
+        assert_eq!(waiting[1].key, other.key);
+        assert_eq!(waiting[1].person.as_deref(), Some("Ana"));
+        assert!(refused(&cfg, TENANT_B).is_empty(), "by organization");
+
+        for not_one in [&other.key[..40], "", browser().key.as_str()] {
+            assert_eq!(trust(&cfg, TENANT_A, not_one), Ok(0), "{not_one:?}");
+        }
+        assert_eq!(trust(&cfg, TENANT_B, &other.key), Ok(0));
+        assert_eq!(trust(&cfg, TENANT_A, &other.key), Ok(1));
+        assert_eq!(knocks(&cfg, &other, ana), None);
+        assert_eq!(knocks(&cfg, &other, bob), Some("unknown_controller"));
+        assert_eq!(refused(&cfg, TENANT_A).len(), 2, "both are bob's now");
+
+        assert_eq!(remove(&cfg, TENANT_A, &known.key), Ok(1));
+        assert_eq!(knocks(&cfg, &known, ana), Some("unknown_controller"));
+        assert_eq!(reset(&cfg, TENANT_A), Ok(Some(1)));
+        assert!(
+            refused(&cfg, TENANT_A).is_empty(),
+            "the reset takes them too"
+        );
+    }
+
+    /// #2092 — the word for each offer `enforce` refuses, and that nothing but
+    /// `enforce` refuses any. What the server says of itself changes the word
+    /// for an unsigned offer and lets nothing in. An offer whose request never
+    /// came is refused, except an outsider's, which FR-52 has judged.
+    #[test]
+    fn each_refused_offer_has_its_word() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config_in(&dir);
+        let user = ObjectId::new();
+        let chrome = browser();
+        assert!(!met(&cfg, TENANT_A, user, &chrome.key));
+        let session = ObjectId::new();
+        let good = signed_offer(&chrome, session, user);
+        let elsewhere = signed_offer(&chrome, ObjectId::new(), user);
+        for (offer, vouches, word) in [
+            (Some(&good), true, None),
+            (Some(&good), false, None),
+            (Some(&elsewhere), true, Some("peer_auth_mismatch")),
+            (Some(&elsewhere), false, Some("peer_auth_mismatch")),
+            (Some(&ask()), true, Some("peer_auth_absent")),
+            (Some(&ask()), false, Some("server_lacks_peer_auth")),
+            (None, true, Some("peer_auth_absent")),
+            (None, false, Some("server_lacks_peer_auth")),
+        ] {
+            for policy in [
+                PeerAuthPolicy::Enforce,
+                PeerAuthPolicy::Audit,
+                PeerAuthPolicy::Off,
+            ] {
+                let offers = PendingOffers::default();
+                offers.note_request(session, user, "", vouches);
+                offers.note_offer(session, OFFER_SDP, offer);
+                let judged = offers.judge_offer(session, OFFER_SDP, offer, &check(&cfg, policy));
+                let enforced = policy == PeerAuthPolicy::Enforce;
+                assert_eq!(
+                    judged.refusal,
+                    word.filter(|_| enforced),
+                    "{policy:?} {vouches} {offer:?}"
+                );
+                assert_eq!(judged.verdict.is_none(), policy == PeerAuthPolicy::Off);
+            }
+        }
+
+        let offers = PendingOffers::default();
+        for (policy, external, word) in [
+            (
+                PeerAuthPolicy::Enforce,
+                false,
+                Some("server_lacks_peer_auth"),
+            ),
+            (PeerAuthPolicy::Enforce, true, None),
+            (PeerAuthPolicy::Audit, false, None),
+        ] {
+            let check = OfferCheck {
+                external,
+                ..check(&cfg, policy)
+            };
+            let judged = offers.judge_offer(session, OFFER_SDP, Some(&good), &check);
+            assert_eq!(
+                judged,
+                Judgement {
+                    verdict: None,
+                    refusal: word
+                },
+                "no request, {policy:?}"
+            );
+        }
+    }
+
+    /// #2092 — a device whose list is damaged keeps refusing under `enforce`
+    /// (the operator, 2026-12-30): a file someone could break would otherwise
+    /// be a way in. The same for a newer build's file, which is not touched.
+    /// Trusting a browser mends the first.
+    #[test]
+    fn a_device_that_lost_its_list_keeps_refusing() {
+        kept_as(plain(), || {
+            for (bytes, mends) in [
+                (&b"not a list"[..], true),
+                (
+                    &br#"{"version":2,"users":{"from":"the future"}}"#[..],
+                    false,
+                ),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let cfg = config_in(&dir);
+                let path = pins_path(&cfg, TENANT_A).unwrap();
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, bytes).unwrap();
+                let user = ObjectId::new();
+                let chrome = browser();
+                assert_eq!(knocks(&cfg, &chrome, user), Some("unknown_controller"));
+                assert_eq!(std::fs::read(&path).unwrap(), bytes, "left as it was");
+                if mends {
+                    assert_eq!(trust(&cfg, TENANT_A, &chrome.key), Ok(1));
+                    assert_eq!(knocks(&cfg, &chrome, user), None);
+                } else {
+                    assert_eq!(trust(&cfg, TENANT_A, &chrome.key), Ok(0));
+                }
+            }
+        });
+    }
+
+    /// #2092 — the refused browsers kept to show are the last ones.
+    #[test]
+    fn the_refused_browsers_are_the_last_sixteen() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config_in(&dir);
+        let user = ObjectId::new();
+        for n in 0..MAX_REFUSED + 3 {
+            note_refused(&cfg, TENANT_A, user, &format!("key {n}"), Seen::default());
+        }
+        note_refused(&cfg, TENANT_A, user, "key 5", Seen::default());
+        let kept: Vec<String> = refused(&cfg, TENANT_A).into_iter().map(|r| r.key).collect();
+        assert_eq!(kept.len(), MAX_REFUSED);
+        assert_eq!(kept[..2], ["key 5", "key 18"], "back at the front, once");
+        assert!(!kept.iter().any(|k| k == "key 2"), "{kept:?}");
     }
 
     /// The file an older build wrote still reads, and what this one writes

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
 //! #2092 (FR-100) — `roomler rc browsers`: the browsers this device has met,
-//! taking one off the list, and starting the list over.
+//! taking one off the list, letting in one it refused, and starting the list
+//! over.
 //!
 //! The daemon keeps the lists and decides who may ask
 //! (`tunnel_core::localapi::browsers`). This prints its answer. A change that
@@ -9,7 +10,9 @@
 //! that resets a device does not read half a reset as a whole one.
 
 use anyhow::{Result, anyhow, bail};
-use tunnel_core::localapi::{self, BrowsersAsk, TrustedBrowser, TrustedBrowsersInfo};
+use tunnel_core::localapi::{
+    self, BrowsersAsk, RefusedBrowser, TrustedBrowser, TrustedBrowsersInfo,
+};
 
 use crate::localclient::daemon_err;
 
@@ -33,7 +36,10 @@ pub async fn remove(key: &str) -> Result<()> {
     let (info, note) = ask(BrowsersAsk::Remove { key }).await?;
     let gone = info.removed.unwrap_or(0) > 0;
     if gone {
-        println!("the browser is off the list; this device meets it anew at its next session");
+        println!(
+            "the browser is off the list; {}",
+            when_it_is_back(&info.policy)
+        );
     }
     say_the_rest(&info, note);
     if !info.problems.is_empty() {
@@ -43,6 +49,28 @@ pub async fn remove(key: &str) -> Result<()> {
         bail!(
             "no browser with this key is on the list. The key is taken whole: \
              `roomler rc browsers` prints it"
+        );
+    }
+    Ok(())
+}
+
+/// `roomler rc browsers trust <key>`.
+pub async fn trust(key: &str) -> Result<()> {
+    let key = key.trim();
+    let (info, note) = ask(BrowsersAsk::Trust { key }).await?;
+    let new = info.added.unwrap_or(0) > 0;
+    if new {
+        println!("the browser is on the list; it can open a session here now");
+    }
+    say_the_rest(&info, note);
+    if !info.problems.is_empty() {
+        bail!("not every list was changed");
+    }
+    if !new {
+        bail!(
+            "this device refused no browser with this key since its service started. The key is \
+             taken whole: `roomler rc browsers` prints it. If the browser is not there, connect \
+             from it once more"
         );
     }
     Ok(())
@@ -83,7 +111,7 @@ fn explained(e: std::io::Error) -> anyhow::Error {
 /// A Mac with two rows runs a second service for the person signed in, with a
 /// list of its own. Asked as that person, both answer. Asked as root, only
 /// the system's does, and this says so.
-async fn other_half(client: &mut localapi::Client) -> Option<&'static str> {
+pub(crate) async fn other_half(client: &mut localapi::Client) -> Option<&'static str> {
     #[cfg(target_os = "macos")]
     if localapi::process_is_root() {
         let worker = client.status().await.ok()?.gui_worker;
@@ -102,6 +130,9 @@ async fn other_half(client: &mut localapi::Client) -> Option<&'static str> {
 fn say_the_rest(info: &TrustedBrowsersInfo, note: Option<&str>) {
     for problem in &info.problems {
         eprintln!("⚠️ {problem}");
+    }
+    for note in &info.notes {
+        eprintln!("note: {note}");
     }
     if let Some(note) = note {
         eprintln!("{note}");
@@ -123,7 +154,15 @@ fn policy_line(policy: &str) -> String {
     match policy {
         "audit" => "Every browser can open a session here, and each new one is noted".into(),
         "off" => "This device does not check browsers (peer_auth is off)".into(),
+        "enforce" => "Only the browsers on this list can open a session here".into(),
         other => format!("peer_auth is {other}"),
+    }
+}
+
+fn when_it_is_back(policy: &str) -> &'static str {
+    match policy {
+        "enforce" => "this device refuses it from now on",
+        _ => "this device meets it anew at its next session",
     }
 }
 
@@ -131,28 +170,60 @@ fn list_lines(info: &TrustedBrowsersInfo) -> Vec<String> {
     let mut lines = vec![policy_line(&info.policy)];
     if info.browsers.is_empty() {
         lines.push("no browser is on the list".into());
-        return lines;
     }
     for b in &info.browsers {
         lines.push(String::new());
-        lines.push(title(b));
+        lines.push(title(&b.person, &b.user_id, &b.browser, &b.org));
         lines.push(format!("  {}", dates(b)));
-        if !b.fingerprint.is_empty() {
-            lines.push(format!("  fingerprint  {}", b.fingerprint));
-        }
-        lines.push(format!("  key          {}", b.key));
+        lines.extend(key_lines(&b.fingerprint, &b.key));
     }
+    if !info.refused.is_empty() {
+        lines.push(String::new());
+        lines.push(
+            "Refused since the service started. `roomler rc browsers trust <key>` lets one in: \
+             compare its fingerprint with the one its own page shows first"
+                .into(),
+        );
+    }
+    for b in &info.refused {
+        lines.push(String::new());
+        lines.push(title(&b.person, &b.user_id, &b.browser, &b.org));
+        lines.push(format!("  {}", refused_at(b)));
+        lines.extend(key_lines(&b.fingerprint, &b.key));
+    }
+    lines
+}
+
+fn key_lines(fingerprint: &str, key: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !fingerprint.is_empty() {
+        lines.push(format!("  fingerprint  {fingerprint}"));
+    }
+    lines.push(format!("  key          {key}"));
     lines
 }
 
 /// Whose browser, and what it says it is. A name the device never had is its
 /// person's id.
-fn title(b: &TrustedBrowser) -> String {
-    let who = b.person.as_deref().unwrap_or(&b.user_id);
-    let what = b.browser.as_deref().unwrap_or("a browser");
-    match &b.org {
+fn title(
+    person: &Option<String>,
+    user_id: &str,
+    browser: &Option<String>,
+    org: &Option<String>,
+) -> String {
+    let who = person.as_deref().unwrap_or(user_id);
+    let what = browser.as_deref().unwrap_or("a browser");
+    match org {
         Some(org) => format!("{who}: {what} [{org}]"),
         None => format!("{who}: {what}"),
+    }
+}
+
+/// `refused 2026-12-30 22:10 UTC`: to the minute, to tell the try just made.
+fn refused_at(b: &RefusedBrowser) -> String {
+    match (b.at.get(..10), b.at.get(11..16)) {
+        (Some(day), Some(minute)) => format!("refused {day} {minute} UTC"),
+        _ => "refused".into(),
     }
 }
 
@@ -219,6 +290,37 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(list_lines(&empty)[1], "no browser is on the list");
+    }
+
+    /// A refused browser is printed after the list, with the minute of its
+    /// last try and the whole key, which is what `trust` takes.
+    #[test]
+    fn the_list_prints_what_trust_takes() {
+        let info = TrustedBrowsersInfo {
+            policy: "enforce".into(),
+            refused: vec![RefusedBrowser {
+                key: "OTHER".into(),
+                fingerprint: "77de 0b4e".into(),
+                user_id: "66f0c0ffee00000000000a01".into(),
+                person: Some("Ana".into()),
+                at: "2026-12-30T22:10:41.123Z".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let lines = list_lines(&info);
+        assert!(lines[0].starts_with("Only the browsers on this list"));
+        assert_eq!(lines[1], "no browser is on the list");
+        assert!(lines[3].contains("rc browsers trust <key>"), "{lines:?}");
+        assert_eq!(
+            lines[5..],
+            [
+                "Ana: a browser",
+                "  refused 2026-12-30 22:10 UTC",
+                "  fingerprint  77de 0b4e",
+                "  key          OTHER",
+            ]
+        );
     }
 
     /// What the reset did, by how many went; an unread list was started over

@@ -5192,7 +5192,7 @@ async fn handle_server_msg(
             .note_offer(*session_id, sdp, peer_auth.as_ref());
         // FR-100 P1c — and the browser behind it is judged HERE, for the same
         // reason: the pins are the daemon's, and a GUI worker holds none.
-        remote_cfg.peer_auth_offers().judge_offer(
+        let judged = remote_cfg.peer_auth_offers().judge_offer(
             *session_id,
             sdp,
             peer_auth.as_ref(),
@@ -5201,8 +5201,29 @@ async fn handle_server_msg(
                 config_path: remote_cfg.config_path(),
                 tenant_id,
                 agent_id: &agent_cfg.agent_id,
+                external: crate::extauth::is_external(remote_cfg, *session_id),
             },
         );
+        // #2092 — `peer_auth = enforce` and a browser this device does not let
+        // in: the session ends before a peer is built or the offer crosses to
+        // a worker, and the word says why to the viewer and to the audit. As
+        // with an outsider's refused offer above, it is ended and not dropped.
+        if let Some(word) = judged.refusal {
+            warn!(%session_id, word, "peer-auth: this device does not let the browser in; ending the session");
+            remote_cfg.peer_auth_offers().forget(*session_id);
+            setups.end(session_id);
+            let _ = reply_for_session(
+                ws,
+                delegated,
+                &ClientMsg::Terminate {
+                    session_id: *session_id,
+                    reason: EndReason::AgentHangup,
+                    limit: Some(word.to_string()),
+                },
+            )
+            .await;
+            return Ok(());
+        }
     }
     // …and a session's end ends its binding HERE, for the same reason: a
     // delegated `Terminate` never reaches the arm below. (A no-op for every
@@ -5325,6 +5346,9 @@ async fn handle_server_msg(
             // the session's start.
             lock_on_end,
             external,
+            // #2092 — the server passes a browser's signature on: noted below
+            // with the controller, to name a refusal by under `enforce`.
+            peer_auth,
         } => {
             // FR-138 — sessions kept through the last socket's loss hold the
             // device's capacity until their claim is answered: a new one is
@@ -5389,6 +5413,7 @@ async fn handle_server_msg(
                     session_id,
                     controller_user_id,
                     &controller_name,
+                    peer_auth,
                 );
             }
             // Multi-org — WHICH organization is asking. The server's display

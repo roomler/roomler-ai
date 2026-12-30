@@ -283,6 +283,25 @@ fn spawn_keyed_agent(
     config_path: std::path::PathBuf,
     stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_agent_reading(cfg, live_config(config_path), stop_rx)
+}
+
+/// What an agent whose config is at `config_path` reads live.
+fn live_config(config_path: std::path::PathBuf) -> roomlerd::remote_config::RemoteConfigServices {
+    roomlerd::remote_config::RemoteConfigServices::new(
+        config_path,
+        std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        false,
+        false,
+    )
+}
+
+/// [`spawn_keyed_agent`], with what it reads live in the test's hands.
+fn spawn_agent_reading(
+    cfg: AgentConfig,
+    live: roomlerd::remote_config::RemoteConfigServices,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (view_tx, _view_rx) = tokio::sync::watch::channel(Default::default());
@@ -309,12 +328,7 @@ fn spawn_keyed_agent(
                 "test".into(),
                 Gather::LoopbackOnly,
             ),
-            roomlerd::remote_config::RemoteConfigServices::new(
-                config_path,
-                std::sync::Arc::new(tokio::sync::Mutex::new(())),
-                false,
-                false,
-            ),
+            live,
             roomlerd::rc_sessions::RcSessionRegistry::new(),
         )
         .await;
@@ -382,6 +396,27 @@ async fn offer_and_answer_with(
     Value,
     std::sync::Arc<webrtc::peer_connection::RTCPeerConnection>,
 ) {
+    let (mut ctl, sid, offer_sdp, pc) = offered(app, token, agent_id, ask).await;
+    let answer =
+        crate::rc_idle_limit_tests::next_of(&mut ctl, "rc:sdp.answer", Duration::from_secs(10))
+            .await
+            .expect("the agent's answer");
+    (ctl, sid, offer_sdp, answer, pc)
+}
+
+/// A session asked for and its offer sent, built as [`offer_and_answer_with`]
+/// says, with nothing of the device's reply read yet.
+async fn offered(
+    app: &TestApp,
+    token: &str,
+    agent_id: &str,
+    ask: impl FnOnce(&str, &str) -> Option<Value>,
+) -> (
+    Ws,
+    String,
+    String,
+    std::sync::Arc<webrtc::peer_connection::RTCPeerConnection>,
+) {
     use crate::rc_idle_limit_tests::next_of;
     use webrtc::api::APIBuilder;
     use webrtc::api::media_engine::MediaEngine;
@@ -437,10 +472,7 @@ async fn offer_and_answer_with(
     ctl.send(Message::Text(frame.to_string().into()))
         .await
         .unwrap();
-    let answer = next_of(&mut ctl, "rc:sdp.answer", Duration::from_secs(10))
-        .await
-        .expect("the agent's answer");
-    (ctl, sid, offer.sdp, answer, pc)
+    (ctl, sid, offer.sdp, pc)
 }
 
 /// An offer that asks gets an answer signed with the key on the device's
@@ -699,6 +731,128 @@ async fn the_device_judges_the_browser_and_the_hub_records_the_verdict() {
         recorded_verdict(&app, &sid).await.as_deref(),
         Some("mismatch"),
         "a signature made for another session"
+    );
+    hang_up(ctl, &sid, pc).await;
+
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(10), agent).await;
+}
+
+/// The word on session `sid`'s `session_ended` audit row, with its reason,
+/// once the hub's sink has flushed it.
+async fn recorded_end(app: &TestApp, sid: &str) -> (String, Option<String>) {
+    use roomler_ai_remote_control::models::RemoteAuditEvent;
+    let sid = ObjectId::parse_str(sid).unwrap();
+    for _ in 0..50 {
+        if let Some(row) = app
+            .db
+            .collection::<Document>(RemoteAuditEvent::COLLECTION)
+            .find_one(doc! { "session_id": sid, "event.kind": "session_ended" })
+            .await
+            .unwrap()
+        {
+            let event = row.get_document("event").unwrap();
+            return (
+                event.get_str("reason").unwrap().to_string(),
+                event.get_str("limit").ok().map(str::to_string),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no session_ended row for {sid}");
+}
+
+/// #2092 (FR-100) — a device under `peer_auth = enforce` and the real server.
+/// The browser it met under `audit` opens its session. The same person's other
+/// browser is refused, twice, because a refusal remembers nothing; so are an
+/// offer nobody signed and one signed for another session. Each refusal ends
+/// the session with no answer, tells the viewer which it was, and stands in
+/// the audit with its word. Back under `audit`, the control, the refused
+/// browser's offer is answered.
+#[tokio::test]
+async fn a_device_under_enforce_lets_in_only_the_browsers_it_met() {
+    use crate::rc_idle_limit_tests::next_of;
+    use roomlerd::config::PeerAuthPolicy;
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("peerauth-enforce").await;
+    let cfg = crate::rc_idle_limit_tests::enrol(&app, &seeded, "peer-auth-enforce").await;
+    let agent_id = cfg.agent_id.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let live = live_config(config_path.clone());
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let agent = spawn_agent_reading(cfg.clone(), live.clone(), stop_rx);
+    crate::rc_idle_limit_tests::wait_online(&app, &seeded, &cfg).await;
+    let _ = wait_for_any_key(&app, &agent_id).await;
+    let token = &seeded.admin.access_token;
+    let admin = seeded.admin.id.clone();
+    let (known, other) = (test_browser(), test_browser());
+    let list = || roomlerd::peer_auth::browsers(&config_path, &cfg.tenant_id).unwrap();
+
+    let (ctl, sid, _, _, pc) = offer_and_answer_with(&app, token, &agent_id, |sid, sdp| {
+        Some(signed_ask(&known, sid, &agent_id, &admin, sdp, &nonce()))
+    })
+    .await;
+    hang_up(ctl, &sid, pc).await;
+    assert_eq!(list().len(), 1, "met under audit");
+
+    live.adopt_peer_auth(PeerAuthPolicy::Enforce);
+    let (ctl, sid, _, _, pc) = offer_and_answer_with(&app, token, &agent_id, |sid, sdp| {
+        Some(signed_ask(&known, sid, &agent_id, &admin, sdp, &nonce()))
+    })
+    .await;
+    assert_eq!(
+        recorded_verdict(&app, &sid).await.as_deref(),
+        Some("verified")
+    );
+    hang_up(ctl, &sid, pc).await;
+
+    let elsewhere = ObjectId::new().to_hex();
+    for (case, word) in [
+        ("another browser", "unknown_controller"),
+        ("another browser again", "unknown_controller"),
+        ("nobody signed", "peer_auth_absent"),
+        ("signed for another session", "peer_auth_mismatch"),
+    ] {
+        let (mut ctl, sid, _, pc) = offered(&app, token, &agent_id, |sid, sdp| match word {
+            "unknown_controller" => Some(signed_ask(&other, sid, &agent_id, &admin, sdp, &nonce())),
+            "peer_auth_absent" => Some(json!({ "nonce": nonce() })),
+            _ => Some(signed_ask(
+                &known,
+                &elsewhere,
+                &agent_id,
+                &admin,
+                sdp,
+                &nonce(),
+            )),
+        })
+        .await;
+        let end = next_of(&mut ctl, "rc:terminate", Duration::from_secs(10))
+            .await
+            .unwrap_or_else(|| panic!("{case}: the device ends the session"));
+        assert_eq!(end["session_id"], sid.as_str(), "{case}");
+        assert_eq!(end["reason"], "agent_hangup", "{case}: {end}");
+        assert_eq!(end["limit"], word, "{case}: {end}");
+        assert_eq!(
+            recorded_end(&app, &sid).await,
+            ("agent_hangup".to_string(), Some(word.to_string())),
+            "{case}"
+        );
+        let _ = pc.close().await;
+        assert_eq!(list().len(), 1, "{case}: nothing is remembered");
+    }
+    let refused = roomlerd::peer_auth::refused(&config_path, &cfg.tenant_id);
+    assert_eq!(refused.len(), 1, "only a proven key is shown: {refused:?}");
+    assert_eq!(refused[0].key, other.key);
+
+    live.adopt_peer_auth(PeerAuthPolicy::Audit);
+    let (ctl, sid, _, _, pc) = offer_and_answer_with(&app, token, &agent_id, |sid, sdp| {
+        Some(signed_ask(&other, sid, &agent_id, &admin, sdp, &nonce()))
+    })
+    .await;
+    assert_eq!(
+        recorded_verdict(&app, &sid).await.as_deref(),
+        Some("unknown")
     );
     hang_up(ctl, &sid, pc).await;
 

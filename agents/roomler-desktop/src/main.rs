@@ -173,6 +173,7 @@ fn main() {
             // #2092 — the browsers this device has met, on the Settings page.
             commands::cmd_browsers,
             commands::cmd_browser_remove,
+            commands::cmd_browser_trust,
             commands::cmd_browsers_reset,
             commands::cmd_encoder_caps,
             commands::cmd_files_dir_view,

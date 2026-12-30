@@ -156,6 +156,43 @@ pub const LIMIT_NO_PATH: &str = "no_path";
 /// reason to ask again with a fresh request. Wire-stable, do not reword.
 pub const LIMIT_NO_REQUEST: &str = "no_request";
 
+/// #2092 (FR-100) — the `limit` an agent's `rc:terminate` names, with
+/// `reason` `AgentHangup`, when a device under `peer_auth = enforce` refuses
+/// an offer: the browser's signature verifies, and the device does not have
+/// that browser on its list for this user. The device's own act, so
+/// `AgentHangup`, which every viewer takes as final: an older server drops the
+/// word and the session still ends. The hub honours this and the three below
+/// only from the agent and only with `AgentHangup` (`device_end_limit`).
+/// Wire-stable, do not reword.
+pub const LIMIT_UNKNOWN_CONTROLLER: &str = "unknown_controller";
+
+/// #2092 — refused under `enforce`: the offer carries no browser signature,
+/// through a server that says it passes one on (`rc:request`'s `peer_auth`).
+/// Without this refusal, leaving the signature out would be the way past the
+/// check. Wire-stable, do not reword.
+pub const LIMIT_PEER_AUTH_ABSENT: &str = "peer_auth_absent";
+
+/// #2092 — refused under `enforce`: the browser's signature does not verify
+/// over this session (a certificate exchanged after it was signed, a signature
+/// made for another session). Wire-stable, do not reword.
+pub const LIMIT_PEER_AUTH_MISMATCH: &str = "peer_auth_mismatch";
+
+/// #2092 — refused under `enforce`: the offer carries no browser signature,
+/// and the server did not say it passes one on, so an older server may have
+/// dropped it. Never a mismatch: an older server is no attack. Also an offer
+/// for a session whose request never reached the device, which names nobody a
+/// signature could be checked for. Wire-stable, do not reword.
+pub const LIMIT_SERVER_LACKS_PEER_AUTH: &str = "server_lacks_peer_auth";
+
+/// #2092 — every word a device refuses an offer with under `enforce`. A reader
+/// takes one by equality and names nothing it does not know.
+pub const PEER_AUTH_REFUSALS: [&str; 4] = [
+    LIMIT_UNKNOWN_CONTROLLER,
+    LIMIT_PEER_AUTH_ABSENT,
+    LIMIT_PEER_AUTH_MISMATCH,
+    LIMIT_SERVER_LACKS_PEER_AUTH,
+];
+
 /// #4853 (FR-164) — the `limit` of an `rc:terminate` whose session was LOST
 /// and hung up by nobody, with `reason` `ControllerHangup`: the page redials
 /// and gives up the session it lost, or the server saw the page's socket go.
@@ -1416,7 +1453,9 @@ pub enum ClientMsg {
         /// `Error`, [`LIMIT_NO_COMMON_CODEC`]) when the offer carried no
         /// codec its RTP video track can send; #2781 — or `no_path_mesh_off` or
         /// `no_path` (with `Error`) when no network path can carry the
-        /// session. The hub honours each only from
+        /// session; #2092 — or one of [`PEER_AUTH_REFUSALS`] (with
+        /// `AgentHangup`) when the device refused the browser. The hub honours
+        /// each only from
         /// the agent and only with its reason, and names it on the
         /// `rc:terminate` it sends both ends. Absent otherwise; an older
         /// server ignores it and still ends the session on the reason.
@@ -2762,6 +2801,16 @@ pub enum ServerMsg {
         /// agent advertising `RpcCap::ExternalSession`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         external: Option<ExternalGrant>,
+        /// #2092 (FR-100) — this server passes the browser's signature on with
+        /// its offer (`peer_auth`). Read only by a device under
+        /// `peer_auth = enforce`, and only to NAME a refusal: an offer with no
+        /// signature is `peer_auth_absent` with it, and
+        /// `server_lacks_peer_auth` without it, because an older server drops
+        /// the signature and says nothing. It never lets a browser in: what the
+        /// server says is no proof, the browser's signature is. `false` from
+        /// every server before it; an older agent ignores it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        peer_auth: bool,
     },
 
     /// Server forwards SDP offer from controller → agent.
@@ -2852,7 +2901,9 @@ pub enum ServerMsg {
         /// the same way. #2781 — or `no_path_mesh_off` or `no_path`, likewise
         /// with `Error`: no network path from the device can carry it. Lets a
         /// viewer say which, not retry the first, and ask again within bounds
-        /// for the other two. #4853 — to the DEVICE alone also `redial`
+        /// for the other two. #2092 — or one of [`PEER_AUTH_REFUSALS`] with
+        /// `AgentHangup`: the device does not let this browser in, and says
+        /// why. #4853 — to the DEVICE alone also `redial`
         /// ([`LIMIT_REDIAL`]) or `hold_expired` ([`LIMIT_HOLD_EXPIRED`]), with
         /// `ControllerHangup`: the viewer was lost, and nobody hung up.
         /// Absent otherwise; older readers ignore it.
@@ -6071,6 +6122,7 @@ mod tests {
             idle_secs: None,
             lock_on_end: None,
             external: None,
+            peer_auth: false,
         };
         let off = serde_json::to_string(&req(false, None)).unwrap();
         assert!(
@@ -6124,6 +6176,56 @@ mod tests {
         assert!(bare.contains("\"rc_overlay_auto\":{}"), "{bare}");
     }
 
+    /// #2092 — the server's word on `rc:request` that it passes a browser's
+    /// signature on. Absent, as from every older server, reads `false`, which a
+    /// device under `enforce` must be able to tell from `true`; `false` is
+    /// never written.
+    #[test]
+    fn a_requests_peer_auth_word_is_additive() {
+        let older = serde_json::json!({
+            "t": "rc:request",
+            "session_id": "507f1f77bcf86cd799439011",
+            "controller_user_id": "507f1f77bcf86cd799439012",
+            "controller_name": "Alice",
+            "permissions": "VIEW",
+            "consent_timeout_secs": 30,
+        });
+        let mut newer = older.clone();
+        newer["peer_auth"] = true.into();
+        for (frame, says) in [(older, None), (newer, Some(true))] {
+            let msg: ServerMsg = serde_json::from_value(frame.clone()).unwrap();
+            assert!(
+                matches!(&msg, ServerMsg::Request { peer_auth, .. } if *peer_auth == says.is_some()),
+                "{frame}"
+            );
+            let back = serde_json::to_value(&msg).unwrap();
+            assert_eq!(back.get("peer_auth").and_then(|v| v.as_bool()), says);
+        }
+    }
+
+    /// #2092 — the words a device refuses a browser with, by their spelling: a
+    /// viewer and the audit read them.
+    #[test]
+    fn the_refusals_of_a_browser_are_spelled_as_the_wire_has_them() {
+        assert_eq!(
+            PEER_AUTH_REFUSALS,
+            [
+                "unknown_controller",
+                "peer_auth_absent",
+                "peer_auth_mismatch",
+                "server_lacks_peer_auth"
+            ]
+        );
+        let ended = serde_json::to_value(ClientMsg::Terminate {
+            session_id: ObjectId::parse_str("507f1f77bcf86cd799439011").unwrap(),
+            reason: EndReason::AgentHangup,
+            limit: Some(LIMIT_UNKNOWN_CONTROLLER.to_string()),
+        })
+        .unwrap();
+        assert_eq!(ended["reason"], "agent_hangup");
+        assert_eq!(ended["limit"], "unknown_controller");
+    }
+
     /// FR-101 P2 — `session_policy` on `rc:request`: absent (an older server,
     /// an org that restricts nothing) is skipped and reads as no policy; a
     /// policy round-trips in lowercase; a value from a newer server reads as
@@ -6152,6 +6254,7 @@ mod tests {
             idle_secs: None,
             lock_on_end: None,
             external: None,
+            peer_auth: false,
         };
         let none = serde_json::to_string(&req(None)).unwrap();
         assert!(!none.contains("session_policy"), "{none}");
@@ -6251,6 +6354,7 @@ mod tests {
             idle_secs,
             lock_on_end: None,
             external: None,
+            peer_auth: false,
         };
         let none = serde_json::to_string(&req(None)).unwrap();
         assert!(!none.contains("idle_secs"), "{none}");
@@ -6389,6 +6493,7 @@ mod tests {
             idle_secs: None,
             lock_on_end,
             external: None,
+            peer_auth: false,
         };
         let none = serde_json::to_string(&req(None)).unwrap();
         assert!(!none.contains("lock_on_end"), "{none}");
@@ -8694,6 +8799,7 @@ mod tests {
             idle_secs: None,
             lock_on_end: None,
             external: None,
+            peer_auth: false,
         };
         let mut v = serde_json::to_value(&req).unwrap();
         v["via"] = serde_json::json!({
