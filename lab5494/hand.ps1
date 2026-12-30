@@ -3,7 +3,7 @@
 # roomlerd.exe is held for a moment as it is removed. The same cells for the published pair
 # (red), for a test build of the branch (green), and for that build with its two steps
 # switched off (the mutant).
-param([string]$Before = '266', [string]$Old = '267', [string]$New = '268', [int]$Green = 6)
+param([string]$Before = '266', [string]$Old = '267', [string]$New = '268', [int]$Green = 6, [string]$Plan = '')
 . "$PSScriptRoot\common.ps1"
 Write-Host "BAR by hand, with administrator rights and windows, per User. Fixed before any reading:"
 Write-Host "BAR red: published 0.4.$Before to published 0.4.$Old. green: published 0.4.$Old to the test build of part 1. mutant: that test build with SpareInstalledFiles and DropNeedlessRestart never run"
@@ -12,6 +12,7 @@ Write-Host 'BAR moment, red and mutant: exit 3010, a question for a restart, and
 Write-Host 'BAR moment, green: exit 0, no question for a restart, no delete of the new roomlerd.exe waits, in every run'
 Write-Host 'BAR control (nothing held), green: exit 0, no question for a restart, nothing new waits'
 Write-Host 'BAR end (held to the end), green: exit 3010, a question for a restart, and a copy that goes onto the path waits'
+Write-Host 'BAR end, red: the control for the rows held to the end. Read there too, for both: which of our programs run, up to 240 s after the end'
 Write-Host 'BAR not read here: a real restart. A hosted runner does not come back from one.'
 Show-Machine
 $me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
@@ -82,7 +83,16 @@ function Invoke-Cell([string]$pair, [string]$kind) {
   $asked | ForEach-Object { Write-Host "${label}: the person saw: $_" }
   $our | ForEach-Object { Write-Host "${label}: our steps: $_" }
   $came | ForEach-Object { Write-Host "${label}: new, waits for the next start: $_" }
-  $up = Wait-Daemon 60 @(if ($d) { $d.ProcessId })
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  $up = Wait-Daemon $(if ($kind -eq 'end') { 240 } else { 60 }) @(if ($d) { $d.ProcessId })
+  if ($kind -eq 'end') {
+    $now = @(Get-CimInstance Win32_Process -OperationTimeoutSec 60 | Where-Object { $_.ExecutablePath -like "$folder\*" })
+    Write-Host "${label}: $([int]$clock.Elapsed.TotalSeconds) s after the end: $(if ($now) { ($now | ForEach-Object { "$($_.Name) $($_.ProcessId)$(if ($d -and $_.ProcessId -eq $d.ProcessId) { ', the daemon from before' }) since $($_.CreationDate.ToUniversalTime().ToString('HH:mm:ss')): $($_.CommandLine -replace [regex]::Escape($env:LOCALAPPDATA), '%LOCALAPPDATA%')" }) -join '; ' } else { 'none of our programs runs' })"
+    Get-ChildItem -LiteralPath $folder -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "${label}: in the folder: $($_.Name) $($_.VersionInfo.ProductVersion)" }
+    $t = Get-ScheduledTask -TaskName "Roomler-$sid" -ErrorAction SilentlyContinue
+    Write-Host "${label}: its task: $(if ($t) { $i = $t | Get-ScheduledTaskInfo; "$($t.State), last run $($i.LastRunTime.ToUniversalTime().ToString('HH:mm:ss')), last result $($i.LastTaskResult)" } else { 'gone' })"
+    Get-ChildItem $data -Recurse -File -Include *.log* -ErrorAction SilentlyContinue | ForEach-Object { $n2 = $_.Name; Get-Content -LiteralPath $_.FullName -Tail 12 | ForEach-Object { Write-Host "${label}: ${n2}: $($_ -replace [regex]::Escape($env:LOCALAPPDATA), '%LOCALAPPDATA%')" } }
+  }
   $why = @(
     if (-not $d) { 'the old daemon did not run' }
     if ($kind -ne 'end' -and $at -ne $to) { "at the path: $at" }
@@ -98,22 +108,23 @@ function Invoke-Cell([string]$pair, [string]$kind) {
     'red-moment' { $exit -eq 3010 -and $row.AskedForRestart -ge 1 -and $row.DeleteWaits }
     'green-moment' { $exit -eq 0 -and $row.AskedForRestart -eq 0 -and -not $row.DeleteWaits -and $row.Dropped }
     'green-control' { $exit -eq 0 -and $row.AskedForRestart -eq 0 -and $came.Count -eq 0 }
+    'red-end' { $exit -eq 3010 -and $row.AskedForRestart -ge 1 -and $row.CopyWaits }
     'green-end' { $exit -eq 3010 -and $row.AskedForRestart -ge 1 -and $row.CopyWaits }
   }
   $row | Add-Member AsTheBar ([bool]$good)
   Write-Host "READING ${label}, $($called[$from]) to $($called[$to])$(if ($pair -eq 'mutant') { ' with its two steps off' }): $(if ($row.Void) { "VOID: $($row.Void)" } else { "$(if ($good) { 'as the bar says' } else { 'NOT AS THE BAR SAYS' }): exit $exit after $secs s; asked for a restart: $($row.AskedForRestart); a delete of the NEW roomlerd.exe waits: $(if ($row.DeleteWaits) { 'YES' } else { 'no' }); taken out by our step: $($row.Dropped); a copy onto the path waits: $($row.CopyWaits); daemon after it: $($row.Daemon)" })"
   $row
 }
-$plan = @('red-moment', 'red-moment') + @('green-moment') * $Green + @('green-control', 'green-control', 'green-end', 'green-end', 'mutant-moment', 'mutant-moment')
+$cells = if ($Plan) { $Plan -split ' ' } else { @('red-moment', 'red-moment') + @('green-moment') * $Green + @('green-control', 'green-control', 'green-end', 'green-end', 'mutant-moment', 'mutant-moment') }
 $voids = 0
-foreach ($cell in $plan) {
+foreach ($cell in $cells) {
   $pair, $kind = $cell -split '-'
   do { $row = Invoke-Cell $pair $kind; $results.Add($row); if ($row.Void) { $voids++ } } while ($row.Void -and $voids -le 4)
 }
 Clear-Device 'last'
 $results | Format-Table -AutoSize -Wrap | Out-String -Width 280 | Write-Host
 $results | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $raw 'results.json')
-$plan | Select-Object -Unique | ForEach-Object {
+$cells | Select-Object -Unique | ForEach-Object {
   $cell = $_; $these = @($results | Where-Object { -not $_.Void -and $_.Run -like "$cell-*" })
   Write-Host "END ${cell}: $($these.Count) counted; as the bar says $(@($these | Where-Object AsTheBar).Count); a delete of the new roomlerd.exe waits in $(@($these | Where-Object DeleteWaits).Count); exits $((@($these | ForEach-Object Exit) | Group-Object | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', '); asked for a restart in $(@($these | Where-Object { $_.AskedForRestart }).Count)"
 }
