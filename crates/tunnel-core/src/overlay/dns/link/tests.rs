@@ -375,7 +375,7 @@ fn against_one_that_takes_it_away_each_time_the_wait_grows_to_ten_minutes() {
 /// and the second.
 #[test]
 fn once_the_other_one_has_ended_a_loss_is_a_first_one_again() {
-    for fight in [120, 9 * HOUR, 48 * HOUR] {
+    for fight in [120, 9 * HOUR + 900, 48 * HOUR + 2100] {
         let mut rig = Rig::new();
         rig.run(fight, Fake::taken_away);
         rig.host.taken_away();

@@ -376,24 +376,48 @@ stateDiagram-v2
     [*] --> Ours: first write
     Ours --> Gone: another program or a person took it off
     Gone --> Ours: written again (2 s after it was seen)
-    Gone --> Hourly: 5 writes within about a minute
-    Hourly --> Ours: a write stands
-    Hourly --> GivenUp: 24 more, one an hour
+    Gone --> EachTime: 5 writes within about a minute, and none lasted
+    EachTime --> EachTime: a write that does not last doubles the wait, up to 10 min
+    EachTime --> Ours: a write stands
     Ours --> Away: systemd-resolved stops
     Away --> Ours: it is back, and is told once if it kept nothing
-    GivenUp --> Ours: the daemon, or systemd-resolved, starts again
 ```
 
 | Question | Answer |
 |---|---|
 | When does it look? | Every 5 s, a thread for each link compares the bytes of `/run/systemd/resolve/netif/<index>`, systemd-resolved's own file of the link, with those of the last look. The file is private data, so only when it is another one does `resolvectl` say what stands. Nothing runs for a packet or on the control connection |
 | What counts as a loss? | Our server, or one of our domains, is not among what the link has. What somebody **added** is left there |
-| How often is it written again? | Five times, the first about 2 s after the loss was seen and then 4, 8, 16 and 32 s apart; then once an hour for a day; then not any more. An hour of standing makes all of that whole again. Two programs never write against each other without end |
-| What does the log say? | One INFO for each write, under `tunnel_core::overlay::route_guard`. One WARN when the five are used up and one when the day is over, with the number of tries and of foreign servers and domains, never their names |
+| How often is it written again? | The first time about 2 s after the loss was seen. A write that does not last doubles the wait for the next one: 4, 8, 16, 32 s and so on, up to ten minutes. It goes on for as long as the other program does. Ten minutes of standing make a loss a first one again ([the limit](#the-limit-and-why-it-is-ten-minutes)) |
+| What does the log say? | One INFO for each write, under `tunnel_core::overlay::route_guard`. One WARN once five writes did not last, with the number of tries and of foreign servers and domains, never their names. One INFO when the settings have stood for ten minutes after that |
 | systemd-resolved stops or restarts | No loss and no try. It is known by the processes of its service (`cgroup.procs`), and nothing asks it while it is away: a call over the bus would start it, and so would a connection to its socket since systemd 258. It keeps its links' settings over a restart by itself; where it did not, it is told once |
 | Our own resolver does not answer | Nothing is written: the OS is never pointed at a dead resolver |
 | Another interface | Never written to. A write behind a loss names the interface by its number, and an interface that took our name without us is somebody else's |
 | The daemon stops | A write that is under way gives way, and none starts any more |
+
+#### The limit, and why it is ten minutes
+
+`Pace` in `dns/link.rs` holds it. Nothing tells the daemon that the other program has
+ended: while our settings are away, taking them away again leaves no trace. So the only
+way to find out is to write, and the longest wait is also how long the names of the
+network can stay away after the other program ended.
+
+| Longest wait | Writes against a program that never stops | Names away after it ended |
+|---|---|---|
+| 1 min | 1,440 a day | up to a minute |
+| **10 min** | **about 150 a day**: 9 in the first 17 minutes, then 6 an hour | up to ten minutes |
+| 1 h | about 35 a day | up to an hour: read in the lab as 50.8 min |
+
+- **It counts from the last write, not from the loss.** So a loss that comes ten minutes
+  or more after a write is written again within seconds, whatever came before it: once a
+  day, or every twelve minutes for ever. One that comes every five minutes is written
+  again every ten.
+- **It never ends.** An end after a day left the settings away until the daemon's next
+  start, also when the other program was gone the next morning.
+- **A short fight has a short wait behind it**, for the wait is never much longer than
+  the fight has lasted.
+- Fewer than forty writes in any hour, whatever another program does
+  (`neither_the_wait_nor_the_writes_are_without_a_bound`). The one write that
+  systemd-resolved gets when it is back with nothing kept is not in it.
 
 ⚠️ **An administrator's `resolvectl revert roomler0` is written again too.** Nothing
 here tells a person from a program. To keep the settings away, switch MagicDNS or
