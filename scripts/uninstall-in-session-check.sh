@@ -209,7 +209,10 @@ finishes "the script a file, its output too" "sh $W/install.sh --uninstall > $W/
 finishes "started in the background" \
     "(trap '' HUP; exec sh $W/install.sh --uninstall) > $W/log 2>&1 & sleep 60"; clears
 refuses "the script on a pipe" "cat $W/install.sh | sh -s -- --uninstall; echo RC=\$?"; clears
-root mkdir -p "$W/ways"
+# A shell that reads a pipe is called "sh", and so may a file be in the folder it runs in.
+root mkdir -p "$W/ways" "$W/beside"
+printf '%s\n' 'echo "a file that is not the script ran"' 'main "$@"' | root tee "$W/beside/sh" >/dev/null
+refuses "on a pipe, beside a file with the shell's name" "cd $W/beside && cat $W/install.sh | sh -s -- --uninstall; echo RC=\$?"; clears
 way() { printf '%s\n' '#!/bin/sh' "$2" > "$MINE/way"; root install -m 755 "$MINE/way" "$W/ways/$1"; }
 IN_A_WAY="PATH=$W/ways:\$PATH; export PATH; sh $W/install.sh --uninstall; echo RC=\$?"
 if [ $MANAGER = systemd ]; then

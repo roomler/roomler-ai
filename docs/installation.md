@@ -3929,7 +3929,7 @@ curl -fsSL https://roomler.ai/api/setup/install.sh | sh -s -- \
 A daemon install, on Linux and on a Mac, names the release its download came from and, at the end,
 what the installed daemon reports. Both lines are information for the person and for the labs that
 read this output. Neither is a verification, and neither changes a command the script runs or its
-exit code (`scripts/install.sh:2248-2327`):
+exit code (`scripts/install.sh:2270-2349`):
 
 ```text
 ==> resolving the latest roomlerd release from https://roomler.ai
@@ -3985,11 +3985,11 @@ flowchart TD
 
 | Rule | Where | Why |
 |---|---|---|
-| The whole script, below the header's comments, is one function, `main` | `scripts/install.sh:94` to `:2415` | the shell has read every byte before the first command runs |
+| The whole script, below the header's comments, is one function, `main` | `scripts/install.sh:94` to `:2474` | the shell has read every byte before the first command runs |
 | Its first statement is `exec </dev/null` | `:94` | what it starts reads an end of file in every mode: piped, from a file (where stdin would be the person's keystrokes) and from the wizard |
-| The last line, `main "$@"`, is its only call, and nothing follows it | `:2292` | dash runs bytes that arrive in the same read as the call, and any shell runs them from a file |
-| Its last statement is `exit` | `:2290` | a byte after the last line never runs, whatever path `main` takes |
-| `main` is called as a plain command | `:2292` | `main \|\| …`, `if main` and `! main` each turn `set -e` off for the whole script |
+| The last line, `main "$@"`, is its only call, and nothing follows it | `:2475` | dash runs bytes that arrive in the same read as the call, and any shell runs them from a file |
+| Its last statement is `exit` | `:2473` | a byte after the last line never runs, whatever path `main` takes |
+| `main` is called as a plain command | `:2475` | `main \|\| …`, `if main` and `! main` each turn `set -e` off for the whole script |
 
 What the script asks a person goes to the terminal device, never to stdin: `sudo` asks for its
 password there, and so does the pairing's *"Join …?"* (see [Pairing from a terminal](#pairing-from-a-terminal)).
@@ -6752,7 +6752,7 @@ it, or, on Linux, its cgroup in `roomlerd.service` or `roomler.service`):
 |---|---|
 | anywhere else | the order above, in this shell |
 | inside, with a way out | a copy of the script goes on as root: under systemd in a unit of its own (`systemd-run`; `setsid` leaves a session and not a cgroup), elsewhere in a session of its own (`setsid`, or perl's on a Mac). The first shell shows what the copy writes until the daemon takes it along, and says before where the rest stands: `/var/log/roomler-uninstall.log`, for root to read, and the one file that stays |
-| inside, with no way out: no root (a session of the per-user unit, which has `NoNewPrivileges`), no `systemd-run`, `setsid` or perl, or a script that came through a pipe (`curl … \| sh`), whose text a shell cannot read twice | it says so with exit 1, and **nothing was stopped**. Run it in a terminal on the machine, or over its own SSH server. For the pipe it prints the way that works right there: save the script, then run the file |
+| inside, with no way out: no root (a session of the per-user unit, which has `NoNewPrivileges`), no `systemd-run`, `setsid` or perl, or a script that came through a pipe (`curl … \| sh`), whose text a shell cannot read twice, or from a file whose name does not end in `.sh` | it says so with exit 1, and **nothing was stopped**. Run it in a terminal on the machine, or over its own SSH server. For the pipe it prints the way that works right there: save the script, then run the file |
 
 The copy asks the same question once more before it stops anything.
 `scripts/uninstall-in-session-check.sh` runs all of it on Ubuntu, on macOS and in a

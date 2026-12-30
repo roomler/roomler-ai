@@ -2187,9 +2187,12 @@ uninstall_from_outside() {
     fi
     inside_the_daemon || return 0
     # A copy needs the script's text. From a pipe it is gone, and a shell cannot print
-    # the function it runs (dash).
-    if [ ! -f "$0" ] || [ "$(tail -n 1 "$0")" != 'main "$@"' ]; then
-        stays_inside "The script came through a pipe, which cannot be read twice" \
+    # the function it runs (dash). $0 is the shell's own name then ("sh"), and a file of
+    # that name in this folder is not this script.
+    text="$0"
+    case "$text" in *.sh) ;; *) text=/dev/null ;; esac
+    if [ ! -f "$text" ] || [ "$(tail -n 1 "$text")" != 'main "$@"' ]; then
+        stays_inside "The script came through a pipe, which cannot be read twice (or its file's name does not end in .sh)" \
             "Or save it first, here: curl -fsSL $SERVER/api/setup/install.sh > roomler-install.sh && sh roomler-install.sh --uninstall"
     fi
     say "this shell runs inside the Roomler daemon, which goes first: the uninstall goes on outside of it"
@@ -2198,7 +2201,7 @@ uninstall_from_outside() {
     # Root's own folder: what root runs next is nobody else's to change.
     outside_dir="$(as_root mktemp -d /var/tmp/roomler-uninstall.XXXXXX)" ||
         { outside_dir=""; stays_inside "There is no room for a copy of the script"; }
-    as_root sh -c 'cat > "$1/install.sh"' sh "$outside_dir" < "$0" ||
+    as_root sh -c 'cat > "$1/install.sh"' sh "$outside_dir" < "$text" ||
         stays_inside "There is no room for a copy of the script"
     as_root sh -c 'umask 077; rm -f "$1"; : > "$1"' sh "$UNINSTALL_LOG"
     set -- --uninstall
