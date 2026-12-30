@@ -787,7 +787,8 @@ fn a_connected_organisation_says_goodbye_at_a_stop_while_the_primary_dials() {
         second.stopping.send(true).unwrap();
         primary.ends(asked).await;
         let mut others = [second.task];
-        let left = crate::runtime_exit::other_loops_end(&mut others).await;
+        let no_stop = std::future::pending();
+        let left = crate::runtime_exit::other_loops_end(&mut others, no_stop).await;
         println!("every loop ended {:?} after the stop", asked.elapsed());
         for one in &others {
             one.abort();
@@ -800,18 +801,142 @@ fn a_connected_organisation_says_goodbye_at_a_stop_while_the_primary_dials() {
     });
 }
 
+/// The system's own stop, as it reaches this process: the SIGTERM of launchd and
+/// systemd, the event of Windows' service host.
+struct System {
+    #[cfg(windows)]
+    event: crate::win_service::stop_event::HostStopEvent,
+}
+
+impl System {
+    fn new() -> Self {
+        Self {
+            #[cfg(windows)]
+            event: crate::win_service::stop_event::HostStopEvent::create().unwrap(),
+        }
+    }
+
+    /// What `run_cmd` listens with.
+    async fn stop(&self) {
+        #[cfg(windows)]
+        let name = Some(self.event.name());
+        #[cfg(not(windows))]
+        let name = None;
+        crate::app::terminate_signal(name, std::path::Path::new("unused")).await;
+    }
+
+    /// Asks, and lets the word arrive.
+    async fn asks(&self) {
+        #[cfg(windows)]
+        self.event.signal();
+        // SAFETY: raises a signal in this process, which a listener has a handler for.
+        #[cfg(unix)]
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The system's stop ends the wait for the other loops whenever it comes: while
+/// the primary's loop still ends, between that and the wait, and in the wait. The
+/// first is seen by the wait where both are there at one look and the inside arm
+/// has it; else the arm for the system's stop has it, which waits for no loop. In
+/// a child, because a SIGTERM is for the whole process.
+#[test]
+fn a_stop_by_the_system_ends_the_wait_for_the_other_loops() {
+    const CHILD: &str = "STOP_DIAL_CELLS_SYSTEM_STOP";
+    const CHECKED: &str = "the wait ended at the system's stop, whenever it came";
+    if std::env::var_os(CHILD).is_none() {
+        let name = "a_stop_by_the_system_ends_the_wait_for_the_other_loops";
+        return in_a_child(name, CHILD, CHECKED);
+    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Comes {
+        WhileThePrimaryEnds,
+        BeforeTheWait,
+        InTheWait,
+    }
+    let logs = Logged::start();
+    let daemon = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    daemon.block_on(async {
+        for comes in [
+            Comes::WhileThePrimaryEnds,
+            Comes::BeforeTheWait,
+            Comes::InTheWait,
+        ] {
+            let system = System::new();
+            let mut stop = std::pin::pin!(system.stop());
+            let early = tokio::time::timeout(Duration::from_millis(50), stop.as_mut());
+            assert!(early.await.is_err(), "{comes:?}: it listens, nobody asked");
+            let (end, ends) = tokio::sync::oneshot::channel::<()>();
+            let mut primary = tokio::spawn(ends);
+            let mut others = [tokio::spawn(std::future::pending::<()>())];
+
+            if comes == Comes::WhileThePrimaryEnds {
+                system.asks().await;
+            }
+            end.send(()).unwrap();
+            while !primary.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut primary => {}
+                _ = stop.as_mut() => unreachable!("the primary's end is looked at first"),
+            }
+            if comes == Comes::BeforeTheWait {
+                system.asks().await;
+            }
+            let begun = Instant::now();
+            let asks = async {
+                if comes == Comes::InTheWait {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    system.asks().await;
+                }
+            };
+            let wait = crate::runtime_exit::other_loops_end(&mut others, stop.as_mut());
+            let (left, ()) = tokio::join!(wait, asks);
+            let took = begun.elapsed();
+            println!("{comes:?}: the wait ended after {took:?}");
+            assert!(took < BAR, "{comes:?}: the wait ended after {took:?}");
+            assert_eq!(left, 1, "{comes:?}: the loop is the caller's to end");
+            others[0].abort();
+        }
+    });
+    assert_eq!(logs.lines_with("a stop from outside").len(), 3);
+    println!("{CHECKED}");
+}
+
 /// `run_cmd` waits for the other loops at a stop from inside and at no other: a
-/// stop by the system has less time left than what follows the loops can take.
+/// stop by the system has less time left than what follows the loops can take. One
+/// that comes in that wait ends it, heard by what has listened all along, and is
+/// not taken for the reason of the stop: that would take an ephemeral device off
+/// its organisation at an update.
 #[test]
 fn only_a_stop_from_inside_waits_for_the_other_loops() {
-    const WAITS: &str = "runtime_exit::other_loops_end(&mutorg_tasks).await;";
+    const WAITS: &str = "runtime_exit::other_loops_end(&mutorg_tasks,stop).await;";
+    const HEARS: &str = "letstop=async{tokio::select!{_=&mutctrl_c=>{}_=&mutsystem_stop=>{}}};";
+    const LISTENS: &str = "letmutctrl_c=std::pin::pin!(tokio::signal::ctrl_c());\
+        letmutsystem_stop=std::pin::pin!(terminate_signal(stop_event,config_path));\
+        tokio::select!{";
     let app: String = include_str!("app.rs")
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))
         .flat_map(str::split_whitespace)
         .collect();
-    let (_, end) = app.split_once("res=sig_task=>{").expect("the inside arm");
-    let (inside, rest) = end.split_once("tokio::signal::ctrl_c()").unwrap();
+    let (before, end) = app.split_once("res=sig_task=>{").expect("the inside arm");
+    assert!(before.ends_with(LISTENS), "both listen before it");
+    let (inside, rest) = end.split_once("_=&mutctrl_c=>{roomlerd::").unwrap();
+    let (_, wait) = inside.split_once(HEARS).expect("the wait hears both");
+    assert!(wait.starts_with("roomlerd::runtime_exit::other_loops_end("));
+    assert!(
+        !inside.contains("os_initiated_stop"),
+        "it stays our own stop"
+    );
+    let made = app.matches("terminate_signal(stop_event,config_path)");
+    assert_eq!(made.count(), 1, "one listener for both");
     let (heard, waited) = inside.split_once("if*shutdown_rx.borrow(){").unwrap();
     assert!(waited.contains(WAITS), "the inside arm waits for them");
     assert!(!heard.contains(WAITS), "and only where they heard a stop");
@@ -822,6 +947,25 @@ fn only_a_stop_from_inside_waits_for_the_other_loops() {
     assert_eq!(app.matches(WAITS).count(), 1, "no other stop waits");
 }
 
+/// Runs the cell `name` in a child of this test binary, where `env` is set, and
+/// reads there that it came to its end.
+fn in_a_child(name: &str, env: &str, checked: &str) {
+    let module = module_path!().split_once("::").unwrap().1;
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg(format!("{module}::{name}"))
+        .args(["--exact", "--nocapture", "--test-threads=1"])
+        .env(env, "1")
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains(checked), "the child ran the cell: {said}");
+}
+
 /// The loop's first wait, for the encoder probe's first answer, 10 s at most.
 /// In a child of this test binary, because every other cell needs the answer in.
 #[test]
@@ -830,21 +974,7 @@ fn a_stop_ends_the_wait_for_the_encoders_first_answer() {
     const CHECKED: &str = "the loop ended with no answer in";
     if std::env::var_os(CHILD).is_none() {
         let name = "a_stop_ends_the_wait_for_the_encoders_first_answer";
-        let module = module_path!().split_once("::").unwrap().1;
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg(format!("{module}::{name}"))
-            .args(["--exact", "--nocapture", "--test-threads=1"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let said = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(out.status.success(), "{said}");
-        assert!(said.contains(CHECKED), "the child ran the cell: {said}");
-        return;
+        return in_a_child(name, CHILD, CHECKED);
     }
     let probe = crate::encode::caps::unanswered_fixture();
     probe.block_on(async {

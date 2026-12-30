@@ -46,26 +46,39 @@ pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(3);
 /// purges of the routes.
 ///
 /// ⚠️ An update's installer stops the service too, and that stop can come while
-/// this waits. The 2 s are bearable there. The order to stop follows the
-/// installer's start at once, so the wait has begun before the installer comes to
-/// the service; loops that hear the order need milliseconds; and before #5369 a
-/// primary that was dialling held this same place for up to 30 s.
+/// this waits. It ends the wait: what follows is then on the system's clock. On a
+/// Mac with a viewer open and a second organisation that did not answer, the whole
+/// 2 s took a daemon to 4.97 s of launchd's 5.
 ///
 /// ⚠️ A loop's own end may need longer: up to 5 s for a session that does not
 /// close (`signaling::PEER_CLOSE_BUDGET`), and 2 s for a goodbye nobody answers.
 /// Such a loop is cut off, as every loop was before.
 pub const OTHER_LOOPS_BUDGET: Duration = Duration::from_secs(2);
 
-/// Waits until each of `loops` has ended, [`OTHER_LOOPS_BUDGET`] at most for all
-/// of them. The caller aborts what is left. Returns how many that is.
-pub async fn other_loops_end<T>(loops: &mut [tokio::task::JoinHandle<T>]) -> usize {
+/// Waits until each of `loops` has ended: [`OTHER_LOOPS_BUDGET`] at most for all
+/// of them, and no longer than until `stop`, a stop from outside, is there. The
+/// caller aborts what is left. Returns how many that is.
+///
+/// ⚠️ `stop` has to listen since before this wait. A listener made for it would
+/// miss a SIGTERM that came a moment earlier.
+pub async fn other_loops_end<T>(
+    loops: &mut [tokio::task::JoinHandle<T>],
+    stop: impl Future<Output = ()>,
+) -> usize {
+    let begun = tokio::time::Instant::now();
     let ended = futures::future::join_all(loops.iter_mut());
-    let _ = tokio::time::timeout(OTHER_LOOPS_BUDGET, ended).await;
+    let cut_by = tokio::select! {
+        biased;
+        _ = ended => return 0,
+        _ = stop => "a stop from outside",
+        _ = tokio::time::sleep(OTHER_LOOPS_BUDGET) => "the time is over",
+    };
     let left = loops.iter().filter(|l| !l.is_finished()).count();
     if left > 0 {
         tracing::warn!(
             left,
-            waited_s = OTHER_LOOPS_BUDGET.as_secs(),
+            cut_by,
+            waited_ms = begun.elapsed().as_millis() as u64,
             "shutdown: an organization's loop has not ended in time and is cut off (#5369)"
         );
     }
@@ -185,11 +198,15 @@ mod tests {
     /// spent where every loop has ended.
     #[tokio::test(start_paused = true)]
     async fn loops_that_do_not_end_are_cut_at_one_limit() {
+        let logs = crate::session_setup_cells::Logged::start();
+        let no_stop = std::future::pending::<()>;
         let stuck = || tokio::spawn(std::future::pending::<()>());
         let mut loops = [tokio::spawn(async {}), stuck(), stuck()];
         let asked = tokio::time::Instant::now();
-        assert_eq!(other_loops_end(&mut loops).await, 2, "how many are left");
+        let left = other_loops_end(&mut loops, no_stop()).await;
+        assert_eq!(left, 2, "how many are left");
         assert_eq!(asked.elapsed().as_secs(), OTHER_LOOPS_BUDGET.as_secs());
+        assert_eq!(logs.lines_with("the time is over").len(), 1);
         for left in &loops {
             left.abort();
         }
@@ -199,8 +216,34 @@ mod tests {
 
         let asked = tokio::time::Instant::now();
         let mut ended = [tokio::spawn(async {}), tokio::spawn(async {})];
-        assert_eq!(other_loops_end(&mut ended).await, 0);
+        assert_eq!(other_loops_end(&mut ended, no_stop()).await, 0);
         assert_eq!(asked.elapsed(), Duration::ZERO, "nothing to wait for");
+    }
+
+    /// #5369 — a stop from outside ends the wait when it comes, and the line in
+    /// the log says that it did. Loops that have all ended are not called cut off.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_from_outside_ends_the_wait_for_the_loops() {
+        let logs = crate::session_setup_cells::Logged::start();
+        let stuck = || tokio::spawn(std::future::pending::<()>());
+        for comes in [Duration::from_millis(300), Duration::ZERO] {
+            let mut loops = [tokio::spawn(async {}), stuck(), stuck()];
+            tokio::task::yield_now().await;
+            let asked = tokio::time::Instant::now();
+            let left = other_loops_end(&mut loops, tokio::time::sleep(comes)).await;
+            assert_eq!(left, 2, "how many are left");
+            assert!(asked.elapsed() <= comes + Duration::from_millis(1));
+            for left in &loops {
+                left.abort();
+            }
+        }
+        assert_eq!(logs.lines_with("a stop from outside").len(), 2);
+        assert_eq!(logs.lines_with("the time is over").len(), 0);
+
+        let mut ended = [tokio::spawn(async {})];
+        tokio::task::yield_now().await;
+        assert_eq!(other_loops_end(&mut ended, async {}).await, 0);
+        assert_eq!(logs.lines_with("is cut off").len(), 2, "none of these");
     }
 
     /// A DNS purge is handed over only where the next start waits for it.
