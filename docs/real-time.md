@@ -176,7 +176,7 @@ sequenceDiagram
 | Moment | Where | What happens |
 |---|---|---|
 | Join | `ConferenceView.vue:701`, `stores/rooms.ts:274` `callConnectionId`, `:280` `joinCall`; server `call.rs:171`, `dao/room.rs:749` `join_participant` | The page waits up to `CALL_SOCKET_WAIT_MS` (`rooms.ts:264`, 10 s) for its socket's id (`stores/ws.ts:993` `waitForConnectionId`; the id comes with the `connected` frame, `ws.ts:410`), then starts the call and joins naming it. Past the bound it starts and joins nothing, and says why: "Failed to join call: Not connected to the server…" (`ConferenceView.vue:771`). A join on a connection that already holds a session closes that one first |
-| A join that fails | `ConferenceView.vue:796` `leaveFailedJoin` | The page goes back to "Ready to join?" and leaves nothing behind (#5274): the store's `leaveRoom` stops the camera and the microphone and leaves the media room, the page says why, and then `leaveCall` tells the server, once more after 2 s if that fails. The Join button waits for that leave, 5 s at most ([below](#a-media-worker-that-does-not-answer-5302)). Not when the session ended (the store has left by itself), and not without a socket (a leave with no id would close the person's sessions on other devices). The list of participants is not part of the join: the call opens, and a failed read of it is asked again after 2, 5 and 15 s (`:654` `readParticipants`). A refused camera, or none, is told by the first click, and the next click joins without it, to listen (`:717`) |
+| A join that fails | `ConferenceView.vue:796` `leaveFailedJoin` | The page goes back to "Ready to join?" and leaves nothing behind (#5274): the store's `leaveRoom` stops the camera and the microphone and leaves the media room, the page says why, and then `leaveCall` tells the server, once more after 2 s if that fails. The Join button waits for that leave, 5 s at most ([below](#a-media-worker-that-does-not-answer-5302)). Not when the session ended (the store has left by itself), and not without a socket (a leave with no id would close the person's sessions on other devices). The list of participants is not part of the join: the call opens, and a failed read of it is asked again after 2, 5 and 15 s (`:654` `readParticipants`). A refused camera, or none, is told by the first click, and the next click joins without it, to listen (`:717`). A join that the person's own leave ended is no failure, and the page says nothing (#5423): they hung up, or switched to another call, while the browser still asked for the camera (`leaveRoom('person')`, `stores/conference.ts:950`). When the server ended the call in that time, the page still says that the join failed |
 | One join at a time | `stores/conference.ts` `beginJoin`, `holdsRoom`; `ConferenceView.vue` `doJoin` | The newest join of the page is the only one. An earlier one that still runs has what it opened closed, stops at its next step and says nothing. Its own place in the call ends too, unless the newer join, or the call it opened, is in the same room. A camera could stay on after leaving a call that was joined twice |
 | A join right after a hang-up | `joinRoom`, `joinAsked` | The media room's answer does not name its join, and a connection gets the answers in the order of its joins. So a join first waits until the last one on the same connection has its answer or has waited its 10 s. Without that it could take that one's answer, and the call had no sound and no picture. A leave frees the place of a rejoin that still runs (`leaveRoom`), so the next call never waits for a request of it that hangs |
 | A shared screen | `stores/conference.ts:888` `startScreenShare` | Its picker and the server's answer both take their time, and what ends the share meanwhile wins (#5274): a hang-up, a rejoin (it brings another transport, which is what the share compares), or "Stop sharing" in the browser's own bar. The screen's track stops then, and nothing is said. A share that fails by itself stops the track too, and the page says why. One picker at a time |
@@ -372,7 +372,7 @@ sequenceDiagram
 | Whose connection a join may end | `media_gate::seat` (`crates/modules/conference/src/media_gate.rs:151`) | Only the caller's own seat in the room joined: the seat is resolved as this user's. Another person's connection, the caller's seat in another room, an id that names no one, and the joining connection itself are left as they are. The page names only a connection its own media rode, so a second device or tab of the same person is never named. The old seat ends after the new one exists, so a person at the plan's participant limit still counts as present |
 | The person's choices | `sendCamera`, `stores/conference.ts:652` and `:675` | A microphone or camera the person turned off is off before its track is produced, so not one frame of it goes out. Its producer is then paused and announced, as the person's own toggle does. The person's own preview starts with the camera off as well. A first join starts unmuted with the camera on, because every leave resets both, so there this changes nothing |
 | One at a time | `rejoin` | A trigger while a rejoin runs makes it run once more when it ends, if the socket changed under it or the room moved pods again, up to 3 passes (`REJOIN_PASSES_MAX`, `stores/conference.ts:31`). A folded room overrides a pending socket change: its pass runs even on the socket the call already rides. At the cap, with the socket changed again or the room moved again, the page leaves the call with the snackbar below (`:1120`), rather than rest on a connection that is gone |
-| A leave wins | `callEpoch` (`stores/conference.ts:184`), moved by every leave (`:950`); `undo` (`:1241`) | The person's Leave, or the server's `room:call_ended`, stops a rejoin in flight. The rejoin undoes only its own steps: the media it brought up, the camera it opened and the session it opened, never a call the person joined since, or is joining |
+| A leave wins | `callEpoch` (`stores/conference.ts:184`), moved by every leave (`:949`); `undo` (`:1241`) | The person's Leave, or the server's `room:call_ended`, stops a rejoin in flight. The rejoin undoes only its own steps: the media it brought up, the camera it opened and the session it opened, never a call the person joined since, or is joining |
 | Who brings the camera (#5280) | `rejoin` (`stores/conference.ts:1095`), `produceLocalMedia` (`:589`) | The browser's camera question can stay open for minutes, and the socket can come back meanwhile. The rejoin runs at once then, or the server would hold no part of the call for this page. It brings back only what the page had when it began: with no camera stream it asks for none. The page's first join, which asked, waits for the rejoin and sends on the transport that one brought up. A rejoin that starts while the first join already sends takes the camera over, and its outcome is that join's. A person who joined to listen has no stream either, so they stay in the call and are not asked. One whose camera is switched off has a stream. A rejoin that had a camera opens it again, and some browsers ask the person again then |
 | A failed rejoin | `stores/conference.ts:1295` | The page leaves the call as a leave does, and tells the person why: "The call dropped with the connection, and joining it again failed: …" Not when the socket came back once more, or the room moved once more, while that pass ran: the next pass follows it, within the three |
 | A folded media room | `handleRoomClosed`, taken from the start of the join (`joinRoom`) to the leave (`leaveRoom`) | `media:room_closed` with `rehomed` goes through the same store rejoin, from the call page and the mini view alike: the store takes the message itself while in a call. A roll can fold the room and end the socket together, and that runs one rejoin, not two joins. On the socket the call already rides, it asks for the media alone ([#5325](#a-pod-that-stops-gives-its-calls-away-5325)) |
@@ -1639,7 +1639,7 @@ first Ping one period in, and say why in their own two lines
   within one period of `rc.presence_sweep_secs` (30 s by default, never under 5 s) and
   5 s more, whatever the token rotation says (#4704). Once a period the pod reads the
   rows of the device sockets it holds, on the primary in one query
-  (`AgentDao::row_liveness_on_the_primary`, `crates/services/src/dao/agent.rs:1742`),
+  (`AgentDao::row_liveness_on_the_primary`, `crates/services/src/dao/agent.rs:1745`),
   and each entry takes its verdict (`verdict`,
   `crates/modules/fleet/src/generation_check.rs:232`). A removed row's connection is told
   the removal's `rc:goodbye AgentDeleted` and ends `by=removed` 5 s on, through the step
@@ -1652,7 +1652,7 @@ first Ping one period in, and say why in their own two lines
   fails ends nothing, a row of another tenant is left as it is with a warning, and an end
   takes the entry only while it holds the connection the round read. The presence
   writes match only a row a registration admits, live and not quarantined
-  (`AgentDao::admitted`, `crates/services/src/dao/agent.rs:1790`): the hello's, the
+  (`AgentDao::admitted`, `crates/services/src/dao/agent.rs:1793`): the hello's, the
   teardown's `Offline`, `mark_status`, a pod's shutdown and the heartbeat's `Online`. So
   none of them changes the `status` of a removed or a quarantined row; the heartbeat
   writes its other fields on such a row as on any other. `rc.row_liveness_check`
@@ -2410,7 +2410,7 @@ device?)`. A row that is gone is answered there as the upgrade answers a removed
 
 Then, whatever the rotation says, every registration runs in one order (#4685):
 
-1. **The admit.** The Hub takes the connection (`register_agent_resuming`, `socket.rs:260`),
+1. **The admit.** The Hub takes the connection (`register_agent_resuming`, `socket.rs:262`),
    and the connection's writer starts (`:292-295`).
 2. **The row, on the primary.** The registration reads the device's row
    (`registration_row`, `socket.rs:1698`) and judges it as the upgrade does
@@ -2434,7 +2434,7 @@ writes the row before its kick, on every pod
 ([`device-credentials.md`](device-credentials.md#a-registration-reads-the-row-after-its-admit-4685)),
 so in any order of a removal and a registration the device's connection ends the same way.
 
-The hello's write of the row comes before step 1 (`socket.rs:189-206`). It matches only a row
+The hello's write of the row comes before step 1 (`socket.rs:190-208`). It matches only a row
 that is live and not quarantined (`AgentDao::update_hello`,
 `crates/services/src/dao/agent.rs:683`), so on a removed or quarantined row it writes nothing,
 and step 2 reads such a row as it was.

@@ -17,7 +17,9 @@
 //! generation. P1d: the same holds for its DERP registrations, and the
 //! rotation takes its overlay node offline and orders a new overlay key.
 //! P1e: the work a commit starts runs to its end, and an answer asked again
-//! waits for it; when the commit answers, every regional relay that takes
+//! waits for it; the commit and its work are one, so no commit is left without
+//! its work when the request drops, or the database's answer is lost, before
+//! the answer is read; when the commit answers, every regional relay that takes
 //! floors has been pushed the device's, and with the switch off no relay is
 //! told a floor.
 //!
@@ -30,8 +32,10 @@
 //! what it does at the default, and the budget ends none of the cell's
 //! sockets. A cell that opens no socket gives the budget nothing to count.
 
-use crate::agent_presence_tests::{connect_agent, open_agent_socket, say_hello};
+use crate::agent_presence_tests::{connect_agent, open_agent_socket, say_hello, say_hello_as};
 use crate::agent_removal_tests::{Heard, listen, still_served, wait_registered};
+use crate::fixtures::mongo_stall::MongoStall;
+use crate::fixtures::seed::SeededTenant;
 use crate::fixtures::test_app::TestApp;
 use crate::retired_key_tests::{self as rk, Ws};
 use crate::socket_budget_tests::{BudgetSettings, at_act, at_default, the_budget_ended_nothing};
@@ -1798,9 +1802,16 @@ async fn wait_at_the_seam(app: &TestApp, works: usize) {
 }
 
 /// A rotation sent over a connection of its own, returned once the work of
-/// its commit waits at `app`'s seam. The request is complete: the route
-/// reads its body before it commits.
+/// its commit waits at `app`'s seam.
 async fn rotate_to_the_seam(app: &TestApp, token: &str, key: &str) -> tokio::net::TcpStream {
+    let stream = send_rotate(app, token, key).await;
+    wait_at_the_seam(app, 1).await;
+    stream
+}
+
+/// A rotation sent over a connection of its own, which the cell can close.
+/// The request is complete: the route reads its body before it commits.
+async fn send_rotate(app: &TestApp, token: &str, key: &str) -> tokio::net::TcpStream {
     use tokio::io::AsyncWriteExt;
     let body = json!({ "rotation_key": key }).to_string();
     let request = format!(
@@ -1811,7 +1822,6 @@ async fn rotate_to_the_seam(app: &TestApp, token: &str, key: &str) -> tokio::net
     );
     let mut stream = tokio::net::TcpStream::connect(app.addr).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
-    wait_at_the_seam(app, 1).await;
     stream
 }
 
@@ -1843,6 +1853,63 @@ where
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// What the work of a commit leaves in the database, each within
+/// [`WORK_WAIT`]: the decision is recorded (`first`), the overlay node of
+/// `machine` is offline, the `credential_rotation` order is queued, and the
+/// row carries the work's mark, which is written last.
+async fn the_work_ran(app: &TestApp, tenant: &SeededTenant, id: &str, machine: &str) {
+    let recorded = within_the_work(|| async move {
+        decisions(&audit_rows(app, id).await).contains(&decision("first", None))
+    })
+    .await;
+    let rows = decisions(&audit_rows(app, id).await);
+    assert!(
+        recorded,
+        "the work a commit starts runs to its end when the request drops: the decision is \
+         recorded; rows {rows:?}"
+    );
+    let offline = within_the_work(|| async move {
+        rk::node_row(app, tenant, machine)
+            .await
+            .get_str("status")
+            .ok()
+            == Some("offline")
+    })
+    .await;
+    assert!(
+        offline,
+        "the work a commit starts runs to its end when the request drops: the overlay node \
+         goes offline"
+    );
+    let queued = within_the_work(|| async move {
+        agent_row(app, id)
+            .await
+            .get_document("key_rotation")
+            .is_ok_and(|order| {
+                order.get_str("trigger").ok() == Some("credential_rotation")
+                    && !order.contains_key("delivered_at")
+            })
+    })
+    .await;
+    let row = agent_row(app, id).await;
+    assert!(
+        queued,
+        "the work a commit starts runs to its end when the request drops: the \
+         `credential_rotation` order is queued; row {row}"
+    );
+    let marked = within_the_work(|| async move { settled(&agent_row(app, id).await) }).await;
+    assert!(
+        marked,
+        "the work a commit starts runs to its end when the request drops: its mark is on the row"
+    );
+}
+
+/// Whether the row's last rotation carries its work's mark.
+fn settled(row: &Document) -> bool {
+    row.get_document("token_rotation")
+        .is_ok_and(|rotation| rotation.get_datetime("settled_at").is_ok())
 }
 
 /// T24 (P1e): the work a rotation's commit starts runs to its end, also when
@@ -1897,46 +1964,7 @@ async fn the_work_runs_to_its_end_with(budget: BudgetSettings) -> Vec<TestApp> {
     }
     seam.release();
 
-    let (app, id, tenant) = (&a, agent_id.as_str(), &seeded);
-    let recorded = within_the_work(|| async move {
-        decisions(&audit_rows(app, id).await).contains(&decision("first", None))
-    })
-    .await;
-    let rows = decisions(&audit_rows(app, id).await);
-    assert!(
-        recorded,
-        "the work a commit starts runs to its end when the request drops: the decision is \
-         recorded; rows {rows:?}"
-    );
-    let offline = within_the_work(|| async move {
-        rk::node_row(app, tenant, "m-fr155-work")
-            .await
-            .get_str("status")
-            .ok()
-            == Some("offline")
-    })
-    .await;
-    assert!(
-        offline,
-        "the work a commit starts runs to its end when the request drops: the overlay node \
-         goes offline"
-    );
-    let queued = within_the_work(|| async move {
-        agent_row(app, id)
-            .await
-            .get_document("key_rotation")
-            .is_ok_and(|order| {
-                order.get_str("trigger").ok() == Some("credential_rotation")
-                    && !order.contains_key("delivered_at")
-            })
-    })
-    .await;
-    let row = agent_row(app, id).await;
-    assert!(
-        queued,
-        "the work a commit starts runs to its end when the request drops: the \
-         `credential_rotation` order is queued; row {row}"
-    );
+    the_work_ran(&a, &seeded, &agent_id, "m-fr155-work").await;
     assert_ended(listen(&mut device, Duration::from_secs(5)).await, place);
     vec![a, b]
 }
@@ -2029,6 +2057,376 @@ async fn an_answer_asked_again_waits_for_the_work_of_its_commit() {
             .unwrap();
         assert_eq!(token_generation(&answered_token(first).await), 1);
     }
+}
+
+/// A pod over `db` whose MongoDB is behind a forwarder, so the cell can hold
+/// one of its commands, or lose one.
+async fn spawn_behind_a_forwarder(
+    db: &str,
+    pod: &str,
+    mutate: impl FnOnce(&mut roomler_ai_config::Settings),
+) -> (TestApp, MongoStall) {
+    let mut forwarder = None;
+    let app = spawn_sharing(db, pod, |s| {
+        let mongo = MongoStall::start(&s.database.url);
+        s.database.url = mongo.url_for(&s.database.url);
+        forwarder = Some(mongo);
+        mutate(s);
+    })
+    .await;
+    (app, forwarder.expect("the forwarder"))
+}
+
+/// Until `mongo` holds a command, at most 10 s.
+async fn wait_held(mongo: &MongoStall, what: &str) {
+    for _ in 0..200 {
+        if mongo.waiting() > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{what} never reached the forwarder");
+}
+
+/// T37 (P1e, #4467): a commit's work runs to its end also when the request
+/// drops before the database's answer to the commit is read. The first of two
+/// servers has its MongoDB behind a forwarder, which holds the commit's
+/// update. The client closes its connection, and the forwarder then lets the
+/// update go on, so the database makes the commit with no request left to
+/// read its answer. The work runs all the same, as in T24, and an answer
+/// asked again on the second server comes after it.
+#[tokio::test]
+async fn a_commit_whose_request_drops_before_its_answer_has_its_work() {
+    the_dropped_commit_has_its_work_with(at_default).await;
+}
+
+/// FR-162 AC7: T37 with the socket budget at `act` on both pods.
+#[tokio::test]
+async fn a_commit_whose_request_drops_before_its_answer_has_its_work_at_act() {
+    the_budget_ended_nothing(&the_dropped_commit_has_its_work_with(at_act).await);
+}
+
+/// T37 on two pods whose socket budget `budget` sets; it hands its pods back.
+async fn the_dropped_commit_has_its_work_with(budget: BudgetSettings) -> Vec<TestApp> {
+    let db = format!("roomler_ai_test_{}", uuid::Uuid::new_v4().simple());
+    let on = move |s: &mut roomler_ai_config::Settings| {
+        s.rc.agent_token_rotation = true;
+        s.rc.presence_sweep_secs = 3600;
+        budget(s);
+    };
+    let (a, mongo) = spawn_behind_a_forwarder(&db, "commits", on).await;
+    let b = spawn_sharing(&db, "other", on).await;
+    let seeded = a.seed_tenant("fr155answer").await;
+    let (agent_id, old) = enroll(&a, &seeded, "m-fr155-answer").await;
+    let (socket_pod, place) = if a.state.redis_pubsub.is_some() {
+        (&b, "on the second server, by the control event")
+    } else {
+        eprintln!("no Redis available: the device's socket is on the pod that commits");
+        (&a, "on the pod that commits")
+    };
+    let mut device = rk::connect(socket_pod, &old, &["key-rotate"]).await;
+    rk::join_admitted(&mut device, 92).await;
+    let node = rk::node_row(&b, &seeded, "m-fr155-answer").await;
+    assert_eq!(node.get_str("status").ok(), Some("online"), "{node}");
+
+    mongo.hold("update", "agents");
+    let connection = send_rotate(&a, &old, &rotation_key(242)).await;
+    wait_held(&mongo, "the commit's update").await;
+    assert_eq!(
+        row_generation(&agent_row(&b, &agent_id).await),
+        0,
+        "precondition: the commit is on its way"
+    );
+    drop(connection);
+    // For the server to see the connection close, and drop the request.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    mongo.release();
+
+    let (other, id) = (&b, agent_id.as_str());
+    assert!(
+        within_the_work(|| async move { row_generation(&agent_row(other, id).await) == 1 }).await,
+        "precondition: the database makes the commit"
+    );
+    the_work_ran(&b, &seeded, &agent_id, "m-fr155-answer").await;
+    assert_ended(listen(&mut device, Duration::from_secs(5)).await, place);
+
+    let again = tokio::time::timeout(
+        Duration::from_secs(REPLAY_WAIT_SECS / 2),
+        rotate(&b, &old, &rotation_key(242)),
+    )
+    .await
+    .expect("an answer asked again finds the work's mark on the row, and waits for nothing");
+    assert_eq!(token_generation(&answered_token(again).await), 1);
+    assert_eq!(
+        decisions(&audit_rows(&b, &agent_id).await),
+        vec![decision("first", None), decision("replay", None)],
+        "one commit, one work, and the answer asked again"
+    );
+    vec![a, b]
+}
+
+/// T38 (P1e, #4467): a commit whose answer is lost on its way back is a
+/// commit. The forwarder ends the connection once the database has carried
+/// the update out: the row, read again, says that this rotation was made, so
+/// its work runs and the token of G+1 is answered. An update lost on its way
+/// to the database is none: the call fails, the row stays at G, nothing is
+/// recorded, and the same call again commits.
+#[tokio::test]
+async fn a_commit_whose_answer_is_lost_is_a_commit() {
+    let db = format!("roomler_ai_test_{}", uuid::Uuid::new_v4().simple());
+    let (app, mongo) = spawn_behind_a_forwarder(&db, "loses", |s| {
+        s.rc.agent_token_rotation = true;
+        s.rc.presence_sweep_secs = 3600;
+    })
+    .await;
+    let seeded = app.seed_tenant("fr155lost").await;
+
+    let (agent_id, old) = enroll(&app, &seeded, "m-fr155-lost-answer").await;
+    mongo.lose_answer("update", "agents");
+    let made = rotate(&app, &old, &rotation_key(243)).await;
+    assert!(mongo.lost_all(), "precondition: the answer was lost");
+    let row = agent_row(&app, &agent_id).await;
+    assert_eq!(
+        row_generation(&row),
+        1,
+        "precondition: the database made the commit"
+    );
+    assert_eq!(
+        made.status(),
+        200,
+        "a commit whose answer is lost is a commit, and is answered as one"
+    );
+    assert_eq!(token_generation(&answered_token(made).await), 1);
+    assert_eq!(
+        decisions(&audit_rows(&app, &agent_id).await),
+        vec![decision("first", None)],
+        "its work ran"
+    );
+    assert!(settled(&row), "its work ran to its end; row {row}");
+
+    let (agent_id, old) = enroll(&app, &seeded, "m-fr155-lost-request").await;
+    mongo.lose_request("update", "agents");
+    let failed = rotate(&app, &old, &rotation_key(244)).await;
+    assert!(mongo.lost_all(), "precondition: the update was lost");
+    assert_eq!(failed.status(), 500, "nothing was committed");
+    let row = agent_row(&app, &agent_id).await;
+    assert_eq!(
+        row_generation(&row),
+        0,
+        "the row stays as it was; row {row}"
+    );
+    assert!(!row.contains_key("token_rotation"), "row {row}");
+    assert_eq!(
+        decisions(&audit_rows(&app, &agent_id).await),
+        vec![],
+        "no work ran for a commit that was not made"
+    );
+    let again = rotate(&app, &old, &rotation_key(244)).await;
+    assert_eq!(token_generation(&answered_token(again).await), 1);
+    assert_eq!(
+        decisions(&audit_rows(&app, &agent_id).await),
+        vec![decision("first", None)]
+    );
+}
+
+/// What a hello writes on the row that a reader of the device list sees: the
+/// connection, its version and the status.
+fn said_on(row: &Document) -> [Option<String>; 3] {
+    ["conn_id", "agent_version", "status"].map(|field| row.get_str(field).ok().map(str::to_string))
+}
+
+/// The version the late hello of T39 and T40 says; [`connect_agent`]'s is
+/// another.
+const LATE_VERSION: &str = "0.0.9";
+
+/// A hello that is late at its write: it is said on `here` at G, the
+/// registration's read admits it, and `mongo` holds its write of the row.
+/// Meanwhile the token rotates to G+1 on `rotating`, and the device connects
+/// there with it. The late write is then let go on.
+struct LateHello {
+    agent_id: String,
+    late: Ws,
+    current: Ws,
+    /// The row before the late write, as [`said_on`] reads it.
+    before: [Option<String>; 3],
+}
+
+async fn late_hello(
+    here: &TestApp,
+    mongo: &MongoStall,
+    rotating: &TestApp,
+    seeded: &SeededTenant,
+    machine: &str,
+    seed: u8,
+) -> LateHello {
+    let (agent_id, old) = enroll(here, seeded, machine).await;
+    let mut late = open_agent_socket(here, &old).await;
+    mongo.hold("update", "agents");
+    say_hello_as(&mut late, LATE_VERSION).await;
+    wait_held(mongo, "the hello's write of the row").await;
+
+    let new = answered_token(rotate(rotating, &old, &rotation_key(seed)).await).await;
+    if here.state.fleet().rc_hub.token_rotation() {
+        // What the control event does, which no pod of this cell sends.
+        here.state.fleet().rc_hub.end_below_generation(
+            oid(&agent_id),
+            oid(&seeded.tenant_id),
+            generation_of(&new),
+        );
+    }
+    let current = connect_agent(rotating, &new).await;
+    wait_registered(rotating, &agent_id).await;
+    let before = said_on(&agent_row(rotating, &agent_id).await);
+    assert_eq!(
+        (before[1].as_deref(), before[2].as_deref()),
+        (Some("0.1.0"), Some("online")),
+        "the hello of G+1 is written"
+    );
+    mongo.release();
+    LateHello {
+        agent_id,
+        late,
+        current,
+        before,
+    }
+}
+
+/// T39 (P1c, #4467): a hello writes the row only while the row is at its
+/// connection's generation. A hello at G that the registration's read
+/// admitted, and whose write comes after a commit to G+1, is refused at the
+/// admit and has written nothing: the row still names the connection of G+1,
+/// with its version, so that connection's end takes the row offline. A hello
+/// held the same way with no commit meanwhile is written, also on a row from
+/// before FR-103, which has no `token_gen`.
+#[tokio::test]
+async fn a_hello_whose_write_comes_after_the_commit_writes_nothing() {
+    the_late_hello_writes_nothing_with(at_default).await;
+}
+
+/// FR-162 AC7: T39 with the socket budget at `act` on both pods.
+#[tokio::test]
+async fn a_hello_whose_write_comes_after_the_commit_writes_nothing_at_act() {
+    the_budget_ended_nothing(&the_late_hello_writes_nothing_with(at_act).await);
+}
+
+/// T39 on two pods whose socket budget `budget` sets; it hands its pods back.
+async fn the_late_hello_writes_nothing_with(budget: BudgetSettings) -> Vec<TestApp> {
+    let db = format!("roomler_ai_test_{}", uuid::Uuid::new_v4().simple());
+    let (here, mongo) = spawn_behind_a_forwarder(&db, "here", move |s| {
+        s.rc.agent_token_rotation = true;
+        s.rc.presence_sweep_secs = 3600;
+        budget(s);
+    })
+    .await;
+    let rotating = spawn_without_redis(&db, budget).await;
+    let seeded = here.seed_tenant("fr155late").await;
+
+    for (machine, has_the_field) in [("m-fr155-now", true), ("m-fr155-now-absent", false)] {
+        let (agent_id, token) = enroll(&here, &seeded, machine).await;
+        if !has_the_field {
+            rotating
+                .db
+                .collection::<Document>("agents")
+                .update_one(
+                    doc! { "_id": oid(&agent_id) },
+                    doc! { "$unset": { "token_gen": "" } },
+                )
+                .await
+                .unwrap();
+        }
+        let mut socket = open_agent_socket(&here, &token).await;
+        mongo.hold("update", "agents");
+        say_hello_as(&mut socket, LATE_VERSION).await;
+        wait_held(&mongo, "the hello's write of the row").await;
+        mongo.release();
+        wait_registered(&here, &agent_id).await;
+        let row = agent_row(&rotating, &agent_id).await;
+        let [conn_id, version, status] = said_on(&row);
+        assert!(conn_id.is_some(), "{machine}: {row}");
+        assert_eq!(
+            (version.as_deref(), status.as_deref()),
+            (Some(LATE_VERSION), Some("online")),
+            "{machine}: a hello of the row's generation is written"
+        );
+    }
+
+    let LateHello {
+        agent_id,
+        mut late,
+        mut current,
+        before,
+    } = late_hello(&here, &mongo, &rotating, &seeded, "m-fr155-late", 160).await;
+    assert_refused(
+        listen(&mut late, Duration::from_secs(5)).await,
+        "with its write after the commit",
+    );
+    assert_eq!(
+        said_on(&agent_row(&rotating, &agent_id).await),
+        before,
+        "a hello of the generation before the row's writes nothing: the row still says the \
+         connection, the version and the status of the hello of G+1"
+    );
+    assert!(
+        still_served(&mut current).await,
+        "the connection of G+1 stays served"
+    );
+    current.close(None).await.expect("close the socket of G+1");
+    let (app, id) = (&rotating, agent_id.as_str());
+    assert!(
+        within_the_work(|| async move {
+            agent_row(app, id).await.get_str("status").ok() == Some("offline")
+        })
+        .await,
+        "the row goes offline with the connection it names"
+    );
+    vec![here, rotating]
+}
+
+/// T40 (P1c, #4467): with `rc.agent_token_rotation` off, a hello writes the
+/// row whatever its generation, as before. T39's late hello, on a pod with
+/// the switch off: it is written, and its connection is admitted.
+#[tokio::test]
+async fn with_the_switch_off_a_late_hello_is_written_as_before() {
+    the_late_hello_is_written_with(at_default).await;
+}
+
+/// FR-162 AC7: T40 with the socket budget at `act` on both pods.
+#[tokio::test]
+async fn with_the_switch_off_a_late_hello_is_written_as_before_at_act() {
+    the_budget_ended_nothing(&the_late_hello_is_written_with(at_act).await);
+}
+
+/// T40 on two pods whose socket budget `budget` sets; it hands its pods back.
+async fn the_late_hello_is_written_with(budget: BudgetSettings) -> Vec<TestApp> {
+    let db = format!("roomler_ai_test_{}", uuid::Uuid::new_v4().simple());
+    let (off, mongo) = spawn_behind_a_forwarder(&db, "off", move |s| {
+        s.rc.agent_token_rotation = false;
+        s.rc.presence_sweep_secs = 3600;
+        budget(s);
+    })
+    .await;
+    let rotating = spawn_without_redis(&db, budget).await;
+    let seeded = off.seed_tenant("fr155lateoff").await;
+
+    let LateHello {
+        agent_id,
+        mut late,
+        current: _current,
+        before,
+    } = late_hello(&off, &mongo, &rotating, &seeded, "m-fr155-late-off", 161).await;
+    wait_registered(&off, &agent_id).await;
+    let after = said_on(&agent_row(&rotating, &agent_id).await);
+    assert_ne!(after[0], before[0], "the row names the late connection");
+    assert_eq!(
+        (after[1].as_deref(), after[2].as_deref()),
+        (Some(LATE_VERSION), Some("online")),
+        "with the switch off, a late hello is written as before"
+    );
+    assert!(
+        still_served(&mut late).await,
+        "with the switch off, the late connection is admitted"
+    );
+    vec![off, rotating]
 }
 
 /// FR-155 P1e — a stand-in regional relay: its `GET /stats` reports the

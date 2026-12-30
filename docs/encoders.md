@@ -1968,6 +1968,7 @@ that rejects them costs the knob, never the open.
 | the VA driver | the host's (`Suggests: mesa-va-drivers, intel-media-va-driver` — suggests, because Mesa's drags LLVM onto headless servers) | libva's one coupling to a driver is the `__vaDriverInit_1_<minor>` lookup, which walks DOWN from the loader's minor: the newest libva loads every older driver; a driver newer than the bundle fails to load (no VAAPI cells, not a crash) until the next re-vendor |
 | the device | `vaapi::device()` — a `OnceLock` | pinned `vaapi_device` → `/dev/dri/renderD128`…`135` that exist; every encoder, probe and rebuild in the process uses the same node |
 | options | `rc_mode=VBR` on `b:v` = the cap, HRD window, `profile=rext` for HEVC 4:4:4, `async_depth=1` (tier-protected) | no `qp`/`quality` on top of the driver's VBR; a forced I picture is an IDR in `vaapi_encode`. ⚠️ Measured on `h264_vaapi` (Raphael iGPU, 2026-11-02): one scroll delivered 10.7 Mbps under a cap of 2.55, 3.0 and 5.84 M alike, so that cap did not bound the bytes in this range ([FR-35](fr/FR-35-relay-ceiling-learns-the-pair.md#the-kill-switch-ab-2026-11-02)) |
+| the visible picture (#4678) | `hevc_window::exact`, called by `drain_packets` for every packet of `hevc_vaapi` and of no other encoder (`agents/roomlerd/src/encode/ffmpeg/hevc_window.rs`) | an encoder codes whole blocks and its header says how much to hide. FFmpeg 9.0.1 hides what IT added (900 rows → 904). Mesa's `radeonsi` codes 64x16 (→ 912), writes 912 into the header and keeps FFmpeg's window, so 908 rows were shown, 8 of them green, and a click near the bottom landed up to 8 rows too high. A 1080-row desktop got no window at all. Mesa reports its alignment only when it was built against libva 2.21 or newer, and Ubuntu 24.04 has 2.20. The window is therefore written again from the coded size and the size asked for; a header that is right leaves byte for byte as it came. `hevc_vulkan` needs none of it: RADV widens the window itself |
 | cells | `*_vaapi` after the vendor names, `hw: true` by construction | `hevc_vaapi:yuv444` and `vp9_vaapi:yuv444` on the built-in denylist until a driver proves the packed 4:4:4 open |
 
 **The positive cell is AMD.** jupiter and zeus (Raphael iGPU, VCN 3.1, Mesa's
@@ -2457,7 +2458,7 @@ direct `av1_nvenc` session at 144 fps on the dev box (0.4.186, 2026-10-29) climb
 coarsened to the top rung and `set_bitrate` returned. Until its first rung crossing the
 encoder runs at the maxrate it opened with, and after that at the rung, never at the target.
 
-**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:10994-11027`):
+**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:10995-11028`):
 
 | Field | Meaning |
 |---|---|
@@ -2534,7 +2535,7 @@ constant bitrate (`libavcodec/qsvenc.c:628-631`). The runtime then pads every fr
 and `global_quality` is never read. [FR-148](fr/FR-148-path-measured-plan-follows.md)
 measured what follows on CORPLAP-1: a still screen spends the cap (about 0.9 Mbit/s of
 keepalive filler in a 1.64 Mbit/s session), and every real frame, a caret blink's too,
-is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:10460`), so
+is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:10461`), so
 a rebuild-bound rate apply that waits for quiet waits for good: 0 rate moves in 16,719 s.
 
 `qsv_rate_mode = qvbr` (`ROOMLERD_QSV_RATE_MODE`) opens HEVC and H.264 QSV off that
@@ -2627,7 +2628,7 @@ read on silicon.
 Under `inflight_budget = on` the in-flight budget holds frames on a relayed session
 ([FR-148](fr/FR-148-path-measured-plan-follows.md) D51, B4). Both data-channel pumps run
 that gate before they capture: the FFmpeg pump re-polls it every 2 ms
-(`agents/roomlerd/src/peer.rs:8759-8849`) and captures after it (`:8898`), and its
+(`agents/roomlerd/src/peer.rs:8760-8850`) and captures after it (`:8899`), and its
 encoder stamps each frame with the capture's time (`encoder.rs:96-99`, `:2455-2460`), so
 a hold of H ms reaches the encoder as a pts gap of one interval plus H. libvpx, the
 VP9-444 pump's encoder, grants that gap: after a 500 ms hold its next three seconds

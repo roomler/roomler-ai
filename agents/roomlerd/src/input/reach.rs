@@ -500,6 +500,18 @@ fn kwin_granted() -> bool {
     kwinrc_grants(&user, &system, me.trim())
 }
 
+/// #5345 — whether KWin lets this agent's XTest through to the whole desktop
+/// without asking: then a move of ours moves the pointer on the screen. Two small
+/// files, and no look at the X server, whose connection could start one. An older
+/// KWin does not know the setting, and reads as one that lets us through: whoever
+/// asks here takes the doubt that way.
+pub(crate) fn kwin_lets_our_xtest_through() -> bool {
+    #[cfg(all(target_os = "linux", feature = "enigo-input"))]
+    return kwin_granted();
+    #[cfg(not(all(target_os = "linux", feature = "enigo-input")))]
+    false
+}
+
 /// The pure half of [`xwayland_ei_route`]: from an Xwayland's NUL-separated
 /// command line, and whether a compositor handed it an EI socket, how its
 /// XTest reaches EI. `granted` is asked only on KWin's route.

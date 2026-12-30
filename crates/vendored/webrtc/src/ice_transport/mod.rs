@@ -230,6 +230,21 @@ impl RTCIceTransport {
                 _ => return Err(Error::ErrICERoleUnknown),
             };
 
+            // Roomler patch (#5458): `state` is stored by the agent's own task,
+            // in the handler above, while `dial` and `accept` return as soon as
+            // a pair is selected. That task can hold `Checking` and not have
+            // stored it yet; the DTLS start that follows then read `New`,
+            // refused with `ErrICEConnectionNotStarted`, and was never tried
+            // again. This stands in for that `Checking` alone: any state
+            // already stored stays (`stop`'s `Closed` too), and the task's
+            // later ones still land in their order.
+            let _ = self.state.compare_exchange(
+                RTCIceTransportState::New as u8,
+                RTCIceTransportState::Checking as u8,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+
             let config = Config {
                 conn: Arc::clone(&conn),
                 buffer_size: self.gatherer.setting_engine.get_receive_mtu(),

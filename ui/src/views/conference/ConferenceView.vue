@@ -567,7 +567,7 @@ async function confirmSwitch() {
   // answers, or the store would join it again by itself (#5410).
   const { tenantId: tid, roomId: rid } = conferenceStore
   joining.value = true // the button is this switch's until its join ends
-  conferenceStore.leaveRoom()
+  conferenceStore.leaveRoom('person')
   if (tid && rid) {
     try {
       if (!(await doneWithin(roomStore.leaveCall(tid, rid), LEAVE_WAIT_MS))) {
@@ -739,8 +739,8 @@ async function doJoin() {
     // A newer join has the page, and says what there is to say. Where the
     // person is not in this room by it, this one's place in it ends below.
     if (join.replaced() && conferenceStore.holdsRoom(rid)) return
-    // #5280 — nor is there a word to add when the store's rejoin failed: it
-    // left the call and said why.
+    // Nor is there a word to add when the person left the call themselves, or
+    // when the store's rejoin failed: it left the call and said why (#5280).
     const said = (err as { said?: boolean }).said === true
     const say = () => {
       if (!sessionEnded && !said && !join.replaced() && !anotherCallPage()) sayJoinFailed(err as Error)
@@ -852,7 +852,7 @@ async function leaveThisCall(): Promise<boolean> {
   conferenceStore.stopActiveSpeaker()
 
   // Leave via conference store (tears down mediasoup), before anything waits
-  conferenceStore.leaveRoom()
+  conferenceStore.leaveRoom('person')
   joined.value = false
   showChat.value = false
   showFiles.value = false

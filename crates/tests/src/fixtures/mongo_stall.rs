@@ -19,6 +19,11 @@
 //! - **release**: every held message goes on to the server, late, and the
 //!   connection passes again. What the server answers reaches the client if
 //!   the client is still there.
+//! - **lose**: [`MongoStall::lose_request`] and [`MongoStall::lose_answer`] end
+//!   the connection of the next such command, once: before the command reaches
+//!   the server, or once the server has carried it out, so that its answer
+//!   never reaches the driver. Either way the driver sees a network error, and
+//!   only the row says which of the two it was.
 //!
 //! The forwarder runs on a runtime of its own, on a thread of its own, so it
 //! forwards while the test's thread is busy. A `TestApp`'s teardown does not
@@ -28,7 +33,7 @@
 //! Dropping the forwarder stops its runtime, which closes its sockets.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bson::Document;
@@ -60,10 +65,21 @@ impl Hold {
     }
 }
 
+/// What a connection loses, before it ends.
+#[derive(Clone, Copy)]
+enum Loss {
+    /// The command: the server never reads it.
+    Request,
+    /// The answer: the server has carried the command out.
+    Answer,
+}
+
 #[derive(Default)]
 struct Shared {
     /// What is held now.
     holds: Mutex<Vec<Hold>>,
+    /// What is lost next, each once.
+    losses: Mutex<Vec<(Hold, Loss)>>,
     /// Messages held so far, released or not.
     held: AtomicU64,
     /// Messages held now, not yet released.
@@ -75,6 +91,13 @@ impl Shared {
         // A std mutex, held for the read only, never across an await.
         let holds = self.holds.lock().expect("holds");
         holds.iter().any(|hold| hold.takes(sent))
+    }
+
+    /// What `sent`'s connection loses, taken off the list.
+    fn loss(&self, sent: &Command) -> Option<Loss> {
+        let mut losses = self.losses.lock().expect("losses");
+        let at = losses.iter().position(|(which, _)| which.takes(sent))?;
+        Some(losses.remove(at).1)
     }
 }
 
@@ -165,6 +188,33 @@ impl MongoStall {
         });
     }
 
+    /// End the connection of the next `command` on `collection` before the
+    /// server reads it.
+    pub fn lose_request(&self, command: &str, collection: &str) {
+        self.lose(command, collection, Loss::Request);
+    }
+
+    /// End the connection of the next `command` on `collection` once the
+    /// server has carried it out, without its answer.
+    pub fn lose_answer(&self, command: &str, collection: &str) {
+        self.lose(command, collection, Loss::Answer);
+    }
+
+    fn lose(&self, command: &str, collection: &str, loss: Loss) {
+        let which = Hold {
+            command: command.to_string(),
+            collection: collection.to_string(),
+            filter: Document::new(),
+        };
+        let mut losses = self.shared.losses.lock().expect("losses");
+        losses.push((which, loss));
+    }
+
+    /// Whether every loss asked for has been made.
+    pub fn lost_all(&self) -> bool {
+        self.shared.losses.lock().expect("losses").is_empty()
+    }
+
     /// Forward every held message, late, and hold nothing more.
     pub fn release(&self) {
         self.shared.holds.lock().expect("holds").clear();
@@ -231,13 +281,15 @@ async fn accept_loop(
         let _ = server.set_nodelay(true);
         let (client_rx, client_tx) = client.into_split();
         let (server_rx, server_tx) = server.into_split();
+        let answer_lost = Arc::new(AtomicBool::new(false));
         tokio::spawn(up(
             client_rx,
             server_tx,
             shared.clone(),
             released.subscribe(),
+            answer_lost.clone(),
         ));
-        tokio::spawn(down(server_rx, client_tx));
+        tokio::spawn(down(server_rx, client_tx, answer_lost));
     }
 }
 
@@ -248,6 +300,7 @@ async fn up(
     mut to: OwnedWriteHalf,
     shared: Arc<Shared>,
     mut released: watch::Receiver<u64>,
+    answer_lost: Arc<AtomicBool>,
 ) {
     loop {
         let mut message = vec![0u8; 16];
@@ -267,19 +320,27 @@ async fn up(
             let _ = to.shutdown().await;
             return;
         }
-        if let Some(sent) = command_of(&message)
-            && shared.holds(&sent)
+        let sent = command_of(&message);
+        if let Some(sent) = &sent
+            && shared.holds(sent)
         {
             shared.held.fetch_add(1, Ordering::SeqCst);
             shared.waiting.fetch_add(1, Ordering::SeqCst);
             // Marked seen first, so a release from here on is not missed.
             released.borrow_and_update();
-            while shared.holds(&sent) {
+            while shared.holds(sent) {
                 if released.changed().await.is_err() {
                     return;
                 }
             }
             shared.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+        match sent.and_then(|sent| shared.loss(&sent)) {
+            // The server's side closes with `to`, and the client's after it.
+            Some(Loss::Request) => return,
+            // Before the command goes on: the next bytes back are its answer.
+            Some(Loss::Answer) => answer_lost.store(true, Ordering::SeqCst),
+            None => {}
         }
         if to.write_all(&message).await.is_err() {
             return;
@@ -287,9 +348,16 @@ async fn up(
     }
 }
 
-/// The server-to-client side of one connection: bytes, as they come.
-async fn down(mut from: OwnedReadHalf, mut to: OwnedWriteHalf) {
-    let _ = tokio::io::copy(&mut from, &mut to).await;
+/// The server-to-client side of one connection: bytes, as they come, up to
+/// an answer that is lost.
+async fn down(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, answer_lost: Arc<AtomicBool>) {
+    let mut bytes = vec![0u8; 16 * 1024];
+    while let Ok(n) = from.read(&mut bytes).await {
+        if n == 0 || answer_lost.load(Ordering::SeqCst) || to.write_all(&bytes[..n]).await.is_err()
+        {
+            break;
+        }
+    }
     let _ = to.shutdown().await;
 }
 
