@@ -3309,8 +3309,8 @@ fn enforce_notes(
             );
         }
         1 => notes.push(
-            "Only one browser is on the list. If you lose it, somebody has to be at this device, \
-             or run a command on it, to let another in."
+            "Only one browser is on the list. If you lose it, or clear its site data, somebody \
+             has to be at this device, or run a command on it, to let another in."
                 .into(),
         ),
         _ => {}

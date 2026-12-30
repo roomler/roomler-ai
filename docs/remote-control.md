@@ -5381,8 +5381,8 @@ sequenceDiagram
   `crypto.subtle`, and a page that cannot verify does not ask
   ([`peerAuthCanVerify`, `peerAuth.ts:138`](../ui/src/utils/peerAuth.ts#L138)), or every answer would read
   as a bad signature.
-- **What the device signs** ([`peer_auth_transcript`, `signaling.rs:316`](../crates/remote_control/src/signaling.rs#L316);
-  [`sign_answer`, `peer_auth.rs:294`](../agents/roomlerd/src/peer_auth.rs#L294)): the transcript above,
+- **What the device signs** ([`peer_auth_transcript`, `signaling.rs:353`](../crates/remote_control/src/signaling.rs#L353);
+  [`sign_answer`, `peer_auth.rs:331`](../agents/roomlerd/src/peer_auth.rs#L331)): the transcript above,
   ECDSA P-256 over SHA-256 as WebCrypto verifies it. The daemon signs at both places an answer leaves it, so a
   GUI worker that built the answer never holds the key.
 - **What the page does with the answer** ([`judgePeerAuth`, `peerAuth.ts:267`](../ui/src/utils/peerAuth.ts#L267),
@@ -5426,9 +5426,9 @@ changed** in every browser that pinned the old one, even when the server revives
 machine is a new identity until a person says otherwise.
 
 **The other direction: the device judges the browser (P1c).** The daemon judges the browser behind every in-org
-offer as it notes it ([`judge_offer`, `peer_auth.rs:241`](../agents/roomlerd/src/peer_auth.rs#L241)),
+offer as it notes it ([`judge_offer`, `peer_auth.rs:259`](../agents/roomlerd/src/peer_auth.rs#L259)),
 and the hub records the verdict on the session's `session_started` audit row
-([`forward_answer`, `hub.rs:2681`](../crates/modules/fleet/src/hub.rs#L2681)). Under `audit`, the
+([`forward_answer`, `hub.rs:2715`](../crates/modules/fleet/src/hub.rs#L2715)). Under `audit`, the
 default, nothing is refused; the record is what the fleet's audit week is counted over.
 
 | Verdict | Means | Under `audit` | Under `enforce` (P3b) |
@@ -5476,6 +5476,11 @@ sequenceDiagram
   `audit`. An organization joined under `enforce`, or enrolled anew after its files were wiped, starts with an empty
   list, so each of its sessions is refused until a browser is trusted.
 - ⚠️ **A device with no browser of its list at hand, and no remote commands or SSH, needs a visit.**
+- ⚠️ **A browser that has lost its key is another browser.** The key lies in the site's IndexedDB and nowhere else.
+  Clearing the site's data deletes it, a private window or another profile never had it, and a browser may drop the
+  data of a site it needs the room of. Safari deletes it after 7 days in which nobody used the site
+  ([WebKit](https://webkit.org/tracking-prevention/)). So two browsers on the list are the least, and Safari should
+  not be the only one. The page does not ask the browser to keep its data (`navigator.storage.persist()`).
 - ⚠️ **A daemon older than P3b reads `enforce` as `audit`** and writes it back so: after a rollback the device lets
   every browser in, and `enforce` has to be set again.
 
@@ -5490,7 +5495,7 @@ sequenceDiagram
 
   | | |
   |---|---|
-  | Who may, the list included | whoever may answer a consent prompt: the person at the screen, SYSTEM and an elevated administrator on Windows; root and the daemon's own account on Unix; over the person-at-the-device socket, the person at the seat at that moment ([`refused`, `browsers.rs:115`](../crates/localapi/src/browsers.rs#L115)). Wider than `config set peer_auth`, on purpose: a computer nobody sits at must be reachable for its reset, and those accounts can edit its files anyway |
+  | Who may, the list included | whoever may answer a consent prompt: the person at the screen, SYSTEM and an elevated administrator on Windows; root and the daemon's own account on Unix; over the person-at-the-device socket, the person at the seat at that moment ([`refused`, `browsers.rs:159`](../crates/localapi/src/browsers.rs#L159)). Wider than `config set peer_auth`, on purpose: a computer nobody sits at must be reachable for its reset, and those accounts can edit its files anyway |
   | `remove` | takes the whole key, off every organization's list and for every person who used that browser. The device meets it anew at its next session; under `enforce` it refuses it |
   | `trust` | puts a browser `enforce` refused on the list, by its whole key. Only one of the last 16 refused since the daemon started: their signatures held, so the key is really that browser's. Compare the fingerprint with the one the refused page shows first |
   | `reset` | empties the list of every organization the device is in, a damaged file and one a newer build wrote included. It saves the config first: `enforce`, or a policy word this build does not know, is `audit` before the list is empty. `off` stays `off` |
@@ -5500,7 +5505,7 @@ sequenceDiagram
   nothing else ([`pick_config_path`, `app.rs:1173`](../agents/roomlerd/src/app.rs#L1184)), so no daemon copies a
   person's config, or its `peer-auth/`, to the machine-global path any more: the copy after a healthy run and the
   key adoption #3096 added to it are gone. A key is read from its file or made there
-  ([`load_or_make`, `peer_auth.rs:1015`](../agents/roomlerd/src/peer_auth.rs#L1015)). An administrator who moves an
+  ([`load_or_make`, `peer_auth.rs:1260`](../agents/roomlerd/src/peer_auth.rs#L1260)). An administrator who moves an
   enrollment to the machine-global path by hand moves its `peer-auth/` folder with it
   ([the SystemContext checklist](operator-systemcontext-smoke.md), step 2c): an enrollment that arrives without its
   key mints a new one, and every browser that pinned the device reads it as `key-changed`, though the device's
@@ -5528,7 +5533,7 @@ sequenceDiagram
 - **The daemon writes them as that repair leaves them** (#3956). A new enrollment's device key, a browser key
   the device has not seen before, and a `peer-auth\` the daemon makes for them are made sealed (owner
   Administrators, protected, SYSTEM and Administrators alone) in the call that creates them, then renamed into
-  place by handle ([`machine::write`, `peer_auth.rs:1468`](../agents/roomlerd/src/peer_auth.rs#L1468)). The
+  place by handle ([`machine::write`, `peer_auth.rs:1713`](../agents/roomlerd/src/peer_auth.rs#L1713)). The
   next start's repair has nothing to change on them, so its `machine tree: repaired` line still means an entry
   drifted. A `peer-auth\` that is there is written into as it is, never re-sealed or moved (the repair's as-found
   rule decides on it), and one that is a link is never written through: that key is not kept, so not offered.
@@ -5536,18 +5541,18 @@ sequenceDiagram
 - **Any other config an elevated or SYSTEM daemon runs, it seals itself.** On Windows, a daemon that runs
   elevated or as SYSTEM with a config outside the machine folder keeps `peer-auth\` sealed to SYSTEM and
   Administrators: owner Administrators, protected, nothing inherited, and every file read and written by handle
-  ([`seal`, `peer_auth.rs:1678`](../agents/roomlerd/src/peer_auth.rs#L1678)).
+  ([`seal`, `peer_auth.rs:1923`](../agents/roomlerd/src/peer_auth.rs#L1923)).
 
   | Who decides | Rule |
   |---|---|
-  | [`keeping`, `peer_auth.rs:1202`](../agents/roomlerd/src/peer_auth.rs#L1202) | sealed only on Windows, elevated or SYSTEM, outside the machine folder, switch on. Unix keeps 0700/0600; the machine folder stays `machine_tree`'s |
+  | [`keeping`, `peer_auth.rs:1447`](../agents/roomlerd/src/peer_auth.rs#L1447) | sealed only on Windows, elevated or SYSTEM, outside the machine folder, switch on. Unix keeps 0700/0600; the machine folder stays `machine_tree`'s |
   | the first seal, per run | reads the folder as found, then seals it: a folder and key file Administrators or SYSTEM own are sealed in place, the key kept byte for byte, so no browser warns |
   | | a folder or key file another account owns is never used: moved aside by handle (the folder as `peer-auth.moved-<unix>`, a file as `peer-auth.<name>.not-sealed-<UTC>` in the config folder), nothing deleted, and a new key made, which each browser that knew the old one warns about once. Where a policy gives an elevated process's files to its person (the "object creator" default owner), the first seal makes a new key |
   | | a browser-key file is kept only when its folder and the file were closed to every other account as found; otherwise it is moved aside, and each browser reads `unknown` once more |
   | every read after it | judged with [`verdict`, `machine_tree.rs:232`](../crates/agent-core/src/machine_tree.rs#L232) on the handle it reads through: a key file another account can change is not offered (the hello carries none, so the viewer shows **Unverified**), and a browser-key file another account can change is not read |
   | a config folder that cannot be held as itself | redirected to a share, or reached through a link: the key is kept as before, no browser key is read or kept, and that is said once |
   | a run neither elevated nor SYSTEM | a per-user install: nothing is sealed or changed. At a folder an elevated run sealed it offers no key, deletes nothing, and says once why and what to do: start it elevated again, or an administrator moves the folder away (a new key, one warning per browser) |
-  | `ROOMLERD_PEER_AUTH_SEAL=0` | read from the service's `Environment` value only ([`seal_enabled_in`, `peer_auth.rs:1231`](../agents/roomlerd/src/peer_auth.rs#L1231)), never the process's environment or the config: the switch is the service's, set where only an administrator sets it. Off keeps the behaviour from before, said once |
+  | `ROOMLERD_PEER_AUTH_SEAL=0` | read from the service's `Environment` value only ([`seal_enabled_in`, `peer_auth.rs:1476`](../agents/roomlerd/src/peer_auth.rs#L1476)), never the process's environment or the config: the switch is the service's, set where only an administrator sets it. Off keeps the behaviour from before, said once |
 
   A later change that runs this worker with standard rights must first hand the sealed folder back to the person's
   account (the SYSTEM host can), or each such device makes a new key once.

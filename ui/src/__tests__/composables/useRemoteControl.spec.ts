@@ -6159,6 +6159,8 @@ describe('#2092: a device that does not let this browser in', () => {
     const fp = '3f2a 9c01 77de 0b4e 51c8'
     expect(friendlyEndReason('agent_hangup', 'unknown_controller', null, false, fp)).toContain(fp)
     expect(friendlyEndReason('agent_hangup', 'unknown_controller')).not.toContain('fingerprint')
+    // The person may be in the browser the device knew, with its key gone.
+    expect(friendlyEndReason('agent_hangup', 'unknown_controller')).toMatch(/site data was cleared/)
   })
 })
 

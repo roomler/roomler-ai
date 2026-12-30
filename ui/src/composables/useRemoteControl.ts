@@ -932,6 +932,7 @@ export function refusedBrowserMessage(limit: unknown, thisBrowser: string | null
     case 'unknown_controller':
       return (
         'This device lets in only the browsers on its list, and this browser is not on it. ' +
+        'A private window counts as another browser, and so does one whose site data was cleared. ' +
         'Connect from a browser it knows. Or have someone at the device trust this one, in the ' +
         'Roomler app under Settings, Browsers' +
         (thisBrowser ? `: its fingerprint is ${thisBrowser}.` : '.')
