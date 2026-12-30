@@ -2718,6 +2718,7 @@ rung of 3 Mbit/s, with a pane of text that scrolls
 | `rc_max_rate` written before a frame | acts on that frame, up and down: ×3 and ×1 in turn give every second frame three shares. A key frame right after the return was 40 KB on HEVC against 34, and the same on AV1; still at ×3 it was 99, which is why a key frame is never given more |
 | the cost of a write | none that `submit_us` shows, at every frame |
 | `rc_buffer_size` under about a third of a second of the rate given | `cq` stops binding: the encoder spends all it is given, down to quantizer 0. So a short reservoir goes only with a frame that was short of bits |
+| `rc_buffer_size` of about two frames at the rate given, on a frame that is short | HEVC and H.264 leave their coarsest quantizer, under the rung too: at half the rung with 8 ms a movement on H.264 starts with 17 KB, at three rungs with 100 ms with 56. AV1 does not follow it: it gains from the rate, and from 50 ms up |
 | `rc_buffer_size` of a second, with ×3 | a page turned in the middle of a scroll takes the reservoir: 69 KB on AV1 and 61 on HEVC, against 37 and 39 without the lift |
 | a hard picture | overshoots its share, today as well: AV1 has no quantizer above 255 to go to |
 
