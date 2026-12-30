@@ -63,9 +63,14 @@ impl GpuForm {
         self.0.in_use.store(gpu, Ordering::Release);
     }
 
-    /// The ladder rebuilds the encoder after errors.
+    /// The ladder rebuilds the encoder after errors: a form in use gives way,
+    /// for the rest of the session. At the first rebuild, not after a second
+    /// try: the CPU form costs a session some milliseconds a frame, and a hang
+    /// tried twice costs it another [`ANSWER_WITHIN`](super::thread::ANSWER_WITHIN).
     pub(crate) fn rebuilt_after_errors(&self) {
-        // Red first: nothing remembers the failure.
+        if self.0.in_use.load(Ordering::Acquire) {
+            self.0.gave_way.store(true, Ordering::Release);
+        }
     }
 
     /// Whether this session's opens take CPU frames from now on.
