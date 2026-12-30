@@ -21,10 +21,12 @@
 //! our server and all our domains are among it. What somebody added is left alone.
 //!
 //! **The limit** ([`Pace`]). Nothing here tells another program from a person, so a
-//! loss is written again whoever caused it: five times within about a minute, then
-//! once an hour for a day, then not any more. Once the settings have stood for an
-//! hour all of that is there again. `ROOMLERD_DNS_LINK_KEEP=0`: looked at, and never
-//! written again.
+//! loss is written again whoever caused it: the first at once, and against somebody
+//! who takes the settings away each time after a wait that doubles from 4 s to ten
+//! minutes. It never ends, for nothing tells that the other one has: names of ours
+//! are back ten minutes after it, at the latest. Once the settings have stood for ten
+//! minutes a loss is a first one again. `ROOMLERD_DNS_LINK_KEEP=0`: looked at, and
+//! never written again.
 //!
 //! **A stop of systemd-resolved is no loss.** Nothing asks it while it is away, and
 //! once it is back it is told once, if it did not keep the settings itself.
@@ -76,10 +78,10 @@ struct Times {
     /// From a loss, and from a write, to the next step: another program may not
     /// have finished.
     settle: Duration,
-    /// Between the first two writes of a loss; doubled for each one after them.
+    /// Between the first two writes; doubled for each one after them, up to `rest`.
     gap: Duration,
-    /// Between two writes once the first ones are used up, and how long the settings
-    /// have to stand until all of them are there again.
+    /// The longest wait between two writes, and how long the settings have to stand
+    /// until a loss is a first one again.
     rest: Duration,
     /// Between two looks with `resolvectl` where the file tells nothing.
     blind: Duration,
@@ -89,12 +91,12 @@ const TIMES: Times = Times {
     look: Duration::from_secs(5),
     settle: Duration::from_secs(2),
     gap: Duration::from_secs(4),
-    rest: Duration::from_secs(3600),
+    rest: Duration::from_secs(600),
     blind: Duration::from_secs(60),
 };
-/// How often a loss is written again at first, and then once a [`Times::rest`].
-const TRIES: u32 = 5;
-const RESTS: u32 = 24;
+/// After so many writes, about a minute, a loss is no longer called a passing one: the
+/// status and the log say that somebody takes the settings away each time.
+const PASSING: u32 = 5;
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
@@ -365,9 +367,8 @@ struct Asked {
 enum Standing {
     Ours = 0,
     TakenAway,
-    /// The first writes of the limit are used up, or all of them.
-    OnceAnHour,
-    GivenUp,
+    /// [`PASSING`] writes did not last.
+    EachTime,
     /// `ROOMLERD_DNS_LINK_KEEP=0`.
     LeftAway,
     NobodyThere,
@@ -380,8 +381,7 @@ impl Standing {
         [
             Self::Ours,
             Self::TakenAway,
-            Self::OnceAnHour,
-            Self::GivenUp,
+            Self::EachTime,
             Self::LeftAway,
             Self::NobodyThere,
             Self::NoLink,
@@ -396,13 +396,9 @@ impl Standing {
                 "another program, or a person, took the DNS settings off the overlay's interface; \
                  they are written again within seconds"
             }
-            Self::OnceAnHour => {
+            Self::EachTime => {
                 "another program takes the DNS settings off the overlay's interface each time they \
-                 are written; the next try is within the hour"
-            }
-            Self::GivenUp => {
-                "another program takes the DNS settings off the overlay's interface each time they \
-                 are written; they stay away until the daemon starts again"
+                 are written; the next try is within ten minutes"
             }
             Self::LeftAway => {
                 "another program, or a person, took the DNS settings off the overlay's interface, \
@@ -723,9 +719,10 @@ enum Saw {
     Nobody,
 }
 
-/// How often a loss is written again.
+/// When a loss is written again.
 #[derive(Default)]
 struct Pace {
+    /// The writes since the settings last stood for a [`Times::rest`].
     tries: u32,
     last: Option<Instant>,
     stands_since: Option<Instant>,
@@ -733,16 +730,14 @@ struct Pace {
 }
 
 impl Pace {
-    /// How long until the next write may come. `None`: none comes any more.
-    fn wait(&self, now: Instant, times: &Times) -> Option<Duration> {
-        let after = match self.tries {
-            0 => return Some(Duration::ZERO),
-            tries if tries < TRIES => times.gap * (1 << (tries - 1)),
-            tries if tries < TRIES + RESTS => times.rest,
-            _ => return None,
+    /// How long until the next write may come. It counts from the last write and not
+    /// from the loss, so one that lasted for a [`Times::rest`] never makes the next wait.
+    fn wait(&self, now: Instant, times: &Times) -> Duration {
+        let Some((doubled, last)) = self.tries.checked_sub(1).zip(self.last) else {
+            return Duration::ZERO;
         };
-        let since = self.last.map_or(after, |last| now - last);
-        Some(after.saturating_sub(since))
+        let after = times.gap * (1 << doubled.min(16));
+        after.min(times.rest).saturating_sub(now - last)
     }
 
     fn tried(&mut self, now: Instant) {
@@ -755,14 +750,13 @@ impl Pace {
     }
 
     /// The settings stand. Returns whether they have stood long enough just now that
-    /// a limit that had been reached is whole again.
+    /// what was said of somebody who takes them away each time is over.
     fn stands(&mut self, now: Instant, times: &Times) -> bool {
         let since = *self.stands_since.get_or_insert(now);
         if now - since < times.rest {
             return false;
         }
-        let reached = [Some(Standing::OnceAnHour), Some(Standing::GivenUp)];
-        reached.contains(&std::mem::take(self).said)
+        std::mem::take(self).said == Some(Standing::EachTime)
     }
 }
 
@@ -845,8 +839,8 @@ impl Eye {
                     info!(
                         target: ROUTE_GUARD_LOG,
                         link = %link.name,
-                        "magicdns: the link's DNS settings have stood for an hour; a loss is \
-                         written again at once from here on (#5363)"
+                        "magicdns: the link's DNS settings have stood for ten minutes; a loss \
+                         is written again at once from here on (#5363)"
                     );
                 }
                 times.look
@@ -858,34 +852,25 @@ impl Eye {
                     return times.look;
                 }
                 let lost = now - *self.lost.get_or_insert(now);
-                if lost < times.settle {
-                    link.now(Standing::TakenAway);
-                    return times.settle.saturating_sub(lost);
-                }
-                let wait = if self.is_back {
-                    Some(Duration::ZERO)
+                let paced = if self.is_back {
+                    Duration::ZERO
                 } else {
                     self.pace.wait(now, times)
                 };
-                match wait {
-                    Some(wait) if wait.is_zero() && fresh => self.write(link, want, turn, now),
+                let wait = paced.max(times.settle.saturating_sub(lost));
+                if !wait.is_zero() {
+                    if self.pace.tries >= PASSING && !paced.is_zero() {
+                        self.say(link, Standing::EachTime, servers, domains);
+                    } else {
+                        link.now(Standing::TakenAway);
+                    }
+                    wait.min(times.look)
+                } else if fresh {
+                    self.write(link, want, turn, now)
+                } else {
                     // What stands now is what counts, not what stood at an earlier look.
-                    Some(wait) if wait.is_zero() => {
-                        self.settings = None;
-                        wait
-                    }
-                    Some(wait) => {
-                        if self.pace.tries >= TRIES {
-                            self.say(link, Standing::OnceAnHour, servers, domains);
-                        } else {
-                            link.now(Standing::TakenAway);
-                        }
-                        wait.min(times.look)
-                    }
-                    None => {
-                        self.say(link, Standing::GivenUp, servers, domains);
-                        times.look
-                    }
+                    self.settings = None;
+                    wait
                 }
             }
             _ => {
@@ -939,7 +924,7 @@ impl Eye {
         times.settle
     }
 
-    /// The settings stay away, for an hour or for good: said once, with what stands
+    /// The settings stay away, for minutes or for good: said once, with what stands
     /// there by number alone.
     fn say(&mut self, link: &Link, standing: Standing, servers: usize, domains: usize) {
         link.now(standing);
@@ -947,8 +932,10 @@ impl Eye {
             return;
         }
         let what = match standing {
-            Standing::OnceAnHour => "written again once an hour from here on",
-            Standing::GivenUp => "not written again until the daemon starts again",
+            Standing::EachTime => {
+                "that is so each time they are written, so the wait for the next one grows to ten \
+                 minutes"
+            }
             _ => "ROOMLERD_DNS_LINK_KEEP=0 leaves them away",
         };
         warn!(

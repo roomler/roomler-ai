@@ -319,10 +319,13 @@ fn what_was_taken_away_is_written_again_once() {
     rig.secs(10);
     assert_eq!(rig.host.written(), BOTH_AGAIN);
 
-    // One of the two programs' settings is enough.
-    rig.host.has().link[1].pop();
-    rig.secs(10);
-    assert_eq!(rig.host.written(), BOTH_AGAIN);
+    // One of the two programs' settings is enough: a domain, or the server alone.
+    for half in 0..2 {
+        rig.secs(HOUR);
+        rig.host.has().link[1 - half].pop();
+        rig.secs(10);
+        assert_eq!(rig.host.written(), BOTH_AGAIN);
+    }
 
     rig.zone = None;
     assert_eq!(rig.host.written(), ["revert roomler0"]);
@@ -334,59 +337,127 @@ fn what_was_taken_away_is_written_again_once() {
     assert_eq!(rig.host.written(), ["dns 5 192.0.2.53", "domain 5 ~."]);
 }
 
-/// Somebody who takes it away each time: five writes in about a minute, then one an
-/// hour for a day, then none.
+/// The waits between writes that do not last, in seconds: doubled up to ten minutes.
+const WAITS: [u64; 10] = [4, 8, 16, 32, 64, 128, 256, 512, 600, 600];
+
+/// Somebody who takes it away each time, all day: the writes come ever more rarely, and
+/// they do not end. The status says who it is and when the next one comes.
 #[test]
-fn two_programs_do_not_write_against_each_other_without_end() {
+fn against_one_that_takes_it_away_each_time_the_wait_grows_to_ten_minutes() {
     let mut rig = Rig::new();
     rig.secs(60);
     let from = rig.host.has().after.as_secs();
-    rig.run(120, Fake::taken_away);
-    let after: Vec<u64> = rig.host.written_at().iter().map(|at| at - from).collect();
-    assert_eq!(after.len(), 5, "{after:?}");
-    assert!(after[0] <= 10 && after[4] <= 90, "{after:?}");
-    let gaps: Vec<u64> = after.windows(2).map(|two| two[1] - two[0]).collect();
-    assert_eq!(gaps, [4, 8, 16, 32]);
-    assert_eq!(rig.standing(), Standing::OnceAnHour);
-
-    rig.run(5 * HOUR, Fake::taken_away);
-    let hourly = rig.host.written_at();
-    assert_eq!(hourly.len(), 5, "{hourly:?}");
-    let gaps = hourly.windows(2).map(|two| two[1] - two[0]);
-    assert_eq!(gaps.min(), Some(HOUR), "{hourly:?}");
-
-    rig.run(72 * HOUR, Fake::taken_away);
-    assert_eq!(rig.host.written_at().len(), 19, "24 in all, and no more");
-    assert_eq!(rig.standing(), Standing::GivenUp);
+    rig.run(60, Fake::taken_away);
+    assert_eq!(
+        rig.standing(),
+        Standing::TakenAway,
+        "it may be a passing one"
+    );
+    rig.run(HOUR - 60, Fake::taken_away);
+    let at = rig.host.written_at();
+    assert!(at[0] - from <= 10, "{at:?}");
+    let waits: Vec<u64> = at.windows(2).map(|two| two[1] - two[0]).collect();
+    assert_eq!(waits[..WAITS.len()], WAITS, "{at:?}");
+    assert_eq!(rig.standing(), Standing::EachTime);
     let words = rig.lost().unwrap();
-    assert!(words.contains("until the daemon starts again"), "{words}");
+    assert!(words.contains("another program"), "{words}");
+    assert!(words.contains("within ten minutes"), "{words}");
+
+    rig.run(24 * HOUR, Fake::taken_away);
+    let at = rig.host.written_at();
+    let waits: Vec<u64> = at.windows(2).map(|two| two[1] - two[0]).collect();
+    assert!(waits.iter().all(|wait| *wait == 600), "{waits:?}");
+    assert!((143..=145).contains(&at.len()), "{}", at.len());
 }
 
-/// Once the settings have stood for an hour, a loss has its five tries again. Before
-/// that it has not.
+/// It ends, after two minutes or after two days: ours stands ten minutes later at the
+/// latest. Losses that come hours after it are written again within seconds, the first
+/// and the second.
 #[test]
-fn the_limit_is_whole_again_after_an_hour_of_standing() {
-    let mut rig = Rig::new();
-    rig.run(120, Fake::taken_away);
-    assert_eq!(rig.host.written_at().len(), 5);
-    // The other program has ended. The hourly write stands from here on.
-    rig.secs(HOUR);
-    assert_eq!(rig.host.written_at().len(), 1);
-    assert_eq!(rig.standing(), Standing::Ours);
-    rig.secs(HOUR / 2);
-    rig.host.taken_away();
-    rig.secs(60);
-    assert_eq!(rig.host.written(), NOTHING, "it has not stood for an hour");
-    assert_eq!(rig.standing(), Standing::OnceAnHour);
+fn once_the_other_one_has_ended_a_loss_is_a_first_one_again() {
+    for fight in [120, 9 * HOUR, 48 * HOUR] {
+        let mut rig = Rig::new();
+        rig.run(fight, Fake::taken_away);
+        rig.host.taken_away();
+        rig.secs(610);
+        assert_eq!(rig.standing(), Standing::Ours, "after {fight} s");
+        rig.secs(3 * HOUR);
+        rig.host.written();
+        for _ in 0..2 {
+            rig.host.taken_away();
+            rig.secs(12);
+            assert_eq!(rig.host.written(), ZONE_AGAIN, "after {fight} s");
+            assert_eq!(rig.standing(), Standing::Ours);
+        }
+    }
+}
 
-    rig.secs(HOUR);
-    assert_eq!(rig.host.written_at().len(), 1);
-    rig.secs(HOUR + 60);
-    let from = rig.host.has().after.as_secs();
-    rig.run(120, Fake::taken_away);
-    let at = rig.host.written_at();
-    assert_eq!(at.len(), 5, "{at:?}");
-    assert!(at[0] - from <= 10, "at once: {at:?}");
+/// One that comes back every twelve minutes is no fight, however long it goes on: each
+/// loss is over within ten seconds.
+#[test]
+fn a_loss_every_few_minutes_is_written_again_each_time() {
+    let mut rig = Rig::new();
+    for n in 0..200 {
+        rig.secs(12 * 60 - 10);
+        assert_eq!(rig.host.written(), NOTHING, "loss {n}");
+        rig.host.taken_away();
+        rig.secs(10);
+        assert_eq!(rig.host.written(), ZONE_AGAIN, "loss {n}");
+    }
+    // The settings have stood for ten minutes just now and then, so nobody is accused.
+    assert_eq!(rig.standing(), Standing::Ours);
+    assert!(rig.eye.pace.tries <= 1);
+}
+
+/// Whatever takes it away, and whenever: what was written ten minutes ago or more is
+/// written again within ten seconds, nothing waits for longer than that, and there are
+/// never forty writes in an hour.
+#[test]
+fn neither_the_wait_nor_the_writes_are_without_a_bound() {
+    for seed in 1..=60u64 {
+        let mut rig = Rig::new();
+        let mut dice = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut roll = move |sides: usize| {
+            dice ^= dice << 13;
+            dice ^= dice >> 7;
+            dice ^= dice << 17;
+            (dice % sides as u64) as usize
+        };
+        // It strikes at each look for a while, or once, and then it rests.
+        let (mut strikes, mut until, mut next) = (Vec::new(), 0, 30);
+        rig.run(8 * HOUR, |host| {
+            let at = host.has().after.as_secs();
+            if at >= until && at >= next {
+                until = at + [0, 0, 20, 130, 260, 1100, 4000][roll(7)];
+                next = until + [5, 40, 170, 590, 610, 900, 5000][roll(7)];
+            } else if at >= until {
+                return;
+            }
+            if host.has().link != <[Vec<String>; 2]>::default() {
+                strikes.push(at);
+                host.taken_away();
+            }
+        });
+        let writes = rig.host.written_at();
+        for strike in &strikes {
+            let before = writes.iter().rev().find(|at| *at <= strike);
+            let due = before.map_or(0, |at| at + 600).max(*strike) + 10;
+            let again = writes.iter().find(|at| *at > strike);
+            let ended = again.is_none() && due > 8 * HOUR;
+            assert!(
+                ended || again.is_some_and(|at| *at <= due),
+                "seed {seed}: gone at {strike}, written {before:?}, then {again:?}"
+            );
+        }
+        let most = writes.iter().map(|from| {
+            let hour = writes
+                .iter()
+                .filter(|at| (*from..from + HOUR).contains(*at));
+            hour.count()
+        });
+        let most = most.max().unwrap_or(0);
+        assert!((1..40).contains(&most), "seed {seed}: {most} in an hour");
+    }
 }
 
 /// systemd-resolved is stopped for ten hours: nothing asks it, nothing is written, and
@@ -649,15 +720,7 @@ fn the_status_does_not_wait_for_the_next_look() {
 #[test]
 fn every_standing_is_read_back_as_it_was_set() {
     use Standing::*;
-    let all = [
-        Ours,
-        TakenAway,
-        OnceAnHour,
-        GivenUp,
-        LeftAway,
-        NobodyThere,
-        NoLink,
-    ];
+    let all = [Ours, TakenAway, EachTime, LeftAway, NobodyThere, NoLink];
     for one in all {
         assert_eq!(Standing::of(one as u8), one);
         assert_eq!(one.words().is_none(), one == Ours);

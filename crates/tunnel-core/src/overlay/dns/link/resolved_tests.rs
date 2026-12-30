@@ -513,9 +513,9 @@ fn a_service_is_never_asked_at_its_socket() {
     });
 }
 
-/// Two programs that write against each other: five times, then once a `rest`. When
-/// the other one ends, ours stands, and after a `rest` of standing a loss is again
-/// written at once.
+/// Two programs that write against each other: ever more rarely, down to once a
+/// `rest`. When the other one ends, ours stands within a `rest`, and after one of
+/// standing a loss is a first one again.
 #[test]
 fn a_program_that_takes_it_away_each_time_wins_until_it_ends() {
     let name = "a_program_that_takes_it_away_each_time_wins_until_it_ends";
@@ -538,19 +538,22 @@ fn a_program_that_takes_it_away_each_time_wins_until_it_ends() {
                     std::thread::sleep(ms(5));
                 }
             });
-            // 100, 200, 400 and 800 ms between them.
-            until("the five", Duration::from_secs(10), || writes() == 5);
-            std::thread::sleep(ms(2000));
-            assert_eq!(writes(), 5, "{}", asked_for());
-            assert!(lost().is_some());
-            until("one more a rest later", SOON, || writes() == 6);
+            // 100, 200, 400 and 800 ms between them, then 1.6 s, then a rest each time.
+            until("the first five", Duration::from_secs(10), || writes() == 5);
+            until("it is said", SOON, || {
+                lost().is_some_and(|why| why.contains("each time"))
+            });
+            until("the sixth", SOON, || writes() == 6);
             std::thread::sleep(ms(2000));
             assert_eq!(writes(), 6, "{}", asked_for());
+            until("one a rest later", SOON, || writes() == 7);
+            std::thread::sleep(ms(2000));
+            assert_eq!(writes(), 7, "{}", asked_for());
             fights.store(false, Ordering::SeqCst);
         });
         until("ours stands", SOON, stands(ZONE_ALONE));
-        assert_eq!(writes(), 7);
-        // Not whole yet: the next one waits for its hour.
+        assert_eq!(writes(), 8);
+        // It has not stood for a rest: the next one waits for the end of its own.
         other("revert roomler0");
         std::thread::sleep(ms(1500));
         assert_eq!(on(DNS_IF_NAME), NOTHING);
@@ -558,7 +561,7 @@ fn a_program_that_takes_it_away_each_time_wins_until_it_ends() {
         std::thread::sleep(FAST.rest + ms(500));
         other("revert roomler0");
         let took = until("ours stands", SOON, stands(ZONE_ALONE));
-        assert!(took < ms(1000), "the limit is whole again: {took:?}");
+        assert!(took < ms(1000), "a first one again: {took:?}");
         drop(guard);
     });
 }
