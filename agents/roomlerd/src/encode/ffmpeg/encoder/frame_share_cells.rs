@@ -361,7 +361,9 @@ fn moving_text_at_twenty_frames_a_second_is_given_the_target() {
 
 /// The jump: 20 frames a second, 60, and 20 again, of the same movement. The
 /// frames at 60 are at 60's share from the first one, so no queue is built that
-/// the encoder's own share would not build, and no frame waits longer.
+/// the encoder's own share would not build, and no frame waits longer. At 20
+/// a frame meets at most one frame's gap of queue, 50 ms, and takes at most
+/// 100 ms, or what it met and took at the encoder's own share.
 #[test]
 #[ignore = "needs a hardware encoder"]
 fn a_jump_from_twenty_to_sixty_and_back_runs_over_no_path() {
@@ -378,16 +380,21 @@ fn a_jump_from_twenty_to_sixty_and_back_runs_over_no_path() {
         ) else {
             continue;
         };
-        for (what, from, to) in [
-            ("20", 1500.0, 3000.0),
-            ("the jump to 60", 3000.0, 3500.0),
-            ("60", 3500.0, 5000.0),
-            ("back at 20", 5000.0, 7000.0),
+        for (what, from, to, at_60) in [
+            ("20", 1500.0, 3000.0, false),
+            ("the jump to 60", 3000.0, 3500.0, true),
+            ("60", 3500.0, 5000.0, true),
+            ("back at 20", 5000.0, 7000.0, false),
         ] {
             let (before, _) = over_the_path(&format!("{name} {what}, own"), &own, from, to);
             let (now, _) = over_the_path(&format!("{name} {what}, share"), &share, from, to);
+            let (queue, longest) = if at_60 {
+                (before.queue + 20.0, before.longest + 20.0)
+            } else {
+                (before.queue.max(50.0), before.longest.max(100.0))
+            };
             assert!(
-                now.queue <= before.queue + 20.0 && now.longest <= before.longest.max(50.0) + 20.0,
+                now.queue <= queue && now.longest <= longest,
                 "{name}, {what}: {now:?}, {before:?} before"
             );
         }

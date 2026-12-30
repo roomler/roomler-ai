@@ -2635,8 +2635,9 @@ carried 826, 500 and 411 kB against 389 kB for a second on time. That is why tha
 charges libvpx each frame's gap less the time its gate held it, never less than the
 interval (`agents/roomlerd/src/encode/charge.rs:82`,
 [rate-control.md](rate-control.md#b4g-a-frame-is-charged-its-gap-less-the-time-the-gate-held-it-d51)).
-That charge does not reach the FFmpeg pump, so O18 asked what its encoders do with the
-same gap.
+The FFmpeg encoders budget by no pts, so O18 asked what they do with the same gap. (Since
+#5484 an NVENC frame is told its share of the target, by a gap that a hold is taken out of:
+[rate-control.md](rate-control.md#a-frames-share-of-the-target-5484-fr-148--the-encoder-spends-what-it-is-allowed-at-the-frame-rate-the-session-has).)
 
 **Every NVENC and AMF encoder holds, to the byte.** `o18_spend_after_a_hold`
 (`encoder.rs:5172-5584`) opens each encoder as a relayed session does (`new_preferred`
@@ -2705,6 +2706,22 @@ one host with one driver a vendor, fed CPU frames (`--features ffmpeg-encoder` a
 ([FR-118](#gpu-resident-frames-the-input-path-fr-118)) with the same rate-control
 options, and that path is not measured here. Rows not measured here stay under O18's
 ruling.
+
+### What an NVENC does with a rate of its own for each frame (#5484)
+
+Read on an RTX 5090 Laptop, the vendored FFmpeg 9.0.1, at 1920x1200, 60 frames a second and a
+rung of 3 Mbit/s, with a pane of text that scrolls
+(`agents/roomlerd/src/encode/ffmpeg/encoder.rs:5762`):
+
+| | What it does |
+|---|---|
+| `rc_max_rate` written before a frame | acts on that frame, up and down: ×3 and ×1 in turn give every second frame three shares. A key frame right after the return was 40 KB on HEVC against 34, and the same on AV1; still at ×3 it was 99, which is why a key frame is never given more |
+| the cost of a write | none that `submit_us` shows, at every frame |
+| `rc_buffer_size` under about a third of a second of the rate given | `cq` stops binding: the encoder spends all it is given, down to quantizer 0. So a short reservoir goes only with a frame that was short of bits |
+| `rc_buffer_size` of a second, with ×3 | a page turned in the middle of a scroll takes the reservoir: 69 KB on AV1 and 61 on HEVC, against 37 and 39 without the lift |
+| a hard picture | overshoots its share, today as well: AV1 has no quantizer above 255 to go to |
+
+AMF opens again for a rate (41 to 55 ms and a key frame), so none of this is read on it.
 
 **Running it.** From an x64 Native Tools prompt (`vcvars64`), with the vendored FFmpeg
 staged under `C:\ffmpeg-pin`

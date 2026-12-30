@@ -8321,7 +8321,10 @@ and 4:4:4), `av1_nvenc`, `h264_amf` or `hevc_amf`, so none grants a hold and B4f
 nothing to bound there either. VAAPI's driver is handed no pts, and VideoToolbox
 rescales it to its own clock (`encoder.rs:90-93`), but neither is measured, nor are
 `av1_amf`, QSV at QVBR (`qsv_rate_mode`), D3D12 and Vulkan: they are the edge, and `on`
-reaches no device whose cascade picks one.
+reaches no device whose cascade picks one. A slow capture is another thing than a hold:
+since #5484 an NVENC frame is given its share of the target by the time since the last one
+([below](#a-frames-share-of-the-target-5484-fr-148--the-encoder-spends-what-it-is-allowed-at-the-frame-rate-the-session-has)),
+and a hold is still worth nothing.
 
 **B4f's cells**, each red before B4f and green with it, except the guards:
 
@@ -9279,6 +9282,144 @@ cap)` with the cap floored at 12 fps by default (`ViewerRateController::divisor`
 frames: 4 at 60 fps, 2 at 30 fps. The pass that takes a joiner's request forces its key frame, which the gate never
 sheds; a drain pause before the gate (`RateGovernor::draining`, `governor.rs:761`) only moves the key frame to a
 later pass, where the gate can delay it by that same bound.
+
+## A frame's share of the target (#5484, FR-148) — the encoder spends what it is allowed, at the frame rate the session has
+
+A hardware encoder is opened at the session's frame rate, 60, and shares its maxrate out by
+it: a sixtieth a frame, however far apart the frames come. A desktop session sends about 20
+a second: 8 new pictures, and the last one again each 60 ms between them
+(`IDLE_KEEPALIVE`). So an encoder that was short of bits spent a third of its rung, and on a
+slow path moving text was blurred while two thirds of what the controller had allowed went
+unused. libvpx never had it: it grants by the time between the pts it is handed (B4f, B4g
+above).
+
+```mermaid
+flowchart LR
+  T["the controller's target"] --> R["the rung: maxrate_bps<br/>what every reader of the rate reads"]
+  T --> S["FrameShare: target × the frame's own gap,<br/>less what earlier frames cost beyond theirs"]
+  R --> S
+  S --> G["given_bps: 1 to 3 rungs,<br/>written for this one frame"]
+  G --> N["NVENC, in place, no key frame"]
+```
+
+**The rule** (`encode/frame_share.rs`, `FrameShare::give`, `agents/roomlerd/src/encode/frame_share.rs:112`): a frame
+that follows one that was short of bits is given the target over the time since the last
+encode, less what the frames before it cost beyond their own time.
+
+| Bound | Value | What it keeps |
+|---|---|---|
+| the time counted | the frame's own gap (`charge::charge`), never a mean | a jump from 20 to 60 frames is at 60's share on its first frame |
+| one frame | 50 ms of the target (`FRAME_MOST`) and 25 KB (`FRAME_ENOUGH`) | the time one frame is allowed on the path; and from 12 Mbit/s up nothing changes, since a sixtieth of that is 25 KB |
+| the encoder | 1 to 3 times its rung, in halves (`LIFT_MOST`, `STEPS`) | it is never given less than before |
+| what came before | bytes beyond the target since, at most 250 ms of it (`BEHIND_MOST`) | a key frame, or an overshoot, is paid back first |
+| when | only after a frame that was short (`short`: its quantizer above 64 of 255 on AV1, 26 of 51 on HEVC and H.264, and a quarter of the encoder's share spent) | a sharp picture is given nothing more |
+| never | a key frame; the first picture of a movement, 250 ms or more after the last (`STILL`) | the two frames a viewer waits for are as large as before |
+| time held | the gate's holds and the drain pause count for nothing (`GateClock`, as D51 B4g) | a hold buys no larger frame |
+| the reservoir | 100 ms of the rung (`RESERVOIR`) for a frame that is given more, and for a new picture after a sharp one inside a slow movement; the usual second for every other | a page turned in the middle of a scroll, and the first large change after a sharp picture |
+
+**Why a third way.** A mean of the frame rate over seconds hands a path three times the
+target for as long as it lags behind a jump to 60. A lower nominal rate on a slow path makes
+a window drag choppier than it is, and costs a rebuild and a key frame at each change. The
+frame's own gap needs neither: at 60 frames a second it is the encoder's own share, and at 20
+it is three of them.
+
+**Who reads what.** `maxrate_bps` stays the rung the target stands on, and every reader of it
+reads that: the key-frame rule's rate (`DeliverySampler::on_frame`), the opener's grace, the
+held increases, the encode stage's `BackendFacts` and through them the session controller, the
+rebuild's spec and the heartbeat's `maxrate_bps`. None reads what a frame was given. The
+controller, its evidence (goodput, `app_limited`, `measured_ceiling`), the queue budget and
+the in-flight budget read the target, as before. Under `on` the owners of D51 do not change:
+the budget holds, and what it holds is worth nothing to the encoder. The share is of the
+target at that moment: `set_bitrate` stores it before the ladder rounds it
+(`agents/roomlerd/src/encode/ffmpeg/encoder.rs:2998`), so a ceiling that
+falls takes the next frame with it, on the same rung too.
+
+| Reads or writes | Where |
+|---|---|
+| the pump's time, held and passed | `DeliverySampler::note_gate`, `on_frame`, `note_pause`, `share` (`agents/roomlerd/src/media_delivery.rs:826`) |
+| the pump's encode | `enc.encode_charged(&frame, delivery.share(target_fps))` (`agents/roomlerd/src/peer.rs:10414`) |
+| the encode stage's | `Parts::frame_share`, its `gate_clock` (`agents/roomlerd/src/encode/stage.rs:1453`) |
+| the encoder | `FfmpegEncoder::encode_charged` (`agents/roomlerd/src/encode/ffmpeg/encoder.rs:2965`), `tell` (`agents/roomlerd/src/encode/ffmpeg/encoder.rs:3005`) |
+| the heartbeat | `given_bps` beside `maxrate_bps`: the mean over the window's frames, equal to `maxrate_bps` where none was given more (`agents/roomlerd/src/encode/ffmpeg/encoder.rs:1049`) |
+
+**Which encoder.** Only where a rate move is in place and costs no key frame (`Given::at`,
+`agents/roomlerd/src/encode/ffmpeg/encoder.rs:842`):
+
+| Encoder | A rate move | A frame's share |
+|---|---|---|
+| `av1_nvenc`, `hevc_nvenc`, `h264_nvenc` | in place, no key frame | yes |
+| the same under `ROOMLERD_ENCODER_NVENC_ASSUME_IDR=1` | taken to cost a key frame | no |
+| AMF, QSV, VAAPI, D3D12, Vulkan, VideoToolbox | opens again, with a key frame ([encoders.md](encoders.md#rate-control)) | no: they still spend by the frame rate they were opened at. Open |
+| libvpx VP9 | in place | its own, by the pts |
+| the RTP track (Media Foundation, OpenH264) | — | not looked at |
+
+**Measured** on an RTX NVENC, 1920x1200, a pane of made-up text that scrolls, the target
+2.5 Mbit/s on the 2.0 rung, the path 1.15 of the target. The cells reckon the time, so a busy
+host changes no number (`agents/roomlerd/src/encode/ffmpeg/encoder/frame_share_cells.rs:319`).
+
+Moving text at an even 20 frames a second, 40 rows a frame, a pane of 900x600
+(quantizer: 0 to 255 on AV1, 0 to 51 on the others, lower is sharper):
+
+| Encoder | Quantizer, its own share → given the frame's | Spent of the target |
+|---|---|---|
+| `av1_nvenc` | 168 → 48 | 21 → 25 % |
+| `hevc_nvenc` | 36 → 25 | 22 → 25 % |
+| `h264_nvenc` | 49 → 33 | 9 → 52 % |
+
+The field's rhythm: 8.4 captured pictures a second and the last one again each 60 ms
+between them. **What a person sees move is the captured picture**, so the two are read apart:
+
+| Encoder, pane | Quantizer, captured | Quantizer, fed again | Spent | Largest frame given more | A frame's time on the path, mean / longest | The same with 15 % lost and 60 ms round trip |
+|---|---|---|---|---|---|---|
+| AV1, 600x400 | 248 → 188 | 249 → 142 | 28 → 52 % | 20.3 KB, 18 packets, 65 ms | 12 → 23 / 38 → 57 ms | 55 → 78 / 213 → 235 ms |
+| HEVC, 600x400 | 46 → 35 | 46 → 33 | 25 → 52 % | 21.7 KB, 19 packets, 69 ms | 11 → 23 / 43 → 60 ms | 49 → 77 / 205 → 223 ms |
+| H.264, 600x400 | 49 → 43 | 49 → 40 | 13 → 39 % | 11.9 KB, 11 packets, 38 ms | 6 → 17 / 13 → 33 ms | 34 → 66 / 183 → 210 ms |
+| AV1, 1400x800 | 251 → 248 | 252 → 236 | 54 → 81 % | 33.8 KB, 30 packets, 108 ms | 27 → 41 / 102 → 104 ms | 82 → 109 / 265 → 274 ms |
+| HEVC, 1400x800 | 48 → 44 | 48 → 43 | 31 → 55 % | 30.9 KB, 27 packets, 99 ms | 15 → 27 / 116 → 124 ms | 54 → 84 / 239 → 258 ms |
+| H.264, 1400x800 | 49 → 45 | 49 → 41 | 23 → 50 % | 23.1 KB, 21 packets, 74 ms | 10 → 23 / 48 → 64 ms | 46 → 79 / 209 → 232 ms |
+
+A pane of 1400x800 is past what 2.5 Mbit/s can carry on AV1 at this pace, with or without
+the rule: nearly every byte is spent and the captured pictures hardly gain.
+
+The jump, 20 frames a second to 60 and back, a pane of 1400x800. `queue` is what a frame
+meets on the path at the most:
+
+| | AV1: queue, longest | HEVC | H.264 |
+|---|---|---|---|
+| the first half second at 60 | 27 → 2, 43 → 19 ms | 9 → 18, 25 → 34 ms | 0 → 0, 4 → 3 ms |
+| at 60 | 8 → 4, 24 → 21 ms | 17 → 3, 33 → 19 ms | 0 → 0, 4 → 4 ms |
+| back at 20 | 47 → 30, 97 → 80 ms | 36 → 11, 86 → 61 ms | 0 → 28, 17 → 78 ms |
+| quantizer, back at 20 | 183 → 77 | 37 → 30 | 49 → 34 |
+
+At 60 no frame is given more. The one row that costs is H.264's return to 20: it spent 11 %
+of the target before and spends 58 now, and a frame meets up to 28 ms of queue, about half
+the gap between two frames. Without the short reservoir after a sharp picture HEVC's first large frame back
+at 20 was 55.7 KB, with 107 ms of queue and 157 ms on the path.
+
+`av1_nvenc`, `hevc_nvenc` and `h264_nvenc` at 16 Mbit/s and 20 frames, 12 and 30, and 2.5
+and 60 give the same frames, byte size and quantizer, with the rule and without. AMF, left
+alone, spends 27 % (HEVC) and 34 % (H.264) at 20 frames a second.
+
+**The price is a frame's own time on the path.** A frame that is given more is a larger one,
+and at 15 % loss more of its packets are at risk. The largest of these cells is 33.8 KB: 30 packets
+and 108 ms at 2.5 Mbit/s, where the largest frame of the same run was 36.7 KB before. A frame
+of HEVC that was not given more reached 44.4 KB in the wide pane, against 38.2. On the lossy
+path a frame takes 23 to 33 ms longer on average and the longest one 9 to 27 ms longer; the
+longest gap between two frames moves between 35 ms less and 16 more.
+
+**The switch**: `frame_share` in `rc_media_legacy`, from the next session, on by default
+([rc-media-pipeline.md](rc-media-pipeline.md#2-the-switches-rc_media_legacy-and-rc_media_canary)).
+
+| Test | What it holds |
+|---|---|
+| `encode::frame_share::tests` | each bound above, by the arithmetic |
+| `frame_share_cells` (`#[ignore]`: a hardware encoder) | the numbers above; a jump from 20 to 60 and back; not a byte changed at 60 and on a fast path; AMF and QSV left alone |
+| `the_ffmpeg_pump_hands_the_encode_its_time`, `a_share_carries_what_the_gate_held_since_the_last_encode` | the pump's wiring |
+| `an_encode_is_told_what_the_gate_and_the_drain_held`, `a_plan_rate_the_encoder_runs_at_is_noted_and_not_applied` | the encode stage's |
+
+⚠️ **What a field session has to read**: `given_bps` against `maxrate_bps` in windows where
+`avg_qp` is high, and that `idr_count` does not climb with it, that `srtt` and the queue stay
+where they were, and the longest gap at the viewer (`viewer_arr_gap_ms`).
 
 ## Config / env reference
 

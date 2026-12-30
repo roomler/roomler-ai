@@ -1718,10 +1718,10 @@ mod tests {
     /// every path built and on, one where a path flips before the paths it
     /// stands on, and one where `high_refresh` flips with the three under it
     /// and `one_clock` does not, so it brings `one_clock` by its default,
-    /// FR-167 D34): every legacy subset of the seventeen, against no canary, each
+    /// FR-167 D34): every legacy subset of the eighteen, against no canary, each
     /// single canary entry, and every canary subset against no legacy. About
-    /// twelve million sessions since D37's seventeenth name (5 builds × 131,072
-    /// subsets × 19 lists), each held to the rules.
+    /// twenty-six million sessions since #5484's eighteenth name (5 builds ×
+    /// 262,144 subsets × 20 lists), each held to the rules.
     #[test]
     fn every_combination_keeps_the_rules() {
         let builds = [

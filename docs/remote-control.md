@@ -6434,6 +6434,7 @@ line's older `frames_encoded` is.
 | `dc_lock_ms` | §2.5 | the video channel's mutex wait, which `send_wait` does not contain. Empty under `dc_sink` (§11.13a): the encode stage takes no lock there |
 | `sink_wait_ms` | R7 (§11.13a) | under `dc_sink`, the park of each encoded frame's pass: the same wait, moved before capture, which `send_wait` and the age now contain. Empty on the old path |
 | `maxrate_bps` | R12's red | the bitrate ceiling the encoder runs now, from the handle's own copy, which a failed `rate_stats` read cannot zero |
+| `given_bps` | #5484 | the rate the window's frames were encoded at, on average: `maxrate_bps`, or more where `frame_share` gave short frames their share of the target ([rate-control.md](rate-control.md#a-frames-share-of-the-target-5484-fr-148--the-encoder-spends-what-it-is-allowed-at-the-frame-rate-the-session-has)). `None` for a window with no frame (`agents/roomlerd/src/encode/ffmpeg/encoder.rs:1049`) |
 | `frames_unencoded` | FR-167 #5036 | this window's frames the pump captured, or held as a keepalive, and did not encode, by why: `[viewer, drain, stale, no_encoder, encode_error, replaced, reopened]` (`Unencoded`, `agents/roomlerd/src/media_window.rs:193`). Below the table |
 
 The switch is `rc_media_legacy=stats` (§5.1, "The media paths"): with it, the pumps keep no window
