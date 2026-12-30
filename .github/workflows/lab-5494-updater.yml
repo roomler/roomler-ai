@@ -1,0 +1,31 @@
+# Throwaway (#5494): published packages alone, on GitHub's own Windows runners. Not for master.
+# A per-User install with a full token takes the next version by its own updater.
+name: lab-5494-updater
+on:
+  push:
+    branches: [lab/5494-updater]
+permissions:
+  contents: read
+jobs:
+  u:
+    name: u ${{ matrix.cell }} ${{ matrix.n }}
+    runs-on: windows-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        cell: [moment, control]
+        n: [1, 2]
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: lab5494 }
+      - shell: pwsh
+        run: ./lab5494/updater.ps1 -Cell ${{ matrix.cell }} -Times 3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: u-${{ matrix.cell }}-${{ matrix.n }}
+          path: ${{ runner.temp }}/lab5494/raw/
+          retention-days: 3
