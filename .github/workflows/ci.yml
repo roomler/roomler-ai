@@ -62,6 +62,7 @@ jobs:
     outputs:
       heavy: ${{ steps.files.outputs.heavy }}
       binds: ${{ steps.files.outputs.binds }}
+      manifests: ${{ steps.files.outputs.manifests }}
     steps:
       - name: Docs only, or not
         id: files
@@ -72,16 +73,14 @@ jobs:
           # Every status is checked by hand: a grep that counts 0 exits 1.
           set +e
           set -uo pipefail
-          heavy=true
-          binds=true
+          heavy=true; binds=true; manifests=true
           docs='^(docs/|\.claude/)|^[^/]+\.md$'
-          # #4550 — what tunnel-core's and the CLI's tests are built from, where a bind
-          # can change: the two crates, no-wait (which starts the programs of Windows for
-          # tunnel-core), the TURN-over-TCP crate, the vendored forks
-          # (webrtc-rs gathers), the workspace's dependency versions, the bind audit's
-          # scripts and this file. windows-agent-extras runs those suites under the
-          # bind audit only when one of these changed, and on every master push.
+          # #4550 — what tunnel-core's and the CLI's tests are built from, where a bind can
+          # change (no-wait starts programs for tunnel-core, the vendored webrtc-rs gathers):
+          # windows-agent-extras audits those suites' binds on a change here and on master.
           bindsrc='^(crates/(no-wait|tunnel-core|tcp-turn-conn|vendored)/|agents/roomler-cli/|scripts/test-binds-|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml$)'
+          # #4640 — what the Dockerfile's dependency stage reads; image-manifests builds it.
+          imagesrc='(^|/)Cargo\.toml$|^Cargo\.lock$|^crates/vendored/|^Dockerfile$|^\.dockerignore$|^rust-toolchain\.toml$|^\.github/workflows/ci\.yml$'
           if files=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files?per_page=100" \
                        --jq '.[] | .filename, (.previous_filename // empty)'); then
             n=$(printf '%s\n' "$files" | grep -c .)
@@ -90,13 +89,14 @@ jobs:
             printf '%s\n' "$other" | head -20
             if [ "$n" -gt 0 ] && [ "$n" -lt 3000 ] && [ -z "$other" ]; then heavy=false; fi
             mine=$(printf '%s\n' "$files" | grep -cE "$bindsrc")
-            echo "${mine} of them are what tunnel-core's and the CLI's tests are built from (#4550)"
+            image=$(printf '%s\n' "$files" | grep -cE "$imagesrc")
+            echo "${mine} are what tunnel-core's and the CLI's tests are built from (#4550), ${image} what the image's manifests are (#4640)"
             if [ "$n" -gt 0 ] && [ "$n" -lt 3000 ] && [ "$mine" -eq 0 ]; then binds=false; fi
+            if [ "$n" -gt 0 ] && [ "$n" -lt 3000 ] && [ "$image" -eq 0 ]; then manifests=false; fi
           else
             echo "::warning::the PR's file list did not load, so every job runs"
           fi
-          echo "heavy=${heavy}" >> "$GITHUB_OUTPUT"
-          echo "binds=${binds}" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "heavy=${heavy}" "binds=${binds}" "manifests=${manifests}" >> "$GITHUB_OUTPUT"
           if [ "$heavy" = false ]; then
             echo "::notice title=Docs-only change::the Rust, macOS, Windows, FFmpeg and profiles jobs skip on this PR (FR-6 wave 35)"
           fi
@@ -1496,8 +1496,8 @@ jobs:
 
   rust:
     # The name the five lanes above shared when they were one job, and since
-    # FR-166 also rust-agent-overlay's, and since #4535 the vendored forks',
-    # both at the end of this file. It fails unless every lane succeeded, so it
+    # FR-166 also rust-agent-overlay's, #4535 the vendored forks' and #4640
+    # image-manifests', all further down. It fails unless every lane succeeded, so it
     # still answers "is Rust green?" for people, `gh pr checks` and the autopilot
     # board. `!cancelled()` rather than `always()`: a superseded PR run that
     # the concurrency group cancels should not start a runner just to fail.
@@ -1506,7 +1506,7 @@ jobs:
     # the lanes' skips green.
     name: Rust checks
     if: ${{ !cancelled() }}
-    needs: [changes, rust-lint, rust-unit, rust-agent, rust-agent-overlay, rust-recorder, rust-recorder-audio, vendored-tests]
+    needs: [changes, rust-lint, rust-unit, rust-agent, rust-agent-overlay, rust-recorder, rust-recorder-audio, vendored-tests, image-manifests]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -3821,9 +3821,9 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
     runs-on: windows-latest
-    # The clipboard build and runs took 4.7 min warm on master; tunnel-core's
-    # and the CLI's audited runs may take up to 10 and 5 more, past their build.
-    timeout-minutes: 40
+    # The other steps took up to 11 min warm on master; tunnel-core's and the
+    # CLI's audited runs may take up to 15 and 5 more, and a cold build more yet.
+    timeout-minutes: 60
     # #3352 — the first failing command fails the step; see windows-overlay-clippy.
     defaults:
       run:
@@ -3904,10 +3904,10 @@ jobs:
       # rust-agent-overlay runs both on Linux, with these same commands. On a
       # master push, and on a PR that changes what they are built from (the
       # changes job's `binds`). After the clipboard step, with `!cancelled()`,
-      # so a red in one suite never hides another's report. Built first,
-      # outside the audit; each run is cut off by GNU `timeout`, by path
-      # (Windows has a timeout.exe that only waits), so the report still runs
-      # after a test that hangs on Windows.
+      # so a red in one suite never hides another's report. Built first, outside
+      # the audit; each run is cut off by GNU `timeout`, by path (Windows has a
+      # timeout.exe that only waits), so a test that hangs still leaves a report:
+      # tunnel-core's at 900 s, where the run took 545 to 589 s on 2026-12-29.
       - name: Build tunnel-core's and the CLI's tests (#4550)
         id: binds-build
         if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.binds == 'true') }}
@@ -3916,7 +3916,7 @@ jobs:
           cargo test -p roomler-cli --lib --no-run
       - name: tunnel-core's tests on Windows, every bind on loopback (#4550)
         if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
-        run: bash scripts/test-binds-run.sh 'tunnel_core-*.exe' /usr/bin/timeout 600 cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- --test-threads=1
+        run: bash scripts/test-binds-run.sh 'tunnel_core-*.exe' /usr/bin/timeout 900 cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- --test-threads=1
       - name: The CLI's tests on Windows, every bind on loopback (#4550)
         if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
         run: bash scripts/test-binds-run.sh 'roomler_cli-*.exe' /usr/bin/timeout 300 cargo test -p roomler-cli --lib
@@ -4061,6 +4061,47 @@ jobs:
         run: node scripts/instant-lint-audit.cjs --selftest
       - name: Every member has the lint, and no tokio Instant is back-dated
         run: node scripts/instant-lint-audit.cjs
+
+  image-manifests:
+    # #4640 — the server image's dependency stage compiles against a SKELETON of
+    # the workspace that cargo-chef writes, with a few real crates laid over it,
+    # and no other lane reads that mix. #5411 changed every manifest, every check
+    # was green, and no server image built after it. This job builds the
+    # Dockerfile's own stage `manifests`, so it takes the steps the image build
+    # takes, and there is no copy of them to fall behind: cargo reads the
+    # manifests, resolves what the image build asks for, and compiles nothing.
+    # It does not show that the image compiles; hosted-image.yml does, after the
+    # merge.
+    #
+    # The layer cache is hosted-image.yml's and is only READ (`cache-from` with
+    # no `cache-to`): the package is public, so the job needs no login and works
+    # for a fork. It saves compiling cargo-chef. If the cache is gone, the job
+    # still passes and takes longer.
+    #
+    # On a pull request the steps run when a manifest, the lockfile, a vendored
+    # fork, the Dockerfile or this file changed (the changes job's `manifests`),
+    # and on every master push. The job itself always runs with the heavy ones,
+    # as "Rust checks" counts it. Appended after the last job, so no line a doc
+    # anchors moved.
+    name: The server image's manifests resolve (#4640)
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      READS: ${{ github.event_name != 'pull_request' || needs.changes.outputs.manifests == 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+        if: env.READS == 'true'
+      - uses: docker/setup-buildx-action@v3
+        if: env.READS == 'true'
+      - name: Build the Dockerfile's stage `manifests`
+        if: env.READS == 'true'
+        run: |
+          docker buildx build --progress plain --target manifests --output type=cacheonly \
+            --cache-from "type=registry,ref=ghcr.io/${GITHUB_REPOSITORY}:buildcache-hosted" .
 
   uninstall-in-session:
     # #5457 — `install.sh --uninstall`, started inside a session of the daemon that
