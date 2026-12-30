@@ -163,6 +163,12 @@ fi
 code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 http://localhost:8080/)"
 [ "$code" = 200 ] || bad "GET / answered $code: the web app is not being served"
 
+# ── ROOMLER_RELAY reaches both services, and only a line of its own turns it off ─
+for want in on off; do
+  [ "$want" = on ] && cfg="$("${DC[@]}" config)" || cfg="$(ROOMLER_RELAY=off "${DC[@]}" config)"
+  [ "$(grep -cE "COTURN_RELAY: \"?$want\"?$" <<< "$cfg")" = 2 ] || bad "ROOMLER_RELAY=$want does not reach coturn and roomler"
+done
+
 # ── every service is what it should be, after a crash loop has had time to show ──
 sleep 30
 say "services:"
@@ -172,6 +178,8 @@ for svc in $("${DC[@]}" config --services); do
   cid="$("${DC[@]}" ps -a -q "$svc")"
   state="$(docker inspect "$cid" --format '{{.State.Status}}')"
   restarts="$(docker inspect "$cid" --format '{{.RestartCount}}')"
+  # coturn's service lays the relay's files down and ends; the relay is in the server's container.
+  [ "$svc" = coturn ] && [ "$(docker inspect "$cid" --format '{{.State.Status}} {{.State.ExitCode}}')" = "exited 0" ] && state=running
   [ "$state" = running ] || bad "$svc is '$state' (restarts: $restarts): $(docker logs --tail 3 "$cid" 2>&1 | tr '\n' ' ')"
   [ "$restarts" = 0 ] || bad "$svc has restarted $restarts times: $(docker logs --tail 3 "$cid" 2>&1 | tr '\n' ' ')"
   # A path the image declares a VOLUME and the file does not name gets an anonymous
@@ -199,8 +207,7 @@ OVR=.selfhost-check.override.yml
 # server_settings [environment line]: the server on the given settings. The rate
 # limits are the profile matrix's one deviation: a Playwright run is one IP doing a
 # whole team's work. It is a plain `up -d`, which is also what a release does: the
-# server is recreated and coturn, in the server's namespace, has to follow. Naming
-# the service here (`up -d roomler`) would leave coturn exited.
+# server's container is replaced, with coturn inside it.
 server_settings() {
   local out
   {
@@ -241,20 +248,19 @@ browser_spec e2e/selfhost-collab.spec.ts || bad "the direct-path call failed on 
 say "a two-party call with the relay forced"
 server_settings 'ROOMLER__TURN__FORCE_RELAY: "true"' || bad "the server did not come back with the relay forced"
 # A stopped relay reaches the browser as peers stuck at `new`, which names nothing.
-coturn="$(docker inspect "$("${DC[@]}" ps -a -q coturn)" --format '{{.State.Status}}' 2>/dev/null)"
-[ "$coturn" = running ] || bad "coturn is '${coturn:-gone}' after the server was recreated, so no call can reach the relay"
+"${DC[@]}" exec -T roomler bash -c 'cat /proc/[0-9]*/comm 2>/dev/null | grep -qx turnserver' || bad "coturn does not run after the server was recreated, so no call can reach the relay"
 if ! browser_spec e2e/selfhost-turn-relay.spec.ts -e E2E_EXPECT_TURN_RELAY=1; then
   bad "the call over the relay failed on $(uname -m)"
   "${DC[@]}" ps -a --format '  {{.Service}}  {{.State}}  {{.Status}}'
 fi
-"${DC[@]}" logs --no-log-prefix coturn 2>&1 | grep -E 'denied|403' | tail -8
+"${DC[@]}" logs --no-log-prefix roomler 2>&1 | grep -a '^coturn |' | grep -E 'denied|403' | tail -8
 
 if [ "$FAIL" != 0 ] && [ -d "$PW_DIR/test-results" ]; then
   mkdir -p selfhost-artifacts && cp -r "$PW_DIR/test-results" selfhost-artifacts/ 2>/dev/null
 fi
 
 "${DC[@]}" -f "$OVR" down -v >/dev/null 2>&1
-# The server and coturn were recreated twice above, as every release does.
+# The server was recreated twice above, as every release does.
 for v in $(docker volume ls -q | sort | comm -13 "$VOLS_BEFORE" -); do
   bad "down -v left a volume this run created: $v $(docker volume inspect "$v" --format '{{json .Labels}} {{.CreatedAt}}')"
 done
