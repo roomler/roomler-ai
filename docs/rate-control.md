@@ -9584,12 +9584,12 @@ two minutes an arm, on the paused clock, #5424's recovery on in both arms.
 | 2.5 Mbit/s | 12.7 % → 3.1 % | 1,016 / 1,220 / 1,290 | 46 / 92 / 185 | 269 / 683 / 869 | 28 / 56 / 142 | 2.32 → 1.73 |
 | 3.2 Mbit/s | 8.1 % → 3.4 % | 716 / 969 / 1,066 | 54 / 128 / 213 | 69 / 317 / 575 | 25 / 59 / 94 | 2.45 → 2.02 |
 | swings between 1 and 3 Mbit/s | 21.5 % → 3.2 % | 1,534 / 2,581 / 3,014 | 42 / 99 / 385 | 915 / 1,876 / 2,556 | 31 / 55 / 853 | 1.84 → 1.44 |
-| 2.5 Mbit/s for a while, then none | 7.2 % → 2.5 % | 163 / 940 / 1,224 | 46 / 197 / 449 | 56 / 258 / 741 | 27 / 63 / 146 | 2.55 → 2.33 |
+| 2.5 Mbit/s for 30 s, then 20 | 7.2 % → 2.5 % | 163 / 940 / 1,224 | 46 / 197 / 449 | 56 / 258 / 741 | 27 / 63 / 146 | 2.55 → 2.33 |
 | 3 % lost whatever is sent | 3.1 % → 3.1 % | 76 / 217 / 407 | 72 / 215 / 407 | 24 / 64 / 107 | 24 / 63 / 106 | 2.60 → 2.55 |
 | the same, and one bad minute at 2.5 Mbit/s | 8.4 % → 4.1 % | 265 / 1,188 / 1,321 | 52 / 207 / 724 | 60 / 624 / 846 | 28 / 63 / 183 | 2.46 → 2.06 |
 | 7 % lost whatever is sent | 7.4 % → 7.4 % | 534 / 856 / 1,044 | 408 / 824 / 1,015 | 45 / 163 / 507 | 43 / 153 / 512 | 2.51 → 2.34 |
 | 15 % lost for 3 s, 1 % for 5, over and over | 6.5 % → 6.6 % | 110 / 1,188 / 1,511 | 99 / 1,093 / 1,520 | 27 / 373 / 938 | 34 / 369 / 1,205 | 2.47 → 1.98 |
-| one bad second | 0.8 % → 0.6 % | 13 / 15 / 986 | 13 / 29 / 986 | 10 / 14 / 1,242 | 10 / 38 / 1,854 | 2.59 → 2.46 |
+| three seconds of 1 Mbit/s, else no limit | 0.8 % → 0.6 % | 13 / 15 / 986 | 13 / 29 / 986 | 10 / 14 / 1,242 | 10 / 38 / 1,854 | 2.59 → 2.46 |
 | nothing lost | 0.0 % → 0.0 % | 13 / 15 / 16 | 13 / 15 / 16 | 10 / 13 / 15 | 10 / 13 / 15 | 2.60 → 2.60 |
 
 **Light**
@@ -9601,12 +9601,12 @@ two minutes an arm, on the paused clock, #5424's recovery on in both arms.
 | 2.5 Mbit/s | 12.2 % → 3.4 % | 907 / 1,219 / 1,312 | 44 / 116 / 1,210 | 8 / 9 / 141 | 8 / 9 / 10 | 0.70 → 0.47 |
 | 3.2 Mbit/s | 7.8 % → 3.8 % | 621 / 961 / 1,050 | 57 / 208 / 990 | 8 / 9 / 10 | 8 / 9 / 10 | 0.78 → 0.61 |
 | swings between 1 and 3 Mbit/s | 21.3 % → 3.5 % | 1,210 / 2,299 / 2,917 | 40 / 189 / 1,856 | 8 / 10 / 1,314 | 8 / 9 / 10 | 0.63 → 0.34 |
-| 2.5 Mbit/s for a while, then none | 5.6 % → 2.8 % | 167 / 837 / 1,219 | 46 / 324 / 1,210 | 8 / 9 / 10 | 8 / 9 / 10 | 0.87 → 0.72 |
+| 2.5 Mbit/s for 30 s, then 20 | 5.6 % → 2.8 % | 167 / 837 / 1,219 | 46 / 324 / 1,210 | 8 / 9 / 10 | 8 / 9 / 10 | 0.87 → 0.72 |
 | 3 % lost whatever is sent | 3.1 % → 3.1 % | 73 / 231 / 394 | 71 / 223 / 390 | 8 / 10 / 55 | 8 / 10 / 56 | 0.90 → 0.88 |
 | the same, and one bad minute at 2.5 Mbit/s | 7.6 % → 4.5 % | 257 / 1,192 / 1,305 | 44 / 263 / 1,236 | 8 / 10 / 134 | 8 / 10 / 56 | 0.80 → 0.53 |
 | 7 % lost whatever is sent | 7.5 % → 7.5 % | 472 / 862 / 1,146 | 255 / 784 / 920 | 8 / 10 / 115 | 8 / 25 / 166 | 0.83 → 0.66 |
 | 15 % lost for 3 s, 1 % for 5, over and over | 5.5 % → 6.1 % | 43 / 1,009 / 1,665 | 46 / 846 / 1,563 | 8 / 19 / 213 | 8 / 15 / 241 | 0.84 → 0.58 |
-| one bad second | 0.2 % → 0.2 % | 12 / 15 / 26 | 12 / 15 / 49 | 8 / 9 / 10 | 8 / 9 / 10 | 0.90 → 0.89 |
+| three seconds of 1 Mbit/s, else no limit | 0.2 % → 0.2 % | 12 / 15 / 26 | 12 / 15 / 49 | 8 / 9 / 10 | 8 / 9 / 10 | 0.90 → 0.89 |
 | nothing lost | 0.0 % → 0.0 % | 12 / 15 / 16 | 12 / 15 / 16 | 8 / 9 / 10 | 8 / 9 / 10 | 0.90 → 0.90 |
 
 - **1.5 Mbit/s is what the field session read like**: 0.5 to 0.7 Mbit/s of light content, and 15 to 31 % of it lost.
@@ -9619,8 +9619,8 @@ two minutes an arm, on the paused clock, #5424's recovery on in both arms.
   minutes.
 - **A path that loses 7 % whatever is sent** pays 7 % of a busy screen's rate and 20 % of a light one's until three cuts have
   shown that they cure nothing. At 3 % it pays 2 %.
-- **One bad second starts it too**, and it goes again within the minute. On a busy screen the letters of that time wait
-  longer for it: 1.9 s for 1.2 at p99.
+- **Three bad seconds on a clean path start it too**, and it goes again within the minute. On a busy screen the
+  letters of that time wait longer for it: 1.9 s for 1.2 at p99.
 
 **With the real rate controller in the loop**, on the real clock, six runs of 90 s an arm; the wait is to the first
 frame at the viewer that shows the change. This is the table nearest to a session. The
@@ -9647,8 +9647,8 @@ leave. On a light screen the worst letters gain nothing: they are behind the scr
 
 **The spacing on a real clock.** Tokio's timer on Windows has a grain of a millisecond and more, so it was read on a
 Windows 11 PC with other builds beside it: 11,482 packets at 2.53 Mbit/s left 0.1 / 3.4 / 6.0 / 11.1 / 30.7 ms apart
-(p5 / p50 / p90 / p99 / most), in groups of one, two, three and four 6,959 / 3,336 / 1,119 / 68 times and never in
-larger ones. The path lost 4.6 % over the whole run, its start included.
+(p5 / p50 / p90 / p99 / most). Of them 6,959 left alone, 3,336 with another within 2 ms, 1,119 in threes and 68 in
+fours, and never more. The path lost 4.6 % over the whole run, its start included.
 
 ### What the limit does not do
 
@@ -9667,7 +9667,7 @@ larger ones. The path lost 4.6 % over the whole run, its start included.
 
 | Cell | It proves |
 |---|---|
-| `shaped_link::loss_recovery::limited::a_busy_screen_on_a_limited_path_loses_little` (`agents/roomlerd/src/media_delivery/shaped_link/loss_recovery/limited.rs:515`) | the red cell: over 10 % lost without it, under 5 % with it, and a letter behind a scroll waits less than half as long |
+| `shaped_link::loss_recovery::limited::a_busy_screen_on_a_limited_path_loses_little` (`agents/roomlerd/src/media_delivery/shaped_link/loss_recovery/limited.rs:510`) | the red cell: over 10 % lost without it, under 5 % with it, and a letter behind a scroll waits less than half as long |
 | `…::the_field_session_s_loss_and_its_cure` | the field's own numbers, and the same |
 | `…::it_finds_the_rate_of_any_limit`, `…::a_limit_that_lifts_gives_the_rate_back` | 1.5 and 3.2 Mbit/s, one that moves, an encoder that spends all it may; twice the rate within 15 s of a limit that lifts |
 | `…::a_loss_that_is_the_path_s_own_costs_no_rate`, `…::the_rate_comes_back_over_the_path_s_own_loss` | 7 % lost whatever is sent, and 3 % with one bad minute: at least 85 % of the rate without it |

@@ -416,11 +416,9 @@ async fn cell(
 
 /// Every cell, V1 off and on: what the numbers of the PR come from.
 #[tokio::test(start_paused = true)]
-#[ignore = "a measurement"]
+#[ignore = "a measurement of ten minutes"]
 async fn every_way_with_and_without() {
-    let pick = std::env::var("V1_CELLS").unwrap_or_default();
-    let secs = std::env::var("V1_SECS").ok().and_then(|v| v.parse().ok());
-    let secs = secs.unwrap_or(120);
+    const SECS: u64 = 120;
     let lossy = |share: f64, limit: Vec<(u64, u64)>| Way {
         limit,
         depth: DEPTH,
@@ -432,7 +430,7 @@ async fn every_way_with_and_without() {
         ("1.5", Box::new(|_| Way::limited(1_500_000))),
         ("2.5", Box::new(|_| Way::limited(LIMIT))),
         ("3.2", Box::new(|_| Way::limited(3_200_000))),
-        ("swing", Box::new(move |seed| Way::swinging(seed, secs))),
+        ("swing", Box::new(move |seed| Way::swinging(seed, SECS))),
         (
             "lifted",
             Box::new(|_| Way {
@@ -473,12 +471,9 @@ async fn every_way_with_and_without() {
         ),
     ];
     for (name, way) in &ways {
-        if !pick.is_empty() && !pick.split(',').any(|p| p == *name) {
-            continue;
-        }
         for screen in [Screen::Busy, Screen::Light] {
             for on in [false, true] {
-                let (_, runs) = cell(name, way, screen, on, 5, secs).await;
+                let (_, runs) = cell(name, way, screen, on, 5, SECS).await;
                 if on {
                     let line: Vec<String> = runs[0]
                         .limit
@@ -805,9 +800,7 @@ async fn the_letter_with_the_controller_in_the_loop() {
 #[ignore = "a measurement on the real clock: run it alone"]
 async fn the_spacing_on_this_host() {
     #[cfg(target_os = "windows")]
-    let _timer = std::env::var_os("V1_COARSE")
-        .is_none()
-        .then(crate::win_timer::TimerResolutionGuard::request_1ms);
+    let _timer = crate::win_timer::TimerResolutionGuard::request_1ms();
     let r = at_the_desk(&Way::limited(LIMIT), desk(Screen::Endless, 1, 60), 1, true).await;
     // From 20 s on: the limit has started and settled.
     let out: Vec<f64> = r.out.iter().map(|o| o.0.as_secs_f64() * 1e3).collect();
