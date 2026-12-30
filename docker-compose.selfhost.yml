@@ -25,8 +25,11 @@
 #   ROOMLER__MEDIASOUP__ANNOUNCED_IP  the address browsers send RTP to. `127.0.0.1`
 #                                     works only for calls made on this machine.
 #                                     Set it to the host's LAN or public IP.
-#   RTC_MIN_PORT / RTC_MAX_PORT       mapped below. 32 ports is enough to try
-#                                     the product; widen for real use.
+#   ROOMLER_MEDIA_MAX_PORT            the last media port; the first is 40000. Each
+#                                     participant takes 2, so the default, 40031, holds
+#                                     16 at once in all calls together. One line in
+#                                     .env.selfhost raises it: docs/self-hosting.md,
+#                                     "More people in calls".
 #
 # Don't give the `roomler` service `network_mode: host` to get past this: the
 # server finds its datastores by service name, those names stop resolving on the
@@ -281,9 +284,10 @@ services:
       ai.roomler.coturn-image: *coturn_image
     ports:
       - "${ROOMLER_HTTP_PORT:-8080}:80"
-      # Conference media. Must match RTC_MIN_PORT/RTC_MAX_PORT below.
-      - "40000-40031:40000-40031/udp"
-      - "40000-40031:40000-40031/tcp"
+      # Conference media: 2 ports a participant, over UDP and over TCP. The server is told
+      # the same range below, so ROOMLER_MEDIA_MAX_PORT moves both.
+      - "40000-${ROOMLER_MEDIA_MAX_PORT:-40031}:40000-${ROOMLER_MEDIA_MAX_PORT:-40031}/udp"
+      - "40000-${ROOMLER_MEDIA_MAX_PORT:-40031}:40000-${ROOMLER_MEDIA_MAX_PORT:-40031}/tcp"
       # TURN and the ports it relays on: coturn runs in this service's namespace.
       - "3478:3478/udp"
       - "3478:3478/tcp"
@@ -309,7 +313,7 @@ services:
       # ── conference media ───────────────────────────────────────────────────
       ROOMLER__MEDIASOUP__ANNOUNCED_IP: ${ROOMLER_ANNOUNCED_IP:-127.0.0.1}
       ROOMLER__MEDIASOUP__RTC_MIN_PORT: "40000"
-      ROOMLER__MEDIASOUP__RTC_MAX_PORT: "40031"
+      ROOMLER__MEDIASOUP__RTC_MAX_PORT: "${ROOMLER_MEDIA_MAX_PORT:-40031}"
       ROOMLER__MEDIASOUP__NUM_WORKERS: ${ROOMLER_MEDIASOUP_WORKERS:-2}
       # ── TURN (see `command:` above) ────────────────────────────────
       ROOMLER__TURN__URL: ${ROOMLER_TURN_URL:-turn:127.0.0.1:3478}

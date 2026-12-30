@@ -275,10 +275,9 @@ Two settings decide whether it works:
 
 - `ROOMLER_ANNOUNCED_IP` — the address browsers send to. `127.0.0.1` works only
   for calls made on the host itself.
-- the RTC port range — 32 ports are mapped by default, enough to try it out. To
-  widen it, change `40000-40031` in the `roomler` service's `ports:` and
-  `ROOMLER__MEDIASOUP__RTC_MAX_PORT` together. Docker runs a proxy process per
-  mapped port by default, so map what you need rather than all of 40000–49999.
+- `ROOMLER_MEDIA_MAX_PORT` — the last media port; the first is 40000. It decides how many
+  people can be in calls at once: 16 with the default, 40031. See
+  [more people in calls](#more-people-in-calls).
 
 ⚠️ Don't give the `roomler` service `network_mode: host` with this compose file.
 The compose service names stop resolving on the host network, so the server loops
@@ -288,9 +287,65 @@ If signalling looks perfect and no video arrives, this is nearly always the
 cause. `connect_transport` succeeding proves only that the client sent its DTLS
 parameters — it says nothing about whether packets can flow.
 
+### More people in calls
+
+Each participant of a call takes 2 media ports, one to send and one to receive, each over UDP and
+over TCP. The default range, 40000 to 40031, therefore holds **16 participants at once, in all
+calls together**. The 17th gets no media: the page stays at "Ready to join?", and the
+server logs `no more available ports`.
+
+One line in `.env.selfhost` raises it:
+
+```bash
+ROOMLER_MEDIA_MAX_PORT=40127   # 128 ports, 64 participants
+```
+
+1. Take the number from the table below: the last port is 39999 + 2 × the participants you want at once.
+2. Open the same range in the firewall in front of the host, UDP **and** TCP. TCP serves people
+   whose network blocks UDP.
+3. If you reserved the ports, [widen that line too](#ports-a-connection-of-the-host-can-take).
+4. Run `up -d`. It replaces the server's container, so calls in progress end.
+
+What a range costs, measured on a machine with 4 vCPUs and 16 GiB, Docker 28.0.4 and Compose
+2.38.2, with Docker's default settings. The time of a server restart is also what a crash costs:
+
+| `ROOMLER_MEDIA_MAX_PORT` | Participants at once | Memory more than the default | `up -d` | Server restart to `/health` | Docker restart to `/health` |
+|---|---|---|---|---|---|
+| 40031, the default | 16 | | 20 s | 16 s | 18 s |
+| 40063 | 32 | 0.3 GiB | 23 s | 21 s | 22 s |
+| **40127** | **64** | 0.6 GiB | 30 s | 34 s | 35 s |
+| 40255 | 128 | 1.4 GiB | 46 s | 68 s | 107 s |
+| 40511 | 256 | 3.0 GiB | 87 s | 160 s | 235 s |
+
+The memory is Docker's own: it runs two processes for each published port. With
+`{ "userland-proxy": false }` in `/etc/docker/daemon.json` it runs none, and every size measured
+took the same memory. That is a setting of the whole engine, for every container on the host, and it
+leaves the restart time as it is: 32 s for 40127, 66 s for 40255 and 163 s for 40511.
+
+**The limit.** `40127` is the size we suggest and `40255` is the largest we support, 128 participants on
+one server. Beyond it a crash or a restart takes minutes, because Docker sets up each port one by
+one. More than that needs a change in the server, not in this file.
+
+Measured with `40127`: 64 participants of one call each got answers on all their ports, over UDP
+and over TCP, and the 65th was refused, three times in three. With 16 of them in one call, two real
+browsers in another call saw each other in three of three; with the default range they could not join in three of
+three. The 64 were small test clients that hold their ports and send no video.
+
+The ports are not the only limit. A call's work is on the CPU: every camera is sent on to every
+other participant, and one meeting runs on one media worker, so on one core
+(`ROOMLER_MEDIASOUP_WORKERS` spreads several meetings, not one). How many cameras one core carries
+was not measured here. The [relay's own ports](#sizing-the-range) are a separate range and stay as they are.
+
+**Why not `network_mode: host`?** It needs no mapped port, and it takes away what the mapping
+gives. Everything in the container would listen on the host's own addresses, the API's own port
+behind nginx included. The relay may send to its own address, and that would be the host's, so
+anyone with an account could reach the host's UDP services through it. And the server could not
+find its datastores by name: they would have to be published on the host too. This file does not
+support it.
+
 ### Ports a connection of the host can take
 
-The media ports, 40000 to 40031, and the relay's, 49152 to 49252, lie in the range Linux
+The media ports, 40000 to 40031 by default, and the relay's, 49152 to 49252, lie in the range Linux
 gives outgoing connections a port from (32768 to 60999 by default). So any connection of the
 host can sit on one of them when `up -d` wants it, and then the server does not start:
 

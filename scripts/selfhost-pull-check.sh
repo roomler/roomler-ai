@@ -129,6 +129,16 @@ sed -i "s|^MONGO_ROOT_PASSWORD=.*|MONGO_ROOT_PASSWORD=$(openssl rand -hex 24)|" 
 sed -i "s|^MINIO_ROOT_PASSWORD=.*|MINIO_ROOT_PASSWORD=$(openssl rand -hex 24)|" "$ENVF"
 DC=(docker compose -f "$FILE" --env-file "$ENVF")
 
+# ── one line gives more people in calls ─────────────────────────────────────
+# ROOMLER_MEDIA_MAX_PORT has to move three things together (#3399): the ports over UDP, the
+# ports over TCP, and the range the server hands out. A port only one side knows is a
+# participant without media.
+WIDE="$(ROOMLER_MEDIA_MAX_PORT=40127 "${DC[@]}" config 2>&1)"
+for p in 40000 40127; do
+  [ "$(grep -c "published: \"$p\"" <<< "$WIDE")" = 2 ] || bad "ROOMLER_MEDIA_MAX_PORT=40127 does not publish $p over UDP and TCP"
+done
+grep -q 'ROOMLER__MEDIASOUP__RTC_MAX_PORT: "40127"' <<< "$WIDE" || bad "ROOMLER_MEDIA_MAX_PORT=40127 does not reach the server"
+
 # ── the document's pull + up ─────────────────────────────────────────────────
 T0=$(date +%s)
 if ! bash scripts/three-tries.sh "${DC[@]}" pull --quiet; then
