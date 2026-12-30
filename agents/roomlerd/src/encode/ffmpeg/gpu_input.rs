@@ -1358,7 +1358,7 @@ mod tests {
             Ok(_) => "gpu",
             Err(refused) => refused.reason,
         };
-        // FR-132 P2 — unset, the built-in list (empty) answers first.
+        // FR-132 P2 — unset, the built-in list, without this cell, answers first.
         assert_eq!(reason(Some(&warp), "hevc_qsv", false), "default_off");
         // SAFETY: serialised by LOCK; the guards restore both on drop.
         unsafe { set("ZERO_COPY", "0") };
@@ -1511,8 +1511,8 @@ mod tests {
         }
     }
 
-    /// FR-132 P2, AC4's session half, the red-first pin. The default list ships
-    /// EMPTY, and with it and `zero_copy` unset every open goes as it goes with
+    /// FR-132 P2, AC4's session half, the red-first pin. With the list EMPTY, as
+    /// P2 shipped it, and `zero_copy` unset, every open goes as it goes with
     /// the switch `off`, whatever device, cell, chroma or deny it meets: CPU
     /// frames, refused at the first gate. Only the reason differs: `default_off`
     /// ("not on by default yet"), never `switch_off` ("someone turned it off"),
@@ -1537,33 +1537,35 @@ mod tests {
             "hevc_amf",
             "libvpx-vp9-444-sw",
         ];
-        for deny in [None, Some("hevc_qsv:gpu,av1_nvenc:gpu")] {
-            // SAFETY: serialised by DENY_ENV_LOCK; the guards restore both.
-            match deny {
-                Some(list) => unsafe { set("ZERO_COPY_DENY", list) },
-                None => unsafe { clear("ZERO_COPY_DENY") },
-            }
-            for named in [None, Some(&warp)] {
-                for name in names {
-                    for chroma444 in [false, true] {
-                        let case = format!(
-                            "{name} chroma444={chroma444} device={} deny={deny:?}",
-                            named.is_some()
-                        );
-                        // SAFETY: as above.
-                        unsafe { set("ZERO_COPY", "0") };
-                        assert_eq!(gate(named, name, chroma444), "switch_off", "off: {case}");
-                        // SAFETY: as above.
-                        unsafe { clear("ZERO_COPY") };
-                        assert_eq!(
-                            gate(named, name, chroma444),
-                            "default_off",
-                            "unset: CPU frames at off's gate, with a reason of their own: {case}"
-                        );
+        crate::capture::with_default_cells(&[], || {
+            for deny in [None, Some("hevc_qsv:gpu,av1_nvenc:gpu")] {
+                // SAFETY: serialised by DENY_ENV_LOCK; the guards restore both.
+                match deny {
+                    Some(list) => unsafe { set("ZERO_COPY_DENY", list) },
+                    None => unsafe { clear("ZERO_COPY_DENY") },
+                }
+                for named in [None, Some(&warp)] {
+                    for name in names {
+                        for chroma444 in [false, true] {
+                            let case = format!(
+                                "{name} chroma444={chroma444} device={} deny={deny:?}",
+                                named.is_some()
+                            );
+                            // SAFETY: as above.
+                            unsafe { set("ZERO_COPY", "0") };
+                            assert_eq!(gate(named, name, chroma444), "switch_off", "off: {case}");
+                            // SAFETY: as above.
+                            unsafe { clear("ZERO_COPY") };
+                            assert_eq!(
+                                gate(named, name, chroma444),
+                                "default_off",
+                                "unset: CPU frames at off's gate, with a reason of their own: {case}"
+                            );
+                        }
                     }
                 }
             }
-        }
+        });
     }
 
     /// FR-132 P2, AC4's session half with cells on the list: with the switch

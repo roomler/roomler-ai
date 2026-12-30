@@ -1558,8 +1558,8 @@ pub struct AgentConfig {
     /// VideoToolbox, each without a CPU copy once the capability probe has
     /// proven that encoder's GPU-input form. `true` takes it on every proven
     /// cell, `false` on none; unset (the built-in) only on the cells on the
-    /// agent's built-in default list (FR-132 P2), and that list is empty for
-    /// now, so unset is off. Read when a capture or an encoder
+    /// agent's built-in default list (FR-132): `av1_qsv`, on a device whose
+    /// AV1 sessions open it before any other. Read when a capture or an encoder
     /// opens and by the probe, so a change needs a restart. On a supervised Mac
     /// the root's value binds the GUI worker.
     #[serde(default)]
