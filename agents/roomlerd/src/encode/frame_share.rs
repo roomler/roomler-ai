@@ -197,6 +197,7 @@ fn bits(bps: u64, us: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::charge::GateClock;
     use super::*;
 
     const HZ60: Duration = Duration::from_micros(16_666);
@@ -489,6 +490,62 @@ mod tests {
         assert!(!s.tight, "a key frame");
         s.frame(300_000);
         assert!(!s.tight, "a movement's first picture");
+    }
+
+    /// A movement of 60 a second on a path slower than the target, 40 s of it:
+    /// SCTP holds 128 KB, and the pump waits at the channel's lock, after its
+    /// encode, until the frame before is in it. The frames a second of the
+    /// second half, with the rule or at the encoder's own share.
+    fn frames_a_second(target: u32, rung: u32, path: f64, share: bool) -> f64 {
+        const SCTP: f64 = 131_072.0 * 8.0;
+        let t0 = Instant::now();
+        let at = |s: f64| t0 + Duration::from_secs_f64(s);
+        let (mut rule, mut clock) = (FrameShare::default(), GateClock::default());
+        let (mut now, mut queued, mut drained, mut sent) = (1.0f64, 0.0f64, 1.0f64, 0.0f64);
+        let mut frames = 0;
+        while now < 41.0 {
+            now = now.max((now * 60.0).ceil() / 60.0) + 1e-6;
+            clock.passed(at(now));
+            let told = rule.give(Ask {
+                pts: (now * 1e6) as i64,
+                now: at(now),
+                gate: Gate {
+                    gated: clock.take(),
+                    interval: HZ60,
+                },
+                interval: HZ60,
+                target_bps: target,
+                maxrate_bps: rung,
+                key: false,
+            });
+            let bits = f64::from(if share { told.bps } else { rung }) / 60.0;
+            rule.spent((bits / 8.0) as usize, true);
+            let waited = (sent - now).max(0.0);
+            // The pump's clock is not told of this wait.
+            now += waited;
+            queued = (queued - (now - drained) * path).max(0.0);
+            drained = now;
+            sent = now + ((queued + bits - SCTP) / path).max(0.0);
+            queued += bits;
+            frames += u32::from(now > 21.0);
+        }
+        f64::from(frames) / 20.0
+    }
+
+    /// The network's own wait buys no larger frame: a fast movement keeps the
+    /// frame rate it has at the encoder's own share.
+    #[test]
+    fn a_path_slower_than_the_target_keeps_its_frame_rate() {
+        for (target, rung, path) in [
+            (2_500_000, 2_000_000, 1.5e6),
+            (2_500_000, 2_000_000, 1.0e6),
+            (3_000_000, 3_000_000, 2.4e6),
+            (4_400_000, 4_500_000, 2.64e6),
+        ] {
+            let own = frames_a_second(target, rung, path, false);
+            let share = frames_a_second(target, rung, path, true);
+            assert!(share >= own - 1.0, "{target} over {path}: {own} -> {share}");
+        }
     }
 
     /// A key frame is never given more, however long the gap before it.
