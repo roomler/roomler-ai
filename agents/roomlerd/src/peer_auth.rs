@@ -492,7 +492,7 @@ pub struct Judgement {
 /// #2092 — under `enforce`, the word an offer judged `verdict` is refused
 /// with, or `None` to answer it. Only a browser on this device's list for the
 /// user is answered. One that is not is refused on every device, with nobody
-/// asked and nothing remembered (the operator, 2026-10-30), so it is refused
+/// asked and nothing remembered (the operator, 2026-12-30), so it is refused
 /// the same way the next time. What the server says of itself only names an
 /// offer that carries no signature (`rc:request`'s `peer_auth`).
 fn refusal(verdict: Verdict, server_vouches: bool) -> Option<&'static str> {

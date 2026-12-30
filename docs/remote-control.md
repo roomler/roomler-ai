@@ -5466,6 +5466,8 @@ sequenceDiagram
 - **`rc:request.peer_auth`** is the server's own word that it relays a browser's signature. It only chooses between
   two words for an unsigned offer, and never lets one in: a server that lies about it changes the message.
 - **An outsider's session** (FR-52) is let in on the MAC the device checked, as before.
+- **A session that is already open stays open** when `enforce` is set or its browser is taken off the list. The
+  next one is judged.
 - **It cannot be switched on over an empty list.** `roomler config set peer_auth enforce` is refused while no browser
   is on the list, or while one of the lists cannot be read. Taken, it is live, and the answer names an organization
   with no browser on its list, a list of one, and the ways in that ask for no browser: `exec_enabled`,

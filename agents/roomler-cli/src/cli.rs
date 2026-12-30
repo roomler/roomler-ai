@@ -2411,6 +2411,7 @@ mod tests {
             (&["rc", "browsers"], EndQuietly),
             (&["rc", "browsers", "list"], EndQuietly),
             (&["rc", "browsers", "remove", "k"], EndQuietly),
+            (&["rc", "browsers", "trust", "k"], EndQuietly),
             (&["rc", "browsers", "reset"], EndQuietly),
             (&["ping", "p"], EndQuietly),
             (&["exec", "d", "--", "uptime"], EndQuietly),
