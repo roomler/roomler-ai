@@ -180,7 +180,7 @@ finishes() { # name, line
 }
 refuses() { # name, line
     session 45 "$2"
-    if [ "$(daemon)" != "$BEFORE" ] || ! root test -e /etc/roomler/config.toml; then
+    if [ "$(daemon)" != "$BEFORE" ] || ! root test -e /etc/roomler/config.toml || [ ! -e "$BIN" ]; then
         red "$1" "something was stopped or removed"
     elif ! root grep -q 'nothing was stopped' "$W/out" || ! root grep -q '^RC=1$' "$W/out"; then
         red "$1" "it does not say so, or its exit code is not 1"
@@ -213,6 +213,9 @@ refuses "the script on a pipe" "cat $W/install.sh | sh -s -- --uninstall; echo R
 root mkdir -p "$W/ways" "$W/beside"
 printf '%s\n' 'echo "a file that is not the script ran"' 'main "$@"' | root tee "$W/beside/sh" >/dev/null
 refuses "on a pipe, beside a file with the shell's name" "cd $W/beside && cat $W/install.sh | sh -s -- --uninstall; echo RC=\$?"; clears
+# Nor can a saved script be told from such a file when its name does not end in .sh.
+root cp "$W/install.sh" "$W/beside/roomler-install"
+refuses "a saved copy without .sh in its name" "sh $W/beside/roomler-install --uninstall; echo RC=\$?"; clears
 way() { printf '%s\n' '#!/bin/sh' "$2" > "$MINE/way"; root install -m 755 "$MINE/way" "$W/ways/$1"; }
 IN_A_WAY="PATH=$W/ways:\$PATH; export PATH; sh $W/install.sh --uninstall; echo RC=\$?"
 if [ $MANAGER = systemd ]; then
