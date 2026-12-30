@@ -13,14 +13,14 @@ D1–D3, D5 and D6 were decided on 2026-11-25, with two requirements added (Q1, 
 its PRs on 2026-11-29, and P4's rules on 2026-11-30; D4 was decided on 2026-12-04, after the count of 2026-12-02:
 nothing to build. AC3's wording was settled on 2026-12-05, from F3's measured window.
 
-**Owed field reads,** before FR-155 can close. The pass on a lab Mac guest ran on 2026-12-28 and read the others (the
-field log's rows of that day). What is left is on the server's side of a commit, as each criterion's line names it:
+**Owed field reads,** before FR-155 can close. The pass on a lab Mac guest ran on 2026-12-28 and read the device's
+side and part of the server's. The rest of the server's side of a commit was read on 2026-12-30 on the published server
+image, two processes of it over one MongoDB and one Redis on a CI runner, with a scripted device, not on production
+(the field log's last row). It carries AC14 and AC15. Two criteria stay open, each for one part of it:
 
-- **AC13 and AC15:** a connection of the earlier generation that arrives while the commit is made. An ordinary
-  rotation shows none.
-- **AC14:** a control connection of the earlier generation that is still open at the commit. An ordinary rotation
-  shows none here either: the device closes its own before it asks.
-- **AC19:** the moved row's `token_rotation.settled_at`, one read of the production database, and the counter.
+- **AC13:** "writes nothing". A hello that the registration's read still admitted is written on the row before the
+  admit refuses it, so either the wording or the order of the two is to be settled.
+- **AC19:** one part of it is not carried by the readings of 2026-12-30.
 
 **Builds on:** [FR-43](FR-43-macos-single-enrollment.md) P3c (`sudo roomlerd one-row`),
 [FR-147](FR-147-root-out-of-homes-macos.md) (root's records, the person's child),
@@ -213,7 +213,9 @@ the entry's lock and refuses; a sweep after the admit finds the entry and ends i
 since `ROTATION_FLOOR_SECS` (600 s) covers the time from the read to the admit: the hello's write and at most one
 read of the resume scope. Every pod's check then makes B hold whatever the order of events.
 
-A refused registration registers nothing and writes nothing, so it writes no Offline (P1b's decision). The three
+A registration refused at its read registers nothing and writes nothing. One refused at the admit registers nothing
+and writes no Offline (P1b's decision), but its hello was written between the read and the admit: the row carries the
+refused connection's id and version until the device's next hello (read on 2026-12-30, the field log). The three
 parts run only while `rc.agent_token_rotation` and `rc.token_generation_check` are both on, since a rotation
 commits only then (`Hub::set_token_rotation`, set once at startup). With either off, nothing of P1c runs: no read at
 the registration, no check, and a registration replaces the entry as it always has
@@ -1389,23 +1391,41 @@ before its change is its phase's, as the Tests section gives it. The field reads
   generation, whatever the timing: a socket of an earlier generation is refused at its hello and writes nothing,
   no Offline included, and when a registration below the entry it would replace is refused, the entry stays and
   hears nothing. With the switch off, a registration is admitted as before.
-  Tests green on master `84d564d3e`: T15, T16, T18. The field has shown the admitted path only: each moved row
-  registered at its next generation after each commit. The reading owed: a pod's refusal at the hello below the
-  generation it admits (`refusing agent WS: below the generation this pod admits for the device`), with the entry
-  in place staying.
-- [ ] **AC14** (P1c, B, T17, T18): while the switch is on, every pod ends a registered entry below its row's current
+  Tests green on master `84d564d3e`: T15, T16, T18.
+  Read on 2026-12-30 on the published server image on a CI runner, not on production (the field log's last row). A hello
+  sent after the commit, on a socket upgraded before it, was refused at the registration's read 48 of 48 times, and
+  wrote nothing. With the database's answer to that read held until the new connection was registered, the admit
+  refused the old one 36 of 36 times (`refusing agent WS: below the generation this pod admits for the device`): on
+  the pod that commits, on the other pod, and on the other pod without the control event. The entry in place stayed and
+  heard nothing, and the row did not go Offline. With nothing held, 94 of 840 old hellos sent during 105 commits met
+  the same line. With the switch off, each was admitted as before, 24 of 24.
+  Not carried, so the box stays open: "writes nothing", for a hello the read admitted. It is on the row before the
+  admit refuses it, 36 of 36.
+- [x] **AC14** (P1c, B, T17, T18): while the switch is on, every pod ends a registered entry below its row's current
   `token_gen` within N, one period of `rc.presence_sweep_secs` (30 s by default) plus one read, also a pod that the
   commit's control event does not reach. With the switch off, no check runs.
-  Tests green on master `84d564d3e`: T17, T18. The field has shown nothing of it as such. The reading owed: on each
-  pod, the end of an entry below the row's generation within N of the commit, by its `by=rotated` disconnect line
-  or by the round's `agent generation check: entries below their row's generation ended`.
-- [ ] **AC15** (P1d, A for DERP, T19, T20, T22, T23): while the switch is on, a DERP registration admits only the
+  Tests green on master `84d564d3e`: T17, T18.
+  Read on 2026-12-30 on the published server image on a CI runner, not on production (the field log's last row). An old
+  control connection still open at the commit ended `by=rotated` within 5 ms of the request's sending, 24 of 24 on the
+  pod that commits and 24 of 24 on the other. With the other pod's Redis subscriptions cut, its own round ended it, 48
+  of 48, between 2.4 and 29.0 s after the request, and no line of the control event came. The round's line is
+  `agent row check: connections ended for their rows rotated=6` while `rc.row_liveness_check` is on, its default, and
+  `agent generation check: entries below their row's generation ended` with it off; both were read. With the
+  rotation's switch off, an entry below its row stayed for 66 s, through two periods, 12 of 12.
+- [x] **AC15** (P1d, A for DERP, T19, T20, T22, T23): while the switch is on, a DERP registration admits only the
   device's current generation, whatever the timing: a socket of an earlier generation is refused at its
   registration frame and writes nothing, and when a registration below the one in place for its key is refused,
   the one in place stays and keeps relaying. With the switch off, a registration is admitted as before.
-  Tests green on master `84d564d3e`: T19, T20, T22, T23. The field has shown the admitted path only: the pod
-  registered the moved row's node again 1.4 s after the commit of 2026-12-28. The reading owed: a pod's
-  `derp: registration REFUSED` line below the generation it admits, with the registration in place still relaying.
+  Tests green on master `84d564d3e`: T19, T20, T22, T23.
+  Read on 2026-12-30 on the published server image on a CI runner, not on production (the field log's last row). A
+  registration frame sent after the commit, on a socket upgraded before it, was refused at its read 40 of 40 times
+  (`derp: REFUSED at registration`). With the database's answer to that read held until the new registration was in
+  place, the admit refused the old one 24 of 24 times
+  (`derp: registration REFUSED — below the generation this pod admits for the device; closing`): on the pod that
+  commits, on the other pod, and on the other pod without the control event. The registration in place stayed, and a
+  frame each way between it and a peer arrived before and after each refusal. With nothing held, none of 120 old
+  frames sent during 30 commits came as far as the admit's refusal. With the switch off, each was admitted and
+  replaced the one in place, 12 of 12.
 - [x] **AC16** (P1d, B for DERP, T4's DERP half, T21, T22): while the switch is on, every pod ends a DERP
   registration below its row's current `token_gen` within N, one period of `rc.presence_sweep_secs` (30 s by
   default) plus one read, also a pod that the commit's control event does not reach; the pod that commits, and a
@@ -1437,10 +1457,15 @@ before its change is its phase's, as the Tests section gives it. The field reads
   when the request that committed drops: the `first` row, the node Offline, the `credential_rotation` order queued
   and the control event's end on every other pod. An answer asked again, on the pod that committed or on any other,
   is given once that work has ended, and at the latest after 10 s. With the switch off, a replay is answered at once.
-  Tests green on master `84d564d3e`: T24, T25. The field has shown the normal path only: at each commit, the node
-  not online and the order queued, delivered and reported `rotated`. The reading owed: the row's
-  `token_rotation.settled_at` after the commit, and `credential_rotation_replay_unsettled_total` in
-  `GET /api/cluster/status`.
+  Tests green on master `84d564d3e`: T24, T25.
+  Read on 2026-12-30 on the published server image on a CI runner, not on production (the field log's last row). The
+  request was dropped while the commit's work ran, with the database's answer to the `first` row held, and the work ran
+  to its end 26 of 26 times: `token_rotation.settled_at` written after the drop, the `first` row, the node Offline, the
+  `credential_rotation` order queued, and the device's connection on the other pod ended. An answer asked again came
+  1 to 17 ms after `settled_at`, 16 of 16, on either pod; with the work held for 13 s it came after 10.0 s, 10 of 10.
+  `credential_rotation_replay_unsettled_total` did not move for the first and rose by one for each of the second. With
+  the switch off, an answer asked again was given within 4 ms, 6 of 6.
+  The box stays open: one part of the criterion is not carried by these readings.
 - [x] **AC20** (P2b, M22 to M28): a stop or an error at any point of `--revert`'s step 2, for any person and either
   kind of splice, leaves a state from which `--revert` again gives every person their half with root's current
   credentials, the same as a run that never stopped; no record of a converted person is removed; the line says what
@@ -1706,3 +1731,4 @@ Decided on 2026-12-05, from F3's read:
 | 2026-12-05 | a finding of F8's read: `Status`'s `credentials` after a record root's daemon writes while it runs (#4876) | the word is a value each moved enrollment's loop sets at a look: step 1 before the connect, and step 2's poll on the open connection, every 60 s while the word reads `current` and every 10 s while it reads `rekey_pending`. A conversion's own record is written before it restarts root's daemon, so the first look reads it. P4's record is written past the start's 300 s gate, while the loops are connected, so `Status` reads `current` until the loop's next poll, up to a minute after the record, although the entry is `pending` and the word's own definition gives `current` only when nothing is left to do. F8 read `current` 33 s after such a record and `rekey_pending` 56 s after it. Only the word lags: the re-key's own first look is that same poll, as the design has it. The fix (#4876): `Status` now reads each moved enrollment's word from `rekey.json` itself when it is asked (`StatusCell::word`, one read per call, with no lock taken), so an entry reads `rekey_pending` from the moment it is recorded, whoever records it. The loop's poll keeps its own pace, so the re-key's timing is as before. Not yet read in the field. |
 | 2026-12-28 | F8, its remote-control half, and the server's side of its rotation, on the published 0.4.262 (AC7, AC9, AC16, AC17, AC18) | a lab Mac guest, enrolled fresh: root's half in one lab tenant, the person's half in a second one. The conversion ran with `ROOMLERD_CREDENTIAL_ROTATION=0` in its own environment, so it wrote no record. Then the moved entry's overlay was switched on, and root's daemon started at 12:37:49Z. A remote-control session on the moved row was granted at 12:39:45Z. At 12:42:55Z root's daemon recorded the entry as `pending`, and 2.4 s later `Status` read `rekey_pending` (this release carries the fix of #4876). The session stayed connected with a moving picture until the viewer ended it at 12:46:50.9Z. The re-key asked at 12:47:00.9Z, and the new credentials were in use at 12:47:01.3Z: another token, another WireGuard key, token generation and key epoch from 0 to 1. The server's side of that commit: the other pod ended the device's DERP registration 4 ms after it, the relays were told the floor 0.17 s before the route's own line, and each of the four relays held one floor more by 12:47:09Z. At 12:50:28Z one request with the retired token was answered 401 with the rotation's own reason. The control connection was not there to be ended (AC14): the device closes it itself before it asks. |
 | 2026-12-28 | F4 again and F11, on one `sudo roomlerd one-row --revert` after F8 (AC4, AC24) | the revert gave two rows again, both online; the person's half kept the new token at generation 1. One `roomler config set` while the revert's question stood was accepted, and so was one sent just after the "yes", before the copy that applies the plan had started: the asking process takes no lock. Seven more met root's daemon restarting, and the next was accepted as the revert ended. F11 was therefore read another way (its corrected row): with a helper that held the lock for 14 s, the set was refused after 10.025 s and named the lock, the value and root's file were unchanged, and the same set was accepted once the lock was free. |
+| 2026-12-30 | the server's side of a commit, with connections of the earlier generation arriving while it is made (AC13, AC14, AC15, AC19) | the published server image `hosted-20261229-d55e1c9`, two processes of it over one MongoDB and one Redis on a CI runner, with `RUST_LOG` unset and every setting of `rc` at its default (one job of each run with `rc.row_liveness_check` off, for the other round's line), and a scripted device. **Not production.** An ordinary rotation never shows these moments, so they were made in three ways: a hello or a registration frame sent late on a socket upgraded before the commit; a proxy between a server and MongoDB that holds the answer to one request, here the registration's read, which the database had made before the commit; and a proxy that cuts one server's Redis subscriptions, so no control event reaches it. Two runs; the counts of each criterion are on its line, both runs together. In 105 ordinary commits with nothing held, 840 hellos of the earlier generation were spread over the 5 to 7 ms around the commit: 94 were refused at the admit, 606 at the read, and 140 were admitted before the commit and then ended or replaced. An entry of the new generation stayed served through two rounds of the pods' checks (24 of 24 in the second run). What a refused hello leaves: where the read had admitted it, the row carried the refused connection's id and version, so the device list showed that version, and once the new connection ended the row's `status` still read `online` 102 s later, while its presence read `offline` at once. Void in the first run: 53 cells the general rate limit answered, since the script did not name a caller as the web server in front does, and 16 checks of connections the server had ended as lost links after 90 s, since the script sent no ping. The second run had neither. With the switch off on both servers, a third one with it on made the commits: nothing was refused, no check ended anything, and a first request was answered 404. |
