@@ -367,7 +367,19 @@ async fn a_hello_that_says_no_routes_leaves_the_rows_list() {
         let caps = AgentCaps::default();
         let routes = said.as_deref();
         let wrote = agents
-            .update_hello(aid, "9.9.9", &[], &caps, routes, "", "", "", false, "conn")
+            .update_hello(
+                aid,
+                "9.9.9",
+                &[],
+                &caps,
+                routes,
+                "",
+                "",
+                "",
+                false,
+                "conn",
+                None,
+            )
             .await;
         assert!(wrote.expect("the hello's write"));
         let row = agents.base.find_by_id(aid).await.expect("the row");
@@ -399,6 +411,7 @@ async fn a_hello_writes_only_on_a_row_a_registration_admits() {
                 "",
                 false,
                 conn,
+                None,
             )
             .await
             .expect("the hello's write")
