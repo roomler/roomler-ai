@@ -152,7 +152,10 @@ sequenceDiagram
     participant Worker as roomlerd run --supervisor scm (user session)
     SCM->>Host: start
     Host->>SCM: Running
-    Host->>FW: netsh delete + add "Roomler UDP-In (roomlerd)" (≤ 10 s per call)
+    Host->>FW: read the rule store
+    opt it does not hold exactly our rule
+        Host->>FW: netsh delete + add "Roomler UDP-In (roomlerd)" (≤ 10 s per call)
+    end
     Host->>FW: read the rule store, Remove-NetFirewallRule for inbound Block rules whose program == roomlerd.exe (≤ 30 s, only if any)
     Host->>Worker: CreateProcessAsUserW
     Worker->>FW: bind 0.0.0.0:<udp> — a rule exists for this path
@@ -167,6 +170,16 @@ spawn** — `agents/roomlerd/src/win_service/firewall.rs`
 bounded, best-effort: a refused or timed-out `netsh` is logged at WARN and the
 worker spawns anyway. The same run removes, once, the Block rules an earlier
 install's prompt left behind.
+
+⚠️ **A rule that stands is never taken out to be made again** (#3473,
+`winfw::ensure_udp_in_allow_where_missing`). Until then the host ran the delete
+and the add at every start. A `netsh` that has not answered within its bound is
+not ended, it goes on by itself. On a hosted runner with eight busy programs above
+Normal priority that had two effects, each in 30 starts of 30: the worker started
+10 s late, and the delete took effect when the load ended, with its add left out.
+The computer had the right rule before the start and none after it, until the
+worker's own pass below made it again. A store that cannot be read counts as "no
+rule", so that start writes it as before.
 
 | Flavour | Who writes the rule first | Prompt? |
 |---|---|---|
@@ -212,8 +225,8 @@ decision; its table test holds every neighbour it must not touch.
 ### The self-heal, without the gap
 
 The per-bring-up pass in `overlay/tun.rs` (`spawn_windows_net_hygiene`) stays:
-it is what refreshes a stale program path after a moved install. It now heals
-only when the store does not already hold exactly our rule
+it is what refreshes a stale program path after a moved install. Like the service
+host, it heals only when the store does not already hold exactly our rule
 (`winfw::rule_is_current`: present once, Allow, In, UDP, our path, Active, all
 profiles, no clause netsh did not write). netsh's delete+add is not atomic, and
 in the gap between the two a session worker's next off-loopback bind has no
@@ -236,9 +249,10 @@ Get-Process PickerHost -ErrorAction SilentlyContinue | Select-Object Id, MainWin
 Get-NetFirewallRule -Direction Inbound | Where-Object {
   ($_ | Get-NetFirewallApplicationFilter).Program -ieq "$env:ProgramFiles\Roomler\roomlerd.exe"
 } | Select-Object Name, DisplayName, Action, Enabled, Profile
-# 3. Order: the host's line is logged before the worker's first bind.
+# 3. Order: the host's line is logged before the worker's first bind. The first
+#    start on a computer writes the rule, every later one finds it current.
 Select-String -Path "$env:ProgramData\roomler\roomler\service-logs\roomlerd-service.log.*" `
-  -Pattern 'installed for the worker BEFORE its first bind'
+  -Pattern 'installed for the worker BEFORE its first bind', 'is already current; netsh did not run'
 ```
 
 On an upgrade over a guest that already holds the `Roomler Daemon` Block pair,

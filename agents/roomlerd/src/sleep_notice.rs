@@ -759,6 +759,31 @@ mod win {
     };
 
     pub(super) fn start(runtime: tokio::runtime::Handle) {
+        start_with(move || register(runtime));
+    }
+
+    /// #3473 — on a thread of its own, as on the other systems: Windows' power
+    /// service answers the registration, and on a loaded computer one start in
+    /// thirty stood 65 s in that call before its first dial. A suspend while the
+    /// registration is still under way is not announced; nothing else waits for it.
+    ///
+    /// The thread stays for the life of the process, as the caller's did: Windows
+    /// does not say that a registration outlives the thread that made it.
+    fn start_with(register: impl FnOnce() + Send + 'static) {
+        let spawned = std::thread::Builder::new()
+            .name("sleep-notice".into())
+            .spawn(move || {
+                register();
+                loop {
+                    std::thread::park();
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(%e, "sleep notice: no thread to register with Windows (FR-55 P4)");
+        }
+    }
+
+    fn register(runtime: tokio::runtime::Handle) {
         // Both live as long as the registration, which is the process's life:
         // leaked on purpose.
         let context: &'static tokio::runtime::Handle = Box::leak(Box::new(runtime));
@@ -809,6 +834,31 @@ mod win {
             _ => {}
         }));
         0 // ERROR_SUCCESS
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        /// #3473 — a start goes on while Windows has not answered the registration.
+        #[test]
+        fn a_start_does_not_wait_for_the_registration() {
+            let (answer, unanswered) = channel::<()>();
+            let (asked, was_asked) = channel();
+            let (went_on, start) = channel();
+            std::thread::spawn(move || {
+                super::start_with(move || {
+                    let _ = asked.send(());
+                    let _ = unanswered.recv();
+                });
+                let _ = went_on.send(());
+            });
+            let most = Duration::from_secs(20);
+            was_asked.recv_timeout(most).expect("Windows is asked");
+            start.recv_timeout(most).expect("the start goes on");
+            drop(answer);
+        }
     }
 }
 
