@@ -969,8 +969,10 @@ impl RateGovernor {
     ///
     /// ⚠️ What was read behind the gate ends with that encoder too, at the first pass that
     /// has another: SCTP's queue may stay full for minutes after the change, and the
-    /// gate's spans go on with it. `counts` is `None` while no encoder is open, as between
-    /// two sizes of the picture, and that is no other encoder.
+    /// gate's spans go on with it. The blocked sends' reading goes with it: behind the gate
+    /// a send blocks only on a picture larger than SCTP's queue, and reads what SCTP took
+    /// of it. `counts` is `None` while no encoder is open, as between two sizes of the
+    /// picture, and that is no other encoder.
     ///
     /// While FR-148's budget acts it owns a relay's queue, and this is silent.
     pub fn queue_bps(
@@ -982,8 +984,9 @@ impl RateGovernor {
     ) -> Option<u32> {
         if let Some(counts) = counts {
             self.relay_counts = counts;
-            if !counts {
+            if !counts && self.held.sampled_at().is_some() {
                 self.held.forget();
+                self.goodput.forget();
             }
         }
         if !constrained {
@@ -4130,10 +4133,12 @@ mod tests {
     }
 
     /// #5466 — and it ends with the encoder it was read behind, at the first pass that has
-    /// another. The sends' reading stands again and stays, though SCTP's queue never ran
-    /// empty and the gate's spans go on: a session whose encoder follows its target has
-    /// what it always had, wherever the gate had shut before. Behind one that counts it
-    /// begins anew. No encoder, as while one opens for another size, is no other one.
+    /// another, and what the sends read behind that gate with it: the relay is taken for
+    /// what it was last read to carry until a send blocks again. Then the sends' reading
+    /// stands and stays, though SCTP's queue never ran empty and the gate's spans go on: a
+    /// session whose encoder follows its target has what it always had. Behind one that
+    /// counts it begins anew. No encoder, as while one opens for another size, is no other
+    /// one.
     #[test]
     fn what_a_held_relay_carried_ends_with_its_encoder() {
         let start = Instant::now();
@@ -4162,7 +4167,12 @@ mod tests {
             g.queue_bps(t, true, None, 3_000_000);
             assert_eq!(stands(&g, t), gate, "none is open, {round}");
             g.queue_bps(t, true, Some(false), 3_000_000);
-            assert_eq!(stands(&g, t), sends, "the encoder changed, {round}");
+            assert_eq!(
+                g.measured_bps(t, true),
+                None,
+                "the encoder changed, {round}"
+            );
+            assert_eq!(g.pipe_bps(t, true), Some(gate.0), "as it was left, {round}");
         }
     }
 
