@@ -58,7 +58,7 @@ impl Queue for GaugeReader {
 /// clearly under that one, a quarter for the repairs that go first. A limit
 /// climbs past what a slow path carries, so its being there says nothing.
 fn of_the_path(read: &BlockedSend, limit_bps: u64) -> bool {
-    let bps = read.bytes as f64 * 8.0 / read.elapsed.as_secs_f64();
+    let bps = read.beside as f64 * 8.0 / read.elapsed.as_secs_f64();
     limit_bps == 0 || bps < limit_bps as f64 * 0.75
 }
 
@@ -142,16 +142,16 @@ impl Frames {
         };
         span.key |= key;
         let read = BlockedSend {
-            bytes: sent - span.sent,
+            bytes: 0,
             elapsed: now.saturating_duration_since(span.from),
             keyframe: span.key,
-            beside: 0,
+            beside: sent - span.sent,
         };
         if read.elapsed < MIN_WINDOW_BLOCKED {
             return None;
         }
-        self.span = (read.bytes > 0).then_some(next);
-        (read.bytes > 0).then_some(read)
+        self.span = (read.beside > 0).then_some(next);
+        (read.beside > 0).then_some(read)
     }
 }
 

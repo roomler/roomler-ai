@@ -367,6 +367,10 @@ pub struct RateGovernor {
     // nominal ceiling to `derived_ceiling_bps(G)` while an estimate
     // holds. The heartbeat still reports the raw estimate + counts.
     goodput: GoodputEstimator,
+    /// #5466 — the same of the whole path, a direct one's: with what left for the
+    /// other channels, and behind a shut gate. `goodput` is the video's share of
+    /// it, as ever, and where a file runs beside the video that is no slow path.
+    whole: GoodputEstimator,
     /// #5466 — whether a direct path read slow more than once.
     slow_path: SlowPath,
     goodput_sink: GoodputSink,
@@ -657,6 +661,7 @@ impl RateGovernor {
             tier: DownscaleTier::new(),
             auto_res_cap: None,
             goodput: GoodputEstimator::new(),
+            whole: GoodputEstimator::new(),
             slow_path: SlowPath::default(),
             goodput_sink: GoodputSink::new(),
             pace: super::encode_pressure::FpsPace::new(),
@@ -922,7 +927,7 @@ impl RateGovernor {
         if constrained || !self.slow_link.queue_time {
             return None;
         }
-        self.goodput.estimate_bps(now)
+        self.whole.estimate_bps(now)
     }
 
     /// FR-59 — what this session believes the PIPE carries: the agent's own
@@ -1194,7 +1199,7 @@ impl RateGovernor {
         let (plan_bps, mut ceiling_src) = (ceiling_bps, CeilingSource::Plan);
         // #5466 — a path is slow against the picture's own floor, not against one
         // that a limit by loss took down: when it lets go, the path is as slow.
-        let slow = self.slow_path.is_slow(&self.goodput, floor_bps, now);
+        let slow = self.slow_path.is_slow(&self.whole, floor_bps, now);
         // #5485 — first, and the floor with it: `set_ceiling` raises a
         // ceiling to its floor, and a large direct desktop's stands at 3 Mbps.
         let (ceiling_bps, floor_bps) = if constrained || !self.send_limit.acts() {
@@ -1212,11 +1217,16 @@ impl RateGovernor {
             limited_bps,
             CeilingSource::Limit,
         );
-        let ceiling_bps = if self.measured_ceiling
-            && !constrained
-            && let Some(g) = self.goodput.estimate_bps(now)
-        {
-            ceiling_bps.min(super::goodput::derived_ceiling_bps(g))
+        // #5466 — under `queue_time` the path's rate bounds it as well: it goes on
+        // being read where a send blocks no more. The share alone takes it down to
+        // the picture's floor and no further: only a slow path lowers that.
+        let ceiling_bps = if self.measured_ceiling && !constrained {
+            let share = self.goodput.estimate_bps(now);
+            let reads = [share, self.carried_bps(now, constrained)];
+            let derived = reads.iter().flatten();
+            derived.fold(ceiling_bps, |least, &g| {
+                least.min(super::goodput::derived_ceiling_bps(g))
+            })
         } else {
             ceiling_bps
         };
@@ -1398,9 +1408,11 @@ impl RateGovernor {
                 self.relieved_floor_bps = (relieved < floor_bps).then_some(relieved);
                 retag(&mut floor_src, floor_bps, relieved, FloorSource::Relief);
                 // FR-148 P0 — tagged as the reading or stand-in it came from.
-                // A direct path's (#5466) is the goodput's.
-                let read = self.pipe_tagged(now, constrained);
-                if let Some((_, tag)) = read.or_else(|| self.goodput_tagged(now)) {
+                // A direct path's (#5466) is the whole path's.
+                let read = self.pipe_tagged(now, constrained).map(|(_, tag)| tag);
+                let whole = self.whole.sampled_at();
+                let whole = whole.map(|at| Tag::measured(Basis::Backlogged, at));
+                if let Some(tag) = read.or(whole) {
                     self.path.relieved = tag;
                 }
                 relieved
@@ -1644,10 +1656,12 @@ impl RateGovernor {
         // once-a-second rendezvous. Whether they are FOLDED is the gate's call,
         // taken below once the window has a verdict.
         let mut samples = self.goodput_sink.drain();
-        // #5466 — a relay's reading is the video's bytes alone, as ever.
-        if constrained {
-            samples.iter_mut().for_each(|s| s.beside = 0);
+        // #5466 — a direct path's, whole; the video's share is of its sends alone.
+        let mut whole = Vec::new();
+        if !constrained {
+            whole.extend(samples.iter().map(|s| s.whole()));
         }
+        samples.retain(|s| s.bytes > 0);
         let blocked_sends_n = samples.len() as u32;
         // FR-71 T1a — one verdict per window on which plane is the limiter,
         // taken BEFORE any loop acts on it, and with it FR-79's validity gate:
@@ -1821,6 +1835,9 @@ impl RateGovernor {
         // FR-79 — the fold is the gate's first consumer: an invalid window's
         // blocked sends are DROPPED, not held. What they measured was the
         // stall, and the next valid window measures the pipe on its own merits.
+        if valid && !whole.iter().any(|s| s.keyframe) {
+            self.whole.observe_window(&whole, now);
+        }
         if valid {
             // FR-79 V3b — a blocked send is the path RESISTING, so an accepted
             // fold is a capacity estimate, not a delivery. Only fold it into
@@ -3823,6 +3840,58 @@ mod tests {
         assert_eq!(g.carried_bps(late, false), None);
         g.pre_encode_tick(CEILING, nominal, false, DEPTH, late);
         assert_eq!(g.relieved_floor_bps(), None);
+    }
+
+    /// #5466 — the video's share of a path, where a file runs beside it, takes the
+    /// target to the picture's floor and no further, as without `queue_time`: only
+    /// the whole path's rate goes under that. What a shut gate offers is the path's
+    /// and no send, and in a window with a key frame it is SCTP's window growing.
+    #[test]
+    fn a_share_of_a_path_is_not_its_rate() {
+        use crate::encode::goodput::BlockedSend;
+        let nominal = crate::encode::MIN_BITRATE_BPS;
+        let read = |queue_time, each: fn(&GoodputSink)| {
+            let start = Instant::now();
+            let flags = GovernorFlags {
+                queue_time,
+                ..GovernorFlags::default()
+            };
+            let mut g = RateGovernor::new(30, DEPTH, flags, 0, None, start);
+            let (sink, mut t) = (g.goodput_sink(), start);
+            for _ in 0..3 {
+                (0..12).for_each(|_| each(&sink));
+                t += Duration::from_secs(2);
+                g.tick_viewer_window(t, 30, || 0, || 0, || 0, false, |o| o, 0);
+                g.pre_encode_tick(CEILING, nominal, false, 0, t);
+            }
+            let path = (g.carried_bps(t, false), g.relieved_floor_bps());
+            (path, g.blocked_send_bps(t), g.applied_bps())
+        };
+        const TOOK: Duration = Duration::from_millis(20);
+        // 400 kbit/s of a path of 8.
+        let share = |s: &GoodputSink| s.record_beside(1_000, TOOK, false, 19_000);
+        let on = read(true, share);
+        assert_eq!(on, ((Some(8_000_000), None), Some(400_000), nominal));
+        let off = read(false, share);
+        assert_eq!((off.1, off.2), (on.1, on.2), "as without it");
+        // 400 kbit/s of a path of 800.
+        let slow = read(true, |s| s.record_beside(1_000, TOOK, false, 1_000));
+        assert_eq!(slow.0, (Some(800_000), Some(680_000)));
+        const LEFT: BlockedSend = BlockedSend {
+            bytes: 0,
+            elapsed: TOOK,
+            keyframe: false,
+            beside: 2_000,
+        };
+        let gate = read(true, |s| s.offer(LEFT));
+        assert_eq!((gate.0, gate.1), ((Some(800_000), Some(680_000)), None));
+        let key = read(true, |s| {
+            s.offer(BlockedSend {
+                keyframe: true,
+                ..LEFT
+            })
+        });
+        assert_eq!((key.0, key.1), ((None, None), None));
     }
 
     /// #5466 — `queue_time` is the session's media path, on by default.

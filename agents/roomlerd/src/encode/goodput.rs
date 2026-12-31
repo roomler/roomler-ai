@@ -155,8 +155,20 @@ pub struct BlockedSend {
     /// path. The governor reads this to tell the two apart.
     pub keyframe: bool,
     /// #5466 — what left for other channels meanwhile, bytes, a file's for one: the
-    /// path carried that too, and without it the rate would be the video's share.
+    /// path carried that too, and without it the rate is the video's share. What
+    /// left behind a shut gate is all here: nobody says whose it was.
     pub beside: u64,
+}
+
+impl BlockedSend {
+    /// #5466 — the path's, not the video's share of it.
+    pub fn whole(self) -> Self {
+        Self {
+            bytes: self.bytes + self.beside,
+            beside: 0,
+            ..self
+        }
+    }
 }
 
 /// The hand-off between the send task (which times each frame's
@@ -309,7 +321,7 @@ impl GoodputEstimator {
         if samples.is_empty() {
             return false;
         }
-        let bytes: u64 = samples.iter().map(|s| s.bytes + s.beside).sum();
+        let bytes: u64 = samples.iter().map(|s| s.bytes).sum();
         let elapsed: Duration = samples.iter().map(|s| s.elapsed).sum();
         if elapsed < MIN_WINDOW_BLOCKED || bytes == 0 {
             self.rejected += 1;
@@ -427,17 +439,19 @@ mod tests {
         assert_eq!(run(&up).0, [false, true, false]);
     }
 
-    /// #5466 — what a file got meanwhile the path carried too.
+    /// #5466 — what a file got meanwhile the path carried too, and the video did not.
     #[test]
-    fn other_channels_bytes_are_the_path_s_too() {
+    fn other_channels_bytes_are_the_path_s_and_not_the_video_s() {
         let t0 = Instant::now();
-        let mut e = GoodputEstimator::new();
-        let beside = BlockedSend {
+        let sent = BlockedSend {
             beside: 65_000,
             ..sample(10_000, 200)
         };
-        assert!(e.observe_window(&[beside], t0));
-        assert_eq!(e.estimate_bps(t0), Some(3_000_000));
+        for (read, bps) in [(sent, 400_000), (sent.whole(), 3_000_000)] {
+            let mut e = GoodputEstimator::new();
+            assert!(e.observe_window(&[read], t0));
+            assert_eq!(e.estimate_bps(t0), Some(bps));
+        }
     }
 
     /// FR-79 V5b — a forgotten estimate is gone, and the next window starts over

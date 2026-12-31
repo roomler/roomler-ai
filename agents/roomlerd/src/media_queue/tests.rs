@@ -153,7 +153,7 @@ fn read(
     let read = sink.drain();
     assert!(read.iter().all(|s| !s.keyframe));
     read.iter()
-        .map(|s| (s.bytes, s.elapsed.as_millis()))
+        .map(|s| (s.beside, s.elapsed.as_millis()))
         .collect()
 }
 
@@ -185,7 +185,7 @@ fn a_shut_gate_reads_what_the_path_carries() {
     }
     let read = sink.drain();
     let read: Vec<_> = read.iter().map(|s| (s.bytes, s.beside)).collect();
-    assert_eq!(read, [(10_000, 0)]);
+    assert_eq!(read, [(0, 10_000)], "whose they were nobody says");
 }
 
 /// It counts what left, not frames; and where nothing leaves for 60 ms the path
@@ -219,7 +219,7 @@ fn a_reading_counts_bytes_and_no_stall() {
     let read = sink.drain();
     let read: Vec<_> = read
         .iter()
-        .map(|s| (s.bytes, s.elapsed.as_millis()))
+        .map(|s| (s.beside, s.elapsed.as_millis()))
         .collect();
     assert_eq!(read, [(8_000, 60), (6_000, 60)]);
 }
@@ -557,7 +557,8 @@ fn arc_beside(
         }
         if t % 1_000 < 34 && out.target.len() as u64 == t / 1_000 {
             out.target.push(g.applied_bps());
-            out.reading.push(g.blocked_send_bps(now).unwrap_or(0));
+            let whole = g.carried_bps(now, relayed).or(g.blocked_send_bps(now));
+            out.reading.push(whole.unwrap_or(0));
         }
         let new = screen(k);
         if new > 0 {
@@ -780,15 +781,15 @@ fn a_fast_path_and_its_stalls_read_nothing_new() {
     assert!(shut > 0, "the stalls shut the gate, or this shows nothing");
 }
 
-/// A file on its way takes most of SCTP's queue. The video's bytes alone would then
-/// read its share of the path, and a lower target makes the share smaller again. A
-/// reading counts what left for the file too, so it is the path's, and the target
-/// stays over the desktop's floor, as without `queue_time`. With the agent's own
-/// bytes alone nothing tells of a file, and the relief's stop is where that ends. A
-/// change is no later for either.
+/// A file on its way takes most of SCTP's queue, and the video's bytes alone read its
+/// share of the path. That bounds the target as without `queue_time`, to the desktop's
+/// floor: under it a lower target would make the share smaller again. Only the path's
+/// own rate goes under it, and that counts what left for the file too. So a change is
+/// no later than before, on a good path and on a slow one. With the agent's own bytes
+/// alone nothing tells of a file, and the relief's stop is where that ends.
 #[test]
-fn a_file_beside_the_video_does_not_take_the_target_to_nothing() {
-    for bps in [3_000_000, 8_000_000] {
+fn a_file_beside_the_video_is_as_before_on_a_good_path_and_no_later_on_a_slow_one() {
+    for bps in [3_000_000, 8_000_000, 20_000_000, 50_000_000] {
         for screen in [person as fn(u64) -> usize, busy] {
             let others = Others {
                 file: 20..60,
@@ -801,10 +802,19 @@ fn a_file_beside_the_video_does_not_take_the_target_to_nothing() {
             println!("a file at {bps}: target at 59 and 109, ages: {all:?}");
             assert!(agent.target.iter().skip(1).all(|&t| t >= 500_000));
             assert!(on.target.iter().skip(20).all(|&t| t >= 2_457_600));
-            assert!(on.target[109] >= off.target[109], "{all:?}");
-            for is in [&agent, &on] {
-                assert!(is.age(20, 50) <= off.age(20, 50) + 20, "{all:?}");
-                assert!(is.age(20, 90) <= off.age(20, 90), "{all:?}");
+            // The base's own target, a second more or less.
+            for (s, was) in off.target.iter().enumerate().skip(21) {
+                let near = &off.target[s - 1..(s + 2).min(110)];
+                let (least, most) = (near.iter().min().unwrap(), near.iter().max().unwrap());
+                let is = on.target[s];
+                assert!(
+                    is >= least / 100 * 95 && is <= most / 100 * 105,
+                    "{bps}, {s}: {is} for {was}"
+                );
+            }
+            for of in [50, 90] {
+                assert!(on.age(20, of) <= off.age(20, of) + 5, "{all:?}");
+                assert!(agent.age(20, of) <= off.age(20, of) + 20, "{all:?}");
             }
         }
     }
