@@ -546,7 +546,7 @@ purge finishes on a thread of its own.
 The last two rows say any Normal-priority child waits this way, so the bound
 alone does not get such a start to its probe. The next children on that path
 were the four `icacls` steps of the config save every start makes for its crash
-bookkeeping (`agents/roomlerd/src/app.rs:4951`). A save now reads the
+bookkeeping (`agents/roomlerd/src/app.rs:4939`). A save now reads the
 directory's owner and DACL in-process and runs the steps only when they would
 change something
 ([the hardening](operator-systemcontext-smoke.md#3-confirm-the-acl-is-locked-down)).
@@ -897,7 +897,7 @@ flowchart LR
 | A pin is recorded the moment it is in, and forgotten when it is removed | `tun.rs` `add_host_exemption` / `del_host_exemption`, each OS arm | No exit, clean or not, can leave an unrecorded pin |
 | One record per address; a re-pin through a new uplink replaces it | `HostLedger::upsert_pin` | The purge must target the route that exists |
 | The purge removes a route only while it still matches the record | `tun::purge_pins` | Linux and Windows delete the exact (address, next hop, interface) route. macOS deletes only an unscoped static host route the table shows through the recorded next hop and interface, because `route delete` keys on the destination alone |
-| The post-exit purge runs only in a process that passed `run`'s gate (the machine's guard, then the single-instance lock) | `DAEMON_RAN`, set at the end of `start_gate` (`agents/roomlerd/src/app.rs:4489`) | On macOS a second `roomlerd run` returns through `main`; purging there would strip the **running** daemon's routes |
+| The post-exit purge runs only in a process that passed `run`'s gate (the machine's guard, then the single-instance lock) | `DAEMON_RAN`, set at the end of `start_gate` (`agents/roomlerd/src/app.rs:4477`) | On macOS a second `roomlerd run` returns through `main`; purging there would strip the **running** daemon's routes |
 | The Linux and macOS ledgers are believed only from a root-owned directory and file that nobody else may write | `host_ledger::store` (Unix) | Root acts on the ledger at boot |
 | Both halves go through one in-process ledger | `host_ledger::LEDGER` | The forwarding records and the pin records never overwrite each other |
 | (N12) Every ~3 s the client re-reads each family's uplink, adopts one that moved, and re-pins every pin the table does not show through it | `stale_host_exemptions` (each OS arm), pure decision `tun::stale_pins` | Wi-Fi to Ethernet, or a new network, under an active exit. A pin through the old next hop, or one an interface took with it when it went down, black-holes the endpoint it was pinned for |

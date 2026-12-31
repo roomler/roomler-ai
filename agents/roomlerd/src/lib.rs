@@ -237,6 +237,8 @@ pub mod one_row;
 /// `one-row` starts for what has to change inside that person's home.
 pub mod one_row_home;
 pub mod org_join;
+/// #5343 — the one owner of the `[[orgs]]` loops: one an org, each stoppable alone.
+pub mod org_loops;
 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
 pub mod overlay;
 pub mod peer;

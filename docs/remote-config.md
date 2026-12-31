@@ -649,7 +649,7 @@ is a tribool carried as a word, which the server reads with `pushed_tribool` and
 keeps in one spelling (`crates/modules/fleet/src/remote_config.rs:452`).
 It needs `MANAGE_AGENTS` alone. It reports `needs_restart`, because that read
 reaches it through the config fallbacks, registered once per process
-(`agents/roomlerd/src/app.rs:4674`).
+(`agents/roomlerd/src/app.rs:4662`).
 
 | pushed `ice_host_ipv6` | what the device's key becomes | what its sessions and tunnels offer after the restart |
 |---|---|---|

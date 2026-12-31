@@ -815,8 +815,8 @@ pub struct OrgCtx {
     /// so one org's healthy ticks can't mask another org's stalled loop.
     /// `&'static` because the watchdog registry is keyed on static strs;
     /// secondary names are INTERNED once per [`OrgCtx::secondary`] call
-    /// (bounded by the org count for the process lifetime — `run_cmd`
-    /// builds each org's ctx exactly once and clones it thereafter).
+    /// (one an entry at the daemon's start, and one a start of a loop: an
+    /// org's mode is changed by a person, so there are few).
     pub pump: &'static str,
     /// A5 — epoch-ms of the moment THIS org's control WS first went down in
     /// the current outage; 0 = up (or never connected). Was a process-global
@@ -8006,13 +8006,13 @@ async fn handle_server_msg(
                 );
                 return Ok(());
             }
-            // Off-loop: the join makes an HTTP round-trip and takes the
-            // config write lock. The message loop must keep pumping (a
-            // blocked loop trips the watchdog + the receive-liveness
-            // deadline).
-            let cfg = agent_cfg.clone();
+            // Off-loop: the join makes an HTTP round-trip and takes the config
+            // write lock, and a blocked loop trips the watchdog + the receive-
+            // liveness deadline. #5343 — in the order in which the frames came.
+            let (place, cfg) = (crate::org_join::place(), agent_cfg.clone());
             tokio::spawn(async move {
                 match crate::org_join::join_from_push(
+                    place,
                     &cfg,
                     &enrollment_token,
                     label.as_deref(),

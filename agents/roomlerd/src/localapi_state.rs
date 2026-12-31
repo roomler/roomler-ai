@@ -3000,6 +3000,38 @@ pub(crate) fn is_hex_object_id(s: &str) -> bool {
     s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+impl OrgRuntime {
+    /// The row of a secondary's loop that starts now, on the handles of `ctx`,
+    /// or of an entry that runs none.
+    pub fn secondary(org: &crate::config::OrgEntry, ctx: &crate::signaling::OrgCtx) -> Self {
+        Self {
+            label: org.label.clone(),
+            server_url: org.server_url.clone(),
+            tenant_id: org.tenant_id.clone(),
+            agent_id: org.agent_id.clone(),
+            primary: false,
+            enabled: org.enabled,
+            connected: Arc::new(AtomicBool::new(false)),
+            terminal_error: Arc::new(Mutex::new(None)),
+            updates_ignored: ctx.updates_ignored.clone(),
+            overlay_mode: org.overlay_mode.wire(),
+            token: ctx.token.clone(),
+            control_lost_at_ms: ctx.control_lost_at_ms.clone(),
+            credentials: ctx.rekey.status(),
+        }
+    }
+}
+
+/// #5343 — puts `row` in the place of the org's row (by its label), or at the
+/// end: the start of an org's loop, whose handles the row holds.
+pub fn replace_org(registry: &OrgStatusRegistry, row: OrgRuntime) {
+    let mut rows = registry.lock().unwrap_or_else(|e| e.into_inner());
+    match rows.iter_mut().find(|r| r.label == row.label) {
+        Some(old) => *old = row,
+        None => rows.push(row),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
