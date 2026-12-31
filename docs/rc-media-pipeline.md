@@ -539,8 +539,8 @@ Each move between forms is a `ladder` step with `kind: "capture"`, at most four 
 > ⚠️ **On neo16 the route has not proven in a session yet.** On 0.4.244 the child proved every
 > form in one run of 962 ms (2026-12-04). On 0.4.246 all three tries read a uniform frame and
 > cached `could_not_try` (2026-12-09). One candidate: the child takes the duplication's first frame
-> and reads no `LastPresentTime`. #4921 is the bug and #4923 its fix, queued for 0.4.248, where
-> R17's session reads are owed.
+> and reads no `LastPresentTime`. #4921 is the bug and #4923 its fix, in agents from 0.4.248
+> on. No session with one of R17's switches on is on record since: its session reads are owed.
 
 Detail: [encoders.md, the `gpu-cross` phase](encoders.md#the-gpu-cross-phase-one-frame-across-two-adapters-fr-135-r17)
 (the child's steps, the key, what a run leaves, when it runs);
@@ -608,8 +608,8 @@ flowchart LR
 > `rc_media_canary=capture_wait,capture_stage,dc_sink,high_refresh`. A canary that leaves one of
 > the three out is refused `high_refresh:requires:<path>`, and `rc_media_legacy` naming any of the
 > four sends it back. Since FR-167 D34 it stands on `one_clock` too, which its entry brings (below),
-> so the same canary string keeps working. Its RED is read on 0.4.248 (the heartbeat's `maxrate_bps` holds 25 M at 120
-> and 144). Its pair, on neo16's NVENC and the MacBook's VideoToolbox, is read off and on through
+> so the same canary string keeps working. Its RED is read on the MacBook at 120
+> (FR-167 §8, 2026-12-16) and owed on neo16. Its pair, on neo16's NVENC and the MacBook's VideoToolbox, is read off and on through
 > those two entries, once R12's capture half (#4996) and viewer half are in.
 
 Detail: [remote-control.md §5.4, the rate above 25 M](remote-control.md#the-rate-above-25-m-and-videotoolboxs-low-delay-fr-135-r12),
@@ -1626,7 +1626,7 @@ criterion moved partly met.
 > ⚠️ **S2b's figures are a bench outside the daemon, not a gain.** The COPY-queue readback at
 > 2.59 ms p50 against D3D11's 5.81, and the route handing NVENC a texture 5.55 ms after the acquire
 > at 119.9 frames a second, were measured by a standalone program on neo16 (#4784). R17's own pairs
-> are read in sessions, on agent 0.4.248.
+> are read in sessions, and none is read yet (FR-167 §3.4).
 
 Every pair, its host, window and evidence, and the rows still owed:
 [FR-135 §14](fr/FR-135-one-rc-media-pipeline.md#14-results-the-measured-gain).
@@ -1656,13 +1656,13 @@ the operator's ruling on pace. They bind in both:
 
 What FR-167 carries:
 
-- **The owed reads, first**, on agent 0.4.248 in a sitting the operator names: R4b's pair, and R17
+- **The owed reads, first**, in a sitting the operator names, none made yet: R4b's pair, and R17
   at 120 on neo16 under SYSTEM over a direct path (the route, the COPY-queue readback, the proof's
-  states and the pushed switch). Two fixes they need are queued for 0.4.248: #4923 (#4921, the
+  states and the pushed switch). Two fixes they need are in agents from 0.4.248 on: #4923 (#4921, the
   uniform frame) and #4946 (#4945, the self-sessions that paired over the relay, where FR-119
   refuses 120). Their numbers go into FR-135 §14's rows.
 - **Its phases**: R5 (two D3D11 devices; its two PRs, the proof and the hand-off, are §13), R7
-  (`DcSink`, built off by default: §9), R12 (120 and 144; its first two PRs are §12), R13's second PR,
+  (`DcSink`, built off by default: §9; its D38 turns it on after three more reads), R12 (120 and 144; its first two PRs are §12), R13's second PR,
   and R16 (the docs). R14 is dropped: S5 did not read red.
 - **The flips and deletes** of the paths in §2 but for `encode_stage` and `cell_table`, each on the
   delete gate as FR-167 §3 states it (7 days since the flip, by its D21).

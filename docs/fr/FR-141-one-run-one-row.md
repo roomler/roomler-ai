@@ -322,6 +322,10 @@ on the Devices page.
 - [ ] **AC11**: the web dialog's Linux and macOS blocks say what each path installs, read on the live page.
 - [ ] **AC12**: docs updated in house style (tables, mermaid where a flow is drawn, `file:line` anchors), linked
   from a row in `docs/README.md`.
+- [ ] **AC13** (from FR-43, #971, merged here on 2026-12-31): the plain install command makes a Mac that is not
+  enrolled yet one row, and a Mac that is enrolled keeps its layout (#4106, built and reviewed). It merges after AC1's
+  and AC2's read (D2). Read in the field: two rows before, one row that streams after, and a two-row Mac that stays two.
+  With it `docs/platform-support.md` stops saying two rows by default.
 
 ## Open decisions
 
@@ -339,8 +343,8 @@ runs (the last item).
   person's delete.
 - **D2. Does `macos_one_row`'s default flip for script installs too (#971), or only the wizard's? Decided
   2026-11-11, as recommended:** the wizard's first (P2's switch), and the script's after the same field read, as
-  #971's own decision. Cost: for a while the wizard and the one-liner give a Mac different row counts, and the
-  dialog has to say which.
+  #971's own decision (AC13, since #971 was merged here). Cost: for a while the wizard and the one-liner give a Mac
+  different row counts, and the dialog has to say which.
 - **D3. What the Linux system card says until FR-142 ships. Decided 2026-11-11, as recommended:** name the three
   missing features and the two desktops, point at the per-user card for them, with its outbound-only mesh named,
   and promise nothing on Wayland beyond the clipboard: a per-user install does not read or switch the layout or

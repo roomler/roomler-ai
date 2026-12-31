@@ -5504,7 +5504,10 @@ before FR-100 P3; the record is what the fleet's audit week is counted over.
   ([`controllerKeyFor`, `peerAuth.ts:416`](../ui/src/utils/peerAuth.ts#L416)). The offer that asks (P2a) carries
   `key` and `sig` over the transcript with role `offer` and an empty answer fingerprint
   ([`offerAsk`, `peerAuth.ts:506`](../ui/src/utils/peerAuth.ts#L506)). A browser that cannot keep a key asks
-  unsigned, and the device records `absent`: a key made per page would reach it as a new browser on every visit.
+  unsigned, and the device records `absent`: a key made per page would reach it as a new browser on every visit. The
+  page reads its key once, as soon as it knows who is signed in, and keeps it while it is open; an offer waits for
+  that reading until 6 s after it began (`browserKeys`, `BROWSER_KEY_WAIT_MS`), because a key that is there but
+  comes late sends the offer unsigned too.
 
 > ⚠️ **The verdict is the device's word, kept on the server's row.** `remote_audit` otherwise holds the server's
 > own decisions, while a device's claims live apart (`transfer_activity`, `ssh_activity`, `privacy_activity`).

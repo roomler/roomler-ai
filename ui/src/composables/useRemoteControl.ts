@@ -9,11 +9,11 @@ import { withUsableIceServers } from '@/utils/iceServers'
 import {
   applyPeerAuthVerdict,
   browserStorage,
+  browserKeys,
   controllerKeyFor,
   indexedDbKeyBackend,
   judgePeerAuth,
   offerAsk,
-  withinMs,
   newPeerAuthNonce,
   peerAuthAskDisabled,
   peerAuthCanVerify,
@@ -4615,6 +4615,9 @@ export function filterCapsByPreference(
   return out
 }
 
+/** This browser's own key pair, one a signed-in user, for as long as the page is open. */
+const browserKey = browserKeys((userId) => controllerKeyFor(userId, indexedDbKeyBackend()))
+
 /**
  * rc.19: optional argument carrying the current agent's reactive
  * record so the composable can read `capabilities.files` (file-DC
@@ -4678,10 +4681,17 @@ export function useRemoteControl(
   const peerAuth = ref<PeerAuthJudgement | null>(null)
   let peerAuthPinStore: PeerAuthPins | null = null
   const peerAuthPins = (): PeerAuthPins => (peerAuthPinStore ??= storagePins(browserStorage()))
-  // FR-100 P2b — this browser's own key for the attempt's user, loading from
-  // the moment the request goes out so the offer never waits on it. `null`
-  // when this browser cannot keep one: the offer then asks without signing.
-  let peerAuthKey: Promise<CryptoKeyPair | null> | null = null
+  // FR-100 P2b — this browser's own key for the signed-in user, read from the
+  // moment the page knows who that is, so that an offer rarely waits for it
+  // (#2092, `browserKeys`). None when this browser cannot keep one: the offer
+  // then asks without signing.
+  watch(
+    () => (externalMode ? null : (opts?.userId?.() ?? null)),
+    (userId) => {
+      if (userId && peerAuthCanVerify()) void browserKey(userId)
+    },
+    { immediate: true },
+  )
 
   /**
    * FR-100 P2a — ask the device this request names to sign its answer? Only
@@ -8896,16 +8906,18 @@ export function useRemoteControl(
           const nonce = newPeerAuthNonce()
           peerAuthAsked = { ...peerAuthPlan, sessionId: askedSid, nonce, offerFingerprint }
           // FR-100 P2b — and this browser signs the offer with its own key,
-          // for the device to judge (P1c). A key store that hangs past 1.5 s
-          // is not waited for: the offer then only asks.
+          // for the device to judge (P1c). A key store that does not answer
+          // in time is not waited for: the offer then only asks.
           offerFrame.peer_auth = await offerAsk({
             nonce,
             sessionId: askedSid,
             agentId: peerAuthPlan.agentId,
             userId: peerAuthPlan.userId,
             offerFingerprint,
-            pair: peerAuthKey ? await withinMs(peerAuthKey, 1500) : null,
+            pair: await browserKey(peerAuthPlan.userId),
           })
+          // The wait for the key can outlast the attempt: its offer goes with it.
+          if (pc !== livePc) return
         }
         ws.sendRaw(offerFrame)
         liveTrickle?.open()
@@ -9647,7 +9659,6 @@ export function useRemoteControl(
     // (`peerAuth`) stays: the error view reads it after a refusal.
     peerAuthPlan = null
     peerAuthAsked = null
-    peerAuthKey = null
     cursor.value = { pos: null, shapes: new Map() }
     mediaIntrinsicW.value = 0
     mediaIntrinsicH.value = 0
@@ -11251,11 +11262,10 @@ export function useRemoteControl(
     abandonedRequests.disarm(agentId)
     // FR-100 P2a — whether this attempt's offer asks the device to sign its
     // answer, decided for the agent this request names. P2b — and, when it
-    // asks, this browser's key starts loading now, while consent runs.
+    // asks, this browser's key is read now if the page has not yet, while
+    // consent runs.
     peerAuthPlan = planPeerAuth(agentId)
-    peerAuthKey = peerAuthPlan
-      ? controllerKeyFor(peerAuthPlan.userId, indexedDbKeyBackend())
-      : null
+    if (peerAuthPlan) void browserKey(peerAuthPlan.userId)
     ws.sendRaw(requestPayload)
     requestSent = true
     markConnect('request_sent')
