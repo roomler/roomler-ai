@@ -89,7 +89,7 @@ struct Record {
 
 /// One session's record. A clone is the same record.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct GpuForm(Arc<Record>);
+pub struct GpuForm(Arc<Record>);
 
 impl GpuForm {
     /// The session's encoder is about to take GPU frames, or its form is now
