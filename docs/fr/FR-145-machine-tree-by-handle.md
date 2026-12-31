@@ -273,7 +273,7 @@ the service host, the SYSTEM worker, `netd`, the per-Machine package's steps), a
 | the encoder caps cache (`agents/roomlerd/src/encode/caps_cache.rs:339-375`, its path `:183-187`) | `create_dir_all`, `fs::write(tmp)`, `fs::rename` | `write_file(FILE_NAME, ..)`; its readers read with `read_file` |
 | the install outcome (`agents/roomlerd/src/post_install.rs:250-252`, `:298-357`) | `create_dir_all`, `fs::write` | `write_file("last-install.json", ..)` |
 | the wedged MSI log (`post_install.rs:1138-1155`) | `fs::rename` to `.prev`, `fs::copy` | `rename_file("msi-wedged.log", held, "msi-wedged.prev.log", true)`, then `write_file` of the copy, read from SYSTEM's own staging |
-| the update-attempt marker (`agents/roomlerd/src/updater.rs:249-251`, `:261-291`) | `create_dir_all`, `fs::write` | `write_file("update-attempt", ..)` |
+| the update-attempt marker (`agents/roomlerd/src/updater.rs:372-374`, `:384-414`) | `create_dir_all`, `fs::write` | `write_file("update-attempt", ..)` |
 
 The uploader's verdicts ledger (`crash-verdicts.txt`) is a `service-logs` writer too, and P1's since the review
 (see P1: crash records).
@@ -786,7 +786,7 @@ Each cell shows that what worked still works on the candidate. Nothing in them m
 
 The docs:
 
-- `docs/installation.md`, the clean-up's row (`docs/installation.md:2877`) and wherever it describes
+- `docs/installation.md`, the clean-up's row (`docs/installation.md:2889`) and wherever it describes
   `cleanup-legacy-install`: every removal acts through the folder it checked and leaves a path with a link on it,
   with a report line; the per-user arm reads the profile the system records for the session's account, and removes
   nothing when none is recorded.
@@ -935,7 +935,7 @@ Each takes its default (2026-11-12); the operator may overturn any of them.
   The folder itself is held (P3b-1).
 - The person's own daemon's files in their profile, which stay as they are.
 - macOS and Linux.
-- Folders SYSTEM makes for itself outside the machine folder, such as the updater's staging (`updater.rs:1214`).
+- Folders SYSTEM makes for itself outside the machine folder, such as the updater's staging (`updater.rs:1338`).
 - Uninstall: the MSIs remove no tree of the machine folder (`agents/roomlerd/wix/main.wxs:442` removes only the
   Start-menu subfolder, and `agents/roomlerd/wix-perMachine/main.wxs` removes none).
 - The clean-up's removal of the SCM service and of the Scheduled Tasks.
