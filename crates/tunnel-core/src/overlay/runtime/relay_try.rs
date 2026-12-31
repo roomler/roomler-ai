@@ -1738,6 +1738,45 @@ mod tests {
         assert!(gaps.iter().all(|g| *g < GAP_OLD), "{what}");
     }
 
+    /// #5309 — the address that was dialled is another device's, and nobody answers there. The
+    /// link is given up, and the next walk dials the peer's other address: it does not wait
+    /// for the first dial to end, which goes on for 90 s. An older peer does not say whose
+    /// address is whose, so this is how its dialler finds the right one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_next_address_is_dialled_once_the_first_link_is_given_up() {
+        let mut t = Two::on_derp([true; 2]).await;
+        let e = &mut t.ends[0];
+        let (one, other) = (leg().await, leg().await);
+        let both = [&one, &other].map(|l| l.local_addr().unwrap());
+        let np = e.peers.get_mut(&e.nid).unwrap();
+        np.supports_relay_single = true;
+        np.endpoints = both.iter().map(|a| a.to_string()).collect();
+        np.srflx_endpoints.clear();
+        let r = e.relay.as_mut().unwrap();
+        r.forget(&e.nid);
+        r.set_coturn_ips(vec![RELAY]);
+        r.dials_from = Some(leg().await);
+        // This end has no `/derp`, so the relay is all it has.
+        e.mux.mark_down();
+        e.wg.test_carrier(&e.pk).mark_dead();
+        e.health().await;
+        let mut dialled = Vec::new();
+        for _ in 0..2 {
+            e.walk(None).await;
+            assert_eq!(e.on(), Some(RelayKind::Turn), "after {dialled:?}");
+            assert!(e.bq.in_flight.contains_key(&e.nid), "it waits to be met");
+            let link = e.by_node.get_mut(&e.nid).unwrap();
+            dialled.push(link.carrier_dst.unwrap());
+            link.since -= RELAY_HANDSHAKE_DEADLINE;
+            e.health().await;
+            assert_eq!(e.on(), None, "nobody answered");
+        }
+        dialled.sort();
+        let mut both = both;
+        both.sort();
+        assert_eq!(dialled, both, "each once");
+    }
+
     /// The switch goes by the name in the docs. This test binary once more, because the
     /// environment is one for all the cells of a process.
     #[test]
