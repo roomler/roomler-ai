@@ -3725,6 +3725,27 @@ jobs:
             exit 1
           fi
 
+      - name: The link's DNS settings against a real systemd-resolved (#5363)
+        # What another program takes off our link is written again, and nothing is
+        # once it was let go. Each test makes a network and a mount namespace of its
+        # own, with a bus, a systemd-resolved and a link named as ours: this
+        # machine's links and DNS stay as they are. The limit and the races have unit
+        # tests in "Test tunnel-core" above, with a clock of their own. Root, and a
+        # test that says it was SKIPPED fails the step.
+        run: |
+          set -o pipefail
+          BIN=$(cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib \
+                  --no-run --message-format=json \
+                | jq -r 'select(.profile.test == true) | .executable' | head -1)
+          echo "test binary: $BIN"
+          sudo ROOMLER_TUN_KERNEL_TEST=1 "$BIN" overlay::dns::link::resolved_tests:: \
+            --test-threads=1 --nocapture 2>&1 | tee link-dns.txt
+          if ! grep -qE '^test result: ok\. [1-9][0-9]* passed' link-dns.txt \
+             || grep -q 'SKIPPED' link-dns.txt; then
+            echo "::error::the cells did not run against systemd-resolved"
+            exit 1
+          fi
+
       - name: Test the tunnel CLI (roomler-cli --lib)
         # FR-97 P6b: no lane ran the CLI's own tests before this one, so its
         # self-update (the artifact picked per host, the version an archive

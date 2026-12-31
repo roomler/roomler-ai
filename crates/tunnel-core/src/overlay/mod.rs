@@ -57,6 +57,8 @@ pub(crate) mod lan_follow;
 /// with the prefix's two on-link halves. Never routes around a capture.
 pub mod lan_repair;
 pub(crate) mod lifecycle;
+#[cfg(target_os = "linux")]
+pub mod link_v6;
 pub mod nat;
 pub mod netcheck;
 pub mod netmap;

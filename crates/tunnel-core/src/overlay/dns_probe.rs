@@ -1045,6 +1045,7 @@ mod tests {
             upstream: "1.1.1.1:53".into(),
             answer_aaaa: true,
             os_steer_bypassed: None,
+            os_steer_lost: None,
             probe: None,
             hosts_fallback: false,
         };
