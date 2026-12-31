@@ -63,6 +63,8 @@ mod follow;
 mod inbound;
 mod relay_try;
 mod route_guard;
+#[cfg(test)]
+mod route_guard_beat_tests;
 
 use establish::*;
 use relay_try::*;
@@ -1444,6 +1446,9 @@ pub struct OverlayRuntime {
     /// netmaps of whatever test ran beside it.
     #[cfg(test)]
     test_netmap_stall_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// #3471 test hook: the route guard's beat, in place of [`route_guard_cadence`]'s.
+    #[cfg(test)]
+    test_route_tick: Option<Duration>,
 }
 
 /// Opens the node's `/derp` WS (the agent owns `server_url` + the token +
@@ -1670,6 +1675,8 @@ impl OverlayRuntime {
             data_proof: crate::overlay::direct::data_proof_enabled(),
             #[cfg(test)]
             test_netmap_stall_ms: Arc::default(),
+            #[cfg(test)]
+            test_route_tick: None,
         }
     }
 
@@ -1714,6 +1721,8 @@ impl OverlayRuntime {
             data_proof: crate::overlay::direct::data_proof_enabled(),
             #[cfg(test)]
             test_netmap_stall_ms: Arc::default(),
+            #[cfg(test)]
+            test_route_tick: None,
         }
     }
 
@@ -2857,6 +2866,8 @@ impl OverlayRuntime {
             net_watch.is_some(),
             crate::env::node_env("OVERLAY_ROUTE_TICK_SECS"),
         );
+        #[cfg(test)]
+        let route_cadence = self.test_route_tick.unwrap_or(route_cadence);
         let mut route_guard = tokio::time::interval(route_cadence);
         route_guard.tick().await;
         info!(
@@ -3015,10 +3026,12 @@ impl OverlayRuntime {
         let mut reupgrade_ticks: u32 = 0;
 
         // rc.206 — serializes the DETACHED route-guard re-assert (see the
-        // `route_guard.tick()` arm): an owned `try_lock` drops any tick whose
-        // predecessor batch is still running, so a slow Windows `netsh` sweep
-        // never stacks concurrent delete-then-add mutations on the same prefix.
-        let route_reassert_lock = Arc::new(tokio::sync::Mutex::new(()));
+        // `route_guard.tick()` arm): a tick whose predecessor is still running
+        // begins no pass, so a slow Windows sweep never stacks concurrent
+        // delete-then-add mutations on the same prefix. #3471 — the adapter's
+        // passes, off this runtime's threads on Windows, and mute from the end of
+        // this function on, however it ends (`route_pass`).
+        let passes = super::route_pass::Passes::on(tun.os_name());
 
         // P8 — resume-from-suspend detector state (see `resumed_from_suspend`):
         // one (monotonic, wall) sample per sweep tick.
@@ -3811,13 +3824,14 @@ impl OverlayRuntime {
                     // re-poll a sibling arm while the chosen handler awaits), so
                     // outbound packets piled unread in the wintun ring → ~1.8 s
                     // Windows RTT (lossless, just delayed) vs Linux's ~40 ms (one
-                    // fast `ip route replace`). The owned `try_lock` drops a tick
-                    // whose predecessor is still running (a slow batch must never
-                    // stack concurrent delete-then-add on the same prefix) and
-                    // releases on task end/panic. Worst case a since-removed peer
+                    // fast `ip route replace`). A tick whose predecessor is still
+                    // running begins no pass (a slow batch must never
+                    // stack concurrent delete-then-add on the same prefix); its
+                    // end or panic frees the next. Worst case a since-removed peer
                     // leaves a harmless dangling /32 to a dead overlay IP (traffic
                     // there drops anyway; `store=active` clears on reboot).
-                    if let Ok(guard) = route_reassert_lock.clone().try_lock_owned() {
+                    // A pulled tick stands for a change of the network (#3471).
+                    if let Some(pass) = passes.begin(pulled) {
                         let tun2 = tun.clone();
                         // rc.285 — the wave runs the DECLARATIVE defended set
                         // (every peer /32, every installed router peer's
@@ -3833,10 +3847,7 @@ impl OverlayRuntime {
                             crate::evidence::ROUTE_WAVES_PULLED
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        tokio::spawn(async move {
-                            let _guard = guard;
-                            run_defense_wave(tun2, set).await;
-                        });
+                        pass.run(run_defense_wave(tun2, set));
                     }
                     // P5 — the exit split-default /1 re-assert stays INLINE (NOT
                     // detached): a background task with a stale `split` snapshot
@@ -3856,6 +3867,21 @@ impl OverlayRuntime {
                             tun.add_cidr_route(cidr).await.ok();
                         }
                         warn_if_slow("arm:route_guard(exit /1)", t0);
+                    }
+                },
+                // #3471 — a change of the network came while a pass waited for
+                // Windows (or this overlay's first beat while the last one's did),
+                // and that pass is back: the one that is owed, of what is to be
+                // defended now.
+                _ = passes.owed() => {
+                    if let Some(pass) = passes.begin(true) {
+                        last_route_wave = Some(Instant::now());
+                        let set = defended_routes(&by_node, &current_peers, self_v4, |pk| {
+                            wg.peer_subnets(pk)
+                        });
+                        crate::evidence::ROUTE_WAVES_EVENT
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        pass.run(run_defense_wave(tun.clone(), set));
                     }
                 },
                 // P4 — OS route-table change → re-assert NOW (same body as the
@@ -4028,7 +4054,7 @@ impl OverlayRuntime {
                                     material = delta.material, first = %summary_short,
                                     "overlay: network change — re-asserting peer routes now (netstate event-driven; heartbeat tick is the backstop)"
                                 );
-                                if let Ok(guard) = route_reassert_lock.clone().try_lock_owned() {
+                                if let Some(pass) = passes.begin(true) {
                                     let tun2 = tun.clone();
                                     // rc.285 — the same declarative set as the
                                     // tick arm. A VPN connect is exactly the
@@ -4041,10 +4067,7 @@ impl OverlayRuntime {
                                     // #1282 — attribute the wave to the EVENT arm.
                                     crate::evidence::ROUTE_WAVES_EVENT
                                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    tokio::spawn(async move {
-                                        let _guard = guard;
-                                        run_defense_wave(tun2, set).await;
-                                    });
+                                    pass.run(run_defense_wave(tun2, set));
                                 }
                                 // P5 exit /1 — INLINE for the same teardown-
                                 // mutual-exclusion reason as the tick arm.
@@ -4816,6 +4839,9 @@ impl OverlayRuntime {
                 },
             }
         }
+
+        // #3471 — from here on nothing is defended: a pass that is out writes no more.
+        passes.over();
 
         // P5 — revert exit-node default routing on a clean exit (WS disconnect /
         // shutdown). An UNCLEAN exit self-heals too (the OS default was never
@@ -9538,9 +9564,9 @@ mod tests {
 
     /// A factory that always hands back a fixed loopback carrier (one
     /// peer per node in the test).
-    struct LoopbackLinks {
-        sock: Arc<UdpSocket>,
-        dst: SocketAddr,
+    pub(super) struct LoopbackLinks {
+        pub(super) sock: Arc<UdpSocket>,
+        pub(super) dst: SocketAddr,
     }
     #[async_trait]
     impl LinkFactory for LoopbackLinks {
@@ -9563,7 +9589,7 @@ mod tests {
         p
     }
 
-    fn net() -> OverlayNetworkInfo {
+    pub(super) fn net() -> OverlayNetworkInfo {
         OverlayNetworkInfo {
             cidr: "100.64.0.0/10".into(),
             cidrs: vec![],
@@ -9574,7 +9600,7 @@ mod tests {
             stun_urls: vec![],
         }
     }
-    fn peer(kp: &WgKeypair, ip: &str) -> NetmapPeer {
+    pub(super) fn peer(kp: &WgKeypair, ip: &str) -> NetmapPeer {
         NetmapPeer {
             node_id: ObjectId::new(),
             overlay_ip: ip.into(),
