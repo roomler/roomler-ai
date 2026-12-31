@@ -237,7 +237,6 @@ impl Waiting {
         held(&self.frames).writing = Some(Handed { len, at });
         Writing {
             waiting: self,
-            len,
             acked: self.queue().map(Queue::acked),
         }
     }
@@ -301,7 +300,6 @@ pub fn word(waiting: Option<&Waiting>) -> String {
 /// The frame under the send task's hand.
 pub struct Writing<'a> {
     waiting: &'a Waiting,
-    len: usize,
     /// All that was ever acknowledged when its own write began.
     acked: Option<u64>,
 }
