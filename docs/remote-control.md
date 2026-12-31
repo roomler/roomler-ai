@@ -2637,7 +2637,7 @@ Both directions are additive:
 | Agent | Viewer, server | What happens |
 |---|---|---|
 | R17 | any viewer today | `parseMediaPlan` ([`mediaPlan.ts:48-84`](../ui/src/composables/mediaPlan.ts#L48-L84)) builds the plan from the fields it knows, so `gpu_cross` is dropped and the page reads as before. No viewer reads it yet |
-| Older | an R17 name in either key | The agent ignores a name it does not know and logs it once ([`media_paths.rs:15-17`](../agents/roomlerd/src/media_paths.rs#L15-L17)). The server checks only a list's shape ([`remote_config.rs:457-463`](../crates/modules/fleet/src/remote_config.rs#L457-L463)), so pushing `rc_media_legacy=cross_adapter` to any agent passes |
+| Older | an R17 name in either key | The agent ignores a name it does not know and logs it once ([`media_paths.rs:15-17`](../agents/roomlerd/src/media_paths.rs#L15-L17)). The server checks only a list's shape ([`remote_config.rs:463-469`](../crates/modules/fleet/src/remote_config.rs#L463-L469)), so pushing `rc_media_legacy=cross_adapter` to any agent passes |
 | R17 | a key with neither name | No child, no `gpu_cross`, no D3D12: the session is as before |
 
 #### The SYSTEM arm's readback through the COPY queue (FR-135 R17)
