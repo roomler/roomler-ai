@@ -19,8 +19,8 @@ fleet, and what the watch itself costs (measured, FR-65 AC1).
 |---|---|
 | Verdict + bookkeeping | `encode::stall` (`agents/roomlerd/src/encode/stall.rs`) — a pure module on the **default** feature set, so `cargo test -p roomlerd --lib` covers it although the pump is behind `ffmpeg-encoder` |
 | The pump's sites | `peer.rs:7402` (the watch), `:7414` (the one phase list), `:8062` (the pass boundary), `:11160` (the heartbeat's rebase) |
-| Kill switch | `pump_stall_watch` / `ROOMLERD_PUMP_STALL_WATCH=0` (`encode/mod.rs:594`), restart required |
-| The bar | `pump_stall_warn_ms` / `ROOMLERD_PUMP_STALL_WARN_MS`, default 100 (`encode/mod.rs:682`) |
+| Kill switch | `pump_stall_watch` / `ROOMLERD_PUMP_STALL_WATCH=0` (`encode/mod.rs:603`), restart required |
+| The bar | `pump_stall_warn_ms` / `ROOMLERD_PUMP_STALL_WARN_MS`, default 100 (`encode/mod.rs:691`) |
 | Its own cost | `roomlerd stall-watch-cost` (`stall.rs:608`, §8) |
 | The census | `scripts/fr65-stall-census.sh`, a fleet-wide server read of `agent_logs` (§7) |
 
@@ -152,7 +152,7 @@ found it is §6.
 ### 3.2 The governor reads a total that never resets (fixed 2026-10-30)
 
 FR-79's gate asks whether the agent's own loop was free in a window
-(`governor.rs:1717`, `agent_stalled: stalled_passes > 0`). The pump fed it
+(`governor.rs:1729`, `agent_stalled: stalled_passes > 0`). The pump fed it
 `pump_stalls − win_stalls_last`, and the heartbeat zeroed `pump_stalls` but not
 the mark: after a window that held a stall, the next verdict read `1 − N`,
 which saturates to 0. The first verdict after a reset is the heartbeat pass's
