@@ -499,9 +499,9 @@ proof, so it has a line of its own, decided against the **stored** request:
   dialog says so, reloads the device and keeps the admin's draft, and saving
   again is decided against the new request. The write comes before the one
   audit call, so the row says what happened (a device removed in between is
-  `device_removed`, 404; a database error is `store_failed`, 500, and that
-  error is answered after the audit call, #4991). The route reads the row on the
-  primary.
+  `device_removed`, 404; a database error is `store_failed`, 500, answered after
+  the audit call, #4991; such a write can still have landed, and the device's
+  stored revision tells). The route reads the row on the primary.
 
 Version skew, each way:
 
