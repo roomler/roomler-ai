@@ -348,16 +348,22 @@ fn the_budget_is_time_at_the_rate_the_path_carries() {
 }
 
 /// The rules an arc runs with: none of `queue_time`; the floor alone; with the
-/// agent's own bytes in time; with SCTP's too; and all, a shut gate's readings
-/// with them, as shipped.
+/// agent's own bytes in time; with SCTP's too; all but a relay's
+/// (`relay_queue_time`); and all, a shut gate's readings with them, as shipped.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Rules {
     Off,
     Floor,
     Agent,
     Unfed,
+    Direct,
     On,
 }
+
+/// The rate an encoder makes frames at in a second, where it is one that would be
+/// rebuilt for another and so keeps it while the screen moves; `None` for one that
+/// follows its target in place.
+type Encoder<'a> = &'a dyn Fn(u64) -> Option<u32>;
 
 /// SCTP's queue of what is not sent (`PENDING_QUEUE_BYTES`).
 const SCTP_HOLDS: usize = 128 * 1024;
@@ -381,6 +387,8 @@ struct Seen {
     cuts: usize,
     /// The estimate at each second, 0 for none.
     reading: Vec<u32>,
+    /// Whether what waits was bounded in time, at each second.
+    bounded: Vec<bool>,
     /// The gate's edges by [`Waiting`], bytes sent, and the floor at the end.
     shut: u32,
     /// Readings the estimate took.
@@ -455,6 +463,19 @@ const POINTER: &[(u64, u64)] = &[(8, 50), (2_000, 22_000)];
 /// [`arc`] with `others` in SCTP's queue.
 fn arc_beside(
     others: &Others,
+    way: impl FnMut(u64, u64) -> Way,
+    secs: u64,
+    rules: Rules,
+    relayed: bool,
+    screen: impl Fn(u64) -> usize,
+) -> Seen {
+    arc_of(&|_| None, others, way, secs, rules, relayed, screen)
+}
+
+/// [`arc_beside`] with the session's `encoder`.
+fn arc_of(
+    encoder: Encoder<'_>,
+    others: &Others,
     mut way: impl FnMut(u64, u64) -> Way,
     secs: u64,
     rules: Rules,
@@ -464,6 +485,7 @@ fn arc_beside(
     let t0 = Instant::now();
     let flags = GovernorFlags {
         queue_time: rules != Rules::Off,
+        relay_queue_time: !matches!(rules, Rules::Off | Rules::Direct),
         ..GovernorFlags::default()
     };
     let mut g = RateGovernor::new(30, DEPTH, flags, 0, None, t0);
@@ -473,10 +495,16 @@ fn arc_beside(
         Rules::Off | Rules::Floor => None,
         Rules::Agent => Some(alone()),
         Rules::Unfed => Some(on(&q, GoodputSink::default())),
-        Rules::On => Some(on(&q, sink.clone())),
+        Rules::Direct | Rules::On => Some(on(&q, sink.clone())),
     };
     let floor = area_min_bitrate_bps(DESKTOP.0, DESKTOP.1, relayed);
-    let plan = if relayed { 12_000_000 } else { CEILING };
+    // A relay's is what a session of it plans: 3 Mbit/s behind an encoder that keeps
+    // its rate, as the field's.
+    let plan = match (relayed, encoder(0)) {
+        (false, _) => CEILING,
+        (true, None) => 12_000_000,
+        (true, Some(_)) => 3_000_000,
+    };
 
     // Handed over and not begun, `(frame, len, at)`, and the one being written.
     let mut channel: VecDeque<(u64, usize, Instant)> = VecDeque::new();
@@ -571,8 +599,13 @@ fn arc_beside(
         if t > 0 && k == (t - 1) * 30 / 1_000 {
             continue;
         }
+        let ceiling = g.effective_ceiling(plan, relayed);
+        // Asked on every pass, as the pump does, whatever the byte gate says.
+        let held = encoder(t / 1_000);
+        let bound = g.queue_bps(now, relayed, held.is_some(), ceiling);
         if t % 1_000 < 34 && out.target.len() as u64 == t / 1_000 {
             out.target.push(g.applied_bps());
+            out.bounded.push(bound.is_some());
             let whole = g.carried_bps(now, relayed).or(g.blocked_send_bps(now));
             out.reading.push(whole.unwrap_or(0));
         }
@@ -581,7 +614,6 @@ fn arc_beside(
             owed = owed.max(new);
             changes.push((k, t));
         }
-        let ceiling = g.effective_ceiling(plan, relayed);
         if !waits.is_empty() {
             let avg = waits.iter().sum::<f64>() / waits.len() as f64;
             waits.clear();
@@ -590,12 +622,10 @@ fn arc_beside(
         let head = writing
             .as_ref()
             .map_or(0.0, |f| (now - f.at).as_secs_f64() * 1e3);
-        // Asked on every pass, as the pump does, whatever the byte gate says.
-        let carried = g.carried_bps(now, relayed);
-        let shuts = |w: &Waiting| w.shuts_at(ledger, ceiling, carried, 150, now);
+        let shuts = |w: &Waiting| w.shuts_at(ledger, ceiling, bound, 150, now);
         let in_time = w.as_ref().is_some_and(shuts);
         let gated = if relayed {
-            ledger >= rp::constrained_queue_budget_bytes(ceiling)
+            ledger >= rp::constrained_queue_budget_bytes(ceiling) || in_time
         } else {
             rp::direct_gate_trips(
                 ledger,
@@ -630,7 +660,8 @@ fn arc_beside(
         last = g.applied_bps();
         let span = (t - encoded_at).min(1_000);
         encoded_at = t;
-        let len = owed.min((u64::from(last) * span / 8_000) as usize).max(16);
+        let rate = held.unwrap_or(last);
+        let len = owed.min((u64::from(rate) * span / 8_000) as usize).max(16);
         let len = key.take().unwrap_or(len);
         grace.on_key(now);
         channel.push_back((k, len, now));
@@ -1208,16 +1239,99 @@ fn a_limit_by_loss_is_not_held_down() {
     }
 }
 
-/// A relayed session takes none of it, on a slow path and beside a file too.
+/// A relayed session is what it was, to the last number, on a slow path and beside a
+/// file too: behind an encoder that follows its target in place, and behind any with
+/// `relay_queue_time` off.
 #[test]
 fn a_relayed_session_is_as_before() {
-    for bps in [1_200_000, 4_000_000] {
-        for file in [0..0, 10..30] {
-            let pointer = POINTER;
-            let others = Others { file, pointer };
-            let of = |r| arc_beside(&others, steady(bps), 40, r, true, person);
-            let [off, on] = [Rules::Off, Rules::On].map(of);
-            assert_eq!(on, off);
+    let field = |_| Some(FIELD);
+    let kinds: [(Encoder<'_>, _); 2] = [(&|_| None, Rules::On), (&field, Rules::Direct)];
+    for (encoder, rules) in kinds {
+        for bps in [1_200_000, 4_000_000] {
+            for file in [0..0, 10..30] {
+                let pointer = POINTER;
+                let others = Others { file, pointer };
+                let of = |r| arc_of(encoder, &others, steady(bps), 40, r, true, person);
+                let [off, on] = [Rules::Off, rules].map(of);
+                assert_eq!(on, off);
+            }
         }
     }
+}
+
+/// What the field's encoder made on a relay that carried a third of it.
+const FIELD: u32 = 4_800_000;
+
+/// #5466 — on a relay, behind an encoder that keeps its rate while the screen moves, a
+/// change waits behind SCTP's queue of 128 KiB and the relay's own budget. With what
+/// waits held to 150 ms of what the relay carried, it is there in a third of the time:
+/// one picture leaves, and one waits. The relay carries as much. On one that carries
+/// all of it nothing changes.
+#[test]
+fn a_relay_s_queue_is_short_behind_an_encoder_that_keeps_its_rate() {
+    for (bps, was, is) in [(1_500_000, 1_800, 600), (3_000_000, 850, 400)] {
+        let of = |r| {
+            arc_of(
+                &|_| Some(FIELD),
+                &Others::default(),
+                steady(bps),
+                60,
+                r,
+                true,
+                busy,
+            )
+        };
+        let [off, on] = [Rules::Direct, Rules::On].map(of);
+        println!(
+            "relay {bps}: {:?} for {:?}, {} of {} bytes",
+            on.three(10),
+            off.three(10),
+            on.bytes,
+            off.bytes
+        );
+        assert!(off.age(10, 50) >= was, "{bps}: {:?}", off.three(10));
+        assert!(on.age(10, 90) <= is, "{bps}: {:?}", on.three(10));
+        assert!(
+            on.bytes >= off.bytes / 100 * 95,
+            "{bps}: {} of {}",
+            on.bytes,
+            off.bytes
+        );
+    }
+    let of = |r| {
+        arc_of(
+            &|_| Some(FIELD),
+            &Others::default(),
+            steady(20_000_000),
+            60,
+            r,
+            true,
+            busy,
+        )
+    };
+    let [off, on] = [Rules::Direct, Rules::On].map(of);
+    assert_eq!((on.ages, on.bytes), (off.ages, off.bytes));
+}
+
+/// #5466 — the session's encoder changes under it, in place to rebuilt and back: what
+/// waits is bounded from the next pass on, or no more.
+#[test]
+fn a_relay_s_bound_follows_the_encoder_of_the_moment() {
+    let encoder = |s: u64| (20..40).contains(&s).then_some(FIELD);
+    let of = |r| {
+        arc_of(
+            &encoder,
+            &Others::default(),
+            steady(1_500_000),
+            60,
+            r,
+            true,
+            busy,
+        )
+    };
+    let on = of(Rules::On);
+    for (s, bounded) in on.bounded.iter().enumerate() {
+        assert_eq!(*bounded, (20..40).contains(&s), "{s}");
+    }
+    assert!(of(Rules::Direct).bounded.iter().all(|b| !b));
 }

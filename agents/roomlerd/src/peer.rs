@@ -7654,10 +7654,10 @@ async fn media_pump_ffmpeg_dc(
         &pair_memory.plan(),
         std::time::Instant::now(),
     );
-    // #5466 — `queue_time`: what waits through SCTP's queue too, which the
-    // direct gate bounds in time at the rate the path was measured to carry.
+    // #5466 — `queue_time` and `relay_queue_time`: what waits through SCTP's queue
+    // too, which the gate bounds in time at the rate the path was measured to carry.
     let waiting = media_paths
-        .is_new(crate::media_paths::MediaPath::QueueTime)
+        .counts_the_queue()
         .then(|| crate::media_queue::Waiting::of(&pc, governor.goodput_sink()))
         .map(std::sync::Arc::new);
     if let Some(seed_bps) = governor.open_seed_bps() {
@@ -8767,10 +8767,13 @@ async fn media_pump_ffmpeg_dc(
             )
         };
         // #5466 — beside it, the same bound at the rate the path was measured
-        // to carry, over all that has not left: it only ever shuts earlier. A
-        // relay has no such reading, so nothing bounds it here.
+        // to carry, over all that has not left: it only ever shuts earlier. On a
+        // relay only where this pass's encoder is rebuilt for a new rate.
         let (now, bound) = (std::time::Instant::now(), direct_lag_bound_ms);
-        let carried = governor.carried_bps(now, constrained);
+        let rebuilds = encoder
+            .as_ref()
+            .is_some_and(|e| !e.supports_dynamic_bitrate());
+        let carried = governor.queue_bps(now, constrained, rebuilds, last_ceiling_bps);
         let time_gate = waiting
             .as_ref()
             .is_some_and(|w| w.shuts_at(inflight_now, last_ceiling_bps, carried, bound, now));

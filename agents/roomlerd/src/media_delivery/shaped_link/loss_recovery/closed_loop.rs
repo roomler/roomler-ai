@@ -70,13 +70,15 @@ pub(super) struct Paced {
     pub(super) relay: Option<bool>,
     pub(super) encoder: Encoder,
     pub(super) queue_time: QueueTime,
+    /// How long the path is: the browser's report of it.
+    pub(super) one_way: Duration,
     /// As a session opens: with a key frame of so many bytes, and while that goes
     /// out no window is a reading (FR-119's opener rule).
     pub(super) opens: Option<usize>,
 }
 
-/// The media path `queue_time` (#5466): off, on, and with a frame's wait ended
-/// where SCTP takes it, as the pump's own ledger ends.
+/// The media paths `queue_time` and `relay_queue_time` (#5466): off, on, and with a
+/// frame's wait ended where SCTP takes it, as the pump's own ledger ends.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum QueueTime {
     Off,
@@ -92,6 +94,7 @@ impl Paced {
             relay: None,
             encoder: Encoder::Asked,
             queue_time: QueueTime::On,
+            one_way: ONE_WAY,
             opens: None,
         }
     }
@@ -106,6 +109,11 @@ pub(super) enum Encoder {
     /// knows the ladder. `rebuilds`: a move is a new encoder, 3 s after the
     /// last at the soonest, whose first picture is a key frame.
     Rung { rungs: bool, rebuilds: bool },
+    /// What the screen asks, up to a frame's share of this rate, bits a second: one that
+    /// is rebuilt for another, and on a relay only once the screen is still. `grows`: a
+    /// picture is larger the longer the last one is ago, as the field's QSV made them at
+    /// 4.8 Mbit/s: with the pictures a second to the power -0.4, 30 KB at most.
+    Kept { bps: u32, grows: bool },
 }
 
 /// A desktop's key frame, bytes.
@@ -171,6 +179,7 @@ pub(super) async fn over(
         CEILING
     };
     let encoder = paced.map_or(Encoder::Asked, |p| p.encoder);
+    let one_way = paced.map_or(ONE_WAY, |p| p.one_way);
     if paced.is_some_and(|p| p.limit) {
         agent.limit_by_loss().await;
     }
@@ -192,6 +201,7 @@ pub(super) async fn over(
         SEND_DEPTH,
         GovernorFlags {
             queue_time: queue_time != QueueTime::Off,
+            relay_queue_time: queue_time != QueueTime::Off,
             ..GovernorFlags::default()
         },
         0,
@@ -269,11 +279,11 @@ pub(super) async fn over(
                     }
                     last = Some((cap, at));
                 }
-                tokio::time::sleep(ONE_WAY).await;
+                tokio::time::sleep(one_way).await;
                 feedback.store_report(viewer_rate::pack_report(new.len() as u32, false));
                 if let Some(&least) = ages.iter().min() {
                     let avg = ms16(ages.iter().sum::<u128>() / ages.len() as u128);
-                    let rtt = (ONE_WAY * 2).as_millis() as u16 + 2;
+                    let rtt = (one_way * 2).as_millis() as u16 + 2;
                     feedback.store_age(viewer_rate::pack_age_with_arrival(
                         avg,
                         ms16(least),
@@ -334,7 +344,11 @@ pub(super) async fn over(
             let wait = head_ms.max(wait_ema_ms);
             // As the pump: asked on every pass, whatever the byte gate says.
             let now = Instant::now();
-            let carried = governor.carried_bps(now, relayed);
+            let rebuilds = matches!(
+                encoder,
+                Encoder::Kept { .. } | Encoder::Rung { rebuilds: true, .. }
+            );
+            let carried = governor.queue_bps(now, relayed, rebuilds, ceiling);
             let waiting = waiting.as_ref();
             let in_time = waiting.is_some_and(|w| w.shuts_at(waits, ceiling, carried, 150, now));
             let bytes = if relayed {
@@ -395,6 +409,15 @@ pub(super) async fn over(
         let len = match encoder {
             Encoder::Asked => {
                 let most = f64::from(governor.applied_bps()) * span.as_secs_f64() / 8.0;
+                len.min(most as usize).max(16)
+            }
+            Encoder::Kept { bps, grows } => {
+                let share = f64::from(bps / FPS / 8);
+                let frames = (span.as_secs_f64() * f64::from(FPS)).max(1.0);
+                let most = match grows {
+                    true => (share * frames.powf(0.4)).min(30_000.0),
+                    false => share,
+                };
                 len.min(most as usize).max(16)
             }
             Encoder::Rung { rebuilds, .. } => {
@@ -610,18 +633,32 @@ async fn slow(
     screen: Screen,
     queue_time: QueueTime,
     seeds: u64,
-    (before, secs): (usize, usize),
+    times: (usize, usize),
 ) -> Slow {
-    let from = before * FPS as usize;
     let paced = Paced {
         queue_time,
         opens: Some(OPENS),
         ..Paced::direct(true)
     };
+    let path = |seed| slow_path(rate, depth, seed);
+    runs_of(name, path, screen, paced, seeds, times).await
+}
+
+/// [`slow`] on any `path`, in a session as `paced` says.
+async fn runs_of(
+    name: &str,
+    path: impl Fn(u64) -> Path,
+    screen: Screen,
+    paced: Paced,
+    seeds: u64,
+    (before, secs): (usize, usize),
+) -> Slow {
+    let from = before * FPS as usize;
+    let queue_time = paced.queue_time;
     let runs: Vec<_> = (1..=seeds)
         .map(|seed| {
             let want = screen(seed, secs * FPS as usize);
-            let path = slow_path(rate, depth, seed);
+            let path = path(seed);
             let run = over(path, want.clone(), true, Some(paced));
             (want, tokio::spawn(run))
         })
@@ -801,4 +838,71 @@ async fn a_slow_path_with_the_controller_in_the_loop() {
             assert!(pct(is, 99.0) <= pct(was, 99.0) * 1.1 + 20.0, "{named}");
         }
     }
+}
+
+/// #5466 — a relay of 90 ms there and back, behind an encoder that keeps the rate it
+/// was opened at while the screen moves, three times what the relay is let carry: a
+/// change is at the viewer in half the time or less with `relay_queue_time`, and the
+/// relay carries nearly as much. On a relay that loses nothing it is no later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
+#[ignore = "thirteen minutes on the real clock: run it alone"]
+async fn a_relay_with_the_controller_in_the_loop() {
+    #[cfg(target_os = "windows")]
+    let _timer = crate::win_timer::TimerResolutionGuard::request_1ms();
+    let stalls = Stalls::watch();
+    let work: Screen = |seed, frames| person(seed, frames, 40_000);
+    const M: u64 = 1_000_000;
+    let mut wrong = vec![];
+    for (name, bps, lost, screen, grows) in [
+        ("20, a window dragged", 20 * M, 0.004, drags as Screen, true),
+        ("20, a window dragged", 20 * M, 0.004, drags, false),
+        ("1.5, a window dragged", 1_500_000, 0.01, drags, true),
+        ("1.5, a window dragged", 1_500_000, 0.01, drags, false),
+        ("20", 20 * M, 0.004, work, false),
+        ("3, a window dragged", 3 * M, 0.01, drags, false),
+        ("20, none lost", 20 * M, 0.0, drags, false),
+    ] {
+        stalls.take();
+        let size = ["of one size", "that grow with the pause"][usize::from(grows)];
+        let named = format!("a relay of {name}, pictures {size}");
+        let weather = Weather {
+            clean: lost,
+            bad: 0.0,
+            bad_for: Duration::ZERO,
+            ..Weather::SPREAD
+        };
+        let one_way = Duration::from_millis(45);
+        let path = |seed| noisy_path(bps, one_way, (lost > 0.0).then_some(weather), None, seed);
+        let of = |queue_time| Paced {
+            relay: Some(false),
+            encoder: Encoder::Kept {
+                bps: 4_800_000,
+                grows,
+            },
+            queue_time,
+            one_way,
+            opens: Some(OPENS),
+            ..Paced::direct(true)
+        };
+        let (off, on) = tokio::join!(
+            runs_of(&named, path, screen, of(QueueTime::Off), 6, (30, 100)),
+            runs_of(&named, path, screen, of(QueueTime::On), 6, (30, 100)),
+        );
+        println!("    this host's longest stall: {} ms", stalls.take());
+        // Every row is run before one that is wrong ends the test.
+        for q in [50.0, 90.0, 99.0] {
+            let [was, is] = [&off, &on].map(|r| pct(&r.later, q));
+            let most = match q {
+                90.0 if lost > 0.0 => was / 2.0,
+                _ => was * 1.1 + 20.0,
+            };
+            if is > most {
+                wrong.push(format!("{named}: p{q} {is:.0} ms for {was:.0}"));
+            }
+        }
+        if on.kbytes * 100 < off.kbytes * 75 {
+            wrong.push(format!("{named}: {} KB for {}", on.kbytes, off.kbytes));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

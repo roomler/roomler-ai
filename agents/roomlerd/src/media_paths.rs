@@ -114,6 +114,12 @@ pub enum MediaPath {
     /// live reading, and on a relay, the old code. Old code: 150 ms of the
     /// ceiling, and a floor of the picture's size alone.
     QueueTime,
+    /// #5466 — the queue's half of it on a relayed path, behind an encoder that is
+    /// rebuilt for a new rate: 150 ms at the rate the path was measured to carry, or
+    /// at the ceiling without a reading (`RateGovernor::queue_bps`). The floor and
+    /// every other rule of a relay stay. Old code: the relay's own budget, which
+    /// does not count SCTP's queue of 128 KiB.
+    RelayQueueTime,
 }
 
 use MediaPath::*;
@@ -122,7 +128,7 @@ impl MediaPath {
     /// Every path, in §7.1's order. A path comes after every path it stands
     /// on, which [`resolve`] relies on: it decides each one after its
     /// requirements.
-    pub const ALL: [MediaPath; 20] = [
+    pub const ALL: [MediaPath; 21] = [
         Stats,
         MediaPlan,
         CaptureWait,
@@ -143,6 +149,7 @@ impl MediaPath {
         SctpRecovery,
         SctpPace,
         QueueTime,
+        RelayQueueTime,
     ];
 
     /// The entry the two keys take, and the name `rc:media-plan` reports.
@@ -168,6 +175,7 @@ impl MediaPath {
             SctpRecovery => "sctp_recovery",
             SctpPace => "sctp_pace",
             QueueTime => "queue_time",
+            RelayQueueTime => "relay_queue_time",
         }
     }
 
@@ -219,7 +227,7 @@ impl MediaPath {
 
     /// Sixteen names filled a `u16` (FR-167 D36); the seventeenth, D37's
     /// `fresh_park`, widened this, [`Rules`] and [`MediaPaths`]' `old` to `u32`,
-    /// which has room for twelve more after `queue_time`.
+    /// which has room for eleven more after `relay_queue_time`.
     const fn bit(self) -> u32 {
         1 << self as u32
     }
@@ -344,6 +352,12 @@ impl Rules {
     /// It stands on nothing and nothing stands on it.
     /// `rc_media_legacy=queue_time` sends the next session back, and is
     /// pushable: it only takes the new code away.
+    ///
+    /// #5466 — `relay_queue_time` is built and ON by default: on a relay that is
+    /// fast enough for the picture nothing waits 150 ms, and it does what the old
+    /// code does. It stands on nothing, `queue_time` included, and nothing stands on
+    /// it. `rc_media_legacy=relay_queue_time` sends the next session back, and is
+    /// pushable: it only takes the new code away.
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
@@ -361,13 +375,15 @@ impl Rules {
             | FreshPark.bit()
             | SctpRecovery.bit()
             | SctpPace.bit()
-            | QueueTime.bit(),
+            | QueueTime.bit()
+            | RelayQueueTime.bit(),
         new_by_default: Stats.bit()
             | MediaPlan.bit()
             | DcPacket.bit()
             | SctpRecovery.bit()
             | SctpPace.bit()
-            | QueueTime.bit(),
+            | QueueTime.bit()
+            | RelayQueueTime.bit(),
     };
 }
 
@@ -514,6 +530,12 @@ impl MediaPaths {
     /// Whether this session runs `path`'s new code.
     pub fn is_new(&self, path: MediaPath) -> bool {
         self.old & path.bit() == 0
+    }
+
+    /// #5466 — whether this session counts what waits through SCTP's queue too, on a
+    /// direct path or on a relay.
+    pub fn counts_the_queue(&self) -> bool {
+        self.is_new(MediaPath::QueueTime) || self.is_new(MediaPath::RelayQueueTime)
     }
 
     /// Whether either key said anything this session should be told about. The
@@ -839,7 +861,7 @@ mod tests {
             .collect()
     }
 
-    /// The vocabulary is nineteen whole names, each one way round, and none is a
+    /// The vocabulary is twenty-one whole names, each one way round, and none is a
     /// prefix of another: the match is equality, so a prefix would still not
     /// match, but a reader of a list must not have to know that.
     #[test]
@@ -963,7 +985,8 @@ mod tests {
                 "dc_packet",
                 "sctp_recovery",
                 "sctp_pace",
-                "queue_time"
+                "queue_time",
+                "relay_queue_time"
             ]
         );
     }
@@ -1457,6 +1480,7 @@ mod tests {
                 "sctp_recovery",
                 "sctp_pace",
                 "queue_time",
+                "relay_queue_time",
             ]
         );
 
@@ -1549,10 +1573,10 @@ mod tests {
     /// FR-167 D34 (n3), the proof: under this build, every pair of lists that
     /// names no `one_clock` (every subset of the others as the canary against no
     /// legacy, and as the legacy against no canary and against R12's canary; but
-    /// `queue_time`, which stands on nothing with nothing on it, and would only
-    /// double the walk) resolves every other path as it did before D34, with the
-    /// same refusals, the same canary entries taken and the same implied paths
-    /// apart from `one_clock`. `one_clock` itself is new exactly where it was
+    /// `queue_time` and `relay_queue_time`, which stand on nothing with nothing on
+    /// them, and would only double the walk each) resolves every other path as it did
+    /// before D34, with the same refusals, the same canary entries taken and the same
+    /// implied paths apart from `one_clock`. `one_clock` itself is new exactly where it was
     /// brought, which is exactly where `high_refresh` is new. And so under two
     /// builds that flip `high_refresh`'s default with `one_clock`'s still off
     /// (#5040's review, m1): alone, and with the three under it.
@@ -1603,7 +1627,7 @@ mod tests {
             );
         };
         for mask in 0u32..=EVERY {
-            if mask & (OneClock.bit() | QueueTime.bit()) != 0 {
+            if mask & (OneClock.bit() | QueueTime.bit() | RelayQueueTime.bit()) != 0 {
                 continue;
             }
             let paths = subset(mask);
