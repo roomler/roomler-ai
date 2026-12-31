@@ -3942,7 +3942,7 @@ mod tests {
             (
                 "FFmpeg",
                 &ffmpeg,
-                "delivery.gate(&pc, &mut governor, session_id, constrained, byte_gate);",
+                "delivery.gate(&pc, &mut governor, session_id, constrained, gated);",
                 "delivery.on_skip(in_grace, |s| governor.on_gate_skip(s))",
             ),
         ] {
@@ -3999,6 +3999,26 @@ mod tests {
             1,
             "set once, at its let"
         );
+        // #5466 — beside it, and only with a reading of a direct path.
+        assert_eq!(ffmpeg.matches("gated = byte_gate || time_gate;").count(), 1);
+        let carried = "let carried = governor.carried_bps(now, constrained);";
+        assert_eq!(ffmpeg.matches(carried).count(), 1);
+        // The VP9-444 loops, the old and the stage's, have no such gate, and their
+        // sends do not say what the path carried: no `queue_time` in their governor.
+        let stage = include_str!("peer/vp9_stage.rs");
+        for (pump, flags, n) in [
+            (vp9.as_str(), "GovernorFlags::from_env()", 1),
+            (stage, "GovernorFlags::from_env()", 1),
+            (vp9.as_str(), "GovernorFlags::for_session(", 0),
+            (stage, "GovernorFlags::for_session(", 0),
+            (
+                ffmpeg.as_str(),
+                "GovernorFlags::for_session(&media_paths)",
+                1,
+            ),
+        ] {
+            assert_eq!(pump.matches(flags).count(), n, "{flags}");
+        }
     }
 
     /// FR-148 D51 B4g — the VP9-444 pump times its capacity gate and hands

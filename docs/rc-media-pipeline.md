@@ -92,6 +92,7 @@ a viewer part reaches a browser with the server image named, or at the promote a
 | D37 (FR-167) | On a relayed path, R7's park also waits out the frame on the wire, so no frame waits encoded behind a slow send; nothing dropped, no key frame asked (§9) | this decision's PR (#4958's lead) | the agent release after its merge | `fresh_park`, which stands on `dc_sink` | off |
 | #5424 (FR-148 D100) | A packet that a session's data channels lost is found by time, its copy too, and repaired within a few round trips ([rate-control.md](rate-control.md#loss-recovery-by-time-5424--a-direct-path-that-loses-packets)) | #5424's fix PR | the agent release after its merge | `sctp_recovery`, which stands on nothing | on |
 | #5485 (FR-148 D101) | Once a path loses much, what the data channels send is spaced to a rate that follows the loss, and a direct session's ceiling follows that rate ([rate-control.md](rate-control.md#the-limit-by-loss-5485--a-direct-path-that-drops-what-comes-too-fast)) | #5485's fix PR | the agent release after its merge | `sctp_pace`, which stands on `sctp_recovery` | on |
+| #5466 | In the FFmpeg pump, on a direct path with a reading of its rate, what may wait before the next picture is 150 ms at that rate, SCTP's queue counted, what the far end acknowledges behind that shut gate is a reading of the rate, the target's floor goes under it, and a slow path's reading is tried every 15 s and not forgotten ([rate-control.md](rate-control.md#the-queue-in-time-at-the-measured-rate-5466--queue_time)) | #5466's first PR | the agent release after its merge | `queue_time`, which stands on nothing | on |
 
 FR-148's P4b-6 (#4626, #4644) is not FR-135's, and it moved R1's rule (§4).
 
@@ -108,21 +109,21 @@ default. Two keys of the device's config move a session between the two, as list
 | `rc_media_legacy` | sends that path back to its OLD code, and every path that stands on it | the device (`roomler config set rc_media_legacy <names>`), or a push from the dashboard with `MANAGE_AGENTS` alone, which the device applies only if it opted in to remote config | at each session's open, so live from the next session with no restart |
 | `rc_media_canary` | turns that path's NEW code on before its default does | the device, or a push (FR-167 D23, from the release that carries #4991): a push that ADDS a name needs `ADMINISTRATOR` and a device whose hello says `media-canary`, one that takes names away `MANAGE_AGENTS` alone; the device applies either only if it opted in | the same, behind the crash guard |
 
-**The rules** (`media_paths.rs:13-17`, `resolve_with`, `media_paths.rs:390-462`):
+**The rules** (`media_paths.rs:13-17`, `resolve_with`, `media_paths.rs:407-479`):
 
 - **Legacy beats canary, which beats the built-in default.** A path legacy forces is refused to
-  the canary as `legacy` (`media_paths.rs:430-434`).
+  the canary as `legacy` (`media_paths.rs:447-451`).
 - **Names match whole, by equality, never by prefix.** `none` names nothing. A name this build
   does not know is ignored and logged once, so a newer phase's name reaches an older agent as
-  nothing (`parse`, `media_paths.rs:264-278`).
-- **An old path forces the paths that stand on it** (`needed_by`, `media_paths.rs:146-154`):
+  nothing (`parse`, `media_paths.rs:273-287`).
+- **An old path forces the paths that stand on it** (`needed_by`, `media_paths.rs:154-162`):
   `capture_wait` in `rc_media_legacy` also sends back `capture_stage`, `encode_stage`,
   `one_clock` and `high_refresh`, and `sctp_recovery` sends back `sctp_pace`. A canary entry whose requirement is on the old path is refused as
   `requires:<path>` (`resolve_pass`). One path brings a path it stands on: `high_refresh`,
   by its entry or its flipped default, brings `one_clock` when it takes only with it (FR-167 D34,
   §12), listed `brought`, not `canary`.
-- **What this build has and turns on** is one table (`THIS_BUILD`, `media_paths.rs:211-219`):
-  sixteen paths built, and `stats`, `media_plan`, D36's `dc_packet`, #5424's `sctp_recovery` and #5485's `sctp_pace` new by default. R7's `dc_sink` and
+- **What this build has and turns on** is one table (`THIS_BUILD`, `media_paths.rs:220-228`):
+  seventeen paths built, and `stats`, `media_plan`, D36's `dc_packet`, #5424's `sctp_recovery`, #5485's `sctp_pace` and #5466's `queue_time` new by default. R7's `dc_sink` and
   D37's `fresh_park` (§9), R12's
   `high_refresh` and D34's `one_clock` (§12), R5's `zero_copy_shared` (§13), R8's `encode_stage`
   (§14) and R10's `cell_table` (§15) are seven of the eleven built and off.
@@ -148,6 +149,7 @@ default. Two keys of the device's config move a session between the two, as list
 | `dc_packet` | FR-167 D36 (#5043) | the data channels' SCTP packet at 1,188 B, every DATA packet counted with its headers and padding (`rc_transport::Policy::for_paths`; `docs/remote-control.md` §11.25) | **on**; pushable back, since it only takes the new size away. The session's `rc ICE: overlay` line names it, `sctp_packet=1188` (0 on the old code) | webrtc-sctp's own 1,228 B packet and its upstream count, byte for byte, whose full packet no 1,280 B IPv6 path through TURN carries |
 | `sctp_recovery` | #5424 (FR-148 D100) | the data channels' association finds a lost packet by time, copies included, and probes for one that nothing sent later can show ([rate-control.md](rate-control.md#loss-recovery-by-time-5424--a-direct-path-that-loses-packets)) | **on**; pushable back, since it only takes the new code away. The session's `rc ICE: overlay` line names it, `sctp_recovery=true`, and its `path delivery` line carries `recovery=` | webrtc-sctp's own recovery, byte for byte: a copy that is lost as well waits for T3-rtx's 1 s |
 | `sctp_pace` | #5485 (FR-148 D101) | once a path loses much, the data channels' association spaces what it sends to a rate that follows the loss, and a direct session's ceiling and floor stay at 85 % of it or under ([rate-control.md](rate-control.md#the-limit-by-loss-5485--a-direct-path-that-drops-what-comes-too-fast)) | **on**; it stands on `sctp_recovery`, and is pushable back, since it only takes the new code away. The session's `rc ICE: overlay` line names it, `sctp_pace=true`, and its `path delivery` line carries `limit=` | the congestion window alone, whose least is four packets a round trip, back to back |
+| `queue_time` | #5466 | in the FFmpeg pump, on a direct path with a reading of its rate, no picture is made with 150 ms of that rate or more waiting behind one that has waited 150 ms, SCTP's queue counted; what the far end acknowledges behind that shut gate is a reading too; the target's floor goes under the reading; and a slow path's reading is tried every 15 s and not forgotten ([rate-control.md](rate-control.md#the-queue-in-time-at-the-measured-rate-5466--queue_time)) | **on**; it stands on nothing, and is pushable back, since it only takes the new code away. The FFmpeg pump's heartbeat carries `queue_time=` | 150 ms of the ceiling, SCTP's queue in neither its bytes nor its wait, and a floor of the picture's size alone |
 
 The enum names three more (`sctp_rto`, `rtp_sink`, `recording_door`,
 `media_paths.rs:37-76`): R14's, which is dropped (FR-167 §8; `sctp_recovery` does that row's job another way), and R11's and R11b's, which are

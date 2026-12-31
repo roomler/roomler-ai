@@ -49,6 +49,8 @@ pub(crate) struct GaugeCounters {
     rwnd: AtomicU32,
     inflight_bytes: AtomicU64,
     pending_bytes: AtomicU64,
+    /// roomler (#5466).
+    sent_bytes: AtomicU64,
     fast_retransmits: AtomicU64,
     t3_expiries: AtomicU64,
     /// roomler (FR-148 P4b-1, D55).
@@ -96,6 +98,7 @@ impl Default for GaugeCounters {
             rwnd: AtomicU32::new(0),
             inflight_bytes: AtomicU64::new(0),
             pending_bytes: AtomicU64::new(0),
+            sent_bytes: AtomicU64::new(0), // roomler (#5466)
             fast_retransmits: AtomicU64::new(0),
             t3_expiries: AtomicU64::new(0),
             forward_tsns: AtomicU64::new(0),
@@ -145,6 +148,9 @@ impl GaugeCounters {
     /// `n` bytes of user data popped from the queue to be sent.
     pub(crate) fn on_popped(&self, n: usize) {
         self.pending_bytes.fetch_sub(n as u64, Ordering::Relaxed);
+        // roomler (#5466): after the queue's own count, and read before it:
+        // see `read`.
+        self.sent_bytes.fetch_add(n as u64, Ordering::Release);
     }
 
     /// One chunk fast-retransmitted, where the association's stats count it.
@@ -271,6 +277,10 @@ impl GaugeCounters {
             self.ack_sample_min.load(Ordering::Relaxed)
         };
         let us = |v: u64| (v != NONE).then_some(Duration::from_micros(v));
+        // roomler (#5466): before `pending_bytes`, so a chunk that leaves
+        // between the two is in neither, and never in both: their sum is never
+        // more than what was written.
+        let sent_bytes = self.sent_bytes.load(Ordering::Acquire);
         Gauges {
             max_payload: self.max_payload.load(Ordering::Relaxed),
             cwnd: self.cwnd.load(Ordering::Relaxed),
@@ -278,6 +288,7 @@ impl GaugeCounters {
             rwnd: self.rwnd.load(Ordering::Relaxed),
             inflight_bytes: self.inflight_bytes.load(Ordering::Relaxed),
             pending_bytes: self.pending_bytes.load(Ordering::Relaxed),
+            sent_bytes,
             fast_retransmits: self.fast_retransmits.load(Ordering::Relaxed),
             t3_expiries: self.t3_expiries.load(Ordering::Relaxed),
             forward_tsns: self.forward_tsns.load(Ordering::Relaxed),
@@ -368,6 +379,10 @@ pub struct Gauges {
     pub inflight_bytes: u64,
     /// Bytes of user data written and not yet sent, over every stream.
     pub pending_bytes: u64,
+    /// roomler (#5466): bytes of user data that left the queue of
+    /// `pending_bytes` to be sent, since the association began: each chunk
+    /// once, and over every stream.
+    pub sent_bytes: u64,
     /// Chunks fast-retransmitted since the association began.
     pub fast_retransmits: u64,
     /// T3-rtx expiries since the association began.

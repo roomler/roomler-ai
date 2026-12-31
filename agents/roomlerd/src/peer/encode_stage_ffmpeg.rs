@@ -766,6 +766,7 @@ impl ShellHooks for FfmpegHooks {
             readings_refuted = governor.readings_refuted(),
             link_unoffered = governor.link_unoffered(),
             slow_link_floor_bps = ?governor.relieved_floor_bps(),
+            queue_time = %crate::media_queue::word(self.sink_facts.waiting()), // #5466
             prior_bps = ?governor.prior_bps(),
             link_stats = ?governor.link_stats(),
             inplace_rate = live.is_some_and(|l| l.rate_move.in_place()),

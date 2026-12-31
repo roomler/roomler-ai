@@ -646,6 +646,28 @@ pub fn direct_gate_trips(
     soft_budget != usize::MAX && inflight >= soft_budget && measured_wait_ms >= lag_bound_ms as f64
 }
 
+/// #5466 — the least that may wait on a direct path by [`carried_queue_bytes`]:
+/// one message of the data channel, as on a relay.
+pub const CARRIED_QUEUE_MIN_BYTES: usize = CONSTRAINED_QUEUE_MIN_BYTES;
+
+/// #5466 — what may wait on a direct path behind the frame that is leaving:
+/// `queue_ms` at the rate the path was measured to carry (`carried_bps`), or at
+/// the ceiling where that is lower. `usize::MAX`, no bound, with no reading,
+/// with no ceiling yet and with the window off.
+///
+/// The rate is a reading of the path, never the applied target: that is the
+/// fault of FR-74 P1 (see [`direct_queue_budget_bytes`]), a budget that every
+/// cut made smaller.
+pub fn carried_queue_bytes(ceiling_bps: u32, carried_bps: Option<u32>, queue_ms: u64) -> usize {
+    match carried_bps {
+        Some(bps) if ceiling_bps > 0 && queue_ms > 0 => {
+            let bytes = u64::from(bps.min(ceiling_bps)).saturating_mul(queue_ms) / 8000;
+            (bytes as usize).max(CARRIED_QUEUE_MIN_BYTES)
+        }
+        _ => usize::MAX,
+    }
+}
+
 /// HRD/VBV window for DIRECT sessions, as a percent of `maxrate`.
 /// Default 100 — HALF the rc.234 2× window. Field 2026-08-26 (neo16
 /// viewing WINHOST-J, hevc_qsv 2880×1800 direct): the 2× reservoir

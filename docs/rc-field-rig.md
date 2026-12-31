@@ -193,7 +193,7 @@ box, driven by Playwright with no extra switches (Playwright adds `--enable-unsa
 - The bytes arrived on time. The time went to decode, and it did not move with the box's load.
 - `struggling` held in 1,925 of the 1,926 reports across the three rounds.
 - The device's `viewer-late` class means the browser's own share is at least `VIEWER_SLACK_MS` (100 ms) over its floor, or that it reports `struggling` (`agents/roomlerd/src/encode/pipe_state.rs:35`, `:65`, `:214`).
-- `viewer_dec_ms` is a log-2 ms histogram, so bucket 10 is 512-1023 ms (`agents/roomlerd/src/media_window.rs:77`). The device logs it from the viewer's report (`agents/roomlerd/src/peer.rs:10882`).
+- `viewer_dec_ms` is a log-2 ms histogram, so bucket 10 is 512-1023 ms (`agents/roomlerd/src/media_window.rs:77`). The device logs it from the viewer's report (`agents/roomlerd/src/peer.rs:10907`).
 
 **What `viewer_decoder_hw = true` does not prove.** The flag is `VideoDecoder.isConfigSupported` asked with
 `hardwareAcceleration: 'prefer-hardware'` (`decoderIsHardware`, `ui/src/workers/rc-media-window.ts:97-111`): the
@@ -238,7 +238,7 @@ It measures. It decides nothing: a phase's flip and its delete stay with their F
 | One window | `FROM..TO` in UTC with a date; nothing outside it is read | `fold` |
 | One load | invisible in the logs: `--load TEXT` is printed with the result | — |
 | Off and on, alternating, two rounds or more of each | a round is a **run** of consecutive sessions on one arm, so a drop and a reconnect inside a round stay one round; runs alternate by construction | `runsOf`, `:496` |
-| The arm: off by `rc_media_legacy`, on by `rc_media_canary` | the heartbeat's own field (`capture_wait`, `capture_stage`; R8's `encode_stage`, absent = off, `ABSENT_OFF`), or the per-session paths line (`media_paths.rs:385`): a canary entry not refused is on; a legacy entry, listed or implied, is off; no line is the build's default, off for every path not flipped (`new_by_default`, `media_paths.rs:225`) | `fold`; `FIELD_ARMS`, `:731` |
+| The arm: off by `rc_media_legacy`, on by `rc_media_canary` | the heartbeat's own field (`capture_wait`, `capture_stage`; R8's `encode_stage`, absent = off, `ABSENT_OFF`), or the per-session paths line (`media_paths.rs:402`): a canary entry not refused is on; a legacy entry, listed or implied, is off; no line is the build's default, off for every path not flipped (`new_by_default`, `media_paths.rs:234`) | `fold`; `FIELD_ARMS`, `:748` |
 | The statistic | p50 and p90 for a time; p50 and p5 for a delivered rate; the mean for a rate; freezes per 10 min of moving windows direct and per 5 min relayed; every reading when an arm has fewer than ten | `METRICS`, `:86` |
 | The change | after minus before, and that over before in %; no ratio when before is 0; each metric says which direction is better | `readPair` |
 | The spread | each round's own statistic; a change no larger than the larger arm's round-to-round range is "inside spread: no gain" | `readPair` |

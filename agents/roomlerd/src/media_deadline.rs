@@ -4843,6 +4843,7 @@ mod tests {
             rwnd: 1_048_576,
             inflight_bytes: 2_400,
             pending_bytes: 0,
+            sent_bytes: 0,
             fast_retransmits: fast,
             t3_expiries: t3,
             forward_tsns: 0,
