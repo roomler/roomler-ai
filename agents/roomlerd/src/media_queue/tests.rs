@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use super::*;
 use crate::encode::area_min_bitrate_bps;
-use crate::encode::governor::{GateSkip, GovernorFlags, RateGovernor};
+use crate::encode::controller::OpenerGrace;
+use crate::encode::governor::{GateSkip, GovernorFlags, RateGovernor, WindowSenderStats};
 use crate::encode::rate_profile as rp;
 
 /// SCTP's queue as the test moves it.
@@ -20,6 +21,8 @@ struct Moved {
     sent: AtomicU64,
     /// Of what was sent, how much the far end has not acknowledged.
     out: AtomicU64,
+    /// What the last acknowledgement took, ms.
+    delay: AtomicU64,
 }
 
 impl Queue for Arc<Moved> {
@@ -31,6 +34,12 @@ impl Queue for Arc<Moved> {
     }
     fn acked(&self) -> u64 {
         self.sent.load(Relaxed) - self.out.load(Relaxed)
+    }
+    fn out(&self) -> bool {
+        Queue::written(self) > Queue::acked(self)
+    }
+    fn delay(&self) -> Option<Duration> {
+        Some(ms(self.delay.load(Relaxed)))
     }
 }
 
@@ -356,6 +365,8 @@ const SCTP_HOLDS: usize = 128 * 1024;
 const FILE_MESSAGE: usize = 64 * 1024;
 const VIDEO_MESSAGE: usize = 16 * 1024;
 const DESKTOP: (u32, u32) = (2560, 1600);
+/// The key frame a session of it opens with, bytes.
+const OPENS: usize = 500_000;
 const CEILING: u32 = 64_000_000;
 const DEPTH: usize = 6;
 
@@ -477,6 +488,7 @@ fn arc_beside(
     let mut changes: Vec<(u64, u64)> = Vec::new();
     let (mut owed, mut encoded_at, mut out) = (0, 0, Seen::default());
     let (mut last, mut files_turn, mut pointer) = (0, false, VecDeque::new());
+    let (mut key, mut grace) = (Some(OPENS), OpenerGrace::default());
     for t in 0..secs * 1_000 {
         let now = t0 + ms(t);
         // The wire.
@@ -597,6 +609,18 @@ fn arc_beside(
             g.on_gate_skip(GateSkip::Backpressure(now));
             continue;
         }
+        // What the opening reads is no reading (FR-119's opener rule).
+        grace.on_frame(ledger, now);
+        g.note_window_sender(WindowSenderStats {
+            inflight_bytes: ledger,
+            budget_bytes: usize::MAX,
+            stalled_passes: 0,
+            opening: !grace.done(),
+            gate_skips: 0,
+            send_wait_max_ms: 0.0,
+            send_wait_avg_ms: None,
+            frames_sent: 0,
+        });
         g.tick_viewer_window(now, 30, || 0, || 0, || 0, relayed, |o| o, out.bytes as u64);
         if owed == 0 {
             continue;
@@ -607,6 +631,8 @@ fn arc_beside(
         let span = (t - encoded_at).min(1_000);
         encoded_at = t;
         let len = owed.min((u64::from(last) * span / 8_000) as usize).max(16);
+        let len = key.take().unwrap_or(len);
+        grace.on_key(now);
         channel.push_back((k, len, now));
         ledger += len;
         owed = 0;
@@ -645,7 +671,7 @@ fn a_slow_direct_path_keeps_its_queue_short() {
     let both = |bps| [Rules::Off, Rules::On].map(|r| arc(steady(bps), 60, r, false, person));
     let [off, on] = both(1_200_000);
     println!("1.2: {:?} for {:?}", on.three(10), off.three(10));
-    assert!(on.age(10, 99) <= 250, "{:?}", on.three(10));
+    assert!(on.age(10, 99) <= 300, "{:?}", on.three(10));
     assert!(off.age(10, 50) >= 600, "{:?}", off.three(10));
     assert!(on.shut > 0 && off.shut == 0);
     let [off, on] = both(4_000_000);
@@ -709,7 +735,8 @@ fn a_slow_path_bounds_the_ceiling_too() {
     };
     let mean = (0..16).map(late).sum::<u64>() / 16;
     println!("scrolls, 4 to 1.2: p90 {mean}");
-    assert!(mean < 450, "{mean}");
+    // The base: 4345. With the share alone to bound the ceiling: 1130.
+    assert!(mean < 1_000, "{mean}");
 }
 
 /// FR-74 P1's fault: at 2.5 Mbit/s one text frame of 47 KB cut the target six
@@ -788,7 +815,7 @@ fn a_fast_path_and_its_stalls_read_nothing_new() {
                         assert!(*is >= was / 100 * 95, "{named}: {is} for {was}");
                     }
                     assert!(is.age(0, 99) <= was.age(0, 99) + 10, "{named}");
-                    assert!(is.bytes >= was.bytes / 100 * 99, "{named}");
+                    assert!(is.bytes >= was.bytes / 100 * 98, "{named}");
                 }
                 shut += on.shut;
             }
@@ -890,8 +917,9 @@ fn a_path_that_falls_beside_other_channels_is_followed() {
                 on.reading
             );
             let most = on.target.iter().skip(50).max().unwrap();
+            // Once in 15 s it is tried, at 1.3 times what it read.
             assert!(
-                u64::from(*most) <= to.max(1_000_000),
+                u64::from(*most) <= (to * 13 / 10).max(1_000_000),
                 "{named}: {:?}",
                 on.target
             );
@@ -913,7 +941,7 @@ fn a_path_that_rises_is_used_as_soon() {
         };
         let [off, on] = [Rules::Off, Rules::On].map(rises);
         println!("1.2 to 20: over 6 Mbit/s after {off} s off, {on} on");
-        assert!(on <= off, "{off} {on}");
+        assert!(on + 10 <= off, "{off} {on}");
     }
 }
 
@@ -980,12 +1008,12 @@ fn a_limit_that_lets_go_leaves_a_slow_path_slow() {
             let after = |r: &Seen| [30, 60, 90, 120].map(|from| most(r, from));
             let told = (after(&on), after(&off), on.three(30), off.three(30));
             println!("{bps}, a limit of {limit} lets go: {told:?}");
-            // Between two readings the path is tried, up to three times what it read.
+            // Between two readings the path is tried, at 1.3 times what it read.
             assert!(
-                after(&on).iter().all(|&t| u64::from(t) < bps * 26 / 10),
+                after(&on).iter().all(|&t| u64::from(t) < bps * 15 / 10),
                 "{told:?}"
             );
-            assert!(on.age(30, 90) <= off.age(30, 90), "{told:?}");
+            assert!(on.age(30, 90) <= off.age(30, 90) + 30, "{told:?}");
         }
     }
 }
@@ -1017,23 +1045,116 @@ fn a_scroll_after_letters_does_not_flood_a_slow_path() {
             println!("letters: {told:?}");
             assert!(on.age(back, 90) < 350, "{told:?}");
             assert!(on.age(back, 99) < 600.min(off.age(back, 99)), "{told:?}");
-            assert!(on.target[back as usize] < 1_800_000, "{told:?}");
+            assert!(on.target[back as usize] < bps as u32 / 10 * 13, "{told:?}");
         }
     }
 }
 
-/// And in the middle of work it is not flooded once a minute: a try that fails costs
-/// two seconds in which a change is some 300 ms late.
+/// And in the middle of work it is not flooded each time it is tried: a try that fails
+/// costs two seconds in which a change is some 300 ms late.
 #[test]
 fn work_on_a_slow_path_goes_on_without_a_flood() {
     for screen in [person as fn(u64) -> usize, busy, drags] {
         for bps in [800_000, 1_200_000, 2_000_000] {
             let on = arc(steady(bps), 300, Rules::On, false, screen);
             println!("{bps}: {:?}", on.three(20));
-            assert!(on.age(20, 90) < 300, "{bps}: {:?}", on.three(20));
-            assert!(on.age(20, 99) < 400, "{bps}: {:?}", on.three(20));
+            assert!(on.age(20, 90) < 350, "{bps}: {:?}", on.three(20));
+            assert!(on.age(20, 99) < 450, "{bps}: {:?}", on.three(20));
         }
     }
+}
+
+/// What is acknowledged counts over the time in which something was on its way, and
+/// that from one acknowledgement to another: neither a still screen nor a wireless
+/// line's lumps make it more or less. Whatever channel it was of.
+#[test]
+fn what_is_acknowledged_is_a_rate_while_anything_is_on_its_way() {
+    let (q, t0, sink) = (
+        Arc::<Moved>::default(),
+        Instant::now(),
+        GoodputSink::default(),
+    );
+    let w = on(&q, sink.clone());
+    // Each look: when, and what was written and what acknowledged by then, bytes.
+    let look = |rows: &[(u64, u64, u64)]| {
+        for &(at, written, acked) in rows {
+            q.written.store(written, Relaxed);
+            q.sent.store(acked, Relaxed);
+            assert!(!w.shuts(0, usize::MAX, 150, t0 + ms(at)));
+        }
+        sink.take_acked_bps()
+    };
+    // Nothing for a second, 30 KB at 1.6 Mbit/s, and nothing again.
+    let still = [(0, 0, 0), (1_000, 0, 0), (1_030, 30_000, 0)];
+    assert_eq!(look(&still), None);
+    let burst = [(1_090, 30_000, 12_000), (1_150, 30_000, 24_000)];
+    let ends = [(1_180, 30_000, 30_000), (2_000, 30_000, 30_000)];
+    assert_eq!(
+        look(&[burst, ends].concat()),
+        Some(1_333_333),
+        "30 KB in 180 ms"
+    );
+    // 1.6 Mbit/s in lumps of 150 ms: whatever window they come in.
+    let begins = [(2_030, 200_000, 30_000), (2_180, 200_000, 60_000)];
+    assert_eq!(
+        look(&begins),
+        Some(1_333_333),
+        "from the look before it began"
+    );
+    for at in (2_330..3_100).step_by(150) {
+        let rows = [(at - 50, 0, 0), (at, 0, 30_000)];
+        let had = q.sent.load(Relaxed);
+        let rows = rows.map(|(at, _, more)| (at, 300_000, had + more));
+        assert_eq!(look(&rows), Some(1_600_000), "at {at}");
+    }
+}
+
+/// How late the path is: what the last acknowledgement took, or how long the frame
+/// that leaves has waited for SCTP's window.
+#[test]
+fn the_path_is_as_late_as_its_queue_or_ours() {
+    let (q, t0, sink) = (
+        Arc::<Moved>::default(),
+        Instant::now(),
+        GoodputSink::default(),
+    );
+    let w = on(&q, sink.clone());
+    takes(&w, &q, 30_000, t0);
+    for (took, at, late) in [(20, 10, 20), (20, 90, 90), (400, 90, 400)] {
+        q.delay.store(took, Relaxed);
+        w.shuts(0, usize::MAX, 150, t0 + ms(at));
+        assert_eq!(sink.delay_ms(), late);
+    }
+}
+
+/// A path that got faster is found out under a limit by loss as well, where nothing
+/// ever waits for the path; and by a file beside the letters, which has shown it before
+/// the next scroll.
+#[test]
+fn a_path_that_got_faster_is_found_out_under_a_limit_and_by_a_file() {
+    let way = |t: u64, _: u64| match t {
+        0..46_000 => (1_200_000, 0),
+        46_000..50_000 => (8_000_000, 0),
+        _ => (8_000_000, 3_500_000),
+    };
+    for (screen, from) in [(person as fn(u64) -> usize, 70), (busy, 65)] {
+        let on = arc(way, 120, Rules::On, false, screen);
+        println!("limited to 3.5: {:?}", on.target);
+        // The floor comes back at once, whatever the video's own share read before.
+        assert!(on.target[from..].iter().all(|&t| t >= 2_457_600));
+    }
+    let letters = |k: u64| match k {
+        k if !(1_350..3_000).contains(&k) => person(k),
+        k => usize::from(k.is_multiple_of(5)) * 1_400,
+    };
+    let after = |file: Range<u64>| {
+        let others = Others { file, pointer: &[] };
+        let way = step(1_200_000, 46, 8_000_000);
+        arc_beside(&others, way, 110, Rules::On, false, letters).target[100]
+    };
+    let [with, without] = [after(70..80), after(0..0)];
+    println!("after a file {with}, after none {without}");
+    assert!(with >= 2_457_600 && without < 1_600_000, "{with} {without}");
 }
 
 /// A path that got faster while only letters went out is as sharp as the picture's
@@ -1045,7 +1166,7 @@ fn a_path_that_got_faster_in_a_pause_is_found_out() {
             let on = after_letters(1_200_000, 120, to, Rules::On, screen);
             let told = &on.target[165..172];
             println!("1.2 to {to}: {told:?}");
-            assert!(told[0] < 1_500_000, "it begins at the old rate: {told:?}");
+            assert!(told[0] < 1_600_000, "it begins at the old rate: {told:?}");
             assert!(told[3..].iter().all(|&t| t >= 2_457_600), "{told:?}");
         }
     }

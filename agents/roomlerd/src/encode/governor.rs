@@ -1202,9 +1202,10 @@ impl RateGovernor {
         // that a limit by loss took down: when it lets go, the path is as slow. On a
         // relay nothing tries an old reading, so there it is not held either.
         let slow = !constrained && self.slow_path.is_slow(&mut self.whole, floor_bps, now);
-        let path_bps = self
-            .carried_bps(now, constrained)
-            .map(|bps| self.slow_path.hoped(bps));
+        let path_bps = self.carried_bps(now, constrained).and_then(|_| {
+            let delay_ms = self.goodput_sink.delay_ms();
+            self.slow_path.asks(&mut self.whole, delay_ms, now)
+        });
         // #5485 — first, and the floor with it: `set_ceiling` raises a
         // ceiling to its floor, and a large direct desktop's stands at 3 Mbps.
         let (ceiling_bps, floor_bps) = if constrained || !self.send_limit.acts() {
@@ -1233,7 +1234,14 @@ impl RateGovernor {
             let share = self.goodput.estimate_bps(now).map(derived);
             let newer = self.whole.sampled_at() > self.goodput.sampled_at();
             let whole = path_bps.map(derived);
-            let least = whole.map_or(0, |bps| bps.min(floor_bps));
+            // With no reading of the path no floor is let down either, and one that was
+            // comes back at once.
+            let least = whole.unwrap_or(if self.slow_link.queue_time {
+                u32::MAX
+            } else {
+                0
+            });
+            let least = least.min(floor_bps);
             let reads = [
                 share.map(|bps| bps.max(least)),
                 whole.filter(|_| slow || newer),
@@ -1847,13 +1855,13 @@ impl RateGovernor {
         // FR-79 — the fold is the gate's first consumer: an invalid window's
         // blocked sends are DROPPED, not held. What they measured was the
         // stall, and the next valid window measures the pipe on its own merits.
-        // #5466 — one that read nothing tries a slow path's old reading, where it sent
-        // enough to have been in the way. Under a limit by loss that says nothing.
-        let tries = valid && self.slow_link.queue_time && !constrained && !self.send_limit.acts();
-        if valid && self.whole.observe_window(&whole, now) {
-            self.slow_path.read(now);
-        } else if tries && whole.is_empty() && sent_bps >= self.applied_bps() / 2 {
-            self.slow_path.unread(&mut self.whole, now);
+        // #5466 — one that read nothing may show that a slow path carries more.
+        let acked_bps = self.goodput_sink.take_acked_bps();
+        if valid
+            && !self.whole.observe_window(&whole, now)
+            && let Some(bps) = acked_bps
+        {
+            self.slow_path.shown(&mut self.whole, bps, now);
         }
         if valid {
             // FR-79 V3b — a blocked send is the path RESISTING, so an accepted

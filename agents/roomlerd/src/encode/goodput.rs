@@ -67,6 +67,7 @@
 //! also protects the TURN path. Kill switch:
 //! `ROOMLERD_MEASURED_CEILING=0` / config `measured_ceiling`.
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -178,6 +179,17 @@ impl BlockedSend {
 #[derive(Clone, Default)]
 pub struct GoodputSink {
     pending: Arc<Mutex<Vec<BlockedSend>>>,
+    way: Arc<Way>,
+}
+
+/// #5466 — what the gate saw of the way: the bytes acknowledged while something was on
+/// it, of every channel, and in how long, since the governor asked last; and what the
+/// last acknowledgement took.
+#[derive(Default)]
+struct Way {
+    bytes: AtomicU64,
+    us: AtomicU64,
+    delay_ms: AtomicU64,
 }
 
 fn push(pending: &mut Vec<BlockedSend>, read: BlockedSend) {
@@ -237,6 +249,28 @@ impl GoodputSink {
         }
     }
 
+    /// #5466 — `bytes` were acknowledged in `took`.
+    pub fn note_acked(&self, bytes: u64, took: Duration) {
+        self.way.bytes.fetch_add(bytes, Relaxed);
+        self.way.us.fetch_add(took.as_micros() as u64, Relaxed);
+    }
+
+    pub fn note_delay_ms(&self, ms: u64) {
+        self.way.delay_ms.store(ms, Relaxed);
+    }
+
+    pub fn delay_ms(&self) -> u64 {
+        self.way.delay_ms.load(Relaxed)
+    }
+
+    /// Bits a second since the last take; `None` where that was too short a time.
+    pub fn take_acked_bps(&self) -> Option<u32> {
+        let bytes = self.way.bytes.swap(0, Relaxed);
+        let us = self.way.us.swap(0, Relaxed);
+        let long = us >= MIN_WINDOW_BLOCKED.as_micros() as u64;
+        long.then(|| (bytes * 8_000_000 / us).min(u32::MAX.into()) as u32)
+    }
+
     /// Called by the pump to take everything observed since last time.
     pub fn drain(&self) -> Vec<BlockedSend> {
         let Ok(mut pending) = self.pending.lock() else {
@@ -274,8 +308,9 @@ pub struct GoodputEstimator {
 /// What is sent on a slow path stays under what it carries, so nothing waits and
 /// nothing is read: its reading would die in the middle of the work, or in a pause
 /// after it, and the next scroll flood the path. So it does not die there. Once it
-/// is old it is TRIED ([`Self::unread`]): a path that got faster is found out, and
-/// one that did not has 150 ms at the rate that was read in its queue.
+/// is old it is TRIED: the target asks the path for more than was read
+/// ([`Self::asks`]), until the far end has acknowledged more, which is the reading
+/// then ([`Self::shown`]), or until a queue stands on the way.
 #[derive(Debug, Default)]
 pub struct SlowPath {
     /// The window looked at last.
@@ -283,15 +318,25 @@ pub struct SlowPath {
     /// The last that read under the floor.
     once: Option<Instant>,
     slow: bool,
-    /// How many windows in a row tried it.
-    tries: usize,
+    /// The least an acknowledgement took since the reading is tried, ms.
+    least_ms: Option<u64>,
 }
 
 impl SlowPath {
-    /// What the target may count on after so many tries, times the reading. After
-    /// one more nothing is left of that. With a first step of 1.25 a path that did
-    /// not get faster shows it one window later, and is two thirds over by then.
-    const STEPS: [f64; 5] = [1.0, 1.5, 3.0, 6.0, 12.0];
+    /// How old a reading is tried. A try that fails costs two seconds in which a change
+    /// is some 300 ms late, and a path that got faster is as soft until the next one.
+    const OLD: Duration = Duration::from_secs(15);
+    /// What the target counts on then, times the reading: 0.85 of it is the target.
+    const ASKED: f64 = 1.5;
+    /// What has to be acknowledged, times the reading, to show that there is more.
+    const SHOWN: f64 = 1.1;
+    /// The queue on the way that ends a try, ms.
+    const LATE_MS: u64 = 150;
+
+    fn tries(&self, path: &GoodputEstimator, now: Instant) -> bool {
+        let old = |at| now.saturating_duration_since(at) > Self::OLD;
+        self.slow && path.last_sample_at.is_some_and(old)
+    }
 
     /// At each tick. `floor_bps` is the picture's floor.
     pub fn is_slow(
@@ -312,36 +357,48 @@ impl SlowPath {
                 self.slow |= self.once.replace(at).is_some_and(lately);
             }
         }
-        self.slow &= low(self.hoped(bps));
-        goodput.held = self.slow || self.tries > 0;
+        if self.tries(goodput, now) && !low(bps) {
+            // It showed more than the floor asks, and how much nobody has read.
+            goodput.forget();
+            *self = Self::default();
+            return false;
+        }
+        self.slow &= low(bps);
+        goodput.held = self.slow;
         self.slow
     }
 
-    /// The rate the target may count on, where `bps` was read.
-    pub fn hoped(&self, bps: u32) -> u32 {
-        (f64::from(bps) * Self::STEPS[self.tries]) as u32
+    /// The rate the target may count on, where the last acknowledgement took
+    /// `delay_ms`. The one place that asks a path for more than was read, and takes it
+    /// back once a queue stands on the way: a router takes a scroll of two seconds
+    /// before a send waits for it. The reading then stands for as long again.
+    pub fn asks(
+        &mut self,
+        path: &mut GoodputEstimator,
+        delay_ms: u64,
+        now: Instant,
+    ) -> Option<u32> {
+        let bps = path.estimate_bps(now)?;
+        if !self.tries(path, now) {
+            self.least_ms = None;
+            return Some(bps);
+        }
+        let least = self.least_ms.map_or(delay_ms, |least| least.min(delay_ms));
+        self.least_ms = Some(least);
+        if delay_ms >= least + Self::LATE_MS {
+            path.last_sample_at = Some(now);
+            return Some(bps);
+        }
+        Some((f64::from(bps) * Self::ASKED) as u32)
     }
 
-    /// At the end of a window that read the path. One that ends a try is the second:
-    /// the path was slow before it.
-    pub fn read(&mut self, at: Instant) {
-        if self.tries > 0 {
-            (self.tries, self.once) = (0, Some(at));
-        }
-    }
-
-    /// At the end of one in which nothing waited for it, though it sent half of what
-    /// it may: the path carries that, and perhaps more than it read. A reading more
-    /// than a minute old is hoped to be too low, by more with each such window.
-    pub fn unread(&mut self, path: &mut GoodputEstimator, now: Instant) {
-        let old = |at| now.saturating_duration_since(at) > CONFIDENCE_TTL;
-        if self.tries == 0 && !(self.slow && path.last_sample_at.is_some_and(old)) {
-            return;
-        }
-        self.tries += 1;
-        if self.tries == Self::STEPS.len() {
-            path.forget();
-            *self = Self::default();
+    /// At the end of a window that read nothing, in which the far end acknowledged
+    /// `bps` for as long as anything was on its way. The one place that takes a proof:
+    /// a send that did not wait is none.
+    pub fn shown(&mut self, path: &mut GoodputEstimator, bps: u32, now: Instant) {
+        let more = |read| f64::from(bps) >= read * Self::SHOWN;
+        if self.tries(path, now) && path.ewma_bps.is_some_and(more) {
+            path.ewma_bps = Some(bps.into());
         }
     }
 }
@@ -483,47 +540,40 @@ mod tests {
         assert_eq!(run(&up).0, [false, true, false]);
     }
 
-    /// #5466 — a slow path's reading that is over a minute old is tried by each window
-    /// in which nothing waits, and given up after five.
+    /// #5466 — a slow path's reading that is old is tried: the target asks for more,
+    /// until a queue stands on the way, or until more was acknowledged than was read.
+    /// That is the reading then, and over the floor there is none any more.
     #[test]
     fn an_old_reading_of_a_slow_path_is_tried() {
         const FLOOR: u32 = 1_500_000;
         let t0 = Instant::now();
-        let at = |ms: u64| t0 + Duration::from_millis(ms);
-        let slow = || {
-            let (mut e, mut s) = (GoodputEstimator::new(), SlowPath::default());
-            for ms in [0, 1_000] {
-                assert!(e.observe_window(&[sample(400 * 100 / 8, 100)], at(ms)));
-                s.is_slow(&mut e, FLOOR, at(ms));
-            }
-            (e, s)
-        };
-        let (mut e, mut s) = slow();
-        s.unread(&mut e, at(61_000));
-        assert_eq!(s.hoped(400), 400, "a minute old and no more");
-        let tried = [600_000, 601_000, 602_000, 603_000, 604_000].map(|ms| {
-            s.unread(&mut e, at(ms));
-            let slow = s.is_slow(&mut e, FLOOR, at(ms));
-            (e.estimate_bps(at(ms)).map(|bps| s.hoped(bps)), slow)
-        });
-        let hoped = [
-            (600_000, true),
-            (1_200_000, true),
-            (2_400_000, false),
-            (4_800_000, false),
-        ];
-        assert_eq!(tried[..4], hoped.map(|(bps, slow)| (Some(bps), slow)));
-        assert_eq!(tried[4], (None, false));
-        // The fourth window reads it again: it counts as it was read, and as slow still.
-        let (mut e, mut s) = slow();
-        for ms in [69_000, 70_000, 71_000] {
-            s.unread(&mut e, at(ms));
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let (mut e, mut s) = (GoodputEstimator::new(), SlowPath::default());
+        for n in [0, 1] {
+            assert!(e.observe_window(&[sample(400 * 100 / 8, 100)], at(n)));
+            s.is_slow(&mut e, FLOOR, at(n));
         }
-        assert!(!s.is_slow(&mut e, FLOOR, at(71_000)), "three times that");
-        assert!(e.observe_window(&[sample(400 * 100 / 8, 100)], at(72_000)));
-        s.read(at(72_000));
-        assert!(s.is_slow(&mut e, FLOOR, at(72_000)));
-        assert_eq!(s.hoped(400_000), 400_000);
+        // Each second: what an acknowledgement takes, ms, and how much came of them,
+        // kbit/s; then what was read, and what the target counts on.
+        for (n, delay, acked, read, asked) in [
+            (61, 20, 900, 400, 400),
+            (62, 300, 430, 400, 600),
+            (63, 40, 340, 400, 600),
+            (64, 189, 439, 400, 600),
+            (65, 190, 900, 400, 400),
+            (125, 20, 900, 400, 400),
+            (126, 20, 500, 500, 600),
+            (127, 20, 740, 740, 750),
+        ] {
+            assert!(s.is_slow(&mut e, FLOOR, at(n)), "at {n}");
+            let asks = s.asks(&mut e, delay, at(n));
+            s.shown(&mut e, acked * 1_000, at(n));
+            let told = (e.estimate_bps(at(n)), asks);
+            assert_eq!(told, (Some(read * 1_000), Some(asked * 1_000)), "at {n}");
+        }
+        s.shown(&mut e, 1_800_000, at(128));
+        assert!(!s.is_slow(&mut e, FLOOR, at(128)));
+        assert_eq!(e.estimate_bps(at(128)), None);
     }
 
     /// #5466 — what a file got meanwhile the path carried too, and the video did not.

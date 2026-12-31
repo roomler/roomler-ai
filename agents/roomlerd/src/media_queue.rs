@@ -23,7 +23,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::sctp::association::{delivery::DeliveryClock, gauges::GaugeReader};
@@ -39,6 +39,10 @@ pub trait Queue: Send + Sync {
     fn sent(&self) -> u64;
     /// All that the far end has acknowledged, each byte once.
     fn acked(&self) -> u64;
+    /// Whether anything waits in it, or is on its way.
+    fn out(&self) -> bool;
+    /// How long the last chunk that was acknowledged was on its way, there and back.
+    fn delay(&self) -> Option<Duration>;
 }
 
 /// An association's.
@@ -57,6 +61,13 @@ impl Queue for Sctp {
     }
     fn acked(&self) -> u64 {
         self.1.read().acked_bytes
+    }
+    fn out(&self) -> bool {
+        let g = self.0.peek();
+        g.pending_bytes.wrapping_add(g.inflight_bytes) > 0
+    }
+    fn delay(&self) -> Option<Duration> {
+        self.0.peek().ack_delay
     }
 }
 
@@ -87,6 +98,10 @@ struct Frames {
     /// What was acknowledged when the gate last looked, bytes.
     seen: u64,
     span: Option<Span>,
+    /// When it did, and since when something is on its way of which nothing was
+    /// acknowledged.
+    looked: Option<Instant>,
+    out: Option<Instant>,
 }
 
 impl Frames {
@@ -109,6 +124,18 @@ impl Frames {
             bytes: all.saturating_sub(f.len),
             ms: now.saturating_duration_since(f.at).as_secs_f64() * 1e3,
         })
+    }
+
+    /// What the far end acknowledged since the gate last looked, and in what time, all
+    /// of which something was on its way: from one acknowledgement to another, and to
+    /// the first from the look before there was anything. So it is never more than the
+    /// path carries, and may be less.
+    fn acked(&mut self, acked: u64, out: bool, now: Instant) -> Option<(u64, Duration)> {
+        let bytes = acked - self.seen;
+        let looked = self.looked.replace(now).unwrap_or(now);
+        let from = self.out.unwrap_or(looked);
+        self.out = out.then_some(if bytes > 0 { now } else { from });
+        (bytes > 0).then(|| (bytes, now.saturating_duration_since(from)))
     }
 
     /// What the path carried once the gate has shut, for as long as the queue
@@ -256,8 +283,16 @@ impl Waiting {
         let waits = frames.waits(ledger, now);
         let shuts = direct_gate_trips(waits.bytes, budget, usize::MAX, waits.ms, bound_ms);
         let acked = queue.map_or(0, Queue::acked);
+        let shown = frames.acked(acked, queue.is_some_and(Queue::out), now);
         let carried = frames.carried(shuts, acked, now);
         drop(frames);
+        if let Some((bytes, took)) = shown {
+            self.goodput.note_acked(bytes, took);
+        }
+        // It queues on the way, or here where SCTP's window is what holds it.
+        let way_ms = queue.and_then(Queue::delay).map_or(0, |d| d.as_millis());
+        self.goodput
+            .note_delay_ms((way_ms as u64).max(waits.ms as u64));
         if let Some(read) = carried {
             self.goodput.offer(read);
         }
