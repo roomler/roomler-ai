@@ -141,7 +141,7 @@ Inputs: per frame `SendSample { capacity, depth, bytes_inflight, queue_budget, n
 `pre_encode_tick`'s position; per 1 s `Window { fps, struggling, age (avg,min,rtt), rx_bps,
 queue_ms, goodput, sent_bps, frames_lost, delay_slope_ms_s }` at `tick_viewer_window`; events
 (full channel, overflow, blocked-send stall). **Viewer adds** (all optional; older viewers omit;
-`decodeStatWireMessage` `useRemoteControl.ts:2578–2691`, parser `peer.rs:12008–12081`): `frames_lost`
+`decodeStatWireMessage` `useRemoteControl.ts:2579–2692`, parser `peer.rs:12008–12081`): `frames_lost`
 (chunk gaps, already in `rc-dc-worker.ts:488`), `frames_rx`, `delay_slope_ms_s` (least-squares
 slope of the window's per-frame `arrival − wire` — `QueueDrift` in `rc-hop-stats.ts:106–145` already
 holds the pairs), `age_p95_ms`. **Bounds:** `RateDomain { floor, ceiling }` — the single source of
@@ -232,7 +232,7 @@ before B2: done in #4061).
    (`vendored/webrtc/src/api/setting_engine/mod.rs:223–225`, evaluated per address in
    `webrtc-ice/src/util/mod.rs:190–193`) with the addresses **on our own adapters**, not a CIDR:
    `if_addrs::get_if_addrs()` filtered by `is_overlay_iface(name)` on Windows/Linux, plus LocalAPI
-   `status().overlay_ip/ip6` (`localapi/src/lib.rs:196–200`) for macOS `utunN`. An ISP CGNAT
+   `status().overlay_ip/ip6` (`localapi/src/lib.rs:201–205`) for macOS `utunN`. An ISP CGNAT
    address lives on the physical NIC and is never dropped — this retires the objection at
    `peer.rs:358–361`.
 2. **srflx**: the mapped address bypasses every filter (`agent_gather.rs:852–886`) — a 3-line
@@ -245,7 +245,7 @@ before B2: done in #4061).
 
 Plus **PathClass-lite**: the class in the `per-session ICE path detected` line (`carrier_rank.rs:282`)
 and in the FR-35 memory key (`peer.rs:5034` → `"{ip}|{class}"`, which fixes "a fast day carried
-onto a slow one"); an additive `carrier` field on the LocalAPI peer entry (`localapi/src/lib.rs:28–42`
+onto a slow one"); an additive `carrier` field on the LocalAPI peer entry (`localapi/src/lib.rs:28–47`
 has only `Relay`) so DERP / TURN / org relay are distinguishable. Mitigation for the one path lost
 (proxy-only egress, 443 only): a `turns:` listener on 443 on coturn, or the loopback-TURN opt-in.
 Update `docs/multi-org.md:636–637` (its "ICE never gathers on roomler-*" is true only on Linux) and

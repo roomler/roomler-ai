@@ -6085,7 +6085,7 @@ pump's 4 s wait), `carrier_unknown`, `no_user`, or `learner_off` (`relay_max_hi_
 
 **Where the viewer's facts come from.** `PairFacts` (`media_pair_memory.rs:61`) is
 registered by session id in `AgentPeer::new`, before the pump starts. The user comes from
-the `rc:request`'s record (`agents/roomlerd/src/signaling.rs:6271`). The srflx addresses
+the `rc:request`'s record (`agents/roomlerd/src/signaling.rs:6273`). The srflx addresses
 are taken from the candidates the viewer trickles (`AgentPeer::add_remote_candidate`), at
 most 16. They are not read through `get_stats`: the vendored ICE agent's accessor is
 crate-private, and a stats read takes the ICE and SCTP locks. **Limit**: a candidate
@@ -8983,7 +8983,7 @@ still counts: it came whole off the wire, though the order drops it
 ([remote-control.md §11.20.1](remote-control.md#11201-the-viewers-half-an-assembler-per-channel-and-the-frame-order-fr-148-p4b-6-step-6a)).
 The worker's stats carry the pair on a framed session alone (`rc-dc-worker.ts:493`), and `rc:decodestat`
 carries it as `kf` when it is two non-negative integers (`decodeStatWireMessage`,
-`ui/src/composables/useRemoteControl.ts:2775`). The agent keeps the newest under `shadow` and `on`, and
+`ui/src/composables/useRemoteControl.ts:2776`). The agent keeps the newest under `shadow` and `on`, and
 a report without it leaves the last in place.
 
 **How P4b-5 read O20.** At a session's last line, `kf_written.1 − viewer_kf.1`, less the key frames

@@ -305,7 +305,7 @@ handle before they take the name (`machine_tree.rs:2452`). A file of that name m
 before them is never written into; at worst the save fails and says so. The daemon's own key
 files in `peer-auth\` (a new enrollment's device key, a browser key it has not seen before),
 and a `peer-auth\` it makes for them, are made sealed in the call that creates them and renamed
-in by handle (`agents/roomlerd/src/peer_auth.rs:1193`, #3956): the repair finds nothing to
+in by handle (`agents/roomlerd/src/peer_auth.rs:1470`, #3956): the repair finds nothing to
 change on them.
 
 Since FR-145 P3a, a process running as SYSTEM, or elevated, writes the machine config, its

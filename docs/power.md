@@ -203,7 +203,7 @@ sequenceDiagram
 `PowerBrief { policy, on_ac?, held }`
 ([`models.rs:2438`](../crates/remote_control/src/models.rs#L2438)) rides the
 heartbeat as an optional `power`
-([`signaling.rs:727`](../crates/remote_control/src/signaling.rs#L727)). It is a
+([`signaling.rs:735`](../crates/remote_control/src/signaling.rs#L735)). It is a
 claim by the device, shown and never enforced on. The keeper publishes it before
 anything connects ([`app.rs:5654`](../agents/roomlerd/src/app.rs#L5654)) and
 after every pass, with what it actually holds, not what it wanted
@@ -270,7 +270,7 @@ sleep would say hello again and erase the reason.
 
 | surface | field | reads |
 |---|---|---|
-| `roomler status` | `power` ([`lib.rs:227`](../crates/localapi/src/lib.rs#L227)) | `policy on-ac, on mains — held awake`, `policy never — held awake for a live session`, or `policy never — free to sleep (a sleep reads "asleep" in the device lists)`. On a Mac a held line adds `; a closed lid still sleeps a Mac with no external display` ([`localclient.rs:2490`](../agents/roomler-cli/src/localclient.rs#L2490)) |
+| `roomler status` | `power` ([`lib.rs:232`](../crates/localapi/src/lib.rs#L232)) | `policy on-ac, on mains — held awake`, `policy never — held awake for a live session`, or `policy never — free to sleep (a sleep reads "asleep" in the device lists)`. On a Mac a held line adds `; a closed lid still sleeps a Mac with no external display` ([`localclient.rs:2490`](../agents/roomler-cli/src/localclient.rs#L2490)) |
 | `roomler devices` | `asleep_since` | `◌ … asleep` instead of `offline` ([`localclient.rs:3545`](../agents/roomler-cli/src/localclient.rs#L3545)) |
 | the dashboard's devices grid | `sleep { since, power }` ([`device.rs:123`](../crates/api/src/routes/device.rs#L123)) | an `asleep` chip with `mdi-sleep`; its title says since when, the posture, and how to keep the device reachable ([`devicePresence.ts:97`](../ui/src/utils/devicePresence.ts#L97) `sleepTitle`) |
 | the sidebar's device list | `presence` | a grey dot and a disabled row, the same as offline. It has no words, and nothing can connect to a sleeping device anyway; the grid says which it is |

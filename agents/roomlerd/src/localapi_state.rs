@@ -20,9 +20,12 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use tokio::sync::watch;
 use tunnel_core::localapi::{
-    ConnectionType, ConsentRequest, ControlDown, DaemonMode, ExternalPasswordState, FlowInfo,
-    LocalApiState, NodeStatus, OverlayView, PeerInfo, Response, Secret,
+    BrowsersAsk, ConnectionType, ConsentRequest, ControlDown, DaemonMode, ExternalPasswordState,
+    FlowInfo, LocalApiState, NodeStatus, OverlayView, PeerInfo, Response, Secret, TrustedBrowser,
+    TrustedBrowsersInfo,
 };
+
+use crate::consent_relay::RootReply;
 
 /// How often the RTT prober ICMP-pings each carrier-reachable peer (P3b-3).
 pub const RTT_PROBE_INTERVAL: Duration = Duration::from_secs(15);
@@ -921,6 +924,79 @@ impl DaemonState {
             .map_err(|_| Response::Error {
                 message: refused_line(not_done),
             })
+    }
+
+    /// #2092 — this daemon's own lists of browsers, one an enrollment, read
+    /// or changed ([`own_browsers`]).
+    ///
+    /// A reset saves the config first and empties the lists after it. The
+    /// order is for a `peer_auth` that refuses the browsers it does not know:
+    /// ended between the two, the device meets browsers anew with its old
+    /// list still there, and never refuses everyone over an empty one. The
+    /// save is made even when this build changes nothing in the file: it puts
+    /// this build's word in place of a newer build's, which this one reads as
+    /// `audit` and the newer one would find again, over the empty list.
+    async fn own_trusted_browsers(&self, ask: BrowsersAsk<'_>) -> Response {
+        let Some((path, lock)) = self.config_persist.as_ref() else {
+            return Response::Error {
+                message: "the list of browsers is not available on this daemon".into(),
+            };
+        };
+        // FR-155 P3b — the one-row lock first, for a change.
+        let _permit = match ask {
+            BrowsersAsk::List => None,
+            BrowsersAsk::Remove { .. } | BrowsersAsk::Reset => match self
+                .take_for_change("the list of browsers was not changed")
+                .await
+            {
+                Ok(permit) => Some(permit),
+                Err(refused) => return refused,
+            },
+        };
+        let _guard = lock.lock().await;
+        let path = path.clone();
+        let remote_config = self.remote_config.clone();
+        let request = ask.request();
+        let done = tokio::task::spawn_blocking(move || {
+            let Some(ask) = BrowsersAsk::of(&request) else {
+                return Err("not a question about browsers".to_string());
+            };
+            let cfg = if ask == BrowsersAsk::Reset {
+                let cfg =
+                    crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))?;
+                crate::config::save(&path, &cfg).map_err(|e| format!("saving config: {e:#}"))?;
+                if let Some(rc) = &remote_config {
+                    rc.adopt_peer_auth(cfg.peer_auth);
+                }
+                cfg
+            } else {
+                crate::config::load_without_writing(&path)
+                    .map_err(|e| format!("loading config: {e:#}"))?
+            };
+            // The lists are kept by the path the offers are judged with
+            // (`peer_auth`'s memory is keyed by it).
+            let judged_with = remote_config
+                .as_ref()
+                .map_or(path.as_path(), |rc| rc.config_path());
+            Ok(own_browsers(judged_with, &cfg, ask))
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("browser list task join: {e}")));
+        match done {
+            Ok(info) => {
+                if ask != BrowsersAsk::List {
+                    tracing::info!(
+                        reset = ask == BrowsersAsk::Reset,
+                        removed = ?info.removed,
+                        left = info.browsers.len(),
+                        problems = ?info.problems,
+                        "peer-auth: the list of browsers was changed at the device"
+                    );
+                }
+                Response::TrustedBrowsers(info)
+            }
+            Err(message) => Response::Error { message },
+        }
     }
 
     /// Attach the daemon's live gate-4 flags so a `ConfigSet` through this
@@ -2041,6 +2117,35 @@ impl LocalApiState for DaemonState {
         }
     }
 
+    /// #2092 — the browsers this device remembers: this daemon's own
+    /// ([`own_browsers`]) and, on a Mac, the root half's.
+    ///
+    /// A Mac may run two services. A one-row Mac's worker holds no enrollment
+    /// and so no list: the root half's answer is the answer. A two-row Mac's
+    /// per-user half has a row of its own, and the root half another, each
+    /// with its own list and its own `peer_auth`: both are asked, and a half
+    /// that did not do it is named in `problems`, because a reset that
+    /// reached one of two leaves the person locked out of the other.
+    async fn trusted_browsers(&self, ask: BrowsersAsk<'_>) -> Response {
+        let root = if self.relays_the_root_half() {
+            self.root_half.browsers(&ask.request()).await
+        } else {
+            RootReply::Gone
+        };
+        if self.no_enrollment {
+            return match root {
+                RootReply::Answer(answer) => *answer,
+                RootReply::Gone | RootReply::NoAnswer(_) => Response::Error {
+                    message: "Nothing was read or changed: this Mac's root daemon, which keeps \
+                              the list of browsers, did not answer. Try again."
+                        .into(),
+                },
+            };
+        }
+        let own = self.own_trusted_browsers(ask).await;
+        with_the_root_halfs(own, root, ask)
+    }
+
     /// S2 — bounded log tail for the desktop's log viewer. The daemon
     /// resolves the source from ITS OWN perspective (role-correct dirs,
     /// SYSTEM-profile paths the desktop can't even read), caps the
@@ -2991,6 +3096,157 @@ fn external_password_state(cfg: &crate::config::AgentConfig) -> ExternalPassword
         enabled: cfg.external_access_enabled,
         consent_mode: cfg.external_consent_mode.clone(),
         max_permissions: cfg.external_max_permissions.clone(),
+    }
+}
+
+/// #2092 — the enrollments whose lists of browsers this daemon keeps, by
+/// tenant id, each with its label where there is more than one to tell apart.
+/// A disabled one too: its list is still there when it is enabled again.
+fn enrollments(cfg: &crate::config::AgentConfig) -> Vec<(String, Option<String>)> {
+    let many = !cfg.orgs.is_empty();
+    let primary = many.then(|| crate::config::PRIMARY_ORG_LABEL.to_string());
+    let mut all = vec![(cfg.tenant_id.clone(), primary)];
+    all.extend(
+        cfg.orgs
+            .iter()
+            .map(|o| (o.tenant_id.clone(), Some(o.label.clone()))),
+    );
+    all.retain(|(tenant, _)| !tenant.is_empty());
+    all
+}
+
+/// #2092 — `cfg`'s lists of browsers, after `ask` was done to them. Blocking.
+/// An enrollment whose file fails is named in `problems` and the others are
+/// done all the same.
+fn own_browsers(
+    path: &std::path::Path,
+    cfg: &crate::config::AgentConfig,
+    ask: BrowsersAsk<'_>,
+) -> TrustedBrowsersInfo {
+    use crate::peer_auth;
+    let mut info = TrustedBrowsersInfo {
+        policy: crate::config_surface::entry_for(cfg, "peer_auth")
+            .and_then(|e| e.value)
+            .unwrap_or_default(),
+        ..Default::default()
+    };
+    let mut removed = match ask {
+        BrowsersAsk::List => None,
+        BrowsersAsk::Remove { .. } | BrowsersAsk::Reset => Some(0),
+    };
+    for (tenant, label) in enrollments(cfg) {
+        let problem = |what: &str, why: String| match &label {
+            Some(label) => {
+                format!("The list of browsers of the organization {label} {what}: {why}")
+            }
+            None => format!("The list of browsers {what}: {why}"),
+        };
+        let gone = match ask {
+            BrowsersAsk::List => Ok(Some(0)),
+            BrowsersAsk::Remove { key } => peer_auth::remove(path, &tenant, key).map(Some),
+            BrowsersAsk::Reset => peer_auth::reset(path, &tenant),
+        };
+        match gone {
+            Ok(gone) => {
+                removed = removed
+                    .zip(gone)
+                    .map(|(all, gone)| all + u32::try_from(gone).unwrap_or(u32::MAX));
+            }
+            Err(why) => info.problems.push(problem("was not changed", why)),
+        }
+        match peer_auth::browsers(path, &tenant) {
+            Ok(browsers) => {
+                info.browsers.extend(browsers.into_iter().map(|b| {
+                    TrustedBrowser {
+                        fingerprint: roomler_ai_remote_control::signaling::peer_auth_fingerprint(
+                            &b.key,
+                        )
+                        .unwrap_or_default(),
+                        key: b.key,
+                        org: label.clone(),
+                        user_id: b.user_id,
+                        person: b.person,
+                        browser: b.browser,
+                        first_seen: b.first_seen,
+                        last_used: b.last_used,
+                    }
+                }));
+            }
+            Err(why) => info.problems.push(problem("could not be read", why)),
+        }
+    }
+    info.removed = removed;
+    info
+}
+
+/// #2092 — the answers of a two-row Mac's two halves as one. A browser both
+/// know is one row: a remove takes it off both. `half` starts a sentence about
+/// the root half. A `peer_auth` that differs is said with the list alone:
+/// `problems` after a change is what the change did not reach.
+fn both_halves(
+    own: Response,
+    theirs: TrustedBrowsersInfo,
+    half: &str,
+    ask: BrowsersAsk<'_>,
+) -> Response {
+    let mut info = match own {
+        Response::TrustedBrowsers(info) => info,
+        // This half failed: what the other did, with this one's words.
+        other => {
+            let mut info = theirs;
+            if let Response::Error { message } = other {
+                info.problems.push(message);
+            }
+            return Response::TrustedBrowsers(info);
+        }
+    };
+    if ask == BrowsersAsk::List && theirs.policy != info.policy {
+        info.problems.push(format!(
+            "{half}, and its `peer_auth` is `{}`",
+            theirs.policy
+        ));
+    }
+    info.removed = info
+        .removed
+        .zip(theirs.removed)
+        .map(|(a, b)| a.saturating_add(b));
+    for browser in theirs.browsers {
+        if !info
+            .browsers
+            .iter()
+            .any(|b| b.key == browser.key && b.user_id == browser.user_id)
+        {
+            info.browsers.push(browser);
+        }
+    }
+    info.problems.extend(theirs.problems);
+    Response::TrustedBrowsers(info)
+}
+
+/// #2092 — `own`, with what came of the same ask at a two-row Mac's root half.
+/// No root half changes nothing. One that refused, or did not answer, is said
+/// in `problems`: it may be stopped, and still has its list
+/// ([`crate::consent_relay::Relay::browsers`]).
+fn with_the_root_halfs(own: Response, root: RootReply, ask: BrowsersAsk<'_>) -> Response {
+    const HALF: &str = "This Mac also runs a system service with a list of its own";
+    let problem = match root {
+        RootReply::Gone => return own,
+        RootReply::Answer(answer) => match *answer {
+            Response::TrustedBrowsers(theirs) => return both_halves(own, theirs, HALF, ask),
+            Response::Error { message } if tunnel_core::localapi::is_unknown_verb(&message) => {
+                format!("{HALF}, and it is older than this command")
+            }
+            Response::Error { message } => format!("{HALF}, and it answered: {message}"),
+            _ => format!("{HALF}, and its answer was not one to this question"),
+        },
+        RootReply::NoAnswer(why) => format!("{HALF}, and it did not answer ({why})"),
+    };
+    match own {
+        Response::TrustedBrowsers(mut info) => {
+            info.problems.push(problem);
+            Response::TrustedBrowsers(info)
+        }
+        other => other,
     }
 }
 
@@ -4548,6 +4804,10 @@ pub(crate) mod tests {
             (
                 "the external-access password was not cleared",
                 st.external_password_clear().await,
+            ),
+            (
+                "the list of browsers was not changed",
+                st.trusted_browsers(BrowsersAsk::Reset).await,
             ),
         ];
         #[cfg(feature = "external-access")]
@@ -6358,6 +6618,250 @@ pub(crate) mod tests {
             "a surviving setup would be silently reused by the next set, reviving the OPAQUE \
              identity of a credential the operator believed destroyed"
         );
+    }
+
+    const BROWSERS_TENANT: &str = "66f0c0ffee00000000000a01";
+    const BROWSERS_ORG: &str = "66f0c0ffee00000000000b02";
+
+    /// #2092 — a daemon over `path`'s config, with the policy its offers are
+    /// judged by.
+    fn browsers_daemon(path: &std::path::Path) -> DaemonState {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let (_tx, rx) = watch::channel(view());
+        DaemonState::new(
+            "aid".into(),
+            "dev".into(),
+            DaemonMode::Service,
+            None,
+            Arc::new(AtomicBool::new(true)),
+            rx,
+            consent_broker("browsers"),
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            empty_rtt_cache(),
+        )
+        .with_config_persist(path.to_path_buf(), lock.clone())
+        .with_remote_config(crate::remote_config::RemoteConfigServices::new(
+            path.to_path_buf(),
+            lock,
+            false,
+            false,
+        ))
+    }
+
+    fn browsers_info(answer: Response) -> TrustedBrowsersInfo {
+        match answer {
+            Response::TrustedBrowsers(info) => info,
+            other => panic!("expected the browsers, got {other:?}"),
+        }
+    }
+
+    /// #2092 — the list, a remove and the reset through the daemon, over both
+    /// organizations it is in. The reset also takes a word this build does
+    /// not know out of the config: a newer build's `enforce`, which reads as
+    /// `audit` here, would otherwise be back with the newer build, over the
+    /// list this reset has just emptied.
+    #[tokio::test]
+    async fn the_browsers_are_listed_removed_and_reset_through_the_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.tenant_id = BROWSERS_TENANT.into();
+        cfg.orgs = vec![org_entry("acme", BROWSERS_ORG)];
+        crate::config::save(&path, &cfg).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("peer_auth = \"audit\""), "{text}");
+        std::fs::write(
+            &path,
+            text.replace("peer_auth = \"audit\"", "peer_auth = \"enforce\""),
+        )
+        .unwrap();
+
+        let user = bson::oid::ObjectId::new();
+        let met = |tenant: &str, key: &str| crate::peer_auth::met(&path, tenant, user, key);
+        assert!(!met(BROWSERS_TENANT, "one"));
+        assert!(!met(BROWSERS_TENANT, "two"));
+        assert!(!met(BROWSERS_ORG, "one"));
+
+        let st = browsers_daemon(&path);
+        let list = browsers_info(st.trusted_browsers(BrowsersAsk::List).await);
+        assert_eq!(list.policy, "audit");
+        assert_eq!(list.removed, None);
+        assert_eq!(list.problems, Vec::<String>::new());
+        let mut rows: Vec<_> = list
+            .browsers
+            .iter()
+            .map(|b| (b.org.as_deref().unwrap_or("-"), b.key.as_str()))
+            .collect();
+        rows.sort_unstable();
+        assert_eq!(
+            rows,
+            [("acme", "one"), ("primary", "one"), ("primary", "two")]
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("enforce"), "a list writes nothing");
+
+        let ask = BrowsersAsk::Remove { key: "one" };
+        let left = browsers_info(st.trusted_browsers(ask).await);
+        assert_eq!(left.removed, Some(2), "off both organizations' lists");
+        assert_eq!(left.browsers.len(), 1);
+        assert!(met(BROWSERS_TENANT, "two"));
+
+        let empty = browsers_info(st.trusted_browsers(BrowsersAsk::Reset).await);
+        assert_eq!(empty.removed, Some(1));
+        assert_eq!(empty.browsers, Vec::new());
+        assert_eq!(empty.policy, "audit");
+        assert_eq!(empty.problems, Vec::<String>::new());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("peer_auth = \"audit\""), "{text}");
+        assert!(!text.contains("enforce"), "{text}");
+        assert!(!met(BROWSERS_TENANT, "two"), "met anew, in this process");
+    }
+
+    /// #2092 — a device whose person switched the check off keeps it off
+    /// through a reset, and a reset changes no other setting.
+    #[tokio::test]
+    async fn a_reset_of_the_browsers_leaves_the_settings_as_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.tenant_id = BROWSERS_TENANT.into();
+        cfg.peer_auth = crate::peer_auth::PeerAuthPolicy::Off;
+        cfg.exec_enabled = true;
+        crate::config::save(&path, &cfg).unwrap();
+        let st = browsers_daemon(&path);
+        let info = browsers_info(st.trusted_browsers(BrowsersAsk::Reset).await);
+        assert_eq!((info.policy.as_str(), info.removed), ("off", Some(0)));
+        let after = crate::config::load(&path).unwrap();
+        assert_eq!(after.peer_auth, crate::peer_auth::PeerAuthPolicy::Off);
+        assert!(after.exec_enabled);
+        let live = st.remote_config.as_ref().unwrap();
+        assert_eq!(
+            live.peer_auth_policy(),
+            crate::peer_auth::PeerAuthPolicy::Off
+        );
+        assert!(
+            !live.exec_enabled(),
+            "a hand edit of another key waits for the next start"
+        );
+    }
+
+    /// #2092 — on a Mac the ask goes to the root half too, and what came of
+    /// it there is never lost: its browsers and its count are in the answer,
+    /// and a root half that is too old, refuses or does not answer is named.
+    /// So is one that is installed with nothing answering for this account: a
+    /// reset that missed it is never a whole one. A one-row Mac's worker keeps
+    /// no list, so the root half's answer is the answer, and none is an error.
+    #[tokio::test]
+    async fn on_a_mac_the_browsers_are_the_root_halfs_too() {
+        struct Says(RootReply, bool);
+        #[async_trait]
+        impl crate::consent_relay::RootHalf for Says {
+            async fn ask(&self, _req: &tunnel_core::localapi::Request) -> RootReply {
+                self.0.clone()
+            }
+            fn installed(&self) -> bool {
+                self.1
+            }
+        }
+        let answers = |answer: Response| RootReply::Answer(Box::new(answer));
+        let error = |message: &str| {
+            answers(Response::Error {
+                message: message.into(),
+            })
+        };
+        let row = |key: &str, user: &str| TrustedBrowser {
+            key: key.into(),
+            user_id: user.into(),
+            ..Default::default()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.tenant_id = BROWSERS_TENANT.into();
+        crate::config::save(&path, &cfg).unwrap();
+        let user = bson::oid::ObjectId::new();
+        let hex = user.to_hex();
+        crate::peer_auth::met(&path, BROWSERS_TENANT, user, "both");
+
+        let half_of = |root: RootReply, installed: bool| {
+            browsers_daemon(&path)
+                .with_macs_per_user_half(true)
+                .with_root_half(Arc::new(Says(root, installed)))
+        };
+        let half = |root: RootReply| half_of(root, true);
+        let theirs = answers(Response::TrustedBrowsers(TrustedBrowsersInfo {
+            policy: "off".into(),
+            browsers: vec![row("both", &hex), row("root's", &hex)],
+            removed: Some(4),
+            problems: vec!["its own".into()],
+        }));
+        let info = browsers_info(
+            half(theirs.clone())
+                .trusted_browsers(BrowsersAsk::List)
+                .await,
+        );
+        let keys: Vec<_> = info.browsers.iter().map(|b| b.key.as_str()).collect();
+        assert_eq!(keys, ["both", "root's"], "one row for a browser both know");
+        assert_eq!(info.policy, "audit", "this half's");
+        assert_eq!(info.problems.len(), 2, "{:?}", info.problems);
+        assert!(info.problems[0].contains("`off`"), "{:?}", info.problems);
+
+        for (root, said) in [
+            (error("bad request: unknown variant `x`"), "older"),
+            (error("Nothing was read or changed"), "it answered: Nothing"),
+            (RootReply::NoAnswer("none within 15s".into()), "none within"),
+            (RootReply::Gone, "nothing answers for this account"),
+        ] {
+            let answer = half(root).trusted_browsers(BrowsersAsk::List).await;
+            let info = browsers_info(answer);
+            assert_eq!(info.browsers.len(), 1, "this half's stand");
+            assert!(
+                matches!(&info.problems[..], [one] if one.contains(said)),
+                "{said}: {:?}",
+                info.problems
+            );
+        }
+        let alone = half_of(RootReply::Gone, false);
+        let info = browsers_info(alone.trusted_browsers(BrowsersAsk::List).await);
+        assert_eq!(info.problems, Vec::<String>::new());
+        let both = half(theirs.clone());
+        let info = browsers_info(both.trusted_browsers(BrowsersAsk::Reset).await);
+        assert_eq!(info.removed, Some(5));
+        assert_eq!(info.problems, ["its own"], "a policy that differs is none");
+
+        // The root half is stopped: this half's list goes, and the answer says
+        // that the other's did not. With no root half that is the whole of it.
+        for (installed, said) in [(true, 1), (false, 0)] {
+            assert!(!crate::peer_auth::met(
+                &path,
+                BROWSERS_TENANT,
+                user,
+                "again"
+            ));
+            let answer = half_of(RootReply::Gone, installed)
+                .trusted_browsers(BrowsersAsk::Reset)
+                .await;
+            let info = browsers_info(answer);
+            assert_eq!((info.browsers.len(), info.removed), (0, Some(1)));
+            assert_eq!(info.problems.len(), said, "{:?}", info.problems);
+        }
+
+        let worker = |root: RootReply| {
+            browsers_daemon(&path)
+                .with_no_enrollment(true)
+                .with_root_half(Arc::new(Says(root, true)))
+        };
+        let info = browsers_info(worker(theirs).trusted_browsers(BrowsersAsk::Reset).await);
+        assert_eq!((info.policy.as_str(), info.removed), ("off", Some(4)));
+        for gone in [RootReply::Gone, RootReply::NoAnswer("late".into())] {
+            let answer = worker(gone).trusted_browsers(BrowsersAsk::Reset).await;
+            assert!(
+                matches!(&answer, Response::Error { message } if message.contains("did not answer")),
+                "{answer:?}"
+            );
+        }
     }
 
     /// FR-52 — a half-written record reports NOT set, and gate 4 never reports

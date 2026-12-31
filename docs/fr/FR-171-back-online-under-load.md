@@ -85,7 +85,7 @@ flowchart LR
 | `app.rs:5003` | the preflight checks (name, port, clock), which only write log lines | 5 s (`preflight.rs:27`) |
 | `app.rs:5945` | the first look at whether the screen is locked, taken before the sampler's own thread starts (`presence.rs:540`) | 5 s |
 | `signaling.rs:1407` | the first answer of the encoder probe, where none is cached | 10 s (`caps.rs:264`) |
-| the local pipe | a second try to open it, `crates/localapi/src/lib.rs:5121` | 30 s, beside the dial |
+| the local pipe | a second try to open it, `crates/localapi/src/lib.rs:5168` | 30 s, beside the dial |
 
 With the console host and the monitor lines out of the way, a starved start still took 20 s, and 20 s is exactly the
 three fixed waits one after the other.

@@ -349,14 +349,14 @@ above).
 **As built in P3b-2:**
 
 - The key folder's seal makes a missing config folder that is the machine folder at the end of a walk from the
-  machine's `%ProgramData%` (`sealed::seal_in`, `agents/roomlerd/src/peer_auth.rs:1435`;
+  machine's `%ProgramData%` (`sealed::seal_in`, `agents/roomlerd/src/peer_auth.rs:1712`;
   `HeldPath::machine_owned(.., Seal::Private)`): sealed from its making, never through a link, never in a parent
   another account owns. A refusal leaves the key unwritten; it is never written by path instead. A person's own
   config folder is made by path, as before. With the switch at 0, so is the machine's, and only when it is not
   there; `peer-auth` and its files are still sealed and written by handle. The WARN comes only with that make, and
   only once the seal holds the folder it made, so a folder the seal then refuses never gets it; it comes once a
   process, says just that, and names the variable that turned the switch off (`made_by_path`,
-  `agents/roomlerd/src/peer_auth.rs:1564`).
+  `agents/roomlerd/src/peer_auth.rs:1841`).
 - The last three `service-logs` writers go below the held folder. The GPU clock pin's marker is written and removed
   through `held_logs::held_file` (`agents/roomlerd/src/gpu_clock.rs:433`, `:452`), the removal by a new
   `HeldLogDir::remove_file` (`crates/agent-core/src/logging/held_logs.rs:125`), which deletes by handle and refuses
@@ -491,7 +491,7 @@ above).
 | the unattended `recordings` folder (`agents/roomlerd/src/recording/folder.rs:102`) | `create_dir_all`, then a DACL set by path | P3b-1: `HeldPath::machine_owned(.., Seal::Private)`, the leaf policy |
 | Setup's probe, take and seal (`crates/agent-core/src/config.rs:4281`, `:5699`, `:5725`) | `create_dir_all`, `File::create`, `remove_file` | P3b-1: `machine_owned` and `write_temp`; `open_or_make_dir` below the held parent, or below `%ProgramData%` opened as itself; before the token, a look at the machine folder that makes nothing (`:5886`) |
 | the machine folder's one-time segment move (`migrate_legacy_trees`, `crates/agent-core/src/appdirs.rs:963`) | one rename by path | retired in P3b-1 (D7) |
-| the key folder's seal, where the config's folder is the machine folder (`agents/roomlerd/src/peer_auth.rs:1435`) | `create_dir_all` | P3b-2: `HeldPath::machine_owned(.., Seal::Private)`; a person's own config folder by path, as before |
+| the key folder's seal, where the config's folder is the machine folder (`agents/roomlerd/src/peer_auth.rs:1712`) | `create_dir_all` | P3b-2: `HeldPath::machine_owned(.., Seal::Private)`; a person's own config folder by path, as before |
 | the GPU clock pin's marker in `service-logs` (`agents/roomlerd/src/gpu_clock.rs:433`, `:452`) | `fs::write`, `fs::remove_file` | P3b-2: `write_file` and `remove_file` through `held_logs::held_file` |
 | the rate-class cache in `service-logs` (`agents/roomlerd/src/encode/fps_class_cache.rs:107`) | `create_dir_all`, a temp file, `fs::rename` | P3b-2: the probe cache's write (`caps_cache::write_atomic`), so P2's `write_file` |
 | a file under `ProgramData`, in `service-logs` or elsewhere, that no hold of the process covers: the marker's write and removal, the caches' write (`agents/roomlerd/src/gpu_clock.rs:433`, `:452`, `agents/roomlerd/src/encode/caps_cache.rs:349`) | `fs::write`, `fs::remove_file`; `create_dir_all`, a temp file, `fs::rename` | P3b-2, with the switch on: nothing, and the first such file named in one WARN, once a process (`held_logs::not_by_path`, `crates/agent-core/src/logging/held_logs.rs:320`); the caller goes on as after a failed write. With the switch at 0, and not under `ProgramData`, by path, as before |
@@ -533,7 +533,7 @@ where the first is not set): a third field of `Switches`, beside FR-94's `ROOMLE
   P3b-2. Before P3b-2 those three printed `ROOMLERD_MACHINE_TREE_HELD=0` whichever variable and value turned it off.
   The key folder's seal makes the machine config's folder by path, and only when it is not there; `peer-auth` and
   its files are still sealed and written by handle. Its WARN comes only with that make, once the seal holds the
-  folder made, once a process, and names the variable too (`made_by_path`, `agents/roomlerd/src/peer_auth.rs:1564`,
+  folder made, once a process, and names the variable too (`made_by_path`, `agents/roomlerd/src/peer_auth.rs:1841`,
   since P3b-2).
 - No switch for the clean-up's removals: a removal that follows a link has no safe old way to return to.
 - No switch for the gate, which is a test, or for the stall capture's prune: on Windows, where no report is written,

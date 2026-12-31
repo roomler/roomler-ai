@@ -8,6 +8,7 @@ import { sdpFingerprint, transportMac, verifyTransportMac } from '@/utils/extaut
 import { withUsableIceServers } from '@/utils/iceServers'
 import {
   applyPeerAuthVerdict,
+  browserLabel,
   browserStorage,
   browserKeys,
   controllerKeyFor,
@@ -8915,6 +8916,7 @@ export function useRemoteControl(
             userId: peerAuthPlan.userId,
             offerFingerprint,
             pair: await browserKey(peerAuthPlan.userId),
+            label: browserLabel(navigator.userAgent, navigator.maxTouchPoints),
           })
           // The wait for the key can outlast the attempt: its offer goes with it.
           if (pc !== livePc) return

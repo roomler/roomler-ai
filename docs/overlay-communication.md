@@ -717,7 +717,7 @@ does instead:
   [`hostfw.rs:220`](../crates/tunnel-core/src/overlay/hostfw.rs#L220)), off
   the run loop.
 - The answer is `HostFirewallStatus`
-  ([`lib.rs:130`](../crates/localapi/src/lib.rs#L130)), parsed from
+  ([`lib.rs:135`](../crates/localapi/src/lib.rs#L135)), parsed from
   `firewall-cmd --info-zone` ([`hostfw.rs:45`](../crates/tunnel-core/src/overlay/hostfw.rs#L45))
   or `ufw status verbose` ([`hostfw.rs:130`](../crates/tunnel-core/src/overlay/hostfw.rs#L130)).
 - `roomler status` prints it only when the firewall limits what a mesh peer
@@ -2285,7 +2285,7 @@ to a third, with a live SSH session on it, while `roomler peers` on each printed
 control socket was down, under a rule written before the runtime outlived it.
 
 Each org's list is now decided by that org's own control socket and runtime (`fn peers`,
-`agents/roomlerd/src/localapi_state.rs:1275`, through `Listing`, `:2764`):
+`agents/roomlerd/src/localapi_state.rs:1351`, through `Listing`, `:2869`):
 
 | That org's control socket | Its overlay runtime | Listed |
 |---|---|---|
@@ -2299,9 +2299,9 @@ Each org's list is now decided by that org's own control socket and runtime (`fn
   `overlay::runtime_alive` (`agents/roomlerd/src/overlay.rs:122`): the tenant's
   runtime slot exists and its event channel is open. The daemon builds its
   LocalAPI state only with that probe (`DaemonState::for_daemon`,
-  `localapi_state.rs:612`, from `agents/roomlerd/src/app.rs:5739`); the
+  `localapi_state.rs:615`, from `agents/roomlerd/src/app.rs:5739`); the
   constructor without one is test-only.
-- **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1099`) is
+- **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1104`) is
   additive. Its `since_ms` is when this device lost that socket, stamped by the
   connection's guard before its flag drops
   (`agents/roomlerd/src/signaling.rs:1139`); the server's last frame came at most
@@ -2313,7 +2313,7 @@ Each org's list is now decided by that org's own control socket and runtime (`fn
 - **Several orgs.** Each org's rows carry their own mark and time: the primary's
   outage no longer hides a secondary's live peers, and a secondary's outage no
   longer lists its peers as live. An org has one view for the daemon's life
-  (`org_view`, `localapi_state.rs:593`), its loop spawned again included: the
+  (`org_view`, `localapi_state.rs:596`), its loop spawned again included: the
   runtime may be the one the loop before started, re-attached with its view, so a
   new view could stay empty while the old one holds the live peers (#4461). The
   view is kept by the org's tenant, as its runtime is, and the org's row gives
