@@ -14,7 +14,9 @@
 
 use super::tests::sink;
 use super::*;
-use crate::capture::{CaptureArm, OnOpenWait, OpenWait, WaitFor};
+use crate::capture::{
+    CaptureArm, Frame, NoopCapture, OnOpenWait, OpenWait, ScreenCapture, WaitFor,
+};
 use crate::input::reach::{InputReach, Reach};
 use crate::media_pair_memory::PairFacts;
 use crate::rc_sessions::{KillOrder, RcSessionRegistry};
@@ -883,6 +885,268 @@ async fn a_second_window_is_not_asked_for_while_the_capture_is_opened_again() {
     assert_eq!(input.was_asked(), 1);
     drop((follower, owner));
     other.hangs_up().await;
+}
+
+/// A capture on a stage of its own, as each DC pump has it on `capture_stage`:
+/// the stage lets a lost capture go, waits its backoff and opens it again, all
+/// by itself, while the pump goes on and sends its last picture again.
+struct OnAStage {
+    /// The pump's end of the stage, and its handle on it.
+    pump: Box<dyn ScreenCapture>,
+    stage: crate::capture::stage::Stage,
+    lost: Arc<AtomicBool>,
+    let_go: Arc<AtomicBool>,
+    /// What the open that runs comes to.
+    comes_to: tokio::sync::watch::Sender<Option<OpensTo>>,
+}
+
+/// What a stage's open comes to.
+#[derive(Clone, Copy)]
+enum OpensTo {
+    ACapture,
+    NoCapture,
+}
+
+/// A desktop on which nothing moves, until its session goes.
+struct Still {
+    lost: Arc<AtomicBool>,
+    let_go: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl ScreenCapture for Still {
+    async fn next_frame(&mut self) -> anyhow::Result<Option<Frame>> {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        anyhow::ensure!(!self.lost.load(Relaxed), "the desktop's session is gone");
+        Ok(None)
+    }
+    fn monitor_count(&self) -> u8 {
+        1
+    }
+    fn refresh_hz(&self) -> Option<u16> {
+        None
+    }
+}
+
+impl Drop for Still {
+    fn drop(&mut self) {
+        self.let_go.store(true, Relaxed);
+    }
+}
+
+/// The pump puts its capture on a stage, as `started` hands it back.
+fn as_the_pumps_do(owner: &Pipeline, started: Started) -> Started {
+    let _ = owner;
+    started
+}
+
+type Started = (Box<dyn ScreenCapture>, Option<crate::capture::stage::Stage>);
+
+impl OnAStage {
+    fn of(session: &Viewer, owner: &Pipeline) -> Self {
+        let (lost, let_go) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+        let (comes_to, opens_to) = tokio::sync::watch::channel(None);
+        let first = Still {
+            lost: lost.clone(),
+            let_go: let_go.clone(),
+        };
+        let (id, control_dc, opens) = (session.id, session.control_dc.clone(), owner.opens());
+        let started = crate::capture::stage::start(
+            Box::new(first),
+            60,
+            "5337",
+            Box::new(move |_fps| {
+                let hook =
+                    crate::peer::shared_media_waiting_hook_as(id, control_dc.clone(), &opens, true);
+                let mut opens_to = opens_to.clone();
+                Box::pin(async move {
+                    let to = match opens_to.wait_for(Option::is_some).await {
+                        Ok(to) => *to,
+                        Err(_) => None,
+                    };
+                    drop(hook);
+                    let fresh: Box<dyn ScreenCapture> = match to {
+                        Some(OpensTo::ACapture) => Box::new(Still {
+                            lost: Arc::default(),
+                            let_go: Arc::default(),
+                        }),
+                        Some(OpensTo::NoCapture) | None => Box::new(NoopCapture::new()),
+                    };
+                    fresh
+                })
+            }),
+            Box::new(|_, _, _| {}),
+        );
+        let (pump, stage) = as_the_pumps_do(owner, started);
+        Self {
+            pump,
+            stage: stage.expect("a stage"),
+            lost,
+            let_go,
+            comes_to,
+        }
+    }
+
+    /// The capture is lost, and the stage has let it go. It waits its backoff
+    /// (500 ms) now, and then its open runs until [`Self::opens_again`] or
+    /// [`Self::finds_no_capture`].
+    async fn is_lost(&self) {
+        self.lost.store(true, Relaxed);
+        for _ in 0..400 {
+            if self.let_go.load(Relaxed) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the stage never let its lost capture go");
+    }
+
+    async fn opens_again(&self) {
+        self.comes_to.send_replace(Some(OpensTo::ACapture));
+        for _ in 0..400 {
+            if self.stage.take_reopens() > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the stage never opened its capture again");
+    }
+
+    /// The open finds none, and the stage ends: the pump's next ask says so.
+    async fn finds_no_capture(&mut self) {
+        self.comes_to.send_replace(Some(OpensTo::NoCapture));
+        for _ in 0..400 {
+            if self.pump.next_frame().await.is_err() {
+                return;
+            }
+        }
+        panic!("the stage never ended");
+    }
+}
+
+/// On a capture stage the pump goes on while the capture is opened again, and
+/// sends its last picture again: every 60 ms, and as a key frame for who joins.
+/// That is no first picture. The input route is gone with the old capture, so
+/// the device would say that nothing is reached, and the page would keep the
+/// warning. The device is asked once the capture is there again, also when the
+/// loss is a moment old and the stage still waits its backoff.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picture_sent_again_while_a_stage_opens_the_capture_is_no_first_picture() {
+    let _s = test_serial();
+    let key = PipelineKey::FfmpegDc("TEST-5337-STAGE");
+    let device = Device::new();
+    let (first, mut second) = (device.connects("first"), device.connects("second"));
+    second.listens().await;
+    let input = Input::is(answer(Reach::Full, "the portal's session"));
+    let owner = Pipeline::register(key, first.id);
+    tell_reach(&owner.inner, answer(Reach::Full, "the portal's session"));
+    let capture = OnAStage::of(&first, &owner);
+    shows(&owner);
+
+    capture.is_lost().await;
+    input.is_now(answer(Reach::None, "no input path"));
+    let follower = second.joins(key);
+    let heard = while_it_shows(&owner, second.input_answers()).await;
+    assert_eq!(heard, NOTHING, "the last picture, sent again");
+    assert_eq!(input.was_asked(), 0);
+
+    input.is_now(answer(Reach::XwaylandOnly, "some windows"));
+    capture.opens_again().await;
+    let heard = while_it_shows(&owner, second.input_answers()).await;
+    assert_eq!(heard, ["xwayland_only: some windows"], "it is there again");
+    assert_eq!(input.was_asked(), 1);
+    drop((capture, follower, owner));
+    second.hangs_up().await;
+}
+
+/// The two windows of one person again, on a capture stage: the time after which
+/// the second one is asked for is over while the capture is opened again. The
+/// pump sends its last picture again, so that a picture goes out does not say
+/// that the capture is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_window_is_not_asked_for_while_a_stage_opens_the_capture() {
+    let _s = test_serial();
+    let key = PipelineKey::FfmpegDc("TEST-5337-WINDOWS-STAGE");
+    let device = Device::new();
+    let (one, mut other) = (device.connects("one person"), device.connects("one person"));
+    other.listens().await;
+    let input = Input::is(answer(Reach::Full, "the portal's session"));
+    let owner = Pipeline::register(key, one.id);
+    tell_reach(&owner.inner, answer(Reach::Full, "the portal's session"));
+    let capture = OnAStage::of(&one, &owner);
+    let follower = other.joins(key);
+    shows(&owner);
+
+    capture.is_lost().await;
+    input.is_now(answer(Reach::None, "no input path"));
+    let later = async {
+        tokio::time::sleep(MAY_COME_BACK).await;
+        other.input_answers().await
+    };
+    let heard = while_it_shows(&owner, later).await;
+    assert_eq!(heard, NOTHING, "the last picture, sent again");
+    assert_eq!(input.was_asked(), 0);
+
+    input.is_now(answer(Reach::XwaylandOnly, "some windows"));
+    capture.opens_again().await;
+    let later = async {
+        tokio::time::sleep(MAY_COME_BACK).await;
+        other.input_answers().await
+    };
+    let heard = while_it_shows(&owner, later).await;
+    assert_eq!(heard, ["xwayland_only: some windows"], "it is there again");
+    assert_eq!(input.was_asked(), 1);
+    drop((capture, follower, owner));
+    other.hangs_up().await;
+}
+
+/// A stage that ends with its capture still gone holds nobody back: what the
+/// pump sends from then on is what there is to see.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stage_that_ended_holds_no_question_back() {
+    let _s = test_serial();
+    let key = PipelineKey::FfmpegDc("TEST-5337-STAGE-ENDS");
+    let device = Device::new();
+    let (first, mut second) = (device.connects("first"), device.connects("second"));
+    second.listens().await;
+    let input = Input::is(answer(Reach::XwaylandOnly, "some windows"));
+    let owner = Pipeline::register(key, first.id);
+    tell_reach(&owner.inner, answer(Reach::Full, "all of it"));
+    let mut capture = OnAStage::of(&first, &owner);
+    capture.is_lost().await;
+    capture.finds_no_capture().await;
+    let follower = second.joins(key);
+    let heard = while_it_shows(&owner, second.input_answers()).await;
+    assert_eq!(heard, ["xwayland_only: some windows"]);
+    assert_eq!(input.was_asked(), 1);
+    drop((capture, follower, owner));
+    second.hangs_up().await;
+}
+
+/// Each pump that puts its capture on a stage says so to its pipeline, which
+/// then knows when the stage opens it again. Read from the code as compiled: a
+/// pump that starts a stage beside its pipeline fails here.
+#[test]
+fn each_pumps_stage_is_known_to_its_pipeline() {
+    let code = |src: &str| -> String {
+        src.lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .flat_map(str::split_whitespace)
+            .collect()
+    };
+    for (file, src) in [
+        ("peer.rs", include_str!("../peer.rs")),
+        ("peer/vp9_stage.rs", include_str!("../peer/vp9_stage.rs")),
+    ] {
+        let code = code(src);
+        let starts = code.matches("capture::stage::start(").count();
+        let known = ["", "crate::"]
+            .map(|at| format!("pipeline.on_a_stage({at}capture::stage::start("))
+            .iter()
+            .map(|known| code.matches(known.as_str()).count())
+            .sum::<usize>();
+        assert_eq!((starts, known), (1, 1), "{file}");
+    }
 }
 
 /// Two answers, one after the other, before the page is there: it hears the
