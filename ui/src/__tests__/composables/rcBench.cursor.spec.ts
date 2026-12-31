@@ -113,7 +113,7 @@ describe('rcBench — N5, the prober times move sent → cursor message', () => 
     expect(r.p.onCursor(1, 1_020), 'a cursor:pos restating it').toBeNull()
     expect(r.p.onCursor(5, 1_020), 'a cell no move went to').toBeNull()
     // The paint is timed on its own clock, from the same send.
-    expect(r.p.onPainted(1, 1_040, 'webcodecs')).toBe(40)
+    expect(r.p.onPainted(1, 1_040, 'vp9-444')).toBe(40)
     r.at(1_300)
     r.t.fire() // cell 2
     expect(r.p.onCursor(2, 1_290), 'before the send').toBeNull()
@@ -125,7 +125,7 @@ describe('rcBench — N5, the prober times move sent → cursor message', () => 
   it('counts nothing on a host whose cursor never answers: no cursor in the batch, not every move lost', () => {
     const r = rig()
     r.t.fire() // cell 1, painted, no cursor
-    r.p.onPainted(1, 1_040, 'webcodecs')
+    r.p.onPainted(1, 1_040, 'vp9-444')
     r.at(1_000 + BENCH_PROBE_TTL_MS + 1)
     r.t.fire() // cell 2; cell 1's cursor expires unseen
     r.p.stop()
@@ -137,17 +137,17 @@ describe('rcBench — N5, the prober times move sent → cursor message', () => 
   it('once a cursor answered, a move whose cursor never came is lost, and the batch carries both', () => {
     const r = rig()
     r.t.fire() // cell 1 at 1000
-    r.p.onPainted(1, 1_040, 'webcodecs')
+    r.p.onPainted(1, 1_040, 'vp9-444')
     r.p.onCursor(1, 1_010)
     r.at(1_300)
     r.t.fire() // cell 2 at 1300: painted, cursor never arrives
-    r.p.onPainted(2, 1_340, 'webcodecs')
+    r.p.onPainted(2, 1_340, 'vp9-444')
     r.at(1_300 + BENCH_PROBE_TTL_MS + 1)
     r.t.fire() // cell 3; cell 2's cursor expires
     r.p.stop()
     expect(r.p.cursorStats()).toMatchObject({ n: 1, lost: 1 })
     expect(r.batches).toEqual([
-      { batch: { rtts: [40, 40], lost: 0, paths: ['webcodecs'], cursor: { rtts: [10], lost: 1 } }, final: true },
+      { batch: { rtts: [40, 40], lost: 0, paths: ['vp9-444'], cursor: { rtts: [10], lost: 1 } }, final: true },
     ])
   })
 })
@@ -161,7 +161,7 @@ describe('rcBench — N5 on the rc.l4 record', () => {
 
   it('carries the cursor path beside the paint, and says it in the line', () => {
     const body = buildL4Upload(
-      { rtts: [45.6, 38], lost: 0, paths: ['webcodecs'], cursor: { rtts: [9.04, 12.55], lost: 1 } },
+      { rtts: [45.6, 38], lost: 0, paths: ['vp9-444'], cursor: { rtts: [9.04, 12.55], lost: 1 } },
       ctx,
       1_760_364_000_000,
     )
@@ -174,7 +174,7 @@ describe('rcBench — N5 on the rc.l4 record', () => {
       cursor_p95_ms: 12.6,
       cursor_rtt_ms: [9, 12.6],
     })
-    expect(line.msg).toBe('L4 n=2 lost=0 p50=45.6ms p95=45.6ms max=45.6ms path=webcodecs cursor n=2 lost=1 p50=12.6ms p95=12.6ms')
+    expect(line.msg).toBe('L4 n=2 lost=0 p50=45.6ms p95=45.6ms max=45.6ms path=vp9-444 cursor n=2 lost=1 p50=12.6ms p95=12.6ms')
   })
 
   it('leaves every cursor field out of a batch with no cursor', () => {

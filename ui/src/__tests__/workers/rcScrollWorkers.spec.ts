@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 /**
- * FR-167 R12 part 3 (N15) — the decode workers' scroll read, black-box as
+ * FR-167 R12 part 3 (N15) — the decode worker's scroll read, black-box as
  * `rcPaintGapWorkers.spec.ts` drives them: the real worker module, the
  * messages the composable sends it, WebCodecs and the canvas faked.
  *
- * The OFF path is the point of the first two cases: a worker whose
+ * The OFF path is the point of the first two cases: the worker whose
  * `init-canvas` does not say `scroll: true` never clones a frame for it and
  * never posts `bench-ssim`, however long it paints. The ON path reads the
  * scroll page off a painted frame, at most once per SCROLL_READ_EVERY_MS.
@@ -105,7 +105,6 @@ function dcFrame(key: boolean, timestampUs: number): ArrayBuffer {
 type Scope = {
   postMessage: (msg: unknown) => void
   onmessage: ((ev: { data: unknown }) => void) | null
-  onrtctransform: ((ev: unknown) => Promise<void>) | null
 }
 const scope = self as unknown as Scope
 let originalPost: Scope['postMessage']
@@ -133,7 +132,6 @@ beforeEach(() => {
 afterEach(() => {
   scope.postMessage = originalPost
   scope.onmessage = null
-  scope.onrtctransform = null
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
@@ -150,38 +148,12 @@ async function bootDc(init: Record<string, unknown>) {
   }
 }
 
-async function bootWebcodecs(init: Record<string, unknown>) {
-  await import('@/workers/rc-webcodecs-worker')
-  const onmessage = scope.onmessage!
-  onmessage({ data: { type: 'init-canvas', canvas: fakeCanvas(), ...init } })
-  let ctl!: ReadableStreamDefaultController<unknown>
-  const readable = new ReadableStream<unknown>({
-    start(c) {
-      ctl = c
-    },
-  })
-  const writable = new WritableStream<unknown>({ write() {} })
-  await scope.onrtctransform!({ transformer: { readable, writable, options: { codec: 'h264' } } })
-  // One encoded frame through the transform: it clears the worker's 3 s
-  // watchdog, which would otherwise outlive the test (#5119).
-  ctl.enqueue({ type: 'key', timestamp: 0, data: new ArrayBuffer(8) })
-  await vi.waitFor(() => expect(posted.some((m) => m.type === 'first-encoded-frame')).toBe(true))
-  let ts = 0
-  return () => {
-    ts += 1
-    FakeDecoder.instances[0]!.init.output(frame(ts))
-  }
-}
-
-describe.each([
-  ['rc-dc-worker', bootDc],
-  ['rc-webcodecs-worker', bootWebcodecs],
-])('N15 — %s', (_name, boot) => {
+describe('N15 — rc-dc-worker', () => {
   it.each([
     ['no scroll key (every session that is not in scroll mode)', {}],
     ['scroll: false, a probe mode on', { scroll: false, bench: true }],
   ])('OFF with %s: clones nothing for it and posts no bench-ssim, however long it paints', async (_case, init) => {
-    const paintOne = await boot(init)
+    const paintOne = await bootDc(init)
     // Ten seconds of a 60 fps stream.
     for (let i = 0; i < 600; i++) {
       clock += 1000 / 60
@@ -193,7 +165,7 @@ describe.each([
   })
 
   it('ON: reads the page off a painted frame, at most once per SCROLL_READ_EVERY_MS', async () => {
-    const paintOne = await boot({ scroll: true })
+    const paintOne = await bootDc({ scroll: true })
     // Two seconds at 60 fps: a read is due every 500 ms and one is ever in flight.
     for (let i = 0; i < 120; i++) {
       clock += 1000 / 60
@@ -212,19 +184,6 @@ describe.each([
       // The decoded frame IS the page here, so the score is perfect.
       expect(read.ssim.mean).toBeCloseTo(1, 6)
       expect(read.ssim.p5).toBeCloseTo(1, 6)
-    }
-  })
-})
-
-describe('N15 — the rc-webcodecs-worker boot above', () => {
-  it('leaves no timer of the worker behind: its 3 s watchdog would fire after the test (#5119)', async () => {
-    await import('@/workers/rc-webcodecs-worker')
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    try {
-      await bootWebcodecs({})
-      expect(vi.getTimerCount()).toBe(0)
-    } finally {
-      vi.useRealTimers()
     }
   })
 })
