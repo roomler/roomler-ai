@@ -899,6 +899,30 @@ fn a_path_slower_than_its_limit_is_read() {
     assert!(on.age(30, 99) <= agent.age(30, 99), "{told:?}");
 }
 
+/// A slow path that loses packets too: a limit by loss under what it carries comes
+/// for 20 s and lets go for 10, again and again. When it lets go the path is as
+/// slow as before, and so is the target.
+#[test]
+fn a_limit_that_lets_go_leaves_a_slow_path_slow() {
+    for (bps, limit) in [(1_200_000, 900_000), (800_000, 600_000)] {
+        let way = |t: u64, _: u64| {
+            let acts = t >= 20_000 && t / 1_000 % 30 >= 10;
+            (bps, if acts { limit } else { 0 })
+        };
+        for screen in [person as fn(u64) -> usize, busy] {
+            let of = |rules| arc(way, 130, rules, false, screen);
+            let [off, on] = [Rules::Off, Rules::On].map(of);
+            let most = |r: &Seen, from: usize| *r.target[from..from + 10].iter().max().unwrap();
+            let after = |r: &Seen| [30, 60, 90, 120].map(|from| most(r, from));
+            let told = (after(&on), after(&off), on.three(30), off.three(30));
+            println!("{bps}, a limit of {limit} lets go: {told:?}");
+            // Later the reading is too old now and then, and the path floods.
+            assert!(u64::from(most(&on, 30)) < bps, "{:?}", on.target);
+            assert!(on.age(30, 90) < off.age(30, 90), "{told:?}");
+        }
+    }
+}
+
 /// While what leaves is the limit's rate it is no reading of the path: the limit
 /// climbs and lets go as without the shut gate's readings, and the target with it.
 #[test]
