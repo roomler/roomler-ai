@@ -715,7 +715,7 @@ does instead:
 
 - The overlay runtime asks firewalld, then ufw, what governs its adapter,
   once the adapter is up and every ten minutes
-  ([`runtime.rs:2293`](../crates/tunnel-core/src/overlay/runtime.rs#L2293),
+  ([`runtime.rs:2295`](../crates/tunnel-core/src/overlay/runtime.rs#L2295),
   [`hostfw.rs:220`](../crates/tunnel-core/src/overlay/hostfw.rs#L220)), off
   the run loop.
 - The answer is `HostFirewallStatus`
@@ -1715,7 +1715,7 @@ match this node`), and an org-relay grant that needs them is refused.
     in such a moment is back that much later. A waiting thread of a higher priority was
     no better.
   - **A wave that comes back late writes nothing.** The end of the overlay is told to it
-    at once (`crates/tunnel-core/src/overlay/runtime.rs:4812`, and when the run is given up), and
+    at once (`crates/tunnel-core/src/overlay/runtime.rs:4825`, and when the run is given up), and
     every step (`goes_on`, `route_pass.rs:125`) and every write (`may_write`,
     `route_pass.rs:138`) asks. On Windows the ask stands in one place, in front of the
     calls that change something (`changes`, `crates/tunnel-core/src/overlay/route_calls.rs:20`).
@@ -1723,7 +1723,7 @@ match this node`), and an org-relay grant that needs them is refused.
     Windows already has cannot be taken back: the daemon's stop leaves it 3 s before the
     routes are taken out, and the next start's purge takes out what came later still.
   - **What is owed** (`owed`, `route_pass.rs:278`; the loop's arm,
-    `crates/tunnel-core/src/overlay/runtime.rs:3835`) is of the routes as they are when it begins. On Linux
+    `crates/tunnel-core/src/overlay/runtime.rs:3843`) is of the routes as they are when it begins. On Linux
     and macOS a change that finds a wave out is dropped, as before.
   - **Logs.** A step that took a second or more is one WARN, `overlay: the route guard's
     pass waited on this step`, with `step`, `step_ms`, the slowest `call` in it and
@@ -1783,6 +1783,60 @@ match this node`), and an org-relay grant that needs them is refused.
     out after 10 s, `a look at this computer has not answered`, each with `look="the
     network adapters"`.
 
+* **A changed address closes only the sockets it is about** (#5346). There is one direct
+  socket per LAN address, shared by every organisation. When the addresses changed, all
+  of them were closed and bound anew: a cabled PC that joined a Wi-Fi lost its direct
+  pairs over the cable for seconds. Now a rebuild for a changed address keeps the
+  sockets that it would open again just as they are, and with them the carriers and the
+  probes on them (`CarrierPlane::what_stays`):
+
+  | A socket stays open if | Why |
+  |---|---|
+  | its address is still there, on the same interface index, and can be bound at this moment | on Windows its egress is pinned to that index; the list may be from before the last change |
+  | it has the first port of its band | one that had to take another port is to get the first again |
+  | its loop still reads it | |
+  | for the public dialer: no address went, and the way around a VPN is the same | it has every address, so a pair on it may be on the one that went |
+  | the default route has not moved since they were all bound | the public address that a router gave a socket, and the pairs that use it, are the old network's |
+
+  ```mermaid
+  sequenceDiagram
+      participant P as the shared sockets
+      participant A as each organisation
+      Note over P: addresses A, B are now A, C
+      P->>A: teardown, A's socket stays
+      Note over A: ends its carriers and probes<br/>on the others
+      A-->>P: done
+      Note over P: lists once more, closes B, binds C
+      P->>A: ready
+      Note over A: ends what is on a socket that<br/>went after all, tells its server A, C
+  ```
+
+  - **The set after a rebuild is the one it always was.** What stays is chosen by what a
+    bind would do; the rest is closed and bound as before.
+  - **Waking from sleep closes every socket**, and so does the watchdog of the public
+    mapping (`request_rebuild`). One of these that comes in while a rebuild with kept
+    sockets runs, or a default route that moves meanwhile, is a second rebuild right
+    behind it, and the organisations hear of the end after that one.
+  - **A second change right behind the first is not forgotten.** Windows says it when an
+    address goes and again when the next one comes, a second or so later. The second fell
+    into the 30 s between two rebuilds and was dropped, so the new address had no socket
+    until the control connection was back, which over the other card never went. Now it
+    waits 5 s, and each one right behind the last twice as long, up to those 30 s
+    (`Pace::told_by_the_system`, `crates/tunnel-core/src/overlay/lan_follow.rs`). Linux has a rule and a pace of
+    its own ([overlay-nat-traversal.md](overlay-nat-traversal.md), "A changed LAN address
+    on Linux").
+  - An address that went and came back is no reason against its socket: on Linux and on
+    Windows the old one works again, also after the adapter was off or made anew
+    (measured on hosted runners, 2026-12-31).
+  - What was measured of a peer is forgotten at a rebuild, but not for a peer whose
+    carrier stays (`PathMonitor::on_local_rebuild`).
+  - `ROOMLERD_OVERLAY_KEEP_SOCKETS=0` closes them all every time, as before. So does a
+    host whose network monitor is off, which cannot tell whether the route moved.
+  - `overlay_shared_carrier = false`, the rollback switch, has sockets of each
+    organisation's own. They are all bound anew, as before.
+  - **Logs.** `carrier plane: rebuilding the shared socket set` names the sockets that
+    `stay`, and `direct sockets bound` counts them (`stayed`).
+
 * **The OS change feed survives its own monitor dying** (#1867). On Linux and
   macOS, netstate's feed is a child process (`ip -o monitor`, `route -n
   monitor`). When that child exited, netstate used to stop for the life of the
@@ -1801,7 +1855,7 @@ match this node`), and an org-relay grant that needs them is refused.
   (`roomlerd::note_stopping`, `agents/roomlerd/src/app.rs:6352`, `:6390`,
   `:6402`). After the child exits, the supervisor waits out the first part of
   the backoff, at most 1 s (`STOP_GRACE`,
-  `crates/tunnel-core/src/overlay/netstate.rs:1746`), before it says anything:
+  `crates/tunnel-core/src/overlay/netstate.rs:1763`), before it says anything:
 
   | The child exits | Logged | Respawned |
   |---|---|---|
@@ -1829,7 +1883,7 @@ match this node`), and an org-relay grant that needs them is refused.
   channel closed — monitor stopping (subscribers degrade to timers)` or its
   `mid-burst` twin, so a restart still logged one WARN from netstate. When
   its feed closes, the network monitor now reads the mark (`feed_closed`,
-  `crates/tunnel-core/src/overlay/netstate.rs:1072`), on every OS:
+  `crates/tunnel-core/src/overlay/netstate.rs:1085`), on every OS:
 
   | The feed closes | Logged |
   |---|---|
@@ -1847,7 +1901,7 @@ match this node`), and an org-relay grant that needs them is refused.
   `ip route get` on Linux, and on Windows a route-table read that can also
   repair a LAN route (`lan_repair`). It used to run inline on a tokio worker,
   so every burst of a carrier flap held a worker for the whole sample. It now
-  runs under `spawn_blocking` (`crates/tunnel-core/src/overlay/netstate.rs:934`),
+  runs under `spawn_blocking` (`crates/tunnel-core/src/overlay/netstate.rs:947`),
   the monitor's log lines carry `sample_ms`, and a sample over 1 s is a WARN.
   A sample that panics still stops the monitor, as it did inline: the panic
   hook records one crash, and a sampler that panicked on every burst would
@@ -2187,7 +2241,7 @@ interface holds would be refused, and a refused add still reaches every
 routing-socket listener (measured on the runner: `RTM_ADD: Add Route: …
 errno 17`). The daemon's route monitor counts an `RTM_ADD` whatever its errno
 (`classify_bsd_monitor_line`,
-`crates/tunnel-core/src/overlay/netstate.rs:1467`), so a wave that retried the
+`crates/tunnel-core/src/overlay/netstate.rs:1484`), so a wave that retried the
 add would start the next wave every time.
 
 * **Every wave decides again.** The route guard's wave runs
@@ -2214,7 +2268,7 @@ add would start the next wave every time.
   what the lookup found and what `route` complained about.
 * **A wave that finds the table as decided writes nothing.** Its reads are the
   interface list and two `route -n get` lookups, and the monitor does not count
-  a lookup (`RTM_GET`, `netstate.rs:1475`), so a steady state does not start
+  a lookup (`RTM_GET`, `netstate.rs:1492`), so a steady state does not start
   the next wave. On a Mac, `roomler status`'s `pulled=` does not climb with
   `tick=` (the ⚠️ note above).
 * **What a withhold leaves.** The address stays its own peer with its own host

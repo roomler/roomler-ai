@@ -1137,6 +1137,12 @@ pub fn pick_same_subnet_endpoint(
     })
 }
 
+/// The computers of a whole-runtime cell stand on loopback
+/// (`runtime/kept_sockets_tests.rs`), where no real peer is dialled.
+fn on_a_tests_lan(ip: Ipv4Addr) -> bool {
+    cfg!(test) && ip.octets()[..2] == [127, 53]
+}
+
 /// The first endpoint that can be a LAN peer's and that `on` places on one of our
 /// addresses.
 fn pick_endpoint_on(
@@ -1148,7 +1154,7 @@ fn pick_endpoint_on(
         // Tolerate scheme-ish prefixes defensively; we only emit bare IP:port.
         let raw = ep.trim();
         if let Ok(SocketAddr::V4(sa)) = raw.parse::<SocketAddr>()
-            && is_usable_lan_ipv4(*sa.ip())
+            && (is_usable_lan_ipv4(*sa.ip()) || on_a_tests_lan(*sa.ip()))
             // Skip THIS endpoint rather than abandoning the search: a peer can
             // advertise several, and a self-address must not shadow a usable
             // one later in the list.
@@ -1361,6 +1367,13 @@ pub const PLANE_WATCHDOG_FAILS: u32 = 6;
 /// rebind waits out the rx-staleness rebuild.
 pub fn roam_enabled() -> bool {
     crate::env::flag("OVERLAY_ROAM", true)
+}
+
+/// #5346 — a change of this computer's LAN addresses leaves the direct sockets open that
+/// still fit, and the pairs on them (`ROOMLERD_OVERLAY_KEEP_SOCKETS`, default on). Off,
+/// every rebuild closes and binds them all.
+pub fn keep_sockets_enabled() -> bool {
+    crate::env::flag("OVERLAY_KEEP_SOCKETS", true)
 }
 
 /// W5 — srflx SEEKING mode (`ROOMLERD_OVERLAY_SRFLX_SEEK`; default **ON**):

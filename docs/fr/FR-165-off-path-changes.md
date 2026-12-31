@@ -24,7 +24,7 @@ to Ethernet. The bound on published Majors stays where netstate's flap guard put
 
 ### What a container's end does on master
 
-- The sample keeps every non-loopback address, link-local IPv4 and IPv6 included (`netstate.rs:1014-1026`). An
+- The sample keeps every non-loopback address, link-local IPv4 and IPv6 included (`netstate.rs:1027-1039`). An
   interface with no address is not in the snapshot.
 - `diff` counts IPv4 losses by address and IPv6 losses by count (`netstate.rs:307-323`), and any loss is a Major
   (`:337-341`). A host-side veth whose only address is link-local, a Docker bridge, `kube-ipvs0` dropping a
@@ -75,7 +75,7 @@ Master asserts this demotion today: the test
 
 - **The reconnect ladder's receiver is never drained** (`signaling.rs:1567-1576`, read at `:2090-2098`). It is
   subscribed once and read only while the ladder waits. A Major kept from the connected period ends its first wait.
-- **A lagged receiver reads as a Major for a tunnel flow's backoff** (`netstate.rs:678-682`). The flow does not read
+- **A lagged receiver reads as a Major for a tunnel flow's backoff** (`netstate.rs:691-695`). The flow does not read
   its receiver during a cycle's ladder, so on a busy host a lag alone cuts the backoff.
 - **The overlay's DNS probe restarts its waits on each Major** (`runtime.rs:3692-3697`). Those waits grow to 15 min
   and carry jitter, so that a SOC does not read the lookups as a beacon (`dns_probe.rs:30-37`). A Major every few
@@ -112,7 +112,7 @@ Three comments rest on "at most one Major per 120 s" and move with the phase tha
 ### P0: the read, and the interface on the line
 
 - **The read** runs on the current deploy, before any change. Over a day it counts four kinds of line:
-  - `severity=Major control_path=false` on netstate's line (`netstate.rs:913-921`);
+  - `severity=Major control_path=false` on netstate's line (`netstate.rs:926-934`);
   - `MAJOR network change — probing the control WS now` (`signaling.rs:3293`);
   - the race's record (`handover.rs:70-71`);
   - on the pods, `agent WS closed before its hello: an unused hand-over probe`
@@ -166,13 +166,13 @@ review of P1 found these cases, and the field read expects them:
 
 - **The socket's local address is noted** beside its peer when it connects (`ws_connect.rs:435-451`). It is
   canonicalised, so a v4-mapped address compares as IPv4.
-- **netstate keeps those addresses** (`ControlPeers`, `netstate.rs:541-577`). The sample records which interfaces hold
-  one (`sample_snapshot`, `:1004-1061`), and so does the control-peer baseline (`:837-862`). `lost_on_control_path`
+- **netstate keeps those addresses** (`ControlPeers`, `netstate.rs:545-581`). The sample records which interfaces hold
+  one (`sample_snapshot`, `:1017-1074`), and so does the control-peer baseline (`:850-875`). `lost_on_control_path`
   adds those interfaces to the path. This needs no extra route lookup: the sample already lists every address.
 - **`NetDelta::control_known`** is true when the earlier snapshot held a route to a server or a socket's interface. It
-  is false in three cases: with the server-route switch off (`netstate.rs:529-531`, `crates/tunnel-core/src/env.rs:313-319`),
+  is false in three cases: with the server-route switch off (`netstate.rs:532-534`, `crates/tunnel-core/src/env.rs:313-319`),
   with P2's switch off, and before the first connect.
-- **`MoveKind::ControlPathMajor`** (beside `netstate.rs:690-716`) is a material Major with
+- **`MoveKind::ControlPathMajor`** (beside `netstate.rs:703-729`) is a material Major with
   `control_path_moved || !control_known`. A lag counts as one, and a closed stream does not.
 
 **Why P2 comes before P3.** Windows keeps a socket opened on Wi-Fi on Wi-Fi after Ethernet takes the far lookup. When
@@ -217,7 +217,7 @@ The integration race (`crates/tests/src/agent_handover_tests.rs:511-516`, throug
 
 Each cell fails on master first. The netstate cells use the module's own helpers:
 
-- `snap`, `under_exit` and `Logs` (`netstate.rs:1829`, `:1862`, `:2325-2365`);
+- `snap`, `under_exit` and `Logs` (`netstate.rs:1846`, `:1879`, `:2342-2382`);
 - `Nic`, `host` and `not_as_wanted` (`:2719-2753`);
 - the step-sampler monitor that `:2935-3028` uses.
 

@@ -522,6 +522,9 @@ struct Stamps {
     /// FR-156 D6 — the last delta that moved the control path
     /// ([`NetDelta::control_path_moved`]).
     control_path: std::sync::atomic::AtomicU64,
+    /// #5346 — how often the IPv4 default route moved, or the uplink beneath it.
+    /// A count and no time: [`v4_route_moves`]'s reader compares two of them.
+    v4_route_moves: std::sync::atomic::AtomicU64,
 }
 
 static STAMPS: Stamps = Stamps::new();
@@ -531,6 +534,7 @@ impl Stamps {
         Self {
             major: std::sync::atomic::AtomicU64::new(0),
             control_path: std::sync::atomic::AtomicU64::new(0),
+            v4_route_moves: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -582,6 +586,15 @@ pub fn last_major_within(window: Duration) -> bool {
 /// `false` when netstate is off or the control path never moved.
 pub fn last_control_path_move_within(window: Duration) -> bool {
     STAMPS.control_path_within(window)
+}
+
+/// #5346 — how often the IPv4 default route has moved since the process began, as far as
+/// netstate knows. `None` where it is off or could not start, and so cannot tell.
+pub(crate) fn v4_route_moves() -> Option<u64> {
+    let deltas = &handle()?.deltas;
+    let listens = deltas.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    let moves = &STAMPS.v4_route_moves;
+    listens.then(|| moves.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 // ── FR-156 P2b1b: the route to the server ────────────────────────────────
@@ -1074,6 +1087,10 @@ async fn run_monitor_until(
                 // move of the route to the server alone is immaterial.
                 if delta.control_path_moved {
                     Stamps::stamp(&stamps.control_path);
+                }
+                if prev.default_v4 != next.default_v4 || prev.uplink_v4 != next.uplink_v4 {
+                    let moves = &stamps.v4_route_moves;
+                    moves.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 let _ = snap_tx.send(next.clone());
                 let _ = delta_tx.send(delta); // no receivers = fine
@@ -3285,6 +3302,50 @@ Deleted 3: br-test    inet 172.18.0.1/16 scope global br-test\       valid_lft f
                 })
             })
             .collect()
+    }
+
+    /// #5346 — the count behind [`v4_route_moves`]: a move of the IPv4 default route or
+    /// of the uplink beneath it, and nothing else that changes.
+    #[tokio::test(start_paused = true)]
+    async fn a_move_of_the_ipv4_route_is_counted() {
+        static NEXT: Mutex<Option<NetSnapshot>> = Mutex::new(None);
+        let nics: &[Nic] = &[("eth0", 2, &["192.0.2.10"], 1)];
+        let two: &[Nic] = &[nics[0], ("wlan0", 3, &["198.51.100.10"], 1)];
+        let (on_eth0, on_wlan0) = (host(two, ("eth0", 2)), host(two, ("wlan0", 3)));
+        let uplink = NetSnapshot {
+            uplink_v4: on_eth0.uplink_v4.clone(),
+            ..on_wlan0.clone()
+        };
+        let stamps = own_stamps();
+        let (raw, raw_rx) = mpsc::unbounded_channel();
+        let first = Arc::new(host(nics, ("eth0", 2)));
+        let (snap_tx, _snap) = watch::channel(first.clone());
+        let (delta_tx, mut deltas) = broadcast::channel(16);
+        let (_stop, stop) = watch::channel(false);
+        tokio::spawn(run_monitor_until(
+            raw_rx,
+            snap_tx,
+            delta_tx,
+            first,
+            || NEXT.lock().unwrap().clone().unwrap(),
+            ServerRoutes::new,
+            path_cooldown_on,
+            stop,
+            stamps,
+        ));
+        for (what, next, moves) in [
+            ("one more address", on_eth0, 0),
+            ("the route", on_wlan0, 1),
+            ("the uplink beneath it", uplink, 2),
+        ] {
+            *NEXT.lock().unwrap() = Some(next);
+            raw.send((RawSignal::Addr, String::new())).unwrap();
+            let seen = tokio::time::timeout(Duration::from_secs(60), deltas.recv()).await;
+            assert!(matches!(seen, Ok(Ok(_))), "{what}: a delta");
+            let count = &stamps.v4_route_moves;
+            let count = count.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(count, moves, "{what}");
+        }
     }
 
     /// FR-156 D6 — an interface the lookup does not leave by ending is still a

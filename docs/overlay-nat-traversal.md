@@ -134,7 +134,7 @@ already held the stale row, so a VPN reconnect does not cure it.
 
 That case is repaired, not reported
 (`crates/tunnel-core/src/overlay/lan_repair.rs:165`, run from the network-state
-sample before the capture probe at `netstate.rs:1129`):
+sample before the capture probe at `netstate.rs:1146`):
 
 ```mermaid
 flowchart TD
@@ -340,11 +340,12 @@ cascade's guarantees while replacing its reactive counters:
   fleets by construction).
 - **An attempt counts only for the sockets and the address it was made with
   (#5336).** The 60 s run from the last LAN attempt, and two events forget it:
-  - *Our own sockets are bound anew* (`on_local_rebuild`). The attempt left
-    through one that is gone. Kept, it held the LAN back behind the second of
+  - *Our own sockets are bound anew* (`on_local_rebuild`), but for a peer whose
+    carrier stays with its socket (#5346). The attempt left through one that is
+    gone. Kept, it held the LAN back behind the second of
     two address changes within a minute, since the return from the first is an
     attempt too. What paces the probes behind a rebuild is the cap of 16 at once
-    and the 30 s between two rebuilds.
+    and the pace of the rebuilds.
   - *The peer no longer names the address a probe is out to* (`probe_outrun`).
     The probe ends as soon as the netmap says so, without a verdict. Left to its
     deadline it would turn away the initiation the peer sends from its new
@@ -489,9 +490,11 @@ cascade's guarantees while replacing its reactive counters:
   direct socket (`NetSnapshot::lan`, `lan_follow::addresses`), and after every
   change the plane asks one question (`CarrierPlane::follow_change`,
   `lan_follow::Left`): **is one of them left that has its socket?** Only when
-  none is, it binds the sockets anew. A rebuild cuts every direct carrier of
-  every organisation, and asked this way it cuts none on a LAN address that is
-  still there.
+  none is, it binds the sockets anew. A rebuild cut every direct carrier of
+  every organisation, and asked this way it cut none on a LAN address that is
+  still there. Since #5346 a rebuild keeps those by itself
+  (`docs/overlay-communication.md`), and the question still spares a container
+  host the joins and gathers of every organisation.
 
   ```mermaid
   flowchart TD

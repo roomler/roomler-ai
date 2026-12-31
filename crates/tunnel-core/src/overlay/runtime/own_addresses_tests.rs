@@ -85,7 +85,7 @@ impl Computer {
 }
 
 /// The sockets that every interface has are off: a test binds loopback only.
-fn on_loopback() -> [test_env::Saved; 2] {
+pub(super) fn on_loopback() -> [test_env::Saved; 2] {
     ["OVERLAY_PUBLIC_DIRECT", "OVERLAY_SRFLX"].map(|switch| {
         let restore = test_env::Saved::cleared(switch);
         // Before the runtimes of the cell, and the restore after them.
