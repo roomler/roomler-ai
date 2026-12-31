@@ -911,7 +911,7 @@ side now lets go of the other within seconds:
   up to 4 s more for its own spill (the second row).
 - That follower is the watch's to spill, not the owner's gate's. The gate reads
   no follower on a pass that the owner's own full queue shuts (the send
-  channel's term comes first in both DC pumps, `agents/roomlerd/src/peer.rs:4736`, `:8809`).
+  channel's term comes first in both DC pumps, `agents/roomlerd/src/peer.rs:4736`, `:8812`).
   On the `dc_sink` path the FFmpeg pump waits on its own sink before the gate
   (`agents/roomlerd/src/peer.rs:8634`), and a wedged owner reads nothing. Before
   #5081 a full follower held the release, so the owner's viewer and a
