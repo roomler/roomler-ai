@@ -168,6 +168,13 @@ pub struct GoodputSink {
     pending: Arc<Mutex<Vec<BlockedSend>>>,
 }
 
+fn push(pending: &mut Vec<BlockedSend>, read: BlockedSend) {
+    if pending.len() >= MAX_PENDING {
+        pending.remove(0);
+    }
+    pending.push(read);
+}
+
 impl GoodputSink {
     pub fn new() -> Self {
         Self::default()
@@ -190,17 +197,25 @@ impl GoodputSink {
         if elapsed < MIN_BLOCKED_SEND || bytes == 0 {
             return;
         }
-        let Ok(mut pending) = self.pending.lock() else {
-            return;
-        };
-        if pending.len() >= MAX_PENDING {
-            pending.remove(0);
+        if let Ok(mut pending) = self.pending.lock() {
+            push(
+                &mut pending,
+                BlockedSend {
+                    bytes,
+                    elapsed,
+                    keyframe,
+                },
+            );
         }
-        pending.push(BlockedSend {
-            bytes,
-            elapsed,
-            keyframe,
-        });
+    }
+
+    /// #5466 — what left behind a shut gate (`crate::media_queue`), in place of
+    /// the sends that block no more. It comes from the encode path, which waits
+    /// for no lock: a reading that meets another there is lost.
+    pub fn offer(&self, read: BlockedSend) {
+        if let Ok(mut pending) = self.pending.try_lock() {
+            push(&mut pending, read);
+        }
     }
 
     /// Called by the pump to take everything observed since last time.

@@ -15,7 +15,7 @@
 //! shut gate is a reading too (`Frames::carried`).
 //!
 //! The gate never waits for the send task: where the two meet, it keeps its
-//! last answer (FR-167 D28, no lock on the encode path).
+//! last answer, or loses a reading (FR-167 D28, no lock on the encode path).
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -263,8 +263,8 @@ impl Waiting {
         let shuts = direct_gate_trips(waits.bytes, budget, usize::MAX, waits.ms, bound_ms);
         let carried = frames.carried(shuts, sent, now);
         drop(frames);
-        if let Some(r) = carried.filter(|_| !queue.is_some_and(Queue::limited)) {
-            self.goodput.record_frame(r.bytes, r.elapsed, r.keyframe);
+        if let Some(read) = carried.filter(|_| !queue.is_some_and(Queue::limited)) {
+            self.goodput.offer(read);
         }
         self.most_ms.fetch_max(waits.ms as u64, Relaxed);
         let was = self.last.swap(shuts, Relaxed);
