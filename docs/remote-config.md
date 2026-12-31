@@ -273,7 +273,7 @@ owner's: gate 3 of cross-org access, and the password record behind it. `Desired
 cannot hold one, under a prefix test, so the key that matters is also the one added
 after the test was written. The route says so instead of answering 200 for a key it
 dropped: a body naming one is refused with a 403 and audited as `device_owned_key`
-(`names_a_device_owned_key`, `crates/modules/fleet/src/remote_config.rs:362`). That
+(`names_a_device_owned_key`, `crates/modules/fleet/src/remote_config.rs:368`). That
 refusal is a courtesy to the admin who asked. What stops a compromised server is the
 device, whose frame type drops the key whatever a frame carries
 (`a_pushed_external_key_never_reaches_the_device`,
@@ -323,7 +323,7 @@ Unlike the two denylists, the server reads the word. It takes the words
 `roomler config set` takes (`true`/`false`, `1`/`0`, `yes`/`no`, in any case),
 stores the spelling above, and refuses anything else with a 400 that names the
 key, recording nothing (`pushed_tribool`,
-`crates/modules/fleet/src/remote_config.rs:373`). A tribool has no entries a
+`crates/modules/fleet/src/remote_config.rs:379`). A tribool has no entries a
 device could skip, so an unreadable word would reach every device as a no-op
 reported as applied. Both ends read the word with one function
 (`parse_pushed_tribool`, `crates/remote_control/src/models.rs:3532`), and a test
@@ -348,7 +348,7 @@ it only ever *removes* a GPU form a device would otherwise open. It reports
 `needs_restart`, because the probe reads it once per process and the encoders
 read it through the config fallbacks
 (`agents/roomlerd/src/remote_config.rs:875`). The server passes it on unread
-(`crates/modules/fleet/src/remote_config.rs:497`): an entry the gate cannot read
+(`crates/modules/fleet/src/remote_config.rs:503`): an entry the gate cannot read
 denies nothing, because `gpu_hint::is_denied` matches only an exact `name:gpu`.
 It exists so that a GPU-input cell can be turned off from the server before any
 cell is on by default ([FR-132](fr/FR-132-zero-copy-by-default.md)). It binds a
@@ -393,10 +393,10 @@ built-in defaults, and never further, because nothing pushed can turn a path's n
 code on ahead of its default. The server checks the value's shape and refuses a
 spelling no device could read with a 400 (`check_media_path_list`,
 `crates/remote_control/src/models.rs:3556`, called at
-`crates/modules/fleet/src/remote_config.rs:461`), so `media-plan` or `Media_Plan`
+`crates/modules/fleet/src/remote_config.rs:467`), so `media-plan` or `Media_Plan`
 never reads as applied while doing nothing. It does not check the names, which
 belong to the device's build: it stores the value as given
-(`crates/modules/fleet/src/remote_config.rs:498`), and a device ignores a name its
+(`crates/modules/fleet/src/remote_config.rs:504`), and a device ignores a name its
 build does not know. A newer phase's name therefore reaches an older agent as
 nothing, and still sits in its file for the release that knows it.
 
@@ -477,19 +477,19 @@ proof, so it has a line of its own, decided against the **stored** request:
   keeps what its file holds, a name pushed earlier included. The kill is `none`, a
   shorter list or a clear.
 - **The bit** is `decide`'s own arm, after SSH's
-  (`crates/modules/fleet/src/remote_config.rs:289`). ⚠️ It is never `MANAGE_AGENTS` "for
+  (`crates/modules/fleet/src/remote_config.rs:295`). ⚠️ It is never `MANAGE_AGENTS` "for
   symmetry with `rc_media_legacy`": legacy only sends a session back to code it
   already ran, and the canary runs code no field read has proven yet. No new
   permission bit either: `ADMINISTRATOR` is the bypass every role below it lacks.
 - **The verb.** A device whose agent predates D23 drops the field unread and
   reports the push applied, with no crash guard behind it, so an add needs the
   device's last hello to carry `media-canary` (`media_canary_supported`,
-  `crates/modules/fleet/src/remote_config.rs:313`). ⚠️ The verb is matched by equality,
+  `crates/modules/fleet/src/remote_config.rs:319`). ⚠️ The verb is matched by equality,
   never by prefix: a later `media-canary-v2` is not it
   (`media_canary_matches_by_equality_only`). The bit is asked first, so a device
   admin is told about the bit, never about the device's build.
 - **One audit call site** records every arm, the two new refusals included
-  (`route_verdict`, `crates/modules/fleet/src/remote_config.rs:332`).
+  (`route_verdict`, `crates/modules/fleet/src/remote_config.rs:338`).
 - **The store is a compare-and-swap** on the revision the route read and decided
   on (`AgentDao::set_desired_config`, review F2). Two requests that read one
   revision cannot both land: without it, a device admin's re-statement of an
@@ -499,7 +499,9 @@ proof, so it has a line of its own, decided against the **stored** request:
   dialog says so, reloads the device and keeps the admin's draft, and saving
   again is decided against the new request. The write comes before the one
   audit call, so the row says what happened (a device removed in between is
-  `device_removed`, 404). The route reads the row on the primary.
+  `device_removed`, 404; a database error is `store_failed`, 500, answered after
+  the audit call, #4991; such a write can still have landed, and the device's
+  stored revision tells). The route reads the row on the primary.
 
 Version skew, each way:
 
@@ -605,7 +607,7 @@ stays the device's decision, as `ws_flat_redial`, `ws_path_wake` and
 starts (`crates/agent-core/src/config_surface.rs:742`). A body that names it is
 refused, as one naming `rc_media_canary` was before FR-167 D23: a 403 whose message names this key,
 audited as `device_owned_switch`, by whole name, so a key that only starts like it
-is not it (`DeviceSwitch`, `crates/modules/fleet/src/remote_config.rs:142`;
+is not it (`DeviceSwitch`, `crates/modules/fleet/src/remote_config.rs:148`;
 `a_push_naming_the_resume_switch_is_refused_by_its_whole_name`,
 `crates/tests/src/rc_resume_tests.rs:521`). Until FR-138's AC6 it was dropped
 unread with the body's other unknown keys (`rest`,
@@ -625,8 +627,8 @@ such field, and the daemon reads the key when it starts
 same way: a 403 whose message names this key, audited as `device_owned_switch`, by
 whole name, so neither a key that only starts like it nor R3's
 `tunnel_peers_survive_reattach` is it (`DeviceSwitch::TunnelSessionsSurviveReattach`,
-`crates/modules/fleet/src/remote_config.rs:150`;
-`a_device_switch_is_refused_by_its_whole_name`, `:1183`;
+`crates/modules/fleet/src/remote_config.rs:156`;
+`a_device_switch_is_refused_by_its_whole_name`, `:1192`;
 `a_push_naming_the_tunnel_resume_switch_is_refused_by_its_whole_name`,
 `crates/tests/src/rc_resume_tests.rs:585`). It is off by default, and on it changes
 nothing until the server announces a window. Turn it on or off on the device
@@ -646,7 +648,7 @@ by default, and the daemon never turns it off by itself, so on a device where
 nobody can run `roomler config set`, such as a GPO-locked desktop, a push is an
 admin's only lever. It rides the same document on `color_description`'s terms. It
 is a tribool carried as a word, which the server reads with `pushed_tribool` and
-keeps in one spelling (`crates/modules/fleet/src/remote_config.rs:452`).
+keeps in one spelling (`crates/modules/fleet/src/remote_config.rs:458`).
 It needs `MANAGE_AGENTS` alone. It reports `needs_restart`, because that read
 reaches it through the config fallbacks, registered once per process
 (`agents/roomlerd/src/app.rs:4674`).
@@ -680,7 +682,7 @@ sends the device back to code it already ran, or clears the key back to the
 built-in default, "and never further" (`rc_media_legacy`, `:3345-3350`). Turning
 new code on ahead of its default stays the device's decision, or a release's
 (`zero_copy`, `:3338-3342`; the device switches,
-`crates/modules/fleet/src/remote_config.rs:134-136`). `ice_host_ipv6` meets each
+`crates/modules/fleet/src/remote_config.rs:140-142`). `ice_host_ipv6` meets each
 part:
 
 - **`off` only removes.** The ICE agent applies the session's IP filter to host
