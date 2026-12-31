@@ -178,7 +178,7 @@ default: it could take the processor away from the person at the computer.
 The next worker is told which process is leaving. It starts everything except the mesh, and starts the mesh when that
 process is gone. Without that it would ask Windows for an adapter that is not free, up to 23 s a try on a thread of the
 runtime (`tun.rs:6167`). It would also take another UDP port than the one that every firewall between knows
-(`direct.rs:1754`), and keep it for its whole life. `roomler status` says what the mesh is waiting for. This is read from
+(`direct.rs:1787`), and keep it for its whole life. `roomler status` says what the mesh is waiting for. This is read from
 the code, not measured.
 
 ### Old and new versions together
