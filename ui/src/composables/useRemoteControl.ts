@@ -28,13 +28,13 @@ import {
 import { friendlyExtauthRefusal } from './useExternalLogin'
 import {
   agentOffersDcTransport,
-  askDecodeClaim,
   availabilityFromRows,
   cellAvailability,
   cellCodecOfTransport,
   cellKey,
   cellsFromCaps,
   dcCodecsFromCaps,
+  askDecodeClaim,
   decodeAnswers,
   failedCellKeys,
   pickerFromChoice,
@@ -49,8 +49,8 @@ import {
   type CellChroma,
   type CellCodec,
   type DecodeClaim,
-  type DecodeTable,
   type DecodeTarget,
+  type DecodeTable,
   type RankPick,
   type RankTransport,
 } from '@/composables/videoCells'
