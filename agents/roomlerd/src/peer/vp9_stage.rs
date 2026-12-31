@@ -812,8 +812,8 @@ impl ShellHooks for Vp9Hooks {
             shadow_state = g.shadow_state(),
             shadow_measured_bps = ?g.shadow_measured_bps(),
             shadow_disagree_pct = ?g.shadow_disagree_pct(),
-            shadow_pauses = g.shadow_pauses(),
-            shadow_reason = g.shadow_reason(),
+            shadow_pauses = g.shadow_pauses(), shadow_reason = g.shadow_reason(),
+            viewer_freezes = ?crate::session_telemetry::heartbeat_freezes(session_id, st.media_window.is_some()), // #4958
             pump_stalls = w.stalled_passes,
             iter_ms_max = w.iter_us_max as f64 / 1000.0,
             open_ms_max = w.open_us_max as f64 / 1000.0,
@@ -1752,6 +1752,39 @@ mod tests {
             assert!(body.contains(".note_plan("), "{arm}: FR-148 P3-3");
             assert!(body.contains(".heartbeat(&"), "{arm}: FR-148 P0");
         }
+    }
+
+    /// #4958 — both arms' heartbeats print the viewer's freeze count, as the
+    /// FFmpeg pump's two do, so a read of a VP9 session is held to the same
+    /// bar. Neither line has a format test, so this reads each line's fields
+    /// as compiled, and the FFmpeg pump's name for the count.
+    #[test]
+    fn the_heartbeat_prints_the_viewer_s_freezes_on_either_arm() {
+        let peer = include_str!("../peer.rs").replace("\r\n", "\n");
+        let here = include_str!("vp9_stage.rs").replace("\r\n", "\n");
+        let ffmpeg = include_str!("encode_stage_ffmpeg.rs").replace("\r\n", "\n");
+        // Built, so this cell's own text does not match them.
+        let line = |pump: &str, rest: &str| format!("\"{pump} DC pump heartbeat ({rest}\"");
+        let missing: Vec<&str> = [
+            ("the FFmpeg loop", &peer, line("FFmpeg", "≈2s window)")),
+            ("the FFmpeg stage", &ffmpeg, line("FFmpeg", "≈2s window)")),
+            ("the VP9 loop", &peer, line("VP9-444", "≈1s window)")),
+            (
+                "the VP9 stage",
+                &here,
+                line("VP9-444", "encode stage, 2s window)"),
+            ),
+        ]
+        .into_iter()
+        .filter(|(arm, src, line)| {
+            assert_eq!(src.matches(line.as_str()).count(), 1, "{arm}: {line}");
+            let end = src.find(line.as_str()).unwrap();
+            let start = src[..end].rfind("info!(").expect("the line's info!");
+            src[start..end].matches("viewer_freezes = ?").count() != 1
+        })
+        .map(|(arm, ..)| arm)
+        .collect();
+        assert!(missing.is_empty(), "no viewer_freezes on: {missing:?}");
     }
 
     /// CPY-16 (#5011's review, point 2): the lock edge's key frame counts in
