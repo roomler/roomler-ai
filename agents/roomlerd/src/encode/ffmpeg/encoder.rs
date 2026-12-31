@@ -2539,6 +2539,17 @@ impl FfmpegEncoder {
         Ok(out)
     }
 
+    /// What came out for the frame just sent. FR-132 — the session's record
+    /// hears whether anything did: a GPU form that takes frames and gives nothing
+    /// tells the error ladder of no error (`GpuForm::rebuilt_for_a_key_frame`).
+    fn drain_frame(&mut self) -> Result<Vec<EncodedPacket>> {
+        let packets = self.drain_packets()?;
+        if let Some(form) = &self.gpu_form {
+            form.encoded(!packets.is_empty());
+        }
+        Ok(packets)
+    }
+
     /// The error of an FFmpeg call this encoder refused, and #5115's mark when
     /// it was the last one it may be given ([`spends_the_encoder`]).
     fn refused(&mut self, call: &str, e: ffmpeg_next::Error) -> anyhow::Error {
@@ -2858,6 +2869,12 @@ impl FfmpegEncoder {
         self.note_gpu_form();
     }
 
+    /// FR-132 — the session's record of its GPU form, for the encoder's thread
+    /// ([`crate::encode::thread::EncoderOps::gpu_form`]).
+    pub(crate) fn gpu_form(&self) -> Option<crate::encode::gpu_form::GpuForm> {
+        self.gpu_form.clone()
+    }
+
     /// FR-132 — tell the session's record which form this encoder runs in.
     fn note_gpu_form(&self) {
         if let Some(form) = &self.gpu_form {
@@ -3014,7 +3031,7 @@ impl FfmpegEncoder {
         self.force_keyframe = false;
         self.frame_count += 1;
 
-        let packets = self.drain_packets()?;
+        let packets = self.drain_frame()?;
         let t4 = std::time::Instant::now();
         let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
         self.stage.frames += 1;
@@ -3142,7 +3159,7 @@ impl FfmpegEncoder {
         self.force_keyframe = false;
         self.frame_count += 1;
 
-        let packets = self.drain_packets()?;
+        let packets = self.drain_frame()?;
         let t4 = std::time::Instant::now();
         let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
         self.stage.frames += 1;
@@ -3178,7 +3195,7 @@ impl FfmpegEncoder {
         self.force_keyframe = false;
         self.frame_count += 1;
 
-        let packets = self.drain_packets()?;
+        let packets = self.drain_frame()?;
         let t3 = std::time::Instant::now();
         let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
         self.stage.frames += 1;

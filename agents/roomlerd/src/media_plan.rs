@@ -1333,6 +1333,7 @@ mod tests {
             "adapter_mismatch",
             "open_failed",
             "encode_failed",
+            "encode_hung",
         ] {
             let mut p = plan();
             p.input_form(false, reason, 1);

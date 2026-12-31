@@ -10007,6 +10007,8 @@ async fn media_pump_ffmpeg_dc(
                 pending_ms,
                 "FFmpeg DC pump: encoder ignored forced keyframe — rebuilding to emit a guaranteed IDR (vp9_qsv-class runtime-force bug)"
             );
+            // FR-132 — on CPU frames, when it gave nothing in its GPU form.
+            err_ladder.gpu_form().rebuilt_for_a_key_frame();
             let t = watch.start();
             encoder = None;
             PassWatch::stop(t, &mut close_us);

@@ -24,10 +24,21 @@
 //! ⚠️ It reaches an open through a thread-local scope ([`opening`]), as the
 //! capture's device does (`ffmpeg::gpu_hint`), with the same rule: set on the
 //! thread that opens, around a synchronous open.
+//!
+//! A form that hangs is more than a session's matter. The thread it hangs on is
+//! left behind (#5115), and until its call returns it keeps a core busy and the
+//! frame pool in memory, so a next session that tried the form again would leave
+//! a second one. So the process counts the threads left behind in a GPU form
+//! that have not ended ([`StuckThread`]), and while a cell has one, every open
+//! of that cell takes CPU frames, with the reason [`HUNG`]. When the call does
+//! return, the thread ends and the cell's GPU form is there again: a thread
+//! given up by mistake (a laptop that slept in the middle of a call) costs
+//! nothing later.
 
 use std::cell::RefCell;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The heartbeat's `input_reason` of an encoder that takes CPU frames because
 /// this session's GPU form kept failing.
@@ -44,10 +55,34 @@ use std::sync::atomic::{AtomicBool, Ordering};
 )]
 pub(crate) const GAVE_WAY: &str = "encode_failed";
 
+/// The heartbeat's `input_reason` of an encoder that takes CPU frames because
+/// a thread of this process still hangs in this cell's GPU form.
+// Read only where a GPU input exists, as [`GAVE_WAY`].
+#[cfg_attr(
+    not(any(
+        all(
+            target_os = "windows",
+            any(feature = "mf-encoder", feature = "wgc-capture")
+        ),
+        all(target_os = "macos", feature = "scrap-capture")
+    )),
+    allow(dead_code)
+)]
+pub(crate) const HUNG: &str = "encode_hung";
+
+/// What the encoder has given since its open: nothing asked of it yet.
+const UNTRIED: u8 = 0;
+/// It took a frame, and no packet has come out.
+const SILENT: u8 = 1;
+/// A packet came out.
+const DELIVERED: u8 = 2;
+
 #[derive(Debug, Default)]
 struct Record {
     /// The session's encoder runs in its GPU form, or is trying to.
     in_use: AtomicBool,
+    /// [`UNTRIED`], [`SILENT`] or [`DELIVERED`], from the encoder's open on.
+    output: AtomicU8,
     /// The form gave way: never cleared, the session keeps CPU frames.
     gave_way: AtomicBool,
 }
@@ -60,7 +95,19 @@ impl GpuForm {
     /// The session's encoder is about to take GPU frames, or its form is now
     /// `gpu`. Said before a reopen that may hang as well as after it.
     pub(crate) fn runs(&self, gpu: bool) {
+        self.0.output.store(UNTRIED, Ordering::Release);
         self.0.in_use.store(gpu, Ordering::Release);
+    }
+
+    /// The encoder took a frame, and `packets` came out or none did.
+    pub(crate) fn encoded(&self, packets: bool) {
+        let output = if packets { DELIVERED } else { SILENT };
+        self.0.output.fetch_max(output, Ordering::AcqRel);
+    }
+
+    /// The session's encoder runs in its GPU form, or is trying to.
+    pub(crate) fn in_use(&self) -> bool {
+        self.0.in_use.load(Ordering::Acquire)
     }
 
     /// The ladder rebuilds the encoder after errors: a form in use gives way,
@@ -68,7 +115,18 @@ impl GpuForm {
     /// try: the CPU form costs a session some milliseconds a frame, and a hang
     /// tried twice costs it another [`ANSWER_WITHIN`](super::thread::ANSWER_WITHIN).
     pub(crate) fn rebuilt_after_errors(&self) {
-        if self.0.in_use.load(Ordering::Acquire) {
+        if self.in_use() {
+            self.0.gave_way.store(true, Ordering::Release);
+        }
+    }
+
+    /// The encoder is rebuilt because a forced key frame never came
+    /// (`kf_policy::KEYFRAME_FORCE_REBUILD_AFTER`), which no error told the
+    /// ladder of. An encoder that took frames in its GPU form and gave no packet
+    /// at all would be rebuilt into the same silence: its form gives way. One
+    /// that did give packets only ignored the force, and keeps its form.
+    pub(crate) fn rebuilt_for_a_key_frame(&self) {
+        if self.in_use() && self.0.output.load(Ordering::Acquire) == SILENT {
             self.0.gave_way.store(true, Ordering::Release);
         }
     }
@@ -101,6 +159,91 @@ pub(crate) fn opening<T>(form: Option<GpuForm>, open: impl FnOnce() -> T) -> T {
 /// and a recording, which no ladder rebuilds.
 pub(crate) fn current() -> Option<GpuForm> {
     OPENING.with(|f| f.borrow().clone())
+}
+
+/// Why an open of `encoder` on this thread must take CPU frames, if it must:
+/// its session's form gave way, or a thread of this process still hangs in the
+/// cell's GPU form. The second binds an open outside any session too; the probe
+/// opens in child processes, which have a count of their own.
+// Read only where a GPU input exists (`gpu_input::plan`, `vt_input::plan`).
+#[cfg_attr(
+    not(any(
+        all(
+            target_os = "windows",
+            any(feature = "mf-encoder", feature = "wgc-capture")
+        ),
+        all(target_os = "macos", feature = "scrap-capture")
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn refusal(encoder: &str) -> Option<&'static str> {
+    if must_give_way() {
+        Some(GAVE_WAY)
+    } else if stuck().contains_key(encoder) {
+        Some(HUNG)
+    } else {
+        None
+    }
+}
+
+/// How many threads of this process hang in each cell's GPU form now.
+static STUCK: Mutex<BTreeMap<&'static str, usize>> = Mutex::new(BTreeMap::new());
+
+fn stuck() -> MutexGuard<'static, BTreeMap<&'static str, usize>> {
+    STUCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[derive(Debug, Default)]
+enum ThreadIs {
+    #[default]
+    Running,
+    /// Left behind in this encoder's GPU form, and counted in [`STUCK`].
+    LeftBehind(&'static str),
+    Ended,
+}
+
+/// One encoder thread, shared by the handle that may leave it behind and the
+/// thread itself, which says when it ends (`encode::thread`). Either can be
+/// first: a thread that ended is not counted, and each count is taken back once.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StuckThread(Arc<Mutex<ThreadIs>>);
+
+impl StuckThread {
+    fn state(&self) -> MutexGuard<'_, ThreadIs> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The handle let go of the thread while `encoder` hung in its GPU form.
+    pub(crate) fn left_behind(&self, encoder: &'static str) {
+        let mut state = self.state();
+        if matches!(*state, ThreadIs::Running) {
+            *state = ThreadIs::LeftBehind(encoder);
+            *stuck().entry(encoder).or_default() += 1;
+            tracing::warn!(
+                encoder,
+                "FR-132: this encoder hangs on GPU frames; until its thread ends, it opens on CPU frames"
+            );
+        }
+    }
+
+    /// The thread ends, its encoder dropped.
+    pub(crate) fn ended(&self) {
+        let was = std::mem::replace(&mut *self.state(), ThreadIs::Ended);
+        if let ThreadIs::LeftBehind(encoder) = was {
+            let mut stuck = stuck();
+            if let Some(n) = stuck.get_mut(encoder) {
+                *n -= 1;
+                if *n == 0 {
+                    stuck.remove(encoder);
+                    drop(stuck);
+                    tracing::info!(
+                        encoder,
+                        "FR-132: the call that hung on GPU frames came back; the encoder may take them again"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Whether the open running on this thread must take CPU frames.
@@ -141,6 +284,60 @@ mod tests {
             !GpuForm::default().gave_way(),
             "another session tries again"
         );
+    }
+
+    /// A thread that hangs in a cell's GPU form keeps that cell, and no other,
+    /// on CPU frames in every session, until the last such thread has ended.
+    #[test]
+    fn a_stuck_thread_keeps_its_cell_on_cpu_frames_until_it_ends() {
+        let (a, b, early) = (
+            StuckThread::default(),
+            StuckThread::default(),
+            StuckThread::default(),
+        );
+        assert_eq!(refusal("stuck_qsv"), None);
+        a.left_behind("stuck_qsv");
+        a.left_behind("stuck_qsv");
+        b.clone().left_behind("stuck_qsv");
+        assert_eq!(refusal("stuck_qsv"), Some("encode_hung"));
+        assert_eq!(refusal("other_qsv"), None, "another cell's form is its own");
+        opening(Some(GpuForm::default()), || {
+            assert_eq!(refusal("stuck_qsv"), Some("encode_hung"), "a new session");
+        });
+        a.ended();
+        a.ended();
+        assert_eq!(refusal("stuck_qsv"), Some("encode_hung"), "one still hangs");
+        b.ended();
+        assert_eq!(refusal("stuck_qsv"), None, "its call came back");
+        early.ended();
+        early.left_behind("stuck_qsv");
+        assert_eq!(refusal("stuck_qsv"), None, "it had ended already");
+    }
+
+    /// The rebuild for a key frame that never came: a GPU form that took frames
+    /// and gave nothing gives way; one that gave packets, that was handed no
+    /// frame yet, or that was not in use does not.
+    #[test]
+    fn a_silent_gpu_form_gives_way_when_a_key_frame_never_comes() {
+        let rebuilt = |gpu: bool, frames: &[bool]| {
+            let form = GpuForm::default();
+            form.runs(gpu);
+            frames.iter().for_each(|packets| form.encoded(*packets));
+            form.rebuilt_for_a_key_frame();
+            form.gave_way()
+        };
+        assert!(rebuilt(true, &[false, false]));
+        assert!(!rebuilt(true, &[]), "nothing was asked of it");
+        assert!(!rebuilt(true, &[false, true]), "it ignores the force");
+        assert!(!rebuilt(true, &[true, false]), "it held one frame back");
+        assert!(!rebuilt(false, &[false, false]), "it took CPU frames");
+        let form = GpuForm::default();
+        form.runs(true);
+        form.encoded(true);
+        form.runs(true);
+        form.encoded(false);
+        form.rebuilt_for_a_key_frame();
+        assert!(form.gave_way(), "the packets were the encoder's before it");
     }
 
     #[test]

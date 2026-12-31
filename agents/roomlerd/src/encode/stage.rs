@@ -1390,7 +1390,9 @@ where
         self.p.kf_gate.arm_if_forced(forced, now);
         if let RebuildVerdict::Rebuild { pending_ms } = self.p.kf_gate.rebuild_fallback(now) {
             // rc.217: the encoder sat on a forced key frame. Dropped for a
-            // fresh open, which guarantees one; the controller logs it.
+            // fresh open, which guarantees one; the controller logs it. FR-132:
+            // on CPU frames, when it gave nothing at all in its GPU form.
+            self.err_ladder.gpu_form().rebuilt_for_a_key_frame();
             self.drop_encoder();
             self.emit(StageEvent::Fault {
                 at: now,
@@ -2316,6 +2318,36 @@ mod tests {
             r.stage.err_ladder.on_error(&anyhow::anyhow!("no frame"));
         }
         assert!(r.stage.p.opener.gpu_form.gave_way());
+    }
+
+    /// FR-132 — an encoder dropped because a forced key frame never came gives
+    /// its GPU form up when it gave no packet at all, and keeps it when it did.
+    #[test]
+    fn a_silent_encoder_dropped_for_a_key_frame_gives_its_gpu_form_up() {
+        for (packets, gave_way) in [(false, true), (true, false)] {
+            let mut r = Rig::new(true);
+            r.open_at(4_000_000);
+            let form = r.stage.p.opener.gpu_form.clone();
+            form.runs(true);
+            form.encoded(packets);
+            let long_ago = Instant::now()
+                .checked_sub(crate::encode::kf_policy::KEYFRAME_FORCE_REBUILD_AFTER)
+                .expect("the clock is older than the fallback");
+            r.stage.p.kf_gate.on_key_frame_queued();
+            r.stage.p.kf_gate.arm_if_forced(true, long_ago);
+            r.pass();
+            let ignored = |e: &StageEvent| {
+                matches!(
+                    e,
+                    StageEvent::Fault {
+                        what: StageFault::ForceIgnored { .. },
+                        ..
+                    }
+                )
+            };
+            assert!(r.events().iter().any(ignored), "the fallback ran");
+            assert_eq!(form.gave_way(), gave_way, "packets={packets}");
+        }
     }
 
     struct Rig {
@@ -3573,6 +3605,7 @@ mod tests {
             "give_back",
             "convert_into",
             "stamp_frame",
+            "drain_frame",
             "drain_packets",
             "encode_through_gpu_input",
             "encode_through_vt",
