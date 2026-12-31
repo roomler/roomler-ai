@@ -127,15 +127,19 @@ driven by the compositor, so a tab busy decoding/compositing heavy video slows
 the pointer stream **exactly when a drag needs it most**, and even idle it adds up
 to a frame (~16 ms) before the first send.
 
-P6 drives sends from a timer instead (`useRemoteControl.ts:7723`
-`INPUT_MOVE_GAP_MS`, `:7723` `schedulePendingMove`): send immediately when the
+P6 drives sends from a timer instead (`useRemoteControl.ts:7850`
+`inputMoveGapMs`, `:7864` `schedulePendingMove`): send immediately when the
 min-gap has elapsed, else arm one `setTimeout` for the remainder; latest position
 wins. 8 ms ≈ a 125 Hz ceiling at ~60 B/message — noise even on a constrained
 relay. Where the browser supports it (all but Safari), `pointerrawupdate` feeds the
 coalescer at device rate between rAF-aligned moves, so the freshest position is
-always queued (`useRemoteControl.ts:13772`). The gap is a per-browser knob,
-0 to 16 ms (`roomler-rc-input-gap`, `:2887` `storedInputGapMs`, from FR-98 C3); the
-same timer drives the relative-pointer path (`:7832`).
+always queued (`useRemoteControl.ts:14104`). The gap is a per-browser knob,
+0 to 16 ms (`roomler-rc-input-gap`, `:2976` `storedInputGapMs`, from FR-98 C3); the
+same timer drives the relative-pointer path (`:7964`).
+
+Above 60 fps, on a session whose media plan names `high_refresh`, the gap with no
+knob stored is at most half a period: 4 ms at 120, 3 at 144
+([FR-135 R12's viewer half](remote-control.md#the-viewers-half-of-120-and-144-fr-135-r12)).
 
 The point of the design is that `setTimeout` cadence is **independent of rAF**:
 under a compositor load that drops rAF to 20 fps, pointer sends still leave at
@@ -358,7 +362,7 @@ AC7 stays owed. It needs an idle host, where this rig is a 5-minute run.
 | `fps_pace` | `ROOMLERD_FPS_PACE` | on | fps-first even-cadence shedding |
 | `direct_queue_ms` | `ROOMLERD_DIRECT_QUEUE_MS` | 150 | direct send-queue lag bound (0 = off) |
 | `direct_hrd_pct` | `ROOMLERD_DIRECT_HRD_PCT` | 100 | direct HRD/VBV window (AV1 floored 200) |
-| `roomler-rc-input-gap` | — (localStorage) | 8 | pointer min-gap, ms (0–16) |
+| `roomler-rc-input-gap` | — (localStorage) | unset: 8, and 4 or 3 at 120 or 144 on `high_refresh` | pointer min-gap, ms (0–16) |
 | `zero_copy` | `ROOMLERD_ZERO_COPY` | unset: the built-in default list, empty, so off | the frame stays on the GPU ([FR-118](fr/FR-118-gpu-resident-frames.md)); what lifts 2880×1800 past 45 fps. `on` takes every proven cell; unset only the default list's ([FR-132](fr/FR-132-zero-copy-by-default.md) P2) |
 
 The age pill needs agent ≥ 0.4.9 and a WebCodecs decode path (HEVC-over-DC or

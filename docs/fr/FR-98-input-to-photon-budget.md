@@ -216,6 +216,8 @@ above 60 fps; `1` pins every session, and `0` never pins (`gpu_clock.rs` L25–2
 4. **C3 and C4's instrument** (§4.3). L4's target mode cannot read either cut. Recommended: build a
    continuous-motion probe (through the coalescer) and a cursor-change probe in FR-16 before either A/B.
    Until then neither cut can be kept or reverted on L4's evidence, and decision 3 waits too.
+   *2026-12-31: the first is built, L4's `motion` mode (FR-167 R12, #5527;
+   [testing.md](../testing.md#l4-under-motion-what-the-coalescer-costs-n4)); FR-167's N5 (#4997) times the cursor's path.*
 5. **The keepalive candidate** (§4.3). Does a 60 ms keepalive need a full encode on an encoder that holds no
    frame? Recommended: first add the keepalive bytes per window to the pump heartbeat, then A/B a cadence only
    where no frame needs draining.

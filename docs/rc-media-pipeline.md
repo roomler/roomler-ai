@@ -84,6 +84,7 @@ a viewer part reaches a browser with the server image named, or at the promote a
 | R17 PR 3 | The SYSTEM arm's frames land on NVENC's adapter | #4851 | agent 0.4.246 | `cross_adapter`, with `zero_copy` on | off |
 | R13 PR 1 | One codec rank over the device's cells, and one `decodes()` | #4901 | viewer, promoted 2026-12-09 | `roomler-rc-rank-legacy=1` brings the old rank back | on |
 | R12 PR 1 (FR-167) | The rate above 25 M on the session's own ladder, VideoToolbox's low delay, and the plan's `new` (§12) | #5001 | the agent release after its merge | `high_refresh`, which stands on `capture_wait`, `capture_stage` and R7's `dc_sink` | off |
+| R12, the viewer's half (FR-167) | The pointer-move gap at most half a period above 60, the browser asked about the session's own stream, recorded only, and L4 under motion, which reads the gap (§12) | #5527 | viewer, the promotion after its merge | the plan naming `high_refresh`; the bench its own knob | off |
 | R5 PR 1 (FR-167) | The `gpu-shared` proof: a child proves each cell's GPU input on a second device, once per process, and an encoder on that device needs it (§13) | #5000 | the next agent release | `zero_copy_shared`: the first session with it on asks for the proof (PR 2) | off |
 | R5 PR 2 (FR-167) | A session's frames cross to device B on the capture thread, copied into B's own pool (D29), where the proof covers every proven cell of the panel's vendor (§13) | #5010 | the agent release after its merge | `zero_copy_shared`; its canary is `rc_media_canary=capture_wait,zero_copy_shared` | off |
 | R12 PR 2 (FR-167) | The capture's pace above 60: the stage's cadence is the capture's one gate, its last 2 ms on a high-resolution timer, a Mac woken by its stream's delivery, and N18's marker in the lock frame in bench mode (§12) | #5011 | the agent release after its merge | `high_refresh`, as its first PR | off |
@@ -139,7 +140,7 @@ default. Two keys of the device's config move a session between the two, as list
 | `copy_readback` | R17 | the COPY-queue readback on the SYSTEM arm | off | D3D11's `CopyResource` and `Map` |
 | `cross_adapter` | R17 | the route across adapters | off | GPU frames on the panel's adapter, which NVENC refuses, so the CPU path |
 | `one_clock` | FR-167 D34 | a capture a stage paces is paced by the stage's cadence alone, at every rate, on a high-resolution wait (§12) | off; a canary takes it only with `capture_wait` and `capture_stage`, and `high_refresh`'s entry brings it | the stage's cadence and, inside each ask, each backend's own gate: two clocks |
-| `high_refresh` | R12, first and second PRs (FR-167) | the session's ladder above 25 M; VideoToolbox's low delay; a Mac woken by its stream; and, through `one_clock`, the capture paced by the stage's cadence alone | off; a canary takes it only with `capture_wait`, `capture_stage` and `dc_sink`, and brings `one_clock` (§12) | today's ladder, topping at 25 M, VideoToolbox's open as before, and each backend's own gate |
+| `high_refresh` | R12, first and second PRs (FR-167) | the session's ladder above 25 M; VideoToolbox's low delay; a Mac woken by its stream; through `one_clock`, the capture paced by the stage's cadence alone; and the viewer's half, which follows the plan's `new` | off; a canary takes it only with `capture_wait`, `capture_stage` and `dc_sink`, and brings `one_clock` (§12) | today's ladder, topping at 25 M, VideoToolbox's open as before, and each backend's own gate |
 | `zero_copy_shared` | R5 (FR-167) | on the SYSTEM arm's DXGI-direct capture, a session's frames go out on device B, copied into B's own pool on the capture thread (§13) | off; its canary is `capture_wait,zero_copy_shared`, so such a session waits in the capture | one device: the capture's, which the encoder follows at every rebuild |
 | `encode_stage` | R8, first part (FR-167) | the FFmpeg data-channel session's frame path on a stage thread, its rate law on the session controller (§14) | off; a canary takes it only with `capture_wait`, `capture_stage` and `dc_sink`, and a session with no capture stage or with a `bg_rebuild` knob at `0` keeps the old loop (§14) | `media_pump_ffmpeg_dc`'s own loop |
 | `cell_table` | R10, first part (FR-167 D33) | the hello, the pick, the RTP bind and the RTP open read the cell table's rows, with no Media Foundation row (§15) | off; it stands on `encode_stage`, so a canary takes it only with the stage and the three under it; and a session runs it only when the last hello was rendered from the rows too, else `refused` names `cell_table:hello` | the request's pick, `rtp_track_codec`'s patch and `open_for_codec`'s cascades, Media Foundation included |
@@ -224,7 +225,7 @@ Its RED was a bounded query that found nothing: 0 of 974 sessions carried a cell
 |---|---|---|---|
 | **The session summary and its cell**: `encoder` and `chroma`, the capture arm, the input path and its reason, moving and sparse seconds, frames encoded, kept alive and painted, freezes, the first frame | the pump's window, folded every 2 s (`session_telemetry.rs:251-276`, `MediaTally`, `VideoForm`); "moving" is 5 or more real frames a second (`media_window.rs:56`) | `video` on each `rc:session.stats` sample (`crates/remote_control/src/models.rs:6655`), checked and merged into `remote_sessions.video` (`crates/modules/remote/src/agent_socket.rs:87-91`, `crates/services/src/dao/remote_session.rs:146`) | [remote-control.md §11.13](remote-control.md#1113-what-a-session-did-and-each-window-of-it-fr-135-r0) |
 | **The viewer's half**: decode, paint, the hop into the worker, backlog, arrival, the key-frame gate's wait, the framing's gaps, freezes, painted frames, the decoder's form | each DC worker's window (`ui/src/workers/rc-media-window.ts`), which the page sends on `rc:decodestat` | the agent, which parses it as untrusted and keeps it in the heartbeat (`viewer_*`) and the summary | [§11.13.1](remote-control.md#11131-the-viewers-half-r0c) |
-| **`rc.l4`**: the L4 bench's input-to-paint record, joined to the session's form by 8 fields (`target_fps`, `width`, `height`, `codec`, `chroma`, `carrier`, `render`, `decoder_hw`) | the page (`RcL4Join`, `ui/src/composables/rcBench.ts:384-401`; `benchJoin`, `ui/src/composables/useRemoteControl.ts:7852`) | `agent_logs`, through `/api/log/browser` (`ingest_browser`, `crates/modules/fleet/src/agent_log.rs:207`) | [testing.md, L4 in the real viewer](testing.md#l4-in-the-real-viewer) |
+| **`rc.l4`**: the L4 bench's input-to-paint record, joined to the session's form by 8 fields (`target_fps`, `width`, `height`, `codec`, `chroma`, `carrier`, `render`, `decoder_hw`), and on R12's path by the browser's claim (`mc_smooth`, `mc_efficient`); its `motion` mode adds the moves' rates and gap | the page (`RcL4Join`, `ui/src/composables/rcBench.ts:384-401`; `benchJoin`, `ui/src/composables/useRemoteControl.ts:7852`) | `agent_logs`, through `/api/log/browser` (`ingest_browser`, `crates/modules/fleet/src/agent_log.rs:207`) | [testing.md, L4 in the real viewer](testing.md#l4-in-the-real-viewer) |
 | **Encode time** on the FFmpeg DC pump: `avg_encode_ms` per ~2 s window, beside N3, N7, N10 and N12, the IDR causes, the DC lock wait and `maxrate_bps` | `media_pump_ffmpeg_dc` (`peer.rs:10344`; the R0 block from `:10652`; the line `FFmpeg DC pump heartbeat (≈2s window)`, `:10699`) | `agent_logs` | FR-135 §13, 2026-11-08 and 2026-11-14 |
 | **Qualified freezes** (N11, #3877): a paint gap that is more than 200 ms longer than the host's own longest pause in framing between the two frames | `isFreeze`, `ui/src/workers/rc-freeze.ts:66`, fed from the frames' wire stamps (`ui/src/workers/rc-dc-worker.ts:1195`) | `freezes` in the viewer's window and the summary | [§11.13.1](remote-control.md#11131-the-viewers-half-r0c), FR-135 §3.5 |
 | **N9's clock**: the page measures each decode worker's clock against its own, once, as NTP does: it keeps the round trip with the lowest RTT and trusts none over 1 ms | `createClockCalibration`, `ui/src/workers/rc-clock-cal.ts:225`; a hop below zero by no more than the error counts as 0, and one further below is dropped (`calBandMs`, `:165`) | every worker-side age, arrival and `fwd_ms` (`HopStats`, `ui/src/workers/rc-hop-stats.ts:47`) | [§11.14.3](remote-control.md#11143-one-clock-for-the-page-and-its-worker-3566) |
@@ -610,10 +611,24 @@ flowchart LR
 > four sends it back. Since FR-167 D34 it stands on `one_clock` too, which its entry brings (below),
 > so the same canary string keeps working. Its RED is read on the MacBook at 120
 > (FR-167 §8, 2026-12-16) and owed on neo16. Its pair, on neo16's NVENC and the MacBook's VideoToolbox, is read off and on through
-> those two entries, once R12's capture half (#4996) and viewer half are in.
+> those two entries, now that R12's capture half (#4996) and its viewer half (below) are built.
 
 Detail: [remote-control.md §5.4, the rate above 25 M](remote-control.md#the-rate-above-25-m-and-videotoolboxs-low-delay-fr-135-r12),
 and [§5.1h](remote-control.md#51h-a-session-says-what-it-got-fr-135-r2) for `new`.
+
+### The viewer's half (#5527)
+
+The page follows the plan's `new`, so the one switch on the device turns both halves on. Without
+`high_refresh` in it, and at 60 with it, the page sends and asks what it did before.
+
+| What | On `high_refresh`, above 60 |
+|---|---|
+| The pointer-move gap | half a period of the granted rate at most: 4 ms at 120, 3 at 144. A stored `roomler-rc-input-gap` wins |
+| The browser's word on the stream | asked at the decoded size and the granted rate, once a stream, and recorded (`rc.l4`, the console). The pick keeps its fixed question, because it is made before the plan; sizing a session by the answer is FR-167 D35, open |
+| L4's `motion` mode | times moves through the coalescer, so the gap can be read. Behind the bench's knob, on any session |
+
+Detail: [remote-control.md §5.4, the viewer's half](remote-control.md#the-viewers-half-of-120-and-144-fr-135-r12)
+and [testing.md, L4 under motion](testing.md#l4-under-motion-what-the-coalescer-costs-n4).
 
 ### The second part: the capture's pace above 60 (#4996)
 
