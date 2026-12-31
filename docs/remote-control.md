@@ -3210,7 +3210,7 @@ A gap a person stored in `roomler-rc-input-gap` wins over both columns, 8 includ
 M1 to M4: 1920×1200 at 60). The pick is made before the session's plan arrives, so it cannot know
 whether the session is on `high_refresh`, and M1 is HEVC's gate. Asked at 120 there, a browser that
 paints HEVC today could be refused it. Sizing a session to what its viewer's decoder says is
-FR-167's D35, which is open.
+FR-167's D35b, answered "not now" on 2026-12-31.
 
 **What more moves meet on the way.** 333 a second at 144, against 125, at 60 to 80 bytes each:
 

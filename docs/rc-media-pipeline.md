@@ -624,7 +624,7 @@ The page follows the plan's `new`, so the one switch on the device turns both ha
 | What | On `high_refresh`, above 60 |
 |---|---|
 | The pointer-move gap | half a period of the granted rate at most: 4 ms at 120, 3 at 144. A stored `roomler-rc-input-gap` wins |
-| The browser's word on the stream | asked at the decoded size and the granted rate, once a stream, and recorded (`rc.l4`, the console). The pick keeps its fixed question, because it is made before the plan; sizing a session by the answer is FR-167 D35, open |
+| The browser's word on the stream | asked at the decoded size and the granted rate, once a stream, and recorded (`rc.l4`, the console). The pick keeps its fixed question, because it is made before the plan; sizing a session by the answer is FR-167 D35b, answered "not now" on 2026-12-31 |
 | L4's `motion` mode | times moves through the coalescer, so the gap can be read. Behind the bench's knob, on any session |
 
 Detail: [remote-control.md §5.4, the viewer's half](remote-control.md#the-viewers-half-of-120-and-144-fr-135-r12)

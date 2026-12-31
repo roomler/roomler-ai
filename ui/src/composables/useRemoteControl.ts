@@ -7251,7 +7251,7 @@ export function useRemoteControl(
 
   /** FR-167 R12 (view:S33) — ask this browser about that stream, once each.
    *  ⚠️ Said on the console and on an `rc.l4` record, and nothing follows it:
-   *  sizing a session to its viewer's decoder is D35, which is open. */
+   *  sizing a session to its viewer's decoder is D35b, answered "not now". */
   watch([mediaPlan, videoInfo, dcDecoderCodec, mediaIntrinsicW, mediaIntrinsicH], () => {
     const target = sessionDecodeTarget()
     if (!target || decodeClaims.has(claimKey(target))) return

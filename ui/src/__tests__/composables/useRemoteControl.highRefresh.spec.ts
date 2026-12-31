@@ -6,7 +6,7 @@
 //   1. The pointer-move gap is 8 ms, and half a period of the granted rate
 //      above 60, only on such a session.
 //   2. The page asks MediaCapabilities about the stream that session runs, and
-//      nothing it runs follows the answer (FR-167 D35 is open).
+//      nothing it runs follows the answer (FR-167 D35b: "not now").
 //   3. N4: `roomler-rc-bench=motion` times input to photon under continuous
 //      motion through the coalescer, which `target` writes past.
 //
@@ -472,7 +472,7 @@ describe("R12 — the page asks this browser about the session's own stream (vie
     expect(await askDecodeClaim(target)).toBeNull()
   })
 
-  it('a browser that says "not smooth" runs on as it was: no cell greyed, nothing sent, no new request (D35 is open)', async () => {
+  it('a browser that says "not smooth" runs on as it was: no cell greyed, nothing sent, no new request (D35b: not now)', async () => {
     aboveSixty = { supported: false, smooth: false, powerEfficient: false }
     const r = makeRig()
     await live(r)

@@ -511,7 +511,7 @@ export interface DecodeClaim {
  *  fixed question, and its M1 is HEVC's gate: this answer in its place would
  *  refuse HEVC at 120 to a browser that paints it today, before the session's
  *  plan could say whether R12 is on at all. Whether a session is sized to it is
- *  FR-167 D35, which is open. */
+ *  FR-167 D35b, answered "not now" on 2026-12-31. */
 export async function askDecodeClaim(t: DecodeTarget): Promise<DecodeClaim | null> {
   try {
     const info = await mediaCapabilities()?.decodingInfo(decodingQuestion(t))
