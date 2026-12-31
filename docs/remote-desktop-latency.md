@@ -77,10 +77,10 @@ Three independent levers, each hatched (`agents/roomlerd/src/encode/`):
 
 1. **Parallel convert** (`par_convert`, default on). Frames ≥ 2 MPix run the
    BGRA→NV12/I444 conversion in row bands, since FR-119 P2b-11 on a pool that
-   stays up (`encoder.rs:3566` `convert_pool`) — byte-identical output (even-row
+   stays up (`encoder.rs:3572` `convert_pool`) — byte-identical output (even-row
    cuts, chroma pairs never straddle a band boundary). Band count is
-   `min(4, cores)`; under 2 MPix the single call wins (`encoder.rs:2415`
-   `convert_bands`, `:2423` `band_cuts`; `mod.rs:705` `par_convert_enabled`).
+   `min(4, cores)`; under 2 MPix the single call wins (`encoder.rs:2420`
+   `convert_bands`, `:2428` `band_cuts`; `mod.rs:705` `par_convert_enabled`).
 2. **Off-runtime encode.** The 20–30 ms HW encode no longer stalls the async
    runtime the DataChannel send task shares. P5 did it with `block_in_place`;
    since FR-70 M1 (default on since 0.4.70) the encoder lives on its own thread per
@@ -127,15 +127,15 @@ driven by the compositor, so a tab busy decoding/compositing heavy video slows
 the pointer stream **exactly when a drag needs it most**, and even idle it adds up
 to a frame (~16 ms) before the first send.
 
-P6 drives sends from a timer instead (`useRemoteControl.ts:7723`
-`INPUT_MOVE_GAP_MS`, `:7723` `schedulePendingMove`): send immediately when the
+P6 drives sends from a timer instead (`useRemoteControl.ts:6919`
+`INPUT_MOVE_GAP_MS`, `:6919` `schedulePendingMove`): send immediately when the
 min-gap has elapsed, else arm one `setTimeout` for the remainder; latest position
 wins. 8 ms ≈ a 125 Hz ceiling at ~60 B/message — noise even on a constrained
 relay. Where the browser supports it (all but Safari), `pointerrawupdate` feeds the
 coalescer at device rate between rAF-aligned moves, so the freshest position is
-always queued (`useRemoteControl.ts:13772`). The gap is a per-browser knob,
-0 to 16 ms (`roomler-rc-input-gap`, `:2887` `storedInputGapMs`, from FR-98 C3); the
-same timer drives the relative-pointer path (`:7832`).
+always queued (`useRemoteControl.ts:12445`). The gap is a per-browser knob,
+0 to 16 ms (`roomler-rc-input-gap`, `:2922` `storedInputGapMs`, from FR-98 C3); the
+same timer drives the relative-pointer path (`:7034`).
 
 The point of the design is that `setTimeout` cadence is **independent of rAF**:
 under a compositor load that drops rAF to 20 fps, pointer sends still leave at
@@ -153,13 +153,13 @@ built **without a wire-format change**: the 13-byte video header already carried
 - **An echo on the same clock.** A new `rc:clock` control verb echoes `t0`
   verbatim plus the agent's epoch µs (`peer.rs:3739` `clock_echo_json`, handled at
   `:12181`). The browser probes it every stats tick and keeps the **lowest-RTT**
-  sample of the last 8 (`useRemoteControl.ts:7644` `CLOCK_RING`, `:7648`
+  sample of the last 8 (`useRemoteControl.ts:6840` `CLOCK_RING`, `:6844`
   `sendClockProbe`): both clocks are fixed-origin, so the offset is a constant and
   min-RTT bounds the asymmetry error to RTT/2 of the best probe.
 - **Measured at paint.** The decode worker computes
   `age = epochNow + offset − wireTs` (`rc-hop-stats.ts:220` `frameAgeMs`). The
   pill is the window average, `~${Math.round(age.avgMs)} ms`
-  (`RemoteControl.vue:4917` `statsAgeLabel`, rendered at `:289`).
+  (`RemoteControl.vue:4954` `statsAgeLabel`, rendered at `:289`).
 - **On one clock.** The probe runs on the page, so the offset maps the agent's
   clock onto the page's, and a decode worker's `epochNow` is not the page's:
   each context fixes its epoch from the wall clock when it starts, and a worker
@@ -279,7 +279,7 @@ heartbeats with a `viewer_age_ms`.
 
 So the wire carries the number the person reads. Each window's `age` goes to the
 pill and to `sendDecodeStat` from one worker `stats` message
-(`useRemoteControl.ts:8456`, `:9132`, `RemoteControl.vue:4918`). A once-a-second
+(`useRemoteControl.ts:7664`, `:8095`, `RemoteControl.vue:4955`). A once-a-second
 read can skip a window, which fits the three misses, though this read can't prove it.
 
 That is all this read shows. The session was VP9 software on a loaded host, under
@@ -293,10 +293,10 @@ different times disagree by the wall-clock slew between their starts, so every a
 read off by that much, low on some hosts and high on others: 7 ms after 162 s on one
 host, near 160 ms after an hour (§5, "On one clock"). The fix, #3568, merged the same
 day: the worker now reads the offset through a skew the page measures when it starts
-the worker (`workerAgentOffsetUs`, `rc-dc-worker.ts:1005`). Production runs the old
+the worker (`workerAgentOffsetUs`, `rc-dc-worker.ts:1004`). Production runs the old
 arithmetic until a promote. The read above started each session right after loading
 its page, so it stands, and the pill and the wire still take one worker `stats`
-message (`useRemoteControl.ts:8456`, `:9132`, `RemoteControl.vue:4918`). The fleet
+message (`useRemoteControl.ts:7664`, `:8095`, `RemoteControl.vue:4955`). The fleet
 tables above carry the error, and a window whose ages all read negative sent none,
 since `HopStats` drops a negative sample (`rc-hop-stats.ts:54`). AC8 ticks once #3568
 is on production and its owed GREEN read is in.

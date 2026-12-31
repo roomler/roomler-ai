@@ -77,7 +77,7 @@ Master asserts this demotion today: the test
   subscribed once and read only while the ladder waits. A Major kept from the connected period ends its first wait.
 - **A lagged receiver reads as a Major for a tunnel flow's backoff** (`netstate.rs:678-682`). The flow does not read
   its receiver during a cycle's ladder, so on a busy host a lag alone cuts the backoff.
-- **The overlay's DNS probe restarts its waits on each Major** (`runtime.rs:3694-3699`). Those waits grow to 15 min
+- **The overlay's DNS probe restarts its waits on each Major** (`runtime.rs:3692-3697`). Those waits grow to 15 min
   and carry jitter, so that a SOC does not read the lookups as a beacon (`dns_probe.rs:30-37`). A Major every few
   minutes undoes that spacing.
 
@@ -96,15 +96,15 @@ Master asserts this demotion today: the test
 |---|---|---|---|
 | 1 | Control loop, connected (`signaling.rs:2852-2853`; `:3280-3337`) | resets the slowness treadmill, pings now with a 2×10 s verdict, starts FR-22's race; one receiver per org loop | a move of this socket's path |
 | 2 | Reconnect ladder (`:1536-1545`; `:2059-2067`) | ends the wait, restarts the flat redial, resets the treadmill | a control-path move during this wait |
-| 3 | Overlay DNS probe (`runtime.rs:2680-2681`; `:3694-3699`) | measures now and restarts its waits | the resolver's path |
-| 4 | Overlay roam lane (`runtime.rs:3708-3751`, `lifecycle.rs:592-603`) | every material delta, not Major-keyed | out of scope here: D4 |
-| 5 | Overlay Major fast lane (`runtime.rs:3778-3838`) | resets the dialer latch, drops netcheck's vector, wipes path evidence, revalidates every direct carrier | a control-path move, or a plane address lost |
-| 6 | Overlay route wave (`runtime.rs:3843-3895`) | every delta, 3 s apart | unchanged |
-| 7 | Overlay lag (`runtime.rs:3897-3912`) | regathers and re-selects | unchanged |
+| 3 | Overlay DNS probe (`runtime.rs:2678-2679`; `:3692-3697`) | measures now and restarts its waits | the resolver's path |
+| 4 | Overlay roam lane (`runtime.rs:3706-3749`, `lifecycle.rs:592-603`) | every material delta, not Major-keyed | out of scope here: D4 |
+| 5 | Overlay Major fast lane (`runtime.rs:3776-3836`) | resets the dialer latch, drops netcheck's vector, wipes path evidence, revalidates every direct carrier | a control-path move, or a plane address lost |
+| 6 | Overlay route wave (`runtime.rs:3841-3893`) | every delta, 3 s apart | unchanged |
+| 7 | Overlay lag (`runtime.rs:3895-3910`) | regathers and re-selects | unchanged |
 | 8 | Tunnel flow backoff (`client_mgr.rs:2150-2166`, `netwatch.rs:69-79`) | retries now | a control-path move during this wait |
 | 9 | Tunnel re-upgrade schedule (`client_mgr.rs:2414-2421`) | resets the probe timer | a control-path move |
 | 10 | Route reconciler (`route_reconciler.rs:318-335`) | clears every pending route's backoff | a control-path move |
-| 11 | Update gate (`updater.rs:6323-6339`) | reads the control-path stamp | unchanged |
+| 11 | Update gate (`updater.rs:6460-6476`) | reads the control-path stamp | unchanged |
 
 Three comments rest on "at most one Major per 120 s" and move with the phase that changes their lane:
 `netwatch.rs:13-16`, `lifecycle.rs:270-272` and `handover.rs:134-136`.
@@ -164,7 +164,7 @@ review of P1 found these cases, and the field read expects them:
 
 ### P2: the control socket's own interface, and an unknown path
 
-- **The socket's local address is noted** beside its peer when it connects (`ws_connect.rs:411-427`). It is
+- **The socket's local address is noted** beside its peer when it connects (`ws_connect.rs:435-451`). It is
   canonicalised, so a v4-mapped address compares as IPv4.
 - **netstate keeps those addresses** (`ControlPeers`, `netstate.rs:541-577`). The sample records which interfaces hold
   one (`sample_snapshot`, `:1004-1061`), and so does the control-peer baseline (`:837-862`). `lost_on_control_path`
@@ -188,8 +188,8 @@ shipped without P2, that socket would not be probed and would wait for its keepa
   - The treadmill resets (`:3284`, `:2096`) follow the same rule, so container churn no longer re-arms cycling on a
     throttled corporate path (`:487-501`).
 - **P4, the overlay.**
-  - The DNS kick (`runtime.rs:3694`) reads `ControlPathMajor`.
-  - The fast lane (`:3766`) runs on `ControlPathMajor`, or on a published Major after which an address in
+  - The DNS kick (`runtime.rs:3692`) reads `ControlPathMajor`.
+  - The fast lane (`:3764`) runs on `ControlPathMajor`, or on a published Major after which an address in
     `direct_ctx.my_ips` is gone. The snapshot is sent before the delta (`netstate.rs:949-950`).
 - **P5, tunnel flows and the route reconciler.**
   - `netstate::next_major` gains a sibling, `next_control_major`, with the same lag rule.
@@ -225,7 +225,7 @@ Each cell fails on master first. The netstate cells use the module's own helpers
 |---|---|
 | P0 | `a_change_names_the_interfaces_that_lost_an_address`: a veth and the WSL switch ending name themselves in `lost=`, and a lookup move names none |
 | P1 | `an_interface_ending_off_the_control_path_does_not_spend_the_cooldown_a_real_move_needs` (pure, beside `:1904-1920`). The cell at `:2935` inverted and renamed `a_containers_major_does_not_spend_the_cooldown_a_real_move_needs`. `a_storm_of_container_ends_publishes_one_major_a_window_and_a_real_move_still_publishes`. `a_flapping_default_route_still_publishes_one_major_a_window` (green on master: a guard). With the switch off, master's demotion: `with_the_path_cooldown_switch_off_a_containers_major_demotes_a_real_move_as_before`, through the monitor. `each_line_says_whether_its_change_is_a_real_move`: the line's `real_move`, and AC2's read |
-| P2 | `an_address_lost_on_the_control_sockets_own_interface_is_a_control_path_move`. `a_new_control_socket_records_its_interface_as_a_baseline`. `with_the_server_route_switch_off_the_control_path_is_unknown`. `a_control_path_major_is_seen_and_a_containers_is_not`. `a_connected_socket_notes_its_local_address` (`ws_connect.rs:433`) |
+| P2 | `an_address_lost_on_the_control_sockets_own_interface_is_a_control_path_move`. `a_new_control_socket_records_its_interface_as_a_baseline`. `with_the_server_route_switch_off_the_control_path_is_unknown`. `a_control_path_major_is_seen_and_a_containers_is_not`. `a_connected_socket_notes_its_local_address` (`ws_connect.rs:457`) |
 | P3 | `a_containers_major_does_not_probe_the_control_socket` (master returns the first, off-path summary). `a_major_with_the_control_path_unknown_still_probes`. `a_ladder_wait_is_not_ended_by_a_change_from_before_it`. Run with `cargo test -p roomlerd --lib --features overlay-l3` |
 | P4 | `the_major_lane_runs_for_a_control_path_move_or_a_plane_address_and_not_for_a_containers_end`. `a_containers_major_does_not_kick_the_dns_probe` |
 | P5 | `next_control_major_skips_a_containers_major`. `a_backoff_is_not_cut_by_changes_queued_before_it` |

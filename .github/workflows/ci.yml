@@ -76,9 +76,9 @@ jobs:
           heavy=true; binds=true; manifests=true
           docs='^(docs/|\.claude/)|^[^/]+\.md$'
           # #4550 — what tunnel-core's and the CLI's tests are built from, where a bind can
-          # change (no-wait starts programs for tunnel-core, the vendored webrtc-rs gathers):
+          # change (no-wait starts programs for tunnel-core, os-lookup asks its names, the vendored webrtc-rs gathers):
           # windows-agent-extras audits those suites' binds on a change here and on master.
-          bindsrc='^(crates/(no-wait|tunnel-core|tcp-turn-conn|vendored)/|agents/roomler-cli/|scripts/test-binds-|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml$)'
+          bindsrc='^(crates/(no-wait|os-lookup|tunnel-core|tcp-turn-conn|vendored)/|agents/roomler-cli/|scripts/test-binds-|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml$)'
           # #4640 — what the Dockerfile's dependency stage reads; image-manifests builds it.
           imagesrc='(^|/)Cargo\.toml$|^Cargo\.lock$|^crates/vendored/|^Dockerfile$|^\.dockerignore$|^rust-toolchain\.toml$|^\.github/workflows/ci\.yml$'
           if files=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files?per_page=100" \
@@ -582,10 +582,10 @@ jobs:
         run: >-
           cargo test --lib
           -p roomler-ai-remote-control -p roomler-ai-mod-network
-          -p roomler-node-core -p roomler-cli -p roomler-localapi
+          -p roomler-node-core -p roomler-cli -p roomler-localapi -p roomler-os-lookup
           -p roomler-ai-services -p roomler-ai-db -p roomler-ai-config
           -p roomler-ai-mod-chat -p roomler-ai-mod-saas
-          -p tcp-turn-conn -p roomler-setup-core -p roomler-setup
+          -p tcp-turn-conn -p roomler-setup-core -p roomler-setup -p roomler-fetch
           -p roomler-ai-mod-remote
           -p roomler-ai-mod-conference
 
@@ -1968,7 +1968,7 @@ jobs:
                   --no-run --message-format=json \
                 | jq -r 'select(.profile.test == true) | .executable' | head -1)
           echo "test binary: $BIN"
-          sudo ROOMLER_TUN_KERNEL_TEST=1 "$BIN" macos_kernel_tests \
+          sudo ROOMLER_TUN_KERNEL_TEST=1 "$BIN" macos_kernel_tests os_resolver_tests \
             --test-threads=1 --nocapture
 
       - name: The route monitor's supervisor (#4382), the liveness clock (FR-156), the IPv6 host reader (#4947) and the hosts file (#5247) on macOS
@@ -2130,12 +2130,12 @@ jobs:
       # carry's encoding and merge rule, and read the per-Machine wxs for the
       # entry points, the hidden properties and the order the carry needs.
       # roomler-no-wait is Windows' alone, so no Linux lane compiles it. Its tests
-      # have a file open from a second handle of their own.
+      # have a file open from a second handle of their own. #5367 — `--test unload`: the DLL itself, unloaded after each step.
       - name: The MSI's custom-action DLL, roomler-boot-ops and roomler-no-wait on Windows — clippy + unit tests (#3375, #5133)
         if: ${{ !cancelled() && matrix.part == 1 }}
         run: |
           cargo clippy -p roomler-msi-ca -p roomler-boot-ops -p roomler-no-wait --all-targets -- -D warnings
-          cargo test -p roomler-msi-ca -p roomler-boot-ops -p roomler-no-wait --lib
+          cargo test -p roomler-msi-ca -p roomler-boot-ops -p roomler-no-wait --lib --test unload
       # #3116 — the setup wizard's Windows half ran in NO lane: its unit tests
       # run on Linux and its `cargo check` on macOS, so every
       # `#[cfg(target_os = "windows")]` arm of the daemon pipeline (the MSI,
@@ -2154,8 +2154,8 @@ jobs:
         env:
           ROOMLERD_TEST_REQUIRE_ELEVATED: "1"
         run: |
-          cargo clippy -p roomler-setup -p roomler-setup-core --all-targets -- -D warnings
-          cargo test -p roomler-setup -p roomler-setup-core --lib
+          cargo clippy -p roomler-setup -p roomler-setup-core -p roomler-fetch --all-targets -- -D warnings
+          cargo test -p roomler-setup -p roomler-setup-core -p roomler-fetch --lib
       # FR-129 C — the linker flag that keeps the wizard's own imports out of the
       # person's Downloads, read back from the file the linker wrote: a string in
       # build.rs says nothing about the EXE. The release lane reads the signed one.
@@ -3715,6 +3715,27 @@ jobs:
             exit 1
           fi
 
+      - name: The link's DNS settings against a real systemd-resolved (#5363)
+        # What another program takes off our link is written again, and nothing is
+        # once it was let go. Each test makes a network and a mount namespace of its
+        # own, with a bus, a systemd-resolved and a link named as ours: this
+        # machine's links and DNS stay as they are. The limit and the races have unit
+        # tests in "Test tunnel-core" above, with a clock of their own. Root, and a
+        # test that says it was SKIPPED fails the step.
+        run: |
+          set -o pipefail
+          BIN=$(cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib \
+                  --no-run --message-format=json \
+                | jq -r 'select(.profile.test == true) | .executable' | head -1)
+          echo "test binary: $BIN"
+          sudo ROOMLER_TUN_KERNEL_TEST=1 "$BIN" overlay::dns::link::resolved_tests:: \
+            --test-threads=1 --nocapture 2>&1 | tee link-dns.txt
+          if ! grep -qE '^test result: ok\. [1-9][0-9]* passed' link-dns.txt \
+             || grep -q 'SKIPPED' link-dns.txt; then
+            echo "::error::the cells did not run against systemd-resolved"
+            exit 1
+          fi
+
       - name: Test the tunnel CLI (roomler-cli --lib)
         # FR-97 P6b: no lane ran the CLI's own tests before this one, so its
         # self-update (the artifact picked per host, the version an archive
@@ -3822,7 +3843,7 @@ jobs:
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
     runs-on: windows-latest
     # The other steps took up to 11 min warm on master; tunnel-core's and the
-    # CLI's audited runs may take up to 15 and 5 more, and a cold build more yet.
+    # CLI's audited runs may take up to 25 and 5 more, and a cold build more yet.
     timeout-minutes: 60
     # #3352 — the first failing command fails the step; see windows-overlay-clippy.
     defaults:
@@ -3907,7 +3928,7 @@ jobs:
       # so a red in one suite never hides another's report. Built first, outside
       # the audit; each run is cut off by GNU `timeout`, by path (Windows has a
       # timeout.exe that only waits), so a test that hangs still leaves a report:
-      # tunnel-core's at 900 s, where the run took 545 to 589 s on 2026-12-29.
+      # tunnel-core's at 1500 s, where the run took 543 to 609 s on 2026-12-31.
       - name: Build tunnel-core's and the CLI's tests (#4550)
         id: binds-build
         if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.binds == 'true') }}
@@ -3916,17 +3937,17 @@ jobs:
           cargo test -p roomler-cli --lib --no-run
       - name: tunnel-core's tests on Windows, every bind on loopback (#4550)
         if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
-        run: bash scripts/test-binds-run.sh 'tunnel_core-*.exe' /usr/bin/timeout 900 cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- --test-threads=1
+        run: bash scripts/test-binds-run.sh 'tunnel_core-*.exe' /usr/bin/timeout 1500 cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- --test-threads=1
       - name: The CLI's tests on Windows, every bind on loopback (#4550)
         if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
         run: bash scripts/test-binds-run.sh 'roomler_cli-*.exe' /usr/bin/timeout 300 cargo test -p roomler-cli --lib
       # #4947 (review R8) — the IPv6 host reader's cells again, with their output: the reader
       # cell prints how many addresses it compared with if-addrs, and says so where there was
       # nothing to compare (a runner with no IPv6 address but link-local ones), which libtest
-      # keeps for a cell that passes unless the run has `--nocapture`. The build above; no bind.
-      - name: The Windows IPv6 host reader's comparison, printed (#4947)
+      # keeps for a cell that passes unless the run has `--nocapture`. The build above. The resolver's cells bind loopback's port 53.
+      - name: The Windows IPv6 host reader's comparison (#4947) and the DNS Client's own time (#5385), printed
         if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
-        run: cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- transport::host_v6::tests::windows_ --nocapture
+        run: ROOMLER_TUN_KERNEL_TEST=1 cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- transport::host_v6::tests::windows_ os_resolver_tests --nocapture --test-threads=1
 
       # FR-6 wave 22 (#773): the job's LAST step. Only a master push
       # publishes, and an unchanged cache is not re-uploaded; see the action.
@@ -4128,3 +4149,42 @@ jobs:
       - name: Run them in a container with no service manager
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: docker run --rm -v "$PWD:/w:ro" debian:12 bash /w/scripts/uninstall-in-session-check.sh
+
+  tunnel-role-on-a-mac:
+    # #3834 — `install.sh --role tunnel` under sudo on a Mac: the tunnel client is
+    # the person's who ran sudo, and nothing in their home is root's afterwards.
+    # The real script with a Mac's own sudo and account database, against a
+    # stand-in for the server and the CLI (scripts/install-sh-tunnel-mac-check.sh
+    # says what each case checks).
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: The tunnel role under sudo on a Mac
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
+    runs-on: macos-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run every case
+        run: bash scripts/install-sh-tunnel-mac-check.sh
+
+  uninstall-over-a-macs-homes:
+    # #5556 — `install.sh --uninstall` on a Mac removes what is in each account's home
+    # through a process of that account, and root removes none of it (FR-147, P3). The
+    # real script over five accounts, none of the made ones ever signed in
+    # (scripts/uninstall-homes-mac-check.sh says what each case checks).
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: The uninstall over the homes of a Mac
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
+    runs-on: macos-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run every case
+        run: bash scripts/uninstall-homes-mac-check.sh

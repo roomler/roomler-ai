@@ -2670,9 +2670,7 @@ impl OverlayRuntime {
             if dns_bound {
                 let link = tun.os_name();
                 // No exit is routed through yet.
-                dns_zone
-                    .make(dns_at, &magic_domain, link.as_deref(), false)
-                    .await;
+                dns_zone.make(dns_at, &magic_domain, link.as_deref()).await;
             } else {
                 tracing::warn!(
                     %magic_domain, bind = %dns_at,
@@ -2726,6 +2724,7 @@ impl OverlayRuntime {
             upstream: dns_upstream.to_string(),
             answer_aaaa: crate::env::node_env("DNS_AAAA").as_deref() != Some("0"),
             os_steer_bypassed: dns_zone.bypassed().map(str::to_string),
+            os_steer_lost: None, // read as the status is asked for
             probe: Some(dns_probe::Reading::idle(dns_probe_on).to_wire()),
             hosts_fallback: false,
         });
@@ -2947,7 +2946,6 @@ impl OverlayRuntime {
             dns_magic_domain: dns_magic,
             dns_target: Some(dns_target),
             dns_bound,
-            dns_zone_stands: dns_zone.active(),
             socks5_port: self.netstack_socks,
             ..Default::default()
         };
@@ -3399,10 +3397,10 @@ impl OverlayRuntime {
                         && dns_zone.is_due()
                         && let Some(magic_domain) = exit_state.dns_magic_domain.clone()
                     {
-                        let (link, exit) = (tun.os_name(), exit_state.dns_steered);
-                        steered_late =
-                            dns_zone.make(dns_at, &magic_domain, link.as_deref(), exit).await;
-                        exit_state.dns_zone_stands = dns_zone.active();
+                        let link = tun.os_name();
+                        steered_late = dns_zone
+                            .make(dns_at, &magic_domain, link.as_deref())
+                            .await;
                         // #1363 — the steer changed what the OS does: measure
                         // it, now that it is written. A probe started here
                         // waits its settle time first.
@@ -3421,12 +3419,12 @@ impl OverlayRuntime {
                             None => {}
                         }
                     }
-                    if came_back
+                    let moved = dns_zone.moved(); // #5363
+                    if (came_back || moved)
                         && !steered_late
                         && let Some(p) = dns_probe.as_ref()
                     {
-                        // The socket came back: what the last reading saw
-                        // while it was gone is not the state now.
+                        // What the last reading saw is not the state now.
                         p.kick();
                     }
                     // #1363 — the status follows what is true NOW, every tick:
@@ -3911,6 +3909,8 @@ impl OverlayRuntime {
                                 super::netcheck::invalidate_on_network_change();
                                 netcheck_next = Instant::now() + Duration::from_secs(60);
                                 if let Some(coord) = relay.as_mut() {
+                                    // #5321 — nor does a relay address that met nobody.
+                                    coord.forget_dials();
                                     coord.set_udp_dialer_ok(super::dialer::udp_dialer_ok());
                                     // B3 — the invalidate above just emptied
                                     // the slot; mirror the absence so roles
@@ -4878,7 +4878,7 @@ pub(super) fn rejoin_plan(
     srflx_snapshot: &[String],
     nat: Option<String>,
     udp_dialer_ok: bool,
-    relay_endpoints: Option<Vec<String>>,
+    relay_endpoints: Option<super::relay_link::RelayList>,
     force_netcheck: bool,
 ) -> Vec<RejoinStep> {
     let mut plan = vec![RejoinStep::Send(Box::new(join))];
@@ -4891,10 +4891,10 @@ pub(super) fn rejoin_plan(
             udp_dialer_ok: Some(udp_dialer_ok),
         })));
     }
-    if let Some(candidates) = relay_endpoints {
+    if let Some((candidates, relay_for)) = relay_endpoints {
         plan.push(RejoinStep::Send(Box::new(ClientMsg::OverlayEndpoints {
             candidates,
-            relay_for: Vec::new(),
+            relay_for,
         })));
     }
     if force_netcheck {
@@ -6810,6 +6810,7 @@ mod tests {
                 supports_quic: true,
                 single_relay: Some(false),
                 relay_kind: RelayKind::Turn,
+                beside_only: false,
                 subnets: Vec::new(),
             };
             g.rt.install_built(&mut g.wg, &mut g.by_node, &g.tun, link, Some(ours))
@@ -11303,11 +11304,10 @@ mod tests {
 
         /// The zone's steer, as the loop makes it.
         async fn zone(&mut self) -> bool {
-            let (link, exit) = (Some("roomler0"), self.st.dns_steered);
-            let make = self.zone.make(Self::RESOLVER, "a.invalid", link, exit);
-            let made = make.await;
-            self.st.dns_zone_stands = self.zone.active();
-            made
+            let make = self
+                .zone
+                .make(Self::RESOLVER, "a.invalid", Some("roomler0"));
+            make.await
         }
 
         /// The exit's. Returns whether the status says that it stands.
@@ -11363,13 +11363,13 @@ mod tests {
             assert!(c.zone().await);
             c.is(&["~a.invalid", "~."]);
             let link = Some("roomler0");
-            let again = dns::configure_os(ExitClient::RESOLVER, "a.invalid", link, true);
-            let _again = again.await.expect("no purge runs");
+            let again = dns::configure_os(ExitClient::RESOLVER, "a.invalid", link);
+            let again = again.await.expect("no purge runs");
             c.is(&["~a.invalid", "~."]);
             // Another organisation's link is not the exit's.
             let mut other = dns::ZoneSteer::default();
             let link = Some("roomler0-0a1b");
-            let make = other.make(ExitClient::RESOLVER, "b.invalid", link, true);
+            let make = other.make(ExitClient::RESOLVER, "b.invalid", link);
             assert!(make.await);
             let theirs = c.links.lock().unwrap()["roomler0-0a1b"][1].clone();
             assert_eq!(theirs, ["~b.invalid"]);
@@ -11377,7 +11377,10 @@ mod tests {
             c.by_node.clear();
             assert!(!c.exit().await);
             c.is(&["~a.invalid"]);
+            // The end of a zone takes nothing of a newer one off.
             c.zone = Default::default();
+            c.is(&["~a.invalid"]);
+            drop(again);
             c.is(&[]);
         };
         let steps = crate::start::STAND_IN.scope(stand_in, steps);
@@ -12210,9 +12213,13 @@ mod tests {
                 .collect()
         };
         let relayed = vec!["198.51.100.9:3478".to_string()];
+        let marks = vec![roomler_ai_remote_control::signaling::RelayFor {
+            endpoint: relayed[0].clone(),
+            node_id: ObjectId::new(),
+        }];
         let endpoints = serde_json::to_value(ClientMsg::OverlayEndpoints {
             candidates: relayed.clone(),
-            relay_for: vec![],
+            relay_for: marks.clone(),
         })
         .unwrap();
 
@@ -12223,7 +12230,7 @@ mod tests {
                 &[],
                 None,
                 true,
-                Some(relayed.clone()),
+                Some((relayed.clone(), marks.clone())),
                 true
             )),
             vec![
@@ -12272,7 +12279,7 @@ mod tests {
                 &[],
                 None,
                 true,
-                Some(relayed),
+                Some((relayed, marks)),
                 false
             )),
             vec![j, signal, endpoints],

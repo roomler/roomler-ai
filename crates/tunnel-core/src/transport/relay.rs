@@ -710,7 +710,7 @@ const UDP_ALLOC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5)
 /// before we can try the next candidate (`:443`). Fail fast + move on.
 const TLS_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 
-/// Cap on ONE DNS resolution during the ladder walk. `lookup_host` used to
+/// Cap on ONE DNS resolution during the ladder walk. The lookup used to
 /// run UNBOUNDED before each candidate's own timeout even started — and a
 /// resolver gone stale across a VPN transition blocks, not NXDOMAINs
 /// (field 2026-08-21 on the corp laptop: a ~40 s theoretical walk measured
@@ -755,11 +755,11 @@ async fn resolve_udp_candidate(
     }
     let looked = match tokio::time::timeout(
         DNS_RESOLVE_TIMEOUT,
-        tokio::net::lookup_host((host, port)),
+        roomler_os_lookup::lookup_own(format!("{host}:{port}")),
     )
     .await
     {
-        Ok(Ok(mut addrs)) => addrs.next().map(|sa| sa.ip()),
+        Ok(Ok(addrs)) => addrs.first().map(|sa| sa.ip()),
         Ok(Err(_)) | Err(_) => None,
     };
     dns.insert(host.to_string(), looked);
@@ -950,10 +950,10 @@ pub async fn allocate_turn_relay_tls(
     // STUN addressing agrees with the socket.
     let resolved = match pin {
         Some(ip) => SocketAddr::new(ip, port),
-        None => tokio::net::lookup_host((host, port))
+        None => *roomler_os_lookup::lookup_own(format!("{host}:{port}"))
             .await
             .with_context(|| format!("resolve TURNS server {host}:{port}"))?
-            .next()
+            .first()
             .with_context(|| format!("TURNS server {host}:{port} resolved to no addresses"))?,
     };
 

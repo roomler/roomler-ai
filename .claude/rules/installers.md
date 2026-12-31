@@ -2,6 +2,7 @@
 paths:
   - "agents/roomler-setup/**"
   - "crates/roomler-setup-core/**"
+  - "crates/fetch/**"
   - "agents/roomlerd/packaging/**"
   - "agents/roomlerd/wix/**"
   - "agents/roomlerd/wix-perMachine/**"
@@ -89,7 +90,7 @@ paths:
 - The enroll's client had none: a network that accepted the connection and never answered left the step on its hourglass with no words and no Retry.
 - `wizard_shared::http::builder` takes a `Bound` (the whole request, and its connect phase). It is the only place either wizard crate builds a reqwest client or sets a timeout: `request_gate.rs` parses both crates and fails on either anywhere else.
 - A new request states its own bound in a `const` beside it. There is no unbounded `Bound`: a request that truly must not time out would have to add one, by name, with its reason.
-- An enroll that ran out after its request was sent (`!reqwest::Error::is_connect()`) may have spent its single-use token, and its words say so; one that ran out connecting sent nothing (`docs/installation.md`).
+- `roomler_fetch` (`crates/fetch`) alone says whether a failed download is asked for again (#3509); the five rules: `docs/installation.md`, "When a download fails".
 
 ⚠️ **WebView2's browser process runs as the session's user, not as the wizard.**
 - Under over-the-shoulder credentials an elevated wizard is the administrator and its browser the standard user, so the data folder must be one that user can open (`launch::elevated_webview_folder`).
