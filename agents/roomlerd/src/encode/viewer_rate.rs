@@ -1011,6 +1011,7 @@ mod tests {
             climbing: false,
             slow_start: false,
             enabled: true,
+            rest: None,
         }
     }
 
@@ -1027,6 +1028,7 @@ mod tests {
             climbing: false,
             slow_start: true,
             enabled: true,
+            rest: None,
         }
     }
 
