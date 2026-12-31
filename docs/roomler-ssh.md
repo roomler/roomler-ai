@@ -92,7 +92,7 @@ the DERP floor with its org over the Free allowance (a 1 Mbit/s bucket):
 Typing stayed fine throughout: keystroke echo p50 3–4 ms and p95 about 45 ms,
 while a bulk transfer held the bucket full. The netstack now runs **Reno** on
 every socket (`crates/tunnel-core/src/overlay/netstack.rs:646-665`,
-`crates/tunnel-core/Cargo.toml:159-166`).
+`crates/tunnel-core/Cargo.toml:161-168`).
 
 ⚠️ Not smoltcp 0.13's Cubic. It evaluates RFC 8312's curve in bytes rather
 than segments, so after each update the window sits at its 2 KiB floor for
@@ -118,7 +118,7 @@ flowchart LR
   F -->|"0.14: one segment, RTO unchanged"| R["recovered in a round trip"]
 ```
 
-The netstack is on smoltcp 0.14 (`crates/tunnel-core/Cargo.toml:150`). It
+The netstack is on smoltcp 0.14 (`crates/tunnel-core/Cargo.toml:152`). It
 resends one segment, enters Reno fast recovery, and backs off only when the
 timer expires. Measured on the same pair as above, held on the DERP floor with
 its org over the Free allowance, each run a 1 MiB `scp` over roomler SSH:
@@ -1672,7 +1672,7 @@ a grant longer: the caller's `expires_at_ms`, the row's `claim_by`
 (`agent_ssh.rs:496`) and the row's TTL stay on the server's clock. The device's
 daemon also measures its skew against the server's HTTP `Date` at start and
 warns past 60 s (`preflight: clock skew vs server`,
-`agents/roomlerd/src/preflight.rs:117`).
+`agents/roomlerd/src/preflight.rs:118`).
 
 **What bounds a grant that arrives late.** The absolute timestamp was the guard
 against a late grant, and only on a device whose clock was not behind the

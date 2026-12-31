@@ -46,6 +46,8 @@ tracing-subscriber = { workspace = true }
 tracing-appender = "0.2"
 directories = { workspace = true }
 reqwest = { workspace = true }
+# #5385 — the names of `http::resolver`, on threads that no stop waits for.
+roomler-os-lookup = { path = "../os-lookup" }
 sha2 = { workspace = true }
 hex = { workspace = true }
 bson = { workspace = true }

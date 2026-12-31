@@ -13,8 +13,9 @@
 //! running the three probes in parallel via `tokio::join!`, each capped at
 //! 5 s individually.
 
+use roomler_os_lookup::lookup_own;
 use std::time::Duration;
-use tokio::net::{TcpStream, lookup_host};
+use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 // Each reason carries the error's whole `source()` chain: reqwest's
@@ -185,9 +186,9 @@ fn parse_host_port(url: &str) -> Option<(String, u16, &'static str)> {
 }
 
 async fn check_dns(host: String, port: u16) -> Option<Finding> {
-    match timeout(STEP_TIMEOUT, lookup_host(format!("{host}:{port}"))).await {
-        Ok(Ok(mut iter)) => {
-            if iter.next().is_none() {
+    match timeout(STEP_TIMEOUT, lookup_own(format!("{host}:{port}"))).await {
+        Ok(Ok(addresses)) => {
+            if addresses.is_empty() {
                 Some(Finding::DnsFailed {
                     host,
                     reason: "no addresses returned".into(),
@@ -208,7 +209,11 @@ async fn check_dns(host: String, port: u16) -> Option<Finding> {
 }
 
 async fn check_tcp(host: String, port: u16) -> Option<Finding> {
-    match timeout(STEP_TIMEOUT, TcpStream::connect((host.as_str(), port))).await {
+    let connect = async {
+        let addresses = lookup_own(format!("{host}:{port}")).await?;
+        TcpStream::connect(&addresses[..]).await
+    };
+    match timeout(STEP_TIMEOUT, connect).await {
         Ok(Ok(_)) => None,
         Ok(Err(e)) => Some(Finding::TcpFailed {
             host,
@@ -229,7 +234,7 @@ async fn check_clock(scheme: &str, host: String, port: u16) -> Option<Finding> {
     } else {
         format!("{scheme}://{host}:{port}/health")
     };
-    let client = match reqwest::Client::builder().timeout(STEP_TIMEOUT).build() {
+    let client = match crate::http_client::builder().timeout(STEP_TIMEOUT).build() {
         Ok(c) => c,
         Err(e) => {
             return Some(Finding::HttpFailed {

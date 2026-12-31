@@ -95,6 +95,8 @@ webrtc-util = { workspace = true }
 # tunnel-core no longer depends on the fork at all; the fork's gather arm
 # consumes the same crate).
 tcp-turn-conn = { path = "../tcp-turn-conn" }
+# #5385 — names, on threads that no stop waits for.
+roomler-os-lookup = { path = "../os-lookup" }
 
 # Overlay L3 data plane (`overlay` feature): userspace WireGuard via
 # boringtun (pure-Rust Noise state machine — `Tunn::encapsulate` /

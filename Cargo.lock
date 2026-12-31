@@ -8605,6 +8605,7 @@ dependencies = [
  "roomler-localapi",
  "roomler-log-capture",
  "roomler-no-wait",
+ "roomler-os-lookup",
  "rustls",
  "serde",
  "serde_json",
@@ -8815,6 +8816,7 @@ dependencies = [
  "roomler-localapi",
  "roomler-log-capture",
  "roomler-no-wait",
+ "roomler-os-lookup",
  "serde",
  "serde_ignored",
  "serde_json",
@@ -8828,6 +8830,13 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "roomler-os-lookup"
+version = "0.4.271"
+dependencies = [
+ "tokio",
 ]
 
 [[package]]
@@ -8953,6 +8962,7 @@ dependencies = [
  "roomler-fetch",
  "roomler-log-capture",
  "roomler-node-core",
+ "roomler-os-lookup",
  "russh",
  "scrap",
  "serde",

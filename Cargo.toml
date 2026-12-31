@@ -26,6 +26,9 @@ members = [
     # Whether a download that failed is worth asking for again (#3509): the server, the
     # wizard, the CLI and the daemon's updater.
     "crates/fetch",
+    # #5385 — names asked of the OS resolver on threads that no stop of the daemon
+    # waits for: the daemon, the crate it shares with the companion, the tunnel core.
+    "crates/os-lookup",
     # Standalone regional DERP relay (one per relay PoP; ticket-authenticated,
     # DB-free — see crates/derp-relay/src/main.rs).
     "crates/derp-relay",

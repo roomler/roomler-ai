@@ -1180,7 +1180,7 @@ fn update_feed_url_from(over: Option<String>) -> String {
 }
 
 async fn fetch_releases_from(url: &str) -> Result<GithubRelease> {
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .user_agent(concat!("roomlerd/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
         .build()
@@ -1767,7 +1767,7 @@ fn discard_download(path: &std::path::Path) {
 /// is refused before anything is downloaded or written.
 pub(crate) async fn download_asset(asset: &GithubAsset, claimed_release: &str) -> Result<PathBuf> {
     let file_name = plain_file_name(&asset.name)?;
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .user_agent(concat!("roomlerd/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(600))
         .build()
@@ -2101,7 +2101,7 @@ async fn fetch_release_in_feed(url: &str, tag: &str) -> Result<GithubRelease> {
 /// #3818 — every release the update feed at `url` lists. Its errors keep their types
 /// in the chain, so [`failed`] tells what passes from what is final.
 async fn fetch_feed(url: &str) -> Result<Vec<GithubRelease>> {
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .user_agent(concat!("roomlerd/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
         .build()
@@ -2134,7 +2134,7 @@ pub(crate) fn pick_release_by_tag(
 
 /// One release from GitHub's by-tag endpoint at `url`.
 async fn fetch_github_release(url: &str, tag: &str) -> Result<GithubRelease> {
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .user_agent(concat!("roomlerd/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
         .build()
