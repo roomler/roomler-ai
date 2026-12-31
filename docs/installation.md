@@ -177,25 +177,26 @@ takes an error, never a `String`) and adds what it was doing with
 `.context(…)`, so no site can format the cause away. The tracker first settles
 every row (`steps.rs:324`: the open step fails and each pending row reads not
 reached) and sends them, then builds the failure (`fail_as`, `steps.rs:527`,
-which calls `Failure::build`, `agents/roomler-setup/src/failure.rs:129`, the one
+which calls `Failure::build`, `agents/roomler-setup/src/failure.rs:120`, the one
 place the words are made). The step is the tracker's open step, never the
 site's say. One function sends the terminal
 `ProgressEvent::Error { step, kind, status, words, chain }`
 (`progress.rs:216`) to the page and the replay log and writes the same line to
-the wizard's log (`conclude`, `failure.rs:187`). The page titles it "Install
+the wizard's log (`conclude`, `failure.rs:182`). The page titles it "Install
 failed at: ‹the failed row's label›" (`app.js:1888`), shows the words, and keeps
 the whole chain under Details.
 
-The kind (`Kind`, `failure.rs:46`) is decided by walking the error's causes and
+The kind (`Kind`, `failure.rs:49`) is decided by walking the error's causes and
 downcasting each, never by reading its text, and the words follow from it
-(`failure.rs:300`):
+(`failure.rs:306`):
 
 | Kind | Decided on |
 |---|---|
 | `name_not_resolved` | `NameNotResolved`, from the wizard's own resolver (`crates/roomler-setup-core/src/http.rs:105`) |
-| `secure_connection_failed` | `native_tls::Error`, raised in the handshake: an untrusted certificate, or a handshake a middlebox cut, so the words name the usual cause rather than claim one (`failure.rs:313`) |
+| `secure_connection_failed` | `native_tls::Error`, raised in the handshake: an untrusted certificate, or a handshake a middlebox cut, so the words name the usual cause rather than claim one (`failure.rs:319`) |
 | `connection_refused`, `timed_out` | the `io::Error` kind under a request, `reqwest::Error::is_timeout()`; an enroll that ran out after it was sent says that its token may have been used (#4815, below) |
 | `status` | `HttpStatus` (`crates/roomler-setup-core/src/http.rs:155`), the enroll's `EnrollRejected`, `reqwest::Error::status()` |
+| `broke_off` | `reqwest::Error::is_body()`: the answer began and ended before its announced length (#3509). Before it, such a download was told as a `bad_answer`, a block page |
 | `bad_answer`, `unreachable` | an answer that does not decode, any other request error |
 | `local_file` | an `io::Error` no request raised |
 | `refused` | a `package_step::Refusal`, or words with no cause under them (`Said`) |
@@ -239,8 +240,12 @@ and on a `timeout`, `connect_timeout` or `read_timeout` set anywhere but there.
 | Every enroll: the Windows daemon roles (`enroll_issued`), the Linux and macOS person's and system scope's (`enroll_folded`), a Mac's root half and a one-row Mac (`enroll_fresh_as`), the tunnel client (`tunnel_enroll::enroll`) | `ENROLL`, `agents/roomler-setup/src/enroll_step.rs:77` | 60 s | 30 s |
 | The features fetch, the Welcome page's and the install's, and the one-row form's release | `FETCH_BOUND`, `agents/roomler-setup/src/features.rs:48` | 5 s | 5 s |
 | The opt-in diagnostics' send | `SEND_BOUND`, `agents/roomler-setup/src/diagnostics.rs:53` | 3 s | 3 s |
-| The installer's metadata, the companion's release list | `METADATA`, `crates/roomler-setup-core/src/asset_resolver.rs:34` | 30 s | 30 s |
-| The installer's download | `DOWNLOAD`, `asset_resolver.rs:39` | 15 min | 30 s |
+| The installer's metadata, the companion's release list | `METADATA`, `crates/roomler-setup-core/src/asset_resolver.rs:35` | 30 s | 30 s |
+| The installer's download | `DOWNLOAD`, `asset_resolver.rs:40` | 15 min | 30 s |
+
+The last two rows are asked three times at most ([When a download fails](#enrollment--what-every-path-does)).
+A request that used up its whole time is not asked again, so silence keeps the person no longer than
+before.
 
 Two requests the wizard makes through the daemon's crate build their clients
 there, on that crate's own builder with a bound of their own (#4865, below):
@@ -272,12 +277,12 @@ request that ran out does, and reaches the opt-in diagnostics as a failed
 enrollment token is single-use, and a request that was sent may have been
 answered by a server that spent the token while its answer was lost; the wizard
 cannot tell. So on the two steps that spend a token, the enroll and a Mac's root
-half (`spends_a_token`, `agents/roomler-setup/src/failure.rs:218`), a request
+half (`spends_a_token`, `agents/roomler-setup/src/failure.rs:213`), a request
 that ran out after its connect phase (`!reqwest::Error::is_connect()`,
-`failure.rs:282`) adds to its words "The server may have used the enrollment
+`failure.rs:286`) adds to its words "The server may have used the enrollment
 token before its answer was lost: if Retry then says the token was already used,
 get a new one (or pair again) and Retry." (`MAY_HAVE_SPENT_THE_TOKEN`,
-`failure.rs:199`). A request that ran out in its connect phase sent nothing,
+`failure.rs:194`). A request that ran out in its connect phase sent nothing,
 says nothing of the token, and its Retry can use it.
 
 **The token on that Retry.** No enroll path in the wizard can mint a fresh token
@@ -420,21 +425,42 @@ address, and a body can end part-way. Who asks again, and how often:
 | Who | Tries | Asks again after | Then |
 |---|---|---|---|
 | `install.sh` (`fetch`), `install.ps1` (`Get-Remote`) | 3, after 2 s and 5 s | a 5xx, 408 or 429, no connection, 300 s of silence (in `install.ps1` before the first byte only), a body shorter than announced | the error names the address, the last answer and the tries |
-| the server's installer routes (`open`, `crates/modules/fleet/src/asset_stream.rs`) | 1, under a query of its own | | a 500 that names the last answer; a body that breaks off reaches the caller short |
-| the wizard, the daemon's updater, `roomler self-update` | 1 | | the wizard's Retry; the updater's next check |
+| the wizard (`ask_again`, `crates/roomler-setup-core/src/asset_resolver.rs`) | 3, after 2 s and 5 s, none of them later than one request may take | a 5xx, no connection, a body shorter than announced | its words say what failed and that it asked 3 times; its Retry starts again |
+| the server's routes for the MSI and the CLI (`open`, `crates/modules/fleet/src/asset_stream.rs`) | 1, under a query of its own | | a 503 that names the last answer |
+| the server's route for the wizard itself, `/api/setup/{platform}` | 3, after 2 s and 5 s, none later than 30 s after the first | a 5xx, no connection | a 503: a browser is shown a page that says so with a link to try again, a program the JSON |
+| the daemon's updater, `roomler self-update` | 1 | | the updater's next check |
+
+**Whether a failure is worth asking again is one rule** for the wizard and the server, and it is
+`roomler_fetch`'s to say (`crates/fetch`). Its five parts, each with its reason:
+
+1. **One place decides.** With a test in each caller, one gives up on what the others ask for again.
+2. **By the error's type, never by its text.** An address or a server's words can hold "504", and a file
+   refused for its digest or its signature must not be asked for again.
+3. **A 5xx passes, and so does a request with no whole answer. Every 4xx is final**, a 408 and a 429 with
+   it: the host has decided, and asking on spends the quota. The scripts alone ask again after those two.
+4. **A later try asks at `another_address`, with a value drawn for that request alone.** A number that
+   every device uses, such as `?retry=1`, is one more address that an edge can keep an error for.
+5. **Tries multiply, so one side makes them.** The scripts and the wizard make three, so the server's
+   route for them makes one (`Asker`, `asset_stream.rs`).
+
+**A body that breaks off in one of the server's routes is taken up again where it stopped**
+(`Asset::into_body`, `asset_stream.rs`), twice at most, whoever asked. The server asks the host for the
+rest (`Range`) and joins it on only where the answer is a 206 from exactly that byte, of a file as long,
+under the same `ETag`. Otherwise the caller gets the short body, and its own retry is next.
 
 300 s, because a proxy that takes the whole file and scans it before its first byte is silent for as long
 as that lasts. A body that goes silent part-way ends by the same limit in `install.sh`; in Windows
 PowerShell 5.1 by .NET's own 5 min, and in PowerShell 7 by none.
 
 So one install asks GitHub for a file three times at most, through the server or not. A 404, or any other
-answer, is final at once. A later try of an address with no query of its own gets `?retry=…`, and the
-server's one request `?at=…`: neither meets an error kept for the exact address. Every package the two
-scripts install is held, after the last try, against the digest the server names; where it names none,
-the script says so and goes on (an elevated half stops). A file that has a manifest (`…/health`) is asked
-for by that manifest's release, so a release that comes out in between cannot bring other bytes. A
-companion that cannot be fetched, or has another digest, is left out and named; the daemon's install
-goes on. `scripts/install-fetch-check.cjs` runs the two scripts' own functions against a
+answer, is final at once. A later try of an address with no query of its own gets `?retry=…` with a value
+that no other request has, and each of the server's requests `?at=…`: neither meets an error kept for the
+exact address. Every package the two scripts install is held, after the last try, against the digest the
+server names; where it names none, the script says so and goes on (an elevated half stops). A file that
+has a manifest (`…/health`) is asked for by that manifest's release, by the wizard too
+(`of_its_own_release`), so a release that comes out in between cannot bring other bytes. A companion that
+cannot be fetched, or has another digest, is left out and named; the daemon's install goes on.
+`scripts/install-fetch-check.cjs` runs the two scripts' own functions against a
 local server that fails in these ways, under dash, bash, Windows PowerShell 5.1 and PowerShell 7 (CI:
 `install-fetch`). A short body needs the size the release names: Windows PowerShell 5.1's
 `Invoke-WebRequest` ends one without an error.
