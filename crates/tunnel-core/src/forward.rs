@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use roomler_ai_remote_control::signaling::CloseReason;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tracing::{debug, info, trace, warn};
@@ -300,7 +300,23 @@ impl Drop for FlowGauge {
 /// behind in-flight DC chunks and is therefore NOT used to close
 /// the mailbox. The mailbox close is exclusively driven by this
 /// sentinel inside [`FlowDemux::install`].
+///
+/// **The marker is binary; a chunk of data that is this byte goes as text
+/// (#5426).** The two frames have the same bytes, and a frame has nothing else
+/// to tell them apart but its message type, which goes beside them on the wire.
+/// Until #5426 every frame was binary, so a lone `0xFF` of the program's ended
+/// its stream there, and the rest was lost with no error. No release before
+/// that looks at the type. So neither end needs to know the other's release:
+/// the marker is what it always was, and an older end still takes the text
+/// frame for it, as it took the binary one (`docs/tunnels.md`).
 pub(crate) const HALF_CLOSE_MAGIC: &[u8] = &[0xFF];
+
+/// #5426 — how long a chunk that is the lone [`HALF_CLOSE_MAGIC`] byte waits for
+/// the next one, to go with it. In a longer chunk the byte is data to every
+/// release; alone it ends the stream at an end older than #5426. This end does
+/// not know the other's release, so between two newer ends the byte waits for
+/// nothing, and that is the price: this long, for a chunk that is this byte only.
+const LONE_FF_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Reserved `flow_id` for the idle keepalive frame. Real flows start at
 /// 1 (the client's `flow_counter` is `AtomicU32::new(1)` and the agent
@@ -404,8 +420,8 @@ impl FlowDemux {
                 // AFTER all data has been drained. Wire-level
                 // `TcpHalfClose` is also emitted by the sender's
                 // pump (for audit), but only this in-band sentinel
-                // closes the mailbox.
-                if payload == HALF_CLOSE_MAGIC {
+                // closes the mailbox. As text the same byte is data (#5426).
+                if payload == HALF_CLOSE_MAGIC && !msg.is_string {
                     trace!(flow_id, "tunnel flow half-close marker received");
                     end_at_marker(&flows, flow_id).await;
                     return;
@@ -1289,6 +1305,50 @@ pub async fn run_flow_udp_quic(
     }
 }
 
+/// The next chunk of a flow's local stream, `Ok(0)` at its end, as a read of
+/// `local` gives it. Only a chunk that would be the lone [`HALF_CLOSE_MAGIC`] byte
+/// takes with it what comes within [`LONE_FF_WAIT`] (#5426). Where that is the
+/// stream's end or an error, the byte goes first, and `after` holds the other for
+/// the next call: a socket gives an error once, and then an end.
+async fn read_chunk(
+    local: &mut (impl AsyncRead + Unpin),
+    buf: &mut [u8],
+    after: &mut Option<std::io::Result<usize>>,
+) -> std::io::Result<usize> {
+    if let Some(ended) = after.take() {
+        return ended;
+    }
+    let n = local.read(buf).await?;
+    if buf[..n] != *HALF_CLOSE_MAGIC {
+        return Ok(n);
+    }
+    // A read that is dropped at the limit has taken nothing.
+    match tokio::time::timeout(LONE_FF_WAIT, local.read(&mut buf[n..])).await {
+        Ok(Ok(more)) if more > 0 => Ok(n + more),
+        Ok(ended) => {
+            *after = Some(ended);
+            Ok(n)
+        }
+        Err(_) => Ok(n),
+    }
+}
+
+/// Send one chunk of a flow's data, framed: binary, and as text where the chunk
+/// is the [`HALF_CLOSE_MAGIC`] byte (#5426).
+async fn send_chunk(
+    dc: &RTCDataChannel,
+    flow_id: u32,
+    chunk: &[u8],
+) -> Result<usize, webrtc::Error> {
+    let framed = Bytes::from(mux::encode(flow_id, chunk));
+    if chunk == HALF_CLOSE_MAGIC {
+        dc.send_text_bytes(&framed).await?;
+    } else {
+        dc.send(&framed).await?;
+    }
+    Ok(framed.len())
+}
+
 async fn pump_tcp_to_dc(
     mut read_half: tokio::net::tcp::OwnedReadHalf,
     dc: Arc<RTCDataChannel>,
@@ -1298,6 +1358,7 @@ async fn pump_tcp_to_dc(
     stats: Arc<FlowStats>,
 ) -> CloseReason {
     let mut buf = vec![0u8; CHUNK_BYTES - mux::FLOW_ID_HEADER_BYTES];
+    let mut after = None;
     loop {
         // Backpressure gate. Check current buffered_amount; if
         // above HIGH, wait on the notifier (which fires when SCTP
@@ -1362,7 +1423,7 @@ async fn pump_tcp_to_dc(
             }
         }
 
-        let n = match read_half.read(&mut buf).await {
+        let n = match read_chunk(&mut read_half, &mut buf, &mut after).await {
             Ok(0) => {
                 // Local TCP read half hit EOF. Send the in-band
                 // sentinel on the DC so the peer's FlowDemux closes
@@ -1390,12 +1451,13 @@ async fn pump_tcp_to_dc(
         stats.moved();
         stats.add_session_out(n as u64);
 
-        let framed = mux::encode(flow_id, &buf[..n]);
-        let framed_len = framed.len();
-        if let Err(e) = dc.send(&Bytes::from(framed)).await {
-            debug!(flow_id, %e, "tunnel pump DC send error");
-            return CloseReason::IoError;
-        }
+        let framed_len = match send_chunk(&dc, flow_id, &buf[..n]).await {
+            Ok(len) => len,
+            Err(e) => {
+                debug!(flow_id, %e, "tunnel pump DC send error");
+                return CloseReason::IoError;
+            }
+        };
         stats
             .dc_send_bytes
             .fetch_add(framed_len as u64, Ordering::Relaxed);
@@ -1597,6 +1659,9 @@ impl Drop for SendUntilEnd {
         }
     }
 }
+
+#[cfg(test)]
+mod lone_ff_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -2230,7 +2295,7 @@ pub(crate) mod tests {
     }
 
     /// A connected TCP pair over loopback.
-    async fn tcp_pair() -> (TcpStream, TcpStream) {
+    pub(super) async fn tcp_pair() -> (TcpStream, TcpStream) {
         let listener = tokio::net::TcpListener::bind(loopback()).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let near = TcpStream::connect(addr).await.unwrap();
@@ -2589,7 +2654,7 @@ pub(crate) mod tests {
 
     /// FR-163 P2 — a connected local DC pair: (offerer = the client's role,
     /// answerer = the exit's), each pool open.
-    async fn open_dc_pair() -> (TunnelPeer, TunnelPeer) {
+    pub(super) async fn open_dc_pair() -> (TunnelPeer, TunnelPeer) {
         let offerer = TunnelPeer::new(vec![]).await.unwrap();
         let answerer = TunnelPeer::new(vec![]).await.unwrap();
         let answerer_pc = answerer.peer_connection();

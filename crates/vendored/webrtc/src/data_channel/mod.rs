@@ -397,13 +397,22 @@ impl RTCDataChannel {
 
     /// send_text sends the text message to the DataChannel peer
     pub async fn send_text(&self, s: impl Into<String>) -> Result<usize> {
+        self.send_text_bytes(&Bytes::from(s.into())).await
+    }
+
+    /// roomler patch (#5426): sends `data` as a text message, as it is. `send_text`
+    /// takes a `String`, so nothing but UTF-8. A message's type, text or binary, goes
+    /// beside its bytes and reaches the peer's `on_message` as `is_string`, and the
+    /// tunnel tells two of its frames with the same bytes apart by it. For a peer that
+    /// is this crate too: a browser decodes a text message as UTF-8.
+    pub async fn send_text_bytes(&self, data: &Bytes) -> Result<usize> {
         self.ensure_open()?;
 
         // roomler patch (#3716): as in `send`.
         let _turn = self.send_lock.lock().await;
         let data_channel = self.data_channel.lock().await.clone();
         if let Some(dc) = data_channel {
-            Ok(dc.write_data_channel(&Bytes::from(s.into()), true).await?)
+            Ok(dc.write_data_channel(data, true).await?)
         } else {
             Err(Error::ErrClosedPipe)
         }
