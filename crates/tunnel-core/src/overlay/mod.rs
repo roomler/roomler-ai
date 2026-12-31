@@ -82,6 +82,12 @@ pub(crate) mod path;
 /// FR-97 P1b — a Mac serves as an exit or subnet router through pf.
 pub(crate) mod pf;
 pub mod relay_link;
+/// #3471 — Windows' calls about routes and interfaces, each timed for the route
+/// guard's pass it is part of.
+#[cfg(all(feature = "overlay-l3", windows))]
+mod route_calls;
+#[cfg_attr(not(feature = "overlay-l3"), allow(dead_code))]
+pub(crate) mod route_pass;
 pub mod router;
 pub mod runtime;
 /// FR-110 — the buffers a carrier socket asks for. At the OS default the
