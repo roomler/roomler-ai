@@ -328,11 +328,11 @@ that swap would put an ephemeral row beside another org.
 
 The daemon keeps the row it started as: its primary's server, org, `agent_id`
 and `ephemeral` (`updater::RunRow`, taken at
-`agents/roomlerd/src/app.rs:5249`). On an OS stop the gate
+`agents/roomlerd/src/app.rs:5237`). On an OS stop the gate
 (`updater::should_self_unenroll`, `agents/roomlerd/src/updater.rs:604-610`,
 unchanged) reads the run's own `ephemeral`, and the removal targets the run's
 own row (`updater::stop_removal`, `:7810-7839`, at
-`agents/roomlerd/src/app.rs:6578-6606`):
+`agents/roomlerd/src/app.rs:6413-6441`):
 
 | The file at the stop | The stop removes |
 |---|---|
