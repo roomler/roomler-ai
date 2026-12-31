@@ -233,10 +233,10 @@ flowchart LR
   `update-attempt` marker written before the spawn is what keeps the row
   ([`updater.rs:2164`](../agents/roomlerd/src/updater.rs#L2164)).
 - **`service uninstall` does not stop the daemon, on purpose.** On a major
-  upgrade, Windows Installer runs the old product's uninstall, which runs
+  upgrade, Windows Installer runs the old product's uninstall, which ran
   `service uninstall` from the outgoing binary (`UnregisterAutostart` in
-  `wix/main.wxs`). A stop there would unenroll an ephemeral device on every
-  manual upgrade.
+  `wix/main.wxs`) in every upgrade to a release before #5367. A stop there would
+  unenroll an ephemeral device on every manual upgrade.
 - **The MSI's own stops tell an upgrade from an uninstall (#3292).** Since neither
   of the above stops a running daemon, the per-user MSI does. An upgrade's
   `StopOldDaemon` runs `service stop --for-upgrade`, which records an update attempt

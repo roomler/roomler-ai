@@ -4,7 +4,7 @@ license = "MPL-2.0"
 publish = false
 version.workspace = true
 edition.workspace = true
-description = "The MSIs' custom actions (all in the per-Machine package, two of them in the per-User one, #5494) that carry the Roomler service's Environment across a major upgrade (#3375), tell a rollback the SystemContext mode from before the install (#5113), stop the service before Windows Installer looks for files in use (#5196), ask for a restart only where a file waits for one (#5216), and keep the files an install puts in place across the next boot (#4196, #5128, #5133)."
+description = "The MSIs' custom actions (all in the per-Machine package, some of them in the per-User one, #5494) that carry the Roomler service's Environment across a major upgrade (#3375), tell a rollback the SystemContext mode from before the install (#5113), stop the service before Windows Installer looks for files in use (#5196), ask for a restart only where a file waits for one (#5216), keep the files an install puts in place across the next boot (#4196, #5128, #5133), and have a per-user update meet no file in use (#5367)."
 
 # msiexec loads this DLL from the MSI's Binary table, on a machine that may have
 # no VC++ redistributable, so the release lane and installer-smoke build it with
@@ -53,6 +53,11 @@ embed-resource = "3"
 
 [target.'cfg(windows)'.dev-dependencies]
 roomler-no-wait = { path = "../../crates/no-wait", features = ["test-fixtures"] }
+# tests/unload.rs asks where each thread of its process began.
+windows-sys = { version = "0.59", features = [
+    "Wdk_System_Threading",
+    "Win32_System_ProcessStatus",
+] }
 
 [lints]
 workspace = true

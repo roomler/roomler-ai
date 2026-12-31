@@ -2130,12 +2130,12 @@ jobs:
       # carry's encoding and merge rule, and read the per-Machine wxs for the
       # entry points, the hidden properties and the order the carry needs.
       # roomler-no-wait is Windows' alone, so no Linux lane compiles it. Its tests
-      # have a file open from a second handle of their own.
+      # have a file open from a second handle of their own. #5367 — `--test unload`: the DLL itself, unloaded after each step.
       - name: The MSI's custom-action DLL, roomler-boot-ops and roomler-no-wait on Windows — clippy + unit tests (#3375, #5133)
         if: ${{ !cancelled() && matrix.part == 1 }}
         run: |
           cargo clippy -p roomler-msi-ca -p roomler-boot-ops -p roomler-no-wait --all-targets -- -D warnings
-          cargo test -p roomler-msi-ca -p roomler-boot-ops -p roomler-no-wait --lib
+          cargo test -p roomler-msi-ca -p roomler-boot-ops -p roomler-no-wait --lib --test unload
       # #3116 — the setup wizard's Windows half ran in NO lane: its unit tests
       # run on Linux and its `cargo check` on macOS, so every
       # `#[cfg(target_os = "windows")]` arm of the daemon pipeline (the MSI,
