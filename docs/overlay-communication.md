@@ -117,7 +117,9 @@ numbers. On `rc:overlay.join` the server looks the machine up by
   writes take `deleted_at: null` in their filter, the predicate of the lookup
   and of the release's compare-and-swap, so a node released since the lookup
   is answered `None`, nothing is written, and the join takes a fresh lease as
-  below (`OverlayNodeDao::rehydrate`,
+  below. The filter also names the device that the lookup found the node to be
+  of, since an agent and a tunnel client of one machine have one node between
+  them (`OverlayNodeDao::rehydrate`,
   `crates/services/src/dao/overlay_node.rs:293`, #4674).
 - **no live node** → `allocate_host` pops the head of `free_hosts` (FIFO, so an
   address gets the longest possible cool-down before reuse) and falls back to
@@ -186,7 +188,7 @@ as the record of who held them — which matters precisely because addresses now
 recycle. The three unique indexes on `overlay_nodes` are scoped to live rows, so
 a tombstone holds neither its address nor its MagicDNS name.
 
-**A removal and a join agree in any order (#4674).** Three properties hold
+**A removal and a join agree in any order (#4674).** Four properties hold
 together:
 
 - **A join checks its owner again after its write.** Once it has written its
@@ -194,11 +196,17 @@ together:
   owner's row (the agent's or the tunnel client's) and its org again, on the
   primary, and applies its start's two gates once more
   (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3858`,
-  called at `:654`). A removed or missing owner row, one that cannot be read,
-  or an archived org releases the node through the one writer above, and the
-  join sends nothing else; only for the row that cannot be read is the device
-  told that its join failed (#5580). An org that cannot be read admits, as at
-  the start.
+  called at `:654`). A removed or missing owner row or an archived org
+  releases the node through the one writer above, and the join sends nothing.
+  An org that cannot be read admits, as at the start.
+- **An owner row that cannot be read ends the join, and the device keeps the
+  node it had (#5580).** The device is told that its join failed, and nothing
+  else is sent. A node that was this device's before the join stays: the join
+  gave it nothing, so the device's removal finds the node as it would have
+  without the join. A node that the join itself gave the device, a fresh one or
+  the one of the machine's other device, is released: the device's removal may
+  have looked for its node before that write, and nothing would look for it
+  again.
 - **A device's removal releases the machine's node again after its row.**
   `remove_agent_device` runs the holders (`agent_removed`, network's release),
   deletes the row, tells the holders once more (`agent_row_removed`,
@@ -214,7 +222,8 @@ together:
   `crates/modules/network/src/hooks.rs:359`). Both read the nodes they release
   on the primary, so for those two the join's check and their one release are
   enough.
-- **The rehydrate updates a node only while that node is live** (above).
+- **The rehydrate updates a node only while that node is live**, and only while
+  it is of the device that the lookup found it to be of (above).
 
 Two consequences worth knowing:
 

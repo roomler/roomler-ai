@@ -4,6 +4,9 @@
 //! however many devices of the same machine name join beside it, and a join that ends
 //! without a node is answered.
 //!
+//! A join reads its device's row once more after it wrote the node. When that read fails, a
+//! device keeps the node it had, and one that is removed meanwhile has none in the end.
+//!
 //! Every device here is called the same: [`enroll`] gives each one the same machine name.
 //! Two devices that a person renames to one name at the same moment are the last cell.
 
@@ -102,6 +105,21 @@ impl Device {
     async fn joins(&mut self) -> Value {
         self.asks_to_join().await;
         self.is_answered().await.expect("an answer to the join")
+    }
+
+    /// Whether anything that comes within two seconds names a node to drop.
+    async fn is_told_to_drop_anybody(&mut self) -> bool {
+        let until = Instant::now() + Duration::from_secs(2);
+        while let Ok(Some(Ok(message))) = timeout_at(until, self.ws.next()).await {
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let message: Value = serde_json::from_str(&text).expect("JSON");
+            if message["removes"].as_array().is_some_and(|r| !r.is_empty()) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -441,6 +459,181 @@ async fn a_join_that_the_database_fails_is_answered() {
     is_a_retryable_refusal(&device.joins().await);
     assert!(stall.lost_all());
     assert_eq!(device.joins().await["t"], "rc:overlay.netmap");
+}
+
+/// The join's look at the device's row behind its write fails. The driver asks a second time
+/// for a read.
+fn loses_the_look_at(stall: &MongoStall, device: &Device, org: &SeededTenant) {
+    let row = doc! { "_id": device.agent, "tenant_id": org_id(org) };
+    for _ in 0..2 {
+        stall.lose_request_where("find", "agents", row.clone());
+    }
+}
+
+/// A device that has a node joins again, and the look at its row fails. It keeps the node,
+/// with its address and with what an admin gave it; its peer is not told to drop it; and its
+/// next join has it.
+#[tokio::test]
+async fn a_later_join_that_cannot_read_its_device_keeps_the_node() {
+    let (app, stall) = on_a_database_that_waits().await;
+    let org = app.seed_tenant("first-join-keeps").await;
+    let mut device = Device::new(&app, &org, 1).await;
+    let mut peer = Device::new(&app, &org, 2).await;
+    let first = device.joins().await;
+    assert_eq!(first["t"], "rc:overlay.netmap");
+    assert_eq!(peer.joins().await["t"], "rc:overlay.netmap");
+    let rows = app.db.collection::<Document>("overlay_nodes");
+    let its_own = doc! { "node_ref.id": device.agent };
+    let given = doc! { "approved_routes": ["192.0.2.0/24"], "is_exit_node": true };
+    let done = rows.update_one(its_own.clone(), doc! { "$set": given });
+    assert_eq!(done.await.unwrap().matched_count, 1);
+    let before = rows.find_one(its_own.clone()).await.unwrap().unwrap();
+    // What the server reads of a device that has just connected is over.
+    sleep(Duration::from_secs(1)).await;
+
+    loses_the_look_at(&stall, &device, &org);
+    is_a_retryable_refusal(&device.joins().await);
+    assert!(stall.lost_all());
+    let after = rows.find_one(its_own.clone()).await.unwrap().unwrap();
+    let kept = [
+        "_id",
+        "overlay_ip",
+        "name",
+        "approved_routes",
+        "is_exit_node",
+        "deleted_at",
+    ];
+    for field in kept {
+        assert_eq!(after.get(field), before.get(field), "{field}");
+    }
+    let network = network(&app, &org).await;
+    assert!(network.free_hosts.is_empty(), "{:?}", network.free_hosts);
+    assert!(!peer.is_told_to_drop_anybody().await);
+
+    let again = device.joins().await;
+    assert_eq!(again["t"], "rc:overlay.netmap", "{again}");
+    assert_eq!(again["self_ip"], first["self_ip"]);
+    assert_eq!(rows.count_documents(its_own).await.unwrap(), 1);
+}
+
+/// The look succeeds and says that the device's row is removed, or is gone: a node that the
+/// device had goes back all the same, and nothing is sent.
+#[tokio::test]
+async fn a_later_join_of_a_device_that_is_gone_gives_the_node_back() {
+    let (app, stall) = on_a_database_that_waits().await;
+    let agents = app.db.collection::<Document>("agents");
+    for (org, removed) in [("first-join-removed", true), ("first-join-gone", false)] {
+        let org = app.seed_tenant(org).await;
+        let mut device = Device::new(&app, &org, 1).await;
+        assert_eq!(device.joins().await["t"], "rc:overlay.netmap");
+        sleep(Duration::from_secs(1)).await;
+        let row = doc! { "_id": device.agent, "tenant_id": org_id(&org) };
+        stall.hold_next_where("find", "agents", row.clone());
+        device.asks_to_join().await;
+        come_to_it(&stall, 1).await;
+        // The row alone: the removal's own two looks for a node are not here.
+        if removed {
+            let now = doc! { "$set": { "deleted_at": bson::DateTime::now() } };
+            agents.update_one(row, now).await.unwrap();
+        } else {
+            agents.delete_one(row).await.unwrap();
+        }
+        stall.release();
+        has_no_node(&app, &device).await;
+        // The address comes behind the node.
+        timeout(WAIT, async {
+            while network(&app, &org).await.free_hosts != [1] {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the address is free again");
+    }
+}
+
+/// Where a join is, while its device is removed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Crossed {
+    /// It found the device's node, and is about to write it.
+    BeforeItsWrite,
+    /// It wrote the node, and is about to look at the device's row.
+    BehindItsWrite,
+    /// As the first, with a node that another device of the same machine has.
+    AtTheNodeOfAnother,
+    /// As the first, and another device of the same machine takes the node before the
+    /// removal, which leaves it alone for that.
+    AtANodeThatGoesToAnother,
+}
+
+/// A device is removed, wholly, while a join of its own is under way, and then the join's look
+/// at the device's row fails. In whichever order they cross, the removed device has no node.
+#[tokio::test]
+async fn a_removed_device_has_no_node_when_its_join_cannot_read_it() {
+    use Crossed::*;
+    let (app, stall) = on_a_database_that_waits().await;
+    let rows = app.db.collection::<Document>("overlay_nodes");
+    for (i, crossed) in [
+        BeforeItsWrite,
+        BehindItsWrite,
+        AtTheNodeOfAnother,
+        AtANodeThatGoesToAnother,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        println!("STEP {crossed:?}");
+        let org = app.seed_tenant(&format!("first-join-crossed-{i}")).await;
+        let mut device = Device::new(&app, &org, 1).await;
+        if crossed == AtTheNodeOfAnother {
+            a_node(&app, &org, &device.machine, "of-another", 100).await;
+        } else {
+            assert_eq!(device.joins().await["t"], "rc:overlay.netmap");
+        }
+        sleep(Duration::from_secs(1)).await;
+        if crossed == BehindItsWrite {
+            let row = doc! { "_id": device.agent, "tenant_id": org_id(&org) };
+            stall.hold_next_where("find", "agents", row);
+        } else {
+            stall.hold_next_where("findAndModify", "overlay_nodes", doc! {});
+        }
+        device.asks_to_join().await;
+        come_to_it(&stall, 1).await;
+        if crossed == AtANodeThatGoesToAnother {
+            let another = NodeRef::TunnelClient {
+                tunnel_client_id: ObjectId::new(),
+            };
+            let another = doc! { "$set": { "node_ref": bson::to_bson(&another).unwrap() } };
+            let done = rows.update_one(doc! { "node_ref.id": device.agent }, another);
+            assert_eq!(done.await.unwrap().matched_count, 1);
+        }
+
+        let path = format!("/api/tenant/{}/agent/{}", org.tenant_id, device.agent);
+        let removed = app.auth_delete(&path, &org.admin.access_token);
+        assert_eq!(removed.send().await.unwrap().status().as_u16(), 200);
+        loses_the_look_at(&stall, &device, &org);
+        stall.release();
+
+        // The join wrote its node, if it writes one, before that look.
+        timeout(WAIT, async {
+            while !stall.lost_all() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the join's look at the device's row");
+        has_no_node(&app, &device).await;
+    }
+}
+
+/// The device ends without a live node.
+async fn has_no_node(app: &TestApp, device: &Device) {
+    let rows = app.db.collection::<Document>("overlay_nodes");
+    let its_own = doc! { "node_ref.id": device.agent, "deleted_at": null };
+    let until = Instant::now() + Duration::from_secs(5);
+    while rows.count_documents(its_own.clone()).await.unwrap() > 0 {
+        assert!(Instant::now() < until, "a removed device has a live node");
+        sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// A network whose row does not decode is one that no other try can use.

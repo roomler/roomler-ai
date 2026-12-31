@@ -1547,6 +1547,7 @@ mod a_removal_and_a_join_agree {
             .rehydrate(
                 node.id.unwrap(),
                 &node.node_ref,
+                &node.node_ref,
                 &node.name,
                 key,
                 node.key_epoch + 1,
@@ -1647,6 +1648,39 @@ mod a_removal_and_a_join_agree {
                 .is_none(),
             "the machine has no live node"
         );
+    }
+
+    /// `rehydrate` updates a node only while it is of the device that the caller
+    /// found it to be of. Once the machine's other device has it, a join that read it
+    /// before writes nothing, with a key to retire or without.
+    #[tokio::test]
+    async fn rehydrate_leaves_a_node_that_has_gone_to_another_device() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovagree11").await;
+        let ipam = Ipam::new(&app, tid(&seeded.tenant_id)).await;
+        let node = ipam
+            .create_node("mach-both", "both", "192.0.2.1")
+            .await
+            .unwrap();
+        let id = node.id.unwrap();
+        let other = NodeRef::TunnelClient {
+            tunnel_client_id: ObjectId::new(),
+        };
+        let rows = app.db.collection::<bson::Document>("overlay_nodes");
+        let to_the_other = doc! { "$set": { "node_ref": bson::to_bson(&other).unwrap() } };
+        rows.update_one(doc! { "_id": id }, to_the_other)
+            .await
+            .unwrap();
+        for retire in [None, Some(retired(&node))] {
+            let answer = rehydrate_under(&ipam, &node, "pk-other", retire.as_ref())
+                .await
+                .unwrap();
+            assert!(answer.is_none(), "it is another device's by now");
+        }
+        let after = ipam.nodes.base.find_by_id(id).await.unwrap();
+        assert_eq!(after.node_ref, other);
+        assert_eq!(after.wg_public_key, node.wg_public_key);
+        assert!(after.retired_keys.is_empty());
     }
 
     // ── The join's check of its owner after its write ───────────────────────

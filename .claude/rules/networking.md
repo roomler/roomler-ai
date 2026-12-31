@@ -48,6 +48,7 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 
 - **The release order is load-bearing:** CAS-tombstone → pool the host → hand the node in as gone (`teller::gone`), which tells the devices.
   - Winning the CAS is the release token, so two concurrent removals can't pool one host twice. This order only ever leaks a host.
+- ⚠️ **A join that cannot read its owner's row after its write keeps the node only if it was this device's before** (`had_it`, #5580). "Always keep" leaves a removed device a live node: its removal may have looked for one before the join wrote it.
 - ⚠️ **Pooling before the tombstone** would hand the address out while the old row still held it, and the unique index would lock that joiner out permanently.
 - ⚠️ Rows are tombstoned, not deleted, and lookups are live-scoped ⇒ **removal is final**: a re-enrolled machine gets a fresh lease, never the revived tombstone.
   - Its agent row comes back as a new device (#3627). Before the row is live, `agent_revived` releases a lease the removal left, through `release_overlay_node` (the same order), and takes the device out of the tunnel policies. Evict = "force a new lease", not a ban.

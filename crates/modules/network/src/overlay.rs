@@ -470,7 +470,8 @@ async fn handle_overlay_join(
     // next round, on the primary: the write that was refused saw that node there.
     const ROUNDS: usize = 3;
     let mut round = 1;
-    let self_node = loop {
+    // Beside the node: whether it was this device's before the join wrote it.
+    let (self_node, had_it) = loop {
         let nodes = &state.overlay_nodes;
         let live = if round == 1 {
             nodes
@@ -491,7 +492,9 @@ async fn handle_overlay_join(
         };
         // #4674 — the rehydrate writes only while the node is live. A node released
         // since the lookup answers `None`: nothing was written, and the join takes a
-        // fresh lease below, as for no live node.
+        // fresh lease below, as for no live node. So does one that has gone to the
+        // other device of this machine since; the lease meets it there, and the next
+        // round finds it.
         if let Some(existing) = live {
             let Some(id) = existing.id else { return false };
             // Keep the existing stable name (DNS mustn't churn on rejoin);
@@ -522,6 +525,7 @@ async fn handle_overlay_join(
                 let written = nodes
                     .rehydrate(
                         id,
+                        &existing.node_ref,
                         &node_ref,
                         &name,
                         &wg_public_key,
@@ -553,10 +557,10 @@ async fn handle_overlay_join(
                 }
             };
             match rehydrated {
-                Ok(Some(n)) => break n,
+                Ok(Some(n)) => break (n, existing.node_ref == node_ref),
                 Ok(None) => {
                     debug!(%tenant_id, %machine_id, node = %id,
-                        "overlay.join: the live node it found is released; taking a fresh lease");
+                        "overlay.join: the live node it found is released, or another device's by now; taking a fresh lease");
                 }
                 Err(e) => {
                     warn!(%tenant_id, %e, "overlay.join: rehydrate failed");
@@ -589,7 +593,7 @@ async fn handle_overlay_join(
             exit_serves_v6,
         };
         match lease::take(state, &network, network_id, &base_name, node).await {
-            Ok(n) => break n,
+            Ok(n) => break (n, false),
             Err(lease::NotTaken::HasNode) if round < ROUNDS => {
                 debug!(%tenant_id, %machine_id, round,
                     "overlay.join: another join of this device wrote its node; taking that one");
@@ -610,10 +614,20 @@ async fn handle_overlay_join(
     // node through the one release, and the join sends nothing, as the start
     // sends nothing for a removed row. A row that could not be read is said, as
     // at the start.
+    //
+    // ⚠️ After such a read the node stays only if the device had it before this
+    // join. Then the join gave the device nothing, and a removal that ran beside
+    // it finds the node as it would have without it. A node that this join gave
+    // the device may have come behind the last look of the device's removal, and
+    // nobody would look for it again: it is released. That costs the device
+    // nothing, since nobody was told of its address yet.
     match settle_join_against_owner(state, ident, &self_node).await {
         JoinSettlement::Admitted => {}
         JoinSettlement::Released => return false,
         JoinSettlement::Unread => {
+            if !had_it {
+                release_overlay_node(state, &self_node, JOIN_OWNER_UNREAD).await;
+            }
             refuse_unread("this device's record could not be read").await;
             return false;
         }
@@ -3348,14 +3362,16 @@ pub enum JoinSettlement {
     /// The owner's row is removed or gone, or its org is archived: the node the
     /// join wrote is released, and the join sends nothing.
     Released,
-    /// The owner's row could not be read. The node is released as well, and the
-    /// device is told that the join failed (#5580).
+    /// The owner's row could not be read, so nothing is known, and nothing was
+    /// done: the join, which knows whose the node was before it, decides about
+    /// the node, and the device is told that the join failed (#5580).
     Unread,
 }
 
 /// The release reason when the owner's row is removed or gone at the check.
 const JOIN_OWNER_REMOVED: &str = "join_owner_removed";
-/// The release reason when the owner's row could not be read at the check.
+/// The release reason when the owner's row could not be read at the check, for a
+/// node that the join gave the device.
 const JOIN_OWNER_UNREAD: &str = "join_owner_unread";
 /// The release reason when the owner's org is archived at the check.
 const JOIN_ORG_ARCHIVED: &str = "join_org_archived";
@@ -3381,7 +3397,9 @@ const JOIN_ORG_ARCHIVED: &str = "join_org_archived";
 ///
 /// A failed read does what the start's does. An owner row that cannot be read
 /// refuses, as the start admits no join whose owner it could not read; an org
-/// that cannot be read admits, as the start's archive read goes on.
+/// that cannot be read admits, as the start's archive read goes on. A refusal for
+/// an unread owner releases nothing here: a node that the device had before the
+/// join is not the join's to take, and only the join knows (`had_it`).
 pub async fn settle_join_against_owner(
     state: &NetworkState,
     ident: NodeIdentity,
@@ -3407,7 +3425,7 @@ pub async fn settle_join_against_owner(
         Err(e) => {
             warn!(?ident, %tenant_id, %e,
                 "overlay.join: the owner's row could not be read at the check after the write");
-            Some(JOIN_OWNER_UNREAD)
+            return JoinSettlement::Unread;
         }
     };
     let refusal = match refusal {
@@ -3428,11 +3446,7 @@ pub async fn settle_join_against_owner(
     warn!(?ident, %tenant_id, node = ?node.id, reason,
         "overlay.join: refused at the check after the write; releasing the node it wrote");
     release_overlay_node(state, node, reason).await;
-    if reason == JOIN_OWNER_UNREAD {
-        JoinSettlement::Unread
-    } else {
-        JoinSettlement::Released
-    }
+    JoinSettlement::Released
 }
 
 /// FR-163 — what a compile matches a node by, from its backing row's `owner`
