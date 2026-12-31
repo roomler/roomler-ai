@@ -6025,10 +6025,14 @@ mod gives_way_tests {
             let late = enc.rebuild_spec_at(DIMS.0, DIMS.1, 30, 2_000_000);
 
             let wrong = gpu_frame(&pool, (320, 240), 9);
-            let last = (0..3)
-                .map(|_| ladder.on_error(&enc.encode_sync(&wrong).expect_err("another size")))
-                .next_back();
-            assert_eq!(last, Some(EncodeErrorAction::Rebuild));
+            for step in [
+                EncodeErrorAction::Retry,
+                EncodeErrorAction::Retry,
+                EncodeErrorAction::Rebuild,
+            ] {
+                let e = enc.encode_sync(&wrong).expect_err("another size");
+                assert_eq!(ladder.on_error(&e), step, "{name}: {e:#}");
+            }
             drop(enc);
 
             let mut enc = open(&ladder, 10).expect("the CPU form");
