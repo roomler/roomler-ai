@@ -613,9 +613,9 @@ async fn send_one(p: &mut Parts, epoch: u64, stamped_at: Instant, taken_at: Inst
         if p.lane.written(&out, ok) {
             p.frames_sent.fetch_add(1, Relaxed);
             p.bytes_written.fetch_add(total as u64, Relaxed);
-            let shared = writing.as_ref().is_some_and(Writing::shared);
+            let beside = writing.as_ref().map_or(0, Writing::beside);
             p.goodput
-                .record_beside(total as u64, ser_start.elapsed(), key, shared);
+                .record_beside(total as u64, ser_start.elapsed(), key, beside);
             let done = Instant::now();
             let m = Measured::of(stamped_at, taken_at, done);
             p.send_wait.sent(stamped_at, done);

@@ -218,8 +218,8 @@ pub(super) async fn over(
                 written.fetch_add(len as u64, Ordering::Relaxed);
                 inflight.fetch_sub(len as u64, Ordering::Relaxed);
                 *head.lock().unwrap() = None;
-                let shared = writing.as_ref().is_some_and(Writing::shared);
-                sink.record_beside(len as u64, began.elapsed(), k == 0, shared);
+                let beside = writing.as_ref().map_or(0, Writing::beside);
+                sink.record_beside(len as u64, began.elapsed(), k == 0, beside);
                 if let Some(w) = writing {
                     w.taken();
                 }

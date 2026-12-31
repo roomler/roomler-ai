@@ -62,12 +62,6 @@ fn of_the_path(read: &BlockedSend, limit_bps: u64) -> bool {
     limit_bps == 0 || bps < limit_bps as f64 * 0.75
 }
 
-/// Whether `video` bytes of `all` were the video's share, and not nearly all: more
-/// than a quarter was another channel's.
-fn is_a_share(video: u64, all: u64) -> bool {
-    video.saturating_mul(4) < all.saturating_mul(3)
-}
-
 /// A frame's bytes, when the pump handed it over, and whether it is a key frame.
 #[derive(Debug, Clone, Copy)]
 struct Handed {
@@ -76,12 +70,11 @@ struct Handed {
     key: bool,
 }
 
-/// A time in which SCTP's queue never ran empty of video.
+/// A time in which SCTP's queue never ran empty of video, whatever else was in it.
 #[derive(Debug, Clone, Copy)]
 struct Span {
     from: Instant,
-    /// Video that had left by then, and all that had, bytes.
-    out: u64,
+    /// What had left by then, of every channel, bytes.
     sent: u64,
     key: bool,
 }
@@ -93,13 +86,11 @@ struct Frames {
     /// Those SCTP took and has not sent whole, each with what will have left
     /// its queue once it has.
     taken: VecDeque<(u64, Handed)>,
-    /// The bytes of those it has, and whether a key frame left since the gate
-    /// last looked.
-    whole: u64,
+    /// Whether a key frame left since the gate last looked.
     key: bool,
     /// From the gate's shutting until the queue runs empty.
     full: bool,
-    /// Video that had left when the gate last looked, bytes.
+    /// What had left when the gate last looked, bytes.
     seen: u64,
     span: Option<Span>,
 }
@@ -107,7 +98,6 @@ struct Frames {
 impl Frames {
     fn drop_sent(&mut self, sent: u64) {
         while let Some((_, f)) = self.taken.pop_front_if(|(mark, _)| *mark <= sent) {
-            self.whole += f.len as u64;
             self.key |= f.key;
         }
         // Empty even for a moment: some of the time since then is the screen's,
@@ -130,22 +120,19 @@ impl Frames {
     }
 
     /// What the path carried once the gate has shut, for as long as the queue
-    /// has not run empty since: the video that left it, over
+    /// has not run empty since: all that left it, a file's bytes too, over
     /// [`MIN_WINDOW_BLOCKED`] at least. `sent` was read at `now`. Where nothing
     /// left for that long the path stood still, and what follows is read anew.
     fn carried(&mut self, shuts: bool, sent: u64, now: Instant) -> Option<BlockedSend> {
-        let first = self.taken.front().copied();
-        let part = first.map_or(0, |(mark, f)| (f.len as u64).saturating_sub(mark - sent));
-        let out = self.whole + part;
-        let moved = out > std::mem::replace(&mut self.seen, out);
-        let key = std::mem::take(&mut self.key) || first.is_some_and(|(_, f)| f.key);
+        let moved = sent > std::mem::replace(&mut self.seen, sent);
+        let first_is_key = self.taken.front().is_some_and(|(_, f)| f.key);
+        let key = std::mem::take(&mut self.key) || first_is_key;
         self.full |= shuts;
         if !self.full {
             return None;
         }
         let next = Span {
             from: now,
-            out,
             sent,
             key: false,
         };
@@ -154,12 +141,11 @@ impl Frames {
             return None;
         };
         span.key |= key;
-        let bytes = out - span.out;
         let read = BlockedSend {
-            bytes,
+            bytes: sent - span.sent,
             elapsed: now.saturating_duration_since(span.from),
             keyframe: span.key,
-            shared: is_a_share(bytes, sent - span.sent),
+            beside: 0,
         };
         if read.elapsed < MIN_WINDOW_BLOCKED {
             return None;
@@ -265,7 +251,7 @@ impl Waiting {
         Writing {
             waiting: self,
             len,
-            written: self.queue().map(Queue::written),
+            sent: self.queue().map(Queue::sent),
         }
     }
 
@@ -329,19 +315,19 @@ pub fn word(waiting: Option<&Waiting>) -> String {
 pub struct Writing<'a> {
     waiting: &'a Waiting,
     len: usize,
-    /// All that was ever written into SCTP's queue when its own write began.
-    written: Option<u64>,
+    /// All that had ever left SCTP's queue when its own write began.
+    sent: Option<u64>,
 }
 
 impl Writing<'_> {
-    /// Whether another channel wrote beside it since its write began: the time it
-    /// took is then not the path's for its bytes alone.
-    pub fn shared(&self) -> bool {
-        let now = self.waiting.queue().map(Queue::written);
-        let (Some(before), Some(now)) = (self.written, now) else {
-            return false;
-        };
-        is_a_share(self.len as u64, now.saturating_sub(before))
+    /// What left SCTP's queue over its own bytes since its write began: another
+    /// channel's, a file's for one, since a send that waits is let in as room is
+    /// made for it. What was let in meanwhile says nothing, that is as large as a
+    /// message. 0 where SCTP's queue is not known.
+    pub fn beside(&self) -> u64 {
+        let now = self.waiting.queue().map(Queue::sent);
+        let left = now.zip(self.sent).map(|(now, then)| now - then);
+        left.map_or(0, |left| left.saturating_sub(self.len as u64))
     }
 
     /// SCTP took its last byte, and the ledger holds it no more.

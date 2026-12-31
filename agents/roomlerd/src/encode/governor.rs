@@ -1642,8 +1642,10 @@ impl RateGovernor {
         // once-a-second rendezvous. Whether they are FOLDED is the gate's call,
         // taken below once the window has a verdict.
         let mut samples = self.goodput_sink.drain();
-        // #5466 — a relay reads its sends as ever, beside a file too.
-        samples.iter_mut().for_each(|s| s.shared &= !constrained);
+        // #5466 — a relay's reading is the video's bytes alone, as ever.
+        if constrained {
+            samples.iter_mut().for_each(|s| s.beside = 0);
+        }
         let blocked_sends_n = samples.len() as u32;
         // FR-71 T1a — one verdict per window on which plane is the limiter,
         // taken BEFORE any loop acts on it, and with it FR-79's validity gate:
