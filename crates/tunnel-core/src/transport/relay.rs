@@ -489,6 +489,14 @@ pub async fn allocate_turn_relay(
     allocate_turn_relay_from(turn_server, username, password, realm, None).await
 }
 
+/// #3471 — what a TURN client is told of this computer's network: nothing. Without it
+/// the client lists every adapter of the computer, on the runtime's thread, and does
+/// not use the list: it only looks its servers' names up by it, which asks the OS
+/// either way. Listing them takes Windows up to 25 s under full load.
+fn no_adapters() -> Arc<webrtc_util::vnet::net::Net> {
+    Arc::new(webrtc_util::vnet::net::Net::Ifs(Vec::new()))
+}
+
 /// [`allocate_turn_relay`] with an explicit underlay egress: `Some((ip,
 /// ifindex))` binds the TURN client socket to that source IP (and pins
 /// `IP_UNICAST_IF` to the interface when the index is known) instead of
@@ -549,7 +557,7 @@ pub async fn allocate_turn_relay_from(
         // The turn fork reads past ICMP-driven errors only on a bare tokio `UdpSocket`
         // (`read_past::is_os_udp_socket`): wrap this socket and its read loop ends on the first.
         conn: underlay,
-        vnet: None,
+        vnet: Some(no_adapters()),
     })
     .await
     .context("TURN client::new")?;
@@ -851,9 +859,15 @@ pub async fn allocate_relay_from_ice_tiered(
             // strong-host stack. Strictly additive: runs only after the
             // unbound attempt already failed, costs ≤ one more
             // UDP_ALLOC_TIMEOUT, and hosts without overlay-l3 (or with an
-            // empty gather, e.g. a WSL-mirrored guest) skip it entirely.
+            // empty gather, e.g. a WSL-mirrored guest) skip it entirely. So
+            // does one that has not said its addresses in the time of an
+            // attempt (#3471): the TLS tier is next.
             #[cfg(feature = "overlay-l3")]
-            if let Some((ip, ifindex)) = crate::overlay::direct::first_non_vpn_uplink() {
+            use crate::overlay::adapters;
+            #[cfg(feature = "overlay-l3")]
+            if let Some((ip, ifindex)) =
+                adapters::first_non_vpn_uplink(&adapters::HERE, UDP_ALLOC_TIMEOUT).await
+            {
                 tracing::info!(
                     %server, %ip, ?ifindex,
                     "UDP TURN allocate: retrying pinned to the physical uplink (corp-VPN rescue)"
@@ -1006,10 +1020,10 @@ pub async fn allocate_turn_relay_tls(
         realm,
         software: String::new(),
         rto_in_ms: 0,
-        // Over TCP every byte rides the one TLS connection — no vnet (which
-        // would try to open side sockets for keepalives).
+        // Over TCP every byte rides the one TLS connection — no virtual
+        // network (which would try to open side sockets for keepalives).
         conn,
-        vnet: None,
+        vnet: Some(no_adapters()),
     })
     .await
     .context("TURNS client::new")?;

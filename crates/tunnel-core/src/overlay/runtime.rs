@@ -34,6 +34,8 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 use super::WgKeypair;
+use super::adapters::{self, Adapters};
+use super::carrier_plane::PlaneView;
 use super::direct;
 use super::dns;
 use super::dns_probe;
@@ -61,12 +63,16 @@ use roomler_ai_remote_control::signaling::{ClientMsg, IceServer, NetmapPeer, Ove
 mod establish;
 mod follow;
 mod inbound;
+mod own_addresses;
+#[cfg(test)]
+mod own_addresses_tests;
 mod relay_try;
 mod route_guard;
 #[cfg(test)]
 mod route_guard_beat_tests;
 
 use establish::*;
+use own_addresses::OwnAddresses;
 use relay_try::*;
 // Path-compat re-export: `tun.rs` purge names these as
 // `crate::overlay::runtime::SPLIT_DEFAULT_V4`/`_V6`.
@@ -1439,6 +1445,8 @@ pub struct OverlayRuntime {
     /// ([`data_proof_enabled`](crate::overlay::direct::data_proof_enabled), read once
     /// at construction).
     data_proof: bool,
+    /// #3471 — where this runtime asks for the computer's addresses: with the plane.
+    adapters: &'static crate::look::Look<Arc<Adapters>>,
     /// P1 (S6) test hook — when non-zero, the Netmap arm sleeps this long at its
     /// top (async — the arm is genuinely busy on the loop for the duration).
     /// Lets `control_stall_does_not_delay_outbound` prove a fat control arm can
@@ -1449,6 +1457,9 @@ pub struct OverlayRuntime {
     /// #3471 test hook: the route guard's beat, in place of [`route_guard_cadence`]'s.
     #[cfg(test)]
     test_route_tick: Option<Duration>,
+    /// The network's changes, from the test instead of the host's monitor.
+    #[cfg(test)]
+    test_net_watch: Option<tokio::sync::broadcast::Receiver<super::netstate::NetDelta>>,
 }
 
 /// Opens the node's `/derp` WS (the agent owns `server_url` + the token +
@@ -1673,10 +1684,13 @@ impl OverlayRuntime {
             follow_mbb: crate::overlay::direct::follow_mbb_enabled(),
             relay_try: RelayTry::from_env(),
             data_proof: crate::overlay::direct::data_proof_enabled(),
+            adapters: &adapters::HERE,
             #[cfg(test)]
             test_netmap_stall_ms: Arc::default(),
             #[cfg(test)]
             test_route_tick: None,
+            #[cfg(test)]
+            test_net_watch: None,
         }
     }
 
@@ -1719,10 +1733,13 @@ impl OverlayRuntime {
             follow_mbb: crate::overlay::direct::follow_mbb_enabled(),
             relay_try: RelayTry::from_env(),
             data_proof: crate::overlay::direct::data_proof_enabled(),
+            adapters: &adapters::HERE,
             #[cfg(test)]
             test_netmap_stall_ms: Arc::default(),
             #[cfg(test)]
             test_route_tick: None,
+            #[cfg(test)]
+            test_net_watch: None,
         }
     }
 
@@ -1771,6 +1788,9 @@ impl OverlayRuntime {
         mut self,
         plane: Option<Arc<super::carrier_plane::CarrierPlane>>,
     ) -> Self {
+        if let Some(plane) = &plane {
+            self.adapters = plane.adapters();
+        }
         self.carrier_plane = plane;
         self
     }
@@ -2309,7 +2329,8 @@ impl OverlayRuntime {
         // relay. Off in Direct mode (the test/helper path) and when disabled.
         // `mut` — the srflx gather (below, after the first netmap) records the
         // punch socket into it (Phase C).
-        let mut direct_ctx = self.setup_direct().await;
+        let mut own = OwnAddresses::new(self.adapters);
+        let mut direct_ctx = self.setup_direct(&mut own).await;
         // R3 — the non-plane half of the advertised set (agent-config
         // extras), kept so a rebuild can recompose `advertised` from the NEW
         // plane instead of replaying the startup snapshot.
@@ -2833,6 +2854,10 @@ impl OverlayRuntime {
             debug!("overlay: net-change consumer disabled (OVERLAY_ROUTE_EVENTS=0)");
             None
         };
+        #[cfg(test)]
+        if let Some(from_the_test) = self.test_net_watch.take() {
+            net_watch = Some(from_the_test);
+        }
         let mut last_route_wave: Option<Instant> = None;
         // #1282 — set by the event arm's trailing edge, consumed by the tick it
         // pulled forward, so a wave an EVENT caused is not read as the blind
@@ -3582,6 +3607,8 @@ impl OverlayRuntime {
                         // P3 PR-A — same clean slate in the monitor (probe
                         // bookkeeping survives, like `upgrade_probes` does).
                         self.shadow(|s| s.mon.on_resume());
+                        // #3471 — a question from before the sleep does not count.
+                        self.adapters.changed();
                         // R3 — a laptop resumes on a DIFFERENT network more
                         // often than the same one, and the old sockets are
                         // pinned (IP_UNICAST_IF) to pre-sleep interfaces —
@@ -3609,7 +3636,7 @@ impl OverlayRuntime {
                     if let Some(reason) = pending_rebuild {
                         let rebuild_due =
                             last_rebuild.is_none_or(|t| t.elapsed() >= REBUILD_COOLDOWN);
-                        if rebuild_due {
+                        if rebuild_due && self.can_rebuild(&mut own) {
                             pending_rebuild = None;
                             last_rebuild = Some(Instant::now());
                             let t0 = Instant::now();
@@ -3622,7 +3649,7 @@ impl OverlayRuntime {
                             let stun_rx = self
                                 .rebuild_direct_plane_sockets(
                                     &mut wg, &mut by_node, &mut upgrade_probes, &mut relay,
-                                    &mut relay_bq, &mut alloc_q, &tun, &mut direct_ctx,
+                                    &mut relay_bq, &mut alloc_q, &tun, &mut direct_ctx, &mut own,
                                 )
                                 .await;
                             // Fresh join FROM THE NEW PLANE (the server's
@@ -3954,24 +3981,9 @@ impl OverlayRuntime {
                                         netchange_poke_due = true;
                                         last_netchange_poke = Some(Instant::now());
                                     }
-                                    let mut now_ips = direct::gather_lan_ips();
-                                    now_ips.sort_unstable();
-                                    let mut plane_ips: Vec<Ipv4Addr> = direct_ctx
-                                        .as_ref()
-                                        .map(|c| c.my_ips.clone())
-                                        .unwrap_or_default();
-                                    plane_ips.sort_unstable();
-                                    if now_ips != plane_ips {
-                                        info!(
-                                            ?now_ips, ?plane_ips,
-                                            "overlay: LAN address set changed — scheduling a direct-plane rebuild"
-                                        );
-                                        if let Some(plane) = &self.carrier_plane {
-                                            plane.request_rebuild("net-change", false);
-                                        } else {
-                                            pending_rebuild = Some("net-change");
-                                        }
-                                    }
+                                    // #3471 — compared where the answer comes in, the
+                                    // arm below.
+                                    own.ask();
                                 }
                             }
                             // netstate PR-2 — the MAJOR fast lane: the network
@@ -4127,6 +4139,13 @@ impl OverlayRuntime {
                             net_watch = None;
                             route_guard = tokio::time::interval(ROUTE_GUARD_TICK);
                         }
+                    }
+                },
+                // #3471 — this computer has said its addresses: what the loop asked
+                // after a change, or for the rebuild that the next tick goes on with.
+                listed = own.answer() => {
+                    if self.addresses_are_in(&mut own, listed, direct_ctx.as_ref(), &mut pending_rebuild) {
+                        fallback.reset_immediately();
                     }
                 },
                 // W5 — the plane's shared srflx state changed (mapping moved,
@@ -7227,6 +7246,7 @@ mod tests {
             &mut allocs,
             &g.tun,
             &mut None,
+            &mut OwnAddresses::new(&adapters::IN_PLACE),
         )
         .await;
         g.rt.mode = CarrierMode::Relay;
@@ -9887,8 +9907,10 @@ mod tests {
         rebuilt.task.abort();
     }
 
+    use super::super::carrier_plane::CarrierPlane;
+
     /// An adapter that never has a packet.
-    struct IdleTun;
+    pub(super) struct IdleTun;
 
     #[async_trait]
     impl TunIo for IdleTun {
@@ -9909,11 +9931,12 @@ mod tests {
     }
 
     impl Joined {
-        async fn start(plane: Option<Arc<super::super::carrier_plane::CarrierPlane>>) -> Self {
+        async fn start(plane: Option<Arc<CarrierPlane>>) -> Self {
             let (out, said) = mpsc::channel(1024);
             let tun: TunFactory = Box::new(|_, _, _| Ok(Arc::new(IdleTun) as Arc<dyn TunIo>));
-            let runtime = OverlayRuntime::new_relay(WgKeypair::generate(), out, tun, 1280)
-                .with_carrier_plane(plane);
+            let mut runtime = OverlayRuntime::new_relay(WgKeypair::generate(), out, tun, 1280);
+            runtime.adapters = &adapters::IN_PLACE;
+            let runtime = runtime.with_carrier_plane(plane);
             let (events, for_it) = mpsc::channel(16);
             let task = tokio::spawn(runtime.run(for_it, vec![]));
             let mut joined = Self {
@@ -9962,7 +9985,7 @@ mod tests {
     #[cfg_attr(windows, ignore = "binds this computer's LAN addresses")]
     #[tokio::test(start_paused = true)]
     async fn another_lan_is_one_rebuild_and_the_same_one_is_none() {
-        let here = direct::gather_lan_ips();
+        let here = adapters::read().unwrap().lan_ips();
         if here.is_empty() {
             eprintln!("no LAN address here: nothing to compare with");
             return;
@@ -9972,8 +9995,8 @@ mod tests {
         for shared in [true, false] {
             for early in [false, true] {
                 for (lan, rebuilds) in [(&here, 0), (&away, 1)] {
-                    let plane = shared.then(super::super::carrier_plane::CarrierPlane::new);
-                    let mut runtime = Joined::start(plane).await;
+                    let plane = || CarrierPlane::asking(&adapters::IN_PLACE);
+                    let mut runtime = Joined::start(shared.then(plane)).await;
                     if early {
                         runtime.hears_of(lan).await;
                     }
@@ -9996,7 +10019,7 @@ mod tests {
     #[cfg_attr(windows, ignore = "binds this computer's LAN addresses")]
     #[tokio::test(start_paused = true)]
     async fn a_plane_bound_anew_before_the_first_netmap_is_followed() {
-        let plane = super::super::carrier_plane::CarrierPlane::new();
+        let plane = CarrierPlane::asking(&adapters::IN_PLACE);
         let Some(first) = plane.ensure_bound().await else {
             eprintln!("no LAN address here: nothing to bind");
             return;
@@ -10025,7 +10048,7 @@ mod tests {
     #[cfg_attr(windows, ignore = "binds this computer's LAN addresses")]
     #[test]
     fn the_plane_waits_for_no_runtime_that_sets_up() {
-        if direct::gather_lan_ips().is_empty() {
+        if adapters::read().unwrap().lan.is_empty() {
             eprintln!("no LAN address here: nothing to bind");
             return;
         }
@@ -10033,7 +10056,7 @@ mod tests {
         let silent = ["192.0.2.1", "198.51.100.1", "203.0.113.1"];
         let stun = silent.map(|ip| format!("stun:{ip}:3478")).to_vec();
         let cell = async {
-            let plane = super::super::carrier_plane::CarrierPlane::new();
+            let plane = CarrierPlane::asking(&adapters::IN_PLACE);
             let mut runtime = Joined::start(Some(plane)).await;
             runtime.hears_of(&[Ipv4Addr::new(198, 51, 100, 7)]).await;
             runtime.gets_its_netmap(stun).await;
@@ -10110,7 +10133,7 @@ mod tests {
         };
 
         // What each runtime tells its server it listens on, one entry a bind.
-        let plane = super::super::carrier_plane::CarrierPlane::new();
+        let plane = CarrierPlane::new();
         plane.ensure_bound().await.expect("an address to bind to");
         let (first, second) = tokio::join!(
             Joined::start(Some(plane.clone())),

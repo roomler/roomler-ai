@@ -25,6 +25,8 @@
 //! key never leaves the node; the base64 public key is registered with
 //! the coordination server and distributed in the netmap.
 
+/// #3471 — this computer's own addresses: the one place that asks for them.
+pub mod adapters;
 pub mod bridge;
 /// Multi-org v2 — the process-wide shared direct-carrier plane: one stable
 /// socket set for EVERY org engine, inbound demultiplexed by WireGuard

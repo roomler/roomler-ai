@@ -6481,7 +6481,7 @@ mod system {
     /// Change B — every IPv4 address on every interface EXCEPT the overlay
     /// adapter itself (matched by interface NAME, as are the sibling orgs' own
     /// adapters, #1237 below) and loopback. Deliberately
-    /// UNFILTERED otherwise — unlike `direct::gather_lan_ips`, which *skips*
+    /// UNFILTERED otherwise — unlike `direct::lan_interfaces_in`, which *skips*
     /// CGNAT addresses, because an ISP-CGNAT WAN address is exactly what the
     /// floor gate must detect. `None` when enumeration fails OR the overlay
     /// adapter can't be identified — the caller treats both as WITHHOLD.

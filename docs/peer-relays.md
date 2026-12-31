@@ -78,7 +78,7 @@ actor can turn one device into the org's traffic chokepoint.
 | 2 | overlay ACL grants **each** member the relay node | the policy author | no grant | [`org_relay.rs:377`](../crates/modules/network/src/org_relay.rs#L377) |
 | 3 | per-device approval `peer_relay_policy.serve` | the fleet admin (`MANAGE_AGENTS` **and** `EXEC_DEVICE`) | `false` | [`routes/peer_relay.rs:53`](../crates/modules/network/src/routes/peer_relay.rs#L53) |
 | 4 | the relay device's own `relay_server_enabled` | the relay host's owner, **locally** | off | [`orgrelay/mod.rs:36`](../crates/tunnel-core/src/overlay/orgrelay/mod.rs#L36) |
-| 5 | each member's own `overlay_org_relay` | each member's owner | off | [`direct.rs:992`](../crates/tunnel-core/src/overlay/direct.rs#L992) |
+| 5 | each member's own `overlay_org_relay` | each member's owner | off | [`direct.rs:961`](../crates/tunnel-core/src/overlay/direct.rs#L961) |
 
 ⚠️ **Gate 2 is evaluated regardless of `acl_mode`.** The overlay ACL's own default is
 `off`, which permits everything, and nothing has yet run under `enforce` in the field.
@@ -108,7 +108,7 @@ survives a compromised server. Someone with local access sets it.
 secondary org's admin must not be able to mint sessions onto the device owner's
 listener. The server refuses (`SecondaryOrg`), and the device independently drops all
 three relay frames when they arrive on a secondary org's socket
-([`agents/roomlerd/src/overlay.rs:1162`](../agents/roomlerd/src/overlay.rs#L1162)).
+([`agents/roomlerd/src/overlay.rs:1161`](../agents/roomlerd/src/overlay.rs#L1161)).
 
 ## The mint — what the server decides
 

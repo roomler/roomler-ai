@@ -728,7 +728,7 @@ part:
   SYSTEM exec claims its command over HTTPS
   (`agents/roomlerd/src/exec_service.rs:2118`). Roomler SSH rides the overlay,
   whose WireGuard carriers gather LAN endpoints on IPv4 only
-  (`crates/tunnel-core/src/overlay/direct.rs:219-222`) and read no ICE filter. So a
+  (`crates/tunnel-core/src/overlay/direct.rs:212-215`) and read no ICE filter. So a
   wrong push degrades the path of a session or a tunnel, and the push that undoes
   it arrives the same way. On a host with no IPv4 address at all, `off` can leave
   a session or a data-channel tunnel with no path. All that is left there is a

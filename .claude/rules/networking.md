@@ -57,7 +57,7 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 #### The route guard's pass (`docs/overlay-communication.md` §8, "On Windows nothing waits for a wave")
 
 - ⚠️ **A write in one of its steps asks `route_pass::may_write()` first** (#3471): a pass can come back long after its overlay ended. On Windows the calls of `overlay/route_calls.rs` ask by themselves.
-- ⚠️ **Never ask Windows for its adapters (`if_addrs`) on a thread of a runtime**: on a full processor the answer took up to 36 s, and one thread that waits can stop every timer and socket of the daemon.
+- ⚠️ **Never ask Windows for its adapters (`if_addrs`) on a thread of a runtime**: on a full processor the answer took up to 36 s, and one thread that waits can stop every timer and socket of the daemon. Ask `overlay::adapters::HERE`: `settled()` where you can wait, `at_hand()` where you cannot. A loop makes the answer an arm of its `select!` (`runtime/own_addresses.rs`), it does not await it in one.
 
 #### The OS TUN (`docs/overlay-communication.md`, "A TUN that is taken away")
 
