@@ -233,7 +233,7 @@ async fn rig(key: &'static str) -> Rig {
         flip_tracker: crate::encode::rate_profile::FlipTracker::new(false),
         rate_profile_rebuild: false,
         shared_split: false,
-        slow_link_cap: None,
+        slow_link_profile: None,
         frames_sent: Arc::default(),
         bytes_written: Arc::default(),
         inflight: Arc::default(),
@@ -277,6 +277,29 @@ async fn ended(shell: tokio::task::JoinHandle<ExitWhy>) -> ExitWhy {
         .await
         .expect("the shell's task ends")
         .expect("and does not panic")
+}
+
+/// #5466 — the stage plans a slow pair's picture with the Priority of the moment, as the
+/// old pump does at its passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stage_asks_for_the_small_picture_with_the_priority_of_the_moment() {
+    use crate::encode::priority::{BALANCED, SHARPER, SMOOTHER};
+    let _serial = crate::media_share::test_serial();
+    let mut r = rig("M6-SLOW-LINK").await;
+    let mut caps = |smoother_only| {
+        r.st.slow_link_profile = Some(crate::encode::rate_profile::SlowLinkProfile {
+            max_long_edge: 1280,
+            max_fps: 15,
+            smoother_only,
+        });
+        [BALANCED, SMOOTHER, SHARPER].map(|p| {
+            r.st.priority.store(p, Ordering::Relaxed);
+            r.st.dims_inputs(false).slow_link_cap
+        })
+    };
+    assert_eq!(caps(true), [None, Some(1280), None]);
+    assert_eq!(caps(false), [Some(1280); 3]);
+    close(r.pc.clone()).await;
 }
 
 /// Property 1 — the tick keeps its own beat (`MissedTickBehavior::Delay`): a

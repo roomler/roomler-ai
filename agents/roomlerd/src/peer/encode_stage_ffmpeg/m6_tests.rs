@@ -78,7 +78,7 @@ fn the_ffmpeg_hooks_heartbeat_takes_the_old_loops_steps_in_its_order() {
         "st.delivery.note_plan(crate::media_probe::session::Plan::of(
             constrained,
             st.controller.last_ceiling_bps,
-            st.slow_link_cap.is_some(),
+            st.slow_link_profile.is_some(),
             pending,
             st.flip_tracker.pending(),",
         what,

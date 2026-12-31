@@ -745,6 +745,20 @@ impl Pipeline {
         cap
     }
 
+    /// #5466 — the slow-link profile's cap for the one stream they share: where any viewer
+    /// has the Priority it is for ([`SlowLinkProfile::cap`]), as the dial's own cap.
+    ///
+    /// [`SlowLinkProfile::cap`]: crate::encode::rate_profile::SlowLinkProfile::cap
+    #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+    pub fn slow_link_cap(
+        &self,
+        profile: Option<crate::encode::rate_profile::SlowLinkProfile>,
+        own_prio: u8,
+    ) -> Option<u32> {
+        let p = profile?;
+        self.merged_priority_cap_by(p.cap(own_prio), |prio| p.cap(prio))
+    }
+
     /// P7b (merge-aware idle refine) — is the pipeline's merged cap LIFTABLE
     /// at rest? True iff every viewer whose Priority dial contributes a cap
     /// (`priority_relay_cap(..) == Some`) also passes `idle_refine_applies`.
@@ -5413,6 +5427,75 @@ mod tests {
         assert!(owner.merged_refine_eligible(SMOOTHER, true));
         assert!(owner.merged_refine_eligible(BALANCED, true));
         drop(owner);
+    }
+
+    /// #5466 — a slow pair's smaller picture follows the viewers' Priority at every pass:
+    /// one that comes late, one that changes, a second viewer's. Without the media path it
+    /// is there for every Priority. A size the viewer picked wins as it always has: a
+    /// smaller one whatever the Priority, a larger one only where there is no cap.
+    #[tokio::test]
+    async fn a_slow_pair_s_picture_follows_the_priority_of_its_viewers() {
+        use crate::encode::policy::{DimsInputs, RungReason, plan_dims};
+        use crate::encode::priority::{BALANCED, SHARPER, SMOOTHER};
+        use crate::encode::rate_profile::SlowLinkProfile;
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-SLOW-LINK");
+        let owner = Pipeline::register(key, ObjectId::new());
+        let profile = |smoother_only| SlowLinkProfile {
+            max_long_edge: 1280,
+            max_fps: 15,
+            smoother_only,
+        };
+        // The size of the stream, as the pump plans it at a pass, and why.
+        let picture = |smoother_only, own, picked| {
+            let plan = plan_dims(&DimsInputs {
+                native_w: 1920,
+                native_h: 1200,
+                merged_target: picked,
+                merged_priority_cap: None,
+                slow_link_cap: owner.slow_link_cap(Some(profile(smoother_only)), own),
+                refined: false,
+                refined_cap: None,
+                soft_cap: None,
+            });
+            (plan.effective_target, plan.reason)
+        };
+        let fixed = |width, height| TargetResolution::Fixed { width, height };
+        let native = (TargetResolution::Native, RungReason::Native);
+        let small = (fixed(1280, 800), RungReason::SlowLinkCap);
+        let now = |own| picture(true, own, TargetResolution::Native);
+        // Balanced until the viewer has said, then what it said, then another.
+        for (own, is) in [
+            (BALANCED, native),
+            (SMOOTHER, small),
+            (SHARPER, native),
+            (SMOOTHER, small),
+        ] {
+            assert_eq!(now(own), is, "{own}");
+            assert_eq!(picture(false, own, TargetResolution::Native), small);
+        }
+        let (large, less) = (fixed(1600, 1000), fixed(960, 600));
+        for (smoother_only, own, is) in [
+            (true, SHARPER, (large, RungReason::UserPick)),
+            (true, SMOOTHER, small),
+            (false, SHARPER, small),
+        ] {
+            assert_eq!(picture(smoother_only, own, large), is);
+            let less_is = (less, RungReason::UserPick);
+            assert_eq!(picture(smoother_only, own, less), less_is);
+        }
+        // A second viewer, whose Priority comes late too.
+        let s = sink(ObjectId::new());
+        let second = s.priority.clone();
+        second.store(BALANCED, std::sync::atomic::Ordering::Relaxed);
+        let guard = try_join(key, s, 60).expect("join");
+        assert_eq!([SHARPER, SMOOTHER].map(now), [native, small]);
+        second.store(SMOOTHER, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!([SHARPER, SMOOTHER].map(now), [small; 2]);
+        drop(guard);
+        assert_eq!([SHARPER, SMOOTHER].map(now), [native, small]);
+        // No profile, no cap.
+        assert_eq!(owner.slow_link_cap(None, SMOOTHER), None);
     }
 
     #[test]

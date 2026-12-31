@@ -47,13 +47,14 @@ pub(crate) struct DimsInputs {
     /// Post-P5-merge Priority cap (`priority_relay_cap` through
     /// `merged_priority_cap`). `None` = no dial caps this stream.
     pub merged_priority_cap: Option<u32>,
-    /// FR-59 P5 — the slow-link profile's long-edge cap, resolved once at
-    /// pump start from the pair's REMEMBERED rate. Merged with the dial cap
+    /// FR-59 P5 — the slow-link profile's long-edge cap, from the rate the
+    /// pair is REMEMBERED at as the pump starts, and since #5466 from the
+    /// viewers' Priority (`Pipeline::slow_link_cap`). Merged with the dial cap
     /// by `min` (a dial that already asked for fewer pixels keeps them), but
     /// carried SEPARATELY so the rung can be attributed: before FR-70 P1 the
     /// two rode one slot and a profile cap logged as `priority-cap` — and
     /// the viewer, told "relay-limited", advised switching Priority to
-    /// Sharper, which lifts a dial cap and does nothing against this one.
+    /// Sharper, which lifted a dial cap and did nothing against this one.
     pub slow_link_cap: Option<u32>,
     /// Idle-refine state: while refined the Priority cap is REPLACED by
     /// the refined rung (default `None` = full native).
@@ -82,8 +83,10 @@ pub(crate) enum RungReason {
     PriorityCap,
     /// FR-59 P5 — the slow-link profile's cap (the pair was REMEMBERED as
     /// slow at pump start). Named apart from `PriorityCap` because the
-    /// remedies differ: a dial cap lifts with Priority → Sharper; this one
-    /// lifts only on a later session, once the memory no longer says slow.
+    /// remedies differ: a dial cap lifts with Priority → Sharper, and since
+    /// #5466 so does this one (`SlowLinkProfile::cap`), but the frame rate
+    /// that comes with it lifts only on a later session, once the memory no
+    /// longer says slow.
     SlowLinkCap,
     /// The refined rung's own long-edge bound
     /// (`idle_refine_max_edge` — refined, but not to full native).

@@ -533,7 +533,7 @@ pub fn measured_evidence_enabled() -> bool {
 
 /// FR-59 P5 kill switch (2026-09-01): when on (default), a constrained
 /// session whose pair the rate memory remembers as SLOW opens with fewer
-/// pixels and fewer frames (see `rate_profile::slow_link_profile`).
+/// frames, and for Smoother with fewer pixels (`rate_profile::slow_link_opening`).
 ///
 /// The bitrate levers can make the encoder track a 400 kbps pipe; they
 /// cannot make 1920×1200 at 30 fps legible through it — that is ~1.7 KB

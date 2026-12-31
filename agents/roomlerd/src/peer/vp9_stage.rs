@@ -1010,7 +1010,7 @@ pub(super) async fn run(s: Session) {
         rate_profile_rebuild: false,
         shared_split: crate::encode::shared_rate_split_enabled(),
         // The VP9-444 pump has no slow-link profile (FR-59 P5 is FFmpeg's).
-        slow_link_cap: None,
+        slow_link_profile: None,
         frames_sent,
         bytes_written,
         inflight: Arc::clone(&inflight),
