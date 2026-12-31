@@ -67,6 +67,7 @@
 //! also protects the TURN path. Kill switch:
 //! `ROOMLERD_MEASURED_CEILING=0` / config `measured_ceiling`.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -494,6 +495,56 @@ impl GoodputEstimator {
     }
 }
 
+/// #5466 — what a relay carries, read behind a gate that holds what waits
+/// (`crate::media_queue`), where hardly a send blocks: the highest of the last
+/// [`Self::WINDOWS`] windows in which the far end acknowledged data while the gate
+/// was shut.
+///
+/// ⚠️ The highest, and not [`GoodputEstimator`]'s average. What was acknowledged is
+/// not more than the path carried, but in the window in which a path that stood still
+/// lets go of all at once, and often less: SCTP's window is still growing after a
+/// pause, or a loss has halved it. An average of such windows stands at two
+/// thirds of the path, and the pair memory then took relays of 1.2 to 1.4 Mbit/s for
+/// slow links, which open with fewer pixels (`rate_profile::slow_link_profile`).
+#[derive(Debug, Default)]
+pub struct HeldGoodput {
+    /// When each window was read, and its rate.
+    windows: VecDeque<(Instant, u32)>,
+}
+
+impl HeldGoodput {
+    const WINDOWS: usize = 5;
+
+    pub fn observe_window(&mut self, samples: &[BlockedSend], now: Instant) {
+        let bytes: u64 = samples.iter().map(|s| s.bytes).sum();
+        let took: Duration = samples.iter().map(|s| s.elapsed).sum();
+        if took < MIN_WINDOW_BLOCKED || bytes == 0 {
+            return;
+        }
+        self.windows
+            .retain(|w| now.duration_since(w.0) <= CONFIDENCE_TTL);
+        if self.windows.len() == Self::WINDOWS {
+            self.windows.pop_front();
+        }
+        let bps = bytes as f64 * 8.0 / took.as_secs_f64();
+        self.windows.push_back((now, bps as u32));
+    }
+
+    /// `None` once the last window is [`CONFIDENCE_TTL`] old, as a blocked send's.
+    pub fn estimate_bps(&self, now: Instant) -> Option<u32> {
+        let live = now.duration_since(self.sampled_at()?) <= CONFIDENCE_TTL;
+        self.windows.iter().map(|w| w.1).max().filter(|_| live)
+    }
+
+    pub fn sampled_at(&self) -> Option<Instant> {
+        self.windows.back().map(|w| w.0)
+    }
+
+    pub fn forget(&mut self) {
+        self.windows.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,6 +556,38 @@ mod tests {
             keyframe: false,
             path: None,
         }
+    }
+
+    /// #5466 — a relay carries the highest of the last five windows that read, for a
+    /// minute from the last: a low one after a pause or a loss does not take it down,
+    /// and five do.
+    #[test]
+    fn a_held_relay_carries_the_highest_of_its_last_windows() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut h = HeldGoodput::default();
+        assert_eq!(h.estimate_bps(t0), None);
+        let mut read = |s: u64, kbps: u64| {
+            h.observe_window(&[sample(kbps * 100 / 8, 100)], at(s));
+            h.estimate_bps(at(s)).map(|bps| bps / 1_000)
+        };
+        assert_eq!(read(0, 400), Some(400));
+        assert_eq!(read(2, 1_500), Some(1_500));
+        for s in [4, 6, 8, 10] {
+            assert_eq!(read(s, 700), Some(1_500), "{s}");
+        }
+        assert_eq!(read(12, 700), Some(700), "the relay fell");
+        // Too short a span, or nothing acknowledged, is no window.
+        h.observe_window(&[sample(90_000, 59)], at(14));
+        h.observe_window(&[sample(0, 500)], at(14));
+        assert_eq!(h.sampled_at(), Some(at(12)));
+        // A minute from the last window, and one from before that minute is out.
+        assert_eq!(h.estimate_bps(at(72)), Some(700_000));
+        assert_eq!(h.estimate_bps(at(73)), None);
+        h.observe_window(&[sample(5_000, 100)], at(73));
+        assert_eq!(h.estimate_bps(at(73)), Some(400_000));
+        h.forget();
+        assert_eq!((h.estimate_bps(at(73)), h.sampled_at()), (None, None));
     }
 
     /// #5466 — one low window is a stall and not yet a slow path; the second is,

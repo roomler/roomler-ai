@@ -1792,7 +1792,8 @@ mod tests {
                 "dc_packet",
                 "sctp_recovery",
                 "sctp_pace",
-                "queue_time"
+                "queue_time",
+                "relay_queue_time"
             ]),
             "FR-167 #4995 and D36 (#5043): what runs on new code, the defaults here"
         );
@@ -1846,7 +1847,8 @@ mod tests {
                 "dc_packet",
                 "sctp_recovery",
                 "sctp_pace",
-                "queue_time"
+                "queue_time",
+                "relay_queue_time"
             ])
         );
         end.cancel();
@@ -1907,7 +1909,8 @@ mod tests {
                 "dc_packet",
                 "sctp_recovery",
                 "sctp_pace",
-                "queue_time"
+                "queue_time",
+                "relay_queue_time"
             ]),
             "the paths it ran stay"
         );

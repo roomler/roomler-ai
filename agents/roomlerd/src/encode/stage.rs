@@ -173,6 +173,14 @@ pub(crate) struct BackendFacts {
     pub fps: u32,
 }
 
+impl BackendFacts {
+    /// #5466 — whether a relay counts its queue in time behind this encoder.
+    pub(crate) fn relay_counts_queue(&self) -> bool {
+        let rebuilds = !self.rate_move.in_place();
+        super::rate_profile::relay_counts_queue_behind(self.name, rebuilds)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RateMoveCost {
     /// `apply_rate` answers `InPlace`; `idr`: the reconfigure ships a key
@@ -1658,12 +1666,12 @@ where
                 wait,
                 plan.queue_lag_bound_ms,
             );
-            let budget = plan.stage.carried_queue_bytes; // #5466
-            let bound = plan.queue_lag_bound_ms;
-            let waiting = self.p.sink.waiting();
-            let shuts = waiting.is_some_and(|w| w.shuts(inflight, budget, bound, at));
-            (trips || shuts, wait)
+            (trips, wait)
         };
+        // #5466 — beside either, what waits in time.
+        let (budget, bound) = (plan.stage.carried_queue_bytes, plan.stage.carried_queue_ms);
+        let waiting = self.p.sink.waiting();
+        let bytes = waiting.is_some_and(|w| w.shuts(inflight, budget, bound, at)) || bytes;
         let capacity = self.p.sink.capacity();
         let full = capacity == 0;
         let follower = self.p.followers.congested();
@@ -2752,11 +2760,12 @@ mod tests {
     }
 
     /// #5466 — what waits behind the frame on the wire shuts the gate at the rate
-    /// a direct path was measured to carry: not without a reading, not on a
-    /// relay, and not on a session without `queue_time`.
+    /// the path was measured to carry, on a relay as on a direct path: not before it has
+    /// waited that long, not without a budget, and not on a session that does not count
+    /// it.
     #[test]
-    fn a_direct_path_s_carried_budget_shuts_the_gate() {
-        let gated = |on: bool, budget: usize, constrained: bool| {
+    fn the_carried_budget_shuts_the_gate() {
+        let gated = |on: bool, budget: usize, ms: u64, constrained: bool| {
             let mut r = Rig::new(true);
             r.open_at(2_000_000);
             let waiting = Arc::clone(&r.sink.waiting);
@@ -2765,7 +2774,8 @@ mod tests {
             r.sink.queue_time.store(on, Ordering::Relaxed);
             std::thread::sleep(Duration::from_millis(5));
             r.publish(|p| {
-                p.queue_lag_bound_ms = 1;
+                p.queue_budget_bytes = 1_000_000;
+                p.stage.carried_queue_ms = ms;
                 p.stage.carried_queue_bytes = budget;
                 p.stage.constrained = constrained;
             });
@@ -2774,11 +2784,13 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, StageEvent::GateSkip(s) if s.bytes && !s.full))
         };
-        assert!(gated(true, 20_000, false));
-        assert!(!gated(true, 20_001, false));
-        assert!(!gated(true, usize::MAX, false));
-        assert!(!gated(true, 20_000, true));
-        assert!(!gated(false, 20_000, false));
+        for relay in [false, true] {
+            assert!(gated(true, 20_000, 1, relay), "{relay}");
+            assert!(!gated(true, 20_000, 60_000, relay), "{relay}");
+            assert!(!gated(true, 20_001, 1, relay), "{relay}");
+            assert!(!gated(true, usize::MAX, 1, relay), "{relay}");
+            assert!(!gated(false, 20_000, 1, relay), "{relay}");
+        }
     }
 
     #[test]

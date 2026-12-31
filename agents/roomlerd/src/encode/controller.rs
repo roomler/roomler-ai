@@ -983,10 +983,16 @@ impl SessionController {
             carried_queue_bytes: super::rate_profile::carried_queue_bytes(
                 self.last_ceiling_bps,
                 self.governor
-                    .carried_bps(now, self.constrained)
+                    .queue_bps(
+                        now,
+                        self.constrained,
+                        self.live.as_ref().map(BackendFacts::relay_counts_queue),
+                        self.last_ceiling_bps,
+                    )
                     .filter(|_| matches!(s.law, RateLaw::Ffmpeg)),
                 self.knobs.direct_queue_ms,
             ),
+            carried_queue_ms: self.knobs.direct_queue_ms,
         };
         let run_bps = if open { self.rate.run_bps() } else { 0 };
         let plan = match s.law {
@@ -1281,6 +1287,48 @@ mod tests {
             target: TargetResolution::Native,
             encoder_seq,
             open_ask,
+        }
+    }
+
+    /// #5466 — a relay's plan bounds what waits in time for as long as the encoder of
+    /// the session is QSV, rebuilt for a new rate: from the first plan after the session
+    /// changed its encoder, both ways. VP9's gate has no such budget.
+    #[test]
+    fn a_relay_s_plan_counts_the_queue_for_the_encoder_it_has() {
+        use RateMoveCost::{InPlace, Rebuild};
+        let vp9 = RateLaw::Vp9 {
+            quality: 0,
+            sw_tier: false,
+            chroma444: true,
+        };
+        for (law, counts) in [(RateLaw::Ffmpeg, true), (vp9, false)] {
+            let t0 = Instant::now();
+            let gov = RateGovernor::new(30, 6, GovernorFlags::default(), 0, None, t0);
+            let mut c = SessionController::new(gov, knobs(), true, true, None);
+            let s = SessionFacts { law, ..session() };
+            let native = dims(TargetResolution::Native);
+            let encoders = [
+                ("av1_nvenc", InPlace { idr: false }, false),
+                ("av1_qsv", Rebuild, true),
+                ("av1_qsv", InPlace { idr: true }, false),
+                ("hevc_qsv", Rebuild, true),
+                ("hevc_amf", Rebuild, false),
+                ("vp9_qsv", Rebuild, true),
+            ];
+            for (n, (name, rate_move, qsv)) in (1..).zip(encoders) {
+                let at = t0 + FRAME * n as u32;
+                let open = c.on_open_asked(&ask(at, n, FHD, n > 1), &s);
+                let of = BackendFacts {
+                    name,
+                    rate_move,
+                    ..facts(FHD, open.bps)
+                };
+                c.on_built(&built(at, of, n, n));
+                let stage = c.produce(&s, native, false, at).stage;
+                let bounded = stage.carried_queue_bytes != usize::MAX;
+                assert_eq!(bounded, counts && qsv, "{law:?} {name} {rate_move:?}");
+                assert_eq!(stage.carried_queue_ms, 150);
+            }
         }
     }
 

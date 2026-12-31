@@ -668,6 +668,24 @@ pub fn carried_queue_bytes(ceiling_bps: u32, carried_bps: Option<u32>, queue_ms:
     }
 }
 
+/// #5466 — whether a relay counts its queue in time (`relay_queue_time`) behind the
+/// encoder `name`, which is opened anew for each rate where it `rebuilds`: behind QSV
+/// alone, which runs at a constant rate and pads each picture to its share of it.
+///
+/// The picture that is leaving is not counted, so its size decides what the bound
+/// gives. Behind an encoder that puts the time it was not asked into its next picture,
+/// a window dragged over a relay with loss came three times later with the bound than
+/// without it.
+///
+/// ⚠️ AMF, VAAPI, D3D12, Vulkan and VideoToolbox are rebuilt too, and nobody measured
+/// their pictures: they stay on the relay's own gate until somebody has. The pump's
+/// heartbeats of a relayed session show it: `bytes_written` over `frames_sent`, at one
+/// `maxrate_bps` and with no key frame between, against the pictures a second. The same
+/// size at 8 a second as at 25 is an encoder that belongs here.
+pub fn relay_counts_queue_behind(name: &str, rebuilds: bool) -> bool {
+    rebuilds && name.ends_with("_qsv")
+}
+
 /// HRD/VBV window for DIRECT sessions, as a percent of `maxrate`.
 /// Default 100 — HALF the rc.234 2× window. Field 2026-08-26 (neo16
 /// viewing WINHOST-J, hevc_qsv 2880×1800 direct): the 2× reservoir

@@ -161,9 +161,34 @@ type Overtaken = (u64, u8, Vec<u8>);
 /// An end of the link whose packets meet a [`Weather`] ahead of it.
 struct Air {
     link: Arc<ShapedConn>,
+    still: Option<Standstill>,
     sky: Option<StdMutex<Sky>>,
     held: Arc<StdMutex<Option<Overtaken>>>,
     log: Arc<StdMutex<Vec<Flown>>>,
+}
+
+/// #5466 — a link that stands still in its `outages` keeps the first `holds` bytes of
+/// what comes in each, as the buffer ahead of it does, and drops the rest.
+struct Standstill {
+    outages: Outages,
+    holds: u64,
+    /// The outage counted last, and what it kept.
+    kept: StdMutex<(Option<Instant>, u64)>,
+}
+
+impl Standstill {
+    fn drops(&self, now: Instant, len: usize) -> bool {
+        let Some(outage) = self.outages.during(now) else {
+            return false;
+        };
+        let mut kept = self.kept.lock().unwrap();
+        if kept.0 != Some(outage) {
+            *kept = (Some(outage), 0);
+        }
+        let fits = kept.1 + len as u64 <= self.holds;
+        kept.1 += if fits { len as u64 } else { 0 };
+        !fits
+    }
 }
 
 /// The longest a packet waits to be overtaken, as the 238 late packets of the
@@ -184,6 +209,7 @@ impl Air {
     fn new(link: ShapedConn, weather: Option<Weather>, seed: u64) -> Self {
         Self {
             link: Arc::new(link),
+            still: None,
             sky: weather.map(|w| StdMutex::new(Sky::new(w, seed))),
             held: Arc::default(),
             log: Arc::default(),
@@ -222,6 +248,8 @@ impl Conn for Air {
             }
             _ => (false, None),
         };
+        let still = self.still.as_ref();
+        let lost = lost || still.is_some_and(|s| s.drops(now, b.len()));
         let n = {
             let mut log = self.log.lock().unwrap();
             log.push(Flown {
@@ -710,13 +738,25 @@ fn noisy_path(
     back: Option<Weather>,
     seed: u64,
 ) -> Path {
+    noisy_path_holding(bps, one_way, DEEP, weather, back, seed)
+}
+
+/// [`noisy_path`] whose bottleneck holds what it sends in `holds`, and drops the rest.
+fn noisy_path_holding(
+    bps: u64,
+    one_way: Duration,
+    holds: Duration,
+    weather: Option<Weather>,
+    back: Option<Weather>,
+    seed: u64,
+) -> Path {
     let noise = Noise {
         seed,
         jitter: JITTER,
         stall: Duration::ZERO,
         stall_every: Duration::ZERO,
     };
-    let (a, b) = shaped_noisy(bps, one_way, DEEP, noise);
+    let (a, b) = shaped_noisy(bps, one_way, holds, noise);
     let a = Air::new(a, weather, seed);
     let b = Air::new(b, back, seed ^ 0xbacc);
     Path::air(a, b)
@@ -819,6 +859,29 @@ fn held_and_lossy(
     };
     let (a, b) = shaped_outaged(BPS, one_way, DEEP, outages);
     Path::air(Air::new(a, weather, seed), Air::new(b, None, 0))
+}
+
+/// #5466 — a relay of `bps` that loses nothing on its way and stands still for `len`
+/// every `every`, both ways, and keeps `holds` bytes of what the agent sends then.
+fn standing_path(
+    bps: u64,
+    one_way: Duration,
+    (every, len): (Duration, Duration),
+    holds: u64,
+) -> Path {
+    let outages = Outages {
+        t0: link_now(),
+        every,
+        len,
+    };
+    let (a, b) = shaped_outaged(bps, one_way, DEEP, outages);
+    let mut a = Air::new(a, None, 0);
+    a.still = Some(Standstill {
+        outages,
+        holds,
+        kept: StdMutex::default(),
+    });
+    Path::air(a, Air::new(b, None, 0))
 }
 
 /// `cells`' runs of `secs` with the recovery off and on, pooled, printed.

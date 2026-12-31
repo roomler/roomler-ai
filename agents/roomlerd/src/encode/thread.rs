@@ -514,6 +514,13 @@ impl<E: EncoderOps> EncoderHandle<E> {
         self.caps().reconfig_forces_idr
     }
 
+    /// #5466 — whether a relay counts its queue in time behind this encoder.
+    pub fn relay_counts_queue(&self) -> bool {
+        let caps = self.caps();
+        let rebuilds = !caps.supports_dynamic_bitrate;
+        super::rate_profile::relay_counts_queue_behind(caps.name, rebuilds)
+    }
+
     pub fn chroma444(&self) -> bool {
         self.caps().chroma444
     }
@@ -781,6 +788,8 @@ mod tests {
         frames: u64,
         /// A rate move rebuilds it, as a rebuild-bound backend's does.
         rebuild_on_rate: bool,
+        /// What its caps say: its name, and whether it takes a rate in place.
+        says: (&'static str, bool),
     }
 
     impl Drop for Fake {
@@ -840,8 +849,8 @@ mod tests {
         }
         fn caps(&self) -> EncoderCaps {
             EncoderCaps {
-                name: "fake",
-                supports_dynamic_bitrate: true,
+                name: self.says.0,
+                supports_dynamic_bitrate: self.says.1,
                 reconfig_forces_idr: false,
                 chroma444: false,
                 ladder: None,
@@ -867,6 +876,7 @@ mod tests {
             panic_on_encode: false,
             frames: 0,
             rebuild_on_rate: false,
+            says: ("fake", true),
         }
     }
 
@@ -1210,6 +1220,28 @@ mod tests {
             .await;
         assert_eq!(log.lock().unwrap().clone(), vec!["inline-speed"]);
         assert_eq!(h.name(), "fake");
+    }
+
+    /// #5466 — what the pump asks of its handle at every pass, on both paths of it: a
+    /// relay counts its queue in time behind QSV that is rebuilt for a new rate, not
+    /// behind QSV that takes one in place, and behind no other that is rebuilt.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_relay_counts_its_queue_behind_the_encoder_the_handle_has() {
+        for threaded in [false, true] {
+            for (name, in_place, counts) in [
+                ("av1_qsv", false, true),
+                ("av1_qsv", true, false),
+                ("av1_amf", false, false),
+                ("av1_nvenc", true, false),
+            ] {
+                let mut f = fake(&Arc::default(), &Arc::default());
+                f.says = (name, in_place);
+                let h = EncoderHandle::new(f, threaded, "counts");
+                assert_eq!(h.is_threaded(), threaded);
+                let at = format!("{name}, in place {in_place}, threaded {threaded}");
+                assert_eq!(h.relay_counts_queue(), counts, "{at}");
+            }
+        }
     }
 
     /// #4513 — the gate's predicate where the pump holds its encoder, on both
