@@ -4365,10 +4365,9 @@ mod tests {
         }
         let (mut g, mut t) = (gov(Instant::now()), Instant::now());
         g.slow_link.queue_time = true;
-        for counts in [true, false] {
-            g.queue_bps(t, false, Some(counts), 3_000_000);
-            relay_reads(&g, (12, 2_500));
-        }
+        g.slow_link.relay_queue_time = true;
+        g.queue_bps(t, false, Some(true), 3_000_000);
+        relay_reads(&g, (12, 2_500));
         g.queue_bps(t, false, Some(false), 3_000_000);
         t += Duration::from_secs(2);
         g.tick_viewer_window(t, 30, || 0, || 0, || 0, false, |o| o, 0);
