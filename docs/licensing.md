@@ -43,7 +43,7 @@ table mirrors it for readers, and CI reads only the script.
 | class | by path ([`:31`](../scripts/licence-classes.sh#L31), [`:48`](../scripts/licence-classes.sh#L48)) | by crate ([`:92`](../scripts/licence-classes.sh#L92), [`:108`](../scripts/licence-classes.sh#L108)) | SPDX |
 |---|---|---|---|
 | server | `crates/{api,services,db,config,core,modules,derp-relay,tests}`, `ui/` | `roomler-ai-*`, `roomler-core`, all six `roomler-ai-mod-*`, `derp-relay` | `AGPL-3.0-only` |
-| client | `agents/*`, `crates/{agent-core,roomler-setup-core,tunnel-core,remote_control,localapi,tcp-turn-conn,fetch}` | `roomlerd`, `roomler-cli`, `roomler-node-core`, `roomler-ai-tunnel-core`, … | `MPL-2.0` |
+| client | `agents/*`, `crates/{agent-core,roomler-setup-core,tunnel-core,remote_control,localapi,tcp-turn-conn,boot-ops,no-wait,fetch,os-lookup}` | `roomlerd`, `roomler-cli`, `roomler-node-core`, `roomler-ai-tunnel-core`, … | `MPL-2.0` |
 | docs | `docs/` | — | `CC-BY-4.0` |
 | excluded | `crates/vendored/*` (upstream terms, unchanged), build output | — | upstream |
 

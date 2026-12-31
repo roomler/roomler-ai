@@ -308,9 +308,9 @@ administrator pushed (Add to another organization) never ended on a device
 without the one-row lock.
 
 Now that crate builds every client one way, as the wizard does:
-`roomler_node_core::http::builder(bound)` (`crates/agent-core/src/http.rs:90`)
-sets reqwest's `timeout` and `connect_timeout` from a `Bound` (`crates/agent-core/src/http.rs:41`),
-made only by `Bound::new(total, connect)` (`crates/agent-core/src/http.rs:59`) with the same three
+`roomler_node_core::http::builder(bound)` (`crates/agent-core/src/http.rs:93`)
+sets reqwest's `timeout` and `connect_timeout` from a `Bound` (`crates/agent-core/src/http.rs:44`),
+made only by `Bound::new(total, connect)` (`crates/agent-core/src/http.rs:62`) with the same three
 refusals as the wizard's. The two crates do not depend on each other, so each
 has its own. The test `request_gate`
 (`crates/agent-core/src/request_gate.rs`) parses the crate's source and fails
@@ -339,7 +339,7 @@ request that was sent from one that was not; its bound is now the request's own
 asked for (`Asked`, `enrollment.rs:347`), and `explained` (`enrollment.rs:433`)
 puts that place's words on an enrollment that ran out of its bound: the server
 did not answer in time, and what to do there. It reads the error's causes for
-reqwest's own timeout (`RanOut::of`, `crates/agent-core/src/http.rs:111`), never their text. When the
+reqwest's own timeout (`RanOut::of`, `crates/agent-core/src/http.rs:134`), never their text. When the
 request ran out after its connect phase (`!reqwest::Error::is_connect()`), the
 words add #4815's sentence on the single-use token, in that place's terms. A
 refusal, a refused connection and a name that does not resolve read as before.

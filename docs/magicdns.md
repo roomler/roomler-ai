@@ -342,7 +342,7 @@ hosts rung is switched on it keeps the ladder's cadence: one lookup a minute.
 It never runs on the runtime loop, because a host whose DNS drops queries
 rather than refusing them holds `getaddrinfo` for the whole 5 s timeout, and
 longer: the timeout ends the wait, and nothing can end the call. So the lookup is
-on a thread of its own (`one_at_a_time`, `crates/tunnel-core/src/os_lookup.rs`)
+on a thread of its own (`one_at_a_time`, `crates/os-lookup/src/lib.rs`)
 and not on the runtime's blocking pool, for which a stop waits up to 3 s (#5364).
 One lookup is in flight for each organization's name at most, so a resolver that
 says nothing for hours holds one thread. A check that finds an older one still out

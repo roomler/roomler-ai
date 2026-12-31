@@ -13,8 +13,10 @@
 
 mod tun_kernel_tests {
     use crate::ws_connect::{self, Credential, Dial, test_front};
+    use std::future::Future;
     use std::io::Read;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
+    use std::pin::Pin;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
     use tokio::runtime::Runtime;
@@ -24,6 +26,14 @@ mod tun_kernel_tests {
     const RESOLV_CONF: &str = "/etc/resolv.conf";
     /// A lookup that the resolver answers takes some milliseconds.
     const SOON: Duration = Duration::from_secs(1);
+
+    fn runtime() -> Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
 
     /// Runs `cell` with a runtime, in namespaces whose usual DNS server is the
     /// silent one, or says by name that it did not.
@@ -45,12 +55,7 @@ mod tun_kernel_tests {
             lay_over("/etc/nsswitch.conf", "hosts: files dns\n");
             lay_over(RESOLV_CONF, "");
             let silent = usual_server(Ipv4Addr::LOCALHOST, "");
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .unwrap();
-            cell(rt, silent);
+            cell(runtime(), silent);
         });
         if let Err(panic) = ran.join() {
             std::panic::resume_unwind(panic);
@@ -192,6 +197,87 @@ mod tun_kernel_tests {
             asked_for(&silent, "server.t5385stop.test");
             std::thread::sleep(ctl_dns::FIRST_LOOKUP_BOUND + Duration::from_secs(1));
             stop(NAME, rt, Instant::now());
+        });
+    }
+
+    /// #5385 — and none of the names that the daemon looks up elsewhere holds one.
+    /// WebRTC's own lookups of its STUN and TURN names do still.
+    #[test]
+    fn a_stop_does_not_wait_for_any_other_name_that_nobody_answers() {
+        const NAME: &str = "a_stop_does_not_wait_for_any_other_name_that_nobody_answers";
+        const LIMIT: Duration = Duration::from_secs(30);
+        type Asks = fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+        async fn gets(client: reqwest::ClientBuilder, name: String) {
+            let client = client.build().unwrap();
+            let _ = client.get(format!("http://{name}/health")).send().await;
+        }
+        async fn allocates(url: String, tls_only: bool) {
+            use tunnel_core::transport::relay::allocate_relay_from_ice_tiered;
+            let _ = allocate_relay_from_ice_tiered(&[url], "u", "p", tls_only).await;
+        }
+        let places: [(&str, Asks); 9] = [
+            ("a request of the daemon's own", |name| {
+                Box::pin(gets(crate::http_client::builder(), name))
+            }),
+            ("a batch of the log upload", |name| {
+                use roomler_node_core::http::{Bound, builder};
+                Box::pin(gets(builder(Bound::new(LIMIT, LIMIT)), name))
+            }),
+            ("a relay over UDP", |name| {
+                Box::pin(allocates(format!("turn:{name}:3478?transport=udp"), false))
+            }),
+            ("a relay over TLS", |name| {
+                Box::pin(allocates(format!("turns:{name}:5349?transport=tcp"), true))
+            }),
+            ("the probe of a region", |name| {
+                let region = roomler_ai_remote_control::signaling::RelayRegionInfo {
+                    id: "a".into(),
+                    stun: format!("{name}:3478"),
+                    derp_url: None,
+                    relay_band: None,
+                };
+                Box::pin(async move {
+                    crate::relay_probe::probe_regions(&[region]).await;
+                })
+            }),
+            ("the check before the first dial", |name| {
+                Box::pin(async move {
+                    crate::preflight::run_checks(&format!("http://{name}")).await;
+                })
+            }),
+            ("a forward over TCP", |name| {
+                Box::pin(async move {
+                    let _ = crate::tunnel::dialer::dial_dst(&name, 80, LIMIT).await;
+                })
+            }),
+            ("a forward over UDP", |name| {
+                Box::pin(async move {
+                    let _ = crate::tunnel::dialer::dial_udp(&name, 53, LIMIT).await;
+                })
+            }),
+            ("a browser's .local name", |name| {
+                let candidate = format!("candidate:1 1 udp 1 {name}.local 54321 typ host");
+                Box::pin(async move {
+                    crate::mdns_resolve::resolve_mdns_candidate(&candidate).await;
+                })
+            }),
+        ];
+        alone(NAME, move |rt, silent| {
+            rt.shutdown_background();
+            let mut held = Vec::new();
+            for (n, (place, asks)) in places.into_iter().enumerate() {
+                let rt = runtime();
+                rt.spawn(asks(format!("place{n}.t5385stop.test")));
+                asked_for(&silent, &format!("place{n}"));
+                let began = Instant::now();
+                crate::runtime_exit::shut_down(rt, crate::runtime_exit::SHUTDOWN_BUDGET);
+                let took = began.elapsed();
+                eprintln!("{NAME}: {place}: the stop took {took:?}");
+                if took >= SOON {
+                    held.push(place);
+                }
+            }
+            assert!(held.is_empty(), "a stop has waited for {held:?}");
         });
     }
 

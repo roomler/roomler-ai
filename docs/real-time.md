@@ -1517,12 +1517,12 @@ UDP-blocked:
     `rc:relay.regions` list on a connection that names a regional relay asks for
     an admission ticket, whatever ticket the org loop's slot already holds, and no
     later list on that connection asks again (`DerpTicketConn::on_regions`,
-    `agents/roomlerd/src/relay_probe.rs:176`, from the arm at
+    `agents/roomlerd/src/relay_probe.rs:183`, from the arm at
     `agents/roomlerd/src/signaling.rs:6664`). The arm that takes the reply fills the
     slot, which the regional dialer reads at each connect attempt
     (`agents/roomlerd/src/derp.rs:367`), and schedules the ticket's renewal on the same
     connection, at about 90 % of its remaining validity
-    (`agents/roomlerd/src/signaling.rs:6706`, `relay_probe.rs:193`).
+    (`agents/roomlerd/src/signaling.rs:6706`, `relay_probe.rs:200`).
     The renewal ends with its connection, so a later connection's ask never waits on
     it. So while a daemon is connected it holds a regional relay ticket that has not
     ended, after any number of reconnects, and the tickets minted stay about one per

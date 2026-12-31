@@ -188,7 +188,7 @@ fn a_lookup_ends_by_itself() {
         let Some(_server) = Server::start("a_lookup_ends_by_itself", does) else {
             return;
         };
-        let lookup = crate::os_lookup::lookup(format!("{label}.{ZONE}:443"));
+        let lookup = roomler_os_lookup::lookup(format!("{label}.{ZONE}:443"));
         let began = Clock::now();
         let ended = runtime().block_on(async { tokio::time::timeout(PATIENCE, lookup).await });
         eprintln!("{label}: the lookup ended after {:?}", began.elapsed());

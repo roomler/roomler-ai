@@ -50,6 +50,8 @@ roomler-fetch = { path = "../../crates/fetch" }
 # Tunnel ACL types + helpers (DestinationRule / HostPattern / dst_matches).
 # Agent-side allowlist is belt-and-suspenders for the server-side gate.
 roomler-ai-tunnel-core = { path = "../../crates/tunnel-core" }
+# #5385 — names, on threads that no stop waits for.
+roomler-os-lookup = { path = "../../crates/os-lookup" }
 # P3e lever D — the `roomler` command surface, dispatched by `roomlerd cli`.
 # Daemon hosts install a ~150 KB shim as roomler.exe instead of a second full
 # CLI binary (rc.361: 22.1 MiB, ~92 % of it crates this daemon already links).
