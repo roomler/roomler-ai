@@ -671,7 +671,9 @@ index row.
       default settings; the time to crisp after motion is no worse than FR-31's baseline; and `avg_qp` is set in
       the heartbeat for every hardware encoder. **Read so far:** with `qsv_rate_mode=qvbr`, 479 bytes a frame and
       0.07 to 0.19 Mbit/s on one QSV laptop (AC13, `hevc_qsv`); `avg_qp` on NVENC and `h264_qsv` only. That switch
-      is for HEVC and H.264: `av1_qsv` stays at constant bitrate and has no fix yet.
+      is for HEVC and H.264: `av1_qsv` stays at constant bitrate and has no fix yet. **Owed by 2027-01-31** (the
+      operator, 2026-12-31, answering FR-167's AC19,
+      [#3953](https://github.com/roomler/roomler-ai/issues/3953#issuecomment-8247556669)).
 - [ ] **AC36 (P4, moved here from #3357 on 2026-12-23; the mesh policy of a new device)** — Once O4 is decided: a
       new enrollment starts on the policy O4 names, by every door that makes a device row, shown RED first; a
       re-enrolled row keeps its stored policy; an agent without `rc-overlay-auto` still reads `auto` as off; a
