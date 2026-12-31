@@ -77,6 +77,9 @@ pub(super) struct Paced {
     pub(super) opens: Option<usize>,
     /// What the pair remembers, bits a second.
     pub(super) remembered: Option<u32>,
+    /// On a relay, the pump's own byte gate ([`pumps_budget`]): 450 ms of what the path
+    /// was read to carry. Without it 450 ms of the ceiling, which is more on a slow relay.
+    pub(super) pumps_gate: bool,
 }
 
 /// The media paths `queue_time` and `relay_queue_time` (#5466): off, on, and with a
@@ -99,8 +102,43 @@ impl Paced {
             one_way: ONE_WAY,
             opens: None,
             remembered: None,
+            pumps_gate: false,
         }
     }
+}
+
+/// The bytes the FFmpeg pump lets wait on a relay that was read to carry `pipe_bps`. A
+/// copy: the pump has these lines in its loop, and
+/// [`the_cell_s_copy_of_the_pump_s_byte_gate`] holds the two together.
+fn pumps_budget(pipe_bps: Option<u32>) -> usize {
+    let most = crate::encode::relay_max_bps();
+    let reference = rate_profile::constrained_queue_reference_bps(most, pipe_bps, true);
+    rate_profile::constrained_queue_budget_bytes(reference)
+}
+
+#[test]
+fn the_cell_s_copy_of_the_pump_s_byte_gate() {
+    let bare = |s: &str| s.split_whitespace().collect::<String>();
+    let pump = bare(include_str!("../../../peer.rs"));
+    for lines in [
+        "let constrained_queue_budget =
+            crate::encode::rate_profile::constrained_queue_budget_bytes(crate::encode::relay_max_bps());",
+        "let measured = governor.pipe_bps(std::time::Instant::now(), constrained);
+        let reference = crate::encode::rate_profile::constrained_queue_reference_bps(
+            crate::encode::relay_max_bps(),
+            measured,
+            constrained_queue_measured,
+        );
+        if reference == crate::encode::relay_max_bps() {
+            constrained_queue_budget
+        } else {
+            crate::encode::rate_profile::constrained_queue_budget_bytes(reference)
+        }",
+    ] {
+        assert_eq!(pump.matches(&bare(lines)).count(), 1, "{lines}");
+    }
+    let of = [None, Some(9_000_000), Some(1_200_000), Some(100_000)].map(pumps_budget);
+    assert_eq!(of, [168_750, 168_750, 67_500, 16_384]);
 }
 
 /// What the encoder makes of its rate.
@@ -190,6 +228,8 @@ pub(super) struct Looped {
     encoder: Vec<f64>,
     /// What the session leaves its pair, bits a second.
     left: Option<u32>,
+    /// When each frame's last byte was at the viewer, s.
+    came: Vec<Option<f64>>,
 }
 
 async fn looped(weather: Weather, seed: u64, on: bool, secs: usize, scroll: usize) -> Looped {
@@ -403,7 +443,11 @@ pub(super) async fn over(
             let waiting = waiting.as_ref();
             let in_time = waiting.is_some_and(|w| w.shuts_at(waits, ceiling, carried, 150, now));
             let bytes = if relayed {
-                waits >= rate_profile::constrained_queue_budget_bytes(ceiling)
+                let budget = match paced.is_some_and(|p| p.pumps_gate) {
+                    true => pumps_budget(governor.pipe_bps(now, true)),
+                    false => rate_profile::constrained_queue_budget_bytes(ceiling),
+                };
+                waits >= budget
             } else {
                 rate_profile::direct_gate_trips(
                     waits,
@@ -534,6 +578,8 @@ pub(super) async fn over(
     r.lost = up.iter().filter(|p| p.lost && !p.data.is_empty()).count() as u64;
     let came = came.lock().unwrap().clone();
     r.waits = vec![None; n];
+    let at = |at: &Option<Instant>| at.map(|at| (at - start).as_secs_f64());
+    r.came = came.iter().map(at).collect();
     for &(k, len) in sent.lock().unwrap().iter() {
         r.kbytes += len as u64 / 1_000;
         match came[k] {
@@ -683,6 +729,30 @@ fn slow_path((from, to): (u64, u64), depth: Duration, seed: u64) -> Path {
 /// The key frame a session of [`DESKTOP`] opens with, bytes.
 const OPENS: usize = 500_000;
 
+/// Of each time the screen moves for a second or more, from frame `from` on: its pictures
+/// that were at the viewer before it stood still, a second of it; how many came after;
+/// and the longest time between two of them, ms.
+fn motions(want: &[Option<(usize, bool)>], came: &[Option<f64>], from: usize) -> Vec<[f64; 3]> {
+    let fps = FPS as usize;
+    let moves = |k: &usize| want[*k].is_some_and(|w| w.1);
+    let mut all = vec![];
+    let mut k = from;
+    while k < want.len() {
+        let len = (k..want.len()).take_while(moves).count();
+        if len >= fps {
+            let still = (k + len) as f64 / fps as f64;
+            let mut at: Vec<f64> = came[k..k + len].iter().flatten().copied().collect();
+            at.sort_by(f64::total_cmp);
+            let in_time = at.iter().filter(|at| **at <= still).count();
+            let gap = at.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
+            let a_second = in_time as f64 * fps as f64 / len as f64;
+            all.push([a_second, (at.len() - in_time) as f64, gap * 1e3]);
+        }
+        k += len.max(1);
+    }
+    all
+}
+
 /// What the runs of one slow path show, before a second of theirs and after.
 #[derive(Default)]
 struct Slow {
@@ -750,8 +820,10 @@ async fn runs_of(
     // How long after second 30, where a path may change, each run is at the
     // picture's floor again for three seconds.
     let mut floor = Vec::new();
+    let mut moved = Vec::new();
     for (want, run) in runs {
         let r = run.await.unwrap();
+        moved.extend(motions(&want, &r.came, from));
         for (k, wait) in r.waits.iter().enumerate() {
             let (Some(ms), Some((_, scroll))) = (*wait, want[k]) else {
                 continue;
@@ -815,6 +887,17 @@ async fn runs_of(
         println!("    moved: {} | {:?}", r.causes, r.limit);
     }
     println!("    at the floor so many s after second 30: {floor:?}");
+    if !moved.is_empty() {
+        let of = |i: usize| moved.iter().map(|m| m[i]).collect::<Vec<_>>();
+        let mean = |i| of(i).iter().sum::<f64>() / moved.len() as f64;
+        println!(
+            "    while the screen moves: {:.1} pictures a second at the viewer, {:.1} more once it is still, ms between two at most, p50/90/99 of {} times: {:?}",
+            mean(0),
+            mean(1),
+            moved.len(),
+            three(&of(2)),
+        );
+    }
     println!("    left the pair, bits a second: {:?}", all.left);
     all
 }
@@ -979,15 +1062,36 @@ async fn a_slow_path_with_the_controller_in_the_loop() {
 /// First with an encoder that is really rebuilt, in the pause after a long motion: it
 /// is not rebuilt at a rate far under the relay, and the session leaves its pair what
 /// the relay carried, from which the next one opens.
+///
+/// Three rows of 1.5 Mbit/s are there twice. The cell's byte gate counts 450 ms at the
+/// ceiling and the pump's at the rate it read, so on a slow relay the cell lets more wait
+/// than the pump, and its "before" is too old there. The rows with the pump's gate were
+/// added after the first run of the others had failed a limit; those stay as they were,
+/// and the limits are the same.
+///
+/// `RC_CELL_ROWS` runs only the rows it names, each by a part of its name, with a `;`
+/// between two: to do a row again that this host disturbed. Unset, all of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
-#[ignore = "sixteen minutes on the real clock: run it alone"]
+#[ignore = "twenty-three minutes on the real clock: run it alone"]
 async fn a_relay_with_the_controller_in_the_loop() {
     #[cfg(target_os = "windows")]
     let _timer = crate::win_timer::TimerResolutionGuard::request_1ms();
     let stalls = Stalls::watch();
+    let began = Instant::now();
     let work: Screen = |seed, frames| person(seed, frames, 40_000);
     const M: u64 = 1_000_000;
     let mut wrong = vec![];
+    let only = std::env::var("RC_CELL_ROWS").unwrap_or_default();
+    let only: Vec<&str> = only.split(';').filter(|row| !row.is_empty()).collect();
+    let mut ran = 0;
+    let mut runs = |named: &str| {
+        let asked = only.is_empty() || only.iter().any(|row| named.contains(row));
+        ran += usize::from(asked);
+        if !asked {
+            println!("#5466 not asked for: {named}");
+        }
+        asked
+    };
     let one_way = Duration::from_millis(45);
     let relay = |bps, lost: f64, holds: Duration| {
         let weather = Weather {
@@ -1001,10 +1105,14 @@ async fn a_relay_with_the_controller_in_the_loop() {
     };
     // What a relay carries in a long motion: SCTP answers 1 % of loss.
     let long = [
-        ("2, none lost", 2 * M, 0.0, 2.0, 130, 1),
-        ("1.5", 1_500_000, 0.01, 1.14, 100, 2),
+        ("2, none lost", 2 * M, 0.0, 2.0, 130, 1, false),
+        ("1.5", 1_500_000, 0.01, 1.14, 100, 2, false),
+        ("1.5 (the pump's gate)", 1_500_000, 0.01, 1.14, 100, 2, true),
     ];
-    for (name, bps, lost, carries, moves, sessions) in long {
+    for (name, bps, lost, carries, moves, sessions, pumps_gate) in long {
+        if !runs(&format!("a relay of {name}, {moves} s of motion")) {
+            continue;
+        }
         let screen = match moves {
             130 => after_motion::<130> as Screen,
             _ => after_motion::<100>,
@@ -1024,6 +1132,7 @@ async fn a_relay_with_the_controller_in_the_loop() {
                     one_way,
                     opens: Some(OPENS),
                     remembered: from[seed as usize - 1],
+                    pumps_gate,
                     ..Paced::direct(true)
                 }
             };
@@ -1047,7 +1156,11 @@ async fn a_relay_with_the_controller_in_the_loop() {
                     times
                 ),
             );
-            println!("    this host's longest stall: {} ms", stalls.take());
+            println!(
+                "    this host's longest stall: {} ms, to second {} of the test",
+                stalls.take(),
+                began.elapsed().as_secs()
+            );
             opens = [&off, &on].map(|r| std::array::from_fn(|i| r.left[i]));
             // The rate of the encoder that took over in the pause.
             let after = |r: &Slow| r.encoder.iter().map(|e| e[moves + 4]).collect::<Vec<_>>();
@@ -1069,15 +1182,20 @@ async fn a_relay_with_the_controller_in_the_loop() {
             }
         }
     }
+    let pumps = "1.5 (the pump's gate), a window dragged";
     for (name, bps, lost, screen, grows) in [
         ("20, a window dragged", 20 * M, 0.004, drags as Screen, true),
         ("20, a window dragged", 20 * M, 0.004, drags, false),
         ("1.5, a window dragged", 1_500_000, 0.01, drags, false),
         ("20", 20 * M, 0.004, work, false),
         ("20, none lost", 20 * M, 0.0, drags, false),
+        (pumps, 1_500_000, 0.01, drags, false),
     ] {
         let size = ["of one size", "that grow with the pause"][usize::from(grows)];
         let named = format!("a relay of {name}, pictures {size}");
+        if !runs(&named) {
+            continue;
+        }
         stalls.take();
         let path = relay(bps, lost, DEEP);
         let of = |queue_time| Paced {
@@ -1089,13 +1207,18 @@ async fn a_relay_with_the_controller_in_the_loop() {
             queue_time,
             one_way,
             opens: Some(OPENS),
+            pumps_gate: name == pumps,
             ..Paced::direct(true)
         };
         let (off, on) = tokio::join!(
             runs_of(&named, path, screen, |_| of(QueueTime::Off), 6, (30, 100)),
             runs_of(&named, path, screen, |_| of(QueueTime::On), 6, (30, 100)),
         );
-        println!("    this host's longest stall: {} ms", stalls.take());
+        println!(
+            "    this host's longest stall: {} ms, to second {} of the test",
+            stalls.take(),
+            began.elapsed().as_secs()
+        );
         // Every row is run before one that is wrong ends the test.
         for q in [50.0, 90.0, 99.0] {
             let [was, is] = [&off, &on].map(|r| pct(&r.later, q));
@@ -1111,6 +1234,7 @@ async fn a_relay_with_the_controller_in_the_loop() {
             wrong.push(format!("{named}: {} KB for {}", on.kbytes, off.kbytes));
         }
     }
+    assert!(ran > 0, "no row is named {only:?}");
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
