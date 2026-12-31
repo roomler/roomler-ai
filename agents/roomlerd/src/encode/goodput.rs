@@ -425,7 +425,7 @@ mod tests {
         };
         assert_eq!(run(&[(0, 400), (1_000, 400)]).0, [false, true]);
         assert_eq!(run(&[(0, 400), (900, 400)]).0, [false, false]);
-        assert_eq!(run(&[(0, 400), (900, 400), (1_800, 400)]).0[2], true);
+        assert!(run(&[(0, 400), (900, 400), (1_800, 400)]).0[2]);
         // Over the floor by itself in between, though the estimate is not yet.
         let between = [(0, 400), (1_000, 9_000), (2_000, 400), (3_000, 400)];
         assert_eq!(run(&between).0, [false, false, false, true]);
