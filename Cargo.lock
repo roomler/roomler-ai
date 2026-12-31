@@ -8378,6 +8378,7 @@ dependencies = [
  "roomler-ai-remote-control",
  "roomler-ai-services",
  "roomler-core",
+ "roomler-fetch",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -8746,6 +8747,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "roomler-fetch"
+version = "0.4.271"
+dependencies = [
+ "anyhow",
+ "rand 0.9.4",
+ "reqwest 0.12.28",
+ "tokio",
+]
+
+[[package]]
 name = "roomler-localapi"
 version = "0.4.271"
 dependencies = [
@@ -8833,6 +8844,7 @@ dependencies = [
  "reqwest 0.12.28",
  "roomler-ai-remote-control",
  "roomler-cli",
+ "roomler-fetch",
  "roomler-localapi",
  "roomler-log-capture",
  "roomler-node-core",
@@ -8868,6 +8880,7 @@ dependencies = [
  "futures",
  "hex",
  "reqwest 0.12.28",
+ "roomler-fetch",
  "serde",
  "serde_json",
  "sha2 0.10.9",
