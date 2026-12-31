@@ -3807,9 +3807,12 @@ mod tests {
         g.pre_encode_tick(ceiling, nominal, false, DEPTH, t);
         assert!(g.applied_bps() <= 255_000, "{}", g.applied_bps());
         g.note_send_limit(0, t);
-        // It lets go: the floor raises the target, and the move says which one.
+        // It lets go, and the floor raises the target with the second frame: one
+        // is capped at the ceiling the frame before it left. The move says which.
         g.take_moves();
-        g.pre_encode_tick(CEILING, nominal, false, DEPTH, t);
+        for _ in 0..2 {
+            g.pre_encode_tick(CEILING, nominal, false, DEPTH, t);
+        }
         assert_eq!(g.applied_bps(), 671_670);
         assert_eq!(g.take_moves().to_string(), "floor(relief):1");
         // 24 s old at `t`, 61 s old here.
