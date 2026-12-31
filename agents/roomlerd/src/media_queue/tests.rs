@@ -111,6 +111,18 @@ fn a_frame_waits_until_sctp_has_sent_it() {
     assert!(!w.shuts(20_000, 16_384, 150, t0 + ms(900)), "given up");
 }
 
+/// The oldest frame is the one that leaves, also while the next is written: the
+/// wait is that one's, and the next one's bytes are behind it.
+#[test]
+fn the_oldest_frame_is_the_one_that_leaves() {
+    let (q, t0) = (Arc::default(), Instant::now());
+    let w = on(&q, GoodputSink::default());
+    takes(&w, &q, 30_000, t0);
+    let _next = w.writing(20_000, t0 + ms(100));
+    assert!(w.shuts(20_000, 16_384, 150, t0 + ms(150)));
+    assert!(!w.shuts(20_000, 20_001, 150, t0 + ms(150)));
+}
+
 /// What another stream has in SCTP's queue, a file's bytes, is not counted: no
 /// picture left unmade makes it less.
 #[test]
