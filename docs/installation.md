@@ -1471,7 +1471,7 @@ flowchart TD
   folder, and a task registered from it would name a launcher in `%TEMP%`. The launcher is
   spawned with no handle of the watcher's (`:1682`).
 - **The record says it in three places.** The field sits in `last-install.json`, in
-  `NodeStatus.last_install` (`InstallDaemon`, `crates/localapi/src/lib.rs:669`, additive both
+  `NodeStatus.last_install` (`InstallDaemon`, `crates/localapi/src/lib.rs:674`, additive both
   ways), and in the next daemon's `last install:` line, a WARN when the watcher left no daemon
   running (`post_install.rs:2677`).
 - **The first update onto P1b runs the old release's watcher**, so P1b protects the hops after
@@ -4534,7 +4534,7 @@ dir, go straight to `/var/run/roomler/roomler.sock`. On a **per-user** install t
 daemon's socket is that runtime dir's, and a command run without one (cron, `su`)
 answers `roomler daemon not running` with a note naming `XDG_RUNTIME_DIR`: run it with
 `XDG_RUNTIME_DIR=/run/user/$(id -u)`. Root's line names what it tried instead (#3937,
-`not_running_words_for`, `crates/localapi/src/lib.rs:5255`): `sudo roomler status` on
+`not_running_words_for`, `crates/localapi/src/lib.rs:5302`): `sudo roomler status` on
 such a host answers that there is no socket at `/var/run/roomler/roomler.sock`, the
 system daemon's, and that a per-user daemon answers only its own account, without
 `sudo`. It names the account `sudo` ran for when `SUDO_USER` holds a portable user
@@ -4621,8 +4621,8 @@ two privacy grants below remain the person's; the Done page says so.
 **A Mac that is one row already gets nothing from the wizard (FR-141 P3).** Before
 it offers the device install, the wizard asks the root daemon over the person
 socket it serves the console user (`/var/run/roomler-person/<uid>.sock`), which
-answers `status` (`crates/localapi/src/lib.rs:3924-3926`) with
-`gui_worker.one_row` in it (`:567-592`). When the root daemon says one row, the
+answers `status` (`crates/localapi/src/lib.rs:3951-3953`) with
+`gui_worker.one_row` in it (`:572-597`). When the root daemon says one row, the
 Welcome page says "This Mac is one device already", Continue stays off for every
 device card, and pairing start and the install's preflight refuse with the same
 words, so no token is asked for (`agents/roomler-setup/src/reinstall_guard.rs`).
@@ -4848,8 +4848,8 @@ the stricter of the person's and its own.
 Each org's row says what the worker has told the daemon from the connection's first
 message on (#3992). The hello and the heartbeat announce one snapshot: the worker's
 permissions, what it can record, its Remote Apps words and its audio, and the stricter
-`rc_*` floor ([`signaling.rs:9314`](../agents/roomlerd/src/signaling.rs#L9314)), built
-into the caps by one function ([`:9384`](../agents/roomlerd/src/signaling.rs#L9384)).
+`rc_*` floor ([`signaling.rs:9316`](../agents/roomlerd/src/signaling.rs#L9316)), built
+into the caps by one function ([`:9386`](../agents/roomlerd/src/signaling.rs#L9386)).
 So a worker that has spoken before the hello, as it had 0.1 to 0.4 s before it on both
 restarts of the daemon measured in #3992, is on the row at once, rather than the root's
 own `no-gui-session` for the 30 s until the first heartbeat. A word the worker says after
@@ -5538,7 +5538,7 @@ the per-user half, every key of its file, and print the "a second roomler daemon
 is running" note that `status` and `peers` already printed — a note that had
 gone silent for the console user, because the root socket's `0700` directory
 refuses their `stat`; the root half's person socket is the evidence now
-(`crates/localapi/src/lib.rs:6009`).
+(`crates/localapi/src/lib.rs:6056`).
 
 One machine key reaches the per-user half's sessions without its file:
 `ice_host_ipv6`, the IPv6 host switch. The per-user half builds its own sessions and
@@ -5573,9 +5573,9 @@ The root half's device-owned switches are **root's to set by design**, not by
 omission: its LocalAPI is `/var/run/roomler` (`0700` / `0600`), and the person
 socket it serves the console user admits, besides the safety surface, exactly
 the configuration keys that are the person's own call
-(`localapi::CONSOLE_PERSON_KEYS`, `crates/localapi/src/lib.rs:3712`) — never
+(`localapi::CONSOLE_PERSON_KEYS`, `crates/localapi/src/lib.rs:3942`) — never
 `exec_enabled`, `ssh_enabled` or `remote_config_enabled`, which it serves
-read-only and refuses to set by name (`localapi::person_may`, `:3924`). Whether
+read-only and refuses to set by name (`localapi::person_may`, `:3951`). Whether
 the console user should flip those from the app is the decision left open on
 #2871; until it is taken, they stay with `sudo`.
 
@@ -6224,7 +6224,7 @@ The device's word for the push (`UpdateWaitWord`,
 |---|---|
 | the routes | `trigger_agent_update`, `crates/modules/fleet/src/agent.rs:2536`; `trigger_agents_update`, `:2644` |
 | one push: the pin, the deadline and its id, the same for every target | `Push`, `crates/modules/fleet/src/agent.rs:2469` |
-| the frame | `ServerMsg::UpdateNow`, `crates/remote_control/src/signaling.rs:2884` |
+| the frame | `ServerMsg::UpdateNow`, `crates/remote_control/src/signaling.rs:2892` |
 | the verb | `RpcCap::UpdateWait`, `update-wait`, `crates/remote_control/src/models.rs:1291`, matched by equality (`has_rpc`, `:1512`) |
 | the switch | `RcSettings::update_wait`, `crates/config/src/settings.rs:1242` |
 | what the page reads before it offers a deadline | `features.update_wait`, `crates/api/src/routes/capabilities.rs:46` |
@@ -6346,14 +6346,14 @@ what `Busy` reads at that look:
 
 | What | Where |
 |---|---|
-| the frame read into a push | the `UpdateNow` arm, `agents/roomlerd/src/signaling.rs:7116`; `Push`, `agents/roomlerd/src/updater.rs:4627`, `from_frame_at`, `:4657` |
+| the frame read into a push | the `UpdateNow` arm, `agents/roomlerd/src/signaling.rs:7118`; `Push`, `agents/roomlerd/src/updater.rs:4627`, `from_frame_at`, `:4657` |
 | the push's arm, chosen per cycle | `cycle_arm_with`, `agents/roomlerd/src/updater.rs:4531` |
 | one look, the download, the gate again, the install | `look_at_push`, `:4004`; `push_ends`, `:4144`; `keep_waiting`, `:4168` |
 | the periodic gate and its cap | `periodic_gate_with`, `:4258`; `decide_defer`, `:187` |
 | D6's backstop | `WedgeClock::due`, `:4724`; the quiet control path, `moved_within`, `:6347` |
-| the report | `report`, `:4753`; `update_wait_word`, `:4760`; on the caps, `agents/roomlerd/src/signaling.rs:9538` |
+| the report | `report`, `:4753`; `update_wait_word`, `:4760`; on the caps, `agents/roomlerd/src/signaling.rs:9540` |
 | the record behind `done` | `record_push`, `agents/roomlerd/src/updater.rs:4987`; `done_word`, `:5043` |
-| the verb | `update_wait_verb`, `:4952`; `advertises_update_wait`, `:4975`; on the caps, `agents/roomlerd/src/signaling.rs:9524` |
+| the verb | `update_wait_verb`, `:4952`; `advertises_update_wait`, `:4975`; on the caps, `agents/roomlerd/src/signaling.rs:9526` |
 | the switch | `UPDATE_DEADLINE`, `crates/tunnel-core/src/env.rs:305`; handed on with `LIVE_WORK_SWITCHES`, `:341` |
 
 - **The push.** A frame with no number reads as 900 s (Decision 12:
@@ -6495,7 +6495,7 @@ Macs on 2026-11-24 ([field log](fr/FR-151-mac-update-waits-for-live-work.md#fiel
 **What `roomlerd self-update` says (#4423).** The person's ask is a `roomlerd
 self-update` run as the console person. The companion's "Install update" runs it
 and shows what it prints in the Updates card (`cmd_apply_update`,
-`agents/roomler-desktop/src/commands.rs:2549`). Once it has woken the helper, it
+`agents/roomler-desktop/src/commands.rs:2583`). Once it has woken the helper, it
 prints one line about what the helper does with the ask, and that depends on
 whether the Mac has a root half. The helper's own reading of that half is out of
 a person's reach: `/var/run/roomler` is root's alone, and the person socket never
@@ -6503,7 +6503,7 @@ serves `live_work`. So the command looks where a person may. It connects to the
 person socket root serves them (`/var/run/roomler-person/<uid>.sock`, FR-97 P2g),
 keeps the connection only when root serves it, sends nothing, and gives up after
 500 ms: the evidence of a root half that `roomler status` reads
-(`macos_root_half_serves_me`, `crates/localapi/src/lib.rs:6066-6079`). The look is
+(`macos_root_half_serves_me`, `crates/localapi/src/lib.rs:6113-6126`). The look is
 `root_half_seen` (`agents/roomlerd/src/helper_gate.rs:503-519`), the call is in
 `self_update_cmd` (`agents/roomlerd/src/app.rs:7205-7226`), and the lines are
 `ask_recorded_says` and `NO_ASK_SAYS` (`helper_gate.rs:530-558`):
@@ -7075,7 +7075,7 @@ follows the same rule: its note is in
 | `roomlerd`, every verb | stdout | `crates/agent-core/src/logging.rs:224`, given to the console layer in both branches of `init` (`console_layer`, `:1361`) | `roomler_node_core::logging::colour` (`crates/agent-core/src/logging.rs:1340`) |
 | the companion | stderr | `agents/roomler-desktop/src/desktop_log.rs:143` | the same function |
 | the Setup wizard | stderr | `agents/roomler-setup/src/main.rs:77` | the same function, as `roomlerd::logging::colour` |
-| the CLI: `roomler`, and `roomlerd cli` behind the `roomler` shim | stdout | `agents/roomler-cli/src/cli.rs:1109` | a copy (`agents/roomler-cli/src/cli.rs:1644`) |
+| the CLI: `roomler`, and `roomlerd cli` behind the `roomler` shim | stdout | `agents/roomler-cli/src/cli.rs:1146` | a copy (`agents/roomler-cli/src/cli.rs:1687`) |
 | the DERP relay | stdout | `crates/derp-relay/src/main.rs:932` | a copy (`crates/derp-relay/src/main.rs:1657`) |
 | the server | stdout | `crates/api/src/main.rs:27` | `crates/api/src/logging.rs:58` |
 
@@ -7144,6 +7144,6 @@ start-up uses, into a buffer, under a scoped subscriber, and finds no ESC with c
 and the codes with colour on: the daemon's compact layer on stdout and through the
 log-file branch's filtered writer, #3230 (`crates/agent-core/src/logging.rs:2777`,
 `:2782`, `:2788`), the companion (`agents/roomler-desktop/src/desktop_log.rs:333`), the
-CLI (`agents/roomler-cli/src/cli.rs:2499`) and the relay
+CLI (`agents/roomler-cli/src/cli.rs:2546`) and the relay
 (`crates/derp-relay/src/main.rs:2739`). The wizard's binary has no tests (`test = false`,
 the UAC naming rule), so its chain is read, not run.

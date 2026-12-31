@@ -351,15 +351,15 @@ sequenceDiagram
 | `store_unavailable` | any other allocation failure: a store fault | transient — a retry may succeed |
 | `unknown` | a reason this build does not know, from a newer server | retrying will not help; an operator has to act |
 
-Only `store_unavailable` is retryable ([`signaling.rs:524`](../crates/remote_control/src/signaling.rs#L524)).
+Only `store_unavailable` is retryable ([`signaling.rs:532`](../crates/remote_control/src/signaling.rs#L532)).
 An unknown reason takes the conservative arm. The device does not retry on its own in
 either case: its signalling loop reconnects on its own ladder, and a retry at the
 refusal would race it.
 
 - **The wire.** `rc:overlay.join_refused { reason, detail }`
-  ([`signaling.rs:3605-3611`](../crates/remote_control/src/signaling.rs#L3605-L3611)) goes only to a
+  ([`signaling.rs:3613-3619`](../crates/remote_control/src/signaling.rs#L3613-L3619)) goes only to a
   node whose join set `supports_join_refusal`
-  ([`signaling.rs:1727`](../crates/remote_control/src/signaling.rs#L1727)). An older node keeps the
+  ([`signaling.rs:1735`](../crates/remote_control/src/signaling.rs#L1735)). An older node keeps the
   old silence, and the server's ERROR line, `alert = "overlay_join_refused"`
   ([`overlay.rs:309-326`](../crates/modules/network/src/overlay.rs#L309-L326)), is then the only
   trace. The frame is a new top-level variant, which an old agent drops as an unknown
@@ -382,7 +382,7 @@ refusal would race it.
   The line stays for the daemon's lifetime, even after a later join succeeds: "refused
   twenty minutes ago" is the only trace left once the log rotates, and `server` already
   says what is true now. A daemon that predates the field sends no `join_refusal`
-  ([`lib.rs:309`](../crates/localapi/src/lib.rs#L309)), and then nothing is printed, never a
+  ([`lib.rs:314`](../crates/localapi/src/lib.rs#L314)), and then nothing is printed, never a
   false "clear". `roomler status --json` carries it as
   `join_refusal { reason, detail, at_unix, retryable }`.
 
