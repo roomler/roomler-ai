@@ -934,14 +934,6 @@ impl Drop for Still {
     }
 }
 
-/// The pump puts its capture on a stage, as `started` hands it back.
-fn as_the_pumps_do(owner: &Pipeline, started: Started) -> Started {
-    let _ = owner;
-    started
-}
-
-type Started = (Box<dyn ScreenCapture>, Option<crate::capture::stage::Stage>);
-
 impl OnAStage {
     fn of(session: &Viewer, owner: &Pipeline) -> Self {
         let (lost, let_go) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
@@ -951,7 +943,7 @@ impl OnAStage {
             let_go: let_go.clone(),
         };
         let (id, control_dc, opens) = (session.id, session.control_dc.clone(), owner.opens());
-        let started = crate::capture::stage::start(
+        let (pump, stage) = owner.on_a_stage(crate::capture::stage::start(
             Box::new(first),
             60,
             "5337",
@@ -976,8 +968,7 @@ impl OnAStage {
                 })
             }),
             Box::new(|_, _, _| {}),
-        );
-        let (pump, stage) = as_the_pumps_do(owner, started);
+        ));
         Self {
             pump,
             stage: stage.expect("a stage"),
