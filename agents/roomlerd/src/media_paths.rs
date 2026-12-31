@@ -1028,6 +1028,68 @@ mod tests {
         assert!(s.implied.is_empty(), "nothing stands on fresh_park");
     }
 
+    /// FR-167 D35a (#5551) — the viewer's cap pacing the capture is a media path,
+    /// `viewer_pace`: built, off by default, on by a canary that names it whole,
+    /// and sent back by `rc_media_legacy`. It stands on nothing and nothing
+    /// stands on it, so either key moves it alone. An agent before it knows no
+    /// such name: it reports the entry unknown and runs its defaults, which is
+    /// what this test read on that agent's code.
+    #[test]
+    fn viewer_pace_is_built_and_off_and_moves_alone() {
+        let asked = parse(Some("viewer_pace"));
+        assert_eq!(asked.unknown, Vec::<String>::new(), "a path of this build");
+        let pace = asked.paths[0];
+        assert!(MediaPath::ALL.contains(&pace) && pace.wire() == "viewer_pace");
+        assert!(pace.built() && !pace.new_by_default());
+        let d = MediaPaths::default();
+        assert!(!d.is_new(pace) && !d.new_wire().contains(&"viewer_pace"));
+        for not_it in ["viewer", "pace", "viewer_pace_v2", "VIEWER_PACE"] {
+            assert_eq!(MediaPath::from_wire(not_it), None, "{not_it}");
+        }
+        assert_eq!(pace.requires().count(), 0);
+        assert!(pace.needed_by().is_empty());
+
+        let on = resolve(&Entries::default(), &asked);
+        assert!(on.is_new(pace) && on.canary() == [pace] && on.any_key());
+        assert!(on.refused_wire().is_empty() && on.brought.is_empty());
+        assert!(on.new_wire().contains(&"viewer_pace"));
+
+        let killed = resolve(&asked, &asked);
+        assert!(!killed.is_new(pace) && killed.canary().is_empty());
+        assert_eq!(killed.refused_wire(), vec!["viewer_pace:legacy"]);
+        assert_eq!(killed.legacy_wire(), vec!["viewer_pace"]);
+        for p in MediaPath::ALL.into_iter().filter(|p| *p != pace) {
+            assert_eq!(on.is_new(p), d.is_new(p), "{p}: the canary moves it alone");
+            assert_eq!(killed.is_new(p), d.is_new(p), "{p}: so does the kill");
+        }
+    }
+
+    /// Every name of this build is known wherever a list of names is kept: the
+    /// check a push and `roomler config set` go through takes it, alone and with
+    /// all the others; what passed reads back as the paths; the plan's `new`
+    /// names it on a session that runs it; and a path with new code has its row
+    /// in the document's table (`docs/rc-media-pipeline.md` §2).
+    #[test]
+    fn every_name_is_known_wherever_a_list_of_names_is_kept() {
+        use roomler_ai_remote_control::models::check_media_path_list;
+        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/rc-media-pipeline.md");
+        let docs = std::fs::read_to_string(&docs).expect("the document");
+        let all_new = MediaPaths {
+            old: 0,
+            ..MediaPaths::default()
+        };
+        for p in MediaPath::ALL {
+            assert_eq!(check_media_path_list(p.wire()), Ok(()), "{p}");
+            assert!(all_new.new_wire().contains(&p.wire()), "{p}: the plan");
+            let row = format!("\n| `{p}` | ");
+            assert_eq!(docs.matches(&row).count(), usize::from(p.built()), "{p}");
+        }
+        let all = MediaPath::ALL.map(MediaPath::wire).join(",");
+        assert_eq!(check_media_path_list(&all), Ok(()));
+        assert_eq!(parse(Some(&all)).paths, MediaPath::ALL.to_vec());
+    }
+
     /// FR-167 R5 PR 2 (#4987, the hub's condition 5) — `zero_copy_shared` is
     /// built and off by default. A device's canary turns it on, alone or with
     /// the wait its flip is canaried with; a pushed legacy entry wins, and

@@ -5291,6 +5291,29 @@ mod tests {
         );
     }
 
+    /// FR-167 D35a (#5551) — two viewers of one stream: under `viewer_pace` the
+    /// capture runs at the slowest viewer's cap, as the divisor was the largest.
+    /// A follower with no cap asks for none.
+    #[tokio::test]
+    async fn the_slowest_follower_s_cap_paces_the_capture() {
+        #[allow(unused_imports)]
+        use crate::encode::viewer_pace_cells::today::Followers as _;
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-D35A");
+        let owner = Pipeline::register(key, ObjectId::new());
+        assert_eq!(owner.pace_viewers(), None, "alone");
+        let (a, b) = (sink(ObjectId::new()), sink(ObjectId::new()));
+        let (says_a, says_b) = (a.viewer_report.clone(), b.viewer_report.clone());
+        let _a = try_join(key, a, 60).expect("join");
+        let _b = try_join(key, b, 60).expect("join");
+        owner.step_viewer_windows(1, 60);
+        assert_eq!(owner.pace_viewers(), None, "nobody struggles");
+        says_a.store_report(crate::encode::viewer_rate::pack_report(60, true));
+        says_b.store_report(crate::encode::viewer_rate::pack_report(55, true));
+        owner.step_viewer_windows(1, 60);
+        assert_eq!(owner.pace_viewers(), Some(45), "of 50 and 45");
+    }
+
     #[tokio::test]
     async fn spill_evicts_the_deviant_follower_after_sustained_windows() {
         let _s = serial();

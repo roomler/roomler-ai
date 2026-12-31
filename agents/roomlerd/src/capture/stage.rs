@@ -3512,6 +3512,64 @@ mod tests {
         drop((capture, stage));
     }
 
+    /// FR-167 D35a (#5551) — the viewer's cap paces the stage: a capture at 60
+    /// with a cap of 50 is asked 50 times a second, and one at 120 with a cap of
+    /// 96, 96 times. Read on a capture with a gate of its own and on one the
+    /// stage alone paces (`one_clock`). The cap is the cadence's: the capture's
+    /// rate and its gate never move, so no bucket starts full and no
+    /// `MinUpdateInterval` is set. The pump's own pace holds while it is lower,
+    /// and lifted, the cap leaves the rate as it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_viewer_s_cap_paces_the_cadence_and_moves_nothing_else() {
+        #[allow(unused_imports)]
+        use crate::encode::viewer_pace_cells::today::Cap as _;
+        let mut wrong = Vec::new();
+        for (fps, cap, one_clock) in [(60, 50, false), (60, 50, true), (120, 96, true)] {
+            let seen = Arc::new(Seen::default());
+            let first = if one_clock {
+                Fake::paced("fake", &[], Ask::Frame, &seen)
+            } else {
+                Fake::new("fake", &[], Ask::Frame, &seen)
+            };
+            let (mut capture, stage) = start(
+                first,
+                fps,
+                "d35a",
+                opener(&seen, |s| Fake::new("fake", &[], Ask::Frame, s)),
+                ladder(&seen),
+            );
+            let stage = stage.expect("a stage");
+            let _ = ask_until(&mut capture, ms(2000), is_frame).await;
+            stage.viewer_cap(Some(cap));
+            tokio::time::sleep(ms(100)).await;
+            let asked = asks_in(&seen, ms(2000)).await;
+            let want = cap as usize * 2;
+            if asked > want + 3 || asked < want * 9 / 10 {
+                wrong.push(format!(
+                    "{fps} at a cap of {cap}, one_clock {one_clock}: {asked} asks in 2 s"
+                ));
+            }
+            stage.pace(Some(20));
+            tokio::time::sleep(ms(100)).await;
+            let slower = asks_in(&seen, ms(1000)).await;
+            if !(15..=22).contains(&slower) {
+                wrong.push(format!("{slower} asks in 1 s at the pump's 20"));
+            }
+            stage.pace(None);
+            stage.viewer_cap(None);
+            tokio::time::sleep(ms(100)).await;
+            let free = asks_in(&seen, ms(1000)).await;
+            if free <= cap as usize {
+                wrong.push(format!("{free} asks in 1 s with no cap, at {fps}"));
+            }
+            if !lock(&seen.fps).is_empty() {
+                wrong.push(format!("the capture's rate moved: {:?}", lock(&seen.fps)));
+            }
+            drop((capture, stage));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// §6.2 — while the pump's gate holds, the stage reads back nothing: no
     /// frame the pump cannot take. It keeps its newest frame, and once the gate
     /// opens it asks at once, so the first frame the pump takes was captured

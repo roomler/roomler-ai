@@ -1295,6 +1295,39 @@ mod tests {
         (c, at, live)
     }
 
+    /// FR-167 D35a (#5551) — the encode stage's plan with the viewer's cap at 12
+    /// of 60. Off, it is rc.188's divisor and the 60 ms keepalive. Under
+    /// `viewer_pace` the plan skips nothing, since the capture runs at the cap,
+    /// and the keepalive waits for two of its frames.
+    #[test]
+    fn under_viewer_pace_the_plan_skips_nothing_and_its_keepalive_waits() {
+        #[allow(unused_imports)]
+        use crate::encode::viewer_pace_cells::today::Switch as _;
+        let planned = |canary: &str| {
+            let t0 = Instant::now();
+            let paths = crate::encode::viewer_pace_cells::paths(canary);
+            let gov = RateGovernor::new(60, 6, Default::default(), 0, None, t0)
+                .with_viewer_pace(&paths, bson::oid::ObjectId::new());
+            let mut c = SessionController::new(gov, knobs(), false, true, None);
+            let s = SessionFacts {
+                target_fps: 60,
+                want_fps: 60,
+                ..session()
+            };
+            let at = t0 + Duration::from_secs(1);
+            let says = || crate::encode::viewer_rate::pack_report(22, true);
+            let window =
+                c.governor
+                    .tick_viewer_window(at, 60, says, || 0, || 0, false, |own| own, 0);
+            assert_eq!(window.map(|w| w.cap_fps), Some(12));
+            c.governor.follow_viewers(|| None, 60, None);
+            let plan = c.produce(&s, dims(TargetResolution::Native), false, at);
+            (plan.stage.skip_divisor, plan.stage.keepalive)
+        };
+        assert_eq!(planned("none"), (5, IDLE_KEEPALIVE));
+        assert_eq!(planned("viewer_pace"), (1, Duration::from_secs(2) / 12));
+    }
+
     /// Design §4 (FR-70 M3a.2's half left to M3b): a dims replacement the plan
     /// asks for opens at the rate under the NEW dims' ceiling, and once it is
     /// adopted no tick re-rates it to the old dims' rate.
