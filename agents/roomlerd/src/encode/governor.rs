@@ -250,6 +250,10 @@ pub struct GovernorFlags {
     /// send's goodput stood ([`RateGovernor::sent_bps`]). Off = the relay's own gate
     /// alone, byte for byte.
     pub relay_queue_time: bool,
+    /// #5466 — once that gate has read a relay, no blocked send stands for it any more
+    /// ([`RateGovernor::sent_bps`]; the media path `relay_held_rate`). Off = a blocked
+    /// send does from a minute after the gate's last reading on, byte for byte.
+    pub relay_held_rate: bool,
     /// FR-63 — the opener ramps instead of committing to a constant
     /// (`encode::rate_slow_start_enabled`).
     ///
@@ -280,6 +284,7 @@ impl Default for GovernorFlags {
             measured_evidence: true,
             queue_time: true,
             relay_queue_time: true,
+            relay_held_rate: true,
             // FR-63 — see the field doc: OFF even here, until field evidence.
             slow_start: false,
             // FR-63 B1 — the shadow runs by default; it drives nothing, so ON
@@ -309,6 +314,7 @@ impl GovernorFlags {
             // the VP9-444 one's: the video's share would pass for the path's rate.
             queue_time: false,
             relay_queue_time: false,
+            relay_held_rate: false,
             slow_start: super::rate_slow_start_enabled(),
             ratectl: super::ratectl_mode(),
         }
@@ -321,6 +327,7 @@ impl GovernorFlags {
         Self {
             queue_time: paths.is_new(crate::media_paths::MediaPath::QueueTime),
             relay_queue_time: paths.is_new(crate::media_paths::MediaPath::RelayQueueTime),
+            relay_held_rate: paths.is_new(crate::media_paths::MediaPath::RelayHeldRate),
             ..Self::from_env()
         }
     }
@@ -1000,7 +1007,7 @@ impl RateGovernor {
     /// ([`Self::queue_bps`]), folded or still to be: the window has not ended yet.
     /// Nothing where that gate read nothing.
     fn forget_held(&mut self) {
-        if self.held.sampled_at().is_some() {
+        if self.held.has_read() {
             self.held.forget();
             self.goodput.forget();
             self.goodput_sink.drain();
@@ -1125,7 +1132,8 @@ impl RateGovernor {
             self.goodput.forget();
         }
         let held = self.held.estimate_bps(now).filter(|h| refutes(*h));
-        if held.is_some() {
+        // An old one too, where it keeps the sends' out: they count again.
+        if held.is_some() || self.held_alone() && self.held.last_bps().is_some_and(refutes) {
             self.held.forget();
         }
         let link = match self.link_rx_bps {
@@ -2778,12 +2786,28 @@ impl RateGovernor {
     /// send blocks now and then: with no reading at all the prior walked down with no
     /// lower end (200 kbit/s on a relay that carried 2 Mbit/s), and with one of those
     /// few sends the pair memory got 2 to 8 times what the relay carried.
+    ///
+    /// ⚠️ And no such send stands for it once that minute is over ([`Self::held_alone`]):
+    /// there is none then, and the pair keeps the gate's last reading. An encoder that is
+    /// rebuilt in a pause sends a key frame; its one blocked send counts all that SCTP
+    /// took into an empty queue, and with nothing waiting after it that was the reading a
+    /// session left, 3 to 5 times what the relay carried.
     fn sent_bps(&self, now: Instant) -> Option<u32> {
         if self.budget_acts() {
             return self.budget_held_bps();
         }
         let held = self.held.estimate_bps(now);
+        if self.held_alone() {
+            return held;
+        }
         held.or_else(|| self.goodput.estimate_bps(now))
+    }
+
+    /// #5466 — whether what came through behind the shut gate is all that says what the
+    /// relay carries (the media path `relay_held_rate`): from its first reading on, until
+    /// another encoder, another path, or a delivery of twice as much ends it.
+    fn held_alone(&self) -> bool {
+        self.slow_link.relay_held_rate && self.held.has_read()
     }
 
     /// [`Self::sent_bps`], tagged, with its source: backlogged each way, the goodput's
@@ -2798,7 +2822,8 @@ impl RateGovernor {
         let held = self.held.estimate_bps(now).zip(self.held.sampled_at());
         held.map(|(bps, at)| (bps, read(at), MeasuredBy::Gate))
             .or_else(|| {
-                let (bps, tag) = self.goodput_tagged(now)?;
+                let sends = (!self.held_alone()).then(|| self.goodput_tagged(now));
+                let (bps, tag) = sends.flatten()?;
                 Some((bps, tag, MeasuredBy::Goodput))
             })
     }
@@ -4247,6 +4272,44 @@ mod tests {
         assert_eq!(after(false), (Some(8_000_000), Some(8_000_000)));
     }
 
+    /// #5466 — the gate's last reading is what the pair keeps. A minute after it no blocked
+    /// send stands for the relay, though each goes on reading 8 Mbit/s of 1; without
+    /// `relay_held_rate` they do, and that is what is left. A delivery of twice as much
+    /// lets them count again, however old the reading is.
+    #[test]
+    fn no_blocked_send_stands_for_a_relay_its_gate_has_read() {
+        let later = |relay_held_rate| {
+            let (mut g, mut t) = six_seconds_of_a_relay(true);
+            g.slow_link.relay_held_rate = relay_held_rate;
+            (0..40).for_each(|_| relay_window(&mut g, &mut t, (0, 0), Some(true)));
+            (g, t)
+        };
+        let says = |g: &RateGovernor, t: Instant| {
+            let by = g.path_view(t, None).measured_by;
+            (g.measured_bps(t, true), by, g.session_evidence_bps(t, true))
+        };
+        let sends = (Some(8_000_000), Some(MeasuredBy::Goodput), Some(8_000_000));
+        let (g, t) = later(false);
+        assert_eq!(says(&g, t), sends, "80 s after the gate's last window");
+        let (mut g, mut t) = later(true);
+        assert_eq!(g.blocked_send_bps(t), Some(8_000_000), "they do read");
+        assert_eq!(says(&g, t), (None, None, Some(1_000_000)));
+        g.refute_readings(1_999_999, t);
+        assert_eq!(says(&g, t), (None, None, Some(1_000_000)));
+        g.refute_readings(2_000_000, t);
+        relay_window(&mut g, &mut t, (0, 0), Some(true));
+        assert_eq!(says(&g, t), sends, "the relay carries more after all");
+        // Read again it is the gate's again, and at once.
+        relay_window(&mut g, &mut t, (12, 7_500), Some(true));
+        let gate = (Some(3_000_000), Some(MeasuredBy::Gate), Some(3_000_000));
+        assert_eq!(says(&g, t), gate);
+        // One that never read, behind any encoder, keeps nobody out.
+        let (mut g, mut t) = six_seconds_of_a_relay(true);
+        g.note_path_moved();
+        (0..4).for_each(|_| relay_window(&mut g, &mut t, (0, 0), Some(false)));
+        assert_eq!(says(&g, t), sends);
+    }
+
     /// #5466 — on a relay nothing tries an old reading, so there it dies after its
     /// minute, and the direct path that follows does not begin at the relay's rate.
     #[test]
@@ -4319,7 +4382,7 @@ mod tests {
         assert_eq!((gate.0, gate.1), ((Some(800_000), Some(680_000)), None));
     }
 
-    /// #5466 — `queue_time` is the session's media path, on by default.
+    /// #5466 — each of the queue's rules is a media path of the session, on by default.
     #[test]
     fn the_media_path_sets_queue_time() {
         let of = |legacy: &str| {
@@ -4328,13 +4391,17 @@ mod tests {
                 &Default::default(),
             );
             let flags = GovernorFlags::for_session(&paths);
-            (flags.queue_time, flags.relay_queue_time)
+            let relay = (flags.relay_queue_time, flags.relay_held_rate);
+            (flags.queue_time, relay)
         };
-        assert_eq!([of(""), of("sctp_pace")], [(true, true); 2]);
-        assert_eq!(of("queue_time"), (false, true));
-        assert_eq!(of("relay_queue_time"), (true, false));
+        let all = (true, (true, true));
+        assert_eq!([of(""), of("sctp_pace")], [all; 2]);
+        assert_eq!(of("queue_time"), (false, (true, true)));
+        assert_eq!(of("relay_queue_time"), (true, (false, false)));
+        assert_eq!(of("relay_held_rate"), (true, (true, false)));
         let vp9 = GovernorFlags::from_env();
-        assert!(!vp9.queue_time && !vp9.relay_queue_time, "the VP9-444 pump");
+        let its = [vp9.queue_time, vp9.relay_queue_time, vp9.relay_held_rate];
+        assert_eq!(its, [false; 3], "the VP9-444 pump");
     }
 
     /// FR-59 P3 — the case the whole program exists for: the agent's own

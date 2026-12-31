@@ -505,7 +505,7 @@ impl GoodputEstimator {
 /// lets go of all at once, and often less: SCTP's window is still growing after a
 /// pause, or a loss has halved it. An average of such windows stands at two
 /// thirds of the path, and the pair memory then took relays of 1.2 to 1.4 Mbit/s for
-/// slow links, which open with fewer pixels (`rate_profile::slow_link_profile`).
+/// slow links, which open with fewer pictures (`rate_profile::slow_link_profile`).
 #[derive(Debug, Default)]
 pub struct HeldGoodput {
     /// When each window was read, and its rate.
@@ -538,6 +538,17 @@ impl HeldGoodput {
 
     pub fn sampled_at(&self) -> Option<Instant> {
         self.windows.back().map(|w| w.0)
+    }
+
+    /// Whether it has read since the last [`Self::forget`], however long ago: the last
+    /// windows stay.
+    pub fn has_read(&self) -> bool {
+        !self.windows.is_empty()
+    }
+
+    /// [`Self::estimate_bps`] at its last window, however long ago that was.
+    pub fn last_bps(&self) -> Option<u32> {
+        self.estimate_bps(self.sampled_at()?)
     }
 
     pub fn forget(&mut self) {

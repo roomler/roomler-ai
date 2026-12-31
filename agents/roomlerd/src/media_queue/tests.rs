@@ -350,7 +350,9 @@ fn the_budget_is_time_at_the_rate_the_path_carries() {
 
 /// The rules an arc runs with: none of `queue_time`; the floor alone; with the
 /// agent's own bytes in time; with SCTP's too; all but a relay's
-/// (`relay_queue_time`); and all, a shut gate's readings with them, as shipped.
+/// (`relay_queue_time`); all but the last of these, with which a relay's gate alone
+/// says what it carries (`relay_held_rate`); and all, a shut gate's readings with them,
+/// as shipped.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Rules {
     Off,
@@ -358,6 +360,7 @@ enum Rules {
     Agent,
     Unfed,
     Direct,
+    Sends,
     On,
 }
 
@@ -463,6 +466,8 @@ struct Others {
     /// An encoder that is rebuilt and that nobody measured
     /// (`rate_profile::relay_counts_queue_behind`).
     unmeasured: bool,
+    /// Its key frames, bytes, in place of [`OPENS`], and the second it is rebuilt in.
+    keys: Option<(usize, u64)>,
 }
 
 /// Its position 125 times a second, and an image of it every 2 s.
@@ -494,6 +499,7 @@ fn arc_of(
     let flags = GovernorFlags {
         queue_time: rules != Rules::Off,
         relay_queue_time: !matches!(rules, Rules::Off | Rules::Direct),
+        relay_held_rate: rules == Rules::On,
         ..GovernorFlags::default()
     };
     let mut g = RateGovernor::new(30, DEPTH, flags, 0, None, t0);
@@ -503,7 +509,7 @@ fn arc_of(
         Rules::Off | Rules::Floor => None,
         Rules::Agent => Some(alone()),
         Rules::Unfed => Some(on(&q, GoodputSink::default())),
-        Rules::Direct | Rules::On => Some(on(&q, sink.clone())),
+        Rules::Direct | Rules::Sends | Rules::On => Some(on(&q, sink.clone())),
     };
     let floor = area_min_bitrate_bps(DESKTOP.0, DESKTOP.1, relayed);
     // A relay's is what a session of it plans: 3 Mbit/s behind an encoder that keeps
@@ -524,7 +530,8 @@ fn arc_of(
     let mut changes: Vec<(u64, u64)> = Vec::new();
     let (mut owed, mut encoded_at, mut out) = (0, 0, Seen::default());
     let (mut last, mut files_turn, mut pointer) = (0, false, VecDeque::new());
-    let (mut key, mut grace) = (Some(OPENS), OpenerGrace::default());
+    let opens = others.keys.map_or(OPENS, |k| k.0);
+    let (mut key, mut grace) = (Some(opens), OpenerGrace::default());
     let (mut told, mut age) = (0, 0);
     for t in 0..secs * 1_000 {
         let now = t0 + ms(t);
@@ -624,6 +631,9 @@ fn arc_of(
             out.bounded.push(bound.is_some());
             let whole = g.carried_bps(now, relayed).or(g.blocked_send_bps(now));
             out.reading.push(whole.unwrap_or(0));
+        }
+        if others.keys.is_some_and(|(_, s)| k == s * 30) {
+            (key, owed) = (Some(opens), owed.max(1));
         }
         let new = screen(k);
         if new > 0 {
@@ -1376,6 +1386,34 @@ fn a_relay_s_rate_stands_through_a_long_motion() {
         }
         let left = on.left.expect("the relay was read");
         assert!((bps / 100 * 80..bps / 100 * 120).contains(&left), "{left}");
+    }
+}
+
+/// #5466 — a window dragged for ten seconds, a still screen in which the encoder is
+/// rebuilt, then letters for over a minute. The key frame's one blocked send counts what
+/// SCTP took into an empty queue, and nothing waits after it, so a minute later it was the
+/// only reading left. The pair keeps what the gate read last.
+#[test]
+fn a_key_frame_in_a_pause_is_not_what_a_relay_carries() {
+    let screen = |k: u64| match k {
+        0..300 => busy(k),
+        390.. if k.is_multiple_of(5) => 1_400,
+        _ => 0,
+    };
+    let told = Others {
+        ages: true,
+        keys: Some((150_000, 12)),
+        ..Others::default()
+    };
+    for bps in [1_500_000, 2_000_000] {
+        let of = |r| arc_of(&|_| Some(FIELD), &told, steady(bps), 90, r, true, screen);
+        let [was, on] = [Rules::Sends, Rules::On].map(of);
+        println!("relay {bps}: left {:?} for {:?}", on.left, was.left);
+        let bps = u32::try_from(bps).unwrap();
+        assert!(was.left.is_some_and(|left| left > 2 * bps), "{was:?}");
+        let left = on.left.expect("the relay was read");
+        assert!((bps / 100 * 80..bps / 100 * 120).contains(&left), "{left}");
+        assert_eq!((on.ages, on.bytes), (was.ages, was.bytes), "{bps}");
     }
 }
 
