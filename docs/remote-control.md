@@ -247,7 +247,7 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 
 "Overlay address" is **exact**: every v4 block in the process's footprint registry (`crates/tunnel-core/src/overlay_footprint.rs`), plus the derived-v6 ULA `fd72:6f6f:6d6c::/96`. A daemon's own overlay records each org's `cidrs` there; a process that runs no overlay holds what one that does hands it: a supervised Mac's GUI worker its daemon's push, a two-row Mac's per-user half its root half's status (both below).
 
-**The footprint is known before the address exists (#3359).** Each runtime records its org's blocks when the netmap that names them arrives, *before* it calls its TUN factory, so before the adapter holds an overlay address (`crates/tunnel-core/src/overlay/runtime.rs:2231`). A later full netmap records a block the org has grown since (`runtime.rs:4258`). That holds for the first runtime, a secondary org's and a rebuilt one.
+**The footprint is known before the address exists (#3359).** Each runtime records its org's blocks when the netmap that names them arrives, *before* it calls its TUN factory, so before the adapter holds an overlay address (`crates/tunnel-core/src/overlay/runtime.rs:2263`). A later full netmap records a block the org has grown since (`runtime.rs:4324`). That holds for the first runtime, a secondary org's and a rebuilt one.
 
 **Each filter reads the footprint as it stands (#3359).** All four judge an address by the footprint at the moment they judge it (`overlay_footprint::is_overlay_addr_now`), unioned with the copy the session carried (`RcOverlay.v4_nets`, taken at `rc:request`): `RcOverlay::blocks` (`agents/roomlerd/src/rc_overlay.rs:426`) through `is_overlay_now` (`rc_overlay.rs:830`). A session requested during the daemon's start, before the first netmap, carries an empty copy and still filters by every block recorded after it. The footprint only grows, so a later read only filters more. `auto` decided "stays off the mesh" filters exactly as `off` does.
 
@@ -11430,8 +11430,8 @@ otherwise keep (§11.16). The reconnect is the same either way.
 | control WS, a failed heartbeat send (`agents/roomlerd/src/signaling.rs:3581`) or read (`:4301`) | the larger of two: the keepalive's overdue time, which is the time since its last tick (`skew_mono`) less its 25 s period, and the remembered pause, the lateness of a tick that already ran at the thaw, kept for about 25 s, until a tick comes on time (`RememberedPause`, `:164`, set at `:2942`). Both are read before the send, or on a read error before the closes (`session_ended`, `:126`) | 2 × 25 s, and never under 30 s (`WS_PAUSE_MIN`, `:104`) | the reconnect's `why=heartbeat send: …: this agent did not run for ~N s before it (frozen or suspended)`, or `why=ws read: …` |
 | the reconnect after any of them (`signaling.rs:2042`) | the session's reason, `AgentDidNotRun` (`:88`), which a suspend's A5 cycle carries too | | `signaling: the session ended while this agent did not run; reconnecting`, not `signaling connect failed` |
 | `/derp` RX deadline (`agents/roomlerd/src/derp.rs:494`) | the keepalive's due instant (`:480`) | 2 × 25 s | `… but this agent did not run for ~N s of it (frozen or suspended): the silence is its own, not the relay's; reconnecting` |
-| direct carrier rx-stale, at 60 s (`crates/tunnel-core/src/overlay/runtime/establish.rs:743`) | the sweep tick's lateness, stored next to `mono_elapsed` (`runtime.rs:3361`, `tick_late_ms`) and read once a sweep (`establish.rs:775`) | 25 s + 2 ticks (`CARRIER_QUIET_WHILE_RUNNING`, `:28`) | `established direct carrier went silent while this agent did not run for ~N s (frozen or suspended): the silence is its own, not the path's …` |
-| relay carrier rx-stale, at 90 s (`crates/tunnel-core/src/overlay/runtime/establish.rs:843`) | the same | the same | `relay carrier went silent while this agent did not run for ~N s (frozen or suspended): the silence is its own, not the relay's …` |
+| direct carrier rx-stale, at 60 s (`crates/tunnel-core/src/overlay/runtime/establish.rs:749`) | the sweep tick's lateness, stored next to `mono_elapsed` (`runtime.rs:3409`, `tick_late_ms`) and read once a sweep (`establish.rs:781`) | 25 s + 2 ticks (`CARRIER_QUIET_WHILE_RUNNING`, `:28`) | `established direct carrier went silent while this agent did not run for ~N s (frozen or suspended): the silence is its own, not the path's …` |
+| relay carrier rx-stale, at 90 s (`crates/tunnel-core/src/overlay/runtime/establish.rs:849`) | the same | the same | `relay carrier went silent while this agent did not run for ~N s (frozen or suspended): the silence is its own, not the relay's …` |
 
 - ⚠️ The slack is what "about as long" means: how quiet the carrier gets
   while the loop runs. A carrier that had gone quiet before the agent
@@ -11746,9 +11746,9 @@ front stayed taken 0.8 s past the new daemon's one bind attempt, and the
 org had no front until the next restart. Two things now prevent it:
 - mio 1.2.1 creates sockets with `WSA_FLAG_NO_HANDLE_INHERIT`. That is
   locked by `overlay::socket_inherit_tests`
-  (`agents/roomlerd/src/overlay.rs:1467-1522`), which a child process
+  (`agents/roomlerd/src/overlay.rs:1466-1521`), which a child process
   spawned in the test cannot get past.
-- The front waits out a busy port (`agents/roomlerd/src/overlay.rs:967-1026`).
+- The front waits out a busy port (`agents/roomlerd/src/overlay.rs:966-1025`).
 
 **Never leave the service stopped (#2711, Windows perMachine).** The
 watcher is the only actor that outlives the install, so its last act

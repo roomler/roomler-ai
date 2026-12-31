@@ -1176,7 +1176,7 @@ crate's in-memory bridge, with a queue of a few KiB, and close the pair at the e
 | `test_pending_queue_a_pop_split_around_a_drop_frees_at_most_its_chunk` (`:820`) | the race that is left: a `pop` on another thread, held between what it pays and the room it gives back while a drop records its debt and reads the room, leaves at most its own chunk free while the rest is owed; a large message that begins on it and is cut adds one rest, within (1 + races) times the largest message; every later `pop` pays first; the queue drains whole, in order, to rest | uses the fix's accessors |
 
 **CI** runs these in the check "Vendored webrtc-sctp tests", the `webrtc-sctp` entry
-(`.github/workflows/ci.yml:3483`) of the `vendored-tests` job (`:3413`), one of the
+(`.github/workflows/ci.yml:3511`) of the `vendored-tests` job (`:3441`), one of the
 checks the `rust` aggregator needs. The fork is not a workspace member, so no other
 `cargo test` builds it. The entry seeds the fork's standalone build with the workspace's
 `Cargo.lock`, so the tests run against the tokio the agent ships, and skips the two
@@ -1226,7 +1226,7 @@ never shows it:
 | Condition | Why | Anchor |
 |---|---|---|
 | the video writer is waiting for room in the pending queue | with a wide congestion window the DC pump stops at its own 1 MiB mark first (on a relayed session under `ROOMLERD_INFLIGHT_BUDGET=on`, at the in-flight budget instead, and the mark sheds nothing: [rate-control.md](rate-control.md#the-budget-acts-under-on-d46-b3)) and the queue is empty: a notice then only waits its turn, which was the first cut of every run. A retransmission timeout collapses the window, so the next stall meets a waiting writer | `agents/roomlerd/src/peer.rs:4476`, `:5457`, `crates/vendored/webrtc-sctp/src/association/association_internal.rs:2681` |
-| the stall is in both directions | the viewer's clock probe arrives twice a second. The agent's echo is a send with no timeout: it waits in the full queue and holds the channel's send turn, so the timed notice behind it is cut before it takes a sequence number. With the incoming packets cut too, no probe arrives and nothing covers the notice | `ui/src/composables/useRemoteControl.ts:7652`, `:2293`, `agents/roomlerd/src/peer.rs:12173`, `crates/vendored/webrtc/src/data_channel/mod.rs:412` |
+| the stall is in both directions | the viewer's clock probe arrives twice a second. The agent's echo is a send with no timeout: it waits in the full queue and holds the channel's send turn, so the timed notice behind it is cut before it takes a sequence number. With the incoming packets cut too, no probe arrives and nothing covers the notice | `ui/src/composables/useRemoteControl.ts:7662`, `:2293`, `agents/roomlerd/src/peer.rs:12173`, `crates/vendored/webrtc/src/data_channel/mod.rs:412` |
 | the stall outlasts the notice's first attempt | the lock state is polled every 2 s and an attempt has a budget of 2 s, so an attempt can start up to 2 s after the lock and is cut 2 s later | `agents/roomlerd/src/peer.rs:1552`, `:6579`, `agents/roomlerd/src/lock_state.rs:1299` |
 
 A real path failure cuts both directions. The second row is read from the source: two runs on
@@ -2373,7 +2373,7 @@ Locked by lib tests in `agents/roomlerd/src/tunnel/client_mgr.rs`:
 `every_way_out_of_the_clients_kept_table_ends_its_session`, beside P1b's three, which hold the path with the switch
 off; in `crates/tunnel-core/src/driver.rs`: `a_request_lost_with_its_socket_does_not_count_toward_the_backstop` and
 `a_timeout_on_the_socket_it_went_out_on_still_counts`. A macOS CI step runs the hub's cells
-(`.github/workflows/ci.yml:1820`). And the integration cells in `crates/tests/src/tunnel_survival_tests.rs`, with both
+(`.github/workflows/ci.yml:1848`). And the integration cells in `crates/tests/src/tunnel_survival_tests.rs`, with both
 switches on (`Switches::On`, `:172`): cell A, `an_in_flight_tunnel_connection_survives_a_rolled_pod` (`:401`), a roll
 with three connections opening as the pod goes down, and cell C,
 `an_in_flight_tunnel_connection_survives_its_clients_control_socket_cycling` (`:495`), in each of which the forward
@@ -4171,7 +4171,7 @@ has the builder and its refusals.
 | The mesh's roster: `GET /api/tunnel-client/agents` | `ROSTER`, `agents/roomler-cli/src/mesh.rs:72` | 10 s | 10 s | none |
 | `self-update`'s release lookup (`GET /api/tunnel/latest-release`) and the artifact's `.asc` | `LOOKUP`, `agents/roomler-cli/src/update.rs:313` | 30 s | 30 s | none |
 | `self-update`'s download (`GET /api/tunnel/installer/<platform>`) | `DOWNLOAD`, `update.rs:324` | 600 s | 30 s | none |
-| The token renewal before `forward` and `socks5` connect: `POST /api/tunnel-client/renew` | `RENEW`, `agents/roomler-cli/src/credential.rs:191` | 20 s | 20 s | 20 s for the whole |
+| The token renewal before `forward` and `socks5` connect: `POST /api/tunnel-client/renew` | `RENEW`, `agents/roomler-cli/src/credential.rs:188` | 20 s | 20 s | 20 s for the whole |
 
 - **One rule sets the values.** A request whose whole is a minute or less lets
   its connect phase take all of it, as the daemon's crate does. The enrollment
@@ -4194,7 +4194,7 @@ has the builder and its refusals.
 **What a timed-out `roomler enroll` says.** The token is single-use, so a
 request that was sent before its time ran out may have spent it: the server may
 have used the token and lost its answer, and nothing on this side can tell.
-`late_enrollment` (`cli.rs:1548`) reads the error's causes for reqwest's own
+`late_enrollment` (`cli.rs:1549`) reads the error's causes for reqwest's own
 timeout (`RanOut::of`, `crates/agent-core/src/http.rs:134`), never their text,
 and words it as the daemon's `explained` does, in the CLI's terms. The command
 then exits 1, and no config is written.

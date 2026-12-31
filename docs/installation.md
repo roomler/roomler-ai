@@ -3589,7 +3589,7 @@ error chain in the file (`crates/agent-core/src/logging.rs:2250`); run with a co
 step shows what it always showed (`crates/agent-core/src/logging.rs:2316`). A daemon's `init`,
 run in a child with a log file and a console, leaves tracing at the default filter's own level,
 INFO, not TRACE (`crates/agent-core/src/logging.rs:2359`). The Windows lane runs the module
-beside `stderr_capture` (`.github/workflows/ci.yml:2115`). In `roomlerd`,
+beside `stderr_capture` (`.github/workflows/ci.yml:2143`). In `roomlerd`,
 `the_log_role_of_each_command` (`agents/roomlerd/src/app.rs:8948`) and
 `a_failed_step_ends_with_its_whole_chain_and_its_exit_code` (`agents/roomlerd/src/app.rs:8984`)
 pin the role per command and the end line of a failure.
@@ -4075,7 +4075,7 @@ neither line: its CLI names itself after an install (`installed: roomler <v>`, `
 dash, bash 5 and bash 3.2 (macOS's `/bin/sh`), both bashes in POSIX mode, against stand-ins for the
 feed, the downloads, `sudo` and the daemon. It checks every line above, that no control byte but newline
 and tab reaches the output, and that each case runs the commands `scripts/install-sh-output-check.calls`
-records for its mode. CI runs it in the "macOS post-install roads" job (`.github/workflows/ci.yml:3378-3389`).
+records for its mode. CI runs it in the "macOS post-install roads" job (`.github/workflows/ci.yml:3406-3417`).
 Since #3931 it also runs every mode with every stand-in reading its stdin on every call, under dash
 with the script padded so that one of dash's 8 KiB reads ends inside the main block (from the
 `# ─── main ─` line to the end), and with the script cut short at sampled lines above the main block,
@@ -4134,7 +4134,7 @@ and with `set -o pipefail` (bash, zsh) the pipeline's status is curl's.
 
 The daemon's `.deb` has to start on a host with nothing on it: a bare server, a
 container, a cluster node. FFmpeg, libvpx and libva ride in the package, so
-`depends` is short (`agents/roomlerd/Cargo.toml:969`), and every name in it backs
+`depends` is short (`agents/roomlerd/Cargo.toml:971`), and every name in it backs
 a library the binary links directly:
 
 | `Depends` | Why it reads this way |
@@ -6018,7 +6018,7 @@ until the next transition. Since FR-156 D6 the move it waits out is a move of
 the **control path**, the way the daemon reaches its server. netstate stamps
 such a move apart from its Major, from the same change
 (`last_control_path_move_within`,
-`crates/tunnel-core/src/overlay/netstate.rs:581`), and
+`crates/tunnel-core/src/overlay/netstate.rs:585`), and
 `net_transition_recent` reads that stamp (`agents/roomlerd/src/updater.rs:427`;
 `gate_moved`, `:7884`). `busy::now` fills `Busy`'s move from it
 (`agents/roomlerd/src/busy.rs:139`), so every gate that reads `Busy` waits out
@@ -6755,7 +6755,7 @@ container: a case for each reading, one where launchctl writes its answer in
 pieces, a daemon that hangs on shutdown, and each row of the daemon's table above. CI's
 "macOS post-install roads"
 job runs it under the container's bash and again under bash 3.2, the version
-macOS ships (`--bash 3.2`, which fails where another version would run the script; `.github/workflows/ci.yml:3376-3377`), and "macOS overlay
+macOS ships (`--bash 3.2`, which fails where another version would run the script; `.github/workflows/ci.yml:3404-3405`), and "macOS overlay
 compile check" parses the script with a Mac's own `/bin/bash` (`bash -n`,
 `:1605-1611`).
 
