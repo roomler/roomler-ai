@@ -2980,8 +2980,57 @@ impl OverlayRuntime {
         // `install_ready` for a link that never goes over QUIC.
         self.open_relay_link(&link).await;
         self.install_built(wg, by_node, tun, link, None).await;
+        self.asks_again(wg, &cfg.public_key);
         warn_if_slow("install_ready(floor)", t0);
         true
+    }
+
+    /// #3618 — the peer's new `/derp` carrier repeats a question that nobody answers
+    /// ([`WgDevice::ask_again`]). Whose turn it is to ask is `install_built`'s rule.
+    fn asks_again(&self, wg: &mut WgDevice, pk: &[u8; 32]) {
+        wg.ask_again(pk, self.keypair.public.to_bytes() < *pk);
+    }
+
+    /// P7 — the server pins the pair to `/derp`. The link to install for it, if there is
+    /// one now.
+    ///
+    /// rc.222 — stamp-only + an INSTALLED relay for the pair: rebuild it NOW under the
+    /// pin. The server just certified the pair's TURN broken, and a half-dead (one-way)
+    /// relay keeps rx alive, so the liveness sweep would never cycle it (the
+    /// field-observed ZOMBIE wedge). Direct carriers are left alone — the escalation is
+    /// about the TURN tier.
+    ///
+    /// #3618 — the old carrier stays in until the new one takes its place, and goes at once
+    /// only when there is none. A pair that the server holds on `/derp` is on its floor
+    /// when the pin comes, a moment after the start, and a packet can wait there already.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn pin_to_derp(
+        &self,
+        wg: &mut WgDevice,
+        by_node: &mut HashMap<ObjectId, Installed>,
+        tun: &Arc<dyn TunIo>,
+        coord: &mut RelayCoordinator,
+        peers: &HashMap<ObjectId, NetmapPeer>,
+        node_id: ObjectId,
+        ttl: Duration,
+        derp_url: Option<&str>,
+    ) -> Option<ReadyLink> {
+        let mut link = coord.force_derp(node_id, ttl, derp_url);
+        if link.is_some() || by_node.get(&node_id).is_none_or(|e| e.is_direct) {
+            return link;
+        }
+        coord.forget(&node_id);
+        if let Some(cfg) = peers.get(&node_id).and_then(peer_config_from_netmap) {
+            coord.request(node_id, cfg.clone()).await;
+            link = coord.maybe_complete(node_id, &cfg);
+        }
+        if link.is_none()
+            && let Some(e) = by_node.remove(&node_id)
+        {
+            wg.remove_peer(&e.pubkey).await;
+            del_peer_route_if_unowned(tun, by_node, e.overlay_ip).await;
+        }
+        link
     }
 
     /// The first half of every relay install: the monitor's switch, and the
@@ -3258,7 +3307,11 @@ impl OverlayRuntime {
             report_after(Duration::ZERO, raw, &relay_bq.tx);
             return;
         }
+        let derp = (link.relay_kind == RelayKind::Derp).then_some(link.public_key);
         self.install_built(wg, by_node, tun, link, None).await;
+        if let Some(pk) = derp {
+            self.asks_again(wg, &pk);
+        }
     }
 
     /// #27 — act on one unroutable inbound `/derp` frame: FOLLOW that peer onto
@@ -3407,6 +3460,10 @@ impl OverlayRuntime {
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 self.install_ready(wg, by_node, tun, link, relay_bq).await;
+                // #3618: this end asks for the handshake, whichever key is the smaller.
+                // The frame that it follows was mostly the peer's own question. There was
+                // no session here to answer it, and the peer repeats it after 5 s.
+                wg.repeat_poke(&pk);
                 true
             }
             None => {

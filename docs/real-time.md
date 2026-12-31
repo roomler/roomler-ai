@@ -2189,7 +2189,7 @@ sequenceDiagram
 - Beside sockets that keep opening and dropping, the loop dials through the wake at most
   once every 10 s (`PATH_WAKE_SPACING`). The limit is the loop's own. The relay redials
   1 s only after a session that lived 10 s, and after a shorter one it waits its ladder's
-  next step, up to 10 s (#4802, `agents/roomlerd/src/derp.rs:661`, `:632`).
+  next step, up to 10 s (#4802, `agents/roomlerd/src/derp.rs:664`, `:635`).
 - A MAJOR network change still ends the wait at once, as before.
 
 **What it can add.** A dial that ran out its 30 s is one with no HTTP answer, whether it

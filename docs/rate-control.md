@@ -1836,9 +1836,9 @@ load, a 2 s still screen and the drain.
 the agent's /derp writer between SCTP and the shaped link (`RelayWriter`,
 `agents/roomlerd/src/media_delivery.rs:13526`). Its mux queues each frame without waiting,
 in a channel of 512 frames that drops a frame when full
-(`crates/tunnel-core/src/transport/derp.rs:55`, `:290-318`). Its owner task drops a frame
+(`crates/tunnel-core/src/transport/derp.rs:55`, `:307-335`). Its owner task drops a frame
 that waited longer than the age bound and otherwise waits for the write
-(`agents/roomlerd/src/derp.rs:556-564`): 100 ms, and 0 for off
+(`agents/roomlerd/src/derp.rs:556-567`): 100 ms, and 0 for off
 (`crates/tunnel-core/src/transport/derp.rs:72-77`). Behind it the /derp socket holds
 212,992 bytes, the 256 KiB the agent asks for as Linux clamps it
 (`agents/roomlerd/src/derp.rs:40`, `:73-76`). The carrier is TCP and loses nothing it was

@@ -1361,6 +1361,9 @@ mod tests {
             self.filter((!used).then_some(lost));
             self.cooldown.clear();
             self.relay.as_mut().unwrap().forget(&self.nid);
+            // Nothing that A sent in the dial before waits still. With that A would ask as
+            // soon as B does, and not when it sends, which is what is counted here.
+            self.a.remove_peer(&self.pk_b).await;
             self.a_relays_and_answers().await;
             let via = self.hop.as_ref().unwrap().addr;
             self.b
@@ -1422,6 +1425,9 @@ mod tests {
                 self.filter(Some(lost));
                 self.a_relays_and_answers().await;
             }
+            // A gives its answer to B's floor 0.5 s before it asks itself (#3618). The
+            // sweeps are 5 s apart; here they are not.
+            self.a.test_forget_answer(&self.pk_b);
             let before = self.a_derp_own.load(Ordering::Relaxed);
             for _ in 0..2 {
                 assert!(self.send_and_sweep().await, "two bad ones");

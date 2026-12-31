@@ -40,9 +40,13 @@ use tracing::{debug, info, warn};
 
 use super::ingress::{dst_ip_of, parse_l4, rules_permit};
 use super::router::{LocalScope, Router, RpfMode, RpfVerdict};
+use crate::transport::derp::QUESTION_MAX_AGE;
 use crate::transport::quic::QuicPeer;
 use crate::transport::relay::{RelayConn, RelayUdpSocket};
 use roomler_ai_remote_control::models::OverlayRule;
+
+mod waiting;
+use waiting::{Waiting, has_session};
 
 /// Scratch buffer size for encap/decap + carrier I/O. The overlay MTU is
 /// 1280; a WG datagram adds ~32 B of overhead, so 2048 is comfortable
@@ -58,6 +62,11 @@ const KEEPALIVE_SECS: u16 = 25;
 /// keepalive scheduling). WG's own timers are second-granular; 250 ms
 /// keeps handshake setup snappy without busy-looping.
 const TIMER_TICK_MS: u64 = 250;
+
+/// #3618 — how often, and how many times, a `/derp` carrier's first question goes out again
+/// ([`WgDevice::ask_again`]). A demote-follow asks as often and for as long.
+const ASK_AGAIN_EVERY: Duration = QUESTION_MAX_AGE;
+const ASK_AGAIN_TIMES: u32 = 3;
 
 /// Bytes a WG data message adds over the inner IP packet (16 B header +
 /// 16 B Poly1305 tag). The QUIC datagram carrier's budget must fit
@@ -1185,18 +1194,24 @@ fn spawn_initiation(
         if !after.is_zero() {
             tokio::time::sleep(after).await;
         }
-        let mut buf = vec![0u8; WG_BUF];
         let out = {
             let mut t = tunn.lock().await;
-            match t.format_handshake_initiation(&mut buf, false) {
-                TunnResult::WriteToNetwork(b) => Some(b.to_vec()),
-                _ => None,
-            }
+            question(&mut t, false)
         };
         if let Some(b) = out {
             let _ = carrier.send(&b).await;
         }
     })
+}
+
+/// A handshake initiation of `t`'s. Without `force` there is none while one of ours waits
+/// for its answer.
+fn question(t: &mut Tunn, force: bool) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; WG_BUF];
+    match t.format_handshake_initiation(&mut buf, force) {
+        TunnResult::WriteToNetwork(b) => Some(b.to_vec()),
+        _ => None,
+    }
 }
 
 /// rc.134/143 — shared-routes demux for N direct-LAN peers. One UDP socket
@@ -1234,6 +1249,9 @@ struct SendPeer {
     tunn: Arc<Mutex<Tunn>>,
     carrier: Arc<Carrier>,
     stats: Arc<PeerStats>,
+    /// #3618 — what waits for a session with the peer. It is the peer's, not the
+    /// carrier's: the next triple takes it over ([`WgDevice::send_install`]).
+    waiting: Arc<Waiting>,
 }
 
 /// P1 (S6) — everything the outbound data path needs, shared between the
@@ -1345,7 +1363,7 @@ impl WgSender {
     pub async fn send_ip_packet(&self, packet: &[u8]) -> bool {
         // Route lookup + triple clone in ONE tight read-guard block; the
         // guard is dropped before any await (enforced by !Send — see above).
-        let sp = {
+        let to = {
             let g = self.0.read().unwrap();
             let pubkey = if let Some(dst) = Router::dst_of_ip_packet(packet) {
                 // v4 or derived-ULA v6 → the v4 routing table (a miss is
@@ -1356,21 +1374,21 @@ impl WgSender {
             } else {
                 None
             };
-            pubkey.and_then(|pk| g.peers.get(&pk).cloned())
+            pubkey.and_then(|pk| Some((pk, g.peers.get(&pk)?.clone())))
         };
-        match sp {
-            Some(sp) => sp.send(packet).await,
+        match to {
+            Some((pk, sp)) => self.send_on(&pk, sp, packet).await,
             None => false,
         }
     }
 
     /// Encapsulate + send `packet` to a specific peer. `false` if the peer is
-    /// unknown, the handshake hasn't completed (boringtun queues the packet
-    /// and emits a handshake initiation instead), or the carrier send failed.
+    /// unknown, the handshake hasn't completed (the packet waits for it, and a
+    /// handshake initiation goes out instead; `true` when it does), or the
+    /// carrier send failed.
     pub async fn send_to_peer(&self, peer_public: &[u8; 32], packet: &[u8]) -> bool {
-        let sp = { self.0.read().unwrap().peers.get(peer_public).cloned() };
-        match sp {
-            Some(sp) => sp.send(packet).await,
+        match self.peer(peer_public) {
+            Some(sp) => self.send_on(peer_public, sp, packet).await,
             None => false,
         }
     }
@@ -1380,19 +1398,35 @@ impl SendPeer {
     /// The single encapsulate-and-send implementation (moved verbatim from
     /// the pre-P1 `WgDevice::send_to_peer`).
     async fn send(&self, packet: &[u8]) -> bool {
+        // #3618 — what waits goes first.
+        if self.waiting.any() {
+            self.send_waiting().await;
+        }
         let mut buf = vec![0u8; WG_BUF];
         // rc.211 — encapsulate UNDER the lock, send AFTER releasing it (see
         // the timer tasks): never hold the Tunn lock across a carrier send.
         let out = {
             let mut t = self.tunn.lock().await;
-            match t.encapsulate(packet, &mut buf) {
-                TunnResult::WriteToNetwork(b) => Some(b.to_vec()),
-                TunnResult::Done => None,
-                TunnResult::Err(e) => {
-                    warn!(?e, "wg encapsulate error");
-                    None
+            // #3618 — without a session boringtun would queue the packet in this
+            // carrier's `Tunn` and ask for one. It waits with the peer instead.
+            if !has_session(&t) {
+                self.waiting.push(packet);
+                self.question(&mut t, false)
+            } else if self.waiting.any() {
+                // The session came since the look above: behind what waits still.
+                self.waiting.push(packet);
+                drop(t);
+                return !self.send_waiting().await;
+            } else {
+                match t.encapsulate(packet, &mut buf) {
+                    TunnResult::WriteToNetwork(b) => Some(b.to_vec()),
+                    TunnResult::Done => None,
+                    TunnResult::Err(e) => {
+                        warn!(?e, "wg encapsulate error");
+                        None
+                    }
+                    _ => None,
                 }
-                _ => None,
             }
         };
         match out {
@@ -1752,14 +1786,22 @@ impl WgDevice {
                 "overlay: overlay IP reassigned to a different peer"
             );
         }
-        g.peers.insert(
-            peer_public,
-            SendPeer {
-                tunn,
-                carrier,
-                stats,
-            },
-        );
+        // #3618 — what waits for a session moves on to the new carrier. If that has one
+        // already, as a probe has that is promoted at its latch, it goes out now; else this
+        // end asks there too, and it goes out at the handshake (`process_inbound`), which
+        // looks here after the session is there.
+        let waiting = g.peers.get(&peer_public).map(|p| p.waiting.clone());
+        let sp = SendPeer {
+            tunn,
+            carrier,
+            stats,
+            waiting: waiting.unwrap_or_default(),
+        };
+        if sp.waiting.any() {
+            let sp = sp.clone();
+            tokio::spawn(async move { sp.let_out().await });
+        }
+        g.peers.insert(peer_public, sp);
     }
 
     /// P1 (S6) — remove a peer's send triple + host route (+ clear the
@@ -1826,6 +1868,37 @@ impl WgDevice {
         if initiate {
             spawn_initiation(tunn, carrier, Duration::ZERO);
         }
+    }
+
+    /// #3618 — ask `peer_public` again while its carrier has no session: every
+    /// [`ASK_AGAIN_EVERY`], [`ASK_AGAIN_TIMES`] times. For a `/derp` carrier, whose first
+    /// question can meet nobody. The peer has this end on another relay still, drops the
+    /// frame and comes over to `/derp`; or `/derp` was not up yet at this end, and the
+    /// question grew too old to be sent ([`QUESTION_MAX_AGE`]). boringtun asks again after 5 s.
+    /// Not while an answer of ours is on its way ([`SendPeer::question`]).
+    ///
+    /// Only what this end asks by itself is repeated: `asks`, or a packet that waits. The
+    /// task is one of the session's own, so a carrier that takes its place ends it.
+    pub fn ask_again(&mut self, peer_public: &[u8; 32], asks: bool) {
+        let Some(sp) = self.send.peer(peer_public) else {
+            return;
+        };
+        let Some(p) = self.peers.get_mut(peer_public) else {
+            return;
+        };
+        p.tasks.push(tokio::spawn(async move {
+            for _ in 0..ASK_AGAIN_TIMES {
+                tokio::time::sleep(ASK_AGAIN_EVERY).await;
+                let t = sp.tunn.lock().await;
+                if has_session(&t) {
+                    return;
+                }
+                drop(t);
+                if asks || sp.waiting.any() {
+                    sp.ask(true).await;
+                }
+            }
+        }));
     }
 
     /// #2820 — a shadow probe over a carrier with its own receive loop (a
@@ -2854,7 +2927,7 @@ impl WgDevice {
     /// #5173 — ask again, for a poke that nothing has answered yet: an initiation
     /// goes out only if boringtun has none of ours to repeat by itself
     /// ([`Self::poke_handshake`]). Off this call path, and a no-op for an unknown
-    /// peer.
+    /// peer. #3618 — a demote-follow asks with it on the carrier it went to.
     pub fn repeat_poke(&self, peer_public: &[u8; 32]) {
         if let Some(p) = self.peers.get(peer_public) {
             spawn_initiation(p.tunn.clone(), p.carrier.clone(), Duration::ZERO);
@@ -2870,6 +2943,15 @@ impl WgDevice {
             p.stats
                 .hs_response_at
                 .store(mono_ms_now().max(1), Ordering::Relaxed);
+        }
+    }
+
+    /// Test-only: the answer this end gave to `peer_public`'s last question has had its
+    /// time ([`SendPeer::question`]).
+    #[cfg(test)]
+    pub fn test_forget_answer(&self, peer_public: &[u8; 32]) {
+        if let Some(p) = self.peers.get(peer_public) {
+            p.stats.init_answered_at.store(0, Ordering::Relaxed);
         }
     }
 
@@ -2953,6 +3035,7 @@ pub(crate) async fn process_inbound(
     // #3528 — the scratch for the shadow's pass over a data packet, sized only
     // when a shadow waits (the first result still borrows `out`).
     let mut shadow_out = Vec::new();
+    let had_session = has_session(t);
     let mut res = t.decapsulate(None, &buf[..n], &mut out);
     let now = Instant::now();
     // #3528 — an initiation refused as a replay: the peer's clock may be
@@ -3037,11 +3120,13 @@ pub(crate) async fn process_inbound(
                 .store(mono_ms_now().max(1), Ordering::Relaxed);
         }
     }
+    let step = matches!(res, TunnResult::WriteToNetwork(_));
     match res {
         TunnResult::WriteToNetwork(b) => {
             // rc.211 — collect the handshake response + any flushed follow-ups
             // (each needs `t` to decapsulate; a handshake step can complete a
-            // session with queued data, which boringtun signals by returning
+            // session with a queued keepalive (#3618: packets do not wait in
+            // there), which boringtun signals by returning
             // WriteToNetwork on empty-datagram decapsulate calls — drain until
             // Done), then SEND them OFF this call path. Sending inline held the
             // caller (the SHARED direct recv loop, or a per-peer recv task) and
@@ -3099,6 +3184,9 @@ pub(crate) async fn process_inbound(
     // the Tunn lock is already held here (rc.137: never lock it from the sweep).
     if !stats.handshake.load(Ordering::Relaxed) && t.time_since_last_handshake().is_some() {
         latch_handshake(stats);
+    }
+    if step || (!had_session && has_session(t)) {
+        ingress.send.wake_waiting(&ingress.peer);
     }
     authenticated
 }
@@ -3879,8 +3967,8 @@ mod tests {
             "unrouted before add_peer"
         );
 
-        // add_peer → routed. The first send emits the handshake INIT (boringtun
-        // queues the data packet pre-session), observed at the old carrier dst.
+        // add_peer → routed. The first send emits the handshake INIT (the data
+        // packet waits for the session), observed at the old carrier dst.
         let old_listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let old_dst = old_listener.local_addr().unwrap();
         let out_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -3906,10 +3994,9 @@ mod tests {
             .await;
         dev.test_latch_probe_handshake_done(&pk);
         assert!(dev.promote_direct_probe(&pk));
-        assert!(
-            sender.send_ip_packet(&pkt).await,
-            "still routed after promote"
-        );
+        // The packet of before waits, and asks there by itself (#3618), so this one may
+        // find the init out already.
+        sender.send_ip_packet(&pkt).await;
         let n = tokio::time::timeout(Duration::from_secs(5), probe_listener.recv(&mut buf))
             .await
             .expect("post-promote emission must land at the probe dst")
