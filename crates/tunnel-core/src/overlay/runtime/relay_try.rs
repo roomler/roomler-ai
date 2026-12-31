@@ -1899,4 +1899,6 @@ mod tests {
             assert!(out.status.success() && said.contains("1 passed"), "{said}");
         }
     }
+
+    mod first_echo;
 }
