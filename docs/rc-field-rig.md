@@ -272,7 +272,7 @@ reads another path's arm.
 | R5 (not built) | `zero_copy_shared` | the paths line | capture asks, encode ms, real fps | a reopen across a lock edge |
 | **R7, DcSink (#4994)** | `dc_sink` | the paths line | real fps, and `send_wait` and the viewer age **flagged, not read** | **its pair is FR-167 D27's**, below |
 | R8 part 1 (#5003, built, off) | `encode_stage` | the heartbeat's own `encode_stage`; a heartbeat without it is off (the old loop, and a session refused at its start under a canary entry: review M1) | encode ms, real fps, freezes | VP9's rebuild stall at a dims change; N16's summary |
-| R12 (not built) | `high_refresh` | the paths line | real fps, encode ms | L4 at 120 and 144; the delivered rate against the granted |
+| R12 (built, off) | `high_refresh` | the paths line; the viewer's half follows the plan's `new` | real fps, encode ms | L4 at 120 and 144, and L4's `motion` mode for the pointer's gap ([testing.md](testing.md#l4-under-motion-what-the-coalescer-costs-n4)); the delivered rate against the granted |
 
 **R7 is read by D27, not by this harness.** R7 moves the frame's stamp on purpose: on `dc_sink`,
 `send_wait` and `viewer_age_ms` hold the queue wait, and the old arm's leave out its wait at the mutex. So

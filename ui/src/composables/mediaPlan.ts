@@ -36,6 +36,18 @@ export interface RcMediaPlan {
   capture: { arm: string; form: string } | null
   ladder: RcMediaStep[]
   stopped: { why: string; detail: string } | null
+  /** FR-167 R12 — the media paths this session runs on their new code, by a
+   *  canary entry or a default. Absent from an agent that does not say. */
+  new?: string[]
+}
+
+/** The path the viewer's half of R12 follows. A wire spelling. */
+export const HIGH_REFRESH_PATH = 'high_refresh'
+
+/** Does the session run `path` on its new code? Equality on the name; an
+ *  absent list is nothing on. */
+export function planRunsNew(plan: Pick<RcMediaPlan, 'new'> | null, path: string): boolean {
+  return plan?.new?.includes(path) === true
 }
 
 const text = (v: unknown): string => (typeof v === 'string' ? v : '')
@@ -80,6 +92,7 @@ export function parseMediaPlan(obj: Record<string, unknown>): RcMediaPlan | null
         : []
     }),
     stopped: stopped && typeof stopped.why === 'string' ? { why: stopped.why, detail: text(stopped.detail) } : null,
+    ...(Array.isArray(obj.new) ? { new: obj.new.filter((p): p is string => typeof p === 'string') } : {}),
   }
 }
 

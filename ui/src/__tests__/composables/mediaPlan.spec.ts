@@ -12,6 +12,7 @@ import {
   nextMediaSilent,
   noPictureWords,
   parseMediaPlan,
+  planRunsNew,
   viewerHzWireMessage,
   type RcMediaPlan,
 } from '@/composables/mediaPlan'
@@ -64,6 +65,18 @@ describe('FR-135 R2: rc:media-plan on the wire', () => {
       { from: 'map', to: 'copy_readback', why: 'gpu_cross:proven', at_ms: 30, kind: 'capture' },
     ])
     expect(plan?.stopped).toEqual({ why: 'encoder_fault', detail: 'gone' })
+  })
+
+  it('reads the paths the session runs on new code, by equality, and none from an agent that does not say (FR-167 R12)', () => {
+    const plan = (more: Record<string, unknown>) => parseMediaPlan({ epoch: 1, transport: 'webrtc', codec: 'h264', ...more })
+    const named = plan({ new: ['stats', 'media_plan', 7, 'high_refresh'] })
+    expect(named?.new).toEqual(['stats', 'media_plan', 'high_refresh'])
+    expect(planRunsNew(named, 'high_refresh')).toBe(true)
+    expect(planRunsNew(named, 'high')).toBe(false)
+    expect(planRunsNew(plan({ new: ['high_refresh_2'] }), 'high_refresh')).toBe(false)
+    expect(planRunsNew(plan({ refused: ['high_refresh:requires:dc_sink'] }), 'high_refresh')).toBe(false)
+    for (const none of [plan({}), plan({ new: 'high_refresh' }), null]) expect(planRunsNew(none, 'high_refresh')).toBe(false)
+    expect(plan({})).not.toHaveProperty('new')
   })
 
   it('reads a granted rate with no ask, the common case', () => {

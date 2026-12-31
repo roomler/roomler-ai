@@ -964,8 +964,8 @@ impl Cmd {
     }
 }
 
-/// How many commands wait before the queue is full: at the viewer's 8 ms
-/// between moves, about four seconds behind.
+/// How many commands wait before the queue is full: about four seconds of moves
+/// at the viewer's 8 ms, and a second and a half at the 3 ms of a session at 144.
 const QUEUE: usize = 512;
 
 /// The worker's queue: first in, first out, and never blocking. ⚠️ Nothing in

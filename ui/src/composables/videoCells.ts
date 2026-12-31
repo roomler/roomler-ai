@@ -462,19 +462,73 @@ function askWebCodecs(codec: string): Promise<boolean> {
   return asked
 }
 
+/** A stream to ask MediaCapabilities about. */
+export interface DecodeTarget {
+  codec: string
+  width: number
+  height: number
+  fps: number
+}
+
+/** The pick's stream, whatever the session will run: the pick is made before
+ *  the device has said anything of the session, so nothing better is known. */
+const PICK_TARGET = { width: 1920, height: 1200, fps: 60 } as const
+const PICK_BITRATE = 8_000_000
+
+/** The question about `t`, at the pick's bits a pixel. */
+function decodingQuestion(t: DecodeTarget): unknown {
+  const pick = PICK_TARGET.width * PICK_TARGET.height * PICK_TARGET.fps
+  return {
+    type: 'file',
+    video: {
+      contentType: `video/mp4; codecs="${t.codec}"`,
+      width: t.width,
+      height: t.height,
+      bitrate: Math.round((PICK_BITRATE * t.width * t.height * t.fps) / pick),
+      framerate: t.fps,
+    },
+  }
+}
+
+function mediaCapabilities(): { decodingInfo: DecodingInfo } | null {
+  const mc = (globalThis.navigator as unknown as { mediaCapabilities?: { decodingInfo?: DecodingInfo } } | undefined)
+    ?.mediaCapabilities
+  return typeof mc?.decodingInfo === 'function' ? (mc as { decodingInfo: DecodingInfo }) : null
+}
+
+/** What MediaCapabilities says of one stream: a browser's claim, never a
+ *  measurement. */
+export interface DecodeClaim {
+  supported: boolean
+  smooth: boolean
+  powerEfficient: boolean
+}
+
+/** FR-167 R12 (view:S33) — ask about the stream a session runs, once its size
+ *  and rate are known. Null when the browser cannot say.
+ *
+ *  ⚠️ To be recorded, and nothing else. The rank reads `HARDWARE_QUESTIONS`'
+ *  fixed question, and its M1 is HEVC's gate: this answer in its place would
+ *  refuse HEVC at 120 to a browser that paints it today, before the session's
+ *  plan could say whether R12 is on at all. Whether a session is sized to it is
+ *  FR-167 D35b, answered "not now" on 2026-12-31. */
+export async function askDecodeClaim(t: DecodeTarget): Promise<DecodeClaim | null> {
+  try {
+    const info = await mediaCapabilities()?.decodingInfo(decodingQuestion(t))
+    if (!info) return null
+    return { supported: info.supported === true, smooth: info.smooth === true, powerEfficient: info.powerEfficient === true }
+  } catch {
+    return null
+  }
+}
+
 function askHardware(codec: string): Promise<boolean> {
   const held = hardwareAsked.get(codec)
   if (held) return held
-  const mc = (globalThis.navigator as unknown as { mediaCapabilities?: { decodingInfo?: DecodingInfo } } | undefined)
-    ?.mediaCapabilities
-  if (typeof mc?.decodingInfo !== 'function') return Promise.resolve(false)
+  const mc = mediaCapabilities()
+  if (!mc) return Promise.resolve(false)
   const asked = Promise.resolve()
-    .then(() =>
-      mc.decodingInfo!({
-        type: 'file',
-        video: { contentType: `video/mp4; codecs="${codec}"`, width: 1920, height: 1200, bitrate: 8_000_000, framerate: 60 },
-      }),
-    )
+    .then(() => mc.decodingInfo(decodingQuestion({ codec, ...PICK_TARGET })))
     .then((info) => info?.supported === true && info.smooth === true && info.powerEfficient === true)
     .catch(() => {
       hardwareAsked.delete(codec)

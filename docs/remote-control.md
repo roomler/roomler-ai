@@ -3190,8 +3190,41 @@ A flipped default takes only where the first three are new (`:692`), so R12's fl
 R7's, and there it brings `one_clock` as a canary entry does (#5040's review, m1). So a release
 that flips `high_refresh`'s default takes it with `one_clock`'s default still off, and it can never
 run new code over an old `one_clock`.
-The viewer's half, the pointer-move gap per rate tier and the MediaCapabilities query from the
-session's target, is #4995's second PR; the capture's half is #4996 (below), and the bench on macOS #4997.
+The viewer's half is below; the capture's half is #4996 (after it), and the bench on macOS #4997.
+
+#### The viewer's half of 120 and 144 (FR-135 R12)
+
+The page has no switch of its own for it. It reads the plan's `new` list and follows
+`high_refresh` there (`planRunsNew`, `ui/src/composables/mediaPlan.ts:49`), by equality on the
+name. The flag is the session's own (`sessionHighRefresh`): a redial keeps the last plan for the
+page's words, and that plan moves nothing in the new session.
+
+| Part | Where the plan names `high_refresh` and the grant is above 60 | Every other session |
+|---|---|---|
+| **The pointer-move gap** (`tierInputGapMs`, `ui/src/composables/frameRate.ts:75`), for the moves of both pointers, absolute and relative | at most half a period of the granted rate, in whole ms: 4 ms at 120, 3 at 144. At 8 ms a frame there could be captured with no newer move in it (FR-135 §6.11). It follows the grant when that moves mid-session | 8 ms. No relay is granted a rate above 60 (FR-119), so no relay carries more |
+| **The question about the session's stream** (`askDecodeClaim`, `ui/src/composables/videoCells.ts:639`) | the page asks MediaCapabilities about the decoder's string at the decoded size and the granted rate, at the pick's bits a pixel, once per stream. The answer is a console line and `mc_smooth` / `mc_efficient` on `rc.l4`, and nothing follows it | not asked |
+
+A gap a person stored in `roomler-rc-input-gap` wins over both columns, 8 included.
+
+⚠️ **The codec pick still asks its fixed question** ([§11.23](#1123-one-codec-rank-over-the-devices-cells-fr-135-r13)'s
+M1 to M4: 1920×1200 at 60). The pick is made before the session's plan arrives, so it cannot know
+whether the session is on `high_refresh`, and M1 is HEVC's gate. Asked at 120 there, a browser that
+paints HEVC today could be refused it. Sizing a session to what its viewer's decoder says is
+FR-167's D35b, answered "not now" on 2026-12-31.
+
+**What more moves meet on the way.** 333 a second at 144, against 125, at 60 to 80 bytes each:
+
+- The input channel is unordered and never retransmits; nothing on the page or in the agent's input
+  handler counts messages against a rate.
+- The arbiter's queue is bounded by **count**, 512 commands (`QUEUE`,
+  `agents/roomlerd/src/input/arbiter.rs:969`). It fills only when injection is slower than the
+  moves come. It then stands for about 4 s of moves at 8 ms, 2 s at 4 and 1.5 s at 3, and a host
+  that needs more than 3 ms to inject one move falls behind at 144 where it kept up at 60.
+- A press names the relative counts of the last 100 ms (`COUNTS_NAMED_MS`,
+  `ui/src/composables/inputChannels.ts:28`): 34 of them at 3 ms, of the 128 the agent remembers.
+
+L4's `motion` mode reads what the gap costs
+([testing.md](testing.md#l4-under-motion-what-the-coalescer-costs-n4)).
 
 #### The capture's pace above 60 (FR-135 R12, second part)
 
@@ -3502,7 +3535,7 @@ Key design choices:
   - An agent that stops or updates before the window is gone forgets what it
     owes, and the key stays down until somebody presses it again.
   - Punctuation is not asked for. Left down, it changes no other key.
-- **Mouse coalescing on the controller**, not the agent. The browser fires `pointermove` at up to display refresh rate; we coalesce to one msg per RAF (~16 ms), preserving the *last* position but dropping intermediate samples. Click/key events are never coalesced.
+- **Mouse coalescing on the controller**, not the agent. The browser fires `pointermove` at up to display refresh rate, and `pointerrawupdate` at the mouse's; we coalesce to one msg per 8 ms on a timer, not on RAF (FR-1 P6), and per half a period above 60 on `high_refresh` ([above](#the-viewers-half-of-120-and-144-fr-135-r12)), preserving the *last* position but dropping intermediate samples. Click/key events are never coalesced.
 - **The viewer's own inputs keep their keys** (#2869). The key listener sits
   on the `window` in the **capture** phase (rc.18: a focused page button must
   not see Enter while the operator drives the host), so it also sees a key
@@ -6551,6 +6584,9 @@ decode worker paints, `render` (`2d`, `fsr`, `rcas`) and `decoder_hw`. Each is a
 page did not know it, and a value that is not a short lowercase name or a size is left out
 (`buildL4Upload`, `ui/src/composables/rcBench.ts:591`; `benchJoin`, `useRemoteControl.ts:7177`).
 The record stays at `v: 1`, because the fields only add.
+Since FR-167 R12 a session on `high_refresh` above 60 adds what the browser says of its stream,
+`mc_smooth` and `mc_efficient`, and the bench's `motion` mode adds its rates and the gap,
+`motion_hz`, `motion_made_hz`, `moves_hz` and `input_gap_ms`.
 Only an FFmpeg data-channel session has a `target_fps` to give. Its plan's `fps.granted` is the
 rate the encoder opened at without `fps-high`, and the grant's answer with it (the
 [table in §5.1h](#51h-a-session-says-what-it-got-fr-135-r2)). A follower of that stream reads it
@@ -9075,7 +9111,7 @@ Each cut is its own switch, A/B'd on these cells and reverted if it moves nothin
 |---|---|---|---|
 | C1 slot-first capture gate | `ROOMLERD_CAPTURE_GATE=slot_first`, environment only, read by the WGC backend | `legacy` at 60 fps and below; above 60, slot-first whatever the switch says (FR-119 P2b) | built; L0 moves 19.9 ms in CI. The L4 field A/B, on a WGC host at 60 fps, was not run, and FR-98 closed without it; the system-context DXGI arm never reads the switch |
 | C2 GPU clock pin, NVENC | `ROOMLERD_GPU_CLOCK_PIN`: `1` pins every session, `0` never | unset pins only above 60 fps (FR-119 P2b-16) | the 60 fps A/B was not run and is dropped |
-| C3 pointer-move coalescing gap | `localStorage['roomler-rc-input-gap']`, 0–16 ms | 8 ms | knob built; L4's target mode cannot read it |
+| C3 pointer-move coalescing gap | `localStorage['roomler-rc-input-gap']`, 0–16 ms | 8 ms; half a period above 60 on `high_refresh` ([FR-135 R12](#the-viewers-half-of-120-and-144-fr-135-r12)) | knob built; L4's target mode cannot read it, its `motion` mode does |
 | C4 cursor poller period | `ROOMLERD_CURSOR_POLL_MS`, 2–50 ms | 8 ms | knob built; L4's target mode cannot read it |
 | C5 NVENC preset and tune | `ROOMLERD_FFMPEG_PRESET`, `ROOMLERD_FFMPEG_TUNE` | `p4`, `ll` | the A/B was not run and is dropped |
 | C6 `playout-delay` 0/0 on the RTP track | `ROOMLERD_RTP_PLAYOUT_DELAY_ZERO=0` turns it off | on since 0.4.139 | done: Chrome's jitter buffer 193 → 0.1 ms |

@@ -1294,7 +1294,9 @@ the same batch is posted as one `rc.l4` line to `agent_logs`. When the run stops
 (under 40 round trips) is printed and posted the same way. Since FR-135 R0 the line also names
 what it measured (`target_fps`, `width`, `height`, `codec`, `chroma`, `carrier`, `render`,
 `decoder_hw`), each absent when the page did not know it, so a record reads without a join
-([remote-control.md §11.13.1](remote-control.md#11131-the-viewers-half-r0c)).
+([remote-control.md §11.13.1](remote-control.md#11131-the-viewers-half-r0c)). Since FR-167 R12 a
+session on `high_refresh` above 60 adds what the browser says of the stream it decodes,
+`mc_smooth` and `mc_efficient`: a claim to read the numbers beside, never a measurement.
 
 | Piece | File | What it does |
 |---|---|---|
@@ -1490,6 +1492,62 @@ What FR-98's first baseline cells (2026-10-30) learned about running L4 against 
 6. **Count freezes** as the viewer's arrival gaps over 200 ms: sample the `video-bytes` channel's
    `bytesReceived` from `getStats()` every 50 ms. The sampler runs on the page's main thread, so a
    stall of that thread also reads as a gap; check it against the timer-gap monitor.
+
+### L4 under motion: what the coalescer costs (N4)
+
+`target` cannot read the page's pointer-move gap. Its probe is written straight to the input
+channel, and probes come 250 ms apart, so even through the coalescer a lone move would go out at
+once. `motion` moves the pointer without a stop, as a hand does, through the coalescer a person's
+moves go through, over the pad of the same `roomlerd probe-target` window. Four times a second a
+move lands on the next cell. That move is the probe, timed from when it was **made**, so what the
+coalescer held it for is inside the round trip.
+
+```mermaid
+sequenceDiagram
+    participant M as the motion (rcMotionBench.ts)
+    participant C as the coalescer
+    participant T as probe-target window
+    participant S as painter: decode worker or <video>
+    loop 500 times a second
+        M->>C: a move in the present cell, one pixel row on
+    end
+    Note over M: every ~250 ms the prober's timer runs in the next move:<br/>that move takes cell N, and is stamped
+    M->>C: the move onto cell N
+    C->>T: the newest move, one a gap (8 ms, and 4 at 120 or 3 at 144 on high_refresh)
+    T-->>S: frames carrying N bottom-right
+    S->>M: round trip = paintedAt − made
+```
+
+**Run it** as `target`'s runs, with `localStorage['roomler-rc-bench'] = 'motion'`, or
+`'motion:<moves a second>'` (30 to 1000). The default is 500, more than one move a gap in every tier.
+A real mouse is commonly 125, 500 or 1000.
+
+| The record's field | What it says |
+|---|---|
+| `motion_hz` | the rate asked for |
+| `motion_made_hz` | the moves the page made. ⚠️ Well under `motion_hz`, the page was too busy or hidden, and the batch does not count |
+| `moves_hz` | the moves that went out: `1000 / input_gap_ms` where the motion is faster than the gap |
+| `input_gap_ms` | the coalescer's gap when the batch was filed |
+
+The console line ends with the same four: `motion=500/s made=499/s sent=250/s gap=4ms`. A record of
+another mode has none of them.
+
+- **What to expect.** A move waits between nothing and one gap, half a gap in the mean. So the
+  median falls by about 2 ms from 8 ms to 4, and by about 2.5 ms from 8 to 3, on a pipeline that is
+  not itself the limit. That is under L4's spread from frame to frame, so an arm needs some ten
+  minutes of probes, and the two arms belong in one session's sitting.
+- **The pair** on a `high_refresh` session at 120 or 144 is `roomler-rc-input-gap` = `8` against the
+  key removed, reloading between them, with `probe-target` up on the host. The record's
+  `input_gap_ms` says which arm it is.
+- ⚠️ **The rate decides what is read.** Below one move a gap the coalescer never holds one, and
+  every gap reads alike: at `motion:125` nothing tells 8 ms from 4.
+- ⚠️ **It shares the pointer.** A person's move on the page goes through the same coalescer, and
+  takes the pointer off the pad. Keep the mouse off the picture, as in `target` mode.
+
+| Test | Lane |
+|---|---|
+| `ui/src/__tests__/composables/rcMotionBench.spec.ts`: the knob, the rate made and its evenness, no timer under the browser's 4 ms, the pad, the probe inside the motion's own move, a page that stood still, the record | Frontend checks |
+| `ui/src/__tests__/composables/useRemoteControl.highRefresh.spec.ts`: the same through the real composable. The moves go out a gap apart at 60, 120 and 144, and the round trip holds the wait | Frontend checks |
 
 ### Text in motion: the scroll page (N15)
 

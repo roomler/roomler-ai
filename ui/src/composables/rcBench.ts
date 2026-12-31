@@ -35,6 +35,7 @@
  */
 import * as benchMarker from '../workers/rc-bench-marker'
 import { RC_CONNECT_UPLOAD_PATH } from './rcConnectTimingUpload'
+import { motionHzOf, type MotionRates } from './rcMotionBench'
 
 export const BENCH_STORAGE_KEY = 'roomler-rc-bench'
 /** The capability an agent advertises in `AgentCaps.video` when a frame
@@ -74,19 +75,32 @@ export type BenchPath = 'video' | 'hevc' | 'vp9-444'
  *    marker changes when a real pointer move reaches one of its cells. Any
  *    build; Windows, macOS and X11 hosts (N17). The probe is a pointer move,
  *    so the round trip also counts injection and the host's compositor.
+ *  - `motion`: FR-167 R12 (N4). `target`'s window under a pointer that never
+ *    stops, through the coalescer (`rcMotionBench.ts`), so the round trip
+ *    counts what the coalescer held the move for as well.
  *  - `scroll`: FR-167 R12 part 3 (N15). The host shows
  *    `scripts/rc-bench/scroll.html`; no probe and no input is sent, and the
  *    decode worker (or the `<video>` reader) scores the text twice a second
  *    (`rcScrollBench.ts`). Any build, like `target`. */
-export type BenchMode = 'probe' | 'target' | 'scroll'
+export type BenchMode = 'probe' | 'target' | 'motion' | 'scroll'
 
-/** `roomler-rc-bench`: `1` → `probe`, `target` → `target`, `scroll` →
- *  `scroll`, anything else off.
+/** `roomler-rc-bench`: `1` → `probe`, `target` → `target`, `motion` or
+ *  `motion:<moves a second>` → `motion`, `scroll` → `scroll`, anything else off.
  *  Read once per session, like every other `roomler-rc-*` knob. */
 export function storedBenchMode(): BenchMode | null {
   try {
     const v = globalThis.localStorage?.getItem(BENCH_STORAGE_KEY)
+    if (motionHzOf(v) !== null) return 'motion'
     return v === '1' ? 'probe' : v === 'target' ? 'target' : v === 'scroll' ? 'scroll' : null
+  } catch {
+    return null
+  }
+}
+
+/** N4 — the moves a second `motion` mode makes; null in any other mode. */
+export function storedMotionHz(): number | null {
+  try {
+    return motionHzOf(globalThis.localStorage?.getItem(BENCH_STORAGE_KEY))
   } catch {
     return null
   }
@@ -99,8 +113,8 @@ export function storedBench(): boolean {
 
 /** The mode a session runs. `probe` only when the agent advertised `bench`:
  *  a probe sent to anything else is noise on the input channel and a number
- *  nobody can read. `target` and `scroll` whenever asked: the window or the
- *  page answers them, not the agent, and the operator who set the knob
+ *  nobody can read. `target`, `motion` and `scroll` whenever asked: the window
+ *  or the page answers them, not the agent, and the operator who set the knob
  *  started it. */
 export function benchSessionMode(
   mode: BenchMode | null,
@@ -132,13 +146,14 @@ export function probeTargetCellCentre(monW: number, monH: number, cell: number):
   }
 }
 
-/** The same point as the normalised coordinates a `mouse_move` carries. The
- *  agent maps `round(x · (w − 1))` (`map_normalised_to_virtual`), so dividing
- *  by `w − 1` lands on the pixel exactly. */
-export function probeTargetPointer(monW: number, monH: number, cell: number): { x: number; y: number } | null {
+/** The same point as the normalised coordinates a `mouse_move` carries, `row`
+ *  pixels under the centre (N4's motion stays in its cell that way). The agent
+ *  maps `round(x · (w − 1))` (`map_normalised_to_virtual`), so dividing by
+ *  `w − 1` lands on the pixel exactly. */
+export function probeTargetPointer(monW: number, monH: number, cell: number, row = 0): { x: number; y: number } | null {
   const c = probeTargetCellCentre(monW, monH, cell)
   if (!c) return null
-  return { x: c.x / (monW - 1), y: c.y / (monH - 1) }
+  return { x: c.x / (monW - 1), y: (c.y + row) / (monH - 1) }
 }
 
 /** FR-167 R12 part 3 (N5) — `probe_target::cell_cursor`: the cursor
@@ -486,6 +501,11 @@ export interface RcL4Join {
   render?: string | null
   /** Whether the browser says the decode worker's decoder is hardware. */
   decoderHw?: boolean | null
+  /** FR-167 R12 — what MediaCapabilities says of the stream the session runs,
+   *  asked only on R12's path above 60 (`askDecodeClaim`). */
+  claim?: { smooth: boolean; powerEfficient: boolean } | null
+  /** N4 — `motion` mode's rates and the gap its moves went out at. */
+  motion?: (MotionRates & { gapMs: number }) | null
 }
 
 export interface RcL4UploadContext {
@@ -526,6 +546,15 @@ export interface RcL4RecordFields {
   cursor_p50_ms?: number | null
   cursor_p95_ms?: number | null
   cursor_rtt_ms?: number[]
+  /** FR-167 R12 — the browser's claim about this stream (`RcL4Join.claim`). */
+  mc_smooth?: boolean
+  mc_efficient?: boolean
+  /** N4 — in `motion` mode alone: moves a second asked for, made and sent, and
+   *  the coalescer's gap. A record without them timed no coalescer. */
+  motion_hz?: number
+  motion_made_hz?: number
+  moves_hz?: number
+  input_gap_ms?: number
 }
 
 export interface RcL4UploadBody {
@@ -549,9 +578,17 @@ const hexOrNull = (v: string | null | undefined) => (v && OBJECT_ID_HEX.test(v) 
 const RECORD_NAME = /^[a-z0-9][a-z0-9_.-]{0,31}$/
 const tenth = (v: number | null) => (v === null ? null : Math.round(v * 10) / 10)
 
-export function formatBenchLine(s: BenchStats, paths: readonly BenchPath[], cursor?: BenchStats | null): string {
+export function formatBenchLine(
+  s: BenchStats,
+  paths: readonly BenchPath[],
+  cursor?: BenchStats | null,
+  motion?: RcL4Join['motion'],
+): string {
   const ms = (v: number | null) => (v === null ? '—' : `${v.toFixed(1)}ms`)
-  const line = `L4 n=${s.n} lost=${s.lost} p50=${ms(s.p50)} p95=${ms(s.p95)} max=${ms(s.max)} path=${paths.join('+') || '—'}`
+  const moved = motion
+    ? ` motion=${motion.hz}/s made=${Math.round(motion.madeHz)}/s sent=${Math.round(motion.sentHz)}/s gap=${motion.gapMs}ms`
+    : ''
+  const line = `L4 n=${s.n} lost=${s.lost} p50=${ms(s.p50)} p95=${ms(s.p95)} max=${ms(s.max)} path=${paths.join('+') || '—'}${moved}`
   return cursor ? `${line} cursor n=${cursor.n} lost=${cursor.lost} p50=${ms(cursor.p50)} p95=${ms(cursor.p95)}` : line
 }
 
@@ -612,6 +649,16 @@ export function buildL4Upload(
     const render = name(j.render)
     if (render) fields.render = render
     if (typeof j.decoderHw === 'boolean') fields.decoder_hw = j.decoderHw
+    if (j.claim) {
+      fields.mc_smooth = j.claim.smooth
+      fields.mc_efficient = j.claim.powerEfficient
+    }
+    if (j.motion) {
+      fields.motion_hz = j.motion.hz
+      fields.motion_made_hz = Math.round(j.motion.madeHz)
+      fields.moves_hz = Math.round(j.motion.sentHz)
+      fields.input_gap_ms = j.motion.gapMs
+    }
   }
   const sessionId = hexOrNull(ctx.sessionId)
   return {
@@ -623,7 +670,7 @@ export function buildL4Upload(
         ts: { $date: { $numberLong: String(Math.round(nowMs)) } },
         level: 'INFO',
         target: RC_L4_LOG_TARGET,
-        msg: formatBenchLine(s, batch.paths, c),
+        msg: formatBenchLine(s, batch.paths, c, j?.motion),
         fields,
       },
     ],

@@ -64,6 +64,19 @@ export function frameRateOptions(
   })
 }
 
+/** The pointer-move gap with nothing to change it: about 125 moves a second
+ *  (FR-1 P6). */
+export const DEFAULT_INPUT_GAP_MS = 8
+
+/** FR-167 R12 — the pointer-move gap of a session at `fps`: 8 ms, and above 60
+ *  on R12's path (`highRefresh`) at most half a period of the granted rate, 4 ms
+ *  at 120 and 3 at 144. 8 ms is a whole period at 120 and more than one at 144
+ *  (FR-135 §6.11), so a frame there could be captured with no newer move in it. */
+export function tierInputGapMs(highRefresh: boolean, fps: number | null): number {
+  if (!highRefresh || fps === null || !(fps > 60)) return DEFAULT_INPUT_GAP_MS
+  return Math.min(DEFAULT_INPUT_GAP_MS, Math.max(1, Math.floor(500 / fps)))
+}
+
 /** The control-channel ask; `retry` asks the agent to trial the rate again
  *  (FR-119 P2b-17b), and is sent only when true. */
 export function fpsWireMessage(
