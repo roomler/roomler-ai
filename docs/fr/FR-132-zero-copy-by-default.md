@@ -562,7 +562,7 @@ Each row is one canary week: `zero_copy` set where it was unset, one restart, no
 |---|---|---|---|
 | CORPLAP-1 | `hevc_qsv`, `h264_qsv` | 2026-12-30T23:16Z | 2027-01-06T23:16Z |
 | MacBook-1 | `hevc_videotoolbox`, `h264_videotoolbox` | 2026-12-31T01:02Z | 2027-01-07T01:02Z |
-| the 2880×1800 laptop | `av1_qsv`, `hevc_qsv`, `h264_qsv` | 2026-12-31T07:51Z | 2027-01-07T07:51Z |
+| the 2880×1800 laptop | `av1_qsv`, `hevc_qsv`, `h264_qsv` | 2026-12-31T07:51Z | paused at 08:49Z the same day |
 
 **The laptop's week starts at its second start.** The switch went on with a restart at 07:30Z. At 07:50Z the service ended
 and was back 6 s later, with no session open. Most likely the laptop's own antivirus ended it: it logged two events
@@ -570,7 +570,8 @@ against the daemon in the second before, right after test commands of ours: a ch
 started over SSH. Which of the two it acted on is not known
 ([#5554](https://github.com/roomler/roomler-ai/issues/5554)).
 There was no crash event, no dump and no driver reset, and the last session on GPU frames had ended 5 minutes earlier. The
-GPU forms were proven again after it.
+GPU forms were proven again after it. At 08:49Z an open alert of that antivirus against the daemon was seen on the laptop,
+and its owner has to answer it. Until then nothing is sent to the laptop, and its week is paused.
 
 **The last row at 1800 rows, before #5539.** One short session per codec on the 2880×1800 laptop, all with
 `input_path=gpu`, seen by one viewer that decodes on an NVIDIA GPU. The desktop was still. The numbers are the mean red,
