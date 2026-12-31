@@ -39,7 +39,7 @@ indexed by `session_id`) — the only structured per-session record and the shad
    way WebRTC's VT encoder does it). Nine heuristics ration this cost; on LAN pairs the AIMD crosses
    a rung nearly every window (44 swap IDRs/day on one host).
 2. **No single model of the pipe** — eight estimators composed with "the lower of" rules in
-   `RateGovernor::pre_encode_tick` (`encode/governor.rs:691`) and `tick_viewer_window` (:719).
+   `RateGovernor::pre_encode_tick` (`encode/governor.rs:706`) and `tick_viewer_window` (:719).
 3. **The wrong data path.** ICE nominated the overlay host pair (`100.65.0.5 ↔ 100.65.0.6`) so
    video rode WebRTC → TUN → WireGuard → DERP/TLS → corp VPN, shed by our own DERP mux
    (`queue_max_age` 100 ms, `crates/tunnel-core/src/transport/derp.rs:64–77`). The rc.319
@@ -71,7 +71,7 @@ mean_bytes/(rung/fps/8)`. **Pass** = 0 key packets after the opener, `set_bitrat
 ±25 % by frame 10, burst ≤ 2×. Hosts: CORPLAP-1 (`hevc_qsv`, `low_power` 1 and 0), an
 Arc/Meteor-Lake host (`av1_qsv`), the RTX box (`hevc/av1_nvenc`), one Apple Silicon Mac
 (`hevc_videotoolbox`); AMD recorded as unmeasured. Add a defaulted trait method
-`VideoEncoder::rate_stats()` (`encode/mod.rs:1373`) so the sweep reads counters. The sweep bypasses
+`VideoEncoder::rate_stats()` (`encode/mod.rs:1378`) so the sweep reads counters. The sweep bypasses
 the coarsen gate (:2423–2426).
 
 **A1 — in-place applies, gated.** Replace `supports_dynamic_bitrate = name.contains("nvenc")`
@@ -115,10 +115,10 @@ simple "rebuild at settle, ≥ 15 s apart" rule; AMF stays `Rebuild` on the same
 |---|---|---|---|
 | A2 | motion-defer: `deferred_bps`, `DEFER_QUIET`, `last_motion_at`, `last_deferred_apply_at`, `held_increase`; `rebuild_apply_allowed` + `relay_deferred_apply_allowed` (+tests); `relay_idr_thrift` narrows to settle-KF suppression | `peer.rs:5370, 5313–5320, 6747–6794, 6805–6841, 6917–6921`; `encode/mod.rs:458–515` | A0 pass on QSV, switch ON one release |
 | A3 | background swap (`bg_rebuild`, `pending_swap`, `swap_wanted`, `SWAP_MIN_INTERVAL`, `last_swap_at`; `rebuild_spec`/`open_rebuilt`/`adopt_rebuilt`); **`coarsen_bitrate` + `BITRATE_LADDER_BPS`**; `bg_rebuild` key | `peer.rs:7632–7650, 8197–8312`; `encoder.rs:2680–2897`; `aimd.rs:498–635`; `encode/mod.rs:544–555` | VT measured or kept on the settle rule |
-| A4 | unify `on_encoder_rebuilt_mirror_only` into `on_encoder_rebuilt` (VP9 divergence): **done in #4061** (2026-11-19), the mirror-only hook deleted | `governor.rs:1565–1569`; `peer.rs:4826` | — (#3472 measured the divergence as a defect) |
+| A4 | unify `on_encoder_rebuilt_mirror_only` into `on_encoder_rebuilt` (VP9 divergence): **done in #4061** (2026-11-19), the mirror-only hook deleted | `governor.rs:1624–1628`; `peer.rs:4826` | — (#3472 measured the divergence as a defect) |
 
 Stays: dims/chroma/backend rebuilds (now the inline open that `encode::plan::frame_step` decides,
-`agents/roomlerd/src/peer.rs:9606–9617`, opened at `:9695`), FlipTracker rebuild (`:8360–8435`), error ladder,
+`agents/roomlerd/src/peer.rs:9602–9613`, opened at `:9691`), FlipTracker rebuild (`:8358–8433`), error ladder,
 `kf_gate` (kf_policy.rs), `send_epoch` for those rebuilds.
 
 **Acceptance:** encoder tracks the target within one frame of an apply (bytes-per-frame ratio ≈ 1.0
@@ -217,7 +217,7 @@ tests; ceiling_learn (12) → 4 prior tests; goodput/rate_profile/encode_pressur
 
 **Risks:** lumpy TURN-TCP (rx_bps primary on Relay, goodput only a stall detector, 2-window
 confirmation, 0.5× per-window floor; fixture 2); DERP stalls (no evidence, bounded relay-only
-pauses); multi-viewer (fold the worst follower's `rx_bps/queue_ms`, `media_share.rs:798`); VP9
+pauses); multi-viewer (fold the worst follower's `rx_bps/queue_ms`, `media_share.rs:812`); VP9
 parity (libvpx takes raw kbps with no IDR — same controller; unify the `mirror_only` divergence
 before B2: done in #4061).
 
@@ -241,7 +241,7 @@ before B2: done in #4061).
 3. **Remote candidates** in `add_remote_candidate` (`peer.rs:2028–2098`), after mDNS resolution:
    drop non-relay candidates whose address equals a LocalAPI `peers()` overlay IP or our own (same
    query as :2247–2254, 400 ms timeout, fail-open); relay-typed exempt (keeps the loopback TURN,
-   `rc_local_turn.rs`, `relay_addr_is_fast_local` `encode/mod.rs:1059–1068`).
+   `rc_local_turn.rs`, `relay_addr_is_fast_local` `encode/mod.rs:1064–1073`).
 
 Plus **PathClass-lite**: the class in the `per-session ICE path detected` line (`carrier_rank.rs:282`)
 and in the FR-35 memory key (`peer.rs:5034` → `"{ip}|{class}"`, which fixes "a fast day carried

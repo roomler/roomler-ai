@@ -3708,6 +3708,7 @@ mod tests {
                     .map(|t| now.saturating_duration_since(t)),
                 self.live,
                 bps,
+                true, // Nothing here reads behind a gate (`rise_is_asked`).
             )
         }
 

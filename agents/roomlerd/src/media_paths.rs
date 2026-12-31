@@ -121,6 +121,16 @@ pub enum MediaPath {
     /// the relay's blocked sends (`RateGovernor::sent_bps`). Old code: the relay's own
     /// budget, which does not count SCTP's queue of 128 KiB.
     RelayQueueTime,
+    /// #5466 — once that shut gate has read a relay, no blocked send stands for it any
+    /// more in this session, and the pair keeps the gate's last reading
+    /// (`RateGovernor::sent_bps`). It stands on `relay_queue_time`, whose gate reads. Old
+    /// code: a minute after that reading a blocked send stands for the relay again.
+    RelayHeldRate,
+    /// #5466 — a pair remembered as slow opens with fewer pixels only for a viewer whose
+    /// Priority is Smoother, read at every pass (`rate_profile::slow_link_opening`). The
+    /// 15 pictures a second and no idle refine stay for every Priority. Old code: fewer
+    /// pixels for the whole session, whatever the Priority.
+    SlowLinkDial,
 }
 
 use MediaPath::*;
@@ -129,7 +139,7 @@ impl MediaPath {
     /// Every path, in §7.1's order. A path comes after every path it stands
     /// on, which [`resolve`] relies on: it decides each one after its
     /// requirements.
-    pub const ALL: [MediaPath; 21] = [
+    pub const ALL: [MediaPath; 23] = [
         Stats,
         MediaPlan,
         CaptureWait,
@@ -151,6 +161,8 @@ impl MediaPath {
         SctpPace,
         QueueTime,
         RelayQueueTime,
+        RelayHeldRate,
+        SlowLinkDial,
     ];
 
     /// The entry the two keys take, and the name `rc:media-plan` reports.
@@ -177,6 +189,8 @@ impl MediaPath {
             SctpPace => "sctp_pace",
             QueueTime => "queue_time",
             RelayQueueTime => "relay_queue_time",
+            RelayHeldRate => "relay_held_rate",
+            SlowLinkDial => "slow_link_dial",
         }
     }
 
@@ -203,6 +217,8 @@ impl MediaPath {
             EncodeStage => &[CellTable, RtpSink],
             // #5485: the rate follows the losses that the recovery by time finds.
             SctpRecovery => &[SctpPace],
+            // #5466: what is held is what the shut gate read.
+            RelayQueueTime => &[RelayHeldRate],
             _ => &[],
         }
     }
@@ -228,7 +244,7 @@ impl MediaPath {
 
     /// Sixteen names filled a `u16` (FR-167 D36); the seventeenth, D37's
     /// `fresh_park`, widened this, [`Rules`] and [`MediaPaths`]' `old` to `u32`,
-    /// which has room for eleven more after `relay_queue_time`.
+    /// which has room for nine more after `slow_link_dial`.
     const fn bit(self) -> u32 {
         1 << self as u32
     }
@@ -356,9 +372,15 @@ impl Rules {
     ///
     /// #5466 — `relay_queue_time` is built and ON by default: on a relay that is
     /// fast enough for the picture nothing waits 150 ms, and it does what the old
-    /// code does. It stands on nothing, `queue_time` included, and nothing stands on
-    /// it. `rc_media_legacy=relay_queue_time` sends the next session back, and is
-    /// pushable: it only takes the new code away.
+    /// code does. It stands on nothing, `queue_time` included, and `relay_held_rate`
+    /// stands on it. `rc_media_legacy=relay_queue_time` sends the next session back, and
+    /// is pushable: it only takes the new code away.
+    ///
+    /// #5466 — `relay_held_rate` and `slow_link_dial` are built and ON by default: the
+    /// first says what a pair keeps of a relay, the second what a session opens with from
+    /// that. The second stands on nothing. Each goes back by itself, with
+    /// `rc_media_legacy=relay_held_rate` or `=slow_link_dial`, and is pushable: it only
+    /// takes the new code away.
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
@@ -377,14 +399,18 @@ impl Rules {
             | SctpRecovery.bit()
             | SctpPace.bit()
             | QueueTime.bit()
-            | RelayQueueTime.bit(),
+            | RelayQueueTime.bit()
+            | RelayHeldRate.bit()
+            | SlowLinkDial.bit(),
         new_by_default: Stats.bit()
             | MediaPlan.bit()
             | DcPacket.bit()
             | SctpRecovery.bit()
             | SctpPace.bit()
             | QueueTime.bit()
-            | RelayQueueTime.bit(),
+            | RelayQueueTime.bit()
+            | RelayHeldRate.bit()
+            | SlowLinkDial.bit(),
     };
 }
 
@@ -844,6 +870,22 @@ mod tests {
         }
     }
 
+    /// #5466 — each of the relay's three rules goes back by itself, but that what a relay
+    /// is held to goes with the gate that reads it.
+    #[test]
+    fn a_pair_s_memory_and_its_opening_go_back_apart() {
+        let rest = [RelayQueueTime, RelayHeldRate, SlowLinkDial];
+        for (legacy, new) in [
+            (&[][..], [true, true, true]),
+            (&[RelayHeldRate], [true, false, true]),
+            (&[SlowLinkDial], [true, true, false]),
+            (&[RelayQueueTime], [false, false, true]),
+        ] {
+            let s = resolve(&entries(legacy), &Entries::default());
+            assert_eq!(rest.map(|p| s.is_new(p)), new, "{legacy:?}");
+        }
+    }
+
     fn default_new(rules: Rules, p: MediaPath) -> bool {
         rules.new_by_default & p.bit() != 0
     }
@@ -1001,7 +1043,9 @@ mod tests {
                 "sctp_recovery",
                 "sctp_pace",
                 "queue_time",
-                "relay_queue_time"
+                "relay_queue_time",
+                "relay_held_rate",
+                "slow_link_dial"
             ]
         );
     }
@@ -1496,6 +1540,8 @@ mod tests {
                 "sctp_pace",
                 "queue_time",
                 "relay_queue_time",
+                "relay_held_rate",
+                "slow_link_dial",
             ]
         );
 
@@ -1588,8 +1634,12 @@ mod tests {
     /// FR-167 D34 (n3), the proof: under this build, every pair of lists that
     /// names no `one_clock` (every subset of the others as the canary against no
     /// legacy, and as the legacy against no canary and against R12's canary; but
-    /// `queue_time` and `relay_queue_time`, which stand on nothing with nothing on
-    /// them, and would only double the walk each) resolves every other path as it did
+    /// `queue_time`, `slow_link_dial` and `relay_queue_time` with the
+    /// `relay_held_rate` on it, which stand on nothing else with nothing else on them,
+    /// and would only double the walk each: [`every_combination_keeps_the_rules`] has
+    /// each subset of their groups, and
+    /// [`a_pair_s_memory_and_its_opening_go_back_apart`] the last three by name)
+    /// resolves every other path as it did
     /// before D34, with the same refusals, the same canary entries taken and the same
     /// implied paths apart from `one_clock`. `one_clock` itself is new exactly where it was
     /// brought, which is exactly where `high_refresh` is new. And so under two
@@ -1641,8 +1691,16 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         };
+        let apart = [
+            OneClock,
+            QueueTime,
+            RelayQueueTime,
+            RelayHeldRate,
+            SlowLinkDial,
+        ];
+        let apart = apart.iter().fold(0, |a, p| a | p.bit());
         for mask in 0u32..=EVERY {
-            if mask & (OneClock.bit() | QueueTime.bit() | RelayQueueTime.bit()) != 0 {
+            if mask & apart != 0 {
                 continue;
             }
             let paths = subset(mask);
@@ -1787,7 +1845,7 @@ mod tests {
     ///
     /// Which subsets: every one of each [`groups`] group, beside none of the
     /// other paths and beside all of them, and the group resolves the same
-    /// beside both. Then one in 251 of all, whatever the groups. Every subset
+    /// beside both. Then one in 1009 of all, whatever the groups. Every subset
     /// of all doubled with each name, and #5485's nineteenth would have made it
     /// 55 million sessions and a quarter of an hour in CI.
     #[test]
@@ -2038,7 +2096,7 @@ mod tests {
                 assert_eq!(alone, beside_all, "{rules:?} {:?}", subset(mask));
             }
         }
-        for mask in (0..=EVERY).step_by(251) {
+        for mask in (0..=EVERY).step_by(1009) {
             walk(mask, EVERY);
         }
     }

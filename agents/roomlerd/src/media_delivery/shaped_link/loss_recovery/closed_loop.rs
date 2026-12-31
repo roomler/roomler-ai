@@ -65,8 +65,8 @@ pub(super) fn person(seed: u64, frames: usize, scroll: usize) -> Vec<Option<(usi
 #[derive(Clone, Copy)]
 pub(super) struct Paced {
     pub(super) limit: bool,
-    /// As on a relayed session: its ceiling, its gate and its controller, and
-    /// `Some(true)` lets the limit there all the same.
+    /// As on a relayed session: its ceiling, the pump's byte gate ([`pumps_budget`]) and
+    /// its controller, and `Some(true)` lets the limit there all the same.
     pub(super) relay: Option<bool>,
     pub(super) encoder: Encoder,
     pub(super) queue_time: QueueTime,
@@ -77,9 +77,6 @@ pub(super) struct Paced {
     pub(super) opens: Option<usize>,
     /// What the pair remembers, bits a second.
     pub(super) remembered: Option<u32>,
-    /// On a relay, the pump's own byte gate ([`pumps_budget`]): 450 ms of what the path
-    /// was read to carry. Without it 450 ms of the ceiling, which is more on a slow relay.
-    pub(super) pumps_gate: bool,
 }
 
 /// The media paths `queue_time` and `relay_queue_time` (#5466): off, on, and with a
@@ -102,13 +99,12 @@ impl Paced {
             one_way: ONE_WAY,
             opens: None,
             remembered: None,
-            pumps_gate: false,
         }
     }
 }
 
-/// The bytes the FFmpeg pump lets wait on a relay that was read to carry `pipe_bps`. A
-/// copy: the pump has these lines in its loop, and
+/// The bytes the FFmpeg pump lets wait on a relay that was read to carry `pipe_bps`: 450
+/// ms of it, or of the ceiling before a reading. A copy: the pump has these lines in its loop, and
 /// [`the_cell_s_copy_of_the_pump_s_byte_gate`] holds the two together.
 fn pumps_budget(pipe_bps: Option<u32>) -> usize {
     let most = crate::encode::relay_max_bps();
@@ -173,8 +169,9 @@ struct Running {
 }
 
 impl Running {
-    /// Whether another encoder took over.
-    fn turns(&mut self, target: u32, now: Instant) -> bool {
+    /// Whether another encoder took over. One at a higher rate opens only where the
+    /// pictures `asked` for it (`RateGovernor::rise_is_asked`).
+    fn turns(&mut self, target: u32, asked: bool, now: Instant) -> bool {
         if let Some((_, bps)) = self.next.take_if(|n| now >= n.0) {
             (self.bps, self.since) = (bps, now);
             return true;
@@ -182,7 +179,8 @@ impl Running {
         let far = target.abs_diff(self.bps) >= self.bps / 10 * 4;
         let old = now - self.since >= Duration::from_secs(15);
         let still = now - self.moved >= DEFER_QUIET;
-        if self.next.is_none() && still && target != self.bps && (far || old) {
+        let may = asked || target < self.bps;
+        if self.next.is_none() && still && target != self.bps && may && (far || old) {
             self.next = Some((now + Duration::from_secs(1), target));
         }
         false
@@ -295,14 +293,15 @@ pub(super) async fn over(
         let find = move || Some(Box::new(sctp.clone()?) as Box<dyn Queue>);
         Arc::new(Waiting::on(find, governor.goodput_sink()))
     });
-    let (tx, mut rx) = mpsc::channel::<(usize, usize)>(SEND_DEPTH);
+    // A frame, its bytes, and whether it is a key frame.
+    let (tx, mut rx) = mpsc::channel::<(usize, usize, bool)>(SEND_DEPTH);
     let sender = {
         let (stream, written, sent) = (stream, Arc::clone(&written), Arc::clone(&sent));
         let (inflight, head) = (Arc::clone(&inflight), Arc::clone(&head));
         let (send_wait, waiting) = (Arc::clone(&send_wait), waiting.clone());
         let sink = governor.goodput_sink();
         tokio::spawn(async move {
-            while let Some((k, len)) = rx.recv().await {
+            while let Some((k, len, key)) = rx.recv().await {
                 *head.lock().unwrap() = Some(k);
                 let began = Instant::now();
                 let writing = waiting.as_ref();
@@ -318,7 +317,7 @@ pub(super) async fn over(
                 // With no association to ask, the video's own bytes.
                 let own = (queue_time == QueueTime::Agent).then_some(len as u64);
                 let carried = writing.as_ref().and_then(Writing::carried).or(own);
-                sink.record_on(len as u64, began.elapsed(), k == 0, carried);
+                sink.record_on(len as u64, began.elapsed(), key || k == 0, carried);
                 if let Some(w) = writing {
                     w.taken();
                 }
@@ -443,11 +442,7 @@ pub(super) async fn over(
             let waiting = waiting.as_ref();
             let in_time = waiting.is_some_and(|w| w.shuts_at(waits, ceiling, carried, 150, now));
             let bytes = if relayed {
-                let budget = match paced.is_some_and(|p| p.pumps_gate) {
-                    true => pumps_budget(governor.pipe_bps(now, true)),
-                    false => rate_profile::constrained_queue_budget_bytes(ceiling),
-                };
-                waits >= budget
+                waits >= pumps_budget(governor.pipe_bps(now, true))
             } else {
                 rate_profile::direct_gate_trips(
                     waits,
@@ -496,7 +491,11 @@ pub(super) async fn over(
             continue;
         }
         if let Some(e) = running.as_mut()
-            && e.turns(governor.applied_bps(), Instant::now())
+            && e.turns(
+                governor.applied_bps(),
+                governor.rise_is_asked(e.bps),
+                Instant::now(),
+            )
         {
             r.moves += 1;
             key = Some(KEY_FRAME);
@@ -554,11 +553,12 @@ pub(super) async fn over(
         if let Some(grace) = grace.as_mut() {
             grace.on_key(now);
         }
-        let len = key.take().unwrap_or(len);
+        let of_key = key.take();
+        let len = of_key.unwrap_or(len);
         if let Some(e) = running.as_mut().filter(|_| len >= DEFER_MOTION_MIN_BYTES) {
             e.moved = now;
         }
-        if tx.try_send((k, len)).is_ok() {
+        if tx.try_send((k, len, of_key.is_some())).is_ok() {
             inflight.fetch_add(len as u64, Ordering::Relaxed);
             owed = None;
         }
@@ -1063,16 +1063,15 @@ async fn a_slow_path_with_the_controller_in_the_loop() {
 /// is not rebuilt at a rate far under the relay, and the session leaves its pair what
 /// the relay carried, from which the next one opens.
 ///
-/// Three rows of 1.5 Mbit/s are there twice. The cell's byte gate counts 450 ms at the
-/// ceiling and the pump's at the rate it read, so on a slow relay the cell lets more wait
-/// than the pump, and its "before" is too old there. The rows with the pump's gate were
-/// added after the first run of the others had failed a limit; those stay as they were,
-/// and the limits are the same.
+/// The byte gate before the encoder is the pump's own ([`pumps_budget`]). It was 450 ms of
+/// the ceiling until a run had failed a limit: on a slow relay that lets more wait than any
+/// session does, so the "before" of the rows of 1.5 Mbit/s was too old, and the "now",
+/// which the other gate holds, was not. Changed after that run, with every limit as it was.
 ///
 /// `RC_CELL_ROWS` runs only the rows it names, each by a part of its name, with a `;`
 /// between two: to do a row again that this host disturbed. Unset, all of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
-#[ignore = "twenty-three minutes on the real clock: run it alone"]
+#[ignore = "sixteen minutes on the real clock: run it alone"]
 async fn a_relay_with_the_controller_in_the_loop() {
     #[cfg(target_os = "windows")]
     let _timer = crate::win_timer::TimerResolutionGuard::request_1ms();
@@ -1105,11 +1104,10 @@ async fn a_relay_with_the_controller_in_the_loop() {
     };
     // What a relay carries in a long motion: SCTP answers 1 % of loss.
     let long = [
-        ("2, none lost", 2 * M, 0.0, 2.0, 130, 1, false),
-        ("1.5", 1_500_000, 0.01, 1.14, 100, 2, false),
-        ("1.5 (the pump's gate)", 1_500_000, 0.01, 1.14, 100, 2, true),
+        ("2, none lost", 2 * M, 0.0, 2.0, 130, 1),
+        ("1.5", 1_500_000, 0.01, 1.14, 100, 2),
     ];
-    for (name, bps, lost, carries, moves, sessions, pumps_gate) in long {
+    for (name, bps, lost, carries, moves, sessions) in long {
         if !runs(&format!("a relay of {name}, {moves} s of motion")) {
             continue;
         }
@@ -1132,7 +1130,6 @@ async fn a_relay_with_the_controller_in_the_loop() {
                     one_way,
                     opens: Some(OPENS),
                     remembered: from[seed as usize - 1],
-                    pumps_gate,
                     ..Paced::direct(true)
                 }
             };
@@ -1182,14 +1179,12 @@ async fn a_relay_with_the_controller_in_the_loop() {
             }
         }
     }
-    let pumps = "1.5 (the pump's gate), a window dragged";
     for (name, bps, lost, screen, grows) in [
         ("20, a window dragged", 20 * M, 0.004, drags as Screen, true),
         ("20, a window dragged", 20 * M, 0.004, drags, false),
         ("1.5, a window dragged", 1_500_000, 0.01, drags, false),
         ("20", 20 * M, 0.004, work, false),
         ("20, none lost", 20 * M, 0.0, drags, false),
-        (pumps, 1_500_000, 0.01, drags, false),
     ] {
         let size = ["of one size", "that grow with the pause"][usize::from(grows)];
         let named = format!("a relay of {name}, pictures {size}");
@@ -1207,7 +1202,6 @@ async fn a_relay_with_the_controller_in_the_loop() {
             queue_time,
             one_way,
             opens: Some(OPENS),
-            pumps_gate: name == pumps,
             ..Paced::direct(true)
         };
         let (off, on) = tokio::join!(

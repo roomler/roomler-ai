@@ -533,7 +533,7 @@ pub fn measured_evidence_enabled() -> bool {
 
 /// FR-59 P5 kill switch (2026-09-01): when on (default), a constrained
 /// session whose pair the rate memory remembers as SLOW opens with fewer
-/// pixels and fewer frames (see `rate_profile::slow_link_profile`).
+/// frames, and for Smoother with fewer pixels (`rate_profile::slow_link_opening`).
 ///
 /// The bitrate levers can make the encoder track a 400 kbps pipe; they
 /// cannot make 1920×1200 at 30 fps legible through it — that is ~1.7 KB
@@ -779,6 +779,9 @@ pub fn send_stall_threshold() -> Option<std::time::Duration> {
 ///
 /// Keeping the rule in one function is the point: a third apply path added
 /// later gets the spacing by calling this, rather than by remembering.
+///
+/// #5466 — and a rise waits, however far it is, until the encoder's pictures have
+/// `asked` for it ([`governor::RateGovernor::rise_is_asked`]).
 #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
 pub fn rebuild_apply_allowed(
     constrained: bool,
@@ -786,9 +789,11 @@ pub fn rebuild_apply_allowed(
     since_last_apply: Option<std::time::Duration>,
     current_bps: u32,
     target_bps: u32,
+    asked: bool,
 ) -> bool {
     !(constrained && thrift)
-        || relay_deferred_apply_allowed(since_last_apply, current_bps, target_bps)
+        || (asked || target_bps <= current_bps)
+            && relay_deferred_apply_allowed(since_last_apply, current_bps, target_bps)
 }
 
 /// MAX bumped 25→40 Mbps in rc.36. Field-confirmed (the field-test host) that
@@ -2178,7 +2183,7 @@ mod tests {
         let mut applies = 0;
         for (t, target) in ramp {
             let since = last_apply_at.map(|a| Duration::from_secs(t - a));
-            if rebuild_apply_allowed(true, true, since, current, target) {
+            if rebuild_apply_allowed(true, true, since, current, target, true) {
                 applies += 1;
                 current = target;
                 last_apply_at = Some(t);
@@ -2202,7 +2207,8 @@ mod tests {
                     thrift,
                     Some(Duration::from_secs(1)),
                     2_000_000,
-                    2_100_000
+                    2_100_000,
+                    true
                 ),
                 "constrained={constrained} thrift={thrift} must not be spaced"
             );

@@ -988,8 +988,8 @@ async fn an_encoder_that_spends_all_of_its_rung_in_the_loop() {
     }
 }
 
-/// A relayed session, with the relay's own ceiling, gate and controller: the
-/// limit as it is there, off, beside one that is let all the same.
+/// A relayed session, with the relay's own ceiling, the pump's byte gate and the
+/// controller: the limit as it is there, off, beside one that is let all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
 #[ignore = "two minutes on the real clock: run it alone"]
 async fn a_relayed_session_with_the_controller_in_the_loop() {

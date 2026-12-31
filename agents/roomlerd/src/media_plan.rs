@@ -1793,7 +1793,9 @@ mod tests {
                 "sctp_recovery",
                 "sctp_pace",
                 "queue_time",
-                "relay_queue_time"
+                "relay_queue_time",
+                "relay_held_rate",
+                "slow_link_dial"
             ]),
             "FR-167 #4995 and D36 (#5043): what runs on new code, the defaults here"
         );
@@ -1848,7 +1850,9 @@ mod tests {
                 "sctp_recovery",
                 "sctp_pace",
                 "queue_time",
-                "relay_queue_time"
+                "relay_queue_time",
+                "relay_held_rate",
+                "slow_link_dial"
             ])
         );
         end.cancel();
@@ -1910,7 +1914,9 @@ mod tests {
                 "sctp_recovery",
                 "sctp_pace",
                 "queue_time",
-                "relay_queue_time"
+                "relay_queue_time",
+                "relay_held_rate",
+                "slow_link_dial"
             ]),
             "the paths it ran stay"
         );

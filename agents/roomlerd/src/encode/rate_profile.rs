@@ -429,10 +429,41 @@ pub fn slow_link_profile_bps() -> u32 {
 /// slow: fewer pixels and fewer frames, resolved ONCE at pump start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlowLinkProfile {
-    /// Long-edge resolution cap, px.
+    /// Long-edge resolution cap, px ([`Self::cap`]).
     pub max_long_edge: u32,
     /// Capture/send frame rate cap.
     pub max_fps: u32,
+    /// #5466 — the cap is for a viewer whose Priority is Smoother, and for no other (the
+    /// media path `slow_link_dial`).
+    pub smoother_only: bool,
+}
+
+impl SlowLinkProfile {
+    /// The long edge a viewer on `priority` gets at most, `None` for no cap.
+    pub fn cap(&self, priority: u8) -> Option<u32> {
+        let asks = !self.smoother_only || priority == super::priority::SMOOTHER;
+        asks.then_some(self.max_long_edge)
+    }
+}
+
+/// #5466 — what a session opens with: on a relay [`slow_link_profile`] of what its pair
+/// remembers, on a direct path nothing, whatever that is and whatever its encoder.
+///
+/// ⚠️ Whether it is in force, and its frame rate, are resolved ONCE, at the open. Its cap
+/// is not, where it is `smoother_only`: the pump may start before the viewer has said its
+/// Priority, and holds Balanced until then. It asks at every pass (`Pipeline::slow_link_cap`),
+/// so a Smoother that comes late pays one more encoder open, and a change in mid-session is
+/// one, by the user's own hand. Fewer pixels are what Smoother asks for. The viewer's
+/// default is Sharper, text over motion, and there they took from the text what it was
+/// opened for.
+pub fn slow_link_opening(
+    relayed: bool,
+    remembered_bps: Option<u32>,
+    smoother_only: bool,
+) -> Option<SlowLinkProfile> {
+    let remembered = remembered_bps.filter(|_| relayed);
+    let p = slow_link_profile(remembered, super::slow_link_profile_enabled())?;
+    Some(SlowLinkProfile { smoother_only, ..p })
 }
 
 /// FR-59 P5 — resolve the opening profile from the rate the memory holds
@@ -447,7 +478,8 @@ pub struct SlowLinkProfile {
 /// it is why `slow_link_min_bitrate_bps` stops where it does rather than
 /// chasing the pipe to zero.
 ///
-/// ⚠ Resolved ONCE, at pump start, deliberately. `priority_relay_cap`'s
+/// ⚠ Resolved ONCE, at pump start, deliberately (but for whom the cap is:
+/// [`slow_link_opening`]). `priority_relay_cap`'s
 /// dims-caps are off by default because every mid-motion rung flip pays a
 /// BLOCKING encoder open — field-measured 0.65–0.87 s on Iris Xe — plus a
 /// fresh IDR behind the queued frames, and the user-felt result was worse
@@ -474,6 +506,7 @@ pub fn slow_link_profile(remembered_bps: Option<u32>, enabled: bool) -> Option<S
         Some(bps) if bps > 0 && bps <= threshold => Some(SlowLinkProfile {
             max_long_edge: 1280,
             max_fps: 15,
+            smoother_only: false,
         }),
         _ => None,
     }
@@ -1573,6 +1606,39 @@ mod tests {
         assert_eq!(slow_link_profile(Some(0), true), None);
         // Kill switch.
         assert_eq!(slow_link_profile(Some(395_122), false), None);
+    }
+
+    /// #5466 — on a relay a pair remembered at 1 Mbit/s or less opens at 15 pictures a
+    /// second for every Priority, and with fewer pixels for Smoother alone; without the
+    /// media path for every one, as before. A direct path opens as it always has. No row
+    /// names an encoder: the rule holds behind each.
+    #[test]
+    fn a_slow_pair_opens_with_fewer_pixels_for_smoother_alone() {
+        use crate::encode::priority::{BALANCED, SHARPER, SMOOTHER};
+        let _guard = crate::encode::RELAY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        const SMALL: Option<u32> = Some(1280);
+        // By Priority: Balanced, which a pump holds until the viewer has said, a code
+        // nobody knows, Sharper, Smoother.
+        let of = |relayed, bps, smoother_only| {
+            let p = slow_link_opening(relayed, bps, smoother_only);
+            let caps = [BALANCED, 42, SHARPER, SMOOTHER].map(|d| p.and_then(|p| p.cap(d)));
+            (p.map(|p| p.max_fps), caps)
+        };
+        for bps in [400_000, 1_000_000] {
+            let new = (Some(15), [None, None, None, SMALL]);
+            assert_eq!(of(true, Some(bps), true), new, "{bps}");
+            assert_eq!(of(true, Some(bps), false), (Some(15), [SMALL; 4]), "{bps}");
+            for smoother_only in [true, false] {
+                assert_eq!(of(false, Some(bps), smoother_only), (None, [None; 4]));
+            }
+        }
+        for bps in [Some(1_100_000), None] {
+            for smoother_only in [true, false] {
+                assert_eq!(of(true, bps, smoother_only), (None, [None; 4]), "{bps:?}");
+            }
+        }
     }
 
     /// FR-59 P2 — the reference rate is one-directional: a measurement may

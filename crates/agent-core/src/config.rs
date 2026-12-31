@@ -1360,8 +1360,8 @@ pub struct AgentConfig {
     #[serde(default)]
     pub measured_evidence: Option<bool>,
     /// FR-59 P5 — a constrained session whose pair the rate memory
-    /// remembers as SLOW opens with fewer pixels and fewer frames
-    /// (`ROOMLERD_SLOW_LINK_PROFILE`). Built-in default: on. The bitrate
+    /// remembers as SLOW opens with fewer frames, and for Smoother with fewer
+    /// pixels (`ROOMLERD_SLOW_LINK_PROFILE`). Built-in default: on. The bitrate
     /// levers can make the encoder track a 400 kbps pipe; they cannot make
     /// 1920x1200 at 30 fps legible through it (~1.7 KB per frame).
     /// Resolved ONCE at pump start, never as a mid-session rung, because

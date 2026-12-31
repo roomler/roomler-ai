@@ -191,6 +191,8 @@ struct Way {
     bytes: AtomicU64,
     us: AtomicU64,
     delay_ms: AtomicU64,
+    /// What the sent key frames had, bytes, since the governor asked last.
+    keys: AtomicU64,
 }
 
 fn push(pending: &mut Vec<BlockedSend>, read: BlockedSend) {
@@ -225,6 +227,9 @@ impl GoodputSink {
     /// [`Self::record_frame`], and what the path carried meanwhile
     /// ([`BlockedSend::path`]).
     pub fn record_on(&self, bytes: u64, elapsed: Duration, keyframe: bool, path: Option<u64>) {
+        if keyframe {
+            self.way.keys.fetch_add(bytes, Relaxed);
+        }
         if elapsed < MIN_BLOCKED_SEND || bytes == 0 {
             return;
         }
@@ -254,6 +259,17 @@ impl GoodputSink {
     pub fn note_acked(&self, bytes: u64, took: Duration) {
         self.way.bytes.fetch_add(bytes, Relaxed);
         self.way.us.fetch_add(took.as_micros() as u64, Relaxed);
+    }
+
+    /// #5466 — the bytes of the key frames sent since the last take, blocked or not.
+    pub fn take_key_bytes(&self) -> u64 {
+        self.way.keys.swap(0, Relaxed)
+    }
+
+    /// #5466 — whether something read behind a shut gate waits for its window.
+    pub fn holds_shut(&self) -> bool {
+        let pending = self.pending.lock();
+        pending.is_ok_and(|p| p.iter().any(|s| s.bytes == 0))
     }
 
     pub fn note_delay_ms(&self, ms: u64) {
@@ -505,7 +521,7 @@ impl GoodputEstimator {
 /// lets go of all at once, and often less: SCTP's window is still growing after a
 /// pause, or a loss has halved it. An average of such windows stands at two
 /// thirds of the path, and the pair memory then took relays of 1.2 to 1.4 Mbit/s for
-/// slow links, which open with fewer pixels (`rate_profile::slow_link_profile`).
+/// slow links, which open with fewer pictures (`rate_profile::slow_link_profile`).
 #[derive(Debug, Default)]
 pub struct HeldGoodput {
     /// When each window was read, and its rate.
@@ -538,6 +554,17 @@ impl HeldGoodput {
 
     pub fn sampled_at(&self) -> Option<Instant> {
         self.windows.back().map(|w| w.0)
+    }
+
+    /// Whether it has read since the last [`Self::forget`], however long ago: the last
+    /// windows stay.
+    pub fn has_read(&self) -> bool {
+        !self.windows.is_empty()
+    }
+
+    /// [`Self::estimate_bps`] at its last window, however long ago that was.
+    pub fn last_bps(&self) -> Option<u32> {
+        self.estimate_bps(self.sampled_at()?)
     }
 
     pub fn forget(&mut self) {

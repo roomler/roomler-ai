@@ -140,7 +140,7 @@ impl FfmpegHooks {
             && st
                 .pipeline
                 .merged_refine_eligible(st.priority.load(Ordering::Relaxed), st.constrained)
-            && st.slow_link_cap.is_none()
+            && st.slow_link_profile.is_none()
     }
 
     /// rc.187 and P7 on a keepalive re-feed (the old pump's keepalive arm).
@@ -835,7 +835,7 @@ impl ShellHooks for FfmpegHooks {
         st.delivery.note_plan(crate::media_probe::session::Plan::of(
             constrained,
             st.controller.last_ceiling_bps,
-            st.slow_link_cap.is_some(),
+            st.slow_link_profile.is_some(),
             pending,
             st.flip_tracker.pending(),
         ));

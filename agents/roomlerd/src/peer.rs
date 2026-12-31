@@ -5860,8 +5860,8 @@ fn video_info_payload(
     // force (`"slow-link-cap"`, `"priority-cap"`, `"soft-cap"`, …), present
     // ONLY while the effective target differs from the user's. Before this
     // the viewer inferred "relay-limited" from `transport` alone and advised
-    // Priority → Sharper, which lifts a dial cap and does nothing against
-    // the slow-link profile — the operator's own report on 2026-09-04.
+    // Priority → Sharper, which lifted a dial cap and until #5466 did nothing
+    // against the slow-link profile: the operator's own report on 2026-09-04.
     cap_reason: Option<&str>,
     // FR-70 P1 — a short human detail for the cap, e.g. `"remembered
     // 200 kbps"` for the slow-link profile (the rate the memory keyed it on).
@@ -7064,16 +7064,13 @@ async fn media_pump_ffmpeg_dc(
     // legible through it — that is ~1.7 KB per frame. Resolved ONCE here,
     // never as a mid-session rung: every rung flip pays a blocking encoder
     // open (0.65-0.87 s measured on Iris Xe) plus a fresh IDR, which is why
-    // `priority_relay_cap`'s dims-caps are off by default. Opening at the
-    // right size costs neither.
-    let slow_link_profile = if constrained {
-        crate::encode::rate_profile::slow_link_profile(
-            rate_seed,
-            crate::encode::slow_link_profile_enabled(),
-        )
-    } else {
-        None
-    };
+    // `priority_relay_cap`'s dims-caps are off by default. #5466 — but the
+    // pixels, which follow the viewers' Priority (`slow_link_opening`).
+    let slow_link_profile = crate::encode::rate_profile::slow_link_opening(
+        constrained,
+        rate_seed,
+        media_paths.is_new(crate::media_paths::MediaPath::SlowLinkDial),
+    );
     if let Some(p) = slow_link_profile {
         target_fps = target_fps.min(p.max_fps);
         info!(
@@ -7082,9 +7079,10 @@ async fn media_pump_ffmpeg_dc(
             remembered_bps = ?rate_seed,
             max_long_edge = p.max_long_edge,
             max_fps = p.max_fps,
+            smoother_only = p.smoother_only,
             target_fps,
             "FR-59 P5 slow-link profile engaged — the pair is remembered as slow, \
-             opening with fewer pixels and fewer frames"
+             opening with fewer frames, and fewer pixels (smoother_only: for that Priority alone)"
         );
     }
     // FR-119 P2b-2 — the frame-rate grant. `base_fps` is what the session
@@ -7988,7 +7986,7 @@ async fn media_pump_ffmpeg_dc(
                 flip_tracker,
                 rate_profile_rebuild,
                 shared_split: crate::encode::shared_rate_split_enabled(),
-                slow_link_cap: slow_link_profile.map(|p| p.max_long_edge),
+                slow_link_profile,
                 frames_sent,
                 bytes_written,
                 inflight: inflight_bytes.clone(),
@@ -8517,7 +8515,7 @@ async fn media_pump_ffmpeg_dc(
                 // FR-70 P1 — the cap in force and why, so the viewer can say
                 // "Native selected, capped at 1280×800: slow link" instead of
                 // a generic "relay-limited" whose advice (switch to Sharper)
-                // does nothing against the slow-link profile. Present only
+                // did nothing against the slow-link profile. Present only
                 // while the effective target differs from the user's; the
                 // plan-change site clears `video_info_sent` so this re-sends
                 // whenever the cap engages, moves or lifts.
@@ -8684,7 +8682,7 @@ async fn media_pump_ffmpeg_dc(
                         crate::encode::priority_relay_cap_for(prio, constrained, caps),
                         |p| crate::encode::priority_relay_cap_for(p, constrained, caps),
                     ),
-                    slow_link_cap: slow_link_profile.map(|p| p.max_long_edge),
+                    slow_link_cap: pipeline.slow_link_cap(slow_link_profile, prio),
                     refined: idle_refine.refined(),
                     refined_cap: plan_knobs.refined_cap,
                     soft_cap: governor.auto_res_cap(),
@@ -9159,7 +9157,7 @@ async fn media_pump_ffmpeg_dc(
                                     crate::encode::priority_relay_cap(prio, constrained),
                                     constrained,
                                 ),
-                                slow_link_cap: slow_link_profile.map(|p| p.max_long_edge),
+                                slow_link_cap: pipeline.slow_link_cap(slow_link_profile, prio),
                                 refined: idle_refine.refined(),
                                 refined_cap: crate::encode::idle_refine_cap_long_edge(),
                                 soft_cap: governor.auto_res_cap(),
@@ -9321,24 +9319,22 @@ async fn media_pump_ffmpeg_dc(
         // rung; the encode-bound auto rung fills the soft slot (an explicit
         // controller pick bypasses it by construction).
         let user_target = pipeline.merged_target(*target_resolution.lock().unwrap());
+        let prio = priority.load(std::sync::atomic::Ordering::Relaxed);
         let inline_dims_inputs = crate::encode::policy::DimsInputs {
             native_w: cap_native_w,
             native_h: cap_native_h,
             merged_target: user_target,
             merged_priority_cap: pipeline.merged_priority_cap(
-                crate::encode::priority_relay_cap(
-                    priority.load(std::sync::atomic::Ordering::Relaxed),
-                    constrained,
-                ),
+                crate::encode::priority_relay_cap(prio, constrained),
                 constrained,
             ),
             // FR-59 P5 — the slow-link profile's long-edge cap. `plan_dims`
             // merges it with the dial's by `min` (a dial that already asked
-            // for fewer pixels keeps them) and an explicit operator pick
+            // for fewer pixels keeps them) and a SMALLER explicit operator pick
             // still wins by the existing rules; it is carried separately so
             // the rung can be attributed (FR-70 P1 — before, a profile cap
             // logged and displayed as the dial's).
-            slow_link_cap: slow_link_profile.map(|p| p.max_long_edge),
+            slow_link_cap: pipeline.slow_link_cap(slow_link_profile, prio),
             refined: idle_refine.refined(),
             refined_cap: crate::encode::idle_refine_cap_long_edge(),
             soft_cap: governor.auto_res_cap(),
@@ -10326,7 +10322,7 @@ async fn media_pump_ffmpeg_dc(
                 // not to the arm we happened to arrive through. A large
                 // move still lands promptly; a small one is held in
                 // `deferred_bps`, which re-evaluates every loop.
-                let allow = crate::encode::rebuild_apply_allowed(
+                let allow = governor.rebuild_apply_allowed(
                     constrained,
                     relay_idr_thrift,
                     last_deferred_apply_at.map(|t| t.elapsed()),
@@ -10371,7 +10367,7 @@ async fn media_pump_ffmpeg_dc(
             // sessions space small moves to ≥15 s; a ≥40 % move (genuine
             // collapse/recovery) still lands promptly. Held targets stay in
             // `deferred_bps` and re-evaluate every loop.
-            let allow = crate::encode::rebuild_apply_allowed(
+            let allow = governor.rebuild_apply_allowed(
                 constrained,
                 relay_idr_thrift,
                 last_deferred_apply_at.map(|t| t.elapsed()),
@@ -16711,6 +16707,39 @@ mod tests {
             pump.find(line).unwrap()
         });
         assert!(at.is_sorted(), "{at:?}");
+    }
+
+    /// #5466 — both ways of the pump to a new encoder ask the governor, who knows whether
+    /// the pictures asked for a higher rate.
+    /// `a_rebuilt_encoder_takes_a_higher_rate_once_its_pictures_asked` stands on these lines
+    /// and cannot reach them.
+    #[test]
+    fn the_pump_asks_the_governor_before_each_new_encoder() {
+        let src = include_str!("peer.rs").replace("\r\n", "\n");
+        let pump = ffmpeg_dc_pump(&src);
+        let asks = pump.matches("let allow = governor.rebuild_apply_allowed(");
+        assert_eq!(asks.count(), 2);
+        assert_eq!(pump.matches("rebuild_apply_allowed(").count(), 2);
+    }
+
+    /// #5466 — the pump asks for the slow pair's smaller picture with the Priority of the
+    /// pass wherever it plans a size, and opens with what the pair remembers in one place.
+    /// `a_slow_pair_s_picture_follows_the_priority_of_its_viewers` stands on these lines and
+    /// cannot reach them.
+    #[test]
+    fn the_pump_asks_for_the_small_picture_at_every_pass() {
+        let src = include_str!("peer.rs").replace("\r\n", "\n");
+        let pump = ffmpeg_dc_pump(&src);
+        let code: String = pump.split_whitespace().collect::<Vec<_>>().join(" ");
+        let opens = "let slow_link_profile = crate::encode::rate_profile::slow_link_opening( \
+                     constrained, rate_seed, \
+                     media_paths.is_new(crate::media_paths::MediaPath::SlowLinkDial), );";
+        assert_eq!(code.matches(opens).count(), 1);
+        let asks = "slow_link_cap: pipeline.slow_link_cap(slow_link_profile, prio),";
+        assert_eq!(code.matches(asks).count(), 3);
+        assert_eq!(code.matches("slow_link_cap:").count(), 3, "and no other");
+        let prio = "let prio = priority.load(std::sync::atomic::Ordering::Relaxed);";
+        assert_eq!(code.matches(prio).count(), 3, "read beside each");
     }
 
     /// #5039's review, m3 — the cell above fails on each regression it is
