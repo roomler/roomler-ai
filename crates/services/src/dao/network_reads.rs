@@ -10,24 +10,32 @@
 //! yet. The handles are private and all of one kind, so a reader that has only
 //! this cannot read anywhere else.
 
+//!
+//! What stands behind a node is read by the fields that are used, and a field
+//! that one row has in a form this server does not know (a newer server wrote
+//! it, say) is that one device's affair: it counts as not there, with a
+//! warning, and the others are read. A query that fails is an error for all.
+
 use std::collections::HashMap;
 
-use bson::{DateTime, doc, oid::ObjectId};
+use bson::{Bson, DateTime, Document, doc, oid::ObjectId};
+use futures::TryStreamExt;
 use mongodb::Database;
 use roomler_ai_db::models::{Role, TenantMember};
 use roomler_ai_remote_control::models::{
     Agent, OverlayNetwork, OverlayNode, OverlayPolicy, TunnelClient,
 };
-use serde::Deserialize;
+use serde::{Serialize, de::DeserializeOwned};
 
 use super::base::{BaseDao, DaoResult};
 use super::tenant::keep_listed;
 
-/// What a network's messages take from the row of a node's agent.
+/// What a network's messages take from the row of a node's agent. `None`: the
+/// row does not say it in a form this server knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgentFacts {
-    pub owner_user_id: ObjectId,
-    pub last_seen_at: DateTime,
+    pub owner_user_id: Option<ObjectId>,
+    pub last_seen_at: Option<DateTime>,
 }
 
 pub struct NetworkReads {
@@ -57,7 +65,9 @@ impl NetworkReads {
         self.networks.find_by_id(network_id).await
     }
 
-    /// The network's live nodes, oldest first.
+    /// The network's live nodes, oldest first. A node row that does not decode
+    /// is an error for the network, as in every other listing of its nodes: a
+    /// list without it would say that the device has gone.
     pub async fn nodes(
         &self,
         tenant_id: ObjectId,
@@ -84,34 +94,19 @@ impl NetworkReads {
     /// Who owns each of these agents and when it was last heard, by its id. An
     /// id with no row is not in the answer. No query for an empty list.
     pub async fn agents(&self, ids: &[ObjectId]) -> DaoResult<HashMap<ObjectId, AgentFacts>> {
-        #[derive(Deserialize)]
-        struct Row {
-            #[serde(rename = "_id")]
-            id: ObjectId,
-            owner_user_id: ObjectId,
-            last_seen_at: DateTime,
-        }
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        use futures::TryStreamExt;
-        let rows: Vec<Row> = self
-            .agents
-            .collection()
-            .clone_with_type::<Row>()
-            .find(doc! { "_id": { "$in": ids } })
-            .projection(doc! { "owner_user_id": 1, "last_seen_at": 1 })
-            .await?
-            .try_collect()
-            .await?;
+        let used = doc! { "owner_user_id": 1, "last_seen_at": 1 };
+        let rows = fields(&self.agents, doc! { "_id": { "$in": ids } }, used).await?;
         Ok(rows
-            .into_iter()
-            .map(|r| {
+            .iter()
+            .filter_map(|row| {
                 let facts = AgentFacts {
-                    owner_user_id: r.owner_user_id,
-                    last_seen_at: r.last_seen_at,
+                    owner_user_id: picked(row, "owner_user_id", Bson::as_object_id),
+                    last_seen_at: picked(row, "last_seen_at", Bson::as_datetime).copied(),
                 };
-                (r.id, facts)
+                Some((picked(row, "_id", Bson::as_object_id)?, facts))
             })
             .collect())
     }
@@ -124,17 +119,22 @@ impl NetworkReads {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let rows = self.tunnel_clients.find_by_ids(ids).await?;
+        let of_them = doc! { "_id": { "$in": ids } };
+        let rows = fields(&self.tunnel_clients, of_them, doc! { "owner_user_id": 1 }).await?;
         Ok(rows
-            .into_iter()
-            .filter_map(|c| Some((c.id?, c.owner_user_id)))
+            .iter()
+            .filter_map(|row| {
+                let owner = picked(row, "owner_user_id", Bson::as_object_id)?;
+                Some((picked(row, "_id", Bson::as_object_id)?, owner))
+            })
             .collect())
     }
 
     /// The roles that each of `users` holds in the tenant, for those that are
     /// its members: who is not one is not in the answer (FR-163). Of the ids in
     /// a member's row only roles that the tenant has count, as for
-    /// [`super::tenant::TenantDao::member_live_role_ids_in`].
+    /// [`super::tenant::TenantDao::member_live_role_ids_in`]. A member whose
+    /// roles are not a list of ids counts as no member.
     pub async fn roles_held(
         &self,
         tenant_id: ObjectId,
@@ -144,19 +144,72 @@ impl NetworkReads {
             return Ok(HashMap::new());
         }
         let (roles, members) = futures::future::try_join(
-            self.roles.find_many(doc! { "tenant_id": tenant_id }, None),
-            self.members.find_many(
+            fields(
+                &self.roles,
+                doc! { "tenant_id": tenant_id },
+                doc! { "_id": 1 },
+            ),
+            fields(
+                &self.members,
                 doc! { "tenant_id": tenant_id, "user_id": { "$in": users } },
-                None,
+                doc! { "user_id": 1, "role_ids": 1 },
             ),
         )
         .await?;
-        let live = roles.into_iter().filter_map(|r| r.id).collect();
+        let live = roles
+            .iter()
+            .filter_map(|role| picked(role, "_id", Bson::as_object_id))
+            .collect();
+        let ids = |listed: &Bson| {
+            let listed = listed.as_array()?.iter();
+            listed.map(Bson::as_object_id).collect::<Option<Vec<_>>>()
+        };
         Ok(members
-            .into_iter()
-            .map(|m| (m.user_id, keep_listed(m.role_ids, &live)))
+            .iter()
+            .filter_map(|member| {
+                // A row from before the field holds none.
+                let held = if member.contains_key("role_ids") {
+                    picked(member, "role_ids", ids)?
+                } else {
+                    Vec::new()
+                };
+                let user = picked(member, "user_id", Bson::as_object_id)?;
+                Some((user, keep_listed(held, &live)))
+            })
             .collect())
     }
+}
+
+/// The `used` fields of the rows that match, each as it is stored. It fails
+/// when the query does, and for no row's content.
+async fn fields<T>(dao: &BaseDao<T>, matching: Document, used: Document) -> DaoResult<Vec<Document>>
+where
+    T: Serialize + DeserializeOwned + Unpin + Send + Sync,
+{
+    let rows = dao.collection().clone_with_type::<Document>();
+    Ok(rows
+        .find(matching)
+        .projection(used)
+        .await?
+        .try_collect()
+        .await?)
+}
+
+/// `field` of a row, or `None` with a warning that names the row.
+fn picked<'a, V>(
+    row: &'a Document,
+    field: &str,
+    known: impl Fn(&'a Bson) -> Option<V>,
+) -> Option<V> {
+    let value = row.get(field).and_then(known);
+    if value.is_none() {
+        tracing::warn!(
+            row = ?row.get("_id"),
+            field,
+            "overlay: a field of a device's row, its owner's or a role's is not in a form this server knows; it counts as not there"
+        );
+    }
+    value
 }
 
 #[cfg(test)]

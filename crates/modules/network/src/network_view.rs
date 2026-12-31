@@ -55,7 +55,9 @@ impl NetworkView {
     /// The nodes, and the owners and roles while the ACL compares them, are an
     /// error: with no owner at all, every device that a rule names by its owner
     /// would be taken from everybody at once. The caller then tells nobody, as
-    /// it does when it cannot read the nodes.
+    /// it does when it cannot read the nodes. One row among them that does not
+    /// say what is asked of it is no error: that one device has no owner then,
+    /// so only the rules for every device match it.
     pub async fn read(
         state: &NetworkState,
         tenant_id: ObjectId,
@@ -106,7 +108,7 @@ impl NetworkView {
         let fresh: Option<HashMap<ObjectId, bool>> = match &agents {
             Ok(rows) => Some(
                 rows.iter()
-                    .map(|(id, a)| (*id, a.last_seen_at > cutoff))
+                    .map(|(id, a)| (*id, a.last_seen_at.is_some_and(|at| at > cutoff)))
                     .collect(),
             ),
             Err(e) => {
@@ -123,7 +125,7 @@ impl NetworkView {
         if acl.gating() {
             let (agents, tunnel_clients) = (agents?, tunnel_clients?);
             let owner = |node: &OverlayNode| match &node.node_ref {
-                NodeRef::Agent { agent_id } => agents.get(agent_id).map(|a| a.owner_user_id),
+                NodeRef::Agent { agent_id } => agents.get(agent_id).and_then(|a| a.owner_user_id),
                 NodeRef::TunnelClient { tunnel_client_id } => {
                     tunnel_clients.get(tunnel_client_id).copied()
                 }

@@ -9,8 +9,10 @@ use crate::agent_presence_tests::{connect_agent, enroll};
 use crate::fixtures::{mongo_stall::MongoStall, seed::SeededTenant, test_app::TestApp};
 use crate::overlay_fan_log_tests::offline_nodes;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use bson::doc;
+use bson::{DateTime, Document, doc, oid::ObjectId};
 use futures::{SinkExt, StreamExt};
+use roomler_ai_mod_network::network_view::NetworkView;
+use roomler_ai_remote_control::models::NodeRef;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
@@ -225,4 +227,151 @@ async fn a_reading_that_fails_takes_no_device_from_anybody() {
         told[0]["upserts"][0]["srflx_endpoints"],
         json!(["198.51.100.4:41641"])
     );
+}
+
+/// A row behind a device that is not in a form this server knows (a newer server may have
+/// written it) is that one device's affair: with the ACL on, it matches the rules for every
+/// device and no other, and what the others are told stays whole. One row of each kind.
+#[tokio::test]
+async fn a_row_that_cannot_be_read_is_the_affair_of_its_own_device() {
+    let app = TestApp::spawn().await;
+    let org = app.seed_tenant("reading-row").await;
+    let id = |hex: &str| ObjectId::parse_str(hex).unwrap();
+    let (tenant, admin, member) = (id(&org.tenant_id), id(&org.admin.id), id(&org.member.id));
+    let rows = |name: &str| app.db.collection::<Document>(name);
+    let change = async |name: &str, of: Document, to: Document| {
+        let done = rows(name)
+            .update_one(of, doc! { "$set": to })
+            .await
+            .unwrap();
+        assert_eq!(done.matched_count, 1, "{name}");
+    };
+    let role = ObjectId::new();
+    let now = DateTime::now();
+    let held = doc! {
+        "_id": role, "tenant_id": tenant, "name": "reading-row", "description": null,
+        "color": null, "permissions": 0_i64, "created_at": now, "updated_at": now,
+    };
+    rows("roles").insert_one(held).await.unwrap();
+    enforces(
+        &app,
+        &org,
+        json!([{ "kind": "user_id", "id": org.admin.id }, { "kind": "role_id", "id": role.to_hex() }]),
+    )
+    .await;
+
+    // Three devices of the admin's that are here, the third with the row that breaks.
+    let mut sockets = Vec::new();
+    let mut agents = Vec::new();
+    for seed in [1u8, 2, 3] {
+        let (agent, token) = enroll(&app, &org, &format!("reading-row-{seed}")).await;
+        agents.push(id(&agent));
+        let mut ws = connect_agent(&app, &token).await;
+        join(&mut ws, seed).await;
+        brings(&mut ws).await;
+        sockets.push(ws);
+    }
+    // A device of the member's, who has the role, and a tunnel client of the admin's.
+    let more = offline_nodes(&app, &org, "reading-row", 0..2).await;
+    let NodeRef::Agent {
+        agent_id: of_the_member,
+    } = more[0].node_ref
+    else {
+        unreachable!()
+    };
+    let (its_own, its_member) = (
+        doc! { "_id": of_the_member },
+        doc! { "tenant_id": tenant, "user_id": member },
+    );
+    change("agents", its_own, doc! { "owner_user_id": member }).await;
+    change(
+        "tenant_members",
+        its_member.clone(),
+        doc! { "role_ids": [role] },
+    )
+    .await;
+    let client = ObjectId::new();
+    let row = doc! { "_id": client, "tenant_id": tenant, "owner_user_id": admin };
+    rows("tunnel_clients").insert_one(row).await.unwrap();
+    let as_client = NodeRef::TunnelClient {
+        tunnel_client_id: client,
+    };
+    let as_client = doc! { "node_ref": bson::to_bson(&as_client).unwrap() };
+    change(
+        "overlay_nodes",
+        doc! { "_id": more[1].id.unwrap() },
+        as_client,
+    )
+    .await;
+
+    let state = app.state.network();
+    let network = more[0].network_id;
+    // Which of these devices sees the first one, and which of them it sees.
+    let seen = async || {
+        let view = NetworkView::read(state, tenant, network)
+            .await
+            .expect("a reading");
+        let node = |agent: ObjectId| {
+            let of = NodeRef::Agent { agent_id: agent };
+            view.nodes()
+                .iter()
+                .find(|n| n.node_ref == of)
+                .expect("its node")
+        };
+        let first = node(agents[0]);
+        let member_s = view.node(more[0].id.unwrap()).unwrap();
+        let client_s = view.node(more[1].id.unwrap()).unwrap();
+        [node(agents[1]), node(agents[2]), member_s, client_s].map(|n| {
+            let sees = view.row(n, first, true).is_some();
+            (sees, view.row(first, n, true).is_some())
+        })
+    };
+    assert_eq!(seen().await, [(true, true); 4], "every row can be read");
+
+    let broken = doc! { "_id": agents[2] };
+    change(
+        "agents",
+        broken,
+        doc! { "owner_user_id": "of a newer form" },
+    )
+    .await;
+    change(
+        "tenant_members",
+        its_member,
+        doc! { "role_ids": "of a newer form" },
+    )
+    .await;
+    let broken = doc! { "_id": client };
+    change("tunnel_clients", broken, doc! { "owner_user_id": 7 }).await;
+    // And a role's row of which only the id can be read stays the role it is.
+    change(
+        "roles",
+        doc! { "_id": role },
+        doc! { "name": 7, "permissions": "many" },
+    )
+    .await;
+    assert_eq!(
+        seen().await,
+        [(true, true), (false, true), (false, true), (false, true)],
+        "who sees the first device, and whom it sees"
+    );
+
+    // The same on the wire: the second device hears of the first one's address, and the one
+    // whose row broke is told that it may not see it.
+    let [a, b, c] = &mut sockets[..] else {
+        unreachable!()
+    };
+    brings(b).await;
+    brings(c).await;
+    says_an_address(a, "198.51.100.5:41641").await;
+    let (to_b, to_c) = (brings(b).await, brings(c).await);
+    assert_eq!(to_b.len(), 1, "{to_b:?}");
+    assert_eq!(to_b[0]["removes"], json!([]));
+    assert_eq!(
+        to_b[0]["upserts"][0]["srflx_endpoints"],
+        json!(["198.51.100.5:41641"])
+    );
+    assert_eq!(to_c.len(), 1, "{to_c:?}");
+    assert_eq!(to_c[0]["upserts"], json!([]));
+    assert_eq!(to_c[0]["removes"].as_array().map(Vec::len), Some(1));
 }
