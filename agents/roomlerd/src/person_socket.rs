@@ -300,6 +300,7 @@ pub fn with_machine_network(mut own: NodeStatus, machine: &NodeStatus) -> NodeSt
     if machine.overlay_ip.is_some() {
         own.overlay_ip = machine.overlay_ip.clone();
         own.overlay_ip6 = machine.overlay_ip6.clone();
+        own.overlay_ip6_held = machine.overlay_ip6_held;
         own.exit_node = machine.exit_node.clone();
         own.dns = machine.dns.clone();
         own.netcheck = machine.netcheck.clone();
