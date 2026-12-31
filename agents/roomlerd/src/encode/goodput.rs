@@ -154,6 +154,9 @@ pub struct BlockedSend {
     /// send growing the window again: its drain rate is the ramp, not the
     /// path. The governor reads this to tell the two apart.
     pub keyframe: bool,
+    /// #5466 — another channel wrote beside it, a file for one, so its rate is
+    /// the video's share of the path.
+    pub shared: bool,
 }
 
 /// The hand-off between the send task (which times each frame's
@@ -194,6 +197,12 @@ impl GoodputSink {
     /// FR-119 P2b-13 — [`Self::record`], saying whether the frame was a
     /// keyframe (the send tasks read it from the frame's own header).
     pub fn record_frame(&self, bytes: u64, elapsed: Duration, keyframe: bool) {
+        self.record_beside(bytes, elapsed, keyframe, false);
+    }
+
+    /// [`Self::record_frame`], and whether another channel wrote beside it
+    /// ([`BlockedSend::shared`]).
+    pub fn record_beside(&self, bytes: u64, elapsed: Duration, keyframe: bool, shared: bool) {
         if elapsed < MIN_BLOCKED_SEND || bytes == 0 {
             return;
         }
@@ -204,6 +213,7 @@ impl GoodputSink {
                     bytes,
                     elapsed,
                     keyframe,
+                    shared,
                 },
             );
         }
@@ -232,8 +242,9 @@ impl GoodputSink {
 pub struct GoodputEstimator {
     ewma_bps: Option<f64>,
     last_sample_at: Option<Instant>,
-    /// What the last accepted window read by itself, bits a second.
-    last_window_bps: u32,
+    /// What the last accepted window read by itself, bits a second; `None` where
+    /// another channel had a share of it.
+    last_window_bps: Option<u32>,
     /// Windows that qualified. Reported in the heartbeat so a field
     /// reader can tell "no confidence because the link is unbound" from
     /// "no confidence because nothing is wired up".
@@ -275,7 +286,7 @@ impl SlowPath {
                 *self = Self::default();
             }
             self.seen = Some(at);
-            if low(goodput.last_window_bps) {
+            if goodput.last_window_bps.is_some_and(low) {
                 let first = *self.first.get_or_insert(at);
                 self.slow |= at.saturating_duration_since(first) >= Self::APART;
             } else {
@@ -311,6 +322,11 @@ impl GoodputEstimator {
             return false;
         }
         let sample = (bytes as f64 * 8.0) / secs;
+        // #5466 — the video's share of the path: it carries that much at least,
+        // so it does not contradict a live reading over it.
+        let shared = samples.iter().any(|s| s.shared);
+        let live = self.estimate_bps(now).filter(|_| shared);
+        let sample = live.map_or(sample, |bps| sample.max(f64::from(bps)));
         self.ewma_bps = Some(match self.ewma_bps {
             // First qualifying window: adopt it outright. Seeding from a
             // nominal guess would bias every later reading toward a
@@ -322,7 +338,7 @@ impl GoodputEstimator {
             }
         });
         self.last_sample_at = Some(now);
-        self.last_window_bps = sample as u32;
+        self.last_window_bps = (!shared).then_some(sample as u32);
         self.accepted += 1;
         true
     }
@@ -377,6 +393,7 @@ mod tests {
             bytes,
             elapsed: Duration::from_millis(ms),
             keyframe: false,
+            shared: false,
         }
     }
 
@@ -414,6 +431,38 @@ mod tests {
         assert!(!s.is_slow(&e, FLOOR, at(61_001)));
         let up = [(0, 400), (1_000, 400), (2_000, 40_000)];
         assert_eq!(run(&up).0, [false, true, false]);
+    }
+
+    /// #5466 — what the video got beside a file does not lower a live reading, and
+    /// it is no low window of a slow path. Without a reading it is one, as ever.
+    #[test]
+    fn a_share_of_the_path_does_not_lower_the_reading() {
+        const FLOOR: u32 = 1_500_000;
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let share = |kbps: u64| BlockedSend {
+            shared: true,
+            ..sample(kbps * 100 / 8, 100)
+        };
+        let (mut e, mut s) = (GoodputEstimator::new(), SlowPath::default());
+        assert!(e.observe_window(&[share(3_000)], t0));
+        assert_eq!(e.estimate_bps(t0), Some(3_000_000));
+        // One share in the window is enough, and it keeps the reading live.
+        assert!(e.observe_window(&[sample(5_000, 100), share(400)], at(40)));
+        assert_eq!(e.estimate_bps(at(90)), Some(3_000_000));
+        // More than the reading is more, a tenth of the way.
+        assert!(e.observe_window(&[share(4_000)], at(90)));
+        assert_eq!(e.estimate_bps(at(90)), Some(3_100_000));
+        for t in 91..99 {
+            assert!(e.observe_window(&[share(400)], at(t)));
+            assert!(!s.is_slow(&e, FLOOR, at(t)));
+        }
+        // A stall's reading, and shares after it: still one low window.
+        let mut e = GoodputEstimator::new();
+        for (t, window) in [(0, sample(5_000, 100)), (1, share(400)), (2, share(400))] {
+            assert!(e.observe_window(&[window], at(t)));
+            assert!(!s.is_slow(&e, FLOOR, at(t)), "{t}");
+        }
     }
 
     /// FR-79 V5b — a forgotten estimate is gone, and the next window starts over

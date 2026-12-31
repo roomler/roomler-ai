@@ -7874,7 +7874,10 @@ async fn media_pump_ffmpeg_dc(
                                 // Only a frame that reached the wire measures the
                                 // pipe; the sink discards sub-threshold (headroom)
                                 // sends itself.
-                                goodput_sink.record_frame(total as u64, ser_start.elapsed(), key);
+                                let writing_beside = crate::media_queue::Writing::shared;
+                                let shared = writing.as_ref().is_some_and(writing_beside);
+                                let took = ser_start.elapsed();
+                                goodput_sink.record_beside(total as u64, took, key, shared);
                                 // P7 — queue-wait: enqueue→wire-complete. This is
                                 // the transport-added latency the viewer feels;
                                 // the pump's send wait keeps it (FR-148).

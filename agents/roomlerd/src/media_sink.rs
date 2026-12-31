@@ -62,7 +62,7 @@ use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use crate::encode::goodput::GoodputSink;
 use crate::media_deadline::{Lane, SessionWire};
 use crate::media_inflight::{PumpCount, SendWait};
-use crate::media_queue::Waiting;
+use crate::media_queue::{Waiting, Writing};
 
 /// One access unit as the pump hands it over, the send channel's item on both
 /// arms: the send epoch it was encoded under, the instant it was stamped (on
@@ -613,8 +613,9 @@ async fn send_one(p: &mut Parts, epoch: u64, stamped_at: Instant, taken_at: Inst
         if p.lane.written(&out, ok) {
             p.frames_sent.fetch_add(1, Relaxed);
             p.bytes_written.fetch_add(total as u64, Relaxed);
+            let shared = writing.as_ref().is_some_and(Writing::shared);
             p.goodput
-                .record_frame(total as u64, ser_start.elapsed(), key);
+                .record_beside(total as u64, ser_start.elapsed(), key, shared);
             let done = Instant::now();
             let m = Measured::of(stamped_at, taken_at, done);
             p.send_wait.sent(stamped_at, done);

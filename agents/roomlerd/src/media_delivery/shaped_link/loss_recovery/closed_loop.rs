@@ -15,7 +15,7 @@ use crate::encode::governor::{GateSkip, GovernorFlags, RateGovernor};
 use crate::encode::rate_profile;
 use crate::encode::viewer_rate::{self, ViewerFeedback};
 use crate::media_inflight::{SendWait, SendWaitSince};
-use crate::media_queue::{Queue, Waiting};
+use crate::media_queue::{Queue, Waiting, Writing};
 
 const FPS: u32 = 30;
 const CAPTURE: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
@@ -218,7 +218,8 @@ pub(super) async fn over(
                 written.fetch_add(len as u64, Ordering::Relaxed);
                 inflight.fetch_sub(len as u64, Ordering::Relaxed);
                 *head.lock().unwrap() = None;
-                sink.record_frame(len as u64, began.elapsed(), k == 0);
+                let shared = writing.as_ref().is_some_and(Writing::shared);
+                sink.record_beside(len as u64, began.elapsed(), k == 0, shared);
                 if let Some(w) = writing {
                     w.taken();
                 }

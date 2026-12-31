@@ -227,6 +227,37 @@ fn only_a_full_queue_and_the_path_s_own_rate_is_a_reading() {
     assert_eq!(read(16_384, |_| (), empty), []);
 }
 
+/// Where another channel wrote beside the video, more than a quarter of what left,
+/// a reading is the video's share and says so: a shut gate's, and a send's.
+#[test]
+fn a_reading_beside_a_file_is_a_share() {
+    for (beside, share) in [(3_000, false), (4_000, true), (65_536, true)] {
+        let (q, t0, sink) = (
+            Arc::<Moved>::default(),
+            Instant::now(),
+            GoodputSink::default(),
+        );
+        let w = on(&q, sink.clone());
+        let mut told = Vec::new();
+        for _ in 0..4 {
+            let frame = w.writing(10_000, t0, false);
+            assert!(!frame.shared(), "nothing of it is written yet");
+            q.written.fetch_add(10_000 + beside, Relaxed);
+            told.push(frame.shared());
+            frame.taken();
+        }
+        assert_eq!(told, [share; 4], "{beside}");
+        w.shuts(0, 16_384, 150, t0 + ms(200));
+        for n in 1..=3 {
+            q.sent.store(n * (10_000 + beside), Relaxed);
+            w.shuts(0, 16_384, 150, t0 + ms(200 + 70 * n));
+        }
+        let read = sink.drain();
+        let read: Vec<_> = read.iter().map(|s| (s.bytes, s.shared)).collect();
+        assert_eq!(read, [(10_000, share); 2], "{beside}");
+    }
+}
+
 /// A key frame's send is SCTP's window growing: its reading says so, as a
 /// blocked send's does, and the governor takes none of that window.
 #[test]
@@ -483,7 +514,8 @@ fn arc_beside(
             out.bytes += f.len;
             marks.push_back((q.written.load(Relaxed), f.k));
             waits.push((now - f.at).as_secs_f64() * 1e3);
-            sink.record_frame(f.len as u64, now - f.began, f.k == 0);
+            let shared = f.guard.as_ref().is_some_and(Writing::shared);
+            sink.record_beside(f.len as u64, now - f.began, f.k == 0, shared);
             if let Some(guard) = f.guard {
                 guard.taken();
             }
@@ -717,8 +749,10 @@ fn a_fast_path_and_its_stalls_read_nothing_new() {
 }
 
 /// A file on its way takes most of SCTP's queue, a reading is then the video's
-/// share of the path, and a lower target makes the share smaller again. The floor
-/// is where that ends, and a change is no later for it than without `queue_time`.
+/// share of the path, and a lower target makes the share smaller again. So a share
+/// lowers no reading, and the target stays over the desktop's floor, as without
+/// `queue_time`. With the agent's own bytes alone nothing tells a share, and the
+/// relief's stop is where that ends. A change is no later for either.
 #[test]
 fn a_file_beside_the_video_does_not_take_the_target_to_nothing() {
     for bps in [3_000_000, 8_000_000] {
@@ -728,9 +762,11 @@ fn a_file_beside_the_video_does_not_take_the_target_to_nothing() {
             let told = |r: &Seen| (r.target[59], r.target[109], r.three(20));
             let all = [&off, &agent, &on].map(told);
             println!("a file at {bps}: target at 59 and 109, ages: {all:?}");
+            assert!(agent.target.iter().skip(1).all(|&t| t >= 500_000));
+            assert!(on.target.iter().skip(20).all(|&t| t >= 2_457_600));
+            assert!(on.target[109] >= off.target[109], "{all:?}");
             for is in [&agent, &on] {
-                assert!(is.target.iter().skip(1).all(|&t| t >= 500_000), "{is:?}");
-                assert!(is.age(20, 50) <= off.age(20, 50), "{all:?}");
+                assert!(is.age(20, 50) <= off.age(20, 50) + 20, "{all:?}");
                 assert!(is.age(20, 90) <= off.age(20, 90), "{all:?}");
             }
         }
@@ -807,11 +843,14 @@ fn a_limit_by_loss_is_not_held_down() {
     }
 }
 
-/// A relayed session takes none of it, on a slow path too.
+/// A relayed session takes none of it, on a slow path and beside a file too.
 #[test]
 fn a_relayed_session_is_as_before() {
     for bps in [1_200_000, 4_000_000] {
-        let [off, on] = [Rules::Off, Rules::On].map(|r| arc(steady(bps), 40, r, true, person));
-        assert_eq!(on, off);
+        for file in [0..0, 10..30] {
+            let of = |r| arc_beside(file.clone(), steady(bps), 40, r, true, person);
+            let [off, on] = [Rules::Off, Rules::On].map(of);
+            assert_eq!(on, off);
+        }
     }
 }

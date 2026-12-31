@@ -62,6 +62,12 @@ fn of_the_path(read: &BlockedSend, limit_bps: u64) -> bool {
     limit_bps == 0 || bps < limit_bps as f64 * 0.75
 }
 
+/// Whether `video` bytes of `all` were the video's share, and not nearly all: more
+/// than a quarter was another channel's.
+fn is_a_share(video: u64, all: u64) -> bool {
+    video.saturating_mul(4) < all.saturating_mul(3)
+}
+
 /// A frame's bytes, when the pump handed it over, and whether it is a key frame.
 #[derive(Debug, Clone, Copy)]
 struct Handed {
@@ -74,8 +80,9 @@ struct Handed {
 #[derive(Debug, Clone, Copy)]
 struct Span {
     from: Instant,
-    /// Video that had left by then, bytes.
+    /// Video that had left by then, and all that had, bytes.
     out: u64,
+    sent: u64,
     key: bool,
 }
 
@@ -139,6 +146,7 @@ impl Frames {
         let next = Span {
             from: now,
             out,
+            sent,
             key: false,
         };
         let Some(span) = &mut self.span else {
@@ -146,10 +154,12 @@ impl Frames {
             return None;
         };
         span.key |= key;
+        let bytes = out - span.out;
         let read = BlockedSend {
-            bytes: out - span.out,
+            bytes,
             elapsed: now.saturating_duration_since(span.from),
             keyframe: span.key,
+            shared: is_a_share(bytes, sent - span.sent),
         };
         if read.elapsed < MIN_WINDOW_BLOCKED {
             return None;
@@ -252,7 +262,11 @@ impl Waiting {
     /// was handed over `at`. One it gives up waits no more ([`Writing`]'s drop).
     pub fn writing(&self, len: usize, at: Instant, key: bool) -> Writing<'_> {
         held(&self.frames).writing = Some(Handed { len, at, key });
-        Writing(self)
+        Writing {
+            waiting: self,
+            len,
+            written: self.queue().map(Queue::written),
+        }
     }
 
     /// The gate at one pass: whether a direct session makes no picture now,
@@ -312,16 +326,31 @@ pub fn word(waiting: Option<&Waiting>) -> String {
 }
 
 /// The frame under the send task's hand.
-pub struct Writing<'a>(&'a Waiting);
+pub struct Writing<'a> {
+    waiting: &'a Waiting,
+    len: usize,
+    /// All that was ever written into SCTP's queue when its own write began.
+    written: Option<u64>,
+}
 
 impl Writing<'_> {
+    /// Whether another channel wrote beside it since its write began: the time it
+    /// took is then not the path's for its bytes alone.
+    pub fn shared(&self) -> bool {
+        let now = self.waiting.queue().map(Queue::written);
+        let (Some(before), Some(now)) = (self.written, now) else {
+            return false;
+        };
+        is_a_share(self.len as u64, now.saturating_sub(before))
+    }
+
     /// SCTP took its last byte, and the ledger holds it no more.
     pub fn taken(self) {
-        let Some(q) = self.0.queue() else {
+        let Some(q) = self.waiting.queue() else {
             return;
         };
         let (mark, sent) = (q.written(), q.sent());
-        let mut frames = held(&self.0.frames);
+        let mut frames = held(&self.waiting.frames);
         frames.drop_sent(sent);
         if let Some(f) = frames.writing.take() {
             frames.taken.push_back((mark, f));
@@ -331,7 +360,7 @@ impl Writing<'_> {
 
 impl Drop for Writing<'_> {
     fn drop(&mut self) {
-        held(&self.0.frames).writing = None;
+        held(&self.waiting.frames).writing = None;
     }
 }
 
