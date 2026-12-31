@@ -10,9 +10,9 @@
 //! socket is on the other pod. One change in a network with M such peers wrote
 //! M lines. These tests fan one delta to a network of enrolled devices that
 //! never connected, and count what the pass writes at DEBUG, the network
-//! module's level in production (`crates/api/src/main.rs`). Each of the three
-//! loops that fan a delta is driven once: a re-fan, a removal re-fanned from
-//! another pod, and a real join.
+//! module's level in production (`crates/api/src/main.rs`). A pass over the
+//! network is driven by each kind of news once: a changed row, a removal that
+//! another pod made, and a real join.
 
 use crate::agent_presence_tests::{connect_agent, enroll};
 use crate::fixtures::{seed::SeededTenant, test_app::TestApp};
@@ -65,7 +65,8 @@ pub(crate) async fn offline_nodes(
                 overlay_ip: net
                     .host_ip(200 + i as u32)
                     .expect("an address in the network"),
-                wg_public_key: B64.encode([0x40 + i as u8; 32]),
+                // Not a key that a device of a test has: those are one byte 32 times.
+                wg_public_key: B64.encode((i as u128 + 1).to_be_bytes().repeat(2)),
                 key_epoch: 0,
                 endpoints: vec!["203.0.113.20:51820".into()],
                 supports_quic: false,
@@ -112,8 +113,8 @@ async fn read_after_the_pass(logged: &Logged, wait: Duration) -> (usize, Vec<Str
 }
 
 /// The pass wrote no per-peer line at DEBUG, and one line that counts every
-/// peer it could not reach.
-fn assert_one_line(test: &str, per_peer: usize, passes: &[String], not_here: usize) {
+/// device it could not reach, and the `sent` ones it did.
+fn assert_one_line(test: &str, per_peer: usize, passes: &[String], not_here: usize, sent: usize) {
     eprintln!(
         "W56-RESULT {test}: per_peer_lines={per_peer} pass_lines={} peers_not_here={not_here}",
         passes.len()
@@ -126,7 +127,7 @@ fn assert_one_line(test: &str, per_peer: usize, passes: &[String], not_here: usi
     assert_eq!(passes.len(), 1, "{test}: one pass, one line: {passes:?}");
     for field in [
         format!("not_here={not_here}"),
-        "sent=0".to_string(),
+        format!(" sent={sent} "),
         "queue_full=0".to_string(),
     ] {
         assert!(
@@ -138,7 +139,8 @@ fn assert_one_line(test: &str, per_peer: usize, passes: &[String], not_here: usi
 }
 
 /// #4402 — a re-fan of one node (a route approval, a rename, a relay
-/// allowance change) writes one line for the peers it could not reach.
+/// allowance change) writes one line for the devices it could not reach, the
+/// node's own among them.
 #[tokio::test]
 async fn a_refan_writes_one_line_for_the_peers_it_cannot_reach() {
     let app = TestApp::spawn().await;
@@ -149,8 +151,8 @@ async fn a_refan_writes_one_line_for_the_peers_it_cannot_reach() {
     let _log = logged.install_debug();
     roomler_ai_mod_network::overlay::refan_node(app.state.network(), &nodes[OFFLINE]).await;
 
-    let (per_peer, passes) = read(&logged);
-    assert_one_line("refan", per_peer, &passes, OFFLINE);
+    let (per_peer, passes) = read_after_the_pass(&logged, Duration::from_secs(10)).await;
+    assert_one_line("refan", per_peer, &passes, OFFLINE + 1, 0);
 }
 
 /// #4402 — a removal re-fanned from another pod (#1186) writes one line for
@@ -164,21 +166,19 @@ async fn a_removal_refanned_from_another_pod_writes_one_line() {
     let logged = Logged::default();
     let _log = logged.install_debug();
     // The removed node's id names no row here, so only the peers hear the
-    // removal: the removed node's own push is a single send, with a line of
-    // its own when it misses.
-    roomler_ai_mod_network::overlay::apply_removes_ctrl(
+    // removal.
+    roomler_ai_mod_network::teller::apply_ctrl(
         app.state.network(),
         &serde_json::json!({
+            "evt": "overlay_removes",
             "tenant_id": seeded.tenant_id.as_str(),
             "network_id": nodes[0].network_id.to_hex(),
             "node_id": ObjectId::new().to_hex(),
-            "epoch": 7,
         }),
-    )
-    .await;
+    );
 
-    let (per_peer, passes) = read(&logged);
-    assert_one_line("removes", per_peer, &passes, OFFLINE);
+    let (per_peer, passes) = read_after_the_pass(&logged, Duration::from_secs(10)).await;
+    assert_one_line("removes", per_peer, &passes, OFFLINE, 0);
 }
 
 /// #4402 — a join fans the joiner to every peer, and writes one line for the
@@ -217,9 +217,9 @@ async fn a_join_writes_one_line_for_the_peers_it_cannot_reach() {
     };
     assert!(netmap, "the joiner must receive its netmap");
 
-    // The joiner's netmap is sent before the fan to its peers, so the pass may
-    // still be running here: read once its line is written.
+    // The joiner's netmap is the first message of the pass, which may still be
+    // running here: read once its line is written.
     let (per_peer, passes) = read_after_the_pass(&logged, Duration::from_secs(10)).await;
-    assert_one_line("join", per_peer, &passes, OFFLINE);
+    assert_one_line("join", per_peer, &passes, OFFLINE, 1);
     ws.close(None).await.ok();
 }

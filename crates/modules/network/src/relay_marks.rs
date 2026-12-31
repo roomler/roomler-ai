@@ -22,7 +22,6 @@ use roomler_ai_remote_control::{
     models::OverlayNode,
     signaling::{NetmapPeer, RelayFor},
 };
-use tracing::warn;
 
 /// An address as it is compared: never as text, since one address has several spellings.
 fn parsed(address: &str) -> Option<SocketAddr> {
@@ -59,33 +58,16 @@ pub fn kept(sent: Vec<RelayFor>, candidates: &[String], sender: ObjectId) -> Vec
 /// The nodes that are in a network now. A mark that names any other node counts for nothing:
 /// one of another organization, one that never was, or a peer that was removed or joined again
 /// as a new node, whose address would else stay hidden from everybody.
-pub struct LiveNodes(Option<HashSet<ObjectId>>);
+pub struct LiveNodes(HashSet<ObjectId>);
 
 impl LiveNodes {
     /// From the network's live rows.
     pub fn of(rows: &[OverlayNode]) -> Self {
-        Self(Some(rows.iter().filter_map(|n| n.id).collect()))
-    }
-
-    /// From a read of the live rows among those that the marks name. After one that failed,
-    /// every mark counts.
-    pub fn read<E: std::fmt::Display>(rows: Result<Vec<OverlayNode>, E>) -> Self {
-        match rows {
-            Ok(rows) => Self::of(&rows),
-            Err(e) => {
-                warn!(%e, "overlay: the nodes that relay marks name could not be read; every mark counts for this push");
-                Self::unread()
-            }
-        }
-    }
-
-    /// Nobody was asked for: every mark counts.
-    pub fn unread() -> Self {
-        Self(None)
+        Self(rows.iter().filter_map(|n| n.id).collect())
     }
 
     fn has(&self, node: &ObjectId) -> bool {
-        self.0.as_ref().is_none_or(|live| live.contains(node))
+        self.0.contains(node)
     }
 }
 

@@ -366,14 +366,6 @@ impl AppState {
         // FR-69 P7b — every pillar is a module now; a switched-off module is
         // simply not mounted, and the host's two cross-pod ctrl lanes below
         // skip the arm whose owner is absent.
-        // #1186 — `overlay_removes` ctrl envelopes need the FULL state to
-        // re-fan (a Mongo peer read + the overlay send paths), which this
-        // subscriber closure cannot capture (it is spawned mid-construction;
-        // `apply_rc_ctrl` is hub-only for the same reason). The network
-        // module owns the channel and its applier (P7a); the subscriber only
-        // holds the sender. Bounded + try_send: losing one under pressure
-        // costs a push the peer's rejoin heals.
-        let overlay_ctrl_tx = modules.overlay_ctrl_sender();
         if let Some(pubsub) = &redis_pubsub {
             let (redis_tx, _) = tokio::sync::broadcast::channel::<String>(1024);
             let mut redis_rx = redis_tx.subscribe();
@@ -404,15 +396,13 @@ impl AppState {
                             // kicks): idempotent hub operations every pod
                             // applies locally; the one holding the entity acts.
                             if let Some(ctrl) = envelope.get("ctrl") {
-                                // #1186 — the one state-needing ctrl event
-                                // rides its own channel to the post-
-                                // construction applier.
-                                if ctrl.get("evt").and_then(|v| v.as_str())
-                                    == Some("overlay_removes")
-                                {
-                                    if let Some(tx) = &overlay_ctrl_tx {
-                                        let _ = tx.try_send(ctrl.clone());
-                                    }
+                                // #1186 — the overlay's own events say that
+                                // there is something to read about a network.
+                                if matches!(
+                                    ctrl.get("evt").and_then(|v| v.as_str()),
+                                    Some("overlay_removes" | "overlay_changed")
+                                ) {
+                                    ctrl_modules.apply_overlay_ctrl(ctrl);
                                     continue;
                                 }
                                 ctrl_modules.apply_rc_ctrl(ctrl);
@@ -456,6 +446,7 @@ impl AppState {
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             tracing::warn!("Redis Pub/Sub forwarder lagged; dropped {n} events");
+                            ctrl_modules.overlay_events_missed();
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -488,8 +479,6 @@ impl AppState {
         // and the media sampler are wired by the `conference` module's init.
         // PR-2 — the cross-pod rc signalling relay is wired by the `remote`
         // module's init (FR-69 P6).
-        // #1186 — the cross-pod `overlay_removes` applier is spawned by the
-        // network module's init (P7a); the subscriber above feeds its channel.
         // Stats PR-1 — the rollup compactor (raw → _1h → _1d), cluster-
         // singleton per cycle via the same DB-name-scoped claim pattern.
         // No-op task when `stats.enabled=false`.

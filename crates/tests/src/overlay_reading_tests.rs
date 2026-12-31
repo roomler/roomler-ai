@@ -8,14 +8,16 @@
 use crate::agent_presence_tests::{connect_agent, enroll};
 use crate::fixtures::{mongo_stall::MongoStall, seed::SeededTenant, test_app::TestApp};
 use crate::overlay_fan_log_tests::offline_nodes;
+use crate::session_media_plan_tests::Logged;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use bson::{DateTime, Document, doc, oid::ObjectId};
 use futures::{SinkExt, StreamExt};
 use roomler_ai_mod_network::network_view::NetworkView;
 use roomler_ai_remote_control::models::NodeRef;
+use roomler_ai_services::dao::network_reads::Unread;
 use serde_json::{Value, json};
 use std::time::Duration;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
 
 type Ws =
@@ -33,7 +35,7 @@ async fn on_a_counted_database() -> (TestApp, MongoStall) {
 }
 
 /// The org's ACL is enforced, with one rule: `sources` may reach everybody.
-async fn enforces(app: &TestApp, org: &SeededTenant, sources: Value) {
+pub(crate) async fn enforces(app: &TestApp, org: &SeededTenant, sources: Value) {
     let base = format!("/api/tenant/{}/overlay-acl", org.tenant_id);
     let rule = json!({
         "name": "may reach everybody", "enabled": true, "sources": sources,
@@ -167,8 +169,78 @@ async fn a_change_costs_the_same_queries_in_a_larger_network_with_the_acl_on() {
     more_devices_cost_no_more("reading-acl", true).await;
 }
 
+/// An org of 200 devices in which one says a new address every 30 ms: another one hears of
+/// each of them, or of a later one, within half a second. The best of three tries counts, for
+/// a runner that has other things to do.
+#[tokio::test]
+async fn a_change_in_a_large_busy_network_is_told_within_half_a_second() {
+    const CHANGES: usize = 30;
+    let app = TestApp::spawn_with_settings(|s| {
+        s.app.rate_limit_per_sec = 10_000;
+        s.app.rate_limit_burst = 100_000;
+        s.app.auth_rate_limit_per_min = 100_000;
+        s.app.auth_rate_limit_burst = 100_000;
+    })
+    .await;
+    let org = app.seed_tenant("reading-large").await;
+    app.set_plan(&org.tenant_id, "business").await;
+    let mut sockets = Vec::new();
+    for seed in [1u8, 2] {
+        let (_, token) = enroll(&app, &org, &format!("reading-large-{seed}")).await;
+        let mut ws = connect_agent(&app, &token).await;
+        join(&mut ws, seed).await;
+        brings(&mut ws).await;
+        sockets.push(ws);
+    }
+    let own = &org.admin.id;
+    enforces(&app, &org, json!([{ "kind": "user_id", "id": own }])).await;
+    offline_nodes(&app, &org, "reading-large", 0..198).await;
+    let [a, b] = &mut sockets[..] else {
+        unreachable!()
+    };
+    let mut best = Duration::MAX;
+    for round in 0..3 {
+        brings(a).await;
+        let port = |i: usize| 42_000 + round * CHANGES + i;
+        let said = async {
+            let mut said = Vec::new();
+            for i in 0..CHANGES {
+                said.push(Instant::now());
+                says_an_address(b, &format!("198.51.100.7:{}", port(i))).await;
+                sleep(Duration::from_millis(30)).await;
+            }
+            said
+        };
+        let heard = async {
+            let mut heard = Vec::new();
+            while heard.len() < CHANGES {
+                let next = timeout(Duration::from_secs(20), a.next());
+                let Ok(Some(Ok(Message::Text(text)))) = next.await else {
+                    continue;
+                };
+                let v: Value = serde_json::from_str(&text).unwrap();
+                let row = &v["upserts"][0]["srflx_endpoints"][0];
+                let Some(last) = row.as_str().and_then(|a| a.rsplit_once(':')) else {
+                    continue;
+                };
+                let last: usize = last.1.parse().unwrap();
+                while heard.len() < CHANGES && port(heard.len()) <= last {
+                    heard.push(Instant::now());
+                }
+            }
+            heard
+        };
+        let (said, heard) = tokio::join!(said, heard);
+        let took = said.iter().zip(&heard).map(|(said, heard)| *heard - *said);
+        best = best.min(took.max().unwrap());
+    }
+    eprintln!("READING-RESULT 200 devices, a change every 30 ms: the slowest took {best:?}");
+    assert!(best < Duration::from_millis(500), "{best:?}");
+}
+
 /// While the ACL is on, a network that could not be read whole is told to nobody: with no
-/// owner known, a rule that names one would match no device, and every peer would go.
+/// owner known, a rule that names one would match no device, and every peer would go. The
+/// server reads it again by itself, and tells then what it could not.
 #[tokio::test]
 async fn a_reading_that_fails_takes_no_device_from_anybody() {
     let (app, stall) = on_a_counted_database().await;
@@ -214,19 +286,106 @@ async fn a_reading_that_fails_takes_no_device_from_anybody() {
         stall.lose_request_where("find", "agents", both.clone());
     }
     says_an_address(b, "198.51.100.3:41641").await;
-    let told = brings(a).await;
+    let mut told = Vec::new();
+    for _ in 0..5 {
+        told.append(&mut brings(a).await);
+    }
     assert!(stall.lost_all(), "the two readings were lost");
-    assert!(told.is_empty(), "nothing is told: {told:?}");
-
-    // The next change brings what the lost one would have.
-    says_an_address(b, "198.51.100.4:41641").await;
-    let told = brings(a).await;
     assert_eq!(told.len(), 1, "{told:?}");
     assert_eq!(told[0]["removes"], json!([]));
     assert_eq!(
         told[0]["upserts"][0]["srflx_endpoints"],
-        json!(["198.51.100.4:41641"])
+        json!(["198.51.100.3:41641"])
     );
+}
+
+/// A row that the whole network depends on, and that this server does not know: nobody is told
+/// anything from what else there is. The alert names the collection and the row, and when the
+/// row is whole again the devices are told by themselves.
+#[tokio::test]
+async fn a_row_that_everything_depends_on_is_named_and_waited_for() {
+    let app = TestApp::spawn().await;
+    let org = app.seed_tenant("reading-odd").await;
+    enforces(&app, &org, json!([{ "kind": "all_nodes" }])).await;
+    let mut sockets = Vec::new();
+    for seed in [1u8, 2] {
+        let (_, token) = enroll(&app, &org, &format!("reading-odd-{seed}")).await;
+        let mut ws = connect_agent(&app, &token).await;
+        join(&mut ws, seed).await;
+        brings(&mut ws).await;
+        sockets.push(ws);
+    }
+    let [a, b] = &mut sockets[..] else {
+        unreachable!()
+    };
+    brings(a).await;
+    let tenant = ObjectId::parse_str(&org.tenant_id).unwrap();
+    let state = app.state.network();
+    let row = async |name: &str| {
+        let of = doc! { "tenant_id": tenant };
+        let rows = app.db.collection::<Document>(name);
+        rows.find_one(of).await.unwrap().expect("the row")
+    };
+    let set = async |name: &str, row: &Document, to: Document| {
+        let rows = app.db.collection::<Document>(name);
+        let of = doc! { "_id": row.get_object_id("_id").unwrap() };
+        rows.replace_one(of, to).await.unwrap();
+    };
+    let network = row("overlay_networks").await.get_object_id("_id").unwrap();
+    for (name, field) in [
+        ("overlay_networks", "acl_mode"),
+        ("overlay_nodes", "overlay_ip"),
+        ("overlay_policies", "sources"),
+    ] {
+        let whole = row(name).await;
+        let mut odd = whole.clone();
+        odd.insert(field, 7);
+        set(name, &whole, odd).await;
+        let read = NetworkView::read(state, tenant, network, false).await;
+        let id = whole.get_object_id("_id").unwrap();
+        assert!(
+            matches!(&read, Err(Unread::OddRow { collection, row, .. })
+                if collection == name && *row == Some(id)),
+            "{name}: {:?}",
+            read.err()
+        );
+        set(name, &whole, whole.clone()).await;
+        let read = NetworkView::read(state, tenant, network, false).await;
+        assert!(read.is_ok(), "{name}: {:?}", read.err());
+    }
+
+    let logged = Logged::default();
+    let _log = logged.install_debug();
+    let whole = row("overlay_policies").await;
+    let mut odd = whole.clone();
+    odd.insert("sources", 7);
+    set("overlay_policies", &whole, odd).await;
+    says_an_address(b, "198.51.100.6:41641").await;
+    let told = brings(a).await;
+    assert!(told.is_empty(), "{told:?}");
+    let alerts = |name: &str| -> Vec<String> {
+        let text = logged.text();
+        let lines = text.lines().filter(|l| l.contains(&format!("\"{name}\"")));
+        lines.map(str::to_string).collect()
+    };
+    let not_told = alerts("overlay_not_told");
+    let id = whole.get_object_id("_id").unwrap().to_hex();
+    assert_eq!(not_told.len(), 1, "{not_told:?}");
+    assert!(
+        not_told[0].contains("overlay_policies") && not_told[0].contains(&id),
+        "{not_told:?}"
+    );
+    set("overlay_policies", &whole, whole.clone()).await;
+    let mut told = Vec::new();
+    for _ in 0..10 {
+        told.append(&mut brings(a).await);
+    }
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(
+        told[0]["upserts"][0]["srflx_endpoints"],
+        json!(["198.51.100.6:41641"])
+    );
+    assert_eq!(alerts("overlay_told_again").len(), 1);
 }
 
 /// A row behind a device that is not in a form this server knows (a newer server may have
@@ -308,7 +467,7 @@ async fn a_row_that_cannot_be_read_is_the_affair_of_its_own_device() {
     let network = more[0].network_id;
     // Which of these devices sees the first one, and which of them it sees.
     let seen = async || {
-        let view = NetworkView::read(state, tenant, network)
+        let view = NetworkView::read(state, tenant, network, false)
             .await
             .expect("a reading");
         let node = |agent: ObjectId| {

@@ -44,6 +44,9 @@ futures.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# #5564: the teller's tests run its waits and its deadlines on the paused clock
+# (`#[tokio::test(start_paused = true)]` needs `test-util`).
+tokio = { workspace = true, features = ["test-util"] }
 # FR-115 P4a — the relay allowance tests' month boundary (UTC); the
 # arithmetic itself lives in `roomler-ai-services::relay_allowance`.
 chrono.workspace = true

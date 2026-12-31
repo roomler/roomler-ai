@@ -3,22 +3,25 @@
 //! #5564 — a device that joins beside another ends with it, whichever of the server's
 //! messages was made first.
 //!
-//! A join reads the network's members, then more, and only then sends the joining device its
-//! full list. Another device's join or change in between is told to the first one with a
-//! delta. These cells stop the first join between its two steps, by holding one read of the
-//! database ([`MongoStall::hold_next_where`]), and let the other device do its part
-//! meanwhile. They read what the first device is sent as a device does: a full list replaces
+//! A joining device is sent a full list, which takes several reads of the database, and
+//! another device's join or change is told to it with a delta. These cells stop the server
+//! between the first of those reads and the list, by holding one of them
+//! ([`MongoStall::hold_next_where`]), and let the other device do its part meanwhile. They read what the first device is sent as a device does: a full list replaces
 //! what it holds, a delta changes it, and a delta before the first list is dropped.
 
 use crate::agent_presence_tests::{connect_agent, enroll};
 use crate::fixtures::{mongo_stall::MongoStall, seed::SeededTenant, test_app::TestApp};
+use crate::overlay_reading_tests::enforces;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bson::{doc, oid::ObjectId};
 use futures::{SinkExt, StreamExt};
-use roomler_ai_remote_control::models::{AgentStatus, OverlayNode};
+use roomler_ai_remote_control::models::{AgentStatus, OsKind, OverlayNode};
+use roomler_ai_remote_control::signaling::ServerMsg;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
+use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -27,7 +30,7 @@ type Ws =
 
 const WAIT: Duration = Duration::from_secs(20);
 /// How long the server gets to tell the first device about the other one while the first
-/// one's list is held. Its fan of one change to one peer takes a few milliseconds.
+/// one's list is held. One change to one peer takes a few milliseconds.
 const TOLD_WITHIN: Duration = Duration::from_secs(1);
 /// A socket that brings nothing for this long has brought everything.
 const QUIET: Duration = Duration::from_millis(1500);
@@ -76,6 +79,19 @@ impl Device {
         self.ws = Some(connect_agent(app, &self.token).await);
     }
 
+    /// The connection ends, the server has taken note, and there is a new one.
+    async fn connect_again(&mut self, app: &TestApp) {
+        self.goes(app).await;
+        self.connect(app).await;
+    }
+
+    /// The connection ends, and the others have heard of it.
+    async fn goes(&mut self, app: &TestApp) {
+        self.ws = None;
+        self.row_says(app, AgentStatus::Offline).await;
+        sleep(TOLD_WITHIN).await;
+    }
+
     async fn send(&mut self, message: Value) {
         let ws = self.ws.as_mut().expect("connected");
         ws.send(Message::Text(message.to_string().into()))
@@ -122,8 +138,16 @@ impl Device {
 
     /// Take in what the socket brings, until it is quiet for [`QUIET`].
     async fn reads_all(&mut self) {
+        self.reads_until_quiet(None).await;
+    }
+
+    /// The same, where nothing need come.
+    async fn reads_all_there_is(&mut self) {
+        self.reads_until_quiet(Some(Instant::now() + QUIET)).await;
+    }
+
+    async fn reads_until_quiet(&mut self, mut quiet_at: Option<Instant>) {
         let deadline = Instant::now() + WAIT;
-        let mut quiet_at = None;
         loop {
             // The first message may take its time; quiet counts from there.
             let until = quiet_at.unwrap_or(deadline).min(deadline);
@@ -207,8 +231,8 @@ impl Device {
     }
 }
 
-/// Hold the next read of who of `listed` is there: a join makes it after its list of the
-/// members, and before that list goes out.
+/// Hold the next read of who of `listed` is there: it comes after the one of the members,
+/// and before the list goes out.
 fn hold_after_the_list(stall: &MongoStall, listed: &[&Device]) {
     let agents: Vec<ObjectId> = listed.iter().map(|d| d.agent).collect();
     stall.hold_next_where("find", "agents", doc! { "_id": { "$in": agents } });
@@ -269,7 +293,7 @@ async fn a_join_after_a_reconnect_ends_with_a_device_that_came_back_beside_it() 
     a.reads_all().await;
     assert_eq!(a.holds(&b_row)["reachable"], false, "{:?}", a.sent);
 
-    a.connect(&app).await;
+    a.connect_again(&app).await;
     b.connect(&app).await;
     a.sent.clear();
     hold_after_the_list(&stall, &[&a, &b]);
@@ -301,7 +325,7 @@ async fn a_join_after_a_reconnect_ends_with_the_address_a_peer_said_beside_it() 
     let b_row = b.row(&app).await.unwrap();
     a.reads_all().await;
 
-    a.connect(&app).await;
+    a.connect_again(&app).await;
     a.sent.clear();
     hold_after_the_list(&stall, &[&a, &b]);
     a.ask_to_join().await;
@@ -325,4 +349,177 @@ async fn a_join_after_a_reconnect_ends_with_the_address_a_peer_said_beside_it() 
         "the peer's address. It was sent: {:?}",
         a.sent
     );
+}
+
+/// A leave can be written after the next join of the same device, by a server that is slower
+/// than the device. What the device says of itself puts it right: its row reads that it is
+/// there, and so do the lists that are made from it.
+#[tokio::test]
+async fn a_device_that_speaks_is_there_whatever_a_late_leave_wrote() {
+    let app = TestApp::spawn().await;
+    let org = app.seed_tenant("join-order-late").await;
+    let mut a = Device::enrolled(&app, &org, 1).await;
+    let mut b = Device::enrolled(&app, &org, 2).await;
+    a.connect(&app).await;
+    a.join().await;
+    let addresses = [
+        json!({ "t": "rc:overlay.srflx", "candidates": ["198.51.100.2:41641"] }),
+        json!({ "t": "rc:overlay.endpoints", "candidates": ["192.0.2.2:41642"] }),
+    ];
+    for says in addresses {
+        b.connect(&app).await;
+        b.join().await;
+        let row = b.row_says(&app, AgentStatus::Online).await;
+        let nodes = &app.state.network().overlay_nodes;
+        let late = nodes.mark_status(row.id.unwrap(), AgentStatus::Offline);
+        late.await.expect("the late leave");
+        b.send(says).await;
+        let row = b.row_says(&app, AgentStatus::Online).await;
+        a.join().await;
+        a.has_it_reachable(&row);
+    }
+}
+
+/// While the org's rules are on, the `/derp` relay asks its table of them for each frame. A
+/// device that hears of a new one may send to it at once, so the new one is in the table by
+/// then. The first device here is the test itself, at the queue of its socket, so it looks at
+/// the table while the server still tells the others.
+#[tokio::test]
+async fn the_relay_knows_a_device_before_the_others_hear_of_it() {
+    let app = TestApp::spawn().await;
+    let org = app.seed_tenant("join-order-relay").await;
+    enforces(&app, &org, json!([{ "kind": "all_nodes" }])).await;
+    let mut devices = Vec::new();
+    for seed in [1, 2, 3] {
+        let mut device = Device::enrolled(&app, &org, seed).await;
+        device.connect(&app).await;
+        device.join().await;
+        devices.push(device);
+    }
+    let [a, b, c] = &mut devices[..] else {
+        unreachable!()
+    };
+    c.goes(&app).await;
+    a.goes(&app).await;
+    let network = app.state.network();
+    let id = c.row(&app).await.unwrap().network_id;
+    network.derp_acl.remove(&id);
+    let mut queue = a_queue(&app, a).await;
+    c.connect(&app).await;
+    c.ask_to_join().await;
+    while !matches!(
+        queue.recv().await,
+        Some(ServerMsg::OverlayNetmapDelta { .. })
+    ) {}
+    let table = network.derp_acl.get(&id).map(|table| table.clone());
+    let (a, b, c) = ([a.seed; 32], [b.seed; 32], [c.seed; 32]);
+    let knows = |x, y| table.as_ref().is_some_and(|t| t.permits(x, y));
+    assert!(knows(&a, &c) && knows(&c, &a) && knows(&b, &c));
+}
+
+/// Redis keeps nothing for a server that does not listen. When it hears the others again, it
+/// reads the networks of its devices, and they get what changed meanwhile.
+#[tokio::test]
+async fn what_changed_while_a_server_did_not_hear_the_others_is_told_afterwards() {
+    let app = TestApp::spawn().await;
+    if app.state.redis_pubsub.is_none() {
+        eprintln!("skipping: no Redis available");
+        return;
+    }
+    let org = app.seed_tenant("join-order-heard").await;
+    let mut a = Device::enrolled(&app, &org, 1).await;
+    let mut b = Device::enrolled(&app, &org, 2).await;
+    for device in [&mut a, &mut b] {
+        device.connect(&app).await;
+        device.join().await;
+    }
+    a.reads_all_there_is().await;
+    let b_row = b.row(&app).await.unwrap();
+
+    let network = app.state.network();
+    let hears = &network.redis_sub_alive;
+    hears.store(false, Ordering::Relaxed);
+    // Another server's change, and its event is lost.
+    let id = b_row.id.unwrap();
+    let renamed = network.overlay_nodes.set_name(id, "renamed-there").await;
+    renamed.expect("the change");
+    a.sent.clear();
+    a.reads_all_there_is().await;
+    assert!(a.sent.is_empty(), "nobody has told it yet: {:?}", a.sent);
+    hears.store(true, Ordering::Relaxed);
+    a.reads_all().await;
+    assert_eq!(a.holds(&b_row)["name"], "renamed-there", "{:?}", a.sent);
+}
+
+/// The queue of a device's socket, which the test holds in the socket's place.
+async fn a_queue(app: &TestApp, device: &mut Device) -> mpsc::Receiver<ServerMsg> {
+    if device.ws.is_some() {
+        device.goes(app).await;
+    }
+    let hub = &app.state.network().fleet.rc_hub;
+    let (agent, person) = (device.agent, ObjectId::new());
+    hub.register_agent(agent, device.org, person, OsKind::Linux, 1, false, false)
+        .2
+}
+
+/// [`a_queue`] that takes nothing more.
+async fn a_full_queue(app: &TestApp, device: &mut Device) -> mpsc::Receiver<ServerMsg> {
+    let queue = a_queue(app, device).await;
+    let filler = || ServerMsg::OverlayForceDerp {
+        peer_node_id: ObjectId::new(),
+        ttl_ms: 0,
+        derp_url: None,
+    };
+    let hub = &app.state.network().fleet.rc_hub;
+    while hub.send_to_agent(device.agent, filler()).is_ok() {}
+    queue
+}
+
+/// Take what the queue has, and whatever comes until a message about the network's members.
+/// How many there were before that one.
+async fn drains(device: &mut Device, queue: &mut mpsc::Receiver<ServerMsg>) -> usize {
+    let mut before = 0;
+    loop {
+        let message = timeout(WAIT, queue.recv()).await.expect("what it missed");
+        let message = serde_json::to_value(message.expect("the queue")).unwrap();
+        if device.takes(&message) {
+            return before;
+        }
+        before += 1;
+    }
+}
+
+/// A device's queue is full while a change is told. Nobody else changes anything, and the
+/// device gets what it missed once its queue has room.
+#[tokio::test]
+async fn a_device_whose_queue_was_full_gets_what_it_missed() {
+    let app = TestApp::spawn().await;
+    let org = app.seed_tenant("join-order-full").await;
+    let mut devices = Vec::new();
+    for seed in [1, 2, 3] {
+        let mut device = Device::enrolled(&app, &org, seed).await;
+        device.connect(&app).await;
+        device.join().await;
+        devices.push(device);
+    }
+    let [a, b, c] = &mut devices[..] else {
+        unreachable!()
+    };
+    a.reads_all_there_is().await;
+    let mut queue = a_full_queue(&app, a).await;
+    a.sent.clear();
+    let new = "198.51.100.2:41641";
+    b.send(json!({ "t": "rc:overlay.srflx", "candidates": [new] }))
+        .await;
+    let deadline = Instant::now() + WAIT;
+    while b.row(&app).await.unwrap().srflx_endpoints != [new] {
+        assert!(Instant::now() < deadline, "the new address is written");
+        sleep(Duration::from_millis(20)).await;
+    }
+    sleep(TOLD_WITHIN).await;
+    let before = drains(a, &mut queue).await;
+    assert!(before > 1, "the queue was full of something else");
+    let b_row = b.row(&app).await.unwrap();
+    assert_eq!(a.holds(&b_row)["srflx_endpoints"], json!([new]));
+    a.has_it_reachable(&c.row(&app).await.unwrap());
 }
