@@ -19,7 +19,10 @@
 //! fails on a client built anywhere but [`builder`], and on a bound set
 //! anywhere but there.
 
+use std::sync::Arc;
 use std::time::Duration;
+
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
 /// #4865 — how long one request may take: the whole of it, and its connect
 /// phase on its own.
@@ -89,8 +92,28 @@ impl Bound {
 /// test).
 pub fn builder(bound: Bound) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
+        .dns_resolver(resolver())
         .timeout(bound.total)
         .connect_timeout(bound.connect)
+}
+
+/// #5385 — what a client of the daemon asks names with. Reqwest's own resolver asks
+/// on the runtime's blocking pool, for which a stop waits up to 3 s. This one asks the
+/// OS the same question, on a thread that no stop waits for, and gives the same
+/// addresses in the same order. A proxy setting is read as before.
+pub fn resolver() -> Arc<OwnThreads> {
+    Arc::new(OwnThreads)
+}
+
+/// [`resolver`]'s.
+pub struct OwnThreads;
+
+impl Resolve for OwnThreads {
+    fn resolve(&self, name: Name) -> Resolving {
+        // The port is not the resolver's: reqwest puts in the URL's or the scheme's.
+        let asked = roomler_os_lookup::lookup_own(format!("{}:0", name.as_str()));
+        Box::pin(async move { Ok(Box::new(asked.await?.into_iter()) as Addrs) })
+    }
 }
 
 /// #4865 — how a request that ran out of its [`Bound`] ended.

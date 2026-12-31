@@ -2096,7 +2096,7 @@ mod svc {
     /// wait for the doorbell's answer (30 s), so a slow server is reported to
     /// the worker rather than abandoned by it.
     fn client(total: Duration) -> Result<reqwest::Client, String> {
-        reqwest::Client::builder()
+        crate::http_client::builder()
             .user_agent(concat!("roomlerd-exec-service/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
             .timeout(total)
@@ -2821,7 +2821,7 @@ mod win {
             name: String,
             service_token: String,
         }
-        let resp = reqwest::Client::builder()
+        let resp = crate::http_client::builder()
             .user_agent(concat!("roomlerd-anchor/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(30))
             .build()?

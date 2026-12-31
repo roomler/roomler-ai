@@ -204,6 +204,29 @@ else
 fi
 clears
 
+# #5558 — a settings folder that will not go: a stand-in for rm refuses it. The end says
+# that the credential in it still works, and how it is revoked, on every way out.
+root mkdir -p "$W/no"
+# shellcheck disable=SC2016 # expanded by the stand-in
+printf '%s\n' '#!/bin/sh' 'case "$*" in *" /etc/roomler") exit 1 ;; esac' 'exec /bin/rm "$@"' >"$MINE/rm"
+root install -m 755 "$MINE/rm" "$W/no/rm"
+for s in sh dash bash; do
+    installs
+    root env "PATH=$W/no:$PATH" "$s" "$W/install.sh" --uninstall >"$MINE/kept" 2>&1; RC=$?
+    WHY=""
+    [ "$RC" = 1 ] || WHY="exit code $RC"
+    root test -e /etc/roomler/config.toml || WHY="$WHY, the settings are gone"
+    for line in "  - could not remove /etc/roomler" "==> done." \
+        "==> /etc/roomler holds a credential of this device. It works until the device is removed in the dashboard." \
+        "==> Now remove the device in the dashboard (Devices → remove): that revokes its"; do
+        n=1; [ "$line" != "==> done." ] || n=0
+        [ "$(grep -cFx -- "$line" "$MINE/kept")" = "$n" ] || WHY="$WHY, not $n time(s): $line"
+    done
+    if [ -z "$WHY" ]; then echo "ok   a settings folder that stays ($s)"
+    else red "a settings folder that stays ($s)" "$WHY"; sed 's/^/     /' "$MINE/kept"; fi
+    clears
+done
+
 finishes "the script a file" "sh $W/install.sh --uninstall"; clears
 finishes "the script a file, its output too" "sh $W/install.sh --uninstall > $W/log 2>&1"; clears
 finishes "started in the background" \

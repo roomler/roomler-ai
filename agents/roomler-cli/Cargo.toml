@@ -36,6 +36,9 @@ roomler-ai-remote-control = { path = "../../crates/remote_control", default-feat
 # beneath `/root`, whatever `HOME` it was given. Default features only; never
 # `overlay-l3`/`overlay-netstack`.
 roomler-node-core = { path = "../../crates/agent-core" }
+# #3509 — whether a failed download is asked for again: one rule for the server, the
+# wizard, the daemon and this command.
+roomler-fetch = { path = "../../crates/fetch" }
 
 # Async + networking
 tokio = { workspace = true }

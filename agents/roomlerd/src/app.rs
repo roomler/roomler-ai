@@ -8805,7 +8805,10 @@ mod tests {
             "{plain}"
         );
         let upgrade = scheduled("StopOldDaemon");
-        assert!(upgrade.contains("WIX_UPGRADE_DETECTED"), "{upgrade}");
+        assert!(
+            upgrade.contains("WIX_UPGRADE_DETECTED OR RoomlerUnlisted"),
+            "{upgrade}"
+        );
         assert_eq!(wxs.matches("ExeCommand='service stop'").count(), 1);
         assert_eq!(
             wxs.matches("ExeCommand='service stop --for-upgrade'")
@@ -9128,6 +9131,74 @@ mod tests {
         }
     }
 
+    /// #5367 — in the per-user MSI our own files are out of the way of the copy, a
+    /// rollback puts them back before the old product's own undo, and a file that another
+    /// program holds ends the run before anything is removed. One step alone can end a
+    /// run, and only over what the look found.
+    #[test]
+    fn the_per_user_msi_has_its_files_out_of_the_way_of_the_copy() {
+        let wxs = include_str!("../wix/main.wxs");
+        let words = wxs.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (id, execute, fails) in [
+            ("LookFirst", "Execute='immediate'", "ignore"),
+            ("StopOverAHeldFile", "Execute='immediate'", "check"),
+            (
+                "PutFilesBackOnRollback",
+                "Execute='rollback' Impersonate='yes'",
+                "ignore",
+            ),
+            (
+                "MoveFilesAside",
+                "Execute='deferred' Impersonate='yes'",
+                "ignore",
+            ),
+            (
+                "SettleFilesAside",
+                "Execute='deferred' Impersonate='yes'",
+                "ignore",
+            ),
+            (
+                "ClearFilesAside",
+                "Execute='commit' Impersonate='yes'",
+                "ignore",
+            ),
+        ] {
+            let want = format!(
+                "<CustomAction Id='{id}' BinaryKey='RoomlerMsiCa' DllEntry='{id}' {execute} Return='{fails}' />"
+            );
+            assert_eq!(words.matches(&want).count(), 1, "{want}");
+        }
+        assert_eq!(words.matches("Return='check'").count(), 1);
+        // #5355: Restart Manager would close whoever has a file of ours open.
+        // It only says who has it, and in a run with windows it is off. The value has to
+        // be there as the installer's session begins, so not from the execute sequence.
+        for want in [
+            "<Property Id='MSIRESTARTMANAGERCONTROL' Value='DisableShutdown' Secure='yes' />",
+            "<CustomAction Id='WindowsAskOnlyOurQuestion' Property='MSIRESTARTMANAGERCONTROL' Value='Disable' />",
+            "<Custom Action='WindowsAskOnlyOurQuestion' Before='FindRelatedProducts' /> </InstallUISequence>",
+        ] {
+            assert_eq!(words.matches(want).count(), 1, "{want}");
+        }
+        assert_eq!(words.matches("MSIRESTARTMANAGERCONTROL").count(), 2);
+        for want in [
+            "<Custom Action='LookFirst' Before='StopOverAHeldFile'> NOT Installed </Custom>",
+            "<Custom Action='StopOverAHeldFile' Before='InstallValidate'> RoomlerHeldFiles AND NOT Installed </Custom>",
+            "<Custom Action='PutFilesBackOnRollback' After='AutostartBackOnRollback'> WIX_UPGRADE_DETECTED OR RoomlerUnlisted </Custom>",
+            "<Custom Action='MoveFilesAside' After='PutFilesBackOnRollback'> WIX_UPGRADE_DETECTED OR RoomlerUnlisted </Custom>",
+            "<Custom Action='SettleFilesAside' After='InstallFiles'> WIX_UPGRADE_DETECTED OR RoomlerUnlisted </Custom>",
+            // Before the old version's removal, which then meets no file in use. On the
+            // condition of the steps it flushes: with one of them left in the script, that
+            // removal ends every first install with Error 2613 (measured).
+            "<InstallExecute After='MoveFilesAside'>WIX_UPGRADE_DETECTED OR RoomlerUnlisted</InstallExecute>",
+            // Whatever runs the launcher comes once every file is at its path again.
+            "<Custom Action='SpareInstalledFiles' After='SettleFilesAside'>",
+            "<Custom Action='CleanupLegacyPerMachine' After='SpareInstalledFiles'>",
+            "<Custom Action='ClearFilesAside' After='StopOldDaemon'> NOT Installed </Custom>",
+        ] {
+            assert_eq!(words.matches(want).count(), 1, "{want}");
+        }
+    }
+
     /// #3230 — the log role of the commands around those the MSIs run: the same
     /// verbs without `--as-service`, for the other flavour, and the person's own
     /// service verbs keep the profile's log.
@@ -9241,7 +9312,7 @@ mod tests {
         // upgrade with Error 2613. Measured on signed candidates; ICE63 only warns.
         // #5348: only in an update.
         assert!(wxs.contains(
-            "<InstallExecute After='AutostartBackOnRollback'>WIX_UPGRADE_DETECTED</InstallExecute>"
+            "<InstallExecute After='MoveFilesAside'>WIX_UPGRADE_DETECTED OR RoomlerUnlisted</InstallExecute>"
         ));
         assert!(wxs.contains("Schedule='afterInstallExecute'"));
     }

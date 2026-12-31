@@ -263,7 +263,11 @@ case "$me" in
     sudo)
         # `test` is a question, not an action, so it is answered for real: a
         # Mac case then finds no root config and enrolls the root half.
-        if [ "${1:-}" = test ]; then shift; test "$@"; exit; fi ;;
+        if [ "${1:-}" = test ]; then shift; test "$@"; exit; fi
+        # #5538 — a case can have it put the CLI in place, as the tarball road does.
+        if [ -f "$C/sudo.places" ]; then
+            case "${1:-}" in install | ln) exec env PATH=/usr/bin:/bin "$@" ;; esac
+        fi ;;
     roomler)
         if [ "${1:-}" = --version ]; then
             # A case can make its Nth --version (this one is logged above)
@@ -302,6 +306,7 @@ case "$me" in
             https://dl.example/* | */api/tunnel/installer/*) src=/standin/artifact ;;
             *) exit 22 ;;
         esac
+        [ "$src" != /standin/artifact ] || [ ! -f "$C/artifact" ] || src=$C/artifact
         if [ -n "$out" ]; then cat "$src" >"$out"; else cat "$src"; fi ;;
 esac
 exit 0
@@ -311,6 +316,12 @@ for t in curl sudo systemctl installer launchctl uname hostname stat mktemp slee
     ln -sf "$S/standin" "$BIN/$t"
 done
 for t in dpkg apt-get; do ln -sf "$S/standin" "$DPKG/$t"; done
+# The same without the CLI, for a case that installs it from a tarball, and that tarball.
+NOCLI=$S/nocli
+mkdir -p "$NOCLI" "$S/cli"
+for t in "$BIN"/*; do [ "${t##*/}" = roomler ] || ln -sf "$S/standin" "$NOCLI/${t##*/}"; done
+cp "$S/standin" "$S/cli/roomler"
+tar -czf "$S/cli.tar.gz" -C "$S/cli" roomler
 # FR-141 P2 — `install`, which places a one-row Mac's root config: recorded and
 # never run, so the record holds the mode and the owner it places it with.
 ln -sf "$S/standin" "$BIN/install"
@@ -419,7 +430,10 @@ SH=""
 # half's LaunchDaemon where the package puts it, and AS_ROOT=1 runs the script
 # as root, as a privileged half runs. READS_ALL=1 makes every call of every
 # stand-in read its stdin first, and SCRIPT=<file> pipes that file in place of
-# the script (#3931). The records land in $RUNS/$SH/CASE.
+# the script (#3931). FROM_TAR=1 serves the CLI's tarball, has sudo put it in
+# place and gives the script a PATH that names neither the CLI nor
+# /usr/local/bin; it wants AS_ROOT=1, and the tarball's DIGEST. The records land
+# in $RUNS/$SH/CASE.
 run() {
     CASE=$1 os=$2 arch=$3 debian=$4 feedname=$5 answer=$6 answer_rc=$7
     shift 7
@@ -456,6 +470,11 @@ run() {
     [ -z "${READS:-}" ] || printf '%s' "${READS#* }" >"$C/stdin.${READS%% *}"
     [ -z "${FAILS:-}" ] || printf '%s' "${FAILS#* }" >"$C/fails.${FAILS%% *}"
     [ "${READS_ALL:-0}" = 0 ] || : >"$C/stdin.all"
+    rm -f /usr/local/bin/roomler*
+    if [ "${FROM_TAR:-0}" = 1 ]; then
+        : >"$C/sudo.places"
+        cp "$S/cli.tar.gz" "$C/artifact"
+    fi
     : >"$C/calls.log"
     : >"$C/curl.log"
     : >"$C/roomlerd.log"
@@ -463,6 +482,7 @@ run() {
     chown -R 1000:1000 "$C"
     path=$BIN:$TOOLS
     [ "$debian" = 0 ] || path=$BIN:$DPKG:$TOOLS
+    [ "${FROM_TAR:-0}" = 0 ] || path=$NOCLI:$TOOLS
     case "$SH" in
         dash) shell=(/usr/bin/dash) ;;
         bash) shell=(/usr/bin/bash --posix) ;;
@@ -903,6 +923,24 @@ for SH in $SHELLS; do
     lines "$R" 0; lines "$V" 0; want "$tun"; want "==> done."; done_case
     READS='roomler [enroll]' run tunnel-enroll/reads-stdin Linux x86_64 1 normal '' 0 --role tunnel --token check-token
     lines "$R" 0; lines "$V" 0; want "$tun"; want "==> done."; done_case
+    # #5538 — a host without dpkg, and a PATH that does not name /usr/local/bin:
+    # the CLI from the tarball is found where the script put it, and enrolls. The
+    # folder is made where there is none, and stays as it is where there is one.
+    tar=(Linux x86_64 0 normal '' 0 --role tunnel --token check-token)
+    tardigest=$(sha256sum "$S/cli.tar.gz" | cut -d' ' -f1)
+    install -d -m 775 -o 1000 -g 1000 /usr/local/bin
+    DIGEST=$tardigest FROM_TAR=1 AS_ROOT=1 run tunnel-tar/normal "${tar[@]}"
+    want "==> installed: roomler 0.4.215"; want "$tun"; want "==> done."
+    is=$(stat -c '%u:%g %a' /usr/local/bin)
+    [ "$is" = "1000:1000 775" ] || WHY="$WHY"$'\n'"    /usr/local/bin was 1000:1000 775 and is $is"
+    done_case
+    rm -rf /usr/local/bin
+    DIGEST=$tardigest FROM_TAR=1 AS_ROOT=1 run tunnel-tar-new/normal "${tar[@]}"
+    want "==> installed: roomler 0.4.215"; want "$tun"; want "==> done."
+    is=$(stat -c '%u:%g %a' /usr/local/bin 2>/dev/null || echo missing)
+    [ "$is" = "0:0 755" ] || WHY="$WHY"$'\n'"    /usr/local/bin is $is, want 0:0 755"
+    done_case
+    mkdir -p /usr/local/bin
 
     # #3931 — in every mode, every call of every stand-in reads its stdin first
     # (under dash a second time, padded): the script runs to its last line, and
@@ -925,6 +963,7 @@ for SH in $SHELLS; do
     every tunnel Linux x86_64 1 normal '' 0 --role tunnel
     FAILS='sudo [dpkg]' every tunnel-apt Linux x86_64 1 normal '' 0 --role tunnel
     every tunnel-enroll Linux x86_64 1 normal '' 0 --role tunnel --token check-token
+    DIGEST=$tardigest FROM_TAR=1 AS_ROOT=1 every tunnel-tar "${tar[@]}"
 
     # The same calls, byte for byte, in every case of a mode: neither the
     # feed's tag nor the daemon's answer changes what the script runs or how
@@ -959,7 +998,8 @@ for SH in $SHELLS; do
 done
 
 # Every mode's calls as one record: its first case's (the check above holds
-# the others to it), one line a call, each led by its mode and its log.
+# the others to it), one line a call, each led by its mode and its log. The
+# CLI's second name is a retired one, so it is not spelled out.
 record() (
     LC_ALL=C
     export LC_ALL
@@ -970,7 +1010,7 @@ record() (
         for c in "$mode"/*/; do break; done
         c=${c%/}
         for f in calls curl roomlerd roomler; do
-            sed "s|^|${mode##*/} $f: |" "$c/$f.log"
+            sed "s|^|${mode##*/} $f: |; s|/[a-z]*-tunnel\]\$|/<its second name>]|" "$c/$f.log"
         done
         echo "${mode##*/} rc: $(cat "$c/rc")"
     done

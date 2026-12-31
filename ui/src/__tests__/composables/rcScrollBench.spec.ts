@@ -128,10 +128,10 @@ describe('N15 — batches and the rc.ssim record', () => {
   it('flushes every SCROLL_UPLOAD_EVERY samples, read or not, and the rest at stop', () => {
     const out: { batch: ScrollBatch; final: boolean }[] = []
     const c = createScrollCollector({ flush: (batch, final) => out.push({ batch, final }) })
-    for (let i = 0; i < SCROLL_UPLOAD_EVERY - 1; i++) c.add(sample(i, 0.98, 0.9), 'webcodecs')
-    c.add({ read: null, w: 1920, h: 1080 }, 'webcodecs')
+    for (let i = 0; i < SCROLL_UPLOAD_EVERY - 1; i++) c.add(sample(i, 0.98, 0.9), 'vp9-444')
+    c.add({ read: null, w: 1920, h: 1080 }, 'vp9-444')
     expect(out).toHaveLength(1)
-    expect(out[0]!.batch).toMatchObject({ unread: 1, paths: ['webcodecs'], w: 1920, h: 1080 })
+    expect(out[0]!.batch).toMatchObject({ unread: 1, paths: ['vp9-444'], w: 1920, h: 1080 })
     expect(out[0]!.batch.reads).toHaveLength(SCROLL_UPLOAD_EVERY - 1)
     expect(out[0]!.final).toBe(false)
     c.add(sample(40, 0.97, 0.8), 'video')
@@ -150,7 +150,7 @@ describe('N15 — batches and the rc.ssim record', () => {
         { frame: 3, speed: 4, mean: 0.95, p5: 0.7 },
       ],
       unread: 2,
-      paths: ['webcodecs'],
+      paths: ['vp9-444'],
       w: 1920,
       h: 1080,
     }
@@ -158,7 +158,7 @@ describe('N15 — batches and the rc.ssim record', () => {
     expect(s).toMatchObject({ n: 3, unread: 2, speed: 8, p5: 0.9, worst: 0.7 })
     expect(s.mean).toBeCloseTo(0.97, 9)
     expect(formatScrollLine(s, batch.paths, 1920, 1080)).toBe(
-      'N15 n=3 unread=2 ssim mean=0.970 p5=0.900 worst=0.700 speed=8 path=webcodecs 1920x1080',
+      'N15 n=3 unread=2 ssim mean=0.970 p5=0.900 worst=0.700 speed=8 path=vp9-444 1920x1080',
     )
     const body = buildSsimUpload(batch, { ...ctx, join: { codec: 'h265', chroma: '444', targetFps: 120, carrier: 'direct' } }, 1_760_364_000_000)!
     expect(body.session_id).toBe(ctx.sessionId)
@@ -166,7 +166,7 @@ describe('N15 — batches and the rc.ssim record', () => {
     expect(line.target).toBe(RC_SSIM_LOG_TARGET)
     expect(line.fields).toEqual({
       v: 1,
-      paths: ['webcodecs'],
+      paths: ['vp9-444'],
       n: 3,
       unread: 2,
       ssim_mean: 0.97,
@@ -186,7 +186,7 @@ describe('N15 — batches and the rc.ssim record', () => {
       chroma: '444',
       carrier: 'direct',
     })
-    expect(line.msg).toBe('N15 n=3 unread=2 ssim mean=0.970 p5=0.900 worst=0.700 speed=8 path=webcodecs 1920x1080')
+    expect(line.msg).toBe('N15 n=3 unread=2 ssim mean=0.970 p5=0.900 worst=0.700 speed=8 path=vp9-444 1920x1080')
   })
 
   it('files nothing without a tenant, and nothing but scores, ids and short names', () => {

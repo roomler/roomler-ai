@@ -40,7 +40,7 @@ const FULL_CHECK = [
   /^agents\/roomlerd\/(Cargo\.toml|build\.rs)$/,
   /^agents\/roomlerd\/src\/(updater|update_holds|update_push|post_install|install_detect|install_cleanup|old_folder|held_files|held_release|replaced_binary|version_sweep|artifact_version|code_signature|service|win_service|system_context|supervision|macos_supervisor)(\.rs$|\/)/,
   /^agents\/(roomler-msi-ca|roomlerdw|roomler-setup)\//,
-  /^crates\/(boot-ops|no-wait|roomler-setup-core)\//,
+  /^crates\/(boot-ops|fetch|no-wait|roomler-setup-core)\//,
   /^crates\/tunnel-core\/src\/(pgp_verify|dpkg|child|env|liveness)(\.rs$|\/)/,
   /^crates\/agent-core\/src\/(machine_tree|logging|appdirs|config)(\.rs$|\/)/,
   /^crates\/localapi\/src\/update_push\.rs$/,

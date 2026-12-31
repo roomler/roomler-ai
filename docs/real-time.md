@@ -60,7 +60,7 @@ header whose value is marked sensitive: the daemon's control socket
 (`agents/roomlerd/src/signaling.rs:2449`), its central and regional DERP sockets
 (`agents/roomlerd/src/derp.rs:427`) and the CLI's tunnel-client socket. The URL
 names the role and the tenant only. The rule is one function in each client
-(`agents/roomlerd/src/ws_connect.rs:224`, `agents/roomler-cli/src/forward.rs:526`):
+(`agents/roomlerd/src/ws_connect.rs:229`, `agents/roomler-cli/src/forward.rs:526`):
 
 | The header-only dial hears | The client |
 |---|---|
@@ -1517,12 +1517,12 @@ UDP-blocked:
     `rc:relay.regions` list on a connection that names a regional relay asks for
     an admission ticket, whatever ticket the org loop's slot already holds, and no
     later list on that connection asks again (`DerpTicketConn::on_regions`,
-    `agents/roomlerd/src/relay_probe.rs:176`, from the arm at
+    `agents/roomlerd/src/relay_probe.rs:183`, from the arm at
     `agents/roomlerd/src/signaling.rs:6664`). The arm that takes the reply fills the
     slot, which the regional dialer reads at each connect attempt
     (`agents/roomlerd/src/derp.rs:367`), and schedules the ticket's renewal on the same
     connection, at about 90 % of its remaining validity
-    (`agents/roomlerd/src/signaling.rs:6706`, `relay_probe.rs:193`).
+    (`agents/roomlerd/src/signaling.rs:6706`, `relay_probe.rs:200`).
     The renewal ends with its connection, so a later connection's ask never waits on
     it. So while a daemon is connected it holds a regional relay ticket that has not
     ended, after any number of reconnects, and the tickets minted stay about one per
@@ -1719,7 +1719,7 @@ receive deadline:
 | The answer | Any frame from the server, whatever it holds, a `pong` or a push (`:397`). The `pong` goes to every socket of the person on the pod (`crates/core/src/ws/dispatcher.rs:34`, a local broadcast), so another tab's `pong` can answer this tab's ping. It is still a frame on this socket, which is all the rule asks: the broadcast needs no change on the rule's account. |
 | The deadline | 60 s, two ping periods, for the page's own periodic ping (`WS_DOWNWARD_DEADLINE_MS`, `:75`); 30 s for a ping someone waits on (`WS_DOWNWARD_ASKED_DEADLINE_MS`, `:84`). It is a round trip, not the downward leg alone. The server makes the `pong` in its read loop, behind any upward frame it is still handling. Its 30 s send deadline (`USER_SOCKET_SEND_DEADLINE`, `crates/core/src/ws/writer.rs:65`) ends when the pod's socket takes the frame, and the pod's and the ingress's buffers and the link come after it. So a healthy socket can take past 30 s: a large frame ahead of the `pong` on a slow link, or TCP's backoff after a mobile outage. The check nobody waits on gets two periods, near the agent's own 80 s, because a redial costs the page a resync and a call a rejoin. |
 | Past it | The page ends the socket, its handlers off first, and dials again after a random wait of up to 2 s (`:522` `downwardDead`; `WS_DOWNWARD_REDIAL_JITTER_MS`, `:163`), so the pages of a pod that stalled do not all dial again in one wave. The new socket's `connected` frame is a re-connect (`ws:reconnected`). The shell fetches what no push could bring, every feature sees its socket go and come back as at any redial, and a call on the page joins again on the new connection ([above](#a-call-follows-its-pages-socket-5041), with its switch `roomler-call-rejoin`). The close goes up the leg that still works, so the server lets go of what the dead socket held (a remote-control session it made and could not answer into ends at the close). |
-| A feature that waited in vain | `checkDownward()` (`:678`) asks at once instead of at the next ping, held to 30 s. It tightens a periodic ping's question that is due later, and never asks twice. The remote-control viewer calls it when its 4 s request bound fires (`ui/src/composables/useRemoteControl.ts:5958`), so a dead socket is ended within 34 s of the first unanswered request. |
+| A feature that waited in vain | `checkDownward()` (`:678`) asks at once instead of at the next ping, held to 30 s. It tightens a periodic ping's question that is due later, and never asks twice. The remote-control viewer calls it when its 4 s request bound fires (`ui/src/composables/useRemoteControl.ts:5247`), so a dead socket is ended within 34 s of the first unanswered request. |
 | How soon | Within 90 s of the leg going dead with no feature asking (a ping just answered: the next goes 30 s later, with its 60 s); within 30 s of a `checkDownward` or of the page coming into view; within 30 s of the open for a socket that never brings its `connected` frame, or 60 s or 120 s after sockets in a row that missed theirs (#5049); within 30 s of the dial for a socket that never opens, by the same count (#5052). Then the redial, within 2 s. |
 | Before the `connected` frame (#5049) | The page pings only once it has the server's `connected` frame (`markConnected`, `ws.ts:452`), so until then no ping's deadline runs. The socket's open arms a deadline of its own for that frame (`onopen`, `:392`; `awaitConnected`, `:623`): 30 s (`WS_CONNECTED_DEADLINE_MS`, `:116`), twice the last for each socket in a row that missed its frame, up to 120 s (`connectedDeadlineMs`, `:153`), cleared by the `connected` frame and by nothing else the server says. Past it the page ends the socket and dials again as above, after the same jitter (`connectedLate`, `:655`; `redialDead`, `:534`). The socket that connects next is a re-connect for the shell only if the page was connected before. `checkDownward` asks nothing of such a socket (`:679`): the open's wait came first, one period as an ask's would be, and longer only while sockets in a row miss their frame, when a new socket would meet the same held server. |
 | Before the open (#5052) | A dial whose upgrade is never answered stays `CONNECTING`, with no open and no close, so neither of the deadlines above runs on it. The dial arms a deadline for its open (`awaitOpen`, `ws.ts:384`, `:565`): the wait #5049 gives the frame, by the same count (`connectedDeadlineMs`, `:153`). The open clears it and arms #5049's in its place (`opened`, `:590`). Past it the page ends the dial, its handlers off first, and dials again after the same jitter (`openLate`, `:606`; `redialDead`, `:534`), and the dial counts as a socket that missed its frame ([below](#before-the-open-5052)). |
@@ -1868,7 +1868,7 @@ sequenceDiagram
 | Switch | #5041's `roomler-ws-downward-liveness` = `'0'` (`WS_DOWNWARD_LIVENESS_KEY`, `:176`), read at the dial: no wait, as before. |
 | Hidden page | A page hidden at the dial arms none, going hidden drops it, and back in view a dial still connecting gets its whole wait from then, with the count kept (`onVisibility`, `:694`). |
 | No redial storm | The Chromium pages of a pod that answers no dial dial after 30 s, 60 s, then every 120 s, each plus the jitter: 7 dials in ten minutes, never two within one period. The cap, 120 s, is under Chromium's 240 s, so the page and not the browser ends each held dial. A browser whose own handshake timeout is shorter than the page's wait ends each held dial first (Firefox: 20 s, [above](#before-the-open-5052)), and the page dials again after the close's 3 s, as before #5052. Since the server half, a pod whose tenant read cannot answer refuses each dial that names an org at 20 s, inside the page's wait, so every browser's page dials again after the close's 3 s, uncounted: about 26 dials in ten minutes for each page, Chromium's as Firefox's, against 7 from the page's wait alone, until #5069 counts such a close as a miss. In return no upgrade the server holds outlives 20 s, where an upgrade the page had given up on could hold its read for as long as the stall lasted. |
-| The remote-control viewer | Its pre-flight waits 5 s for a connected socket (`RC_PREFLIGHT_WS_WAIT_MS`, `ui/src/composables/useRemoteControl.ts:357`, `:10828-10829`), then sends into the dial, which drops the request. Its ladder finds no connected socket and waits for one (`ws_down`, `:10474`), until the status watcher fires the retry (`:10599-10600`). The store ends the dial 30 s after it went out, and the request rides the next socket the moment it connects. |
+| The remote-control viewer | Its pre-flight waits 5 s for a connected socket (`RC_PREFLIGHT_WS_WAIT_MS`, `ui/src/composables/useRemoteControl.ts:355`, `:9814-9815`), then sends into the dial, which drops the request. Its ladder finds no connected socket and waits for one (`ws_down`, `:9443`), until the status watcher fires the retry (`:9579-9580`). The store ends the dial 30 s after it went out, and the request rides the next socket the moment it connects. |
 | What it leaves | The page cannot tell the server's 503 from any other failed handshake, so a refusal of the bound is not counted as a miss and a held read costs each page a dial every 23 s, until #5069. Past the read, the path to the 101 (the budget, the upgrade) waits on no database call. |
 
 The cells are `ui/src/__tests__/stores/wsDownwardLiveness.spec.ts` (`#5052:`) and, for
@@ -2010,7 +2010,7 @@ at that moment. It marks no token refused or accepted: a refusal there is a fact
 record, and only the loop's own dial decides what the other loops do with the token.
 
 It also carries the token only the way this endpoint's dials carry it at that moment
-(`dial_as_noted`, `agents/roomlerd/src/ws_connect.rs:257`). Where a path
+(`dial_as_noted`, `agents/roomlerd/src/ws_connect.rs:262`). Where a path
 drops the `Authorization` header, the loop's own dial tries once more with the token in the
 URL and notes the endpoint for 6 h. A replacement nothing depends on does neither: it is
 refused, and no token went into a URL for a socket that was thrown away. A failed
@@ -2200,8 +2200,8 @@ socket that stays up counts once, so this takes a second socket that keeps dropp
 
 | Step | Code |
 |---|---|
-| Each upgrade the dial completes counts once for its `host:port`, on every path of the dial. A refusal, an I/O failure and a timeout count nothing | `connect` (`agents/roomlerd/src/ws_connect.rs:343`), `upgraded` (`:400`) |
-| A loop listens to its server's count where the switch is on | `upgrades_to` (`agents/roomlerd/src/ws_connect.rs:390`), at the top of `run` (`agents/roomlerd/src/signaling.rs:1554`) |
+| Each upgrade the dial completes counts once for its `host:port`, on every path of the dial. A refusal, an I/O failure and a timeout count nothing | `connect` (`agents/roomlerd/src/ws_connect.rs:367`), `upgraded` (`:424`) |
+| A loop listens to its server's count where the switch is on | `upgrades_to` (`agents/roomlerd/src/ws_connect.rs:414`), at the top of `run` (`agents/roomlerd/src/signaling.rs:1554`) |
 | The count is read as seen when an attempt starts | `agents/roomlerd/src/signaling.rs:1694` |
 | A dial that ends with no HTTP answer is marked, by the last answer where #3656's one redial in the query form followed a refusal, and its log text stays today's | `got_no_http_answer` (`agents/roomlerd/src/signaling.rs:755`), `dial_failed` (`:766`), `NoHttpAnswer` (`:728`), at the dial (`:2430`) and its timeout (`:2433`) |
 | The wait's arm, and the moment it moves the dial to | the arm (`agents/roomlerd/src/signaling.rs:2103`), `path_wake_after` (`:711`), `PATH_WAKE_SPACING` (`:703`) |
@@ -2216,7 +2216,7 @@ signaling: a socket of this daemon reached the server, so the reconnect wait is 
 **The switch.** `ws_path_wake` in the device's config, on unless set off
 (`roomler config set ws_path_wake off`, or `ROOMLERD_WS_PATH_WAKE=0`;
 `crates/agent-core/src/config_surface.rs:734`). Each loop reads it once, when it starts
-(`path_wake_from_config`, `agents/roomlerd/src/ws_connect.rs:366`), so a change takes
+(`path_wake_from_config`, `agents/roomlerd/src/ws_connect.rs:390`), so a change takes
 effect at the next restart. It is the device's own, as `ws_flat_redial` is: the server's
 remote config has no such field.
 

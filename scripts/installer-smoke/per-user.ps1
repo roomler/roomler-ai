@@ -124,6 +124,11 @@ function Test-Whole([string]$label, $state, [string]$sum, [switch]$NoTask) {
   if ("$($state.Says)" -notlike 'roomler *') { Add-Wrong "${label}: roomler --version says '$($state.Says)'" }
   if (-not $NoTask -and $state.Records.Tasks -ne 1) { Add-Wrong "${label}: the account has $($state.Records.Tasks) tasks of ours, want 1" }
 }
+# #5367 - what an update moves aside is gone when it ends.
+function Test-NothingAside([string]$label, $state) {
+  $aside = @($state.Names | Where-Object { $_ -match '\.[0-9a-f]{8}\.old$' })
+  if ($aside) { Add-Wrong "${label}: still aside: $($aside -join ', ')" }
+}
 function Test-Gone([string]$label, $state) {
   if ($state.Exit -ne 0) { Add-Wrong "${label}: exited $($state.Exit), want 0" }
   if ($state.Folder) { Add-Wrong "${label}: the folder is still there, with '$($state.Names -join ', ')'" }
