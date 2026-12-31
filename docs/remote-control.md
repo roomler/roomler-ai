@@ -6914,7 +6914,7 @@ worker started after its page, the age and the age at arrival move by the skew, 
 counts the hops it used to drop: through the skew since #3566, and inside the skew's error, as 0, since #3596.
 FR-15's loop fires on the age less a floor it learns from the session's own window
 minimums, where a constant cancels, but also on an age far above half the RTT, and it refuses a floor sample below
-half the RTT (`AgeLoop::observe`, `agents/roomlerd/src/encode/viewer_rate.rs:953`). Those two read the age itself,
+half the RTT (`AgeLoop::observe`, `agents/roomlerd/src/encode/viewer_rate.rs:1018`). Those two read the age itself,
 a negative age never reaches the loop at all, and the split and the verdicts read absolute numbers too.
 
 **The proof here, and what it is not.** `ui/src/__tests__/workers/rcClockCal.spec.ts` pins the arithmetic with the
