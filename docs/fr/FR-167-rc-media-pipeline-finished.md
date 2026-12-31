@@ -177,7 +177,7 @@ Since gate 2's read, #4943 waits on gates 1 and 3 only.
 | Edge on Windows | read | 2026-12-15, Edge 158: rank `one`, painted by `dc` ([#4989](https://github.com/roomler/roomler-ai/issues/4989#issuecomment-7723450462)) |
 | Firefox on Windows, with H.264 on RTP | read | 2026-12-15, Firefox 160: `one`, `dc` (the same comment) |
 | Firefox on Windows, without it | read | 2026-12-15, Playwright's Firefox 153: `one`, `dc` (the same comment) |
-| Chrome on Android | read, on two kinds of evidence | Phones, filed as Chromium on a mobile in production's records of 2026-12-09 to 2026-12-16: 19 painted attempts, 18 by `dc` and 1 by `video`, all on rank `one` ([#4958](https://github.com/roomler/roomler-ai/issues/4958#issuecomment-7769729640)). And an emulator, not a phone, on 2026-12-26, Android 17 with Chrome 149, its rank not noted: over the data channel, 12 of 12 connects painted on H.264 and 15 of 15 on VP9, the controls not counted ([#5041](https://github.com/roomler/roomler-ai/issues/5041#issuecomment-8085116519), [#5043](https://github.com/roomler/roomler-ai/issues/5043#issuecomment-8085389048)) |
+| Chrome on Android | read, on two kinds of evidence | Production's records of 2026-12-09 to 2026-12-16, filed as Chromium on a mobile (a record names no device): 19 painted attempts, 18 by `dc` and 1 by `video`, all on rank `one` ([#4958](https://github.com/roomler/roomler-ai/issues/4958#issuecomment-7769729640)). And an emulator, not a phone, on 2026-12-26, Android 17 with Chrome 149, its rank not noted: over the data channel, 12 of 12 connects painted on H.264 and 15 of 15 on VP9, the controls not counted ([#5041](https://github.com/roomler/roomler-ai/issues/5041#issuecomment-8085116519), [#5043](https://github.com/roomler/roomler-ai/issues/5043#issuecomment-8085389048)) |
 | Chrome on Windows | painted, its rank not read yet | 2026-12-30, Chrome 159, hosts with hardware encoders: 40 of 40 connects painted by `dc`, 20 on HEVC and 20 on AV1. The notes of that series do not carry the record's `rank` |
 | Safari on macOS | in doubt, does not count | 12 painted attempts of 2026-12-09 to 2026-12-16 are filed as `webkit` on a desktop. The page files a headless Chrome as `webkit` too ([`docs/rc-field-rig.md` §2.2](../rc-field-rig.md#22-one-session-step-by-step)), and the records have expired |
 | Chrome on macOS, Chrome on Linux | none | A record cannot tell either from Chrome on Windows, so each needs a session of its own |
@@ -1287,7 +1287,7 @@ So on both arms one frame waits, encoded, behind the one on the wire, and starts
 
 - **"No worse" is D27's four reads of what the user sees:** the age at p50, p90 and p99, the frame rate, the STALL episodes, and the drops, each inside its limit.
 - **One worse read stops the flip** and brings the decision back to the operator.
-- **The QSV read has two parts, fixed on 2026-12-30 before any data.**
+- **The QSV read has two parts.** This is the plan of the read, fixed on 2026-12-30 before any data, and not the operator's wording, which asks for QSV with motion.
   - Part 1 runs on a second Intel laptop, on the format its normal session opens. It has no HEVC encoder.
   - Part 2 is `hevc_qsv` with motion on CORPLAP-1, the cell that missed. It does not run before 2027-01-07, because FR-132's canary week holds that laptop until then (#3141).
   - Part 1 is extra evidence and never stands in for part 2. The flip waits for part 2.
@@ -1300,7 +1300,7 @@ What follows is the evidence as it stood when the decision was taken.
 | | Where it stands |
 |---|---|
 | `fresh_park` | **Stays built and off** (the operator, 2026-12-22). It read RED where its case occurred (D37's outcome, above) |
-| `dc_sink` | **Built and off; it flips after the three reads above.** The operator first took it on 2026-12-22 on [#4958](https://github.com/roomler/roomler-ai/issues/4958#issuecomment-7932562755)'s three-arm read. The canary on the flip's own build then missed a clause in its planned read, and a longer read came out undecided on the same clause. It was then held until the stamp lead (below) was tested. That was done on 2026-12-23, and he decided on 2026-12-30 |
+| `dc_sink` | **Built and off; it flips after the three reads above.** The operator first took it on 2026-12-22 on [#4958](https://github.com/roomler/roomler-ai/issues/4958#issuecomment-7932562755)'s three-arm read. The canary on the flip's own build then missed a clause in its planned read, and a longer read came out undecided on the same clause. It was then held until the stamp lead (below) was tested. That was done on 2026-12-23, and the operator decided on 2026-12-30 |
 
 **What each encoder was read on.** The flip acts in one pump, `media_pump_ffmpeg_dc`, so its arms are FFmpeg's encoders. Every read is `dc_sink` against the old path by D27's four "none may regress" reads.
 
