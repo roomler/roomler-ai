@@ -320,6 +320,8 @@ pub struct SlowPath {
     slow: bool,
     /// The least an acknowledgement took since the reading is tried, ms.
     least_ms: Option<u64>,
+    /// A try showed more than the floor asks.
+    over: bool,
 }
 
 impl SlowPath {
@@ -358,14 +360,22 @@ impl SlowPath {
             }
         }
         if self.tries(goodput, now) && !low(bps) {
-            // It showed more than the floor asks, and how much nobody has read.
+            // How much more nobody has read.
             goodput.forget();
-            *self = Self::default();
+            *self = Self {
+                over: true,
+                ..Self::default()
+            };
             return false;
         }
         self.slow &= low(bps);
         goodput.held = self.slow;
         self.slow
+    }
+
+    /// Whether a try has just shown that the path is not slow any more.
+    pub fn take_over(&mut self) -> bool {
+        std::mem::take(&mut self.over)
     }
 
     /// The rate the target may count on, where the last acknowledgement took
@@ -556,14 +566,14 @@ mod tests {
         // Each second: what an acknowledgement takes, ms, and how much came of them,
         // kbit/s; then what was read, and what the target counts on.
         for (n, delay, acked, read, asked) in [
-            (61, 20, 900, 400, 400),
-            (62, 300, 430, 400, 600),
-            (63, 40, 340, 400, 600),
-            (64, 189, 439, 400, 600),
-            (65, 190, 900, 400, 400),
-            (125, 20, 900, 400, 400),
-            (126, 20, 500, 500, 600),
-            (127, 20, 740, 740, 750),
+            (16, 20, 900, 400, 400),
+            (600, 300, 430, 400, 600),
+            (601, 40, 340, 400, 600),
+            (602, 189, 439, 400, 600),
+            (603, 190, 900, 400, 400),
+            (618, 20, 900, 400, 400),
+            (619, 20, 500, 500, 600),
+            (620, 20, 740, 740, 750),
         ] {
             assert!(s.is_slow(&mut e, FLOOR, at(n)), "at {n}");
             let asks = s.asks(&mut e, delay, at(n));
@@ -571,9 +581,11 @@ mod tests {
             let told = (e.estimate_bps(at(n)), asks);
             assert_eq!(told, (Some(read * 1_000), Some(asked * 1_000)), "at {n}");
         }
-        s.shown(&mut e, 1_800_000, at(128));
-        assert!(!s.is_slow(&mut e, FLOOR, at(128)));
-        assert_eq!(e.estimate_bps(at(128)), None);
+        assert!(!s.take_over());
+        s.shown(&mut e, 1_800_000, at(621));
+        assert!(!s.is_slow(&mut e, FLOOR, at(621)));
+        assert_eq!(e.estimate_bps(at(621)), None);
+        assert!(s.take_over() && !s.take_over());
     }
 
     /// #5466 — what a file got meanwhile the path carried too, and the video did not.

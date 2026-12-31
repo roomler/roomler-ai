@@ -1202,6 +1202,11 @@ impl RateGovernor {
         // that a limit by loss took down: when it lets go, the path is as slow. On a
         // relay nothing tries an old reading, so there it is not held either.
         let slow = !constrained && self.slow_path.is_slow(&mut self.whole, floor_bps, now);
+        if self.slow_path.take_over() {
+            // What the video had of it then holds the ceiling down no more, or the
+            // floor would not come back.
+            self.goodput.forget();
+        }
         let path_bps = self.carried_bps(now, constrained).and_then(|_| {
             let delay_ms = self.goodput_sink.delay_ms();
             self.slow_path.asks(&mut self.whole, delay_ms, now)
@@ -1234,14 +1239,7 @@ impl RateGovernor {
             let share = self.goodput.estimate_bps(now).map(derived);
             let newer = self.whole.sampled_at() > self.goodput.sampled_at();
             let whole = path_bps.map(derived);
-            // With no reading of the path no floor is let down either, and one that was
-            // comes back at once.
-            let least = whole.unwrap_or(if self.slow_link.queue_time {
-                u32::MAX
-            } else {
-                0
-            });
-            let least = least.min(floor_bps);
+            let least = whole.map_or(0, |bps| bps.min(floor_bps));
             let reads = [
                 share.map(|bps| bps.max(least)),
                 whole.filter(|_| slow || newer),
@@ -3780,7 +3778,7 @@ mod tests {
 
     /// A DIRECT session of the shipped flags with `queue_time` as given, two
     /// windows behind it with 12 sends of `bytes` each that took 20.2 ms, the
-    /// second 24 s ago, and a full send channel ever since.
+    /// second 14 s ago, and a full send channel ever since.
     fn a_direct_session_measured(queue_time: bool, bytes: u64) -> (RateGovernor, Instant) {
         a_direct_session_that_read(queue_time, bytes, 2)
     }
@@ -3806,7 +3804,7 @@ mod tests {
             g.tick_viewer_window(t, 30, || 0, || 0, || 0, false, |o| o, 0);
             g.pre_encode_tick(CEILING, crate::encode::MIN_BITRATE_BPS, false, 0, t);
         }
-        for _ in 0..40 {
+        for _ in 0..24 {
             t += Duration::from_millis(600);
             g.pre_encode_tick(CEILING, crate::encode::MIN_BITRATE_BPS, false, 0, t);
         }
@@ -3862,18 +3860,19 @@ mod tests {
         }
         assert_eq!(g.applied_bps(), 671_670);
         assert_eq!(g.take_moves().to_string(), "floor(relief):1");
-        // 24 s old at `t`, 61 s old here.
-        let late = t + Duration::from_secs(37);
+        // 14 s old at `t`, 61 s old here: it is tried, and the queue stays at what was
+        // read.
+        let late = t + Duration::from_secs(47);
         g.pre_encode_tick(CEILING, nominal, false, DEPTH, late);
         assert_eq!(g.carried_bps(late, false), Some(790_201));
-        assert_eq!(g.relieved_floor_bps(), Some(671_670));
+        assert_eq!(g.relieved_floor_bps(), Some(1_007_505));
         // Another path is another path.
         g.note_path_moved();
         g.pre_encode_tick(CEILING, nominal, false, DEPTH, late);
         assert_eq!(g.carried_bps(late, false), None);
         assert_eq!(g.relieved_floor_bps(), None);
         // One reading is not, and the floor is the picture's.
-        let late = t1 + Duration::from_secs(37);
+        let late = t1 + Duration::from_secs(47);
         let mut g = once;
         g.pre_encode_tick(CEILING, nominal, false, DEPTH, late);
         assert_eq!(g.carried_bps(late, false), None);
