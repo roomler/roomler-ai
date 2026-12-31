@@ -1199,8 +1199,12 @@ impl RateGovernor {
         // the bound made names the stage whose number was in force.
         let (plan_bps, mut ceiling_src) = (ceiling_bps, CeilingSource::Plan);
         // #5466 — a path is slow against the picture's own floor, not against one
-        // that a limit by loss took down: when it lets go, the path is as slow.
-        let slow = self.slow_path.is_slow(&self.whole, floor_bps, now);
+        // that a limit by loss took down: when it lets go, the path is as slow. On a
+        // relay nothing tries an old reading, so there it is not held either.
+        let slow = !constrained && self.slow_path.is_slow(&mut self.whole, floor_bps, now);
+        let path_bps = self
+            .carried_bps(now, constrained)
+            .map(|bps| self.slow_path.hoped(bps));
         // #5485 — first, and the floor with it: `set_ceiling` raises a
         // ceiling to its floor, and a large direct desktop's stands at 3 Mbps.
         let (ceiling_bps, floor_bps) = if constrained || !self.send_limit.acts() {
@@ -1228,7 +1232,7 @@ impl RateGovernor {
             use super::goodput::derived_ceiling_bps as derived;
             let share = self.goodput.estimate_bps(now).map(derived);
             let newer = self.whole.sampled_at() > self.goodput.sampled_at();
-            let whole = self.carried_bps(now, constrained).map(derived);
+            let whole = path_bps.map(derived);
             let least = whole.map_or(0, |bps| bps.min(floor_bps));
             let reads = [
                 share.map(|bps| bps.max(least)),
@@ -1405,7 +1409,7 @@ impl RateGovernor {
         // (2.46 Mbps at 2560x1600) raised it back. From the second low reading
         // on: a fast path's one stall reads as slow a path as a slow one's.
         let mut floor_src = FloorSource::Area;
-        let direct_bps = self.carried_bps(now, constrained).filter(|_| slow);
+        let direct_bps = path_bps.filter(|_| slow);
         let floor_bps = match measured_bps.or(direct_bps) {
             Some(g) if self.slow_link.floor_relief => {
                 let relieved = super::goodput::measured_floor_bps(
@@ -1843,8 +1847,13 @@ impl RateGovernor {
         // FR-79 — the fold is the gate's first consumer: an invalid window's
         // blocked sends are DROPPED, not held. What they measured was the
         // stall, and the next valid window measures the pipe on its own merits.
-        if valid {
-            self.whole.observe_window(&whole, now);
+        // #5466 — one that read nothing tries a slow path's old reading, where it sent
+        // enough to have been in the way. Under a limit by loss that says nothing.
+        let tries = valid && self.slow_link.queue_time && !constrained && !self.send_limit.acts();
+        if valid && self.whole.observe_window(&whole, now) {
+            self.slow_path.read(now);
+        } else if tries && whole.is_empty() && sent_bps >= self.applied_bps() / 2 {
+            self.slow_path.unread(&mut self.whole, now);
         }
         if valid {
             // FR-79 V3b — a blocked send is the path RESISTING, so an accepted
@@ -2571,9 +2580,12 @@ impl RateGovernor {
 
     /// FR-148 P3-1 (C11) — the delivery sampler saw a new selected candidate
     /// pair or a new association: the shadow model's bracket starts over
-    /// ([`super::pipe::Pipe::note_moved`]). Nothing else moves.
+    /// ([`super::pipe::Pipe::note_moved`]), and the old path's rate goes (#5466), which
+    /// grows no older where that path was slow. Nothing else moves.
     pub fn note_path_moved(&mut self) {
         self.belief.note_moved();
+        self.whole.forget();
+        self.slow_path = SlowPath::default();
     }
 
     /// FR-148 P0 (4b-6, C5) — the windows the train's fence kept out, for the
@@ -3805,8 +3817,8 @@ mod tests {
     }
 
     /// #5466 — under `queue_time` a live reading of a direct path takes the
-    /// floor under itself, as on a relay, and never raises it. A
-    /// reading is live for a minute; without one the floor is the picture's.
+    /// floor under itself, as on a relay, and never raises it. While the path is slow
+    /// the reading stays live; without one the floor is the picture's.
     #[test]
     fn a_direct_floor_goes_under_a_live_reading() {
         let nominal = crate::encode::MIN_BITRATE_BPS;
@@ -3844,8 +3856,39 @@ mod tests {
         assert_eq!(g.take_moves().to_string(), "floor(relief):1");
         // 24 s old at `t`, 61 s old here.
         let late = t + Duration::from_secs(37);
-        assert_eq!(g.carried_bps(late, false), None);
         g.pre_encode_tick(CEILING, nominal, false, DEPTH, late);
+        assert_eq!(g.carried_bps(late, false), Some(790_201));
+        assert_eq!(g.relieved_floor_bps(), Some(671_670));
+        // Another path is another path.
+        g.note_path_moved();
+        g.pre_encode_tick(CEILING, nominal, false, DEPTH, late);
+        assert_eq!(g.carried_bps(late, false), None);
+        assert_eq!(g.relieved_floor_bps(), None);
+        // One reading is not, and the floor is the picture's.
+        let late = t1 + Duration::from_secs(37);
+        let mut g = once;
+        g.pre_encode_tick(CEILING, nominal, false, DEPTH, late);
+        assert_eq!(g.carried_bps(late, false), None);
+        assert_eq!(g.relieved_floor_bps(), None);
+    }
+
+    /// #5466 — on a relay nothing tries an old reading, so there it dies after its
+    /// minute, and the direct path that follows does not begin at the relay's rate.
+    #[test]
+    fn a_relay_s_old_reading_is_not_the_direct_path_s() {
+        let start = Instant::now();
+        let mut g = RateGovernor::new(30, DEPTH, GovernorFlags::default(), 0, None, start);
+        let (sink, nominal, mut t) = (g.goodput_sink(), crate::encode::MIN_BITRATE_BPS, start);
+        for _ in 0..3 {
+            (0..12).for_each(|_| sink.record(2_000, Duration::from_micros(20_248)));
+            t += Duration::from_secs(2);
+            g.tick_viewer_window(t, 30, || 0, || 0, || 0, true, |o| o, 0);
+            g.pre_encode_tick(CEILING, nominal, true, 0, t);
+        }
+        assert!(g.pipe_bps(t, true).is_some(), "it was read");
+        t += Duration::from_secs(61);
+        g.pre_encode_tick(CEILING, nominal, false, DEPTH, t);
+        assert_eq!(g.carried_bps(t, false), None);
         assert_eq!(g.relieved_floor_bps(), None);
     }
 

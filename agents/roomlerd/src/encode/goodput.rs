@@ -263,43 +263,88 @@ pub struct GoodputEstimator {
     /// unbound link now shows `(0, 0)` — nothing blocked, nothing to
     /// reject (the v1 signature was `(0, N)`).
     rejected: u64,
+    /// #5466 — a slow path's estimate does not grow old ([`SlowPath`]).
+    held: bool,
 }
 
 /// #5466 — whether a direct path is SLOW, or stood still once. A fast path that
 /// stands still for 300 ms in a scroll is read as slow too, one window of it, and
 /// the estimate then stands for a minute. A slow path reads so again and again:
-/// so its floor is relieved from the second window on that read under it by
-/// itself, while the estimate lives and is under it too.
+/// so its floor is relieved from the second window on, of two within a minute, that
+/// read under it by itself, while the estimate is under it too.
+///
+/// What is sent on a slow path stays under what it carries, so nothing waits and
+/// nothing is read: its reading would die in the middle of the work, or in a pause
+/// after it, and the next scroll flood the path. So it does not die there. Once it
+/// is old it is TRIED ([`Self::unread`]): a path that got faster is found out, and
+/// one that did not has 150 ms at the rate that was read in its queue.
 #[derive(Debug, Default)]
 pub struct SlowPath {
     /// The window looked at last.
     seen: Option<Instant>,
-    /// Whether one read under the floor.
-    once: bool,
+    /// The last that read under the floor.
+    once: Option<Instant>,
     slow: bool,
+    /// How many windows in a row tried it.
+    tries: usize,
 }
 
 impl SlowPath {
+    /// What the target may count on after so many tries, times the reading. After
+    /// one more nothing is left of that. With a first step of 1.25 a path that did
+    /// not get faster shows it one window later, and is two thirds over by then.
+    const STEPS: [f64; 5] = [1.0, 1.5, 3.0, 6.0, 12.0];
+
     /// At each tick. `floor_bps` is the picture's floor.
-    pub fn is_slow(&mut self, goodput: &GoodputEstimator, floor_bps: u32, now: Instant) -> bool {
+    pub fn is_slow(
+        &mut self,
+        goodput: &mut GoodputEstimator,
+        floor_bps: u32,
+        now: Instant,
+    ) -> bool {
         let (Some(at), Some(bps)) = (goodput.sampled_at(), goodput.estimate_bps(now)) else {
             *self = Self::default();
             return false;
         };
         let low = |bps| under(bps) < floor_bps;
         if self.seen != Some(at) {
-            // No tick may have come while the estimate was too old.
-            let old = |seen| at.saturating_duration_since(seen) > CONFIDENCE_TTL;
-            if self.seen.is_some_and(old) {
-                *self = Self::default();
-            }
             self.seen = Some(at);
-            let read_low = low(goodput.last_window_bps);
-            self.slow |= read_low && self.once;
-            self.once |= read_low;
+            if low(goodput.last_window_bps) {
+                let lately = |once| at.saturating_duration_since(once) <= CONFIDENCE_TTL;
+                self.slow |= self.once.replace(at).is_some_and(lately);
+            }
         }
-        self.slow &= low(bps);
+        self.slow &= low(self.hoped(bps));
+        goodput.held = self.slow || self.tries > 0;
         self.slow
+    }
+
+    /// The rate the target may count on, where `bps` was read.
+    pub fn hoped(&self, bps: u32) -> u32 {
+        (f64::from(bps) * Self::STEPS[self.tries]) as u32
+    }
+
+    /// At the end of a window that read the path. One that ends a try is the second:
+    /// the path was slow before it.
+    pub fn read(&mut self, at: Instant) {
+        if self.tries > 0 {
+            (self.tries, self.once) = (0, Some(at));
+        }
+    }
+
+    /// At the end of one in which nothing waited for it, though it sent half of what
+    /// it may: the path carries that, and perhaps more than it read. A reading more
+    /// than a minute old is hoped to be too low, by more with each such window.
+    pub fn unread(&mut self, path: &mut GoodputEstimator, now: Instant) {
+        let old = |at| now.saturating_duration_since(at) > CONFIDENCE_TTL;
+        if self.tries == 0 && !(self.slow && path.last_sample_at.is_some_and(old)) {
+            return;
+        }
+        self.tries += 1;
+        if self.tries == Self::STEPS.len() {
+            path.forget();
+            *self = Self::default();
+        }
     }
 }
 
@@ -348,7 +393,7 @@ impl GoodputEstimator {
     /// Callers treat `None` as "fall back to the nominal band".
     pub fn estimate_bps(&self, now: Instant) -> Option<u32> {
         let last = self.last_sample_at?;
-        if now.duration_since(last) > CONFIDENCE_TTL {
+        if !self.held && now.duration_since(last) > CONFIDENCE_TTL {
             return None;
         }
         let bps = self.ewma_bps?;
@@ -398,7 +443,7 @@ mod tests {
     }
 
     /// #5466 — one low window is a stall and not yet a slow path; the second is,
-    /// until the estimate is over the floor again or too old.
+    /// until the estimate is over the floor again, however old it is.
     #[test]
     fn a_path_is_slow_from_the_second_low_window_on() {
         const FLOOR: u32 = 1_500_000;
@@ -407,11 +452,15 @@ mod tests {
         // Each (ms, kbit/s) is one window of 100 ms; what is said after each.
         let run = |windows: &[(u64, u64)]| {
             let (mut e, mut s) = (GoodputEstimator::new(), SlowPath::default());
-            assert!(!s.is_slow(&e, FLOOR, t0), "no reading");
+            assert!(!s.is_slow(&mut e, FLOOR, t0), "no reading");
             let told = windows.iter().map(|&(ms, kbps)| {
                 assert!(e.observe_window(&[sample(kbps * 100 / 8, 100)], at(ms)));
-                let told = s.is_slow(&e, FLOOR, at(ms));
-                assert_eq!(s.is_slow(&e, FLOOR, at(ms + 5)), told, "no window between");
+                let told = s.is_slow(&mut e, FLOOR, at(ms));
+                assert_eq!(
+                    s.is_slow(&mut e, FLOOR, at(ms + 5)),
+                    told,
+                    "no window between"
+                );
                 told
             });
             let told: Vec<bool> = told.collect();
@@ -421,14 +470,62 @@ mod tests {
         // Over the floor by itself, though the estimate is not yet.
         let after = [(0, 400), (1_000, 1_900), (2_000, 400)];
         assert_eq!(run(&after).0, [false, false, true]);
-        // Two stalls more than a minute apart are two stalls.
+        // Two stalls more than a minute apart are two stalls, whatever is read between.
         assert_eq!(run(&[(0, 400), (61_000, 400)]).0, [false, false]);
-        // It ends with the estimate, and where the estimate is over the floor.
-        let (_, e, mut s) = run(&[(0, 400), (1_000, 400)]);
-        assert!(s.is_slow(&e, FLOOR, at(61_000)));
-        assert!(!s.is_slow(&e, FLOOR, at(61_001)));
+        let apart = [(0, 400), (30_000, 40_000), (59_000, 40_000), (61_000, 400)];
+        assert!(!run(&apart).0.contains(&true));
+        // One reading grows old, and a slow path's does not.
+        let (_, mut e, mut s) = run(&[(0, 400)]);
+        assert!(!s.is_slow(&mut e, FLOOR, at(60_001)));
+        assert_eq!(e.estimate_bps(at(60_001)), None);
+        let (_, mut e, mut s) = run(&[(0, 400), (1_000, 400)]);
+        assert!(s.is_slow(&mut e, FLOOR, at(600_000)));
+        assert_eq!(e.estimate_bps(at(600_000)), Some(400_000));
         let up = [(0, 400), (1_000, 400), (2_000, 40_000)];
         assert_eq!(run(&up).0, [false, true, false]);
+    }
+
+    /// #5466 — a slow path's reading that is over a minute old is tried by each window
+    /// in which nothing waits, and given up after five.
+    #[test]
+    fn an_old_reading_of_a_slow_path_is_tried() {
+        const FLOOR: u32 = 1_500_000;
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let slow = || {
+            let (mut e, mut s) = (GoodputEstimator::new(), SlowPath::default());
+            for ms in [0, 1_000] {
+                assert!(e.observe_window(&[sample(400 * 100 / 8, 100)], at(ms)));
+                s.is_slow(&mut e, FLOOR, at(ms));
+            }
+            (e, s)
+        };
+        let (mut e, mut s) = slow();
+        s.unread(&mut e, at(61_000));
+        assert_eq!(s.hoped(400), 400, "a minute old and no more");
+        let tried = [600_000, 601_000, 602_000, 603_000, 604_000].map(|ms| {
+            s.unread(&mut e, at(ms));
+            let slow = s.is_slow(&mut e, FLOOR, at(ms));
+            (e.estimate_bps(at(ms)).map(|bps| s.hoped(bps)), slow)
+        });
+        let hoped = [
+            (600_000, true),
+            (1_200_000, true),
+            (2_400_000, false),
+            (4_800_000, false),
+        ];
+        assert_eq!(tried[..4], hoped.map(|(bps, slow)| (Some(bps), slow)));
+        assert_eq!(tried[4], (None, false));
+        // The fourth window reads it again: it counts as it was read, and as slow still.
+        let (mut e, mut s) = slow();
+        for ms in [69_000, 70_000, 71_000] {
+            s.unread(&mut e, at(ms));
+        }
+        assert!(!s.is_slow(&mut e, FLOOR, at(71_000)), "three times that");
+        assert!(e.observe_window(&[sample(400 * 100 / 8, 100)], at(72_000)));
+        s.read(at(72_000));
+        assert!(s.is_slow(&mut e, FLOOR, at(72_000)));
+        assert_eq!(s.hoped(400_000), 400_000);
     }
 
     /// #5466 — what a file got meanwhile the path carried too, and the video did not.

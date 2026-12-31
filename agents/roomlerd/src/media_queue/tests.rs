@@ -899,8 +899,8 @@ fn a_path_that_falls_beside_other_channels_is_followed() {
     }
 }
 
-/// A path that gets faster is used as soon as with the agent's bytes alone, a few
-/// seconds more or less, and no later than without `queue_time`.
+/// A path that gets faster in the middle of work is used no later than without
+/// `queue_time`.
 #[test]
 fn a_path_that_rises_is_used_as_soon() {
     for screen in [person as fn(u64) -> usize, busy] {
@@ -909,9 +909,9 @@ fn a_path_that_rises_is_used_as_soon() {
             let over = r.target.iter().skip(30).position(|&t| t > 6_000_000);
             over.unwrap_or(usize::MAX)
         };
-        let [off, agent, on] = [Rules::Off, Rules::Agent, Rules::On].map(rises);
-        println!("1.2 to 20: over 6 Mbit/s after {off} s off, {agent} agent, {on} on");
-        assert!(on <= agent + 5 && on <= off, "{off} {agent} {on}");
+        let [off, on] = [Rules::Off, Rules::On].map(rises);
+        println!("1.2 to 20: over 6 Mbit/s after {off} s off, {on} on");
+        assert!(on <= off, "{off} {on}");
     }
 }
 
@@ -978,9 +978,73 @@ fn a_limit_that_lets_go_leaves_a_slow_path_slow() {
             let after = |r: &Seen| [30, 60, 90, 120].map(|from| most(r, from));
             let told = (after(&on), after(&off), on.three(30), off.three(30));
             println!("{bps}, a limit of {limit} lets go: {told:?}");
-            // Later the reading is too old now and then, and the path floods.
-            assert!(u64::from(most(&on, 30)) < bps.max(1_000_000), "{told:?}");
+            // Between two readings the path is tried, up to three times what it read.
+            assert!(
+                after(&on).iter().all(|&t| u64::from(t) < bps * 26 / 10),
+                "{told:?}"
+            );
             assert!(on.age(30, 90) <= off.age(30, 90), "{told:?}");
+        }
+    }
+}
+
+/// 45 s of work, `quiet` seconds of letters alone, and work again, that begins with a
+/// scroll. Then the path carries `to`.
+fn after_letters(bps: u64, quiet: u64, to: u64, rules: Rules, work: fn(u64) -> usize) -> Seen {
+    let back = 45 + quiet;
+    let screen = move |k: u64| match k {
+        k if k < 45 * 30 => work(k),
+        k if k < back * 30 => usize::from(k.is_multiple_of(5)) * 1_400,
+        k => work(k - back * 30 + 120),
+    };
+    let way = move |t: u64, _: u64| (if t < 46_000 { bps } else { to }, 0);
+    arc(way, back + 30, rules, false, screen)
+}
+
+/// Nothing waits on a slow path, so nothing is read, and a reading that died after a
+/// minute left the next scroll to flood it: after 35 s of letters that was worse than
+/// without `queue_time`, whose blocked sends read it up to the last. So it does not die.
+#[test]
+fn a_scroll_after_letters_does_not_flood_a_slow_path() {
+    for bps in [1_200_000, 2_000_000] {
+        for quiet in [10, 20, 35, 50, 65, 80, 120, 300] {
+            let of = |rules| after_letters(bps, quiet, bps, rules, person);
+            let [off, on] = [Rules::Off, Rules::On].map(of);
+            let back = 45 + quiet;
+            let told = (bps, quiet, on.three(back), off.three(back));
+            println!("letters: {told:?}");
+            assert!(on.age(back, 90) < 350, "{told:?}");
+            assert!(on.age(back, 99) < 600.min(off.age(back, 99)), "{told:?}");
+            assert!(on.target[back as usize] < 1_800_000, "{told:?}");
+        }
+    }
+}
+
+/// And in the middle of work it is not flooded once a minute: a try that fails costs
+/// two seconds in which a change is some 300 ms late.
+#[test]
+fn work_on_a_slow_path_goes_on_without_a_flood() {
+    for screen in [person as fn(u64) -> usize, busy, drags] {
+        for bps in [800_000, 1_200_000, 2_000_000] {
+            let on = arc(steady(bps), 300, Rules::On, false, screen);
+            println!("{bps}: {:?}", on.three(20));
+            assert!(on.age(20, 90) < 300, "{bps}: {:?}", on.three(20));
+            assert!(on.age(20, 99) < 400, "{bps}: {:?}", on.three(20));
+        }
+    }
+}
+
+/// A path that got faster while only letters went out is as sharp as the picture's
+/// floor after three seconds of a scroll.
+#[test]
+fn a_path_that_got_faster_in_a_pause_is_found_out() {
+    for to in [8_000_000, 20_000_000] {
+        for screen in [busy as fn(u64) -> usize, person] {
+            let on = after_letters(1_200_000, 120, to, Rules::On, screen);
+            let told = &on.target[165..172];
+            println!("1.2 to {to}: {told:?}");
+            assert!(told[0] < 1_500_000, "it begins at the old rate: {told:?}");
+            assert!(told[3..].iter().all(|&t| t >= 2_457_600), "{told:?}");
         }
     }
 }
