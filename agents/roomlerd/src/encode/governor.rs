@@ -984,9 +984,8 @@ impl RateGovernor {
     ) -> Option<u32> {
         if let Some(counts) = counts {
             self.relay_counts = counts;
-            if !counts && self.held.sampled_at().is_some() {
-                self.held.forget();
-                self.goodput.forget();
+            if !counts {
+                self.forget_held();
             }
         }
         if !constrained {
@@ -995,6 +994,17 @@ impl RateGovernor {
         let counts = counts == Some(true);
         let on = self.slow_link.relay_queue_time && counts && !self.budget_acts();
         on.then(|| self.relayed.estimate_bps(now).unwrap_or(ceiling_bps))
+    }
+
+    /// #5466 — the gate's reading ends, and with it what the sends read behind that gate
+    /// ([`Self::queue_bps`]), folded or still to be: the window has not ended yet.
+    /// Nothing where that gate read nothing.
+    fn forget_held(&mut self) {
+        if self.held.sampled_at().is_some() {
+            self.held.forget();
+            self.goodput.forget();
+            self.goodput_sink.drain();
+        }
     }
 
     /// FR-59 — what this session believes the PIPE carries: the agent's own
@@ -2680,7 +2690,7 @@ impl RateGovernor {
         self.belief.note_moved();
         self.whole.forget();
         self.relayed.forget();
-        self.held.forget();
+        self.forget_held();
         self.slow_path = SlowPath::default();
     }
 
@@ -4045,9 +4055,14 @@ mod tests {
     fn relay_window(
         g: &mut RateGovernor,
         t: &mut Instant,
-        (spans, path): (usize, u64),
+        reads: (usize, u64),
         counts: Option<bool>,
     ) {
+        relay_reads(g, reads);
+        relay_window_ends(g, t, counts);
+    }
+
+    fn relay_reads(g: &RateGovernor, (spans, path): (usize, u64)) {
         use crate::encode::goodput::BlockedSend;
         const TOOK: Duration = Duration::from_millis(10);
         let sink = g.goodput_sink();
@@ -4059,10 +4074,33 @@ mod tests {
         };
         (0..spans).for_each(|_| sink.offer(shut));
         (0..8).for_each(|_| sink.record_on(10_000, TOOK, false, Some(1_250)));
+    }
+
+    fn relay_window_ends(g: &mut RateGovernor, t: &mut Instant, counts: Option<bool>) {
         *t += Duration::from_secs(2);
         g.queue_bps(*t, true, counts, 3_000_000);
         g.tick_viewer_window(*t, 30, || 0, || 0, || 0, true, |o| o, 0);
         g.pre_encode_tick(3_000_000, crate::encode::MIN_BITRATE_BPS, true, 0, *t);
+    }
+
+    /// #5466 — six seconds of a relay behind QSV. With its gate (`relay_queue_time`), 1
+    /// Mbit/s is what came through; the sends that blocked read 8, with it and without.
+    fn six_seconds_of_a_relay(relay_queue_time: bool) -> (RateGovernor, Instant) {
+        let start = Instant::now();
+        let flags = GovernorFlags {
+            relay_queue_time,
+            ..GovernorFlags::default()
+        };
+        let mut g = RateGovernor::new(30, DEPTH, flags, 0, None, start);
+        let mut t = start;
+        (0..3).for_each(|_| relay_window(&mut g, &mut t, (12, 2_500), Some(true)));
+        let stands = if relay_queue_time {
+            1_000_000
+        } else {
+            8_000_000
+        };
+        assert_eq!(g.measured_bps(t, true), Some(stands));
+        (g, t)
     }
 
     /// #5466 — what came through a relay behind the shut gate stands where a blocked
@@ -4112,7 +4150,7 @@ mod tests {
         // Another path, or FR-148's budget where it acts.
         let mut moved = read(true, 12).0;
         moved.note_path_moved();
-        assert_eq!(moved.pipe_bps(t, true), Some(8_000_000));
+        assert_eq!(moved.measured_bps(t, true), None);
         let mut budget = read(true, 12).0;
         budget.note_path_rate(acting(2_000_000, true, 100));
         assert_eq!(budget.pipe_bps(t, true), Some(2_000_000));
@@ -4174,6 +4212,39 @@ mod tests {
             );
             assert_eq!(g.pipe_bps(t, true), Some(gate.0), "as it was left, {round}");
         }
+    }
+
+    /// #5466 — and so does what was read behind that gate and no window has folded yet: a
+    /// window has two seconds, and an encoder changes in the middle of one.
+    #[test]
+    fn what_no_window_has_folded_yet_ends_with_the_encoder_too() {
+        let (mut g, mut t) = six_seconds_of_a_relay(true);
+        relay_reads(&g, (12, 2_500));
+        g.queue_bps(t, true, Some(false), 3_000_000);
+        relay_window_ends(&mut g, &mut t, Some(false));
+        assert_eq!(
+            g.measured_bps(t, true),
+            None,
+            "nothing blocked behind the new one"
+        );
+        assert_eq!(g.pipe_bps(t, true), Some(1_000_000), "as it was left");
+    }
+
+    /// #5466 — another path ends it as another encoder does, with what the sends read
+    /// behind that gate and what no window has folded: all of it is the old relay's.
+    /// Without that gate a path that changes takes no reading of the sends with it, as ever.
+    #[test]
+    fn what_a_held_relay_carried_ends_with_the_path() {
+        let after = |on| {
+            let (mut g, mut t) = six_seconds_of_a_relay(on);
+            relay_reads(&g, (12, 2_500));
+            g.note_path_moved();
+            let at_once = g.measured_bps(t, true);
+            relay_window_ends(&mut g, &mut t, Some(true));
+            (at_once, g.measured_bps(t, true))
+        };
+        assert_eq!(after(true), (None, None), "at once, and a window later");
+        assert_eq!(after(false), (Some(8_000_000), Some(8_000_000)));
     }
 
     /// #5466 — on a relay nothing tries an old reading, so there it dies after its
