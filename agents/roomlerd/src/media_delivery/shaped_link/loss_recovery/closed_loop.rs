@@ -360,6 +360,9 @@ pub(super) async fn over(
     // A change that was skipped is in the next frame, whatever moved since.
     let mut owed: Option<usize> = None;
     let mut shut = false;
+    // The pictures the gate skipped since the governor heard last: with none, a window in
+    // which no send blocks reads as a stall on the way, and does not count.
+    let mut skips = 0;
     let mut key = paced.and_then(|p| p.opens);
     let mut grace = key.map(|_| OpenerGrace::default());
     for (k, want) in want.iter().enumerate() {
@@ -417,6 +420,7 @@ pub(super) async fn over(
         if tx.capacity() == 0 || gated {
             governor.on_gate_skip(GateSkip::Backpressure(Instant::now()));
             r.skipped += usize::from(want.is_some());
+            skips += u32::from(want.is_some());
             continue;
         }
         if let Some(grace) = grace.as_mut() {
@@ -426,7 +430,7 @@ pub(super) async fn over(
                 budget_bytes: usize::MAX,
                 stalled_passes: 0,
                 opening: !grace.done(),
-                gate_skips: 0,
+                gate_skips: std::mem::take(&mut skips),
                 send_wait_max_ms: 0.0,
                 send_wait_avg_ms: None,
                 frames_sent: 0,
@@ -985,14 +989,15 @@ async fn a_relay_with_the_controller_in_the_loop() {
     const M: u64 = 1_000_000;
     let mut wrong = vec![];
     let one_way = Duration::from_millis(45);
-    let relay = |bps, lost: f64| {
+    let relay = |bps, lost: f64, holds: Duration| {
         let weather = Weather {
             clean: lost,
             bad: 0.0,
             bad_for: Duration::ZERO,
             ..Weather::SPREAD
         };
-        move |seed| noisy_path(bps, one_way, (lost > 0.0).then_some(weather), None, seed)
+        let weather = (lost > 0.0).then_some(weather);
+        move |seed| noisy_path_holding(bps, one_way, holds, weather, None, seed)
     };
     // What a relay carries in a long motion: SCTP answers 1 % of loss.
     let long = [
@@ -1006,6 +1011,8 @@ async fn a_relay_with_the_controller_in_the_loop() {
         };
         // As the field's sessions opened, and then each run from its own first one.
         let mut opens = [[Some(4_830_416); 6]; 2];
+        // 200 KB, as the model has it that the limits are from.
+        let holds = Duration::from_micros(200_000 * 8_000_000 / bps);
         for session in 1..=sessions {
             let named = format!("a relay of {name}, {moves} s of motion, session {session}");
             stalls.take();
@@ -1025,7 +1032,7 @@ async fn a_relay_with_the_controller_in_the_loop() {
             let (off, on) = tokio::join!(
                 runs_of(
                     &named,
-                    relay(bps, lost),
+                    relay(bps, lost, holds),
                     screen,
                     of(QueueTime::Off, was),
                     6,
@@ -1033,7 +1040,7 @@ async fn a_relay_with_the_controller_in_the_loop() {
                 ),
                 runs_of(
                     &named,
-                    relay(bps, lost),
+                    relay(bps, lost, holds),
                     screen,
                     of(QueueTime::On, is),
                     6,
@@ -1072,7 +1079,7 @@ async fn a_relay_with_the_controller_in_the_loop() {
         let size = ["of one size", "that grow with the pause"][usize::from(grows)];
         let named = format!("a relay of {name}, pictures {size}");
         stalls.take();
-        let path = relay(bps, lost);
+        let path = relay(bps, lost, DEEP);
         let of = |queue_time| Paced {
             relay: Some(false),
             encoder: Encoder::Kept {

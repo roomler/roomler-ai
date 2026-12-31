@@ -738,13 +738,25 @@ fn noisy_path(
     back: Option<Weather>,
     seed: u64,
 ) -> Path {
+    noisy_path_holding(bps, one_way, DEEP, weather, back, seed)
+}
+
+/// [`noisy_path`] whose bottleneck holds what it sends in `holds`, and drops the rest.
+fn noisy_path_holding(
+    bps: u64,
+    one_way: Duration,
+    holds: Duration,
+    weather: Option<Weather>,
+    back: Option<Weather>,
+    seed: u64,
+) -> Path {
     let noise = Noise {
         seed,
         jitter: JITTER,
         stall: Duration::ZERO,
         stall_every: Duration::ZERO,
     };
-    let (a, b) = shaped_noisy(bps, one_way, DEEP, noise);
+    let (a, b) = shaped_noisy(bps, one_way, holds, noise);
     let a = Air::new(a, weather, seed);
     let b = Air::new(b, back, seed ^ 0xbacc);
     Path::air(a, b)
