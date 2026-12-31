@@ -267,7 +267,7 @@ critical path would reopen it.
    registry.
 5. **`#[inline]` on a hot call that crosses the new boundary**: without LTO nothing else inlines it.
 6. **It joins every table with its first commit:** `CLIENT_PATHS` and `CLIENT_CRATES`
-   (`scripts/licence-classes.sh:48`, `:106`), the MPL-2.0 header, and a CI step that names its tests.
+   (`scripts/licence-classes.sh:48`, `:108`), the MPL-2.0 header, and a CI step that names its tests.
 7. **Its name decides whether it logs.** The default filter shows INFO for `roomlerd` and for the few other
    prefixes it names (`crates/agent-core/src/logging.rs:496`), and warnings for the rest. A crate whose
    name does not start with one of them loses its INFO lines on every device, without an error.

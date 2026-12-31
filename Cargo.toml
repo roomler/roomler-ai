@@ -23,6 +23,9 @@ members = [
     # (Windows): the daemon and all it links, the launcher, the per-Machine MSI's
     # custom actions.
     "crates/no-wait",
+    # Whether a download that failed is worth asking for again (#3509): the server, the
+    # wizard, the CLI and the daemon's updater.
+    "crates/fetch",
     # Standalone regional DERP relay (one per relay PoP; ticket-authenticated,
     # DB-free — see crates/derp-relay/src/main.rs).
     "crates/derp-relay",

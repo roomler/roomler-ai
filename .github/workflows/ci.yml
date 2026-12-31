@@ -585,7 +585,7 @@ jobs:
           -p roomler-node-core -p roomler-cli -p roomler-localapi
           -p roomler-ai-services -p roomler-ai-db -p roomler-ai-config
           -p roomler-ai-mod-chat -p roomler-ai-mod-saas
-          -p tcp-turn-conn -p roomler-setup-core -p roomler-setup
+          -p tcp-turn-conn -p roomler-setup-core -p roomler-setup -p roomler-fetch
           -p roomler-ai-mod-remote
           -p roomler-ai-mod-conference
 
@@ -2154,8 +2154,8 @@ jobs:
         env:
           ROOMLERD_TEST_REQUIRE_ELEVATED: "1"
         run: |
-          cargo clippy -p roomler-setup -p roomler-setup-core --all-targets -- -D warnings
-          cargo test -p roomler-setup -p roomler-setup-core --lib
+          cargo clippy -p roomler-setup -p roomler-setup-core -p roomler-fetch --all-targets -- -D warnings
+          cargo test -p roomler-setup -p roomler-setup-core -p roomler-fetch --lib
       # FR-129 C — the linker flag that keeps the wizard's own imports out of the
       # person's Downloads, read back from the file the linker wrote: a string in
       # build.rs says nothing about the EXE. The release lane reads the signed one.
