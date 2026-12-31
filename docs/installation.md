@@ -1435,8 +1435,8 @@ flowchart TD
   account's task runs one instance at a time (`<MultipleInstancesPolicy>IgnoreNew`, held by
   `xml_template_pins_resilience_settings`), and that instance is the launcher, which stays for
   as long as its daemon runs. So a daemon that is only slow to come up is not started twice.
-  One whose server does not answer is slow in that way: it looks for the server before it
-  counts as up (`agents/roomlerd/src/preflight.rs`, 5 s at most).
+  Until #3473 one whose server did not answer was slow in that way: it waited for its look at
+  the server, 5 s at most, before it counted as up (`agents/roomlerd/src/preflight.rs`).
   The record says both: `service start: asked; service start again after 3 s: asked`. A start
   that the task refused is not asked for again.
 - **After a failed install the watcher first waits for the program that began the update to

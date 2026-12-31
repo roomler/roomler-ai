@@ -76,7 +76,8 @@ flowchart LR
 2. **Between the exit time and the signal.** Wintun's driver waits for its own receive thread, which runs at normal
    priority: 11 to 75 s. The pipe, the sockets, the ports and the open files are free only after it. The driver cannot
    be hurried from outside: raising that thread was refused in every try, on Windows Server 2022 and 2025.
-3. **The next worker's own start.** Each of these is a wait of its own:
+3. **The next worker's own start.** Each of these is a wait of its own (anchors at `6a0dfd5d0a`,
+   before any of the steps):
 
 | Where | What it waits for | How long |
 |---|---|---|

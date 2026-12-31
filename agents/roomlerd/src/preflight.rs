@@ -4,12 +4,12 @@
 //!
 //! Three quick probes — DNS resolution, TCP reachability, and clock-skew vs
 //! the server — that surface the most common deployment blunders with
-//! actionable hints **before** the signaling loop starts trying (and
+//! actionable hints, while the signaling loop starts trying (and
 //! exponential-backoff-failing) against a server it can't talk to.
 //!
 //! Non-blocking: each finding is logged at WARN with a `hint=...` field,
-//! never returns an error. The signaling loop runs unconditionally afterward
-//! — pre-flight is diagnostics, not gating. 15 s overall budget enforced by
+//! never returns an error. The start waits for none of it (#3473,
+//! [`beside_the_start`]): pre-flight is diagnostics, not gating. 5 s by
 //! running the three probes in parallel via `tokio::join!`, each capped at
 //! 5 s individually.
 
@@ -121,6 +121,15 @@ impl Report {
             }
         }
     }
+}
+
+/// #3473 — the checks, beside the daemon's start. All they do is write log
+/// lines, so the start waits for none of them. It used to: on a computer whose
+/// processors are taken each check ran into its 5 s, and the device came online
+/// that much later. Nothing here is handed back, so a caller cannot wait.
+pub fn beside_the_start(server_url: &str) {
+    let server_url = server_url.to_string();
+    tokio::spawn(async move { run_checks(&server_url).await.log() });
 }
 
 /// Run all three checks in parallel, with per-step timeout. Total elapsed
@@ -270,6 +279,22 @@ async fn check_clock(scheme: &str, host: String, port: u16) -> Option<Finding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3473 — a server that takes the connection and never says a word: the
+    /// checks run into their bound, and the start does not wait for them. On a
+    /// clock that stands still while anything runs, so the start's wait reads as
+    /// what it is: nothing. The checks still say what they found.
+    #[tokio::test(start_paused = true)]
+    async fn the_start_waits_for_no_check_that_never_answers() {
+        let logs = crate::session_setup_cells::Logged::start();
+        let silent = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+        let asked = tokio::time::Instant::now();
+        beside_the_start(&url);
+        assert_eq!(asked.elapsed(), Duration::ZERO, "the start waited");
+        tokio::time::sleep(STEP_TIMEOUT + Duration::from_secs(1)).await;
+        assert_eq!(logs.lines_with("preflight: HEAD request failed").len(), 1);
+    }
 
     #[test]
     fn parse_https_default_port() {

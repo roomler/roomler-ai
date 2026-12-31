@@ -1668,7 +1668,7 @@ of its own, as before P2a (the kill switch)`, so a daemon that starts with it of
 
 **The guard.** Every raw probe is private to `lock_state`, and so are the pure functions that read their answers;
 `no_code_outside_lock_state_reads_a_raw_probe`
-([`lock_state.rs:5466`](../agents/roomlerd/src/lock_state.rs#L5466)) fails when any other file of the
+([`lock_state.rs:5484`](../agents/roomlerd/src/lock_state.rs#L5484)) fails when any other file of the
 crate, or a file a `#[path]` or an `include!` pulls in from outside `src`, names one, the WTS session query or its
 session flags outside a comment, so a new caller cannot pick the other reading by accident. It stops at a line it
 cannot read that way, so no file escapes it unread.
@@ -12171,7 +12171,9 @@ load, before the signaling loop kicks in:
     sync time (w32time / chronyd / ntpd)".
 
 Non-blocking — each finding is a `warn!` with `hint=` field. Total
-budget ~5 s wall (parallel join); 5 s per probe individually. Bad
+budget ~5 s wall (parallel join); 5 s per probe individually. Since
+#3473 they run beside the start (`preflight::beside_the_start`), so
+the first dial waits for none of them. Bad
 URL surfaces a `BadServerUrl` finding rather than silently no-oping.
 
 #### 19.8.4 agent-v0.1.58 — Effort 2 M1+M2 (Windows Service mode)
