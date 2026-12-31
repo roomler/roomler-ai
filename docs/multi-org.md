@@ -347,7 +347,7 @@ sequenceDiagram
 | `reason` | the server sends it when | `roomler status` says |
 |---|---|---|
 | `address_space_exhausted` | every ordinal of the block is leased and the pool is empty: `allocate_host` answers `Validation` ([`overlay.rs:574-577`](../crates/modules/network/src/overlay.rs#L574-L577)) | retrying will not help; an operator has to act |
-| `network_unavailable` | the tenant's network row cannot be read or created, or an allocated ordinal falls outside the network's address space | retrying will not help; an operator has to act |
+| `network_unavailable` | the tenant's network row is there and does not decode, or an allocated ordinal falls outside the network's address space | retrying will not help; an operator has to act |
 | `store_unavailable` | the database failed at one of the join's steps, or six writes of a fresh node were refused because others had its address or its name (#5580). The words name the step; what the database said is in the server's log only | transient — a retry may succeed |
 | `unknown` | a reason this build does not know, from a newer server | retrying will not help; an operator has to act |
 

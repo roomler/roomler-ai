@@ -41,6 +41,19 @@ pub enum DaoError {
 
 pub type DaoResult<T> = Result<T, DaoError>;
 
+impl DaoError {
+    /// Whether a row was read and does not decode. Every other try reads the same row,
+    /// until somebody repairs it.
+    pub fn is_undecodable(&self) -> bool {
+        use mongodb::error::ErrorKind;
+        match self {
+            DaoError::BsonDe(_) => true,
+            DaoError::Mongo(e) => matches!(*e.kind, ErrorKind::BsonDeserialization(_)),
+            _ => false,
+        }
+    }
+}
+
 /// A write's error, with a unique index's refusal as [`DaoError::DuplicateKey`] and
 /// every other error as it was. An insert and an update report the refusal as a write
 /// error, a `findAndModify` as a command error.

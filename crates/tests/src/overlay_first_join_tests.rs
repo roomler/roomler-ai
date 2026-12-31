@@ -9,8 +9,9 @@
 
 use crate::agent_presence_tests::{connect_agent, enroll};
 use crate::fixtures::{mongo_stall::MongoStall, seed::SeededTenant, test_app::TestApp};
+use crate::retired_key_tests::set_mode;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use bson::{Document, doc, oid::ObjectId};
+use bson::{Bson, Document, doc, oid::ObjectId};
 use futures::{SinkExt, StreamExt, future::join_all};
 use roomler_ai_config::Settings;
 use roomler_ai_remote_control::models::{NodeRef, OverlayNetwork, OverlayNode, overlay_ip};
@@ -361,14 +362,29 @@ async fn two_nodes_without_a_name_that_come_back_at_once_each_have_one() {
     assert!(one_of.contains(&names), "{names:?}");
 }
 
-/// Refused for a moment's fault of the server, in words that say nothing of its database.
-fn is_a_retryable_refusal(answer: &Value) {
+/// A refusal for `reason`, with nothing of the database in what the device is sent: not its
+/// words or codes, not a collection's name, not where it runs.
+fn is_a_refusal(answer: &Value, reason: &str) {
     assert_eq!(answer["t"], "rc:overlay.join_refused", "{answer}");
-    assert_eq!(answer["reason"], "store_unavailable", "{answer}");
-    let detail = answer["detail"].as_str().unwrap();
-    let words = ["mongo", "E11000", "overlay_nodes", "127.0.0.1"];
-    let says = |word: &&str| detail.to_lowercase().contains(&word.to_lowercase());
-    assert!(!words.iter().any(says), "{detail}");
+    let sent = answer.to_string().to_lowercase();
+    let its_words = ["mongo", "bson", "e11000", "dup key", "kind:", "labels:"];
+    let its_faults = [
+        "i/o error",
+        "end of file",
+        "invalid type",
+        "server selection",
+    ];
+    let its_places = ["overlay_", "agents", "tenants", "127.0.0.1", "localhost"];
+    for word in its_words.iter().chain(&its_faults).chain(&its_places) {
+        assert!(!sent.contains(word), "{word}: {answer}");
+    }
+    assert!(answer["detail"].as_str().is_some_and(|d| !d.is_empty()));
+    assert_eq!(answer["reason"], reason, "{answer}");
+}
+
+/// Refused for a moment's fault of the server.
+fn is_a_retryable_refusal(answer: &Value) {
+    is_a_refusal(answer, "store_unavailable");
 }
 
 /// Each step of a join that the database fails is answered. The next join is whole.
@@ -382,30 +398,69 @@ async fn a_join_that_the_database_fails_is_answered() {
     sleep(Duration::from_secs(1)).await;
     // The driver asks a second time for a read, and not for a write.
     let read = |collection: &'static str, filter: Document| ("find", collection, filter, 2);
-    let first = [
+    // The org's first join of all, which writes the network.
+    let without_a_network = vec![
         read("agents", doc! { "_id": agent }),
+        read("overlay_networks", doc! { "tenant_id": tenant }),
+        ("insert", "overlay_networks", doc! {}, 1),
+    ];
+    let in_the_network = vec![
         read("overlay_nodes", doc! { "wg_public_key": &device.key }),
+        read(
+            "overlay_nodes",
+            doc! { "retired_keys.public_key": &device.key },
+        ),
         read("overlay_nodes", doc! { "machine_id": &device.machine }),
         ("insert", "overlay_nodes", doc! {}, 1),
         // The look at the device's row after the write.
         read("agents", doc! { "_id": agent, "tenant_id": tenant }),
     ];
-    for (command, collection, filter, times) in first {
-        let step = format!("{command} {collection} {filter}");
-        for _ in 0..times {
-            stall.lose_request_where(command, collection, filter.clone());
+    for steps in [without_a_network, in_the_network] {
+        for (command, collection, filter, times) in steps {
+            let step = format!("{command} {collection} {filter}");
+            println!("STEP {step}");
+            for _ in 0..times {
+                stall.lose_request_where(command, collection, filter.clone());
+            }
+            device.asks_to_join().await;
+            let answer = device.is_answered().await;
+            assert!(stall.lost_all(), "{step}: the server did not come to it");
+            is_a_retryable_refusal(&answer.unwrap_or_else(|| panic!("{step}: no answer")));
+            let rows = app.db.collection::<Document>("overlay_nodes");
+            let live = doc! { "tenant_id": tenant, "deleted_at": null };
+            let live = rows.count_documents(live).await.unwrap();
+            assert_eq!(live, 0, "{step}: no node");
         }
-        device.asks_to_join().await;
-        let answer = device.is_answered().await;
-        assert!(stall.lost_all(), "{step}: the server did not come to it");
-        is_a_retryable_refusal(&answer.unwrap_or_else(|| panic!("{step}: no answer")));
-        assert!(nodes(&app, &org).await.is_empty(), "{step}: no node");
+        // The check for a retired key is one of the steps only where the org has it on. This
+        // writes the network too.
+        set_mode(&app, &org, "enforce").await;
     }
     assert_eq!(device.joins().await["t"], "rc:overlay.netmap");
     // A later join, which writes the node it has.
     stall.lose_request("findAndModify", "overlay_nodes");
     is_a_retryable_refusal(&device.joins().await);
     assert!(stall.lost_all());
+    assert_eq!(device.joins().await["t"], "rc:overlay.netmap");
+}
+
+/// A network whose row does not decode is one that no other try can use.
+#[tokio::test]
+async fn a_device_of_a_network_with_a_broken_record_is_told() {
+    let app = TestApp::spawn().await;
+    let org = app.seed_tenant("first-join-broken").await;
+    let mut device = Device::new(&app, &org, 1).await;
+    let whole = network(&app, &org).await;
+    let has_the_cidr = async |cidr: Bson| {
+        let rows = app.db.collection::<Document>("overlay_networks");
+        let cidr = doc! { "$set": { "cidr": cidr } };
+        let done = rows
+            .update_one(doc! { "_id": whole.id.unwrap() }, cidr)
+            .await;
+        assert_eq!(done.unwrap().matched_count, 1);
+    };
+    has_the_cidr(Bson::Int32(7)).await;
+    is_a_refusal(&device.joins().await, "network_unavailable");
+    has_the_cidr(Bson::String(whole.cidr.clone())).await;
     assert_eq!(device.joins().await["t"], "rc:overlay.netmap");
 }
 

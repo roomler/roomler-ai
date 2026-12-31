@@ -379,7 +379,13 @@ async fn handle_overlay_join(
     let network = match state.overlay_networks.get_or_create(tenant_id).await {
         Ok(n) => n,
         Err(e) => {
-            refuse(OverlayJoinRefusal::NetworkUnavailable, format!("{e}")).await;
+            warn!(%tenant_id, %e, "overlay.join: the network's row could not be read or created");
+            if e.is_undecodable() {
+                let what = "this network's record is broken and has to be repaired";
+                refuse(OverlayJoinRefusal::NetworkUnavailable, what.to_string()).await;
+            } else {
+                refuse_unread("this network's record could not be read or created").await;
+            }
             return false;
         }
     };
@@ -450,11 +456,8 @@ async fn handle_overlay_join(
             // Fail CLOSED under `enforce`, like the uniqueness check above;
             // `warn` never refuses.
             Err(e) if enforce => {
-                refuse(
-                    OverlayJoinRefusal::StoreUnavailable,
-                    format!("the retired-key check failed: {e}"),
-                )
-                .await;
+                warn!(%tenant_id, %e, "overlay.join: retired-key check failed (enforce; refused)");
+                refuse_unread("the check for a retired key failed").await;
                 return false;
             }
             Err(e) => {
