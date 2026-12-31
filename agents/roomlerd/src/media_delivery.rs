@@ -4007,11 +4007,15 @@ mod tests {
         // sends do not say what the path carried: no `queue_time` in their governor.
         let stage = include_str!("peer/vp9_stage.rs");
         for (pump, flags, n) in [
-            (vp9, "GovernorFlags::from_env()", 1),
+            (vp9.as_str(), "GovernorFlags::from_env()", 1),
             (stage, "GovernorFlags::from_env()", 1),
-            (vp9, "for_session(", 0),
-            (stage, "for_session(", 0),
-            (ffmpeg, "GovernorFlags::for_session(&media_paths)", 1),
+            (vp9.as_str(), "GovernorFlags::for_session(", 0),
+            (stage, "GovernorFlags::for_session(", 0),
+            (
+                ffmpeg.as_str(),
+                "GovernorFlags::for_session(&media_paths)",
+                1,
+            ),
         ] {
             assert_eq!(pump.matches(flags).count(), n, "{flags}");
         }
