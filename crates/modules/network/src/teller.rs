@@ -40,7 +40,9 @@
 //!
 //! **On two pods.** Each pod tells the sockets it has. What they share is the
 //! primary, and an event says that there is something to read
-//! ([`apply_ctrl`]).
+//! ([`apply_ctrl`]). Where events may have been missed, every network with
+//! devices here is read, once in [`Limits::missed`] at most
+//! ([`events_missed`]).
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -107,6 +109,9 @@ pub(crate) struct Limits {
     late: Duration,
     /// Between two alerts about one network that say the same.
     alert: Duration,
+    /// Between two times that every network is told everything
+    /// ([`Teller::tell_all`]).
+    missed: Duration,
     /// How many networks are read at the same time.
     readings: usize,
 }
@@ -125,6 +130,7 @@ impl Limits {
             retry_most: Duration::from_secs(30),
             late: Duration::from_secs(5),
             alert: Duration::from_secs(600),
+            missed: Duration::from_secs(10),
             readings: (half / CONNECTIONS_A_READING).max(1) as usize,
         }
     }
@@ -384,8 +390,18 @@ enum Next {
     At(Instant, Arc<Notify>),
 }
 
+/// Events that may have been missed, for all networks together.
+#[derive(Default)]
+struct Missed {
+    /// When every network was told everything for it the last time.
+    told: Option<Instant>,
+    /// It is due once more, as soon as [`Limits::missed`] is over.
+    due: bool,
+}
+
 struct Inner {
     desks: Mutex<HashMap<Net, Desk>>,
+    missed: Mutex<Missed>,
     readings: Arc<Semaphore>,
     limits: Limits,
 }
@@ -403,6 +419,7 @@ impl Teller {
     fn with(limits: Limits) -> Self {
         Self(Arc::new(Inner {
             desks: Mutex::default(),
+            missed: Mutex::default(),
             readings: Arc::new(Semaphore::new(limits.readings)),
             limits,
         }))
@@ -621,7 +638,44 @@ impl Teller {
 
     /// Tell every network on this pod everything: an event about any of them
     /// may have been missed.
+    ///
+    /// Each time costs a reading of every network here and a message to every
+    /// device, and who misses events once is likely to miss more at once. So it
+    /// is done at most every [`Limits::missed`], for all networks together. What
+    /// is missed before that is over is read at its end, never left out.
     pub(crate) fn tell_all<W: Work>(&self, work: &W) {
+        let wait = {
+            let mut missed = held(&self.0.missed);
+            if missed.due {
+                // The reading that is due begins after now.
+                return;
+            }
+            let since = missed.told.map(|at| at.elapsed());
+            let wait = since.map_or(Duration::ZERO, |s| self.0.limits.missed.saturating_sub(s));
+            if wait.is_zero() {
+                missed.told = Some(Instant::now());
+            } else {
+                missed.due = true;
+            }
+            wait
+        };
+        if wait.is_zero() {
+            return self.tell_all_now(work);
+        }
+        let (teller, work) = (self.clone(), work.clone());
+        tokio::spawn(async move {
+            sleep(wait).await;
+            // Before the networks are handed in: what is missed from here on may
+            // not be in their readings, and is due once more.
+            *held(&teller.0.missed) = Missed {
+                told: Some(Instant::now()),
+                due: false,
+            };
+            teller.tell_all_now(&work);
+        });
+    }
+
+    fn tell_all_now<W: Work>(&self, work: &W) {
         let nets: Vec<Net> = self.desks().keys().copied().collect();
         for net in nets {
             self.hand_in(work, net, News::all);
@@ -893,7 +947,7 @@ pub fn apply_ctrl(state: &NetworkState, ctrl: &serde_json::Value) {
 }
 
 /// Events of the other pods may have been missed: read every network that has
-/// devices here.
+/// devices here, now or within a few seconds ([`Teller::tell_all`]).
 pub fn events_missed(state: &NetworkState) {
     state.teller.tell_all(state);
 }

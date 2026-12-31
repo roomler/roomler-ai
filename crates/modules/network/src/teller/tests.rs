@@ -641,6 +641,74 @@ async fn after_missed_events_each_network_with_devices_here_is_told() {
     assert_eq!(probe.told(not_here).len(), 1);
 }
 
+/// Who misses events again and again, ten times a second here, has every network
+/// told everything once in ten seconds, and once more behind the last.
+#[tokio::test(start_paused = true)]
+async fn events_missed_again_and_again_are_read_every_ten_seconds() {
+    let teller = teller();
+    let probe = Probe::new(MS);
+    let nets = [net(), net()];
+    for net in nets {
+        probe.change(&teller, net);
+    }
+    let secs = Duration::from_secs;
+    sleep(secs(1)).await;
+    let began = Instant::now();
+    for _ in 0..250 {
+        teller.tell_all(&probe);
+        sleep(100 * MS).await;
+    }
+    sleep(secs(60)).await;
+    for net in nets {
+        let told = probe.told(net).into_iter();
+        let everything = told.filter(|(_, _, news)| news.everything);
+        let at: Vec<Duration> = everything.map(|(at, ..)| at - began).collect();
+        assert_eq!(at, [0, 10, 20, 30].map(|s| secs(s) + MS));
+    }
+}
+
+/// What is missed in the ten seconds is read as they end, also in a network that
+/// has come meanwhile. After a quiet time a miss is read at once.
+#[tokio::test(start_paused = true)]
+async fn an_event_missed_in_the_pause_is_read_at_its_end() {
+    let teller = teller();
+    let probe = Probe::new(MS);
+    let (one, later) = (net(), net());
+    let secs = Duration::from_secs;
+    let told_everything = |net: Net| -> Vec<(Instant, u64)> {
+        let told = probe.told(net).into_iter();
+        told.filter(|(_, _, news)| news.everything)
+            .map(|(at, is, _)| (at, is))
+            .collect()
+    };
+    // Another server's change, whose event does not come.
+    let changes_elsewhere = |net: Net| held(&probe.shared.nets).get_mut(&net).unwrap().is += 1;
+    probe.change(&teller, one);
+    sleep(secs(1)).await;
+    let began = Instant::now();
+    teller.tell_all(&probe);
+    sleep(secs(3)).await;
+    probe.change(&teller, later);
+    sleep(secs(1)).await;
+    changes_elsewhere(one);
+    changes_elsewhere(later);
+    teller.tell_all(&probe);
+    sleep(secs(5)).await;
+    assert_eq!(told_everything(one), [(began + MS, 1)], "not yet");
+    assert!(told_everything(later).is_empty());
+    sleep(secs(2)).await;
+    let end = began + secs(10) + MS;
+    assert_eq!(told_everything(one), [(began + MS, 1), (end, 2)]);
+    assert_eq!(told_everything(later), [(end, 2)]);
+
+    sleep(secs(20)).await;
+    let began = Instant::now();
+    teller.tell_all(&probe);
+    sleep(secs(1)).await;
+    assert_eq!(told_everything(one).last(), Some(&(began + MS, 2)));
+    assert_eq!(told_everything(one).len(), 3);
+}
+
 /// The lines with an alert that `captured` has, by the alert's name.
 fn alerts(captured: &roomler_log_capture::Captured) -> Vec<(String, String)> {
     let text = captured.text();

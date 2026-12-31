@@ -380,6 +380,47 @@ async fn a_device_that_speaks_is_there_whatever_a_late_leave_wrote() {
     }
 }
 
+/// A heartbeat is a write, so while the database takes none, those of all devices grow old.
+/// When everybody is told everything after that, a device that is connected is there all the
+/// same. One whose connection went, and whose row does not say so yet, is not.
+#[tokio::test]
+async fn a_connected_device_with_an_old_heartbeat_is_told_as_there() {
+    let app = TestApp::spawn().await;
+    let org = app.seed_tenant("join-order-old-heartbeat").await;
+    let mut devices = Vec::new();
+    for seed in [1, 2, 3] {
+        let mut device = Device::enrolled(&app, &org, seed).await;
+        device.connect(&app).await;
+        device.join().await;
+        devices.push(device);
+    }
+    let [a, b, c] = &mut devices[..] else {
+        unreachable!()
+    };
+    c.goes(&app).await;
+    let (b_row, c_row) = (b.row(&app).await.unwrap(), c.row(&app).await.unwrap());
+    let nodes = &app.state.network().overlay_nodes;
+    let online = nodes.mark_status(c_row.id.unwrap(), AgentStatus::Online);
+    online.await.expect("a row that does not say it yet");
+    heartbeats_were_three_minutes_ago(&app, &[a.agent, b.agent, c.agent]).await;
+    a.reads_all_there_is().await;
+    a.sent.clear();
+
+    roomler_ai_mod_network::teller::events_missed(app.state.network());
+    a.reads_all().await;
+    a.has_it_reachable(&b_row);
+    assert_eq!(a.holds(&c_row)["reachable"], false, "{:?}", a.sent);
+}
+
+/// The last heartbeat of each of `agents` that the server has is three minutes old.
+pub(crate) async fn heartbeats_were_three_minutes_ago(app: &TestApp, agents: &[ObjectId]) {
+    let then = bson::DateTime::now().timestamp_millis() - 180_000;
+    let then = doc! { "$set": { "last_seen_at": bson::DateTime::from_millis(then) } };
+    let rows = app.db.collection::<bson::Document>("agents");
+    let done = rows.update_many(doc! { "_id": { "$in": agents } }, then);
+    assert_eq!(done.await.unwrap().matched_count, agents.len() as u64);
+}
+
 /// While the org's rules are on, the `/derp` relay asks its table of them for each frame. A
 /// device that hears of a new one may send to it at once, so the new one is in the table by
 /// then. The first device here is the test itself, at the queue of its socket, so it looks at

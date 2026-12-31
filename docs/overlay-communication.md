@@ -310,6 +310,15 @@ handler writes its change to the database and then hands in which node it was; t
 the network and sends each node that has its socket on this pod one message from that reading.
 What comes in within 100 ms goes out together.
 
+A message says of each other device whether it is there. One that has its socket on this pod is,
+and so is one that has just said something, unless its row says that it has left. Of every other
+one the last heartbeat decides. So a time in which no heartbeat could be written does not make a
+connected device look away.
+
+Where events of the other pod may have been missed, every network with devices here is read and
+told. That is done once in ten seconds at most, for all networks together, and what is missed in
+between is read as they end.
+
 A pass writes one line, `overlay: delta fanned out` with `pass="network"`: what was new, how many
 nodes got a message (`sent`, of them `lists` full lists), how many have no socket here
 (`not_here`), and how long the oldest change waited (`waited_ms`). A pass that could not tell is

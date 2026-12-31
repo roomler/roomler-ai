@@ -138,7 +138,7 @@ fn job(news: News, last: &[usize]) -> Job {
 
 /// What `to` gets, as node numbers: the rows and the drops, in order.
 fn gets(view: &NetworkView, job: &Job, to: usize) -> (Vec<usize>, Vec<usize>) {
-    let change = Change::of(view, job);
+    let change = Change::of(view, job, HashSet::new());
     let to = view.node(id(to)).expect("the receiver");
     let behind = job.behind.get(&to.id.unwrap());
     let (rows, drops) = change.delta_for(to, behind, &|_, _| None);
@@ -269,15 +269,15 @@ fn a_pair_s_verdict_goes_to_its_ends() {
     assert_eq!(gets(&mesh.view(), &job(news(), &[]), 3), (vec![], vec![]));
 }
 
-/// Who has just said something is there, whatever its last heartbeat says,
-/// unless its row says that it has left since. The same in a list and in a
-/// delta.
+/// Who has just said something is there, whatever its last heartbeat says, and
+/// so is who has its socket here, unless its row says that it has left since.
+/// The same in a list and in a delta.
 #[test]
-fn a_device_that_spoke_is_there_until_it_leaves() {
+fn a_device_that_spoke_or_is_connected_is_there_until_it_leaves() {
     let mut mesh = mesh(3);
-    let there = |mesh: &Mesh, news: News| {
+    let there = |mesh: &Mesh, news: News, connected: &[usize]| {
         let (view, job) = (mesh.view(), job(news, &[]));
-        let change = Change::of(&view, &job);
+        let change = Change::of(&view, &job, ids(connected));
         let to = view.node(id(1)).unwrap();
         let (delta, _) = change.delta_for(to, None, &|_, _| None);
         let list = change.all_for(to, &|_, _| None);
@@ -290,15 +290,18 @@ fn a_device_that_spoke_is_there_until_it_leaves() {
         spoke: ids(spoke),
         ..News::default()
     };
-    assert!(there(&mesh, news(&[])));
-    assert!(there(&mesh, news(&[2])));
-    // Back after a long time: its row says so, its heartbeat does not yet.
+    assert!(there(&mesh, news(&[]), &[]));
+    assert!(there(&mesh, news(&[2]), &[2]));
+    // Back after a long time: its row says so, its heartbeat does not yet. Or
+    // its heartbeats could not be written.
     mesh.heard = Some(HashMap::new());
-    assert!(!there(&mesh, news(&[])));
-    assert!(there(&mesh, news(&[2])));
+    assert!(!there(&mesh, news(&[]), &[1, 3]));
+    assert!(there(&mesh, news(&[2]), &[]));
+    assert!(there(&mesh, news(&[]), &[2]));
     mesh.at(2).status = AgentStatus::Offline;
-    assert!(!there(&mesh, news(&[])));
-    assert!(!there(&mesh, news(&[2])));
+    assert!(!there(&mesh, news(&[]), &[]));
+    assert!(!there(&mesh, news(&[2]), &[]));
+    assert!(!there(&mesh, news(&[]), &[2]));
 }
 
 /// #5321: each row of a list and of a delta has the verdict of its own pair,
@@ -313,7 +316,7 @@ fn every_row_has_the_verdict_of_its_pair() {
         ..News::default()
     };
     let job = job(news, &[]);
-    let change = Change::of(&view, &job);
+    let change = Change::of(&view, &job, HashSet::new());
     let asked = RefCell::new(Vec::new());
     let verdict = |to: &OverlayNode, about: &OverlayNode| {
         asked.borrow_mut().push((to.id.unwrap(), about.id.unwrap()));
@@ -360,7 +363,7 @@ fn many_rows_go_out_as_several_deltas() {
         ..News::default()
     };
     let job = job(everything, &[]);
-    let change = Change::of(&view, &job);
+    let change = Change::of(&view, &job, HashSet::new());
     let one = view.node(id(1)).unwrap();
     let (rows, _) = change.delta_for(one, None, &|_, _| None);
     let sizes = |rows: Vec<NetmapPeer>, drops: Vec<ObjectId>| -> Vec<(usize, usize)> {

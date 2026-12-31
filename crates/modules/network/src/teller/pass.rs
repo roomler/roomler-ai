@@ -66,10 +66,12 @@ struct Change<'a> {
     /// reading, or in the last one and not in this. So whatever a pod missed is
     /// said with its next reading, for whichever reason that comes.
     gone: HashMap<ObjectId, Option<NodeRef>>,
+    /// The nodes whose device has its socket on this pod.
+    connected: HashSet<ObjectId>,
 }
 
 impl<'a> Change<'a> {
-    fn of(view: &'a NetworkView, job: &'a Job) -> Self {
+    fn of(view: &'a NetworkView, job: &'a Job, connected: HashSet<ObjectId>) -> Self {
         let news = &job.news;
         let here: HashMap<ObjectId, &OverlayNode> = view
             .nodes()
@@ -95,13 +97,21 @@ impl<'a> Change<'a> {
             news,
             changed: changed.collect(),
             gone,
+            connected,
         }
     }
 
-    /// Whether `node` is there now. One that has just said something is,
-    /// whatever its last heartbeat says, unless it has left since.
+    /// Whether `node` is there now. One that has its socket on this pod is, and
+    /// so is one that has just said something, whatever its last heartbeat says,
+    /// unless it has left since.
+    ///
+    /// The heartbeat is a write. While the database takes none, those of every
+    /// device grow old together, and one that is fresh again is no news: who was
+    /// told meanwhile that a connected device is away would go on not dialing it.
+    /// A socket that brings nothing is ended before a heartbeat counts as old.
     fn is_there(&self, node: &OverlayNode) -> bool {
-        if node.id.is_some_and(|id| self.news.spoke.contains(&id)) {
+        let heard = |id| self.connected.contains(&id) || self.news.spoke.contains(&id);
+        if node.id.is_some_and(heard) {
             matches!(node.status, AgentStatus::Online)
         } else {
             self.view.is_there(node)
@@ -251,7 +261,8 @@ impl Work for NetworkState {
     }
 
     async fn tell(&self, view: NetworkView, job: &Job) -> Told {
-        let change = Change::of(&view, job);
+        let connected = view.nodes().iter().filter(|n| is_here(self, &n.node_ref));
+        let change = Change::of(&view, job, connected.filter_map(|n| n.id).collect());
         let verdict = |to: &OverlayNode, about: &OverlayNode| server_relay_verdict(self, to, about);
         let epoch = epoch();
         let mut told = Told {
