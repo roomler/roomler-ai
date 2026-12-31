@@ -49,7 +49,7 @@ reservations and no ref scoping.
   own and `exact` reads false (`:161`), so the job's first master run publishes its own
   family. The fallback's target is held to the job's cap like any other, so a split-off job's
   cap is at least its lane's. `rust-agent-overlay` falls back to `agent` (`ci.yml:3646`), and
-  `windows-agent-extras` to `windows-sessions` (`ci.yml:3822`). Three lanes run as matrices of
+  `windows-agent-extras` to `windows-sessions` (`ci.yml:3843`). Three lanes run as matrices of
   three parts, each part with a family of its own (`matrix.family`) and the lane's as its
   fallback: the Windows clippy lane (`windows-clippy`, `windows-setup`, `windows-viewer`;
   `ci.yml:2062`), the Windows recorder (`windows-recorder`, `windows-recorder-capture`,

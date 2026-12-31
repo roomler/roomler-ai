@@ -339,7 +339,7 @@ datagrams before the daemon reads them, and TCP inside the tunnel reads every
 drop as congestion: CPU idle, throughput low. So every direct carrier socket
 asks for **7 MiB each way** as it is bound. That is `tune_carrier`
 (`crates/tunnel-core/src/overlay/sockbuf.rs:145`), called from the one seam that
-binds them all, `bind_direct_socket` (`direct.rs:1743`).
+binds them all, `bind_direct_socket` (`direct.rs:1787`).
 
 ```mermaid
 flowchart LR
@@ -569,8 +569,14 @@ flowchart LR
   them all and is everybody's again, so it is never hidden from a peer it was marked for.
 - The marks are stored with the addresses in one write and go with them at a re-join. Whether a
   marked node is in the network is asked when a row is made for a peer, not when the message comes.
-- An older server ignores the field. Agents send it from the release that carries their half of
-  #5309; until then nothing changes.
+- An older server ignores the field, and shows every address to every peer as before.
+- **An agent sends the marks with every list**, the one at a re-join too (`relay_marks`,
+  `relay_link.rs`). So a dialler has nothing to choose: it is shown the address that is for it,
+  and until that is there, none, and it waits.
+- **An anchor on an older release sends none.** Its dialler takes the first address, and the next
+  one each time a link is given up (about 50 s). A dead link ends its own QUIC rendezvous now.
+  That went on for up to 90 s, and as long the walk passed the pair by: with three devices in a lab
+  the next address was dialled 80 to 85 s after the wrong one, and is after 50 to 60 s now.
 
 The signal for "is my peer UDP-capable?" is beautifully cheap: **does it have
 `srflx_endpoints` in the netmap?** A successful STUN round-trip *is* proof that
@@ -711,11 +717,11 @@ does instead:
   [`hostfw.rs:220`](../crates/tunnel-core/src/overlay/hostfw.rs#L220)), off
   the run loop.
 - The answer is `HostFirewallStatus`
-  ([`lib.rs:130`](../crates/localapi/src/lib.rs#L130)), parsed from
+  ([`lib.rs:135`](../crates/localapi/src/lib.rs#L135)), parsed from
   `firewall-cmd --info-zone` ([`hostfw.rs:45`](../crates/tunnel-core/src/overlay/hostfw.rs#L45))
   or `ufw status verbose` ([`hostfw.rs:130`](../crates/tunnel-core/src/overlay/hostfw.rs#L130)).
 - `roomler status` prints it only when the firewall limits what a mesh peer
-  reaches ([`localclient.rs:3244`](../agents/roomler-cli/src/localclient.rs#L3244)):
+  reaches ([`localclient.rs:3254`](../agents/roomler-cli/src/localclient.rs#L3254)):
 
   ```text
     host fw     firewalld has roomler0 in no zone, so the default zone public applies: mesh peers reach only dhcpv6-client, ssh here
@@ -1124,7 +1130,7 @@ network and the node that sent the frame. Its overlay-ACL line,
 
 ⚠️ **Since rc.400 the always-on floor opens `/derp` on every node at startup**
 (`ROOMLERD_OVERLAY_DERP_FLOOR`, default on;
-`crates/tunnel-core/src/overlay/runtime.rs:2749`), so that DERP can carry every
+`crates/tunnel-core/src/overlay/runtime.rs:2748`), so that DERP can carry every
 fresh pair from birth while better tiers upgrade over it. A DERP verdict from the
 server opens it mid-run too (below). The lazy rule below is what a node does with
 the floor switched off.
@@ -1155,7 +1161,7 @@ with the floor off the other two did nothing: the stamp's probe never started, a
 establishing pair waited in `derping` with no carrier and no deadline. The relay
 coordinator now holds the opener, and the first DERP verdict that finds no mux opens
 it, once (`RelayCoordinator::open_derp_mux_for_verdict`,
-`crates/tunnel-core/src/overlay/relay_link.rs:876`).
+`crates/tunnel-core/src/overlay/relay_link.rs:990`).
 
 ```mermaid
 flowchart TD
@@ -1189,10 +1195,10 @@ flowchart TD
   `ROOMLERD_OVERLAY_DERP_START_BOUND` (§9).
 - **A WS that never registers reads down from the moment it was opened.** After
   `DERP_WS_DOWN_EVIDENCE` (60 s, `relay_link.rs:123`) the verdict is one this node
-  cannot serve (`derp_servable`, `:911`): the pair takes the tier it would have had
+  cannot serve (`derp_servable`, `:1025`): the pair takes the tier it would have had
   without the verdict, and its relay requests report `derp_mux_failed`
-  (`derp_evidence_failed`, `:971`). A single-relay dialer asks the server for nothing
-  (its anchor does), so it sends one request only to report (`request`, `:1931`). The
+  (`derp_evidence_failed`, `:1085`). A single-relay dialer asks the server for nothing
+  (its anchor does), so it sends one request only to report (`request`, `:2045`). The
   grant that answers it is dropped, as PR-B2's warm leg drops its own; the re-stamp is
   what moves the anchor back to TURN, and the dialer dials the anchor's relayed address
   as before.
@@ -1261,7 +1267,7 @@ flowchart TD
   through a regional outage, as before: falling back without the evidence would only
   make the server push the pin again.
 - **Each wait says why**, one line a peer per reason per 5 minutes
-  (`note_derp_wait`, `:907`): the stamp waits on the mux, a carrier build is withheld
+  (`note_derp_wait`, `:1062`): the stamp waits on the mux, a carrier build is withheld
   until it registers, or the node cannot serve the verdict. Before #2992 a stamped pair
   that never moved logged nothing.
 
@@ -1339,7 +1345,7 @@ where the same hosts took 3.1 s on the ladder and the same promotes' other hosts
 
 | Lever | What it changes | Switch |
 |---|---|---|
-| Flat redial | On a 502 at the upgrade, the control socket and the central `/derp` socket redial every 0.5 to 1 s instead of waiting out the next step (`agents/roomlerd/src/ws_connect.rs:75`), up to 30 times an outage. Every other failure keeps the ladder (with one aside for the control socket: after a dial with no HTTP answer, the ladder's wait can end once another socket of the daemon has reached the server. That is the path wake, `ws_path_wake`, FR-22 Part 6: [real-time.md](real-time.md#the-path-wake-fr-22-part-6)). The flat redial is in every agent since 0.4.200. With the pre-pull it had about 1 s a wave left to buy, and it bought most of it: 1.9–2.9 s with it on, against 3.1 s for the same hosts on the ladder (FR-28's AC3, read 2026-11-22) | `ws_flat_redial`, default OFF |
+| Flat redial | On a 502 at the upgrade, the control socket and the central `/derp` socket redial every 0.5 to 1 s instead of waiting out the next step (`agents/roomlerd/src/ws_connect.rs:80`), up to 30 times an outage. Every other failure keeps the ladder (with one aside for the control socket: after a dial with no HTTP answer, the ladder's wait can end once another socket of the daemon has reached the server. That is the path wake, `ws_path_wake`, FR-22 Part 6: [real-time.md](real-time.md#the-path-wake-fr-22-part-6)). The flat redial is in every agent since 0.4.200. With the pre-pull it had about 1 s a wave left to buy, and it bought most of it: 1.9–2.9 s with it on, against 3.1 s for the same hosts on the ladder (FR-28's AC3, read 2026-11-22) | `ws_flat_redial`, default OFF |
 | Pre-pull | With #3320, a promote puts the image on both nodes 30 s before the roll, so a replacement starts without pulling ([deployment.md](deployment.md)). In force since 2026-11-07: a roll takes 25 s instead of 33.9 s (the table above) | The deploy repo's DaemonSet file |
 
 ⚠️ **A server that accepts and drops must still climb** (#2221), or a fleet reconnects to it every second. So only a
@@ -1442,7 +1448,7 @@ match this node`), and an org-relay grant that needs them is refused.
       T -->|"the peer's WireGuard handshake on it"| M["the pair moves"]
       T -->|"nobody within its window"| S["the pair stays on /derp<br/>no strike, no second try"]
       T -->|"a direct probe wants the slot"| S
-      T -->|"/derp unanswered, or down,<br/>15 s after the link was ready"| I
+      T -->|"the /derp socket is down,<br/>15 s after the link was ready"| I
       style M fill:#d7f8d7
       style S fill:#d7f8d7
   ```
@@ -1475,6 +1481,54 @@ match this node`), and an org-relay grant that needs them is refused.
   during which nobody looks. A regrade tries one address. The anchor's list does not say
   which of its addresses is for whom, so that one can be another device's or a dead one, and
   the pair then stays on `/derp` until a later regrade.
+* **A `/derp` link that nobody answers on is no carrier** (#5321). The floor is up at this
+  end and reaches nobody, because the peer's own `/derp` is down. The sweep gives such a
+  link up after 20 to 45 s and puts the next one in its place in the same moment, and the walk
+  builds a relay link only for a peer without a carrier. So nobody came to that pair: the end
+  that dials the anchor's address stayed on its floor with the address in its netmap, and an
+  anchor asked for a relay twice more and never again, because each dead floor began the wait
+  before the next request anew. Now such a pair is looked at on every 5 s tick
+  (`try_beside_a_mute_derp`,
+  `crates/tunnel-core/src/overlay/runtime/relay_try.rs:302`):
+
+  ```mermaid
+  flowchart TD
+      F["the pair is on a /derp link"] --> A{"was it ever answered?"}
+      A -->|"yes"| N["nothing of this applies"]
+      A -->|"no: 15 s old, or the one before it went silent"| P{"is /derp the pair's place?<br/>a pin, a DERP verdict, a path<br/>too small for TURN"}
+      P -->|"yes"| N
+      P -->|"no"| R{"which end is this?"}
+      R -->|"the dialler"| D["dial an address of the anchor's:<br/>a new one at once, the same one<br/>again after 60 s to 5 min"]
+      R -->|"the anchor"| K["ask for an allocation as before:<br/>from the third dead link on<br/>after 60 s to 5 min"]
+      D --> B["tried beside /derp"]
+      K --> B
+      B -->|"the peer's WireGuard handshake on it"| M["the pair moves"]
+      B -->|"nobody"| S["the pair stays on /derp,<br/>which answers when it is back"]
+      style N fill:#d7f8d7
+      style M fill:#d7f8d7
+  ```
+
+  - **It moves on an answer only.** While its own `/derp` socket is up, an end does not put a
+    relay link in the place of a `/derp` link that was never answered, however long that is
+    silent (`ReadyLink::beside_only`). It used to after 15 s. At a start the server's first
+    word can make the end that dials the owner of an address for a moment. That end then sat
+    on its own address, where nobody dials it, for a minute. Where TURN is stopped
+    too, the pair does not go to and fro between two dead links, no dialler is held to be
+    unable to dial, and `/derp` is there when it comes back.
+  - **The `/derp` link is not given up while the try runs**, or the try would end with it.
+  - **What it costs.** A dial costs the server nothing: no request, no allocation. The wait
+    before an anchor asks again is the one there was (60, 120, 240, then 300 s,
+    `relay_death_backoff`). It runs out now, and one request ends it. The fourth request
+    inside 10 minutes lets the server pin the pair to `/derp` for 30 minutes, as ever. An
+    end that cannot hold `/derp` reports so, and that report ends the pin
+    ([§6](#6-derp-in-detail)).
+  - **Several addresses.** The list of an anchor on an older release does not say whose
+    address is whose. The dialler goes through them, 10 s each, and does not stop at one that
+    is another device's.
+  - **An older peer.** Each end acts for itself. A dialler with this change brings the pair up
+    with any anchor. An older dialler stays on its `/derp` link as long as its `/derp` socket is up, as before.
+
+  The switch is `ROOMLERD_OVERLAY_DERP_MUTE_RELAY` (§9). It needs `…_RELAY_MBB`.
 * **Strategy recompute** — a peer's `srflx_endpoints` arrive on a *later* trickle
   than its join, so during that window a UDP-capable peer briefly looks
   UDP-blocked. The relay coordinator therefore stores the strategy each link was
@@ -1542,8 +1596,8 @@ match this node`), and an org-relay grant that needs them is refused.
   while the router read online. A wave now also restores them:
   - **What is defended.** Per installed peer, the subnets its crypto-router
     entry holds (what install routed, `WgDevice::peer_subnets`, read on the
-    select loop at `crates/tunnel-core/src/overlay/runtime.rs:3637` and
-    `crates/tunnel-core/src/overlay/runtime.rs:3859`) that the network map
+    select loop at `crates/tunnel-core/src/overlay/runtime.rs:3635` and
+    `crates/tunnel-core/src/overlay/runtime.rs:3857`) that the network map
     still approves (`defended_subnets_of`,
     `crates/tunnel-core/src/overlay/runtime/route_guard.rs:138`). An approved
     subnet that no install has routed yet is not defended: an OS route with
@@ -1599,7 +1653,7 @@ match this node`), and an org-relay grant that needs them is refused.
     policy, not the guard's.
   - **Both INFO lines reach the log on every packaged host** (#4380). They
     are said on a target of their own, `tunnel_core::overlay::route_guard`
-    (`ROUTE_GUARD_LOG`, `crates/tunnel-core/src/overlay/mod.rs:127`), which
+    (`ROUTE_GUARD_LOG`, `crates/tunnel-core/src/overlay/mod.rs:129`), which
     the daemon's log filter keeps at INFO whatever `RUST_LOG` says
     (`crates/agent-core/src/logging.rs:533`), as FR-110 does for `sockbuf`
     ([fleet-rpc.md](fleet-rpc.md)). The Linux package's units and the macOS
@@ -1843,8 +1897,8 @@ counters. When boringtun's own handshake expiry marks a carrier dead, the
 rebuild WARN now says so (`overlay: relay carrier's WireGuard handshake expired
 (its own initiation went unanswered for 90 s …)`), where it used to blame a
 `/derp` WS that never closed
-(`crates/tunnel-core/src/overlay/runtime/establish.rs:684`, `:800`, and the
-direct carrier's line at `:763`).
+(`crates/tunnel-core/src/overlay/runtime/establish.rs:698`, `:814`, and the
+direct carrier's line at `:777`).
 
 ### Only the daemon holds the TUN device
 
@@ -2127,7 +2181,7 @@ names: MagicDNS listened on `<self>:53`, and since #5308 a query to that port is
 handed to it ([magicdns.md](magicdns.md#macos-port-53-is-the-virtual-machines-5308))
 (`crates/tunnel-core/src/overlay/runtime.rs:2572`), and macOS sends the overlay
 zone there (`runtime.rs:2607`, then
-`crates/tunnel-core/src/overlay/dns.rs:692`). Linux and Windows deliver such a
+`crates/tunnel-core/src/overlay/dns.rs:712`). Linux and Windows deliver such a
 packet through their kernel's local route for the address, and the daemon
 never sees it.
 
@@ -2231,7 +2285,7 @@ to a third, with a live SSH session on it, while `roomler peers` on each printed
 control socket was down, under a rule written before the runtime outlived it.
 
 Each org's list is now decided by that org's own control socket and runtime (`fn peers`,
-`agents/roomlerd/src/localapi_state.rs:1264`, through `Listing`, `:2753`):
+`agents/roomlerd/src/localapi_state.rs:1351`, through `Listing`, `:2869`):
 
 | That org's control socket | Its overlay runtime | Listed |
 |---|---|---|
@@ -2245,9 +2299,9 @@ Each org's list is now decided by that org's own control socket and runtime (`fn
   `overlay::runtime_alive` (`agents/roomlerd/src/overlay.rs:122`): the tenant's
   runtime slot exists and its event channel is open. The daemon builds its
   LocalAPI state only with that probe (`DaemonState::for_daemon`,
-  `localapi_state.rs:612`, from `agents/roomlerd/src/app.rs:5739`); the
+  `localapi_state.rs:615`, from `agents/roomlerd/src/app.rs:5739`); the
   constructor without one is test-only.
-- **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1088`) is
+- **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1104`) is
   additive. Its `since_ms` is when this device lost that socket, stamped by the
   connection's guard before its flag drops
   (`agents/roomlerd/src/signaling.rs:1139`); the server's last frame came at most
@@ -2259,7 +2313,7 @@ Each org's list is now decided by that org's own control socket and runtime (`fn
 - **Several orgs.** Each org's rows carry their own mark and time: the primary's
   outage no longer hides a secondary's live peers, and a secondary's outage no
   longer lists its peers as live. An org has one view for the daemon's life
-  (`org_view`, `localapi_state.rs:593`), its loop spawned again included: the
+  (`org_view`, `localapi_state.rs:596`), its loop spawned again included: the
   runtime may be the one the loop before started, re-attached with its view, so a
   new view could stay empty while the old one holds the live peers (#4461). The
   view is kept by the org's tenant, as its runtime is, and the org's row gives
@@ -2267,7 +2321,7 @@ Each org's list is now decided by that org's own control socket and runtime (`fn
   so by its label the next org to take it was shown the left org's peers.
 - **What reads it.** `roomler peers` prints the rows as it always did, then one
   line per org whose socket is down and which columns are live
-  (`control_down_lines`, `agents/roomler-cli/src/localclient.rs:3418`):
+  (`control_down_lines`, `agents/roomler-cli/src/localclient.rs:3428`):
 
   ```
     control plane unreachable (lost 12m ago): peers listed from what this device's mesh still holds.
@@ -2308,6 +2362,7 @@ prefix is still honoured.
 | `…_DATA_PROOF` | **on** (#3618) | a direct carrier that never brought a data packet is asked before the one-way count gives it up, and the address of one that answers is passed by for 15 minutes: from its tier's second loss in an hour on, and in place of a direct path that works from the first ([a path that passes handshakes and loses data](overlay-nat-traversal.md#a-path-that-passes-handshakes-and-loses-data)); off = 60 s each time. It acts on its own node only |
 | `…_DERP_QUIET` | **on** (FR-139) | the `/derp` writer drops a carrier frame that was queued before its socket registered, for a carrier a direct one has replaced since: a restart's stray frame, which an older peer follows ([verify, then follow](overlay-nat-traversal.md#verify-then-follow-the-demote-follow-is-make-before-break-fr-139)); off = it goes out |
 | `…_DERP_START_BOUND` | **on** (#5321) | the `/derp` socket of the start reads down when it has not registered within 60 s, so its floors give way to a relay and the server is told (§6); off = it reads up until a socket it had closes. It acts on its own node only |
+| `…_DERP_MUTE_RELAY` | **on** (#5321) | a pair on a `/derp` link that nobody answers on gets its relay link tried beside it, dialled or allocated, and the wait before a relay is asked for again runs out (§8); off = the end that dials stays on `/derp` until somebody answers there, and after three dead links in a row no relay is asked for, as before. It needs `…_RELAY_MBB`, and acts on its own node only |
 | `…_ORG_RELAY` | off | ride a tenant-owned org relay when the server mints a session for a pair (FR-19 P4b); serving is `RELAY_SERVER_ENABLED` |
 | `…_PATHMON` | **on** | path-monitor telemetry (`on`/`shadow`/`off`). Selection is always monitor-driven since rc.282 — non-`on` values only silence the 10-min decision summaries |
 | `…_ROUTE_EVENTS` | **on** | event-driven route guard: OS route-change subscription driving immediate re-asserts; off = 2 s blind tick only |
@@ -2321,7 +2376,10 @@ prefix is still honoured.
 
 One DERP knob sits outside that prefix: the queue's age bound,
 `ROOMLERD_DERP_QUEUE_MAX_AGE_MS`, default 100, where `0` turns the check off
-(FR-18, §6). The `/derp` socket's send-buffer cap has no switch.
+(FR-18, §6). The `/derp` socket's send-buffer cap has no switch. Another is Linux'
+`ROOMLERD_DNS_LINK_KEEP`, **on** (#5363): the DNS settings of the overlay's link are
+[written again](overlay-exit-nodes.md#linux-the-links-settings-are-written-again-5363)
+when something takes them away; off = they are only looked at.
 
 Joining the mesh at all additionally requires `overlay_enabled = true` in the
 node config and a build carrying the `overlay-l3` (or `overlay-netstack`)

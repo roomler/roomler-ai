@@ -293,7 +293,7 @@ pub(super) fn capture_stage(
         return (capturer, None);
     }
     let (opens, cdc, paths) = (pipeline.opens(), control_dc.clone(), media_paths.clone());
-    let (capturer, stage) = crate::capture::stage::start(
+    let (capturer, stage) = pipeline.on_a_stage(crate::capture::stage::start(
         capturer,
         target_fps,
         &session_id.to_hex()[18..],
@@ -306,7 +306,7 @@ pub(super) fn capture_stage(
             ))
         }),
         Box::new(move |from, to, why| crate::media_plan::capture_rung(session_id, from, to, why)),
-    );
+    ));
     if stage.is_none() {
         self::refused(session_id, STAGE_NOT_STARTED);
     }

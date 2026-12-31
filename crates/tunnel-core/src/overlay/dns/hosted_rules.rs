@@ -240,7 +240,7 @@ async fn the_start_after() -> Met {
     assert_eq!(super::run_cmd(args.into()).await, Step::Done);
     let waited = from.elapsed();
     let first_change_finds = std::fs::read_to_string(&first).expect("its list");
-    let guard = super::configure_os(AT_LOCALHOST, NEXT, None, false).await;
+    let guard = super::configure_os(AT_LOCALHOST, NEXT, None).await;
     let guard = guard.expect("nothing is in flight");
     assert!(guard.active(), "the setup took");
     say(&format!(
@@ -405,7 +405,7 @@ async fn a_rule_of_ours_is_known_and_another_programs_stays() {
     assert!(took < Duration::from_millis(500), "no powershell: {took:?}");
 
     // A zone's, by the daemon's own setup.
-    let guard = super::configure_os(AT_LOCALHOST, ZONE, None, false).await;
+    let guard = super::configure_os(AT_LOCALHOST, ZONE, None).await;
     let guard = guard.expect("nothing is in flight");
     assert!(guard.active(), "the setup took");
     // As in a process that ends with no destructor.
@@ -476,7 +476,7 @@ async fn a_rule_of_ours_is_known_and_another_programs_stays() {
 
     // The daemon stops with a zone set. Its setup clears by namespace, so the
     // rule another program had for it is gone.
-    let guard = super::configure_os(AT_LOCALHOST, ZONE, None, false).await;
+    let guard = super::configure_os(AT_LOCALHOST, ZONE, None).await;
     let guard = guard.expect("nothing is in flight");
     assert!(guard.active(), "the setup took");
     assert_eq!(super::exit_dns_left(), Left::Zones);
@@ -486,7 +486,7 @@ async fn a_rule_of_ours_is_known_and_another_programs_stays() {
     super::note_stopping();
     let from = Instant::now();
     drop(guard);
-    let late = super::configure_os(AT_LOCALHOST, "late-5223.invalid", None, false).await;
+    let late = super::configure_os(AT_LOCALHOST, "late-5223.invalid", None).await;
     let took = from.elapsed();
     say(&format!(
         "a zone's end and a setup after the stop took {} us",

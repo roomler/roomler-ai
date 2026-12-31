@@ -194,6 +194,21 @@
 //!   thing that can come. Where nothing came and no file of ours waits, it takes the note
 //!   back (`MsiSetMode`). An entry it cannot place counts as one that waits, and with no
 //!   list from before, or under `REBOOT=Force`, it leaves the note alone.
+//!
+//! ## #5367, #5355 — a per-user update meets no file in use
+//!
+//! In the per-User package alone, as the person who runs it, and never as the system.
+//! Without administrator rights nothing can be left to the next start of Windows, and an
+//! update that fails past the old version's removal leaves that person with no version
+//! registered.
+//!
+//! - [`msi::LookFirst`]: immediate, before `InstallValidate`: whether another program
+//!   holds a file that the copy replaces ([`look`]). [`msi::StopOverAHeldFile`] then ends
+//!   the run, before anything is changed. It is the one entry point that can.
+//! - [`msi::MoveFilesAside`], its rollback [`msi::PutFilesBackOnRollback`],
+//!   [`msi::SettleFilesAside`] and [`msi::ClearFilesAside`]: our own files, which are in
+//!   use as the daemon runs, have another name while the old version goes and the new
+//!   files come ([`aside`]).
 #![cfg_attr(
     test,
     allow(
@@ -202,7 +217,9 @@
     )
 )]
 
+pub mod aside;
 pub mod carry;
+pub mod look;
 pub mod restart;
 pub mod stop_first;
 

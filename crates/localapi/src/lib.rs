@@ -31,6 +31,11 @@ pub use devices::{
     MeshEdgeEndLite, MeshEdgeLite, MeshNodeLite, MeshView, UpdateWaitLite,
 };
 
+// #2092 (FR-100) — the browsers this device remembers: the list, taking one
+// off it, and its reset.
+mod browsers;
+pub use browsers::{BrowsersAsk, TrustedBrowser, TrustedBrowsersInfo};
+
 // FR-168 — `roomler update push`: the verb's answer, one row a target.
 mod update_push;
 pub use update_push::UpdatePushRow;
@@ -207,6 +212,12 @@ pub struct NodeStatus {
     /// the overlay runtime alongside the v4. Absent on a v4-only daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_ip6: Option<String>,
+    /// #5363 — whether the overlay's interface holds `overlay_ip6`, read as `Status` is
+    /// asked: that address is worked out from `overlay_ip`, and a host can have lost it
+    /// (IPv6 switched off, taken away) or never got it. Linux only. Absent = nobody
+    /// looked: another OS, no interface of its own (netstack), an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_ip6_held: Option<bool>,
     /// #2892 — the daemon whose NETWORK these fields describe, when it is not
     /// this one. A Mac's per-user half runs no overlay node, so it answers
     /// `overlay_ip`, `overlay_ip6`, `exit_node` and `dns` with the ROOT half's
@@ -928,6 +939,11 @@ pub struct DnsStatus {
     /// nothing is claimed that was never measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os_steer_bypassed: Option<String>,
+    /// #5363 — why the steer that was written is not in effect now, as the daemon last
+    /// looked at it: another program took it away, or what holds it does not run. Linux
+    /// only. `None` elsewhere and from an older daemon, where nothing looks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_steer_lost: Option<String>,
     /// #1363 — the measured outcome: what the OS made of
     /// `_roomler-probe.<magic domain>` and when. `None` from a daemon that
     /// predates the measurement; its clients then print today's words and
@@ -2047,6 +2063,16 @@ pub enum Request {
     /// ([`is_unknown_verb`]), and the asker goes on as before it. Not on the person
     /// socket ([`person_may`]).
     UpdateHolds,
+    /// #2092 — the browsers this device remembers (`peer_auth`), of every
+    /// organization it is in. It changes nothing. It and the two below answer
+    /// [`Response::TrustedBrowsers`], and all three are for the person at the
+    /// screen, SYSTEM, an elevated administrator or root alone (`browsers.rs`).
+    TrustedBrowsers,
+    /// #2092 — take one browser off the list, by its whole key.
+    TrustedBrowserRemove { key: String },
+    /// #2092 — empty the list, so that this device meets every browser anew.
+    /// The way back into a device whose list refuses everyone.
+    TrustedBrowsersReset,
 }
 
 /// #5132 — [`Request::UpdateHolds`]'s answer. Every field defaults, so an answer that
@@ -2443,6 +2469,8 @@ pub enum Response {
     UpdateAskRecorded,
     /// #5132 — answer to [`Request::UpdateHolds`].
     UpdateHolds(UpdateHoldsInfo),
+    /// #2092 — answer to [`Request::TrustedBrowsers`] and its two changes.
+    TrustedBrowsers(TrustedBrowsersInfo),
     /// FR-85 — the recorder's state, answering [`Request::RecordStart`],
     /// [`Request::RecordStop`] and [`Request::RecordStatus`].
     Recording(RecordingState),
@@ -3628,6 +3656,15 @@ pub trait LocalApiState: Send + Sync {
         Response::ExternalPassword(ExternalPasswordState::default())
     }
 
+    /// #2092 — the browsers this device remembers: read them, take one off,
+    /// or start over (async: file I/O). The caller's right to ask was decided
+    /// before this. Default: unsupported; the agent daemon overrides.
+    async fn trusted_browsers(&self, _ask: BrowsersAsk<'_>) -> Response {
+        Response::Error {
+            message: "this node keeps no list of browsers".into(),
+        }
+    }
+
     async fn tail_log(&self, _source: &str, _max_bytes: Option<u64>) -> Response {
         Response::Error {
             message: "log tailing is not supported on this node".into(),
@@ -3812,7 +3849,8 @@ pub enum Scope {
     /// The person-at-the-device socket of a Linux system install, and of a
     /// Mac's root half ([`serve_person_socket`]): only what that person needs
     /// to see who is viewing their screen, end it, answer a consent prompt,
-    /// record it, see the devices the machine's private network lets it see
+    /// record it, see and start over the browsers it remembers (#2092), see the
+    /// devices the machine's private network lets it see
     /// and what the device can encode (#3831), and set the keys that are that
     /// person's own call (#2871).
     ///
@@ -4193,7 +4231,13 @@ pub fn person_may(req: &Request) -> bool {
         // person can reach anyway. The dispatcher takes it only from the
         // socket's own person, never root, and only for as long as the
         // connection stays open.
-        | Request::ConsentRelaying => true,
+        | Request::ConsentRelaying
+        // #2092 — which browsers open a session on this person's screen, and
+        // starting that list over: `peer_auth`, the switch over it, is theirs
+        // below already. The seat is asked again before each (`browsers.rs`).
+        | Request::TrustedBrowsers
+        | Request::TrustedBrowserRemove { .. }
+        | Request::TrustedBrowsersReset => true,
         // #2871 (design A) — and `ConfigSet` of exactly the keys that are the
         // console person's call (`CONSOLE_PERSON_KEYS`): where their incoming
         // files land, whether a controller may record their screen, what a
@@ -4302,6 +4346,7 @@ fn not_on_the_person_socket() -> Response {
     Response::Error {
         message: "this is the person-at-the-device socket of a system install: it shows who is \
                   viewing this screen, ends it, answers consent prompts, records this screen, \
+                  keeps the list of browsers that connect to it, \
                   lists the devices this machine's private network reaches, its links to them \
                   and what this device can encode, and shows this device's settings, changing \
                   only the ones that are the person at the device's own call. Everything else \
@@ -4488,6 +4533,9 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
         | Request::Mesh { .. }
         | Request::ConsentRelaying
         | Request::UpdateHolds
+        | Request::TrustedBrowsers
+        | Request::TrustedBrowserRemove { .. }
+        | Request::TrustedBrowsersReset
         | Request::RestartDaemon { .. } => Response::Error {
             message: "this verb must be served on the async path".into(),
         },
@@ -4719,6 +4767,16 @@ where
                 Ok(Request::ExternalPasswordClear) => state.external_password_clear().await,
                 // Read-only, and it never carries the record: anyone may ask.
                 Ok(Request::ExternalPasswordStatus) => state.external_password_status().await,
+                // #2092 — the browsers this device remembers, behind one gate
+                // for the list and its two changes (`browsers.rs`).
+                Ok(
+                    ref req @ (Request::TrustedBrowsers
+                    | Request::TrustedBrowserRemove { .. }
+                    | Request::TrustedBrowsersReset),
+                ) => match BrowsersAsk::of(req) {
+                    Some(ask) => browsers::serve(ask, state, &peer, scope).await,
+                    None => handle(req, state),
+                },
                 Ok(Request::TailLog { source, max_bytes }) => {
                     state.tail_log(&source, max_bytes).await
                 }
@@ -7711,6 +7769,7 @@ mod tests {
                 tenant_id: Some("t1".into()),
                 overlay_ip: Some("100.64.0.2".into()),
                 overlay_ip6: None,
+                overlay_ip6_held: None,
                 network_from: None,
                 connected: true,
                 power: None,
@@ -10952,6 +11011,11 @@ mod tests {
             // half's consent questions; taken from the socket's own person
             // only, on the dispatcher's own check.
             r#"{"t":"consent_relaying"}"#,
+            // #2092 — the browsers that open a session on their screen, and
+            // starting that list over (the seat is asked again on top).
+            r#"{"t":"trusted_browsers"}"#,
+            r#"{"t":"trusted_browser_remove","d":{"key":"k"}}"#,
+            r#"{"t":"trusted_browsers_reset"}"#,
         ];
         for j in allowed {
             let req: Request = serde_json::from_str(j).unwrap();

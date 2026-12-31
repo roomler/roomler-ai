@@ -738,6 +738,24 @@ impl Facts {
     }
 }
 
+/// #5337 — whether a stage has let its capture go and has no new one yet: from
+/// just before the old one's drop, through the backoff and the open, to the new
+/// one's facts. A pump that opens its capture itself sends nothing meanwhile;
+/// one on a stage sends its last picture again, so a picture that goes out does
+/// not say that the capture is there. Never set once the stage has ended.
+#[derive(Clone, Default)]
+pub struct Reopening(Arc<AtomicBool>);
+
+impl Reopening {
+    pub fn now(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn set(&self, reopening: bool) {
+        self.0.store(reopening, Ordering::Release);
+    }
+}
+
 struct Shared {
     slot: LatestSlot<Staged>,
     stop: CancellationToken,
@@ -760,6 +778,7 @@ struct Shared {
     /// FR-167 #5036 — frames a reopen drained from the slot, each with the
     /// frames it replaced, since the pump last asked ([`Stage::take_drained`]).
     drained: AtomicU32,
+    reopening: Reopening,
     ended: Mutex<bool>,
     ended_cv: Condvar,
 }
@@ -813,6 +832,7 @@ impl Drop for EndGuard {
             }
         }
         drop(shared.slot.drain());
+        shared.reopening.set(false);
         shared.slot.close();
         *lock(&shared.ended) = true;
         shared.ended_cv.notify_all();
@@ -851,6 +871,13 @@ impl Stage {
     /// has its facts written, its arm among them.
     pub fn take_reopens(&self) -> u32 {
         self.shared.reopens.swap(0, Ordering::AcqRel)
+    }
+
+    /// #5337 — what tells that this stage opens its capture again, for who has
+    /// no hold on the stage: the pipeline that shares its picture
+    /// (`media_share::Pipeline::on_a_stage`).
+    pub fn reopening(&self) -> Reopening {
+        self.shared.reopening.clone()
     }
 
     /// FR-167 #5036 — the frames reopens drained from the slot since the last
@@ -1160,6 +1187,7 @@ pub fn start(
         due: Mutex::new(None),
         reopens: AtomicU32::new(0),
         drained: AtomicU32::new(0),
+        reopening: Reopening::default(),
         ended: Mutex::new(false),
         ended_cv: Condvar::new(),
     });
@@ -1691,6 +1719,8 @@ impl Run {
         // info meanwhile never names the arm the pipeline just cleared.
         self.facts.arm = None;
         self.publish_facts();
+        // #5337 — ended below, or with the stage (`EndGuard`).
+        self.shared.reopening.set(true);
         // From here on nothing the old capture produced reaches the pump: the
         // slot is drained, a frame withheld at the gate or not, as the pump's
         // own clock, whose reopen is inline, leaves no older frame to take. A
@@ -1773,6 +1803,7 @@ impl Run {
         // Once the new facts are written: the pump sends `rc:video-info`
         // again, with the new capture's arm (#3918).
         self.shared.reopens.fetch_add(1, Ordering::AcqRel);
+        self.shared.reopening.set(false);
         Some(fresh)
     }
 }
@@ -4272,7 +4303,7 @@ mod tests {
             // #5011 M1: decided before the first open, which it tells.
             "let staged = capture::stage::dc_capture_stage(&media_paths, pace_capture);",
             "if staged && capturer.unavailable().is_none() {",
-            "(capturer, stage) = capture::stage::start(",
+            "(capturer, stage) = pipeline.on_a_stage(capture::stage::start(",
             "if let Some(s) = stage.as_ref() { s.reopen_at(target_fps); } else {",
             "let opens_epoch = stage.as_ref().map(|_| pipeline.opens_epoch());",
             "if let Some(s) = stage.as_ref() { s.hold(); }",

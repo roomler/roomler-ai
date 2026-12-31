@@ -20,7 +20,7 @@ the code of #4534.
 
 Every self-update ends in a verdict. The updater spawns a **post-install
 watcher** beside the installer (`updater::spawn_installer_with_watch`,
-`agents/roomlerd/src/updater.rs:2022` → `spawn_watcher`, `:3042`), the watcher
+`agents/roomlerd/src/updater.rs:2141` → `spawn_watcher`, `:3162`), the watcher
 waits the installer out where there is anything to wait for, runs the new
 binary's `--version`, and writes a typed record to `<log_dir>/last-install.json`
 (`post_install::watch`, `agents/roomlerd/src/post_install.rs:468`).
@@ -38,7 +38,7 @@ reading was wrong about which mattered:
 | | What | Fixed |
 |---|---|---|
 | 1 | Both Linux install paths complete **inside the daemon** (the tarball path inline, the `.deb` path `wait()`ing on `apt-get`), so the pid handed to the watcher was the daemon's own or a corpse. Polling it made the watcher's only exit condition **its parent's death**, which is also what tears down the unit's cgroup (`KillMode=control-group`) and kills it | P1, #1400: `should_wait_for_installer` skips the wait for an install that already finished (`post_install.rs:459`); #1457 dropped the 2 s settle for the same case, the whole remaining window |
-| 2 | On the `.deb` path there was **no watcher to kill**: `apt` replaces `/usr/bin/roomlerd`, the running image is unlinked, `current_exe()` reads `/usr/bin/roomlerd (deleted)`, and `Command::spawn` on that path fails ENOENT. 21 `post-install watcher spawn failed` in seven days against zero `post-install watcher started` | P2, #1427: `strip_deleted_suffix` recovers the path and the spawn refuses a path that is not there (`updater.rs:2996`) |
+| 2 | On the `.deb` path there was **no watcher to kill**: `apt` replaces `/usr/bin/roomlerd`, the running image is unlinked, `current_exe()` reads `/usr/bin/roomlerd (deleted)`, and `Command::spawn` on that path fails ENOENT. 21 `post-install watcher spawn failed` in seven days against zero `post-install watcher started` | P2, #1427: `strip_deleted_suffix` recovers the path and the spawn refuses a path that is not there (`updater.rs:3116`) |
 
 ## 2. The record
 
@@ -117,7 +117,7 @@ sequenceDiagram
 > the daemon's `started_at_ms` is 1792967954; the watcher's `finished_unix` is
 > 1792967960. For those seconds the record honestly reads `InProgress`, which
 > is why the daemon reads the file **on every answer** rather than once at
-> startup (`DaemonState::status`, `agents/roomlerd/src/localapi_state.rs:1193`),
+> startup (`DaemonState::status`, `agents/roomlerd/src/localapi_state.rs:1280`),
 > and why a fresh `InProgress` is "still at work", not a failure (§4).
 
 ### On a per-Machine hop: what ended the watcher, and what #4302 changes
@@ -132,8 +132,8 @@ watcher's service check is the net for the hop where it does not.
 
 | | What changed | Where |
 |---|---|---|
-| 1 | The staged copy has the runtime libraries the MSIs place beside `roomlerd.exe` beside it, so everything it loads sits beside it. They go only into the updater's own staging folder; anywhere else the copy is staged as before | `stage_watcher_exe`, `agents/roomlerd/src/updater.rs:3228`; the list, `WATCHER_RUNTIME_LIBS`, `:3174`, which a test ties to what both MSIs ship |
-| 2 | A console of its own, with no window: `CREATE_NO_WINDOW` alone. Before, the watcher shared the old worker's console, and a control event sent to a console reaches every process in it. Not `DETACHED_PROCESS`: a console tool the watcher runs (`taskkill` on a wedge) would open a window on the signed-in desktop. Not a new process group: that turns Ctrl+C off for the watcher | `watcher_creation_flags`, `updater.rs:3165`, at the spawn `:3139` |
+| 1 | The staged copy has the runtime libraries the MSIs place beside `roomlerd.exe` beside it, so everything it loads sits beside it. They go only into the updater's own staging folder; anywhere else the copy is staged as before | `stage_watcher_exe`, `agents/roomlerd/src/updater.rs:3348`; the list, `WATCHER_RUNTIME_LIBS`, `:3294`, which a test ties to what both MSIs ship |
+| 2 | A console of its own, with no window: `CREATE_NO_WINDOW` alone. Before, the watcher shared the old worker's console, and a control event sent to a console reaches every process in it. Not `DETACHED_PROCESS`: a console tool the watcher runs (`taskkill` on a wedge) would open a window on the signed-in desktop. Not a new process group: that turns Ctrl+C off for the watcher | `watcher_creation_flags`, `updater.rs:3285`, at the spawn `:3259` |
 | 3 | The record names the watcher and any file of the install folder it holds when it begins (`watcher`, §2), and a console control event that stops it is noted in the record before the stop goes on | `watch`, `post_install.rs:491-519` |
 
 The console control handler (`on_console_event`, `post_install.rs:759`) never handles an
@@ -334,7 +334,7 @@ held and nothing made to fail, ends with the same service and nothing for the wa
 ## 4. The eight words
 
 The daemon reports the record as `NodeStatus.last_install`
-(`crates/localapi/src/lib.rs:490`), a `LastInstallStatus` (`:624`) whose
+(`crates/localapi/src/lib.rs:501`), a `LastInstallStatus` (`:635`) whose
 `status` is one of eight words — the six a record can hold, spelled exactly
 as the file and the watcher's `post-install verdict:` stdout line spell them so
 one grep finds all three surfaces (locked by
@@ -372,12 +372,12 @@ the devices page shows what it showed and `roomler status` on the device gives t
 checks do is in
 [installation.md](installation.md#a-program-that-holds-our-file-through-the-update-5122).
 
-The 25 min line is `LastInstallStatus::STALE_AFTER_SECS` (`crates/localapi/src/lib.rs:702`): the
+The 25 min line is `LastInstallStatus::STALE_AFTER_SECS` (`crates/localapi/src/lib.rs:713`): the
 watcher has 10 min on the installer and 10 more on a Windows wedge retry, and
 writes its verdict then. What follows is bounded too, 2 min settling the
 service and about 16 more when the install left none, or 10 when it left the
 wrong mode (§3), but the verdict is on disk before it, so no watcher writes one for an `InProgress` older than
-that (`never_reported`, `:712`).
+that (`never_reported`, `:723`).
 
 > ⚠️ **Three states must stay apart, and they do by construction.** A daemon
 > that predates the field sends no `last_install` key, and the CLI prints
@@ -411,7 +411,7 @@ record's file. On a Mac the machine's record speaks before both (#3808, below). 
   worker's own token, and only the S-1-5-18 SID is `SystemContext`
   (`agents/roomlerd/src/system_context/worker_role.rs:208`); `roomler status`
   shows the same fact as `privileged` (`process_is_privileged`,
-  `agents/roomlerd/src/localapi_state.rs:524`), `service (per-user)` when it is
+  `agents/roomlerd/src/localapi_state.rs:527`), `service (per-user)` when it is
   false. The dev box is the attended case (`privileged: false`): the 0.4.172
   and 0.4.174 records sit under the signed-in user's profile, while the SYSTEM
   profile's copy is a July `InProgress` for `agent-v0.3.0-rc.183` — a watcher
@@ -469,7 +469,7 @@ $ roomler status
   `.last_install`. The line sits right under `version` — the record and the
   binary it produced, together — and is printed only when the daemon reports
   the field (`print_status`, `agents/roomler-cli/src/localclient.rs:2575`;
-  the sentence per word, `last_install_line`, `:2987`).
+  the sentence per word, `last_install_line`, `:2997`).
 - **The startup log**: one line, always prefixed `last install:`, right after
   `agent starting` (`post_install::log_at_startup`, `post_install.rs:2618`,
   called from `run_cmd`, `agents/roomlerd/src/app.rs:4899`). `journalctl -u
@@ -496,7 +496,7 @@ $ roomler status
   altogether** — the same inherited pipe kept the exec's reader from EOF and
   made the outgoing worker overrun its stop budget — so `spawn_watcher` gives
   it `/dev/null` for all three on every platform (`without_caller_stdio`,
-  `agents/roomlerd/src/updater.rs:3024`, called at `:3126`). From the first
+  `agents/roomlerd/src/updater.rs:3144`, called at `:3246`). From the first
   update a 0.4.176+ daemon spawns, the journal shows the daemon's own
   `post-install watcher spawned` line and nothing from the watcher; the
   verdict reaches the record file and P3's two readers, and nothing else.
@@ -608,17 +608,17 @@ can name a person.
   refresher is a thread of its own (`health_words::start`,
   `health_words.rs:95`, started by `run_cmd` once enrolled,
   `agents/roomlerd/src/app.rs:5859`), and the hello and the heartbeat read only
-  its cache (`Announcer::now`, `agents/roomlerd/src/signaling.rs:9331`).
+  its cache (`Announcer::now`, `agents/roomlerd/src/signaling.rs:9333`).
   `start` waits up to 2 s for the first read (`FIRST_READ_WAIT`,
   `health_words.rs:43`), before the loop connects; a hello sent before it
   landed carries neither word, and the first beat after it re-announces.
 - ⚠️ **Stamped in `stub_caps`, as P7's `update_mode` is**
-  (`signaling.rs:9541`, `:9542`). A heartbeat that re-announces replaces the
+  (`signaling.rs:9571`, `:9572`). A heartbeat that re-announces replaces the
   stored caps whole (`AgentDao::update_capabilities`,
   `crates/services/src/dao/agent.rs:662`), so a word stamped in the hello alone
   would be erased at the first re-announce. The same beat gives §3's Windows
   case its re-announce: it compares what it read with what it last announced,
-  `Announced` whole (`if now == last.0`, `signaling.rs:9500`), so the
+  `Announced` whole (`if now == last.0`, `signaling.rs:9530`), so the
   `InProgress` of the first hello after an update is replaced on the first beat
   after the verdict lands: within the refresher's 30 s, or at once, since the
   settle asks for a read (`refresh_soon`, `app.rs:6372`).

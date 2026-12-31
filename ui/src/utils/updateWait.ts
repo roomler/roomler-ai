@@ -242,8 +242,9 @@ export function pushChip(
         text: 'update dropped',
         color: 'warning',
         tooltip:
-          'The device will not act on this update: auto-update is off on it, or the check or ' +
-          'download it asked for failed. ' +
+          'This update ended without an install: auto-update is off on the device, or its check, ' +
+          'download or install start failed. With auto-update on, the device goes on looking by ' +
+          'itself and can still install an update. ' +
           (held?.version
             ? heldSentence(caps)
             : 'Push again when the device can reach the update feed.'),

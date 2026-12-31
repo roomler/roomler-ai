@@ -24,10 +24,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use roomler_fetch::{Tries, WAITS};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::http::Bound;
+use crate::progress::ProgressEvent;
 
 /// #4815 — a metadata request: the installer's health JSON, or a release
 /// list. A small answer: 30 seconds for the whole, as before.
@@ -76,17 +78,88 @@ pub struct ArtifactHealth {
 /// `base` is the caller's already-normalised proxy base (no trailing
 /// slash); `user_agent` is caller-supplied so each wizard keeps its
 /// historical wire-visible UA.
+///
+/// #3509 — asked again where what failed can pass ([`ask_again`]), which `told` hears.
+/// `cancel` ends it at once ([`unless_cancelled`]). The file is then asked for by the
+/// release this answer names, not as "latest" once more ([`of_its_own_release`]).
 pub async fn resolve(
     base: &str,
     target: &str,
     version: &str,
     user_agent: &str,
+    cancel: &AtomicBool,
+    mut told: impl FnMut(ProgressEvent),
 ) -> Result<ArtifactHealth> {
     let client = crate::http::builder(METADATA)
         .user_agent(user_agent)
         .build()
         .context("building reqwest client")?;
-    resolve_on(&client, base, target, version).await
+    let mut tries = Tries::new(&WAITS, METADATA.total());
+    loop {
+        let asked = resolve_on(&client, base, target, version);
+        match unless_cancelled(cancel, asked).await {
+            Ok(health) => return Ok(of_its_own_release(health)),
+            Err(e) => ask_again(&mut tries, e, cancel, &mut told).await?,
+        }
+    }
+}
+
+/// #3509 — `health` with the file's address naming the health's own release. "Latest"
+/// can be the next release by the time the file is asked for, right after a release
+/// comes out, and one release's digest fits no other's file. The scripts do the same.
+fn of_its_own_release(mut health: ArtifactHealth) -> ArtifactHealth {
+    if let Some(route) = health.uri.strip_suffix("version=latest") {
+        health.uri = format!("{route}version={}", health.tag);
+    }
+    health
+}
+
+/// `asked`, or an error within a tenth of a second of the person's cancel: a request that
+/// waits for its answer looks at no flag, and may wait for its whole [`Bound`].
+async fn unless_cancelled<T>(
+    cancel: &AtomicBool,
+    asked: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let cancelled = async {
+        while !cancel.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        answer = asked => answer,
+        () = cancelled => Err(anyhow!("download cancelled")),
+    }
+}
+
+/// #3509 — a try failed with `e`: wait for the next one, or end with the error. Three
+/// tries, 2 s and 5 s apart, after a failure that can pass (a 5xx, no connection, a body
+/// that broke off), as `install.sh` and `install.ps1` make. Our server asks GitHub once
+/// for each, so a file is asked for three times at most.
+///
+/// `told` hears of the wait and of the try after it: the person sees a bar that stands,
+/// or a step that takes longer, and is told why.
+async fn ask_again(
+    tries: &mut Tries,
+    e: anyhow::Error,
+    cancel: &AtomicBool,
+    told: &mut impl FnMut(ProgressEvent),
+) -> Result<()> {
+    let passing = crate::http::is_passing(&e);
+    let again = tries.again(e, passing)?;
+    tracing::warn!("{again}");
+    let asking = |wait: Duration| ProgressEvent::AskingAgain {
+        next: again.next,
+        of: again.of,
+        wait_secs: wait.as_secs(),
+    };
+    told(asking(again.wait));
+    let wait = async {
+        tokio::time::sleep(again.wait).await;
+        Ok(())
+    };
+    unless_cancelled(cancel, wait).await?;
+    told(asking(Duration::ZERO));
+    Ok(())
 }
 
 /// [`resolve`] on a client the caller built (#3432: a test's, with a short
@@ -131,16 +204,21 @@ pub struct DownloadSpec<'a> {
 /// `on_progress(received_bytes)` after each chunk; the SPA throttles
 /// UI updates client-side.
 ///
-/// `cancel` is checked before each chunk write — callers that don't
-/// want mid-stream abort (the legacy wizards, preserving their
+/// `cancel` is checked before each chunk write, and while the request waits for its answer —
+/// callers that don't want mid-stream abort (the legacy wizards, preserving their
 /// step-boundary-only cancel granularity) pass a never-true static.
 ///
 /// Does NOT call [`verify_sha256`] itself — the caller chains them so
 /// the orchestrator can emit a `DownloadVerified` ProgressEvent only
 /// after both succeed.
+///
+/// #3509 — asked again where what failed can pass ([`ask_again`]), a body that broke off
+/// part-way too, which `told` hears. Each try writes the file from its start, so what is
+/// verified afterwards came from one answer, and `on_progress` starts at 0 again.
 pub async fn download<F: FnMut(u64)>(
     spec: &DownloadSpec<'_>,
     cancel: &AtomicBool,
+    mut told: impl FnMut(ProgressEvent),
     mut on_progress: F,
 ) -> Result<()> {
     if let Some(parent) = spec.dest.parent() {
@@ -152,11 +230,29 @@ pub async fn download<F: FnMut(u64)>(
         .user_agent(spec.user_agent)
         .build()
         .context("building reqwest client")?;
-    let resp = client
-        .get(spec.url)
-        .send()
-        .await
-        .with_context(|| format!("GET {}", spec.url))?;
+    let mut tries = Tries::new(&WAITS, DOWNLOAD.total());
+    loop {
+        let url = tries.address(spec.url);
+        match download_once(&client, &url, spec, cancel, &mut on_progress).await {
+            Ok(()) => return Ok(()),
+            Err(e) => ask_again(&mut tries, e, cancel, &mut told).await?,
+        }
+    }
+}
+
+/// One try of [`download`], at `url`.
+async fn download_once(
+    client: &reqwest::Client,
+    url: &str,
+    spec: &DownloadSpec<'_>,
+    cancel: &AtomicBool,
+    on_progress: &mut impl FnMut(u64),
+) -> Result<()> {
+    let asked = async {
+        let sent = client.get(url).send().await;
+        sent.with_context(|| format!("GET {url}"))
+    };
+    let resp = unless_cancelled(cancel, asked).await?;
     if !resp.status().is_success() {
         return Err(crate::http::HttpStatus::of("GET", resp).await.into());
     }
@@ -171,7 +267,14 @@ pub async fn download<F: FnMut(u64)>(
         if cancel.load(Ordering::Relaxed) {
             return Err(anyhow!("download cancelled"));
         }
-        let bytes = chunk.with_context(|| format!("reading {} chunk", spec.artifact_label))?;
+        // reqwest puts no address on an error of the body, and the person is told whose
+        // answer broke off.
+        let bytes = chunk
+            .map_err(|e| match url.parse() {
+                Ok(asked) => e.with_url(asked),
+                Err(_) => e,
+            })
+            .with_context(|| format!("reading {} chunk", spec.artifact_label))?;
         use tokio::io::AsyncWriteExt;
         file.write_all(&bytes)
             .await
@@ -226,26 +329,28 @@ struct RelListAsset {
 /// missing asset) so the caller degrades gracefully. Used by the
 /// daemon orchestrator to place `roomler-desktop` (GAP-A / P6) — the
 /// GUI companion isn't in the MSI, it's a standalone release EXE.
+///
+/// `cancel` and `told` are as in [`resolve`].
 pub async fn find_release_asset(
     latest_release_url: &str,
     tag_prefix: &str,
     name_contains: &str,
     suffix: &str,
     user_agent: &str,
+    cancel: &AtomicBool,
+    mut told: impl FnMut(ProgressEvent),
 ) -> Result<Option<ReleaseAsset>> {
     let client = crate::http::builder(METADATA)
         .user_agent(user_agent)
         .build()
         .context("building reqwest client")?;
-    let resp = client
-        .get(latest_release_url)
-        .send()
-        .await
-        .with_context(|| format!("GET {latest_release_url}"))?;
-    if !resp.status().is_success() {
-        return Err(crate::http::HttpStatus::of("GET", resp).await.into());
-    }
-    let releases: Vec<RelListEntry> = resp.json().await.context("parse latest-release list")?;
+    let mut tries = Tries::new(&WAITS, METADATA.total());
+    let releases = loop {
+        match unless_cancelled(cancel, release_list(&client, latest_release_url)).await {
+            Ok(releases) => break releases,
+            Err(e) => ask_again(&mut tries, e, cancel, &mut told).await?,
+        }
+    };
     let nc = name_contains.to_ascii_lowercase();
     let sfx = suffix.to_ascii_lowercase();
     for rel in releases {
@@ -265,6 +370,19 @@ pub async fn find_release_asset(
         }
     }
     Ok(None)
+}
+
+/// One try at the list of releases.
+async fn release_list(client: &reqwest::Client, url: &str) -> Result<Vec<RelListEntry>> {
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?;
+    if !resp.status().is_success() {
+        return Err(crate::http::HttpStatus::of("GET", resp).await.into());
+    }
+    resp.json().await.context("parse latest-release list")
 }
 
 /// Detect the current platform string the backend understands. The
@@ -508,6 +626,247 @@ mod tests {
         );
         assert!(staged_path(root, "..", "a.msi").is_err());
         assert!(staged_path(root, "agent-v1", "../a.msi").is_err());
+    }
+
+    /// A server that answers the n-th request with the n-th of `answers`, the last one
+    /// for good, and the request lines it saw.
+    async fn serving(
+        answers: Vec<Vec<u8>>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let mut n = 0;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 2048];
+                let got = sock.read(&mut req).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&req[..got]).to_string();
+                let path = head.split(' ').nth(1).unwrap_or_default().to_string();
+                log.lock().unwrap().push(path);
+                let _ = sock.write_all(&answers[n.min(answers.len() - 1)]).await;
+                let _ = sock.shutdown().await;
+                n += 1;
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn answer(status: &str, announced: usize, body: &[u8]) -> Vec<u8> {
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {announced}\r\nConnection: close\r\n\r\n"
+        );
+        [head.as_bytes(), body].concat()
+    }
+
+    /// A cancel that never comes.
+    static NEVER: AtomicBool = AtomicBool::new(false);
+
+    /// What the page is told of the tries after the first: each as its wait begins, and as
+    /// it begins itself.
+    fn told_of(tries: &[(u32, u64)]) -> Vec<ProgressEvent> {
+        let each = |&(next, wait)| {
+            [wait, 0].map(|wait_secs| ProgressEvent::AskingAgain {
+                next,
+                of: 3,
+                wait_secs,
+            })
+        };
+        tries.iter().flat_map(each).collect()
+    }
+
+    async fn fetched(url: &str, dest: &Path) -> (Result<()>, Vec<u64>, Vec<ProgressEvent>) {
+        let spec = DownloadSpec {
+            url,
+            dest,
+            user_agent: "test",
+            artifact_label: "installer",
+        };
+        let (mut ticks, mut told) = (Vec::new(), Vec::new());
+        let ended = download(&spec, &NEVER, |e| told.push(e), |n| ticks.push(n)).await;
+        (ended, ticks, told)
+    }
+
+    /// #3509 — a 504 and then a body that broke off part-way: the third try is whole, the
+    /// file holds that try's bytes alone, each later try asked a new address, and the page
+    /// was told of both, with how long each wait is.
+    #[tokio::test]
+    async fn a_download_is_asked_again_and_written_from_its_start() {
+        let whole = vec![7u8; 5000];
+        let (origin, seen) = serving(vec![
+            answer("504 Gateway Timeout", 2, b"no"),
+            answer("200 OK", whole.len(), &[9u8; 3000]),
+            answer("200 OK", whole.len(), &whole),
+        ])
+        .await;
+        let dir = TempDir::new().unwrap();
+        let dest = dir.path().join("a.msi");
+        let (ended, ticks, told) = fetched(&format!("{origin}/a.msi"), &dest).await;
+        ended.expect("the third try is whole");
+        assert_eq!(told, told_of(&[(2, 2), (3, 5)]));
+        assert_eq!(std::fs::read(&dest).unwrap(), whole);
+        assert_eq!(ticks.last(), Some(&(whole.len() as u64)), "{ticks:?}");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert_eq!(seen[0], "/a.msi");
+        assert!(
+            seen[1..].iter().all(|p| p.starts_with("/a.msi?retry=")) && seen[1] != seen[2],
+            "{seen:?}"
+        );
+    }
+
+    /// Three tries and no more, and the error says so.
+    #[tokio::test]
+    async fn a_download_that_stays_broken_ends_after_three_tries() {
+        let (origin, seen) = serving(vec![answer("503 Service Unavailable", 0, b"")]).await;
+        let dir = TempDir::new().unwrap();
+        let dest = dir.path().join("a.msi");
+        let (ended, ..) = fetched(&format!("{origin}/a.msi"), &dest).await;
+        let e = ended.unwrap_err();
+        assert_eq!(
+            e.downcast_ref::<roomler_fetch::Tried>(),
+            Some(&roomler_fetch::Tried(3)),
+            "{e:#}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    /// A 4xx is asked once, and so is a file that cannot be written: nothing is said of
+    /// another try.
+    #[tokio::test]
+    async fn a_final_failure_is_asked_once() {
+        let dir = TempDir::new().unwrap();
+        for status in [
+            "404 Not Found",
+            "408 Request Timeout",
+            "429 Too Many Requests",
+        ] {
+            let (origin, seen) = serving(vec![answer(status, 0, b"")]).await;
+            let dest = dir.path().join("a.msi");
+            let (ended, _, told) = fetched(&format!("{origin}/a.msi"), &dest).await;
+            assert!(ended.is_err(), "{status}");
+            assert!(told.is_empty(), "{status}: {told:?}");
+            assert_eq!(seen.lock().unwrap().len(), 1, "{status}");
+        }
+        let (origin, seen) = serving(vec![answer("200 OK", 2, b"ok")]).await;
+        // A folder stands where the file goes.
+        let (ended, ..) = fetched(&format!("{origin}/a.msi"), dir.path()).await;
+        assert!(ended.is_err());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// The person's cancel ends the wait for the next try.
+    #[tokio::test]
+    async fn a_cancel_ends_the_wait_for_the_next_try() {
+        let (origin, seen) = serving(vec![answer("503 Service Unavailable", 0, b"")]).await;
+        let dir = TempDir::new().unwrap();
+        let cancel = AtomicBool::new(false);
+        let url = format!("{origin}/a.msi");
+        let dest = dir.path().join("a.msi");
+        let spec = DownloadSpec {
+            url: &url,
+            dest: &dest,
+            user_agent: "test",
+            artifact_label: "installer",
+        };
+        let started = std::time::Instant::now();
+        let (ended, ()) = tokio::join!(download(&spec, &cancel, |_| {}, |_| {}), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(ended.unwrap_err().to_string(), "download cancelled");
+        assert!(started.elapsed() < Duration::from_millis(1900), "at once");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// The person's cancel ends a request within a second, too, whose server took it and says
+    /// nothing: the health, the companion's release list and the file itself.
+    #[tokio::test]
+    async fn a_cancel_ends_a_request_that_waits_for_its_answer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        let dir = TempDir::new().unwrap();
+        let dest = dir.path().join("a.msi");
+        let spec = DownloadSpec {
+            url: &format!("{origin}/a.msi"),
+            dest: &dest,
+            user_agent: "test",
+            artifact_label: "installer",
+        };
+        let mut late = Vec::new();
+        for what in ["health", "list", "file"] {
+            let cancel = AtomicBool::new(false);
+            let asked = async {
+                match what {
+                    "health" => resolve(&origin, "permachine", "latest", "test", &cancel, |_| {})
+                        .await
+                        .map(drop),
+                    "list" => find_release_asset(&origin, "a", "b", "c", "test", &cancel, |_| {})
+                        .await
+                        .map(drop),
+                    _ => download(&spec, &cancel, |_| {}, |_| {}).await,
+                }
+            };
+            let cancelled_after = Duration::from_millis(500);
+            let within = cancelled_after + Duration::from_secs(1);
+            let (ended, ()) = tokio::join!(tokio::time::timeout(within, asked), async {
+                tokio::time::sleep(cancelled_after).await;
+                cancel.store(true, Ordering::Relaxed);
+            });
+            match ended {
+                Ok(ended) => assert_eq!(ended.unwrap_err().to_string(), "download cancelled"),
+                Err(_) => late.push(what),
+            }
+        }
+        assert!(late.is_empty(), "a second after the cancel: {late:?}");
+    }
+
+    /// The health is asked again too, which the page is told, and the file is asked for by
+    /// its release.
+    #[tokio::test]
+    async fn the_health_is_asked_again_and_names_its_own_release() {
+        let health = br#"{"tag":"agent-v0.4.300","flavour":"permachine","filename":"a.msi",
+            "size":1,"digest":null,"uri":"/api/agent/installer/permachine?version=latest"}"#;
+        let (origin, seen) = serving(vec![
+            answer("502 Bad Gateway", 0, b""),
+            answer("200 OK", health.len(), health),
+        ])
+        .await;
+        let mut told = Vec::new();
+        let found = resolve(&origin, "permachine", "latest", "test", &NEVER, |e| {
+            told.push(e)
+        })
+        .await
+        .unwrap();
+        assert_eq!(told, told_of(&[(2, 2)]));
+        assert_eq!(
+            found.uri,
+            "/api/agent/installer/permachine?version=agent-v0.4.300"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    /// A release that was named stays as it was named.
+    #[test]
+    fn a_named_release_keeps_its_address() {
+        let uri = "/api/setup/windows-x86_64?version=0.4.299&format=zip";
+        let health = of_its_own_release(ArtifactHealth {
+            tag: "setup-v0.4.299".into(),
+            target: "windows-x86_64".into(),
+            filename: "a.zip".into(),
+            size: 1,
+            digest: None,
+            uri: uri.into(),
+        });
+        assert_eq!(health.uri, uri);
     }
 
     #[test]

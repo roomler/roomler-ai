@@ -21,6 +21,8 @@ roomler-ai-config = { path = "../../config" }
 roomler-ai-db = { path = "../../db" }
 roomler-ai-services = { path = "../../services" }
 roomler-ai-remote-control = { path = "../../remote_control" }
+# #3509 — whether a release asset that could not be fetched is asked for again.
+roomler-fetch = { path = "../../fetch" }
 
 anyhow.workspace = true
 async-trait.workspace = true

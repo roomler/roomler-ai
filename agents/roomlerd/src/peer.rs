@@ -7199,7 +7199,7 @@ async fn media_pump_ffmpeg_dc(
     let mut stage = None;
     if staged && capturer.unavailable().is_none() {
         let (opens, cdc, paths) = (pipeline.opens(), control_dc.clone(), media_paths.clone());
-        (capturer, stage) = capture::stage::start(
+        (capturer, stage) = pipeline.on_a_stage(capture::stage::start(
             capturer,
             target_fps,
             &session_id.to_hex()[18..],
@@ -7221,7 +7221,7 @@ async fn media_pump_ffmpeg_dc(
             Box::new(move |from, to, why| {
                 crate::media_plan::capture_rung(session_id, from, to, why)
             }),
-        );
+        ));
     }
     // P3 — bounded reopen backoff for the capture-error arm (500 ms → 10 s
     // on consecutive failures; quiet spell resets). See `ReopenBackoff`.

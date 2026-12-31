@@ -60,9 +60,16 @@ touches any interface other than `roomler`.
 
 | Object | Name | GUID |
 |---|---|---|
-| Provider | `Roomler Overlay` | `524f4f4d-4c45-5200-5052-4f5649444552` |
-| Sublayer | `Roomler Overlay Permit (LUID-scoped)` | `524f4f4d-4c45-5200-5355-424c41594552` |
+| Provider | `Roomler Overlay` | `524f4f4d-4c45-5200-<adapter>-<mark>` |
+| Sublayer | `Roomler Overlay Permit (LUID-scoped)` | `524f4f4d-4c45-5201-<adapter>-<mark>` |
 | Filters | `Roomler Overlay Inbound/Outbound Permit` | (auto-assigned per layer) |
+
+The first seven bytes spell `ROOMLER`. `<adapter>` is the upper five bytes of the adapter's LUID, so each organisation's
+adapter has a provider and a sublayer of its own. `<mark>` is the last three bytes, a number each install draws for itself
+(#3473): after a restart the adapter has the LUID it had before, and on a busy computer Windows can still hold the ended
+daemon's session for some seconds. Under the same GUIDs it refuses the new daemon's filters while it does. Everything
+belongs to its session and goes with it, so an adapter has one provider, one sublayer and four filters, however often
+the daemon has started.
 
 ## Limits — when this still won't work
 

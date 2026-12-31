@@ -29,7 +29,7 @@ Each loop has its own copy of the pacing, rate and recovery rules, so a fix has 
 
 **What it also closes.** Six of FR-167's criteria moved here whole. Seven more were cut in two, by the operator's decision: the part that one of these phases brings is an open box here (AC10 to AC16), and the rest closes in FR-167. The two halves together are the whole criterion, so no bar is lower.
 
-**What it waits for (§3.3).** Three of FR-167's paths must be on by default before R8's loop can be. One of them, `dc_sink`, goes on by default once three reads in FR-167 are no worse than today (its D38, taken 2026-12-30).
+**What it waits for (§3.3).** Three of FR-167's paths must be on by default before R8's loop can be. One of them, `dc_sink`, goes on by default once FR-167's reads are no worse than today (its D38, taken 2026-12-30).
 
 **Words used below:**
 
@@ -119,7 +119,7 @@ A phase's kill switch is an entry in `rc_media_legacy`, which sends a session ba
 flowchart TD
   subgraph F167["FR-167: the near work"]
     R4["R4a and R4b:<br/>capture_wait and capture_stage on by default"]
-    R7["R7: dc_sink on by default<br/>(D38: after three reads)"]
+    R7["R7: dc_sink on by default<br/>(D38: after FR-167's reads)"]
     R12["R12: high_refresh on by default"]
     R13["R13's second PR, #4943"]
     REST["its other paths, each flipped and its old code deleted"]
@@ -247,7 +247,7 @@ Seven criteria of FR-167 are cut in two between the FRs: AC10 to AC16 in §4. FR
 | D28 | Which short locks R8's stage may take |
 | D32 | What R8's stage does when the capture is held at a reopen |
 | D33 | R10's readers, their order, and what one `open` reports |
-| **D38** | **Taken 2026-12-30:** `dc_sink` goes on by default once three reads in FR-167 are no worse. R8's flip waits for that flip |
+| **D38** | **Taken 2026-12-30:** `dc_sink` goes on by default once FR-167's reads are no worse. R8's flip waits for that flip |
 
 **A new decision takes the next number of the same sequence**, so that a Dn names one decision across FR-135, FR-167 and this FR. D38 is the last on master `06c49d20b1`. Read both open specs on master before taking one.
 

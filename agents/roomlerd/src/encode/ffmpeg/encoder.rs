@@ -29,7 +29,7 @@ use std::sync::{Arc, OnceLock};
 use anyhow::{Context as _, Result, anyhow};
 use ffmpeg_next::{codec, format, frame, util};
 
-use super::{hevc_window, hwframes};
+use super::{hevc_window, hwframes, padding};
 
 use crate::capture::{DirtyRect, Frame, PixelFormat};
 use crate::encode::{EncodedPacket, EncoderSpent, VideoEncoder};
@@ -2172,9 +2172,10 @@ impl FfmpegEncoder {
         };
         let no_gpu_cell = super::gpu_hint::InputForm::cpu("no_gpu_cell");
         if let Some(kind) = hwframes::HwKind::of(name) {
+            // #4678 — whole blocks where the padding is ours to write.
+            let (w, h) = padding::input_size(name, width, height);
             return hwframes::open_on_some_device(kind, |dev| {
-                let frames =
-                    hwframes::Frames::new(dev, kind, kind.sw_format(chroma444), width, height)?;
+                let frames = hwframes::Frames::new(dev, kind, kind.sw_format(chroma444), w, h)?;
                 open_with((Some(frames), None))
             })
             .map(cpu_form(no_gpu_cell));
@@ -2298,7 +2299,11 @@ impl FfmpegEncoder {
     /// only once it is ours alone; while one is still held, the next frame
     /// takes another, or a new one.
     fn take_frame(&mut self) -> Result<frame::Video> {
-        let (format, w, h) = (self.av_format(), self.width, self.height);
+        let format = self.av_format();
+        let (w, h) = self
+            .hw
+            .as_ref()
+            .map_or((self.width, self.height), hwframes::Frames::size);
         // A dims swap (`adopt_rebuilt`) leaves frames of the old size behind.
         self.frame_pool
             .retain(|f| f.format() == format && f.width() == w && f.height() == h);
@@ -2948,6 +2953,7 @@ impl FfmpegEncoder {
             self.give_back(av);
             return Err(e);
         }
+        padding::extend_edges(&mut av, self.width, self.height);
         self.stamp_frame(&mut av, frame.monotonic_us);
         let t1 = std::time::Instant::now();
         // FR-77 P4 — a VAAPI encoder takes the pool's hardware frame, not the
