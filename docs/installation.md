@@ -4046,7 +4046,7 @@ curl -fsSL https://roomler.ai/api/setup/install.sh | sh -s -- \
 A daemon install, on Linux and on a Mac, names the release its download came from and, at the end,
 what the installed daemon reports. Both lines are information for the person and for the labs that
 read this output. Neither is a verification, and neither changes a command the script runs or its
-exit code (`scripts/install.sh:2345-2424`):
+exit code (`scripts/install.sh:2438-2517`):
 
 ```text
 ==> resolving the latest roomlerd release from https://roomler.ai
@@ -4102,7 +4102,7 @@ flowchart TD
 
 | Rule | Where | Why |
 |---|---|---|
-| The whole script, below the header's comments, is one function, `main` | `scripts/install.sh:94` to `:2549` | the shell has read every byte before the first command runs |
+| The whole script, below the header's comments, is one function, `main` | `scripts/install.sh:94` to `:2642` | the shell has read every byte before the first command runs |
 | Its first statement is `exec </dev/null` | `:94` | what it starts reads an end of file in every mode: piped, from a file (where stdin would be the person's keystrokes) and from the wizard |
 | The last line, `main "$@"`, is its only call, and nothing follows it | `:2475` | dash runs bytes that arrive in the same read as the call, and any shell runs them from a file |
 | Its last statement is `exit` | `:2473` | a byte after the last line never runs, whatever path `main` takes |
@@ -4171,7 +4171,7 @@ and loses nothing: its daemon could not start before either, so no updater runs
 there, and re-running the install heals it.
 
 **`install.sh` installs a `.deb` in two steps** (`deb_install`,
-`scripts/install.sh:1658`), and the wizard's root half is the same code:
+`scripts/install.sh:1659`), and the wizard's root half is the same code:
 
 ```mermaid
 flowchart TD
@@ -5208,6 +5208,7 @@ console user are skipped and every root row runs as on any install
 | The enrollment `install.sh --one-row` runs under `sudo`, and any other root `roomlerd` command: its log | root | root's own tree, `/var/root/Library/Application Support/live.roomler.roomler/logs`, never the person's home | `crates/agent-core/src/appdirs.rs:347` |
 | `sudo roomlerd one-row`, its undo and `--revert`: the person's config and `com.roomler.agent.plist` | **that person** (`roomlerd one-row-home <verb>`, started by root with the person's uid and gid alone, FR-147) | the person's home | `agents/roomlerd/src/one_row.rs:5136`, `agents/roomlerd/src/one_row_home.rs:3-70` |
 | `sudo roomlerd one-row`: root's copy of its config, its records, its lock and its log | root | `/etc/roomler/config.toml.pre-one-row`, `/etc/roomler/one-row/`, `/etc/roomler/one-row.lock`, `/var/log/roomler/one-row.log` | `agents/roomlerd/src/one_row.rs:284`, `:164` |
+| `install.sh --uninstall`: every account's two login items, and the settings folders of the caller and of the person at the console | **that person** (a process with the account's uid and gid alone, #5556) | each person's home | `scripts/install.sh:1732` |
 
 - **`sudo roomlerd one-row` writes nothing in a home as root (FR-147).** A home whose
   `~/Library/LaunchAgents` or roomler folder a root step made, or whose config its person
@@ -6898,8 +6899,8 @@ precisely so corporate networks can allow-list `roomler.ai` instead of
 
 ### The order is the design
 
-`scripts/install.sh:1619` (the section) — `uninstall_linux` at `:2063`,
-`uninstall_macos` at `:2140`, `uninstall_stop_macos` at `:2100`.
+`scripts/install.sh:1619` (the section) — `uninstall_linux` at `:2156`,
+`uninstall_macos` at `:2233`, `uninstall_stop_macos` at `:2193`.
 
 ```mermaid
 flowchart TD
@@ -6918,7 +6919,7 @@ flowchart TD
 |---|---|---|
 | 1 · stop | `roomler-update.timer` + `.path`, a `roomler-update.service` run still in `SubState=start` waited out, then `roomlerd.service`, then each account's `roomler.service` on its user bus (`stop_unit`, `:1825`) | `com.roomler.update` at once, or, while the process launchd runs for it has an `installer` child, once that child is gone (300 s at most; FR-151 P2), every account's `gui/<uid>/com.roomler.{desktop,agent}`, then `com.roomler.daemon` (`uninstall_stop_macos`, `:2025`) |
 | 1b · sweep | `roomlerd` and `roomler-desktop` by exact name — `pgrep -x`, or `/proc/*/comm` where procps is absent (`stop_leftovers`, `:1754`) | the same; it also reaches a companion opened from Finder, which runs under LaunchServices, out of any bootout's reach |
-| 2 · programs | `dpkg --purge` of the companion, the daemon, the tunnel CLI and the two names the daemon's `.deb` replaced (dependent first, one call); `rpm -e roomler-desktop`; the tarball payload of `scripts/stage-linux-tarball.sh` and the tunnel CLI's `/usr/local/bin` (`remove_tarball_linux`, `:1924`); every account's `roomler.service` enable links and the companion's own autostart entry (`X-Roomler-Managed`) | the two privacy grants, the two LaunchDaemons, every account's LaunchAgents, `/Library/Roomler`, `/Applications/Roomler.app`, `/usr/local/bin/roomler{,d}`, the `com.roomler.*` package receipts |
+| 2 · programs | `dpkg --purge` of the companion, the daemon, the tunnel CLI and the two names the daemon's `.deb` replaced (dependent first, one call); `rpm -e roomler-desktop`; the tarball payload of `scripts/stage-linux-tarball.sh` and the tunnel CLI's `/usr/local/bin` (`remove_tarball_linux`, `:1924`); every account's `roomler.service` enable links and the companion's own autostart entry (`X-Roomler-Managed`) | the two privacy grants, the two LaunchDaemons, every account's LaunchAgents (each by [a process of that account](#on-a-mac-a-persons-files-go-through-that-person-5556)), `/Library/Roomler`, `/Applications/Roomler.app`, `/usr/local/bin/roomler{,d}`, the `com.roomler.*` package receipts |
 | 3 · config | `/etc/roomler`, `/etc/default/roomlerd`, `roomlerd.service.d/`; for the caller (the account behind `sudo`) and root: `~/.config/roomler`, `~/.local/share/roomler`, `~/.local/state/roomler`, the tunnel CLI's tree, the pre-rename trees | `/etc/roomler`, `/var/log/roomler`, the `/tmp` logs; for the caller, the console user and root: `~/Library/Application Support/live.roomler.roomler`, the tunnel CLI's tree, the pre-rename trees |
 
 ⚠️ **Typed in a session of the daemon that goes, it goes on outside of it** (#5457).
@@ -6963,9 +6964,11 @@ mid-install would hand step 2 a half-installed package; on a Mac, booting
 ⚠️ **The config is the credential.** `config.toml` holds the agent token (and
 the SSH host key). Removing the program and leaving the token on disk is not an
 uninstall; `--keep-config` is the explicit exception, for a reinstall that
-should come back as the same device. Every removal runs as root, in one
+should come back as the same device. On Linux every removal runs as root, in one
 privileged call per list: an install done under `sudo` before rc.454 left the
-per-user config owned by root, which a plain `rm` cannot remove.
+per-user config owned by root, which a plain `rm` cannot remove. On a Mac root
+removes only what is the machine's own
+([below](#on-a-mac-a-persons-files-go-through-that-person-5556)).
 
 ⚠️ **Registrations go for every account; config only for the caller's and
 root's.** A LaunchAgent left in another account's `~/Library/LaunchAgents` is
@@ -6975,6 +6978,51 @@ listed, never removed.
 
 ⚠️ **A path a package owns is that package's.** The tarball sweep removes a
 file only when neither `dpkg -S` nor `rpm -qf` names an owner.
+
+### On a Mac, a person's files go through that person (#5556)
+
+What Roomler left in a person's home is removed by a process of that person, never by
+root ([FR-147](fr/FR-147-root-out-of-homes-macos.md), P3). `remove_as_persons`
+(`scripts/install.sh:1732`) starts one for each account and path, signed in or not:
+
+```mermaid
+sequenceDiagram
+    participant R as root, install.sh --uninstall
+    participant P as a process of the person
+    participant H as the person's home
+    R->>P: start it, one path below that home
+    P->>P: that account's uid and gid, its gid the only group, or it ends
+    P->>H: rm -rf of that path
+    P-->>R: how it ended, as an exit code
+    Note over R: removed, nothing there, or named with a command. The next account
+```
+
+It has `/` as its folder and nothing of the caller's environment, open files or terminal. The
+home is the one the account database names, so a name or a home with a space in it is no obstacle.
+
+| What it finds | What is said | Exit code |
+|---|---|---|
+| Roomler's files, the person's own folders | `removed <path>` | 0 |
+| a file of root's in a folder of the person's | the same: the folder's owner may remove it | 0 |
+| no such home now (a disk or a server that is away) | a `NOTE` that names the account and the home: run it again once it is there | 0 |
+| a folder that belongs to another account | the account, the folder, and the command its person can run once an administrator has changed that; everything else is removed | 1 |
+| nothing that ends within 30 s for an account (a question of macOS's that nobody answers, a server that is away) | the account and the command | 1 |
+
+⚠️ **A folder that root made in a home stays, and the exit code is 1.** Root removed it up to
+0.4.271. Three steps of ours made such folders:
+
+- the package, up to 0.4.216, made `~/Library/LaunchAgents` as root for an account that had none.
+  The two login items then stay until an administrator gives the folder to its person and the
+  printed command, or the uninstall, is run. Until then macOS looks for the missing program at
+  each login of that account;
+- a root command of ours, up to 0.4.219, made the settings folder `live.roomler.roomler`, or its
+  `logs`, as root where the person's own programs had not made it yet (#3802). `install.sh --one-row`
+  runs one first, so it is the likely case there;
+- the tunnel role typed with `sudo` made the tunnel client's folder as root, up to 0.4.271.
+
+`scripts/uninstall-homes-mac-check.sh` runs all of it on a hosted Mac in CI ("The uninstall over the
+homes of a Mac"): five accounts, two of them with a space or a dash in the name, none of the made
+ones ever signed in, every home listed with owner and mode before and after, and as whom each `rm` ran.
 
 ⚠️ **It cannot revoke the device.** A permanent device may not remove itself
 from the server — `self_unenroll` answers 403, so a compromised host cannot
