@@ -431,9 +431,9 @@ fi
 # place the plist, so the two agree by construction.
 CONSOLE_USER=""
 CONSOLE_UID=""
-# An uninstall must also work on a Mac nobody is signed in to (a headless
-# Mac with only the root half): it reads the console user itself.
-if [ "$OS" = Darwin ] && [ "$UNINSTALL" != 1 ]; then
+# Only a daemon's install needs someone signed in: an uninstall reads the console user itself, and
+# also works on a headless Mac, and the tunnel role is a command-line client (#3834).
+if [ "$OS" = Darwin ] && [ "$UNINSTALL" != 1 ] && [ "$ROLE" = daemon ]; then
     CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || echo "")"
     if [ -z "$CONSOLE_USER" ] || [ "$CONSOLE_USER" = root ]; then
         echo "error: no GUI session is logged in (console user is '${CONSOLE_USER:-unknown}')." >&2
@@ -1352,6 +1352,10 @@ install_tunnel_linux() {
 }
 
 install_tunnel_macos() {
+    if [ -n "$TOKEN" ] && [ "$NO_ENROLL" != 1 ] && [ "$DOWNLOAD_ONLY" != 1 ]; then
+        person="$(tunnel_person)"
+        [ -z "$person" ] || person_can_enroll
+    fi
     tarball="$STAGE/roomler-cli.tar.gz"
     say "downloading the roomler CLI (universal tarball) via the proxy"
     download_tunnel macos "$tarball"
@@ -1380,6 +1384,60 @@ require_tunnel_cli() {
     say "installed: $(printable_version "$(roomler --version </dev/null 2>/dev/null | head -n 1)" 'roomler ')"
 }
 
+# #3834 — whose tunnel client this is, on a Mac under sudo: the account that ran
+# sudo, by the name the account database gives SUDO_UID. The enrollment writes
+# into a home folder, and macOS's sudo leaves HOME on the person's: root wrote
+# the config there, in a file only root can read. Nothing where nobody is behind
+# sudo (a root shell, SSH as root), and root enrolls for itself, as ever.
+tunnel_person() {
+    [ "$OS" = Darwin ] && [ "$(id -u)" = 0 ] || return 0
+    case "${SUDO_UID:-}" in
+        ''|0*|*[!0-9]*) ;;
+        *) id -un "$SUDO_UID" 2>/dev/null || true ;;
+    esac
+}
+
+# #3834 — whether $person can write where the CLI keeps its config, asked before
+# anything is downloaded: the CLI would say so only after the server took the
+# token. The answer is the nearest folder that exists, when they cannot write
+# there. Runs of before made that folder as root, and the person can then not
+# empty it, nor (macOS 15; macOS 26 allows it) move it. Nothing is repaired
+# here: what is root's in a home is for an administrator.
+person_can_enroll() {
+    # RETIRED-NAME-ANCHOR(1): the folder the CLI keeps its config in on a Mac.
+    folder="Library/Application Support/ai.roomler.roomler-tunnel"
+    # shellcheck disable=SC2016 # expanded by the shell that runs as the person
+    in_the_way="$(sudo -H -u "#$SUDO_UID" /bin/sh -c '
+        [ -d "$HOME" ] || { echo "no home folder at $HOME" >&2; exit 1; }
+        d="$HOME/$1"
+        until [ -e "$d" ] || [ -L "$d" ]; do d="${d%/*}"; done
+        { [ -d "$d" ] && [ -w "$d" ] && [ -x "$d" ]; } || printf "%s\n" "$d"
+        ' sh "$folder" </dev/null)" || {
+        echo "error: not enrolled, and nothing was changed: the enrollment runs as $person, who ran sudo, and that did not work (see above)." >&2
+        exit 1
+    }
+    [ -n "$in_the_way" ] || return 0
+    owner="$(stat -f %Su "$in_the_way" 2>/dev/null || echo "another account")"
+    {
+        echo "error: not enrolled. Nothing was changed, and the token is not used."
+        echo "       The enrollment runs as $person, who ran sudo, and $person cannot write to"
+        echo "         $in_the_way"
+        if [ "$owner" = root ]; then
+            echo "       It belongs to root, probably from an earlier run with sudo. An administrator of this Mac"
+            echo "       has to make it $person's, with everything in it. Then run this again."
+        else
+            echo "       It belongs to $owner. An administrator of this Mac has to let $person write to it."
+            echo "       Then run this again."
+        fi
+        case "$in_the_way" in
+            *"/$folder")
+                echo "       Do not delete it: this Mac's enrollment is in it, and without it this Mac comes back as a"
+                echo "       second tunnel client, beside the old one." ;;
+        esac
+    } >&2
+    exit 1
+}
+
 install_tunnel_tarball() {
     tarball="$1"
     xdir="$STAGE/tunnel"
@@ -1406,13 +1464,30 @@ enroll_tunnel() {
     cli="$(command -v roomler || command -v roomler-tunnel || true)"
 # RETIRED-NAME-ANCHOR-END
     [ -n "$cli" ] || cli=/usr/local/bin/roomler
+    person="$(tunnel_person)"
     if [ "$NO_ENROLL" = 1 ] || [ -z "$TOKEN" ]; then
         [ "$NO_ENROLL" = 1 ] || warn "no --token given — skipping enrollment"
-        say "enroll later with: $cli enroll --server $SERVER --token <tunnel-enrollment-jwt> --name \"$NAME\""
+        say "enroll later${person:+ as $person, without sudo,} with: $cli enroll --server $SERVER --token <tunnel-enrollment-jwt> --name \"$NAME\""
         return 0
     fi
     say "enrolling this tunnel client as '$NAME' against $SERVER (token is single-use, never echoed)"
-    "$cli" enroll --server "$SERVER" --token "$TOKEN" --name "$NAME" </dev/null
+    if [ -z "$person" ]; then
+        "$cli" enroll --server "$SERVER" --token "$TOKEN" --name "$NAME" </dev/null
+    else
+        say "it belongs to $person, who ran sudo: the enrollment runs as that account"
+        # In the home the account database names, never the one HOME names (-H).
+        # The token is handed over on stdin, a pipe of its own and never this
+        # script's, and after it the settings the enrollment reads, which sudo
+        # does not pass on. The CLI reads /dev/null, and its exit code is the
+        # script's.
+        # shellcheck disable=SC2016 # expanded by the shell that runs as the person
+        {
+            printf '%s\n' "$TOKEN"
+            env | grep -E '^((HTTPS?|ALL|NO)_PROXY|(https?|all|no)_proxy|ROOMLER_TUNNEL_INSTANCE_ID)=' || true
+        } | sudo -H -u "#$SUDO_UID" /bin/sh -c \
+            'IFS= read -r t; while IFS= read -r v; do export "$v"; done; exec "$@" --token "$t" </dev/null' \
+            sh "$cli" enroll --server "$SERVER" --name "$NAME"
+    fi
 }
 
 # FR-93 P6d — the tool that installs a local .rpm and resolves its

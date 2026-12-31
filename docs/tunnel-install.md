@@ -237,6 +237,35 @@ This writes the long-lived `TunnelClient` JWT to:
 
 Verify on the **Devices** page, with the kind filter on **Tunnels**, that the row appears.
 
+### On a Mac, with sudo or without (#3834)
+
+`install.sh --role tunnel` works both ways on a Mac, and the tunnel client is the person's either way.
+The enrollment writes the file above in a home folder, and macOS's `sudo` leaves `HOME` on the person's home. So
+the script enrolls as the account that ran `sudo`:
+
+| Who runs the script | Who the enrollment runs as | Whose home holds the config |
+|---|---|---|
+| a person, without `sudo` | that person | theirs |
+| a person, through `sudo` | the account `SUDO_UID` names in the account database, never root | the home the account database names, whatever `HOME` says |
+| root with nobody behind `sudo` (a root shell, SSH as root) | root | the one `HOME` names, as before |
+
+Nobody has to be signed in at the Mac's screen: the tunnel client is a command-line program, so a run over SSH on a
+Mac that sits at its login window goes through. Only the daemon role needs someone there.
+
+The token is handed over on stdin. The proxy variables the script was given (`HTTPS_PROXY` and the others)
+go with it, and an enrollment the server refuses ends the script with an error, as before.
+
+**When a folder is in the way.** Before #3834 the enrollment ran as root under `sudo`, and the folder it made in
+the home is root's. The person can neither write in it nor empty it, and on macOS 15 not move it either (macOS 26
+allows that). The script asks this before it downloads anything, and stops: nothing is changed and the token is
+not used. It names the folder and its owner. An administrator of the Mac has to make that folder the person's, with everything in it; then the same
+line runs through, and the Mac stays the same tunnel client. Without the folder the Mac comes back as a second
+tunnel client, because the client's own id is in it (below). Where only the file is root's and the folder is the
+person's, the enrollment replaces the file.
+
+`scripts/install-sh-tunnel-mac-check.sh` runs all of it on a hosted Mac in CI ("The tunnel role under sudo on a
+Mac"), against a stand-in for the server.
+
 ### The client's own id (FR-159)
 
 Beside the config, `config.toml.instance-id` keeps the client's own id (for `--config <path>`, the same name with

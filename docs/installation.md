@@ -4025,7 +4025,8 @@ curl -fsSL https://roomler.ai/api/setup/install.sh | sh -s -- \
   daemon's `/proc/<pid>/ns/mnt` (the same means unsandboxed); the journal
   cannot say. The root system unit (`roomlerd.service`) has no sandbox
   either way.
-- `--role tunnel` installs just the CLI (tarball or `.deb`).
+- `--role tunnel` installs just the CLI (tarball or `.deb`). On a Mac it enrolls as the person, under `sudo`
+  too ([tunnel-install.md](tunnel-install.md), "On a Mac, with sudo or without").
 - **The system service from the CLI** (FR-97 P6c): `sudo roomlerd service install --as-service` (alias
   `--system`) enables `roomlerd.service`, the root unit `install.sh --system` uses, after the fact. It refuses
   until `/etc/roomler/config.toml` exists (`sudo roomlerd --config /etc/roomler/config.toml enroll …`): without
@@ -4045,7 +4046,7 @@ curl -fsSL https://roomler.ai/api/setup/install.sh | sh -s -- \
 A daemon install, on Linux and on a Mac, names the release its download came from and, at the end,
 what the installed daemon reports. Both lines are information for the person and for the labs that
 read this output. Neither is a verification, and neither changes a command the script runs or its
-exit code (`scripts/install.sh:2270-2349`):
+exit code (`scripts/install.sh:2345-2424`):
 
 ```text
 ==> resolving the latest roomlerd release from https://roomler.ai
@@ -4101,7 +4102,7 @@ flowchart TD
 
 | Rule | Where | Why |
 |---|---|---|
-| The whole script, below the header's comments, is one function, `main` | `scripts/install.sh:94` to `:2474` | the shell has read every byte before the first command runs |
+| The whole script, below the header's comments, is one function, `main` | `scripts/install.sh:94` to `:2549` | the shell has read every byte before the first command runs |
 | Its first statement is `exec </dev/null` | `:94` | what it starts reads an end of file in every mode: piped, from a file (where stdin would be the person's keystrokes) and from the wizard |
 | The last line, `main "$@"`, is its only call, and nothing follows it | `:2475` | dash runs bytes that arrive in the same read as the call, and any shell runs them from a file |
 | Its last statement is `exit` | `:2473` | a byte after the last line never runs, whatever path `main` takes |
@@ -4170,7 +4171,7 @@ and loses nothing: its daemon could not start before either, so no updater runs
 there, and re-running the install heals it.
 
 **`install.sh` installs a `.deb` in two steps** (`deb_install`,
-`scripts/install.sh:1583`), and the wizard's root half is the same code:
+`scripts/install.sh:1658`), and the wizard's root half is the same code:
 
 ```mermaid
 flowchart TD
@@ -6836,8 +6837,8 @@ precisely so corporate networks can allow-list `roomler.ai` instead of
 
 ### The order is the design
 
-`scripts/install.sh:1544` (the section) — `uninstall_linux` at `:1988`,
-`uninstall_macos` at `:2065`, `uninstall_stop_macos` at `:2025`.
+`scripts/install.sh:1619` (the section) — `uninstall_linux` at `:2063`,
+`uninstall_macos` at `:2140`, `uninstall_stop_macos` at `:2100`.
 
 ```mermaid
 flowchart TD
