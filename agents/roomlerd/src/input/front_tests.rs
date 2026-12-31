@@ -6,7 +6,7 @@
 //! takes nothing from the worker then, and does not say so.
 
 use super::*;
-use crate::presence::Tracker;
+use crate::presence::{Notes, Tracker};
 
 const CTRL: u32 = 0xe0;
 const ALT_GR: u32 = 0xe6;
@@ -31,17 +31,21 @@ pub(super) struct Machine {
     /// Its clock, in ms, and that of the last input it took.
     now: u32,
     last_input: u32,
-    /// When the worker last noted an input of its own.
-    noted: Option<u32>,
+    /// When the worker noted inputs of its own.
+    noted: Notes,
     /// Who touched it, as presence tells it.
     tracker: Tracker,
+    /// How often presence reads it by itself: at every step, or as the daemon's
+    /// sampler does (#5512).
+    every: u32,
+    read_at: u32,
 }
 
 impl Machine {
     /// An input of the worker's goes in.
     pub(super) fn takes(&mut self, msg: &InputMsg) {
         self.sample();
-        self.noted = Some(self.now);
+        self.noted.note(self.now);
         self.above |= std::mem::take(&mut self.comes_up);
         if self.above && !self.wrongly {
             self.above = !std::mem::take(&mut self.goes);
@@ -61,7 +65,13 @@ impl Machine {
         self.sample();
     }
     fn sample(&mut self) {
-        self.tracker.observe(self.last_input, &[self.noted]);
+        if self.now - self.read_at >= self.every {
+            self.read();
+        }
+    }
+    fn read(&mut self) {
+        self.read_at = self.now;
+        self.tracker.observe(self.last_input, &self.noted.ticks());
     }
 }
 
@@ -79,7 +89,7 @@ impl Front for InFront {
     }
     fn person_idle(&self) -> Option<Duration> {
         let mut machine = self.0.lock().unwrap();
-        machine.sample();
+        machine.read();
         let now = machine.now;
         let ago = machine.tracker.person_ms_ago(now);
         ago.map(Duration::from_millis)
@@ -391,6 +401,35 @@ fn a_persons_own_key_is_never_let_go() {
     worker.machine().touched();
     worker.machine().down.remove(&LEFT);
     assert_eq!(passes(&mut worker, LONG), []);
+}
+
+/// #5512 — the controller moves the pointer, and a moment later lets go of the
+/// button under a window that refuses it: noted, and nothing the machine got.
+/// Presence reads it twice a second, so it can see both at once, and took the
+/// move for a person's: the button then waited out their hand, ten seconds.
+#[test]
+fn a_refused_release_behind_the_controllers_own_move_shows_no_person() {
+    let (arbiter, mut worker, a) = one_viewer();
+    let left = Button::Left;
+    arbiter.event(a, button(left, true));
+    worker.run();
+    passes(&mut worker, 1_000);
+    {
+        let mut machine = worker.machine();
+        machine.every = 500;
+        machine.read();
+    }
+    arbiter.event(a, moved(0.2));
+    assert_eq!(passes(&mut worker, 300), [moved(0.2)]);
+    worker.machine().above = true;
+    arbiter.event(a, button(left, false));
+    assert_eq!(worker.run(), [button(left, false)], "put in, and refused");
+    worker.machine().above = false;
+    assert_eq!(
+        passes(&mut worker, SOON),
+        [InputMsg::MouseRelease { btn: left }]
+    );
+    assert!(worker.machine().down.is_empty());
 }
 
 /// The controller's own input moves the machine's idle clock as a person's
