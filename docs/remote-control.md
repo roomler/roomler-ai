@@ -2862,7 +2862,7 @@ reads that count before each frame, and reads the verdict again only when the co
 ([`cross_adapter.rs:193-283`](../agents/roomlerd/src/system_context/cross_adapter.rs#L193-L283)),
 as the readback's gate does. The first landed frame reaches the encoder on the NVIDIA device,
 and the encoder reopens there once, as FR-118's late reopen does for any GPU frame after CPU
-ones ([`encoder.rs:2985-3005`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2985-L3005)):
+ones ([`encoder.rs:2991-3011`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2991-L3011)):
 one reopen, one key frame. The landing device carries the key's digest
 ([`gpu_frame.rs:216-249`](../agents/roomlerd/src/capture/gpu_frame.rs#L216-L249)). An
 encoder that opens its GPU input on a marked device needs its own cell's `cross_adapter`
@@ -3146,14 +3146,14 @@ flowchart LR
 
 | Reader | Where it snaps |
 |---|---|
-| The encoder's own move, in place or by a rebuild | `set_bitrate` ([`encoder.rs:3161`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L3161)), on `FfmpegEncoder::ladder` ([`encoder.rs:2673`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2673)) |
-| A background replacement, at a new rate or new dims | `rebuild_spec` and `rebuild_spec_at` ([`encoder.rs:2680`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2680), [`:2704`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2704)); `RebuildSpec` carries the switch ([`:2586`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2586)), so the replacement opens as the live encoder did |
+| The encoder's own move, in place or by a rebuild | `set_bitrate` ([`encoder.rs:3167`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L3167)), on `FfmpegEncoder::ladder` ([`encoder.rs:2678`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2678)) |
+| A background replacement, at a new rate or new dims | `rebuild_spec` and `rebuild_spec_at` ([`encoder.rs:2685`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2685), [`:2709`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2709)); `RebuildSpec` carries the switch ([`:2591`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2591)), so the replacement opens as the live encoder did |
 | FR-70's plan, and its shadow's every judgement | `PlanKnobs::high_refresh` and `ladder` ([`plan.rs:379`](../agents/roomlerd/src/encode/plan.rs#L379), [`:408`](../agents/roomlerd/src/encode/plan.rs#L408)); `rung` ([`plan.rs:757`](../agents/roomlerd/src/encode/plan.rs#L757)) |
 
 ⚠️ **The switch reaches the encoder through a scope**, a thread-local around the open
 ([`high_refresh.rs:35`](../agents/roomlerd/src/encode/ffmpeg/high_refresh.rs#L35)), as
 `gpu_hint`'s capture device does. The pump opens under both in one call, inside its
-`spawn_blocking` closure ([`opening`, `ffmpeg/mod.rs:73`](../agents/roomlerd/src/encode/ffmpeg/mod.rs#L73);
+`spawn_blocking` closure ([`opening`, `ffmpeg/mod.rs:76`](../agents/roomlerd/src/encode/ffmpeg/mod.rs#L76);
 [`peer.rs:9749`](../agents/roomlerd/src/peer.rs#L9749)), and the one constructor a session's
 cascade opens through reads it ([`encoder.rs:1764`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L1764)).
 A probe, a recording and the `gpu-cross` child never set it, so they open on today's options.
