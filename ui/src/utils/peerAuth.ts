@@ -583,3 +583,43 @@ export function browserLabel(ua: string, maxTouchPoints = 0): string {
 export function withinMs<T>(p: Promise<T | null>, ms: number): Promise<T | null> {
   return Promise.race([p, new Promise<null>((resolve) => setTimeout(() => resolve(null), ms))])
 }
+
+/**
+ * How long an offer may wait for this browser's key, from the moment its
+ * reading began. Until #2092 it was 1.5 s from when the peer was ready, with a
+ * new reading at each connect: in a series of 40 connects from one Chrome
+ * on 2026-12-30 that limit ran out five times, and five offers went unsigned.
+ */
+export const BROWSER_KEY_WAIT_MS = 6000
+
+/**
+ * This page's keys: each user's is read once and kept while the page is open,
+ * so only the first connect can meet a slow key store. The answer comes after
+ * `waitMs` at the latest, counted from the start of the reading and not from
+ * the call: a store that never answers holds up one offer and none after it. A
+ * key that comes after that is there for the next call. A reading that found
+ * no key is made again at the next call.
+ */
+export function browserKeys(
+  load: (userId: string) => Promise<CryptoKeyPair | null>,
+  waitMs = BROWSER_KEY_WAIT_MS,
+): (userId: string) => Promise<CryptoKeyPair | null> {
+  const kept = new Map<string, CryptoKeyPair>()
+  const waits = new Map<string, Promise<CryptoKeyPair | null>>()
+  return (userId) => {
+    const pair = kept.get(userId)
+    if (pair) return Promise.resolve(pair)
+    const waiting = waits.get(userId)
+    if (waiting) return waiting
+    const reading = load(userId)
+      .catch(() => null)
+      .then((found) => {
+        if (found) kept.set(userId, found)
+        waits.delete(userId)
+        return found
+      })
+    const wait = withinMs(reading, waitMs)
+    waits.set(userId, wait)
+    return wait
+  }
+}

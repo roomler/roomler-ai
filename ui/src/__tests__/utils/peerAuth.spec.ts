@@ -8,6 +8,7 @@ import { describe, it, expect } from 'vitest'
 import { toBase64Url } from '@/utils/extauth'
 import {
   applyPeerAuthVerdict,
+  browserKeys,
   browserLabel,
   browserStorage,
   controllerKeyFor,
@@ -522,5 +523,44 @@ describe('FR-100 P2b: the browser signs its offer', () => {
   it('gives up on a key store that never answers', async () => {
     const never = new Promise<CryptoKeyPair | null>(() => {})
     expect(await withinMs(never, 20)).toBeNull()
+  })
+
+  // #2092 — a key that is there but comes late sent the offer out unsigned.
+  it('reads a key once for the page, and does not lose one that comes late', async () => {
+    const key = {} as CryptoKeyPair
+    const answers: ((pair: CryptoKeyPair | null) => void)[] = []
+    const read: string[] = []
+    const keyOf = browserKeys((userId) => {
+      read.push(userId)
+      return new Promise((resolve) => answers.push(resolve))
+    }, 60)
+
+    // Two askers of one reading, answered in time.
+    const both = Promise.all([keyOf('u1'), keyOf('u1')])
+    answers[0](key)
+    expect(await both).toEqual([key, key])
+    expect(await keyOf('u1')).toBe(key)
+    expect(read).toEqual(['u1'])
+
+    // Past the limit there is no key, and the next asker does not wait again.
+    expect(await keyOf('u2')).toBeNull()
+    const none = Symbol('still waiting')
+    const soon = new Promise<symbol>((resolve) => setTimeout(() => resolve(none), 20))
+    expect(await Promise.race([keyOf('u2'), soon])).toBeNull()
+    // The late key is there from then on, and was not asked for twice.
+    answers[1](key)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(await keyOf('u2')).toBe(key)
+    expect(read).toEqual(['u1', 'u2'])
+  })
+
+  it('asks for a key again where there was none', async () => {
+    const key = {} as CryptoKeyPair
+    const found = [() => Promise.resolve(null), () => Promise.reject(new Error('no store')), () => Promise.resolve(key)]
+    const keyOf = browserKeys(() => found.shift()!())
+    expect(await keyOf('u1')).toBeNull()
+    expect(await keyOf('u1')).toBeNull()
+    expect(await keyOf('u1')).toBe(key)
+    expect(await keyOf('u1')).toBe(key)
   })
 })
