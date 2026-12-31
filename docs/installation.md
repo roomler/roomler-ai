@@ -136,8 +136,8 @@ companion, the anchor, the root half) gets its row where the run is when it
 begins (`steps.rs:250`), and a pending row the run passes over is dropped: it
 did not apply. After every change the tracker sends the whole checklist as one
 `ProgressEvent::Steps { rows }` snapshot
-(`crates/roomler-setup-core/src/progress.rs:227`, each row a
-`StepRow { step, state, label, detail }`, `progress.rs:247`), and the page draws
+(`crates/roomler-setup-core/src/progress.rs:233`, each row a
+`StepRow { step, state, label, detail }`, `progress.rs:253`), and the page draws
 the last one (`handleProgress`, `agents/roomler-setup/src/front/app.js:1766`;
 `renderInstall`, `app.js:1845`).
 
@@ -163,8 +163,8 @@ step's words (`steps.rs:305`); the download's ticks and a script's lines have
 panels of their own. The daemon's and the companion's downloads are separate
 rows. No row names an MSI flavour: `AssetResolving` is drawn nowhere, and the
 preflight says what is installed here already and what the install does to it,
-in a person's words (`label_existing`, `orchestrator_agent.rs:1798`,
-`orchestrator_unix.rs:1592`; `orchestrator_tunnel.rs:452`), for example
+in a person's words (`label_existing`, `orchestrator_agent.rs:1804`,
+`orchestrator_unix.rs:1592`; `orchestrator_tunnel.rs:455`), for example
 "Roomler is installed for the whole computer (version 0.4.207): this install
 replaces it". A switch to the other kind is the switch's warning row to say.
 Done lists every warning the run raised, each once (`Steps::warnings`,
@@ -181,7 +181,7 @@ which calls `Failure::build`, `agents/roomler-setup/src/failure.rs:120`, the one
 place the words are made). The step is the tracker's open step, never the
 site's say. One function sends the terminal
 `ProgressEvent::Error { step, kind, status, words, chain }`
-(`progress.rs:216`) to the page and the replay log and writes the same line to
+(`progress.rs:222`) to the page and the replay log and writes the same line to
 the wizard's log (`conclude`, `failure.rs:182`). The page titles it "Install
 failed at: ‹the failed row's label›" (`app.js:1888`), shows the words, and keeps
 the whole chain under Details.
@@ -240,8 +240,8 @@ and on a `timeout`, `connect_timeout` or `read_timeout` set anywhere but there.
 | Every enroll: the Windows daemon roles (`enroll_issued`), the Linux and macOS person's and system scope's (`enroll_folded`), a Mac's root half and a one-row Mac (`enroll_fresh_as`), the tunnel client (`tunnel_enroll::enroll`) | `ENROLL`, `agents/roomler-setup/src/enroll_step.rs:77` | 60 s | 30 s |
 | The features fetch, the Welcome page's and the install's, and the one-row form's release | `FETCH_BOUND`, `agents/roomler-setup/src/features.rs:48` | 5 s | 5 s |
 | The opt-in diagnostics' send | `SEND_BOUND`, `agents/roomler-setup/src/diagnostics.rs:53` | 3 s | 3 s |
-| The installer's metadata, the companion's release list | `METADATA`, `crates/roomler-setup-core/src/asset_resolver.rs:35` | 30 s | 30 s |
-| The installer's download | `DOWNLOAD`, `asset_resolver.rs:40` | 15 min | 30 s |
+| The installer's metadata, the companion's release list | `METADATA`, `crates/roomler-setup-core/src/asset_resolver.rs:36` | 30 s | 30 s |
+| The installer's download | `DOWNLOAD`, `asset_resolver.rs:41` | 15 min | 30 s |
 
 The last two rows are asked three times at most ([When a download fails](#enrollment--what-every-path-does)).
 A request that used up its whole time is not asked again, so silence keeps the person no longer than
@@ -425,9 +425,9 @@ address, and a body can end part-way. Who asks again, and how often:
 | Who | Tries | Asks again after | Then |
 |---|---|---|---|
 | `install.sh` (`fetch`), `install.ps1` (`Get-Remote`) | 3, after 2 s and 5 s | a 5xx, 408 or 429, no connection, 300 s of silence (in `install.ps1` before the first byte only), a body shorter than announced | the error names the address, the last answer and the tries |
-| the wizard (`ask_again`, `crates/roomler-setup-core/src/asset_resolver.rs`) | 3, after 2 s and 5 s, none of them later than one request may take | a 5xx, no connection, a body shorter than announced | its words say what failed and that it asked 3 times; its Retry starts again |
-| the server's routes for the MSI and the CLI (`open`, `crates/modules/fleet/src/asset_stream.rs`) | 1, under a query of its own | | a 503 that names the last answer |
-| the server's route for the wizard itself, `/api/setup/{platform}` | 3, after 2 s and 5 s, none later than 30 s after the first | a 5xx, no connection | a 503: a browser is shown a page that says so with a link to try again, a program the JSON |
+| the wizard (`ask_again`, `crates/roomler-setup-core/src/asset_resolver.rs`) | 3, after 2 s and 5 s, none of them later than one request may take | a 5xx, no connection, a body shorter than announced | while it waits, the step's row says which try failed, which comes and in how many seconds, and Cancel ends the wait, or a request without an answer, at once. After the last one its words say what failed and that it asked 3 times; its Retry starts again |
+| the server's routes for the MSI and the CLI (`open`, `crates/modules/fleet/src/asset_stream.rs`) | 1, under a query of its own | | the host's own 4xx, else a 503; both name what the host answered (`NotFetched`) |
+| the server's route for the wizard itself, `/api/setup/{platform}` | 3, after 2 s and 5 s, none later than 30 s after the first | a 5xx, no connection | the same: a browser is shown a page that says so with a link to try again, a program the JSON |
 | the daemon's updater, `roomler self-update` | 1 | | the updater's next check |
 
 **Whether a failure is worth asking again is one rule** for the wizard and the server, and it is
@@ -438,6 +438,8 @@ address, and a body can end part-way. Who asks again, and how often:
    refused for its digest or its signature must not be asked for again.
 3. **A 5xx passes, and so does a request with no whole answer. Every 4xx is final**, a 408 and a 429 with
    it: the host has decided, and asking on spends the quota. The scripts alone ask again after those two.
+   So the server's routes hand a 4xx of the host on, a 429 with its `Retry-After`. Only a 401 or a 407
+   becomes a 403, because the caller would be asked for a password. No cache may keep any of them.
 4. **A later try asks at `another_address`, with a value drawn for that request alone.** A number that
    every device uses, such as `?retry=1`, is one more address that an edge can keep an error for.
 5. **Tries multiply, so one side makes them.** The scripts and the wizard make three, so the server's
@@ -498,13 +500,13 @@ new name. Two changes close it:
 | Where | What it does |
 |---|---|
 | the daemon's start (`agents/roomlerd/src/app.rs:4625`, `crates/agent-core/src/config.rs:5082`) | The saves a daemon makes while it starts (a migration, a minted key, the crash bookkeeping) write the copy it loaded. Each one now checks first that the file is still the one it loaded or last wrote itself. A config another process wrote in the meantime is not written over; the daemon runs it from its next start. Every later writer already reloads under the daemon's write lock. On a one-row Mac, root's daemon takes the one-row lock for each of these saves (FR-155 P3b): a start that finds it held writes nothing, connects, and saves its changes once the lock is free. |
-| the wizard (`agents/roomler-setup/src/orchestrator_agent.rs:660`, `:1009`) | On a perMachine reinstall it reads the config to fold into only once the daemon the MSI restarted answers on its LocalAPI (up to 90 s), which a daemon serves only after its startup saves, so an older daemon's save cannot land after the wizard's write either. After the write it asks that daemon to restart through its own LocalAPI (`RestartDaemon`, the companion's Apply now), as `install.sh` restarts the Linux unit. That is the internal arm: the restart is not counted as a crash, and an ephemeral device does not take it for the OS stop that unenrolls it. When the daemon declines or does not answer, the Done page says why: the enrollment is written and takes effect at its next start. |
+| the wizard (`agents/roomler-setup/src/orchestrator_agent.rs:663`, `:1012`) | On a perMachine reinstall it reads the config to fold into only once the daemon the MSI restarted answers on its LocalAPI (up to 90 s), which a daemon serves only after its startup saves, so an older daemon's save cannot land after the wizard's write either. After the write it asks that daemon to restart through its own LocalAPI (`RestartDaemon`, the companion's Apply now), as `install.sh` restarts the Linux unit. That is the internal arm: the restart is not counted as a crash, and an ephemeral device does not take it for the OS stop that unenrolls it. When the daemon declines or does not answer, the Done page says why: the enrollment is written and takes effect at its next start. |
 
 **A reinstall of the pre-logon service needs Roomler Setup run as
 administrator.** Once that config is there, the daemon keeps its folder to
 SYSTEM and Administrators (#3073, #3609), and a wizard that is not elevated
 cannot open it. The wizard says so on its first page, before a token is pasted
-or paired (`agents/roomler-setup/src/orchestrator_agent.rs:1310`), and the
+or paired (`agents/roomler-setup/src/orchestrator_agent.rs:1313`), and the
 install refuses it before anything is downloaded (`:299`). Before the enroll it
 also stops on a config it may not read (`agents/roomler-setup/src/machine_write.rs:195`,
 never reported as a damaged config) or a folder it may not write (`:201`). The

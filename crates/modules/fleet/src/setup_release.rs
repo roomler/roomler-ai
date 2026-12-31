@@ -320,7 +320,9 @@ fn or_in_words(
 ) -> Result<Response, ApiError> {
     match streamed {
         Err(Failed::NotFetched(failed)) if shows_a_page(headers) => Ok(not_fetched_page(&failed)),
-        streamed => streamed.map_err(ApiError::from),
+        Err(Failed::NotFetched(failed)) => Ok(failed.into_response()),
+        Err(Failed::Other(e)) => Err(e),
+        Ok(streams) => Ok(streams),
     }
 }
 
@@ -328,15 +330,6 @@ fn or_in_words(
 enum Failed {
     NotFetched(crate::asset_stream::NotFetched),
     Other(ApiError),
-}
-
-impl From<Failed> for ApiError {
-    fn from(failed: Failed) -> Self {
-        match failed {
-            Failed::NotFetched(failed) => failed.into(),
-            Failed::Other(e) => e,
-        }
-    }
 }
 
 /// Whether the caller shows a person what it gets: a browser that follows a link.
@@ -357,15 +350,7 @@ fn not_fetched_page(failed: &crate::asset_stream::NotFetched) -> Response {
          <title>Roomler Setup</title></head><body><h1>The download did not start</h1>\
          <p>{failed}</p><p><a href=\"\">Try again</a></p></body></html>\n"
     );
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        [
-            ("Content-Type", "text/html; charset=utf-8"),
-            ("Cache-Control", "no-store"),
-        ],
-        page,
-    )
-        .into_response()
+    failed.with(([("Content-Type", "text/html; charset=utf-8")], page))
 }
 
 /// Pick the unified-wizard asset for a platform. Asset naming follows
@@ -682,7 +667,7 @@ mod tests {
     }
 
     /// #3509 — a browser that follows the download link sees words and a link that asks
-    /// again; a program gets the JSON, and both a 503.
+    /// again; a program gets the JSON, and both the same status.
     #[tokio::test]
     async fn a_browser_is_told_in_words_that_the_download_failed() {
         // What the page's words are made of: the asset host at a closed port.
@@ -726,6 +711,36 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(kind, "application/json");
         assert!(body.contains(words), "{body}");
+    }
+
+    /// #3509 — a file the asset host does not have is a 404 here too, on the page and for a
+    /// program: a 503 is asked for three times.
+    #[tokio::test]
+    async fn a_file_the_host_does_not_have_is_a_404() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/a.exe", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let _ = sock.read(&mut [0u8; 2048]).await;
+                let gone =
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(gone.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let asker = crate::asset_stream::Asker::AsksOnce;
+        let failed = crate::asset_stream::open(&url, "Roomler Setup", asker)
+            .await
+            .err()
+            .expect("a 404");
+        for accept in ["text/html,*/*;q=0.8", "*/*"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("accept", HeaderValue::from_static(accept));
+            let answer = or_in_words(Err(Failed::NotFetched(failed.clone())), &headers);
+            let status = answer.into_response().status();
+            assert_eq!(status, StatusCode::NOT_FOUND, "{accept}");
+        }
     }
 
     /// Only a caller that names HTML is shown the page: curl and PowerShell do not, and

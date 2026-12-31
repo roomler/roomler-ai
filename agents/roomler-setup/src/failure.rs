@@ -673,7 +673,7 @@ mod tests {
             artifact_label: "installer",
         };
         let never = std::sync::atomic::AtomicBool::new(false);
-        let err = wizard_shared::asset_resolver::download(&spec, &never, |_| {})
+        let err = wizard_shared::asset_resolver::download(&spec, &never, |_| {}, |_| {})
             .await
             .expect_err("no try is whole");
         let f = Failure::build(StepId::Download, ErrorCode::Download, false, &err);
