@@ -3553,7 +3553,7 @@ mod tests {
             let mut cadence = FrameCadence::new(fps);
             assert!(cadence.admit(t0));
             cadence.set_fps(rate);
-            let mut asks = 0;
+            let mut asks = 0u32;
             while let Some(tick) = cadence.next_tick().filter(|t| *t <= t0 + ms(10_000)) {
                 assert!(cadence.admit(tick));
                 asks += 1;
