@@ -1225,12 +1225,8 @@ impl RateGovernor {
         let ceiling_bps = if self.measured_ceiling && !constrained {
             use super::goodput::derived_ceiling_bps as derived;
             let share = self.goodput.estimate_bps(now).map(derived);
-            let least = if self.slow_link.queue_time {
-                floor_bps
-            } else {
-                0
-            };
             let whole = self.carried_bps(now, constrained).map(derived);
+            let least = whole.map_or(0, |bps| bps.min(floor_bps));
             let reads = [share.map(|bps| bps.max(least)), whole];
             reads.into_iter().flatten().fold(ceiling_bps, u32::min)
         } else {
