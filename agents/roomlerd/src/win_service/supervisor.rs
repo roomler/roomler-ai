@@ -62,7 +62,10 @@ use windows_sys::Win32::System::JobObjects::{
     QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
-use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+use windows_sys::Win32::System::RemoteDesktop::{
+    WTS_CONNECTSTATE_CLASS, WTS_CURRENT_SERVER_HANDLE, WTSConnectState, WTSDisconnected,
+    WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSQueryUserToken,
+};
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
@@ -187,6 +190,39 @@ pub fn active_console_session_id() -> Option<u32> {
     } else {
         Some(id)
     }
+}
+
+/// #5299 — whether session `session_id` is on no screen: its person has
+/// switched to another account or closed their Remote Desktop, and stays signed
+/// in behind. A locked session is on its screen. `false` too when Terminal
+/// Services does not say. It asks another process, so never on the signalling
+/// loop.
+pub fn session_is_disconnected(session_id: u32) -> bool {
+    let mut buffer: *mut u16 = std::ptr::null_mut();
+    let mut bytes: u32 = 0;
+    // SAFETY: `WTS_CURRENT_SERVER_HANDLE` names this server, and `buffer` and
+    // `bytes` are out-pointers the API writes. What it allocates is released
+    // below.
+    let ok = unsafe {
+        WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            session_id,
+            WTSConnectState,
+            &mut buffer,
+            &mut bytes,
+        )
+    };
+    if ok == 0 || buffer.is_null() {
+        return false;
+    }
+    let state = (bytes as usize >= std::mem::size_of::<WTS_CONNECTSTATE_CLASS>()).then(|| {
+        // SAFETY: `WTSConnectState` answers with one `WTS_CONNECTSTATE_CLASS`,
+        // and the buffer holds that many bytes.
+        unsafe { buffer.cast::<WTS_CONNECTSTATE_CLASS>().read_unaligned() }
+    });
+    // SAFETY: the query's own allocation, freed once.
+    unsafe { WTSFreeMemory(buffer.cast()) };
+    state == Some(WTSDisconnected)
 }
 
 /// `WTSQueryUserToken` wrapper. Must be called from a process running
@@ -4374,6 +4410,13 @@ mod tests {
         // layouts. Just confirm the call doesn't panic and produces
         // either Some(u32) or None.
         let _ = active_console_session_id();
+    }
+
+    /// #5299 — a session Terminal Services does not know is not said to be on no
+    /// screen: what is not known changes nothing.
+    #[test]
+    fn a_session_that_is_not_there_is_not_said_to_be_disconnected() {
+        assert!(!session_is_disconnected(0xFFFF_FFF0));
     }
 
     // ─── rc.51: uptime-gated counter reset ─────────────────────────────────

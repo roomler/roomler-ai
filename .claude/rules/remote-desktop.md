@@ -147,6 +147,12 @@ Moved from CLAUDE.md's Known Issues; the full field log is in `docs/fr/FR-27-con
   - For a person with no LaunchAgent of the app, a one-row Mac's root daemon opens it, and no other daemon does: on two rows that app has no daemon to ask.
   - launchd's 125 for the person at the screen is "not yet", never "no" (#5375): they are signing in, and launchd starts their app a moment later. Ask again while they are there, and look at the process list first, since `kickstart -k` ends an app that runs.
   - Root opens the bundle only when it is root's own and nobody else can write it (`bundle_refusal`). The rule is `one_row::not_roots_alone`, which `one-row` starts a person's child by: never a second one beside it, and never an opening without it.
+- ⚠️ On Linux and Windows too, a question is for the session at the screen, and for no other (#5431, #5299; `companion::start_tray`).
+  - Linux, a system daemon: the person whose desktop `seat0` shows (`asked_session`). Never "the first active graphical session": a login screen's session is one, and so is a remote person's, since logind calls every seatless session active.
+  - Linux, a per-user daemon: its own person, in an active session of theirs. Behind the login screen or another person they are not asked.
+  - Windows: `localapi::screen_session`, the one definition the answer's gate reads, and only while Terminal Services does not call it disconnected. Never `desktop_running` for a question: it finds the app in any session.
+  - A verdict is kept for the person or session it was reached for. "Nobody" never keeps an "up".
+  - A question's notification goes to the same person (`session_of_a_question`). `helper_session` is for the capture's helpers, not for a question.
 - ⚠️ A native panel's refusal says why (#4164, `indicator::NotShown`):
   - `Busy` while it shows another question;
   - `NoPanel` where it cannot reach the screen, whatever it holds (`panel_takes`: no panel first, read with no lock held, then busy).
