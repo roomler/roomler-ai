@@ -110,7 +110,7 @@ numbers. On `rc:overlay.join` the server looks the machine up by
   capability vector, the warm relay. So a node that joins again mid-session
   (a control-WS Reattach, or an exit whose setup changed its offer, #3562)
   follows the join with what it wiped (`rejoin_plan`,
-  `crates/tunnel-core/src/overlay/runtime.rs:4751`), and an exit's re-offer
+  `crates/tunnel-core/src/overlay/runtime.rs:4774`), and an exit's re-offer
   reaches the admin row and every peer at once
   ([`overlay-exit-nodes.md`](./overlay-exit-nodes.md#the-offer-follows-the-setup-3562)).
   The rehydrate updates a node only while that node is live: both of its
@@ -254,7 +254,7 @@ WireGuard device, the TUN and every carrier running, one runtime per tenant
 re-attaches it (`OverlayEvent::Reattach`, `:278`) instead of starting another,
 the runtime joins again, and the full netmap the server answers that join with
 is the reconcile: whatever the runtime still holds that the netmap no longer
-lists is pruned (`crates/tunnel-core/src/overlay/runtime.rs:4295`). What the
+lists is pruned (`crates/tunnel-core/src/overlay/runtime.rs:4318`). What the
 device's own peer list says in between is in
 [§8](#the-peer-list-while-the-control-socket-is-down-4367).
 
@@ -1130,7 +1130,7 @@ network and the node that sent the frame. Its overlay-ACL line,
 
 ⚠️ **Since rc.400 the always-on floor opens `/derp` on every node at startup**
 (`ROOMLERD_OVERLAY_DERP_FLOOR`, default on;
-`crates/tunnel-core/src/overlay/runtime.rs:2748`), so that DERP can carry every
+`crates/tunnel-core/src/overlay/runtime.rs:2757`), so that DERP can carry every
 fresh pair from birth while better tiers upgrade over it. A DERP verdict from the
 server opens it mid-run too (below). The lazy rule below is what a node does with
 the floor switched off.
@@ -1596,8 +1596,8 @@ match this node`), and an org-relay grant that needs them is refused.
   while the router read online. A wave now also restores them:
   - **What is defended.** Per installed peer, the subnets its crypto-router
     entry holds (what install routed, `WgDevice::peer_subnets`, read on the
-    select loop at `crates/tunnel-core/src/overlay/runtime.rs:3644` and
-    `crates/tunnel-core/src/overlay/runtime.rs:3866`) that the network map
+    select loop at `crates/tunnel-core/src/overlay/runtime.rs:3657` and
+    `crates/tunnel-core/src/overlay/runtime.rs:3892`) that the network map
     still approves (`defended_subnets_of`,
     `crates/tunnel-core/src/overlay/runtime/route_guard.rs:139`). An approved
     subnet that no install has routed yet is not defended: an OS route with
@@ -1653,7 +1653,7 @@ match this node`), and an org-relay grant that needs them is refused.
     policy, not the guard's.
   - **Both INFO lines reach the log on every packaged host** (#4380). They
     are said on a target of their own, `tunnel_core::overlay::route_guard`
-    (`ROUTE_GUARD_LOG`, `crates/tunnel-core/src/overlay/mod.rs:129`), which
+    (`ROUTE_GUARD_LOG`, `crates/tunnel-core/src/overlay/mod.rs:135`), which
     the daemon's log filter keeps at INFO whatever `RUST_LOG` says
     (`crates/agent-core/src/logging.rs:533`), as FR-110 does for `sockbuf`
     ([fleet-rpc.md](fleet-rpc.md)). The Linux package's units and the macOS
@@ -1713,7 +1713,7 @@ match this node`), and an org-relay grant that needs them is refused.
     in such a moment is back that much later. A waiting thread of a higher priority was
     no better.
   - **A wave that comes back late writes nothing.** The end of the overlay is told to it
-    at once (`crates/tunnel-core/src/overlay/runtime.rs:4793`, and when the run is given up), and
+    at once (`crates/tunnel-core/src/overlay/runtime.rs:4802`, and when the run is given up), and
     every step (`goes_on`, `route_pass.rs:125`) and every write (`may_write`,
     `route_pass.rs:138`) asks. On Windows the ask stands in one place, in front of the
     calls that change something (`changes`, `crates/tunnel-core/src/overlay/route_calls.rs:20`).
@@ -1721,7 +1721,7 @@ match this node`), and an org-relay grant that needs them is refused.
     Windows already has cannot be taken back: the daemon's stop leaves it 3 s before the
     routes are taken out, and the next start's purge takes out what came later still.
   - **What is owed** (`owed`, `route_pass.rs:278`; the loop's arm,
-    `crates/tunnel-core/src/overlay/runtime.rs:3808`) is of the routes as they are when it begins. On Linux
+    `crates/tunnel-core/src/overlay/runtime.rs:3815`) is of the routes as they are when it begins. On Linux
     and macOS a change that finds a wave out is dropped, as before.
   - **Logs.** A step that took a second or more is one WARN, `overlay: the route guard's
     pass waited on this step`, with `step`, `step_ms`, the slowest `call` in it and
@@ -2227,8 +2227,8 @@ daemon reads it. No peer holds that address, so on #4117's code `ping <self>`
 on the Mac got no answer, and neither did the Mac's own lookups of overlay
 names: MagicDNS listened on `<self>:53`, and since #5308 a query to that port is
 handed to it ([magicdns.md](magicdns.md#macos-port-53-is-the-virtual-machines-5308))
-(`crates/tunnel-core/src/overlay/runtime.rs:2572`), and macOS sends the overlay
-zone there (`runtime.rs:2607`, then
+(`crates/tunnel-core/src/overlay/runtime.rs:2581`), and macOS sends the overlay
+zone there (`runtime.rs:2616`, then
 `crates/tunnel-core/src/overlay/dns.rs:712`). Linux and Windows deliver such a
 packet through their kernel's local route for the address, and the daemon
 never sees it.
@@ -2263,9 +2263,9 @@ flowchart TD
 | Platforms | macOS only. Linux and Windows read as before |
 
 * **The utun's own address** is the one it was brought up with, read once, at
-  the bring-up (`SelfDelivery`, `tun.rs:8256`, from `up_with` at
-  `tun.rs:6162`). It does not change while the utun lives: a runtime whose
-  netmap names another address exits for a rebuild (`runtime.rs:4260`), and
+  the bring-up (`SelfDelivery`, `tun.rs:8288`, from `up_with` at
+  `tun.rs:6169`). It does not change while the utun lives: a runtime whose
+  netmap names another address exits for a rebuild (`runtime.rs:4283`), and
   the daemon reuses a utun only for the same address. Each utun hands back only
   its own address; a sibling org's utun hands back its own.
 * **IPv6.** macOS routes the derived IPv6 as a local address, and still, on
