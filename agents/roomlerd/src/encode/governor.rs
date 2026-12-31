@@ -1192,6 +1192,9 @@ impl RateGovernor {
         // source, and so does each floor stage: the line that reports a move
         // the bound made names the stage whose number was in force.
         let (plan_bps, mut ceiling_src) = (ceiling_bps, CeilingSource::Plan);
+        // #5466 — a path is slow against the picture's own floor, not against one
+        // that a limit by loss took down: when it lets go, the path is as slow.
+        let slow = self.slow_path.is_slow(&self.goodput, floor_bps, now);
         // #5485 — first, and the floor with it: `set_ceiling` raises a
         // ceiling to its floor, and a large direct desktop's stands at 3 Mbps.
         let (ceiling_bps, floor_bps) = if constrained || !self.send_limit.acts() {
@@ -1384,7 +1387,6 @@ impl RateGovernor {
         // (2.46 Mbps at 2560x1600) raised it back. From the second low reading
         // on: a fast path's one stall reads as slow a path as a slow one's.
         let mut floor_src = FloorSource::Area;
-        let slow = self.slow_path.is_slow(&self.goodput, floor_bps, now);
         let direct_bps = self.carried_bps(now, constrained).filter(|_| slow);
         let floor_bps = match measured_bps.or(direct_bps) {
             Some(g) if self.slow_link.floor_relief => {
@@ -3807,8 +3809,9 @@ mod tests {
         g.pre_encode_tick(ceiling, nominal, false, DEPTH, t);
         assert!(g.applied_bps() <= 255_000, "{}", g.applied_bps());
         g.note_send_limit(0, t);
-        // It lets go, and the floor raises the target with the second frame: one
-        // is capped at the ceiling the frame before it left. The move says which.
+        // It lets go, and the path is as slow as before: the relieved floor raises
+        // the target, with the second frame, since one is capped at the ceiling
+        // the frame before it left.
         g.take_moves();
         for _ in 0..2 {
             g.pre_encode_tick(CEILING, nominal, false, DEPTH, t);
