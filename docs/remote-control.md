@@ -8796,12 +8796,12 @@ unchanged.
 | the strings | `en.json`'s `remote.codec.reason.*` (`ui/src/locales/en.json:61-71`) and `remote.codec.rankNote` (`:21`) |
 | tests | `ui/src/__tests__/composables/useRemoteControl.rankTruthTable.spec.ts`, the RED's table, asserted on the one rank: all 70 cells agree on the five checks. Where nothing the device offers decodes (five cells, all on Firefox without H.264), it asserts the RTP track and the `nothingDecodes` caption in place of "what runs is offered". Every device there offers one data-channel codec, so a fallback from one codec to another is the rank spec's to test. Then the caption's four clears, and an external page's remembered failures. Until R13's second PR it also ran under the switch, where exactly the RED's 19 cells disagreed, and compared each of the other 51 cells under both ranks, pick by pick. `videoCells.rank.spec.ts`: the table's strings pinned, the gates, the rows before the device record, the order rung by rung, a pick the device lacks (#3167), the pill's HW/SW, and a sweep of tables, devices and choices for "what runs is offered", "an offered pick runs" and "the profile is the chroma", before the device record too, where no caption may name a device fact. `rcConnectTimingUpload.spec.ts`: v3, and `mobile` on phones, tablets and desktops |
 
-**Field.** R13's second PR merges only after its gates hold
-([FR-167 §3.3](fr/FR-167-rc-media-pipeline-finished.md#33-r13s-second-pr)). One held on
+**Field.** R13's second PR merged only after its three gates held
+([FR-167 §3.3](fr/FR-167-rc-media-pipeline-finished.md#33-r13s-second-pr)). One, on
 2026-12-16: the transform worker painted 0 of 226 painted attempts in 7 days (225 `dc`,
 1 `video`; [the read](https://github.com/roomler/roomler-ai/issues/4958#issuecomment-7769729640)).
-The others are one session per browser class in FR-135 §12 with the switch unset, phones
-included, and R13's before and after in FR-135 §14. The read counted each attempt once,
+The others, on 2026-12-31: a session per browser class in FR-135 §12, switch unset, phones
+included, and R13's before and after in FR-135 §14. The 7-day read counted each attempt once,
 from the one record that carries its `painted_by`: the `first_frame` record when the
 data-channel or the transform worker painted it, and the record that closes it
 (`closed`, `retried` or `abandoned`) when `<video>` did, so `video` was in the
