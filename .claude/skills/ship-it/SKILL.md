@@ -216,7 +216,7 @@ gh workflow run sourceforge-publish.yml -f tag=setup-v<V>
 
 | Copy | Compiled in by | Changes with |
 |---|---|---|
-| The terminal's, served as `/api/setup/install.sh` | the server (`crates/modules/fleet/src/setup_release.rs:366`) | a promote |
+| The terminal's, served as `/api/setup/install.sh` | the server (`crates/modules/fleet/src/setup_release.rs:422`) | a promote |
 | The GUI's, for the Linux and macOS daemon installs | the wizard (`agents/roomler-setup/src/unix_daemon.rs:78`) | an agent release (its `setup-v<V>` twin) |
 
 The two copies differ whenever the deployed image and the newest wizard come from different commits, which during a promote hold can last weeks. (`agents/roomlerd/src/updater.rs` includes it too, in a test only.)

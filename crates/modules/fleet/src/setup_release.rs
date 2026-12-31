@@ -25,7 +25,7 @@ use axum::{
     body::Body,
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -309,7 +309,63 @@ pub async fn setup_installer_proxy(
         ))
     })?;
 
-    stream_asset(asset).await
+    or_in_words(stream_asset(asset).await, &headers)
+}
+
+/// The wizard's bytes; or, #3509, where they could not be fetched and somebody clicked
+/// Download, a page of words, not the JSON a program reads.
+fn or_in_words(
+    streamed: Result<Response, Failed>,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    match streamed {
+        Err(Failed::NotFetched(failed)) if shows_a_page(headers) => Ok(not_fetched_page(&failed)),
+        streamed => streamed.map_err(ApiError::from),
+    }
+}
+
+/// Why the wizard's bytes were not streamed.
+enum Failed {
+    NotFetched(crate::asset_stream::NotFetched),
+    Other(ApiError),
+}
+
+impl From<Failed> for ApiError {
+    fn from(failed: Failed) -> Self {
+        match failed {
+            Failed::NotFetched(failed) => failed.into(),
+            Failed::Other(e) => e,
+        }
+    }
+}
+
+/// Whether the caller shows a person what it gets: a browser that follows a link.
+fn shows_a_page(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(axum::http::header::ACCEPT)
+        .iter()
+        .any(|accept| accept.to_str().is_ok_and(|a| a.contains("text/html")))
+}
+
+/// #3509 — what a browser shows where the wizard could not be fetched. The words hold
+/// nothing the request brought (`NotFetched`: fixed words and a number), and the link asks
+/// this very address again.
+fn not_fetched_page(failed: &crate::asset_stream::NotFetched) -> Response {
+    let page = format!(
+        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>Roomler Setup</title></head><body><h1>The download did not start</h1>\
+         <p>{failed}</p><p><a href=\"\">Try again</a></p></body></html>\n"
+    );
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [
+            ("Content-Type", "text/html; charset=utf-8"),
+            ("Cache-Control", "no-store"),
+        ],
+        page,
+    )
+        .into_response()
 }
 
 /// Pick the unified-wizard asset for a platform. Asset naming follows
@@ -507,11 +563,17 @@ pub async fn install_script_ps1(
 
 /// Stream a release asset's bytes through the proxy with download
 /// headers.
-async fn stream_asset(asset: &AgentReleaseAsset) -> Result<Response, ApiError> {
+async fn stream_asset(asset: &AgentReleaseAsset) -> Result<Response, Failed> {
     // FR-129 C2b — a connect and an idle-read bound, never a total deadline:
     // the body streams at the person's pace (`crate::asset_stream` says why).
-    let upstream = crate::asset_stream::open(&asset.browser_download_url, "wizard").await?;
-    let content_length = upstream.content_length();
+    let upstream = crate::asset_stream::open(
+        &asset.browser_download_url,
+        "Roomler Setup",
+        crate::asset_stream::Asker::AsksOnce,
+    )
+    .await
+    .map_err(Failed::NotFetched)?;
+    let content_length = upstream.length();
     let content_type = content_type_for(&asset.name);
 
     let mut builder = Response::builder()
@@ -529,10 +591,9 @@ async fn stream_asset(asset: &AgentReleaseAsset) -> Result<Response, ApiError> {
     if let Some(len) = content_length {
         builder = builder.header("Content-Length", len);
     }
-    let body = Body::from_stream(upstream.bytes_stream());
     builder
-        .body(body)
-        .map_err(|e| ApiError::Internal(format!("response build failed: {e}")))
+        .body(upstream.into_body())
+        .map_err(|e| Failed::Other(ApiError::Internal(format!("response build failed: {e}"))))
 }
 
 fn sanitise_header_value(s: &str) -> String {
@@ -618,6 +679,71 @@ mod tests {
             published_at: None,
             assets: asset_names.iter().map(|n| asset(n)).collect(),
         }
+    }
+
+    /// #3509 — a browser that follows the download link sees words and a link that asks
+    /// again; a program gets the JSON, and both a 503.
+    #[tokio::test]
+    async fn a_browser_is_told_in_words_that_the_download_failed() {
+        // What the page's words are made of: the asset host at a closed port.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let failed = crate::asset_stream::open(
+            &format!("http://127.0.0.1:{port}/a.exe"),
+            "Roomler Setup",
+            crate::asset_stream::Asker::AsksAgain,
+        )
+        .await
+        .err()
+        .expect("nothing listens there");
+        let words = "Could not fetch Roomler Setup from GitHub, which did not answer. \
+                     Try again in a few minutes.";
+        assert_eq!(failed.to_string(), words);
+
+        let text = |answer: Response| async move {
+            let status = answer.status();
+            let kind = answer.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .to_string();
+            let body = axum::body::to_bytes(answer.into_body(), usize::MAX);
+            let body = String::from_utf8(body.await.unwrap().to_vec()).unwrap();
+            (status, kind, body)
+        };
+        let mut browser = HeaderMap::new();
+        browser.insert("accept", HeaderValue::from_static("text/html,*/*;q=0.8"));
+        let page = or_in_words(Err(Failed::NotFetched(failed.clone())), &browser);
+        let (status, kind, page) = text(page.into_response()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(kind, "text/html; charset=utf-8");
+        assert!(page.contains(&format!("<p>{words}</p>")), "{page}");
+        assert!(page.contains("<a href=\"\">Try again</a>"), "{page}");
+
+        let json = or_in_words(Err(Failed::NotFetched(failed)), &HeaderMap::new());
+        let (status, kind, body) = text(json.into_response()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(kind, "application/json");
+        assert!(body.contains(words), "{body}");
+    }
+
+    /// Only a caller that names HTML is shown the page: curl and PowerShell do not, and
+    /// their answer stays what a program reads.
+    #[test]
+    fn only_a_browser_is_shown_a_page() {
+        let with = |accept: Option<&'static str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(accept) = accept {
+                headers.insert("accept", HeaderValue::from_static(accept));
+            }
+            shows_a_page(&headers)
+        };
+        assert!(with(Some(
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        )));
+        assert!(!with(Some("*/*")));
+        assert!(!with(None));
     }
 
     #[test]

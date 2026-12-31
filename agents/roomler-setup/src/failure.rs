@@ -18,6 +18,7 @@
 //! | `status` | a server's answer: [`HttpStatus`], [`EnrollRejected`], `reqwest::Error::status()` |
 //! | `connection_refused` | an `io::Error` of kind `ConnectionRefused` under a request |
 //! | `timed_out` | `reqwest::Error::is_timeout()`, or an `io::Error` of kind `TimedOut` under a request. On a step that spends an enrollment token, a request that ran out after it was sent (not `reqwest::Error::is_connect()`) adds [`MAY_HAVE_SPENT_THE_TOKEN`] to the words (#4815) |
+//! | `broke_off` | `reqwest::Error::is_body()`: the answer ended before its announced length, or its connection did (#3509) |
 //! | `bad_answer` | `reqwest::Error::is_decode()`: something answered, not with what was asked for |
 //! | `unreachable` | any other request error (a reset, an unreachable network, a proxy's refused tunnel) |
 //! | `local_file` | an `io::Error` no request raised |
@@ -30,6 +31,7 @@
 use std::fmt;
 
 use roomler_ai_remote_control::setup_diagnostics::ErrorCode;
+use roomler_fetch::Tried;
 use roomlerd::enrollment::EnrollRejected;
 use serde::Serialize;
 use tauri::ipc::Channel;
@@ -40,7 +42,8 @@ use crate::diagnostics::Diagnostics;
 use crate::package_step::Refusal;
 use crate::steps::StepId;
 
-/// What kind of failure it was, for the page and for #3509's retry rule.
+/// What kind of failure it was, for the page. Whether the same request is asked again is
+/// `wizard_shared::http::is_passing`'s to say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -51,6 +54,7 @@ pub enum Kind {
     ConnectionRefused,
     TimedOut,
     Status,
+    BrokeOff,
     BadAnswer,
     Unreachable,
     LocalFile,
@@ -68,24 +72,11 @@ impl Kind {
             Kind::ConnectionRefused => "connection_refused",
             Kind::TimedOut => "timed_out",
             Kind::Status => "status",
+            Kind::BrokeOff => "broke_off",
             Kind::BadAnswer => "bad_answer",
             Kind::Unreachable => "unreachable",
             Kind::LocalFile => "local_file",
             Kind::Other => "other",
-        }
-    }
-
-    /// Whether the same request can work a moment later: the network's and
-    /// a server's passing failures. A refusal, a certificate and a 4xx stay as
-    /// they are until something changes.
-    pub fn transient(self, status: Option<u16>) -> bool {
-        match self {
-            Kind::ConnectionRefused
-            | Kind::TimedOut
-            | Kind::Unreachable
-            | Kind::NameNotResolved => true,
-            Kind::Status => status.is_some_and(|s| s >= 500 || s == 429),
-            _ => false,
         }
     }
 }
@@ -128,7 +119,11 @@ impl Failure {
     /// The one builder: the kind, the words and the chain, from the error.
     pub fn build(step: StepId, code: ErrorCode, cancelled: bool, err: &anyhow::Error) -> Failure {
         let found = Found::of(err, cancelled);
-        let words = found.words(step, err);
+        let mut words = found.words(step, err);
+        // #3509 — it was asked again before the person sees this.
+        if let Some(tried) = err.downcast_ref::<Tried>().filter(|_| !cancelled) {
+            words.push_str(&format!(" Roomler Setup {tried}."));
+        }
         Failure {
             step,
             kind: found.kind,
@@ -231,6 +226,15 @@ fn has_io(err: &anyhow::Error, kind: std::io::ErrorKind) -> bool {
         .any(|e| e.kind() == kind)
 }
 
+/// #3509 — whether the answer to a request in `err` began and broke off. reqwest wraps
+/// that in a decode error of its own while the body is read in parts, so every cause is
+/// asked.
+fn broke_off(err: &anyhow::Error) -> bool {
+    err.chain()
+        .filter_map(|c| c.downcast_ref::<reqwest::Error>())
+        .any(reqwest::Error::is_body)
+}
+
 /// The server a request in `err` was sent to.
 fn host_of(err: &anyhow::Error) -> Option<String> {
     err.chain().find_map(|c| {
@@ -284,6 +288,8 @@ impl Found {
             } else if let Some(s) = r.status() {
                 found.status = Some(s.as_u16());
                 Kind::Status
+            } else if broke_off(err) {
+                Kind::BrokeOff
             } else if r.is_decode() {
                 Kind::BadAnswer
             } else {
@@ -335,6 +341,10 @@ impl Found {
                 "Roomler Setup could not reach {host}: {}. Check this computer's network or \
                  proxy, then Retry.",
                 clause(&err.root_cause().to_string())
+            ),
+            Kind::BrokeOff => format!(
+                "Roomler Setup could not {doing}: the answer from {host} broke off part-way. \
+                 Check this computer's network or proxy, then Retry."
             ),
             Kind::BadAnswer => format!(
                 "Roomler Setup could not {doing}: {host} answered, but not with what Roomler \
@@ -631,7 +641,57 @@ mod tests {
             &root,
         );
         assert_eq!(f.status, Some(503));
-        assert!(f.kind.transient(f.status));
+    }
+
+    /// #3509 — a download that broke off each time says that it broke off, never that a
+    /// block page answered, and how often it was asked.
+    #[tokio::test]
+    async fn a_download_that_broke_off_says_so_and_how_often_it_was_asked() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = [0u8; 4096];
+                    let _ = tcp.read(&mut request).await;
+                    let _ = tcp
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\
+                              Connection: close\r\n\r\nhalf",
+                        )
+                        .await;
+                    let _ = tcp.shutdown().await;
+                });
+            }
+        });
+        let dir = tempfile::TempDir::new().unwrap();
+        let dest = dir.path().join("a.msi");
+        let spec = wizard_shared::asset_resolver::DownloadSpec {
+            url: &format!("http://127.0.0.1:{port}/a.msi"),
+            dest: &dest,
+            user_agent: "test",
+            artifact_label: "installer",
+        };
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let err = wizard_shared::asset_resolver::download(&spec, &never, |_| {})
+            .await
+            .expect_err("no try is whole");
+        let f = Failure::build(StepId::Download, ErrorCode::Download, false, &err);
+        println!("{}: {}\n  chain: {:#?}", f.kind.wire(), f.words, f.chain);
+        assert_eq!(f.kind, Kind::BrokeOff, "{f:?}");
+        assert!(
+            f.words
+                .contains("the answer from 127.0.0.1 broke off part-way."),
+            "{}",
+            f.words
+        );
+        assert!(
+            f.words.ends_with(" Roomler Setup asked 3 times."),
+            "{}",
+            f.words
+        );
+        let cancelled = Failure::build(StepId::Download, ErrorCode::Download, true, &err);
+        assert!(!cancelled.words.contains("asked"), "{}", cancelled.words);
     }
 
     #[test]
@@ -640,7 +700,6 @@ mod tests {
         let f = Failure::build(StepId::Preflight, ErrorCode::Preflight, false, &err);
         assert_eq!(f.kind, Kind::Refused);
         assert_eq!(f.words, "This role is not installed by this run.");
-        assert!(!f.kind.transient(None));
     }
 
     #[test]
