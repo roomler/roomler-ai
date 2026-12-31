@@ -39,7 +39,7 @@ const WAIT: Duration = Duration::from_secs(HANDSHAKE_DEADLINE.as_secs() + 5);
 /// P2d-2 — how long an open waits before the controller is told it is waiting
 /// for the person at the screen. A restore token answers in well under a
 /// second with no dialog at all, and must not flash "waiting" on the viewer.
-const TELL_AFTER: Duration = Duration::from_secs(2);
+pub(crate) const TELL_AFTER: Duration = Duration::from_secs(2);
 
 /// The host's one attended request, whichever arm asks for it: the configured
 /// `portal_capture` arm, or FR-93 P2d-3's automatic one. Only one of them runs

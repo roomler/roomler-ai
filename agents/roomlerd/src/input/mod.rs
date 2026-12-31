@@ -665,6 +665,13 @@ pub trait InputInjector: Send {
         false
     }
 
+    /// #5345 — a client of an X server. On a Wayland desktop that is Xwayland:
+    /// its pointer moves leave the pointer on the screen where it is, but where
+    /// KWin lets it through (`session_given`). Default: `false`.
+    fn is_an_x_client(&self) -> bool {
+        false
+    }
+
     /// #3918 — the generation of this daemon's virtual desktop
     /// ([`crate::virtual_desktop::generation`]) whose X server this injector
     /// is a client of, read before it connected. `None` for every injector

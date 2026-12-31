@@ -25,12 +25,14 @@
 use std::time::Duration;
 
 /// What a daemon may take to leave, by the bounds of its own steps: a viewer that
-/// does not answer (5 s), a control socket that takes no write (15 s), the clean-stop
+/// does not answer (5 s), a control socket that takes no write (15 s), the other
+/// organisations' loops (2 s, `runtime_exit::OTHER_LOOPS_BUDGET`), the clean-stop
 /// mark (2 s), the runtime (3 s, `runtime_exit::SHUTDOWN_BUDGET`), the DNS purge (5 s).
-/// Several viewers that do not answer can take it past that, 5 s each, and so can a
-/// connection attempt that hangs: up to 30 s, in which it does not hear the order.
+/// Several viewers that do not answer can take it past that, 5 s each, and so can the
+/// renewal after a refused token: up to 20 s, in which it does not hear the order. A
+/// connection attempt hears it (#5369).
 #[cfg(any(target_os = "windows", test))]
-pub(super) const ENDS_WITHIN: Duration = Duration::from_secs(30);
+pub(super) const ENDS_WITHIN: Duration = Duration::from_secs(32);
 
 /// How long the watcher waits for it in all. A daemon that hangs as it leaves is
 /// ended by its own watchdogs before that: about 100 s for its loop, and as long for

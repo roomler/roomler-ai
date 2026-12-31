@@ -39,6 +39,9 @@ const SETTLED: Duration = Duration::from_millis(500);
 const MOVED_TO_REPLACEMENT: &str =
     "its replacement is ready, so the next connection starts on that one";
 
+/// What a [`Conn`] says for the device's close, which is no text.
+pub(crate) const GOODBYE: &str = "the device's close";
+
 /// The device's refusal of an offer for a session it holds no setup for.
 const NO_REQUEST: &str = "no_request";
 /// The device's refusal of an offer whose setup it read: no codec the RTP
@@ -281,6 +284,9 @@ async fn plane() -> (String, String, Plane) {
                         }
                         frame = frames.next() => {
                             let Some(Ok(frame)) = frame else { return };
+                            if frame.is_close() {
+                                let _ = said_tx.send(GOODBYE.into()).await;
+                            }
                             if let Message::Text(text) = frame {
                                 let _ = said_tx.send(text.to_string()).await;
                             }
@@ -300,8 +306,8 @@ async fn plane() -> (String, String, Plane) {
 /// One org's real signalling loop, dialling the stand-in plane, with an
 /// auto-granting consent broker.
 pub(crate) struct Device {
-    stopping: watch::Sender<bool>,
-    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    pub(crate) stopping: watch::Sender<bool>,
+    pub(crate) task: tokio::task::JoinHandle<anyhow::Result<()>>,
     sessions: RcSessionRegistry,
     /// The config the loop started with.
     config: crate::config::AgentConfig,
@@ -310,7 +316,7 @@ pub(crate) struct Device {
 }
 
 impl Device {
-    async fn start() -> (Self, Plane) {
+    pub(crate) async fn start() -> (Self, Plane) {
         Self::start_with(None).await
     }
 
@@ -471,16 +477,53 @@ async fn offered(
     browser
 }
 
+/// A session on `conn` that a viewer has open: asked for, offered and answered,
+/// and its control channel is up. The browser's peer, for the caller to close.
+pub(crate) async fn viewed(conn: &mut Conn) -> Arc<webrtc::peer_connection::RTCPeerConnection> {
+    use webrtc::data_channel::data_channel_state::RTCDataChannelState;
+    use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+    let session = ObjectId::new();
+    asked(conn, session).await;
+    let api = crate::test_net::api(); // #4500
+    let pc = api.new_peer_connection(Default::default()).await;
+    let pc = Arc::new(pc.expect("a peer"));
+    let control = pc.create_data_channel("control", None).await.unwrap();
+    let offer = pc.create_offer(None).await.expect("an offer");
+    let mut gathered = pc.gathering_complete_promise().await;
+    pc.set_local_description(offer).await.unwrap();
+    let _ = gathered.recv().await;
+    let offer = pc.local_description().await.expect("the offer").sdp;
+    conn.send(offer_line(session, &offer)).await;
+    let answer = conn.says(&["rc:sdp.answer"], PATIENCE).await;
+    let answer: serde_json::Value =
+        serde_json::from_str(&answer.expect("the device answers the offer")).unwrap();
+    let answer = answer["sdp"].as_str().expect("its sdp").to_string();
+    let answer = RTCSessionDescription::answer(answer).unwrap();
+    pc.set_remote_description(answer).await.unwrap();
+    let begun = std::time::Instant::now();
+    while control.ready_state() != RTCDataChannelState::Open {
+        assert!(begun.elapsed() < PATIENCE, "the control channel opens");
+        let Some(line) = conn.says(&["rc:ice"], Duration::from_millis(50)).await else {
+            continue;
+        };
+        let line: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if let Ok(candidate) = serde_json::from_value(line["candidate"].clone()) {
+            let _ = pc.add_ice_candidate(candidate).await;
+        }
+    }
+    pc
+}
+
 /// The lines logged on this thread while it lives. The loop fixture's runtime
 /// polls every task it spawns on this thread, so the loop's lines land here
 /// too. Through the one capture helper (#3403).
-struct Logged {
+pub(crate) struct Logged {
     log: roomler_log_capture::Captured,
     _scope: roomler_log_capture::Scope,
 }
 
 impl Logged {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let log = roomler_log_capture::Captured::default();
         let subscriber = roomler_log_capture::fmt(log.clone())
             .with_target(false)
@@ -492,7 +535,7 @@ impl Logged {
         }
     }
 
-    fn lines_with(&self, needle: &str) -> Vec<String> {
+    pub(crate) fn lines_with(&self, needle: &str) -> Vec<String> {
         self.log
             .text()
             .lines()

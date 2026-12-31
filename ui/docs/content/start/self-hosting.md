@@ -104,10 +104,10 @@ Two settings decide it:
 | Setting | What it must be |
 |---|---|
 | The **announced IP** | The address browsers should send media to. `127.0.0.1` works only for calls made on the host itself. |
-| The **RTC port range** | 32 ports are mapped by default — enough to try it. A real deployment widens it. |
+| The **last media port** | Each participant takes 2 ports from 40000 up. The default, `40031`, holds 16 participants at once, in all calls together. |
 
-To widen the range, change `40000-40031` in the `roomler` service's `ports:` and
-`ROOMLER__MEDIASOUP__RTC_MAX_PORT` together. Don't give the `roomler` service
+For more people, set `ROOMLER_MEDIA_MAX_PORT` in `.env.selfhost`, open the same range in
+your firewall over UDP and TCP, and run `up -d` again. `40127` holds 64 participants. Don't give the `roomler` service
 `network_mode: host` with this compose file: the service names stop resolving
 there, so the server can't reach its database and the web port answers 502.
 

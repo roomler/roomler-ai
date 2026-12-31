@@ -37,6 +37,8 @@
 #[cfg(all(unix, feature = "ssh-server"))]
 mod unix;
 #[cfg(all(unix, feature = "ssh-server"))]
+pub(crate) use unix::signal_session;
+#[cfg(all(unix, feature = "ssh-server"))]
 pub use unix::{PtyHandle, PtyProcess};
 
 #[cfg(all(windows, feature = "ssh-server"))]

@@ -24,6 +24,8 @@ use std::time::Instant;
 use bson::oid::ObjectId;
 use tunnel_core::localapi::RcSessionInfo;
 
+use crate::session_given;
+
 /// FR-93 P6h — sessions whose capture is parked on the desktop's own dialog,
 /// with how many live marks hold each. Process-global rather than a registry
 /// field: the capture open that knows it runs far from the registry's owner,
@@ -32,7 +34,7 @@ static ASKING: LazyLock<Mutex<HashMap<ObjectId, usize>>> = LazyLock::new(Mutex::
 
 /// `ROOMLERD_BANNER_WAITS_FOR_DIALOG=0` — never mark a session as asking, so
 /// the banner shows from the session's start, as before P6h.
-fn asking_marks_enabled() -> bool {
+pub(crate) fn asking_marks_enabled() -> bool {
     tunnel_core::env::flag("BANNER_WAITS_FOR_DIALOG", true)
 }
 
@@ -119,6 +121,19 @@ struct Entry {
     /// client's read of the live sessions can first list it. A re-announce
     /// keeps it.
     registered: Instant,
+    /// #5345 — the desktop asks the person at the screen before this session sees
+    /// anything ([`session_given::the_desktop_asks_first`]), and it was announced
+    /// once so far.
+    asks_first: bool,
+}
+
+impl Entry {
+    /// #5345 — whether `session` was given nothing of this computer yet.
+    fn nothing_yet(&self, session: &ObjectId, now: Instant) -> bool {
+        self.asks_first
+            && now.saturating_duration_since(self.registered) < session_given::AT_MOST
+            && !session_given::anything(session)
+    }
 }
 
 /// Cheap to clone; every clone sees the same map.
@@ -150,6 +165,8 @@ impl RcSessionRegistry {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        // #5345 — ahead of the lock: it may look at files.
+        let asks_first = session_given::the_desktop_asks_first();
         let mut map = self.inner.lock().unwrap();
         // ⚠️ A re-announce must not clear a recording in progress: the banner
         // saying "recording" is the host's only notice of it.
@@ -157,6 +174,14 @@ impl RcSessionRegistry {
         let registered = map
             .get(&session)
             .map_or_else(Instant::now, |e| e.registered);
+        // #5345 — a session is new once. ⚠️ A second offer builds a second peer, and
+        // the first one takes the session's counters with it as it is dropped, after
+        // this: what was given would read as not given. So never for a session that
+        // is announced again.
+        let asks_first = asks_first && !map.contains_key(&session);
+        if asks_first {
+            session_given::starts_with_nothing(session);
+        }
         map.insert(
             session,
             Entry {
@@ -169,6 +194,7 @@ impl RcSessionRegistry {
                 recording_read: None,
                 detached: false,
                 registered,
+                asks_first,
             },
         );
     }
@@ -233,6 +259,10 @@ impl RcSessionRegistry {
     pub fn set_recording(&self, session: &ObjectId, recording: bool) -> bool {
         match self.inner.lock().unwrap().get_mut(session) {
             Some(e) => {
+                if recording {
+                    // #5345 — nobody records behind a banner that is not there.
+                    session_given::note(*session, "a recording");
+                }
                 e.recording = recording;
                 e.recording_read = None;
                 true
@@ -295,6 +325,11 @@ impl RcSessionRegistry {
     /// Snapshot for the LocalAPI, oldest first — a banner listing several
     /// viewers should not reorder itself between polls.
     pub fn list(&self) -> Vec<RcSessionInfo> {
+        self.list_at(Instant::now())
+    }
+
+    /// [`Self::list`], with the moment given.
+    pub(crate) fn list_at(&self, now: Instant) -> Vec<RcSessionInfo> {
         let mut out: Vec<(u64, RcSessionInfo)> = self
             .inner
             .lock()
@@ -312,6 +347,7 @@ impl RcSessionRegistry {
                         recording: e.recording,
                         reconnecting: e.detached,
                         asking: asking(id),
+                        nothing_yet: e.nothing_yet(id, now),
                     },
                 )
             })

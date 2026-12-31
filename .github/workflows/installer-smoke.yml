@@ -397,8 +397,8 @@ jobs:
             exit 1
           }
 
-      # #3375: the per-Machine MSI's custom-action DLL (agents/roomler-msi-ca),
-      # built as release-agent.yml builds it: the CRT linked in, in a target
+      # #3375: the MSIs' custom-action DLL (agents/roomler-msi-ca; the per-User one
+      # has it since #5494), built as release-agent.yml builds it: the CRT linked in, in a target
       # dir of its own so the flag never reaches another crate. msiexec loads
       # it from the MSI's Binary table, alone in a temp folder, on machines
       # that may have no VC++ redistributable. A plain build of the same crate
@@ -547,6 +547,46 @@ jobs:
           $attributes = [int]$row.GetType().InvokeMember('IntegerData', 'GetProperty', $null, $row, ([object[]]@([int32]1)))
           Write-Host "Upgrade.Attributes: $attributes"
           if (($attributes -band 4) -eq 0) { throw 'msidbUpgradeAttributesIgnoreRemoveFailure is not set' }
+
+      # #5494: the per-User package takes back a delete that would hit a file just
+      # installed, and the restart asked for over it, with the per-Machine package's own
+      # DLL. Its one deferred step has the rights of whoever started the run: 0x800, "as
+      # the system", in no action of this package. Read from the built MSI.
+      - name: "The per-User MSI's own steps from the DLL, and none of them runs as the system (#5494)"
+        shell: pwsh
+        run: |
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          $db = $installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @($env:MSI_PATH, 0))
+          function Get-Rows([string]$sql, [int]$columns) {
+            $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @($sql))
+            [void]$view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
+            while ($row = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)) {
+              , @(1..$columns | ForEach-Object { "$($row.GetType().InvokeMember('StringData', 'GetProperty', $null, $row, ([object[]]@([int32]$_))))".Trim() })
+            }
+          }
+          $at = @{}
+          Get-Rows 'SELECT Action, Sequence, Condition FROM InstallExecuteSequence' 3 | ForEach-Object { $at[$_[0]] = @{ Seq = [int]$_[1]; On = $_[2] } }
+          $actions = @(Get-Rows 'SELECT Action, Type, Source, Target FROM CustomAction' 4)
+          # Immediate (0) or deferred (0x400), and its failure is ignored (0x40).
+          foreach ($want in @('ListInstalledFiles', 0x41, 'InstallValidate', 'InstallInitialize'), @('SpareInstalledFiles', 0x441, 'InstallFiles', 'InstallFinalize'), @('DropNeedlessRestart', 0x41, 'InstallFinalize', '')) {
+            $name, $type, $after, $before = $want
+            $is = @($actions | Where-Object { $_[0] -eq $name })[0]
+            if (-not $is -or -not $at[$name]) { throw "$name is not in the per-User MSI" }
+            Write-Host "$name=$($at[$name].Seq) Type $($is[1]) from $($is[2]) on $($at[$name].On)"
+            if ([int]$is[1] -ne $type -or $is[2] -ne 'RoomlerMsiCa' -or $is[3] -ne $name) { throw "$name is Type $($is[1]) from $($is[2]), $($is[3]); want Type $type from RoomlerMsiCa" }
+            if ($at[$name].On -ne 'NOT (REMOVE="ALL")') { throw "$name runs on $($at[$name].On)" }
+            if ($at[$name].Seq -le $at[$after].Seq -or ($before -and $at[$name].Seq -ge $at[$before].Seq)) { throw "$name ($($at[$name].Seq)) is not between $after ($($at[$after].Seq)) and '$before'" }
+          }
+          $system = @($actions | Where-Object { [int]$_[1] -band 0x800 } | ForEach-Object { $_[0] })
+          if ($system) { throw "the per-User MSI runs as the system: $($system -join ', ')" }
+          Write-Host "OK: none of its $($actions.Count) actions runs as the system"
+          $db = $null; [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+          # The same file as the per-Machine MSI's, which a step below reads import by import.
+          $out = Join-Path $env:RUNNER_TEMP 'msi-ca\dark-pu'
+          dark.exe -nologo -x $out $env:MSI_PATH (Join-Path $out 'per-user.wxs') | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "dark.exe failed: $LASTEXITCODE" }
+          if ((Get-FileHash (Join-Path $out 'Binary\RoomlerMsiCa')).Hash -ne (Get-FileHash 'target\release\roomler_msi_ca.dll').Hash) { throw "the per-User MSI's DLL is not the one this job built" }
+          Write-Host 'OK: its DLL is the one the per-Machine MSI gets'
 
       - name: Install the MSI (quiet, per-User)
         shell: pwsh
@@ -3434,7 +3474,7 @@ jobs:
     name: Two accounts, one per-user package (windows-latest)
     needs: windows-msi-install-uninstall
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 50
     permissions:
       contents: read
     steps:
@@ -3457,6 +3497,10 @@ jobs:
         timeout-minutes: 35
         shell: pwsh
         run: ./scripts/installer-smoke/two-accounts.ps1
+      - name: "The per-User package: a file held for a moment costs no roomlerd.exe and no restart (#5494)"
+        timeout-minutes: 10
+        shell: pwsh
+        run: ./scripts/installer-smoke/restart-question-user.ps1
       - name: Upload the two-accounts evidence
         if: failure() || cancelled()
         uses: actions/upload-artifact@v4

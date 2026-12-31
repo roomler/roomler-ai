@@ -34,7 +34,7 @@ export function useCallControls() {
    */
   async function hangUp() {
     const { tenantId, roomId } = conferenceStore
-    conferenceStore.leaveRoom()
+    conferenceStore.leaveRoom('person')
     if (!tenantId || !roomId) return
     try {
       await roomStore.leaveCall(tenantId, roomId)

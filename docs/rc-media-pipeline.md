@@ -108,20 +108,20 @@ default. Two keys of the device's config move a session between the two, as list
 | `rc_media_legacy` | sends that path back to its OLD code, and every path that stands on it | the device (`roomler config set rc_media_legacy <names>`), or a push from the dashboard with `MANAGE_AGENTS` alone, which the device applies only if it opted in to remote config | at each session's open, so live from the next session with no restart |
 | `rc_media_canary` | turns that path's NEW code on before its default does | the device, or a push (FR-167 D23, from the release that carries #4991): a push that ADDS a name needs `ADMINISTRATOR` and a device whose hello says `media-canary`, one that takes names away `MANAGE_AGENTS` alone; the device applies either only if it opted in | the same, behind the crash guard |
 
-**The rules** (`media_paths.rs:13-17`, `resolve_with`, `media_paths.rs:371-443`):
+**The rules** (`media_paths.rs:13-17`, `resolve_with`, `media_paths.rs:390-462`):
 
 - **Legacy beats canary, which beats the built-in default.** A path legacy forces is refused to
-  the canary as `legacy` (`media_paths.rs:411-415`).
+  the canary as `legacy` (`media_paths.rs:430-434`).
 - **Names match whole, by equality, never by prefix.** `none` names nothing. A name this build
   does not know is ignored and logged once, so a newer phase's name reaches an older agent as
-  nothing (`parse`, `media_paths.rs:254-268`).
-- **An old path forces the paths that stand on it** (`needed_by`, `media_paths.rs:136-145`):
+  nothing (`parse`, `media_paths.rs:264-278`).
+- **An old path forces the paths that stand on it** (`needed_by`, `media_paths.rs:146-154`):
   `capture_wait` in `rc_media_legacy` also sends back `capture_stage`, `encode_stage`,
   `one_clock` and `high_refresh`, and `sctp_recovery` sends back `sctp_pace`. A canary entry whose requirement is on the old path is refused as
   `requires:<path>` (`resolve_pass`). One path brings a path it stands on: `high_refresh`,
   by its entry or its flipped default, brings `one_clock` when it takes only with it (FR-167 D34,
   §12), listed `brought`, not `canary`.
-- **What this build has and turns on** is one table (`THIS_BUILD`, `media_paths.rs:201-209`):
+- **What this build has and turns on** is one table (`THIS_BUILD`, `media_paths.rs:211-219`):
   sixteen paths built, and `stats`, `media_plan`, D36's `dc_packet`, #5424's `sctp_recovery` and #5485's `sctp_pace` new by default. R7's `dc_sink` and
   D37's `fresh_park` (§9), R12's
   `high_refresh` and D34's `one_clock` (§12), R5's `zero_copy_shared` (§13), R8's `encode_stage`
