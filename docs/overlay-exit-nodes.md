@@ -1080,7 +1080,7 @@ client of it would have black-holed.
   | resolved within its TTL (5 min) | the answer; no lookup at all (FR-48's socket growth stays fixed) |
   | resolved before, TTL past | the last good answer **at once**, and one refresh behind the caller |
   | refresh failed | the last good answer, re-tried a minute later |
-  | never resolved | waits for its first lookup, at most 5 s |
+  | never resolved | waits for its first lookup, at most 5 s. A dial then asks anew, for as long as the dial itself lasts, and what it hears is remembered |
 
   The control WS and DERP dial the remembered address with the URL itself
   (`roomlerd::ws_connect`), so TLS still checks the server's name. When every
@@ -1088,11 +1088,46 @@ client of it would have black-holed.
   Every one of these names resolves before any steer exists (the control WS
   connects before the overlay comes up), so this is a memory rather than a
   second resolver: the lookups still go through the steer, but no caller waits
-  on them. Each of these lookups runs on a thread of its own, one at a time for a
-  name and its port, so the daemon's stop does not wait for it (#5364). A name that
-  nothing has resolved yet is still handed to the dial itself, which looks it up on
-  the runtime's blocking pool, and so do relay allocation and the HTTP clients. A
-  stop can wait up to 3 s for one of those.
+  on them. Each of these lookups runs on a thread of its own, so the daemon's stop
+  does not wait for it (#5364), nor for that of a dial by a name that nothing has
+  resolved yet (#5385). Relay allocation, the region probe, the HTTP clients and the
+  dials of forwards still ask on the runtime's blocking pool, and a stop can wait up
+  to 3 s for one of those.
+- **A lookup can last for ever, and the next one must not wait for it** (#5385). On
+  Linux nothing ends a `getaddrinfo` whose question a server took over TCP and never
+  answered. Every later caller used to join that one lookup, so a device whose server
+  had moved meanwhile dialled the old address until it was restarted. Now a caller
+  joins a lookup of at most 5 s, and after that a new one is asked beside it
+  (`ctl_dns::fresh_after`):
+
+  | Lookups out, of all the names that are dialled | A new question about one of them waits at most |
+  |---|---|
+  | fewer than 32 | 5 s |
+  | fewer than 96 | 5 min |
+  | fewer than 256 | 30 min |
+  | more | a quarter of the time since the name's oldest one was asked |
+
+  - It never waits longer than that quarter, and never less than 5 s. The names that
+    nothing dials (STUN, TURN) have the quarter alone.
+  - The table is for lookups that never end. A resolver that is only silent ends each
+    one after its own 10 to 30 s, and a name has at most six out.
+  - The newest answer counts. An older lookup that ends late never replaces it, and it
+    still helps where nothing newer has answered.
+  - Each one left behind holds a thread and a socket. With 258 of them a daemon had 283
+    open files instead of 24, 273 threads instead of 16, and 8 MB more memory. The 256
+    are a quarter of the 1024 open files that systemd lets a service start with.
+  - Windows and macOS end every lookup themselves, because there another process asks
+    the question. Windows' DNS Client service ends one after 10 to 12 s, and macOS's
+    mDNSResponder after 30 s, both for a silent server and for one that holds the
+    question over TCP. So a name has at most two lookups out on Windows and six on
+    macOS, and the larger numbers of the table are Linux's alone. macOS lets a daemon
+    that launchd starts have 256 open files, and a lookup there is one of them.
+  - macOS asks nothing more about a name while a server keeps the connection open that
+    it took the question on, also when that server answers everything else. The daemon
+    is back when the server closes that connection, or when the Mac gets another
+    resolver, as on a new network. That was so before #5385 too.
+  - The cells in `crates/tunnel-core/src/ctl_dns/os_resolver_tests.rs` print these
+    times on both systems.
 - **Consent** is currently auto-granted on the agent (see the remote-control
   known issues); an exit node forwards for any approved client in its tenant.
 - **Approval reaches clients at once; the OFFER needs a re-join.** The approve

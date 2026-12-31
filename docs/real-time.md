@@ -60,7 +60,7 @@ header whose value is marked sensitive: the daemon's control socket
 (`agents/roomlerd/src/signaling.rs:2449`), its central and regional DERP sockets
 (`agents/roomlerd/src/derp.rs:427`) and the CLI's tunnel-client socket. The URL
 names the role and the tenant only. The rule is one function in each client
-(`agents/roomlerd/src/ws_connect.rs:224`, `agents/roomler-cli/src/forward.rs:526`):
+(`agents/roomlerd/src/ws_connect.rs:229`, `agents/roomler-cli/src/forward.rs:526`):
 
 | The header-only dial hears | The client |
 |---|---|
@@ -2010,7 +2010,7 @@ at that moment. It marks no token refused or accepted: a refusal there is a fact
 record, and only the loop's own dial decides what the other loops do with the token.
 
 It also carries the token only the way this endpoint's dials carry it at that moment
-(`dial_as_noted`, `agents/roomlerd/src/ws_connect.rs:257`). Where a path
+(`dial_as_noted`, `agents/roomlerd/src/ws_connect.rs:262`). Where a path
 drops the `Authorization` header, the loop's own dial tries once more with the token in the
 URL and notes the endpoint for 6 h. A replacement nothing depends on does neither: it is
 refused, and no token went into a URL for a socket that was thrown away. A failed
@@ -2200,8 +2200,8 @@ socket that stays up counts once, so this takes a second socket that keeps dropp
 
 | Step | Code |
 |---|---|
-| Each upgrade the dial completes counts once for its `host:port`, on every path of the dial. A refusal, an I/O failure and a timeout count nothing | `connect` (`agents/roomlerd/src/ws_connect.rs:343`), `upgraded` (`:400`) |
-| A loop listens to its server's count where the switch is on | `upgrades_to` (`agents/roomlerd/src/ws_connect.rs:390`), at the top of `run` (`agents/roomlerd/src/signaling.rs:1554`) |
+| Each upgrade the dial completes counts once for its `host:port`, on every path of the dial. A refusal, an I/O failure and a timeout count nothing | `connect` (`agents/roomlerd/src/ws_connect.rs:367`), `upgraded` (`:424`) |
+| A loop listens to its server's count where the switch is on | `upgrades_to` (`agents/roomlerd/src/ws_connect.rs:414`), at the top of `run` (`agents/roomlerd/src/signaling.rs:1554`) |
 | The count is read as seen when an attempt starts | `agents/roomlerd/src/signaling.rs:1694` |
 | A dial that ends with no HTTP answer is marked, by the last answer where #3656's one redial in the query form followed a refusal, and its log text stays today's | `got_no_http_answer` (`agents/roomlerd/src/signaling.rs:755`), `dial_failed` (`:766`), `NoHttpAnswer` (`:728`), at the dial (`:2430`) and its timeout (`:2433`) |
 | The wait's arm, and the moment it moves the dial to | the arm (`agents/roomlerd/src/signaling.rs:2103`), `path_wake_after` (`:711`), `PATH_WAKE_SPACING` (`:703`) |
@@ -2216,7 +2216,7 @@ signaling: a socket of this daemon reached the server, so the reconnect wait is 
 **The switch.** `ws_path_wake` in the device's config, on unless set off
 (`roomler config set ws_path_wake off`, or `ROOMLERD_WS_PATH_WAKE=0`;
 `crates/agent-core/src/config_surface.rs:734`). Each loop reads it once, when it starts
-(`path_wake_from_config`, `agents/roomlerd/src/ws_connect.rs:366`), so a change takes
+(`path_wake_from_config`, `agents/roomlerd/src/ws_connect.rs:390`), so a change takes
 effect at the next restart. It is the device's own, as `ws_flat_redial` is: the server's
 remote config has no such field.
 

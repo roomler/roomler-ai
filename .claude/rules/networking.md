@@ -86,6 +86,13 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 
 - ⚠️ **A step whose program was not started has not happened** (`start::Step::is_due`, or an error of `output_kept`): its record stays, no log line says it was done, and somebody in this process tries it again (`start::Again`, `start::later`, `nat::try_again_later`). A new caller that throws that answer away drops the only record of what is still on the host.
 
+#### The daemon's own names (`docs/overlay-exit-nodes.md`, `crates/tunnel-core/src/ctl_dns.rs`)
+
+- ⚠️ **A lookup can last for ever, so nobody may wait for another one's without an end** (#5385). On Linux nothing ends a `getaddrinfo` whose question a server took over TCP and never answered: "one at a time for a name" kept a device away from its server until a restart.
+  - What is left behind has a bound (`fresh_after`), for each holds a thread and a socket. A dial of a connection to a server asks through `resolve_to_dial` and `ask_to_dial`, whose bound is the loosest: it is the way back.
+  - An older lookup that ends late never replaces a newer one's answer, and its failure puts nothing off.
+- ⚠️ **A name is looked up on a thread of its own (`os_lookup`), never by `lookup_host` or a connect by name**: those run on the runtime's blocking pool, and a stop waits 3 s for it.
+
 #### MagicDNS on a Mac (`docs/magicdns.md`, "macOS: port 53 is the virtual machines'")
 
 - ⚠️ **No socket of ours on UDP port 53, on any address** (#5308): macOS takes that port on every address for its virtual machines' names, leaves no log line we found when it is refused, and never tries again. The guests then have no DNS while we run.
