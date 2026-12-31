@@ -1547,9 +1547,10 @@ mod tests {
     }
 
     /// FR-167 D34 (n3), the proof: under this build, every pair of lists that
-    /// names no `one_clock` (every subset of the other seventeen as the canary
-    /// against no legacy, and as the legacy against no canary and against
-    /// R12's canary) resolves every other path as it did before D34, with the
+    /// names no `one_clock` (every subset of the others as the canary against no
+    /// legacy, and as the legacy against no canary and against R12's canary; but
+    /// `queue_time`, which stands on nothing with nothing on it, and would only
+    /// double the walk) resolves every other path as it did before D34, with the
     /// same refusals, the same canary entries taken and the same implied paths
     /// apart from `one_clock`. `one_clock` itself is new exactly where it was
     /// brought, which is exactly where `high_refresh` is new. And so under two
@@ -1602,7 +1603,7 @@ mod tests {
             );
         };
         for mask in 0u32..=EVERY {
-            if mask & OneClock.bit() != 0 {
+            if mask & (OneClock.bit() | QueueTime.bit()) != 0 {
                 continue;
             }
             let paths = subset(mask);
