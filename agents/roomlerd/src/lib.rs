@@ -760,6 +760,9 @@ pub mod session_stop;
 /// #5457 — and that end, whole, in a copy of the test binary.
 #[cfg(all(test, unix))]
 mod session_stop_cells;
+/// #3473 — a start asks no other Windows service on its way to its first dial.
+#[cfg(test)]
+mod start_path_tests;
 /// #4500 — how this crate's tests bind: on loopback (docs/testing.md, "How
 /// tests bind"). Its switches into production code are the identity outside
 /// the lib's own tests.

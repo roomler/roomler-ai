@@ -166,6 +166,45 @@ sequenceDiagram
   the person, unless it is started with `CREATE_NO_WINDOW`. So every start of a program is checked for it, by a test.
 - **The monitor lines are written beside the start.**
 
+### What a start asked other Windows services
+
+The three waits above were found one at a time. Step 9 read the whole way, from the service's birth to its worker's first
+dial, with the time of every statement and the stack of every wait. A call to another Windows service is answered within a
+millisecond on a computer that is not busy. Under a load above ours it stands until that service gets the processor. Read
+in 45 loaded starts, with steps 1, 2, 3 and 8 in the program:
+
+| Who | What it asks | Longest | Rows of 500 ms or more | Does the dial need it? | Step 9 |
+|---|---|---|---|---|---|
+| the service | `netsh`: delete the daemon's firewall rule and add it again | 10.0 s, its bound | 45 | the rule yes, before the worker's first bind (#1698); a new one only where none stands | it reads the store first and runs `netsh` only where exactly this rule is missing |
+| the worker | the power service: tell me before the computer sleeps | 65 s | 0, and 1 of 30 in the rows of step 8 | no | on a thread of its own, as on Linux and macOS |
+| the worker | the service manager: does the service run? | 9.4 s | 17 | no, only who launches the desktop app | inside the task that launches it |
+| the service | the service manager: I am running | 6.3 s | 36 | no | stays, see below |
+| the service | the security service, to read the text of its log folder's access list | 7.1 s | 19 | the list yes, the question no | stays, see below |
+| the worker | the encoder probe, a program of our own | 10.0 s, its bound | 45 | its first answer, as ruled | stays |
+
+⚠️ **The firewall rule was the worse half.** A `netsh` that is given up is not ended, it goes on by itself. Under load the
+delete took effect when the load ended, long after the add had been left out: in 30 loaded starts of 30 the computer had
+the right rule before the start and none after it. The worker makes it again when its mesh adapter comes up, 1 to 46 s
+later. With the mesh switched off it was still missing a minute after the load in two rows of three. Whoever binds a port
+in that gap from a person's session can meet Windows' own question about it, whose answer leaves Block rules (#1698); that
+is possible by the code and was not read.
+
+With step 9 the worker is born 7.2 s after the service instead of 17.1 s, at the median of the loaded starts, and the slowest
+start reaches its first dial after 28 s instead of 47 s. The longest that is left is the probe's 10 s and what Windows
+itself needs to begin the service.
+
+What a start loses by not waiting: a computer that goes to sleep while the power service has not answered yet does not
+announce that one sleep. Nothing else waits for these answers.
+
+Two waits of the service itself stay. "I am running" comes before the worker on purpose, because a stop is only sent to a
+service that runs. The access list still took 2.3 to 4.7 s in 15 of 32 loaded starts with step 9. Windows asks at the first
+such text of a process, whatever it says, so the texts that the service reads at its start change together, in step 10.
+Neither is the whole of what comes before the service's first line: Windows takes up to 7 s to begin the program, and up to
+22 s until the service manager hands the start over.
+
+A cell keeps it so (`start_path_tests.rs`): it reads the functions a start runs through and fails on a call to another
+service that is not given to a thread or a task. It does not see a call one function deeper, or one inside a library.
+
 ### Our control part runs above the load
 
 The threads that hold the connection, not the whole daemon, run at AboveNormal: the main thread and the runtime's. Capture,
@@ -220,7 +259,12 @@ merges before 2027-01-04.
 | 4 | the control part above Normal | the lab's rows under a Normal load, with threads and not whole processes; the capture and encoder threads and the children stay at Normal | the setting itself; it ships off | canary, then the default |
 | 5 | the mesh waits for the process that is leaving; the adapter is made off the runtime's threads | a stand-in process that leaves late | without the word from the service it starts at once, as today | with the release |
 | 6 | the exit code is the word, the 2 s, the list of those leaving | a table of `ended()`; stand-in workers: not before 2 s, never a person's worker, never a third | `early_start_after_secs = 0` | canary, last |
+| 9 | the start asks no other Windows service for what the dial does not need, and leaves a firewall rule that stands | a registration that is never answered; a rule that stands; a check over the functions a start runs through | none: no answer is given up that the dial needs | with the release |
+| 10 | the service asks the security service for no access list at its start: one function in `agent-core` builds each from a constant list, and the text stays its definition | each list built equals the one Windows makes of its text, entry by entry; then the lab's rows, to show that the wait is gone and has not moved | none | with the release, after 9 |
 | 7 | docs | — | — | — |
+
+**Step 9** came out of the reading for step 8: three questions to other Windows services leave the way to the dial. It was
+read with the drafts of steps 1, 2, 3 and 8 in the program, before and after.
 
 What each step is worth, read in the lab, from the worker's birth to its first dial:
 
@@ -259,6 +303,9 @@ Each is read on a real Windows computer with a system install, and each red read
   files as before.
 - [ ] **AC8 (step 6), one connection.** In AC6's six rows the server never holds two control connections of the device
   that both answer.
+- [ ] **AC11 (step 9), the firewall rule stays.** On AC6's computer, with the load, the service is stopped and started five
+  times. After each start and again a minute after the load's end, exactly one `Roomler UDP-In (roomlerd)` rule stands, and
+  the service's log says `is already current; netsh did not run`. On the release before, the rule is gone when the load ends.
 - [ ] **AC9 (step 7). Docs.** Updated in house style with diagrams, and linked from `docs/README.md`: how a worker ends
   and the next one starts, and what a person can set, in `docs/installation.md`.
 
@@ -308,4 +355,5 @@ the probe; at most two leaving; O1 stays open.
 |---|---|---|
 | 2026-11-04 | a Windows 11 guest, 4 processors, eight programs at High | the issue: the signal came 80.6 s after the exit code, and the next worker started at the load's end |
 | 2026-12-31 | hosted runners, `windows-2025` | 0.4.271 red in 36 of 36 rows under load. The prototype (exit code as the word, no console host, no monitor lines, our priority not below the load) dialled 20 to 31 s after the exit code in 18 of 18. No product code was changed |
+| 2026-12-31 | hosted runners, `windows-2025` | Step 9, every statement of a start timed. Before, 45 loaded starts: from the start asked for to the first dial 20.7 / 34.1 / 47.5 s (least, median, most), and the firewall rule gone in 6 of 6 looks after the load. With it, 32 loaded starts: 15.5 / 23.7 / 28.0 s, `netsh` in none of 50 starts, and the rule there in every look of 6 starts. Without load the median went from 376 to 221 ms |
 | 2026-12-31 | — | Claimed. The design is ruled on; the steps start as drafts |

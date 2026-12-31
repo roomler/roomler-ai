@@ -5252,22 +5252,16 @@ async fn run_cmd(
         // RUNNING, not merely registered: a stopped leftover registration
         // (a per-user install over a half-removed per-machine one) has no
         // host to do it, and this worker must.
-        #[cfg(target_os = "windows")]
-        let scm_owns_companion = matches!(
-            roomlerd::win_service::status(),
-            Ok(roomlerd::win_service::InstalledStatus::Running
-                | roomlerd::win_service::InstalledStatus::StartPending)
-        );
-        #[cfg(not(target_os = "windows"))]
-        let scm_owns_companion = false;
+        // #3473 — asked in the task below, not here: the service manager is
+        // another process, and on a loaded computer its answer took 9 s, which
+        // the first dial waited for.
         let companion_autostart = cfg.companion_autostart;
-        let launch_owner =
-            (!scm_owns_companion).then(|| roomlerd::companion::LaunchOwner::Worker {
-                config_path: config_path.clone(),
-                companion_autostart,
-                // Read NOW, before this run can promote it five minutes in.
-                lkgv_unset: cfg.last_known_good_version.is_none(),
-            });
+        let worker_launches = roomlerd::companion::LaunchOwner::Worker {
+            config_path: config_path.clone(),
+            companion_autostart,
+            // Read NOW, before this run can promote it five minutes in.
+            lkgv_unset: cfg.last_known_good_version.is_none(),
+        };
         // #1686 — ONE refresher per install. A worker the SCM host spawned
         // (`run --supervisor scm`) leaves the refresh to that host, which does
         // it at its own start for the install they share; this worker —
@@ -5280,6 +5274,12 @@ async fn run_cmd(
         let host_refreshes_companion =
             matches!(supervision, roomlerd::supervision::Supervision::WindowsScm);
         tokio::spawn(async move {
+            #[cfg(target_os = "windows")]
+            let scm_owns_companion = tokio::task::spawn_blocking(roomlerd::win_service::is_up)
+                .await
+                .unwrap_or(false);
+            #[cfg(not(target_os = "windows"))]
+            let scm_owns_companion = false;
             if !host_refreshes_companion {
                 roomlerd::companion::refresh_if_stale(respawn_ctx).await;
             }
@@ -5290,8 +5290,8 @@ async fn run_cmd(
                 })
                 .await;
             }
-            if let Some(owner) = launch_owner {
-                roomlerd::companion::launch_once_after_install(owner).await;
+            if !scm_owns_companion {
+                roomlerd::companion::launch_once_after_install(worker_launches).await;
             }
             // FR-117 P2 — the refresh again on every tick, so one that failed
             // (a download a middlebox dropped, a companion that would not stop)
@@ -5972,8 +5972,8 @@ async fn run_cmd(
     if !unenrolled {
         roomlerd::health_words::start(config_path.clone());
     }
-    // FR-93 P5h — tell each viewer before this computer sleeps (Linux;
-    // nothing elsewhere). A thread of its own; the runtime sends the notices.
+    // FR-93 P5h, FR-55 P4 — tell each viewer and the server before this computer
+    // sleeps. A thread of its own on every OS; the runtime sends the notices.
     roomlerd::sleep_notice::start(tokio::runtime::Handle::current());
     // FR-94 — ask this machine's SYSTEM service whether it is anchored, and
     // for which device, so the connection for that device offers

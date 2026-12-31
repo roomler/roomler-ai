@@ -233,7 +233,7 @@ every live control connection its goodbye
 |---|---|---|---|
 | Linux | logind `PrepareForSleep(true)` ([`sleep_notice.rs:597`](../agents/roomlerd/src/sleep_notice.rs#L597)) | while we hold the delay inhibitor (`InhibitDelayMaxSec`, 5 s by default), else not at all | 3.2 s |
 | Windows | `PowerRegisterSuspendResumeNotification`, `PBT_APMSUSPEND` ([`sleep_notice.rs:736`](../agents/roomlerd/src/sleep_notice.rs#L736)) | for the callback, about 2 s | 1.5 s |
-| macOS | `IORegisterForSystemPower`, `kIOMessageSystemWillSleep` ([`sleep_notice.rs:811`](../agents/roomlerd/src/sleep_notice.rs#L811)) | until `IOAllowPowerChange`, 30 s at most | 1.5 s |
+| macOS | `IORegisterForSystemPower`, `kIOMessageSystemWillSleep` ([`sleep_notice.rs:836`](../agents/roomlerd/src/sleep_notice.rs#L836)) | until `IOAllowPowerChange`, 30 s at most | 1.5 s |
 
 The connection's own arm sends the frame, says it has gone out, closes every
 WebRTC peer and tunnel peer, and closes the socket
