@@ -2628,7 +2628,7 @@ read on silicon.
 Under `inflight_budget = on` the in-flight budget holds frames on a relayed session
 ([FR-148](fr/FR-148-path-measured-plan-follows.md) D51, B4). Both data-channel pumps run
 that gate before they capture: the FFmpeg pump re-polls it every 2 ms
-(`agents/roomlerd/src/peer.rs:8786-8878`) and captures after it (`:8927`), and its
+(`agents/roomlerd/src/peer.rs:8784-8876`) and captures after it (`:8925`), and its
 encoder stamps each frame with the capture's time (`encoder.rs:96-99`, `:2455-2460`), so
 a hold of H ms reaches the encoder as a pts gap of one interval plus H. libvpx, the
 VP9-444 pump's encoder, grants that gap: after a 500 ms hold its next three seconds
@@ -2640,7 +2640,7 @@ That charge does not reach the FFmpeg pump, so O18 asked what its encoders do wi
 same gap.
 
 **Every NVENC and AMF encoder holds, to the byte.** `o18_spend_after_a_hold`
-(`encoder.rs:5172-5584`) opens each encoder as a relayed session does (`new_preferred`
+(`encoder.rs:5198-5610`) opens each encoder as a relayed session does (`new_preferred`
 with `constrained`, as `FfmpegDcCodec::open` does at
 `agents/roomlerd/src/peer.rs:5733-5736`; `hevc_nvenc`
 4:4:4 through `new_hevc_adaptive`) and feeds it two arms, a fresh encoder each: three
