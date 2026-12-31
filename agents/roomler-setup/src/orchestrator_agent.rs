@@ -351,6 +351,8 @@ async fn run_install_inner(
         flavour_for_proxy,
         "latest",
         crate::proxy::USER_AGENT,
+        &crate::CANCEL_REQUESTED,
+        |event| emit(on_event, event),
     )
     .await
     .or_fail(ErrorCode::Resolve)?;
@@ -400,7 +402,8 @@ async fn run_install_inner(
         artifact_label: "installer",
     };
     let progress_emitter = on_event.clone();
-    asset_resolver::download(&spec, &crate::CANCEL_REQUESTED, move |received| {
+    let told = |event| emit(on_event, event);
+    asset_resolver::download(&spec, &crate::CANCEL_REQUESTED, told, move |received| {
         // Skip the replay-log mirror here — DownloadProgress fires
         // hundreds of times per MB and would balloon the log. The
         // SPA's primary listener catches the live stream.
@@ -1505,6 +1508,8 @@ async fn fetch_and_place_companion(
         "roomler-desktop",
         ".exe",
         crate::proxy::USER_AGENT,
+        &crate::CANCEL_REQUESTED,
+        |event| emit(on_event, event),
     )
     .await
     {
@@ -1535,7 +1540,8 @@ async fn fetch_and_place_companion(
         user_agent: crate::proxy::USER_AGENT,
         artifact_label: "desktop companion",
     };
-    if let Err(e) = asset_resolver::download(&spec, &crate::CANCEL_REQUESTED, |_| {}).await {
+    let told = |event| emit(on_event, event);
+    if let Err(e) = asset_resolver::download(&spec, &crate::CANCEL_REQUESTED, told, |_| {}).await {
         tracing::warn!(error = %e, "downloading roomler-desktop failed — companion skipped");
         return;
     }

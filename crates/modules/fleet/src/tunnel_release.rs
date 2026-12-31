@@ -20,7 +20,7 @@ use axum::{
     Json,
     extract::{Path, Query, State},
     http::{HeaderValue, StatusCode},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 
@@ -124,12 +124,16 @@ pub async fn installer_proxy(
 
     // FR-129 C2b — a connect and an idle-read bound, never a total deadline:
     // the archive streams at the person's pace (`crate::asset_stream` says why).
-    let upstream = crate::asset_stream::open(
+    let upstream = match crate::asset_stream::open(
         &asset.browser_download_url,
         "the CLI",
         crate::asset_stream::Asker::AsksAgain,
     )
-    .await?;
+    .await
+    {
+        Ok(upstream) => upstream,
+        Err(failed) => return Ok(failed.into_response()),
+    };
     let content_length = upstream.length();
     let content_type = content_type_for(&asset.name);
 

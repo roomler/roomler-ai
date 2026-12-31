@@ -30,14 +30,19 @@
 //! at an address the whole server shares: one. A browser on the download page asks
 //! once, so there the tries are the server's: three.
 //!
+//! And what the caller is answered says whether to ask again ([`NotFetched::answer`]):
+//! the host's own 4xx, which every caller takes for final, and a 503 for all else.
+//!
 //! A body that breaks off part-way is taken up again where it stopped, whoever
 //! asked ([`Asset::into_body`]): that asks for the rest, not for the file again.
 
 use std::time::Duration;
 
+use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::http::StatusCode;
-use axum::http::header::{CONTENT_RANGE, ETAG, HeaderValue, RANGE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_RANGE, ETAG, HeaderValue, RANGE, RETRY_AFTER};
+use axum::response::{IntoResponse, Response};
 use roomler_core::ApiError;
 use roomler_fetch::{Answered, Tries, WAITS, is_passing, status_of};
 
@@ -79,6 +84,54 @@ pub struct NotFetched {
     what: &'static str,
     /// What the host answered; `None` where it did not answer.
     status: Option<StatusCode>,
+    /// The `Retry-After` of a host that had too many requests, where it named one.
+    after: Option<HeaderValue>,
+}
+
+impl NotFetched {
+    /// What the caller is answered. A 4xx of the host is final, and a caller knows that
+    /// only from a 4xx: a 5xx is asked for again (`roomler_fetch::passes`), and a spent
+    /// quota would be asked for three times as often. All else is a 503: the host did not
+    /// deliver, and nothing here is broken.
+    ///
+    /// A 401 and a 407 are between the host and this server. Handed on, they would ask the
+    /// caller for a password of its own.
+    pub fn answer(&self) -> StatusCode {
+        match self.status {
+            Some(StatusCode::UNAUTHORIZED | StatusCode::PROXY_AUTHENTICATION_REQUIRED) => {
+                StatusCode::FORBIDDEN
+            }
+            Some(status) if status.is_client_error() => status,
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+
+    /// `body` as that answer. Nothing on the way may keep it: a cache can keep a 404 that
+    /// says nothing of how long, and an error that was kept is what #3509 began with.
+    pub fn with(&self, body: impl IntoResponse) -> Response {
+        let mut answer = body.into_response();
+        *answer.status_mut() = self.answer();
+        let headers = answer.headers_mut();
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if let Some(after) = &self.after {
+            headers.insert(RETRY_AFTER, after.clone());
+        }
+        answer
+    }
+}
+
+/// For a program: the words in the shape of every error of this server ([`ApiError`]).
+impl IntoResponse for NotFetched {
+    fn into_response(self) -> Response {
+        let error = match self.answer() {
+            StatusCode::NOT_FOUND => "not_found",
+            StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
+            _ => "not_fetched",
+        };
+        self.with(Json(
+            serde_json::json!({ "error": error, "message": self.to_string() }),
+        ))
+    }
 }
 
 impl std::fmt::Display for NotFetched {
@@ -88,14 +141,22 @@ impl std::fmt::Display for NotFetched {
             Some(status) => write!(f, "answered {}.", status.as_u16())?,
             None => f.write_str("did not answer.")?,
         }
-        f.write_str(" Try again in a few minutes.")
+        match self.answer() {
+            StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::REQUEST_TIMEOUT
+            | StatusCode::TOO_MANY_REQUESTS => f.write_str(" Try again in a few minutes."),
+            _ => Ok(()),
+        }
     }
 }
 
-/// A 503: the host did not deliver, and nothing here is broken.
-impl From<NotFetched> for ApiError {
-    fn from(failed: NotFetched) -> Self {
-        ApiError::ServiceUnavailable(failed.to_string())
+/// On the error of a 429: the host's `Retry-After`.
+#[derive(Debug)]
+struct RetryAfter(HeaderValue);
+
+impl std::fmt::Display for RetryAfter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Retry-After {:?}", self.0)
     }
 }
 
@@ -106,7 +167,11 @@ pub async fn open(url: &str, what: &'static str, asker: Asker) -> Result<Asset, 
         Ok(client) => open_with(&client, url, what, asker, &WAITS).await,
         Err(e) => {
             tracing::error!(error = %e, "no client for the release assets");
-            Err(NotFetched { what, status: None })
+            Err(NotFetched {
+                what,
+                status: None,
+                after: None,
+            })
         }
     }
 }
@@ -138,7 +203,12 @@ async fn open_with(
             Err(e) => {
                 tracing::warn!(%url, why = %format!("{e:#}"), "release asset fetch failed");
                 let status = status_of(&e);
-                return Err(NotFetched { what, status });
+                let after = e.downcast_ref::<RetryAfter>().map(|after| after.0.clone());
+                return Err(NotFetched {
+                    what,
+                    status,
+                    after,
+                });
             }
         }
     }
@@ -164,7 +234,16 @@ async fn ask(
     }
     match request.send().await {
         Ok(answer) if answer.status().is_success() => Ok(answer),
-        Ok(answer) => Err(Answered::new("the asset host returned", answer.status()).into()),
+        Ok(answer) => {
+            let e = anyhow::Error::from(Answered::new("the asset host returned", answer.status()));
+            let after = answer.headers().get(RETRY_AFTER).cloned();
+            Err(match after {
+                Some(after) if answer.status() == StatusCode::TOO_MANY_REQUESTS => {
+                    e.context(RetryAfter(after))
+                }
+                _ => e,
+            })
+        }
         Err(e) => Err(e.without_url().into()),
     }
 }
@@ -450,17 +529,12 @@ mod tests {
                     .await
                     .err()
                     .expect("never a success");
-                assert_eq!(
-                    failed.to_string(),
-                    format!(
-                        "Could not fetch Roomler Setup from GitHub, which answered {}. Try again \
-                         in a few minutes.",
-                        &status[..3]
-                    )
-                );
                 assert!(
-                    matches!(ApiError::from(failed), ApiError::ServiceUnavailable(_)),
-                    "a 503"
+                    failed.to_string().starts_with(&format!(
+                        "Could not fetch Roomler Setup from GitHub, which answered {}.",
+                        &status[..3]
+                    )),
+                    "{failed}"
                 );
                 let seen = seen.lock().unwrap().clone();
                 assert_eq!(seen.len(), times, "{status} {asker:?}: {seen:?}");
@@ -471,6 +545,84 @@ mod tests {
                     "{seen:?}"
                 );
             }
+        }
+    }
+
+    /// What the caller is answered, by what the host answered, as a program reads it. A 4xx
+    /// stays one, so that a caller which asks again after a 5xx does not ask for what is
+    /// final; all else is a 503. No cache keeps any of them, and only a 429 hands on when to
+    /// come back.
+    #[tokio::test]
+    async fn the_caller_is_answered_a_4xx_where_the_host_answered_one() {
+        const LATER: &str = " Try again in a few minutes.";
+        for (host, status, error, advice, after) in [
+            ("404 Not Found", 404, "not_found", "", None),
+            ("410 Gone", 410, "not_fetched", "", None),
+            ("403 Forbidden", 403, "not_fetched", "", None),
+            // Never a question for a password of the caller's.
+            ("401 Unauthorized", 403, "not_fetched", "", None),
+            (
+                "407 Proxy Authentication Required",
+                403,
+                "not_fetched",
+                "",
+                None,
+            ),
+            ("408 Request Timeout", 408, "not_fetched", LATER, None),
+            ("429 Too Many Requests", 429, "not_fetched", LATER, None),
+            (
+                "429 Too Many Requests\r\nRetry-After: 120",
+                429,
+                "not_fetched",
+                LATER,
+                Some("120"),
+            ),
+            (
+                "503 Service Unavailable\r\nRetry-After: 120",
+                503,
+                "service_unavailable",
+                LATER,
+                None,
+            ),
+            (
+                "500 Internal Server Error",
+                503,
+                "service_unavailable",
+                LATER,
+                None,
+            ),
+            (
+                "504 Gateway Timeout",
+                503,
+                "service_unavailable",
+                LATER,
+                None,
+            ),
+            // With no place to go to, an answer like any other, and none of a file's.
+            ("302 Found", 503, "service_unavailable", LATER, None),
+        ] {
+            let (url, _) = edge_with(host, host).await;
+            let failed = open(&url, "the installer", Asker::AsksAgain)
+                .await
+                .err()
+                .expect("never a success");
+            let answer = failed.into_response();
+            assert_eq!(answer.status().as_u16(), status, "{host}");
+            let header = |name| answer.headers().get(name).map(|v| v.to_str().unwrap());
+            assert_eq!(header("cache-control"), Some("no-store"), "{host}");
+            assert_eq!(header("content-type"), Some("application/json"), "{host}");
+            assert_eq!(header("retry-after"), after, "{host}");
+            let body = axum::body::to_bytes(answer.into_body(), usize::MAX);
+            let body: serde_json::Value = serde_json::from_slice(&body.await.unwrap()).unwrap();
+            let message = format!(
+                "Could not fetch the installer from GitHub, which answered {}.{advice}",
+                &host[..3]
+            );
+            assert_eq!(
+                body,
+                serde_json::json!({ "error": error, "message": message }),
+                "{host}"
+            );
         }
     }
 
@@ -642,7 +794,8 @@ mod tests {
     }
 
     /// A client built right proves nothing about a proxy that builds its own.
-    /// Each of the three streams through this one, and has no other client with
+    /// Each of the three streams through this one, answers what it could not fetch as
+    /// [`NotFetched`] says, and has no other client with
     /// a total deadline to cut a download with (the release-list fetch has its
     /// own, in `releases.rs`, and reads a small JSON body at once). And this one
     /// is the bounded one: `open` takes it, and nothing else here builds another.
@@ -659,6 +812,7 @@ mod tests {
                 1,
                 "{file}"
             );
+            assert_eq!(body.matches("failed.into_response()").count(), 1, "{file}");
             for other in ["Client::new(", "Client::builder(", ".timeout("] {
                 assert!(!body.contains(other), "{file} has its own {other}");
             }
