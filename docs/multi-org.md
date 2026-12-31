@@ -815,7 +815,8 @@ created view-effective.
 ## 6. P5 — shared-floor encoder (shipped rc.303, #325)
 
 Same-profile DC viewers share ONE capture + encoder. Rates merge **pre-encode**
-into a floor (keyframe union, MAX frame-skip divisor, min dials): tee-side
+into a floor (keyframe union, MAX frame-skip divisor or, on `viewer_pace`, the
+lowest cap, min dials): tee-side
 dropping of delta frames would break reference chains, because the 13-byte DC
 header carries no sequence number. A joiner buffers until the next IDR; a
 viewer that sustainedly needs far less than the shared rate spills to its own

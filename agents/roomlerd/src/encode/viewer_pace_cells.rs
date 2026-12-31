@@ -19,54 +19,6 @@ use super::governor::RateGovernor;
 use super::viewer_rate::{ViewerRateController, pack_report};
 use crate::capture::gate::{SlotFirst, legacy_period, pull_gate};
 use crate::media_paths::{self, MediaPaths};
-#[allow(unused_imports)]
-use today::*;
-
-/// What the switch does on the code before it: nothing. These cells were
-/// written before the change and read red on this; the change's own methods
-/// take their place, and this goes.
-pub(crate) mod today {
-    use super::*;
-
-    pub(crate) trait Switch: Sized {
-        fn with_viewer_pace(self, _paths: &MediaPaths, _session: ObjectId) -> Self {
-            self
-        }
-        fn follow_viewers(
-            &mut self,
-            _followers: impl FnOnce() -> Option<u32>,
-            _capture_fps: u32,
-            _stage: Option<&crate::capture::stage::Stage>,
-        ) {
-        }
-        fn ask_at(&self, due: Option<Instant>, _now: Instant) -> Option<Instant> {
-            due
-        }
-        fn took_frame(&mut self, _at: Instant) {}
-        fn viewer_paced(&self) -> bool {
-            false
-        }
-        fn viewer_keepalive(&self, base: Duration) -> Duration {
-            base
-        }
-        fn grid(&self, paced: Option<u32>) -> Option<u32> {
-            paced
-        }
-    }
-    impl Switch for RateGovernor {}
-
-    pub(crate) trait Cap {
-        fn viewer_cap(&self, _fps: Option<u32>) {}
-    }
-    impl Cap for crate::capture::stage::Stage {}
-
-    pub(crate) trait Followers {
-        fn pace_viewers(&self) -> Option<u32> {
-            None
-        }
-    }
-    impl Followers for crate::media_share::Pipeline {}
-}
 
 const SECOND: Duration = Duration::from_secs(1);
 

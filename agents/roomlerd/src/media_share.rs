@@ -923,6 +923,21 @@ impl Pipeline {
         max_div
     }
 
+    /// FR-167 D35a (`viewer_pace`) — the lowest cap of the followers, for the
+    /// owner's capture to run at (`RateGovernor::follow_viewers`); `None` while
+    /// each takes every frame. Read after [`Self::step_viewer_windows`], which
+    /// keeps each one's divisor for the spill gate. The owner's path decides for
+    /// the stream, so from here on each follower's cap rests at its viewer's
+    /// limit as the owner's does.
+    pub fn pace_viewers(&self) -> Option<u32> {
+        let mut inner = self.inner.lock().unwrap();
+        let caps = inner.followers.iter_mut().filter_map(|f| {
+            f.viewer_rate.rest_at_the_limit();
+            f.viewer_rate.capped()
+        });
+        caps.min()
+    }
+
     /// Forward one framed wire packet to every follower and mirror the dim
     /// atomics (the cursor pumps of follower sessions scale off them).
     /// Called on the owner's hot path — sync + try_send only.
@@ -5296,8 +5311,6 @@ mod tests {
     /// A follower with no cap asks for none.
     #[tokio::test]
     async fn the_slowest_follower_s_cap_paces_the_capture() {
-        #[allow(unused_imports)]
-        use crate::encode::viewer_pace_cells::today::Followers as _;
         let _s = serial();
         let key = PipelineKey::FfmpegDc("TEST-D35A");
         let owner = Pipeline::register(key, ObjectId::new());

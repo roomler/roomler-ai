@@ -751,6 +751,8 @@ struct Shared {
     held: AtomicBool,
     /// The pump's pace, 0 while it keeps up ([`Stage::pace`]).
     paced: AtomicU32,
+    /// The viewers' cap, 0 while they take every frame ([`Stage::viewer_cap`]).
+    viewer: AtomicU32,
     /// How many times the gate opened again.
     releases: AtomicU32,
     /// The paced pump's next take ([`Stage::due`]).
@@ -892,6 +894,18 @@ impl Stage {
         let moved = shared.paced.swap(paced, Ordering::AcqRel) != paced;
         if released || moved {
             shared.commanded.notify_one();
+        }
+    }
+
+    /// FR-167 D35a (`viewer_pace`) — the viewers take `cap` frames a second and
+    /// no more (`None`: every one): the cadence asks at the lowest of it, the
+    /// pump's pace and the capture's own rate. It moves the cadence alone. The
+    /// capture's rate stays, so its gate starts no new bucket, and a hold
+    /// stands. Called once a viewer window; the stage hears a change only.
+    pub fn viewer_cap(&self, cap: Option<u32>) {
+        let cap = cap.map_or(0, |c| c.max(1));
+        if self.shared.viewer.swap(cap, Ordering::AcqRel) != cap {
+            self.shared.commanded.notify_one();
         }
     }
 
@@ -1156,6 +1170,7 @@ pub fn start(
         rungs: AtomicU32::new(0),
         held: AtomicBool::new(false),
         paced: AtomicU32::new(0),
+        viewer: AtomicU32::new(0),
         releases: AtomicU32::new(0),
         due: Mutex::new(None),
         reopens: AtomicU32::new(0),
@@ -1385,20 +1400,23 @@ impl Run {
         *lock(&self.shared.facts) = self.facts;
     }
 
-    /// The cadence's rate: the capture's own, or the pump's pace below it.
+    /// The cadence's rate: the capture's own, or the lower of the pump's pace
+    /// and the viewers' cap below it.
     fn rate(&self) -> u32 {
-        match self.shared.paced.load(Ordering::Acquire) {
-            0 => self.fps,
-            paced => paced.min(self.fps),
-        }
+        [&self.shared.paced, &self.shared.viewer]
+            .into_iter()
+            .map(|limit| limit.load(Ordering::Acquire))
+            .filter(|&limit| limit > 0)
+            .fold(self.fps, u32::min)
     }
 
     /// The paced pump's next take, while its pace sets the cadence's rate: a
-    /// pace above the capture's own rate leaves the grid to the capture.
+    /// pace above the capture's own rate, or above the viewers' cap, leaves the
+    /// grid to the lower one.
     fn paced_due(&self) -> Option<Instant> {
         match self.shared.paced.load(Ordering::Acquire) {
             0 => None,
-            paced if paced > self.fps => None,
+            paced if paced > self.rate() => None,
             _ => *lock(&self.shared.due),
         }
     }
@@ -3521,8 +3539,6 @@ mod tests {
     /// and lifted, the cap leaves the rate as it was.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_viewer_s_cap_paces_the_cadence_and_moves_nothing_else() {
-        #[allow(unused_imports)]
-        use crate::encode::viewer_pace_cells::today::Cap as _;
         let mut wrong = Vec::new();
         for (fps, cap, one_clock) in [(60, 50, false), (60, 50, true), (120, 96, true)] {
             let seen = Arc::new(Seen::default());

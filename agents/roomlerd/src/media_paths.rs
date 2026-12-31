@@ -25,7 +25,7 @@
 //! entry whose requirement is on the old path is refused. The session's
 //! `rc:media-plan` names both, so a reader sees what the keys did.
 //!
-//! ⚠️ The vocabulary is the spec's, all seventeen names, though only the paths
+//! ⚠️ The vocabulary is the spec's, all eighteen names, though only the paths
 //! [`MediaPath::built`] says exist have new code to choose. A name stays on the
 //! list until its phase's delete gate retires the old code (§7.1), and is never
 //! reused.
@@ -92,6 +92,11 @@ pub enum MediaPath {
     /// code: `dc_sink`'s park, which ends once nothing is queued, one frame
     /// still on the wire.
     FreshPark,
+    /// FR-167 D35a (#5551) — the viewers' frame-rate cap paces the capture
+    /// (`encode::viewer_pace`), on both DataChannel loops, with a capture stage
+    /// and without. Old code: rc.188's divisor, which drops every second, third…
+    /// frame after the capture, so a cap of 50 at 60 sends 30.
+    ViewerPace,
 }
 
 use MediaPath::*;
@@ -100,7 +105,7 @@ impl MediaPath {
     /// Every path, in §7.1's order. A path comes after every path it stands
     /// on, which [`resolve`] relies on: it decides each one after its
     /// requirements.
-    pub const ALL: [MediaPath; 17] = [
+    pub const ALL: [MediaPath; 18] = [
         Stats,
         MediaPlan,
         CaptureWait,
@@ -118,6 +123,7 @@ impl MediaPath {
         CopyReadback,
         DcPacket,
         FreshPark,
+        ViewerPace,
     ];
 
     /// The entry the two keys take, and the name `rc:media-plan` reports.
@@ -140,6 +146,7 @@ impl MediaPath {
             CopyReadback => "copy_readback",
             DcPacket => "dc_packet",
             FreshPark => "fresh_park",
+            ViewerPace => "viewer_pace",
         }
     }
 
@@ -189,7 +196,7 @@ impl MediaPath {
 
     /// Sixteen names filled a `u16` (FR-167 D36); the seventeenth, D37's
     /// `fresh_park`, widened this, [`Rules`] and [`MediaPaths`]' `old` to `u32`,
-    /// which has room for fifteen more.
+    /// which has room for fourteen more after `viewer_pace`.
     const fn bit(self) -> u32 {
         1 << self as u32
     }
@@ -295,6 +302,14 @@ impl Rules {
     /// sink is unsent (`crate::media_sink::DcSink::wire_empty`). It stands on
     /// `dc_sink`, so its canary is `rc_media_canary=dc_sink,fresh_park`, and
     /// `rc_media_legacy=dc_sink` sends it back too. Nothing stands on it.
+    ///
+    /// FR-167 D35a (#5551) — `viewer_pace` is built and off by default: the
+    /// viewers' cap paces the capture, with no divisor and no skip after it. A
+    /// device turns it on with `rc_media_canary=viewer_pace`. It stands on
+    /// nothing and nothing stands on it: a session with a capture stage paces
+    /// the stage's cadence and one without holds its own asks, and a session on
+    /// `capture_stage` can run without a stage (R4a holds a Mac back, and a
+    /// stage may not start).
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
@@ -309,7 +324,8 @@ impl Rules {
             | CrossAdapter.bit()
             | CopyReadback.bit()
             | DcPacket.bit()
-            | FreshPark.bit(),
+            | FreshPark.bit()
+            | ViewerPace.bit(),
         new_by_default: Stats.bit() | MediaPlan.bit() | DcPacket.bit(),
     };
 }
@@ -775,6 +791,14 @@ mod tests {
 
     const EVERY: u32 = (1 << MediaPath::ALL.len()) - 1;
 
+    /// The lists the two walks below take: those with an even number of names.
+    /// Any seventeen of the eighteen are in them in every combination, for half
+    /// the lists. Not on more threads: the tests beside them pace links in real
+    /// time.
+    fn even_lists() -> impl Iterator<Item = u32> {
+        (0..=EVERY).filter(|mask| mask.count_ones() % 2 == 0)
+    }
+
     fn subset(mask: u32) -> Vec<MediaPath> {
         MediaPath::ALL
             .into_iter()
@@ -782,7 +806,7 @@ mod tests {
             .collect()
     }
 
-    /// The vocabulary is seventeen whole names, each one way round, and none is a
+    /// The vocabulary is eighteen whole names, each one way round, and none is a
     /// prefix of another: the match is equality, so a prefix would still not
     /// match, but a reader of a list must not have to know that.
     #[test]
@@ -1541,7 +1565,7 @@ mod tests {
     }
 
     /// FR-167 D34 (n3), the proof: under this build, every pair of lists that
-    /// names no `one_clock` (every subset of the other sixteen as the canary
+    /// names no `one_clock` (every even subset of the other seventeen as the canary
     /// against no legacy, and as the legacy against no canary and against
     /// R12's canary) resolves every other path as it did before D34, with the
     /// same refusals, the same canary entries taken and the same implied paths
@@ -1595,7 +1619,7 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         };
-        for mask in 0u32..=EVERY {
+        for mask in even_lists() {
             if mask & OneClock.bit() != 0 {
                 continue;
             }
@@ -1735,10 +1759,11 @@ mod tests {
     /// every path built and on, one where a path flips before the paths it
     /// stands on, and one where `high_refresh` flips with the three under it
     /// and `one_clock` does not, so it brings `one_clock` by its default,
-    /// FR-167 D34): every legacy subset of the seventeen, against no canary, each
-    /// single canary entry, and every canary subset against no legacy. About
-    /// twelve million sessions since D37's seventeenth name (5 builds × 131,072
-    /// subsets × 19 lists), each held to the rules.
+    /// FR-167 D34): every legacy subset of an even number of the eighteen
+    /// ([`even_lists`]), against no canary, each single canary entry, and every
+    /// such canary subset against no legacy. About thirteen million sessions
+    /// since D35a's eighteenth name (5 builds × 131,072 subsets × 20 lists),
+    /// each held to the rules.
     #[test]
     fn every_combination_keeps_the_rules() {
         let builds = [
@@ -1934,7 +1959,7 @@ mod tests {
                 }
             }
         };
-        for mask in 0u32..=EVERY {
+        for mask in even_lists() {
             let legacy = subset(mask);
             check(&legacy, &[]);
             for c in MediaPath::ALL {

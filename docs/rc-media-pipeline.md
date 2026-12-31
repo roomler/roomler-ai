@@ -90,6 +90,7 @@ a viewer part reaches a browser with the server image named, or at the promote a
 | D34 (FR-167) | One clock wherever a stage paces the capture, at every rate: R12's handover moves to a path of its own, which `high_refresh` stands on and brings; a capture opened for a stage's pace that reaches a pump's own loop is let go there (§12) | #5040 | the agent release after its merge | `one_clock`, which stands on `capture_wait` and `capture_stage` | off |
 | D36 (FR-167) | A data channel's SCTP packet sized for the smallest relayed path: at most 1,188 B, counted as it marshals, so a full DATA packet crosses a 1,280 B IPv6 path through TURN (#5043; `docs/remote-control.md` §11.25) | #5043's fix PR | the agent release after its merge | `dc_packet`, which stands on nothing | on, after its lab canary on the PR's build |
 | D37 (FR-167) | On a relayed path, R7's park also waits out the frame on the wire, so no frame waits encoded behind a slow send; nothing dropped, no key frame asked (§9) | this decision's PR (#4958's lead) | the agent release after its merge | `fresh_park`, which stands on `dc_sink` | off |
+| D35a (FR-167) | The viewer's frame-rate cap paces the capture, instead of dropping whole frames after it, and rests under a limit the viewer keeps meeting (§12) | #5551's PR | the agent release after its merge | `viewer_pace`, which stands on nothing | off |
 
 FR-148's P4b-6 (#4626, #4644) is not FR-135's, and it moved R1's rule (§4).
 
@@ -120,10 +121,10 @@ default. Two keys of the device's config move a session between the two, as list
   by its entry or its flipped default, brings `one_clock` when it takes only with it (FR-167 D34,
   §12), listed `brought`, not `canary`.
 - **What this build has and turns on** is one table (`THIS_BUILD`, `media_paths.rs:190-198`):
-  fourteen paths built, and `stats`, `media_plan` and D36's `dc_packet` new by default. R7's `dc_sink` and
+  fifteen paths built, and `stats`, `media_plan` and D36's `dc_packet` new by default. R7's `dc_sink` and
   D37's `fresh_park` (§9), R12's
   `high_refresh` and D34's `one_clock` (§12), R5's `zero_copy_shared` (§13), R8's `encode_stage`
-  (§14) and R10's `cell_table` (§15) are seven of the eleven built and off.
+  (§14), R10's `cell_table` (§15) and D35a's `viewer_pace` (§12) are eight of the twelve built and off.
 - **The session says what the keys did**: its `rc:media-plan` lists `legacy` (named or implied)
   and `refused` (`path:why`), so a reader sees it without the device's file. Since R12's first
   PR it also lists `new`: every path the session runs on its new code, the defaults included.
@@ -144,6 +145,7 @@ default. Two keys of the device's config move a session between the two, as list
 | `encode_stage` | R8, first part (FR-167) | the FFmpeg data-channel session's frame path on a stage thread, its rate law on the session controller (§14) | off; a canary takes it only with `capture_wait`, `capture_stage` and `dc_sink`, and a session with no capture stage or with a `bg_rebuild` knob at `0` keeps the old loop (§14) | `media_pump_ffmpeg_dc`'s own loop |
 | `cell_table` | R10, first part (FR-167 D33) | the hello, the pick, the RTP bind and the RTP open read the cell table's rows, with no Media Foundation row (§15) | off; it stands on `encode_stage`, so a canary takes it only with the stage and the three under it; and a session runs it only when the last hello was rendered from the rows too, else `refused` names `cell_table:hello` | the request's pick, `rtp_track_codec`'s patch and `open_for_codec`'s cascades, Media Foundation included |
 | `dc_packet` | FR-167 D36 (#5043) | the data channels' SCTP packet at 1,188 B, every DATA packet counted with its headers and padding (`rc_transport::Policy::for_paths`; `docs/remote-control.md` §11.25) | **on**; pushable back, since it only takes the new size away. The session's `rc ICE: overlay` line names it, `sctp_packet=1188` (0 on the old code) | webrtc-sctp's own 1,228 B packet and its upstream count, byte for byte, whose full packet no 1,280 B IPv6 path through TURN carries |
+| `viewer_pace` | FR-167 D35a (#5551) | the viewer's frame-rate cap is the rate the capture runs at, on both data-channel loops, with a capture stage and without (§12) | off; it stands on nothing, so its canary is its name alone | rc.188's skip: every second, third… frame dropped after the capture, so a cap of 50 at 60 sends 30 |
 
 The enum names three more (`sctp_rto`, `rtp_sink`, `recording_door`,
 `media_paths.rs:37-76`): R14's, which is dropped (FR-167 §8), and R11's and R11b's, which are
@@ -740,7 +742,7 @@ flowchart TD
   on a subset of them, so a list that names neither resolves as before D34, its refusals
   included; the one difference is `one_clock` among the paths a legacy `capture_wait` or
   `capture_stage` implies. The cell `every_list_without_one_clock_resolves_as_before_d34` holds
-  every subset of the other fourteen names to a model of the old resolve, under this build and
+  every even subset of the other seventeen names to a model of the old resolve, under this build and
   under two that flip `high_refresh`'s default (alone, and with the three under it).
 
 **A capture with no clock never reaches a pump's own loop** (#5034's review m2). Before D34 only a
@@ -839,6 +841,63 @@ a second one proves that it fails on each form of a way out with no count: a one
 out or of another stage (`the_exit_cell_fails_on_each_uncounted_way_out`). What it does not cover:
 the VP9 pump, the RTP pump, and R8's encode stage, whose three uncounted exits are R8's
 (#5003). Detail: [remote-control.md §11.13](remote-control.md#1113-what-a-session-did-and-each-window-of-it-fr-135-r0).
+
+### The viewer's cap paces the capture: `viewer_pace` (FR-167 D35a, #5551)
+
+Once a second the browser says how many frames it decoded and whether it fell behind, and the
+agent keeps a cap from it (`encode::viewer_rate`, rc.188). Without this path the pump turns the
+cap into a whole number and drops that share of its frames after the capture. With it the capture
+is asked at the cap itself and nothing is dropped behind it.
+
+| The capture | The viewer's cap | Sent without the path | Sent with it |
+|---|---|---|---|
+| 60 | 50 | 30 | 50 |
+| 120 | 96 | 60 | 96 |
+
+```mermaid
+flowchart LR
+  V["rc:decodestat,<br/>one a second from each viewer"] --> C["each viewer's cap<br/>ViewerRateController"]
+  C --> M["the lowest one<br/>RateGovernor::follow_viewers"]
+  M -->|"a capture stage"| S["the stage's cadence<br/>Stage::viewer_cap"]
+  M -->|"no stage"| P["the pump holds its asks<br/>ViewerPace::ask_at"]
+  S --> K["the capture, at the cap"]
+  P --> K
+  K --> E["the encode:<br/>every frame captured"]
+```
+
+- **Two seams, one rate.** A stage takes the cap as one more limit on its cadence, beside the
+  pump's own pace; the lowest holds. With no stage the pump waits for the cap's tick before it
+  asks. The backend's own gate cannot take the cap: SYSTEM's DXGI arm and the portal have none that
+  takes a rate, and at 60 and under the others count whole milliseconds. It stays at the session's
+  rate, above the cap, where it holds nothing back.
+- **A new cap restarts nothing.** The grid moves in place, so no frame is lost and none come in a
+  burst. The cap moves once a second at most, and a move of one frame a second is passed on.
+- **The cap rests under a limit.** The old climb came back to the full rate about every six
+  windows. Hidden behind the skip, that cost 30 frames a second; with each step in the picture it
+  would put a viewer good for 50 of 60 over its limit in 28 % of its windows (the cell's
+  simulator). So a viewer that falls behind again soon after the climb gets a cap a sixteenth under
+  what it managed, and the next try above comes after 8, 16, 32 and then 64 windows of motion. A
+  viewer that dips once recovers as before. A cut for the link, not the decoder, keeps today's
+  depth, since a queue has to drain.
+- **Several viewers of one stream**: the lowest cap counts, as the largest divisor did. The spill
+  gate reads each viewer's divisor as before.
+- **FR-119's trial takes no frame the cap spaced.** Its gaps are the viewer's, and the verdict is
+  kept as a fact about the host.
+- **The keepalive waits for two frames of the paced capture**, where that is longer than its 60 ms
+  (a cap under 34), or a moving screen would be sent twice.
+- **A key frame** was never dropped by the skip, and now no frame is.
+- **The encoder stays built for the session's rate**, so a frame gets the bits it got before.
+
+| | |
+|---|---|
+| Turn it on | `rc_media_canary=viewer_pace`; `rc_media_legacy=viewer_pace` sends it back |
+| In the log | `FR-167 D35a: the viewer's cap paces the capture`, with `from_fps`, `to_fps`, `own_cap_fps`, `followers_cap_fps` and `staged`, only when the rate moves |
+| On the heartbeat | `skip_divisor=1`, `frames_skipped_decode` standing still, and the `viewer` slot of `frames_unencoded` at 0. #5036's sum still closes |
+| Off | every cap, skip, frame and log line as before (`off_every_cap_every_skip_and_every_frame_is_as_before`) |
+
+The cells are `encode::viewer_pace_cells`, and `capture::stage`'s
+`a_viewer_s_cap_paces_the_cadence_and_moves_nothing_else`. Its pair in the field, off and on
+against a viewer with a known limit, is owed.
 
 ---
 
@@ -1717,6 +1776,8 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/signaling.rs` | R10's offer and hello: `binding_at_the_offer`, `picks_for_the_offer`, `Announcer`, `Announced` |
 | `agents/roomlerd/src/capture/pace.rs` | R4a: `dc_capture_wait`, `dc_open` (R12: its `staged`; D34: `Open::paced_by_stage` on `one_clock`), `EmptyGuard`; the hold as one pure read: `held_for`; R5's lifted hold, read by D31's one predicate: `shares_with`; FR-167 D32's hold at every capture (re)open: `hold_at_open`, `OneWalk`, `dc_reopen`, `dc_restage`, `Panel`; R17's: `lands_with`; R12's cadence grid: `PaceGrid` |
 | `agents/roomlerd/src/capture/stage.rs` | R4b: `dc_capture_stage`, `FrameCadence`, `LatestSlot`, `StagedCapture`; R12's let-go where no stage runs, `no_stage`, and D34's at a pump's own loop, `at_own_loop`; the frames a take replaced and a reopen drained (#5036): `Staged`, `Took`, `Stage::take_drained` |
+| `agents/roomlerd/src/encode/viewer_pace.rs` | D35a's pace: `ViewerPace`, its `follow`, `ask_at`, `keepalive` and `under` |
+| `agents/roomlerd/src/encode/viewer_rate.rs` | rc.188's cap: `ViewerRateController`, `observe_by`; D35a's `Rest` under a viewer's limit |
 | `agents/roomlerd/src/media_window.rs` | R0's window: `MediaWindow`, `WindowReport`; the frames captured and not encoded (#5036): `Unencoded`, `unencoded`, `dropped`, `avg_ms` |
 | `agents/roomlerd/src/media_sink.rs` | R7: `DcSink`, `SinkFacts`, `SinkState`, `Parts`, `Measured`, `POLL` |
 | `agents/roomlerd/src/peer.rs` | the pumps that take them: `media_pump_ffmpeg_dc`, `media_pump_vp9_444_dc` |

@@ -169,15 +169,22 @@ pub mod thread;
 // relying on the (harmful) keyframe-storm the rc.184 `decode_pressure` heuristic
 // tried and failed to break. Pure (unit-tested on the default build); only the
 // pump features USE it.
-/// FR-167 D35a (#5551) — `viewer_pace`'s cells: the pump's clock in virtual
-/// time, on the governor, with the viewer's cap.
-#[cfg(test)]
-pub(crate) mod viewer_pace_cells;
 #[cfg_attr(
     not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
     allow(dead_code)
 )]
 pub mod viewer_rate;
+
+/// FR-167 D35a (#5551) — `viewer_pace`: the viewers' cap paces the capture.
+#[cfg_attr(
+    not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
+    allow(dead_code)
+)]
+pub mod viewer_pace;
+/// FR-167 D35a (#5551) — `viewer_pace`'s cells: the pump's clock in virtual
+/// time, on the governor, with the viewer's cap.
+#[cfg(test)]
+pub(crate) mod viewer_pace_cells;
 
 // FR-119 P1 — the frame rate a viewer asks for (`rc:fps`) and the answer the
 // pump gives it in `rc:video-info`. Pure (unit-tested on the default build).

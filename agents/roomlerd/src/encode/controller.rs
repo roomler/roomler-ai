@@ -951,7 +951,7 @@ impl SessionController {
         };
         let stage = StageFields {
             target,
-            keepalive: IDLE_KEEPALIVE,
+            keepalive: self.governor.viewer_keepalive(IDLE_KEEPALIVE),
             chroma: if s.cell_444 {
                 ChromaFormat::Yuv444
             } else {
@@ -963,7 +963,7 @@ impl SessionController {
             drain_until: draining.then(|| self.governor.drain_until()).flatten(),
             rate_adopt_after: self.rate.adopt_after(self.constrained),
             gate_hold,
-            paced: self.law_paced_fps(s).is_some(),
+            paced: self.governor.grid(self.law_paced_fps(s)).is_some(),
             open_fps: s.target_fps,
             swap_fps: s.want_fps,
             replace_bps,
@@ -1301,8 +1301,6 @@ mod tests {
     /// and the keepalive waits for two of its frames.
     #[test]
     fn under_viewer_pace_the_plan_skips_nothing_and_its_keepalive_waits() {
-        #[allow(unused_imports)]
-        use crate::encode::viewer_pace_cells::today::Switch as _;
         let planned = |canary: &str| {
             let t0 = Instant::now();
             let paths = crate::encode::viewer_pace_cells::paths(canary);

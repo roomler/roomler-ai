@@ -22,12 +22,16 @@
 //! oscillate).
 //!
 //! The pump converts the cap into the existing frame-skip divisor
-//! (`ceil(capture_fps / cap_fps)`, keyframes never skipped), so the agent
-//! SETTLES at the viewer's real sustainable fps. During a sustained window-drag
-//! the viewer struggles every window → the cap holds → smooth reduced fps;
-//! motion stops → it recovers. Because the divisor quantises (caps 31..60 all
-//! map to 30 fps until the cap reaches capture_fps exactly), active use naturally
-//! parks at the reduced rate and only climbs back to full fps after a long idle.
+//! (`ceil(capture_fps / cap_fps)`, keyframes never skipped), so caps of 31 to 59
+//! all send 30 of 60. Since P6 made the climb fast, the cap does not settle
+//! against a viewer with a fixed limit: every six windows or so it is back at the
+//! full rate, the viewer struggles, and it falls again.
+//!
+//! FR-167 D35a — on the media path `viewer_pace` the cap paces the capture
+//! ([`super::viewer_pace`]), so each of its steps is in the picture, and that
+//! climb would put a viewer good for 50 of 60 over its limit in more than a
+//! quarter of its windows. There the cap rests just under what the viewer
+//! managed, and tries above it more and more rarely ([`Rest`]).
 //!
 //! Pure (no webrtc / capture / ffmpeg types) → unit-tests on the default
 //! `cargo test --lib`. The pump features are what USE it, hence the dead_code
@@ -92,6 +96,72 @@ fn slow_start_enabled() -> bool {
     )
 }
 
+/// FR-167 D35a — the longest a cap at rest waits before it tries above its
+/// viewer's limit again, in windows of motion: about a minute.
+const REST_MAX_WINDOWS: u32 = 64;
+/// The first rest, once a second bad spell has followed the first.
+const REST_MIN_WINDOWS: u32 = 8;
+/// A bad spell this soon after the last one's rest ran out is the same limit
+/// met again. Later than this it is a new one, and recovers as a first does.
+const REST_FORGETS_AFTER: u32 = 30;
+
+/// FR-167 D35a (`viewer_pace`) — where the climb stops under a limit it has met
+/// more than once. A viewer that dips once gets its rate back as it always did.
+/// One that struggles again soon after the climb has a limit: the cap rests just
+/// under what it managed, and each try above costs a longer wait than the last.
+#[derive(Debug)]
+struct Rest {
+    /// What the viewer managed in the last bad spell, frames a second.
+    managed: u32,
+    /// How many windows of motion the climb stops short for; 0 is no rest.
+    wait: u32,
+    /// Clean windows of motion since the last bad spell began.
+    since: u32,
+    /// The last window belonged to a bad spell.
+    bad: bool,
+}
+
+impl Rest {
+    fn new() -> Self {
+        Self {
+            managed: 0,
+            wait: 0,
+            since: u32::MAX,
+            bad: false,
+        }
+    }
+
+    /// The viewer's decoder fell behind, at `managed` frames a second. A bad
+    /// spell counts once, however many windows it takes the cap to end it.
+    fn fell_behind(&mut self, managed: u32) {
+        if self.bad {
+            self.managed = self.managed.min(managed);
+            return;
+        }
+        let again = self.since <= self.wait + REST_FORGETS_AFTER;
+        self.wait = if again {
+            (self.wait * 2).clamp(REST_MIN_WINDOWS, REST_MAX_WINDOWS)
+        } else {
+            0
+        };
+        (self.managed, self.since, self.bad) = (managed, 0, true);
+    }
+
+    /// A clean window. Only one with motion in it, near the cap, says that the
+    /// viewer takes the cap: a still screen decodes next to nothing.
+    fn clean(&mut self, in_motion: bool) {
+        self.bad = false;
+        if in_motion {
+            self.since = self.since.saturating_add(1);
+        }
+    }
+
+    /// Where the climb stops now: a sixteenth under what the viewer managed.
+    fn top(&self) -> Option<u32> {
+        (self.since < self.wait).then(|| self.managed.saturating_sub((self.managed / 16).max(1)))
+    }
+}
+
 /// Turns a stream of viewer decode reports into a send-fps cap for one DC pump.
 /// Step it once per ~1 s observation window with `(reported_fps, struggling)`.
 pub struct ViewerRateController {
@@ -112,6 +182,8 @@ pub struct ViewerRateController {
     /// Env kill for the slow-start climb (`VIEWER_RATE_SLOW_START=0`).
     slow_start: bool,
     enabled: bool,
+    /// FR-167 D35a — on `viewer_pace` ([`Self::rest_at_the_limit`]).
+    rest: Option<Rest>,
 }
 
 impl ViewerRateController {
@@ -135,7 +207,14 @@ impl ViewerRateController {
                 node_env("VIEWER_RATE").as_deref(),
                 Some("0") | Some("false")
             ),
+            rest: None,
         }
+    }
+
+    /// FR-167 D35a (`viewer_pace`) — the cap paces the capture, so it is to rest
+    /// at the viewer's limit ([`Rest`]). Said again, it changes nothing.
+    pub fn rest_at_the_limit(&mut self) {
+        self.rest.get_or_insert_with(Rest::new);
     }
 
     /// Fold one viewer report into the cap and return the frame-skip divisor the
@@ -145,6 +224,20 @@ impl ViewerRateController {
     /// call so a mid-session capture-rate change (e.g. the SW auto-cap) re-seeds
     /// the ceiling.
     pub fn observe(&mut self, reported_fps: u32, struggling: bool, capture_fps: u32) -> u32 {
+        self.observe_by(reported_fps, struggling, struggling, capture_fps)
+    }
+
+    /// [`Self::observe`], and whether it is the viewer's decoder that struggles
+    /// (`by_decoder`) or its link, which the pump folds into the same word. Only
+    /// a cap that rests ([`Self::rest_at_the_limit`]) asks: a decoder has a limit
+    /// to rest at, and a queue on the path has to drain.
+    pub fn observe_by(
+        &mut self,
+        reported_fps: u32,
+        struggling: bool,
+        by_decoder: bool,
+        capture_fps: u32,
+    ) -> u32 {
         let capture_fps = capture_fps.max(1);
         // FR-119 — a cap at the capture rate is NO cap, and it stays no cap when
         // the rate moves (the grant's 60 → 120 swap). Left at the old rate it
@@ -171,13 +264,27 @@ impl ViewerRateController {
             } else {
                 self.cap_fps
             };
-            let target = managed.min(self.cap_fps).saturating_sub(self.step);
+            let managed = managed.min(self.cap_fps);
+            let target = managed.saturating_sub(self.step);
             self.cap_fps = target.clamp(self.min_fps, self.capture_fps);
+            if let Some(rest) = self.rest.as_mut() {
+                if by_decoder {
+                    rest.fell_behind(managed);
+                } else {
+                    // The cut for a link was a whole-number one, and that depth
+                    // is what drains it: a cap of 50 sent 30.
+                    let sent = self.capture_fps / self.divisor();
+                    self.cap_fps = sent.max(self.min_fps);
+                }
+            }
             self.clean_streak = 0;
             // A re-struggle ends any climb: the next one needs full
             // confirmation (`recover` clean windows) again.
             self.climbing = false;
         } else {
+            if let Some(rest) = self.rest.as_mut() {
+                rest.clean(reported_fps * 10 >= self.cap_fps * 8);
+            }
             self.clean_streak += 1;
             // Slow-start: only the FIRST probe after a struggle is lazy;
             // while climbing, every clean window probes again.
@@ -195,7 +302,11 @@ impl ViewerRateController {
                 } else {
                     self.step_up
                 };
-                self.cap_fps = (self.cap_fps + up).min(self.capture_fps);
+                let top = self.rest.as_ref().and_then(Rest::top);
+                let top = top.map_or(self.capture_fps, |t| {
+                    t.clamp(self.cap_fps, self.capture_fps)
+                });
+                self.cap_fps = (self.cap_fps + up).min(top);
                 self.clean_streak = 0;
                 self.climbing = self.cap_fps < self.capture_fps;
             }
@@ -214,6 +325,11 @@ impl ViewerRateController {
     /// Current cap, for the heartbeat log.
     pub fn cap_fps(&self) -> u32 {
         self.cap_fps
+    }
+
+    /// The cap while it is one: under the capture's rate.
+    pub fn capped(&self) -> Option<u32> {
+        (self.cap_fps < self.capture_fps).then_some(self.cap_fps)
     }
 }
 

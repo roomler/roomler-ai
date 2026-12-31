@@ -491,6 +491,8 @@ impl ShellState {
         let Some(vw) = viewer_window else {
             return;
         };
+        // FR-167 D35a — `viewer_pace`: the lowest cap paces the capture stage.
+        governor.follow_viewers(|| pipeline.pace_viewers(), target_fps, Some(&self.capture));
         if let Some(g) = vw.ceiling_grown {
             info!(
                 %session_id,

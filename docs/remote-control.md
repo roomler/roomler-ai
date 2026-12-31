@@ -2600,13 +2600,14 @@ flowchart LR
 | `dc_sink`, `high_refresh`, `zero_copy_shared`, `encode_stage`, `cell_table`; `sctp_rto`, `rtp_sink`, `recording_door` | R5 to R14 | the first five (R7, R12, R5, R8, R10) yes, each behind a device's canary that names what it stands on ([rc-media-pipeline.md §2](rc-media-pipeline.md)); `cell_table` also waits for a hello rendered from the rows ([rc-media-pipeline.md §15](rc-media-pipeline.md#15-r10-first-part-the-hello-the-pick-and-the-rtp-track-read-the-cell-table-fr-167)); the other three not yet | old |
 | `cross_adapter` | R17 | the proof, and the SYSTEM arm's route across adapters on a host in its class ([below](#the-system-arms-route-across-adapters-fr-135-r17)) | old. In `rc_media_canary` it runs the proof ([below](#the-cross-adapter-proof-fr-135-r17)), and the route where the proof passed and `zero_copy` is on. A pushed `rc_media_legacy` naming it sends the device's next session back |
 | `copy_readback` | R17 | the proof, and the SYSTEM arm's readback through the COPY queue ([below](#the-system-arms-readback-through-the-copy-queue-fr-135-r17)) | old. In `rc_media_canary` it runs the proof, and the readback where the proof passed |
+| `viewer_pace` | FR-167 D35a | yes, both DC loops: the viewer's frame-rate cap paces the capture ([rc-media-pipeline.md §12](rc-media-pipeline.md#the-viewers-cap-paces-the-capture-viewer_pace-fr-167-d35a-5551)) | old. On with `rc_media_canary=viewer_pace` |
 
 Some paths stand on others (`capture_wait` under `capture_stage`, both and `dc_sink`
 under `encode_stage` and `high_refresh`, `encode_stage` under `cell_table` and `rtp_sink`), so an old
 path forces what stands on it onto the old path, and a canary entry whose requirement
-is old is refused. The two R17 names stand on nothing and carry nothing.
-`media_paths::tests::every_combination_keeps_the_rules` walks about 262,000
-combinations of the two keys against those rules, for each of four builds' rules.
+is old is refused. The two R17 names and `viewer_pace` stand on nothing and carry nothing.
+`media_paths::tests::every_combination_keeps_the_rules` walks about 2.6 million
+combinations of the two keys against those rules, for each of five builds' rules.
 
 #### The cross-adapter proof (FR-135 R17)
 
@@ -6451,7 +6452,7 @@ counts its frame in its slot before its `continue`: the three that pause FR-119'
 
 | Slot | Way out | Where |
 |---|---|---|
-| `viewer` | rc.188's viewer-rate skip, the governor's `skip_divisor` (`should_skip_frame`) | `agents/roomlerd/src/peer.rs:10099` |
+| `viewer` | rc.188's viewer-rate skip, the governor's `skip_divisor` (`should_skip_frame`); 0 on `viewer_pace`, which skips none | `agents/roomlerd/src/peer.rs:10099` |
 | `drain` | FR-59 P4's drain: the pass took the frame and slept instead, counted before the sleep | `peer.rs:10094` |
 | `stale` | `frame_step` gave the frame no target (FR-70 M3a.4) | `peer.rs:9594` |
 | `no_encoder` | no encoder open | `peer.rs:10104` |
