@@ -82,7 +82,7 @@ a viewer part reaches a browser with the server image named, or at the promote a
 | R17 PR 1 | The `gpu-cross` proof | #4824 | agent 0.4.244 | runs where `cross_adapter` or `copy_readback` is on | off |
 | R17 PR 2 | The SYSTEM arm reads back through the COPY queue | #4836 | agent 0.4.245 | `copy_readback` | off |
 | R17 PR 3 | The SYSTEM arm's frames land on NVENC's adapter | #4851 | agent 0.4.246 | `cross_adapter`, with `zero_copy` on | off |
-| R13 PR 1 | One codec rank over the device's cells, and one `decodes()` | #4901 | viewer, promoted 2026-12-09 | `roomler-rc-rank-legacy=1` brings the old rank back | on |
+| R13 PR 1 | One codec rank over the device's cells, and one `decodes()` | #4901 | viewer, promoted 2026-12-09 | none since R13 PR 2 (#4943) deleted `roomler-rc-rank-legacy`; a rollback is the previous web image | on |
 | R12 PR 1 (FR-167) | The rate above 25 M on the session's own ladder, VideoToolbox's low delay, and the plan's `new` (§12) | #5001 | the agent release after its merge | `high_refresh`, which stands on `capture_wait`, `capture_stage` and R7's `dc_sink` | off |
 | R12, the viewer's half (FR-167) | The pointer-move gap at most half a period above 60, the browser asked about the session's own stream, recorded only, and L4 under motion, which reads the gap (§12) | #5527 | viewer, the promotion after its merge | the plan naming `high_refresh`; the bench its own knob | off |
 | R5 PR 1 (FR-167) | The `gpu-shared` proof: a child proves each cell's GPU input on a second device, once per process, and an encoder on that device needs it (§13) | #5000 | the next agent release | `zero_copy_shared`: the first session with it on asks for the proof (PR 2) | off |
@@ -212,7 +212,6 @@ starts (`ui/src/composables/useRemoteControl.ts:4543-4600`):
 | `roomler-rc-decode-recover` | R1 | `0` | turns the in-place recovery off: an error waits for the watchdog |
 | `roomler-rc-dc-worker` | R3 | `1` | moves the video channel into the worker; off by default (`DC_WORKER_DEFAULT`, `:4568`) |
 | `roomler-rc-clock-cal` | R0, N9 | `0` | the worker reads the page's stamps raw again (`ui/src/workers/rc-clock-cal.ts:57`) |
-| `roomler-rc-rank-legacy` | R13 | `1` | the codec rank before R13, byte for byte (`:4592`) |
 
 ---
 
@@ -567,15 +566,16 @@ from six causes (FR-135 §13, 2026-12-06).
   verdicts and connect's pick come from the same rows, so the picker, the request's chroma and the
   decoder's profile cannot disagree. `rc.connect` v3 records the rank, the pick and which path
   painted (`painted_by`).
-- **The switch** `roomler-rc-rank-legacy=1` brings back the rank before R13, byte for byte
-  (`useRemoteControl.ts:4592`). The truth table runs both ranks
-  (`ui/src/__tests__/composables/useRemoteControl.rankTruthTable.spec.ts`): all 70 cells agree
-  with the switch unset, and exactly the 19 disagree with it set.
+- **The switch is gone.** `roomler-rc-rank-legacy=1` brought back the rank before R13, byte for
+  byte, until R13's second PR deleted both. While both ranks ran, the truth table
+  (`ui/src/__tests__/composables/useRemoteControl.rankTruthTable.spec.ts`) read all 70 cells
+  agreeing with the switch unset, and exactly the 19 disagreeing with it set. It now asserts the
+  70 on the one rank.
 
-R13's second PR (#4943, a green draft) deletes the old rank, its switch, the RTP transform worker
-and `roomler-rc-render-path`. It merges under FR-167, behind three gates: a field session per
+R13's second PR (#4943) deleted the old rank, its switch, the RTP transform worker and
+`roomler-rc-render-path`. It merges under FR-167, behind three gates: a field session per
 browser class with the switch unset, the transform's share of painted attempts (`painted_by`) at
-zero for 7 days, and R13's before and after in FR-135 §14. Detail:
+zero for 7 days (held on 2026-12-16: 0 of 226), and R13's before and after in FR-135 §14. Detail:
 [remote-control.md §11.23](remote-control.md#1123-one-codec-rank-over-the-devices-cells-fr-135-r13).
 
 ---
@@ -1721,7 +1721,7 @@ file (`scripts/code-map-audit.sh`).
 | `ui/src/composables/mediaPlan.ts` | the viewer's reading of the plan: `RcMediaPlan`, `parseMediaPlan`, `noPictureWords`, `mediaLadderLabel`, `viewerHzWireMessage` |
 | `ui/src/workers/rc-dc-worker.ts` | the one data-channel worker: `attachVideoChannel`, `onDecoderFailure`, `restartDecode`, `orderFrame` |
 | `ui/src/workers/rc-video-channel.ts` | the channel's move into the worker: `moveVideoChannelToWorker` |
-| `ui/src/composables/useRemoteControl.ts` | the viewer's switches: `DECODE_RECOVER_STORAGE_KEY`, `DC_WORKER_STORAGE_KEY`, `DC_WORKER_DEFAULT`, `RANK_LEGACY_STORAGE_KEY`; the bench's join, `benchJoin` |
+| `ui/src/composables/useRemoteControl.ts` | the viewer's switches: `DECODE_RECOVER_STORAGE_KEY`, `DC_WORKER_STORAGE_KEY`, `DC_WORKER_DEFAULT`; the bench's join, `benchJoin` |
 | `agents/roomlerd/src/encode/cell_table.rs` | the cell table: `CellSpec`, `CELLS`, `ProbedFields`, `derive`, `shadow`; R10's ON hello: `rows_on`, `proofs_of_answer`, `knobs_of_answer`, `hello_on`, `write_into` |
 | `agents/roomlerd/src/encode/cell_table/pick.rs` | R10's pick: `pick`, `Binding`, `SessionPath`, `NoCell`, `session_chroma`, `proven_here`; R10b's `unsaid_chroma` and `admits` on both paths |
 | `agents/roomlerd/src/encode/cell_table/open.rs` | R10's RTP open: `RtpOpen` (the pump's one call, by `cell_table`), `open_rtp_rows`, `walk` (its result `Opened` or every row `Tried`, the vocabulary R10b's DataChannel open shares), `Attempt` (R10b: `Unproven`, `kind`), `note_kind` |

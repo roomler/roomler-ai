@@ -2,7 +2,7 @@
 // Copyright (C) 2026 G ROX EOOD
 //
 // FR-138 P1c (#3604) — a paint path's half of `rc.resume`'s `gap_ms`: the
-// decode workers and the page's `<video>` path keep one of these, the page
+// decode worker and the page's `<video>` path keep one of these, the page
 // marks the cut (`paint-gap-mark`), and the first frame painted after it says
 // how far it came after the last one before it. Both stamps are on the paint
 // path's own clock, so no clock is compared with another.
@@ -60,7 +60,7 @@ describe('createPaintGapMark', () => {
     expect(m.painted(1_100)).toEqual({ gapMs: null })
   })
 
-  it('names its messages once, for the page and both workers', () => {
+  it('names its messages once, for the page and the worker', () => {
     expect(PAINT_GAP_MARK).toBe('paint-gap-mark')
     expect(PAINT_GAP_MARKED).toBe('paint-gap-marked')
     expect(PAINT_GAP_CLOSED).toBe('paint-gap')
