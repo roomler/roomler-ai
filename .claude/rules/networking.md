@@ -101,7 +101,8 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 - ⚠️ **Every legacy tenant shares `100.64.0.0/10`**: tenant A's and tenant B's `100.64.0.7` are the same address.
   - Carved blocks are disjoint by construction (uniquely-indexed `slot`, buddy-aligned starts; the index arbitrates concurrent claims, no lock).
   - Freed blocks are quarantined, never re-issued: a device that missed the migration still believes it holds an address there.
-- ⚠️ **Joining a secondary org does not start its WS loop**: the daemon must be restarted. Signature: `last_seen_at == created_at` forever.
+- ⚠️ **A secondary org enrolled on the device (`enroll --label`) starts no WS loop**: the daemon must be restarted. Signature: `last_seen_at == created_at` forever. A join pushed from the web app starts it in-process.
+- ⚠️ **Every `[[orgs]]` loop begins and ends through `org_loops::OrgLoops`** (#5343, `docs/multi-org.md` §3). Never spawn `signaling::run` for an org elsewhere: two loops on one enrollment replace each other on the server every minute or few, and each time that org's sessions and mesh are cut.
 - ⚠️ **One daemon per machine is enforced at `run`'s gate** (`start_gate`, #4280, `docs/multi-org.md` §2).
   - The machine's guard is taken before the start's purge of the overlay's routes, the LocalAPI pipe and the first connect.
   - A run that finds it held leaves with 8 (0 on macOS), having marked, saved and counted nothing.

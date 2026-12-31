@@ -258,7 +258,7 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 > ⚠️ **A supervised Mac's GUI worker runs no overlay** (FR-43: a GUI-session process cannot create a `utun`), yet it builds the peer for two kinds of session, and each needs the overlay's blocks by a different route:
 >
 > - **A session delegated from the daemon:** the daemon resolves the decision *with* its blocks (`agents/roomlerd/src/signaling.rs:5258`) and sends both in `SessionParams.rc_overlay` (`delegate.rs:753`).
-> - **The worker's OWN enrollment's sessions** (the per-user row) never cross the daemon, so the worker resolves them against its own footprint registry. The daemon fills it with `DelegateFrame::OverlayFootprint`: right after `Attached`, then the moment the daemon's footprint grows, ahead of any frame queued for the worker after it grew, and behind a `Pong` should the set have grown unannounced (`delegate.rs:2520`, `delegate.rs:2550`, `delegate.rs:2563`, `delegate.rs:2587`; the worker side is `delegate_worker.rs:524`, wired at `app.rs:5595`). Measured on 0.4.122, before this frame existed: the user row's session logged `overlay_blocks=0` and still offered the `utunN` v4 address, while a daemon-row session logged `overlay_blocks=1` and offered no overlay candidate at all.
+> - **The worker's OWN enrollment's sessions** (the per-user row) never cross the daemon, so the worker resolves them against its own footprint registry. The daemon fills it with `DelegateFrame::OverlayFootprint`: right after `Attached`, then the moment the daemon's footprint grows, ahead of any frame queued for the worker after it grew, and behind a `Pong` should the set have grown unannounced (`delegate.rs:2520`, `delegate.rs:2550`, `delegate.rs:2563`, `delegate.rs:2587`; the worker side is `delegate_worker.rs:524`, wired at `app.rs:5580`). Measured on 0.4.122, before this frame existed: the user row's session logged `overlay_blocks=0` and still offered the `utunN` v4 address, while a daemon-row session logged `overlay_blocks=1` and offered no overlay candidate at all.
 >
 > **Both kinds filter by the worker's footprint as it stands (#3359)**, unioned with what the session carried, so a delegated session handed an empty copy keeps the overlay out from the moment the daemon's push lands. The worker does not wait for a first push before it gathers: the daemon records the blocks before it creates the adapter and pushes them at once, and it writes the push ahead of any frame it queues for the worker afterwards, so an offer never reaches the worker ahead of a block the daemon already had. What is left is the push's own transit: a host candidate the worker gathers after the daemon's adapter has its address but before the push lands. That needs the push (a local socket, read by a worker loop that may be busy with another frame) to take longer than the adapter's creation and its address. The remote-side window above applies to the worker too.
 >
@@ -1240,7 +1240,7 @@ flowchart TD
 ([`macos_supervisor.rs:210-246`](../agents/roomlerd/src/macos_supervisor.rs#L210-L246))
 reads three facts the daemon already holds. The first is its switches: root,
 `macos_supervise_gui_worker` and `macos_one_row`, set once at start
-([`app.rs:5692-5696`](../agents/roomlerd/src/app.rs#L5692-L5696)). The second
+([`app.rs:5662-5666`](../agents/roomlerd/src/app.rs#L5662-L5666)). The second
 is whether a worker holds the delegation channel. The third is the
 supervisor's last `Action`. It is pure, so it is tested on every OS. The map
 from `Action` is one `match` with no catch-all arm, so a new `Action` cannot
@@ -11730,9 +11730,9 @@ front stayed taken 0.8 s past the new daemon's one bind attempt, and the
 org had no front until the next restart. Two things now prevent it:
 - mio 1.2.1 creates sockets with `WSA_FLAG_NO_HANDLE_INHERIT`. That is
   locked by `overlay::socket_inherit_tests`
-  (`agents/roomlerd/src/overlay.rs:1347-1402`), which a child process
+  (`agents/roomlerd/src/overlay.rs:1467-1522`), which a child process
   spawned in the test cannot get past.
-- The front waits out a busy port (`agents/roomlerd/src/overlay.rs:885-944`).
+- The front waits out a busy port (`agents/roomlerd/src/overlay.rs:967-1026`).
 
 **Never leave the service stopped (#2711, Windows perMachine).** The
 watcher is the only actor that outlives the install, so its last act
@@ -11884,22 +11884,22 @@ Each one now marks its run clean before it ends, through
 
 - `run_cmd` opens the run's book once the start's mark is saved, or kept for
   the start's settle while another run holds the one-row lock (FR-155 P3b)
-  ([`app.rs:4951-4962`](../agents/roomlerd/src/app.rs#L4951-L4962)), and never on the
+  ([`app.rs:4939-4950`](../agents/roomlerd/src/app.rs#L4939-L4950)), and never on the
   read-only view an unenrolled GUI worker runs on (FR-43 P3a). It shares the
   P6 write lock with the book
-  ([`app.rs:5459`](../agents/roomlerd/src/app.rs#L5459)).
+  ([`app.rs:5444`](../agents/roomlerd/src/app.rs#L5444)).
 - The mark takes that lock, reads the file again, calls
   `mark_clean_shutdown` and saves, on a thread of its own. The end waits for
   it at most `MARK_BUDGET` (2 s) and then exits anyway. A mark that comes too
   late leaves the run counted, as before #4292, and never holds the exit.
 - On a Mac, root's daemon takes the one-row lock before that write lock,
   within the same budget (FR-155 P3b): the book holds the run's one-row gate
-  ([`app.rs:5461`](../agents/roomlerd/src/app.rs#L5461)), and the mark's
+  ([`app.rs:5446`](../agents/roomlerd/src/app.rs#L5446)), and the mark's
   thread tries the lock every 100 ms for 1.8 s at most, so it answers inside
   the budget
   ([`run_end.rs:263-293`](../agents/roomlerd/src/run_end.rs#L263-L293)). The
   stop's own mark takes it the same way
-  ([`app.rs:6525-6539`](../agents/roomlerd/src/app.rs#L6525-L6539)). A mark
+  ([`app.rs:6359-6373`](../agents/roomlerd/src/app.rs#L6359-L6373)). A mark
   that cannot have it in time is not written: the next start reads the run as
   ended by its host while the lock is still held, and counts it once the lock
   is free.
@@ -11925,7 +11925,7 @@ which has no API (`boot_id.rs`). Measured on a Win11 guest: the registry's
 copy and KUSER both read 7 before three restarts and 10 after.
 
 ⚠️ **The bookkeeping runs after preflight**
-([`agents/roomlerd/src/app.rs:4953`](../agents/roomlerd/src/app.rs#L4953),
+([`agents/roomlerd/src/app.rs:4941`](../agents/roomlerd/src/app.rs#L4941),
 a 15 s budget). A daemon that dies before it is not counted, and marks
 nothing. This is the one crash loop the ladder cannot see.
 

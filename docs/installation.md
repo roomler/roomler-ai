@@ -328,7 +328,7 @@ their connect phase may take all of it. The enrollment's 60 s is the wizard's
 same request to the same route. A pushed join under the one-row lock was bounded
 before, by a timer around the whole exchange (30 s), which could not tell a
 request that was sent from one that was not; its bound is now the request's own
-(`agents/roomlerd/src/org_join.rs:150`).
+(`agents/roomlerd/src/org_join.rs:183`).
 
 **What a timed-out enrollment says.** Each caller names where the enrollment was
 asked for (`Asked`, `enrollment.rs:347`), and `explained` (`enrollment.rs:433`)
@@ -343,7 +343,7 @@ refusal, a refused connection and a name that does not resolve read as before.
 |---|---|---|
 | `roomlerd enroll` (`agents/roomlerd/src/app.rs:3348`) | `Error: enrollment failed`, caused by "the server did not answer in time. Check this computer's network or proxy, then run `roomlerd enroll` again." | "The server may have used the enrollment token before its answer was lost: if `roomlerd enroll` then says the token was already used, get a new one (or pair again) and run it again." |
 | `roomlerd re-enroll` (`app.rs:3855`) | `Error: re-enrollment failed`, caused by the same words, ending "then run `roomlerd re-enroll` again." | "… if `roomlerd re-enroll` then says the token was already used, get a new one and run it again." |
-| a pushed join (`agents/roomlerd/src/org_join.rs:174`), in the device's log as `rc:agent.join_org failed` | "exchanging the pushed enrollment token: the server did not answer in time. Add the device to that organization again (Add to another organization)." | "The server may have used the pushed enrollment token before its answer was lost: if that organization then lists the device as already added, remove it on that organization's Devices page and add it again." |
+| a pushed join (`agents/roomlerd/src/org_join.rs:207`), in the device's log as `rc:agent.join_org failed` | "exchanging the pushed enrollment token: the server did not answer in time. Add the device to that organization again (Add to another organization)." | "The server may have used the pushed enrollment token before its answer was lost: if that organization then lists the device as already added, remove it on that organization's Devices page and add it again." |
 | the companion's Enroll (`agents/roomler-desktop/src/commands.rs:752`) | "Enrollment failed: the server did not answer in time. Check this computer's network or proxy, then try again." | "The server may have used the enrollment token before its answer was lost: if trying again says the token was already used, get a new one and enroll with it." |
 | the companion's Re-enroll (`commands.rs:825`) | "Re-enrollment failed: …", the same words | "… get a new one and re-enroll with it." |
 
@@ -471,7 +471,7 @@ new name. Two changes close it:
 
 | Where | What it does |
 |---|---|
-| the daemon's start (`agents/roomlerd/src/app.rs:4625`, `crates/agent-core/src/config.rs:5082`) | The saves a daemon makes while it starts (a migration, a minted key, the crash bookkeeping) write the copy it loaded. Each one now checks first that the file is still the one it loaded or last wrote itself. A config another process wrote in the meantime is not written over; the daemon runs it from its next start. Every later writer already reloads under the daemon's write lock. On a one-row Mac, root's daemon takes the one-row lock for each of these saves (FR-155 P3b): a start that finds it held writes nothing, connects, and saves its changes once the lock is free. |
+| the daemon's start (`agents/roomlerd/src/app.rs:4613`, `crates/agent-core/src/config.rs:5082`) | The saves a daemon makes while it starts (a migration, a minted key, the crash bookkeeping) write the copy it loaded. Each one now checks first that the file is still the one it loaded or last wrote itself. A config another process wrote in the meantime is not written over; the daemon runs it from its next start. Every later writer already reloads under the daemon's write lock. On a one-row Mac, root's daemon takes the one-row lock for each of these saves (FR-155 P3b): a start that finds it held writes nothing, connects, and saves its changes once the lock is free. |
 | the wizard (`agents/roomler-setup/src/orchestrator_agent.rs:660`, `:1009`) | On a perMachine reinstall it reads the config to fold into only once the daemon the MSI restarted answers on its LocalAPI (up to 90 s), which a daemon serves only after its startup saves, so an older daemon's save cannot land after the wizard's write either. After the write it asks that daemon to restart through its own LocalAPI (`RestartDaemon`, the companion's Apply now), as `install.sh` restarts the Linux unit. That is the internal arm: the restart is not counted as a crash, and an ephemeral device does not take it for the OS stop that unenrolls it. When the daemon declines or does not answer, the Done page says why: the enrollment is written and takes effect at its next start. |
 
 **A reinstall of the pre-logon service needs Roomler Setup run as
@@ -771,9 +771,9 @@ file is a *normal* answer for that caller.
 A start restores a missing file too (#4157). An enrolled device's start whose `config.toml` is missing but whose `config.toml.prev`
 loads and holds an enrollment takes the single-instance lock, then `load` restores the copy with the *"config missing — RESTORED"*
 line and without its run marks, so the next start counts no crash (`agents/roomlerd/src/app/config_at_start.rs:52`,
-`agents/roomlerd/src/app.rs:4447-4452`). With no copy, or one that does not load or holds no enrollment, it stops with
+`agents/roomlerd/src/app.rs:4435-4440`). With no copy, or one that does not load or holds no enrollment, it stops with
 *"no config found"* before the lock, as before. An unenrolled one-row Mac's screen worker never restores at its start: it writes the
-person a new file with no enrollment (`agents/roomlerd/src/app.rs:4597-4609`). Nor does the macOS supervisor's enrolled worker
+person a new file with no enrollment (`agents/roomlerd/src/app.rs:4585-4597`). Nor does the macOS supervisor's enrolled worker
 (`run --supervised` without `--unenrolled`): it ends as before, with exit 78, because on a one-row Mac an earlier release converted, the person's `config.toml.prev` can still hold the enrollment that moved to root (#4184; a conversion now keeps its new file there).
 Since #4379 that worker restores no copy when its `config.toml` is there and does not load either: it ends with exit 78 and its own
 line, *"the config at … does not load (…), and this worker does not restore its last good copy"*, both files left as they are
@@ -2720,7 +2720,7 @@ install's update, which has no service, logs nothing about the switch, #3889),
 and otherwise KeepSystemContext follows the record of the last
 `enable-system-context` or `disable-system-context`. A carried switch never
 overrides that decision, so `set-service-env-var` says to use those two verbs for
-it (`agents/roomlerd/src/app.rs:7053`). A block larger than 64 KiB is not carried
+it (`agents/roomlerd/src/app.rs:6889`). A block larger than 64 KiB is not carried
 (`carry.rs:63`). An entry with no `=` after its name is left out alone, because
 the restore refuses any block that holds one, and the log names it by the name
 characters it starts with, never what follows (`carry.rs:260`, `carriable`).
@@ -2795,7 +2795,7 @@ its own. The carry has none: the restore writes only the service's
 **The one new way an upgrade can fail.** An entry the old release ran with but
 the new one cannot start with used to be dropped, and the upgrade succeeded. Now
 it is carried, and every SystemContext action restarts the service and waits up
-to 120 s for RUNNING (`agents/roomlerd/src/app.rs:6918`,
+to 120 s for RUNNING (`agents/roomlerd/src/app.rs:6754`,
 `agents/roomlerd/src/win_service/environment.rs:437`):
 
 | The run | The action that runs | What that entry does to the upgrade |
@@ -3516,7 +3516,7 @@ One function decides which commands take the installer role: `is_installer_step`
 (`agents/roomlerd/src/app.rs:1770`). It gives the role to `service install` and
 `service uninstall` with `--as-service`, to `cleanup-legacy-install --target-flavour perMachine`,
 and to the three SystemContext verbs. `the_installer_role_is_what_each_msi_runs_as_local_system`
-(`agents/roomlerd/src/app.rs:8688`) reads every custom action with an `ExeCommand` in both WiX
+(`agents/roomlerd/src/app.rs:8524`) reads every custom action with an `ExeCommand` in both WiX
 files, parses the command with the CLI's own parser, and holds `Impersonate='no'` to the
 installer role and `Impersonate='yes'` to none, so a verb added to either MSI cannot miss it.
 
@@ -3532,7 +3532,7 @@ whole stack with no level, which tracing reads as TRACE in every daemon that kee
 and `init_keeps_the_level_of_the_default_filter` keeps one out. With no log folder it can
 write, the console keeps them too. One line moved:
 `service uninstall --as-service` logs `Companion login start removed.` rather than printing it
-(`agents/roomlerd/src/app.rs:6810`), and its answer stays `Service deregistered`.
+(`agents/roomlerd/src/app.rs:6646`), and its answer stays `Service deregistered`.
 
 Read the log with `roomler logs --source installer` on the device, or through `roomler exec`
 ([Fleet RPC](fleet-rpc.md)). One table names every service role's log, `ServiceLogRole::ALL`
@@ -3551,9 +3551,9 @@ error chain in the file (`crates/agent-core/src/logging.rs:2250`); run with a co
 step shows what it always showed (`crates/agent-core/src/logging.rs:2316`). A daemon's `init`,
 run in a child with a log file and a console, leaves tracing at the default filter's own level,
 INFO, not TRACE (`crates/agent-core/src/logging.rs:2359`). The Windows lane runs the module
-beside `stderr_capture` (`.github/workflows/ci.yml:2105`). In `roomlerd`,
-`the_log_role_of_each_command` (`agents/roomlerd/src/app.rs:9112`) and
-`a_failed_step_ends_with_its_whole_chain_and_its_exit_code` (`agents/roomlerd/src/app.rs:9148`)
+beside `stderr_capture` (`.github/workflows/ci.yml:2115`). In `roomlerd`,
+`the_log_role_of_each_command` (`agents/roomlerd/src/app.rs:8948`) and
+`a_failed_step_ends_with_its_whole_chain_and_its_exit_code` (`agents/roomlerd/src/app.rs:8984`)
 pin the role per command and the end line of a failure.
 
 ### No installer step opens a window (FR-169)
@@ -3692,7 +3692,7 @@ What holds it:
 
 | Check | Where |
 |---|---|
-| every per-Machine EXE custom action names `roomlerdw_exe`, the per-user ones too except their two rollback actions, and both MSIs ship the launcher's component | `every_msi_step_runs_the_windowless_launcher`, `agents/roomlerd/src/app.rs:8790` |
+| every per-Machine EXE custom action names `roomlerdw_exe`, the per-user ones too except their two rollback actions, and both MSIs ship the launcher's component | `every_msi_step_runs_the_windowless_launcher`, `agents/roomlerd/src/app.rs:8626` |
 | the BUILT per-Machine MSI's `CustomAction` table: nine EXE actions, all from `roomlerdw_exe`, `EnableSystemContext` without `msidbCustomActionTypeContinue`; the built launcher hands back `--version`'s 0, an unknown verb's 2, its own 127000002 with no `roomlerd.exe` beside it, and 127000216 within 20 s beside one that is a text file | installer-smoke, `.github/workflows/installer-smoke.yml:1094` |
 | over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 3 `service uninstall`, 2 `service stop --for-upgrade`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1945` |
 | a step started as the launcher starts it says `console_window=no` and leaves its whole record | `a_step_the_launcher_starts_says_its_console_has_no_window`, `crates/agent-core/src/logging.rs:2283` |
@@ -3794,7 +3794,7 @@ lies outside its root (the profile) or is reached through a link below it (`kept
   daemon, which runs unelevated, merges at its next start, so the merge never runs above the
   integrity level of the folder owner's own processes. When the token cannot be read, the merge
   is left too (`DataMerge`, `crates/agent-core/src/appdirs.rs:1533`;
-  `agents/roomlerd/src/app.rs:8345`). A data folder whose NEW folder is not there still moves by
+  `agents/roomlerd/src/app.rs:8181`). A data folder whose NEW folder is not there still moves by
   one rename.
 - Every run writes a note that names what it moved, what it kept beside, and what it left for
   the next start (`crates/agent-core/src/appdirs.rs:1646`).
@@ -4036,7 +4036,7 @@ neither line: its CLI names itself after an install (`installed: roomler <v>`, `
 dash, bash 5 and bash 3.2 (macOS's `/bin/sh`), both bashes in POSIX mode, against stand-ins for the
 feed, the downloads, `sudo` and the daemon. It checks every line above, that no control byte but newline
 and tab reaches the output, and that each case runs the commands `scripts/install-sh-output-check.calls`
-records for its mode. CI runs it in the "macOS post-install roads" job (`.github/workflows/ci.yml:3368-3379`).
+records for its mode. CI runs it in the "macOS post-install roads" job (`.github/workflows/ci.yml:3378-3389`).
 Since #3931 it also runs every mode with every stand-in reading its stdin on every call, under dash
 with the script padded so that one of dash's 8 KiB reads ends inside the main block (from the
 `# ─── main ─` line to the end), and with the script cut short at sampled lines above the main block,
@@ -5181,7 +5181,7 @@ console user are skipped and every root row runs as on any install
   (`crates/agent-core/src/appdirs.rs:347`). The person's `live.roomler.roomler`
   is made by the person's own processes. On a Mac where an earlier root step made
   it, the screen worker's config write fails with an error that names the folder,
-  its owner and its mode (`agents/roomlerd/src/app.rs:4403`, `:4604`). The
+  its owner and its mode (`agents/roomlerd/src/app.rs:4391`, `:4592`). The
   macOS release build (`viewer-indicator-macos`,
   `.github/workflows/release-agent.yml:2924`) runs the AppKit `main`
   (`agents/roomlerd/src/app.rs:1593`), which cannot return the error for std
@@ -5538,7 +5538,7 @@ described above.
 ⚠️ **A stopped (`SIGSTOP`) worker cannot stand in for an old one.** When its
 daemon dies, the worker's process group becomes orphaned with a stopped member,
 so the kernel sends the whole group SIGHUP and then SIGCONT (POSIX). roomlerd
-handles SIGTERM and SIGINT, not SIGHUP (`agents/roomlerd/src/app.rs:4201`), so
+handles SIGTERM and SIGINT, not SIGHUP (`agents/roomlerd/src/app.rs:4189`), so
 the worker is gone before the next daemon's reap looks. That exit is abrupt, and
 the next worker counts it as a crash (`crash_count=1`). This is harmless while
 `last_known_good_version` is the running release: `should_rollback` never rolls
@@ -6385,7 +6385,7 @@ keeps the connection only when root serves it, sends nothing, and gives up after
 500 ms: the evidence of a root half that `roomler status` reads
 (`macos_root_half_serves_me`, `crates/localapi/src/lib.rs:6055-6068`). The look is
 `root_half_seen` (`agents/roomlerd/src/helper_gate.rs:503-519`), the call is in
-`self_update_cmd` (`agents/roomlerd/src/app.rs:7205-7226`), and the lines are
+`self_update_cmd` (`agents/roomlerd/src/app.rs:7041-7062`), and the lines are
 `ask_recorded_says` and `NO_ASK_SAYS` (`helper_gate.rs:530-558`):
 
 | The ask | What the look finds | The line | Why it holds |
@@ -6651,9 +6651,9 @@ container: a case for each reading, one where launchctl writes its answer in
 pieces, a daemon that hangs on shutdown, and each row of the daemon's table above. CI's
 "macOS post-install roads"
 job runs it under the container's bash and again under bash 3.2, the version
-macOS ships (`--bash 3.2`, which fails where another version would run the script; `.github/workflows/ci.yml:3366-3367`), and "macOS overlay
+macOS ships (`--bash 3.2`, which fails where another version would run the script; `.github/workflows/ci.yml:3376-3377`), and "macOS overlay
 compile check" parses the script with a Mac's own `/bin/bash` (`bash -n`,
-`:1595-1601`).
+`:1605-1611`).
 
 **A helper that waits for live work reads `running` too** (FR-151). An install
 the helper did not start finds it so during a chain, and leaves it alone. The

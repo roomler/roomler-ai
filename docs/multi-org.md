@@ -54,7 +54,7 @@ So: **one daemon, many orgs**. Everything below follows from that.
 
 A `roomlerd run` takes a guard that belongs to the machine, not to its config, before anything
 above: before the start's purge of the overlay's routes, the LocalAPI pipe and the first connect
-(`start_gate`, `agents/roomlerd/src/app.rs:4434`; the guard is
+(`start_gate`, `agents/roomlerd/src/app.rs:4422`; the guard is
 `agents/roomlerd/src/machine_guard.rs`). A run that finds it held leaves there, whatever config it
 loaded and elevated or not, and marks, saves and counts nothing.
 
@@ -86,7 +86,7 @@ loaded and elevated or not, and marks, saves and counts nothing.
   machine's guard, which already makes it the only privileged daemon on the machine, so the
   config's single-instance lock no longer decides whether that worker runs, and the worker still
   takes the lock, so every other start finds it as before (`config_lock`,
-  `agents/roomlerd/src/app.rs:4498`; the rule is `machine_guard::relaxes_config_lock`).
+  `agents/roomlerd/src/app.rs:4486`; the rule is `machine_guard::relaxes_config_lock`).
 - A start that can neither take nor read the guard runs without it and logs
   `machine guard unavailable; running without it` at WARN: a machine left with no daemon is the one
   answer the guard must never give.
@@ -240,6 +240,45 @@ it delivered. An agent that predates the word is pushed as before.
 LocalAPI grew `NodeStatus.orgs` (wire-locked; empty ⇒ omitted, so single-org
 daemons stay byte-identical) and `RouteDescriptor.org`.
 
+#### One owner of the loops (#5343)
+
+`OrgLoops` (`agents/roomlerd/src/org_loops.rs`) starts, replaces and stops the
+loop of every `[[orgs]]` entry, whether it begins at the daemon's start, with a
+join an administrator pushed (`rc:agent.join_org`), or with a change of the
+org's network mode, which is pushed the same way.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Runs: the daemon starts, or a join
+    Runs --> Ending: a change (it is told to stop)
+    Ending --> Freeing: its peers and its socket are closed
+    Freeing --> Runs: the new loop, on the config the change saved
+    Runs --> Over: the org refuses the device
+    Over --> Runs: the org adds the device again
+    Runs --> [*]: the daemon stops
+    Ending --> [*]: the daemon stops
+```
+
+| Rule | How |
+|---|---|
+| An org has one loop at most | The next one begins only when the old one has ended and what it held of the network is free (`overlay::end_org`): the overlay runtime, its interface, its SOCKS port and front |
+| A change never leaves an org without a loop | The next one is owed from the moment the old one is told to stop. An old loop that does not end is waited for 15 s; it dials no more, and it is not aborted, since a WebRTC peer that is dropped and not closed keeps its sockets |
+| Of several changes in a row the last one runs, and it is what the file says | Joins are carried out one at a time in the order their frames came (`org_join::place`), and the loop is ordered before the config's lock is let go |
+| The other orgs go on | Each loop has a stop of its own; the primary's loop is not among them, since its end is the daemon's. An interface that goes with the change is a Major network change to `netstate`, as any lost address is, so every org's loop looks once whether its control connection still answers |
+| The daemon's stop ends all of them, a replaced one included | `OrgLoops::close` hands their tasks to `runtime_exit::other_loops_end`; nothing starts afterwards |
+| An entry that is switched off on the device (`org disable`) gets no loop from a push | The push is saved, and applies when the org is switched on |
+
+The device's row and its overlay address on the server stay what they are: a
+change says nothing to the server but a new connection. During it, the org's own
+remote sessions, tunnels and mesh are cut for about a second.
+
+Before #5343 only a joined org's loop had a stop. A change to an org that was
+there when the daemon started began a second loop beside the first, and the two
+replaced each other on the server for as long as the daemon ran: measured on
+0.4.271, at 60 s, 61 s, 121 s, 181 s and 301 s after the change. Each time the
+org's remote sessions and tunnels were cut, and the org's network followed the
+loop that was up, so the change itself did not hold.
+
 ---
 
 ## 4. P2 — overlay tenant blocks
@@ -366,7 +405,7 @@ refusal would race it.
   frame, so it needed no forward-compatible pre-roll.
 - **The device.** The daemon logs `overlay: the server REFUSED our join` at ERROR and
   keeps the refusal in a process-global slot
-  ([`overlay.rs:1036-1046`](../agents/roomlerd/src/overlay.rs#L1036-L1046)). No overlay runtime
+  ([`overlay.rs:1118-1128`](../agents/roomlerd/src/overlay.rs#L1118-L1128)). No overlay runtime
   exists to hold it, because the runtime is exactly what never came up.
 - **`roomler status`** prints it
   ([`localclient.rs:2711-2733`](../agents/roomler-cli/src/localclient.rs#L2711-L2733)):
@@ -502,7 +541,7 @@ its free pool → cycle every agent's WS.
 > compensation stack around it, once its evidence counters (`mux_nat_rewrites`,
 > `restores`, `skip_as_source_flips`) had read zero fleet-wide for 7 days. Every
 > org now gets its own adapter ([Per-org TUN adapters](#per-org-tun-adapters-the-only-path-since-w7c),
-> `agents/roomlerd/src/overlay.rs:335`). This section records how the mux
+> `agents/roomlerd/src/overlay.rs:338`). This section records how the mux
 > worked, for the history it explains.
 
 One `roomler` adapter, N per-org runtimes. Each org's `OverlayRuntime` gets a
@@ -609,7 +648,7 @@ re-binds ONCE, and every org re-establishes on `Ready`.
 ### Per-org TUN adapters (the only path since W7c)
 
 The second half of multi-org v2: with `overlay_multi_org` on, each org gets its
-**own adapter** (`per_org_systun_factory`, `agents/roomlerd/src/overlay.rs:335`).
+**own adapter** (`per_org_systun_factory`, `agents/roomlerd/src/overlay.rs:338`).
 It shipped behind `overlay_tun_per_org`, default ON since rc.339; W7c deleted
 the switch along with the shared adapter it chose between, so neither the key
 nor `ROOMLERD_OVERLAY_TUN_PER_ORG` is read any more:
@@ -632,9 +671,10 @@ nor `ROOMLERD_OVERLAY_TUN_PER_ORG` is read any more:
   up at their own pace; a sibling's persisted adapter is not a stray). It runs
   once, at the first bring-up whose program starts: one that another program
   has open is tried at the next (`StraySweep`, `overlay/tun.rs`);
-  explicit org removal owns real adapter deletion — a loop end only drops
-  the process's device handle, so an EDR-watched host never sees device
-  churn on reconnects;
+  explicit org removal owns real adapter deletion. The end of an org's loop
+  (a change of its mode, a removal) drops the process's device handle, once
+  the runtime that used it has ended; a reconnect keeps it, so an EDR-watched
+  host never sees device churn there;
 - remote desktop's ICE stays off every `roomler-*` adapter unless the device
   allows the overlay. The address filter does that, on every OS: the peer.rs
   interface deny-list is a no-op on Windows, where webrtc-util names every
@@ -1224,9 +1264,11 @@ too ([fleet-rpc.md](fleet-rpc.md)). An SSH prompt shows no org line yet:
 | Failure | Behaviour | Where |
 |---|---|---|
 | One org's server is down / its token is revoked | Only that supervisor backs off and retries; other orgs are untouched, each with its own `DOWN_SINCE` | P1 |
+| An administrator changes the network mode of one org | That org's loop is replaced once the old one has ended (§3, "One owner of the loops"); its own sessions and tunnels are cut for about a second, the other orgs' go on | #5343 |
+| An org removes the device and adds it again while the daemon runs | Its loop ended with the removal, and the join starts it again. Before, it stayed offline there until the daemon restarted | #5343 |
 | Pod roll | Every org's WS reconnects independently and re-lands on the current LB hash; rc/tunnel/media/derp rehome per the S6 cluster layer | P1 + S6 |
 | Half-open WS (middlebox ACKs pings after the upstream leg dies) | Per-connection receive-liveness deadline (rc.293): no inbound frames for 80–90 s ⇒ reconnect | pre-existing, per-org since P1 |
-| A netstack org's loopback SOCKS port is still held when its front starts | The front waits it out with a bind retry that doubles from 1 s to 30 s. It WARNs on the first failure and every 10th, and the stack logs `socks_front="not bound yet"` until the bind succeeds (`agents/roomlerd/src/overlay.rs:885-944`). Before the fix it tried ONCE, and the org had no front until the next daemon restart while its log said the stack was up. The holder, measured on Windows: across a self-update, the post-install watcher held an inherited copy of the old front's socket, now impossible (`docs/remote-control.md`, the watcher) | #2836 |
+| A netstack org's loopback SOCKS port is still held when its front starts | The front waits it out with a bind retry that doubles from 1 s to 30 s. It WARNs on the first failure and every 10th, and the stack logs `socks_front="not bound yet"` until the bind succeeds (`agents/roomlerd/src/overlay.rs:967-1026`). Before the fix it tried ONCE, and the org had no front until the next daemon restart while its log said the stack was up. The holder, measured on Windows: across a self-update, the post-install watcher held an inherited copy of the old front's socket, now impossible (`docs/remote-control.md`, the watcher) | #2836 |
 | Redis down | Presence sweeper aborts rather than mass-emitting from a partial view; per-pod fan-out degrades to pod-local; the UI's slow poll is the belt | P4 |
 | Agent crash mid-renumber | Node rows are written before the network row, so the worst case is nodes already on new addresses with the network still describing the old range — re-running the renumber is idempotent from there | P2b |
 | Renumber loses the block-allocation race | The old block is already quarantined and the network keeps its old CIDR — safe, and the retry allocates above | P2b |
@@ -1261,6 +1303,7 @@ too ([fleet-rpc.md](fleet-rpc.md)). An SSH prompt shows no org line yet:
 | Area | Tests |
 |---|---|
 | Config v2 + enrollment dispatch | `agents/roomlerd/src/config.rs`, `enrollment.rs` units; the two-tenant integration test driving ONE agent lib into TWO TestApps |
+| One loop an org (#5343) | `agents/roomlerd/src/org_loops.rs` units (a change, changes in a row, a refusal, a loop that does not end, the daemon's stop, `org rm` and a join) and `org_join.rs` (a push onto a loop of the daemon's start); `overlay.rs` (`end_org` waits for the runtime and frees the SOCKS port); `agents/roomlerd/tests/two_orgs.rs`, the daemon as a process against a scripted server that counts its connections |
 | Block grid + allocator | `crates/remote_control/src/models.rs` units (grid rendering, prefix→width, buddy-alignment property, in-block leases) |
 | Renumber planner + version floor | `crates/modules/network/src/routes/overlay_block.rs` units (preservation, compaction ordering, determinism, capacity refusal, numeric rc compare, fail-closed unknowns) |
 | Renumber end-to-end | `crates/tests/src/overlay_tests.rs` — inert dry run, apply + invertibility + next lease, double renumber ⇒ quarantine trail, cross-tenant disjointness over mixed widths, floor refusal + force, permission gate, carve-new-networks-only |
@@ -1281,7 +1324,7 @@ too ([fleet-rpc.md](fleet-rpc.md)). An SSH prompt shows no org line yet:
   module with it; each organization now gets its own adapter. The CI step
   that ran it ran no test from then until `tun_kernel_tests` came back with
   one about the overlay TUN's descriptor
-  (`agents/roomlerd/src/overlay.rs:1411`, root +
+  (`agents/roomlerd/src/overlay.rs:1531`, root +
   `ROOMLER_TUN_KERNEL_TEST=1`, a named skip everywhere else). The step,
   "Overlay TUN against real kernel networking", now fails unless the test
   ran.
@@ -1332,7 +1375,7 @@ too ([fleet-rpc.md](fleet-rpc.md)). An SSH prompt shows no org line yet:
   when it has its own port and key (`crates/agent-core/src/config.rs:2246-2248`),
   and `derived_netstack` sends it to its stack rather than to the per-org TUN
   that the device-wide `overlay_multi_org` would pick
-  (`agents/roomlerd/src/overlay.rs:328`). A port that is unset is **picked**:
+  (`agents/roomlerd/src/overlay.rs:331`). A port that is unset is **picked**:
   - at `enroll --overlay`, `org overlay <org> netstack` and a pushed join;
   - at daemon start, for an entry from before the fix.
 

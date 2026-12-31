@@ -881,6 +881,16 @@ jobs:
           cargo test -p roomlerd --features recording,openh264-encoder,synthetic-frame-source --test control_dc_record
           cargo test -p roomlerd --features recording,openh264-encoder,synthetic-frame-source --test export
 
+      - name: One control connection for each organization (#5343) — the daemon as a process
+        # `tests/two_orgs.rs`: `roomlerd run` on a config that names two
+        # organizations, against a server the test scripts. It counts the
+        # connections by organization while the mode of the second is changed,
+        # three times in a row, while that org removes the device and adds it
+        # again, and at the daemon's stop.
+        # ⚠️ Named explicitly, as the steps around it are. It needs no feature;
+        # it is built with the recorder step's, whose daemon it runs.
+        run: cargo test -p roomlerd --features recording,openh264-encoder,synthetic-frame-source --test two_orgs
+
       - name: The privacy channel (FR-99 P1b) — the production handler over a loopback pair
         # The `privacy` DataChannel's handlers as `peer.rs` routes them, with a
         # recorder standing in for the overlay: each gate refuses by name
