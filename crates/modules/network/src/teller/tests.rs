@@ -14,6 +14,8 @@ enum Does {
     Fail,
     /// It finds a row that this server does not know.
     OddRow,
+    /// It finds that the network's own row is away.
+    NoNetwork,
     Panic,
     Hang,
 }
@@ -35,8 +37,8 @@ struct Numbers {
     is: u64,
     /// The numbers told, each with the time and what was news.
     told: Vec<(Instant, u64, News)>,
-    /// How often who has left was told ahead of a reading.
-    early: usize,
+    /// Who has left, as told without a reading: whom, and of whom.
+    early: Vec<(HashSet<ObjectId>, HashSet<ObjectId>)>,
 }
 
 #[derive(Default)]
@@ -44,6 +46,8 @@ struct Shared {
     nets: Mutex<HashMap<Net, Numbers>>,
     reading: Plan,
     telling: Plan,
+    /// The devices that every reading finds.
+    devices: Mutex<HashMap<ObjectId, NodeRef>>,
     /// Whose queue is full, for so many passes.
     full: Mutex<HashMap<ObjectId, u32>>,
     /// The copy of the probe that panics, counted down.
@@ -145,6 +149,7 @@ impl Work for Probe {
                 row: Some(node(5)),
                 why: "as the test has it".into(),
             }),
+            Some(Does::NoNetwork) => Err(DaoError::NotFound.into()),
             Some(_) => Err(DaoError::Validation("as the test has it".into()).into()),
         }
     }
@@ -154,6 +159,7 @@ impl Work for Probe {
         assert_eq!(failed, None, "telling does not fail, it panics or hangs");
         let mut told = Told {
             here: self.here,
+            devices: held(&self.shared.devices).clone(),
             ..Told::default()
         };
         let mut full = held(&self.shared.full);
@@ -176,9 +182,12 @@ impl Work for Probe {
     }
 
     fn tell_gone(&self, job: &Job) {
-        if job.news.gone.values().any(|gone| !gone.said) {
+        let gone = job.news.gone.iter().filter(|(_, gone)| !gone.said);
+        let gone: HashSet<ObjectId> = gone.map(|(id, _)| *id).collect();
+        if !gone.is_empty() {
+            let whom = job.devices.keys().copied().collect();
             let mut nets = held(&self.shared.nets);
-            nets.entry(job.net).or_default().early += 1;
+            nets.entry(job.net).or_default().early.push((whom, gone));
         }
     }
 }
@@ -292,7 +301,7 @@ async fn a_reading_that_fails_is_made_again() {
     assert_eq!(*at - began, Duration::from_secs(7) + 4 * MS);
     assert_eq!((*is, news.changed.len()), (2, 2));
     assert!(news.gone.contains_key(&node(100)) && news.joined.contains(&node(101)));
-    assert_eq!(held(&probe.shared.nets)[&net].early, 1);
+    assert_eq!(held(&probe.shared.nets)[&net].early.len(), 1);
 }
 
 /// Who leaves while a network cannot be read is told at once: neither the wait
@@ -306,7 +315,7 @@ async fn who_leaves_a_network_that_cannot_be_read_is_told_at_once() {
     probe.change(&teller, net);
     // The fifth try failed after 15 s, and the next one is 16 s away.
     sleep(Duration::from_secs(16)).await;
-    let early = || held(&probe.shared.nets)[&net].early;
+    let early = || held(&probe.shared.nets)[&net].early.len();
     assert_eq!(early(), 0);
     teller.hand_in(&probe, net, |news| {
         news.gone.insert(node(100), Gone::default());
@@ -320,6 +329,41 @@ async fn who_leaves_a_network_that_cannot_be_read_is_told_at_once() {
     let told = probe.told(net);
     assert_eq!((told.len(), early()), (1, 1), "{told:?}");
     assert!(told[0].2.gone.contains_key(&node(100)));
+}
+
+/// A network whose own row is away has nothing to read. Who leaves it is told all
+/// the same, once, to the devices of the last reading that have not left either.
+#[tokio::test(start_paused = true)]
+async fn who_leaves_a_network_that_is_not_there_is_told_to_its_devices() {
+    let (teller, net) = (teller(), net());
+    let probe = Probe::new(MS);
+    for n in 1..=3 {
+        let device = NodeRef::Agent { agent_id: node(n) };
+        held(&probe.shared.devices).insert(node(n), device);
+    }
+    probe.change(&teller, net);
+    assert!(teller.settled(&probe, net).await);
+    // The first is said when a reading has failed, and not again after the next.
+    probe.will(reading, net, &[Does::Fail]);
+    probe.will(reading, net, &[Does::NoNetwork; 3]);
+    for n in 1..=3 {
+        teller.hand_in(&probe, net, |news| {
+            news.gone.insert(node(n), Gone::default());
+        });
+        assert!(teller.settled(&probe, net).await, "{n}");
+    }
+    let of = |ns: &[u64]| -> HashSet<ObjectId> { ns.iter().map(|n| node(*n)).collect() };
+    assert_eq!(
+        held(&probe.shared.nets)[&net].early,
+        [
+            (of(&[1, 2, 3]), of(&[1])),
+            (of(&[2, 3]), of(&[2])),
+            (of(&[3]), of(&[3])),
+        ]
+    );
+    assert_eq!(probe.told(net).len(), 1, "what was read, once");
+    sleep(MS).await;
+    assert!(teller.desks().is_empty(), "nobody is left to tell");
 }
 
 /// Passes that panic one after another have their waits between them, also when
@@ -338,7 +382,7 @@ async fn a_leave_does_not_make_passes_that_panic_a_loop() {
     assert_eq!(told.len(), 1, "{told:?}");
     // The second try is there for the leave alone, then 2 s and 4 s.
     assert_eq!(told[0].0 - began, 6_103 * MS);
-    assert_eq!(held(&probe.shared.nets)[&net].early, 1);
+    assert_eq!(held(&probe.shared.nets)[&net].early.len(), 1);
 }
 
 /// No wait grows past half a minute.

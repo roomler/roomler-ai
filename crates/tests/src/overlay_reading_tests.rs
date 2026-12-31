@@ -300,20 +300,23 @@ async fn a_reading_that_fails_takes_no_device_from_anybody() {
 }
 
 /// A row that the whole network depends on, and that this server does not know: nobody is told
-/// anything from what else there is. The alert names the collection and the row, and when the
-/// row is whole again the devices are told by themselves.
+/// anything from what else there is. The alert names the collection and the row, a device that
+/// asks for its list learns neither, and when the row is whole again the devices are told by
+/// themselves.
 #[tokio::test]
 async fn a_row_that_everything_depends_on_is_named_and_waited_for() {
     let app = TestApp::spawn().await;
     let org = app.seed_tenant("reading-odd").await;
     enforces(&app, &org, json!([{ "kind": "all_nodes" }])).await;
     let mut sockets = Vec::new();
+    let mut tokens = Vec::new();
     for seed in [1u8, 2] {
         let (_, token) = enroll(&app, &org, &format!("reading-odd-{seed}")).await;
         let mut ws = connect_agent(&app, &token).await;
         join(&mut ws, seed).await;
         brings(&mut ws).await;
         sockets.push(ws);
+        tokens.push(token);
     }
     let [a, b] = &mut sockets[..] else {
         unreachable!()
@@ -375,6 +378,25 @@ async fn a_row_that_everything_depends_on_is_named_and_waited_for() {
         not_told[0].contains("overlay_policies") && not_told[0].contains(&id),
         "{not_told:?}"
     );
+
+    let read = NetworkView::read(state, tenant, network, false).await;
+    let Err(Unread::OddRow { why, .. }) = read else {
+        panic!("the row was read")
+    };
+    let list = app.auth_get("/api/agent/self/devices", &tokens[0]);
+    let answer = list.send().await.unwrap();
+    assert_eq!(answer.status().as_u16(), 500);
+    let body = answer.text().await.unwrap();
+    for detail in ["overlay_policies", &id, &why] {
+        assert!(!body.contains(detail), "{detail} in {body}");
+    }
+    let text = logged.text();
+    let mut lines = text.lines();
+    assert!(
+        lines.any(|l| l.contains("could not be read for a caller") && l.contains(&id)),
+        "the log has it"
+    );
+
     set("overlay_policies", &whole, whole.clone()).await;
     let mut told = Vec::new();
     for _ in 0..10 {

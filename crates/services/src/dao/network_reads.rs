@@ -55,15 +55,6 @@ pub enum Unread {
     },
 }
 
-impl From<Unread> for DaoError {
-    fn from(unread: Unread) -> Self {
-        match unread {
-            Unread::Failed(e) => e,
-            Unread::OddRow { row, .. } => DaoError::Validation(format!("{unread} (row {row:?})")),
-        }
-    }
-}
-
 pub struct NetworkReads {
     networks: BaseDao<OverlayNetwork>,
     nodes: BaseDao<OverlayNode>,

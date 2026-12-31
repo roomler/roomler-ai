@@ -715,23 +715,40 @@ async fn one_pass<W: Work>(
     let reading = timeout(longest, work.read(job.net, job.needs_lists())).await;
     drop(place);
     job.turn.step();
-    let (why, row) = match reading {
+    let unread = match reading {
         Ok(Ok(reading)) => return Ok(work.tell(reading, &job).await),
-        // Trying again would find nothing either.
-        Ok(Err(Unread::Failed(DaoError::NotFound))) => {
-            warn!(network = %job.net.network_id, "overlay: there is no such network; nobody is told");
-            return Ok(Told::default());
-        }
-        Ok(Err(e)) => match &e {
-            Unread::OddRow { row, .. } => (e.to_string(), *row),
-            Unread::Failed(_) => (e.to_string(), None),
-        },
-        Err(_) => (format!("no answer within {longest:?}"), None),
+        Ok(Err(e)) => Some(e),
+        Err(_) => None,
     };
+    // Who has left is told without a reading, whatever became of this one.
     if !job.failing {
         say_gone(&work, &job);
     }
+    let (why, row) = match &unread {
+        // Trying again would find nothing either.
+        Some(Unread::Failed(DaoError::NotFound)) => {
+            warn!(network = %job.net.network_id, "overlay: there is no such network; only who left it is told");
+            return Ok(Told::without_a_network(&job));
+        }
+        Some(e @ Unread::OddRow { row, .. }) => (e.to_string(), *row),
+        Some(e) => (e.to_string(), None),
+        None => (format!("no answer within {longest:?}"), None),
+    };
     Err(Fault::Unread(why, row))
+}
+
+impl Told {
+    /// The network's row is away. Its devices stay those of the last reading,
+    /// for who leaves next, and with the last of them the desk goes.
+    fn without_a_network(job: &Job) -> Self {
+        let mut devices = HashMap::clone(&job.devices);
+        devices.retain(|id, _| !job.news.gone.contains_key(id));
+        Self {
+            here: devices.len(),
+            devices,
+            ..Self::default()
+        }
+    }
 }
 
 /// Say who has left, ahead of a reading. Noted first: a pass that panics here
