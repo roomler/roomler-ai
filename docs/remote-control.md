@@ -258,7 +258,7 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 > ⚠️ **A supervised Mac's GUI worker runs no overlay** (FR-43: a GUI-session process cannot create a `utun`), yet it builds the peer for two kinds of session, and each needs the overlay's blocks by a different route:
 >
 > - **A session delegated from the daemon:** the daemon resolves the decision *with* its blocks (`agents/roomlerd/src/signaling.rs:5258`) and sends both in `SessionParams.rc_overlay` (`delegate.rs:753`).
-> - **The worker's OWN enrollment's sessions** (the per-user row) never cross the daemon, so the worker resolves them against its own footprint registry. The daemon fills it with `DelegateFrame::OverlayFootprint`: right after `Attached`, then the moment the daemon's footprint grows, ahead of any frame queued for the worker after it grew, and behind a `Pong` should the set have grown unannounced (`delegate.rs:2520`, `delegate.rs:2550`, `delegate.rs:2563`, `delegate.rs:2587`; the worker side is `delegate_worker.rs:524`, wired at `app.rs:5595`). Measured on 0.4.122, before this frame existed: the user row's session logged `overlay_blocks=0` and still offered the `utunN` v4 address, while a daemon-row session logged `overlay_blocks=1` and offered no overlay candidate at all.
+> - **The worker's OWN enrollment's sessions** (the per-user row) never cross the daemon, so the worker resolves them against its own footprint registry. The daemon fills it with `DelegateFrame::OverlayFootprint`: right after `Attached`, then the moment the daemon's footprint grows, ahead of any frame queued for the worker after it grew, and behind a `Pong` should the set have grown unannounced (`delegate.rs:2520`, `delegate.rs:2550`, `delegate.rs:2563`, `delegate.rs:2587`; the worker side is `delegate_worker.rs:524`, wired at `app.rs:5608`). Measured on 0.4.122, before this frame existed: the user row's session logged `overlay_blocks=0` and still offered the `utunN` v4 address, while a daemon-row session logged `overlay_blocks=1` and offered no overlay candidate at all.
 >
 > **Both kinds filter by the worker's footprint as it stands (#3359)**, unioned with what the session carried, so a delegated session handed an empty copy keeps the overlay out from the moment the daemon's push lands. The worker does not wait for a first push before it gathers: the daemon records the blocks before it creates the adapter and pushes them at once, and it writes the push ahead of any frame it queues for the worker afterwards, so an offer never reaches the worker ahead of a block the daemon already had. What is left is the push's own transit: a host candidate the worker gathers after the daemon's adapter has its address but before the push lands. That needs the push (a local socket, read by a worker loop that may be busy with another frame) to take longer than the adapter's creation and its address. The remote-side window above applies to the worker too.
 >
@@ -1240,7 +1240,7 @@ flowchart TD
 ([`macos_supervisor.rs:210-246`](../agents/roomlerd/src/macos_supervisor.rs#L210-L246))
 reads three facts the daemon already holds. The first is its switches: root,
 `macos_supervise_gui_worker` and `macos_one_row`, set once at start
-([`app.rs:5692-5696`](../agents/roomlerd/src/app.rs#L5692-L5696)). The second
+([`app.rs:5705-5709`](../agents/roomlerd/src/app.rs#L5705-L5709)). The second
 is whether a worker holds the delegation channel. The third is the
 supervisor's last `Action`. It is pure, so it is tested on every OS. The map
 from `Action` is one `match` with no catch-all arm, so a new `Action` cannot
@@ -3316,7 +3316,7 @@ that needs it. It is closed when the stage's run ends. Three kinds, the first th
 The wait splits each tick in two ([`split`, `hires_wait.rs:65`](../agents/roomlerd/src/capture/hires_wait.rs#L65)).
 It sleeps on tokio until 2 ms before the tick, where a stop or a command still wakes it, and then
 waits the rest on the timer. Only those ≤ 2 ms block the thread. The daemon's process already
-holds `timeBeginPeriod(1)` from its start (rc.92, [`app.rs:1909`](../agents/roomlerd/src/app.rs#L1909)),
+holds `timeBeginPeriod(1)` from its start (rc.92, [`app.rs:1914`](../agents/roomlerd/src/app.rs#L1914)),
 and this adds none. A timer that fails warns once, and the stage then sleeps for the rest of its
 life. The session's line `FR-135 R12: this session's capture is paced by the stage's cadence
 alone` names the timer's kind.
@@ -5103,7 +5103,7 @@ account owns is refused (`:605`). An answer from the tray, from `roomlerd consen
 or from a native panel reaches the broker in process (`record_decision`, `:925`),
 which writes it there. `roomlerd consent` writes the file itself only when it
 cannot reach the device service, and then only a console-run agent in the same
-profile sees it (`consent_cmd`, [`app.rs:2924`](../agents/roomlerd/src/app.rs#L2924)).
+profile sees it (`consent_cmd`, [`app.rs:2929`](../agents/roomlerd/src/app.rs#L2929)).
 
 | The daemon's own folder | the file channel | questions and answers | the log, once at start |
 |---|---|---|---|
@@ -8924,7 +8924,7 @@ flowchart TD
 | errors slower than that | never make it wait, however many come with no datagram between them |
 | a datagram queued behind N errors | is read at most N × 100 µs + 20 ms after the first of them is, plus how late the last wait ends (one tick of a timer that keeps time), while each wait ends within 20 ms of its time; each wait that ends later adds what is past 20 ms, plus the reads' own time. After 40 ms with no error, the first 400 go at once |
 
-The wait ends 20 ms ahead rather than at none, so a timer that fires late (Windows' default tick is 15.6 ms; `roomlerd` asks for 1 ms, `agents/roomlerd/src/app.rs:1909`) costs none of the rate. 10,000 a second is twice the packets a second of the agent's fastest video (50 Mbit/s, `MAX_HIGH_BPS` at `agents/roomlerd/src/peer.rs:176`, in 1,200-byte packets is about 5,200), more than its own sends can draw back. Windows makes the port-unreachables of its own ports at about 250 a second, and when 2,000 sends drew them at once it queued 100 on a default socket and 191 on one with a 1 MiB buffer (measured on Windows 11, on loopback): 400 at once is more than it queues. A count of the errors since the last datagram cannot tell a flood from errors spread out. One that waited 10 ms before each read past the 64th made 100 port-unreachables 1 ms apart wait 460 ms, read at most 100 a second, fewer than Windows makes, and kept a datagram behind a flood for seconds (the cells below).
+The wait ends 20 ms ahead rather than at none, so a timer that fires late (Windows' default tick is 15.6 ms; `roomlerd` asks for 1 ms, `agents/roomlerd/src/app.rs:1914`) costs none of the rate. 10,000 a second is twice the packets a second of the agent's fastest video (50 Mbit/s, `MAX_HIGH_BPS` at `agents/roomlerd/src/peer.rs:176`, in 1,200-byte packets is about 5,200), more than its own sends can draw back. Windows makes the port-unreachables of its own ports at about 250 a second, and when 2,000 sends drew them at once it queued 100 on a default socket and 191 on one with a 1 MiB buffer (measured on Windows 11, on loopback): 400 at once is more than it queues. A count of the errors since the last datagram cannot tell a flood from errors spread out. One that waited 10 ms before each read past the 64th made 100 port-unreachables 1 ms apart wait 460 ms, read at most 100 a second, fewer than Windows makes, and kept a datagram behind a flood for seconds (the cells below).
 
 **Why a rule in the reader, not `SIO_UDP_CONNRESET` off.** The ioctl would be set at every bind, and the sockets reach the agent as webrtc-util's type-erased `Arc<dyn Conn>`, so each bind would need a downcast, `windows-sys` and `unsafe`. It would not cover 10040, nor 10052 short of a second ioctl (`SIO_UDP_NETRESET`), and a reader that ended for any other reason would still say nothing. One rule in the one reader covers every local candidate, whatever bound its socket, and its cells reach it on every platform.
 
@@ -9505,7 +9505,7 @@ default to `shadow`.
 
 | Side | Its switch | Default | Takes effect |
 |---|---|---|---|
-| the device | its own `control_ws_handover` key (`crates/agent-core/src/config_surface.rs:758`). A word that names no level is `off`, and `act` is the most this build does (`device_level`, `agents/roomlerd/src/handover.rs:85`; `DEVICE_CEILING`, `:80`). The server can never write it, and remote configuration has no field for it (`agents/roomlerd/src/remote_config.rs:231`) | `shadow`, when unset | live, with no restart: `act` after `shadow`, and `off`, at the next network change. Anything after `off` at the next connection, since a hello said with the key at `off` does not ask the server (`Handover::began`, `agents/roomlerd/src/handover.rs:907`) |
+| the device | its own `control_ws_handover` key (`crates/agent-core/src/config_surface.rs:768`). A word that names no level is `off`, and `act` is the most this build does (`device_level`, `agents/roomlerd/src/handover.rs:85`; `DEVICE_CEILING`, `:80`). The server can never write it, and remote configuration has no field for it (`agents/roomlerd/src/remote_config.rs:231`) | `shadow`, when unset | live, with no restart: `act` after `shadow`, and `off`, at the next network change. Anything after `off` at the next connection, since a hello said with the key at `off` does not ask the server (`Handover::began`, `agents/roomlerd/src/handover.rs:907`) |
 | the server | `rc.control_ws_handover`, env `ROOMLER__RC__CONTROL_WS_HANDOVER` (`crates/config/src/settings.rs:1174`). It is told after the hello as `rc:agent.handover {level}`, only to a hello that says the `ws-handover` verb, and not at all at `off` (`announcement`, `crates/modules/fleet/src/handover.rs:48`). The device reads silence, and a word it does not know, as `off` (`Level::heard`, `crates/remote_control/src/handover.rs:56`) | `shadow` (`crates/config/src/settings.rs:1302`) | at each device's next connection |
 
 A race at `act` that hands over, on a path whose way up is gone:
@@ -9680,7 +9680,7 @@ and closed once their own connection leaves `Connected`
 **Turning it on for one device.** The server's setting at `act` turns nothing on
 by itself, since a device's key reads `shadow` unless it was set. With the
 server at `act`, run on the device `roomler config set control_ws_handover act`.
-The key is live (`crates/agent-core/src/config_surface.rs:762`), so it takes
+The key is live (`crates/agent-core/src/config_surface.rs:772`), so it takes
 effect at the next network change, with no restart, and `shadow` or `off` turns
 it back the same way. The rule's numbers were set before any P5a record
 existed: P5a's records are to be read against them
@@ -11794,7 +11794,7 @@ clean, and Windows can end a worker before its service host hears of a
 restart. On released 0.4.197 two `shutdown /r` within five minutes of a
 self-update reached `crash_count=3`, and a healthy device tried to roll
 itself back. `config::previous_run`
-([`crates/agent-core/src/config.rs:2802`](../crates/agent-core/src/config.rs#L2802))
+([`crates/agent-core/src/config.rs:2807`](../crates/agent-core/src/config.rs#L2807))
 is the one table that decides, on every start:
 
 | How the last run ended | Who can say | `PreviousRun` | Counts |
@@ -11856,7 +11856,7 @@ config itself would, and the service starts that worker for such a copy
 restores a config from its last good copy (`config.toml.prev`), the live
 file missing or unreadable, it clears the copy's run marks first:
 `last_run_unhealthy` and `last_run_boot` (`clear_run_marks`,
-[`crates/agent-core/src/config.rs:6213`](../crates/agent-core/src/config.rs#L6213)).
+[`crates/agent-core/src/config.rs:6219`](../crates/agent-core/src/config.rs#L6219)).
 A save kept that copy while its run went on, so its mark says nothing of
 how the run ended. Before #4157 the copy kept the mark, and the start after
 a restore read the run before it as `Crashed` on the same boot, one step
@@ -11884,22 +11884,22 @@ Each one now marks its run clean before it ends, through
 
 - `run_cmd` opens the run's book once the start's mark is saved, or kept for
   the start's settle while another run holds the one-row lock (FR-155 P3b)
-  ([`app.rs:4951-4962`](../agents/roomlerd/src/app.rs#L4951-L4962)), and never on the
+  ([`app.rs:4956-4967`](../agents/roomlerd/src/app.rs#L4956-L4967)), and never on the
   read-only view an unenrolled GUI worker runs on (FR-43 P3a). It shares the
   P6 write lock with the book
-  ([`app.rs:5459`](../agents/roomlerd/src/app.rs#L5459)).
+  ([`app.rs:5464`](../agents/roomlerd/src/app.rs#L5464)).
 - The mark takes that lock, reads the file again, calls
   `mark_clean_shutdown` and saves, on a thread of its own. The end waits for
   it at most `MARK_BUDGET` (2 s) and then exits anyway. A mark that comes too
   late leaves the run counted, as before #4292, and never holds the exit.
 - On a Mac, root's daemon takes the one-row lock before that write lock,
   within the same budget (FR-155 P3b): the book holds the run's one-row gate
-  ([`app.rs:5461`](../agents/roomlerd/src/app.rs#L5461)), and the mark's
+  ([`app.rs:5466`](../agents/roomlerd/src/app.rs#L5466)), and the mark's
   thread tries the lock every 100 ms for 1.8 s at most, so it answers inside
   the budget
   ([`run_end.rs:263-293`](../agents/roomlerd/src/run_end.rs#L263-L293)). The
   stop's own mark takes it the same way
-  ([`app.rs:6525-6539`](../agents/roomlerd/src/app.rs#L6525-L6539)). A mark
+  ([`app.rs:6538-6552`](../agents/roomlerd/src/app.rs#L6538-L6552)). A mark
   that cannot have it in time is not written: the next start reads the run as
   ended by its host while the lock is still held, and counts it once the lock
   is free.
@@ -11925,7 +11925,7 @@ which has no API (`boot_id.rs`). Measured on a Win11 guest: the registry's
 copy and KUSER both read 7 before three restarts and 10 after.
 
 ⚠️ **The bookkeeping runs after preflight**
-([`agents/roomlerd/src/app.rs:4953`](../agents/roomlerd/src/app.rs#L4953),
+([`agents/roomlerd/src/app.rs:4958`](../agents/roomlerd/src/app.rs#L4958),
 a 15 s budget). A daemon that dies before it is not counted, and marks
 nothing. This is the one crash loop the ladder cannot see.
 
@@ -12459,7 +12459,7 @@ sequenceDiagram
   nine hours, the 0.4.132 orphan read as nine hours *younger* than the host that
   replaced it, so an "older than this host" rule would have left it running.
 - **When it runs.** Once before the first spawn (`supervisor.rs:1633`). Again in
-  the `Stop` arm (`supervisor.rs:1798`) before it gives up: if that pass ended an
+  the `Stop` arm (`supervisor.rs:1812`) before it gives up: if that pass ended an
   orphan, the supervisor respawns instead of stopping.
 - **How the orphan ends.** `TerminateProcess` through the handle it was read
   with, waited on for up to 5 s (`terminate_and_wait`, `orphan.rs:353`).
@@ -12490,5 +12490,113 @@ sequenceDiagram
 - **Out of scope:** the optional `netd` child (`overlay_netd`, off by default) can
   outlive a crashed host too. A hard kill could leave netd's network state behind,
   so it is not reaped here.
+
+#### 19.8.10 The control part above Normal (#3473, FR-171)
+
+Windows always runs the ready thread of the highest priority. A daemon at
+Normal beside programs that take every processor waits its turn, and beside
+programs one step above it there is hardly any turn: a device that restarts its
+daemon there is out of reach until they end. `control_priority` lets the part of
+the daemon that keeps a device reachable stand above them. **It ships off**, and
+it changes Windows only.
+
+```bash
+roomler config set control_priority above    # normal (the default) | above | high
+```
+
+| Word | While the SYSTEM worker starts | Once it runs, only while its runtime is late |
+|---|---|---|
+| `normal` (unset) | the process at Normal | nothing |
+| `above` | the process at Above Normal | the main thread and the runtime's workers at 10, as a program at Above Normal has |
+| `high` | the process at High | the same threads at 15, over a program at High (13): a thread of a Normal process cannot have 13 |
+
+```mermaid
+stateDiagram-v2
+    [*] --> Start: the service starts a worker<br/>and sets its priority class
+    Start --> Raised: the control connection stands,<br/>or 120 s are over.<br/>The process goes back to Normal
+    Raised --> InTime: in time for 60 s<br/>(nothing is raised)
+    InTime --> Raised: a question to the runtime<br/>has no answer for 2 s
+```
+
+- **The start is raised as a whole** (`of_a_new_worker`,
+  `agents/roomlerd/src/control_priority.rs:351`; `end_of_the_start`, `:61`).
+  It waits for threads that do not exist yet: config reads, the name lookup, the
+  probes. A thread is born at the priority of its class, and has to run once
+  before it could raise itself. With only the main thread and the workers raised,
+  8 of 10 starts beside programs at Above Normal had not dialled when the load
+  ended.
+- **A running daemon is raised only while it is late** (`watch`, `:273`). The
+  runtime's workers also carry the mesh, encryption included. Raised all the time,
+  they were not shown to be free: on one of two hosted machines with 2 processors
+  a fast copy that was sent made an ordinary program 13 ms later in the 99th
+  percentile, over a bar of 5 ms. Beside eight busy programs at Normal the
+  runtime was 0.34 s late at most, so there the watch raises nothing.
+- **No child is raised.** A child inherits a priority class only where that is Idle
+  or Below Normal, and never a thread's priority. ⚠️ So a remote command still
+  stands at Normal: beside programs at Above Normal the device stays online, and
+  the command itself ends only when they do.
+- **The service** reads the key in the machine's config every minute and before
+  each start (`control_level_in`,
+  `agents/roomlerd/src/win_service/supervisor.rs:1642`), and its supervisor
+  thread stands at the level, because it starts the workers.
+  - A worker that runs as the signed-in person starts as ever: it reads that
+    person's config, not the machine's.
+  - A worker that has not ended its raised start after 150 s is put back by the
+    service. That is one that hangs, or one of a version without the key.
+- **Without the key nothing is touched.** A priority that an administrator gave the
+  daemon in another way stays.
+- ⚠️ A **per-user install** runs from a scheduled task with `Priority` 7, which is
+  the class Below Normal, and its children inherit that. There `above` comes out
+  level with ordinary programs, and the start is not raised: no service starts it.
+- **Linux and macOS** share the processors by weight, not by strict rank, so the key
+  is stored and does nothing there.
+
+What it is worth, on hosted runners with 4 processors and eight busy programs.
+Seconds from the worker's birth to its first dial, medians of 5 starts; Windows
+2022 (a server's long time slices) / Windows 2025 (a desktop's short ones):
+
+| The busy programs stand at | `normal` | `above` | `high` |
+|---|---|---|---|
+| none | — | 2.1 / 2.1 | — |
+| Normal, after a crash | 24.2 / 6.1 | 13.3 / 3.7 | 11.9 / 3.6 |
+| Normal, after a restart | 24.1 / 6.3 | 12.4 / 3.6 | — |
+| Above Normal ¹ | when they end | 30.5 / 31.2 | 27.3 / 35.7 |
+| High ¹ | when they end | when they end | 29.3 / 29.7 |
+
+¹ Read together with FR-171's other steps: without them the next worker is not
+started at all before such a load ends. In all, 6 of 110 starts at the level of their
+load or above it did not dial while it ran. That belongs to step 6,
+the start on the exit code.
+
+A running daemon beside such a load for 240 s: the longest time its server heard
+nothing from it, in seconds, in the same order. Its own clock lets 25 s pass
+between two signs of life.
+
+| The busy programs stand at | `normal` | `above` | `high` |
+|---|---|---|---|
+| Normal | 25.0 / 25.0 | 25.0 / 25.0 | 25.0 / 25.0 |
+| Above Normal | 47.3 / 184.6 | 25.0 / 27.6 | 27.0 / 27.0 |
+| High | 85.3 / 62.8 | 28.4 / 30.3 | 27.0 / 27.0 |
+
+While the load lasts the watch raises the threads again every 63 s: 2 s late,
+60 s raised, back, late again. The log says each of them (`the runtime was late,
+its threads are raised`, with `late_ms`).
+
+What it costs, read as the lateness of an ordinary program that is due every 10 ms:
+
+| | Without the key | `above` |
+|---|---|---|
+| a worker starts, everything on 2 processors, two of the programs busy: the longest lateness | 1.1 / 31.9 ms | 1.1 / 18.6 ms |
+| a copy over the mesh at 210 to 760 Mbit/s (Windows 2025) | — | nothing was raised in 240 readings beside 0, 2 and 4 busy programs, so nothing was paid |
+
+⚠️ **What it does not do**, beside programs at Above Normal:
+
+- **The server's name.** Windows' own name service answers the lookup, and it stands
+  at Normal. With a name the connection stood within 10 s of the dial in 11 of 32
+  starts on Windows 2025, and later or not at all in the others. With an address it
+  stood at once, 8 of 8.
+- **A restart asked of a daemon that runs** is carried out only when those programs
+  end, at every level: its first step needs the runtime's blocking pool, and a new
+  thread of that pool is born at Normal.
 
 <!-- RETIRED-NAME-ANCHOR-END: end of the historical appendices (§17-19). -->

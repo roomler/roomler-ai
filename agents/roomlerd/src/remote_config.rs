@@ -693,6 +693,10 @@ impl RemoteConfigServices {
             )),
             Ordering::Relaxed,
         );
+        // FR-171 — and the control part stands where the owner put it.
+        crate::control_priority::set(crate::control_priority::Level::of(
+            cfg.control_priority.as_deref(),
+        ));
         // FR-135 §7.1 — and the next session opens under the owner's lists.
         *self.media_keys.write().unwrap_or_else(|p| p.into_inner()) = MediaKeys {
             legacy: cfg.rc_media_legacy.clone(),

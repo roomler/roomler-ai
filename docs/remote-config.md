@@ -277,7 +277,7 @@ dropped: a body naming one is refused with a 403 and audited as `device_owned_ke
 refusal is a courtesy to the admin who asked. What stops a compromised server is the
 device, whose frame type drops the key whatever a frame carries
 (`a_pushed_external_key_never_reaches_the_device`,
-`agents/roomlerd/src/remote_config.rs:1358`).
+`agents/roomlerd/src/remote_config.rs:1362`).
 
 **A non-security key on the same surface (FR-77 P3).** `encoder_cells_deny`
 — the cell matrix's denylist, comma-separated `name:chroma` entries or `none`
@@ -329,7 +329,7 @@ reported as applied. Both ends read the word with one function
 (`parse_pushed_tribool`, `crates/remote_control/src/models.rs:3532`), and a test
 holds it to what `roomler config set` reads. A word that reaches a device anyway,
 from some other server, leaves its key as it is, logged, and never fails the
-keys beside it (`agents/roomlerd/src/remote_config.rs:839`).
+keys beside it (`agents/roomlerd/src/remote_config.rs:843`).
 
 ⚠️ **Not managed is not a revert.** A device keeps what it was pushed last, so
 an `off` is undone by pushing the default, and only then stopping management:
@@ -347,7 +347,7 @@ on the terms of the two other denylists. It needs `MANAGE_AGENTS` alone, because
 it only ever *removes* a GPU form a device would otherwise open. It reports
 `needs_restart`, because the probe reads it once per process and the encoders
 read it through the config fallbacks
-(`agents/roomlerd/src/remote_config.rs:875`). The server passes it on unread
+(`agents/roomlerd/src/remote_config.rs:879`). The server passes it on unread
 (`crates/modules/fleet/src/remote_config.rs:497`): an entry the gate cannot read
 denies nothing, because `gpu_hint::is_denied` matches only an exact `name:gpu`.
 It exists so that a GPU-input cell can be turned off from the server before any
@@ -404,7 +404,7 @@ It is **live**, unlike the four before it. Its one read site is each session's
 open (`RemoteConfigServices::media_paths_with`,
 `agents/roomlerd/src/remote_config.rs:360`), so a push applies from the device's
 next session with no restart, and the device reports it under `live`, never
-`needs_restart` (`agents/roomlerd/src/remote_config.rs:902`). A session never
+`needs_restart` (`agents/roomlerd/src/remote_config.rs:906`). A session never
 changes path mid-flight.
 
 | pushed `rc_media_legacy` | what the device's key becomes |
@@ -602,7 +602,7 @@ session through the loss of the control socket, is not pushable.** It
 stays the device's decision, as `ws_flat_redial`, `ws_path_wake` and
 `tunnel_peers_survive_reattach` do: `DesiredConfig` has no such field
 (`crates/remote_control/src/models.rs:3291`), and the daemon reads the key when it
-starts (`crates/agent-core/src/config_surface.rs:742`). A body that names it is
+starts (`crates/agent-core/src/config_surface.rs:752`). A body that names it is
 refused, as one naming `rc_media_canary` was before FR-167 D23: a 403 whose message names this key,
 audited as `device_owned_switch`, by whole name, so a key that only starts like it
 is not it (`DeviceSwitch`, `crates/modules/fleet/src/remote_config.rs:142`;
@@ -621,7 +621,7 @@ admin keeps
 tunnel sessions through the loss of its control socket, is not pushable either.**
 It is the device's decision, or a release's, as FR-138's is: `DesiredConfig` has no
 such field, and the daemon reads the key when it starts
-(`crates/agent-core/src/config_surface.rs:670`). A body that names it is refused the
+(`crates/agent-core/src/config_surface.rs:680`). A body that names it is refused the
 same way: a 403 whose message names this key, audited as `device_owned_switch`, by
 whole name, so neither a key that only starts like it nor R3's
 `tunnel_peers_survive_reattach` is it (`DeviceSwitch::TunnelSessionsSurviveReattach`,
@@ -649,7 +649,7 @@ is a tribool carried as a word, which the server reads with `pushed_tribool` and
 keeps in one spelling (`crates/modules/fleet/src/remote_config.rs:452`).
 It needs `MANAGE_AGENTS` alone. It reports `needs_restart`, because that read
 reaches it through the config fallbacks, registered once per process
-(`agents/roomlerd/src/app.rs:4674`).
+(`agents/roomlerd/src/app.rs:4679`).
 
 | pushed `ice_host_ipv6` | what the device's key becomes | what its sessions and tunnels offer after the restart |
 |---|---|---|
@@ -766,8 +766,8 @@ restart` under exec's own gates.
 
 **After the restart, a pushed value reaches what a local edit reaches.** A push
 writes the file that the daemon holding the control socket loaded at its start
-(`RemoteConfigServices::new`, `agents/roomlerd/src/app.rs:5465`, in the `run_cmd`
-that registered that file's fallbacks at `:4674`). `roomler config set` writes the
+(`RemoteConfigServices::new`, `agents/roomlerd/src/app.rs:5470`, in the `run_cmd`
+that registered that file's fallbacks at `:4679`). `roomler config set` writes the
 same file (`config_set`, `agents/roomlerd/src/localapi_state.rs:1656`), so the
 next start reads either the same way:
 
@@ -781,7 +781,7 @@ next start reads either the same way:
   file: the machine's for a SYSTEM worker, the person's for the person's
   (`pick_config_path`, `agents/roomlerd/src/app.rs:1191`). The service hands on
   only a value its own environment sets
-  (`agents/roomlerd/src/win_service/supervisor.rs:2110`);
+  (`agents/roomlerd/src/win_service/supervisor.rs:2130`);
 - on a two-row Mac, the default, each half is its own enrollment with its own
   control socket and its own file, so a push writes the file of the half whose
   row it goes to: the root half's for its `-daemon` row, the per-user half's for
@@ -806,7 +806,7 @@ next start reads either the same way:
 A test follows a pushed `off`, `on` and clear to the value read and the value
 handed on, and holds each to what a local edit gives
 (`a_pushed_ipv6_host_switch_is_written_reaches_the_worker_and_a_blank_clears_it`,
-`agents/roomlerd/src/remote_config.rs:2014`). An environment variable beats
+`agents/roomlerd/src/remote_config.rs:2018`). An environment variable beats
 the file here as it does for the encoder keys (the two limits above), so a device
 that sets `ROOMLERD_ICE_HOST_IPV6` reads `applied` after a restart while the
 environment's value is in force. Pushed and local values share the one key, as

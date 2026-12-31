@@ -667,6 +667,11 @@ pub struct AgentConfig {
     /// Local only. See `control_ws_handover` in the config surface.
     #[serde(default)]
     pub control_ws_handover: Option<String>,
+    /// FR-171 — how far above ordinary programs the daemon's control part runs on
+    /// Windows: `normal` (unset; the default), `above` or `high`. Live. Local
+    /// only. See `control_priority` in the config surface.
+    #[serde(default)]
+    pub control_priority: Option<String>,
     /// C4 stage 1 — the standing warm TURN/UDP allocation, established
     /// while UDP works and kept alive so corp-VPN flow-grandfathering
     /// preserves a UDP relay leg across a VPN connect. Measurement-only
@@ -3189,6 +3194,7 @@ pub fn test_fixture() -> AgentConfig {
         ws_path_wake: None,
         rc_sessions_survive_reattach: None,
         control_ws_handover: None,
+        control_priority: None,
         overlay_warm_relay: None,
         overlay_quic_async: None,
         overlay_vpn_vantage: None,

@@ -1637,6 +1637,20 @@ fn netd_flag_in(path: &PathBuf, asks: Duration) -> Option<bool> {
     Some(flag.and_then(|c| c.overlay_netd).unwrap_or(false))
 }
 
+/// FR-171 — the machine config's word for the control part, for the service's own
+/// thread and the workers it starts. `None` while another program has it open.
+fn control_level_in(path: &PathBuf, asks: Duration) -> Option<crate::control_priority::Level> {
+    if let Err(e) = no_wait::open_to_read(path, Deadline::after(asks))
+        && no_wait::is_held(&e)
+    {
+        return None;
+    }
+    let config = crate::config::read_if_free(path).ok()?;
+    Some(crate::control_priority::Level::of(
+        config.and_then(|c| c.control_priority).as_deref(),
+    ))
+}
+
 /// Whether netd runs in this service's life: the first answer there is, for good.
 #[derive(Default)]
 struct NetdSwitch {
@@ -1902,6 +1916,12 @@ pub fn run(
         complete = start_reap.complete(),
         "supervisor: checked for a worker an earlier host left running"
     );
+
+    // FR-171 — read now, every minute, and before each start of a worker.
+    let mut control_level = crate::control_priority::Level::Normal;
+    let mut control_read: Option<Instant> = None;
+    // When a worker was started raised that should end that by itself.
+    let mut raised_since: Option<Instant> = None;
 
     // #5133 — what waits for the next boot, looked at now, by the clock, and below
     // when this host stops.
@@ -2305,6 +2325,35 @@ pub fn run(
             last_active_session,
         );
         let due_for_respawn = respawn_at.is_none_or(|t| Instant::now() >= t);
+        if control_read.is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+            || (current.is_none() && due_for_respawn)
+        {
+            if let Some(level) =
+                control_level_in(&crate::config::machine_global_config_path(), Duration::ZERO)
+                && level != control_level
+            {
+                tracing::info!(
+                    level = level.word(),
+                    "supervisor: control priority (FR-171)"
+                );
+                control_level = level;
+                crate::control_priority::of_the_service(level);
+            }
+            control_read = Some(Instant::now());
+        }
+        if raised_since.is_some_and(|at| {
+            at.elapsed() > crate::control_priority::START_AT_MOST + Duration::from_secs(30)
+        }) {
+            raised_since = None;
+            if let Some(worker) = &current {
+                // SAFETY: the worker's own handle, open in `current`.
+                unsafe {
+                    crate::control_priority::of_a_worker_past_its_start(
+                        worker.process.process.raw(),
+                    )
+                };
+            }
+        }
 
         match (decision, due_for_respawn) {
             (SpawnDecision::SpawnIn(sid), true) if current.is_none() => {
@@ -2425,6 +2474,9 @@ pub fn run(
                                     "supervisor: spawned worker"
                                 );
                                 last_person = crate::win_token::user_sid_of(p.process.raw());
+                                // FR-171 — it reads the person's config, not the machine's:
+                                // it starts as ever.
+                                raised_since = None;
                                 current = Some(ActiveWorker {
                                     process: p,
                                     session: sid,
@@ -2599,6 +2651,11 @@ pub fn run(
                 })();
                 match res {
                     Ok(Some(p)) => {
+                        // SAFETY: the new process' own handle, open in `p`.
+                        raised_since = unsafe {
+                            crate::control_priority::of_a_new_worker(p.process.raw(), control_level)
+                        }
+                        .then(Instant::now);
                         tracing::info!(
                             pid = p.pid,
                             session_id = sid,
@@ -5718,6 +5775,41 @@ mod tests {
         assert!(switch.on(start + NetdSwitch::AGAIN * 2, flag), "for good");
         std::fs::remove_file(&path).unwrap();
         assert_eq!(flag(), Some(false), "none is off");
+    }
+
+    /// FR-171 — the service reads the control part's level where a worker reads it. No
+    /// config and no word are Normal, and one that another program has open is no answer:
+    /// the level read before it stays.
+    #[test]
+    fn the_control_level_is_the_machine_configs() {
+        use crate::control_priority::Level;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let config = |word: &str| {
+            format!(
+                "server_url = \"https://r\"\nws_url = \"wss://r/ws\"\nagent_token = \"t\"\n\
+                 agent_id = \"a\"\ntenant_id = \"t\"\nmachine_id = \"m\"\nmachine_name = \"h\"\n{word}"
+            )
+        };
+        let level = || {
+            let path = path.clone();
+            within(AT_ONCE, move || control_level_in(&path, Duration::ZERO)).expect("it waits")
+        };
+        assert_eq!(level(), Some(Level::Normal), "no config");
+        for (word, reads) in [
+            ("", Level::Normal),
+            ("control_priority = \"normal\"\n", Level::Normal),
+            ("control_priority = \"above\"\n", Level::Above),
+            ("control_priority = \"high\"\n", Level::High),
+            ("control_priority = \"of a later build\"\n", Level::Normal),
+        ] {
+            std::fs::write(&path, config(word)).unwrap();
+            assert_eq!(level(), Some(reads), "{word:?}");
+        }
+        let holder = Holder::of(&path, Kind::Batch);
+        assert_eq!(level(), None, "held by another program");
+        drop(holder);
+        assert_eq!(level(), Some(Level::Normal));
     }
 
     /// A config that another program has open is there: the ladder never goes
