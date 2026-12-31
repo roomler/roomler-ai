@@ -764,7 +764,8 @@ impl OverlayNodeDao {
                     "updated_at": DateTime::now(),
                 } },
             )
-            .await?;
+            .await
+            .map_err(write_error)?;
         self.base.find_by_id(node_id).await
     }
 

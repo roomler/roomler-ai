@@ -5,6 +5,7 @@
 //! without a node is answered.
 //!
 //! Every device here is called the same: [`enroll`] gives each one the same machine name.
+//! Two devices that a person renames to one name at the same moment are the last cell.
 
 use crate::agent_presence_tests::{connect_agent, enroll};
 use crate::fixtures::{mongo_stall::MongoStall, seed::SeededTenant, test_app::TestApp};
@@ -406,4 +407,43 @@ async fn a_join_that_the_database_fails_is_answered() {
     is_a_retryable_refusal(&device.joins().await);
     assert!(stall.lost_all());
     assert_eq!(device.joins().await["t"], "rc:overlay.netmap");
+}
+
+/// The free name of a rename can go to another device as well. Each of the two then has the
+/// label its rename was answered with.
+#[tokio::test]
+async fn two_devices_renamed_to_one_name_at_once_each_have_a_label() {
+    let (app, stall) = on_a_database_that_waits().await;
+    let org = app.seed_tenant("first-join-renamed").await;
+    let mut a = Device::new(&app, &org, 1).await;
+    let mut b = Device::new(&app, &org, 2).await;
+    for device in [&mut a, &mut b] {
+        assert_eq!(device.joins().await["t"], "rc:overlay.netmap");
+    }
+    stall.hold("update", "overlay_nodes");
+    let renamed = async |device: &Device| -> Value {
+        let path = format!("/api/tenant/{}/agent/{}", org.tenant_id, device.agent);
+        let put = app.auth_put(&path, &org.admin.access_token);
+        let answer = put.json(&json!({ "name": "One Name" })).send().await;
+        answer.unwrap().json().await.unwrap()
+    };
+    let both_told = async {
+        come_to_it(&stall, 2).await;
+        stall.release();
+    };
+    let (a, b, ()) = tokio::join!(renamed(&a), renamed(&b), both_told);
+
+    println!("READING {} {}", a["dns_name"], b["dns_name"]);
+    let mut labels = BTreeSet::new();
+    for answer in [&a, &b] {
+        assert_eq!(answer["dns_renamed"], true, "one kept its old label");
+        labels.insert(answer["dns_name"].as_str().unwrap().to_string());
+    }
+    assert!(
+        labels.contains("one-name") && labels.len() == 2,
+        "{labels:?}"
+    );
+    let rows = nodes(&app, &org).await;
+    let rows: BTreeSet<String> = rows.into_iter().map(|n| n.name).collect();
+    assert_eq!(rows, labels);
 }
