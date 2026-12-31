@@ -283,6 +283,10 @@ pub(crate) struct StageFields {
     /// `open_for`, after the open's own tick on a rebuild (the old pump's
     /// inline open, M3a.4).
     pub open_bps: u32,
+    /// #5466 — what may wait on a direct path at the rate it was measured to
+    /// carry (`rate_profile::carried_queue_bytes`), beside the plan's two
+    /// budgets; `usize::MAX`: nothing bounds it.
+    pub carried_queue_bytes: usize,
 }
 
 impl StageFields {
@@ -310,6 +314,7 @@ impl StageFields {
             open_ask: 0,
             open_for: (0, 0),
             open_bps: 0,
+            carried_queue_bytes: usize::MAX,
         }
     }
 }
@@ -521,7 +526,7 @@ pub(crate) fn produce_staged(
 }
 
 /// How many `u64` words a [`Plan`] takes in a [`PlanCell`].
-const PLAN_WORDS: usize = 19;
+const PLAN_WORDS: usize = 20;
 
 /// A [`TargetResolution`] as one word: 0 is `Native`, else the fixed dims
 /// with the top bit set (a fixed target of 0×0 is still told apart).
@@ -697,6 +702,7 @@ impl PlanCell {
             s.open_ask,
             u64::from(s.open_for.0) | (u64::from(s.open_for.1) << 32),
             u64::from(s.open_bps),
+            s.carried_queue_bytes as u64,
         ]
     }
 
@@ -735,6 +741,7 @@ impl PlanCell {
                 open_ask: w[16],
                 open_for: (lo(w[17]), hi(w[17])),
                 open_bps: lo(w[18]),
+                carried_queue_bytes: w[19] as usize,
             },
         }
     }
@@ -3168,6 +3175,7 @@ mod tests {
             open_ask: 5,
             open_for: (1920, 1080),
             open_bps: 6_000_000,
+            carried_queue_bytes: 22_500,
         }
     }
 
@@ -3325,6 +3333,7 @@ mod tests {
                     open_ask: n + 17,
                     open_for: (n32.wrapping_add(18), n32.wrapping_add(19)),
                     open_bps: n32.wrapping_add(20),
+                    carried_queue_bytes: n as usize + 21,
                 },
                 epoch: n,
             }

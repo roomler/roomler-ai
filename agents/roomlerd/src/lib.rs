@@ -192,6 +192,9 @@ pub mod media_plan;
 /// FR-148 P0 step 4b — the open-time train's task beside a session, every way
 /// it ends, and its switch; under `open` the leader pump runs it (4b-8).
 pub mod media_probe;
+/// #5466 — what of a direct session's video waits behind the frame being sent,
+/// and the gate that asks it.
+pub mod media_queue;
 /// FR-135 R7 — the data-channel sink: the FFmpeg pump's send side without the
 /// `video-bytes` mutex on the encode path, behind `dc_sink`.
 pub mod media_sink;

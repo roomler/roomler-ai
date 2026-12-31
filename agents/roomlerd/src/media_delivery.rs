@@ -3942,7 +3942,7 @@ mod tests {
             (
                 "FFmpeg",
                 &ffmpeg,
-                "delivery.gate(&pc, &mut governor, session_id, constrained, byte_gate);",
+                "delivery.gate(&pc, &mut governor, session_id, constrained, gated);",
                 "delivery.on_skip(in_grace, |s| governor.on_gate_skip(s))",
             ),
         ] {
@@ -3999,6 +3999,10 @@ mod tests {
             1,
             "set once, at its let"
         );
+        // #5466 — beside it, and only with a reading of a direct path.
+        assert_eq!(ffmpeg.matches("gated = byte_gate || time_gate;").count(), 1);
+        let carried = "let carried = governor.carried_bps(now, constrained);";
+        assert_eq!(ffmpeg.matches(carried).count(), 1);
     }
 
     /// FR-148 D51 B4g — the VP9-444 pump times its capacity gate and hands

@@ -919,6 +919,7 @@ pub(super) async fn run(s: Session) {
             in_opener_grace: Arc::clone(&in_opener_grace),
             goodput: governor.goodput_sink(),
             budget_bytes: delivery.pump_count(), // FR-148 D46
+            waiting: None,                       // #5466: this pump's gate is its watermark
         },
     );
     // The sink's facts keep the channel's sender; the session holds none.

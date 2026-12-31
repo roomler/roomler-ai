@@ -239,6 +239,10 @@ pub struct GovernorFlags {
     /// growing queue counts only while the sender offered more than arrived.
     /// Off = V5a's rules, byte for byte.
     pub measured_evidence: bool,
+    /// #5466 — a live reading of a DIRECT path bounds what may wait and takes
+    /// the floor under itself (the session's media path `queue_time`,
+    /// [`Self::for_session`]). Off = both as before it, byte for byte.
+    pub queue_time: bool,
     /// FR-63 — the opener ramps instead of committing to a constant
     /// (`encode::rate_slow_start_enabled`).
     ///
@@ -267,6 +271,7 @@ impl Default for GovernorFlags {
             viewer_rate_clamp: true,
             queue_drain: true,
             measured_evidence: true,
+            queue_time: true,
             // FR-63 — see the field doc: OFF even here, until field evidence.
             slow_start: false,
             // FR-63 B1 — the shadow runs by default; it drives nothing, so ON
@@ -292,8 +297,21 @@ impl GovernorFlags {
             viewer_rate_clamp: super::viewer_rate_clamp_enabled(),
             queue_drain: super::queue_drain_enabled(),
             measured_evidence: super::measured_evidence_enabled(),
+            queue_time: true,
             slow_start: super::rate_slow_start_enabled(),
             ratectl: super::ratectl_mode(),
+        }
+    }
+
+    /// [`Self::from_env`] for a session on `paths`, read once at its open.
+    #[cfg_attr(
+        not(any(feature = "ffmpeg-encoder", feature = "vp9-444")),
+        allow(dead_code)
+    )]
+    pub(crate) fn for_session(paths: &crate::media_paths::MediaPaths) -> Self {
+        Self {
+            queue_time: paths.is_new(crate::media_paths::MediaPath::QueueTime),
+            ..Self::from_env()
         }
     }
 }
@@ -894,6 +912,16 @@ impl RateGovernor {
         self.goodput.estimate_bps(now)
     }
 
+    /// #5466 — what a DIRECT path was measured to carry, for the queue's budget
+    /// and the floor: `None` with no live reading, with `queue_time` off, and on
+    /// a relay, whose rules read [`Self::pipe_bps`].
+    pub fn carried_bps(&self, now: Instant, constrained: bool) -> Option<u32> {
+        if constrained || !self.slow_link.queue_time {
+            return None;
+        }
+        self.goodput.estimate_bps(now)
+    }
+
     /// FR-59 — what this session believes the PIPE carries: the agent's own
     /// blocked-send goodput, the viewer's arrival rate while its queue is
     /// growing, or the lower of the two. Constrained transports only.
@@ -1347,8 +1375,12 @@ impl RateGovernor {
         // rate clamp above would be silently undone on exactly the links it
         // exists for. Evidence-gated, so a session with no measurement at
         // all is byte-for-byte unchanged.
+        //
+        // #5466 — and on a direct path under `queue_time`: there the ceiling
+        // above already goes under the reading, and a large desktop's floor
+        // (2.46 Mbps at 2560x1600) raised it back.
         let mut floor_src = FloorSource::Area;
-        let floor_bps = match measured_bps {
+        let floor_bps = match measured_bps.or_else(|| self.carried_bps(now, constrained)) {
             Some(g) if self.slow_link.floor_relief => {
                 let relieved = super::goodput::measured_floor_bps(
                     g,
@@ -1358,7 +1390,9 @@ impl RateGovernor {
                 self.relieved_floor_bps = (relieved < floor_bps).then_some(relieved);
                 retag(&mut floor_src, floor_bps, relieved, FloorSource::Relief);
                 // FR-148 P0 — tagged as the reading or stand-in it came from.
-                if let Some((_, tag)) = self.pipe_tagged(now, constrained) {
+                // A direct path's (#5466) is the goodput's.
+                let read = self.pipe_tagged(now, constrained);
+                if let Some((_, tag)) = read.or_else(|| self.goodput_tagged(now)) {
                     self.path.relieved = tag;
                 }
                 relieved
@@ -3687,26 +3721,84 @@ mod tests {
         );
     }
 
-    /// FR-59 P1 — a DIRECT session is untouched: the relief reads the
-    /// constrained-only measurement, so nothing about a direct path can
-    /// lower its floor (AC5).
-    #[test]
-    fn the_floor_relief_never_touches_a_direct_session() {
+    /// A DIRECT session of the shipped flags with `queue_time` as given, 12
+    /// sends of `bytes` behind it that took 20.2 ms each, 24 s ago, and a full
+    /// send channel ever since.
+    fn a_direct_session_measured(queue_time: bool, bytes: u64) -> (RateGovernor, Instant) {
         let start = Instant::now();
-        let mut g = gov(start);
+        let flags = GovernorFlags {
+            queue_time,
+            ..GovernorFlags::default()
+        };
+        let mut g = RateGovernor::new(30, DEPTH, flags, 0, None, start);
         let sink = g.goodput_sink();
         for _ in 0..12 {
-            sink.record(1_000, Duration::from_micros(20_248));
+            sink.record(bytes, Duration::from_micros(20_248));
         }
-        let t1 = start + Duration::from_secs(2);
-        g.tick_viewer_window(t1, 30, || 0, || 0, || 0, false, |o| o, 0);
-        let mut t = t1;
+        let mut t = start + Duration::from_secs(2);
+        g.tick_viewer_window(t, 30, || 0, || 0, || 0, false, |o| o, 0);
         for _ in 0..40 {
             t += Duration::from_millis(600);
             g.pre_encode_tick(CEILING, crate::encode::MIN_BITRATE_BPS, false, 0, t);
         }
+        (g, t)
+    }
+
+    /// FR-59 P1 — a DIRECT session without `queue_time` is untouched: the
+    /// relief reads the constrained-only measurement, so nothing about a
+    /// direct path can lower its floor (AC5).
+    #[test]
+    fn the_floor_relief_never_touches_a_direct_session() {
+        let (g, now) = a_direct_session_measured(false, 1_000);
         assert_eq!(g.relieved_floor_bps(), None);
         assert_eq!(g.applied_bps(), crate::encode::MIN_BITRATE_BPS);
+        assert_eq!(g.carried_bps(now, false), None);
+    }
+
+    /// #5466 — under `queue_time` a live reading of a direct path takes the
+    /// floor under itself, 200 kbit/s at the lowest, and never raises it. A
+    /// reading is live for a minute; without one the floor is the picture's.
+    #[test]
+    fn a_direct_floor_goes_under_a_live_reading() {
+        let nominal = crate::encode::MIN_BITRATE_BPS;
+        // 395 kbit/s, as `a_measured_slow_pipe_lets_the_floor_and_the_target_descend`.
+        let (mut g, t) = a_direct_session_measured(true, 1_000);
+        assert_eq!(g.carried_bps(t, false), Some(395_100));
+        assert_eq!(g.carried_bps(t, true), None, "a relay has rules of its own");
+        assert_eq!(g.relieved_floor_bps(), Some(335_835), "85 % of it");
+        assert!((335_835..nominal).contains(&g.applied_bps()));
+        assert_eq!(
+            a_direct_session_measured(true, 100).0.relieved_floor_bps(),
+            Some(200_000)
+        );
+        // 7.9 Mbit/s: no floor of 1.5 is over 85 % of that.
+        let (fast, _) = a_direct_session_measured(true, 20_000);
+        assert_eq!(fast.relieved_floor_bps(), None);
+        // The limit by loss under it (#5485): the lower of the two wins.
+        g.note_send_limit(300_000, t);
+        let ceiling = g.effective_ceiling(CEILING, false);
+        g.pre_encode_tick(ceiling, nominal, false, DEPTH, t);
+        assert!(g.applied_bps() <= 255_000, "{}", g.applied_bps());
+        g.note_send_limit(0, t);
+        // 24 s old at `t`, 61 s old here.
+        let late = t + Duration::from_secs(37);
+        assert_eq!(g.carried_bps(late, false), None);
+        g.pre_encode_tick(CEILING, nominal, false, DEPTH, late);
+        assert_eq!(g.relieved_floor_bps(), None);
+    }
+
+    /// #5466 — `queue_time` is the session's media path, on by default.
+    #[test]
+    fn the_media_path_sets_queue_time() {
+        let of = |legacy: &str| {
+            let paths = crate::media_paths::resolve(
+                &crate::media_paths::parse(Some(legacy)),
+                &Default::default(),
+            );
+            GovernorFlags::for_session(&paths).queue_time
+        };
+        assert!(of("") && of("sctp_pace"));
+        assert!(!of("queue_time"));
     }
 
     /// FR-59 P3 — the case the whole program exists for: the agent's own
@@ -7677,13 +7769,14 @@ mod tests {
     /// nothing full, loaded, then still, then loaded, for the additive increase.
     /// Every applied move is written as `call:bps:changed`, `call` counting each
     /// call into the governor, and beside it as `call:why`.
-    fn replay(constrained: bool) -> (String, String) {
+    fn replay(constrained: bool, queue_time: bool) -> (String, String) {
         let start = Instant::now();
         let mut g = RateGovernor::new(
             30,
             DEPTH,
             GovernorFlags {
                 slow_start: constrained,
+                queue_time,
                 ..GovernorFlags::default()
             },
             if constrained { 8_000_000 } else { 0 },
@@ -7809,8 +7902,14 @@ mod tests {
     /// same calls, on both transports. A difference here is a behaviour change.
     #[test]
     fn naming_the_causes_moves_no_target() {
-        assert_eq!(replay(false).0, REPLAY_DIRECT, "direct");
-        assert_eq!(replay(true).0, REPLAY_CONSTRAINED, "constrained");
+        for queue_time in [false, true] {
+            assert_eq!(replay(false, queue_time).0, REPLAY_DIRECT, "direct");
+            assert_eq!(
+                replay(true, queue_time).0,
+                REPLAY_CONSTRAINED,
+                "constrained"
+            );
+        }
     }
 
     /// FR-148 P0 — the word a move's line prints, or `-` when nothing moved.
@@ -7848,8 +7947,18 @@ mod tests {
     /// made it.
     #[test]
     fn every_move_of_the_replay_says_why() {
-        assert_eq!(replay(false).1, REPLAY_DIRECT_WHY, "direct");
-        assert_eq!(replay(true).1, REPLAY_CONSTRAINED_WHY, "constrained");
+        assert_eq!(replay(false, false).1, REPLAY_DIRECT_WHY, "direct");
+        // #5466 — the floor that rises there is relieved to 85 % of the pipe,
+        // which is where the ceiling held it already: the same target.
+        let relieved = REPLAY_DIRECT_WHY.replace("126:floor(area)", "126:floor(relief)");
+        assert_eq!(replay(false, true).1, relieved, "direct, queue_time");
+        for queue_time in [false, true] {
+            assert_eq!(
+                replay(true, queue_time).1,
+                REPLAY_CONSTRAINED_WHY,
+                "constrained"
+            );
+        }
     }
 
     /// FR-148 P0 — the pump's own inputs, one at a time, each named on the move

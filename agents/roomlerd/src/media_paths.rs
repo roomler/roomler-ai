@@ -107,6 +107,12 @@ pub enum MediaPath {
     /// findings it reads. Old code: the congestion window alone, whose least
     /// is four packets a round trip, back to back.
     SctpPace,
+    /// #5466 — on a direct path, what may wait before the next picture is made
+    /// is 150 ms at the rate the path was measured to carry
+    /// (`crate::media_queue`), and the target's floor goes under that rate too.
+    /// Without a live reading, and on a relay, the old code. Old code: 150 ms of
+    /// the ceiling, and a floor of the picture's size alone.
+    QueueTime,
 }
 
 use MediaPath::*;
@@ -115,7 +121,7 @@ impl MediaPath {
     /// Every path, in §7.1's order. A path comes after every path it stands
     /// on, which [`resolve`] relies on: it decides each one after its
     /// requirements.
-    pub const ALL: [MediaPath; 19] = [
+    pub const ALL: [MediaPath; 20] = [
         Stats,
         MediaPlan,
         CaptureWait,
@@ -135,6 +141,7 @@ impl MediaPath {
         FreshPark,
         SctpRecovery,
         SctpPace,
+        QueueTime,
     ];
 
     /// The entry the two keys take, and the name `rc:media-plan` reports.
@@ -159,6 +166,7 @@ impl MediaPath {
             FreshPark => "fresh_park",
             SctpRecovery => "sctp_recovery",
             SctpPace => "sctp_pace",
+            QueueTime => "queue_time",
         }
     }
 
@@ -210,7 +218,7 @@ impl MediaPath {
 
     /// Sixteen names filled a `u16` (FR-167 D36); the seventeenth, D37's
     /// `fresh_park`, widened this, [`Rules`] and [`MediaPaths`]' `old` to `u32`,
-    /// which has room for thirteen more after `sctp_pace`.
+    /// which has room for twelve more after `queue_time`.
     const fn bit(self) -> u32 {
         1 << self as u32
     }
@@ -329,6 +337,12 @@ impl Rules {
     /// after a path lost much for seconds, and until then every byte and timer
     /// is the old code's. `rc_media_legacy=sctp_pace` sends the next session
     /// back, and is pushable: it only takes the new code away.
+    ///
+    /// #5466 — `queue_time` is built and ON by default: with no reading of a
+    /// slow direct path younger than a minute it does what the old code does.
+    /// It stands on nothing and nothing stands on it.
+    /// `rc_media_legacy=queue_time` sends the next session back, and is
+    /// pushable: it only takes the new code away.
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
@@ -345,12 +359,14 @@ impl Rules {
             | DcPacket.bit()
             | FreshPark.bit()
             | SctpRecovery.bit()
-            | SctpPace.bit(),
+            | SctpPace.bit()
+            | QueueTime.bit(),
         new_by_default: Stats.bit()
             | MediaPlan.bit()
             | DcPacket.bit()
             | SctpRecovery.bit()
-            | SctpPace.bit(),
+            | SctpPace.bit()
+            | QueueTime.bit(),
     };
 }
 
@@ -945,7 +961,8 @@ mod tests {
                 "copy_readback",
                 "dc_packet",
                 "sctp_recovery",
-                "sctp_pace"
+                "sctp_pace",
+                "queue_time"
             ]
         );
     }
@@ -1438,6 +1455,7 @@ mod tests {
                 "dc_packet",
                 "sctp_recovery",
                 "sctp_pace",
+                "queue_time",
             ]
         );
 

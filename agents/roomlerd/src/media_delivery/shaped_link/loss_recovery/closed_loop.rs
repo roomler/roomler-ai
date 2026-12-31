@@ -14,6 +14,8 @@ use super::*;
 use crate::encode::governor::{GateSkip, GovernorFlags, RateGovernor};
 use crate::encode::rate_profile;
 use crate::encode::viewer_rate::{self, ViewerFeedback};
+use crate::media_inflight::{SendWait, SendWaitSince};
+use crate::media_queue::Waiting;
 
 const FPS: u32 = 30;
 const CAPTURE: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
@@ -21,6 +23,9 @@ const CAPTURE: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
 const SEND_DEPTH: usize = 6;
 /// The target a direct session's ladder reached in the field.
 const CEILING: u32 = 64_000_000;
+/// The desktop of #5466's field sessions: its floor on a direct path is 2.46
+/// Mbit/s.
+const DESKTOP: (u32, u32) = (2560, 1600);
 const TICK: Duration = Duration::from_secs(1);
 
 /// What the screen wants of each captured frame, bytes; `None`: nothing moved.
@@ -63,6 +68,14 @@ pub(super) struct Paced {
     /// `Some(true)` lets the limit there all the same.
     pub(super) relay: Option<bool>,
     pub(super) encoder: Encoder,
+    pub(super) queue_time: QueueTime,
+}
+
+/// The media path `queue_time` (#5466).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum QueueTime {
+    Off,
+    On,
 }
 
 impl Paced {
@@ -72,6 +85,7 @@ impl Paced {
             limit,
             relay: None,
             encoder: Encoder::Asked,
+            queue_time: QueueTime::On,
         }
     }
 }
@@ -112,6 +126,14 @@ pub(super) struct Looped {
     pub(super) limit: Option<webrtc::sctp::association::gauges::LossLimit>,
     /// The encoder's moves from one rung to another.
     pub(super) moves: usize,
+    /// How often the pump's own gate shut, how often the target fell, and why
+    /// it moved.
+    trips: usize,
+    cuts: usize,
+    causes: String,
+    /// At each frame's gate, KB: what waits in the agent, in SCTP, and what is
+    /// out and not acknowledged.
+    waiting: Vec<[f64; 3]>,
 }
 
 async fn looped(weather: Weather, seed: u64, on: bool, secs: usize, scroll: usize) -> Looped {
@@ -155,10 +177,17 @@ pub(super) async fn over(
     // the frame it writes.
     let inflight = Arc::new(AtomicU64::new(0));
     let head: Arc<StdMutex<Option<usize>>> = Arc::default();
+    let (send_wait, mut waited, mut wait_ema_ms) =
+        (Arc::<SendWait>::default(), SendWaitSince::default(), 0.0);
+    let queue_time = paced.map_or(QueueTime::Off, |p| p.queue_time);
+    let waiting = (queue_time == QueueTime::On).then(Arc::<Waiting>::default);
     let mut governor = RateGovernor::new(
         FPS,
         SEND_DEPTH,
-        GovernorFlags::default(),
+        GovernorFlags {
+            queue_time: waiting.is_some(),
+            ..GovernorFlags::default()
+        },
         0,
         None,
         Instant::now(),
@@ -167,15 +196,18 @@ pub(super) async fn over(
     let sender = {
         let (stream, written, sent) = (stream, Arc::clone(&written), Arc::clone(&sent));
         let (inflight, head) = (Arc::clone(&inflight), Arc::clone(&head));
+        let (send_wait, waiting) = (Arc::clone(&send_wait), waiting.clone());
         let sink = governor.goodput_sink();
         tokio::spawn(async move {
             while let Some((k, len)) = rx.recv().await {
                 *head.lock().unwrap() = Some(k);
                 let began = Instant::now();
+                let _writing = waiting.as_ref().map(|w| w.writing(len, captured(k)));
                 if !write_frame(&stream, k, len).await {
                     return;
                 }
                 sent.lock().unwrap().push((k, len));
+                send_wait.sent(captured(k), Instant::now());
                 written.fetch_add(len as u64, Ordering::Relaxed);
                 inflight.fetch_sub(len as u64, Ordering::Relaxed);
                 *head.lock().unwrap() = None;
@@ -238,7 +270,7 @@ pub(super) async fn over(
             }
         })
     };
-    let floor = crate::encode::area_min_bitrate_bps(1920, 1080, true);
+    let floor = crate::encode::area_min_bitrate_bps(DESKTOP.0, DESKTOP.1, relayed);
     let ladder = crate::encode::aimd::Ladder::Legacy;
     if let Encoder::Rung {
         rungs: true,
@@ -256,6 +288,7 @@ pub(super) async fn over(
     let mut encoded_at = start;
     // A change that was skipped is in the next frame, whatever moved since.
     let mut owed: Option<usize> = None;
+    let mut shut = false;
     for (k, want) in want.iter().enumerate() {
         tokio::time::sleep_until(tokio::time::Instant::from_std(captured(k))).await;
         if k % FPS as usize == 0 {
@@ -267,10 +300,17 @@ pub(super) async fn over(
         let limit = crate::media_delivery::limit_by_loss(&gauges, relay == Some(false));
         governor.note_send_limit(limit, Instant::now());
         let ceiling = governor.effective_ceiling(top, relayed);
+        let g = gauges.peek();
+        let waits = inflight.load(Ordering::Relaxed) as usize;
+        r.waiting
+            .push([waits as u64, g.pending_bytes, g.inflight_bytes].map(|b| b as f64 / 1e3));
         let gated = paced.is_some() && {
             let head = *head.lock().unwrap();
-            let wait = head.map_or(0.0, |k| captured(k).elapsed().as_secs_f64() * 1e3);
-            let waits = inflight.load(Ordering::Relaxed) as usize;
+            let head_ms = head.map_or(0.0, |k| captured(k).elapsed().as_secs_f64() * 1e3);
+            if let Some(avg) = waited.avg_ms(&send_wait) {
+                wait_ema_ms = 0.7 * wait_ema_ms + 0.3 * avg;
+            }
+            let wait = head_ms.max(wait_ema_ms);
             relayed && waits >= rate_profile::constrained_queue_budget_bytes(ceiling)
                 || !relayed
                     && rate_profile::direct_gate_trips(
@@ -280,7 +320,15 @@ pub(super) async fn over(
                         wait,
                         150,
                     )
+                || !relayed
+                    && waiting.as_ref().is_some_and(|w| {
+                        let now = Instant::now();
+                        let carried = governor.carried_bps(now, relayed);
+                        w.shuts_at(waits, ceiling, carried, 150, now)
+                    })
         };
+        r.trips += usize::from(gated && !shut);
+        shut = gated;
         if tx.capacity() == 0 || gated {
             governor.on_gate_skip(GateSkip::Backpressure(Instant::now()));
             r.skipped += usize::from(want.is_some());
@@ -302,7 +350,9 @@ pub(super) async fn over(
             continue;
         }
         let Some(len) = owed else { continue };
+        let was = governor.applied_bps();
         governor.pre_encode_tick(ceiling, floor, relayed, tx.capacity(), Instant::now());
+        r.cuts += usize::from(governor.applied_bps() < was);
         let now = Instant::now();
         let span = (now - encoded_at).min(Duration::from_secs(1));
         encoded_at = now;
@@ -336,6 +386,7 @@ pub(super) async fn over(
     let _ = tokio::time::timeout(Duration::from_secs(20), sender).await;
     tokio::time::sleep(Duration::from_secs(5)).await;
     reporter.abort();
+    r.causes = governor.take_moves().to_string();
     r.t3 = gauges.peek().t3_expiries;
     r.limit = gauges.peek().limit;
     let _ = agent.close().await;
@@ -471,6 +522,163 @@ async fn the_controller_in_the_loop() {
                     on <= off * 1.1 + 10.0,
                     "{name}, {scroll} B: p{q} {on:.0} ms for {off:.0}; this host's longest stall was {stall} ms"
                 );
+            }
+        }
+    }
+}
+
+/// #5466 — a direct path that queues what comes faster than it carries, in a
+/// router that holds `depth` of it, and loses nothing but what that router drops.
+fn slow_path(bps: u64, depth: Duration, seed: u64) -> Path {
+    let noise = Noise {
+        seed,
+        jitter: JITTER,
+        stall: Duration::ZERO,
+        stall_every: Duration::ZERO,
+    };
+    let (a, b) = shaped_noisy(bps, ONE_WAY, depth, noise);
+    Path::air(Air::new(a, None, seed), Air::new(b, None, seed ^ 0xbacc))
+}
+
+/// What the runs of one slow path show, from the first 30 s and after.
+#[derive(Default)]
+struct Slow {
+    early: Vec<f64>,
+    later: Vec<f64>,
+    /// Of `later`, the changes a letter makes.
+    letters: Vec<f64>,
+    target: Vec<f64>,
+    kbytes: u64,
+    skipped: usize,
+    trips: usize,
+    cuts: usize,
+    never: usize,
+}
+
+type Screen = fn(u64, usize) -> Vec<Option<(usize, bool)>>;
+
+/// `screen` for `secs` on a path of 14 ms that carries `bps`, with the
+/// controller in the loop, in `seeds` runs at once.
+async fn slow(
+    name: &str,
+    (bps, depth): (u64, Duration),
+    screen: Screen,
+    queue_time: QueueTime,
+    seeds: u64,
+    secs: usize,
+) -> Slow {
+    let from = 30 * FPS as usize;
+    let paced = Paced {
+        queue_time,
+        ..Paced::direct(true)
+    };
+    let runs: Vec<_> = (1..=seeds)
+        .map(|seed| {
+            let want = screen(seed, secs * FPS as usize);
+            let path = slow_path(bps, depth, seed);
+            let run = over(path, want.clone(), true, Some(paced));
+            (want, tokio::spawn(run))
+        })
+        .collect();
+    let mut all = Slow::default();
+    let mut first = None;
+    let mut waiting: [Vec<f64>; 3] = Default::default();
+    for (want, run) in runs {
+        let r = run.await.unwrap();
+        for (k, wait) in r.waits.iter().enumerate() {
+            let (Some(ms), Some((_, scroll))) = (*wait, want[k]) else {
+                continue;
+            };
+            if k < from {
+                all.early.push(ms);
+                continue;
+            }
+            all.later.push(ms);
+            if !scroll {
+                all.letters.push(ms);
+            }
+        }
+        all.target.extend(&r.target);
+        all.kbytes += r.kbytes;
+        all.skipped += r.skipped;
+        all.trips += r.trips;
+        all.cuts += r.cuts;
+        all.never += r.never;
+        for w in &r.waiting {
+            for (all, w) in waiting.iter_mut().zip(w) {
+                all.push(*w);
+            }
+        }
+        first.get_or_insert(r);
+    }
+    let three = |v: &[f64]| [50.0, 90.0, 99.0].map(|q| pct(v, q).round() as i64);
+    let ten = |v: &[f64]| [10.0, 50.0, 90.0].map(|q| (pct(v, q) * 100.0).round() / 100.0);
+    println!(
+        "#5466 {name}, queue_time {queue_time:?} | age ms p50/90/99: first 30 s {:?}, after {:?}, a letter after {:?} | {:.2} Mbit/s | target p10/50/90 {:?} | {} skipped, {} trips, {} cuts, {} never | waits KB p50/90/99: agent {:?}, SCTP {:?}, out {:?}",
+        three(&all.early),
+        three(&all.later),
+        three(&all.letters),
+        all.kbytes as f64 * 8.0 / 1e3 / (seeds as f64 * secs as f64),
+        ten(&all.target),
+        all.skipped,
+        all.trips,
+        all.cuts,
+        all.never,
+        three(&waiting[0]),
+        three(&waiting[1]),
+        three(&waiting[2]),
+    );
+    if let Some(r) = first {
+        let path: Vec<String> = r
+            .target
+            .iter()
+            .step_by(3)
+            .map(|t| format!("{t:.1}"))
+            .collect();
+        println!("    target every 3 s, run 1: {}", path.join(" "));
+        println!("    moved: {} | {:?}", r.causes, r.limit);
+    }
+    all
+}
+
+/// A scroll of 3 s, then typing, and a page of text of 47 KB every 10 s.
+fn pages(seed: u64, frames: usize) -> Vec<Option<(usize, bool)>> {
+    let typed = person(seed, frames, 40_000);
+    let of = |k: usize| match k {
+        0..90 => Some((40_000, true)),
+        _ if k % 300 == 299 => Some((47_000, true)),
+        _ => typed[k].filter(|w| !w.1),
+    };
+    (0..frames).map(of).collect()
+}
+
+/// #5466 — a slow path that loses nothing on its way: how long a change takes to
+/// the viewer's screen, on 1.2 and 4 Mbit/s, on 2.5 under pages of text, and on
+/// 50. All the arms at once: what this host does to one it does to the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
+#[ignore = "thirteen minutes on the real clock: run it alone"]
+async fn a_slow_path_with_the_controller_in_the_loop() {
+    #[cfg(target_os = "windows")]
+    let _timer = crate::win_timer::TimerResolutionGuard::request_1ms();
+    let stalls = Stalls::watch();
+    let work: Screen = |seed, frames| person(seed, frames, 40_000);
+    for (name, bps, screen) in [
+        ("1.2", 1_200_000, work),
+        ("4", 4_000_000, work),
+        ("2.5, pages of text", 2_500_000, pages as Screen),
+        ("50", 50_000_000, work),
+    ] {
+        for depth in [100, 60_000] {
+            stalls.take();
+            let named = format!("{name}, {depth} ms deep");
+            let way = (bps, Duration::from_millis(depth));
+            let (off, on) = tokio::join!(
+                slow(&named, way, screen, QueueTime::Off, 6, 100),
+                slow(&named, way, screen, QueueTime::On, 6, 100),
+            );
+            println!("    this host's longest stall: {} ms", stalls.take());
+            for (was, is) in [(&off.early, &on.early), (&off.later, &on.later)] {
+                assert!(pct(is, 99.0) <= pct(was, 99.0) * 1.1 + 20.0, "{named}");
             }
         }
     }

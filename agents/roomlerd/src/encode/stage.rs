@@ -408,6 +408,10 @@ pub(crate) trait PacketSink: Send + 'static {
     fn send_wait_avg_ms(&self, since: &mut crate::media_inflight::SendWaitSince) -> Option<f64>;
     /// The queue head's age, ms (FR-74 P1b), 0 when nothing waits.
     fn head_age_ms(&self, now: Instant) -> f64;
+    /// #5466 — the session's video on its way out, where `queue_time` is on.
+    fn waiting(&self) -> Option<&crate::media_queue::Waiting> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1647,16 +1651,18 @@ where
                 self.wait_ema_ms = 0.7 * self.wait_ema_ms + 0.3 * avg;
             }
             let wait = self.wait_ema_ms.max(self.p.sink.head_age_ms(at));
-            (
-                super::rate_profile::direct_gate_trips(
-                    inflight,
-                    plan.queue_budget_bytes,
-                    plan.queue_hard_budget_bytes,
-                    wait,
-                    plan.queue_lag_bound_ms,
-                ),
+            let trips = super::rate_profile::direct_gate_trips(
+                inflight,
+                plan.queue_budget_bytes,
+                plan.queue_hard_budget_bytes,
                 wait,
-            )
+                plan.queue_lag_bound_ms,
+            );
+            let budget = plan.stage.carried_queue_bytes; // #5466
+            let bound = plan.queue_lag_bound_ms;
+            let waiting = self.p.sink.waiting();
+            let shuts = waiting.is_some_and(|w| w.shuts(inflight, budget, bound, at));
+            (trips || shuts, wait)
         };
         let capacity = self.p.sink.capacity();
         let full = capacity == 0;
@@ -2062,6 +2068,9 @@ impl PacketSink for DcSinkPort {
             .head_age(now)
             .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
     }
+    fn waiting(&self) -> Option<&crate::media_queue::Waiting> {
+        self.sink.facts().waiting()
+    }
 }
 
 #[cfg(test)]
@@ -2202,6 +2211,9 @@ mod tests {
         capacity: Arc<AtomicUsize>,
         not_open: Arc<AtomicBool>,
         taken: Arc<AtomicUsize>,
+        inflight: Arc<AtomicUsize>,
+        waiting: Arc<crate::media_queue::Waiting>,
+        queue_time: Arc<AtomicBool>,
     }
 
     impl PacketSink for FakeSink {
@@ -2225,13 +2237,17 @@ mod tests {
             self.capacity.load(Ordering::Relaxed)
         }
         fn inflight(&self) -> usize {
-            0
+            self.inflight.load(Ordering::Relaxed)
         }
         fn send_wait_avg_ms(&self, _: &mut crate::media_inflight::SendWaitSince) -> Option<f64> {
             None
         }
         fn head_age_ms(&self, _: Instant) -> f64 {
             0.0
+        }
+        fn waiting(&self) -> Option<&crate::media_queue::Waiting> {
+            let on = self.queue_time.load(Ordering::Relaxed);
+            on.then_some(&*self.waiting)
         }
     }
 
@@ -2719,6 +2735,36 @@ mod tests {
             takes,
             "no take while shut"
         );
+    }
+
+    /// #5466 — what waits behind the frame on the wire shuts the gate at the rate
+    /// a direct path was measured to carry: not without a reading, not on a
+    /// relay, and not on a session without `queue_time`.
+    #[test]
+    fn a_direct_path_s_carried_budget_shuts_the_gate() {
+        let gated = |on: bool, budget: usize, constrained: bool| {
+            let mut r = Rig::new(true);
+            r.open_at(2_000_000);
+            let waiting = Arc::clone(&r.sink.waiting);
+            let _frame = waiting.writing(1, Instant::now());
+            r.sink.inflight.store(20_001, Ordering::Relaxed);
+            r.sink.queue_time.store(on, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(5));
+            r.publish(|p| {
+                p.queue_lag_bound_ms = 1;
+                p.stage.carried_queue_bytes = budget;
+                p.stage.constrained = constrained;
+            });
+            r.pass();
+            r.events()
+                .iter()
+                .any(|e| matches!(e, StageEvent::GateSkip(s) if s.bytes && !s.full))
+        };
+        assert!(gated(true, 20_000, false));
+        assert!(!gated(true, 20_001, false));
+        assert!(!gated(true, usize::MAX, false));
+        assert!(!gated(true, 20_000, true));
+        assert!(!gated(false, 20_000, false));
     }
 
     #[test]

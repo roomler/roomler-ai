@@ -979,6 +979,14 @@ impl SessionController {
             open_ask: self.open_answer.map_or(0, |a| a.0),
             open_for: self.open_answer.map_or((0, 0), |a| a.1),
             open_bps: self.open_answer.map_or(0, |a| a.2),
+            // #5466 — VP9's gate has no byte budget of either kind.
+            carried_queue_bytes: super::rate_profile::carried_queue_bytes(
+                self.last_ceiling_bps,
+                self.governor
+                    .carried_bps(now, self.constrained)
+                    .filter(|_| matches!(s.law, RateLaw::Ffmpeg)),
+                self.knobs.direct_queue_ms,
+            ),
         };
         let run_bps = if open { self.rate.run_bps() } else { 0 };
         let plan = match s.law {

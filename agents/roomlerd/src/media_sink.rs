@@ -62,6 +62,7 @@ use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use crate::encode::goodput::GoodputSink;
 use crate::media_deadline::{Lane, SessionWire};
 use crate::media_inflight::{PumpCount, SendWait};
+use crate::media_queue::Waiting;
 
 /// One access unit as the pump hands it over, the send channel's item on both
 /// arms: the send epoch it was encoded under, the instant it was stamped (on
@@ -193,6 +194,7 @@ pub struct SinkFacts {
     send_stall_us: Arc<AtomicU64>,
     opener_wait_us_max: Arc<AtomicU64>,
     opener_bytes: Arc<AtomicU64>,
+    waiting: Option<Arc<Waiting>>,
 }
 
 impl SinkFacts {
@@ -256,6 +258,11 @@ impl SinkFacts {
         &self.send_wait
     }
 
+    /// #5466 — the session's video on its way out, where `queue_time` is on.
+    pub fn waiting(&self) -> Option<&Waiting> {
+        self.waiting.as_deref()
+    }
+
     /// How long the frame on the wire has waited since its stamp, `None` with
     /// nothing on the wire.
     pub fn head_age(&self, now: Instant) -> Option<Duration> {
@@ -317,6 +324,7 @@ impl DcSink {
                 send_stall_us: Arc::clone(&parts.send_stall_us),
                 opener_wait_us_max: Arc::clone(&parts.opener_wait_us_max),
                 opener_bytes: Arc::clone(&parts.opener_bytes),
+                waiting: parts.waiting.clone(),
             },
         };
         tracing::info!(
@@ -466,6 +474,8 @@ pub struct Parts {
     pub in_opener_grace: Arc<AtomicBool>,
     pub goodput: GoodputSink,
     pub budget_bytes: PumpCount,
+    /// #5466 — where `queue_time` is on and the pump has a byte gate.
+    pub waiting: Option<Arc<Waiting>>,
 }
 
 /// One frame's measures, and the instant each starts from.
@@ -558,6 +568,7 @@ async fn send_one(p: &mut Parts, epoch: u64, stamped_at: Instant, taken_at: Inst
     let stale = epoch < p.send_epoch.load(Relaxed);
     if !stale && let Some(out) = p.lane.route(&wire, stamped_at).await {
         let ser_start = Instant::now();
+        let _writing = p.waiting.as_ref().map(|w| w.writing(total, stamped_at));
         // FR-74 P1b — the head frame's stamp, aged by the direct gate.
         p.send_head_enqueued_us.store(
             stamped_at
@@ -637,6 +648,7 @@ mod tests {
             send_stall_us: Arc::new(AtomicU64::new(0)),
             opener_wait_us_max: Arc::new(AtomicU64::new(0)),
             opener_bytes: Arc::new(AtomicU64::new(0)),
+            waiting: None,
         };
         (f, rx)
     }
