@@ -64,7 +64,7 @@ Design: `docs/remote-control.md` · encoders: `docs/encoders.md` + the `encoder-
   - Everything from either channel goes through the session's one `Door`, under its lock. It holds motion and the wheel to the order of the clicks around them, by `edge`, and moving motion for 400 ms at most: a wait with no end freezes the pointer.
   - ⚠️ A relative press names the counts of the last 100 ms (`COUNTS_NAMED_MS`), and the door puts in those that did not come. Never name more: what a poor link lost earlier the person has made up for by hand, and it would throw the pointer off its target at the click.
   - The motion channel's close releases nothing while the keys' channel lives.
-- ⚠️ An input is noted before it is injected (`input::noted`), and presence reads the idle clock before the notes. The other order makes the controller a person at the machine.
+- ⚠️ An input is noted before it is injected (`input::noted`), and presence reads the idle clock before the notes. The other order makes the controller a person at the machine. So does a new way for a controller to sign the computer in that notes nothing: a lock that ends without a controller's note in the last minute was ended by a person (#5512, `docs/display-match.md`).
 
 ### Input: until the first picture, only a wake (#3696)
 
