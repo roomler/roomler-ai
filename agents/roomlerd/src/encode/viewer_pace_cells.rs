@@ -497,6 +497,215 @@ fn a_stutter_that_comes_back_is_no_limit() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A second of motion in the cells of [`in_bursts`]: the frames sent in it, those the
+/// viewer decoded, and whether it struggled.
+type Moved = (u32, u32, bool);
+
+/// An hour of a screen that moves for `burst` seconds of every `every` and is still
+/// in between, a window a second: its seconds of motion. The still screen's last
+/// frame is sent again 16 times a second, or at half the cap where that is less
+/// (`viewer_keepalive`).
+fn in_bursts(
+    fps: u32,
+    paced: bool,
+    (burst, every): (u32, u32),
+    mut viewer: Viewer<'_>,
+) -> Vec<Moved> {
+    let mut run = Loop::new(fps, paced);
+    let start = Instant::now();
+    let mut moved = Vec::new();
+    for s in 0..3600 {
+        let (from, moves) = (start + SECOND * s, s % every < burst);
+        let sent = if moves {
+            run.rate()
+        } else {
+            (run.rate() / 2).min(16)
+        };
+        let frames: Vec<_> = (0..sent).map(|i| from + SECOND * i / sent).collect();
+        let (decoded, struggling) = viewer(s, &frames, from + SECOND);
+        run.ctl.observe(decoded, struggling, fps);
+        if moves {
+            moved.push((sent, decoded, struggling));
+        }
+    }
+    moved
+}
+
+/// Today and on the path, the frames a second of motion that were sent and those
+/// the viewer decoded. It manages only `low` for the first `slow` seconds of a
+/// burst; `starts` says of which, over and over: `S` is slow, `g` is good.
+fn with_slow_starts(
+    fps: u32,
+    bursts: (u32, u32),
+    (slow, low): (u32, u32),
+    starts: &str,
+) -> [(f64, f64); 2] {
+    [false, true].map(|on| {
+        let mut bad = 0;
+        let viewer: Viewer<'_> = Box::new(|s, frames, _| {
+            let (burst, into) = ((s / bursts.1) as usize, s % bursts.1);
+            let starts = starts.as_bytes();
+            let n = frames.len() as u32;
+            let behind = into < slow && starts[burst % starts.len()] == b'S' && n > low;
+            bad = if behind { bad + 1 } else { 0 };
+            (if behind { low } else { n }, bad >= 2)
+        });
+        let moved = in_bursts(fps, on, bursts, viewer);
+        let sent: Vec<_> = moved.iter().map(|&(sent, ..)| sent).collect();
+        let decoded: Vec<_> = moved.iter().map(|&(_, decoded, _)| decoded).collect();
+        (mean(&sent), mean(&decoded))
+    })
+}
+
+/// The bar for ever turning the path on: a mostly still screen, one burst of five
+/// seconds a minute, and a viewer that is slow for the first two of each (its
+/// decoder wakes, a large key frame comes). It decodes no fewer frames than today,
+/// and is sent no fewer.
+#[test]
+fn a_mostly_still_screen_and_a_slow_start_each_minute_lose_no_frames() {
+    let mut wrong = Vec::new();
+    for fps in [60, 120] {
+        for low in [16, 25, 35] {
+            let [today, paced] = with_slow_starts(fps, (5, 60), (2, low), "S");
+            let read = format!(
+                "{fps}, down to {low}: {:.1} decoded a second of {:.1} sent today, {:.1} of \
+                 {:.1} on the path",
+                today.1, today.0, paced.1, paced.0
+            );
+            println!("{read}");
+            if paced.1 < today.1 - 1.0 || paced.0 < today.0 - 1.0 {
+                wrong.push(read);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same viewer over shorter and longer bursts, slow for two seconds or three,
+/// at each start, at every other, and at most of them. What it decodes is what the
+/// person at the screen sees, so that is the measure.
+#[test]
+fn a_slow_start_is_no_limit_however_often_it_comes() {
+    let mut wrong = Vec::new();
+    for fps in [60, 120] {
+        for bursts in [(3, 20), (4, 20), (5, 60), (10, 60)] {
+            for slow in (2..4).filter(|&slow| slow < bursts.0) {
+                for low in [16, 25, 35] {
+                    for starts in ["S", "Sg", "SSg", "SSSgg"] {
+                        let [today, paced] = with_slow_starts(fps, bursts, (slow, low), starts);
+                        if paced.1 < today.1 - 1.0 {
+                            wrong.push(format!(
+                                "{fps}, {} s of {}, {starts}, {slow} s down to {low}: {:.1} \
+                                 decoded a second against {:.1}",
+                                bursts.0, bursts.1, paced.1, today.1
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A slow second that falls across two windows leaves half a window at any rate, so
+/// a burst that opens at a rest reads lower than the one before it. The rest does
+/// not sink with it, burst by burst: of three bursts one opens at the full rate.
+#[test]
+fn a_slow_start_does_not_wear_the_rest_down() {
+    for fps in [60, 120] {
+        let across: Viewer<'_> = Box::new(|s, frames, _| match (s % 60, frames.len() as u32) {
+            (0, n) => (n.min(8), false),
+            (1, n) => (n / 2, true),
+            (_, n) => (n, false),
+        });
+        let opens = opens_at(&in_bursts(fps, true, (5, 60), across));
+        assert!(opens.windows(3).all(|w| w.contains(&fps)), "{opens:?}");
+    }
+}
+
+/// The rate each burst of five seconds opened at.
+fn opens_at(moved: &[Moved]) -> Vec<u32> {
+    moved.iter().step_by(5).map(|&(sent, ..)| sent).collect()
+}
+
+/// Once the starts are good again, movement goes back to opening at the full rate:
+/// within forty windows of motion of the last slow one, eight bursts here.
+#[test]
+fn a_rest_at_the_start_ends_with_the_slow_starts() {
+    for fps in [60, 120] {
+        let mut bad = 0;
+        let slow_for_ten: Viewer<'_> = Box::new(|s, frames, _| {
+            let n = frames.len() as u32;
+            let behind = s < 600 && s % 60 < 2 && n > 25;
+            bad = if behind { bad + 1 } else { 0 };
+            (if behind { 25 } else { n }, bad >= 2)
+        });
+        let opens = opens_at(&in_bursts(fps, true, (5, 60), slow_for_ten));
+        assert!(opens[..10].iter().any(|&at| at < 25), "{opens:?}");
+        assert!(opens[18..].iter().all(|&at| at == fps), "{opens:?}");
+    }
+}
+
+/// The counterpart: a viewer with a limit meets it at the start of each burst too,
+/// and there it is one. The cap comes to rest under it, as in motion without a
+/// pause, and tries above it as rarely. The first quarter of the hour is for
+/// finding it. A burst leaves the web's viewer no clean window near its limit to
+/// read, so the rest may lie lower than the sixteenth.
+#[test]
+fn a_limit_is_found_in_bursts_too() {
+    let mut wrong = Vec::new();
+    for web in [false, true] {
+        let viewer: fn(u32) -> Decoder = if web { Decoder::web } else { Decoder::at };
+        for (fps, limit) in [(60, 50), (120, 96), (60, 35), (120, 70)] {
+            for bursts in [(4, 20), (5, 60)] {
+                let (sent, bad) = late_in_bursts(fps, bursts, viewer(limit));
+                let read = format!(
+                    "{fps}, limit {limit}, {} s of {}, the web's {web}: {sent:.1} a second, \
+                     {bad:.1} % of the windows struggled",
+                    bursts.0, bursts.1
+                );
+                println!("{read}");
+                if sent < f64::from(limit) * 0.75 || sent > f64::from(limit) || bad > 6.0 {
+                    wrong.push(read);
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A viewer good for 15 or 18 frames a second decodes in full motion what another
+/// decodes of a still screen, and is not taken for one: the cap rests.
+#[test]
+fn a_weak_viewer_in_motion_is_no_still_screen() {
+    let mut wrong = Vec::new();
+    for viewer in [Decoder::at, Decoder::web] {
+        for limit in [15, 18] {
+            let (sent, bad) = late_in_bursts(60, (1, 1), viewer(limit));
+            println!("limit {limit}: {sent:.1} a second, {bad:.1} % struggled");
+            if sent > f64::from(limit) || bad > 6.0 {
+                wrong.push(format!("limit {limit}: {sent:.1} a second, {bad:.1} %"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The last three quarters of an hour in bursts against `decoder`, on the path: the
+/// frames sent a second, and the windows of motion that struggled in a hundred.
+fn late_in_bursts(fps: u32, bursts: (u32, u32), mut decoder: Decoder) -> (f64, f64) {
+    let viewer: Viewer<'_> = Box::new(move |_, frames, end| decoder.window(frames, end));
+    let moved = in_bursts(fps, true, bursts, viewer);
+    let late = &moved[moved.len() / 4..];
+    let sent: Vec<_> = late.iter().map(|&(sent, ..)| sent).collect();
+    let bad = late
+        .iter()
+        .filter(|&&(_, _, struggling)| struggling)
+        .count();
+    (mean(&sent), 100.0 * bad as f64 / late.len() as f64)
+}
+
 /// A viewer that decoded nothing for a second reports no number, and one that
 /// never reports a number has no limit to read. Neither rests: the full rate is
 /// back before the next bad second.
