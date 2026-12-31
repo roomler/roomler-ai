@@ -1077,7 +1077,7 @@ after. The sentence:
 `capture::wayland_reason_tests::a_one_row_macs_no_display_hint_sends_the_viewer_to_no_row`
 (`agents/roomlerd/src/capture/mod.rs:4559`), and the files channel's:
 `peer::files_channel_tests::a_one_row_macs_declined_files_channel_names_no_row`
-(`agents/roomlerd/src/peer.rs:18891`).
+(`agents/roomlerd/src/peer.rs:18928`).
 
 ⚠️ **A sleeping macOS display streams nothing, and fails nothing either.** The
 stream opens, `capture: backend=scrap` logs, and then no frame ever arrives:
@@ -2548,8 +2548,8 @@ the plan on the control channel and `rc:viewer-hz` reaching the agent.
 short burst when the first frame paints and once a minute after
 (`ui/src/workers/rc-viewer-hz.ts`), and the page sends a reading that moved by more
 than 1 Hz. The agent stores it per viewer (`ViewerFeedback::store_viewer_hz`) and logs
-`control: rc:viewer-hz`. It changes nothing unless `ROOMLERD_VIEWER_HZ_CAP=1`, which
-is off by default. On, the grant reads the slowest screen that has said
+`control: rc:viewer-hz`. It changes nothing unless the session runs the media path
+`viewer_hz_cap` (below), which is off by default. On, the grant reads the slowest screen that has said
 (`Pipeline::merged_viewer_hz`) and refuses a rate above it with the reason
 `viewer_refresh`, 2 Hz of slack allowed for a 59.94 panel. FR-135's S14 has not yet
 answered whether a worker's rAF follows the panel under `desynchronized`, and a worker
@@ -2570,7 +2570,7 @@ pushable with `MANAGE_AGENTS` and live, with no restart
 ([`remote-config.md`](remote-config.md) §6, "A fifth"). `ROOMLERD_MEDIA_PLAN=0` still
 works, read as that entry, and it alone also stops the agent advertising `media-plan`:
 a hello is not re-sent for a push, and a viewer reads no fault into a missing plan. The
-cap is not in R0's keys yet; it stays on its own env switch until its flip. Neither
+cap is a path of its own in the two keys, `viewer_hz_cap` (FR-167 AC25). Neither
 message touches the server wire or the composition baseline: both are peer-to-peer
 control-channel JSON, and the baseline holds no verbs.
 
@@ -2598,15 +2598,16 @@ flowchart LR
 | `capture_wait` | R4a | yes | old. On with `rc_media_canary=capture_wait` ([§5.1g](#the-datachannel-pumps-wait-behind-capture_wait-fr-135-r4a)) |
 | `capture_stage` | R4b | yes, the FFmpeg DC pump only | old. On with `rc_media_canary=capture_wait,capture_stage` ([§5.1g](#the-ffmpeg-datachannel-pump-captures-on-a-stage-behind-capture_stage-fr-135-r4b)) |
 | `dc_sink`, `high_refresh`, `zero_copy_shared`, `encode_stage`, `cell_table`; `sctp_rto`, `rtp_sink`, `recording_door` | R5 to R14 | the first five (R7, R12, R5, R8, R10) yes, each behind a device's canary that names what it stands on ([rc-media-pipeline.md §2](rc-media-pipeline.md)); `cell_table` also waits for a hello rendered from the rows ([rc-media-pipeline.md §15](rc-media-pipeline.md#15-r10-first-part-the-hello-the-pick-and-the-rtp-track-read-the-cell-table-fr-167)); the other three not yet | old |
+| `viewer_hz_cap` | R2 (FR-167 AC25) | yes, FFmpeg's data-channel session: the grant cap by the viewer's screen, above | old. On with `rc_media_canary=viewer_hz_cap` |
 | `cross_adapter` | R17 | the proof, and the SYSTEM arm's route across adapters on a host in its class ([below](#the-system-arms-route-across-adapters-fr-135-r17)) | old. In `rc_media_canary` it runs the proof ([below](#the-cross-adapter-proof-fr-135-r17)), and the route where the proof passed and `zero_copy` is on. A pushed `rc_media_legacy` naming it sends the device's next session back |
 | `copy_readback` | R17 | the proof, and the SYSTEM arm's readback through the COPY queue ([below](#the-system-arms-readback-through-the-copy-queue-fr-135-r17)) | old. In `rc_media_canary` it runs the proof, and the readback where the proof passed |
 
 Some paths stand on others (`capture_wait` under `capture_stage`, both and `dc_sink`
 under `encode_stage` and `high_refresh`, `encode_stage` under `cell_table` and `rtp_sink`), so an old
 path forces what stands on it onto the old path, and a canary entry whose requirement
-is old is refused. The two R17 names stand on nothing and carry nothing.
-`media_paths::tests::every_combination_keeps_the_rules` walks about 262,000
-combinations of the two keys against those rules, for each of four builds' rules.
+is old is refused. The two R17 names and `viewer_hz_cap` stand on nothing and carry nothing.
+`media_paths::tests::every_combination_keeps_the_rules` walks about 2.6 million
+combinations of the two keys against those rules, for each of five builds' rules.
 
 #### The cross-adapter proof (FR-135 R17)
 
@@ -3015,20 +3016,20 @@ Without them the viewer never offers above 60 and never sends `rc:fps`.
 | `rc:fps` | viewer → agent, control channel | `fps`: 60, 120 or 144 ([`frame_rate.rs:36`](../agents/roomlerd/src/encode/frame_rate.rs#L36)); anything else is dropped. `retry: true`, a literal `true` only, asks to trial a refused rate again (`fps-retry`, [`frame_rate.rs:30`](../agents/roomlerd/src/encode/frame_rate.rs#L30)) |
 | `rc:video-info` | agent → viewer | `fps`, what the stream runs at; `fps_asked` and `fps_reason` once it runs below the ask; `fps_trial` while a trial runs; `refresh_hz` when the host could read its screen's rate ([`peer.rs:5837`](../agents/roomlerd/src/peer.rs#L5837)). Its `transport` is the pump's constrained flag, `relay` or `direct`, re-sent when the flag flips. A viewer that reads `rc:carrier` takes its relay or direct word from that message once one arrives, and from `transport` then only FR-33's `lan-captured` note, while `transport` is `relay` |
 | `rc:carrier` | agent → viewer, control channel | FR-148 AC33: `carrier`, the session's carrier in the carrier record's words, or `null` while the record is pending ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)). Sent when the channel opens, after the record and at each change the viewer's report makes, each send under one lock held across its read and its write, so the newest message holds the newest value ([`peer.rs:5913`](../agents/roomlerd/src/peer.rs#L5913)). A viewer that does not know the message drops it, as it drops any unknown `t` |
-| `rc:viewer-hz` | viewer → agent, control channel | `hz`, the viewer's screen as its decode worker measured it, 1 to 1000. Stored and logged ([§5.1h](#51h-a-session-says-what-it-got-fr-135-r2)). The grant reads it only under `ROOMLERD_VIEWER_HZ_CAP=1` |
+| `rc:viewer-hz` | viewer → agent, control channel | `hz`, the viewer's screen as its decode worker measured it, 1 to 1000. Stored and logged ([§5.1h](#51h-a-session-says-what-it-got-fr-135-r2)). The grant reads it only on the media path `viewer_hz_cap` |
 
-**The grant** ([`frame_rate.rs:320`](../agents/roomlerd/src/encode/frame_rate.rs#L320)).
+**The grant** ([`frame_rate.rs:312`](../agents/roomlerd/src/encode/frame_rate.rs#L312)).
 It runs in the FFmpeg data-channel pump
 ([`peer.rs:9293`](../agents/roomlerd/src/peer.rs#L9293)) whenever the ask, the
 base rate, the transport or the class moves, and once a second for the pipe's
 belief. Each rate is checked in the order a viewer can see and act on
-([`frame_rate.rs:260`](../agents/roomlerd/src/encode/frame_rate.rs#L260)):
+([`frame_rate.rs:252`](../agents/roomlerd/src/encode/frame_rate.rs#L252)):
 
 | `fps_reason` | When | Steps down? |
 |---|---|---|
 | `constrained` | the session is relayed: above 60 there waits for FR-17 stage C, FR-63 and FR-70 M3 | no: a relay refuses every rate above its cap |
 | `refresh` | the captured screen refreshes slower than the rate | yes |
-| `viewer_refresh` | the viewer's measured screen refreshes slower than the rate, by more than 2 Hz. Only under `ROOMLERD_VIEWER_HZ_CAP=1`, off by default | yes |
+| `viewer_refresh` | the viewer's measured screen refreshes slower than the rate, by more than 2 Hz. Only on the media path `viewer_hz_cap`, off by default | yes |
 | `denied` | `fps_deny` names this encoder at this rate | yes |
 | `unproven` | this rate class's last trial failed, within the hour | yes |
 | `pipe` | the session's pipe push-back is below the ceiling at this rate | yes |
@@ -3058,12 +3059,12 @@ flowchart TD
 
 **The rate class and its trial.** A class is the capture backend, the screen's
 refresh rate, the encoder, the geometry's long-edge bucket and the rate
-([`frame_rate.rs:122`](../agents/roomlerd/src/encode/frame_rate.rs#L122)). A class
+([`frame_rate.rs:113`](../agents/roomlerd/src/encode/frame_rate.rs#L113)). A class
 with no verdict runs as a trial. It is `Proven` once 10 s of moving content
 reached 90 % of the rate with the p99 inter-frame time under two periods. It is
 `Failed` only when the encoder itself was the limit: its p90 time per frame at
 90 % of a period, while it spaced the frames
-([`frame_rate.rs:469`](../agents/roomlerd/src/encode/frame_rate.rs#L469)).
+([`frame_rate.rs:461`](../agents/roomlerd/src/encode/frame_rate.rs#L461)).
 Content slower than the rate concludes nothing, and a frame the pump drops for
 the viewer or the link breaks the stretch, so a viewer that cannot decode the
 rate yields no verdict at all. Verdicts persist in `fps-class-cache.json`, keyed
@@ -3072,7 +3073,7 @@ hour ([`fps_class_cache.rs:34`](../agents/roomlerd/src/encode/fps_class_cache.rs
 [`fps_class_cache.rs:40`](../agents/roomlerd/src/encode/fps_class_cache.rs#L40)).
 A new agent release starts with an empty cache.
 
-**Try again** ([`frame_rate.rs:590`](../agents/roomlerd/src/encode/frame_rate.rs#L590)).
+**Try again** ([`frame_rate.rs:597`](../agents/roomlerd/src/encode/frame_rate.rs#L597)).
 The picker offers "Try N fps again" for an `unproven` refusal from an agent that
 advertises `fps-retry` ([`ui.md`](ui.md)). The retry forgets the session's
 failed verdicts from the ask down to the cap, so the step-down is walked again
@@ -3185,8 +3186,8 @@ MacBook proves what it buys.
 `capture_wait`, `capture_stage`, R7's `dc_sink` (FR-135 §7.1) and D34's `one_clock` (FR-167 D34).
 A device turns it on with `rc_media_canary=capture_wait,capture_stage,dc_sink,high_refresh`, and
 the entry brings `one_clock` (`media_paths::resolve_guarded`, below). A canary that leaves one of
-the first three out is refused `high_refresh:requires:<path>` ([`media_paths.rs:680`](../agents/roomlerd/src/media_paths.rs#L680)).
-A flipped default takes only where the first three are new (`:692`), so R12's flip waits for
+the first three out is refused `high_refresh:requires:<path>` ([`media_paths.rs:696`](../agents/roomlerd/src/media_paths.rs#L696)).
+A flipped default takes only where the first three are new (`:708`), so R12's flip waits for
 R7's, and there it brings `one_clock` as a canary entry does (#5040's review, m1). So a release
 that flips `high_refresh`'s default takes it with `one_clock`'s default still off, and it can never
 run new code over an old `one_clock`.
@@ -8979,7 +8980,7 @@ The remote-desktop peer sets it, and since [#5063](https://github.com/roomler/ro
 
 **What it costs.** 1,160 B of payload in 1,253 B on an IPv4 wire instead of 1,200 in 1,293: 0.25 % of goodput, and 3.4 % more packets for the same bytes. The agent's rate and delivery code reads the payload from the association's gauges (`max_payload`, FR-148 P0), not a constant, so it follows. FR-148's path report converts a train's edges to the wire's rate only at D42's packet (`message_len=1200`, `scripts/rc-path-report.cjs:1932`); a `dc_packet` session's train says `message_len=1160`, which the report converts nothing for, and says why. Its path timeline reads a T3's one-packet window as the session's own packet (`packetOf`, `scripts/rc-path-timeline.cjs:319`).
 
-**The switch.** The media path `dc_packet` ([FR-167](fr/FR-167-rc-media-pipeline-finished.md) D36, `agents/roomlerd/src/media_paths.rs:88`), built and on by default (`:295`). The packet is the switch's alone, never the environment's: a forced test policy is set from the paths too. `rc_media_legacy=dc_packet` sends a session back to webrtc-sctp's own packet and count, byte for byte, and is pushable, since it only takes the new size away; the session's `sctp_packet=0` says so. It stands on nothing and nothing stands on it.
+**The switch.** The media path `dc_packet` ([FR-167](fr/FR-167-rc-media-pipeline-finished.md) D36, `agents/roomlerd/src/media_paths.rs:88`), built and on by default (`:302`). The packet is the switch's alone, never the environment's: a forced test policy is set from the paths too. `rc_media_legacy=dc_packet` sends a session back to webrtc-sctp's own packet and count, byte for byte, and is pushable, since it only takes the new size away; the session's `sctp_packet=0` says so. It stands on nothing and nothing stands on it.
 
 **What it does not cover.** Before TURN binds a channel, data rides Send and Data indications, 36 B or more of header instead of 4, which no packet near this size fits on a 1,280 B IPv6 path (libwebrtc's 1,191 has the same gap). The browser binds on its first DTLS packet, so at a session's start it is brief there. D36's canary measured it on the viewer's leg (FR-167 §8): 13 Data indications of 1,300 B on IPv4, in the first key-frame burst of 4 opens out of 15, and every one of those opens painted on its first attempt. **It can recur mid-session under loss, for a cause not yet known.** The canary's 3-minute session at 1 % loss had 15 datagrams of 1,300 B dropped mid-session. No class rule ran there, but the code leaves only one reading:
 - every SCTP packet is whole 4-byte words (`crates/vendored/webrtc-sctp/src/packet.rs:172`), so none is the 1,231 B that a 1,300 B ChannelData datagram would carry;
@@ -10560,7 +10561,7 @@ to-activate, so the browser never sees a bait-and-switch.
   answer, ends the dropping, and an accepted one takes its id off the list. A
   chunk or an end for an upload never begun is answered as before, and so is
   everything on the declined (#3757) and FILES-denied channels. Tests:
-  `peer::refused_upload_tests` (`agents/roomlerd/src/peer.rs:19348`), over
+  `peer::refused_upload_tests` (`agents/roomlerd/src/peer.rs:19385`), over
   a real channel through the production router, and
   `files::refused_begin_tests` (`files.rs:14126`).
   **A refused folder is said, not hidden** (#2930). The agent falls back to

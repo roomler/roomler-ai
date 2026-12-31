@@ -7119,7 +7119,7 @@ async fn media_pump_ffmpeg_dc(
         None
     };
     // FR-135 R2 — whether the grant reads the viewer's measured refresh.
-    let viewer_hz_cap = crate::encode::frame_rate::viewer_hz_cap_enabled();
+    let viewer_hz_cap = media_paths.is_new(crate::media_paths::MediaPath::ViewerHzCap);
     let mut fps_state = fps_high.then(|| {
         let verdicts = fps_cache
             .as_ref()
@@ -11923,8 +11923,8 @@ fn attach_control_handler(
                 "rc:viewer-hz" => {
                     // FR-135 R2 — how fast this viewer's screen refreshes,
                     // measured by its decode worker and sent when it changes.
-                    // Stored and logged. The grant reads it only under
-                    // `ROOMLERD_VIEWER_HZ_CAP=1`.
+                    // Stored and logged. The grant reads it only on the media
+                    // path `viewer_hz_cap`.
                     match crate::encode::frame_rate::parse_viewer_hz(&val) {
                         Some(hz) => {
                             viewer_report.store_viewer_hz(hz);
@@ -16695,7 +16695,7 @@ mod tests {
         );
         let grant = include_str!("encode/frame_rate.rs");
         assert!(
-            !grant.contains(concat!("env::flag(\"VIEWER", "_HZ_CAP\"")),
+            !grant.contains(concat!("env::", "flag(\"VIEWER_HZ_CAP\"")),
             "the environment variable is gone"
         );
     }

@@ -977,7 +977,7 @@ So 1080p at 144 gets 62.7 Mbit/s where the linear law clamped it to 48, and 2560
 class top, 96.7 Mbit/s.
 
 **The pipe, per rate.** Before granting a rate the agent checks that rate's own ceiling against the session's
-pipe push-back (`pipe_covers`, `encode/frame_rate.rs:297`). Since P2b-18, a pipe that covers 120's ceiling but
+pipe push-back (`pipe_covers`, `encode/frame_rate.rs:289`). Since P2b-18, a pipe that covers 120's ceiling but
 not 144's runs the session at 120 instead of the base rate. Only a push-back refuses: the FR-79 belief's
 `capacity_bps`. The belief's floor is never read as a limit. At 60 fps the floor is the content's weight at 60,
 which is always under the ceiling at 120, so read as a limit it would refuse every healthy session.

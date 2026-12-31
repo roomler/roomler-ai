@@ -236,8 +236,8 @@ refs: `mediaPlan`, `mediaStop`, `mediaSilent`, `mediaDataArrived`, `viewerHz`.
   `<video>` shows. Nothing is coming on a channel the agent is not writing to.
 - **`viewerHz`** comes from the decode worker (`workers/rc-viewer-hz.ts`), and
   `sendViewerHz` sends it only to an agent with the verb, again at each control
-  channel `onopen`. The picker does not read it yet: it waits with the agent's cap,
-  past FR-135 §7.1's gates.
+  channel `onopen`. The picker does not read it yet: it waits with the agent's cap
+  (`viewer_hz_cap`, off by default), past FR-135 §7.1's gates.
 
 ## A tab that outlives a promote (#3582)
 

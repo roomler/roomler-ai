@@ -13,7 +13,8 @@
  *
  * ⚠️ A worker that falls behind reads low, and FR-135's S14 has not yet answered
  * whether its rAF follows the panel under `desynchronized`. So this reading only
- * informs: the agent's cap on it stays off (`ROOMLERD_VIEWER_HZ_CAP`).
+ * informs: the agent's cap on it, the media path `viewer_hz_cap`, is off by
+ * default.
  */
 
 /** Intervals in one reading: about a second at 60 Hz, under half at 144. */

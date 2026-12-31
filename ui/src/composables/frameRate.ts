@@ -134,7 +134,7 @@ export function describeFrameRateReason(word: string): string {
     case 'refresh':
       return "the host's screen refreshes slower than that"
     case 'viewer_refresh':
-      return 'this screen refreshes slower than that'
+      return "a viewer's screen refreshes slower than that"
     case 'denied':
       return "this device's owner has turned that rate off for its encoder"
     case 'pipe':

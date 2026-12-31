@@ -73,7 +73,7 @@ a viewer part reaches a browser with the server image named, or at the promote a
 | R0, N9 | A decode worker reads the page's timestamps through one measured offset, and a relay hop inside that error counts as 0 | #3568, #3598 | viewer, `hosted-20261108-4297002`, `hosted-20261109-9192b6d` | `roomler-rc-clock-cal=0` | on |
 | N11 | A freeze is a paint gap that the host's own framing does not explain | #3877 | viewer, `hosted-20261114-a89adc2` | none | on |
 | R1 | A decode error recovers in place | #3294 | viewer, `hosted-20261102-b8c6d1b` | `roomler-rc-decode-recover=0` | on |
-| R2 | `rc:media-plan` and `rc:viewer-hz` | #3298 | agent 0.4.198; viewer `hosted-20261102-be06c70` | `rc_media_legacy=media_plan`, or `ROOMLERD_MEDIA_PLAN=0` | on; the grant cap is off |
+| R2 | `rc:media-plan` and `rc:viewer-hz` | #3298 | agent 0.4.198; viewer `hosted-20261102-be06c70` | `rc_media_legacy=media_plan`, or `ROOMLERD_MEDIA_PLAN=0` | on; the grant cap is a path of its own (AC25, below) |
 | SPC-46 | The SYSTEM-context arm reads its display's refresh rate | #3555 | agent 0.4.206 | none | on |
 | R3 | One data-channel worker for every codec | #3552 | viewer, `hosted-20261107-00d2a3d` | `roomler-rc-dc-worker=1` moves the channel into it | the move is off (D18) |
 | R9 | The hello's encoder fields derived from one cell table, held byte-identical | #3545 | agent 0.4.206 | none: derive only | on |
@@ -90,6 +90,7 @@ a viewer part reaches a browser with the server image named, or at the promote a
 | D34 (FR-167) | One clock wherever a stage paces the capture, at every rate: R12's handover moves to a path of its own, which `high_refresh` stands on and brings; a capture opened for a stage's pace that reaches a pump's own loop is let go there (§12) | #5040 | the agent release after its merge | `one_clock`, which stands on `capture_wait` and `capture_stage` | off |
 | D36 (FR-167) | A data channel's SCTP packet sized for the smallest relayed path: at most 1,188 B, counted as it marshals, so a full DATA packet crosses a 1,280 B IPv6 path through TURN (#5043; `docs/remote-control.md` §11.25) | #5043's fix PR | the agent release after its merge | `dc_packet`, which stands on nothing | on, after its lab canary on the PR's build |
 | D37 (FR-167) | On a relayed path, R7's park also waits out the frame on the wire, so no frame waits encoded behind a slow send; nothing dropped, no key frame asked (§9) | this decision's PR (#4958's lead) | the agent release after its merge | `fresh_park`, which stands on `dc_sink` | off |
+| AC25 (FR-167) | R2's grant cap: no frame rate above what the viewer's own screen shows (§5) | this criterion's PR (#4958) | the agent release after its merge | `viewer_hz_cap`, which stands on nothing; until then a variable of its own, `ROOMLERD_VIEWER_HZ_CAP`, which is gone | off |
 
 FR-148's P4b-6 (#4626, #4644) is not FR-135's, and it moved R1's rule (§4).
 
@@ -120,10 +121,10 @@ default. Two keys of the device's config move a session between the two, as list
   by its entry or its flipped default, brings `one_clock` when it takes only with it (FR-167 D34,
   §12), listed `brought`, not `canary`.
 - **What this build has and turns on** is one table (`THIS_BUILD`, `media_paths.rs:190-198`):
-  fourteen paths built, and `stats`, `media_plan` and D36's `dc_packet` new by default. R7's `dc_sink` and
+  fifteen paths built, and `stats`, `media_plan` and D36's `dc_packet` new by default. R7's `dc_sink` and
   D37's `fresh_park` (§9), R12's
   `high_refresh` and D34's `one_clock` (§12), R5's `zero_copy_shared` (§13), R8's `encode_stage`
-  (§14) and R10's `cell_table` (§15) are seven of the eleven built and off.
+  (§14), R10's `cell_table` (§15) and R2's `viewer_hz_cap` (§5) are eight of the twelve built and off.
 - **The session says what the keys did**: its `rc:media-plan` lists `legacy` (named or implied)
   and `refused` (`path:why`), so a reader sees it without the device's file. Since R12's first
   PR it also lists `new`: every path the session runs on its new code, the defaults included.
@@ -144,6 +145,7 @@ default. Two keys of the device's config move a session between the two, as list
 | `encode_stage` | R8, first part (FR-167) | the FFmpeg data-channel session's frame path on a stage thread, its rate law on the session controller (§14) | off; a canary takes it only with `capture_wait`, `capture_stage` and `dc_sink`, and a session with no capture stage or with a `bg_rebuild` knob at `0` keeps the old loop (§14) | `media_pump_ffmpeg_dc`'s own loop |
 | `cell_table` | R10, first part (FR-167 D33) | the hello, the pick, the RTP bind and the RTP open read the cell table's rows, with no Media Foundation row (§15) | off; it stands on `encode_stage`, so a canary takes it only with the stage and the three under it; and a session runs it only when the last hello was rendered from the rows too, else `refused` names `cell_table:hello` | the request's pick, `rtp_track_codec`'s patch and `open_for_codec`'s cascades, Media Foundation included |
 | `dc_packet` | FR-167 D36 (#5043) | the data channels' SCTP packet at 1,188 B, every DATA packet counted with its headers and padding (`rc_transport::Policy::for_paths`; `docs/remote-control.md` §11.25) | **on**; pushable back, since it only takes the new size away. The session's `rc ICE: overlay` line names it, `sctp_packet=1188` (0 on the old code) | webrtc-sctp's own 1,228 B packet and its upstream count, byte for byte, whose full packet no 1,280 B IPv6 path through TURN carries |
+| `viewer_hz_cap` | R2's grant cap (FR-167 AC25) | the frame-rate grant refuses a rate above the slowest viewer's measured screen, with the reason `viewer_refresh`, on the FFmpeg data-channel session (§5) | off; it stands on nothing, so its canary is its name alone | a refresh that is stored and logged, and that no grant reads |
 
 The enum names three more (`sctp_rto`, `rtp_sink`, `recording_door`,
 `media_paths.rs:37-76`): R14's, which is dropped (FR-167 §8), and R11's and R11b's, which are
@@ -299,10 +301,29 @@ words a black page from it ("This device could not open a video encoder. It trie
 (`mediaLadderLabel`, `mediaPlan.ts:246`; `RemoteControl.vue:274`).
 
 `rc:viewer-hz` carries the viewer's refresh rate to the agent (`viewerHzWireMessage`,
-`mediaPlan.ts:253`; `peer.rs:11482`). The **grant cap**, under which the grant reads that
-refresh, is built and off: `ROOMLERD_VIEWER_HZ_CAP` (`viewer_hz_cap_enabled`,
-`encode/frame_rate.rs:64-65`). Off, the refresh is only stored and logged. Its pair is owed once
-it is on.
+`mediaPlan.ts:253`; the `rc:viewer-hz` arm in `peer.rs`). The agent stores it and logs it.
+
+**The grant cap** is the media path `viewer_hz_cap` (§2), built and off by default. With it on, the
+grant reads that refresh (`GrantInputs::viewer_hz`, `encode/frame_rate.rs`):
+
+| Case | With `viewer_hz_cap` on |
+|---|---|
+| No viewer has said its refresh | the same grant as with it off |
+| The refresh comes after the first grant, as it does: about a second after the first picture | the next frame decides again; the capture slows at once and the encoder follows. A trial of the old rate ends with no verdict |
+| The window goes to another screen | measured again within a minute, and decided again, up as well as down |
+| Several viewers on one stream | the slowest screen that has said counts (`Pipeline::merged_viewer_hz`), as the lowest ask does |
+| A screen that reads 59 or 119 | a 60 and a 120: 2 Hz of slack |
+| An ask of 60 or less on a direct path | nothing: the cap only ever refuses a rate above the session's own |
+
+The page says it twice, from the agent's `viewer_refresh`: beside the frame-rate picker ("60 fps
+(144 fps not granted: a viewer's screen refreshes slower than that)") and as a step of the ladder,
+`144 fps → 60 fps`. One answer goes to every viewer of a stream, so a fast screen beside a slow one
+reads the same words.
+
+Its pair is owed: a 60 Hz viewer that asks for 144 on a direct path, with the path off and on. Off,
+the agent logs `FR-119: frame rate decided` with `want=144`; on, `want=60` and
+`refused=Some((144, ViewerRefresh))`. FR-135's S14, whether a worker's `requestAnimationFrame`
+follows the panel under `desynchronized`, comes before the default flips.
 
 Detail: [remote-control.md §5.1h](remote-control.md#51h-a-session-says-what-it-got-fr-135-r2).
 

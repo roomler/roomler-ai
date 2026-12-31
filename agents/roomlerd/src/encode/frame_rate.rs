@@ -56,15 +56,6 @@ pub fn parse_viewer_hz(msg: &serde_json::Value) -> Option<u32> {
     (1..=VIEWER_HZ_MAX).contains(&hz).then_some(hz)
 }
 
-/// FR-135 R2 — `ROOMLERD_VIEWER_HZ_CAP`, default OFF. On, the grant reads the
-/// viewer's measured refresh. Off, it is only stored and logged, and no answer
-/// changes. The one agent-behaviour change in FR-135's Wave A, so it rides after
-/// FR-135 §7.1's gates, and R0 folds it into its keys. Read once per pump.
-#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
-pub fn viewer_hz_cap_enabled() -> bool {
-    tunnel_core::env::flag("VIEWER_HZ_CAP", false)
-}
-
 /// P2b-17b — whether an `rc:fps` message asks to trial its rate again. Only a
 /// literal `true` counts: anything else is an ordinary ask.
 pub fn parse_retry(msg: &serde_json::Value) -> bool {
@@ -95,8 +86,8 @@ pub enum Reason {
     /// the ceiling the higher rate needs.
     Pipe,
     /// FR-135 R2 — the viewer's own screen refreshes slower than the ask, so the
-    /// frames above its rate would never be seen. Only under
-    /// `ROOMLERD_VIEWER_HZ_CAP=1`.
+    /// frames above its rate would never be seen. Only on the media path
+    /// `viewer_hz_cap` (FR-167 AC25).
     ViewerRefresh,
 }
 
@@ -193,8 +184,9 @@ pub struct GrantInputs {
     pub constrained: bool,
     /// The captured display's refresh rate, when the agent could read it.
     pub refresh_hz: Option<u16>,
-    /// FR-135 R2 — the viewers' measured refresh, merged by `min`. `None` with
-    /// `ROOMLERD_VIEWER_HZ_CAP` off, which leaves every answer as it was.
+    /// FR-135 R2 — the viewers' measured refresh, merged by `min`. `None` until
+    /// one has said, and always where the session does not run the media path
+    /// `viewer_hz_cap`: either leaves every answer as it was.
     pub viewer_hz: Option<u32>,
     /// P2b-18 — what the grant reads about each rate in [`CHOICES`], in that
     /// order, so a refused ask can step down one rate at a time
@@ -531,6 +523,10 @@ pub struct RateState {
     trial: Option<(ClassKey, TrialMeter)>,
     /// P2b-3 — what the last trial to conclude measured.
     concluded: Option<TrialSummary>,
+    /// FR-167 AC25 — a rate the viewers' screen took back before the stream ran
+    /// at it, so its encoder may still be opening ([`Self::open_failed`]). Set
+    /// only by [`Reason::ViewerRefresh`], so never off `viewer_hz_cap`.
+    overtaken: Option<u32>,
 }
 
 impl RateState {
@@ -541,6 +537,7 @@ impl RateState {
             decided: None,
             trial: None,
             concluded: None,
+            overtaken: None,
         }
     }
 
@@ -570,6 +567,16 @@ impl RateState {
         }
         let g = grant(&inputs);
         let changed = self.decided.as_ref().is_none_or(|(_, _, old)| *old != g);
+        let (was, now) = (self.want(), g.answer.fps);
+        if now > was {
+            // The next open is this rate's own.
+            self.overtaken = None;
+        } else if now < was
+            && was > self.running
+            && matches!(g.answer.refused, Some((_, Reason::ViewerRefresh)))
+        {
+            self.overtaken.get_or_insert(was);
+        }
         self.decided = Some((inputs, class, g));
         self.sync_trial();
         changed
@@ -603,6 +610,7 @@ impl RateState {
     /// The stream now runs at `fps`: a swap was adopted, an encoder opened at
     /// it, or the capture's pace moved down ahead of a swap.
     pub fn running_at(&mut self, fps: u32) {
+        self.overtaken = None;
         self.running = fps;
         self.sync_trial();
     }
@@ -617,6 +625,12 @@ impl RateState {
         self.decided
             .as_ref()
             .map_or(self.running, |(_, _, g)| g.answer.fps)
+    }
+
+    /// The rate an open in flight is for: what the grant wants, or the rate the
+    /// viewers' screen took back while it was opening.
+    pub fn opening(&self) -> u32 {
+        self.overtaken.unwrap_or_else(|| self.want())
     }
 
     /// A trial runs exactly while the stream runs at a rate granted as one,
@@ -664,17 +678,22 @@ impl RateState {
     /// at once on a card at its session limit), and the next session tries
     /// again. `false` when nothing above the cap was granted, so there is
     /// nothing to fail.
+    ///
+    /// FR-167 AC25 — on `viewer_hz_cap` the refresh often comes while the first
+    /// grant's encoder is opening. A failure then is that rate's
+    /// ([`Self::opening`]), and the lower one just granted is still to be tried.
     pub fn open_failed(&mut self) -> bool {
+        let opening = self.opening();
+        self.overtaken = None;
         let Some((inputs, class, g)) = self.decided.clone() else {
             return false;
         };
         if g.answer.fps <= inputs.cap {
             return false;
         }
-        // The rate that did not open is the granted one: below the ask after
-        // a step down.
-        self.verdicts
-            .push((class.at(g.answer.fps), Verdict::Failed));
+        // The rate that did not open is the granted one, below the ask after
+        // a step down, unless the viewers' screen overtook its open.
+        self.verdicts.push((class.at(opening), Verdict::Failed));
         self.decided = None;
         self.decide(inputs, class);
         true
@@ -1095,16 +1114,6 @@ mod tests {
     #[test]
     fn the_viewer_refresh_reason_keeps_its_wire_word() {
         assert_eq!(Reason::ViewerRefresh.wire(), "viewer_refresh");
-    }
-
-    #[test]
-    fn the_viewer_hz_cap_is_off_unless_told() {
-        use tunnel_core::env::test_env::{Saved, set};
-        let _saved = Saved::cleared("VIEWER_HZ_CAP");
-        assert!(!viewer_hz_cap_enabled());
-        // SAFETY: this test alone touches this variable, and restores it on drop.
-        unsafe { set("VIEWER_HZ_CAP", "1") };
-        assert!(viewer_hz_cap_enabled());
     }
 
     fn inputs() -> GrantInputs {
@@ -2116,8 +2125,19 @@ mod tests {
         s.decide(ask_on(144, None), k.clone());
         s.decide(ask_on(144, Some(60)), k.clone());
         assert!(!s.open_failed());
-        s.decide(ask_on(144, Some(144)), k);
+        s.decide(ask_on(144, Some(144)), k.clone());
         assert_eq!(s.want(), 144, "a faster screen tries it");
+
+        // Taken back before its open began: what fails later is not its fault.
+        let mut s = RateState::new(60, Vec::new());
+        s.decide(ask_on(144, None), k.clone());
+        s.decide(ask_on(144, Some(60)), k.clone());
+        s.decide(ask_on(144, Some(120)), k.clone());
+        assert_eq!((s.want(), s.opening()), (120, 120));
+        assert!(s.open_failed());
+        assert_eq!(s.want(), 60, "120 is out");
+        s.decide(ask_on(144, Some(144)), k);
+        assert_eq!(s.want(), 144, "144 was never tried");
     }
 
     /// An ask the cap covers wants the cap, with no trial and nothing to
