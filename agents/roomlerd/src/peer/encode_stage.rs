@@ -371,7 +371,9 @@ impl ShellState {
                 crate::encode::priority_relay_cap_for(prio, constrained, caps),
                 |p| crate::encode::priority_relay_cap_for(p, constrained, caps),
             ),
-            slow_link_cap: self.pipeline.slow_link_cap(self.slow_link_profile, prio),
+            slow_link_cap: self
+                .pipeline
+                .slow_link_cap(self.slow_link_profile, crate::encode::priority::BALANCED),
             refined,
             refined_cap: self.controller.knobs.refined_cap,
             soft_cap: self.controller.governor.auto_res_cap(),
