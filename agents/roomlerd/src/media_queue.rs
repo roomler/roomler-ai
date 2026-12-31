@@ -11,8 +11,10 @@
 //!
 //! The path's rate is read from sends that block, and one blocks only on a full
 //! queue. A gate that keeps the queue short so takes its own reading away: a path
-//! that falls would be held to its old rate for a minute. So what leaves behind a
-//! shut gate is a reading too (`Frames::carried`).
+//! that falls would be held to its old rate for a minute. So what comes through
+//! behind a shut gate is a reading too (`Frames::carried`). Both count what the far
+//! end acknowledged, of every channel: what leaves SCTP's queue also fills the
+//! window, and what a file sends beside the video the path carries too.
 //!
 //! The gate never waits for the send task: where the two meet, it keeps its
 //! last answer, or loses a reading (FR-167 D28, no lock on the encode path).
@@ -21,10 +23,10 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::sctp::association::gauges::GaugeReader;
+use webrtc::sctp::association::{delivery::DeliveryClock, gauges::GaugeReader};
 
 use crate::encode::goodput::{BlockedSend, GoodputSink, MIN_WINDOW_BLOCKED};
 use crate::encode::rate_profile::{carried_queue_bytes, direct_gate_trips};
@@ -35,22 +37,31 @@ pub trait Queue: Send + Sync {
     fn written(&self) -> u64;
     /// All of that which has left it.
     fn sent(&self) -> u64;
+    /// All that the far end has acknowledged, each byte once.
+    fn acked(&self) -> u64;
     /// The rate loss limits what leaves it to (#5485), bits a second; 0 for none.
     fn limit_bps(&self) -> u64;
 }
 
-impl Queue for GaugeReader {
+/// An association's.
+#[derive(Clone)]
+pub struct Sctp(pub GaugeReader, pub DeliveryClock);
+
+impl Queue for Sctp {
     fn written(&self) -> u64 {
         // It counts a chunk just after it queued it, so one that leaves at once
         // takes `pending_bytes` below 0 for a moment: the sum stays right.
-        let g = self.peek();
+        let g = self.0.peek();
         g.sent_bytes.wrapping_add(g.pending_bytes)
     }
     fn sent(&self) -> u64 {
-        self.peek().sent_bytes
+        self.0.peek().sent_bytes
+    }
+    fn acked(&self) -> u64 {
+        self.1.read().acked_bytes
     }
     fn limit_bps(&self) -> u64 {
-        self.peek().limit.map_or(0, |l| l.bps)
+        self.0.peek().limit.map_or(0, |l| l.bps)
     }
 }
 
@@ -58,9 +69,12 @@ impl Queue for GaugeReader {
 /// clearly under that one, a quarter for the repairs that go first. A limit
 /// climbs past what a slow path carries, so its being there says nothing.
 fn of_the_path(read: &BlockedSend, limit_bps: u64) -> bool {
-    let bps = read.beside as f64 * 8.0 / read.elapsed.as_secs_f64();
+    let bps = read.whole().bytes as f64 * 8.0 / read.elapsed.as_secs_f64();
     limit_bps == 0 || bps < limit_bps as f64 * 0.75
 }
+
+/// A path that lets nothing through for so long stands still.
+const STILL: Duration = Duration::from_millis(200);
 
 /// A frame's bytes, when the pump handed it over, and whether it is a key frame.
 #[derive(Debug, Clone, Copy)]
@@ -74,8 +88,8 @@ struct Handed {
 #[derive(Debug, Clone, Copy)]
 struct Span {
     from: Instant,
-    /// What had left by then, of every channel, bytes.
-    sent: u64,
+    /// What the far end had acknowledged by then, of every channel, bytes.
+    acked: u64,
     key: bool,
 }
 
@@ -90,7 +104,7 @@ struct Frames {
     key: bool,
     /// From the gate's shutting until the queue runs empty.
     full: bool,
-    /// What had left when the gate last looked, bytes.
+    /// What was acknowledged when the gate last looked, bytes.
     seen: u64,
     span: Option<Span>,
 }
@@ -120,11 +134,13 @@ impl Frames {
     }
 
     /// What the path carried once the gate has shut, for as long as the queue
-    /// has not run empty since: all that left it, a file's bytes too, over
-    /// [`MIN_WINDOW_BLOCKED`] at least. `sent` was read at `now`. Where nothing
-    /// left for that long the path stood still, and what follows is read anew.
-    fn carried(&mut self, shuts: bool, sent: u64, now: Instant) -> Option<BlockedSend> {
-        let moved = sent > std::mem::replace(&mut self.seen, sent);
+    /// has not run empty since: all that was acknowledged, a file's bytes too, and
+    /// not what was handed to the window, which grows into a deep queue on the way.
+    /// From one acknowledgement to another, since a wireless line lets them go in
+    /// lumps, over [`MIN_WINDOW_BLOCKED`] at least. Where none came for [`STILL`]
+    /// the path stood still, and what follows is read anew.
+    fn carried(&mut self, shuts: bool, acked: u64, now: Instant) -> Option<BlockedSend> {
+        let moved = acked > std::mem::replace(&mut self.seen, acked);
         let first_is_key = self.taken.front().is_some_and(|(_, f)| f.key);
         let key = std::mem::take(&mut self.key) || first_is_key;
         self.full |= shuts;
@@ -133,9 +149,11 @@ impl Frames {
         }
         let next = Span {
             from: now,
-            sent,
+            acked,
             key: false,
         };
+        let late = |s: &mut Span| now.saturating_duration_since(s.from) > STILL;
+        self.span.take_if(late);
         let Some(span) = &mut self.span else {
             self.span = moved.then_some(next);
             return None;
@@ -145,13 +163,13 @@ impl Frames {
             bytes: 0,
             elapsed: now.saturating_duration_since(span.from),
             keyframe: span.key,
-            beside: sent - span.sent,
+            path: Some(acked - span.acked),
         };
-        if read.elapsed < MIN_WINDOW_BLOCKED {
+        if !moved || read.elapsed < MIN_WINDOW_BLOCKED {
             return None;
         }
-        self.span = (read.beside > 0).then_some(next);
-        (read.beside > 0).then_some(read)
+        self.span = Some(next);
+        Some(read)
     }
 }
 
@@ -234,7 +252,8 @@ impl Waiting {
     /// The video of the session on `pc`.
     pub fn of(pc: &RTCPeerConnection, goodput: GoodputSink) -> Self {
         let sctp = pc.sctp();
-        Self::on(move || Some(Box::new(sctp.gauges()?)), goodput)
+        let find = move || Some(Sctp(sctp.gauges()?, sctp.delivery_clock()?));
+        Self::on(move || Some(Box::new(find()?)), goodput)
     }
 
     fn queue(&self) -> Option<&dyn Queue> {
@@ -251,7 +270,7 @@ impl Waiting {
         Writing {
             waiting: self,
             len,
-            sent: self.queue().map(Queue::sent),
+            acked: self.queue().map(Queue::acked),
         }
     }
 
@@ -269,7 +288,8 @@ impl Waiting {
         frames.drop_sent(sent);
         let waits = frames.waits(ledger, now);
         let shuts = direct_gate_trips(waits.bytes, budget, usize::MAX, waits.ms, bound_ms);
-        let carried = frames.carried(shuts, sent, now);
+        let acked = queue.map_or(0, Queue::acked);
+        let carried = frames.carried(shuts, acked, now);
         drop(frames);
         let limit_bps = || queue.map_or(0, Queue::limit_bps);
         if let Some(read) = carried.filter(|r| of_the_path(r, limit_bps())) {
@@ -315,19 +335,18 @@ pub fn word(waiting: Option<&Waiting>) -> String {
 pub struct Writing<'a> {
     waiting: &'a Waiting,
     len: usize,
-    /// All that had ever left SCTP's queue when its own write began.
-    sent: Option<u64>,
+    /// All that was ever acknowledged when its own write began.
+    acked: Option<u64>,
 }
 
 impl Writing<'_> {
-    /// What left SCTP's queue over its own bytes since its write began: another
-    /// channel's, a file's for one, since a send that waits is let in as room is
-    /// made for it. What was let in meanwhile says nothing, that is as large as a
-    /// message. 0 where SCTP's queue is not known.
-    pub fn beside(&self) -> u64 {
-        let now = self.waiting.queue().map(Queue::sent);
-        let left = now.zip(self.sent).map(|(now, then)| now - then);
-        left.map_or(0, |left| left.saturating_sub(self.len as u64))
+    /// What the path has carried since its write began, of every channel: what the
+    /// far end acknowledged. Neither what was let into SCTP's queue meanwhile, which
+    /// is as large as a message, nor what left it, which the window's growing makes
+    /// more. `None` where the association is not known.
+    pub fn carried(&self) -> Option<u64> {
+        let now = self.waiting.queue().map(Queue::acked)?;
+        Some(now - self.acked?)
     }
 
     /// SCTP took its last byte, and the ledger holds it no more.

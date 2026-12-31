@@ -154,18 +154,17 @@ pub struct BlockedSend {
     /// send growing the window again: its drain rate is the ramp, not the
     /// path. The governor reads this to tell the two apart.
     pub keyframe: bool,
-    /// #5466 — what left for other channels meanwhile, bytes, a file's for one: the
-    /// path carried that too, and without it the rate is the video's share. What
-    /// left behind a shut gate is all here: nobody says whose it was.
-    pub beside: u64,
+    /// #5466 — what the path carried meanwhile, bytes, of every channel: what the far
+    /// end acknowledged. `None` where that is not known. What came through behind a
+    /// shut gate has no `bytes`: nobody says whose it was.
+    pub path: Option<u64>,
 }
 
 impl BlockedSend {
     /// #5466 — the path's, not the video's share of it.
     pub fn whole(self) -> Self {
         Self {
-            bytes: self.bytes + self.beside,
-            beside: 0,
+            bytes: self.path.unwrap_or(self.bytes),
             ..self
         }
     }
@@ -209,12 +208,12 @@ impl GoodputSink {
     /// FR-119 P2b-13 — [`Self::record`], saying whether the frame was a
     /// keyframe (the send tasks read it from the frame's own header).
     pub fn record_frame(&self, bytes: u64, elapsed: Duration, keyframe: bool) {
-        self.record_beside(bytes, elapsed, keyframe, 0);
+        self.record_on(bytes, elapsed, keyframe, None);
     }
 
-    /// [`Self::record_frame`], and what left for other channels meanwhile
-    /// ([`BlockedSend::beside`]).
-    pub fn record_beside(&self, bytes: u64, elapsed: Duration, keyframe: bool, beside: u64) {
+    /// [`Self::record_frame`], and what the path carried meanwhile
+    /// ([`BlockedSend::path`]).
+    pub fn record_on(&self, bytes: u64, elapsed: Duration, keyframe: bool, path: Option<u64>) {
         if elapsed < MIN_BLOCKED_SEND || bytes == 0 {
             return;
         }
@@ -225,7 +224,7 @@ impl GoodputSink {
                     bytes,
                     elapsed,
                     keyframe,
-                    beside,
+                    path,
                 },
             );
         }
@@ -399,7 +398,7 @@ mod tests {
             bytes,
             elapsed: Duration::from_millis(ms),
             keyframe: false,
-            beside: 0,
+            path: None,
         }
     }
 
@@ -444,10 +443,11 @@ mod tests {
     fn other_channels_bytes_are_the_path_s_and_not_the_video_s() {
         let t0 = Instant::now();
         let sent = BlockedSend {
-            beside: 65_000,
+            path: Some(75_000),
             ..sample(10_000, 200)
         };
-        for (read, bps) in [(sent, 400_000), (sent.whole(), 3_000_000)] {
+        let alone = sample(10_000, 200).whole();
+        for (read, bps) in [(sent, 400_000), (sent.whole(), 3_000_000), (alone, 400_000)] {
             let mut e = GoodputEstimator::new();
             assert!(e.observe_window(&[read], t0));
             assert_eq!(e.estimate_bps(t0), Some(bps));

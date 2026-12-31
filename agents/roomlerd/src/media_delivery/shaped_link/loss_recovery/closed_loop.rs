@@ -15,7 +15,7 @@ use crate::encode::governor::{GateSkip, GovernorFlags, RateGovernor};
 use crate::encode::rate_profile;
 use crate::encode::viewer_rate::{self, ViewerFeedback};
 use crate::media_inflight::{SendWait, SendWaitSince};
-use crate::media_queue::{Queue, Waiting, Writing};
+use crate::media_queue::{Queue, Sctp, Waiting, Writing};
 
 const FPS: u32 = 30;
 const CAPTURE: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
@@ -194,7 +194,8 @@ pub(super) async fn over(
         Instant::now(),
     );
     let waiting = (queue_time != QueueTime::Off).then(|| {
-        let sctp = (queue_time == QueueTime::On).then(|| gauges.clone());
+        let sctp = || Sctp(gauges.clone(), agent.delivery_clock());
+        let sctp = (queue_time == QueueTime::On).then(sctp);
         let find = move || Some(Box::new(sctp.clone()?) as Box<dyn Queue>);
         Arc::new(Waiting::on(find, governor.goodput_sink()))
     });
@@ -218,8 +219,8 @@ pub(super) async fn over(
                 written.fetch_add(len as u64, Ordering::Relaxed);
                 inflight.fetch_sub(len as u64, Ordering::Relaxed);
                 *head.lock().unwrap() = None;
-                let beside = writing.as_ref().map_or(0, Writing::beside);
-                sink.record_beside(len as u64, began.elapsed(), k == 0, beside);
+                let carried = writing.as_ref().and_then(Writing::carried);
+                sink.record_on(len as u64, began.elapsed(), k == 0, carried);
                 if let Some(w) = writing {
                     w.taken();
                 }
@@ -682,7 +683,7 @@ fn drags(seed: u64, frames: usize) -> Vec<Option<(usize, bool)>> {
 /// that rises after 30 s, and on 50 Mbit/s, a window dragged over it too. All the
 /// arms at once: what this host does to one it does to the others.
 #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
-#[ignore = "seventeen minutes on the real clock: run it alone"]
+#[ignore = "nineteen minutes on the real clock: run it alone"]
 async fn a_slow_path_with_the_controller_in_the_loop() {
     #[cfg(target_os = "windows")]
     let _timer = crate::win_timer::TimerResolutionGuard::request_1ms();
@@ -692,6 +693,7 @@ async fn a_slow_path_with_the_controller_in_the_loop() {
     for (name, from, to, screen, depth) in [
         ("1.2", 1_200_000, 1_200_000, work, 100),
         ("1.2", 1_200_000, 1_200_000, work, 60_000),
+        ("2", 2 * M, 2 * M, work, 1_000),
         ("4", 4 * M, 4 * M, work, 100),
         ("4", 4 * M, 4 * M, work, 60_000),
         ("4 to 1.2", 4 * M, 1_200_000, work, 100),

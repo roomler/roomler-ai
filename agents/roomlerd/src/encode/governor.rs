@@ -367,8 +367,8 @@ pub struct RateGovernor {
     // nominal ceiling to `derived_ceiling_bps(G)` while an estimate
     // holds. The heartbeat still reports the raw estimate + counts.
     goodput: GoodputEstimator,
-    /// #5466 — the same of the whole path, a direct one's: with what left for the
-    /// other channels, and behind a shut gate. `goodput` is the video's share of
+    /// #5466 — the same of the whole path, a direct one's: what the far end
+    /// acknowledged of every channel, behind a shut gate too. `goodput` is the video's share of
     /// it, as ever, and where a file runs beside the video that is no slow path.
     whole: GoodputEstimator,
     /// #5466 — whether a direct path read slow more than once.
@@ -1217,17 +1217,22 @@ impl RateGovernor {
             limited_bps,
             CeilingSource::Limit,
         );
-        // #5466 — under `queue_time` the path's rate bounds it as well: it goes on
-        // being read where a send blocks no more. The share alone takes it down to
-        // the picture's floor and no further: only a slow path lowers that. Said
-        // here, since a floor that a path let down comes back no higher than the
-        // ceiling, and a ceiling no lower than the floor: each held the other down.
+        // #5466 — under `queue_time` the path's rate bounds it as well: where the path
+        // is slow, and where that is still read and a send blocks no more. The share
+        // alone takes it down to the picture's floor and no further: only a slow path
+        // lowers that. Said here, since a floor that a path let down comes back no
+        // higher than the ceiling, and a ceiling no lower than the floor: each held
+        // the other down.
         let ceiling_bps = if self.measured_ceiling && !constrained {
             use super::goodput::derived_ceiling_bps as derived;
             let share = self.goodput.estimate_bps(now).map(derived);
+            let newer = self.whole.sampled_at() > self.goodput.sampled_at();
             let whole = self.carried_bps(now, constrained).map(derived);
             let least = whole.map_or(0, |bps| bps.min(floor_bps));
-            let reads = [share.map(|bps| bps.max(least)), whole];
+            let reads = [
+                share.map(|bps| bps.max(least)),
+                whole.filter(|_| slow || newer),
+            ];
             reads.into_iter().flatten().fold(ceiling_bps, u32::min)
         } else {
             ceiling_bps
@@ -3871,19 +3876,22 @@ mod tests {
         };
         const TOOK: Duration = Duration::from_millis(20);
         // 400 kbit/s of a path of 8.
-        let share = |s: &GoodputSink| s.record_beside(1_000, TOOK, false, 19_000);
+        let share = |s: &GoodputSink| s.record_on(1_000, TOOK, false, Some(20_000));
         let on = read(true, share);
         assert_eq!(on, ((Some(8_000_000), None), Some(400_000), nominal));
         let off = read(false, share);
         assert_eq!((off.1, off.2), (on.1, on.2), "as without it");
         // 400 kbit/s of a path of 800.
-        let slow = read(true, |s| s.record_beside(1_000, TOOK, false, 1_000));
+        let slow = read(true, |s| s.record_on(1_000, TOOK, false, Some(2_000)));
         assert_eq!(slow.0, (Some(800_000), Some(680_000)));
+        // SCTP took 1.6 Mbit/s, and the path carried 1.0.
+        let over = read(true, |s| s.record_on(4_000, TOOK, false, Some(2_500)));
+        assert_eq!((over.0.0, over.1), (Some(1_000_000), Some(1_600_000)));
         const LEFT: BlockedSend = BlockedSend {
             bytes: 0,
             elapsed: TOOK,
             keyframe: false,
-            beside: 2_000,
+            path: Some(2_000),
         };
         let gate = read(true, |s| s.offer(LEFT));
         assert_eq!((gate.0, gate.1), ((Some(800_000), Some(680_000)), None));

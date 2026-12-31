@@ -18,6 +18,8 @@ use crate::encode::rate_profile as rp;
 struct Moved {
     written: AtomicU64,
     sent: AtomicU64,
+    /// Of what was sent, how much the far end has not acknowledged.
+    out: AtomicU64,
     limit: AtomicU64,
 }
 
@@ -27,6 +29,9 @@ impl Queue for Arc<Moved> {
     }
     fn sent(&self) -> u64 {
         self.sent.load(Relaxed)
+    }
+    fn acked(&self) -> u64 {
+        self.sent.load(Relaxed) - self.out.load(Relaxed)
     }
     fn limit_bps(&self) -> u64 {
         self.limit.load(Relaxed)
@@ -124,10 +129,12 @@ fn a_file_on_its_way_does_not_shut_the_gate() {
 }
 
 /// Four frames of 10 KB in SCTP's queue that leave 50 ms apart, the gate shut
-/// by them: what it reads of the path. `before` changes the queue first, and
-/// `at` is what happens when the second is out.
+/// by them, and each time `grows` more of it only fills the way: what the gate
+/// reads of the path. `before` changes the queue first, and `at` is what happens
+/// when the second is out.
 fn read(
     budget: usize,
+    grows: u64,
     before: impl Fn(&Moved),
     at: impl Fn(&Waiting, &Arc<Moved>, Instant),
 ) -> Vec<(u64, u128)> {
@@ -145,6 +152,7 @@ fn read(
     w.shuts(0, budget, 150, t0 + ms(200));
     for n in 1..=4 {
         q.sent.store(first + n * 10_000, Relaxed);
+        q.out.fetch_add(grows, Relaxed);
         w.shuts(0, budget, 150, t0 + ms(200 + 50 * n));
         if n == 2 {
             at(&w, &q, t0 + ms(300));
@@ -153,7 +161,7 @@ fn read(
     let read = sink.drain();
     assert!(read.iter().all(|s| !s.keyframe));
     read.iter()
-        .map(|s| (s.beside, s.elapsed.as_millis()))
+        .map(|s| (s.whole().bytes, s.elapsed.as_millis()))
         .collect()
 }
 
@@ -163,11 +171,13 @@ fn read(
 fn a_shut_gate_reads_what_the_path_carries() {
     // The second and the third in 100 ms, 1.6 Mbit/s; with the fourth the queue
     // is empty, since when nobody knows.
-    assert_eq!(read(16_384, |_| (), |_, _, _| ()), [(20_000, 100)]);
+    assert_eq!(read(16_384, 0, |_| (), |_, _, _| ()), [(20_000, 100)]);
+    // What leaves SCTP's queue only to fill a deeper one on the way was not carried.
+    assert_eq!(read(16_384, 4_000, |_| (), |_, _, _| ()), [(12_000, 100)]);
     // A file's bytes before them are not in it, and those between them are: the
     // path carried them in that time.
     let file = |q: &Moved| q.written.store(90_000, Relaxed);
-    assert_eq!(read(16_384, file, |_, _, _| ()), [(20_000, 100)]);
+    assert_eq!(read(16_384, 0, file, |_, _, _| ()), [(20_000, 100)]);
     let (q, t0, sink) = (
         Arc::<Moved>::default(),
         Instant::now(),
@@ -184,12 +194,13 @@ fn a_shut_gate_reads_what_the_path_carries() {
         w.shuts(0, 16_384, 150, t0 + ms(200 + 100 * n));
     }
     let read = sink.drain();
-    let read: Vec<_> = read.iter().map(|s| (s.bytes, s.beside)).collect();
-    assert_eq!(read, [(0, 10_000)], "whose they were nobody says");
+    let read: Vec<_> = read.iter().map(|s| (s.bytes, s.path)).collect();
+    assert_eq!(read, [(0, Some(10_000))], "whose they were nobody says");
 }
 
-/// It counts what left, not frames; and where nothing leaves for 60 ms the path
-/// stands still: that time is in no reading.
+/// It counts what came through, not frames; and where nothing does for 200 ms the
+/// path stands still: that time is in no reading. A wireless line lets go in lumps:
+/// each is read over the time it took.
 #[test]
 fn a_reading_counts_bytes_and_no_stall() {
     let (q, t0) = (Arc::<Moved>::default(), Instant::now());
@@ -219,21 +230,33 @@ fn a_reading_counts_bytes_and_no_stall() {
     let read = sink.drain();
     let read: Vec<_> = read
         .iter()
-        .map(|s| (s.beside, s.elapsed.as_millis()))
+        .map(|s| (s.whole().bytes, s.elapsed.as_millis()))
         .collect();
     assert_eq!(read, [(8_000, 60), (6_000, 60)]);
+    // 1.6 Mbit/s in lumps of 100 ms, once the path stood still again.
+    for _ in 0..4 {
+        takes(&w, &q, 40_000, t0);
+    }
+    for at in (900..1_500).step_by(33) {
+        q.sent.store(out + (at - 900) / 100 * 20_000, Relaxed);
+        w.shuts(0, 16_384, 150, t0 + ms(at));
+    }
+    let read: Vec<_> = sink.drain().iter().map(|s| s.whole()).collect();
+    let bytes: u64 = read.iter().map(|s| s.bytes).sum();
+    let took: u128 = read.iter().map(|s| s.elapsed.as_millis()).sum();
+    assert_eq!((read.len(), bytes, took), (4, 80_000, 396));
 }
 
 /// None where the gate never shut, where what left is what loss limits it to, and
 /// over a time in which the queue ran empty.
 #[test]
 fn only_a_full_queue_and_the_path_s_own_rate_is_a_reading() {
-    assert_eq!(read(usize::MAX, |_| (), |_, _, _| ()), []);
+    assert_eq!(read(usize::MAX, 0, |_| (), |_, _, _| ()), []);
     // It reads 1.6 Mbit/s: that is a limit of 2, and not one of 2.4.
     let limited = |bps| move |q: &Moved| q.limit.store(bps, Relaxed);
-    assert_eq!(read(16_384, limited(2_000_000), |_, _, _| ()), []);
+    assert_eq!(read(16_384, 0, limited(2_000_000), |_, _, _| ()), []);
     let (over, none) = (limited(2_400_000), |_: &Waiting, _: &Arc<Moved>, _| ());
-    assert_eq!(read(16_384, over, none), [(20_000, 100)]);
+    assert_eq!(read(16_384, 0, over, none), [(20_000, 100)]);
     // All four are out before the gate looks again, and three more came.
     let empty = |w: &Waiting, q: &Arc<Moved>, at: Instant| {
         q.sent.store(40_000, Relaxed);
@@ -242,26 +265,29 @@ fn only_a_full_queue_and_the_path_s_own_rate_is_a_reading() {
         }
         q.sent.store(50_000, Relaxed);
     };
-    assert_eq!(read(usize::MAX - 1, |_| (), empty), []);
-    assert_eq!(read(16_384, |_| (), empty), []);
+    assert_eq!(read(usize::MAX - 1, 0, |_| (), empty), []);
+    assert_eq!(read(16_384, 0, |_| (), empty), []);
 }
 
-/// What a send takes is the path's time for all that left meanwhile, a file's
-/// bytes too, and not for a message of 64 KiB that was let in just then.
+/// What a send takes is the path's time for all that came through meanwhile, a
+/// file's bytes too, and not for a message of 64 KiB that was let in just then, nor
+/// for what left SCTP's queue and is on its way.
 #[test]
-fn a_send_counts_what_left_beside_it() {
+fn a_send_counts_what_the_path_carried_meanwhile() {
     let (q, t0) = (Arc::<Moved>::default(), Instant::now());
     let w = on(&q, GoodputSink::default());
     q.written.store(131_072, Relaxed);
+    q.sent.store(9_000, Relaxed);
+    q.out.store(5_000, Relaxed);
     let frame = w.writing(2_000, t0, false);
-    q.sent.store(1_500, Relaxed);
-    assert_eq!(frame.beside(), 0, "its own");
+    assert_eq!(frame.carried(), Some(0));
     q.written.fetch_add(65_536 + 2_000, Relaxed);
-    assert_eq!(frame.beside(), 0, "let in is not out");
-    q.sent.store(12_000, Relaxed);
-    assert_eq!(frame.beside(), 10_000);
+    assert_eq!(frame.carried(), Some(0), "let in is not out");
+    q.sent.store(21_000, Relaxed);
+    q.out.store(8_000, Relaxed);
+    assert_eq!(frame.carried(), Some(9_000), "out is not there yet");
     drop(frame);
-    assert_eq!(alone().writing(2_000, t0, false).beside(), 0, "not known");
+    assert_eq!(alone().writing(2_000, t0, false).carried(), None);
 }
 
 /// A key frame's send is SCTP's window growing: its reading says so, as a
@@ -544,8 +570,8 @@ fn arc_beside(
             out.bytes += f.len;
             marks.push_back((q.written.load(Relaxed), f.k));
             waits.push((now - f.at).as_secs_f64() * 1e3);
-            let beside = f.guard.as_ref().map_or(0, Writing::beside);
-            sink.record_beside(f.len as u64, now - f.began, f.k == 0, beside);
+            let carried = f.guard.as_ref().and_then(Writing::carried);
+            sink.record_on(f.len as u64, now - f.began, f.k == 0, carried);
             if let Some(guard) = f.guard {
                 guard.taken();
             }
@@ -687,6 +713,9 @@ fn the_floor_of_a_large_desktop_goes_under_a_slow_direct_path() {
     let off = arc(steady(1_200_000), 20, Rules::Off, false, person);
     assert_eq!(off.floor, None);
     assert!(off.target.iter().skip(10).all(|&t| t >= floor));
+    // The ceiling is the path's as well: what SCTP took of a send is more.
+    let drag = arc(steady(800_000), 100, Rules::On, false, drags);
+    assert!(drag.age(10, 90) < 500, "{:?}", drag.three(10));
     // 4 Mbit/s is over the floor: 85 % of it is no lower.
     assert_eq!(
         arc(steady(4_000_000), 20, Rules::On, false, person).floor,
@@ -739,11 +768,11 @@ fn drags(k: u64) -> usize {
     }
 }
 
-/// A shut gate's readings also set the ceiling, so on a fast path they may not
-/// come from its own doing: under a window dragged at more than it carries, and
-/// over a stall that loses nothing, the target, the bytes and the ages are those
-/// without them. And one stall, which a blocked send reads as a path of 1 Mbit/s,
-/// does not take the floor with it: they are those without `queue_time`, too.
+/// The path's rate also sets the ceiling, so on a fast path it may not come from the
+/// gate's own doing: under a window dragged at more than it carries, and over a stall
+/// that loses nothing, the target, the bytes and the ages are those without it. And
+/// one stall, which a blocked send reads as a path of 1 Mbit/s, does not take the
+/// floor with it: they are those without `queue_time`, too.
 #[test]
 fn a_fast_path_and_its_stalls_read_nothing_new() {
     let mut shut = 0;
@@ -764,8 +793,7 @@ fn a_fast_path_and_its_stalls_read_nothing_new() {
                 let of = |rules| arc(way, 80, rules, false, screen);
                 let [off, agent, on] = [Rules::Off, Rules::Agent, Rules::On].map(of);
                 let named = format!("{bps} Mbit/s, {stall} ms at {from}");
-                // One more or less of a drag's; none of a stall's is the gate's.
-                assert!(on.readings.abs_diff(agent.readings) <= 1, "{named}");
+                assert!(on.readings <= agent.readings + 1, "{named}");
                 for (is, was) in [(&agent, &off), (&on, &off), (&on, &agent)] {
                     for (is, was) in is.target.iter().zip(&was.target) {
                         assert!(*is >= was / 100 * 95, "{named}: {is} for {was}");
@@ -832,16 +860,27 @@ fn a_path_that_falls_beside_other_channels_is_followed() {
         file: 0..0,
         pointer: POINTER,
     };
-    for (named, others, from, to) in [
-        ("a file, 4 to 1.2", &file, 4_000_000, 1_200_000),
-        ("a pointer, 8 to 0.6", &pointer, 8_000_000, 600_000),
-        ("a pointer, 8 to 1.2", &pointer, 8_000_000, 1_200_000),
+    let none = Others::default();
+    for (named, others, from, to, lump) in [
+        ("a file, 4 to 1.2", &file, 4_000_000, 1_200_000, 60),
+        ("a file, 4 to 1.2", &file, 4_000_000, 1_200_000, 100),
+        ("a pointer, 8 to 0.6", &pointer, 8_000_000, 600_000, 60),
+        ("a pointer, 8 to 1.2", &pointer, 8_000_000, 1_200_000, 60),
+        ("nothing, 4 to 1.2", &none, 4_000_000, 1_200_000, 60),
+        ("nothing, 4 to 1.2", &none, 4_000_000, 1_200_000, 100),
     ] {
         for screen in [person as fn(u64) -> usize, busy] {
-            // It lets go in lumps of 60 ms, as a radio does.
+            // It lets go in lumps, as a radio does.
             let way = |t: u64, _: u64| {
                 let bps = if t < 30_000 { from } else { to };
-                (if t.is_multiple_of(60) { bps * 60 } else { 0 }, 0)
+                (
+                    if t.is_multiple_of(lump) {
+                        bps * lump
+                    } else {
+                        0
+                    },
+                    0,
+                )
             };
             let on = arc_beside(others, way, 60, Rules::On, false, screen);
             let off = arc_beside(others, way, 60, Rules::Off, false, screen);
@@ -852,7 +891,7 @@ fn a_path_that_falls_beside_other_channels_is_followed() {
                 on.reading.iter().skip(50).min().unwrap(),
             );
             let told = (on.three(30), off.three(30));
-            println!("{named}: read {least} to {most} from 50 on, ages {told:?}");
+            println!("{named}, {lump} ms: read {least} to {most} from 50 on, ages {told:?}");
             assert!(
                 u64::from(*most) <= to * 11 / 10,
                 "{named}: {:?}",
