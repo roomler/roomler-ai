@@ -562,16 +562,38 @@ Each row is one canary week: `zero_copy` set where it was unset, one restart, no
 |---|---|---|---|
 | CORPLAP-1 | `hevc_qsv`, `h264_qsv` | 2026-12-30T23:16Z | 2027-01-06T23:16Z |
 | MacBook-1 | `hevc_videotoolbox`, `h264_videotoolbox` | 2026-12-31T01:02Z | 2027-01-07T01:02Z |
-| the 2880×1800 laptop | `av1_qsv`, `hevc_qsv`, `h264_qsv` | 2026-12-31T07:51Z | paused at 08:49Z the same day |
+| the 2880×1800 laptop | `av1_qsv`, `hevc_qsv`, `h264_qsv` | 2026-12-31T11:31Z, its third start (below) | 2027-01-07T11:31Z |
 
-**The laptop's week starts at its second start.** The switch went on with a restart at 07:30Z. At 07:50Z the service ended
+**The laptop's first two starts do not count.** The switch went on with a restart at 07:30Z. At 07:50Z the service ended
 and was back 6 s later, with no session open. Most likely the laptop's own antivirus ended it: it logged two events
 against the daemon in the second before, right after test commands of ours: a check that compiled code, and a browser
 started over SSH. Which of the two it acted on is not known
 ([#5554](https://github.com/roomler/roomler-ai/issues/5554)).
 There was no crash event, no dump and no driver reset, and the last session on GPU frames had ended 5 minutes earlier. The
-GPU forms were proven again after it. At 08:49Z an open alert of that antivirus against the daemon was seen on the laptop,
-and its owner has to answer it. Until then nothing is sent to the laptop, and its week is paused.
+GPU forms were proven again after it. At 08:49Z an open alert of that antivirus against the daemon was seen on the laptop.
+Before anybody answered it, the antivirus had deleted the daemon's program file. Roomler was installed again with the
+setup wizard, and the daemon runs since 11:31:35Z, on 0.4.271. The device's settings outlived this: `zero_copy` was still
+on. So the week starts there, with no change and no restart of ours, and the operator has allowed the tests there again.
+
+**First sessions of the week.** One viewer, direct paths, desktops nobody was using. Every heartbeat of the five sessions
+reads `input_path=gpu`. No encoder failed and none was rebuilt, and both daemons ran on.
+The times per frame are the averages in each session's last heartbeat.
+
+| Device | Session | Encoder | Heartbeats | Capture + encode, ms | Readback, ms |
+|---|---|---|---|---|---|
+| the 2880×1800 laptop | 15:01:46Z to 15:02:58Z | `hevc_qsv` | 36 | 0.4 + 24.1 | 0 |
+| the 2880×1800 laptop | 15:03:29Z to 15:04:30Z | `av1_qsv` | 31 | 0.3 + 21.9 | 0 |
+| the 2880×1800 laptop | 15:04:43Z to 15:05:24Z | `h264_qsv` | 21 | 0.4 + 23.3 | 0 |
+| CORPLAP-1 | 15:05:56Z to 15:06:49Z | `hevc_qsv` | 27 | 3.6 + 10.4 | 0 |
+| CORPLAP-1 | 15:07:01Z to 15:07:41Z | `h264_qsv` | 21 | 3.5 + 9.0 | 0 |
+
+- **What they show:** the GPU form opens and holds in the process whose week is counted. **What they do not:** anything
+  about load. The desktops were still, so these are idle windows (§3d), and the weeks need sessions with motion.
+- CORPLAP-1 also had a session of somebody else from 11:15:03Z to 11:17:21Z: `hevc_qsv`, 69 heartbeats, all on GPU frames.
+- The laptop logged a few passes over the stall budget in every session, on all three encoders. After the encoder's open,
+  the dominant phase is `dc_lock`: the pump waited for the frame before it to leave
+  ([`stall-watch.md`](../stall-watch.md) §5). The encode itself stayed at 22 to 34 ms in those passes. So the wait
+  is on the sending side, not in the GPU form.
 
 **The last row at 1800 rows, before #5539.** One short session per codec on the 2880×1800 laptop, all with
 `input_path=gpu`, seen by one viewer that decodes on an NVIDIA GPU. The desktop was still. The numbers are the mean red,
@@ -584,8 +606,9 @@ green and blue of a whole canvas row.
 | `h264_qsv` | 50.5, 27.6, 28.4 | **3.5, 67.6, 0: green along the whole row** |
 
 So the fault [#5539](https://github.com/roomler/roomler-ai/pull/5539) fixes is real on an Intel device, and here only H.264
-showed it. That is one viewer's decoder: another may show it in HEVC too. The same rows are read again on a build that
-holds #5539.
+showed it. That is one viewer's decoder: another may show it in HEVC too. In the sessions after the new install it was
+the same: `h264_qsv` painted row 1799 green (1.0, 65.2, 0), the other two did not. The same rows are read again on a build
+that holds #5539.
 
 ### 2026-12-31: AC9 and AC10, on a throwaway Ubuntu guest
 
