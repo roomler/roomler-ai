@@ -3634,14 +3634,14 @@ carries `SO_NOSIGPIPE`, so no socket write raises it there.
 |---|---|---|
 | `forward`, `socks5` | the session ends, and a refusal that cannot heal still ends the command with the status and the line above | a log line is dropped (`LogStdout`, `cli.rs:1003`), and it serves on |
 | `enroll` (`enroll_cmd`, `cli.rs:1414`) | it says what failed and exits 1, and no config is written | its line is dropped: 0 once the config is written, 1 when the enrollment fails |
-| `self-update` (`self_update`, `agents/roomler-cli/src/update.rs:131`) | it says what failed and exits 1, and nothing is installed | its lines are dropped: 0 once it has checked or installed, 1 when it fails |
+| `self-update` (`self_update`, `agents/roomler-cli/src/update.rs:140`) | it says what failed and exits 1, and nothing is installed | its lines are dropped: 0 once it has checked or installed, 1 when it fails |
 
 `enroll` and `self-update` say their lines with `say!` (`print_line`, `cli.rs:1042`) on
 every OS, which drops a line whose reader has gone (`unless_epipe`, `cli.rs:1026`).
 `println!` panics on such a line once the signal is ignored, and on Windows, which has
 no SIGPIPE, it panicked already (exit 101). Where its stdout or stderr is not a
 terminal, `self-update`'s `.deb` install gives dpkg a pipe in its place and says dpkg's
-lines through the same writer (`run_to_its_end`, `agents/roomler-cli/src/update.rs:652`;
+lines through the same writer (`run_to_its_end`, `agents/roomler-cli/src/update.rs:698`;
 `write_line`, `cli.rs:1054`), so dpkg runs to its end when that reader has gone. Every
 other command, the `--daemon` forms included, ends quietly on a closed pipe, as a Unix
 tool does.
@@ -4070,8 +4070,8 @@ has the builder and its refusals.
 |---|---|---|---|---|
 | `roomler enroll`: `POST /api/tunnel-client/enroll` | `ENROLL`, `agents/roomler-cli/src/cli.rs:1503`: every enrollment's (`crates/agent-core/src/enrollment.rs:38`) | 60 s | 30 s | none |
 | The mesh's roster: `GET /api/tunnel-client/agents` | `ROSTER`, `agents/roomler-cli/src/mesh.rs:72` | 10 s | 10 s | none |
-| `self-update`'s release lookup (`GET /api/tunnel/latest-release`) and the artifact's `.asc` | `LOOKUP`, `agents/roomler-cli/src/update.rs:267` | 30 s | 30 s | none |
-| `self-update`'s download (`GET /api/tunnel/installer/<platform>`) | `DOWNLOAD`, `update.rs:278` | 600 s | 30 s | none |
+| `self-update`'s release lookup (`GET /api/tunnel/latest-release`) and the artifact's `.asc` | `LOOKUP`, `agents/roomler-cli/src/update.rs:313` | 30 s | 30 s | none |
+| `self-update`'s download (`GET /api/tunnel/installer/<platform>`) | `DOWNLOAD`, `update.rs:324` | 600 s | 30 s | none |
 | The token renewal before `forward` and `socks5` connect: `POST /api/tunnel-client/renew` | `RENEW`, `agents/roomler-cli/src/credential.rs:191` | 20 s | 20 s | 20 s for the whole |
 
 - **One rule sets the values.** A request whose whole is a minute or less lets
@@ -4080,8 +4080,8 @@ has the builder and its refusals.
   download connects within 30 s, as the setup wizard's download does, so a
   handshake that never finishes ends in half a minute, not ten.
 - **The self-update keeps the daemon's own wholes**: 30 s for its update check
-  (`fetch_releases_from`, `agents/roomlerd/src/updater.rs:954`) and 600 s for its
-  download (`download_asset`, `:1449`). The largest tunnel artifact, the macOS
+  (`fetch_releases_from`, `agents/roomlerd/src/updater.rs:1078`) and 600 s for its
+  download (`download_asset`, `:1573`). The largest tunnel artifact, the macOS
   tarball (13.0 MiB at tunnel-v0.4.215), arrives within 600 s at an average of
   23 KB/s.
 - **The roster's is the shortest**, because a connection waits on it: a SOCKS
