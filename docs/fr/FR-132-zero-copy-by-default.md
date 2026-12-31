@@ -2,7 +2,7 @@
 
 **Issue:** [#3141](https://github.com/gjovanov/roomler-ai/issues/3141) · **Status:** P1 released in 0.4.191 on 2026-10-31;
 P1b on production since 2026-11-03 and P1c released in 0.4.199 the same day; P2 released in 0.4.232, its list still
-empty (§4); no cell is on by default yet; the decisions taken 2026-10-30, 2026-10-31 and 2026-11-02 (§6); proposed 2026-10-30 · **Owner:** the agent's capture and encode path, and
+empty (§4); no cell is on by default yet; the decisions taken 2026-10-30, 2026-10-31, 2026-11-02 and 2026-12-31 (§6); proposed 2026-10-30 · **Owner:** the agent's capture and encode path, and
 remote config · **Anchors:** master `01520c8af` (§2); the as-built notes in §3a and §3b, master `ff29120ed` + P1; the §3c note, master `a91dea171` + P2 ·
 **Takes over:** [FR-118](FR-118-gpu-resident-frames.md) open decision 2 (the default) · **Builds on:**
 [FR-118](FR-118-gpu-resident-frames.md) (the GPU-input cells), [FR-77](FR-77-encoder-chroma-matrix.md) (cells, the
@@ -237,9 +237,9 @@ rebuild and goes on with CPU frames, `input_reason` `encode_failed` ([#5515](htt
 | P1c | 3a: `needs_restart` holds until the daemon runs the value | the previous agent: a reconnect reads `applied` again | **built** ([#3283](https://github.com/gjovanov/roomler-ai/pull/3283)) and **released in 0.4.199** (2026-11-03); AC9's field half is read on it |
 | P1d | 3d: `rc:session.stats` carries the encoder, the capture arm and the input form (decision 8) | absent from an older agent, and the week reads the heartbeats | **built** ([#3284](https://github.com/gjovanov/roomler-ai/pull/3284)): the server half rides a promote and the agent half the next release, and each is harmless without the other: an older agent sends no reading, and an older server ignores the field. The reading lands in `remote_sessions.video` ([`remote-control.md`](../remote-control.md) §11.12) |
 | P2 | 3c: the three-valued reading, the default list (empty), `default_off`, at both entry points | `zero_copy = off`; the list empty | **built** ([#4226](https://github.com/gjovanov/roomler-ai/pull/4226)) and **released in 0.4.232**: the reading, the empty list and `default_off` at the probe, a session's open and a capture's open, with AC4's cells as tests; as-built note in 3c. From that release an unset host reads `default_off` where it read `switch_off` (§8, 2026-12-30) |
-| P3 | QSV: the canary week, then the flip (if open decision 4 orders it first). `hevc_qsv` and `h264_qsv` also wait for decision 9 | `zero_copy_deny` pushed; the cell off the list in the next release | **in progress.** The fall-back every flip needs (3d) is a draft, [#5515](https://github.com/roomler/roomler-ai/pull/5515). `av1_qsv`: eight weeks on CORPLAP-3 read (§8, 2026-12-30), the flip waits for a ruling on them. `hevc_qsv`: CORPLAP-1's canary week runs from 2026-12-30T23:16Z to 2027-01-06T23:16Z |
-| P4 | NVENC on the WGC arm: the same | the same | not started: no session of any length runs on that arm, and on the SYSTEM arm no host of ours gives NVENC GPU frames without FR-167's `cross_adapter` (§8, 2026-12-30) |
-| P5 | VideoToolbox: the same | the same | not started: the switch has never been on there (§8, 2026-12-30) |
+| P3 | QSV: the canary week, then the flip (if open decision 4 orders it first). `hevc_qsv` and `h264_qsv` also wait for decision 9 | `zero_copy_deny` pushed; the cell off the list in the next release | **in progress.** The fall-back every flip needs (3d) is a draft, [#5515](https://github.com/roomler/roomler-ai/pull/5515). `av1_qsv`: eight weeks on CORPLAP-3 read (§8, 2026-12-30) and ruled its clean week (decision 10). The flip waits for #5515, for [#5539](https://github.com/roomler/roomler-ai/pull/5539) and for a look at the picture on a screen with 1800 rows. `hevc_qsv`: CORPLAP-1's canary week runs from 2026-12-30T23:16Z to 2027-01-06T23:16Z |
+| P4 | NVENC on the WGC arm: the same | the same | **moved to [FR-167](FR-167-rc-media-pipeline-finished.md)** on 2026-12-31 (decision 13). Not started here: no session of any length runs on that arm, and on the SYSTEM arm no host of ours gives NVENC GPU frames without FR-167's `cross_adapter` (§8, 2026-12-30) |
+| P5 | VideoToolbox: the same | the same | **in progress:** MacBook-1's canary week runs from 2026-12-31T01:02Z to 2027-01-07T01:02Z (§8, 2026-12-31) |
 | P6 | Docs: the default per cell and each flip in `docs/encoders.md`, the pushable deny list in `docs/remote-config.md`, `docs/remote-control.md` §5.1f | — | P2's share written in [#4226](https://github.com/gjovanov/roomler-ai/pull/4226): the default list (empty) in `docs/encoders.md`, the reasons a session reports in `docs/remote-control.md` §5.1f; each flip adds its row |
 
 ## 5. Acceptance criteria
@@ -322,6 +322,26 @@ decisions, where it is D16.
    advertise, stay off the default list until one of the PCs has run a canary week, opted in, in a window its owner
    agrees to. FR-135's D2 adds one more step for these two: after that canary, R5 or a read that the floor costs that
    class nothing. `av1_qsv`, NVENC and VideoToolbox wait for neither, since those PCs advertise none of them.
+
+Five more were decided by the operator on 2026-12-31.
+
+10. **Is `av1_qsv`'s record its clean week?** CORPLAP-3 ran the cell on GPU frames for eight weeks, 130 sessions and 25.9
+    video hours with no decode error, but it has no CPU-path week of its own: its switch was on throughout. **Decided:
+    yes**, together with FR-118's comparison of October, the switch on and off on the same laptops. The record covers
+    screens with 1200 rows. What it cannot show, the edge of a picture with 1080 or 1800 rows
+    ([#5539](https://github.com/roomler/roomler-ai/pull/5539)), is looked at on such a screen before the flip.
+11. **May the 2880×1800 laptop be a test device for a week?** **Decided: yes.** That is the window decision 2 asked for. It
+    has both `av1_qsv` and `hevc_qsv`, so its week reads both.
+12. **Which device runs `hevc_qsv`'s week for the office class?** **Decided: any of the operator's own that has the cell**, an
+    office desktop included. That is the window decision 9 asked for, and decision 9 stands otherwise. The desktop with
+    the most hours streams 1920×1080, so that week starts only on a release that holds #5515 and #5539.
+13. **Does NVENC stay here?** Its GPU form needs FR-167's `cross_adapter` on the SYSTEM arm, where almost all of its
+    sessions run. **Decided: it moves to [FR-167](FR-167-rc-media-pipeline-finished.md)**: the clean weeks, the flips and
+    P4. The list, the deny switch and the fall-back stay shared.
+14. **The capture picks its input form at its open, before the session's codec is known.** So an HEVC session on a host
+    whose `av1_qsv` is listed reads its GPU frames back, as 1 of 217 sessions would have. **Decided: accepted**, with one
+    exception ([#5518](https://github.com/roomler/roomler-ai/pull/5518)): the probe tries a listed cell only where its codec
+    opens that cell first, so a laptop that prefers NVENC keeps CPU frames.
 
 ## 7. Out of scope
 
