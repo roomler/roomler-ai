@@ -731,7 +731,8 @@ pub mod daemon_error;
 /// FR-133 P2c — the viewer's sentences, the CLI and LocalAPI output, `--help`.
 #[cfg(test)]
 mod daemon_text_tests;
-/// #5364 — a stop does not wait for a lookup that the system's resolver does not answer.
+/// #5364, #5385 — a stop does not wait for a lookup that the system's resolver does not
+/// answer, and one that never ends keeps the daemon from nothing.
 #[cfg(all(test, feature = "overlay-l3", target_os = "linux"))]
 mod dns_check_stop_tests;
 /// FR-151 — the Mac's root update helper waits for live work: the pure

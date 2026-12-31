@@ -719,7 +719,7 @@ part:
   offers, never whether a session, a tunnel or a person is let in. Consent, the
   tunnel policies and SSH's gates read nothing of it.
 - **It cannot cut the device off.** The control socket is TCP and TLS, with no ICE
-  in it (`agents/roomlerd/src/ws_connect.rs:294`), and DERP dials the same way.
+  in it (`agents/roomlerd/src/ws_connect.rs:306`), and DERP dials the same way.
   Fleet RPC rides that socket (`agents/roomlerd/src/signaling.rs:7271`), and a
   SYSTEM exec claims its command over HTTPS
   (`agents/roomlerd/src/exec_service.rs:2118`). Roomler SSH rides the overlay,
