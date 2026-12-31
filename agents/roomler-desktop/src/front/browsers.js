@@ -82,12 +82,14 @@
     const reset = $('btn-br-reset');
     if (!list) return;
     setText('br-policy', policyText(list.policy));
-    rows.replaceChildren(...(list.browsers || []).map(browserRow));
-    if (!rows.childElementCount) {
-      rows.appendChild(textEl('p', 'muted small', 'No browser is on the list.'));
-    }
     const problems = $('br-problems');
     problems.textContent = (list.problems || []).join('\n');
+    rows.replaceChildren(...(list.browsers || []).map(browserRow));
+    if (!rows.childElementCount) {
+      // A list that was not read is not an empty one.
+      const none = problems.textContent ? 'No browser to show.' : 'No browser is on the list.';
+      rows.appendChild(textEl('p', 'muted small', none));
+    }
     if (problems.textContent) show(problems);
     else hide(problems);
     reset.textContent = armed === RESET ? 'Confirm: empty the list' : 'Reset the list';
@@ -127,7 +129,7 @@
     list = await invoke('cmd_browser_remove', { key });
     if ((list.problems || []).length) say('Not every list was changed. See below.', true);
     else if (!list.removed) say('This browser was not on the list any more.', false);
-    else say('Removed. This device meets that browser anew at its next session.', false);
+    else say('Removed. A session it has open goes on. This device meets that browser anew at its next one.', false);
   }
 
   async function resetAll() {

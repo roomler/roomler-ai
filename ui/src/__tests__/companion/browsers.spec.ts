@@ -120,6 +120,7 @@ describe('the Browsers card', () => {
     expect(at('br-result').className).toContain('banner-error')
     expect(at('br-problems').textContent).toBe('a half was not reached')
     expect(at('br-problems').hidden).toBe(false)
+    expect(at('br-rows').textContent).toBe('No browser to show.')
   })
 
   it("keeps the list and shows the service's words when it refuses a change", async () => {

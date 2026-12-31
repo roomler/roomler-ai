@@ -2132,7 +2132,7 @@ impl LocalApiState for DaemonState {
             };
         }
         let own = self.own_trusted_browsers(ask).await;
-        with_the_root_halfs(own, root)
+        with_the_root_halfs(own, root, ask)
     }
 
     /// S2 — bounded log tail for the desktop's log viewer. The daemon
@@ -3170,8 +3170,14 @@ fn own_browsers(
 
 /// #2092 — the answers of a two-row Mac's two halves as one. A browser both
 /// know is one row: a remove takes it off both. `half` starts a sentence about
-/// the root half.
-fn both_halves(own: Response, theirs: TrustedBrowsersInfo, half: &str) -> Response {
+/// the root half. A `peer_auth` that differs is said with the list alone:
+/// `problems` after a change is what the change did not reach.
+fn both_halves(
+    own: Response,
+    theirs: TrustedBrowsersInfo,
+    half: &str,
+    ask: BrowsersAsk<'_>,
+) -> Response {
     let mut info = match own {
         Response::TrustedBrowsers(info) => info,
         // This half failed: what the other did, with this one's words.
@@ -3183,7 +3189,7 @@ fn both_halves(own: Response, theirs: TrustedBrowsersInfo, half: &str) -> Respon
             return Response::TrustedBrowsers(info);
         }
     };
-    if theirs.policy != info.policy {
+    if ask == BrowsersAsk::List && theirs.policy != info.policy {
         info.problems.push(format!(
             "{half}, and its `peer_auth` is `{}`",
             theirs.policy
@@ -3208,13 +3214,14 @@ fn both_halves(own: Response, theirs: TrustedBrowsersInfo, half: &str) -> Respon
 
 /// #2092 — `own`, with what came of the same ask at a two-row Mac's root half.
 /// No root half changes nothing. One that refused, or did not answer, is said
-/// in `problems`; so is a `peer_auth` that differs from this half's.
-fn with_the_root_halfs(own: Response, root: RootReply) -> Response {
+/// in `problems`: it may be stopped, and still has its list
+/// ([`crate::consent_relay::Relay::browsers`]).
+fn with_the_root_halfs(own: Response, root: RootReply, ask: BrowsersAsk<'_>) -> Response {
     const HALF: &str = "This Mac also runs a system service with a list of its own";
     let problem = match root {
         RootReply::Gone => return own,
         RootReply::Answer(answer) => match *answer {
-            Response::TrustedBrowsers(theirs) => return both_halves(own, theirs, HALF),
+            Response::TrustedBrowsers(theirs) => return both_halves(own, theirs, HALF, ask),
             Response::Error { message } if tunnel_core::localapi::is_unknown_verb(&message) => {
                 format!("{HALF}, and it is older than this command")
             }
@@ -6731,15 +6738,19 @@ pub(crate) mod tests {
     /// #2092 — on a Mac the ask goes to the root half too, and what came of
     /// it there is never lost: its browsers and its count are in the answer,
     /// and a root half that is too old, refuses or does not answer is named.
-    /// A one-row Mac's worker keeps no list, so the root half's answer is the
-    /// answer, and none is an error.
+    /// So is one that is installed with nothing answering for this account: a
+    /// reset that missed it is never a whole one. A one-row Mac's worker keeps
+    /// no list, so the root half's answer is the answer, and none is an error.
     #[tokio::test]
     async fn on_a_mac_the_browsers_are_the_root_halfs_too() {
-        struct Says(RootReply);
+        struct Says(RootReply, bool);
         #[async_trait]
         impl crate::consent_relay::RootHalf for Says {
             async fn ask(&self, _req: &tunnel_core::localapi::Request) -> RootReply {
                 self.0.clone()
+            }
+            fn installed(&self) -> bool {
+                self.1
             }
         }
         let answers = |answer: Response| RootReply::Answer(Box::new(answer));
@@ -6763,11 +6774,12 @@ pub(crate) mod tests {
         let hex = user.to_hex();
         crate::peer_auth::met(&path, BROWSERS_TENANT, user, "both");
 
-        let half = |root: RootReply| {
+        let half_of = |root: RootReply, installed: bool| {
             browsers_daemon(&path)
                 .with_macs_per_user_half(true)
-                .with_root_half(Arc::new(Says(root)))
+                .with_root_half(Arc::new(Says(root, installed)))
         };
+        let half = |root: RootReply| half_of(root, true);
         let theirs = answers(Response::TrustedBrowsers(TrustedBrowsersInfo {
             policy: "off".into(),
             browsers: vec![row("both", &hex), row("root's", &hex)],
@@ -6789,6 +6801,7 @@ pub(crate) mod tests {
             (error("bad request: unknown variant `x`"), "older"),
             (error("Nothing was read or changed"), "it answered: Nothing"),
             (RootReply::NoAnswer("none within 15s".into()), "none within"),
+            (RootReply::Gone, "nothing answers for this account"),
         ] {
             let answer = half(root).trusted_browsers(BrowsersAsk::List).await;
             let info = browsers_info(answer);
@@ -6799,17 +6812,35 @@ pub(crate) mod tests {
                 info.problems
             );
         }
-        let alone = half(RootReply::Gone);
+        let alone = half_of(RootReply::Gone, false);
         let info = browsers_info(alone.trusted_browsers(BrowsersAsk::List).await);
         assert_eq!(info.problems, Vec::<String>::new());
         let both = half(theirs.clone());
         let info = browsers_info(both.trusted_browsers(BrowsersAsk::Reset).await);
         assert_eq!(info.removed, Some(5));
+        assert_eq!(info.problems, ["its own"], "a policy that differs is none");
+
+        // The root half is stopped: this half's list goes, and the answer says
+        // that the other's did not. With no root half that is the whole of it.
+        for (installed, said) in [(true, 1), (false, 0)] {
+            assert!(!crate::peer_auth::met(
+                &path,
+                BROWSERS_TENANT,
+                user,
+                "again"
+            ));
+            let answer = half_of(RootReply::Gone, installed)
+                .trusted_browsers(BrowsersAsk::Reset)
+                .await;
+            let info = browsers_info(answer);
+            assert_eq!((info.browsers.len(), info.removed), (0, Some(1)));
+            assert_eq!(info.problems.len(), said, "{:?}", info.problems);
+        }
 
         let worker = |root: RootReply| {
             browsers_daemon(&path)
                 .with_no_enrollment(true)
-                .with_root_half(Arc::new(Says(root)))
+                .with_root_half(Arc::new(Says(root, true)))
         };
         let info = browsers_info(worker(theirs).trusted_browsers(BrowsersAsk::Reset).await);
         assert_eq!((info.policy.as_str(), info.removed), ("off", Some(4)));

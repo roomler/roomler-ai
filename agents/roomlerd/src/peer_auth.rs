@@ -834,10 +834,12 @@ pub fn remove(config_path: &Path, tenant_id: &str, key: &str) -> Result<usize, S
     Ok(gone)
 }
 
-/// Forget every browser of `tenant_id`'s enrollment. How many went, `None`
-/// when what was there could not be read: a damaged file and a newer build's
-/// are replaced too, because this is a person's own order and the way back
-/// into a device whose list is of no use. No file, and nothing is written.
+/// Forget every browser of `tenant_id`'s enrollment. How many went. A damaged
+/// file and a newer build's are replaced too, because this is a person's own
+/// order and the way back into a device whose list is of no use: the damaged
+/// one was an empty list to this device, so it counts none ([`load_pins`]),
+/// and the newer build's was never read (`None`). No file, and nothing is
+/// written.
 /// The file is written before the memory changes.
 pub fn reset(config_path: &Path, tenant_id: &str) -> Result<Option<usize>, String> {
     let path = pins_path(config_path, tenant_id)?;

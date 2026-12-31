@@ -71,7 +71,9 @@ pub struct TrustedBrowsersInfo {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub browsers: Vec<TrustedBrowser>,
     /// How many entries a remove or a reset took off. Absent for a list, and
-    /// when a file that could not be read was started over.
+    /// when a newer build's file, which this one does not read, was started
+    /// over. A change that missed a list counts what went elsewhere, so read
+    /// `problems` before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removed: Option<u32>,
     /// What was not read or not changed, in words: an organization's file, or
