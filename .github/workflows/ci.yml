@@ -4148,3 +4148,22 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run every case
         run: bash scripts/install-sh-tunnel-mac-check.sh
+
+  uninstall-over-a-macs-homes:
+    # #5556 — `install.sh --uninstall` on a Mac removes what is in each account's home
+    # through a process of that account, and root removes none of it (FR-147, P3). The
+    # real script over five accounts, none of the made ones ever signed in
+    # (scripts/uninstall-homes-mac-check.sh says what each case checks).
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: The uninstall over the homes of a Mac
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
+    runs-on: macos-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run every case
+        run: bash scripts/uninstall-homes-mac-check.sh
