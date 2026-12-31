@@ -3095,6 +3095,14 @@ mod tests {
         seen.asks.load(Ordering::SeqCst) - from
     }
 
+    /// The asks in `d`, and how many `fps` makes in the time that really passed: on
+    /// a busy runner a sleep takes longer, and the stage goes on asking.
+    async fn asks_of(seen: &Seen, d: Duration, fps: u32) -> (usize, f64) {
+        let from = Instant::now();
+        let asks = asks_in(seen, d).await;
+        (asks, from.elapsed().as_secs_f64() * f64::from(fps))
+    }
+
     /// Whether the fakes take `n` more asks within 2 s.
     async fn asks_past(seen: &Seen, n: usize) -> bool {
         let from = seen.asks.load(Ordering::SeqCst);
@@ -3631,11 +3639,11 @@ mod tests {
             let before = asks_in(&seen, ms(1000)).await;
             stage.viewer_cap(Some(cap));
             tokio::time::sleep(ms(100)).await;
-            let asked = asks_in(&seen, ms(2000)).await;
+            let (asked, most) = asks_of(&seen, ms(2000), cap).await;
             stage.pace(Some(20));
             tokio::time::sleep(ms(100)).await;
-            let slower = asks_in(&seen, ms(1000)).await;
-            if !(15..=22).contains(&slower) {
+            let (slower, paced) = asks_of(&seen, ms(1000), 20).await;
+            if slower < 15 || slower as f64 > paced + 2.0 {
                 wrong.push(format!("{slower} asks in 1 s at the pump's 20"));
             }
             stage.pace(None);
@@ -3646,7 +3654,7 @@ mod tests {
             let read = fps <= 60 || (keeps(before) && keeps(free));
             println!("{fps}: {before} asks in 1 s, {asked} in 2 s at {cap}, then {free}");
             let want = cap as usize * 2;
-            if asked > want + 3 || (read && asked < want * 9 / 10) {
+            if asked as f64 > most + 3.0 || (read && asked < want * 9 / 10) {
                 wrong.push(format!(
                     "{fps} at a cap of {cap}, one_clock {one_clock}: {asked} asks in 2 s"
                 ));
