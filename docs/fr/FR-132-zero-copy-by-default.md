@@ -267,12 +267,12 @@ rebuild and goes on with CPU frames, `input_reason` `encode_failed` ([#5515](htt
   (§8, 2026-11-03, `hosted-20261103-5f12695`): the connected device, the offline one and the order are seen; a save
   that lands on the pod without the device's socket is not, because the load balancer keeps a tenant's requests and
   sockets on one pod.
-- [ ] **AC9 (`needs_restart` is true):** a reconnect without a restart leaves the row on `needs_restart`, and it reads
+- [x] **AC9 (`needs_restart` is true):** a reconnect without a restart leaves the row on `needs_restart`, and it reads
   `applied` only once the daemon runs the value. Tested, and seen in the field. **Red first** (§8, 2026-11-03): on
-  0.4.197, the promote's reconnect turned a true `needs_restart` into `noop`.
-- [ ] **AC10 (the week's source):** a session's `rc:session.stats` names its encoder, capture arm and input form on an
+  0.4.197, the promote's reconnect turned a true `needs_restart` into `noop`. **Met on 0.4.271** (§8, 2026-12-31).
+- [x] **AC10 (the week's source):** a session's `rc:session.stats` names its encoder, capture arm and input form on an
   agent that sends them, and they are absent on one that does not. Seen in the field. **Field so far** (§8,
-  2026-12-30): 3757 sessions name all three; the absent half has no proof yet.
+  2026-12-30): 3757 sessions name all three. **Met**: 0.4.204's row lacks them (§8, 2026-12-31).
 
 ## 6. Decisions
 
@@ -586,6 +586,31 @@ green and blue of a whole canvas row.
 So the fault [#5539](https://github.com/roomler/roomler-ai/pull/5539) fixes is real on an Intel device, and here only H.264
 showed it. That is one viewer's decoder: another may show it in HEVC too. The same rows are read again on a build that
 holds #5539.
+
+### 2026-12-31: AC9 and AC10, on a throwaway Ubuntu guest
+
+One guest without a GPU, against production, from 09:57Z to 10:03Z. It ran 0.4.204 first, the last release that sends no
+session video, and then 0.4.271, enrolled again under another name. One headless Chromium viewer. Destroyed afterwards.
+
+**AC9.** `zero_copy_deny = hevc_qsv:gpu` was saved for the device on 0.4.271. Twice its control socket was cut from
+outside the daemon, so that it reconnected with the same process. The state is what the device's row says.
+
+| Step | The report | State | Waiting for a restart |
+|---|---|---|---|
+| The save | 10:03:08.513Z | `needs_restart` | `zero_copy_deny` |
+| Cut at 10:03:11.162Z, a new hello, the same process | 10:03:12.426Z | `needs_restart` | `zero_copy_deny` |
+| Cut at 10:03:16.012Z, a new hello, the same process | 10:03:18.261Z | `needs_restart` | `zero_copy_deny` |
+| Restart: a new process at 10:03:26Z | 10:03:26.993Z | `applied` | nothing |
+
+On 0.4.197 the same reconnect answered `noop`. This is P1c's fix in the field.
+
+**AC10.** One session of 86 s on each version, both with a picture in every one of 57 samples. Read from the two
+sessions' rows.
+
+| Agent | The row's `stats` | The row's `video` |
+|---|---|---|
+| 0.4.204 | there, last at 10:01:04Z | the field is absent |
+| 0.4.271 | there, last at 10:02:53Z | encoder `vp9_libvpx`, capture `drm`, input `cpu`, reason `no_gpu_cell` |
 
 ## 9. Related
 
