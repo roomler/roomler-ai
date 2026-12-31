@@ -7574,11 +7574,6 @@ async fn media_pump_ffmpeg_dc(
     // in the send wait, apart from the FR-71 window's, so the two readers
     // never race each other for the same counters.
     let mut direct_wait_ema_ms: f64 = 0.0;
-    // #5466 — `queue_time`: what waits behind the frame being sent, which the
-    // direct gate bounds in time at the rate the path was measured to carry.
-    let waiting = media_paths
-        .is_new(crate::media_paths::MediaPath::QueueTime)
-        .then(std::sync::Arc::<crate::media_queue::Waiting>::default);
     let mut gate_send_wait = crate::media_inflight::SendWaitSince::default();
     // The direct byte gate's reference rate: the last policy ceiling (the
     // AIMD's applied target takes over once it exists). One-shot log the
@@ -7659,6 +7654,12 @@ async fn media_pump_ffmpeg_dc(
         &pair_memory.plan(),
         std::time::Instant::now(),
     );
+    // #5466 — `queue_time`: what waits through SCTP's queue too, which the
+    // direct gate bounds in time at the rate the path was measured to carry.
+    let waiting = media_paths
+        .is_new(crate::media_paths::MediaPath::QueueTime)
+        .then(|| crate::media_queue::Waiting::of(&pc, governor.goodput_sink()))
+        .map(std::sync::Arc::new);
     if let Some(seed_bps) = governor.open_seed_bps() {
         info!(
             %session_id,
@@ -7806,6 +7807,7 @@ async fn media_pump_ffmpeg_dc(
                     while let Some((epoch, enqueued_at, wire)) = next.take() {
                         let total = wire.len();
                         let mut unsent = budget_bytes.unsent(total); // FR-148 D46
+                        let mut taken = None; // #5466
                         // rc.445 — a frame from a PREVIOUS encoder epoch is stale
                         // motion the rebuild obsoleted; drop it so the fresh IDR
                         // behind it ships immediately (still settles the ledger).
@@ -7816,7 +7818,9 @@ async fn media_pump_ffmpeg_dc(
                         // dropped it; it must still leave the in-flight ledger below.
                         if !stale && let Some(out) = lane.route(&wire, enqueued_at).await {
                             let ser_start = std::time::Instant::now();
-                            let _writing = waiting.as_ref().map(|w| w.writing(total, enqueued_at)); // #5466
+                            let key = video_bytes_is_keyframe(&wire);
+                            let writing = waiting.as_ref(); // #5466
+                            let writing = writing.map(|w| w.writing(total, enqueued_at, key));
                             // FR-74 P1b — publish the head frame's enqueue instant
                             // so the pump's gate can age it while it is on the wire.
                             send_head_enqueued_us.store(
@@ -7870,11 +7874,7 @@ async fn media_pump_ffmpeg_dc(
                                 // Only a frame that reached the wire measures the
                                 // pipe; the sink discards sub-threshold (headroom)
                                 // sends itself.
-                                goodput_sink.record_frame(
-                                    total as u64,
-                                    ser_start.elapsed(),
-                                    video_bytes_is_keyframe(&wire),
-                                );
+                                goodput_sink.record_frame(total as u64, ser_start.elapsed(), key);
                                 // P7 — queue-wait: enqueue→wire-complete. This is
                                 // the transport-added latency the viewer feels;
                                 // the pump's send wait keeps it (FR-148).
@@ -7886,6 +7886,7 @@ async fn media_pump_ffmpeg_dc(
                                     opener_wait_us_max.fetch_max(waited_us, Relaxed);
                                     opener_bytes.fetch_add(total as u64, Relaxed);
                                 }
+                                taken = writing;
                             }
                         }
                         // FR-74 P1b — nothing is on the wire between frames.
@@ -7895,6 +7896,9 @@ async fn media_pump_ffmpeg_dc(
                         // strictly precede the frame's entry into the channel, so
                         // this can't underflow.
                         inflight_bytes.fetch_sub(total, Relaxed);
+                        if let Some(w) = taken {
+                            w.taken(); // #5466
+                        }
                         // `try_recv` takes exactly what `recv().await` would have
                         // returned immediately. Disconnected falls out here too —
                         // the outer `recv` then returns None and the task exits.
@@ -8760,8 +8764,8 @@ async fn media_pump_ffmpeg_dc(
             )
         };
         // #5466 — beside it, the same bound at the rate the path was measured
-        // to carry, over what waits behind the frame on the wire: it only ever
-        // shuts earlier. A relay has no such reading, so nothing bounds it here.
+        // to carry, over all that has not left: it only ever shuts earlier. A
+        // relay has no such reading, so nothing bounds it here.
         let (now, bound) = (std::time::Instant::now(), direct_lag_bound_ms);
         let carried = governor.carried_bps(now, constrained);
         let time_gate = waiting
@@ -11057,7 +11061,7 @@ async fn media_pump_ffmpeg_dc(
                 slow_link_floor_bps = ?governor.relieved_floor_bps(),
                 // #5466 — on a direct path: the budget in force at the rate it
                 // was measured to carry (`none`: no live reading), how often
-                // it shut the gate, and the longest wait it read.
+                // it shut the gate, and the longest wait through SCTP's queue.
                 queue_time = %crate::media_queue::word(waiting.as_deref()),
                 // FR-70 P1 — what stands in for a pipe measurement while
                 // there is none: the remembered seed, or the last live

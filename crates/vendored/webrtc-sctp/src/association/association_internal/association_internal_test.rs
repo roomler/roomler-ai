@@ -1054,11 +1054,13 @@ async fn twin_exchange(
 
     // Slow start, nothing lost.
     write_messages(&stream, 0..24).await;
-    assert_eq!(twin.agent_gauges().pending_bytes, 24 * 1200);
+    let g = twin.agent_gauges();
+    assert_eq!((g.sent_bytes, g.pending_bytes), (0, 24 * 1200)); // #5466
     twin.pump().await;
     twin.assert_gauges_hold_the_agent();
     let g = twin.agent_gauges();
     assert_eq!((g.inflight_bytes, g.pending_bytes), (0, 0));
+    assert_eq!(g.sent_bytes, 24 * 1200); // roomler (#5466)
     assert!(g.cwnd > 4380, "slow start grew the window: {}", g.cwnd);
     assert!(g.ack_delay.is_some());
 
@@ -1069,6 +1071,8 @@ async fn twin_exchange(
     twin.assert_gauges_hold_the_agent();
     let g = twin.agent_gauges();
     assert!(g.fast_retransmits >= 1, "{g:?}");
+    // roomler (#5466): a chunk sent again left the queue once.
+    assert_eq!(g.sent_bytes, 48 * 1200);
     assert!(g.ssthresh < window, "the loss cut the threshold: {g:?}");
     assert_eq!(
         (g.inflight_bytes, g.pending_bytes, g.t3_expiries),
@@ -1082,6 +1086,7 @@ async fn twin_exchange(
     let g = twin.agent_gauges();
     assert!(g.inflight_bytes > 0, "{g:?}");
     assert_eq!(g.inflight_bytes + g.pending_bytes, 6 * 1200);
+    assert_eq!(g.sent_bytes + g.pending_bytes, 54 * 1200); // roomler (#5466)
     twin.agent()
         .on_retransmission_timeout(RtxTimerId::T3RTX, 1)
         .await;

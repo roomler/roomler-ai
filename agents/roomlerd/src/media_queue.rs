@@ -1,24 +1,154 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
-//! #5466 — what of a direct session's video waits behind the frame its send task
-//! writes, how long that one has waited, and the gate that asks both (the media
+//! #5466 — what of a direct session's video waits behind the frame that is
+//! leaving, how long that one has waited, and the gate that asks both (the media
 //! path `queue_time`).
+//!
+//! The pump's ledger ends where SCTP takes a frame, and SCTP then holds up to
+//! 128 KiB of it: 0.9 s of a path of 1.2 Mbit/s that the ledger does not see. So
+//! here a frame waits on until SCTP's queue has sent all that was in it when it
+//! took the frame's last byte.
+//!
+//! The path's rate is read from sends that block, and one blocks only on a full
+//! queue. A gate that keeps the queue short so takes its own reading away: a path
+//! that falls would be held to its old rate for a minute. So what leaves behind a
+//! shut gate is a reading too (`Frames::carried`).
 //!
 //! The gate never waits for the send task: where the two meet, it keeps its
 //! last answer (FR-167 D28, no lock on the encode path).
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
+use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::sctp::association::gauges::GaugeReader;
+
+use crate::encode::goodput::{BlockedSend, GoodputSink, MIN_WINDOW_BLOCKED};
 use crate::encode::rate_profile::{carried_queue_bytes, direct_gate_trips};
 
-/// A frame's bytes, and when the pump handed it over.
+/// Where SCTP's queue stands, in bytes since the association began.
+pub trait Queue: Send + Sync {
+    /// All that was ever written to it.
+    fn written(&self) -> u64;
+    /// All of that which has left it.
+    fn sent(&self) -> u64;
+    /// Loss limits what leaves it (#5485), so that is not what the path carries.
+    fn limited(&self) -> bool;
+}
+
+impl Queue for GaugeReader {
+    fn written(&self) -> u64 {
+        // It counts a chunk just after it queued it, so one that leaves at once
+        // takes `pending_bytes` below 0 for a moment: the sum stays right.
+        let g = self.peek();
+        g.sent_bytes.wrapping_add(g.pending_bytes)
+    }
+    fn sent(&self) -> u64 {
+        self.peek().sent_bytes
+    }
+    fn limited(&self) -> bool {
+        self.peek().limit.is_some_and(|l| l.bps > 0)
+    }
+}
+
+/// A frame's bytes, when the pump handed it over, and whether it is a key frame.
 #[derive(Debug, Clone, Copy)]
 struct Handed {
     len: usize,
     at: Instant,
+    key: bool,
+}
+
+/// A time in which SCTP's queue never ran empty of video.
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    from: Instant,
+    /// Video that had left by then, bytes.
+    out: u64,
+    key: bool,
+}
+
+#[derive(Debug, Default)]
+struct Frames {
+    /// The one the send task is writing.
+    writing: Option<Handed>,
+    /// Those SCTP took and has not sent whole, each with what will have left
+    /// its queue once it has.
+    taken: VecDeque<(u64, Handed)>,
+    /// The bytes of those it has, and whether a key frame left since the gate
+    /// last looked.
+    whole: u64,
+    key: bool,
+    /// From the gate's shutting until the queue runs empty.
+    full: bool,
+    /// Video that had left when the gate last looked, bytes.
+    seen: u64,
+    span: Option<Span>,
+}
+
+impl Frames {
+    fn drop_sent(&mut self, sent: u64) {
+        while let Some((_, f)) = self.taken.pop_front_if(|(mark, _)| *mark <= sent) {
+            self.whole += f.len as u64;
+            self.key |= f.key;
+        }
+        // Empty even for a moment: some of the time since then is the screen's,
+        // not the path's.
+        if self.taken.is_empty() {
+            self.full = false;
+            self.span = None;
+        }
+    }
+
+    /// What waits behind the frame that is leaving, `ledger` being the bytes
+    /// handed over that SCTP has not taken.
+    fn waits(&self, ledger: usize, now: Instant) -> Waits {
+        let all = ledger + self.taken.iter().map(|(_, f)| f.len).sum::<usize>();
+        let first = self.taken.front().map(|(_, f)| *f).or(self.writing);
+        first.map_or(Waits::default(), |f| Waits {
+            bytes: all.saturating_sub(f.len),
+            ms: now.saturating_duration_since(f.at).as_secs_f64() * 1e3,
+        })
+    }
+
+    /// What the path carried once the gate has shut, for as long as the queue
+    /// has not run empty since: the video that left it, over
+    /// [`MIN_WINDOW_BLOCKED`] at least. `sent` was read at `now`. Where nothing
+    /// left for that long the path stood still, and what follows is read anew.
+    fn carried(&mut self, shuts: bool, sent: u64, now: Instant) -> Option<BlockedSend> {
+        let first = self.taken.front().copied();
+        let part = first.map_or(0, |(mark, f)| (f.len as u64).saturating_sub(mark - sent));
+        let out = self.whole + part;
+        let moved = out > std::mem::replace(&mut self.seen, out);
+        let key = std::mem::take(&mut self.key) || first.is_some_and(|(_, f)| f.key);
+        self.full |= shuts;
+        if !self.full {
+            return None;
+        }
+        let next = Span {
+            from: now,
+            out,
+            key: false,
+        };
+        let Some(span) = &mut self.span else {
+            self.span = moved.then_some(next);
+            return None;
+        };
+        span.key |= key;
+        let read = BlockedSend {
+            bytes: out - span.out,
+            elapsed: now.saturating_duration_since(span.from),
+            keyframe: span.key,
+        };
+        if read.elapsed < MIN_WINDOW_BLOCKED {
+            return None;
+        }
+        self.span = (read.bytes > 0).then_some(next);
+        (read.bytes > 0).then_some(read)
+    }
 }
 
 /// What waits behind the frame that is leaving, and how long that one has. That
@@ -51,12 +181,18 @@ impl fmt::Display for Window {
     }
 }
 
+type Find = dyn Fn() -> Option<Box<dyn Queue>> + Send + Sync;
+
 /// One session's video on its way out: its send task writes it, its pump's gate
 /// and its heartbeat read it.
-#[derive(Debug)]
 pub struct Waiting {
-    /// The frame the send task is writing.
-    writing: Mutex<Option<Handed>>,
+    /// SCTP's queue, asked for until there is one. Until then a frame's wait
+    /// ends where SCTP takes it.
+    find: Box<Find>,
+    queue: OnceLock<Box<dyn Queue>>,
+    frames: Mutex<Frames>,
+    /// Where the path's rate is read from.
+    goodput: GoodputSink,
     /// The gate's last answer, and its window for the heartbeat.
     last: AtomicBool,
     budget: AtomicUsize,
@@ -68,23 +204,46 @@ fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl Default for Waiting {
-    fn default() -> Self {
+impl fmt::Debug for Waiting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Waiting").finish_non_exhaustive()
+    }
+}
+
+impl Waiting {
+    pub fn on(
+        find: impl Fn() -> Option<Box<dyn Queue>> + Send + Sync + 'static,
+        goodput: GoodputSink,
+    ) -> Self {
         Self {
-            writing: Mutex::default(),
+            find: Box::new(find),
+            queue: OnceLock::new(),
+            frames: Mutex::default(),
+            goodput,
             last: AtomicBool::new(false),
             budget: AtomicUsize::new(usize::MAX),
             shut: AtomicU32::new(0),
             most_ms: AtomicU64::new(0),
         }
     }
-}
 
-impl Waiting {
-    /// The send task begins to write a frame of `len` that was handed over
-    /// `at`; it is written, or given up, when the guard goes.
-    pub fn writing(&self, len: usize, at: Instant) -> Writing<'_> {
-        *held(&self.writing) = Some(Handed { len, at });
+    /// The video of the session on `pc`.
+    pub fn of(pc: &RTCPeerConnection, goodput: GoodputSink) -> Self {
+        let sctp = pc.sctp();
+        Self::on(move || Some(Box::new(sctp.gauges()?)), goodput)
+    }
+
+    fn queue(&self) -> Option<&dyn Queue> {
+        if self.queue.get().is_none() {
+            let _ = self.queue.set((self.find)()?);
+        }
+        self.queue.get().map(|q| &**q)
+    }
+
+    /// The send task begins to write a frame of `len`, a key frame or not, that
+    /// was handed over `at`. One it gives up waits no more ([`Writing`]'s drop).
+    pub fn writing(&self, len: usize, at: Instant, key: bool) -> Writing<'_> {
+        held(&self.frames).writing = Some(Handed { len, at, key });
         Writing(self)
     }
 
@@ -94,15 +253,20 @@ impl Waiting {
     /// taken. A budget of `usize::MAX` never shuts it.
     pub fn shuts(&self, ledger: usize, budget: usize, bound_ms: u64, now: Instant) -> bool {
         self.budget.store(budget, Relaxed);
-        let Ok(writing) = self.writing.try_lock().map(|w| *w) else {
+        let queue = self.queue();
+        let sent = queue.map_or(u64::MAX, Queue::sent);
+        let Ok(mut frames) = self.frames.try_lock() else {
             return self.last.load(Relaxed);
         };
-        let waits = writing.map_or(Waits::default(), |f| Waits {
-            bytes: ledger.saturating_sub(f.len),
-            ms: now.saturating_duration_since(f.at).as_secs_f64() * 1e3,
-        });
-        self.most_ms.fetch_max(waits.ms as u64, Relaxed);
+        frames.drop_sent(sent);
+        let waits = frames.waits(ledger, now);
         let shuts = direct_gate_trips(waits.bytes, budget, usize::MAX, waits.ms, bound_ms);
+        let carried = frames.carried(shuts, sent, now);
+        drop(frames);
+        if let Some(r) = carried.filter(|_| !queue.is_some_and(Queue::limited)) {
+            self.goodput.record_frame(r.bytes, r.elapsed, r.keyframe);
+        }
+        self.most_ms.fetch_max(waits.ms as u64, Relaxed);
         let was = self.last.swap(shuts, Relaxed);
         self.shut.fetch_add(u32::from(shuts && !was), Relaxed);
         shuts
@@ -141,9 +305,24 @@ pub fn word(waiting: Option<&Waiting>) -> String {
 /// The frame under the send task's hand.
 pub struct Writing<'a>(&'a Waiting);
 
+impl Writing<'_> {
+    /// SCTP took its last byte, and the ledger holds it no more.
+    pub fn taken(self) {
+        let Some(q) = self.0.queue() else {
+            return;
+        };
+        let (mark, sent) = (q.written(), q.sent());
+        let mut frames = held(&self.0.frames);
+        frames.drop_sent(sent);
+        if let Some(f) = frames.writing.take() {
+            frames.taken.push_back((mark, f));
+        }
+    }
+}
+
 impl Drop for Writing<'_> {
     fn drop(&mut self) {
-        *held(&self.0.writing) = None;
+        held(&self.0.frames).writing = None;
     }
 }
 

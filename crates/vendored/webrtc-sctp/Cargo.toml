@@ -400,6 +400,12 @@
 #     every byte and every timer is as before: both goldens in deadline_test.rs
 #     hold, untouched. Its tests are limit_test.rs beside it; the agent's
 #     `limited` cells hold what it does on a path.
+#   - src/association/gauges.rs (#5466): `Gauges::sent_bytes`, the user data
+#     that has left the queue of `pending_bytes`, each chunk once. With
+#     `pending_bytes` it is all that was ever written, so a writer knows when
+#     the last byte of its message has left the queue, whatever other streams
+#     wrote. A count beside the ones there; no byte and no timer changes.
+#     `twin_exchange` in association_internal_test.rs holds it.
 
 [package]
 edition = "2021"

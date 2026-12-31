@@ -564,11 +564,14 @@ async fn run(mut p: Parts, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>) {
 async fn send_one(p: &mut Parts, epoch: u64, stamped_at: Instant, taken_at: Instant, wire: Bytes) {
     let total = wire.len();
     let mut unsent = p.budget_bytes.unsent(total); // FR-148 D46
+    let mut taken = None; // #5466
     // rc.445 — a frame from a previous encoder epoch is stale.
     let stale = epoch < p.send_epoch.load(Relaxed);
     if !stale && let Some(out) = p.lane.route(&wire, stamped_at).await {
         let ser_start = Instant::now();
-        let _writing = p.waiting.as_ref().map(|w| w.writing(total, stamped_at));
+        let key = crate::peer::video_bytes_is_keyframe(&wire);
+        let writing = p.waiting.as_ref();
+        let writing = writing.map(|w| w.writing(total, stamped_at, key));
         // FR-74 P1b — the head frame's stamp, aged by the direct gate.
         p.send_head_enqueued_us.store(
             stamped_at
@@ -610,11 +613,8 @@ async fn send_one(p: &mut Parts, epoch: u64, stamped_at: Instant, taken_at: Inst
         if p.lane.written(&out, ok) {
             p.frames_sent.fetch_add(1, Relaxed);
             p.bytes_written.fetch_add(total as u64, Relaxed);
-            p.goodput.record_frame(
-                total as u64,
-                ser_start.elapsed(),
-                crate::peer::video_bytes_is_keyframe(&wire),
-            );
+            p.goodput
+                .record_frame(total as u64, ser_start.elapsed(), key);
             let done = Instant::now();
             let m = Measured::of(stamped_at, taken_at, done);
             p.send_wait.sent(stamped_at, done);
@@ -624,10 +624,14 @@ async fn send_one(p: &mut Parts, epoch: u64, stamped_at: Instant, taken_at: Inst
                 p.opener_wait_us_max.fetch_max(m.own_us, Relaxed);
                 p.opener_bytes.fetch_add(total as u64, Relaxed);
             }
+            taken = writing;
         }
     }
     p.send_head_enqueued_us.store(0, Relaxed);
     p.inflight_bytes.fetch_sub(total, Relaxed);
+    if let Some(w) = taken {
+        w.taken();
+    }
 }
 
 #[cfg(test)]

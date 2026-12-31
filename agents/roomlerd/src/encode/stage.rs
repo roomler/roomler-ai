@@ -2206,7 +2206,7 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     struct FakeSink {
         capacity: Arc<AtomicUsize>,
         not_open: Arc<AtomicBool>,
@@ -2214,6 +2214,20 @@ mod tests {
         inflight: Arc<AtomicUsize>,
         waiting: Arc<crate::media_queue::Waiting>,
         queue_time: Arc<AtomicBool>,
+    }
+
+    impl Default for FakeSink {
+        fn default() -> Self {
+            let sink = crate::encode::goodput::GoodputSink::default();
+            Self {
+                capacity: Arc::default(),
+                not_open: Arc::default(),
+                taken: Arc::default(),
+                inflight: Arc::default(),
+                waiting: Arc::new(crate::media_queue::Waiting::on(|| None, sink)),
+                queue_time: Arc::default(),
+            }
+        }
     }
 
     impl PacketSink for FakeSink {
@@ -2746,7 +2760,7 @@ mod tests {
             let mut r = Rig::new(true);
             r.open_at(2_000_000);
             let waiting = Arc::clone(&r.sink.waiting);
-            let _frame = waiting.writing(1, Instant::now());
+            let _frame = waiting.writing(1, Instant::now(), false);
             r.sink.inflight.store(20_001, Ordering::Relaxed);
             r.sink.queue_time.store(on, Ordering::Relaxed);
             std::thread::sleep(Duration::from_millis(5));

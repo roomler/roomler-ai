@@ -108,10 +108,11 @@ pub enum MediaPath {
     /// is four packets a round trip, back to back.
     SctpPace,
     /// #5466 — on a direct path, what may wait before the next picture is made
-    /// is 150 ms at the rate the path was measured to carry
-    /// (`crate::media_queue`), and the target's floor goes under that rate too.
-    /// Without a live reading, and on a relay, the old code. Old code: 150 ms of
-    /// the ceiling, and a floor of the picture's size alone.
+    /// is 150 ms at the rate the path was measured to carry, SCTP's queue
+    /// counted (`crate::media_queue`), what leaves behind that shut gate is a
+    /// reading of the rate, and the target's floor goes under it too. Without a
+    /// live reading, and on a relay, the old code. Old code: 150 ms of the
+    /// ceiling, and a floor of the picture's size alone.
     QueueTime,
 }
 
