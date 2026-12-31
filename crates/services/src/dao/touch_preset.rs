@@ -6,15 +6,15 @@
 //! Every lookup and write is scoped to the tenant, so a foreign id gets the
 //! same `NotFound` / `false` a bogus one does. The name is unique per tenant
 //! (the module's unique index), and a clash on it is
-//! [`DaoError::DuplicateKey`], on a create and on a rename alike. Rows are
-//! deleted, not tombstoned: nothing holds a preset's id but a browser's
-//! remembered choice, which falls back to off when the id is gone.
+//! [`DuplicateKey`](super::base::DaoError::DuplicateKey), on a create and on a
+//! rename alike. Rows are deleted, not tombstoned: nothing holds a preset's id
+//! but a browser's remembered choice, which falls back to off when the id is gone.
 
 use bson::{DateTime, doc, oid::ObjectId};
 use mongodb::{Database, options::ReturnDocument};
 use roomler_ai_remote_control::models::{TouchControl, TouchPreset};
 
-use super::base::{BaseDao, DaoError, DaoResult};
+use super::base::{BaseDao, DaoResult, write_error};
 
 pub struct TouchPresetDao {
     pub base: BaseDao<TouchPreset>,
@@ -68,7 +68,7 @@ impl TouchPresetDao {
             )
             .return_document(ReturnDocument::After)
             .await
-            .map_err(duplicate_name)
+            .map_err(write_error)
     }
 
     /// Delete one, within the tenant; `false` when there was none.
@@ -78,22 +78,5 @@ impl TouchPresetDao {
             .hard_delete(doc! { "_id": id, "tenant_id": tenant_id })
             .await?
             > 0)
-    }
-}
-
-/// A rename onto a name the org already has: `findAndModify` reports the
-/// unique index's clash as a COMMAND error (an insert reports a write error,
-/// which `BaseDao::insert_one` maps), and both are `DuplicateKey` here.
-fn duplicate_name(e: mongodb::error::Error) -> DaoError {
-    match *e.kind {
-        mongodb::error::ErrorKind::Command(ref c) if c.code == 11000 => {
-            DaoError::DuplicateKey(c.message.clone())
-        }
-        mongodb::error::ErrorKind::Write(mongodb::error::WriteFailure::WriteError(ref w))
-            if w.code == 11000 =>
-        {
-            DaoError::DuplicateKey(w.message.clone())
-        }
-        _ => DaoError::Mongo(e),
     }
 }

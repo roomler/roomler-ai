@@ -41,6 +41,26 @@ pub enum DaoError {
 
 pub type DaoResult<T> = Result<T, DaoError>;
 
+/// A write's error, with a unique index's refusal as [`DaoError::DuplicateKey`] and
+/// every other error as it was. An insert and an update report the refusal as a write
+/// error, a `findAndModify` as a command error.
+pub(super) fn write_error(e: impl Into<DaoError>) -> DaoError {
+    use mongodb::error::{ErrorKind, WriteFailure};
+    const DUPLICATE_KEY: i32 = 11000;
+    match e.into() {
+        DaoError::Mongo(e) => match *e.kind {
+            ErrorKind::Command(ref c) if c.code == DUPLICATE_KEY => {
+                DaoError::DuplicateKey(c.message.clone())
+            }
+            ErrorKind::Write(WriteFailure::WriteError(ref w)) if w.code == DUPLICATE_KEY => {
+                DaoError::DuplicateKey(w.message.clone())
+            }
+            _ => DaoError::Mongo(e),
+        },
+        other => other,
+    }
+}
+
 /// Which index a `DuplicateKey` actually collided on.
 ///
 /// MongoDB's E11000 text names it — `…collection: db.users index: email_1 dup
@@ -342,16 +362,8 @@ where
     }
 
     pub async fn insert_one(&self, doc: &T) -> DaoResult<ObjectId> {
-        let result = self.collection.insert_one(doc).await.map_err(|e| {
-            if let mongodb::error::ErrorKind::Write(mongodb::error::WriteFailure::WriteError(
-                ref write_error,
-            )) = *e.kind
-                && write_error.code == 11000
-            {
-                return DaoError::DuplicateKey(write_error.message.clone());
-            }
-            DaoError::Mongo(e)
-        })?;
+        let inserted = self.collection.insert_one(doc).await;
+        let result = inserted.map_err(write_error)?;
 
         let id = result
             .inserted_id

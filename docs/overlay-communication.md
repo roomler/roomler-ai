@@ -123,7 +123,26 @@ numbers. On `rc:overlay.join` the server looks the machine up by
   address gets the longest possible cool-down before reuse) and falls back to
   bumping `next_host` when the pool is empty. Both branches are single atomic
   `find_one_and_update`s, so concurrent joiners can never be handed the same
-  number.
+  number. The node gets a name of its own beside it (below).
+
+**A first join ends with a name of its own too (#5580).** Several copies of one
+machine image join at the same moment and are all told the same free name. The
+unique indexes of `overlay_nodes` decide, and the one that refused the write says
+what the next try takes anew (`Taken::read`,
+`crates/services/src/dao/overlay_node.rs:30`; the tries are `lease::take`,
+`crates/modules/network/src/overlay/lease.rs:36`):
+
+| Refused by the index of | The next try |
+|---|---|
+| the name | keeps the address and takes the name with the device's own ordinal in the network: `pc-37`, then `pc-n37`, then that with the time. No reading of the names comes first: the index is what decides |
+| the address (a poisoned pool) | keeps the name and allocates another address |
+| the machine | none: another join of this device wrote its node, and the join goes back to the lookup, on the primary |
+| one it does not know | takes both anew |
+
+After six writes the join ends, and the device is told (`store_unavailable`,
+[`multi-org.md`](multi-org.md#a-join-that-cannot-be-given-an-address-fr-47-p2)).
+An address that a join ends without having used is not put back into the pool: a
+write whose answer was lost may have gone through, and then a live node has it.
 
 The IPv6 address is **derived**, never allocated: `derive_overlay_v6` embeds the
 v4 in the low 32 bits of the pinned ULA `fd72:6f6f:6d6c::/96`. There is one
@@ -177,7 +196,9 @@ together:
   (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3858`,
   called at `:654`). A removed or missing owner row, one that cannot be read,
   or an archived org releases the node through the one writer above, and the
-  join sends nothing else. An org that cannot be read admits, as at the start.
+  join sends nothing else; only for the row that cannot be read is the device
+  told that its join failed (#5580). An org that cannot be read admits, as at
+  the start.
 - **A device's removal releases the machine's node again after its row.**
   `remove_agent_device` runs the holders (`agent_removed`, network's release),
   deletes the row, tells the holders once more (`agent_row_removed`,

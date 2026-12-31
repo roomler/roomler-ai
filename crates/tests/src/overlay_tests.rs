@@ -19,7 +19,7 @@ use roomler_ai_remote_control::models::{NodeRef, OverlayNetwork, OverlayNode};
 use roomler_ai_services::dao::base::DaoError;
 use roomler_ai_services::dao::overlay_block::{NextSlot, SlotClaim};
 use roomler_ai_services::dao::overlay_network::OverlayNetworkDao;
-use roomler_ai_services::dao::overlay_node::{NewOverlayNode, OverlayNodeDao};
+use roomler_ai_services::dao::overlay_node::{NewOverlayNode, OverlayNodeDao, Taken};
 use serde_json::Value;
 
 use crate::fixtures::test_app::TestApp;
@@ -463,16 +463,33 @@ async fn two_live_nodes_still_cannot_share_an_ip_or_a_name() {
         .unwrap();
 
     let dup_ip = ipam.create_node("mach-B", "desktop", "100.64.0.7").await;
-    assert!(
-        matches!(dup_ip, Err(DaoError::DuplicateKey(_))),
-        "two live nodes cannot share an address, got {dup_ip:?}"
+    assert_eq!(
+        taken(dup_ip),
+        Some(Taken::Address),
+        "two live nodes cannot share an address"
     );
 
     let dup_name = ipam.create_node("mach-C", "laptop", "100.64.0.8").await;
-    assert!(
-        matches!(dup_name, Err(DaoError::DuplicateKey(_))),
-        "two live nodes cannot share a name, got {dup_name:?}"
+    assert_eq!(
+        taken(dup_name),
+        Some(Taken::Name),
+        "two live nodes cannot share a name"
     );
+
+    let dup_machine = ipam.create_node("mach-A", "third", "192.0.2.9").await;
+    assert_eq!(
+        taken(dup_machine),
+        Some(Taken::Machine),
+        "a machine has one live node"
+    );
+}
+
+/// What MongoDB says of a write it refused, as a join reads it (#5580).
+fn taken(refused: Result<OverlayNode, DaoError>) -> Option<Taken> {
+    match refused {
+        Err(DaoError::DuplicateKey(refusal)) => Taken::read(&refusal),
+        other => panic!("expected a duplicate key, got {other:?}"),
+    }
 }
 
 #[tokio::test]
