@@ -241,7 +241,10 @@ pub fn lan_interfaces_in(
                     // relay still works), and `overlay_lan_iface_filter=0`
                     // restores the unfiltered gather. `None` (lookup failed /
                     // non-Windows) keeps the name-only checks as the deciders.
-                    if lan_iface_denied(&a.name, desc) || hardware == Some(false) {
+                    //
+                    // A virtual machine's own card is told although its
+                    // driver's name holds one of the words (`is_a_guests_card`).
+                    if lan_card_denied(&a.name, desc, hardware) {
                         tracing::debug!(
                             iface = %a.name, %ip, desc = %desc, hardware = ?hardware,
                             "overlay: LAN gather — skipping virtual/host-only interface"
@@ -432,6 +435,36 @@ pub fn lan_iface_denied(name: &str, description: &str) -> bool {
     let d = description.to_ascii_lowercase();
     SUBSTRING.iter().any(|s| n.contains(s) || d.contains(s))
         || NAME_PREFIX.iter().any(|p| n.starts_with(p))
+}
+
+/// [`lan_iface_denied`], with what Windows says about the card: `desc`, its
+/// driver's name for it, and `hardware`, `None` where that is not known. Pure.
+fn lan_card_denied(name: &str, desc: &str, hardware: Option<bool>) -> bool {
+    match hardware {
+        Some(false) => true,
+        Some(true) if is_a_guests_card(desc) => lan_iface_denied(name, ""),
+        _ => lan_iface_denied(name, desc),
+    }
+}
+
+/// Does a driver's name say that this is the ordinary network card of a virtual
+/// machine, seen from the inside? Two of them hold a word that
+/// [`lan_iface_denied`] knows from the switches of a HOST, and that computer then
+/// told nobody its LAN address:
+///
+/// * `Microsoft Hyper-V Network Adapter`, on every Windows guest of Hyper-V and
+///   Azure. The host's own is `Hyper-V Virtual Ethernet Adapter`. A Windows in
+///   another language may word them differently, so the maker's name is asked for.
+/// * `Intel(R) 82599 Virtual Function` and its like: a part of the host's card
+///   that is handed to the guest (SR-IOV), as on Amazon's older instance types.
+///
+/// ⚠️ Only for a card that Windows calls hardware, which it says of no switch: by
+/// the words alone the host's own would pass.
+fn is_a_guests_card(desc: &str) -> bool {
+    let d = desc.to_ascii_lowercase();
+    ["hyper-v", "virtual function"]
+        .iter()
+        .any(|w| d.contains(w))
 }
 
 /// Windows — the interface DESCRIPTION + hardware bit for an OS ifindex via
@@ -2074,6 +2107,52 @@ mod tests {
                 "name={name:?} desc={desc:?}"
             );
         }
+    }
+
+    /// A Windows guest tells its LAN address, and a host still tells none of its
+    /// switches. Hyper-V's names and hardware bits are read off machines, the
+    /// other makers' names are from their documentation or their drivers.
+    #[test]
+    fn a_guests_own_card_is_no_switch() {
+        const HYPERV: &str = "Microsoft Hyper-V Network Adapter";
+        let guests = [
+            HYPERV,
+            "Microsoft Hyper-V Network Adapter #3",
+            "Hyper-V, in the words of another language",
+            "Microsoft Azure Network Adapter",
+            "Intel(R) 82599 Virtual Function", // Amazon, C4 and older
+            "Amazon Elastic Network Adapter",
+            "AWS PV Network Device #0",
+            "Google Ethernet Adapter",
+            "Red Hat VirtIO Ethernet Adapter",      // KVM
+            "vmxnet3 Ethernet Adapter",             // VMware
+            "Intel(R) PRO/1000 MT Desktop Adapter", // VirtualBox
+            "XenServer PV Network Device #0",
+            "Parallels VirtIO Ethernet Adapter",
+        ];
+        for desc in guests {
+            assert!(!lan_card_denied("Ethernet 3", desc, Some(true)), "{desc}");
+        }
+        // A host's switches, whatever their owner calls them. A guest that is a
+        // host itself has both kinds.
+        for name in ["vEthernet (nat)", "vEthernet (Default Switch)", "Lab"] {
+            let desc = "Hyper-V Virtual Ethernet Adapter #2";
+            assert!(lan_card_denied(name, desc, Some(false)), "{name}");
+        }
+        // Neither the word nor the hardware bit is enough, and a name still counts.
+        assert!(lan_card_denied("Ethernet", HYPERV, Some(false)));
+        assert!(lan_card_denied("vEthernet (LAN)", HYPERV, Some(true)));
+        for desc in [
+            "Check Point Virtual Network Adapter For Endpoint VPN Client",
+            "TAP-Windows Adapter V9",
+            "VMware Virtual Ethernet Adapter for VMnet8",
+            "VirtualBox Host-Only Ethernet Adapter",
+        ] {
+            assert!(lan_card_denied("Ethernet 2", desc, Some(true)), "{desc}");
+        }
+        // Not known: the words decide, as before.
+        assert!(lan_card_denied("Ethernet", HYPERV, None));
+        assert!(!lan_card_denied("eth0", "", None));
     }
 
     /// rc.275 hygiene — the filter is DEFAULT-ON with an explicit kill-switch,

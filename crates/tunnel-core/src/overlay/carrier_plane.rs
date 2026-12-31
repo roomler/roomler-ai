@@ -4065,6 +4065,7 @@ mod tests {
     /// Binds REAL host ports (band-walking if a local daemon holds the base);
     /// on a host with no usable LAN interface both callers get `None`, and
     /// the ≤1 assertion still locks the invariant.
+    #[cfg_attr(windows, ignore = "binds this computer's LAN addresses")]
     #[tokio::test]
     async fn ensure_bound_binds_once_under_concurrent_attach() {
         let plane = CarrierPlane::new();

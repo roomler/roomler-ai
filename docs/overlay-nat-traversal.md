@@ -76,6 +76,31 @@ flowchart TB
   classic UDP hole-punch, described in detail below.
 - **Phase D (relay)** — last resort; see "Relay" below.
 
+### Which of its addresses a device tells its peers
+
+The IPv4 addresses on its real network cards: `lan_card_denied` in
+`crates/tunnel-core/src/overlay/direct.rs`. An address on a virtual one (a switch, a
+VPN, a container's bridge) is one that no other computer can reach. A device without
+any such address has no direct LAN path and binds no direct socket.
+
+- **By words** in the interface's name and, on Windows, in the driver's name for it.
+- **On Windows also by what Windows says itself**: an adapter that it does not call
+  hardware is left out, whatever its name.
+
+**A Windows guest's own card is a real one**, although two makers name it with a
+word from that list. It counts if Windows calls it hardware:
+
+| Card | Its driver's name | Hardware | Told |
+|---|---|---|---|
+| a guest's, on Hyper-V and Azure | `Microsoft Hyper-V Network Adapter` | yes | yes |
+| a part of the host's card that is handed to the guest (SR-IOV; older Amazon instance types) | `Intel(R) 82599 Virtual Function` | yes | yes |
+| a host's switch: WSL, Default Switch, Docker, one its owner made | `Hyper-V Virtual Ethernet Adapter` | no | no |
+
+⚠️ **On a Windows host whose Hyper-V switch is bound to its network card, Windows
+moves the host's own address to that switch**, and the host tells no LAN address. The
+way out is `ROOMLERD_OVERLAY_LAN_IFACE_FILTER=0`, which leaves nothing out, or a
+switch that the host itself does not use.
+
 ### Which peer counts as on our LAN
 
 A device sends its peers its LAN addresses without their prefix, so each end

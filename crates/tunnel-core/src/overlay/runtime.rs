@@ -9953,6 +9953,7 @@ mod tests {
     /// #3471 — what a look at the LAN found, on its way through a runtime:
     /// another set than the one the sockets are bound to is one rebuild, also
     /// before the first netmap, and the same set is none.
+    #[cfg_attr(windows, ignore = "binds this computer's LAN addresses")]
     #[tokio::test(start_paused = true)]
     async fn another_lan_is_one_rebuild_and_the_same_one_is_none() {
         let here = adapters::read().unwrap().lan_ips();
@@ -9986,6 +9987,7 @@ mod tests {
     /// The shared sockets are bound anew, for another organisation, while this
     /// one's runtime waits for its first netmap and is not told: it moves off
     /// the old ones all the same. Nobody reads those any more.
+    #[cfg_attr(windows, ignore = "binds this computer's LAN addresses")]
     #[tokio::test(start_paused = true)]
     async fn a_plane_bound_anew_before_the_first_netmap_is_followed() {
         let plane = CarrierPlane::asking(&adapters::IN_PLACE);
@@ -10014,6 +10016,7 @@ mod tests {
     /// old sockets go, and then binds the next ports, which a company's
     /// firewall does not know. Here STUN servers that do not answer hold the
     /// setup for longer: 2 s each, at least.
+    #[cfg_attr(windows, ignore = "binds this computer's LAN addresses")]
     #[test]
     fn the_plane_waits_for_no_runtime_that_sets_up() {
         if adapters::read().unwrap().lan.is_empty() {
