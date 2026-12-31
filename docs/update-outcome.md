@@ -20,7 +20,7 @@ the code of #4534.
 
 Every self-update ends in a verdict. The updater spawns a **post-install
 watcher** beside the installer (`updater::spawn_installer_with_watch`,
-`agents/roomlerd/src/updater.rs:2022` → `spawn_watcher`, `:3042`), the watcher
+`agents/roomlerd/src/updater.rs:2141` → `spawn_watcher`, `:3162`), the watcher
 waits the installer out where there is anything to wait for, runs the new
 binary's `--version`, and writes a typed record to `<log_dir>/last-install.json`
 (`post_install::watch`, `agents/roomlerd/src/post_install.rs:468`).
@@ -38,7 +38,7 @@ reading was wrong about which mattered:
 | | What | Fixed |
 |---|---|---|
 | 1 | Both Linux install paths complete **inside the daemon** (the tarball path inline, the `.deb` path `wait()`ing on `apt-get`), so the pid handed to the watcher was the daemon's own or a corpse. Polling it made the watcher's only exit condition **its parent's death**, which is also what tears down the unit's cgroup (`KillMode=control-group`) and kills it | P1, #1400: `should_wait_for_installer` skips the wait for an install that already finished (`post_install.rs:459`); #1457 dropped the 2 s settle for the same case, the whole remaining window |
-| 2 | On the `.deb` path there was **no watcher to kill**: `apt` replaces `/usr/bin/roomlerd`, the running image is unlinked, `current_exe()` reads `/usr/bin/roomlerd (deleted)`, and `Command::spawn` on that path fails ENOENT. 21 `post-install watcher spawn failed` in seven days against zero `post-install watcher started` | P2, #1427: `strip_deleted_suffix` recovers the path and the spawn refuses a path that is not there (`updater.rs:2996`) |
+| 2 | On the `.deb` path there was **no watcher to kill**: `apt` replaces `/usr/bin/roomlerd`, the running image is unlinked, `current_exe()` reads `/usr/bin/roomlerd (deleted)`, and `Command::spawn` on that path fails ENOENT. 21 `post-install watcher spawn failed` in seven days against zero `post-install watcher started` | P2, #1427: `strip_deleted_suffix` recovers the path and the spawn refuses a path that is not there (`updater.rs:3116`) |
 
 ## 2. The record
 
@@ -132,8 +132,8 @@ watcher's service check is the net for the hop where it does not.
 
 | | What changed | Where |
 |---|---|---|
-| 1 | The staged copy has the runtime libraries the MSIs place beside `roomlerd.exe` beside it, so everything it loads sits beside it. They go only into the updater's own staging folder; anywhere else the copy is staged as before | `stage_watcher_exe`, `agents/roomlerd/src/updater.rs:3228`; the list, `WATCHER_RUNTIME_LIBS`, `:3174`, which a test ties to what both MSIs ship |
-| 2 | A console of its own, with no window: `CREATE_NO_WINDOW` alone. Before, the watcher shared the old worker's console, and a control event sent to a console reaches every process in it. Not `DETACHED_PROCESS`: a console tool the watcher runs (`taskkill` on a wedge) would open a window on the signed-in desktop. Not a new process group: that turns Ctrl+C off for the watcher | `watcher_creation_flags`, `updater.rs:3165`, at the spawn `:3139` |
+| 1 | The staged copy has the runtime libraries the MSIs place beside `roomlerd.exe` beside it, so everything it loads sits beside it. They go only into the updater's own staging folder; anywhere else the copy is staged as before | `stage_watcher_exe`, `agents/roomlerd/src/updater.rs:3348`; the list, `WATCHER_RUNTIME_LIBS`, `:3294`, which a test ties to what both MSIs ship |
+| 2 | A console of its own, with no window: `CREATE_NO_WINDOW` alone. Before, the watcher shared the old worker's console, and a control event sent to a console reaches every process in it. Not `DETACHED_PROCESS`: a console tool the watcher runs (`taskkill` on a wedge) would open a window on the signed-in desktop. Not a new process group: that turns Ctrl+C off for the watcher | `watcher_creation_flags`, `updater.rs:3285`, at the spawn `:3259` |
 | 3 | The record names the watcher and any file of the install folder it holds when it begins (`watcher`, §2), and a console control event that stops it is noted in the record before the stop goes on | `watch`, `post_install.rs:491-519` |
 
 The console control handler (`on_console_event`, `post_install.rs:759`) never handles an
@@ -496,7 +496,7 @@ $ roomler status
   altogether** — the same inherited pipe kept the exec's reader from EOF and
   made the outgoing worker overrun its stop budget — so `spawn_watcher` gives
   it `/dev/null` for all three on every platform (`without_caller_stdio`,
-  `agents/roomlerd/src/updater.rs:3024`, called at `:3126`). From the first
+  `agents/roomlerd/src/updater.rs:3144`, called at `:3246`). From the first
   update a 0.4.176+ daemon spawns, the journal shows the daemon's own
   `post-install watcher spawned` line and nothing from the watcher; the
   verdict reaches the record file and P3's two readers, and nothing else.
