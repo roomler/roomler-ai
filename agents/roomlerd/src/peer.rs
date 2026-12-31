@@ -7119,7 +7119,7 @@ async fn media_pump_ffmpeg_dc(
         None
     };
     // FR-135 R2 — whether the grant reads the viewer's measured refresh.
-    let viewer_hz_cap = crate::encode::frame_rate::viewer_hz_cap_enabled();
+    let viewer_hz_cap = media_paths.is_new(crate::media_paths::MediaPath::ViewerHzCap);
     let mut fps_state = fps_high.then(|| {
         let verdicts = fps_cache
             .as_ref()
@@ -11923,8 +11923,8 @@ fn attach_control_handler(
                 "rc:viewer-hz" => {
                     // FR-135 R2 — how fast this viewer's screen refreshes,
                     // measured by its decode worker and sent when it changes.
-                    // Stored and logged. The grant reads it only under
-                    // `ROOMLERD_VIEWER_HZ_CAP=1`.
+                    // Stored and logged. The grant reads it only on the media
+                    // path `viewer_hz_cap`.
                     match crate::encode::frame_rate::parse_viewer_hz(&val) {
                         Some(hz) => {
                             viewer_report.store_viewer_hz(hz);
@@ -16660,6 +16660,43 @@ mod tests {
         assert!(
             stage < armed && armed < own_loop,
             "stage {stage}, armed {armed}, own loop {own_loop}"
+        );
+    }
+
+    /// FR-167 AC25 — the viewers' refresh reaches the grant on one road in each
+    /// of the two FFmpeg DataChannel loops, and only under the session's
+    /// `viewer_hz_cap`, which the pump reads once at its start from the paths
+    /// decided at the session's open and hands to the encode stage. No
+    /// environment variable turns it on any more. Proved on the text, as the
+    /// fresh park's place is above: both loops compile only with
+    /// `ffmpeg-encoder`.
+    #[test]
+    fn the_viewers_refresh_reaches_the_grant_only_under_viewer_hz_cap() {
+        let src = include_str!("peer.rs").replace("\r\n", "\n");
+        let pump = ffmpeg_dc_pump(&src);
+        let stage = include_str!("peer/encode_stage_ffmpeg.rs").replace("\r\n", "\n");
+        let once = |text: &str, needle: &str| {
+            assert_eq!(text.matches(needle).count(), 1, "one `{needle}`");
+        };
+        once(
+            pump,
+            "let viewer_hz_cap = media_paths.is_new(crate::media_paths::MediaPath::ViewerHzCap);",
+        );
+        once(pump, "                viewer_hz_cap,\n");
+        once(pump, "merged_viewer_hz(");
+        once(
+            pump,
+            "let viewer_hz = viewer_hz_cap\n                .then(|| pipeline.merged_viewer_hz(viewer_report.viewer_hz()))\n                .flatten();",
+        );
+        once(&stage, "merged_viewer_hz(");
+        once(
+            &stage,
+            "let viewer_hz = self\n            .viewer_hz_cap\n            .then(|| st.pipeline.merged_viewer_hz(st.viewer_report.viewer_hz()))\n            .flatten();",
+        );
+        let grant = include_str!("encode/frame_rate.rs");
+        assert!(
+            !grant.contains(concat!("env::", "flag(\"VIEWER_HZ_CAP\"")),
+            "the environment variable is gone"
         );
     }
 

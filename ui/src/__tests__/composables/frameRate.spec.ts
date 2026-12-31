@@ -118,6 +118,18 @@ describe('FR-119 P2b — a trial, the new reasons, the host refresh rate', () =>
     expect(describeFrameRateReason('pipe')).toContain('connection')
   })
 
+  // One rc:video-info goes to every viewer of a stream (`Pipeline::publish_video_info`), so a 144 Hz
+  // screen beside a 60 Hz one reads this sentence too: it may not say whose screen it is.
+  it("words the cap by a viewer's screen, true on every page that reads it (FR-167 AC25)", () => {
+    const capped = frameRateAnswerOf({ fps: 60, fps_asked: 144, fps_reason: 'viewer_refresh' })
+    expect(frameRateSummary(capped)).toBe("60 fps (144 fps not granted: a viewer's screen refreshes slower than that)")
+    expect(frameRateCanRetry(capped, true)).toBe(false)
+    const down = frameRateAnswerOf({ fps: 120, fps_asked: 144, fps_reason: 'viewer_refresh', fps_trial: true })
+    expect(frameRateSummary(down)).toBe(
+      "120 fps on trial (144 fps not granted: a viewer's screen refreshes slower than that)",
+    )
+  })
+
   it('reads the host refresh rate, and nothing that is not one', () => {
     expect(hostRefreshHzOf({ refresh_hz: 120 })).toBe(120)
     expect(hostRefreshHzOf({ refresh_hz: 0 })).toBeNull()

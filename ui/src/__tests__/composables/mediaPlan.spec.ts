@@ -224,6 +224,8 @@ describe('FR-135 R2: what the page says', () => {
     expect(mediaLadderLabel([step('a', 'b'), step('b', 'c')])).toBe('b → c (2 steps)')
     expect(describeMediaStep(step('gpu', 'cpu', 'cpu_frames'))).toBe('gpu → cpu: cpu_frames')
     expect(describeMediaStep(step('gpu', 'cpu', ''))).toBe('gpu → cpu')
+    // FR-167 AC25: a grant that a viewer's screen took back.
+    expect(describeMediaStep(step('144 fps', '60 fps', 'viewer_refresh'))).toBe('144 fps → 60 fps: viewer_refresh')
   })
 })
 

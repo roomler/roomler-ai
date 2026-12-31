@@ -550,7 +550,7 @@ impl ShellHooks for FfmpegHooks {
         let Some(state) = self.fps_state.as_mut() else {
             return;
         };
-        let opened_fps = state.want();
+        let opened_fps = state.opening();
         let fps_move = kind == Replaced::Fps || live_fps.is_some_and(|f| f != opened_fps);
         if fps_move && state.open_failed() {
             warn!(
