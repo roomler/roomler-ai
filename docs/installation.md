@@ -4203,7 +4203,7 @@ and with `set -o pipefail` (bash, zsh) the pipeline's status is curl's.
 
 The daemon's `.deb` has to start on a host with nothing on it: a bare server, a
 container, a cluster node. FFmpeg, libvpx and libva ride in the package, so
-`depends` is short (`agents/roomlerd/Cargo.toml:971`), and every name in it backs
+`depends` is short (`agents/roomlerd/Cargo.toml:973`), and every name in it backs
 a library the binary links directly:
 
 | `Depends` | Why it reads this way |

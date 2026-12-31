@@ -476,14 +476,14 @@ that a test builds gathers loopback candidates only.
 
 | A test opens | It stays on loopback through | Where |
 |---|---|---|
-| a webrtc-rs peer of its own | `test_net::api()` or `setting_engine()`: an IP filter that keeps loopback, `set_include_loopback_candidate(true)`, mDNS `Disabled`, and the sockets it asks a STUN or TURN server from on loopback, `set_ice_server_socket_bind(Loopback)` (#4549) (`confine_to_loopback`) | [`test_net.rs:104`](../agents/roomlerd/src/test_net.rs#L104), [`webrtc_dc.rs:92`](../crates/tunnel-core/src/transport/webrtc_dc.rs#L92) |
+| a webrtc-rs peer of its own | `test_net::api()` or `setting_engine()`: an IP filter that keeps loopback, `set_include_loopback_candidate(true)`, mDNS `Disabled`, and the sockets it asks a STUN or TURN server from on loopback, `set_ice_server_socket_bind(Loopback)` (#4549) (`confine_to_loopback`) | [`test_net.rs:104`](../agents/roomlerd/src/test_net.rs#L104), [`webrtc_dc.rs:94`](../crates/tunnel-core/src/transport/webrtc_dc.rs#L94) |
 | a peer on a vnet | `test_net::vnet_setting_engine()`: mDNS off and no filter, since a vnet's addresses are virtual | [`test_net.rs:114`](../agents/roomlerd/src/test_net.rs#L114) |
 | a webrtc-rs peer of its own in an integration test: the DataChannel harnesses `file_dc`, `privacy_dc` and `control_dc_record` in `agents/roomlerd/tests/` (#4598); `dc_throughput`'s pair, `dc_track_codec`'s browser and the browsers of `crates/tests` (#4611) | `confine_to_loopback` on each peer's engine, called directly, since `test_net` is out of an integration test's reach (below) | [`file_dc.rs:328`](../agents/roomlerd/tests/file_dc.rs#L328), [`privacy_dc.rs:468`](../agents/roomlerd/tests/privacy_dc.rs#L468), [`control_dc_record.rs:781`](../agents/roomlerd/tests/control_dc_record.rs#L781), [`dc_throughput.rs:53`](../agents/roomlerd/tests/dc_throughput.rs#L53), [`dc_track_codec.rs:59`](../agents/roomlerd/tests/dc_track_codec.rs#L59), [`session_carrier_tests.rs:432`](../crates/tests/src/session_carrier_tests.rs#L432) |
 | a peer on a vnet in an integration test: `l4_latency`'s controller, and its session through the L0 hook (#4611) | `set_vnet` with mDNS `Disabled` on each engine; the session peer is passed `Gather::AllInterfaces`, since a loopback filter would leave the vnet no address | [`l4_latency.rs:693`](../agents/roomlerd/tests/l4_latency.rs#L693), [`l4_latency.rs:727`](../agents/roomlerd/tests/l4_latency.rs#L727) |
 | production code: the relay probe, the local TURN host, the exit's UDP dial (a forward's UDP flow, on either transport) | a switch that is the identity outside the lib's own tests (`cfg!(test)`): `any_v4`, and `any_v6` for an IPv6 target | [`relay_probe.rs:97`](../agents/roomlerd/src/relay_probe.rs#L97), [`rc_local_turn.rs:205`](../agents/roomlerd/src/rc_local_turn.rs#L205), [`dialer.rs:92`](../agents/roomlerd/src/tunnel/dialer.rs#L92) |
 | production's session peer (#4611) | `rc_engine(setting, gather)`: where the session's loop says, through its `OrgCtx`. `OrgCtx::primary` and `secondary` write `Gather::AllInterfaces`, for which `rc_engine` returns the engine as it came; in the lib's own tests it confines whatever it is passed. It confines through `confine_to_loopback`, so a confined session peer also asks a STUN or TURN server from a socket on loopback (#4549). A test in another crate asks for loopback with `OrgCtx::with_rc_gather(Gather::LoopbackOnly)`, or passes `Gather::LoopbackOnly` as the last argument of `AgentPeer::new` for a session peer it builds itself | [`peer.rs:546`](../agents/roomlerd/src/peer.rs#L546), [`test_net.rs:51`](../agents/roomlerd/src/test_net.rs#L51), [`signaling.rs:971`](../agents/roomlerd/src/signaling.rs#L971) |
-| production's tunnel peers (#4631) | `test_net::gather(asked)`: where the caller says, and loopback in the lib's own tests whatever it says. The answerer is asked by its loop, through the same `OrgCtx` field as the session peers; a flow's offerer by its hub, through `SessionParams::gather` into tunnel-core's driver, which confines the peer in tunnel-core's own tests as `TunnelPeer::new` does. `TunnelPeer::new_with` confines either peer through `confine_to_loopback`, so a confined tunnel peer also asks a STUN or TURN server from a socket on loopback (#4549). `OrgCtx::primary`, `OrgCtx::secondary` and `TunnelClientHub::new` write `Gather::AllInterfaces`, and so does the CLI's own `SessionParams`. A test in another crate asks for loopback with `OrgCtx::with_rc_gather(Gather::LoopbackOnly)` for the answerers and `TunnelClientHub::new_with(.., Gather::LoopbackOnly)` for the offerers | [`tunnel/peer.rs:105`](../agents/roomlerd/src/tunnel/peer.rs#L105), [`client_mgr.rs:420`](../agents/roomlerd/src/tunnel/client_mgr.rs#L420), [`driver.rs:1145`](../crates/tunnel-core/src/driver.rs#L1145), [`test_net.rs:72`](../agents/roomlerd/src/test_net.rs#L72), [`forward.rs:449`](../agents/roomler-cli/src/forward.rs#L449) |
-| tunnel-core's `TunnelPeer` | `TunnelPeer::new` reads `cfg!(test)`, which holds only in tunnel-core's own tests; a test in another crate calls `new_with(.., Gather::LoopbackOnly)` | [`webrtc_dc.rs:124`](../crates/tunnel-core/src/transport/webrtc_dc.rs#L124) |
+| production's tunnel peers (#4631) | `test_net::gather(asked)`: where the caller says, and loopback in the lib's own tests whatever it says. The answerer is asked by its loop, through the same `OrgCtx` field as the session peers; a flow's offerer by its hub, through `SessionParams::gather` into tunnel-core's driver, which confines the peer in tunnel-core's own tests as `TunnelPeer::new` does. `TunnelPeer::new_with` confines either peer through `confine_to_loopback`, so a confined tunnel peer also asks a STUN or TURN server from a socket on loopback (#4549). `OrgCtx::primary`, `OrgCtx::secondary` and `TunnelClientHub::new` write `Gather::AllInterfaces`, and so does the CLI's own `SessionParams`, which its own unit tests build with loopback alone (`cfg!(test)`). A test in another crate asks for loopback with `OrgCtx::with_rc_gather(Gather::LoopbackOnly)` for the answerers and `TunnelClientHub::new_with(.., Gather::LoopbackOnly)` for the offerers | [`tunnel/peer.rs:105`](../agents/roomlerd/src/tunnel/peer.rs#L105), [`client_mgr.rs:429`](../agents/roomlerd/src/tunnel/client_mgr.rs#L429), [`driver.rs:1150`](../crates/tunnel-core/src/driver.rs#L1150), [`test_net.rs:72`](../agents/roomlerd/src/test_net.rs#L72), [`forward.rs:463`](../agents/roomler-cli/src/forward.rs#L463) |
+| tunnel-core's `TunnelPeer` | `TunnelPeer::new` reads `cfg!(test)`, which holds only in tunnel-core's own tests; a test in another crate calls `new_with(.., Gather::LoopbackOnly)` | [`webrtc_dc.rs:126`](../crates/tunnel-core/src/transport/webrtc_dc.rs#L126) |
 | a QUIC endpoint: tunnel-core's `QuicPeer`, the agent's `AgentQuicPeer` (#4548) | the test passes `QuicSocket::Loopback` to `server_with`, `client_with` or `setup_with`, in either crate (no `cfg!(test)`). quinn then gets a loopback socket as an `AsyncUdpSocket` of tunnel-core's own, which quinn-udp never sees, so its GSO probe never binds `[::]:0`. A bind off loopback is refused. Production's `server`, `client` and `setup` pass `QuicSocket::Quinn`, quinn's own socket | [`quic.rs:392`](../crates/tunnel-core/src/transport/quic.rs#L392), [`quic_peer.rs:418`](../agents/roomlerd/src/tunnel/quic_peer.rs#L418) |
 | a peer in the vendored webrtc crate's own tests | under `cfg(test)`, `create_agent` confines an engine the test left at its defaults (no filter, no vnet), its STUN and TURN client sockets too | [`ice_gatherer.rs:349`](../crates/vendored/webrtc/src/ice_transport/ice_gatherer.rs#L349) |
 | a peer, an agent loop, a session peer, a tunnel client hub or a tunnel peer in an integration test, left without its switch | no switch at run time: [`scripts/test-peers-audit.cjs`](../scripts/test-peers-audit.cjs) reads the test sources and fails the PR, naming the file, the line and the fix (#4611, #4631, below) | [`ci.yml:3549`](../.github/workflows/ci.yml#L3549) |
@@ -507,8 +507,9 @@ answerers gather on every interface, as before
 [`signaling.rs:11485`](../agents/roomlerd/src/signaling.rs#L11485)). It builds its hubs with
 `TunnelClientHub::new`, which writes `Gather::AllInterfaces`, and never with `new_with`, so a
 daemon's flows gather on every interface too (`a_daemons_tunnel_flows_gather_on_every_interface`
-pins it, [`client_mgr.rs:2940`](../agents/roomlerd/src/tunnel/client_mgr.rs#L2940)). The CLI writes
-`Gather::AllInterfaces` into its own `SessionParams`, and no integration test drives its tunnel.
+pins it, [`client_mgr.rs:2964`](../agents/roomlerd/src/tunnel/client_mgr.rs#L2964)). The CLI writes
+`Gather::AllInterfaces` into its own `SessionParams`, and no integration test drives its tunnel. Its
+unit tests get loopback there.
 
 Left unconfined, `file_dc`'s peers gathered on all eight addresses of a WSL host in mirrored mode.
 With the tests in parallel, each peer took about 7 s to gather, and 9 of 10 runs hit the 15 s
@@ -531,7 +532,7 @@ It runs on Linux CI and in no plain run on Windows:
 | tunnel-core: `overlay::netcheck`'s `relay_band_probe_round_trips_via_the_allocation`, `overlay::relay_link`'s `single_relay_dialer_tracks_without_request_and_builds_raw_to_anchor_r` | their subject is the single-relay dialer's bind, a fresh socket on `0.0.0.0`, and the dialer reads its source as `os_src_ip_for` does |
 | tunnel-core: `overlay::carrier_plane`'s `ensure_bound_binds_once_under_concurrent_attach`, `overlay::runtime`'s `another_lan_is_one_rebuild_and_the_same_one_is_none`, `a_plane_bound_anew_before_the_first_netmap_is_followed`, `the_plane_waits_for_no_runtime_that_sets_up` | they bind the direct sockets on this computer's own LAN addresses. On the Windows runners they used to end at once: the runner's card counted as a virtual one, and there was no address (#5550) |
 | tunnel-core: `transport::quic`'s `quic_from_socket_loopback_roundtrips` | it gathers host candidates (`host_candidates` above), and quinn-udp probes GSO on the sockets it is handed, on `[::]:0` |
-| `roomler-cli`'s `cli::tests::broken_pipe::a_deleted_tunnel_client_exits_7_after_one_dial` | it runs the CLI's `forward --transport quic` end to end, and that QUIC client is production's, bound on `0.0.0.0:0` ([`driver.rs:1917`](../crates/tunnel-core/src/driver.rs#L1917)); its server and the device it reaches are on loopback. Its subject is SIGPIPE, so its module is `#[cfg(unix)]` and no Windows build holds it (#4639) |
+| `roomler-cli`'s `cli::tests::broken_pipe::a_deleted_tunnel_client_exits_7_after_one_dial` | it runs the CLI's `forward --transport quic` end to end, and that QUIC client is production's, bound on `0.0.0.0:0` ([`driver.rs:1922`](../crates/tunnel-core/src/driver.rs#L1922)); its server and the device it reaches are on loopback. Its subject is SIGPIPE, so its module is `#[cfg(unix)]` and no Windows build holds it (#4639) |
 | vendored webrtc: `test_ice_gather_mdns_candidate_gathering` | its subject is mDNS, on port 5353 |
 
 One tunnel-core cell is ignored on Windows for a reason other than a bind. `overlay::runtime`'s
@@ -1097,6 +1098,36 @@ Known limits:
   do not name `turn`. So do `test-binds.yml`'s Windows runs of the webrtc forks. The workspace's
   own builds and tests, tunnel-core's and `roomlerd`'s among them, take the fork.
 - No entry checks how many tests ran: a fork that lost its tests would still pass.
+
+### How to lose exactly one packet (#5459)
+
+**In a unit test, lose it in the link**: `crates/tunnel-core/src/transport/lossy_link.rs` is a UDP proxy
+on loopback between the two ends of a `webrtc-dc-v1` session. It delays every packet and loses the ones
+the test names (`Lose`), told by their first byte. Another crate's tests take it through tunnel-core's
+feature `test-fixtures`, as roomlerd's do. A test that loses a packet also asks `Link::lost`, or a
+green run may have lost nothing.
+
+**Between two machines, never drop it in the sender's own `output` chain.** That is not a lost
+packet: the kernel refuses the send, `sendto` fails with `EPERM` ("Operation not permitted"), and
+the test then shows how the program takes a send error. Let the packet leave first and drop it on
+its way: the program runs in one network namespace, a second namespace is its router, and the rule
+stands in the router's `forward` chain.
+
+```
+table inet lose {
+  chain fwd {
+    type filter hook forward priority 0; policy accept;
+    ip daddr <the other end> meta l4proto udp @th,64,8 20 counter
+    ip daddr <the other end> meta l4proto udp @th,64,8 20 limit rate 1/day burst 1 packets counter drop
+  }
+}
+```
+
+- `@th,64,8` is the first byte of a UDP payload. In DTLS 1.2 a datagram that begins with 20 (ChangeCipherSpec)
+  is the last flight, when it comes from the DTLS server.
+- `limit rate 1/day burst N packets` matches the first N only. Make the table anew for each try.
+- The first rule only counts, so it shows whether the packet went out again. If it stays at 0, the
+  traffic took another way, a relay for example, and the try proves nothing.
 
 ## The agent-e2e lane (FR-114)
 
