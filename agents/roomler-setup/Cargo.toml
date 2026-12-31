@@ -127,6 +127,11 @@ tempfile = { workspace = true }
 [target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
 roomler-localapi = { path = "../../crates/localapi" }
 
+# #3834 — on a Mac, the rule that a root run writes in no person's home
+# (`others_home`), which the tunnel role asks.
+[target.'cfg(target_os = "macos")'.dependencies]
+roomler-node-core = { path = "../../crates/agent-core" }
+
 [dev-dependencies]
 # `config::test_fixture()` for the orchestrator's config-shaping tests — the
 # same escape roomlerd uses: the fixture is feature-gated so a downstream

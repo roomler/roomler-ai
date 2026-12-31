@@ -407,6 +407,31 @@ async fn run_install_inner(
     })
 }
 
+/// #3834 — on a Mac, a wizard opened with `sudo` finds its folders in the
+/// person's home, and this role would install and enroll there as root: the
+/// person could then not use the tunnel client. So it stops before anything is
+/// downloaded, paired or sent, by the rule every command of ours has
+/// (`others_home::refuse`), with what to do instead.
+#[cfg(target_os = "macos")]
+pub fn refuse_in_anothers_home() -> Result<(), String> {
+    let folders = [
+        default_install_root(),
+        roomler_cli::config::default_config_path(),
+    ];
+    for folder in folders.into_iter().flatten() {
+        roomler_node_core::others_home::refuse(&folder, "").map_err(|theirs| {
+            format!(
+                "Roomler Setup was opened as root, and the tunnel client would go into the home \
+                 folder of {}. Nothing was installed, and no enrollment token was used. Close \
+                 this window and open Roomler Setup normally, without sudo: the tunnel client \
+                 belongs to the person who uses it.",
+                theirs.account
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// Persist the enroll result to the tunnel CLI's config at `path`.
 /// Returns the path written so the orchestrator can surface it in the
 /// Done step. Thin `roomler_cli`-coupled half of enrollment (the HTTP

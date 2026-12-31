@@ -1752,8 +1752,8 @@ jobs:
 
       # #3834 — a per-user command of ours that runs as root writes in no
       # person's home. macOS's sudo leaves HOME on the person's, which is the
-      # refused case; `sudo -H` names root's own, where nothing is refused. The
-      # daemon's build is the one of the steps above. ROOMLERD_TEST_REQUIRE_ROOT
+      # refused case; `sudo -H` names root's own, where only a config of a
+      # person's is. The daemon's build is the steps' above. ROOMLERD_TEST_REQUIRE_ROOT
       # turns each test's skip into a failure, and the counts say that they ran.
       - name: "What a Mac refuses as root in a person's home (#3834)"
         if: matrix.part == 1
@@ -1916,10 +1916,10 @@ jobs:
       # is the wizard's only macOS build, and it runs after the agent release
       # it follows (FR-84 S1), so a macOS-only error there would leave
       # `/api/setup/macos` serving the previous wizard. Check only, `--bins` for
-      # main.rs's window guard.
-      - name: cargo check the setup wizard (the macOS daemon install)
+      # main.rs's window guard. #3834: and opened as root, its tunnel role stays out of a person's home (the script says how).
+      - name: cargo check the setup wizard (the macOS daemon install), and run it as root (#3834)
         if: matrix.part == 3
-        run: cargo check -p roomler-setup --lib --bins
+        run: cargo check -p roomler-setup --lib --bins && bash scripts/setup-wizard-as-root-mac-check.sh
 
       # FR-129 B2 — the macOS root half's machine id comes from the hardware
       # (`crates/agent-core/src/machine.rs`): `ioreg`'s IOPlatformUUID, and on
