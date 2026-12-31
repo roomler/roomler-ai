@@ -876,10 +876,20 @@ flowchart LR
   windows. Hidden behind the skip, that cost 30 frames a second; with each step in the picture it
   puts a viewer good for 50 of 60 over its limit in a fifth of its windows or more
   (`the_climb_as_it_was_hunts_once_each_step_reaches_the_picture`).
-  So a viewer that falls behind again soon after the climb gets a cap a sixteenth under
-  what it managed, and the next try above comes after 8, 16, 32 and then 64 windows of motion. A
-  viewer that dips once recovers as before. A cut for the link, not the decoder, keeps today's
-  depth, since a queue has to drain.
+  So a viewer that meets the same limit twice gets a cap a sixteenth under it, and the next try
+  above comes after 8, 16, 32 and then 64 windows of motion.
+- **A stutter is no limit.** A limit is a rate the viewer fails at each time it is offered; a
+  stutter hits a rate it was taking (`Rest`):
+
+  | The viewer falls behind | Taken for | What follows |
+  |---|---|---|
+  | after four clean windows at this cap, and decodes clearly less (a sixteenth) than it did in them, or nothing | a stutter: a garbage collection, another tab, a busy laptop | the rate comes back as fast as without the path, and a limit already known stands |
+  | sooner, or while it decodes what it did all along | its limit: what it decoded then or in its best clean window since the last spell, the higher of the last two such readings | the first one recovers the same way, the second rests |
+  | for its link, not its decoder | no limit | today's cut, window for window, since a queue has to drain |
+
+  The best clean window counts because a viewer that sheds frames to its backlog decodes well under
+  its limit in the very window that says so. Stutters less than about ten seconds apart leave no four
+  windows, and can still cost frames against today.
 - **Several viewers of one stream**: the lowest cap counts, as the largest divisor did. The spill
   gate reads each viewer's divisor as before.
 - **FR-119's trial takes no frame the cap spaced.** Its gaps are the viewer's, and the verdict is
@@ -897,8 +907,9 @@ flowchart LR
 | Off | every cap, skip, frame and log line as before (`off_every_cap_every_skip_and_every_frame_is_as_before`) |
 
 The cells are `encode::viewer_pace_cells`, and `capture::stage`'s
-`a_viewer_s_cap_paces_the_cadence_and_moves_nothing_else`. Its pair in the field, off and on
-against a viewer with a known limit, is owed.
+`a_viewer_s_cap_paces_the_cadence_and_moves_nothing_else`. Its pair in the field, off and on,
+is owed in three parts: a viewer good for about 50 at 60, one good for about 96 at 120, and one
+that takes every frame but stutters for two seconds every 20.
 
 ---
 
@@ -1778,7 +1789,7 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/capture/pace.rs` | R4a: `dc_capture_wait`, `dc_open` (R12: its `staged`; D34: `Open::paced_by_stage` on `one_clock`), `EmptyGuard`; the hold as one pure read: `held_for`; R5's lifted hold, read by D31's one predicate: `shares_with`; FR-167 D32's hold at every capture (re)open: `hold_at_open`, `OneWalk`, `dc_reopen`, `dc_restage`, `Panel`; R17's: `lands_with`; R12's cadence grid: `PaceGrid` |
 | `agents/roomlerd/src/capture/stage.rs` | R4b: `dc_capture_stage`, `FrameCadence`, `LatestSlot`, `StagedCapture`; R12's let-go where no stage runs, `no_stage`, and D34's at a pump's own loop, `at_own_loop`; the frames a take replaced and a reopen drained (#5036): `Staged`, `Took`, `Stage::take_drained` |
 | `agents/roomlerd/src/encode/viewer_pace.rs` | D35a's pace: `ViewerPace`, its `follow`, `ask_at`, `keepalive` and `under` |
-| `agents/roomlerd/src/encode/viewer_rate.rs` | rc.188's cap: `ViewerRateController`, `observe_by`; D35a's `Rest` under a viewer's limit |
+| `agents/roomlerd/src/encode/viewer_rate.rs` | rc.188's cap: `ViewerRateController`, `observe_by`; D35a's `Rest` under a viewer's limit, and under no stutter |
 | `agents/roomlerd/src/media_window.rs` | R0's window: `MediaWindow`, `WindowReport`; the frames captured and not encoded (#5036): `Unencoded`, `unencoded`, `dropped`, `avg_ms` |
 | `agents/roomlerd/src/media_sink.rs` | R7: `DcSink`, `SinkFacts`, `SinkState`, `Parts`, `Measured`, `POLL` |
 | `agents/roomlerd/src/peer.rs` | the pumps that take them: `media_pump_ffmpeg_dc`, `media_pump_vp9_444_dc` |

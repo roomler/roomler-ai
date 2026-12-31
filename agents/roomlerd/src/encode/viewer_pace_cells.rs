@@ -497,17 +497,36 @@ fn a_stutter_that_comes_back_is_no_limit() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A viewer that decoded nothing for a second reports no number, and one that
+/// never reports a number has no limit to read. Neither rests: the full rate is
+/// back before the next bad second.
+#[test]
+fn a_bad_window_with_no_number_is_no_limit() {
+    for counts in [true, false] {
+        let sent = over(
+            60,
+            true,
+            200,
+            Box::new(move |s, frames, _| match s % 20 {
+                19 => (0, true),
+                _ => (if counts { frames.len() as u32 } else { 0 }, false),
+            }),
+        );
+        let before: Vec<_> = sent.iter().skip(18).step_by(20).collect();
+        assert!(before.iter().all(|&&r| r == 60), "{counts}: {before:?}");
+    }
+}
+
 /// A viewer with both, a limit and a stutter, rests at its limit and not at its
 /// stutter: no fewer frames than today.
 #[test]
 fn a_viewer_with_a_limit_and_a_stutter_rests_at_the_limit() {
     let mut wrong = Vec::new();
-    let viewers: [(&str, fn(u32) -> Decoder); 2] =
-        [("one", Decoder::at), ("to a key", Decoder::web)];
-    for (sheds, viewer) in viewers {
+    for web in [false, true] {
+        let viewer: fn(u32) -> Decoder = if web { Decoder::web } else { Decoder::at };
         for (fps, limit) in [(60, 50), (120, 96)] {
             for every in [12, 20, 30] {
-                let name = format!("limit {limit}, down to 20 every {every} s, sheds {sheds}");
+                let name = format!("limit {limit}, down to 20 every {every} s, the web's {web}");
                 wrong.extend(under_today(fps, &name, || {
                     let mut decoder = viewer(limit).stutters(every, 20);
                     Box::new(move |_, frames, end| decoder.window(frames, end))

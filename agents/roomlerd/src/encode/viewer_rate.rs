@@ -30,8 +30,9 @@
 //! FR-167 D35a — on the media path `viewer_pace` the cap paces the capture
 //! ([`super::viewer_pace`]), so each of its steps is in the picture, and that
 //! climb would put a viewer good for 50 of 60 over its limit in more than a
-//! quarter of its windows. There the cap rests just under what the viewer
-//! managed, and tries above it more and more rarely ([`Rest`]).
+//! quarter of its windows. There the cap rests just under a limit the viewer has
+//! met twice, and tries above it more and more rarely. A viewer that stutters now
+//! and then has no limit, and nothing rests for it ([`Rest`]).
 //!
 //! Pure (no webrtc / capture / ffmpeg types) → unit-tests on the default
 //! `cargo test --lib`. The pump features are what USE it, hence the dead_code
@@ -104,61 +105,121 @@ const REST_MIN_WINDOWS: u32 = 8;
 /// A bad spell this soon after the last one's rest ran out is the same limit
 /// met again. Later than this it is a new one, and recovers as a first does.
 const REST_FORGETS_AFTER: u32 = 30;
+/// This many clean windows at one cap show that the viewer can take what it
+/// decoded in them. A limit shows itself two or three windows after the climb, and
+/// between two stutters 12 s apart there are as many as this.
+const PROVEN_WINDOWS: usize = 4;
 
 /// FR-167 D35a (`viewer_pace`) — where the climb stops under a limit it has met
-/// more than once. A viewer that dips once gets its rate back as it always did.
-/// One that struggles again soon after the climb has a limit: the cap rests just
-/// under what it managed, and each try above costs a longer wait than the last.
+/// more than once.
+///
+/// A limit is a rate the viewer fails at each time it is offered. A stutter (a
+/// garbage collection, another tab, a busy laptop) hits a rate it was taking, and
+/// for its two seconds the viewer does less than it just did. So a spell after
+/// [`PROVEN_WINDOWS`] at this cap, with clearly fewer frames than in them, is a
+/// stutter: the climb takes its rate back as it always did, and what is known of
+/// a limit stands. Every other spell is a limit. A first one recovers the same
+/// way. Met again, the cap rests just under it, and each try above costs a longer
+/// wait than the last.
 #[derive(Debug)]
 struct Rest {
-    /// What the viewer managed in the last bad spell, frames a second.
-    managed: u32,
+    /// The limit as the last two spells at it read it, frames a second, the newer
+    /// first. The higher one counts: a stutter soon after the climb reads low, and
+    /// a limit that did fall reads low twice.
+    read: [u32; 2],
     /// How many windows of motion the climb stops short for; 0 is no rest.
     wait: u32,
-    /// Clean windows of motion since the last bad spell began.
+    /// Clean windows of motion since the limit was last met.
     since: u32,
     /// The last window belonged to a bad spell.
     bad: bool,
+    /// The most the viewer decoded in one clean window since the last bad spell.
+    best: u32,
+    /// Its best clean windows at this cap, the highest first.
+    held: [u32; PROVEN_WINDOWS],
+    /// The last cut was for the link, and the climb has not moved on since.
+    draining: bool,
+}
+
+/// A sixteenth less, and at least one frame: where a cap rests under a limit, and
+/// what counts as clearly fewer frames.
+fn under(fps: u32) -> u32 {
+    fps.saturating_sub((fps / 16).max(1))
 }
 
 impl Rest {
     fn new() -> Self {
         Self {
-            managed: 0,
+            read: [0; 2],
             wait: 0,
             since: u32::MAX,
             bad: false,
+            best: 0,
+            held: [0; PROVEN_WINDOWS],
+            draining: false,
         }
     }
 
-    /// The viewer's decoder fell behind, at `managed` frames a second. A bad
-    /// spell counts once, however many windows it takes the cap to end it.
-    fn fell_behind(&mut self, managed: u32) {
+    /// The limit, as it stands.
+    fn limit(&self) -> u32 {
+        self.read[0].max(self.read[1])
+    }
+
+    /// The viewer's decoder fell behind, at `decoded` frames a second. A bad
+    /// spell counts once, however many windows it takes the cap to end it, and by
+    /// its first: the viewer was flat out then, and each later one reads the cap
+    /// that has fallen since. With no number at all there is no limit to rest at.
+    fn fell_behind(&mut self, decoded: u32) {
         if self.bad {
-            self.managed = self.managed.min(managed);
             return;
         }
-        let again = self.since <= self.wait + REST_FORGETS_AFTER;
-        self.wait = if again {
-            (self.wait * 2).clamp(REST_MIN_WINDOWS, REST_MAX_WINDOWS)
+        self.bad = true;
+        let best = std::mem::take(&mut self.best);
+        let [.., proven] = std::mem::take(&mut self.held);
+        let read = decoded.max(best);
+        if decoded < under(proven) || read == 0 {
+            return;
+        }
+        if self.since <= self.wait + REST_FORGETS_AFTER {
+            self.wait = (self.wait * 2).clamp(REST_MIN_WINDOWS, REST_MAX_WINDOWS);
         } else {
-            0
-        };
-        (self.managed, self.since, self.bad) = (managed, 0, true);
+            (self.wait, self.read) = (0, [0; 2]);
+        }
+        // A viewer that sheds frames to its backlog decodes less than it can. Its
+        // limit is no lower than its best clean window, and while that reached
+        // the rate the cap rested at, no lower than it was.
+        let limit = self.limit();
+        let floor = if best >= under(limit) { limit } else { 0 };
+        self.read = [read.max(floor), self.read[0]];
+        self.since = 0;
     }
 
-    /// A clean window. Only one with motion in it, near the cap, says that the
-    /// viewer takes the cap: a still screen decodes next to nothing.
-    fn clean(&mut self, in_motion: bool) {
+    /// A clean window at `cap`. Only one with motion in it, near the cap, says
+    /// that the viewer takes the cap: a still screen decodes next to nothing.
+    fn clean(&mut self, decoded: u32, cap: u32) {
         self.bad = false;
-        if in_motion {
+        self.best = self.best.max(decoded);
+        if let Some(i) = self.held.iter().position(|&h| h < decoded) {
+            self.held[i..].rotate_right(1);
+            self.held[i] = decoded;
+        }
+        if decoded * 10 >= cap * 8 {
             self.since = self.since.saturating_add(1);
         }
     }
 
-    /// Where the climb stops now: a sixteenth under what the viewer managed.
+    /// The climb took its step. What was held under a lower cap says nothing about
+    /// a higher one.
+    fn climbed(&mut self, higher: bool) {
+        self.draining = false;
+        if higher {
+            self.held = [0; PROVEN_WINDOWS];
+        }
+    }
+
+    /// Where the climb stops now: just under the limit.
     fn top(&self) -> Option<u32> {
-        (self.since < self.wait).then(|| self.managed.saturating_sub((self.managed / 16).max(1)))
+        (self.since < self.wait).then(|| under(self.limit()))
     }
 }
 
@@ -268,13 +329,9 @@ impl ViewerRateController {
             let target = managed.saturating_sub(self.step);
             self.cap_fps = target.clamp(self.min_fps, self.capture_fps);
             if let Some(rest) = self.rest.as_mut() {
+                rest.draining = !by_decoder;
                 if by_decoder {
-                    rest.fell_behind(managed);
-                } else {
-                    // The cut for a link was a whole-number one, and that depth
-                    // is what drains it: a cap of 50 sent 30.
-                    let sent = self.capture_fps / self.divisor();
-                    self.cap_fps = sent.max(self.min_fps);
+                    rest.fell_behind(managed.min(reported_fps));
                 }
             }
             self.clean_streak = 0;
@@ -282,8 +339,9 @@ impl ViewerRateController {
             // confirmation (`recover` clean windows) again.
             self.climbing = false;
         } else {
+            let cap = self.cap_fps();
             if let Some(rest) = self.rest.as_mut() {
-                rest.clean(reported_fps * 10 >= self.cap_fps * 8);
+                rest.clean(reported_fps, cap);
             }
             self.clean_streak += 1;
             // Slow-start: only the FIRST probe after a struggle is lazy;
@@ -306,7 +364,11 @@ impl ViewerRateController {
                 let top = top.map_or(self.capture_fps, |t| {
                     t.clamp(self.cap_fps, self.capture_fps)
                 });
-                self.cap_fps = (self.cap_fps + up).min(top);
+                let was = self.cap_fps;
+                self.cap_fps = (was + up).min(top);
+                if let Some(rest) = self.rest.as_mut() {
+                    rest.climbed(self.cap_fps > was);
+                }
                 self.clean_streak = 0;
                 self.climbing = self.cap_fps < self.capture_fps;
             }
@@ -322,14 +384,20 @@ impl ViewerRateController {
         self.capture_fps.div_ceil(cap).max(1)
     }
 
-    /// Current cap, for the heartbeat log.
+    /// Current cap, for the heartbeat log, and on `viewer_pace` for the capture.
+    /// There a cut for the link keeps the depth the divisor gave it until the
+    /// climb moves on: a cap of 50 sent 30, and that is what drains the queue.
+    /// The climb itself starts from the cap, as it did.
     pub fn cap_fps(&self) -> u32 {
-        self.cap_fps
+        match &self.rest {
+            Some(rest) if rest.draining => (self.capture_fps / self.divisor()).max(self.min_fps),
+            _ => self.cap_fps,
+        }
     }
 
     /// The cap while it is one: under the capture's rate.
     pub fn capped(&self) -> Option<u32> {
-        (self.cap_fps < self.capture_fps).then_some(self.cap_fps)
+        Some(self.cap_fps()).filter(|&cap| cap < self.capture_fps)
     }
 }
 
