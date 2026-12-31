@@ -566,7 +566,9 @@ Each row is one canary week: `zero_copy` set where it was unset, one restart, no
 
 **The laptop's week starts at its second start.** The switch went on with a restart at 07:30Z. At 07:50Z the service ended
 and was back 6 s later, with no session open. Most likely the laptop's own antivirus ended it: it logged two events
-against the daemon in the second before, right after test commands of ours there. Which of them it acted on is not shown.
+against the daemon in the second before, right after test commands of ours: a check that compiled code, and a browser
+started over SSH. Which of the two it acted on is not known
+([#5554](https://github.com/roomler/roomler-ai/issues/5554)).
 There was no crash event, no dump and no driver reset, and the last session on GPU frames had ended 5 minutes earlier. The
 GPU forms were proven again after it.
 
