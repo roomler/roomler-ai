@@ -68,6 +68,8 @@ CLIENT_PATHS=(
   crates/no-wait
   # #3509 — the server's installer routes, the wizard, the CLI and the daemon.
   crates/fetch
+  # What the daemon and all it links look names up with.
+  crates/os-lookup
 )
 
 # CLIENT files inside a SERVER path: a single FILE compiled into both the web
@@ -125,6 +127,7 @@ CLIENT_CRATES=(
   roomler-boot-ops
   roomler-no-wait
   roomler-fetch
+  roomler-os-lookup
 )
 
 # Binaries we actually ship to end users. The licensing workflow asserts that no

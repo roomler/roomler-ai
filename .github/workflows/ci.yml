@@ -76,9 +76,9 @@ jobs:
           heavy=true; binds=true; manifests=true
           docs='^(docs/|\.claude/)|^[^/]+\.md$'
           # #4550 — what tunnel-core's and the CLI's tests are built from, where a bind can
-          # change (no-wait starts programs for tunnel-core, the vendored webrtc-rs gathers):
+          # change (no-wait starts programs for tunnel-core, os-lookup asks its names, the vendored webrtc-rs gathers):
           # windows-agent-extras audits those suites' binds on a change here and on master.
-          bindsrc='^(crates/(no-wait|tunnel-core|tcp-turn-conn|vendored)/|agents/roomler-cli/|scripts/test-binds-|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml$)'
+          bindsrc='^(crates/(no-wait|os-lookup|tunnel-core|tcp-turn-conn|vendored)/|agents/roomler-cli/|scripts/test-binds-|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml$)'
           # #4640 — what the Dockerfile's dependency stage reads; image-manifests builds it.
           imagesrc='(^|/)Cargo\.toml$|^Cargo\.lock$|^crates/vendored/|^Dockerfile$|^\.dockerignore$|^rust-toolchain\.toml$|^\.github/workflows/ci\.yml$'
           if files=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files?per_page=100" \
@@ -582,7 +582,7 @@ jobs:
         run: >-
           cargo test --lib
           -p roomler-ai-remote-control -p roomler-ai-mod-network
-          -p roomler-node-core -p roomler-cli -p roomler-localapi
+          -p roomler-node-core -p roomler-cli -p roomler-localapi -p roomler-os-lookup
           -p roomler-ai-services -p roomler-ai-db -p roomler-ai-config
           -p roomler-ai-mod-chat -p roomler-ai-mod-saas
           -p tcp-turn-conn -p roomler-setup-core -p roomler-setup -p roomler-fetch

@@ -82,7 +82,7 @@ flowchart LR
 |---|---|---|
 | before the first line of our code | the worker's console host, a second process at Normal priority that nobody reads ([installation.md](../installation.md#what-the-system-workers-console-carries-3438)); the flags are at `winlogon_token.rs:446` | to the load's end |
 | `app.rs:2060` | the list of monitors, for a few lines in the log (`win32_monitors.rs:295`) | 24 to 38 s in three rows, to the load's end in others |
-| `app.rs:5003` | the preflight checks (name, port, clock), which only write log lines | 5 s (`preflight.rs:26`) |
+| `app.rs:5003` | the preflight checks (name, port, clock), which only write log lines | 5 s (`preflight.rs:27`) |
 | `app.rs:5945` | the first look at whether the screen is locked, taken before the sampler's own thread starts (`presence.rs:540`) | 5 s |
 | `signaling.rs:1407` | the first answer of the encoder probe, where none is cached | 10 s (`caps.rs:264`) |
 | the local pipe | a second try to open it, `crates/localapi/src/lib.rs:5110` | 30 s, beside the dial |
