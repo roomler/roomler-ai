@@ -77,9 +77,8 @@ use windows_sys::Win32::System::RemoteDesktop::{
     WTSEnumerateSessionsW, WTSFreeMemory,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, OpenProcess,
-    OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESHOWWINDOW,
-    STARTUPINFOW,
+    CreateProcessAsUserW, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
 };
 
 // ────────────────────────────────────────────────────────────────────
@@ -398,8 +397,8 @@ pub fn open_winlogon_primary_token(pid: u32, target_session: u32) -> Result<Owne
 // Step 4: spawn the worker process with the primary token
 // ────────────────────────────────────────────────────────────────────
 
-/// `CreateProcessAsUserW(token, NULL, cmdline, ...)` with
-/// `CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT`. The worker runs
+/// `CreateProcessAsUserW(token, NULL, cmdline, ...)` with the flags of every
+/// worker ([`worker_creation_flags`](crate::win_service::supervisor::worker_creation_flags)). The worker runs
 /// as `S-1-5-18` (SYSTEM) but in `target_session`'s window-station +
 /// desktop hierarchy.
 ///
@@ -443,7 +442,7 @@ pub fn spawn_system_in_session(
             std::ptr::null(),
             std::ptr::null(),
             FALSE,
-            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            crate::win_service::supervisor::worker_creation_flags(),
             std::ptr::null(),
             std::ptr::null(),
             &si,

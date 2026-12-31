@@ -68,7 +68,7 @@ control handler writes from a thread of its own (§3). A daemon's settle runs in
 process and stays outside that lock, as before.
 
 `<log_dir>` is `logging::resolve_log_dir`'s
-(`crates/agent-core/src/logging.rs:1159`): the process's per-user data dir plus
+(`crates/agent-core/src/logging.rs:1198`): the process's per-user data dir plus
 `logs`, except a Windows process with a service role, which logs under
 `%PROGRAMDATA%\Roomler\roomler\service-logs`: the SCM host, the SystemContext
 worker, `netd` and the per-Machine MSI's own steps (`ServiceLogRole`;
@@ -624,7 +624,7 @@ can name a person.
   settle asks for a read (`refresh_soon`, `app.rs:6372`).
 - ⚠️ **`rolled_back` compares like for like.** `last_known_good_version` is
   written only by the clean-run promotion (`record_clean_run_at`,
-  `crates/agent-core/src/config.rs:2760`), from the running daemon's own
+  `crates/agent-core/src/config.rs:2766`), from the running daemon's own
   `CARGO_PKG_VERSION`, so the raw stored string, trimmed, is compared with the
   running version: never a parsed version, never the shown form. The mark
   alone says nothing, because it is saved before the rollback runs and a

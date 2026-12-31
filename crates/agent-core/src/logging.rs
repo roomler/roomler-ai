@@ -316,37 +316,48 @@ pub fn init() {
     if quiet {
         send_stderr_to_the_log();
         tracing::info!(
-            "logging: this console has no window, so every line goes to the log file, \
-             stderr's too (#3438)"
+            "logging: this process has no console that anybody sees, so every line goes to the \
+             log file, stderr's too (#3438, #3473)"
         );
     }
 }
 
 /// #3438 — whether this process's stdout is a console nobody reads: a service
-/// process's console that has no window. The supervisor starts the SystemContext
-/// worker with `CREATE_NO_WINDOW` and no standard handles, so the worker's stdio
-/// is such a console, served by a `conhost.exe` of its own at Normal priority. A
-/// write there waits for that conhost, which a host busy with higher-priority work
-/// runs only now and then: the exit-DNS purge's 10 s bound was logged 40-46 s
-/// after the purge began. Only a process with a [`ServiceLogRole`] is asked, so a
+/// process's console that has no window. Since #3473 the supervisor starts the
+/// SystemContext worker with no console at all, so its stdout is nothing: nobody
+/// reads that either, and what it writes to stderr belongs in the log as before.
+/// The service host and netd have no console either, and are left as they are.
+///
+/// With `worker_console` on, the worker is started as it was before #3473, with
+/// `CREATE_NO_WINDOW` and no standard handles. Its stdio is then a console, served
+/// by a `conhost.exe` of its own at Normal priority. A write there waits for that
+/// conhost, which a host busy with higher-priority work runs only now and then:
+/// the exit-DNS purge's 10 s bound was logged 40-46 s after the purge began. Only a process with a [`ServiceLogRole`] is asked, so a
 /// verb a person runs with no role keeps its console lines, in a terminal or over
 /// SSH. The installer steps have a role and are asked: run in a terminal window, a
 /// step keeps its console lines because that console has a window, and so does a
 /// step whose stdout is a file or a pipe, which is no console.
 #[cfg(windows)]
 fn console_nobody_reads() -> bool {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Console::{
         GetConsoleMode, GetConsoleWindow, GetStdHandle, STD_OUTPUT_HANDLE,
     };
-    if SERVICE_ROLE.get().is_none() {
+    let Some(role) = SERVICE_ROLE.get() else {
         return false;
-    }
+    };
     let mut mode = 0;
     // SAFETY: reads this process's standard handle and its console; `mode` is a
     // valid out-pointer.
     unsafe {
-        GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mut mode) != 0
-            && GetConsoleWindow().is_null()
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        let none = out.is_null() || out == INVALID_HANDLE_VALUE;
+        GetConsoleWindow().is_null()
+            && if none {
+                *role == ServiceLogRole::Worker
+            } else {
+                GetConsoleMode(out, &mut mode) != 0
+            }
     }
 }
 
@@ -815,6 +826,7 @@ pub fn send_stderr_to_the_log() {
 #[cfg(windows)]
 mod stderr_file {
     use super::*;
+    use std::ffi::{c_char, c_void};
     use std::os::windows::io::IntoRawHandle;
     use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
     use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, SetStdHandle};
@@ -833,6 +845,32 @@ mod stderr_file {
         fn _dup2(from: i32, to: i32) -> i32;
         fn _close(fd: i32) -> i32;
         fn _get_osfhandle(fd: i32) -> isize;
+        fn __acrt_iob_func(index: u32) -> *mut c_void;
+        fn _fileno(stream: *mut c_void) -> i32;
+        fn freopen(name: *const c_char, mode: *const c_char, stream: *mut c_void) -> *mut c_void;
+        fn setvbuf(stream: *mut c_void, buffer: *mut c_char, mode: i32, size: usize) -> i32;
+    }
+
+    /// The C runtime's stderr: its fd. In a process that starts with no console and
+    /// no standard handles (#3473, the service's worker) the runtime opens none for
+    /// it, `_fileno` is negative and what C code prints there is dropped. So it is
+    /// opened first, on `NUL`, and unbuffered as the runtime's own is: a line that a
+    /// crash leaves in a buffer is lost. 2 where even that fails, as before.
+    fn crt_stderr() -> i32 {
+        const UNBUFFERED: i32 = 4; // _IONBF
+        // SAFETY: index 2 is the runtime's `stderr`, a stream of the runtime's own for
+        // the life of the process. `freopen` gives the same stream back, or null, and
+        // both names end in NUL. No other thread knows the stream's fd before this.
+        unsafe {
+            let stderr = __acrt_iob_func(2);
+            if _fileno(stderr) < 0 && !freopen(c"NUL".as_ptr(), c"w".as_ptr(), stderr).is_null() {
+                setvbuf(stderr, std::ptr::null_mut(), UNBUFFERED, 0);
+            }
+            match _fileno(stderr) {
+                fd if fd < 0 => 2,
+                fd => fd,
+            }
+        }
     }
 
     pub(super) fn keep_on_the_rolling_log(dir: PathBuf) {
@@ -908,8 +946,8 @@ mod stderr_file {
         }
     }
 
-    /// Point this process's two stderrs at `path`. The C runtime's is fd 2, in the
-    /// UCRT every module of this process shares, and that is where FFmpeg's
+    /// Point this process's two stderrs at `path`. The C runtime's is fd 2
+    /// ([`crt_stderr`]), in the UCRT every module of this process shares, and that is where FFmpeg's
     /// `fprintf(stderr, …)` lands. Rust's reads `GetStdHandle` on every write, and
     /// panics and stack overflows go through it. Each gets its own handle.
     ///
@@ -943,13 +981,14 @@ mod stderr_file {
         // standard-handle table. A failed `_get_osfhandle` gives an invalid handle,
         // which `SetHandleInformation` refuses.
         unsafe {
+            let stderr = crt_stderr();
             let fd = _open_osfhandle(for_crt as isize, 0);
             if fd >= 0 {
-                _dup2(fd, 2);
+                _dup2(fd, stderr);
                 _close(fd);
             }
             SetStdHandle(STD_ERROR_HANDLE, for_rust);
-            SetHandleInformation(_get_osfhandle(2) as HANDLE, HANDLE_FLAG_INHERIT, 0);
+            SetHandleInformation(_get_osfhandle(stderr) as HANDLE, HANDLE_FLAG_INHERIT, 0);
         }
         Ok(())
     }
@@ -2749,6 +2788,107 @@ mod tests {
             );
             let log = today(dir.path());
             assert!(log.contains("the-last-words"), "{log}");
+        }
+
+        /// `child`, as the supervisor starts the SystemContext worker since #3473:
+        /// with no console and no standard handles. `Command` always passes some, so
+        /// this asks the system itself.
+        fn child_with_no_console(name: &str, dir: &Path) -> u32 {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Foundation::{CloseHandle, FALSE, WAIT_OBJECT_0};
+            use windows_sys::Win32::System::Threading::{
+                CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS, GetExitCodeProcess,
+                PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject,
+            };
+            let exe = std::env::current_exe().unwrap();
+            let line = format!(
+                "\"{}\" --exact logging::tests::stderr_capture::{name} --nocapture",
+                exe.display()
+            );
+            let mut line: Vec<u16> = line.encode_utf16().chain([0]).collect();
+            let mut environment: Vec<u16> = Vec::new();
+            let ours = [CHILD_DIR, CHILD_LOG_DIR].map(|k| (k.into(), dir.as_os_str().to_owned()));
+            for (key, value) in std::env::vars_os().chain(ours) {
+                let _: &std::ffi::OsString = &key;
+                environment.extend(key.encode_wide().chain([u16::from(b'=')]));
+                environment.extend(value.encode_wide().chain([0]));
+            }
+            environment.push(0);
+            // SAFETY: the two buffers outlive the call, `startup` and `made` are valid
+            // for it, and both handles it gives are closed once.
+            unsafe {
+                let mut startup: STARTUPINFOW = std::mem::zeroed();
+                startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+                let mut made: PROCESS_INFORMATION = std::mem::zeroed();
+                let ok = CreateProcessW(
+                    std::ptr::null(),
+                    line.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    FALSE,
+                    DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT,
+                    environment.as_ptr().cast(),
+                    std::ptr::null(),
+                    &startup,
+                    &mut made,
+                );
+                assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+                let ended = WaitForSingleObject(made.hProcess, 60_000);
+                let mut code = u32::MAX;
+                GetExitCodeProcess(made.hProcess, &mut code);
+                CloseHandle(made.hThread);
+                CloseHandle(made.hProcess);
+                assert_eq!(ended, WAIT_OBJECT_0, "the child did not end");
+                code
+            }
+        }
+
+        /// A SystemContext worker's logging in a process with no console. It leaves the
+        /// parent what its standard handles were and whether there is a console.
+        /// Nothing after `init` may panic: the hook would record a crash.
+        #[test]
+        fn child_logs_with_no_console() {
+            use windows_sys::Win32::System::Console::{
+                GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+            };
+            let Some(dir) = child_dir() else { return };
+            let of = |which| {
+                // SAFETY: reads this process's standard handle.
+                let handle = unsafe { GetStdHandle(which) };
+                if handle.is_null() { "none" } else { "some" }
+            };
+            let console = std::fs::OpenOptions::new().write(true).open("CONOUT$");
+            let report = format!(
+                "stdout={} stderr={} console={}",
+                of(STD_OUTPUT_HANDLE),
+                of(STD_ERROR_HANDLE),
+                if console.is_ok() { "some" } else { "none" }
+            );
+            let _ = std::fs::write(dir.join("console.txt"), report);
+            super::super::set_service_logging(super::super::ServiceLogRole::Worker);
+            super::super::init();
+            super::super::say_on_stderr("the-last-words");
+            crt_stderr(c"from-the-c-runtime\n");
+            super::super::say_on_stdout("a-line-for-nobody");
+        }
+
+        /// #3473 — the SystemContext worker has no console, and what only stderr
+        /// carries still goes to the rolling log: the watchdog's last words, a panic,
+        /// and what C code prints, which the C runtime drops in such a process.
+        #[test]
+        fn with_no_console_stderr_reaches_the_log() {
+            let dir = tempfile::tempdir().unwrap();
+            let code = child_with_no_console("child_logs_with_no_console", dir.path());
+            assert_eq!(code, 0);
+            let console = std::fs::read_to_string(dir.path().join("console.txt")).unwrap();
+            assert_eq!(
+                console, "stdout=none stderr=none console=none",
+                "the premise"
+            );
+            let log = today(dir.path());
+            for line in ["the-last-words", "from-the-c-runtime"] {
+                assert!(log.contains(line), "{line} missing from: {log}");
+            }
         }
     }
 

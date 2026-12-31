@@ -4128,3 +4128,25 @@ jobs:
       - name: Run them in a container with no service manager
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: docker run --rm -v "$PWD:/w:ro" debian:12 bash /w/scripts/uninstall-in-session-check.sh
+
+  console-child-crates:
+    # #3473 — the Windows service's worker has no console, so a console program
+    # that a crate of its build starts would open a window on the person's screen.
+    # Our own code is held by the unit gate `console_gate` (roomler-node-core).
+    # This reads the sources of the crates cargo resolves for Windows, compiles
+    # nothing, and refuses a start without a row that says why no window opens. It
+    # runs on every pull request, with no `needs`: a lockfile alone can bring one.
+    # The self-test runs first.
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: No crate of the Windows daemon opens a console window (#3473)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prove the audit catches what it says (planted faults)
+        run: node scripts/console-child-crates.cjs --selftest
+      - name: Every crate that starts a program has its row
+        run: node scripts/console-child-crates.cjs

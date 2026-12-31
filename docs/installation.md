@@ -471,7 +471,7 @@ new name. Two changes close it:
 
 | Where | What it does |
 |---|---|
-| the daemon's start (`agents/roomlerd/src/app.rs:4625`, `crates/agent-core/src/config.rs:5082`) | The saves a daemon makes while it starts (a migration, a minted key, the crash bookkeeping) write the copy it loaded. Each one now checks first that the file is still the one it loaded or last wrote itself. A config another process wrote in the meantime is not written over; the daemon runs it from its next start. Every later writer already reloads under the daemon's write lock. On a one-row Mac, root's daemon takes the one-row lock for each of these saves (FR-155 P3b): a start that finds it held writes nothing, connects, and saves its changes once the lock is free. |
+| the daemon's start (`agents/roomlerd/src/app.rs:4625`, `crates/agent-core/src/config.rs:5089`) | The saves a daemon makes while it starts (a migration, a minted key, the crash bookkeeping) write the copy it loaded. Each one now checks first that the file is still the one it loaded or last wrote itself. A config another process wrote in the meantime is not written over; the daemon runs it from its next start. Every later writer already reloads under the daemon's write lock. On a one-row Mac, root's daemon takes the one-row lock for each of these saves (FR-155 P3b): a start that finds it held writes nothing, connects, and saves its changes once the lock is free. |
 | the wizard (`agents/roomler-setup/src/orchestrator_agent.rs:660`, `:1009`) | On a perMachine reinstall it reads the config to fold into only once the daemon the MSI restarted answers on its LocalAPI (up to 90 s), which a daemon serves only after its startup saves, so an older daemon's save cannot land after the wizard's write either. After the write it asks that daemon to restart through its own LocalAPI (`RestartDaemon`, the companion's Apply now), as `install.sh` restarts the Linux unit. That is the internal arm: the restart is not counted as a crash, and an ephemeral device does not take it for the OS stop that unenrolls it. When the daemon declines or does not answer, the Done page says why: the enrollment is written and takes effect at its next start. |
 
 **A reinstall of the pre-logon service needs Roomler Setup run as
@@ -763,10 +763,10 @@ file is a *normal* answer for that caller.
 
 | Reader | For | When the file is absent or unreadable |
 |---|---|---|
-| `config::load` (`crates/agent-core/src/config.rs:3854`) | the config the process **runs on** | promotes `config.toml.prev` if it parses, without the copy's run marks (#4157) — ERROR *"…from the previous good copy"*, and the host carries on; with no usable previous copy, ERROR *"…the host must be enrolled (again)"* or *"…the host must be re-enrolled"* (`:3949`, `:3957`), and the load fails. Each line is worded for what happened to the live file (below). A file in use is neither ([below](#a-config-that-another-program-has-open-windows)) |
+| `config::load` (`crates/agent-core/src/config.rs:3861`) | the config the process **runs on** | promotes `config.toml.prev` if it parses, without the copy's run marks (#4157) — ERROR *"…from the previous good copy"*, and the host carries on; with no usable previous copy, ERROR *"…the host must be enrolled (again)"* or *"…the host must be re-enrolled"* (`:3956`, `:3964`), and the load fails. Each line is worded for what happened to the live file (below). A file in use is neither ([below](#a-config-that-another-program-has-open-windows)) |
 | `config::read_if_free` | a probe whose answer is written, or kept for the process's life | absent: `None`. Another program has it open: an error of its own (`is_in_use`), never `None` |
-| `config::read_if_present` (`crates/agent-core/src/config.rs:3988`) | a **probe** for a file that may legitimately not exist | `None`, and at most a `debug!` |
-| `config::load_without_restore` (`crates/agent-core/src/config.rs:6388`, #4379) | the config the macOS supervisor's **enrolled worker** runs on | the load fails as it is: no `config.toml.prev` is read and nothing is written, and that worker ends with exit 78 and its own line (below) |
+| `config::read_if_present` (`crates/agent-core/src/config.rs:3995`) | a **probe** for a file that may legitimately not exist | `None`, and at most a `debug!` |
+| `config::load_without_restore` (`crates/agent-core/src/config.rs:6395`, #4379) | the config the macOS supervisor's **enrolled worker** runs on | the load fails as it is: no `config.toml.prev` is read and nothing is written, and that worker ends with exit 78 and its own line (below) |
 
 A start restores a missing file too (#4157). An enrolled device's start whose `config.toml` is missing but whose `config.toml.prev`
 loads and holds an enrollment takes the single-instance lock, then `load` restores the copy with the *"config missing — RESTORED"*
@@ -815,7 +815,7 @@ host now runs on an older config, and that must never look like a normal boot.
 
 | The live file | ERROR line | Where |
 |---|---|---|
-| **is not there**: the read's own `NotFound` | *"config missing — RESTORED from the previous good copy; the live file was not there"* | `crates/agent-core/src/config.rs:3900` |
+| **is not there**: the read's own `NotFound` | *"config missing — RESTORED from the previous good copy; the live file was not there"* | `crates/agent-core/src/config.rs:3907` |
 | **is there and does not load**: it may not be read (`PermissionDenied`), does not parse, or is all NUL | *"config unreadable — RECOVERED from the previous good copy; the live file was likely truncated by an unclean shutdown"* | `:3908` |
 
 "Not there" is read off the read's own error (`not_found`, `:4310`), never off an `exists()`
@@ -831,7 +831,7 @@ copy could not be used).
 
 | The live file | ERROR line | Where |
 |---|---|---|
-| **is not there**: the read's own `NotFound` | *"config missing and no usable previous copy — the host must be enrolled (again)"* | `crates/agent-core/src/config.rs:3949` |
+| **is not there**: the read's own `NotFound` | *"config missing and no usable previous copy — the host must be enrolled (again)"* | `crates/agent-core/src/config.rs:3956` |
 | **is there and does not load**: it may not be read, does not parse, or is all NUL | *"config unreadable and no usable previous copy — the host must be re-enrolled"* | `:3957` |
 
 Before #4102 both took the second line, so a device with no config at all, such as one never
@@ -869,9 +869,9 @@ question; two moved to `read_if_present`.
 
 `roomlerd` rewrites `config.toml` far more often than anyone edits it. It saves at every
 start, clean stop and end of its own choosing (`mark_run_starting`, `mark_clean_shutdown`,
-`crates/agent-core/src/config.rs:2751`, `:2773`), at the clean-run promotion
-(`record_clean_run_at`, `:2760`), at every `ConfigSet`, and at enrollment. The daemon, the
-desktop app and the setup wizard all write it through `config::save` (`:4942`). Each save
+`crates/agent-core/src/config.rs:2757`, `:2779`), at the clean-run promotion
+(`record_clean_run_at`, `:2766`), at every `ConfigSet`, and at enrollment. The daemon, the
+desktop app and the setup wizard all write it through `config::save` (`:4949`). Each save
 serialises the `AgentConfig` struct, and before #2078 that erased every key the running build
 does not model:
 
@@ -987,7 +987,7 @@ serving its zip. One wizard, four roles:
 |---|---|---|
 | **Daemon — system** | perMachine MSI + SystemContext enabled | SCM service `Roomler` (LocalSystem) — controls lock screen, UAC, pre-logon |
 | **Daemon — per user** | perUser MSI | the account's own Scheduled Task, `Roomler-<SID>` ([one per account](#two-accounts-on-one-machine-a-task-each-3801)), at logon (limited), with no window: [what the task runs](#what-the-per-user-scheduled-task-runs-3292) |
-| **Daemon — machine (attended)** | perMachine MSI | SCM service, no SystemContext. Its worker runs only as the person signed in at the **console**: an RDP session never gets one, and while nobody is signed in there the service runs with no worker and the device shows offline (`agents/roomlerd/src/win_service/supervisor.rs:826` spawns in the console session, `:2181` idles without a user token). A server reached only over RDP wants **Daemon — system** |
+| **Daemon — machine (attended)** | perMachine MSI | SCM service, no SystemContext. Its worker runs only as the person signed in at the **console**: an RDP session never gets one, and while nobody is signed in there the service runs with no worker and the device shows offline (`agents/roomlerd/src/win_service/supervisor.rs:826` spawns in the console session, `:2192` idles without a user token). A server reached only over RDP wants **Daemon — system** |
 | **Tunnel client** | CLI archive + PATH entry | on demand |
 
 Details worth knowing:
@@ -1107,7 +1107,7 @@ Details worth knowing:
   another account to change it (`machine_tree.rs:1072`). With neither file, it
   leaves the tree as it is (above, #4485). It repairs the attempt
   record in every case, and what was not closed stays refused at every start and
-  tick, until an elevated save writes a closed tree. An elevated save whose config does not load takes the `.prev` beside it only where a start would, by the same rule: from one a start refuses it recovers nothing, and it says so in one line (#4453, `crates/agent-core/src/config.rs:4063`). Whatever the config's state, an elevated save (its merge base, its write, and the taking of the machine folder and its parent) keeps aside each file in the machine folder that a reader loads and that was not the machine's as found, by this rule, and deletes none. Each goes to a name no reader loads (`-1` to `-9` when that name is in use, so nothing is written over): a `.prev` to `config.toml.prev.set-aside` beside it, saying `machine tree: a config.toml.prev that a start would not take is set aside`; a key file in `peer-auth\` to `peer-auth.<name>.set-aside` in the machine folder, saying `machine tree: a key file that was not the machine's as found is kept aside`, after which the device makes a new key and each browser that knew the old one warns once; `peer-auth\` itself, when it is not a plain folder or its owner is not an administrator, to `peer-auth.set-aside`, whole, saying `machine tree: peer-auth that was not the machine's as found is kept aside whole`; and a config the save refused, or one a fresh save keeps nothing of, to `config.toml.set-aside`, saying `machine tree: the machine config that was not the machine's as found is kept aside` (`crates/agent-core/src/machine_tree.rs:4719`). On a tree that passes the check, nothing is kept aside. A `.prev` whose own owner or entries were open, and which cannot be moved, stays at its name, keeping the entries it was found with as its own. Anything else that cannot be moved stops the save with every owner and entry as found, naming the file and what to do (`machine tree: a file that was not the machine's as found is not moved; the save stops`), and Setup, its seal of `%PROGRAMDATA%\roomler` included, and `roomlerd enroll --machine-global` stop there before they spend the enrollment token. While the save reads the machine folder, no other account can change what it holds: the folder, `%PROGRAMDATA%\roomler` and `peer-auth\` are closed to every account but SYSTEM and Administrators, each on that entry alone, and each is then set by the save's own writes as they always set it, or written back as it was found. `%PROGRAMDATA%\roomler` or `peer-auth\`, when it must close and this process may not change its DACL, stops the save the same way, and so does any of the three when the write that closes it fails (`… could not be closed while the save judges what it holds (…). The save stops: run it again as SYSTEM or from an elevated prompt`). Where this process may not change the machine folder's owner and DACL, nothing is closed and nothing is kept aside. With `ROOMLERD_MACHINE_TREE_CHECK=0`, a `.prev` a start would not take is still set aside, and a key file, `peer-auth\` or a config that was not the machine's is said in one line ending `ROOMLERD_MACHINE_TREE_CHECK=0, so it is left where it is`, and left. A config that was not the
+  tick, until an elevated save writes a closed tree. An elevated save whose config does not load takes the `.prev` beside it only where a start would, by the same rule: from one a start refuses it recovers nothing, and it says so in one line (#4453, `crates/agent-core/src/config.rs:4070`). Whatever the config's state, an elevated save (its merge base, its write, and the taking of the machine folder and its parent) keeps aside each file in the machine folder that a reader loads and that was not the machine's as found, by this rule, and deletes none. Each goes to a name no reader loads (`-1` to `-9` when that name is in use, so nothing is written over): a `.prev` to `config.toml.prev.set-aside` beside it, saying `machine tree: a config.toml.prev that a start would not take is set aside`; a key file in `peer-auth\` to `peer-auth.<name>.set-aside` in the machine folder, saying `machine tree: a key file that was not the machine's as found is kept aside`, after which the device makes a new key and each browser that knew the old one warns once; `peer-auth\` itself, when it is not a plain folder or its owner is not an administrator, to `peer-auth.set-aside`, whole, saying `machine tree: peer-auth that was not the machine's as found is kept aside whole`; and a config the save refused, or one a fresh save keeps nothing of, to `config.toml.set-aside`, saying `machine tree: the machine config that was not the machine's as found is kept aside` (`crates/agent-core/src/machine_tree.rs:4719`). On a tree that passes the check, nothing is kept aside. A `.prev` whose own owner or entries were open, and which cannot be moved, stays at its name, keeping the entries it was found with as its own. Anything else that cannot be moved stops the save with every owner and entry as found, naming the file and what to do (`machine tree: a file that was not the machine's as found is not moved; the save stops`), and Setup, its seal of `%PROGRAMDATA%\roomler` included, and `roomlerd enroll --machine-global` stop there before they spend the enrollment token. While the save reads the machine folder, no other account can change what it holds: the folder, `%PROGRAMDATA%\roomler` and `peer-auth\` are closed to every account but SYSTEM and Administrators, each on that entry alone, and each is then set by the save's own writes as they always set it, or written back as it was found. `%PROGRAMDATA%\roomler` or `peer-auth\`, when it must close and this process may not change its DACL, stops the save the same way, and so does any of the three when the write that closes it fails (`… could not be closed while the save judges what it holds (…). The save stops: run it again as SYSTEM or from an elevated prompt`). Where this process may not change the machine folder's owner and DACL, nothing is closed and nothing is kept aside. With `ROOMLERD_MACHINE_TREE_CHECK=0`, a `.prev` a start would not take is still set aside, and a key file, `peer-auth\` or a config that was not the machine's is said in one line ending `ROOMLERD_MACHINE_TREE_CHECK=0, so it is left where it is`, and left. A config that was not the
   machine's is never run, never folded into (below), and `roomlerd re-enroll` and `roomlerd
   org` refuse it with nothing sent (they load only the config file they judged, read through
   the same open file). Such a device stays without SYSTEM mode until the entry is removed and
@@ -1134,7 +1134,7 @@ Details worth knowing:
   not an administrator of this computer, each stops before it changes
   anything; a save fails with `…\config.toml is not written, and nothing on
   its way is changed: …`, naming the folder and its owner
-  (`crates/agent-core/src/config.rs:5281`). The repair, the adoption and
+  (`crates/agent-core/src/config.rs:5288`). The repair, the adoption and
   Setup's seal of `%PROGRAMDATA%\roomler` open what they change below the same
   kind of walk. The daemon's own key
   files in `peer-auth\` (a new enrollment's device key, a browser key the
@@ -1159,7 +1159,7 @@ Details worth knowing:
   step that ran the installer for one started without elevation) and
   `roomlerd enroll --machine-global` take the machine folder and
   `%PROGRAMDATA%\roomler` for Administrators before they save
-  (`crates/agent-core/src/config.rs:5659`): the repair takes over nothing
+  (`crates/agent-core/src/config.rs:5666`): the repair takes over nothing
   another account owns, and a person's daemon may have made both to stage
   received files before the service ever ran. The folder's owner; for
   `%PROGRAMDATA%\roomler` its owner, and what it inherits derived again for
@@ -2312,7 +2312,7 @@ Both the 3010 and the question stay only where a file waits for the restart
 
 **The worker, netd and the tray.** Our own stop ends all of the service: the host asks its worker to
 leave, waits up to 8 s and then ends it, ends netd, and exits, and the step waits for that exit
-before any file is touched (`agents/roomlerd/src/win_service/supervisor.rs:1674`,
+before any file is touched (`agents/roomlerd/src/win_service/supervisor.rs:1685`,
 `lifecycle.rs:281`). Measured with SystemContext on, a worker as SYSTEM in the console session,
 netd and the companion's tray, all running: two upgrades, a reinstall and an uninstall ended 0, the
 worker left by itself in about 0.4 s, the whole stop took under a second, and the tray lived. Ten
@@ -3385,14 +3385,35 @@ condition has a unit test, at the first look, at the second, and right before th
 
 ```mermaid
 flowchart LR
-    H["roomlerd service-run<br/>the SCM's host, session 0"] -->|"CREATE_NO_WINDOW<br/>no standard handles"| W["roomlerd run<br/>the SystemContext worker"]
-    W -.->|"stdio: a console with no window"| C["its own conhost.exe<br/>Normal priority, read by nobody"]
+    H["roomlerd service-run<br/>the SCM's host, session 0"] -->|"DETACHED_PROCESS since #3473<br/>no standard handles"| W["roomlerd run<br/>the worker: no console"]
+    H -.->|"with worker_console on:<br/>CREATE_NO_WINDOW"| C["the worker's own conhost.exe<br/>Normal priority, read by nobody"]
     W -->|"tracing"| L[("roomlerd.log.YYYY-MM-DD<br/>in service-logs")]
     W -->|"stderr: same file<br/>(capped per day)"| L
 ```
 
-The service host starts the SystemContext worker with `CREATE_NO_WINDOW` and passes it
-no standard handles (`agents/roomlerd/src/system_context/winlogon_token.rs:434-435`). So the
+**Since #3473 the worker has no console at all.** With a console of its own, one with no
+window, Windows starts a `conhost.exe` for the worker first, at Normal priority, and the
+worker's own first line waits for that program. On a computer whose processors are taken this
+was most of the worker's start. So the service starts its worker, the SYSTEM one and the
+signed-in person's, with `DETACHED_PROCESS` (`worker_creation_flags`,
+`agents/roomlerd/src/win_service/supervisor.rs`).
+
+- **A console program that such a worker starts would open a window** on the person's screen. So
+  every start of a program in the daemon's Windows build says itself that it opens none, and
+  `crates/agent-core/src/console_gate.rs` fails the build for one that does not. A terminal over
+  `roomler ssh` brings a console of its own (ConPTY), and a command gets one with no window: both
+  run in CI in a process with no console (`agents/roomlerd/src/no_console_tests.rs`).
+- **The way back** is `worker_console = true` in the machine's config
+  (`roomler config set worker_console on`, then a restart of the worker), or
+  `ROOMLERD_WORKER_CONSOLE=1` in the service's environment, the one way on a device that is enrolled
+  in a person's profile alone. The service reads it at each start of a worker, and the worker then
+  has the console that the rest of this section describes.
+- **The lines about the monitors** (`monitor_diag`) are in the daemon's log from the first session
+  that opens its input, no longer from the start: other processes answer what they ask, and on a
+  busy computer the daemon waited for the answers. Every other verb still writes them first.
+
+Before that, and with `worker_console` on, the service host starts the SystemContext worker with
+`CREATE_NO_WINDOW` and passes it no standard handles (`agents/roomlerd/src/system_context/winlogon_token.rs:433-434`). So the
 worker's stdout and stderr are a console with no window, served by a `conhost.exe` of its
 own at Normal priority, and nobody reads it. Until #3438 every log line went there first.
 The console layer sat ahead of the file layer, so the file got a line only once the
@@ -3408,21 +3429,25 @@ conhost left at Normal, the exit-DNS purge's 10 s bound logged its warning 40.1 
 | stderr | The rolling log, the same dated file tracing writes, from the end of `init` (`:283`); `NUL` past 256 MiB in a day, as for the per-user daemon (#3292) | The watchdog's last words (`say_on_stderr`), a panic, a stack overflow and FFmpeg print only there |
 | stdout, other than tracing | The console, as before | Only tracing's lines were measured waiting there |
 
-The rule asks two things (`console_nobody_reads`, `crates/agent-core/src/logging.rs:337`):
-the process logs for a service role, and its stdout is a console that has no window. A
+The rule asks two things (`console_nobody_reads`, `crates/agent-core/src/logging.rs:341`):
+the process logs for a service role, and its stdout is a console that has no window, or for the
+worker nothing at all (#3473). What C code prints to stderr, FFmpeg among it, reaches the log in
+that case too: the C runtime opens no stderr in a process with no console, so the daemon opens it
+(`crt_stderr`). A
 verb a person runs, in a terminal or over `roomler ssh`, keeps its console lines when it has
 no service role. The per-Machine MSI's own steps have one, the installer role
 ([below](#where-the-per-machine-msis-own-steps-log-3230-3640)); run in a terminal they keep
 their console lines too, since a terminal's console has a window. The service host and netd have no console as their stdio, so they are
 unchanged. With no usable log directory the console keeps its lines, since no file holds
-them. The worker says so once at its start: `logging: this console has no window, so
-every line goes to the log file, stderr's too (#3438)`.
+them. The worker says so once at its start: `logging: this process has no console that
+anybody sees, so every line goes to the log file, stderr's too (#3438, #3473)`.
 
 `a_console_with_no_window_gets_no_line_and_stderr_reaches_the_log`
-(`crates/agent-core/src/logging.rs:2675`) pins it. It runs its own test binary again with
+(`crates/agent-core/src/logging.rs:2714`) pins it. It runs its own test binary again with
 `CREATE_NO_WINDOW`, hands the child that console as its stdout and stderr, and reads the
-console's text back; a control line proves the console is read at all. It runs in the
-Windows lane's `logging::tests::stderr_capture` step.
+console's text back; a control line proves the console is read at all.
+`with_no_console_stderr_reaches_the_log` does the same for a process with no console. Both run in
+the Windows lane's `logging::tests::stderr_capture` step.
 
 ### Where the per-Machine MSI's own steps log (#3230, #3640)
 
@@ -3496,17 +3521,17 @@ this log once that step's build has #3230. Which step writes it is read from the
 seen in the field: on a clean lab guest no step had anything to repair, so none wrote it.
 
 What a step writes, in order. Its own lines have the target `roomler_node_core::logging::step`
-(`crates/agent-core/src/logging.rs:658`), which the filter keeps at INFO under any `RUST_LOG`:
+(`crates/agent-core/src/logging.rs:669`), which the filter keeps at INFO under any `RUST_LOG`:
 
 | Line | Fields | Written by |
 |---|---|---|
-| `installer step started: roomlerd <verb and arguments>` | `version`, `pid`, `account` (the process's SID, `S-1-5-18` for LocalSystem), `console_window` (`yes` or `no`: [FR-169](#no-installer-step-opens-a-window-fr-169)) | `begin_step` (`crates/agent-core/src/logging.rs:687`), right after `logging::init` (`agents/roomlerd/src/app.rs:1989`) |
+| `installer step started: roomlerd <verb and arguments>` | `version`, `pid`, `account` (the process's SID, `S-1-5-18` for LocalSystem), `console_window` (`yes` or `no`: [FR-169](#no-installer-step-opens-a-window-fr-169)) | `begin_step` (`crates/agent-core/src/logging.rs:698`), right after `logging::init` (`agents/roomlerd/src/app.rs:1989`) |
 | everything the verb logs | as the verb logs it | the verb |
-| each answer: `Service registered…`, `Service reconfigured in place…`, `Service deregistered`, the cleanup's summary, the SystemContext verbs' answers | none | `answer` (`crates/agent-core/src/logging.rs:728`): on stdout as before, and inside a step in the log |
-| `installer step ended: roomlerd <verb and arguments>`, INFO | `exit_code`, `elapsed_ms`, `result` (the last answer) | `end_step` (`crates/agent-core/src/logging.rs:747`), from `main` (`agents/roomlerd/src/app.rs:1718`) |
+| each answer: `Service registered…`, `Service reconfigured in place…`, `Service deregistered`, the cleanup's summary, the SystemContext verbs' answers | none | `answer` (`crates/agent-core/src/logging.rs:739`): on stdout as before, and inside a step in the log |
+| `installer step ended: roomlerd <verb and arguments>`, INFO | `exit_code`, `elapsed_ms`, `result` (the last answer) | `end_step` (`crates/agent-core/src/logging.rs:758`), from `main` (`agents/roomlerd/src/app.rs:1718`) |
 | `installer step failed: roomlerd <verb and arguments>`, ERROR | `exit_code`, `elapsed_ms`, `error` (the whole cause chain) | the same |
 
-`end_step` ends with `logging::finish` (`crates/agent-core/src/logging.rs:779`). It drops the
+`end_step` ends with `logging::finish` (`crates/agent-core/src/logging.rs:790`). It drops the
 file writer's guard, which writes every queued line before the process exits. The guard lives
 in a static, and no exit drops a static: without the flush, one run in six of the test below
 lost the last 1,101 of its 20,000 lines, and the answer and the end line with them. A restart
@@ -3537,20 +3562,20 @@ write, the console keeps them too. One line moved:
 Read the log with `roomler logs --source installer` on the device, or through `roomler exec`
 ([Fleet RPC](fleet-rpc.md)). One table names every service role's log, `ServiceLogRole::ALL`
 and `basename` (`crates/agent-core/src/logging.rs:122`, `:128`), and the appender, the prune
-(`rolling_basenames`, `crates/agent-core/src/logging.rs:1189`) and the `--source` reader
-(`newest_service_log`, `crates/agent-core/src/logging.rs:1123`) all read it, so netd's dated
+(`rolling_basenames`, `crates/agent-core/src/logging.rs:1228`) and the `--source` reader
+(`newest_service_log`, `crates/agent-core/src/logging.rs:1162`) all read it, so netd's dated
 files age out too. Two transports do not return this log yet, and each needs a wire change:
 the RC data channel's `logs:fetch` reads only the serving process's own `roomlerd.log*`
 (`agents/roomlerd/src/logs_fetch.rs:52`), and an installer step starts no log upload (a
 follow-up of #3230).
 
-`logging::tests::installer_log` (`crates/agent-core/src/logging.rs:2041`) pins the folder and
+`logging::tests::installer_log` (`crates/agent-core/src/logging.rs:2080`) pins the folder and
 the names, the prune and the source. It runs a failing step in a child with stdout on `NUL`,
 as under msiexec, and finds its start line, all 20,000 of its lines, its answer and its whole
-error chain in the file (`crates/agent-core/src/logging.rs:2250`); run with a console, the same
-step shows what it always showed (`crates/agent-core/src/logging.rs:2316`). A daemon's `init`,
+error chain in the file (`crates/agent-core/src/logging.rs:2289`); run with a console, the same
+step shows what it always showed (`crates/agent-core/src/logging.rs:2355`). A daemon's `init`,
 run in a child with a log file and a console, leaves tracing at the default filter's own level,
-INFO, not TRACE (`crates/agent-core/src/logging.rs:2359`). The Windows lane runs the module
+INFO, not TRACE (`crates/agent-core/src/logging.rs:2398`). The Windows lane runs the module
 beside `stderr_capture` (`.github/workflows/ci.yml:2105`). In `roomlerd`,
 `the_log_role_of_each_command` (`agents/roomlerd/src/app.rs:9112`) and
 `a_failed_step_ends_with_its_whole_chain_and_its_exit_code` (`agents/roomlerd/src/app.rs:9148`)
@@ -3615,7 +3640,7 @@ what the steps of an update's installer can take at their limits
 `a_per_user_updates_installer_has_the_time_for_its_steps`).
 
 Each step's start line says whether its console has a window (`console_window`,
-`crates/agent-core/src/logging.rs:708`), so a device's own installer log shows what an update
+`crates/agent-core/src/logging.rs:719`), so a device's own installer log shows what an update
 did.
 
 <a id="exit-127"></a>
@@ -3695,7 +3720,7 @@ What holds it:
 | every per-Machine EXE custom action names `roomlerdw_exe`, the per-user ones too except their two rollback actions, and both MSIs ship the launcher's component | `every_msi_step_runs_the_windowless_launcher`, `agents/roomlerd/src/app.rs:8790` |
 | the BUILT per-Machine MSI's `CustomAction` table: nine EXE actions, all from `roomlerdw_exe`, `EnableSystemContext` without `msidbCustomActionTypeContinue`; the built launcher hands back `--version`'s 0, an unknown verb's 2, its own 127000002 with no `roomlerd.exe` beside it, and 127000216 within 20 s beside one that is a text file | installer-smoke, `.github/workflows/installer-smoke.yml:1094` |
 | over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 3 `service uninstall`, 2 `service stop --for-upgrade`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1945` |
-| a step started as the launcher starts it says `console_window=no` and leaves its whole record | `a_step_the_launcher_starts_says_its_console_has_no_window`, `crates/agent-core/src/logging.rs:2283` |
+| a step started as the launcher starts it says `console_window=no` and leaves its whole record | `a_step_the_launcher_starts_says_its_console_has_no_window`, `crates/agent-core/src/logging.rs:2322` |
 | the launcher is in both shipping MSIs' payloads | release-agent's import audit, `.github/workflows/release-agent.yml:2108`, `:2156` |
 
 The console programs the daemon itself starts on these paths (`sc`, `taskkill`, `powershell`, the
@@ -3775,7 +3800,7 @@ lies outside its root (the profile) or is reached through a link below it (`kept
   is the one its reader takes (`newest_record_path`, `agents/roomlerd/src/post_install.rs:393`),
   and the host-mute, privacy-curtain and keep-busy files hold the latest state. A move keeps a
   file's modification time. Of two fragments of one day's log both are kept: a kept-beside log
-  ages out with the logs (`prune_old_logs_at`, `crates/agent-core/src/logging.rs:1231`), and the
+  ages out with the logs (`prune_old_logs_at`, `crates/agent-core/src/logging.rs:1270`), and the
   log fetch never takes one for the current log (`agents/roomlerd/src/logs_fetch.rs:67`,
   `crates/agent-core/src/appdirs.rs:1582`).
 - Nothing is overwritten or deleted. A file or a link moves only onto a free name
@@ -5542,7 +5567,7 @@ handles SIGTERM and SIGINT, not SIGHUP (`agents/roomlerd/src/app.rs:4201`), so
 the worker is gone before the next daemon's reap looks. That exit is abrupt, and
 the next worker counts it as a crash (`crash_count=1`). This is harmless while
 `last_known_good_version` is the running release: `should_rollback` never rolls
-back to the version that is running (`crates/agent-core/src/config.rs:2836`).
+back to the version that is running (`crates/agent-core/src/config.rs:2842`).
 
 ### No pipe can stall the supervisor (#3080)
 
@@ -6900,7 +6925,7 @@ follows the same rule: its note is in
 
 | Binary | Stream | Asked at | The rule |
 |---|---|---|---|
-| `roomlerd`, every verb | stdout | `crates/agent-core/src/logging.rs:224`, given to the console layer in both branches of `init` (`console_layer`, `:1361`) | `roomler_node_core::logging::colour` (`crates/agent-core/src/logging.rs:1340`) |
+| `roomlerd`, every verb | stdout | `crates/agent-core/src/logging.rs:224`, given to the console layer in both branches of `init` (`console_layer`, `:1400`) | `roomler_node_core::logging::colour` (`crates/agent-core/src/logging.rs:1379`) |
 | the companion | stderr | `agents/roomler-desktop/src/desktop_log.rs:143` | the same function |
 | the Setup wizard | stderr | `agents/roomler-setup/src/main.rs:77` | the same function, as `roomlerd::logging::colour` |
 | the CLI: `roomler`, and `roomlerd cli` behind the `roomler` shim | stdout | `agents/roomler-cli/src/cli.rs:1109` | a copy (`agents/roomler-cli/src/cli.rs:1644`) |
@@ -6970,8 +6995,8 @@ never saw the real daemon's codes.
 Each place has a test that writes one event with a field through the function its
 start-up uses, into a buffer, under a scoped subscriber, and finds no ESC with colour off
 and the codes with colour on: the daemon's compact layer on stdout and through the
-log-file branch's filtered writer, #3230 (`crates/agent-core/src/logging.rs:2777`,
-`:2782`, `:2788`), the companion (`agents/roomler-desktop/src/desktop_log.rs:333`), the
+log-file branch's filtered writer, #3230 (`crates/agent-core/src/logging.rs:2917`,
+`:2922`, `:2928`), the companion (`agents/roomler-desktop/src/desktop_log.rs:333`), the
 CLI (`agents/roomler-cli/src/cli.rs:2499`) and the relay
 (`crates/derp-relay/src/main.rs:2739`). The wizard's binary has no tests (`test = false`,
 the UAC naming rule), so its chain is read, not run.

@@ -787,7 +787,7 @@ At the machine-global location, an elevated save (Setup, `roomlerd enroll
 the config file it judged, read through the same open file. It opens the file
 once, never through a link: the as-found rule and the check read the file's
 owner and DACL through that handle, and the bytes it folds come through it too
-(`crates/agent-core/src/config.rs:4063`; `open_config` and `may_fold`,
+(`crates/agent-core/src/config.rs:4070`; `open_config` and `may_fold`,
 `crates/agent-core/src/machine_tree.rs:2151`, `:2202`). A file it could not
 judge as the machine's, a link, a folder, or a path in a folder below the
 machine folder is never folded into, whatever `ROOMLERD_MACHINE_TREE_CHECK`
@@ -818,7 +818,7 @@ owner and DACL, nothing is closed and nothing is kept aside.
 
 At the same location, `roomlerd re-enroll` and `roomlerd org` load only the
 config file they judged as the machine's, read through the same open file
-(`crates/agent-core/src/config.rs:5511`; `may_load`,
+(`crates/agent-core/src/config.rs:5518`; `may_load`,
 `crates/agent-core/src/machine_tree.rs:2476`). The as-found rule reads the
 file's owner and DACL through that handle, with no repair, and the bytes they
 load come through it too. A config that was not the machine's as found is
@@ -830,7 +830,7 @@ start would restore it from (#4176).
 
 On the same host, the desktop companion of a machine-wide service uses the
 machine config (`active_config_in`, `agents/roomler-desktop/src/commands.rs:461`;
-`read_machine_config`, `crates/agent-core/src/config.rs:5443`) only when it
+`read_machine_config`, `crates/agent-core/src/config.rs:5450`) only when it
 judged that file the machine's as found, by the same rule, read through the same
 open file, with the check always on, whatever `ROOMLERD_MACHINE_TREE_CHECK` reads
 (that switch is the service's). Choosing and reading the machine config repairs
@@ -951,8 +951,8 @@ write (`held_logs::not_by_path`,
 | Writer | By handle | Code |
 |---|---|---|
 | The day's log | `append_file("<basename>.<YYYY-MM-DD>")`, tracing-appender's daily name, a new one each UTC day, rolled forward only. A day whose file cannot be opened keeps the day before's, as tracing-appender's roll does | `crates/agent-core/src/logging/held_logs.rs:339`, `crates/agent-core/src/logging/held_logs.rs:404` |
-| The prune, the panic file, stderr's file (#3292, #3438) | `entries` and `remove_file`, by the same name and age rule; `write_file`; `append_file` twice, the cap read from the file itself, never from the folder's listing, which NTFS updates lazily for a file open for writing | `crates/agent-core/src/logging.rs:1196`, `crates/agent-core/src/logging.rs:1248`, `crates/agent-core/src/logging.rs:893` |
-| The daemon's encoder caps cache, install record, wedged MSI log and the updater's markers (`update-attempt`, and `finish-attempt` of #5122) | `write_file`; the cache read with `read_file`; the wedged log's slot before with `rename_file` | `agents/roomlerd/src/encode/caps_cache.rs:320`, `crates/agent-core/src/logging.rs:1152`, `agents/roomlerd/src/post_install.rs:316`, `agents/roomlerd/src/post_install.rs:1138`, `agents/roomlerd/src/updater.rs:261` |
+| The prune, the panic file, stderr's file (#3292, #3438) | `entries` and `remove_file`, by the same name and age rule; `write_file`; `append_file` twice, the cap read from the file itself, never from the folder's listing, which NTFS updates lazily for a file open for writing | `crates/agent-core/src/logging.rs:1235`, `crates/agent-core/src/logging.rs:1287`, `crates/agent-core/src/logging.rs:931` |
+| The daemon's encoder caps cache, install record, wedged MSI log and the updater's markers (`update-attempt`, and `finish-attempt` of #5122) | `write_file`; the cache read with `read_file`; the wedged log's slot before with `rename_file` | `agents/roomlerd/src/encode/caps_cache.rs:320`, `crates/agent-core/src/logging.rs:1191`, `agents/roomlerd/src/post_install.rs:316`, `agents/roomlerd/src/post_install.rs:1138`, `agents/roomlerd/src/updater.rs:261` |
 | `gpu-cross.json` and the rate-class cache beside the caps cache (P3b-2: the rate-class cache), the push record | the caps cache's own write, `write_file` | `agents/roomlerd/src/encode/caps_cache.rs:349`, `agents/roomlerd/src/encode/gpu_cross.rs:805`, `agents/roomlerd/src/encode/fps_class_cache.rs:107`, `agents/roomlerd/src/updater.rs:4883` |
 | The GPU clock pin's marker (P3b-2) | `write_file`, and `remove_file` when the pin ends | `agents/roomlerd/src/gpu_clock.rs:433`, `:452`, `crates/agent-core/src/logging/held_logs.rs:125` |
 
@@ -981,10 +981,10 @@ takes the leaf policy.
 
 | Writer | By handle | Code |
 |---|---|---|
-| The machine config's saves: the config, its `.prev`, the copy of a config that does not load | the machine folder held once per save, before its close and the repair; the temp file, the `.prev` and the config written below that handle. A refusal stops the save with the config as it was | `crates/agent-core/src/config.rs:5281` |
+| The machine config's saves: the config, its `.prev`, the copy of a config that does not load | the machine folder held once per save, before its close and the repair; the temp file, the `.prev` and the config written below that handle. A refusal stops the save with the config as it was | `crates/agent-core/src/config.rs:5288` |
 | A save's close, keeping aside what was not the machine's | each entry opened as itself below its own folder, reached by a walk, and renamed through its handle relative to the machine folder's, never over an entry already there. The keep-aside's own walk alone holds a machine folder or parent another account owns, so what such a folder holds that was not the machine's is kept aside too, and the check refuses the tree. A copy kept as found is a plain file of one link (P3b-2) | `crates/agent-core/src/machine_tree.rs:5994`, `:5942`, `crates/agent-core/src/machine_tree/held.rs:616`, `:1112` |
 | The opens of the repair, the adoption, Setup's seal of the parent and a save's close | each entry they change opened below a walk from `%ProgramData%`: a link on the way is refused | `crates/agent-core/src/machine_tree.rs:579` |
-| Setup's probe, take, seal and look | the probe makes the save's temp file below the folder a save holds; the take takes the parent, then makes the machine folder below it, never in one another account owns; the seal makes the parent below `%ProgramData%` opened as itself; before the token, Setup takes an existing machine folder another account owns, then looks at `%ProgramData%`, the parent and the machine folder, whatever its takes and its seal answered, and makes nothing. Setup spends the enrollment token only on a machine tree its save will accept (FR-145 D12): a link, an entry that is not a folder, or one that ends elsewhere at any of the three, a parent or machine folder another account still owns, or that Setup may not open, once its take had its turn, and a parent or machine folder whose take wrote only its owner where a start's check would refuse it as it stands, or the look could not open it, each stop it before the token. A take from an owner that is not an administrator leaves that account no entry of the folder's own; a take opens a folder whose DACL keeps Administrators out with the right to restore files and directories in effect on its own thread, for that one open, never through a link. Any change made to the tree after the look still costs the token; the save's own hold, its repair or the service's check then refuses or seals it, and nothing is written through it | `crates/agent-core/src/config.rs:4360`, `:5800`, `:5826`, `:5881`, `:5941`, `:5987`; `crates/agent-core/src/machine_tree.rs:496`, `:626`, `:1818`; `crates/agent-core/src/machine_tree/held.rs:1705`, `:1817` |
+| Setup's probe, take, seal and look | the probe makes the save's temp file below the folder a save holds; the take takes the parent, then makes the machine folder below it, never in one another account owns; the seal makes the parent below `%ProgramData%` opened as itself; before the token, Setup takes an existing machine folder another account owns, then looks at `%ProgramData%`, the parent and the machine folder, whatever its takes and its seal answered, and makes nothing. Setup spends the enrollment token only on a machine tree its save will accept (FR-145 D12): a link, an entry that is not a folder, or one that ends elsewhere at any of the three, a parent or machine folder another account still owns, or that Setup may not open, once its take had its turn, and a parent or machine folder whose take wrote only its owner where a start's check would refuse it as it stands, or the look could not open it, each stop it before the token. A take from an owner that is not an administrator leaves that account no entry of the folder's own; a take opens a folder whose DACL keeps Administrators out with the right to restore files and directories in effect on its own thread, for that one open, never through a link. Any change made to the tree after the look still costs the token; the save's own hold, its repair or the service's check then refuses or seals it, and nothing is written through it | `crates/agent-core/src/config.rs:4367`, `:5807`, `:5833`, `:5888`, `:5948`, `:5994`; `crates/agent-core/src/machine_tree.rs:496`, `:626`, `:1818`; `crates/agent-core/src/machine_tree/held.rs:1705`, `:1817` |
 | The SystemContext attempt record, the machine attention file, the companion's launch marker | `write_file` (the marker `write_file_new`: the first one wins) and `remove_file` | `agents/roomlerd/src/win_service/system_context_attempt.rs:193`, `crates/agent-core/src/notify.rs:177`, `agents/roomlerd/src/companion/launch_once.rs:181` |
 | The peer-presence lock, in its folder directly below `%ProgramData%` | `sealed_dir` with the leaf policy, then `write_file` and `remove_file`; its reader reads through the same walk | `agents/roomlerd/src/system_context/peer_presence.rs:215` |
 | The service's restart record | `write_file(.., Seal::Private)` below the held machine folder | `agents/roomlerd/src/supervision.rs:668` |
@@ -1103,12 +1103,12 @@ escaping, on every line that holds it:
 |---|---|---|
 | `user` | the name the client logs in as | `ssh: authenticated (server grant)`, `ssh: authenticated (ssh_authorized_keys)`, `ssh: rejected — no live grant …` |
 | `term` | the terminal the client asks for | `ssh: pty requested`, `ssh: interactive session started` |
-| `request` | a subsystem's name the client asks for, or the `sftp` or `shell` the device refuses | `ssh: refused an unsupported request` (`agents/roomlerd/src/ssh.rs:2905`) |
-| `host`, `why` | where the client asks to forward to, and the refusal, which names it (`forward_allowed`, `agents/roomlerd/src/ssh.rs:2768`) | the four `ssh: forward …` lines |
+| `request` | a subsystem's name the client asks for, or the `sftp` or `shell` the device refuses | `ssh: refused an unsupported request` (`agents/roomlerd/src/ssh.rs:2909`) |
+| `host`, `why` | where the client asks to forward to, and the refusal, which names it (`forward_allowed`, `agents/roomlerd/src/ssh.rs:2772`) | the four `ssh: forward …` lines |
 | `caller` | the grant's caller as the server words it; in a session `ssh:«caller»@«address»`, or `ssh:«user»@«address» (key-list)` with the client's own login name (`agents/roomlerd/src/ssh.rs:931`, `:954`) | the six `rc:ssh.grant` lines in `agents/roomlerd/src/signaling.rs`, the SYSTEM service's claim (`agents/roomlerd/src/ssh_service.rs:677`), every line of a session, the question to the person at the device, and the exec engine's lines for the command (`fleet-rpc: running command`, `exec: streaming command`, `exec: refusing to run …`, in `agents/roomlerd/src/exec.rs`) |
 | `run_as` | `daemon`, `console_user` or `named:«account»` (`RunAs::label`, `agents/roomlerd/src/exec.rs:794`) | `ssh: sftp session started`, `ssh: interactive session started`, `ssh: exec finished`, `exec: refusing to run …` |
 | `e` | the terminal's start error, which on Windows quotes `named:«account»` | `ssh: could not start the terminal session` |
-| `msg` | what `sftp-server` writes to its stderr, which can quote a path the client sent: its first 4 KiB, with `cut_bytes` counting the rest (`SftpStderr`, `agents/roomlerd/src/ssh.rs:2853`, #3890) | `ssh: sftp-server stderr`, one line a session, written when the child closes its stderr, from both spawns (a Windows `console_user` session's too) |
+| `msg` | what `sftp-server` writes to its stderr, which can quote a path the client sent: its first 4 KiB, with `cut_bytes` counting the rest (`SftpStderr`, `agents/roomlerd/src/ssh.rs:2857`, #3890) | `ssh: sftp-server stderr`, one line a session, written when the child closes its stderr, from both spawns (a Windows `console_user` session's too) |
 
 Logged as they are: the server's ids (`grant_id`) and the daemon's own (a
 question's id), which the SYSTEM service checks with `valid_object_id` before it
@@ -1664,7 +1664,7 @@ An accepted change is logged with the peer's uid (`crates/localapi/src/lib.rs:45
 beside the daemon's own `config key updated` line, which carries the value. Its target,
 `roomler_localapi`, sits below the packaged units' `RUST_LOG=roomlerd=info,warn` and the
 default filter, so the daemon's filter keeps that crate at INFO under any spec that would
-leave it coarser (`keep_info_targets`, `crates/agent-core/src/logging.rs:567`, #3525). A
+leave it coarser (`keep_info_targets`, `crates/agent-core/src/logging.rs:578`, #3525). A
 spec that names the crate keeps its say: `RUST_LOG=debug` keeps its DEBUG lines, and
 `roomler_localapi=off` silences it. Only root sets a root daemon's `RUST_LOG`, so the
 person at the device cannot turn the record off.
@@ -1672,9 +1672,9 @@ person at the device cannot turn the record off.
 The value in the daemon's line is never a secret, because no secret is on the config surface:
 `agent_token`, `ssh_host_key`, `overlay_wg_secret_key`, each `[[orgs]]` entry's own, and FR-52's
 password record have no row there, and `apply` refuses them like any unknown key
-(`crates/agent-core/src/config_surface.rs:2993`). Two tests lock it:
-`secrets_and_identity_are_not_exposed` (`:5217`) and
-`no_external_credential_key_is_editable_through_the_config_surface` (`:6039`).
+(`crates/agent-core/src/config_surface.rs:3003`). Two tests lock it:
+`secrets_and_identity_are_not_exposed` (`:5239`) and
+`no_external_credential_key_is_editable_through_the_config_surface` (`:6061`).
 
 #3831 widened the allowlist by one read: `EncoderCaps`, the companion's encoder matrix. The
 daemon answers it from the probe's cached summary alone (`caps::summarize_cached`,

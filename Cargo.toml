@@ -123,8 +123,8 @@ exclude = [
 # adapter drop. That erases the roomler network's NLA identity (and the
 # operator's Private-profile firewall categorization) that the constant
 # requested GUID (rc.279) exists to keep stable across sessions. Our
-# vendored copy removes the deletion; the feature flag stays declared so
-# `tun`'s dependency request resolves. One canonical diff:
+# vendored copy removes the deletion, and runs `netsh` with no window (#3473);
+# the feature flag stays declared so `tun`'s request resolves. One diff:
 # crates/vendored/wintun-bindings.patch (scripts/revendor-wintun-bindings.sh).
 #
 # scrap-0.5.0 (macOS): upstream's quartz `Frame` derefs to a slice whose

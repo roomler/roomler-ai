@@ -20,8 +20,9 @@
 //!      our normalised-to-primary mapping lands clicks at the WRONG
 //!      monitor.
 //!
-//! This module logs the actual layout at startup so we can confirm or
-//! reject (3) against the field-test host field data BEFORE writing a fix. No
+//! This module logs the actual layout, at a verb's start and when the
+//! daemon's first session opens its input, so we can confirm or reject
+//! (3) against the field-test host field data BEFORE writing a fix. No
 //! behaviour change — `to_pixels` still uses the legacy path.
 //!
 //! When the data confirms the hypothesis: a follow-up rc adds a
@@ -286,8 +287,31 @@ fn wide_to_string(buf: &[u16; 32]) -> String {
         .into_owned()
 }
 
-/// Log every monitor + the virtual-screen rect at INFO. Called once at
-/// startup. Lines are structured (each field is a separate key) so an
+/// [`log_monitor_diagnostic`] at a process's start, but not at the daemon's
+/// (#3473). Every question in it is answered by another process or a driver, and
+/// on a busy computer the daemon waited for the answers before it did anything. With
+/// a thread of its own for them, one start of five under a heavy load still stood
+/// until they were answered. So the daemon lists the monitors when a session opens
+/// its input ([`log_monitor_diagnostic_once`]).
+pub fn log_monitor_diagnostic_at_the_start(of_the_daemon: bool) {
+    at_the_start(of_the_daemon, log_monitor_diagnostic_once);
+}
+
+fn at_the_start(of_the_daemon: bool, look: impl FnOnce()) {
+    if !of_the_daemon {
+        look();
+    }
+}
+
+/// [`log_monitor_diagnostic`], the first time a process asks for it.
+pub fn log_monitor_diagnostic_once() {
+    LISTED.call_once(log_monitor_diagnostic);
+}
+
+static LISTED: std::sync::Once = std::sync::Once::new();
+
+/// Log every monitor + the virtual-screen rect at INFO. Called once a
+/// process. Lines are structured (each field is a separate key) so an
 /// operator can grep for `monitor_diag` and pipe to `jq`.
 ///
 /// Format choice: one line per monitor (so a 6-monitor host doesn't
@@ -370,6 +394,25 @@ mod tests {
             // dpi can be 0 if GetDpiForMonitor failed (which would be
             // logged by log_monitor_diagnostic). Don't assert on it.
         }
+    }
+
+    /// #3473 — the daemon's start asks for no monitor, in its own thread or in
+    /// another. Every other process still lists them first.
+    #[test]
+    fn the_daemons_start_asks_for_no_monitor() {
+        for (of_the_daemon, asks) in [(true, 0), (false, 1)] {
+            let mut asked = 0;
+            at_the_start(of_the_daemon, || asked += 1);
+            assert_eq!(asked, asks, "of the daemon: {of_the_daemon}");
+        }
+    }
+
+    /// #3473 — and the daemon's log still has them, from the first session that
+    /// opens its input.
+    #[test]
+    fn a_sessions_input_lists_the_monitors() {
+        drop(crate::input::open_default());
+        assert!(LISTED.is_completed(), "no monitor was asked for");
     }
 
     /// Smoke test: log_monitor_diagnostic just logs; should never

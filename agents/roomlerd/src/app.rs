@@ -2055,9 +2055,9 @@ async fn daemon_main() -> Result<()> {
         // mouse-offset (per the rc.43-ui commit 79d6dee). Hypothesis:
         // the virtual-screen origin is non-zero (multi-monitor layout
         // where primary was repositioned) and our `to_pixels` doesn't
-        // apply the origin offset. This logs the actual layout so we
-        // can confirm or reject before writing a fix.
-        win32_monitors::log_monitor_diagnostic();
+        // add it. The daemon logs the layout at its first input (#3473).
+        let of_the_daemon = matches!(cli.command, Some(Command::Run { .. }) | None);
+        win32_monitors::log_monitor_diagnostic_at_the_start(of_the_daemon);
 
         // rc.54 — surface the ROOMLERD_VIRTUAL_SCREEN gate at
         // startup so the operator sees which `to_pixels` path is live.

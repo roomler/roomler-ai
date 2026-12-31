@@ -24,10 +24,10 @@ use crate::folder_gate::{Build, Graph, Sources, files_of, repo_root, segments};
 use crate::machine_folder_gate::{product, self_type};
 
 /// The daemon, and what it links of ours.
-const ROOTS: &[&str] = &["roomlerd", "roomlerdw"];
+pub(crate) const ROOTS: &[&str] = &["roomlerd", "roomlerdw"];
 
 /// The sources read.
-const SOURCES: &[&str] = &[
+pub(crate) const SOURCES: &[&str] = &[
     "agents/roomlerd/src/",
     "agents/roomlerdw/src/",
     "crates/agent-core/src/",
@@ -79,7 +79,7 @@ const HAND_ON: &[(&str, &str)] = &[
 
 /// A function that starts nothing on Windows, or whose caller keeps the file:
 /// `(file, function, why)`.
-type Row = (&'static str, &'static str, &'static str);
+pub(crate) type Row = (&'static str, &'static str, &'static str);
 
 const WITHOUT_KEEP: &[Row] = &[
     (

@@ -537,7 +537,7 @@ reader has read on so, with no pace, since #2222. #4946's ICE readers also pace 
 against an error that would repeat with nothing consumed.
 
 **What a loop says** (`Said`, `read_past.rs:65`). The daemon's default filter keeps turn's
-WARN lines and drops DEBUG (`crates/agent-core/src/logging.rs:496`), so no line comes per
+WARN lines and drops DEBUG (`crates/agent-core/src/logging.rs:507`), so no line comes per
 datagram at WARN. A loop that lives for days, as the loopback TURN host's server does, says at
 WARN again the first incident that starts more than an hour after its last WARN:
 
@@ -619,7 +619,7 @@ In the agent's log a streak of failures is two lines at WARN, from `turn::client
 succeeds`, and `…: bound again after <n> failed binds`. The first alone is a peer still on Send
 indications, or a relay that was closed before a bind succeeded. `bind() for refresh failed`,
 upstream's line, never reaches that log: the agent keeps `turn::client::relay_conn` at ERROR
-(`crates/agent-core/src/logging.rs:510`), whatever `RUST_LOG` says.
+(`crates/agent-core/src/logging.rs:521`), whatever `RUST_LOG` says.
 
 A bind still in flight when the daemon closes the relay itself is no failure, and writes neither
 line at WARN (`BindingManager::bind_failed`, `binding.rs:143`; one line at DEBUG says so). Up to

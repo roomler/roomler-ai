@@ -32,6 +32,10 @@ pub mod config_surface;
 /// #3999 — the screen a consent question opens on, on a Mac with several
 /// screens: the daemon's panel and the app's prompt choose by this one rule.
 pub mod consent_screen;
+/// #3473 — no program that the daemon starts on Windows opens a window for its
+/// console: each start says so, or has a row with its reason.
+#[cfg(test)]
+mod console_gate;
 pub mod crash_recorder;
 /// FR-84 D6 — the companion's per-user state (Welcome done, login opt-out).
 pub mod desktop_state;

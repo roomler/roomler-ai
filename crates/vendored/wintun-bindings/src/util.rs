@@ -478,7 +478,15 @@ fn get_ip_interface(luid: &NET_LUID_LH, is_ipv6: bool) -> std::io::Result<MIB_IP
 pub fn run_command(command: &str, args: &[&str]) -> std::io::Result<Vec<u8>> {
     let full_cmd = format!("{} {}", command, args.join(" "));
     log::debug!("Running command: \"{full_cmd}\"...");
-    let out = match std::process::Command::new(command).args(args).output() {
+    // roomler (#3473): in a console with no window. The daemon's worker has no
+    // console, so `netsh` would open one on the person's screen.
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = match std::process::Command::new(command)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
         Ok(out) => out,
         Err(e) => {
             let e2 = e.to_string().trim().to_string();

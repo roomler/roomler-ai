@@ -65,10 +65,10 @@ use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
-    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetExitCodeProcess, InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 /// Sentinel for "no console session is currently attached" — what
@@ -361,15 +361,15 @@ pub unsafe fn spawn_in_session(
             std::ptr::null_mut(), // process security attributes
             std::ptr::null_mut(), // thread security attributes
             FALSE,                // inherit handles
-            // CREATE_NO_WINDOW (not CREATE_NEW_CONSOLE): the worker is a
+            // No console (not CREATE_NEW_CONSOLE): the worker is a
             // background service child — its logs go to the rolling file, not
             // a console. CREATE_NEW_CONSOLE popped a visible console window on
             // the user's desktop on every (re)start / update (field 2026-07-25:
             // "why do I see an Admin PowerShell with logs?"). The interactive
             // desktop attach for GUI (`winsta0\default` in STARTUPINFO above,
             // for the consent tray / MessageBox) is independent of console
-            // allocation, so hiding the console keeps those working.
-            WORKER_CREATION_FLAGS,
+            // allocation, so a worker with no console keeps those working.
+            worker_creation_flags(),
             env.raw,
             std::ptr::null(), // current directory — let the user's profile decide
             &si,
@@ -1628,13 +1628,24 @@ fn netd_enabled(asks: Duration) -> Option<bool> {
 /// [`netd_enabled`] by the config at `path`. The open comes first, so a look with no time
 /// to ask costs a pass of the loop nothing ([`PASS_ASKS`]).
 fn netd_flag_in(path: &PathBuf, asks: Duration) -> Option<bool> {
+    machine_flag_in(path, asks, |c| c.overlay_netd)
+}
+
+/// A flag of the config at `path` that the service reads for itself, off where
+/// nothing is set. `None` while another program has the config open, asked for
+/// `asks` at most.
+fn machine_flag_in(
+    path: &PathBuf,
+    asks: Duration,
+    flag: impl FnOnce(crate::config::AgentConfig) -> Option<bool>,
+) -> Option<bool> {
     if let Err(e) = no_wait::open_to_read(path, Deadline::after(asks))
         && no_wait::is_held(&e)
     {
         return None;
     }
-    let flag = crate::config::read_if_free(path).ok()?;
-    Some(flag.and_then(|c| c.overlay_netd).unwrap_or(false))
+    let config = crate::config::read_if_free(path).ok()?;
+    Some(config.and_then(flag).unwrap_or(false))
 }
 
 /// Whether netd runs in this service's life: the first answer there is, for good.
@@ -3438,10 +3449,50 @@ fn worker_env(read: impl Fn(&str) -> Option<String>) -> Vec<(OsString, OsString)
         .collect()
 }
 
-/// The flags the worker is created with, by [`spawn_in_session`] and
-/// [`spawn_in_session_env`] alike, so the two cannot drift
-/// (`spawn_in_session` says why).
-const WORKER_CREATION_FLAGS: u32 = CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
+/// The flags a worker is created with, by [`spawn_in_session`],
+/// [`spawn_in_session_env`] and
+/// [`winlogon_token::spawn_system_in_session`] alike, so the three cannot drift
+/// (`spawn_in_session` says why there is no window).
+///
+/// #3473 — no console at all. With `CREATE_NO_WINDOW` the system starts a
+/// `conhost.exe` for the worker first, at Normal priority, and the worker's own
+/// first line waits for it: on a busy computer that was most of its start.
+///
+/// ⚠️ A console program that a process with no console starts opens a window,
+/// unless its start says `CREATE_NO_WINDOW`. Every start does
+/// (`crates/agent-core/src/console_gate.rs`).
+pub(crate) fn worker_creation_flags() -> u32 {
+    flags_for_a_worker(worker_console())
+}
+
+/// Pure: [`worker_creation_flags`], with a console of the worker's own or
+/// without one.
+const fn flags_for_a_worker(console: bool) -> u32 {
+    CREATE_UNICODE_ENVIRONMENT
+        | if console {
+            CREATE_NO_WINDOW
+        } else {
+            DETACHED_PROCESS
+        }
+}
+
+/// #3473 — the way back: does the worker get a console of its own again, one
+/// with no window? `ROOMLERD_WORKER_CONSOLE` in the service's environment, else
+/// the machine-global config's `worker_console`, else no. Read at each start of a
+/// worker, so a restart of the worker applies it. No start waits for it: where the
+/// config cannot be read right then, the answer is the last one there was.
+fn worker_console() -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static LAST: AtomicBool = AtomicBool::new(false);
+    if let Some(v) = tunnel_core::env::node_env("WORKER_CONSOLE") {
+        return netd_flag_truthy(&v);
+    }
+    let path = crate::config::machine_global_config_path();
+    if let Some(on) = machine_flag_in(&path, Duration::ZERO, |c| c.worker_console) {
+        LAST.store(on, Ordering::Relaxed);
+    }
+    LAST.load(Ordering::Relaxed)
+}
 
 /// The desktop both attach the worker to (`spawn_in_session` says why).
 const WORKER_DESKTOP: &str = "winsta0\\default";
@@ -3507,7 +3558,7 @@ pub(crate) unsafe fn spawn_in_session_env(
             std::ptr::null_mut(), // process security attributes
             std::ptr::null_mut(), // thread security attributes
             FALSE,                // inherit handles
-            WORKER_CREATION_FLAGS,
+            worker_creation_flags(),
             block.as_ptr() as *const c_void,
             std::ptr::null(), // current directory — let the user's profile decide
             &si,
@@ -5718,6 +5769,104 @@ mod tests {
         assert!(switch.on(start + NetdSwitch::AGAIN * 2, flag), "for good");
         std::fs::remove_file(&path).unwrap();
         assert_eq!(flag(), Some(false), "none is off");
+    }
+
+    /// #3473 — a worker has no console, unless the machine's config gives it one
+    /// back. Either way it is no console with a window.
+    #[test]
+    fn a_worker_has_no_console_unless_the_config_says_so() {
+        use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
+        for (console, flag) in [(false, DETACHED_PROCESS), (true, CREATE_NO_WINDOW)] {
+            assert_eq!(
+                flags_for_a_worker(console),
+                CREATE_UNICODE_ENVIRONMENT | flag
+            );
+            assert_eq!(flags_for_a_worker(console) & CREATE_NEW_CONSOLE, 0);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let config = "server_url = \"https://r\"\nws_url = \"wss://r/ws\"\nagent_token = \"t\"\n\
+            agent_id = \"a\"\ntenant_id = \"t\"\nmachine_id = \"m\"\nmachine_name = \"h\"\n";
+        let says = || machine_flag_in(&path, Duration::ZERO, |c| c.worker_console);
+        assert_eq!(says(), Some(false), "no config");
+        for (line, console) in [("", false), ("worker_console = true\n", true)] {
+            std::fs::write(&path, format!("{config}{line}")).unwrap();
+            assert_eq!(says(), Some(console), "{line:?}");
+        }
+    }
+
+    /// The console hosts the system started for the process `pid`.
+    fn console_hosts_of(pid: u32) -> usize {
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        };
+        let mut hosts = 0;
+        // SAFETY: a snapshot this function owns, and an entry whose size is set.
+        unsafe {
+            let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            assert_ne!(all, INVALID_HANDLE_VALUE);
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut more = Process32FirstW(all, &mut entry);
+            while more != 0 {
+                let end = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(0);
+                let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                if entry.th32ParentProcessID == pid && name.eq_ignore_ascii_case("conhost.exe") {
+                    hosts += 1;
+                }
+                more = Process32NextW(all, &mut entry);
+            }
+            CloseHandle(all);
+        }
+        hosts
+    }
+
+    /// #3473 — each way the service starts a worker, with a real program of the
+    /// console's: the system starts no console host for it. The same program
+    /// with a console of its own has one, so the count is read at all.
+    #[test]
+    fn the_system_starts_no_console_host_for_a_worker() {
+        use std::os::windows::process::CommandExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = an_exe(&dir, "ping.exe");
+        let mut workers = Vec::new();
+        for (name, start) in STARTS {
+            if [
+                "spawn_in_session",
+                "spawn_in_session_env",
+                "spawn_system_in_session",
+            ]
+            .contains(name)
+            {
+                workers.push((name, start(&exe, Deadline::for_a_start()).unwrap()));
+            }
+        }
+        let mut with_one = std::process::Command::new(&exe)
+            .args(STAYS)
+            .creation_flags(flags_for_a_worker(true))
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let since = Instant::now();
+        while console_hosts_of(with_one.id()) == 0 {
+            assert!(
+                since.elapsed() < Duration::from_secs(20),
+                "the control has none"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The workers were started before it.
+        for (name, worker) in &workers {
+            assert_eq!(console_hosts_of(worker.pid), 0, "{name}");
+            // SAFETY: a process handle this test owns.
+            let runs = unsafe { WaitForSingleObject(worker.process.raw(), 0) } == WAIT_TIMEOUT;
+            assert!(runs, "{name}: the program has ended, so this says nothing");
+            // SAFETY: as above.
+            unsafe { TerminateProcess(worker.process.raw(), 1) };
+        }
+        with_one.kill().unwrap();
+        with_one.wait().unwrap();
     }
 
     /// A config that another program has open is there: the ladder never goes

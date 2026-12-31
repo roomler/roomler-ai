@@ -4846,7 +4846,7 @@ panel connects to its display for a question, never at the daemon's start, and c
    nothing or did not answer (#3967; `docs/desktop-companion.md` §10.8). An exec question reads it
    from `ensure_running_verdict` ([`:1194`](../agents/roomlerd/src/companion.rs#L1194)), an SSH
    question from `Companion::verdict` ([`:1475`](../agents/roomlerd/src/companion.rs#L1475)), in
-   `ask_here` ([`ssh.rs:3311`](../agents/roomlerd/src/ssh.rs#L3311)). `TrayVerdict::why_not_shown`
+   `ask_here` ([`ssh.rs:3315`](../agents/roomlerd/src/ssh.rs#L3315)). `TrayVerdict::why_not_shown`
    ([`companion.rs:1240`](../agents/roomlerd/src/companion.rs#L1240)) picks the closed road's
    sentence only where the tray was up with the question's marker to read, and FR-27's sentence
    otherwise. Until #4140 both causes were one `false` (`tray_up() && reaches_the_tray()`), so on a
@@ -4880,7 +4880,7 @@ panel connects to its display for a question, never at the daemon's start, and c
    Busy wins over the app's cause (`Prompted::why_not_shown`,
    [`:470`](../agents/roomlerd/src/indicator/session_panel.rs#L470), read by exec at
    [`signaling.rs:10259`](../agents/roomlerd/src/signaling.rs#L10259) and by SSH at
-   [`ssh.rs:3331`](../agents/roomlerd/src/ssh.rs#L3331)): the panel took no question because it
+   [`ssh.rs:3335`](../agents/roomlerd/src/ssh.rs#L3335)): the panel took no question because it
    showed another, and that is what kept this one from the person. Its sentence
    (`NoSurface::PanelBusy`, [`consent.rs:1093`](../agents/roomlerd/src/consent.rs#L1093)) says that
    the device's consent panel was showing another question. It never says that nobody is at the
@@ -8928,7 +8928,7 @@ The wait ends 20 ms ahead rather than at none, so a timer that fires late (Windo
 
 **Why a rule in the reader, not `SIO_UDP_CONNRESET` off.** The ioctl would be set at every bind, and the sockets reach the agent as webrtc-util's type-erased `Arc<dyn Conn>`, so each bind would need a downcast, `windows-sys` and `unsafe`. It would not cover 10040, nor 10052 short of a second ioctl (`SIO_UDP_NETRESET`), and a reader that ended for any other reason would still say nothing. One rule in the one reader covers every local candidate, whatever bound its socket, and its cells reach it on every platform.
 
-**The lines** are said at WARN, which the daemon's default filter keeps (`crates/agent-core/src/logging.rs:496`), through `reader_warns` (`agent_internal.rs:1855`). `<candidate>` names the candidate's type and address:
+**The lines** are said at WARN, which the daemon's default filter keeps (`crates/agent-core/src/logging.rs:507`), through `reader_warns` (`agent_internal.rs:1855`). `<candidate>` names the candidate's type and address:
 
 | When | The line |
 |---|---|
@@ -11794,7 +11794,7 @@ clean, and Windows can end a worker before its service host hears of a
 restart. On released 0.4.197 two `shutdown /r` within five minutes of a
 self-update reached `crash_count=3`, and a healthy device tried to roll
 itself back. `config::previous_run`
-([`crates/agent-core/src/config.rs:2802`](../crates/agent-core/src/config.rs#L2802))
+([`crates/agent-core/src/config.rs:2808`](../crates/agent-core/src/config.rs#L2808))
 is the one table that decides, on every start:
 
 | How the last run ended | Who can say | `PreviousRun` | Counts |
@@ -11856,7 +11856,7 @@ config itself would, and the service starts that worker for such a copy
 restores a config from its last good copy (`config.toml.prev`), the live
 file missing or unreadable, it clears the copy's run marks first:
 `last_run_unhealthy` and `last_run_boot` (`clear_run_marks`,
-[`crates/agent-core/src/config.rs:6213`](../crates/agent-core/src/config.rs#L6213)).
+[`crates/agent-core/src/config.rs:6220`](../crates/agent-core/src/config.rs#L6220)).
 A save kept that copy while its run went on, so its mark says nothing of
 how the run ended. Before #4157 the copy kept the mark, and the start after
 a restore read the run before it as `Crashed` on the same boot, one step
@@ -12196,7 +12196,8 @@ Crate: `windows-service = "0.7"` for the SCM lifecycle.
     ERROR_NO_TOKEN and returns None for the M3 SYSTEM-context case.
   - `unsafe spawn_in_session(token, exe, args, until)` calls
     `CreateEnvironmentBlock` + `CreateProcessAsUserW` with
-    CREATE_UNICODE_ENVIRONMENT + CREATE_NO_WINDOW; attaches to
+    CREATE_UNICODE_ENVIRONMENT + CREATE_NO_WINDOW (since #3473
+    DETACHED_PROCESS, a worker with no console); attaches to
     `winsta0\default` desktop. Returns `OwnedProcess`.
   - Our program never waits for another program that has a file open. The host
     opens the EXE first and keeps it open across `CreateProcess*`
@@ -12458,8 +12459,8 @@ sequenceDiagram
   wall clock. On the vmtest guest whose clock had been corrected backwards by
   nine hours, the 0.4.132 orphan read as nine hours *younger* than the host that
   replaced it, so an "older than this host" rule would have left it running.
-- **When it runs.** Once before the first spawn (`supervisor.rs:1633`). Again in
-  the `Stop` arm (`supervisor.rs:1798`) before it gives up: if that pass ended an
+- **When it runs.** Once before the first spawn (`supervisor.rs:1644`). Again in
+  the `Stop` arm (`supervisor.rs:1809`) before it gives up: if that pass ended an
   orphan, the supervisor respawns instead of stopping.
 - **How the orphan ends.** `TerminateProcess` through the handle it was read
   with, waited on for up to 5 s (`terminate_and_wait`, `orphan.rs:353`).

@@ -692,6 +692,12 @@ pub struct AgentConfig {
     /// start (change needs a service restart). Built-in default: off.
     #[serde(default)]
     pub overlay_netd: Option<bool>,
+    /// #3473 — Windows service: start the worker with a console of its own,
+    /// one with no window, as before #3473. Read by the SUPERVISOR at each
+    /// start of a worker (a restart of the worker applies it). Built-in
+    /// default: off, a worker with no console.
+    #[serde(default)]
+    pub worker_console: Option<bool>,
     /// Overlay PathMonitor engagement (`ROOMLERD_OVERLAY_PATHMON`):
     /// `on` (authoritative — the built-in default since PR-D's two green
     /// soaks) | `shadow` (fed + compared, legacy decides — the per-host
@@ -3193,6 +3199,7 @@ pub fn test_fixture() -> AgentConfig {
         overlay_quic_async: None,
         overlay_vpn_vantage: None,
         overlay_netd: None,
+        worker_console: None,
         overlay_pathmon: None,
         overlay_route_events: None,
         overlay_route_tick_secs: None,
