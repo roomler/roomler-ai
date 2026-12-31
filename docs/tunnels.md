@@ -222,6 +222,59 @@ gone, on the one ordered queue both take:
   the session ended. A client that still logs that warning has an exit older than this, or a session that is
   closing.
 
+### An address a packet brought first waits as what it is signalled as (#5480)
+
+The client is the end that chooses the path. The ICE library lets it settle only after a wait, by the kind
+of the two addresses (`crates/vendored/webrtc-ice/src/agent/agent_config.rs`), so that a better path that
+comes a moment later still wins:
+
+| The exit's address | Wait, from the start of the checks |
+|---|---|
+| signalled as `host`, one of its own | none |
+| signalled as `srflx`, seen by a STUN server | 0.5 s |
+| learnt from an incoming packet, `prflx` | 1 s |
+| signalled as `relay` | 2 s |
+
+Both ends send as soon as they can, so the exit's first packet can reach the client before the exit's
+address does. The client then knows the address from the packet alone. Until #5480 it kept that kind when the
+address was signalled a few milliseconds later, and a direct tunnel came up a second late: a quarter to half
+of them, by the network.
+
+```mermaid
+sequenceDiagram
+    participant C as client, which chooses
+    participant S as server
+    participant X as exit
+    X->>C: first check, from its own address
+    Note over C: learnt from a packet: prflx, wait 1 s
+    C->>X: check, answered: the pair is valid
+    X->>S: rc:tunnel.ice, the same address as host
+    S->>C: rc:tunnel.ice
+    Note over C: counts as host: no wait
+    C->>X: nominates the pair
+```
+
+**The rule: the end that chooses counts a learnt address as the candidate signalled at it**, for its wait and
+for its rank (`signalled_at` and `best_pair_as_signalled` in
+`crates/vendored/webrtc-ice/src/agent/agent_selector.rs`). Whichever came first, the choice is the same. RFC
+8838 section 11 asks for the rank, and libwebrtc and pion put the signalled candidate in the learnt one's place.
+
+- **A relay seen from outside is still a relay.** Signalled as one, it waits its 2 s and ranks below every direct
+  path; before, it was taken at 1 s and outranked a direct path through a NAT. So a tunnel that has only a relay,
+  and whose relay's packet came first, now takes 2 s, as it does when the signalling came first.
+- **An address nobody signals keeps its 1 s**: a peer behind a symmetric NAT, or a relay whose address has not
+  come yet.
+- **Nothing changes at the end that is chosen for.** That is the exit, and the device in a remote-desktop session,
+  where the browser chooses. The library keeps both candidates and both pairs as they were, because the session's
+  carrier and its rate control read them ([remote-control.md §11.9](remote-control.md)).
+- **The client's log names it.** `selected pair changed: … prflx …, signalled as host` is an address the packet
+  brought first. The line's ending is the client's alone.
+
+The cells: `crates/vendored/webrtc-ice/src/agent/agent_learnt_remote_test.rs` drives one agent on a stopped clock
+(each kind in both orders, the relay with and without a direct path, and the end that is chosen for), and
+`transport::webrtc_dc::opening_tests` in tunnel-core opens a real pool with the exit's candidates kept back until
+its packet has come.
+
 ### A `webrtc-dc-v1` flow is held on every channel before its request leaves (#4822)
 
 On `webrtc-dc-v1` each flow rides one DataChannel of the session's pool, and each
