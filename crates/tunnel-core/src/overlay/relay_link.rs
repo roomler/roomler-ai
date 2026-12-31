@@ -53,7 +53,7 @@ use super::netmap::PeerConfig;
 use super::wg::Carrier;
 use crate::transport::derp::{DerpConn, DerpMux, MuxEvent};
 use crate::transport::relay::RelayConn;
-use roomler_ai_remote_control::signaling::{ClientMsg, IceServer, RelayStrategyWire};
+use roomler_ai_remote_control::signaling::{ClientMsg, IceServer, RelayFor, RelayStrategyWire};
 use roomler_ai_remote_control::worker_pick::pick_worker_fnv1a;
 
 /// #5312 — how long a regrade that is made beside `/derp` may take to get its relay
@@ -1885,16 +1885,16 @@ impl RelayCoordinator {
     }
 
     /// The same, for a re-join, which tells the server all of it.
-    pub(crate) fn rejoin_endpoints(&mut self) -> Vec<String> {
+    pub(crate) fn rejoin_endpoints(&mut self) -> RelayList {
         self.list_owed = false;
-        self.all_endpoints()
+        (self.all_endpoints(), self.relay_marks())
     }
 
     async fn send_list(&mut self) {
         let candidates = self.all_endpoints();
         let sent = self.outbound.send(ClientMsg::OverlayEndpoints {
             candidates,
-            relay_for: Vec::new(),
+            relay_for: self.relay_marks(),
         });
         self.list_owed &= sent.await.is_err();
     }
@@ -2829,6 +2829,16 @@ impl RelayCoordinator {
         matches!(self.relay_strategy(node_id, peer), RelayStrategy::Derp)
     }
 
+    /// #5309 — whom each address was allocated for: nobody answers on it but that peer. It
+    /// goes out in the message that has the addresses, so none is everybody's for a moment.
+    fn relay_marks(&self) -> Vec<RelayFor> {
+        let mark = |(node_id, endpoint): (&ObjectId, &String)| RelayFor {
+            endpoint: endpoint.clone(),
+            node_id: *node_id,
+        };
+        self.advertised.iter().map(mark).collect()
+    }
+
     /// Drop all state for a peer (it left the netmap), including the relay
     /// we advertised for it — so when the peer's WG carrier is torn down
     /// (`wg.remove_peer`) and the underlying allocation closes, we stop
@@ -2928,6 +2938,9 @@ async fn pick_worker(pair_key: &str, ice: &[IceServer]) -> Option<IpAddr> {
     pick
 }
 
+/// A node's addresses, and whom the relay ones among them were allocated for (#5309).
+pub(crate) type RelayList = (Vec<String>, Vec<RelayFor>);
+
 /// W6 phase-2 VERDICT fix — positively identify the anchor's relayed
 /// address `R` among its advertised endpoints. The old pick ("first
 /// public, non-LAN entry") assumed the LAN + srflx buckets kept
@@ -2955,7 +2968,7 @@ async fn pick_worker(pair_key: &str, ice: &[IceServer]) -> Option<IpAddr> {
 /// `rotate` — the pick index over the coturn-matching entries, fed from the
 /// #496 per-peer relay-death streak. An anchor serving SEVERAL single-relay
 /// pairs advertises ALL its pair allocations in ONE flat `endpoints` list
-/// (nothing on the wire says which R belongs to which pair), so a fixed
+/// (one from before #5309 does not say which R belongs to which pair), so a fixed
 /// "first coturn match" sent EVERY dialer to the SAME R: the one pair owning
 /// it worked, every other dialer hit an allocation holding no permission for
 /// it — silently dropped by coturn, one-way, convicted, rebuilt to the same
@@ -3752,6 +3765,134 @@ mod tests {
         assert!(dst.is_none());
     }
 
+    /// #5309 — each address goes out with the peer it was allocated for, in one message: when
+    /// it is there, when another one goes, and at a re-join. A server from before that reads
+    /// the addresses as it always did.
+    #[tokio::test]
+    async fn each_relay_address_names_the_peer_it_is_for() {
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "t")]
+        enum OlderServer {
+            #[serde(rename = "rc:overlay.endpoints")]
+            OverlayEndpoints { candidates: Vec<String> },
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let lan = "203.0.113.5:51820".to_string();
+        let mut c = RelayCoordinator::new(tx, [0u8; 32], true, vec![lan.clone()], None);
+        let peers = [ObjectId::new(), ObjectId::new()];
+        let (first, second) = ("203.0.113.1:50000", "203.0.113.1:50001");
+        let says = |m: &ClientMsg| {
+            let ClientMsg::OverlayEndpoints {
+                candidates,
+                relay_for,
+            } = m
+            else {
+                panic!("{m:?}");
+            };
+            let text = serde_json::to_string(m).unwrap();
+            let OlderServer::OverlayEndpoints { candidates: same } =
+                serde_json::from_str(&text).unwrap();
+            assert_eq!(&same, candidates);
+            let mut marks: Vec<_> = relay_for
+                .iter()
+                .map(|m| (m.endpoint.clone(), m.node_id))
+                .collect();
+            marks.sort();
+            (candidates.len(), marks)
+        };
+        let is_for = |e: &str, i: usize| (e.to_string(), peers[i]);
+
+        c.advertised.insert(peers[0], first.into());
+        c.advertised.insert(peers[1], second.into());
+        c.send_list().await;
+        let both = vec![is_for(first, 0), is_for(second, 1)];
+        assert_eq!(says(&rx.try_recv().unwrap()), (3, both.clone()));
+        let (candidates, relay_for) = c.rejoin_endpoints();
+        let again = ClientMsg::OverlayEndpoints {
+            candidates,
+            relay_for,
+        };
+        assert_eq!(says(&again), (3, both), "a re-join says it too");
+
+        c.forget(&peers[0]);
+        c.send_owed_list().await;
+        assert_eq!(says(&rx.try_recv().unwrap()), (2, vec![is_for(second, 1)]));
+        c.forget(&peers[1]);
+        c.send_owed_list().await;
+        assert_eq!(says(&rx.try_recv().unwrap()), (1, vec![]));
+    }
+
+    /// #5309 — the whole way: the owner of two allocations tells the server, a row leaves out
+    /// what is for another peer only (as the server's `relay_marks` does), and each dialler
+    /// takes the one that is for it, at the first try. An address nobody is named for is
+    /// everybody's. One dialler's own is not there yet: it waits, and dials no other one.
+    #[tokio::test]
+    async fn each_dialler_takes_the_address_that_was_allocated_for_it() {
+        struct Held(SocketAddr);
+        #[async_trait::async_trait]
+        impl RelayConn for Held {
+            async fn send_to(&self, buf: &[u8], _: SocketAddr) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            async fn recv_from(&self, _: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+                std::future::pending().await
+            }
+            fn local_addr(&self) -> std::io::Result<SocketAddr> {
+                Ok(self.0)
+            }
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut owner = RelayCoordinator::new(tx, [0u8; 32], false, vec![], None);
+        owner.single_relay = true;
+        let (me, peers) = (ObjectId::new(), [ObjectId::new(), ObjectId::new()]);
+        let mut dialled = Vec::new();
+        for (allocations, peer) in peers.iter().enumerate() {
+            let cfg = PeerConfig {
+                public_key: [0xFF; 32],
+                supports_relay_single: true,
+                srflx_endpoints: vec!["203.0.113.9:40000".into()],
+                ..base_peer()
+            };
+            owner.request(*peer, cfg).await;
+            let granted = owner.grant_accept(*peer, vec![], "pair".into());
+            assert!(granted.is_some(), "it asked for a relay");
+            let own = SocketAddr::from(([203, 0, 113, 1], 50_000 + allocations as u16));
+            owner.commit_alloc(*peer, Arc::new(Held(own))).await;
+            let mut list = None;
+            while let Ok(m) = rx.try_recv() {
+                if let ClientMsg::OverlayEndpoints {
+                    candidates,
+                    relay_for,
+                } = m
+                {
+                    list = Some((candidates, relay_for));
+                }
+            }
+            let (candidates, relay_for) = list.expect("it tells the server");
+            for dialler in &peers {
+                let is_for = |e: &&String| {
+                    let mut named = relay_for.iter().filter(|m| m.endpoint == **e).peekable();
+                    named.peek().is_none() || named.any(|m| m.node_id == *dialler)
+                };
+                let cfg = PeerConfig {
+                    supports_relay_single: true,
+                    endpoints: candidates.iter().filter(is_for).cloned().collect(),
+                    ..base_peer()
+                };
+                let (tx, _rx) = tokio::sync::mpsc::channel(8);
+                let mut c = RelayCoordinator::new(tx, [0xFF; 32], true, vec![], None);
+                c.single_relay = true;
+                c.dials_from = Some(Arc::new(WarmTestConn));
+                c.request(me, cfg.clone()).await;
+                let link = c.maybe_complete(me, &cfg);
+                dialled.push(link.map(|l| l.relay_parts.unwrap().1.port()));
+            }
+        }
+        let first_only = [Some(50_000), None];
+        let both = [Some(50_000), Some(50_001)];
+        assert_eq!(dialled, [first_only, both].concat());
+    }
+
     /// #5312 — an anchor with many peers after a restart: the addresses of the tries that
     /// ended since the last tick leave the server's list together, and a tick with nothing
     /// new sends none.
@@ -3790,7 +3931,7 @@ mod tests {
         c.send_owed_list().await;
         c.advertised.insert(peers[0], "203.0.113.1:50000".into());
         c.beside_lost(&peers[0], None);
-        assert_eq!(c.rejoin_endpoints(), lan);
+        assert_eq!(c.rejoin_endpoints(), (lan, vec![]));
         c.send_owed_list().await;
         assert!(rx.try_recv().is_err());
         // Without a session it stays owed.

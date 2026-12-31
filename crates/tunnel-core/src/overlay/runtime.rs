@@ -4878,7 +4878,7 @@ pub(super) fn rejoin_plan(
     srflx_snapshot: &[String],
     nat: Option<String>,
     udp_dialer_ok: bool,
-    relay_endpoints: Option<Vec<String>>,
+    relay_endpoints: Option<super::relay_link::RelayList>,
     force_netcheck: bool,
 ) -> Vec<RejoinStep> {
     let mut plan = vec![RejoinStep::Send(Box::new(join))];
@@ -4891,10 +4891,10 @@ pub(super) fn rejoin_plan(
             udp_dialer_ok: Some(udp_dialer_ok),
         })));
     }
-    if let Some(candidates) = relay_endpoints {
+    if let Some((candidates, relay_for)) = relay_endpoints {
         plan.push(RejoinStep::Send(Box::new(ClientMsg::OverlayEndpoints {
             candidates,
-            relay_for: Vec::new(),
+            relay_for,
         })));
     }
     if force_netcheck {
@@ -12210,9 +12210,13 @@ mod tests {
                 .collect()
         };
         let relayed = vec!["198.51.100.9:3478".to_string()];
+        let marks = vec![roomler_ai_remote_control::signaling::RelayFor {
+            endpoint: relayed[0].clone(),
+            node_id: ObjectId::new(),
+        }];
         let endpoints = serde_json::to_value(ClientMsg::OverlayEndpoints {
             candidates: relayed.clone(),
-            relay_for: vec![],
+            relay_for: marks.clone(),
         })
         .unwrap();
 
@@ -12223,7 +12227,7 @@ mod tests {
                 &[],
                 None,
                 true,
-                Some(relayed.clone()),
+                Some((relayed.clone(), marks.clone())),
                 true
             )),
             vec![
@@ -12272,7 +12276,7 @@ mod tests {
                 &[],
                 None,
                 true,
-                Some(relayed),
+                Some((relayed, marks)),
                 false
             )),
             vec![j, signal, endpoints],
