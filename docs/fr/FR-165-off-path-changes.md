@@ -209,7 +209,7 @@ The integration race (`crates/tests/src/agent_handover_tests.rs:511-516`, throug
 | Wi-Fi to Ethernet | The lookup's move is a real Major. Wi-Fi's later end probes when the socket is on Wi-Fi. A direct carrier bound to the Wi-Fi address is revalidated (P4). |
 | Kubernetes or OpenShift node, pod veths churning | A veth ending and `kube-ipvs0` churn are off the path. They are damped by any Major, spend nothing, and fire no control, overlay or tunnel lane. A VIP on the uplink stays a control-path move. |
 | Docker host | A veth or bridge ending is off the path. A control socket through a proxy on a bridge address puts that bridge on the path by its route, not by its name. |
-| Windows with WSL or Hyper-V | The WSL switch or the Default Switch ending is off the path. Our own adapter (`tun.rs:7676-7689`) is on the path only while an exit makes it the far lookup. |
+| Windows with WSL or Hyper-V | The WSL switch or the Default Switch ending is off the path. Our own adapter (`tun.rs:7708-7721`) is on the path only while an exit makes it the far lookup. |
 | IPv6 temporary addresses rotating | A new address is a Minor. An expired one on the uplink is a control-path Major, about one a day per interface, as today. |
 | Server-route switch off | There is no server route and no socket interface, so `control_known=false` and every changed lane reads today's Major. |
 
