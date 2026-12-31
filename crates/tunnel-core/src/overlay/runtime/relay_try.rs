@@ -25,14 +25,38 @@
 //! - **The direct path comes first.** A direct probe takes the slot at once, and the try
 //!   ends ([`OverlayRuntime::yield_to_direct`]). While a direct one has it, the try waits.
 //! - **A `/derp` link that does not carry holds nothing.** The relay link goes in at once
-//!   for a peer without one, and [`RelayTry::derp_mute`] after it was ready where `/derp`
-//!   brought no answer, or is down.
+//!   for a peer without one, and [`RelayTry::derp_mute`] after it was ready where the
+//!   `/derp` socket is down. One that is up and brought no answer yet: see below.
 //! - **One try a link.** Its slot in [`RelayBuildQueue`] is taken from the moment the
 //!   link is ready until the try ends, whatever ends it, and it starts no other. Only a
 //!   regrade asks for a new link, 10 min after the last at the soonest.
 //! - **The peer goes over a moment later than this end.** Its `/derp` frames in between
 //!   are asked about on the new link before this end follows them back
 //!   ([`Installed::fresh_from_derp`]).
+//!
+//! # A `/derp` link that nobody answers on (#5321)
+//!
+//! It is up at this end and reaches nobody, because the peer's `/derp` is down. It is given
+//! up after 45 s, and the next one takes its place in the same moment. A walk that builds a
+//! relay link only for a peer without a carrier never came to that pair, and the end that
+//! dials the peer's relay address stayed where it was. So such a link is no carrier
+//! ([`OverlayRuntime::try_beside_a_mute_derp`], each 5 s tick):
+//!
+//! - After [`RelayTry::derp_mute`] without an answer, or when a `/derp` link that carried
+//!   goes silent, the relay link is made beside it: dialled, where this end dials, and else
+//!   completed when the peer's address comes.
+//! - It moves the pair only on the peer's handshake, however long `/derp` has been silent
+//!   ([`ReadyLink::beside_only`]). Where TURN is stopped too the pair stays where it is, and
+//!   when `/derp` comes back it is there. At a start the roles are still settling: an end
+//!   that dials in the end has an address of its own at first, and would wait on it for a
+//!   minute, where nobody dials it.
+//! - The `/derp` link is not given up while the try beside it runs: the next one would be
+//!   the same, and the try would end with it.
+//! - A dial costs the server nothing. The same address is dialled again after 60 s to
+//!   5 min, a new one at once. A relay is asked for no sooner than before
+//!   ([`RelayCoordinator::note_refresh_context`]).
+//! - A pair whose `/derp` link was answered has no part in any of it, nor has one that the
+//!   server pins to `/derp`.
 
 use super::*;
 
@@ -84,6 +108,8 @@ impl OverlayRuntime {
     /// `ready`? While it is answered and its socket is `derp_up`, yes. Otherwise it has
     /// [`RelayTry::derp_mute`] from there: at a pair's birth it is often a few
     /// milliseconds old. One that had that long before the link was ready holds nothing.
+    /// Against a link that is `beside_only` one that nobody answered yet holds its place
+    /// all the same.
     pub(super) fn derp_holds(
         &self,
         wg: &WgDevice,
@@ -91,6 +117,7 @@ impl OverlayRuntime {
         nid: &ObjectId,
         ready: Instant,
         derp_up: bool,
+        beside_only: bool,
     ) -> bool {
         let on_derp = |e: &&Installed| e.relay_kind == Some(RelayKind::Derp);
         let Some(e) = by_node.get(nid).filter(on_derp) else {
@@ -101,7 +128,7 @@ impl OverlayRuntime {
         }
         let answered = wg.peer_handshake_done(&e.pubkey) == Some(true);
         let mute = self.relay_try.derp_mute;
-        (answered && derp_up)
+        ((answered || beside_only) && derp_up)
             || (ready.elapsed() < mute
                 && (answered || ready.saturating_duration_since(e.since) < mute))
     }
@@ -168,7 +195,8 @@ impl OverlayRuntime {
             .get(&nid)
             .is_some_and(|e| e.relay_kind == Some(RelayKind::Derp));
         let derp_up = relay.as_ref().is_some_and(|r| r.derp_is_up(&nid));
-        let holds = self.derp_holds(wg, by_node, &nid, built.ready, derp_up);
+        let only = built.link.beside_only;
+        let holds = self.derp_holds(wg, by_node, &nid, built.ready, derp_up, only);
         match built.what {
             Built::Carrier(_)
                 if holds
@@ -266,6 +294,61 @@ impl OverlayRuntime {
             self.install_ready(wg, by_node, tun, link, relay_bq).await;
         }
         true
+    }
+
+    /// #5321 — one look a tick at the pairs on a `/derp` link that nobody answers on: each
+    /// that has had its time gets its relay link tried beside it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn try_beside_a_mute_derp(
+        &self,
+        wg: &mut WgDevice,
+        by_node: &mut HashMap<ObjectId, Installed>,
+        relay: &mut Option<RelayCoordinator>,
+        tun: &Arc<dyn TunIo>,
+        current_peers: &HashMap<ObjectId, NetmapPeer>,
+        upgrade_probes: &mut HashMap<ObjectId, UpgradeProbe>,
+        relay_bq: &mut RelayBuildQueue,
+    ) {
+        let Some(r) = relay
+            .as_mut()
+            .filter(|r| self.relay_try.on && r.leaves_mute_derp)
+        else {
+            return;
+        };
+        let now = Instant::now();
+        let unanswered: Vec<(ObjectId, [u8; 32], Instant)> = by_node
+            .iter()
+            .filter(|(_, e)| {
+                e.relay_kind == Some(RelayKind::Derp)
+                    && wg.peer_handshake_done(&e.pubkey) == Some(false)
+            })
+            .map(|(nid, e)| (*nid, e.pubkey, e.since))
+            .collect();
+        for (nid, pk, since) in unanswered {
+            if now.saturating_duration_since(since) >= self.relay_try.derp_mute {
+                r.note_derp_mute(nid);
+            }
+            if !r.is_derp_mute(&nid) || wg.probe_handshake_done(&pk) == Some(true) {
+                continue; // it has time left, or the peer has just answered on a better link
+            }
+            // One that the server calls gone is not dialled.
+            let Some(cfg) = current_peers.get(&nid).and_then(peer_config_from_netmap) else {
+                continue;
+            };
+            let tries = relay_bq.in_flight.contains_key(&nid);
+            let Some(link) = r.link_of_a_mute(nid, &cfg, tries, now).await else {
+                continue;
+            };
+            if tries {
+                // It takes the place of the one that runs.
+                relay_bq.invalidate(&nid);
+                if upgrade_probes.get(&nid).is_some_and(|p| p.beside.is_some()) {
+                    upgrade_probes.remove(&nid);
+                    wg.drop_direct_probe(&pk).await;
+                }
+            }
+            self.install_ready(wg, by_node, tun, link, relay_bq).await;
+        }
     }
 
     /// Put what became of the link into the probe slot. The end with the smaller key asks
@@ -417,6 +500,9 @@ impl OverlayRuntime {
         }
         if let Some(r) = relay {
             r.beside_lost(nid, failed.then_some(why));
+            if !failed {
+                r.dial_cut(nid, Instant::now());
+            }
         }
         info!(
             peer = %nid, why,
@@ -486,6 +572,8 @@ mod tests {
     use futures::future::join_all;
     use std::io;
     use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+
+    mod mute_derp;
 
     const IP: [Ipv4Addr; 2] = [Ipv4Addr::new(100, 64, 0, 1), Ipv4Addr::new(100, 64, 0, 2)];
 
@@ -829,6 +917,11 @@ mod tests {
 
         /// The same, a moment after both ends' first walk.
         async fn born(new: [bool; 2]) -> Self {
+            Self::made(new, false).await
+        }
+
+        /// The same. `cut`: `/derp` takes nothing, from the first frame on.
+        async fn made(new: [bool; 2], cut: bool) -> Self {
             let mut keys = [WgKeypair::generate(), WgKeypair::generate()];
             keys.sort_by_key(|k| k.public.to_bytes());
             let [a, b] = &keys;
@@ -887,7 +980,7 @@ mod tests {
                     was_on: Vec::new(),
                 });
             }
-            let cut: [Arc<AtomicBool>; 2] = Default::default();
+            let cut = [(); 2].map(|()| Arc::new(AtomicBool::new(cut)));
             for (i, (from, mut out)) in outs.into_iter().enumerate() {
                 let (to, cut) = (ends[1 - i].mux.clone(), cut[i].clone());
                 tokio::spawn(async move {
@@ -1127,8 +1220,8 @@ mod tests {
         assert!(!t.ends[0].tries());
     }
 
-    /// A `/derp` link that brings no answer has its time from when the relay link was
-    /// ready, and so has one whose socket went down under it.
+    /// A `/derp` link whose socket went down under it has its time from when the relay link
+    /// was ready. So has one that brings no answer, without #5321.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_derp_link_that_does_not_carry_gives_way_after_its_time() {
         let rows = [(Some(true), false), (None, false), (Some(true), true)];
@@ -1148,6 +1241,8 @@ mod tests {
         e.rt.relay_try.derp_mute = MUTE;
         if down {
             e.mux.mark_down();
+        } else {
+            e.relay.as_mut().unwrap().leaves_mute_derp = false;
         }
         e.by_node.get_mut(&e.nid).unwrap().since = Instant::now();
         let ready = Instant::now();
@@ -1166,7 +1261,8 @@ mod tests {
     }
 
     /// A peer without a `/derp` link has nothing to stand beside: the relay link goes in
-    /// at once. So it does where `/derp` had its time before the link was ready.
+    /// at once. So it does, without #5321, where `/derp` had its time before the link was
+    /// ready.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_peer_without_derp_gets_its_relay_link_at_once() {
         let mut t = Two::on_derp([true; 2]).await;
@@ -1185,6 +1281,7 @@ mod tests {
 
         let mut t = Two::born([true; 2]).await;
         let e = &mut t.ends[0];
+        e.relay.as_mut().unwrap().leaves_mute_derp = false;
         e.by_node.get_mut(&e.nid).unwrap().since -= MUTE_RELAY_AFTER;
         e.is_ready(Some(true)).await;
         assert_eq!(e.on(), Some(RelayKind::Turn));
