@@ -84,7 +84,8 @@ pub(super) enum Defend {
     /// `/128` and the connected ULA `/96`: EVICTION-ONLY
     /// ([`TunIo::defend_self_route`]). Re-adding our own address via the TUN
     /// risks a forwarding loop; Windows' on-link route serves local delivery
-    /// the moment the competitor is gone (field-proven on winhost-a).
+    /// the moment the competitor is gone (field-proven on winhost-a). On Linux it
+    /// writes our IPv6 address again after IPv6 was off (#5371, `link_v6`).
     EvictSelf(Ipv4Addr),
     /// Change B — the block-floor maintenance step
     /// ([`TunIo::defend_block_floor`]): assert the four `plen+2` sub-prefixes

@@ -116,7 +116,8 @@ use boringtun::x25519::{PublicKey, StaticSecret};
 
 /// #4380 — the target of the route guard's INFO lines: the off switch's, once per
 /// process, the one that names another route holding a subnet's prefix, once per
-/// hold, and #5318's (`tun::keep_v6_over_a_down`), once a device. The daemon's log
+/// hold, #5318's (`tun::keep_v6_over_a_down`), once a device, and #5371's
+/// (`link_v6::Kept`), once each time the address goes or is written again. The daemon's log
 /// filter appends `<this>=info` under any `RUST_LOG`
 /// (`roomler_node_core::logging::filter_for`), as it does for FR-110's
 /// [`sockbuf`]: the packaged Linux units set `RUST_LOG=roomlerd=info,warn`,
