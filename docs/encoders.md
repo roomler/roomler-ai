@@ -489,8 +489,8 @@ Two stores hold the choice:
 
 | Store | What it holds | Written | Read |
 |---|---|---|---|
-| per device | `roomler-rc-codec.v1:<agent id>` = the value | at connect, for a pick made on this page (`codecConnectAction`, `useRemoteControl.ts:2611`; `persistCodecChoice`, `:2595`) | at connect, through the persist-free apply path (`readStoredCodecChoice`, `:2583`; `applyCodecChoiceSettings`, `:7949`); a value not in the list reads as no override |
-| per browser, the default of a device with no override of its own | the settings, in three keys: `roomler-rc-video-transport.v2`, `roomler-rc-vp9-chroma`, `roomler-rc-preferred-codec` (a fourth, `roomler-rc-render-path`, went with FR-135 R13's second PR) | by the picker's setter (`codecChoice`, `useRemoteControl.ts:7922`) | at page load: the dropdowns show `settingsToCodecChoice(transport, chroma)` (`:3462`), which reads an explicit chroma back on every transport that can carry it |
+| per device | `roomler-rc-codec.v1:<agent id>` = the value | at connect, for a pick made on this page (`codecConnectAction`, `useRemoteControl.ts:2611`; `persistCodecChoice`, `:2595`) | at connect, through the persist-free apply path (`readStoredCodecChoice`, `:2583`; `applyCodecChoiceSettings`, `:7959`); a value not in the list reads as no override |
+| per browser, the default of a device with no override of its own | the settings, in three keys: `roomler-rc-video-transport.v2`, `roomler-rc-vp9-chroma`, `roomler-rc-preferred-codec` (a fourth, `roomler-rc-render-path`, went with FR-135 R13's second PR) | by the picker's setter (`codecChoice`, `useRemoteControl.ts:7932`) | at page load: the dropdowns show `settingsToCodecChoice(transport, chroma)` (`:3462`), which reads an explicit chroma back on every transport that can carry it |
 
 The transport key's reader, `readStoredVideoTransport`
 (`ui/src/composables/useRemoteControl.ts:3198`), checks the stored value against the one

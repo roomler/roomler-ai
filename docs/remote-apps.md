@@ -72,7 +72,7 @@ Three properties of the wire are load-bearing:
 - 🔑 **Every path returns a well-formed `*.reply`**, including a panic in the
   handler (`peer.rs` catches the join error and answers `ok:false`). A request
   that got no answer is how the viewer detects an agent too old to speak
-  `rc:apps.*` at all (a 10 s timeout, `ui/src/composables/useRemoteControl.ts:7405`).
+  `rc:apps.*` at all (a 10 s timeout, `ui/src/composables/useRemoteControl.ts:7415`).
 
 ## 2. How the Linux backend finds a desktop — and as whom
 
@@ -328,7 +328,7 @@ restart changes it. That is why P6 added a fourth value:
   without `list` its hint says what a click does and gives no reason: the word is the
   same for a device that could not and for one that was not asked. It lets
   the **dialog** carry the truth from the live reply: the list, the caveats,
-  or the reason (`useRemoteControl.ts:10972`, the `apps_list_reply` arm). A greyed button with no tooltip
+  or the reason (`useRemoteControl.ts:10983`, the `apps_list_reply` arm). A greyed button with no tooltip
   was the one place a reason could not reach.
 - 🔑 **One walk for both** (`linux.rs`, `discover_with`): the hello's `list`
   (`availability_for`, `mod.rs:411`) and the reply's `unavailable` differ by *time*
