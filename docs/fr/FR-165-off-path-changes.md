@@ -101,8 +101,8 @@ Master asserts this demotion today: the test
 | 5 | Overlay Major fast lane (`runtime.rs:3776-3836`) | resets the dialer latch, drops netcheck's vector, wipes path evidence, revalidates every direct carrier | a control-path move, or a plane address lost |
 | 6 | Overlay route wave (`runtime.rs:3841-3893`) | every delta, 3 s apart | unchanged |
 | 7 | Overlay lag (`runtime.rs:3895-3910`) | regathers and re-selects | unchanged |
-| 8 | Tunnel flow backoff (`client_mgr.rs:2150-2166`, `netwatch.rs:69-79`) | retries now | a control-path move during this wait |
-| 9 | Tunnel re-upgrade schedule (`client_mgr.rs:2414-2421`) | resets the probe timer | a control-path move |
+| 8 | Tunnel flow backoff (`client_mgr.rs:2163-2179`, `netwatch.rs:69-79`) | retries now | a control-path move during this wait |
+| 9 | Tunnel re-upgrade schedule (`client_mgr.rs:2433-2440`) | resets the probe timer | a control-path move |
 | 10 | Route reconciler (`route_reconciler.rs:318-335`) | clears every pending route's backoff | a control-path move |
 | 11 | Update gate (`updater.rs:6460-6476`) | reads the control-path stamp | unchanged |
 
@@ -193,7 +193,7 @@ shipped without P2, that socket would not be probed and would wait for its keepa
     `direct_ctx.my_ips` is gone. The snapshot is sent before the delta (`netstate.rs:949-950`).
 - **P5, tunnel flows and the route reconciler.**
   - `netstate::next_major` gains a sibling, `next_control_major`, with the same lag rule.
-  - Each backoff starts on a fresh receiver (`client_mgr.rs:2150`), and the reconciler takes one after each pass
+  - Each backoff starts on a fresh receiver (`client_mgr.rs:2163`), and the reconciler takes one after each pass
     (`route_reconciler.rs:320-324`).
 
 The integration race (`crates/tests/src/agent_handover_tests.rs:511-516`, through `simulate::major_netchange`,
@@ -283,7 +283,7 @@ Each switch is also shown to restore master's lines.
   - the overlay's DNS kick;
   - its Major fast lane: `from_major=true` on the forced revalidation (`establish.rs:600-605`) and netcheck's
     invalidation (`netcheck.rs:129`);
-  - a tunnel flow's retry now (`client_mgr.rs:2159-2162`);
+  - a tunnel flow's retry now (`client_mgr.rs:2172-2175`);
   - the reconciler's pass (`route_reconciler.rs:334`).
 
   On a cluster node the forced revalidations per hour drop. Each switch restores master's lines.

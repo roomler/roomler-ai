@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio::sync::{oneshot, watch};
+use tokio::time::Instant;
 use webrtc::api::APIBuilder;
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::data_channel::RTCDataChannel;
@@ -28,6 +29,7 @@ use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::ice::agent::agent_config::{IpFilterFn, ServerSocketBind};
 use webrtc::ice::mdns::MulticastDnsMode;
 use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
+use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
@@ -351,6 +353,30 @@ impl TunnelPeer {
                 if state == RTCPeerConnectionState::Failed {
                     first(&tx, PeerEnd::PcFailed);
                 }
+                Box::pin(async {})
+            }));
+        rx
+    }
+
+    /// #5459 — since when ICE is connected, which is when the path to the other
+    /// end is up. `None` before that, and again while ICE has lost the path. Call
+    /// it before the handshake. The handler holds the sender alone, never the
+    /// peer, as [`Self::watch_end`]'s do.
+    pub fn watch_ice(&self) -> watch::Receiver<Option<Instant>> {
+        let (tx, rx) = watch::channel(None);
+        self.pc
+            .on_ice_connection_state_change(Box::new(move |state| {
+                let up = matches!(
+                    state,
+                    RTCIceConnectionState::Connected | RTCIceConnectionState::Completed
+                );
+                tx.send_if_modified(|since| {
+                    let news = up != since.is_some();
+                    if news {
+                        *since = up.then(Instant::now);
+                    }
+                    news
+                });
                 Box::pin(async {})
             }));
         rx

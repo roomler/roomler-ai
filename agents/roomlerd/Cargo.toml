@@ -908,6 +908,8 @@ tempfile = { workspace = true }
 # unification applies dev-dep features to the normal dep during `cargo
 # test`); production builds never see it.
 roomler-node-core = { path = "../../crates/agent-core", features = ["test-fixtures"] }
+# #5459: `transport::lossy_link`, for the flow cells of `tunnel::client_mgr`.
+roomler-ai-tunnel-core = { path = "../../crates/tunnel-core", features = ["test-fixtures"] }
 # File-DC integration test (tests/file_dc.rs) needs the zip crate
 # to unpack the agent's streaming-zip output and verify content.
 zip = { version = "2", default-features = false, features = ["deflate"] }

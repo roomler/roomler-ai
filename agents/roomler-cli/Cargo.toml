@@ -132,6 +132,8 @@ tokio-test = { workspace = true }
 tempfile = { workspace = true }
 # #3403 — the one way a test reads its own log lines.
 roomler-log-capture = { path = "../../crates/log-capture" }
+# #5459: `transport::lossy_link`, for the cell of a dial's limit in `forward`.
+roomler-ai-tunnel-core = { path = "../../crates/tunnel-core", features = ["test-fixtures"] }
 
 # ---------------------------------------------------------------------------
 # Packaging metadata — mirrors roomlerd. release-tunnel.yml CI lands

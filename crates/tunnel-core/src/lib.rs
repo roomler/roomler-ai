@@ -80,6 +80,8 @@ pub mod live_flows;
 /// lists the update gate counts from.
 pub mod liveness;
 pub mod mux;
+/// #5459 — how long a `webrtc-dc-v1` session waits for its channels.
+pub mod open_limit;
 /// Overlay L3 data plane (userspace WireGuard mesh) — feature `overlay`.
 #[cfg(feature = "overlay")]
 pub mod overlay;
