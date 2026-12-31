@@ -110,7 +110,7 @@ numbers. On `rc:overlay.join` the server looks the machine up by
   capability vector, the warm relay. So a node that joins again mid-session
   (a control-WS Reattach, or an exit whose setup changed its offer, #3562)
   follows the join with what it wiped (`rejoin_plan`,
-  `crates/tunnel-core/src/overlay/runtime.rs:4780`), and an exit's re-offer
+  `crates/tunnel-core/src/overlay/runtime.rs:4793`), and an exit's re-offer
   reaches the admin row and every peer at once
   ([`overlay-exit-nodes.md`](./overlay-exit-nodes.md#the-offer-follows-the-setup-3562)).
   The rehydrate updates a node only while that node is live: both of its
@@ -254,7 +254,7 @@ WireGuard device, the TUN and every carrier running, one runtime per tenant
 re-attaches it (`OverlayEvent::Reattach`, `:275`) instead of starting another,
 the runtime joins again, and the full netmap the server answers that join with
 is the reconcile: whatever the runtime still holds that the netmap no longer
-lists is pruned (`crates/tunnel-core/src/overlay/runtime.rs:4343`). What the
+lists is pruned (`crates/tunnel-core/src/overlay/runtime.rs:4356`). What the
 device's own peer list says in between is in
 [§8](#the-peer-list-while-the-control-socket-is-down-4367).
 
@@ -541,6 +541,33 @@ Single-relay **forces** the QUIC carrier: a raw relay carrier discards the recv
 source, so the anchor couldn't reply to a symmetric dialer's coturn-observed
 port — only quinn's server consumes the observed path.
 
+**The raw carrier and the QUIC handshake share one connection, and it has one reader**
+(`transport/one_reader.rs`). The raw carrier goes in first and has the pair until the handshake
+behind it is through, which may take 90 s. A TURN connection gives its datagrams to whoever has
+waited longest for one, so with a receive loop each, both lost every other one: the raw loop threw
+the handshake's packets away, and the QUIC socket WireGuard's. The accepting end was then up some
+4 s after the dialling one, or not at all, and the pair was given up as one-way after 50 s.
+
+```mermaid
+flowchart LR
+    T["TURN connection"] --> L["raw receive loop<br/>the one reader"]
+    L -->|"certainly WireGuard"| W["WireGuard session"]
+    L -->|"all else, 256 wait"| Q["QUIC side"]
+    T -.->|"once no raw loop runs"| Q
+```
+
+| | What happens |
+|---|---|
+| certainly WireGuard | type 1 to 4, three zero bytes and a length of that type. Not judged by QUIC's fixed bit, which a peer may leave out |
+| the one byte `\x00` that opens the permission | counted, and nobody's packet |
+| the handshake is given up | its side goes, the raw loop reads on, the connection stays |
+| QUIC takes over | its side reads what waited, then the connection itself. A raw packet that comes later is dropped: its session is gone, and the peer asks again on the new carrier |
+| tried beside `/derp` (#5312) | no raw loop at first, so the QUIC side reads alone. A `/derp` link that stays silent lets the raw carrier in beside the handshake, and its loop is the reader from there |
+
+It is one end's own affair: nothing on the wire changes, and a peer without it is answered as before.
+TURN over TLS goes the same road where both ends ask for QUIC. DERP and an org relay never carry
+QUIC, a direct path has the plane's one loop, and a tunnel's QUIC has an allocation of its own.
+
 **An address reaches the peer it is for** (#5309). An anchor holds one allocation a
 peer, and nobody answers on it but that peer. Its list was flat, though: every peer got all of
 it, dialled one, and often reached another peer's allocation. So the message may say in
@@ -713,7 +740,7 @@ does instead:
 
 - The overlay runtime asks firewalld, then ufw, what governs its adapter,
   once the adapter is up and every ten minutes
-  ([`runtime.rs:2311`](../crates/tunnel-core/src/overlay/runtime.rs#L2311),
+  ([`runtime.rs:2336`](../crates/tunnel-core/src/overlay/runtime.rs#L2336),
   [`hostfw.rs:220`](../crates/tunnel-core/src/overlay/hostfw.rs#L220)), off
   the run loop.
 - The answer is `HostFirewallStatus`
@@ -1130,7 +1157,7 @@ network and the node that sent the frame. Its overlay-ACL line,
 
 ⚠️ **Since rc.400 the always-on floor opens `/derp` on every node at startup**
 (`ROOMLERD_OVERLAY_DERP_FLOOR`, default on;
-`crates/tunnel-core/src/overlay/runtime.rs:2796`), so that DERP can carry every
+`crates/tunnel-core/src/overlay/runtime.rs:2821`), so that DERP can carry every
 fresh pair from birth while better tiers upgrade over it. A DERP verdict from the
 server opens it mid-run too (below). The lazy rule below is what a node does with
 the floor switched off.
@@ -1166,7 +1193,7 @@ with the floor off the other two did nothing: the stamp's probe never started, a
 establishing pair waited in `derping` with no carrier and no deadline. The relay
 coordinator now holds the opener, and the first DERP verdict that finds no mux opens
 it, once (`RelayCoordinator::open_derp_mux_for_verdict`,
-`crates/tunnel-core/src/overlay/relay_link.rs:990`).
+`crates/tunnel-core/src/overlay/relay_link.rs:992`).
 
 ```mermaid
 flowchart TD
@@ -1199,11 +1226,11 @@ flowchart TD
   running. Regional muxes have no such bound (below). The switch is
   `ROOMLERD_OVERLAY_DERP_START_BOUND` (§9).
 - **A WS that never registers reads down from the moment it was opened.** After
-  `DERP_WS_DOWN_EVIDENCE` (60 s, `relay_link.rs:123`) the verdict is one this node
-  cannot serve (`derp_servable`, `:1025`): the pair takes the tier it would have had
+  `DERP_WS_DOWN_EVIDENCE` (60 s, `relay_link.rs:124`) the verdict is one this node
+  cannot serve (`derp_servable`, `:1027`): the pair takes the tier it would have had
   without the verdict, and its relay requests report `derp_mux_failed`
-  (`derp_evidence_failed`, `:1085`). A single-relay dialer asks the server for nothing
-  (its anchor does), so it sends one request only to report (`request`, `:2045`). The
+  (`derp_evidence_failed`, `:1087`). A single-relay dialer asks the server for nothing
+  (its anchor does), so it sends one request only to report (`request`, `:2047`). The
   grant that answers it is dropped, as PR-B2's warm leg drops its own; the re-stamp is
   what moves the anchor back to TURN, and the dialer dials the anchor's relayed address
   as before.
@@ -1635,8 +1662,8 @@ match this node`), and an org-relay grant that needs them is refused.
   while the router read online. A wave now also restores them:
   - **What is defended.** Per installed peer, the subnets its crypto-router
     entry holds (what install routed, `WgDevice::peer_subnets`, read on the
-    select loop at `crates/tunnel-core/src/overlay/runtime.rs:3692` and
-    `crates/tunnel-core/src/overlay/runtime.rs:3914`) that the network map
+    select loop at `crates/tunnel-core/src/overlay/runtime.rs:3705` and
+    `crates/tunnel-core/src/overlay/runtime.rs:3927`) that the network map
     still approves (`defended_subnets_of`,
     `crates/tunnel-core/src/overlay/runtime/route_guard.rs:138`). An approved
     subnet that no install has routed yet is not defended: an OS route with
@@ -1865,11 +1892,11 @@ peer's private key made it. It is either the peer, behind the mark, or an old
 initiation arriving again, and only the peer can tell the two apart. So the
 session answers it from a **shadow**: a second `Tunn` built from the same
 recipe, whose mark starts at zero (`HandshakeHeal`,
-`crates/tunnel-core/src/overlay/wg.rs:653`). It has the same keys and the same
+`crates/tunnel-core/src/overlay/wg.rs:682`). It has the same keys and the same
 session index, so the carrier plane's index route reaches it. The session's own
 `Tunn` stays as it is. The shadow takes its place only when a data packet or a
 keepalive decrypts under one of the shadow's sessions (`HandshakeHeal::promote`,
-`wg.rs:785`). That needs the ephemeral private key of the initiation the shadow
+`wg.rs:814`). That needs the ephemeral private key of the initiation the shadow
 answered, so only the peer completing its own handshake can do it.
 
 ```mermaid
@@ -1888,14 +1915,14 @@ sequenceDiagram
     B->>A: data
 ```
 
-What each initiation gets (`process_inbound`, `wg.rs:2793-2856`):
+What each initiation gets (`process_inbound`, `wg.rs:2832-2895`):
 
 | Initiation | B's `Tunn` | The shadow | The working session |
 |---|---|---|---|
 | stamped above the mark: no step, a forward step, a rekey | accepts it | none | stock WireGuard |
 | an ephemeral key B's `Tunn` already accepted: a duplicate or a replay | dropped before boringtun | none | untouched |
-| refused within 5 s of an accept (`HEAL_REORDER_WINDOW`, `wg.rs:596`): a reordered burst | refuses it | none | untouched |
-| refused otherwise: a stepped-back peer, or a replay | refuses it | answers it, at most once a second (`SHADOW_MIN_INTERVAL`, `wg.rs:601`) | untouched, until the peer completes the shadow's handshake; then the shadow carries it |
+| refused within 5 s of an accept (`HEAL_REORDER_WINDOW`, `wg.rs:625`): a reordered burst | refuses it | none | untouched |
+| refused otherwise: a stepped-back peer, or a replay | refuses it | answers it, at most once a second (`SHADOW_MIN_INTERVAL`, `wg.rs:630`) | untouched, until the peer completes the shadow's handshake; then the shadow carries it |
 
 * **A replay costs nothing.** The shadow's answer to a replayed initiation is
   useless to anyone without that initiation's ephemeral private key, and the
@@ -1911,9 +1938,9 @@ What each initiation gets (`process_inbound`, `wg.rs:2793-2856`):
 * **The screen keeps the guard after a promotion.** A promoted shadow's mark is
   the stepped-back peer's stamp, below the initiations the session accepted
   before the step. The session remembers the ephemeral keys of the last 32
-  initiations its `Tunn` accepted (`HEAL_SEEN`, `wg.rs:615`: about an hour of
+  initiations its `Tunn` accepted (`HEAL_SEEN`, `wg.rs:644`: about an hour of
   rekeys, 1 KiB a session) and drops a replay of any of them before boringtun
-  sees it (`already_accepted`, `wg.rs:725`). After a step larger than that, an
+  sees it (`already_accepted`, `wg.rs:754`). After a step larger than that, an
   initiation the peer made more than an hour before the step can still be
   accepted by the promoted `Tunn` until the peer's clock passes its old mark.
   Such a replay opens a session nobody can use. Each one takes one of
@@ -1922,9 +1949,9 @@ What each initiation gets (`process_inbound`, `wg.rs:2793-2856`):
   next traffic.
 * **A shadow is bounded.** There is one per session. It is rebuilt when it
   refuses an initiation too and is older than 5 s (`SHADOW_REBUILD_AFTER`,
-  `wg.rs:605`), so a shadow that a replay built cannot lock out a peer that
+  `wg.rs:634`), so a shadow that a replay built cannot lock out a peer that
   steps back later. It is dropped when nobody completes it within 180 s
-  (`SHADOW_TTL`, `wg.rs:609`). A carrier rebuild or a restart on this side
+  (`SHADOW_TTL`, `wg.rs:638`). A carrier rebuild or a restart on this side
   starts over with an empty screen, beside a `Tunn` whose mark is zero anyway,
   as stock WireGuard does after an interface restart.
 
@@ -2218,8 +2245,8 @@ daemon reads it. No peer holds that address, so on #4117's code `ping <self>`
 on the Mac got no answer, and neither did the Mac's own lookups of overlay
 names: MagicDNS listened on `<self>:53`, and since #5308 a query to that port is
 handed to it ([magicdns.md](magicdns.md#macos-port-53-is-the-virtual-machines-5308))
-(`crates/tunnel-core/src/overlay/runtime.rs:2620`), and macOS sends the overlay
-zone there (`runtime.rs:2655`, then
+(`crates/tunnel-core/src/overlay/runtime.rs:2645`), and macOS sends the overlay
+zone there (`runtime.rs:2680`, then
 `crates/tunnel-core/src/overlay/dns.rs:712`). Linux and Windows deliver such a
 packet through their kernel's local route for the address, and the daemon
 never sees it.
@@ -2256,7 +2283,7 @@ flowchart TD
 * **The utun's own address** is the one it was brought up with, read once, at
   the bring-up (`SelfDelivery`, `tun.rs:8256`, from `up_with` at
   `tun.rs:6162`). It does not change while the utun lives: a runtime whose
-  netmap names another address exits for a rebuild (`runtime.rs:4308`), and
+  netmap names another address exits for a rebuild (`runtime.rs:4321`), and
   the daemon reuses a utun only for the same address. Each utun hands back only
   its own address; a sibling org's utun hands back its own.
 * **IPv6.** macOS routes the derived IPv6 as a local address, and still, on

@@ -568,6 +568,7 @@ mod tests {
     use super::*;
     use crate::overlay::wg::test_genuine_init;
     use crate::transport::derp::MuxEvent;
+    use crate::transport::one_reader::OneReader;
     use crate::transport::relay::{RelayConn, UdpRelayConn};
     use futures::future::join_all;
     use std::io;
@@ -793,10 +794,15 @@ mod tests {
         /// This end's allocation is there, and with it the link. `quic`: it is a single
         /// relay's, which goes over QUIC, and whether this end serves there.
         async fn is_ready(&mut self, quic: Option<bool>) {
+            self.is_ready_at(quic, self.leg.clone()).await;
+        }
+
+        /// The same, at the allocation `at`.
+        async fn is_ready_at(&mut self, quic: Option<bool>, at: Arc<dyn RelayConn>) {
             let r = self.relay.as_mut().unwrap();
             let asked = r.grant_accept(self.nid, vec![], "pair".into());
             assert!(asked.is_some(), "it asked for a relay");
-            let link = r.commit_alloc(self.nid, self.leg.clone()).await;
+            let link = r.commit_alloc(self.nid, at).await;
             let mut link = link.expect("the peer's address is known");
             link.single_relay = quic;
             self.rt
@@ -809,6 +815,19 @@ mod tests {
                 )
                 .await;
             self.look().await;
+        }
+
+        /// The link it is on is dead, and `/derp` is down. It asks for a relay again.
+        async fn loses_its_link(&mut self) {
+            self.mux.mark_down();
+            self.wg.test_carrier(&self.pk).mark_dead();
+            self.health().await;
+            assert_eq!(self.on(), None);
+        }
+
+        fn on_quic(&self) -> bool {
+            self.on() == Some(RelayKind::Turn)
+                && matches!(*self.wg.test_carrier(&self.pk), Carrier::QuicRelay { .. })
         }
 
         /// Is anything of a try left at this end?
@@ -960,11 +979,7 @@ mod tests {
                     )),
                     by_node: HashMap::new(),
                     probes: HashMap::new(),
-                    bq: RelayBuildQueue {
-                        in_flight: HashMap::new(),
-                        epoch: 0,
-                        tx: tx_built,
-                    },
+                    bq: RelayBuildQueue::new(tx_built),
                     built,
                     cooldown: HashMap::new(),
                     tun,
@@ -1258,6 +1273,56 @@ mod tests {
         assert_eq!(e.bq.in_flight.len(), usize::from(quic.is_some()));
         // It is no other link than the one that a peer without `/derp` gets at once.
         assert!(!e.by_node[&e.nid].over_derp);
+        if quic.is_some() {
+            // The handshake that ran beside `/derp` runs on behind the raw carrier.
+            t.ends[1].is_ready(Some(false)).await;
+            t.until("the peer meets it", |t| t.ends[0].on_quic()).await;
+        }
+    }
+
+    /// The standing allocation is committed again a second after a link on it died. The
+    /// first link's server would wait there for the rest of its time and come back after
+    /// each failure: longer than that the second one has the allocation, and a peer that
+    /// dials ends on a carrier that both ends have.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rebuilt_pair_has_one_server_on_the_standing_allocation() {
+        let mut t = Two::on_derp([true; 2]).await;
+        for e in &mut t.ends {
+            e.loses_its_link().await;
+        }
+        let e = &mut t.ends[0];
+        let standing = OneReader::over(e.leg.clone());
+        e.is_ready_at(Some(true), standing.clone()).await;
+        let first = e.bq.tasks[&e.nid].clone();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        e.loses_its_link().await;
+        e.is_ready_at(Some(true), standing).await;
+
+        let round = QUIC_BUILD_TIMEOUT + QUIC_UPGRADE_RETRY_GAP;
+        tokio::time::sleep(round + Duration::from_secs(1)).await;
+        let ended = first.is_finished();
+        t.ends[1].is_ready(Some(false)).await;
+        let both = |t: &Two| t.ends.iter().all(End::on_quic);
+        t.until("both on one QUIC carrier", both).await;
+        t.carries().await;
+        assert!(ended, "the first link's server still waited");
+    }
+
+    /// The end that dials: its first link's build is over once the next one dials.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rebuilt_pair_has_one_dialler() {
+        let mut t = Two::on_derp([true; 2]).await;
+        let e = &mut t.ends[1];
+        e.loses_its_link().await;
+        e.is_ready(Some(false)).await;
+        let first = e.bq.tasks[&e.nid].clone();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!first.is_finished(), "it dials");
+        e.loses_its_link().await;
+        e.is_ready(Some(false)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(first.is_finished(), "two dial");
+        assert!(!e.bq.tasks[&e.nid].is_finished(), "nobody dials");
     }
 
     /// A peer without a `/derp` link has nothing to stand beside: the relay link goes in
@@ -1487,7 +1552,10 @@ mod tests {
         t.carries_without_derp().await;
     }
 
-    /// The server's pin ends a try, and what meets the link later moves nothing.
+    /// The server's pin ends a try and its build, so who dials the address later meets
+    /// nobody. The build used to go on and let such a device in, which was the fault itself:
+    /// this end threw the result away, and the device was on a carrier that nobody had here.
+    /// Who met it before moves nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_pin_ends_a_try() {
         for met in [false, true] {
@@ -1508,8 +1576,11 @@ mod tests {
             )
             .await;
             assert!(!e.tries() && e.probes.is_empty());
+            assert!(e.bq.tasks.is_empty(), "its build goes on");
             if !met {
-                a_stranger_meets(&mut t).await;
+                let (at, wait) = (e.leg.local_addr().unwrap(), Duration::from_secs(2));
+                let dial = Carrier::quic_relay(leg().await, at, false, 1280 + WG_OVERHEAD, wait);
+                assert!(dial.await.is_err(), "somebody serves there");
             }
             assert!(t.ends[0].probes.is_empty(), "too late");
             t.carries().await;
@@ -1549,11 +1620,7 @@ mod tests {
         t.talk(5).await;
         let e = &mut t.ends[0];
         let (tx, _rx) = mpsc::channel(4);
-        let mut alloc_q = RelayAllocQueue {
-            in_flight: HashMap::new(),
-            epoch: 0,
-            tx,
-        };
+        let mut alloc_q = RelayAllocQueue::new(tx);
         e.rt.teardown_direct_carriers(
             &mut e.wg,
             &mut e.by_node,

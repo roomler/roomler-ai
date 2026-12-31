@@ -41,6 +41,7 @@ use tracing::{debug, info, warn};
 use super::ingress::{dst_ip_of, parse_l4, rules_permit};
 use super::router::{LocalScope, Router, RpfMode, RpfVerdict};
 use crate::transport::derp::QUESTION_MAX_AGE;
+use crate::transport::one_reader::{OneReader, for_quic};
 use crate::transport::quic::QuicPeer;
 use crate::transport::relay::{RelayConn, RelayUdpSocket};
 use roomler_ai_remote_control::models::OverlayRule;
@@ -53,6 +54,8 @@ use waiting::{Waiting, has_session};
 /// headroom and equals the relay's `MAX_DATAGRAM` cap (no fragmentation
 /// at this size).
 pub(crate) const WG_BUF: usize = 2048;
+// A raw loop reads the QUIC handshake's datagrams too (`transport::one_reader`).
+const _: () = assert!(WG_BUF >= crate::transport::relay::MAX_DATAGRAM);
 
 /// WireGuard persistent-keepalive interval. Keeps a relayed/NAT mapping
 /// warm so a mostly-idle overlay link stays reachable.
@@ -307,6 +310,7 @@ impl Carrier {
             format!("perm=FAILED@{perm_ms}ms")
         };
         let finds_room = crate::overlay::direct::quic_too_small_enabled();
+        let (conn, full) = for_quic(conn);
         let sock = Arc::new(RelayUdpSocket::new(conn)?.asking_sizes(finds_room));
         // W6 — rendezvous instrumentation. Field 2026-08-14 (winhost-a): EVERY
         // relay build logged "accept timed out → raw relay", but the log
@@ -316,6 +320,13 @@ impl Carrier {
         // failure text discriminate those; widen/retry decisions (W6 phase 2)
         // are made from this data, not blind.
         let rx_stats = sock.rx_stats();
+        let rx = || {
+            format!(
+                "{} rx_full={}",
+                rx_stats.describe(),
+                full.load(Ordering::Relaxed)
+            )
+        };
 
         let (peer, quic) = if am_server {
             let peer = QuicPeer::server_over_relay_datagram(sock)?;
@@ -325,13 +336,13 @@ impl Carrier {
                     format!(
                         "QUIC-over-TURN server accept timed out ({}s window, permission_dst={dst}, {perm}, {})",
                         timeout.as_secs(),
-                        rx_stats.describe()
+                        rx()
                     )
                 })?
                 .with_context(|| {
                     format!(
                         "QUIC-over-TURN server: no incoming connection (permission_dst={dst}, {perm}, {})",
-                        rx_stats.describe()
+                        rx()
                     )
                 })?
                 .context("QUIC-over-TURN server handshake failed")?;
@@ -357,13 +368,13 @@ impl Carrier {
                     format!(
                         "QUIC-over-TURN client connect timed out ({}s window, dst={dst}, {perm}, {})",
                         timeout.as_secs(),
-                        rx_stats.describe()
+                        rx()
                     )
                 })?
                 .with_context(|| {
                     format!(
                         "QUIC-over-TURN client handshake failed (dst={dst}, {perm}, {})",
-                        rx_stats.describe()
+                        rx()
                     )
                 })?;
             (peer, quic)
@@ -555,10 +566,28 @@ impl Carrier {
         }
     }
 
+    /// The one reader of a relay connection that a QUIC handshake uses too. A loop over
+    /// [`recv`](Self::recv) says there that it runs.
+    fn one_reader(&self) -> Option<&OneReader> {
+        match self {
+            Carrier::Relay { conn, .. } => conn.one_reader(),
+            _ => None,
+        }
+    }
+
     async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Carrier::Direct { sock, .. } => Ok(sock.recv_from(buf).await?.0),
-            Carrier::Relay { conn, .. } => Ok(conn.recv_from(buf).await?.0),
+            Carrier::Relay { conn, .. } => loop {
+                let (n, from) = conn.recv_from(buf).await?;
+                // What is not WireGuard's is the QUIC handshake's behind this carrier.
+                if conn
+                    .one_reader()
+                    .is_none_or(|one| one.keeps(&buf[..n], from))
+                {
+                    return Ok(n);
+                }
+            },
             // A dead QUIC connection errors here → the recv task exits → the
             // runtime's health sweep sees rx go flat and rebuilds the carrier.
             Carrier::QuicRelay { conn, .. } => {
@@ -2021,7 +2050,14 @@ impl WgDevice {
         let recv_carrier = carrier.clone();
         let tun_tx = self.tun_tx.clone();
         let recv_ingress = self.ingress_for(peer_public, stats.clone(), heal);
+        let raw_loop = carrier.one_reader().map(OneReader::raw_loop);
         let recv_task = tokio::spawn(async move {
+            // The first local, so that it goes last when this task is aborted: the read is
+            // over before anybody else begins one.
+            let mut raw_loop = raw_loop;
+            if let Some(it) = &mut raw_loop {
+                it.begins().await;
+            }
             let mut buf = vec![0u8; WG_BUF];
             loop {
                 let n = match recv_carrier.recv(&mut buf).await {
@@ -2035,6 +2071,9 @@ impl WgDevice {
                 process_inbound(&mut t, n, &mut buf, &recv_carrier, &tun_tx, &recv_ingress).await;
             }
         });
+        if let Some(one) = carrier.one_reader() {
+            one.raw_task(recv_task.abort_handle());
+        }
 
         // timer task: drive handshake retries + keepalives.
         let timer_tunn = tunn.clone();
@@ -3579,6 +3618,9 @@ pub(crate) async fn test_quic_pair(
     );
     (a.expect("our end"), b.expect("their end"))
 }
+
+#[cfg(test)]
+mod one_reader_tests;
 
 #[cfg(test)]
 mod tests {

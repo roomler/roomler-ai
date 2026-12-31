@@ -118,6 +118,10 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
   - A run that finds it held leaves with 8 (0 on macOS), having marked, saved and counted nothing.
   - New host-global work at start goes AFTER the gate, never ahead of it.
 
+#### Relay links (`docs/overlay-communication.md`, UC-4)
+
+- ⚠️ **A relay connection has ONE reader** (`transport/one_reader.rs`): a second loop on its `recv_from` takes every other datagram from the first. A new owner of what arrives there gets it from that reader, sorted, and never reads beside it.
+
 #### Peer relays (FR-19)
 
 - **A tenant-owned `roomlerd` forwards ciphertext between two nodes of the same tenant over UDP 3478**, the one port the symmetric-NAT corp population was measured to reach (41641 and the coturn band are dead for it).

@@ -81,6 +81,12 @@ pub trait RelayConn: Send + Sync + 'static {
     fn relay_server(&self) -> Option<String> {
         None
     }
+    /// The one reader of a connection that a raw WireGuard carrier and a QUIC handshake
+    /// share ([`one_reader`](super::one_reader)). `None`: whoever calls
+    /// [`recv_from`](Self::recv_from) is alone on it.
+    fn one_reader(&self) -> Option<&super::one_reader::OneReader> {
+        None
+    }
 }
 
 /// How a relay leg is reached. Load-bearing for latency expectations and for
@@ -104,7 +110,7 @@ impl RelayTransport {
 
 /// Max datagram we'll relay. QUIC keeps datagrams ≤ the path MTU
 /// (~1200–1452); 2 KiB is comfortable headroom and bounds the recv buf.
-const MAX_DATAGRAM: usize = 2048;
+pub(crate) const MAX_DATAGRAM: usize = 2048;
 
 /// W6 — rendezvous instrumentation: what actually ARRIVED on this relay
 /// socket. Read at QUIC accept/connect failure time to discriminate "the
@@ -195,6 +201,10 @@ impl RelayUdpSocket {
                             .last_src
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) = Some(src);
+                        // The permission bootstrap is counted above, and is nobody's packet.
+                        if buf[..n] == *b"\x00" {
+                            continue;
+                        }
                         // Channel closed = the socket was dropped; stop.
                         if recv_tx.send((buf[..n].to_vec(), src)).is_err() {
                             break;
