@@ -1948,20 +1948,24 @@ daemon's next start, while every other device got that address first for its nam
 and waited on it.
 
 Now each wave of the route guard looks (`Kept::look`,
-`crates/tunnel-core/src/overlay/link_v6.rs:230`), for each organization's interface
+`crates/tunnel-core/src/overlay/link_v6.rs:280`), for each organization's interface
 apart. The kernel's own notice of the change wakes the guard, so the address is
 back about one to four seconds after IPv6 is on.
 
 **An address that went by itself, or that somebody took.** The kernel keeps a stamp
 for each interface: when its IPv6 last went down or came up
 (`IFLA_INET6_CACHEINFO`, asked with `RTM_GETLINK`). The daemon remembers the stamp
-under which its address was there.
+under which its address was there. The stamp moves for other reasons too, as where
+somebody writes the link's neighbour timers (`base_reachable_time_ms`). So it counts
+as a new one only where no other address of the interface stands there from before,
+made at the same moment (`RTM_GETADDR`): IPv6 that goes takes the interface's
+link-local address along, and makes it anew.
 
 | The address is gone, and | So | The daemon |
 |---|---|---|
 | IPv6 is off on the interface, or it has none (MTU below 1280) | it went with IPv6 | says so in one INFO line, and writes nothing until IPv6 is on |
-| IPv6 is on, and the stamp is another one | IPv6 was off and is on again, also where that was faster than any look; or the link was down and the kernel did not keep the address | writes the address again, asks the kernel again to keep it, and says so in one INFO line |
-| IPv6 is on, and the stamp is the same | somebody took this one address away | leaves it away until the daemon's next start, also over IPv6 off and on, and says so in one INFO line. Once somebody writes it, it is looked after again |
+| IPv6 is on, and the stamp is a new one | IPv6 was off and is on again, also where that was faster than any look; or the link was down and the kernel did not keep the address | writes the address again, asks the kernel again to keep it, and says so in one INFO line |
+| IPv6 is on, and the stamp is no new one | somebody took this one address away | leaves it away until the daemon's next start, also over IPv6 off and on, and says so in one INFO line. Once somebody writes it, it is looked after again |
 
 The lines are on the route guard's target, which the packaged log keeps. `roomler
 status` says `not on the interface` for as long as the address is away.
@@ -1984,8 +1988,9 @@ switch. The daemon uses no policy rule (`ip rule`) and no nftables set of its ow
 
 ⚠️ **What is left.** While IPv6 is off, the other devices still get the IPv6 address
 first for this one's name. A removal by hand and an IPv6 off and on within the same
-few seconds, before the guard has looked, read as one: the address comes back. A
-write that fails is tried three times, with one WARN, and again when IPv6 next comes
+few seconds, before the guard has looked, read as one: the address comes back. So
+does a removal on an interface without any other IPv6 address, where the stamp moves
+in those seconds. A write that fails is tried three times, with one WARN, and again when IPv6 next comes
 on. Windows and macOS have no such look: the address is written at the bring-up
 alone.
 

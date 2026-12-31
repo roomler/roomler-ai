@@ -17,6 +17,8 @@
 //! written again. Address gone and the same stamp: somebody took that one address away
 //! while IPv6 was on, and it is left away (#5318), until the device is brought up anew. So
 //! nothing is written against somebody who takes it away, and no limit is needed.
+//! Other things move the stamp too, so it counts only where no other address of the link
+//! stands there from before (`Known`).
 //!
 //! **While IPv6 is off** one line says so, and nothing is written.
 
@@ -29,7 +31,12 @@ pub(crate) use again::Kept;
 /// (a netstack node), or it cannot be read.
 pub fn holds(address: Ipv6Addr) -> Option<bool> {
     index_of(super::tun::IF_NAME)?;
-    is_on(super::tun::IF_NAME, address)
+    match std::fs::read_to_string("/proc/net/if_inet6") {
+        Ok(all) => Some(is_in(&all, super::tun::IF_NAME, address)),
+        // A kernel started without IPv6 has no such file, and no address.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
 }
 
 fn index_of(link: &str) -> Option<u32> {
@@ -38,15 +45,6 @@ fn index_of(link: &str) -> Option<u32> {
     match unsafe { libc::if_nametoindex(link.as_ptr()) } {
         0 => None,
         index => Some(index),
-    }
-}
-
-fn is_on(link: &str, address: Ipv6Addr) -> Option<bool> {
-    match std::fs::read_to_string("/proc/thread-self/net/if_inet6") {
-        Ok(all) => Some(is_in(&all, link, address)),
-        // A kernel started without IPv6 has no such file, and no address.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
-        Err(_) => None,
     }
 }
 
@@ -92,8 +90,22 @@ mod again {
         pub off: bool,
         /// When the link's IPv6 last went down or came up, in hundredths of a second
         /// (`IFLA_INET6_CACHEINFO`). Off, on, an MTU below 1280 and back, and the link
-        /// down and up each change it. Taking an address away does not.
+        /// down and up each change it. Taking an address away does not. `Known` says
+        /// what else does.
         pub stamp: u32,
+    }
+
+    /// An address of the link, and when the kernel made it, in hundredths of a second.
+    pub(super) type Made = (Ipv6Addr, u32);
+
+    /// What one look sees.
+    #[derive(Clone, Debug)]
+    pub(super) struct Seen {
+        pub link: Link,
+        /// Whether our address is on it.
+        pub ours: bool,
+        /// The others on it.
+        pub beside: Vec<Made>,
     }
 
     /// Where our address is, as last looked at.
@@ -154,6 +166,45 @@ mod again {
         }
     }
 
+    /// What the looks so far leave for the next one.
+    struct Known {
+        address: Address,
+        /// The link's stamp at the last look with IPv6 on.
+        stamp: u32,
+        /// The one that counts: of the first look since when IPv6 has stayed on.
+        since: u32,
+        beside: Vec<Made>,
+    }
+
+    impl Known {
+        const fn nothing() -> Self {
+            Self {
+                address: Address::Off,
+                stamp: 0,
+                since: 0,
+                beside: Vec::new(),
+            }
+        }
+
+        /// The stamp moves while IPv6 stays on too, as where somebody writes the link's
+        /// neighbour timers (`base_reachable_time_ms`). Whether IPv6 was away then tells
+        /// another address of the link, its link-local one as a rule: IPv6 that goes
+        /// takes it along, and one that comes makes it anew.
+        fn look(&mut self, seen: &Seen) -> Step {
+            let mut link = seen.link;
+            if let Some(ipv6) = link.ipv6.as_mut().filter(|ipv6| !ipv6.off) {
+                let stands = |made| self.beside.contains(made);
+                if ipv6.stamp != self.stamp && !seen.beside.iter().any(stands) {
+                    self.since = ipv6.stamp;
+                }
+                self.stamp = ipv6.stamp;
+                ipv6.stamp = self.since;
+            }
+            self.beside.clone_from(&seen.beside);
+            self.address.look(link, seen.ours)
+        }
+    }
+
     /// What a look came to, where there is something to say.
     enum Outcome {
         WentOff(Link),
@@ -185,14 +236,14 @@ mod again {
                 Self::Again => info!(
                     target: ROUTE_GUARD_LOG,
                     dev = %link,
-                    "overlay: IPv6 went down on this interface and is up again: its IPv6 \
-                     address, which went with it, is written again"
+                    "overlay: IPv6 is up on this interface, and its IPv6 address, which went \
+                     with it, is written again"
                 ),
                 Self::Refused(why, true) => warn!(
                     dev = %link,
                     %why,
-                    "overlay: IPv6 is up again on this interface, and its IPv6 address could \
-                     not be written again: this device is reached over IPv4 alone"
+                    "overlay: IPv6 is up on this interface, and its IPv6 address could not be \
+                     written again: this device is reached over IPv4 alone"
                 ),
                 Self::Refused(why, false) => {
                     debug!(dev = %link, %why, "overlay: the IPv6 address is refused again");
@@ -205,19 +256,18 @@ mod again {
     pub(crate) struct Kept {
         address: Ipv6Addr,
         prefix: u8,
-        now: Mutex<Address>,
+        now: Mutex<Known>,
     }
 
     impl Kept {
-        /// Behind the bring-up's own write, which has said what came of it.
+        /// Behind the bring-up's own write, which has said what came of it. Where the
+        /// address is not there, the first wave goes on: IPv6 may have gone and come
+        /// since that write.
         pub(crate) fn at_bring_up(link: &str, address: Ipv6Addr, prefix: u8) -> Self {
-            let now = match read(link, address) {
-                Some((Link { ipv6: Some(on), .. }, ours)) if !on.off => match ours {
-                    true => Address::There(on.stamp),
-                    false => Address::Refused(on.stamp, TRIES),
-                },
-                _ => Address::Off,
-            };
+            let mut now = Known::nothing();
+            if let Some(seen) = read(link, address) {
+                now.look(&seen);
+            }
             Self {
                 address,
                 prefix,
@@ -241,21 +291,21 @@ mod again {
         fn look_now(&self, own: RawFd) -> Option<(String, Outcome)> {
             // An error: our interface is gone, and what there was to look after with it.
             let (link, _) = tun::own_link(own).ok()?;
-            let mut address = self.now.lock().unwrap_or_else(PoisonError::into_inner);
-            let (seen, ours) = read(&link, self.address)?;
-            let outcome = match address.look(seen, ours) {
+            let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
+            let seen = read(&link, self.address)?;
+            let outcome = match now.look(&seen) {
                 Step::Nothing => return None,
-                Step::SayOff => Outcome::WentOff(seen),
+                Step::SayOff => Outcome::WentOff(seen.link),
                 Step::SayTakenAway => Outcome::TakenAway,
                 Step::Write(stamp) => match self.write(&link) {
                     Ok(()) => {
-                        *address = Address::There(stamp);
+                        now.address = Address::There(stamp);
                         // The MTU's fall takes this along with the address (#5318). The
                         // bring-up has said where the kernel cannot be told.
                         let _ = tun::ask_to_keep_v6(own);
                         Outcome::Again
                     }
-                    Err(why) => Outcome::Refused(why, address.refused(stamp)),
+                    Err(why) => Outcome::Refused(why, now.address.refused(stamp)),
                 },
             };
             Some((link, outcome))
@@ -273,25 +323,52 @@ mod again {
         }
     }
 
-    /// The link, and whether `address` is on it, both of one moment: IPv6 going off
-    /// between two questions would read as an address that somebody took away. `None`: it
-    /// did not stand still, or it cannot be read. The next look tells.
-    fn read(link: &str, address: Ipv6Addr) -> Option<(Link, bool)> {
+    /// The link and the addresses on it, all of one moment: IPv6 going off between two
+    /// questions would read as an address that somebody took away. `None`: it did not
+    /// stand still, or it cannot be read. The next look tells.
+    fn read(link: &str, address: Ipv6Addr) -> Option<Seen> {
         let index = super::index_of(link)?;
-        let mut before = ask(index).ok()?;
+        let mut before = link_of(index).ok()?;
         for _ in 0..3 {
-            let ours = super::is_on(link, address)?;
-            let after = ask(index).ok()?;
-            if before == after {
-                return Some((after, ours));
+            let on_it = addresses_of(index);
+            let after = link_of(index).ok()?;
+            if let (Ok(mut beside), true) = (on_it, before == after) {
+                let all = beside.len();
+                beside.retain(|(other, _)| *other != address);
+                return Some(Seen {
+                    link: after,
+                    ours: beside.len() < all,
+                    beside,
+                });
             }
             before = after;
         }
         None
     }
 
-    /// `RTM_GETLINK` for one link. No right is needed for it.
-    fn ask(index: u32) -> io::Result<Link> {
+    fn link_of(index: u32) -> io::Result<Link> {
+        let socket = ask(libc::RTM_GETLINK, 0, 0, index)?;
+        let mut room = vec![0u8; 64 * 1024];
+        link_in(answer(&socket, &mut room)?).ok_or_else(not_read)
+    }
+
+    /// The IPv6 addresses on one link. The kernel lists those of every link.
+    fn addresses_of(index: u32) -> io::Result<Vec<Made>> {
+        let every = libc::NLM_F_DUMP as u16;
+        let socket = ask(libc::RTM_GETADDR, every, libc::AF_INET6 as u8, 0)?;
+        let mut room = vec![0u8; 64 * 1024];
+        let mut found = Vec::new();
+        while !addresses_in(answer(&socket, &mut room)?, index, &mut found).ok_or_else(not_read)? {}
+        Ok(found)
+    }
+
+    fn not_read() -> io::Error {
+        io::Error::other("the kernel's answer about the link is not read")
+    }
+
+    /// One question to the kernel, whose answer then waits on the socket. No right is
+    /// needed for it.
+    fn ask(kind: u16, flags: u16, family: u8, index: u32) -> io::Result<OwnedFd> {
         // SAFETY: no memory is passed; the descriptor is ours alone.
         let socket = unsafe {
             let fd = libc::socket(
@@ -304,11 +381,13 @@ mod again {
             }
             OwnedFd::from_raw_fd(fd)
         };
-        // `nlmsghdr`: length, type, flags, sequence, port; then `ifinfomsg`.
+        // `nlmsghdr`: length, type, flags, sequence, port; then `ifinfomsg`, which a
+        // question for addresses may have too: only its family is read.
         let mut question = [0u8; 32];
         question[..4].copy_from_slice(&32u32.to_ne_bytes());
-        question[4..6].copy_from_slice(&libc::RTM_GETLINK.to_ne_bytes());
-        question[6..8].copy_from_slice(&(libc::NLM_F_REQUEST as u16).to_ne_bytes());
+        question[4..6].copy_from_slice(&kind.to_ne_bytes());
+        question[6..8].copy_from_slice(&(libc::NLM_F_REQUEST as u16 | flags).to_ne_bytes());
+        question[16] = family;
         question[20..24].copy_from_slice(&index.to_ne_bytes());
         // SAFETY: an open socket, and a buffer of the length that is named.
         let sent = unsafe {
@@ -322,20 +401,58 @@ mod again {
         if sent < 0 {
             return Err(io::Error::last_os_error());
         }
-        let mut answer = vec![0u8; 64 * 1024];
-        // The answer waits as `send` returns. MSG_TRUNC: the length of all of it.
+        Ok(socket)
+    }
+
+    /// The answer, or the next part of it. It waits as `send` returns, and the next part
+    /// is made as this one is read, so nothing is waited for.
+    fn answer<'r>(socket: &OwnedFd, room: &'r mut [u8]) -> io::Result<&'r [u8]> {
+        // MSG_TRUNC: the length of all of it.
         // SAFETY: an open socket, and a buffer of the length that is named.
         let got = unsafe {
             libc::recv(
                 socket.as_raw_fd(),
-                answer.as_mut_ptr().cast(),
-                answer.len(),
+                room.as_mut_ptr().cast(),
+                room.len(),
                 libc::MSG_DONTWAIT | libc::MSG_TRUNC,
             )
         };
         let got = usize::try_from(got).map_err(|_| io::Error::last_os_error())?;
-        let whole = answer.get(..got).and_then(link_in);
-        whole.ok_or_else(|| io::Error::other("the kernel's answer about the link is not read"))
+        room.get(..got)
+            .filter(|got| !got.is_empty())
+            .ok_or_else(not_read)
+    }
+
+    /// Puts the addresses of the link in one part of the kernel's list into `found`, and
+    /// answers whether that was the last part. `None`: an error, a part cut short, or the
+    /// list changed while it was told, which could leave out an address that is there.
+    pub(super) fn addresses_in(mut part: &[u8], index: u32, found: &mut Vec<Made>) -> Option<bool> {
+        while !part.is_empty() {
+            let length = usize::try_from(number(part, 0)?).ok()?;
+            let message = part.get(..length).filter(|all| all.len() >= 16)?;
+            let [kind, flags] = [4, 6].map(|at| u16::from_ne_bytes([message[at], message[at + 1]]));
+            if flags & libc::NLM_F_DUMP_INTR as u16 != 0 || kind == libc::NLMSG_ERROR as u16 {
+                return None;
+            }
+            if kind == libc::NLMSG_DONE as u16 {
+                return Some(true);
+            }
+            // `ifaddrmsg`: family, prefix length, flags, scope, index.
+            if kind == libc::RTM_NEWADDR
+                && *message.get(16)? == libc::AF_INET6 as u8
+                && number(message, 20)? == index
+            {
+                let said = message.get(24..)?;
+                // The first is the link's own where the second is a peer's.
+                let address = find(said, libc::IFA_LOCAL).or_else(|| find(said, libc::IFA_ADDRESS));
+                let address: [u8; 16] = address?.try_into().ok()?;
+                // `ifa_cacheinfo`: preferred, valid, made, changed.
+                let made = number(find(said, libc::IFA_CACHEINFO)?, 8)?;
+                found.push((address.into(), made));
+            }
+            part = part.get(length.next_multiple_of(4)..).unwrap_or(&[]);
+        }
+        Some(false)
     }
 
     /// An `RTM_NEWLINK`, or `None`: another message, or one cut short.
@@ -464,6 +581,76 @@ mod again {
             }
         }
 
+        fn seen(stamp: u32, ours: bool, beside: &[(u16, u32)]) -> Seen {
+            let made = |&(last, made)| (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, last), made);
+            Seen {
+                link: link(true, false, stamp),
+                ours,
+                beside: beside.iter().map(made).collect(),
+            }
+        }
+        const OFF: Seen = Seen {
+            link: NO_IPV6,
+            ours: false,
+            beside: Vec::new(),
+        };
+
+        /// The stamp moves and IPv6 stays: another address stands there from before. What
+        /// is gone was taken, also where that other one goes with it.
+        #[test]
+        fn a_stamp_that_moves_while_ipv6_stays_on_brings_nothing_back() {
+            for gone in [seen(12, false, &[(1, 10)]), seen(11, false, &[])] {
+                let mut now = Known::nothing();
+                assert_eq!(now.look(&seen(10, true, &[(1, 10)])), Step::Nothing);
+                assert_eq!(now.look(&seen(11, true, &[(1, 10)])), Step::Nothing);
+                assert_eq!(now.look(&gone), Step::SayTakenAway, "{gone:?}");
+                for stamp in 13..30 {
+                    let later = seen(stamp, false, &[]);
+                    assert_eq!(now.look(&later), Step::Nothing, "{stamp}");
+                }
+            }
+        }
+
+        /// IPv6 off and on makes the others anew, seen while it was off or not, and
+        /// behind a stamp that had moved before.
+        #[test]
+        fn the_other_addresses_made_anew_say_that_ipv6_was_away() {
+            for looked in [true, false] {
+                let mut now = Known::nothing();
+                now.look(&seen(10, true, &[(1, 10), (2, 10)]));
+                now.look(&seen(20, true, &[(1, 10), (2, 10)]));
+                if looked {
+                    assert_eq!(now.look(&OFF), Step::SayOff);
+                }
+                let again = seen(30, false, &[(1, 30)]);
+                assert_eq!(now.look(&again), Step::Write(30), "{looked}");
+            }
+        }
+
+        /// A write that fails is not tried without end by a stamp that moves.
+        #[test]
+        fn a_stamp_that_moves_starts_no_new_tries() {
+            let mut now = Known::nothing();
+            now.look(&seen(10, true, &[(1, 10)]));
+            now.look(&OFF);
+            let mut tries = 0;
+            for stamp in 20..60 {
+                if let Step::Write(stamp) = now.look(&seen(stamp, false, &[(1, 20)])) {
+                    assert_eq!(now.address.refused(stamp), tries == 0);
+                    tries += 1;
+                }
+            }
+            assert_eq!(tries, TRIES);
+        }
+
+        /// IPv6 goes and comes between the bring-up's write and the first reading.
+        #[test]
+        fn an_address_that_the_first_reading_does_not_find_is_written() {
+            let mut now = Known::nothing();
+            now.look(&seen(10, false, &[(1, 10)]));
+            assert_eq!(now.look(&seen(10, false, &[(1, 10)])), Step::Write(10));
+        }
+
         fn attribute(kind: u16, value: &[u8]) -> Vec<u8> {
             let mut all = ((value.len() + 4) as u16).to_ne_bytes().to_vec();
             all.extend(kind.to_ne_bytes());
@@ -506,14 +693,69 @@ mod again {
             }
         }
 
+        #[test]
+        fn the_kernels_list_of_addresses_is_read() {
+            let message = |kind: u16, flags: u16, body: &[u8]| {
+                let mut all = vec![0u8; 16];
+                all[4..6].copy_from_slice(&kind.to_ne_bytes());
+                all[6..8].copy_from_slice(&flags.to_ne_bytes());
+                all.extend(body);
+                let length = all.len() as u32;
+                all[..4].copy_from_slice(&length.to_ne_bytes());
+                all
+            };
+            let [ours, peers] = ["fd72:6f6f:6d6c::6440:2", "fd72:6f6f:6d6c::6440:3"]
+                .map(|a| a.parse::<Ipv6Addr>().unwrap());
+            let address = |family: u8, index: u32, flags: u16, all: &[(u16, Ipv6Addr)]| {
+                let mut body = vec![family, 118, 0x80, 0];
+                body.extend(index.to_ne_bytes());
+                for (kind, address) in all {
+                    body.extend(attribute(*kind, &address.octets()));
+                }
+                let times = [u32::MAX, u32::MAX, 777, 888];
+                body.extend(attribute(6, &times.map(u32::to_ne_bytes).concat()));
+                message(20, flags, &body)
+            };
+            let done = message(3, 2, &[0; 4]);
+            let list = [
+                address(10, 4, 2, &[(1, ours)]),
+                address(10, 5, 2, &[(1, peers), (2, ours)]),
+                address(2, 5, 2, &[(1, peers)]),
+            ]
+            .concat();
+            let mut found = Vec::new();
+            assert_eq!(addresses_in(&list, 5, &mut found), Some(false));
+            assert_eq!(
+                found,
+                [(ours, 777)],
+                "of the link asked for, and its own end"
+            );
+            assert_eq!(addresses_in(&done, 5, &mut found), Some(true));
+            let whole = [list, done].concat();
+            assert_eq!(addresses_in(&whole, 5, &mut Vec::new()), Some(true));
+
+            let changed = address(10, 5, 2 | 16, &[(1, ours)]);
+            assert_eq!(addresses_in(&changed, 5, &mut Vec::new()), None);
+            let refused = message(2, 0, &(-13i32).to_ne_bytes());
+            assert_eq!(addresses_in(&refused, 5, &mut Vec::new()), None);
+            let one = address(10, 5, 2, &[(1, ours)]);
+            for cut in 1..one.len() {
+                assert_eq!(addresses_in(&one[..cut], 5, &mut Vec::new()), None, "{cut}");
+            }
+        }
+
         /// This machine's own loopback, which every kernel has.
         #[test]
         fn a_real_kernel_answers() {
             let index = super::super::index_of("lo").expect("lo");
-            let lo = ask(index).expect("the kernel answers");
+            let lo = link_of(index).expect("the kernel answers");
             assert!(lo.mtu > 0, "{lo:?}");
-            assert_eq!(ask(index).unwrap(), lo);
-            assert!(ask(0x7fff_fff0).is_err(), "no such link");
+            assert_eq!(link_of(index).unwrap(), lo);
+            assert!(link_of(0x7fff_fff0).is_err(), "no such link");
+            let on_it = addresses_of(index).expect("the kernel lists its addresses");
+            let has = on_it.iter().any(|(a, _)| a.is_loopback());
+            let ipv6 = lo.up && lo.ipv6.is_some_and(|ipv6| !ipv6.off);
+            assert_eq!(has, ipv6, "{lo:?} {on_it:?}");
         }
     }
 }

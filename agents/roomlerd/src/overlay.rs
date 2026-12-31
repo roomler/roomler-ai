@@ -2082,6 +2082,15 @@ mod down_up_tun_kernel_tests {
         std::fs::write(&path, if on { "0" } else { "1" }).unwrap_or_else(|e| panic!("{path}: {e}"));
     }
 
+    /// Writes a neighbour timer of the link again as it is. The kernel stamps the link's
+    /// IPv6 anew at that, and takes no address.
+    fn stamp_moves(dev: &str) {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let path = format!("/proc/sys/net/ipv6/neigh/{dev}/base_reachable_time_ms");
+        let now = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        std::fs::write(&path, now.trim()).unwrap_or_else(|e| panic!("{path}: {e}"));
+    }
+
     fn mtu(dev: &str, mtu: u32) {
         std::thread::sleep(std::time::Duration::from_millis(30));
         sh(&format!("ip link set {dev} mtu {mtu}"));
@@ -2368,6 +2377,108 @@ mod down_up_tun_kernel_tests {
             assert_eq!(addresses(IF_NAME), both(own));
             drop(tun);
             release_org("t5318d33");
+        });
+    }
+
+    /// #5371: the kernel's stamp of the link's IPv6 moves, and IPv6 stays on. An
+    /// address that somebody took away before that, with no look in between, stays
+    /// away each time, also where every address went with it. And IPv6 off and on
+    /// behind such a stamp is still seen.
+    #[test]
+    fn a_stamp_that_moves_alone_brings_no_address_back() {
+        alone(
+            "a_stamp_that_moves_alone_brings_no_address_back",
+            async || {
+                let own = Ipv4Addr::new(100, 64, 40, 9);
+                let tun = bring_up(&org("t5371d44", true), own);
+                let v6 = format!("{}/118", derive_overlay_v6(own));
+                for round in 0..5 {
+                    tun.defend_self_route(own).await;
+                    if round % 2 == 1 {
+                        stamp_moves(IF_NAME);
+                        tun.defend_self_route(own).await;
+                        sh(&format!("ip -6 addr flush dev {IF_NAME}"));
+                    } else {
+                        sh(&format!("ip -6 addr del {v6} dev {IF_NAME}"));
+                        stamp_moves(IF_NAME);
+                    }
+                    tun.defend_self_route(own).await;
+                    stamp_moves(IF_NAME);
+                    tun.defend_self_route(own).await;
+                    assert_eq!(addresses(IF_NAME), [format!("{own}/22")], "round {round}");
+                    // The flush took the link's own address too, which an off and on makes.
+                    ipv6(IF_NAME, false);
+                    ipv6(IF_NAME, true);
+                    sh(&format!("ip -6 addr add {v6} dev {IF_NAME}"));
+                }
+                tun.defend_self_route(own).await;
+                stamp_moves(IF_NAME);
+                tun.defend_self_route(own).await;
+                ipv6(IF_NAME, false);
+                ipv6(IF_NAME, true);
+                stamp_moves(IF_NAME);
+                tun.defend_self_route(own).await;
+                assert_eq!(addresses(IF_NAME), both(own));
+                drop(tun);
+                release_org("t5371d44");
+            },
+        );
+    }
+
+    /// #5371: a write that is refused is tried three times and said once, however often
+    /// the stamp moves. IPv6 off and on starts anew.
+    #[test]
+    fn a_write_that_is_refused_ends() {
+        alone("a_write_that_is_refused_ends", async || {
+            let own = Ipv4Addr::new(100, 64, 44, 9);
+            let tun = bring_up(&org("t5371e55", true), own);
+            let program = sh("which ip");
+            let program = std::fs::canonicalize(program.trim()).unwrap();
+            let refuses = std::fs::canonicalize("/bin/false").unwrap();
+            let (program, refuses) = (program.display(), refuses.display());
+            ipv6(IF_NAME, false);
+            ipv6(IF_NAME, true);
+            let (said, _scope) = listen();
+            sh(&format!("mount --bind {refuses} {program}"));
+            for _ in 0..10 {
+                tun.defend_self_route(own).await;
+                stamp_moves(IF_NAME);
+            }
+            sh(&format!("umount {program}"));
+            let text = said.text();
+            let of = |words: &str| text.lines().filter(|l| l.contains(words)).count();
+            assert_eq!(of("could not be written again"), 1, "{text}");
+            assert_eq!(of("the IPv6 address is refused again"), 2, "{text}");
+            assert_eq!(addresses(IF_NAME), [format!("{own}/22")]);
+            ipv6(IF_NAME, false);
+            ipv6(IF_NAME, true);
+            tun.defend_self_route(own).await;
+            assert_eq!(addresses(IF_NAME), both(own));
+            drop(tun);
+            release_org("t5371e55");
+        });
+    }
+
+    /// #5371: our link has another name now, and another link has ours. The address is
+    /// written to the link that is ours.
+    #[test]
+    fn a_link_that_took_our_name_gets_no_address() {
+        alone("a_link_that_took_our_name_gets_no_address", async || {
+            let own = Ipv4Addr::new(100, 64, 48, 9);
+            let tun = bring_up(&org("t5371f66", true), own);
+            sh(&format!("ip link set {IF_NAME} down"));
+            sh(&format!("ip link set {IF_NAME} name moved9"));
+            sh("ip link set moved9 up");
+            sh(&format!("ip link add {IF_NAME} type dummy"));
+            sh(&format!("ip link set {IF_NAME} up"));
+            tun.defend_self_route(own).await;
+            ipv6("all", false);
+            ipv6("all", true);
+            tun.defend_self_route(own).await;
+            assert_eq!(addresses("moved9"), both(own));
+            assert!(addresses(IF_NAME).is_empty(), "{:?}", addresses(IF_NAME));
+            drop(tun);
+            release_org("t5371f66");
         });
     }
 
