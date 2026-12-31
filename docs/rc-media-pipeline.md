@@ -874,8 +874,9 @@ flowchart LR
   burst. The cap moves once a second at most, and a move of one frame a second is passed on.
 - **The cap rests under a limit.** The old climb came back to the full rate about every six
   windows. Hidden behind the skip, that cost 30 frames a second; with each step in the picture it
-  would put a viewer good for 50 of 60 over its limit in 28 % of its windows (the cell's
-  simulator). So a viewer that falls behind again soon after the climb gets a cap a sixteenth under
+  puts a viewer good for 50 of 60 over its limit in a fifth of its windows or more
+  (`the_climb_as_it_was_hunts_once_each_step_reaches_the_picture`).
+  So a viewer that falls behind again soon after the climb gets a cap a sixteenth under
   what it managed, and the next try above comes after 8, 16, 32 and then 64 windows of motion. A
   viewer that dips once recovers as before. A cut for the link, not the decoder, keeps today's
   depth, since a queue has to drain.
