@@ -1641,8 +1641,8 @@ match this node`), and an org-relay grant that needs them is refused.
   So the child usually exits before the daemon's run loop has heard the stop,
   and #1867's WARN used to go out on every restart. The daemon now marks its
   stop as the first thing each arm of `run`'s shutdown `select!` does
-  (`roomlerd::note_stopping`, `agents/roomlerd/src/app.rs:6520`, `:6556`,
-  `:6568`). After the child exits, the supervisor waits out the first part of
+  (`roomlerd::note_stopping`, `agents/roomlerd/src/app.rs:6533`, `:6569`,
+  `:6581`). After the child exits, the supervisor waits out the first part of
   the backoff, at most 1 s (`STOP_GRACE`,
   `crates/tunnel-core/src/overlay/netstate.rs:1742`), before it says anything:
 
@@ -2245,7 +2245,7 @@ Each org's list is now decided by that org's own control socket and runtime (`fn
   `overlay::runtime_alive` (`agents/roomlerd/src/overlay.rs:122`): the tenant's
   runtime slot exists and its event channel is open. The daemon builds its
   LocalAPI state only with that probe (`DaemonState::for_daemon`,
-  `localapi_state.rs:612`, from `agents/roomlerd/src/app.rs:5739`); the
+  `localapi_state.rs:612`, from `agents/roomlerd/src/app.rs:5752`); the
   constructor without one is test-only.
 - **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1088`) is
   additive. Its `since_ms` is when this device lost that socket, stamped by the

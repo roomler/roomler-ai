@@ -81,9 +81,9 @@ flowchart LR
 | Where | What it waits for | How long |
 |---|---|---|
 | before the first line of our code | the worker's console host, a second process at Normal priority that nobody reads ([installation.md](../installation.md#what-the-system-workers-console-carries-3438)); the flags are at `winlogon_token.rs:446` | to the load's end |
-| `app.rs:2060` | the list of monitors, for a few lines in the log (`win32_monitors.rs:295`) | 24 to 38 s in three rows, to the load's end in others |
-| `app.rs:5003` | the preflight checks (name, port, clock), which only write log lines | 5 s (`preflight.rs:26`) |
-| `app.rs:5945` | the first look at whether the screen is locked, taken before the sampler's own thread starts (`presence.rs:540`) | 5 s |
+| `app.rs:2065` | the list of monitors, for a few lines in the log (`win32_monitors.rs:295`) | 24 to 38 s in three rows, to the load's end in others |
+| `app.rs:5008` | the preflight checks (name, port, clock), which only write log lines | 5 s (`preflight.rs:26`) |
+| `app.rs:5958` | the first look at whether the screen is locked, taken before the sampler's own thread starts (`presence.rs:540`) | 5 s |
 | `signaling.rs:1407` | the first answer of the encoder probe, where none is cached | 10 s (`caps.rs:264`) |
 | the local pipe | a second try to open it, `crates/localapi/src/lib.rs:5110` | 30 s, beside the dial |
 
@@ -144,7 +144,7 @@ sequenceDiagram
 - **The 2 s bound.** A signal that comes within 2 s of the exit code leads to exactly today's path. That was so in all 47
   rows without a load or with one at Normal priority: 0.07 s in the middle, 1.7 s at worst. So a computer that is not
   busy sees no change at all.
-- **A stop of the service keeps waiting for the signal** (`supervisor.rs:1961`, `:1987`), because an installer
+- **A stop of the service keeps waiting for the signal** (`supervisor.rs:1981`, `:2007`), because an installer
   replaces files right after it, and the old program file cannot be deleted before the signal.
 - **Only the service's SYSTEM worker is replaced early.** For a worker that runs as the signed-in person nothing changes:
   what it needs is free only with the signal.
@@ -168,10 +168,19 @@ sequenceDiagram
 
 ### Our control part runs above the load
 
-The threads that hold the connection, not the whole daemon, run at AboveNormal: the main thread and the runtime's. Capture,
-encoders and child programs stay at Normal, so the person's own programs keep their processor. It ships switched off, is
-read on a few devices first, and only then becomes the default. High is a setting for somebody who needs it, never the
-default: it could take the processor away from the person at the computer.
+The key is `control_priority`: `normal` (the default), `above` or `high`. It ships switched off, is read on a few devices
+first, and only then becomes the default. High is a setting for somebody who needs it,
+never the default. Capture, encoders and child programs stay at Normal in a running daemon, so the person's own programs
+keep their processor. The design first said "only the main thread and the runtime's, all the time". The lab of step 4
+refused both halves of that, so it became:
+
+| When | What is raised | The reading behind it |
+|---|---|---|
+| a SYSTEM worker's start, until its control connection stands, 120 s at most | the whole process, by its class | with those threads alone, 8 of 10 starts beside programs at AboveNormal had not dialled when the load ended: the start waits for threads that are only born then, and a thread is born at its class's priority |
+| after it, only while the runtime is late (no answer for 2 s, and for a minute after) | the main thread and the runtime's workers | the same threads carry the mesh. Raised all the time they were not shown to be free: on one of two machines with 2 processors, a fast copy that was sent made an ordinary program 13 ms later in the 99th percentile, and the bar was 5 ms. Beside programs at Normal the runtime is not late, and nothing was raised in 240 readings |
+
+How it is built, and what it does not do:
+[remote-control.md §19.8.10](../remote-control.md#19810-the-control-part-above-normal-3473-fr-171).
 
 ### The mesh waits for the adapter
 
@@ -195,7 +204,7 @@ the code, not measured.
 |---|---|
 | the old worker never leaves | control works, the mesh stays down and `roomler status` says why; a restart of Windows helps. Today the whole device is offline |
 | no exit code comes | nobody told the worker to end. That is the watchdog's case, and it is unchanged |
-| the early start itself makes trouble | `early_start_after_secs = 0` in the machine's config is today's behaviour. The service reads it at each decision, as it reads `overlay_netd` (`supervisor.rs:1615-1640`) |
+| the early start itself makes trouble | `early_start_after_secs = 0` in the machine's config is today's behaviour. The service reads it at each decision, as it reads `overlay_netd` (`supervisor.rs:1615-1654`) |
 
 ## Alternatives
 
@@ -217,7 +226,7 @@ merges before 2027-01-04.
 | 1 | the worker has no console host; the monitor lines are off the start's path | the flags of each way a worker is started; a check over every start of a program in the daemon; a shell over `roomler ssh` and a command in a terminal on a hosted runner | decided in the step's PR | canary first: a child without the flag shows a window |
 | 2 | preflight beside the start; the lock reading and the probe's first answer count from one moment | a paused clock, and a look that never answers | none: no answer is given up that was waited for before | with the release |
 | 3 | the local pipe is tried every 0.5 s for a minute, then every 30 s as today, and says so once | the first instance held for 3 s | none | with the release |
-| 4 | the control part above Normal | the lab's rows under a Normal load, with threads and not whole processes; the capture and encoder threads and the children stay at Normal | the setting itself; it ships off | canary, then the default |
+| 4 | the control part above Normal: the start as a whole, the running daemon only while it is late | the lab's rows under a Normal load and above it, and the price for an ordinary program; in a running daemon the capture and encoder threads stay at Normal, the children always | the setting itself; it ships off | canary, then the default |
 | 5 | the mesh waits for the process that is leaving; the adapter is made off the runtime's threads | a stand-in process that leaves late | without the word from the service it starts at once, as today | with the release |
 | 6 | the exit code is the word, the 2 s, the list of those leaving | a table of `ended()`; stand-in workers: not before 2 s, never a person's worker, never a third | `early_start_after_secs = 0` | canary, last |
 | 7 | docs | — | — | — |
@@ -229,7 +238,7 @@ What each step is worth, read in the lab, from the worker's birth to its first d
 | 1 | 4.5 s becomes 2.0 s | the start no longer waits for the load's end |
 | 2 | — | up to 10 s less |
 | 3 | — | `roomler status` answers at once and not up to 30 s later |
-| 4 | 4.5 s becomes 1.8 s; after step 1, 2.0 s becomes 1.2 s. Read with whole processes raised, not threads | without it step 6 does nothing: 0 of 6 rows |
+| 4 | 6.1 s becomes 3.7 s on Windows 2025 and 24.2 s becomes 13.3 s on Windows 2022, read in step 4's own form. With step 1, and whole processes raised by hand, 2.0 s became 1.2 s | without it step 6 does nothing: 0 of 6 rows |
 | 6 | — | the fault itself: 20 to 31 s, not the length of the load |
 
 ## Acceptance criteria
@@ -245,9 +254,10 @@ Each is read on a real Windows computer with a system install, and each red read
   busy the first hello still names its hardware encoders.
 - [ ] **AC3 (step 3).** After a restart in which the old worker's pipe is still held for some seconds, `named-pipe
   listener up` follows within 1 s of the old worker's end. The log holds one line about the wait, not one for each try.
-- [ ] **AC4 (step 4).** On the canary devices the control part's threads run at AboveNormal, and capture, encoders and
-  child programs at Normal. With eight busy programs at Normal priority, birth to first dial is shorter than on the same
-  device with the setting off, five starts each.
+- [ ] **AC4 (step 4).** On the canary devices, with eight busy programs at Normal priority, birth to first dial is shorter
+  than on the same device with the setting off, five starts each. Four minutes after each start the process stands at
+  Normal and none of its control part's threads is raised, and no child program was ever above Normal. In a week of ordinary use the log holds no
+  `the runtime was late` line from a time when no other program ran above Normal.
 - [ ] **AC5 (step 5).** While an old worker is leaving, `roomler status` says that the mesh waits for it. The mesh is up
   within 10 s of its end, on the same UDP port as before.
 - [ ] **AC6 (step 6), the fault itself.** Eight busy programs at AboveNormal priority on a test computer, the server
@@ -272,6 +282,9 @@ Each is read on a real Windows computer with a system install, and each red read
   watchdog's. This FR counts from the exit code and does not shorten that wait.
 - **A load above ours.** AboveNormal holds against programs at Normal and AboveNormal (4 of 4 rows). It does not hold
   against programs at High, which is the load of the original report. Few programs run there.
+- **The server's name.** Windows' name service stands at Normal, so beside programs at AboveNormal the lookup itself waits:
+  with a name the connection stood within 10 s of the dial in 11 of 32 starts, with an address in 8 of 8 (step 4's lab,
+  `windows-2025`, the server on the same runner).
 
 ## Open points
 
@@ -279,11 +292,14 @@ Each is read on a real Windows computer with a system install, and each red read
 - **O2.** Why the exit time is held to the load's end. Not proven, and the design does not depend on it.
 - **O3.** "The connection is back" can hardly be read on one runner, because the server there starves too: a hello was
   answered under load in 9 of 36 early rows. AC6 therefore wants the server on another computer.
-- **O4.** Step 4 was measured with whole processes raised. Its own PR reads it again with threads.
+- **O4.** Closed by step 4's lab: threads alone are not enough for the start, and raised all the time not shown to be free
+  in a running daemon.
 
 **Ruled by the coordinator on 2026-12-31:** the bound of 2 s; AboveNormal and only for the main and the runtime threads,
 off until the canary; a signed-in person's worker stays as today; the three waits at the same time, and no shorter bound for
-the probe; at most two leaving; O1 stays open.
+the probe; at most two leaving; O1 stays open. Step 4's lab asks for more than that ruling at the start (the whole process)
+and for less in a running daemon (only while it is late); accepted the same day, because it ships off
+and a canary comes first.
 
 ## Out of scope
 
@@ -309,3 +325,4 @@ the probe; at most two leaving; O1 stays open.
 | 2026-11-04 | a Windows 11 guest, 4 processors, eight programs at High | the issue: the signal came 80.6 s after the exit code, and the next worker started at the load's end |
 | 2026-12-31 | hosted runners, `windows-2025` | 0.4.271 red in 36 of 36 rows under load. The prototype (exit code as the word, no console host, no monitor lines, our priority not below the load) dialled 20 to 31 s after the exit code in 18 of 18. No product code was changed |
 | 2026-12-31 | — | Claimed. The design is ruled on; the steps start as drafts |
+| 2026-12-31 | hosted runners, `windows-2022` and `windows-2025` | Step 4's lab, in its own form (`control_priority`). Beside eight programs at Normal, birth to first dial 24.2 s became 13.3 s and 6.1 s became 3.7 s. Beside eight at AboveNormal a running daemon was silent for 47 and 185 s, and with `above` for 25 and 28 s. No runtime was late beside programs at Normal, so nothing was raised there |

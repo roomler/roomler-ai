@@ -169,10 +169,10 @@ exec roomlerd run
   ([`wix-perMachine/main.wxs:960-973`](../agents/roomlerd/wix-perMachine/main.wxs#L960-L973),
   [`win_service/lifecycle.rs:299`](../agents/roomlerd/src/win_service/lifecycle.rs#L299)).
   The worker takes either stop as an OS-initiated stop
-  ([`app.rs:6567-6574`](../agents/roomlerd/src/app.rs#L6567-L6574)), finds no
+  ([`app.rs:6580-6587`](../agents/roomlerd/src/app.rs#L6580-L6587)), finds no
   update in flight, and an ephemeral device deletes its own row, the one its
   run started as
-  ([`app.rs:6578-6587`](../agents/roomlerd/src/app.rs#L6578-L6587)).
+  ([`app.rs:6591-6600`](../agents/roomlerd/src/app.rs#L6591-L6600)).
 - `roomler status` on an ephemeral device says so
   (`ephemeral   yes — removes itself after inactivity, or on clean stop`).
 
@@ -256,7 +256,7 @@ A device's `ephemeral` (`crates/agent-core/src/config.rs:45-55`) is what the
 server answered the enrollment that wrote the file, on every enrollment. One
 that folds into a file already there keeps that file's settings and takes the
 rest from the fresh enrollment: the identity fields, and `ephemeral`
-(`preserve_operator_config`, `crates/agent-core/src/enrollment.rs:1207-1220`).
+(`preserve_operator_config`, `crates/agent-core/src/enrollment.rs:1208-1221`).
 That covers the three folds of `apply_enrollment` into the primary: onto a file
 with no enrollment in it (a one-row Mac person's), a `--replace`, and a
 re-enrollment into the same server and org. Before #4331 a fold kept the old
@@ -276,7 +276,7 @@ nature is fixed when the row is made:
 | A standard token, and the machine id's row is live and **ephemeral** | none: **409**, decided before the single-use token is spent, as the plan cap is (#4352: `refuse_live_ephemeral`, `crates/modules/fleet/src/agent.rs:642-656`, at `:408-410`, and again in every later round of `enroll_row`, `:568`) | nothing; the file is not written |
 
 A re-enrollment keeps the config's machine id
-(`agents/roomlerd/src/app.rs:3309-3317`), so the live row is the one it finds.
+(`agents/roomlerd/src/app.rs:3314-3322`), so the live row is the one it finds.
 An ephemeral device that enrolls again with a standard token while its row
 lives is therefore refused, and the token stays unused. Refreshed, the row
 would stay ephemeral, and the device, which records the row's kind, would
@@ -289,18 +289,18 @@ which stayed ephemeral; before #4331 the server also answered permanent for it,
 the token's kind rather than the row's.
 
 `--ephemeral` beside an existing config is still refused
-(`agents/roomlerd/src/app.rs:3300-3308`): the flag mints a random machine id,
+(`agents/roomlerd/src/app.rs:3305-3313`): the flag mints a random machine id,
 and a fold would put it on a real device's row.
 
 ### A second organization is never ephemeral (#4352)
 
 A secondary org (`[[orgs]]`) has no `ephemeral` (`OrgEntry`,
-`crates/agent-core/src/config.rs:2056-2114`), and a stop removes only the row
+`crates/agent-core/src/config.rs:2061-2119`), and a stop removes only the row
 its run started as ([below](#a-stop-removes-only-the-row-its-run-started-as-4352)),
 so nothing would ever remove an ephemeral secondary's row. An enrollment whose
 answer is ephemeral, and which would add an `[[orgs]]` entry or refresh one, is
-refused (`refuse_ephemeral_org`, `crates/agent-core/src/enrollment.rs:954-975`,
-decided in `apply_enrollment` at `:1097-1103`):
+refused (`refuse_ephemeral_org`, `crates/agent-core/src/enrollment.rs:955-976`,
+decided in `apply_enrollment` at `:1098-1104`):
 
 | The answer | The config file | The row |
 |---|---|---|
@@ -328,11 +328,11 @@ that swap would put an ephemeral row beside another org.
 
 The daemon keeps the row it started as: its primary's server, org, `agent_id`
 and `ephemeral` (`updater::RunRow`, taken at
-`agents/roomlerd/src/app.rs:5249`). On an OS stop the gate
+`agents/roomlerd/src/app.rs:5254`). On an OS stop the gate
 (`updater::should_self_unenroll`, `agents/roomlerd/src/updater.rs:481-487`,
 unchanged) reads the run's own `ephemeral`, and the removal targets the run's
 own row (`updater::stop_removal`, `:6270-6299`, at
-`agents/roomlerd/src/app.rs:6578-6606`):
+`agents/roomlerd/src/app.rs:6591-6619`):
 
 | The file at the stop | The stop removes |
 |---|---|

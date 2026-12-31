@@ -293,7 +293,7 @@ above).
   written. A folder on the way that is not there is made with the writer's seal. A removal walks with
   `machine_owned_if_there`, which makes nothing.
 - The machine config's save holds its folder once, before the save's close and the repair (`hold_for_a_save`,
-  `crates/agent-core/src/config.rs:5281`), and writes the temp file, the `.prev` and the config below that handle
+  `crates/agent-core/src/config.rs:5287`), and writes the temp file, the `.prev` and the config below that handle
   under the names a save by path uses. A refusal stops the save with the config as it was, and its error names the
   folder and why.
 - The repair, the adoption, Setup's seal of the parent and a save's close keep their own judgement, and open each
@@ -318,11 +318,11 @@ above).
   is moved, with one INFO line. A copy that is kept as found is opened by the walk too (`keep_as_found`,
   `crates/agent-core/src/machine_tree.rs:5474`).
 - Setup's probe holds the folder a save holds and makes the save's temp file below it (`probe_held`,
-  `crates/agent-core/src/config.rs:4281`). A parent or machine folder another account owns is left as found and
+  `crates/agent-core/src/config.rs:4287`). A parent or machine folder another account owns is left as found and
   answers as a probe by path did, with one INFO line naming the folder and its owner: on the background-service
   role Setup's take takes it for Administrators, and the save's own hold refuses it otherwise.
 - After it takes and seals the parent, and before the enroll, Setup looks at the machine folder and makes nothing
-  (`check_machine_folder_before_the_token`, `crates/agent-core/src/config.rs:5886`, from `seal_parent`,
+  (`check_machine_folder_before_the_token`, `crates/agent-core/src/config.rs:5892`, from `seal_parent`,
   `agents/roomler-setup/src/machine_write.rs:519`). A link, an entry that is not a folder, or one that ends elsewhere
   there stops Setup, in words that say what was found. A machine folder another account owns is left for the take
   after the enroll, with one INFO line; any other refusal is a warning. So Setup stops before the token at a link its
@@ -335,11 +335,11 @@ above).
   (below): it runs whatever the takes and the seal answered, looks at `%ProgramData%` and the parent too, and stops at
   a parent or machine folder another account still owns.
 - Setup's take takes the parent first and then makes the machine folder below it by handle (`make_machine_folder`,
-  `crates/agent-core/src/config.rs:5699`), never in a parent another account owns. A link, an entry that is not a
+  `crates/agent-core/src/config.rs:5705`), never in a parent another account owns. A link, an entry that is not a
   folder, or one that ends elsewhere at the machine folder is an error that names what was found. With
   `ROOMLERD_MACHINE_TREE_HELD=0` the take keeps its order from before P3b: the machine folder made by path first, and
-  nothing taken when that fails (`take_machine_folder`, `:5659`). Setup's seal makes the parent by handle, never
-  through a link (`make_machine_parent`, `:5725`).
+  nothing taken when that fails (`take_machine_folder`, `:5665`). Setup's seal makes the parent by handle, never
+  through a link (`make_machine_parent`, `:5731`).
 - The service's restart record is written below the held machine folder (`write_record_in`,
   `agents/roomlerd/src/supervision.rs:668`), and the unattended `recordings` folder is made and sealed by the walk's
   leaf policy (`prepare_unattended_in`, `agents/roomlerd/src/recording/folder.rs:102`). The recorder's own writes
@@ -380,7 +380,7 @@ above).
   read's words (a fresh config written in place of one that is not carried over, or a last good copy used) are said
   only once the install goes on.
 - Setup and `roomlerd enroll --machine-global` say of a machine config that is not private that it "is not carried
-  over" (`describe_not_private`, `crates/agent-core/src/config.rs:4231`); before, "is set aside", which was not true
+  over" (`describe_not_private`, `crates/agent-core/src/config.rs:4237`); before, "is set aside", which was not true
   in every tree.
 - Each WARN for the held switch names the variable that turned it off, with its value
   (`held_switch_turned_off_by`, `crates/agent-core/src/machine_tree.rs:710`): the crash recorder's, the service
@@ -393,12 +393,12 @@ above).
   sequence (`seal_parent`, `agents/roomler-setup/src/machine_write.rs:519`): the parent taken, then sealed (no seal
   follows a take that failed), then an existing machine folder that an account other than an administrator of this
   computer owns taken, then the look at `%ProgramData%`, the parent and the machine folder, whatever the takes and
-  the seal answered (`check_machine_folder_before_the_token`, `crates/agent-core/src/config.rs:5886`). The look
+  the seal answered (`check_machine_folder_before_the_token`, `crates/agent-core/src/config.rs:5892`). The look
   stops Setup before the token, in words that say what was found and what to do:
   - a link, an entry that is not a folder, or one that ends elsewhere, at the parent or at the machine folder;
   - a parent or machine folder that such an account still owns, or that this process may not open, once its take
     had its turn: its take failed, or, at the machine folder, `ROOMLERD_MACHINE_TREE_REPAIR=0` turned the take off
-    (`not_taken_for_administrators`, `:5943`, names the variable, and no command);
+    (`not_taken_for_administrators`, `:5949`, names the variable, and no command);
   - a link, an entry that is not a folder, or one that ends elsewhere at `%ProgramData%` itself, judged as the
     save's walk judges its base (`HeldPath::base`), in words that say what was found there and that the
     machine-global install does not write through it, naming no command (D1).
@@ -425,12 +425,12 @@ above).
   final path. A thread that already acts as another account is refused it. Where the process does not hold the right,
   as where a policy takes it from Administrators, the take fails with a warning, and the look stops Setup (above).
   Setup's probe leaves such a parent or machine folder to the take, with one INFO line (`probe_held`,
-  `crates/agent-core/src/config.rs:4281`). Where the walk to the machine folder is refused below a parent that keeps
+  `crates/agent-core/src/config.rs:4287`). Where the walk to the machine folder is refused below a parent that keeps
   Administrators out, the close closes the parent first, as found, and walks once more, so that what the machine
   folder holds is judged against the parent as found (`close_and_keep_aside_for_a_take`,
   `crates/agent-core/src/machine_tree.rs:5011`).
 - Setup takes an existing machine folder that such an account owns before the token, in a hold of its own, as the
-  take after the enroll takes it (`take_existing_machine_folder`, `crates/agent-core/src/config.rs:5840`). It
+  take after the enroll takes it (`take_existing_machine_folder`, `crates/agent-core/src/config.rs:5846`). It
   makes nothing: a machine folder that is not there stays so until the save after the enroll makes it, sealed. The
   take after the enroll is unchanged.
 - The parent's take writes the owner, then the DACL, on one handle: the owner goes first, so that what the parent
@@ -451,7 +451,7 @@ above).
 
   Where either refuses any state, or the entry cannot be read again, Setup stops before the token
   (`NotTaken::OwnerOnly`, `crates/agent-core/src/machine_tree.rs:1543`; `untaken_before_the_token`,
-  `crates/agent-core/src/config.rs:5780`), in words that say that Administrators own the entry now, that its
+  `crates/agent-core/src/config.rs:5786`), in words that say that Administrators own the entry now, that its
   permissions could not be rewritten, with the error, what refuses it, and how to reset its permissions. No credit is
   given for a repair after the token. No seal follows a take that failed, and nothing before the token takes an
   inherited entry away. The save after the enroll seals the machine folder, but only after the token, and until then
@@ -463,7 +463,7 @@ above).
   there; the look passes such a folder, and the save after the enroll seals it.
 - A stop names a command only where one acts on the entry itself and works there. The one it names is the reset of the
   permissions of the parent or the machine folder after a take that wrote only its owner,
-  `icacls "<the folder>" /reset /L` (`RESET_COMMAND`, `crates/agent-core/src/config.rs:5963`): what the folder
+  `icacls "<the folder>" /reset /L` (`RESET_COMMAND`, `crates/agent-core/src/config.rs:5969`): what the folder
   inherits is derived again, at the parent for Administrators, and, run at a junction or a symbolic link, it changes
   the link itself, never what it leads to. The words for a parent or machine folder that is still another account's,
   or that this process may not open, name no command (`not_taken_for_administrators`): they say whose it is and why
@@ -483,13 +483,13 @@ above).
 | the SystemContext attempt record (`agents/roomlerd/src/win_service/system_context_attempt.rs:158-162`, `:214-233`) | `create_dir_all(parent)`, `create_fresh(tmp)`, `seal_new_record`, `fs::rename` | `HeldPath` on the machine parent, `write_file(.., Seal::Readable)` |
 | the machine attention file (`crates/agent-core/src/notify.rs:123-166`, `:218-229`, `:315-319`, `:339-349`) | `create_dir_all`, `fs::write`, `remove_file` | `write_file` and `remove_file`, `Seal::Readable`; a person's own attention file in their profile is unchanged |
 | the companion's launch marker (`agents/roomlerd/src/companion/launch_once.rs:153-222`, `:248-277`, `:572`) | `create_dir_all`, `create_new`, `remove_file` | `write_file_new` (the first one wins, as `create_new` does today), `remove_file`, `Seal::Private` |
-| the peer-presence lock (`agents/roomlerd/src/system_context/peer_presence.rs:75-79`, `:177-251`, `:256-287`) | `create_dir_all`, `fs::write`, `remove_file` | `HeldPath::base(machine_program_data())` and `sealed_dir(<its folder>, Seal::Readable)`, then `write_file` and `remove_file`; its reader (`app.rs:8299`) reads through the same `HeldPath` (D4). Decided in P3a: the path stays, behind `HeldPath`; a worker running as SYSTEM writes it, and a worker that is not SYSTEM no longer does (nothing has decided on the lock since 0.3.0-rc.7) |
-| the machine config's saves (`crates/agent-core/src/config.rs:4365`, `:5185`, `:5987`) | `create_fresh` and `fs::rename`, after `repair(writing = true)` sealed the folder | `write_file` below the held machine folder |
+| the peer-presence lock (`agents/roomlerd/src/system_context/peer_presence.rs:75-79`, `:177-251`, `:256-287`) | `create_dir_all`, `fs::write`, `remove_file` | `HeldPath::base(machine_program_data())` and `sealed_dir(<its folder>, Seal::Readable)`, then `write_file` and `remove_file`; its reader (`app.rs:8312`) reads through the same `HeldPath` (D4). Decided in P3a: the path stays, behind `HeldPath`; a worker running as SYSTEM writes it, and a worker that is not SYSTEM no longer does (nothing has decided on the lock since 0.3.0-rc.7) |
+| the machine config's saves (`crates/agent-core/src/config.rs:4371`, `:5191`, `:5993`) | `create_fresh` and `fs::rename`, after `repair(writing = true)` sealed the folder | `write_file` below the held machine folder |
 | the repair's and the adoption's opens (`machine_tree.rs:968-980`, `:1361-1427`) | `win::open` of the whole path | `HeldPath::walk` |
 | a save's close, keeping aside what was not the machine's (`crates/agent-core/src/machine_tree.rs:5353`) | `MoveFileExW` of two paths | P3b-1: `rename_entry_where_none_is` below the machine folder held by the keep-aside's own walk, which alone holds a folder or parent another account owns |
 | the restart record (`agents/roomlerd/src/supervision.rs:668`) | `File::create` and `fs::rename` beside the config | P3b-1: `HeldPath::machine_owned` on the machine folder, then `write_file(.., Seal::Private)` |
 | the unattended `recordings` folder (`agents/roomlerd/src/recording/folder.rs:102`) | `create_dir_all`, then a DACL set by path | P3b-1: `HeldPath::machine_owned(.., Seal::Private)`, the leaf policy |
-| Setup's probe, take and seal (`crates/agent-core/src/config.rs:4281`, `:5699`, `:5725`) | `create_dir_all`, `File::create`, `remove_file` | P3b-1: `machine_owned` and `write_temp`; `open_or_make_dir` below the held parent, or below `%ProgramData%` opened as itself; before the token, a look at the machine folder that makes nothing (`:5886`) |
+| Setup's probe, take and seal (`crates/agent-core/src/config.rs:4287`, `:5705`, `:5731`) | `create_dir_all`, `File::create`, `remove_file` | P3b-1: `machine_owned` and `write_temp`; `open_or_make_dir` below the held parent, or below `%ProgramData%` opened as itself; before the token, a look at the machine folder that makes nothing (`:5892`) |
 | the machine folder's one-time segment move (`migrate_legacy_trees`, `crates/agent-core/src/appdirs.rs:963`) | one rename by path | retired in P3b-1 (D7) |
 | the key folder's seal, where the config's folder is the machine folder (`agents/roomlerd/src/peer_auth.rs:1435`) | `create_dir_all` | P3b-2: `HeldPath::machine_owned(.., Seal::Private)`; a person's own config folder by path, as before |
 | the GPU clock pin's marker in `service-logs` (`agents/roomlerd/src/gpu_clock.rs:433`, `:452`) | `fs::write`, `fs::remove_file` | P3b-2: `write_file` and `remove_file` through `held_logs::held_file` |
@@ -498,7 +498,7 @@ above).
 | the stall capture's prune, in the folder it is given (`agents/roomlerd/src/thread_dump.rs:67`, `:157`) | `read_dir` and `remove_file`, on every OS | P3b-2: only where a report is written (macOS, Linux); on Windows nothing is removed |
 | a copy kept as found (`crates/agent-core/src/machine_tree.rs:5474`) | any file the walk opens | P3b-2: a plain file of one link, or the save stops |
 | the gate (D8) | none | P3b-2: `machine_folder_gate`, a test that reads the source and fails on a new write by path in the machine folder (below) |
-| Setup's look before the token (`crates/agent-core/src/config.rs:5886`) | the machine folder alone; a stop only at a link, an entry that is not a folder, or one that ends elsewhere there, and no look after a failed take or seal | P3b-3: `%ProgramData%`, the parent and the machine folder, whatever the takes and the seal answered; a stop wherever the save's own hold would refuse (D12) |
+| Setup's look before the token (`crates/agent-core/src/config.rs:5892`) | the machine folder alone; a stop only at a link, an entry that is not a folder, or one that ends elsewhere there, and no look after a failed take or seal | P3b-3: `%ProgramData%`, the parent and the machine folder, whatever the takes and the seal answered; a stop wherever the save's own hold would refuse (D12) |
 | the takes of the parent and the machine folder (`crates/agent-core/src/machine_tree.rs:1695`, `:1370`) | the owner, and for the parent what it inherits derived again; the machine folder taken only after the enroll | P3b-3: for an owner that is not an administrator, the DACL too (the trust transition); a folder whose DACL keeps Administrators out opened with the right to restore files and directories, on the take's own thread, for that one open; an existing machine folder such an account owns taken before the token; and a take that wrote only the owner of the parent or the machine folder stops Setup where a start's check or the look would refuse that folder as the take leaves it, in any state it may end in |
 
 ### P3b-2: the gate (D8)
@@ -856,7 +856,7 @@ Each takes its default (2026-11-12); the operator may overturn any of them.
 - **D4. The presence lock's folder**, which sits directly below `%ProgramData%`, outside the machine folder
   (`peer_presence.rs:75-79`). Options: keep its path, behind `HeldPath`; or move it below the machine folder.
   **Default: keep the path, behind `HeldPath`, in P3.** The leaf policy covers it, and moving it changes what its
-  reader reads (`app.rs:8299`) for no gain. Decided in P3a: the path stays, behind `HeldPath`; a worker running as
+  reader reads (`app.rs:8312`) for no gain. Decided in P3a: the path stays, behind `HeldPath`; a worker running as
   SYSTEM writes it, and a worker that is not SYSTEM no longer does (nothing has decided on the lock since
   0.3.0-rc.7).
 - **D5. File-transfer staging** (`agents/roomlerd/src/files.rs:1694-1696`). Options: in this FR; a design pass of
@@ -892,7 +892,7 @@ Each takes its default (2026-11-12); the operator may overturn any of them.
   P3b-3, Setup spending the enrollment token only on a machine tree its save will accept.
 - **D10. Who may read `crashes`.** Options: SYSTEM and Administrators alone (`Seal::Private`); Users read and list
   as well (`Seal::Readable`). **Default: Users read and list.** A worker that runs as the signed-in person
-  drains the supervisor's records from that folder (`app.rs:2705-2712`, `crash_recorder.rs:571`); without read
+  drains the supervisor's records from that folder (`app.rs:2710-2717`, `crash_recorder.rs:571`); without read
   those records would stay on the device. Only the write side closes.
 - **D11. The recorder's own writes inside `recordings`** (`agents/roomlerd/src/recording/recorder.rs`, `mp4.rs`,
   `export.rs`, `manager.rs`). Options: in this FR; a design pass of its own. **Default, taken on 2026-12-05: a design
@@ -904,7 +904,7 @@ Each takes its default (2026-11-12); the operator may overturn any of them.
   the save would refuse. **Added and decided in P3b-3: Setup spends the enrollment token only on a machine tree its
   save will accept.** After its takes and its seal, and before the enroll, Setup looks at `%ProgramData%`, the
   parent and the machine folder, whatever the takes and the seal answered, and makes nothing
-  (`check_machine_folder_before_the_token`, `crates/agent-core/src/config.rs:5886`). It stops before the token
+  (`check_machine_folder_before_the_token`, `crates/agent-core/src/config.rs:5892`). It stops before the token
   wherever the save's own hold (`HeldPath::machine_owned`) or its check would refuse the tree: a link, an entry that
   is not a folder, or one that ends elsewhere, at any of the three; a parent or machine folder that an account other
   than an administrator of this computer still owns, or that this process may not open, once its take had its turn

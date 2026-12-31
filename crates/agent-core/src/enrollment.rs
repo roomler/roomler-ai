@@ -598,6 +598,7 @@ fn fresh_config(issued: Issued) -> AgentConfig {
         ws_path_wake: None,
         rc_sessions_survive_reattach: None,
         control_ws_handover: None,
+        control_priority: None,
         overlay_warm_relay: None,
         overlay_quic_async: None,
         overlay_vpn_vantage: None,

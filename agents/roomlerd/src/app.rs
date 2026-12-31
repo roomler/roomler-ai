@@ -1701,11 +1701,16 @@ pub fn main() -> Result<()> {
     // second thread: the runtime below starts its workers.
     #[cfg(target_os = "windows")]
     roomlerd::appdirs::pin_system_folders(roomlerd::win_token::own_user_sid().as_deref());
+    // FR-171 — before the runtime starts its threads.
+    roomlerd::control_priority::this_thread();
     if let Some(code) = answer_stall_watch_cost() {
         std::process::exit(code);
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        // FR-171 — a worker thread is known by its first rest: the blocking pool's
+        // threads never come here.
+        .on_thread_park(roomlerd::control_priority::this_thread)
         .build()
         .expect("Failed building the Runtime");
     let res = rt.block_on(daemon_main());
@@ -5588,6 +5593,14 @@ async fn run_cmd(
     // FR-100 P1c — and every other live key it holds (`peer_auth`), from the
     // same config: a fresh `new` judges offers under `audit` until told.
     remote_cfg.adopt_local(&cfg);
+    // FR-171 — a worker the service started above Normal goes back there once its
+    // server is reached.
+    if roomlerd::control_priority::starts_raised() {
+        tokio::spawn(roomlerd::control_priority::end_of_the_start(
+            localapi_connected.clone(),
+            roomlerd::control_priority::START_AT_MOST,
+        ));
+    }
     // P6: the declared-route reconciler — converges `[[tunnel_routes]]`
     // from the loaded config into live hub flows, and backs the LocalAPI
     // Route* verbs (persisting through the write lock).

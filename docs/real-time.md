@@ -2084,7 +2084,7 @@ only where both say `act` ([what a device is told](#how-an-agent-socket-ended-35
 
 | Whose | Switch | Values | Takes effect |
 |---|---|---|---|
-| the device's | `control_ws_handover` in its config (`roomler config set control_ws_handover off`; `crates/agent-core/src/config_surface.rs:758`). The device's own: the server can never write it (`agents/roomlerd/src/remote_config.rs:229`) | `shadow` (unset, the default) · `act` · `off` | `off`, and `act` after `shadow`: at the next network change, with no restart (`RemoteConfigServices::control_ws_handover`, `agents/roomlerd/src/remote_config.rs:564`). Anything after `off`: at the device's next connection, when its hello says the verb |
+| the device's | `control_ws_handover` in its config (`roomler config set control_ws_handover off`; `crates/agent-core/src/config_surface.rs:768`). The device's own: the server can never write it (`agents/roomlerd/src/remote_config.rs:229`) | `shadow` (unset, the default) · `act` · `off` | `off`, and `act` after `shadow`: at the next network change, with no restart (`RemoteConfigServices::control_ws_handover`, `agents/roomlerd/src/remote_config.rs:564`). Anything after `off`: at the device's next connection, when its hello says the verb |
 | the server's | `rc.control_ws_handover` (`ROOMLER__RC__CONTROL_WS_HANDOVER`) | `shadow` (the default) · `off` · `act` | at each device's next connection, after a server restart |
 
 A device told `act` by its server does `act` only where its own key says `act` too, and
@@ -2215,7 +2215,7 @@ signaling: a socket of this daemon reached the server, so the reconnect wait is 
 
 **The switch.** `ws_path_wake` in the device's config, on unless set off
 (`roomler config set ws_path_wake off`, or `ROOMLERD_WS_PATH_WAKE=0`;
-`crates/agent-core/src/config_surface.rs:734`). Each loop reads it once, when it starts
+`crates/agent-core/src/config_surface.rs:744`). Each loop reads it once, when it starts
 (`path_wake_from_config`, `agents/roomlerd/src/ws_connect.rs:366`), so a change takes
 effect at the next restart. It is the device's own, as `ws_flat_redial` is: the server's
 remote config has no such field.

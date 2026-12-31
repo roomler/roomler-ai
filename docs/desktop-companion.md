@@ -289,7 +289,7 @@ On Windows, when the device service is registered machine-wide (`scmService`), t
 uses the machine config only when this process judged it the machine's as found, by the rule
 `roomlerd re-enroll` and `roomlerd org` load it with (#3666,
 [`security-baseline.md`](security-baseline.md)), through the one open it reads it by
-(`config::read_machine_config`, `crates/agent-core/src/config.rs:5443`; `active_config_in`,
+(`config::read_machine_config`, `crates/agent-core/src/config.rs:5449`; `active_config_in`,
 `agents/roomler-desktop/src/commands.rs:461`), with the check always on, whatever
 `ROOMLERD_MACHINE_TREE_CHECK` reads (that switch is the service's). Choosing and reading the
 machine config repairs nothing, reads no copy and writes nothing in the machine folder. A
@@ -765,7 +765,7 @@ sequenceDiagram
 
 - **It is not a crash.** The restart leaves through the same internal shutdown an auto-update
   uses, so the clean shutdown is recorded and the crash / rollback accounting never sees it
-  (`exit_for_requested_restart`, `agents/roomlerd/src/app.rs:2676`).
+  (`exit_for_requested_restart`, `agents/roomlerd/src/app.rs:2681`).
 - ⚠️ **A virtual-desktop host reaps its own desktop before it exits (#1684).** On Linux the
   daemon may run a virtual desktop (Xvfb + WM + apps, `ROOMLERD_VIRTUAL_DESKTOP=1`), and under
   systemd `KillMode=control-group` whatever it spawned that outlives it — the desktop's
@@ -2793,7 +2793,7 @@ flowchart TD
 - **A restart, not a loop.** launchd relaunches the net's exit as it does any non-zero exit, one start per 10 s at most
   (the plist's `ThrottleInterval`). The net marks no clean shutdown, so a run that it ends before the run has been
   healthy for 5 minutes counts as a crash at the next start, as any other would, and the crash-loop rollback still
-  counts it (`app.rs:4912`). A relaunched daemon makes a new connection at its start, and the first read decides for it.
+  counts it (`app.rs:4917`). A relaunched daemon makes a new connection at its start, and the first read decides for it.
 - **Why a code of its own.** 9, `RESTART_REQUESTED_EXIT_CODE`, is a requested restart: it says no failure happened, and
   the macOS (FR-43) and Windows supervisors keep it out of their crash records. The net's exit is a failure, so it
   leaves with 32, `APPKIT_ENDED_EXIT_CODE`, which no other exit in the tree uses, which is outside the Linux units'
@@ -3914,7 +3914,7 @@ Who calls them, and how each is read:
 | Caller | Runs | Taken as |
 |---|---|---|
 | the tray's Approve and Deny (`cmd_consent_approve`, `agents/roomler-desktop/src/commands.rs:2979`) and the banner's Disconnect (`cmd_rc_disconnect`, `:3275`) | as the person, in their session | the screen's session |
-| `roomlerd consent --session <id> --approve` and `roomler rc --disconnect <id>` (`consent_cmd`, `agents/roomlerd/src/app.rs:2924`; `rc_cmd`, `:2821`) from the person's own shell | the same | the screen's session, and from an elevated prompt as an elevated administrator too |
+| `roomlerd consent --session <id> --approve` and `roomler rc --disconnect <id>` (`consent_cmd`, `agents/roomlerd/src/app.rs:2929`; `rc_cmd`, `:2826`) from the person's own shell | the same | the screen's session, and from an elevated prompt as an elevated administrator too |
 | the native consent panel and the Windows badge's Disconnect | in the daemon | never on the pipe |
 
 The tests, in `crates/localapi`: `the_screen_decision_table` (every row above, a per-user daemon

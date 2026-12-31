@@ -108,7 +108,7 @@ roomler config set display_match auto     # auto (default) | always | never
 - **Read live** at every request ([`display_match.rs:1259`](../agents/roomlerd/src/display_match.rs#L1259)
   `set_device_policy`).
 - ⚠️ A value this build does not know reads as `never`, the strictest, and never fails the config file
-  ([`config.rs:2979`](../crates/agent-core/src/config.rs#L2979) `DisplayMatchPolicy`).
+  ([`config.rs:2984`](../crates/agent-core/src/config.rs#L2984) `DisplayMatchPolicy`).
 
 ## Who is at the screen
 

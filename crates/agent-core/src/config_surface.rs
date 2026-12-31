@@ -420,6 +420,16 @@ const KEYS: &[KeyMeta] = &[
         description: "Ask the OS to stay awake so this device stays reachable (FR-55). `on-ac` is the setting a laptop usually wants. A live remote-control or SSH session ALWAYS holds the machine awake regardless of this. ⚠️ macOS clamshell sleep (lid closed, no external display) ignores it — an OS limit, not a setting. Default: never.",
     },
     KeyMeta {
+        key: "control_priority",
+        group: Group::Device,
+        tier: Tier::Advanced,
+        // LIVE: `adopt_local` hands it to the running threads. The service reads
+        // the machine's config itself, for its own thread and the next start.
+        live: true,
+        kind: "enum:normal|above|high",
+        description: "FR-171 - Windows only: how far above ordinary programs the control part of the daemon runs, so that a computer whose processors are all taken stays reachable. `normal` (empty; the default) is beside them. `above` is level with a program at Above Normal, `high` with one at High and above it. Raised are the whole process while it starts, until its control connection stands and for two minutes at most, and after that only the threads that hold the connection, and only while they get no turn for two seconds and for a minute after: beside ordinary programs nothing is raised. Not the encoder, not the capture and no program the daemon starts, so a remote command still waits its turn. Live for a running daemon; the service that starts it reads the machine's config within a minute, and starts only a worker that runs as SYSTEM above Normal. On a per-user install Windows runs the whole daemon Below Normal, and `above` comes out level with ordinary programs. On Linux and macOS the key does nothing.",
+    },
+    KeyMeta {
         key: "companion_autostart",
         group: Group::Device,
         tier: Tier::Standard,
@@ -2153,6 +2163,7 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "ws_path_wake" => cfg.ws_path_wake.map(fmt_bool),
         "rc_sessions_survive_reattach" => cfg.rc_sessions_survive_reattach.map(fmt_bool),
         "control_ws_handover" => cfg.control_ws_handover.clone(),
+        "control_priority" => cfg.control_priority.clone(),
         "overlay_warm_relay" => cfg.overlay_warm_relay.map(fmt_bool),
         "overlay_quic_async" => cfg.overlay_quic_async.map(fmt_bool),
         "overlay_vpn_vantage" => cfg.overlay_vpn_vantage.map(fmt_bool),
@@ -2602,6 +2613,7 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         // FR-22 Part 5 — stored as its word, like `path_model`. `act` is not
         // declared: this build does no more than `shadow`.
         "control_ws_handover" => cfg.control_ws_handover = parse_declared(key, value, None)?,
+        "control_priority" => cfg.control_priority = parse_declared(key, value, None)?,
         "overlay_warm_relay" => cfg.overlay_warm_relay = parse_tribool(value)?,
         "overlay_quic_async" => cfg.overlay_quic_async = parse_tribool(value)?,
         "overlay_vpn_vantage" => cfg.overlay_vpn_vantage = parse_tribool(value)?,
@@ -3563,6 +3575,9 @@ mod tests {
             // FR-22 Part 5 — re-seeded by `adopt_local`; every MAJOR network
             // change reads it.
             "control_ws_handover",
+            // FR-171 — re-seeded by `adopt_local`, which hands it to the running
+            // threads.
+            "control_priority",
             // FR-135 §7.1 — re-seeded by `adopt_local`; each session's open
             // reads them.
             "rc_media_legacy",
@@ -5471,6 +5486,36 @@ mod tests {
                 "{bad:?} must be refused"
             );
         }
+    }
+
+    /// FR-171 — `control_priority`: the three levels are stored as their words,
+    /// blank clears the key (the default, `normal`), and any other word is
+    /// refused, not read as `normal` without a word. A live key.
+    #[test]
+    fn control_priority_set_echo_clear_and_validate() {
+        let key = "control_priority";
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(current_value(&cfg, key), None, "nothing is set as shipped");
+        for (said, kept) in [(" Above ", "above"), ("HIGH", "high"), ("normal", "normal")] {
+            apply(&mut cfg, key, Some(said)).unwrap();
+            assert_eq!(cfg.control_priority.as_deref(), Some(kept));
+            let entry = entry_for(&cfg, key).unwrap();
+            assert_eq!(entry.value.as_deref(), Some(kept));
+            assert!(!entry.restart_required, "a live key");
+        }
+        for bad in ["realtime", "on", "1", "above,high", "low"] {
+            assert!(
+                apply(&mut cfg, key, Some(bad)).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        assert_eq!(
+            cfg.control_priority.as_deref(),
+            Some("normal"),
+            "a refusal changes nothing"
+        );
+        apply(&mut cfg, key, Some("")).unwrap();
+        assert_eq!(cfg.control_priority, None, "blank clears to the default");
     }
 
     /// FR-148 D46 — `inflight_budget`: `off`, `shadow` and `on` are stored,

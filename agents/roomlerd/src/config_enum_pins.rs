@@ -88,6 +88,21 @@ fn control_ws_handover_declares_every_level_the_device_reads() {
     );
 }
 
+/// `control_priority::Level::of`, at the start and at each local change, from the
+/// config itself.
+#[test]
+fn control_priority_declares_every_level_the_daemon_reads() {
+    use crate::control_priority::Level;
+    let levels = Level::ALL.map(|level| match level {
+        Level::Normal | Level::Above | Level::High => level,
+    });
+    pin_declared_values(
+        "control_priority",
+        |cfg| Level::of(cfg.control_priority.as_deref()),
+        &levels,
+    );
+}
+
 /// `media_inflight::mode`, once per pump, through `INFLIGHT_BUDGET`.
 #[test]
 fn inflight_budget_declares_every_mode_the_pump_reads() {
@@ -207,6 +222,7 @@ fn every_enum_key_is_pinned() {
         "power_policy",
         "external_consent_mode",
         "control_ws_handover",
+        "control_priority",
         // `encode::ffmpeg::encoder`'s tests, beside `QsvRateMode::parse`.
         "qsv_rate_mode",
         // `roomler_node_core::config_surface`'s tests: typed fields.
