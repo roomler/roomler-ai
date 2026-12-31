@@ -425,7 +425,7 @@ and passes.
 
 | Opt-in | Tests | What they do | CI step that sets it |
 |---|---|---|---|
-| `ROOMLERD_TEST_REAL_CLIPBOARD=1` | the clipboard round trip, every OS ([`clipboard.rs:4335`](../agents/roomlerd/src/clipboard.rs#L4335)); the change gate on X11 ([`:2633`](../agents/roomlerd/src/clipboard.rs#L2633), which also needs `ROOMLERD_TEST_X11=1`) and on a Mac ([`:3545`](../agents/roomlerd/src/clipboard.rs#L3545)) | write the clipboard; on X11, take `CLIPBOARD`, which empties it | "The real clipboard on X11", "… on a Mac", "… on Windows" ([`ci.yml:1351`](../.github/workflows/ci.yml#L1351), [`:1756`](../.github/workflows/ci.yml#L1756), [`:3841`](../.github/workflows/ci.yml#L3841)) |
+| `ROOMLERD_TEST_REAL_CLIPBOARD=1` | the clipboard round trip, every OS ([`clipboard.rs:4335`](../agents/roomlerd/src/clipboard.rs#L4335)); the change gate on X11 ([`:2633`](../agents/roomlerd/src/clipboard.rs#L2633), which also needs `ROOMLERD_TEST_X11=1`) and on a Mac ([`:3545`](../agents/roomlerd/src/clipboard.rs#L3545)) | write the clipboard; on X11, take `CLIPBOARD`, which empties it | "The real clipboard on X11", "… on a Mac", "… on Windows" ([`ci.yml:1351`](../.github/workflows/ci.yml#L1351), [`:1756`](../.github/workflows/ci.yml#L1756), [`:3862`](../.github/workflows/ci.yml#L3862)) |
 | `ROOMLERD_TEST_X11=1` | `capture::pointer::x11_tests` ([`pointer.rs:325`](../agents/roomlerd/src/capture/pointer.rs#L325)), `capture::x11_cursor::x11_tests` ([`x11_cursor.rs:422`](../agents/roomlerd/src/capture/x11_cursor.rs#L422)) and `input::layout_x11`'s `x11_real_switch_round_trip` ([`layout_x11.rs:838`](../agents/roomlerd/src/input/layout_x11.rs#L838)), which until #3813 ran on any display they reached; and, from before, `indicator::x11`, `capture::xwayland_probe_tests`, `keep_busy::host_x11` and `virtual_desktop`'s X tests | move the pointer, set the root cursor, replace the layouts with `setxkbmap` and leave `us` behind, send XTest input, put a window up | the Xvfb step, "The recorder's pointer (FR-85 P1d) and keep busy (FR-92 P3) on X11" ([`ci.yml:1207`](../.github/workflows/ci.yml#L1207)) |
 
 - **The gate.** A real-clipboard test calls `clipboard::real_clipboard_opted_in` first
@@ -444,7 +444,7 @@ and passes.
 - **One test at a time (#3876).** Both runs of each step pass `--test-threads=1`, so that each
   grep finds its line whole. The runs without the opt-in are
   [`ci.yml:1362`](../.github/workflows/ci.yml#L1362),
-  [`:1763`](../.github/workflows/ci.yml#L1763) and [`:3849`](../.github/workflows/ci.yml#L3849).
+  [`:1763`](../.github/workflows/ci.yml#L1763) and [`:3870`](../.github/workflows/ci.yml#L3870).
   A skip line is one `eprintln!` of four pieces, the variable's name and the test's among them
   ([`clipboard.rs:2614`](../agents/roomlerd/src/clipboard.rs#L2614)). Stderr is not buffered,
   so each piece is a write of its own. On several threads, libtest prints a finished test's
@@ -556,8 +556,8 @@ lanes run under it:
 - `ci.yml`'s `windows-agent-sessions`: the whole `roomlerd --lib` suite, as three shards since
   FR-166 ([`ci.yml:2306`](../.github/workflows/ci.yml#L2306)); and its `windows-agent-extras`:
   tunnel-core's lib tests with the overlay features
-  ([`:3887`](../.github/workflows/ci.yml#L3887)) and the CLI's
-  ([`:3890`](../.github/workflows/ci.yml#L3890)), each under an audit of its own binary (#4550).
+  ([`:3908`](../.github/workflows/ci.yml#L3908)) and the CLI's
+  ([`:3911`](../.github/workflows/ci.yml#L3911)), each under an audit of its own binary (#4550).
   Shard 1 of `windows-agent-sessions` runs the slow set alone, the `tcp_shape` cells, which bind
   nothing, and says so ([`ci.yml:2304`](../.github/workflows/ci.yml#L2304)); shards 2 and 3 run the
   same binary under the same pattern and keep the rule. The two jobs run on a master push, and on a PR that changes what they are built from: tunnel-core,
