@@ -4059,7 +4059,7 @@ and the mesh (`roomler socks5` without `--agent`) bound its port and served
 nobody, because its start waited for that first roster fetch.
 
 Now every HTTP request the CLI sends goes out on a client from the daemon's
-shared builder, `roomler_node_core::http::builder` (`crates/agent-core/src/http.rs:90`),
+shared builder, `roomler_node_core::http::builder` (`crates/agent-core/src/http.rs:93`),
 with a `Bound` stated in a `const` beside the request: how long the whole request
 may take, and how long its connect phase may (the name, the TCP connect, a proxy's
 tunnel and the TLS handshake). The section on the daemon's crate in
@@ -4096,7 +4096,7 @@ has the builder and its refusals.
 request that was sent before its time ran out may have spent it: the server may
 have used the token and lost its answer, and nothing on this side can tell.
 `late_enrollment` (`cli.rs:1548`) reads the error's causes for reqwest's own
-timeout (`RanOut::of`, `crates/agent-core/src/http.rs:111`), never their text,
+timeout (`RanOut::of`, `crates/agent-core/src/http.rs:134`), never their text,
 and words it as the daemon's `explained` does, in the CLI's terms. The command
 then exits 1, and no config is written.
 

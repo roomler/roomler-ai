@@ -247,7 +247,7 @@ fn build_client() -> Result<reqwest::Client, String> {
 /// [`build_client`]'s builder, with `pool_idle` as the pool's idle timeout:
 /// [`POOL_IDLE_TIMEOUT`] in production, a short one in a test.
 fn client_builder(pool_idle: Duration) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+    crate::http_client::builder()
         .user_agent(concat!("roomlerd-localapi/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)

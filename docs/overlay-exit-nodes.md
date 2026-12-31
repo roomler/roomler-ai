@@ -1090,9 +1090,7 @@ client of it would have black-holed.
   second resolver: the lookups still go through the steer, but no caller waits
   on them. Each of these lookups runs on a thread of its own, so the daemon's stop
   does not wait for it (#5364), nor for that of a dial by a name that nothing has
-  resolved yet (#5385). Relay allocation, the region probe, the HTTP clients and the
-  dials of forwards still ask on the runtime's blocking pool, and a stop can wait up
-  to 3 s for one of those.
+  resolved yet (#5385).
 - **A lookup can last for ever, and the next one must not wait for it** (#5385). On
   Linux nothing ends a `getaddrinfo` whose question a server took over TCP and never
   answered. Every later caller used to join that one lookup, so a device whose server
@@ -1128,6 +1126,26 @@ client of it would have black-holed.
     resolver, as on a new network. That was so before #5385 too.
   - The cells in `crates/tunnel-core/src/ctl_dns/os_resolver_tests.rs` print these
     times on both systems.
+- **No other name that the daemon looks up holds a stop either** (#5385), except
+  WebRTC's. Each one is asked of the OS as before, with the same answer in the same
+  order, but on a thread of its own (`crates/os-lookup`). A stop waited 3 s for one that
+  was out. What never ends has a bound for each kind of name:
+
+  | The name | Asked with | What is left behind at most |
+  |---|---|---|
+  | the daemon's own: its HTTP requests, the check before the first dial, a relay over UDP or TLS, the probe of a region | `lookup_own` | the first eight of a name at once, then a new one beside the others after a quarter of the time without an answer: about 70 a name in a year |
+  | somebody else's: the target of a forward, a browser's `.local` name | `lookup_given` | 512 for all such names together, as many as the runtime's pool has threads |
+  | the target of an SSH forward | `on_its_own_thread` | the ceiling on forwards |
+
+  - With 512 of the second kind that never end, a new forward by name fails at its own
+    limit until the daemon is restarted. Forwards to an address go on, and so does
+    everything of the daemon's own. Before, the whole pool was gone then.
+  - **WebRTC asks for its STUN and TURN names on the pool still**: that call is in a
+    crate of others. It holds a stop for 3 s, and only in the first 10 s or so of a
+    session whose resolver is silent. With lookups that never end a session leaves up to
+    17 of the pool's threads, so about 30 such sessions fill it.
+  - `lookup_gate` in `crates/agent-core` reads the daemon's source and fails on a new
+    lookup on the pool.
 - **Consent** is currently auto-granted on the agent (see the remote-control
   known issues); an exit node forwards for any approved client in its tenant.
 - **Approval reaches clients at once; the OFFER needs a re-join.** The approve

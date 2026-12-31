@@ -151,7 +151,7 @@ impl CtlDns {
 
     fn system() -> Arc<Self> {
         Self::new(Arc::new(|hostport: String| {
-            Box::pin(crate::os_lookup::lookup(hostport))
+            Box::pin(roomler_os_lookup::lookup(hostport))
         }))
     }
 

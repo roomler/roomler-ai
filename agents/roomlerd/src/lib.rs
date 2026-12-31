@@ -133,6 +133,8 @@ pub mod host_looks;
 /// FR-99 P4 — the host's speakers are muted while a privacy curtain is up, and
 /// restored after it, after a crash too; the controller keeps the audio.
 pub mod host_mute;
+/// #5385 — the one place the daemon builds an HTTP client of its own.
+pub(crate) mod http_client;
 /// #1740 — a closed ICE agent (the vendored `webrtc-ice`) leaves nothing
 /// running behind it; black-box over the agent this daemon's sessions use.
 #[cfg(test)]
