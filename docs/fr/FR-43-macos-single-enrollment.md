@@ -1,6 +1,13 @@
 # FR-43: One macOS device row — a supervising daemon and an unenrolled GUI worker
 
-**Status:** P0, P1, P2, P2c and P2d are shipped and field-verified (0.4.33 → 0.4.192): the daemon's row streams real pixels, accepts input and reports the worker's permissions, and a package update no longer undoes that. **P3a, P3b and P3c are field-verified on released 0.4.200** (2026-11-05, a throwaway tart Mac): with the switch on, one row streams and takes input for every org, asks in each org's name under the person's own floor, carries the worker's logs, and serves `roomler ssh` with nobody logged in, and `sudo roomlerd one-row` migrates a two-row Mac, keeping its overlay address and its signature, or puts everything back. The switch is still off by default, so a Mac is two rows until a person migrates it. **P3d is field-verified on released 0.4.201** (2026-11-05, a fresh tart Mac): the script the server serves, `install.sh --one-row`, installs a Mac as one row from one token, and on its first start that row streams, takes input and serves `roomler ssh`. It is off by default too. Left: the operator's flip of the default: see [P3 design](#p3-design--one-enrollment). A worst-phase `kill -9` of the worker takes 6.19 s on 0.4.192, down from 10.09 s on 0.4.191. Tracking issue: `FR-43`.
+**CLOSED 2026-12-31** (#971), merged into [FR-141](FR-141-one-run-one-row.md)
+([#3679](https://github.com/roomler/roomler-ai/issues/3679)) on the operator's word of that day. All that was built here
+is field-verified. What is left is to make one row the default for a new Mac, and FR-141 carries both halves of it: the
+wizard's (its AC1 and AC2) and the install script's (its AC13, #4106).
+
+**Anchors:** master `27bab9d354` (closed 2026-12-31)
+
+**Status before the close:** P0, P1, P2, P2c and P2d are shipped and field-verified (0.4.33 → 0.4.192): the daemon's row streams real pixels, accepts input and reports the worker's permissions, and a package update no longer undoes that. **P3a, P3b and P3c are field-verified on released 0.4.200** (2026-11-05, a throwaway tart Mac): with the switch on, one row streams and takes input for every org, asks in each org's name under the person's own floor, carries the worker's logs, and serves `roomler ssh` with nobody logged in, and `sudo roomlerd one-row` migrates a two-row Mac, keeping its overlay address and its signature, or puts everything back. The switch is still off by default, so a Mac is two rows until a person migrates it. **P3d is field-verified on released 0.4.201** (2026-11-05, a fresh tart Mac): the script the server serves, `install.sh --one-row`, installs a Mac as one row from one token, and on its first start that row streams, takes input and serves `roomler ssh`. It is off by default too. Left: the operator's flip of the default: see [P3 design](#p3-design--one-enrollment). A worst-phase `kill -9` of the worker takes 6.19 s on 0.4.192, down from 10.09 s on 0.4.191. Tracking issue: `FR-43`.
 
 ⚠️ Anchors RE-VERIFIED against master `c6e8ec58` on 2026-09-06, when this record was
 landed 27 releases after the field run. `remote_control`'s hub moved to
@@ -819,10 +826,10 @@ Each is default-off, so none waits for the FR-63 read. All the field proof runs 
       none. That is the pre-P1 pair. In the code the switch stops the supervisor before it does
       anything (`macos_supervisor.rs:1713-1726`). "Byte-for-byte" is read off those surfaces;
       nothing here diffs two builds.)*
-- [~] **Docs:** `docs/installation.md` describes the one-row Mac, with a mermaid diagram of the
+- [x] **Docs:** `docs/installation.md` describes the one-row Mac, with a mermaid diagram of the
       daemon, the worker and the delegation channel, its migration and its kill switch, under
-      the `docs/README.md` index row it already has, and `docs/platform-support.md` stops
-      saying two rows. *(The layout that ships today is documented there, with the diagram, as
+      the `docs/README.md` index row it already has. Its last part, `docs/platform-support.md`
+      stops saying two rows: moved to FR-141 (#3679) AC13 on 2026-12-31, not met. *(The layout that ships today is documented there, with the diagram, as
       of 2026-10-31. This stays open until P3 changes it.)*
       *(2026-11-05: `docs/installation.md` describes the one-row Mac with its own diagram, its
       migration and its switch. `docs/platform-support.md` says two rows by default, which is
@@ -854,9 +861,9 @@ Each is default-off, so none waits for the FR-63 read. All the field proof runs 
       *(2026-11-05, released 0.4.200, tart Mac. RED: before the switch-on, no line on the daemon's
       row came from the worker, and on the Mac's two-row layout that day none of its 510 did. GREEN: from the switch-on at 02:40:57Z, 159 lines marked
       `gui-worker` on the row, the first at the switch-on.)*
-- [ ] P3e: a fresh Mac set up through the wizard's recommended option, with the server's
-      `wizard_macos_one_row` on, is one row ([FR-141](FR-141-one-run-one-row.md) AC1 by pairing,
-      AC2 by a pasted token).
+- P3e: a fresh Mac set up through the wizard's recommended option, with the server's
+      `wizard_macos_one_row` on, is one row: moved to FR-141 (#3679) AC1 (by pairing) and AC2 (by a
+      pasted token) on 2026-12-31, not met.
 
 ## Dead hypotheses — do not re-run these
 

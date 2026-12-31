@@ -2080,7 +2080,7 @@ The session reports which form it opened and why, on the heartbeat as
 | `input_reason` | Meaning |
 |---|---|
 | `switch_off` | `zero_copy` is off: set, to anything but `on` |
-| `default_off` | `zero_copy` is unset and this cell is not on the built-in default list (FR-132 P2): not on by default yet, which `switch_off` never means. An unset host read `switch_off` before the release that carries P2 |
+| `default_off` | `zero_copy` is unset and this cell is not on the built-in default list (FR-132 P2): not on by default yet, which `switch_off` never means. An unset host read `switch_off` before 0.4.232, which carries P2 |
 | `encode_failed` | this session's encoder kept failing on GPU frames, so it went on with CPU frames, and stays there to its end (#3141, [below](#when-the-gpu-form-keeps-failing)) |
 | `cpu_frames` | the capture delivered frames in memory: another arm, an FP16 desktop, a rotated output, a fallback. Never on a Mac: VideoToolbox's GPU form takes a frame in memory too, with one copy |
 | `no_gpu_cell` | this encoder or chroma takes no GPU frames yet |
@@ -2254,7 +2254,7 @@ flowchart TD
   cell then reads such a frame back through `Frame::cpu()`, the bytes the CPU
   path reads, and reports `default_off`. A listed cell of another backend reads
   `cpu_frames` while none of that first backend's cells is listed.
-- **A fleet read counts both reasons.** Until the release that carries P2 an
+- **A fleet read counts both reasons.** Until 0.4.232, which carries P2, an
   unset host read `switch_off`; from it an unset host reads `default_off`, and
   only a host set to `off` reads `switch_off`. A week that spans that release
   (FR-132 §3d's canary and fleet weeks, or a read like AC1's) counts `switch_off`
@@ -2265,7 +2265,7 @@ flowchart TD
 
 | Since | `DEFAULT_CELLS` | Why |
 |---|---|---|
-| FR-132 P2 | empty | the three-valued reading and `default_off` ship first; no cell has had its canary week |
+| FR-132 P2 (0.4.232) | empty | the three-valued reading and `default_off` ship first; no cell has had its canary week |
 
 ## Colour: one conversion, and the description that names it (FR-130)
 
