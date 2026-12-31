@@ -587,8 +587,10 @@ read where no media code can still run (review F5): `run`'s graceful door only
 asks for it (`CanaryGuard::ask_clean_stop`), and `main` clears the records after
 the runtime has shut down within its budget (`run_end::finish_clean_stop`; a
 blocking task left behind keeps them); a deliberate end of the daemon's own
-clears them last, just before its exit (`run_end::mark_deliberate_end`). A
-process the OS or a supervisor ends between the two keeps its records, and the
+clears them last, just before its exit (`run_end::mark_deliberate_end`). Both
+hold for a run whose start could not save its crash mark too (#4991): that run
+has no mark to take off, and `run_end` keeps its guard beside the run's book,
+not in it. A process the OS or a supervisor ends between the two keeps its records, and the
 next start holds them. A false hold costs one
 `ADMINISTRATOR` re-add; a false clear risks a crash loop on a fleet device. A
 record that cannot be read holds every entry beyond the default the list names,
