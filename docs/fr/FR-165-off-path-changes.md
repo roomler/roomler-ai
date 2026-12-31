@@ -164,7 +164,7 @@ review of P1 found these cases, and the field read expects them:
 
 ### P2: the control socket's own interface, and an unknown path
 
-- **The socket's local address is noted** beside its peer when it connects (`ws_connect.rs:411-427`). It is
+- **The socket's local address is noted** beside its peer when it connects (`ws_connect.rs:435-451`). It is
   canonicalised, so a v4-mapped address compares as IPv4.
 - **netstate keeps those addresses** (`ControlPeers`, `netstate.rs:541-577`). The sample records which interfaces hold
   one (`sample_snapshot`, `:1004-1061`), and so does the control-peer baseline (`:837-862`). `lost_on_control_path`
@@ -225,7 +225,7 @@ Each cell fails on master first. The netstate cells use the module's own helpers
 |---|---|
 | P0 | `a_change_names_the_interfaces_that_lost_an_address`: a veth and the WSL switch ending name themselves in `lost=`, and a lookup move names none |
 | P1 | `an_interface_ending_off_the_control_path_does_not_spend_the_cooldown_a_real_move_needs` (pure, beside `:1904-1920`). The cell at `:2935` inverted and renamed `a_containers_major_does_not_spend_the_cooldown_a_real_move_needs`. `a_storm_of_container_ends_publishes_one_major_a_window_and_a_real_move_still_publishes`. `a_flapping_default_route_still_publishes_one_major_a_window` (green on master: a guard). With the switch off, master's demotion: `with_the_path_cooldown_switch_off_a_containers_major_demotes_a_real_move_as_before`, through the monitor. `each_line_says_whether_its_change_is_a_real_move`: the line's `real_move`, and AC2's read |
-| P2 | `an_address_lost_on_the_control_sockets_own_interface_is_a_control_path_move`. `a_new_control_socket_records_its_interface_as_a_baseline`. `with_the_server_route_switch_off_the_control_path_is_unknown`. `a_control_path_major_is_seen_and_a_containers_is_not`. `a_connected_socket_notes_its_local_address` (`ws_connect.rs:433`) |
+| P2 | `an_address_lost_on_the_control_sockets_own_interface_is_a_control_path_move`. `a_new_control_socket_records_its_interface_as_a_baseline`. `with_the_server_route_switch_off_the_control_path_is_unknown`. `a_control_path_major_is_seen_and_a_containers_is_not`. `a_connected_socket_notes_its_local_address` (`ws_connect.rs:457`) |
 | P3 | `a_containers_major_does_not_probe_the_control_socket` (master returns the first, off-path summary). `a_major_with_the_control_path_unknown_still_probes`. `a_ladder_wait_is_not_ended_by_a_change_from_before_it`. Run with `cargo test -p roomlerd --lib --features overlay-l3` |
 | P4 | `the_major_lane_runs_for_a_control_path_move_or_a_plane_address_and_not_for_a_containers_end`. `a_containers_major_does_not_kick_the_dns_probe` |
 | P5 | `next_control_major_skips_a_containers_major`. `a_backoff_is_not_cut_by_changes_queued_before_it` |
