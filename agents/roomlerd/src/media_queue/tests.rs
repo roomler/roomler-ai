@@ -309,7 +309,7 @@ fn person(k: u64) -> usize {
     match (k % 300, k % 5) {
         (0..120, 0) => 1_400,
         (120..180, _) => 40_000,
-        (180..300, _) if k % 15 == 0 => 200,
+        (180..300, _) if k.is_multiple_of(15) => 200,
         _ => 0,
     }
 }
@@ -373,7 +373,7 @@ fn one_text_frame_makes_at_most_one_cut() {
     let text = |k: u64| match k {
         0..90 => 40_000,
         _ if k % 300 == 299 => 47_000,
-        _ if k % 4 == 0 => 1_400,
+        _ if k.is_multiple_of(4) => 1_400,
         _ => 0,
     };
     let with = |pages: bool| {

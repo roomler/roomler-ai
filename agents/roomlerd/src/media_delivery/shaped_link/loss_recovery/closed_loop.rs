@@ -311,21 +311,23 @@ pub(super) async fn over(
                 wait_ema_ms = 0.7 * wait_ema_ms + 0.3 * avg;
             }
             let wait = head_ms.max(wait_ema_ms);
-            relayed && waits >= rate_profile::constrained_queue_budget_bytes(ceiling)
-                || !relayed
-                    && rate_profile::direct_gate_trips(
-                        waits,
-                        rate_profile::direct_queue_budget_bytes_at(ceiling, 150),
-                        rate_profile::direct_queue_hard_budget_bytes_at(ceiling, 100, 150),
-                        wait,
-                        150,
-                    )
-                || !relayed
-                    && waiting.as_ref().is_some_and(|w| {
-                        let now = Instant::now();
-                        let carried = governor.carried_bps(now, relayed);
-                        w.shuts_at(waits, ceiling, carried, 150, now)
-                    })
+            // As the pump: asked on every pass, whatever the byte gate says.
+            let now = Instant::now();
+            let carried = governor.carried_bps(now, relayed);
+            let waiting = waiting.as_ref();
+            let in_time = waiting.is_some_and(|w| w.shuts_at(waits, ceiling, carried, 150, now));
+            let bytes = if relayed {
+                waits >= rate_profile::constrained_queue_budget_bytes(ceiling)
+            } else {
+                rate_profile::direct_gate_trips(
+                    waits,
+                    rate_profile::direct_queue_budget_bytes_at(ceiling, 150),
+                    rate_profile::direct_queue_hard_budget_bytes_at(ceiling, 100, 150),
+                    wait,
+                    150,
+                )
+            };
+            bytes || in_time
         };
         r.trips += usize::from(gated && !shut);
         shut = gated;
@@ -614,7 +616,7 @@ async fn slow(
     let three = |v: &[f64]| [50.0, 90.0, 99.0].map(|q| pct(v, q).round() as i64);
     let ten = |v: &[f64]| [10.0, 50.0, 90.0].map(|q| (pct(v, q) * 100.0).round() / 100.0);
     println!(
-        "#5466 {name}, queue_time {queue_time:?} | age ms p50/90/99: first 30 s {:?}, after {:?}, a letter after {:?} | {:.2} Mbit/s | target p10/50/90 {:?} | {} skipped, {} trips, {} cuts, {} never | waits KB p50/90/99: agent {:?}, SCTP {:?}, out {:?}",
+        "#5466 {name}, queue_time {queue_time:?} | age ms p50/90/99: first 30 s {:?}, after {:?}, a letter after {:?} | {:.2} Mbit/s | target p10/50/90 {:?} | {} skipped, {} trips, {} cuts, {} never | waits KB p50/90/99: here {:?}, SCTP {:?}, out {:?}",
         three(&all.early),
         three(&all.later),
         three(&all.letters),
