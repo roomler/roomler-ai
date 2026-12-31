@@ -3992,6 +3992,32 @@ mod tests {
         );
     }
 
+    /// #5466 — a relay counts its queue in time behind QSV that is rebuilt for a new
+    /// rate, and behind no other backend of the pump's lists. A new one is measured
+    /// before it gets a line here (`relay_counts_queue_behind` says how).
+    #[test]
+    fn a_relay_counts_its_queue_behind_qsv_alone() {
+        use crate::encode::rate_profile::relay_counts_queue_behind;
+        let lists = [
+            HEVC_ENCODER_NAMES,
+            VP9_ENCODER_NAMES,
+            AV1_ENCODER_NAMES,
+            H264_ENCODER_NAMES,
+        ];
+        for name in lists.concat() {
+            for inplace_rate in [false, true] {
+                let rebuilds = resolve_rate_mode(name, inplace_rate) == RateReconfig::Rebuild;
+                let counts = match name.split_once('_').unwrap().1 {
+                    "qsv" => !inplace_rate,
+                    "nvenc" | "amf" | "videotoolbox" | "vaapi" | "d3d12va" | "vulkan" => false,
+                    other => panic!("{other}: how large are its pictures?"),
+                };
+                let is = relay_counts_queue_behind(name, rebuilds);
+                assert_eq!(is, counts, "{name}, in place {inplace_rate}");
+            }
+        }
+    }
+
     // FR-62 A2 — the pump rations a rate move only when the apply still costs an
     // IDR. NVENC (patched FFmpeg) does not; QSV-CBR (unmeasured reset) and every
     // rebuild do; and the escape hatch reverts NVENC to the rationing path.

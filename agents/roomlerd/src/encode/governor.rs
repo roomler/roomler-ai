@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 
 use super::aimd::{AimdController, Cause, Causes, CeilingSource, Congestion, FloorSource};
 use super::encode_pressure::{DownscaleTier, EncodePressure};
-use super::goodput::{GoodputEstimator, GoodputSink, SlowPath};
+use super::goodput::{GoodputEstimator, GoodputSink, HeldGoodput, SlowPath};
 use super::pipe::{Basis, MeasuredBy, PathNumber, PathView};
 use super::send_limit::{Rungs, SendLimit};
 use super::viewer_rate::{self, ViewerRateController};
@@ -244,9 +244,11 @@ pub struct GovernorFlags {
     /// [`Self::for_session`]). Off = both as before it, byte for byte.
     pub queue_time: bool,
     /// #5466 — the queue's half of it on a RELAY, behind an encoder that is rebuilt
-    /// for a new rate (the media path `relay_queue_time`, [`RateGovernor::queue_bps`]).
-    /// The floor, the ceiling and every other rule of a relay read what they read
-    /// before. Off = the relay's own gate alone, byte for byte.
+    /// for a new rate and was measured, QSV today (the media path `relay_queue_time`,
+    /// [`RateGovernor::queue_bps`]).
+    /// Behind the gate it shuts, what came through stands for a relay where a blocked
+    /// send's goodput stood ([`RateGovernor::sent_bps`]). Off = the relay's own gate
+    /// alone, byte for byte.
     pub relay_queue_time: bool,
     /// FR-63 — the opener ramps instead of committing to a constant
     /// (`encode::rate_slow_start_enabled`).
@@ -383,6 +385,9 @@ pub struct RateGovernor {
     /// #5466 — a relay's, for [`Self::queue_bps`] and nothing else: kept apart, so
     /// that no rule of a direct path reads it after the session left the relay.
     relayed: GoodputEstimator,
+    /// #5466 — what a relay carries, read behind the gate that holds its queue in time
+    /// and nowhere else, so there is none without that gate. For [`Self::sent_bps`].
+    held: HeldGoodput,
     /// #5466 — whether a direct path read slow more than once.
     slow_path: SlowPath,
     goodput_sink: GoodputSink,
@@ -675,6 +680,7 @@ impl RateGovernor {
             goodput: GoodputEstimator::new(),
             whole: GoodputEstimator::new(),
             relayed: GoodputEstimator::new(),
+            held: HeldGoodput::default(),
             slow_path: SlowPath::default(),
             goodput_sink: GoodputSink::new(),
             pace: super::encode_pressure::FpsPace::new(),
@@ -949,9 +955,10 @@ impl RateGovernor {
     /// that too, and `ceiling_bps` without one: its ceiling is a few Mbit/s, and that
     /// is what its first seconds are held to.
     ///
-    /// ⚠️ On a relay only while the encoder of the moment `rebuilds` for a new rate
-    /// (`supports_dynamic_bitrate` says no). It keeps the rate it was opened at while
-    /// the screen moves, so the queue is all there is to hold. One that follows its
+    /// ⚠️ On a relay only while it `counts` its queue behind the encoder of the moment
+    /// (`rate_profile::relay_counts_queue_behind`): one that is rebuilt for a new rate
+    /// and whose pictures were measured. It keeps the rate it was opened at while the
+    /// screen moves, so the queue is all there is to hold. One that follows its
     /// target in place is held by that target, and the relay's rules set it from sends
     /// that blocked: behind a short queue none does, the target then stays over the
     /// path, and the queue stands in the relay instead.
@@ -961,13 +968,13 @@ impl RateGovernor {
         &self,
         now: Instant,
         constrained: bool,
-        rebuilds: bool,
+        counts: bool,
         ceiling_bps: u32,
     ) -> Option<u32> {
         if !constrained {
             return self.carried_bps(now, false);
         }
-        let on = self.slow_link.relay_queue_time && rebuilds && !self.budget_acts();
+        let on = self.slow_link.relay_queue_time && counts && !self.budget_acts();
         on.then(|| self.relayed.estimate_bps(now).unwrap_or(ceiling_bps))
     }
 
@@ -1088,6 +1095,10 @@ impl RateGovernor {
         if goodput.is_some() {
             self.goodput.forget();
         }
+        let held = self.held.estimate_bps(now).filter(|h| refutes(*h));
+        if held.is_some() {
+            self.held.forget();
+        }
         let link = match self.link_rx_bps {
             Some((rx, at)) if now.duration_since(at) <= LINK_CEILING_TTL => Some(rx),
             _ => None,
@@ -1097,13 +1108,13 @@ impl RateGovernor {
             self.link_rx_bps = None;
         }
         let stand_in = self.prior.stand_in_bps().filter(|s| refutes(*s));
-        if goodput.is_none() && link.is_none() && stand_in.is_none() {
-            return None;
-        }
+        // None of them: nothing is refuted.
+        goodput.or(held).or(link).or(stand_in)?;
         self.readings_refuted = self.readings_refuted.saturating_add(1);
         tracing::info!(
             delivered_bps,
             goodput_bps = ?goodput,
+            held_bps = ?held,
             arrival_bps = ?link,
             stand_in_bps = ?stand_in,
             "FR-79 V5b: the path delivered at least twice what stood below it — \
@@ -1723,6 +1734,12 @@ impl RateGovernor {
         } {
             whole.extend(samples.iter().filter_map(|s| s.whole()));
         }
+        // What came through a relay while the gate was shut, and no blocked send.
+        let mut shut = Vec::new();
+        if constrained && self.slow_link.relay_queue_time {
+            let spans = samples.iter().filter(|s| s.bytes == 0);
+            shut.extend(spans.filter_map(|s| s.whole()));
+        }
         samples.retain(|s| s.bytes > 0);
         let blocked_sends_n = samples.len() as u32;
         // FR-71 T1a — one verdict per window on which plane is the limiter,
@@ -1899,8 +1916,9 @@ impl RateGovernor {
         // stall, and the next valid window measures the pipe on its own merits.
         // #5466 — one that read nothing may show that a slow path carries more.
         let acked_bps = self.goodput_sink.take_acked_bps();
-        // A relay's readings are kept apart, and no other rule sees them.
+        // A relay's readings are kept apart from a direct path's.
         if valid && constrained {
+            self.held.observe_window(&shut, now);
             self.relayed.observe_window(&whole, now);
             whole.clear();
         }
@@ -2641,6 +2659,7 @@ impl RateGovernor {
         self.belief.note_moved();
         self.whole.forget();
         self.relayed.forget();
+        self.held.forget();
         self.slow_path = SlowPath::default();
     }
 
@@ -2722,22 +2741,30 @@ impl RateGovernor {
     /// or, while the budget acts, the budget's held rate in its place. Under
     /// `on` the budget keeps sends from blocking, so the goodput reads only
     /// the opening's burst, and the budget is what reads the path.
+    ///
+    /// #5466 — for the same reason what came through behind the gate that holds a
+    /// relay's queue in time stands there, for the minute it counts. Behind that gate a
+    /// send blocks now and then: with no reading at all the prior walked down with no
+    /// lower end (200 kbit/s on a relay that carried 2 Mbit/s), and with one of those
+    /// few sends the pair memory got 2 to 8 times what the relay carried.
     fn sent_bps(&self, now: Instant) -> Option<u32> {
         if self.budget_acts() {
-            self.budget_held_bps()
-        } else {
-            self.goodput.estimate_bps(now)
+            return self.budget_held_bps();
         }
+        let held = self.held.estimate_bps(now);
+        held.or_else(|| self.goodput.estimate_bps(now))
     }
 
-    /// [`Self::sent_bps`], tagged: backlogged either way, the goodput's aged
-    /// from the last window it folded, the budget's from its last step.
+    /// [`Self::sent_bps`], tagged: backlogged each way, the goodput's and the gate's
+    /// aged from the last window they folded, the budget's from its last step.
     fn sent_tagged(&self, now: Instant) -> Option<(u32, Tag)> {
         if self.budget_acts() {
             let bps = self.budget_held_bps()?;
             return Some((bps, Tag::measured(Basis::Backlogged, now)));
         }
-        self.goodput_tagged(now)
+        let held = self.held.estimate_bps(now).zip(self.held.sampled_at());
+        held.map(|(bps, at)| (bps, Tag::measured(Basis::Backlogged, at)))
+            .or_else(|| self.goodput_tagged(now))
     }
 
     /// [`Self::blocked_send_bps`], tagged: backlogged by construction, aged
@@ -3933,7 +3960,7 @@ mod tests {
     /// carry, and at its ceiling without a reading: behind an encoder that is rebuilt
     /// for a new rate and no other, from one ask to the next, whichever way the
     /// session's encoder changed; not without the media path, and not where FR-148's
-    /// budget acts. Nothing else of a relay moves with it.
+    /// budget acts.
     #[test]
     fn a_relay_s_queue_is_counted_behind_a_rebuilt_encoder_only() {
         use crate::encode::goodput::BlockedSend;
@@ -3971,10 +3998,9 @@ mod tests {
             assert_eq!(g.queue_bps(t, true, true, RELAY), Some(790_201));
             assert_eq!(g.queue_bps(t, true, false, RELAY), None);
         }
-        // Neither the relay's own rules nor a direct path read it.
-        assert_eq!(g.pipe_bps(t, true), None);
-        assert_eq!(g.relieved_floor_bps(), None);
+        // No direct path reads it.
         assert_eq!(g.queue_bps(t, false, true, RELAY), None);
+        assert_eq!(g.pipe_bps(t, false), None);
         // It is as old as any after its minute, and another relay is another path.
         let late = t + Duration::from_secs(61);
         assert_eq!(g.queue_bps(late, true, true, RELAY), Some(RELAY));
@@ -3984,11 +4010,83 @@ mod tests {
         // The budget owns a relay's queue while it acts.
         g.note_path_rate(acting(2_000_000, true, 100));
         assert_eq!(g.queue_bps(t, true, true, RELAY), None);
-        // Without the media path nothing bounds it, and the targets are the same.
+        // Without the media path nothing bounds it, and nothing is read.
         let (off, t_off, at_open) = read(false);
         assert_eq!(at_open, [None; 2]);
         assert_eq!(off.queue_bps(t_off, true, true, RELAY), None);
-        assert_eq!(off.applied_bps(), g.applied_bps());
+        assert_eq!(off.pipe_bps(t_off, true), None);
+    }
+
+    /// #5466 — what came through a relay behind the shut gate stands where a blocked
+    /// send's goodput stood: for the floor, the prior and what the pair remembers. The
+    /// few sends that do block there read what SCTP took of them, here 8 Mbit/s of a
+    /// relay of 1. It counts a minute, and a delivery of twice as much takes it out.
+    #[test]
+    fn what_a_held_relay_carried_stands_for_its_blocked_sends() {
+        use crate::encode::goodput::BlockedSend;
+        const RELAY: u32 = 3_000_000;
+        let shut = |path| BlockedSend {
+            bytes: 0,
+            elapsed: Duration::from_millis(20),
+            keyframe: false,
+            path: Some(path),
+        };
+        const TOOK: Duration = Duration::from_millis(10);
+        let read_at = |relay_queue_time: bool, spans: usize, path: u64| {
+            let start = Instant::now();
+            let flags = GovernorFlags {
+                relay_queue_time,
+                ..GovernorFlags::default()
+            };
+            let mut g = RateGovernor::new(30, DEPTH, flags, 0, None, start);
+            let (sink, mut t) = (g.goodput_sink(), start);
+            for _ in 0..3 {
+                (0..spans).for_each(|_| sink.offer(shut(path)));
+                (0..8).for_each(|_| sink.record_on(10_000, TOOK, false, Some(1_250)));
+                t += Duration::from_secs(2);
+                g.tick_viewer_window(t, 30, || 0, || 0, || 0, true, |o| o, 0);
+                g.pre_encode_tick(RELAY, crate::encode::MIN_BITRATE_BPS, true, 0, t);
+            }
+            (g, t)
+        };
+        // Behind the gate the relay carried 1 Mbit/s.
+        let read = |on, spans| read_at(on, spans, 2_500);
+        let (mut g, t) = read(true, 12);
+        assert_eq!(g.pipe_bps(t, true), Some(1_000_000));
+        assert_eq!(g.relieved_floor_bps(), Some(850_000));
+        assert_eq!(g.session_evidence_bps(t, true), Some(1_000_000));
+        let sent = g.sent_tagged(t + Duration::from_secs(5)).expect("read");
+        let as_of = Tag::measured(Basis::Backlogged, t);
+        assert_eq!(sent, (1_000_000, as_of), "as old as its last window");
+        // The sends' own reading is what it was, and stands again after the minute.
+        assert_eq!(g.blocked_send_bps(t), Some(8_000_000));
+        // No gate that shuts, as behind an encoder that follows its target, or none
+        // that reads: the sends' reading, as before.
+        for (g, t) in [read(true, 0), read(false, 12)] {
+            assert_eq!(g.pipe_bps(t, true), Some(8_000_000));
+            assert_eq!(g.session_evidence_bps(t, true), Some(8_000_000));
+        }
+        // Another path, or FR-148's budget where it acts.
+        let mut moved = read(true, 12).0;
+        moved.note_path_moved();
+        assert_eq!(moved.pipe_bps(t, true), Some(8_000_000));
+        let mut budget = read(true, 12).0;
+        budget.note_path_rate(acting(2_000_000, true, 100));
+        assert_eq!(budget.pipe_bps(t, true), Some(2_000_000));
+        // Twice what it read came through after all.
+        assert_eq!(g.refute_readings(1_999_999, t), None);
+        assert!(g.refute_readings(2_000_000, t).is_some());
+        assert_eq!(g.pipe_bps(t, true), Some(8_000_000));
+        // It alone, where the prior ended.
+        let (mut g, t) = read_at(true, 12, 12_500);
+        assert_eq!(g.pipe_bps(t, true), Some(5_000_000));
+        assert_eq!(g.refute_readings(10_000_000, t), Some(10_000_000));
+        // A window whose report never came reads nothing.
+        let (mut g, mut t) = read(true, 12);
+        v5b_reported(&mut g, &mut t, v5b_delivery(900_000));
+        (0..12).for_each(|_| g.goodput_sink().offer(shut(5_000)));
+        v5b_gap(&mut g, &mut t);
+        assert_eq!(g.pipe_bps(t, true), Some(1_000_000));
     }
 
     /// #5466 — on a relay nothing tries an old reading, so there it dies after its

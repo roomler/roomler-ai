@@ -8768,12 +8768,10 @@ async fn media_pump_ffmpeg_dc(
         };
         // #5466 — beside it, the same bound at the rate the path was measured
         // to carry, over all that has not left: it only ever shuts earlier. On a
-        // relay only where this pass's encoder is rebuilt for a new rate.
+        // relay only behind QSV, asked of this pass's encoder.
         let (now, bound) = (std::time::Instant::now(), direct_lag_bound_ms);
-        let rebuilds = encoder
-            .as_ref()
-            .is_some_and(|e| !e.supports_dynamic_bitrate());
-        let carried = governor.queue_bps(now, constrained, rebuilds, last_ceiling_bps);
+        let counts = encoder.as_ref().is_some_and(|e| e.relay_counts_queue());
+        let carried = governor.queue_bps(now, constrained, counts, last_ceiling_bps);
         let time_gate = waiting
             .as_ref()
             .is_some_and(|w| w.shuts_at(inflight_now, last_ceiling_bps, carried, bound, now));
@@ -11065,8 +11063,8 @@ async fn media_pump_ffmpeg_dc(
                 // relief let go" and "nothing was ever measured" read the
                 // same, and they need opposite fixes.
                 slow_link_floor_bps = ?governor.relieved_floor_bps(),
-                // #5466 — on a direct path: the budget in force at the rate it
-                // was measured to carry (`none`: no live reading), how often
+                // #5466 — the budget in force at the rate the path was
+                // measured to carry (`none`: nothing bounds it), how often
                 // it shut the gate, and the longest wait through SCTP's queue.
                 queue_time = %crate::media_queue::word(waiting.as_deref()),
                 // FR-70 P1 — what stands in for a pipe measurement while
@@ -16693,6 +16691,26 @@ mod tests {
             stage < armed && armed < own_loop,
             "stage {stage}, armed {armed}, own loop {own_loop}"
         );
+    }
+
+    /// #5466 — the pump's own gate shuts for what waits in time as well, at the rate the
+    /// governor counts it at, for the encoder this pass has. The arcs of
+    /// `media_queue` stand on these lines and cannot reach them.
+    #[test]
+    fn the_pump_s_gate_shuts_for_what_waits_in_time() {
+        let src = include_str!("peer.rs").replace("\r\n", "\n");
+        let pump = ffmpeg_dc_pump(&src);
+        let lines = [
+            "let counts = encoder.as_ref().is_some_and(|e| e.relay_counts_queue());",
+            "let carried = governor.queue_bps(now, constrained, counts, last_ceiling_bps);",
+            ".is_some_and(|w| w.shuts_at(inflight_now, last_ceiling_bps, carried, bound, now));",
+            "let gated = byte_gate || time_gate;",
+        ];
+        let at = lines.map(|line| {
+            assert_eq!(pump.matches(line).count(), 1, "one `{line}` in the pump");
+            pump.find(line).unwrap()
+        });
+        assert!(at.is_sorted(), "{at:?}");
     }
 
     /// #5039's review, m3 — the cell above fails on each regression it is

@@ -13,6 +13,7 @@ use crate::encode::area_min_bitrate_bps;
 use crate::encode::controller::OpenerGrace;
 use crate::encode::governor::{GateSkip, GovernorFlags, RateGovernor, WindowSenderStats};
 use crate::encode::rate_profile as rp;
+use crate::encode::viewer_rate::pack_age;
 
 /// SCTP's queue as the test moves it.
 #[derive(Default)]
@@ -395,6 +396,8 @@ struct Seen {
     readings: u64,
     bytes: usize,
     floor: Option<u32>,
+    /// What the session would leave its pair.
+    left: Option<u32>,
 }
 
 impl Seen {
@@ -455,6 +458,11 @@ struct Others {
     file: Range<u64>,
     /// The pointer: every so many ms a message of so many bytes, of each kind.
     pointer: &'static [(u64, u64)],
+    /// Whether the viewer says once a second how old the pictures were that came.
+    ages: bool,
+    /// An encoder that is rebuilt and that nobody measured
+    /// (`rate_profile::relay_counts_queue_behind`).
+    unmeasured: bool,
 }
 
 /// Its position 125 times a second, and an image of it every 2 s.
@@ -517,6 +525,7 @@ fn arc_of(
     let (mut owed, mut encoded_at, mut out) = (0, 0, Seen::default());
     let (mut last, mut files_turn, mut pointer) = (0, false, VecDeque::new());
     let (mut key, mut grace) = (Some(OPENS), OpenerGrace::default());
+    let (mut told, mut age) = (0, 0);
     for t in 0..secs * 1_000 {
         let now = t0 + ms(t);
         // The wire.
@@ -534,6 +543,12 @@ fn arc_of(
         let sent = q.sent.fetch_add(left, Relaxed) + left;
         while marks.front().is_some_and(|m| m.0 <= sent) {
             came.push((marks.pop_front().unwrap().1, t + 7));
+        }
+        if others.ages && t % 1_000 == 500 && came.len() > told {
+            let of = came[told..].iter().map(|c| (c.1 - c.0 * 1_000 / 30) as u16);
+            let (least, sum) = of.fold((u16::MAX, 0), |a, ms| (a.0.min(ms), a.1 + u64::from(ms)));
+            let mean = (sum / (came.len() - told) as u64) as u16;
+            (told, age) = (came.len(), pack_age(mean, least, 20));
         }
         let moves = others.pointer.iter().filter(|p| t.is_multiple_of(p.0));
         pointer.extend(moves.map(|p| p.1));
@@ -602,7 +617,8 @@ fn arc_of(
         let ceiling = g.effective_ceiling(plan, relayed);
         // Asked on every pass, as the pump does, whatever the byte gate says.
         let held = encoder(t / 1_000);
-        let bound = g.queue_bps(now, relayed, held.is_some(), ceiling);
+        let counts = held.is_some() && !others.unmeasured;
+        let bound = g.queue_bps(now, relayed, counts, ceiling);
         if t % 1_000 < 34 && out.target.len() as u64 == t / 1_000 {
             out.target.push(g.applied_bps());
             out.bounded.push(bound.is_some());
@@ -651,7 +667,8 @@ fn arc_of(
             send_wait_avg_ms: None,
             frames_sent: 0,
         });
-        g.tick_viewer_window(now, 30, || 0, || 0, || 0, relayed, |o| o, out.bytes as u64);
+        let ages = || std::mem::take(&mut age);
+        g.tick_viewer_window(now, 30, || 0, ages, || 0, relayed, |o| o, out.bytes as u64);
         if owed == 0 {
             continue;
         }
@@ -675,6 +692,7 @@ fn arc_of(
     out.shut = w.as_ref().map_or(0, |w| w.take_window().shut);
     out.readings = g.goodput_samples().0;
     out.floor = g.relieved_floor_bps();
+    out.left = g.session_evidence_bps(t0 + ms(secs * 1_000), relayed);
     out
 }
 
@@ -868,6 +886,7 @@ fn a_file_beside_the_video_is_as_before_on_a_good_path_and_no_later_on_a_slow_on
             let others = Others {
                 file: 20..60,
                 pointer: &[],
+                ..Others::default()
             };
             let beside = |r| arc_beside(&others, steady(bps), 110, r, false, screen);
             let [off, agent, on] = [Rules::Off, Rules::Agent, Rules::On].map(beside);
@@ -900,10 +919,12 @@ fn a_path_that_falls_beside_other_channels_is_followed() {
     let file = Others {
         file: 20..60,
         pointer: &[],
+        ..Others::default()
     };
     let pointer = Others {
         file: 0..0,
         pointer: POINTER,
+        ..Others::default()
     };
     let none = Others::default();
     for (named, others, from, to, lump) in [
@@ -992,6 +1013,7 @@ fn a_path_that_rises_beside_a_file_gives_the_floor_back() {
             let others = Others {
                 file: file.clone(),
                 pointer: &[],
+                ..Others::default()
             };
             let way = step(from, 40, to);
             let on = arc_beside(&others, way, 120, Rules::On, false, screen);
@@ -1179,7 +1201,10 @@ fn a_path_that_got_faster_is_found_out_under_a_limit_and_by_a_file() {
         k => usize::from(k.is_multiple_of(5)) * 1_400,
     };
     let after = |file: Range<u64>| {
-        let others = Others { file, pointer: &[] };
+        let others = Others {
+            file,
+            ..Others::default()
+        };
         let way = step(1_200_000, 46, 8_000_000);
         arc_beside(&others, way, 110, Rules::On, false, letters).target[100]
     };
@@ -1245,12 +1270,21 @@ fn a_limit_by_loss_is_not_held_down() {
 #[test]
 fn a_relayed_session_is_as_before() {
     let field = |_| Some(FIELD);
-    let kinds: [(Encoder<'_>, _); 2] = [(&|_| None, Rules::On), (&field, Rules::Direct)];
-    for (encoder, rules) in kinds {
+    let kinds: [(Encoder<'_>, _, _); 3] = [
+        (&|_| None, Rules::On, false),
+        (&field, Rules::Direct, false),
+        (&field, Rules::On, true),
+    ];
+    for (encoder, rules, unmeasured) in kinds {
         for bps in [1_200_000, 4_000_000] {
             for file in [0..0, 10..30] {
                 let pointer = POINTER;
-                let others = Others { file, pointer };
+                let others = Others {
+                    file,
+                    pointer,
+                    unmeasured,
+                    ..Others::default()
+                };
                 let of = |r| arc_of(encoder, &others, steady(bps), 40, r, true, person);
                 let [off, on] = [Rules::Off, rules].map(of);
                 assert_eq!(on, off);
@@ -1311,6 +1345,38 @@ fn a_relay_s_queue_is_short_behind_an_encoder_that_keeps_its_rate() {
     };
     let [off, on] = [Rules::Direct, Rules::On].map(of);
     assert_eq!((on.ages, on.bytes), (off.ages, off.bytes));
+}
+
+/// #5466 — a long motion behind that short queue, then 3 s of a still screen, in which
+/// the encoder is rebuilt at the target. Hardly a send blocks there, so the target had
+/// no reading to stand on and walked down with no end; and the pair was left what the
+/// few blocked sends said. The target stays at what the relay carries, and that is
+/// what the session leaves.
+#[test]
+fn a_relay_s_rate_stands_through_a_long_motion() {
+    let screen = |k: u64| if k < 3_000 { busy(k) } else { 0 };
+    let told = Others {
+        ages: true,
+        ..Others::default()
+    };
+    for bps in [1_500_000, 2_000_000, 3_000_000] {
+        let of = |r| arc_of(&|_| Some(FIELD), &told, steady(bps), 103, r, true, screen);
+        let [off, on] = [Rules::Direct, Rules::On].map(of);
+        println!(
+            "relay {bps}: {:?} left {:?} for {:?} left {:?}",
+            &on.target[95..],
+            on.left,
+            &off.target[95..],
+            off.left
+        );
+        let bps = u32::try_from(bps).unwrap();
+        for (s, target) in on.target.iter().enumerate().skip(10) {
+            let was = off.target[s];
+            assert!(*target >= was / 100 * 95, "{bps}, {s}: {target} for {was}");
+        }
+        let left = on.left.expect("the relay was read");
+        assert!((bps / 100 * 80..bps / 100 * 120).contains(&left), "{left}");
+    }
 }
 
 /// #5466 — the session's encoder changes under it, in place to rebuilt and back: what

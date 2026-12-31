@@ -114,11 +114,12 @@ pub enum MediaPath {
     /// live reading, and on a relay, the old code. Old code: 150 ms of the
     /// ceiling, and a floor of the picture's size alone.
     QueueTime,
-    /// #5466 — the queue's half of it on a relayed path, behind an encoder that is
-    /// rebuilt for a new rate: 150 ms at the rate the path was measured to carry, or
-    /// at the ceiling without a reading (`RateGovernor::queue_bps`). The floor and
-    /// every other rule of a relay stay. Old code: the relay's own budget, which
-    /// does not count SCTP's queue of 128 KiB.
+    /// #5466 — the queue's half of it on a relayed path, behind QSV that is rebuilt for
+    /// a new rate (`rate_profile::relay_counts_queue_behind`): 150 ms at the rate the
+    /// path was measured to carry, or at the ceiling without a reading
+    /// (`RateGovernor::queue_bps`). What came through behind that shut gate stands for
+    /// the relay's blocked sends (`RateGovernor::sent_bps`). Old code: the relay's own
+    /// budget, which does not count SCTP's queue of 128 KiB.
     RelayQueueTime,
 }
 
@@ -826,6 +827,20 @@ mod tests {
         Entries {
             paths: paths.to_vec(),
             ..Entries::default()
+        }
+    }
+
+    /// #5466 — either of the two counts what waits; each is sent back by itself.
+    #[test]
+    fn a_session_counts_the_queue_for_a_direct_path_or_for_a_relay() {
+        for (legacy, counts) in [
+            (&[][..], true),
+            (&[QueueTime], true),
+            (&[RelayQueueTime], true),
+            (&[QueueTime, RelayQueueTime], false),
+        ] {
+            let s = resolve(&entries(legacy), &Entries::default());
+            assert_eq!(s.counts_the_queue(), counts, "{legacy:?}");
         }
     }
 

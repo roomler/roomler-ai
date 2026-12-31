@@ -514,6 +514,13 @@ impl<E: EncoderOps> EncoderHandle<E> {
         self.caps().reconfig_forces_idr
     }
 
+    /// #5466 — whether a relay counts its queue in time behind this encoder.
+    pub fn relay_counts_queue(&self) -> bool {
+        let caps = self.caps();
+        let rebuilds = !caps.supports_dynamic_bitrate;
+        super::rate_profile::relay_counts_queue_behind(caps.name, rebuilds)
+    }
+
     pub fn chroma444(&self) -> bool {
         self.caps().chroma444
     }

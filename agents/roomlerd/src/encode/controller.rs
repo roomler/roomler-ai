@@ -986,7 +986,9 @@ impl SessionController {
                     .queue_bps(
                         now,
                         self.constrained,
-                        !self.live().dynamic,
+                        self.live
+                            .as_ref()
+                            .is_some_and(BackendFacts::relay_counts_queue),
                         self.last_ceiling_bps,
                     )
                     .filter(|_| matches!(s.law, RateLaw::Ffmpeg)),
@@ -1291,8 +1293,8 @@ mod tests {
     }
 
     /// #5466 — a relay's plan bounds what waits in time for as long as the encoder of
-    /// the session is one that is rebuilt for a new rate: from the first plan after
-    /// the session changed its encoder, both ways. VP9's gate has no such budget.
+    /// the session is QSV, rebuilt for a new rate: from the first plan after the session
+    /// changed its encoder, both ways. VP9's gate has no such budget.
     #[test]
     fn a_relay_s_plan_counts_the_queue_for_the_encoder_it_has() {
         use RateMoveCost::{InPlace, Rebuild};
@@ -1307,23 +1309,26 @@ mod tests {
             let mut c = SessionController::new(gov, knobs(), true, true, None);
             let s = SessionFacts { law, ..session() };
             let native = dims(TargetResolution::Native);
-            let moves = [
-                InPlace { idr: false },
-                Rebuild,
-                InPlace { idr: true },
-                Rebuild,
+            let encoders = [
+                ("av1_nvenc", InPlace { idr: false }, false),
+                ("av1_qsv", Rebuild, true),
+                ("av1_qsv", InPlace { idr: true }, false),
+                ("hevc_qsv", Rebuild, true),
+                ("hevc_amf", Rebuild, false),
+                ("vp9_qsv", Rebuild, true),
             ];
-            for (n, rate_move) in (1..).zip(moves) {
+            for (n, (name, rate_move, qsv)) in (1..).zip(encoders) {
                 let at = t0 + FRAME * n as u32;
                 let open = c.on_open_asked(&ask(at, n, FHD, n > 1), &s);
                 let of = BackendFacts {
+                    name,
                     rate_move,
                     ..facts(FHD, open.bps)
                 };
                 c.on_built(&built(at, of, n, n));
                 let stage = c.produce(&s, native, false, at).stage;
                 let bounded = stage.carried_queue_bytes != usize::MAX;
-                assert_eq!(bounded, counts && rate_move == Rebuild, "{law:?} {n}");
+                assert_eq!(bounded, counts && qsv, "{law:?} {name} {rate_move:?}");
                 assert_eq!(stage.carried_queue_ms, 150);
             }
         }

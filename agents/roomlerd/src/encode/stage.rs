@@ -173,6 +173,14 @@ pub(crate) struct BackendFacts {
     pub fps: u32,
 }
 
+impl BackendFacts {
+    /// #5466 — whether a relay counts its queue in time behind this encoder.
+    pub(crate) fn relay_counts_queue(&self) -> bool {
+        let rebuilds = !self.rate_move.in_place();
+        super::rate_profile::relay_counts_queue_behind(self.name, rebuilds)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RateMoveCost {
     /// `apply_rate` answers `InPlace`; `idr`: the reconfigure ships a key
@@ -2752,11 +2760,12 @@ mod tests {
     }
 
     /// #5466 — what waits behind the frame on the wire shuts the gate at the rate
-    /// the path was measured to carry, on a relay as on a direct path: not without a
-    /// budget, and not on a session that does not count it.
+    /// the path was measured to carry, on a relay as on a direct path: not before it has
+    /// waited that long, not without a budget, and not on a session that does not count
+    /// it.
     #[test]
     fn the_carried_budget_shuts_the_gate() {
-        let gated = |on: bool, budget: usize, constrained: bool| {
+        let gated = |on: bool, budget: usize, ms: u64, constrained: bool| {
             let mut r = Rig::new(true);
             r.open_at(2_000_000);
             let waiting = Arc::clone(&r.sink.waiting);
@@ -2766,7 +2775,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
             r.publish(|p| {
                 p.queue_budget_bytes = 1_000_000;
-                p.stage.carried_queue_ms = 1;
+                p.stage.carried_queue_ms = ms;
                 p.stage.carried_queue_bytes = budget;
                 p.stage.constrained = constrained;
             });
@@ -2776,10 +2785,11 @@ mod tests {
                 .any(|e| matches!(e, StageEvent::GateSkip(s) if s.bytes && !s.full))
         };
         for relay in [false, true] {
-            assert!(gated(true, 20_000, relay), "{relay}");
-            assert!(!gated(true, 20_001, relay), "{relay}");
-            assert!(!gated(true, usize::MAX, relay), "{relay}");
-            assert!(!gated(false, 20_000, relay), "{relay}");
+            assert!(gated(true, 20_000, 1, relay), "{relay}");
+            assert!(!gated(true, 20_000, 60_000, relay), "{relay}");
+            assert!(!gated(true, 20_001, 1, relay), "{relay}");
+            assert!(!gated(true, usize::MAX, 1, relay), "{relay}");
+            assert!(!gated(false, 20_000, 1, relay), "{relay}");
         }
     }
 

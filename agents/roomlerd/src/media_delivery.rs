@@ -4002,10 +4002,10 @@ mod tests {
         // #5466 — beside it, at the rate the governor says, for the encoder of the pass.
         assert_eq!(ffmpeg.matches("gated = byte_gate || time_gate;").count(), 1);
         let carried =
-            "let carried = governor.queue_bps(now, constrained, rebuilds, last_ceiling_bps);";
+            "let carried = governor.queue_bps(now, constrained, counts, last_ceiling_bps);";
         assert_eq!(ffmpeg.matches(carried).count(), 1);
-        let rebuilds = ".is_some_and(|e| !e.supports_dynamic_bitrate());";
-        assert_eq!(ffmpeg.matches(rebuilds).count(), 1);
+        let counts = "let counts = encoder.as_ref().is_some_and(|e| e.relay_counts_queue());";
+        assert_eq!(ffmpeg.matches(counts).count(), 1);
         // The VP9-444 loops, the old and the stage's, have no such gate, and their
         // sends do not say what the path carried: no `queue_time` in their governor.
         let stage = include_str!("peer/vp9_stage.rs");
