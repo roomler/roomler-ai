@@ -31,7 +31,7 @@ cd "$(dirname "$0")/.."
 # clippy.toml's scoped-default entries would not hold in them. roomler-ai-tests already
 # builds roomlerd and so all four's dependencies: they add few crates to this lane.
 AUDITED=(roomler-ai-api roomler-ai-services roomler-ai-tests roomler-core roomler-log-capture
-  roomler-cli derp-relay roomler-node-core roomler-localapi)
+  roomler-cli derp-relay roomler-node-core roomler-localapi roomler-fetch)
 
 if grep -rnE 'items_after_test_module' crates/modules Cargo.toml; then
   echo "::error::a module crate allows clippy::items_after_test_module — move its test module to the end of the file instead (#3594)" >&2

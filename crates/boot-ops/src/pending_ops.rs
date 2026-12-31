@@ -42,9 +42,10 @@ pub const SPARE_ACTION: &str = "SpareInstalledFiles";
 /// What joins the listed paths in `CustomActionData`: no Windows path holds it.
 pub const LIST_SEPARATOR: char = '|';
 
-/// Every file of the MSI with its component and that component's directory.
+/// Every file of the MSI with its component and that component's directory, its key and
+/// its version.
 pub const FILES_QUERY: &str = "SELECT `File`.`FileName`, `Component`.`Component`, \
-     `Component`.`Directory_` FROM `File`, `Component` \
+     `Component`.`Directory_`, `File`.`File`, `File`.`Version` FROM `File`, `Component` \
      WHERE `File`.`Component_` = `Component`.`Component`";
 
 /// `INSTALLSTATE_LOCAL` (msi.h).
@@ -1676,7 +1677,8 @@ mod tests {
         assert!(!wxs.contains("Impersonate='no'"));
         for (id, after) in [
             (LIST_ACTION, "InstallValidate"),
-            (SPARE_ACTION, "InstallFiles"),
+            // Itself right behind InstallFiles (#5367).
+            (SPARE_ACTION, "SettleFilesAside"),
         ] {
             assert_eq!(scheduled(wxs, id, after), r#"NOT (REMOVE="ALL")"#);
         }

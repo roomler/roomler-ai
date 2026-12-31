@@ -1,0 +1,22 @@
+[package]
+name = "roomler-os-lookup"
+license = "MPL-2.0"
+publish = false
+version.workspace = true
+edition.workspace = true
+description = "Names asked of the OS resolver on threads of their own, which no stop of the daemon waits for, and what is left behind of those that never end."
+
+# A leaf: roomlerd, roomler-node-core (which the companion and the CLI link too) and
+# roomler-ai-tunnel-core all ask through it.
+[lib]
+name = "roomler_os_lookup"
+path = "src/lib.rs"
+
+[dependencies]
+tokio = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

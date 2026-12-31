@@ -133,6 +133,8 @@ pub mod host_looks;
 /// FR-99 P4 — the host's speakers are muted while a privacy curtain is up, and
 /// restored after it, after a crash too; the controller keeps the audio.
 pub mod host_mute;
+/// #5385 — the one place the daemon builds an HTTP client of its own.
+pub(crate) mod http_client;
 /// #1740 — a closed ICE agent (the vendored `webrtc-ice`) leaves nothing
 /// running behind it; black-box over the agent this daemon's sessions use.
 #[cfg(test)]
@@ -732,7 +734,8 @@ pub mod daemon_error;
 /// FR-133 P2c — the viewer's sentences, the CLI and LocalAPI output, `--help`.
 #[cfg(test)]
 mod daemon_text_tests;
-/// #5364 — a stop does not wait for a lookup that the system's resolver does not answer.
+/// #5364, #5385 — a stop does not wait for a lookup that the system's resolver does not
+/// answer, and one that never ends keeps the daemon from nothing.
 #[cfg(all(test, feature = "overlay-l3", target_os = "linux"))]
 mod dns_check_stop_tests;
 /// FR-151 — the Mac's root update helper waits for live work: the pure

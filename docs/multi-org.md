@@ -92,7 +92,7 @@ loaded and elevated or not, and marks, saves and counts nothing.
   answer the guard must never give.
 - A daemon that runs unprivileged holds no guard, so a privileged start beside it still runs. That
   is a per-user install's daemon on Linux, and two daemons on Windows: every per-user install's,
-  because its scheduled task runs at `LeastPrivilege` (`agents/roomlerd/src/service.rs:1572`), and
+  because its scheduled task runs at `LeastPrivilege` (`agents/roomlerd/src/service.rs:1570`), and
   the service's user-context worker whenever the service starts it with the person's standard
   rights: a standard user, `ROOMLERD_ELEVATE_WORKER=0`, or SystemContext waiting for a machine
   enrollment (`user_arm_elevates`, `agents/roomlerd/src/win_service/supervisor.rs:1053`). None of
@@ -369,7 +369,7 @@ refusal would race it.
   ([`overlay.rs:1036-1046`](../agents/roomlerd/src/overlay.rs#L1036-L1046)). No overlay runtime
   exists to hold it, because the runtime is exactly what never came up.
 - **`roomler status`** prints it
-  ([`localclient.rs:2711-2733`](../agents/roomler-cli/src/localclient.rs#L2711-L2733)):
+  ([`localclient.rs:2720-2742`](../agents/roomler-cli/src/localclient.rs#L2720-L2742)):
 
   ```
     overlay ip  —
@@ -382,7 +382,7 @@ refusal would race it.
   The line stays for the daemon's lifetime, even after a later join succeeds: "refused
   twenty minutes ago" is the only trace left once the log rotates, and `server` already
   says what is true now. A daemon that predates the field sends no `join_refusal`
-  ([`lib.rs:303`](../crates/localapi/src/lib.rs#L303)), and then nothing is printed, never a
+  ([`lib.rs:309`](../crates/localapi/src/lib.rs#L309)), and then nothing is printed, never a
   false "clear". `roomler status --json` carries it as
   `join_refusal { reason, detail, at_unix, retryable }`.
 

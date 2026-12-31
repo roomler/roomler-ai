@@ -264,11 +264,11 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 >
 > A frame from an older daemon carries none and reads **off**, with an empty footprint: the derived-v6 ULA is still caught, the v4 utun address is not.
 
-> ⚠️ **A two-row Mac's per-user half runs no overlay either (#4591)**, and it has no delegation channel: launchd starts it, not the daemon. Its own row's sessions are resolved and built in its own process, against its own footprint, which nothing filled before #4591: with `rc_overlay` off, its four filters kept the root half's `utunN` v4 as a host candidate and a viewer's mesh v4 as a remote one. The half now asks its root half for the machine's blocks over the root half's person socket (FR-97 P2g), in a feed of its own that needs no app and no `roomler status` (`person_socket::footprint_feed`, `agents/roomlerd/src/person_socket.rs:1081`):
+> ⚠️ **A two-row Mac's per-user half runs no overlay either (#4591)**, and it has no delegation channel: launchd starts it, not the daemon. Its own row's sessions are resolved and built in its own process, against its own footprint, which nothing filled before #4591: with `rc_overlay` off, its four filters kept the root half's `utunN` v4 as a host candidate and a viewer's mesh v4 as a remote one. The half now asks its root half for the machine's blocks over the root half's person socket (FR-97 P2g), in a feed of its own that needs no app and no `roomler status` (`person_socket::footprint_feed`, `agents/roomlerd/src/person_socket.rs:1082`):
 >
-> - **What it asks.** `Status`, which the person socket already serves the console person unchanged. A daemon's status names the blocks its own filters hold, `overlay_v4_blocks` (`crates/localapi/src/lib.rs:527`, filled at `agents/roomlerd/src/localapi_state.rs:988`), and the half records them as named (`person_socket.rs:1027`): never the whole `/10` by rule, never by an interface's name. The field is always the daemon's OWN: `with_machine_network` does not lend it, so the half's own status names the blocks its filters hold.
-> - **When.** At start; at the next 2 s tick after a new socket is at the root half's path (the root half started again, or serves this person again: one `lstat` a tick); a minute after an answer that named the machine's overlay; and while it learned none, after 2, 4, 8, 16 and 32 s, then each minute (`person_socket.rs:1045`, `person_socket.rs:1053`). Each ask is bounded as the half's other live reads are (1.5 s), and made only while the half holds no overlay address of its own. No session waits for it: the filters read the footprint as it stands.
-> - **An older root half** names no blocks, so the half holds that root half's `overlay_ip` alone, as a `/32` (`person_socket.rs:1004`): the machine's own address stays out, as a host candidate and as a remote one, and a viewer's address elsewhere on the mesh passes. An older root half closes the host side only. **An older per-user half** skips the field, as every reader of `NodeStatus` skips a key it does not know, and its sessions filter as before.
+> - **What it asks.** `Status`, which the person socket already serves the console person unchanged. A daemon's status names the blocks its own filters hold, `overlay_v4_blocks` (`crates/localapi/src/lib.rs:533`, filled at `agents/roomlerd/src/localapi_state.rs:988`), and the half records them as named (`person_socket.rs:1028`): never the whole `/10` by rule, never by an interface's name. The field is always the daemon's OWN: `with_machine_network` does not lend it, so the half's own status names the blocks its filters hold.
+> - **When.** At start; at the next 2 s tick after a new socket is at the root half's path (the root half started again, or serves this person again: one `lstat` a tick); a minute after an answer that named the machine's overlay; and while it learned none, after 2, 4, 8, 16 and 32 s, then each minute (`person_socket.rs:1046`, `person_socket.rs:1054`). Each ask is bounded as the half's other live reads are (1.5 s), and made only while the half holds no overlay address of its own. No session waits for it: the filters read the footprint as it stands.
+> - **An older root half** names no blocks, so the half holds that root half's `overlay_ip` alone, as a `/32` (`person_socket.rs:1005`): the machine's own address stays out, as a host candidate and as a remote one, and a viewer's address elsewhere on the mesh passes. An older root half closes the host side only. **An older per-user half** skips the field, as every reader of `NodeStatus` skips a key it does not know, and its sessions filter as before.
 > - **What is left.** A session in the half's first seconds, before the feed's first answer, and one that starts within the minute after the machine's overlay first comes up, while the half had learned no block. Either keeps what it gathered then for its whole life, as the remote-side window above does.
 >
 > A one-row Mac's screen worker runs the same feed beside its daemon's push and records the same blocks, which the footprint keeps once.
@@ -301,7 +301,7 @@ A session and a tunnel peer offer a host candidate on exactly the IPv6 addresses
 | Windows, the service | the worker the service starts in the console's session: as SYSTEM where SystemContext runs the machine's own enrollment, else as the person signed in there | the worker's own file, the machine's (`%ProgramData%`) for a SYSTEM worker and the person's (`%APPDATA%`) for the person's (`pick_config_path`, `agents/roomlerd/src/app.rs:1191`), unless the service's environment sets a value: the service reads no file for it, and hands that value on (FR-156's `LIVE_WORK_SWITCHES`, `crates/tunnel-core/src/env.rs:341`) |
 | Linux, a root daemon or a per-user one; Windows, a daemon run without the service | the daemon | its own file (`/etc/roomler/config.toml` for a Linux root daemon) and environment |
 | A one-row Mac | the root daemon, and the screen worker it starts for the person | the root daemon follows its own read. The worker, which is not root, is on only while the root daemon's status and its own read both say on, as the next row says; the root daemon hands the value it reads, from its environment or else its file, on to the worker as its environment (`worker_env_args`, `agents/roomlerd/src/macos_supervisor.rs:478`), which beats the worker's own file. So the worker's file counts only where the root daemon sets no value |
-| A two-row Mac, with the supervisor off (the default) or on | the per-user half, or the worker the root half supervises: a process that is not root and holds no overlay address | the root half's word and its own read: on only while both are on. The root half's status says the switch it follows (`NodeStatus::ice_host_ipv6`, `crates/localapi/src/lib.rs:535`), and the half's footprint feed (#4591) asks for that status and notes it (`record_machine_switch`, `agents/roomlerd/src/person_socket.rs:1200`), at start, at the next two-second look after the root half's socket is new, and at least once a minute. Until the first answer, and beside a root half older than the field, its own read stands alone; with no answer it keeps the last word it heard. With the supervisor on, the root half hands a value it sets on to the worker as its environment, as on a one-row Mac |
+| A two-row Mac, with the supervisor off (the default) or on | the per-user half, or the worker the root half supervises: a process that is not root and holds no overlay address | the root half's word and its own read: on only while both are on. The root half's status says the switch it follows (`NodeStatus::ice_host_ipv6`, `crates/localapi/src/lib.rs:541`), and the half's footprint feed (#4591) asks for that status and notes it (`record_machine_switch`, `agents/roomlerd/src/person_socket.rs:1201`), at start, at the next two-second look after the root half's socket is new, and at least once a minute. Until the first answer, and beside a root half older than the field, its own read stands alone; with no answer it keeps the last word it heard. With the supervisor on, the root half hands a value it sets on to the worker as its environment, as on a one-row Mac |
 
 So on a two-row Mac an off reaches the person's sessions from either half: the root half's at the per-user half's next session a few seconds after the root half serves its socket again (a restart of the root half applies it), and the per-user half's own at that half's restart. Two cases remain. An on pushed to the person's row (#4967) under the root half's off reads applied and changes nothing, which is the safe direction. And with the supervisor on, as on a one-row Mac, a root half that sets the key hands its value on as the worker's environment, which beats the person's file: there the person's own off in that file counts only while the root half sets no value. Before #4947's review a two-row Mac's per-user half read only its own file, which nothing the companion, `sudo roomler config set` or a push to the root half's row writes.
 
@@ -331,7 +331,7 @@ flowchart LR
 | B4 | No loopback-typed network | `crates/tunnel-core/src/transport/host_v6/mod.rs:244` |
 | B5 | At most five IPv6 networks; above five, one network of each adapter type in turn (Ethernet, loopback, Wi-Fi, cellular, VPN, unknown), in B2's order within each type | `crates/tunnel-core/src/transport/host_v6/mod.rs:260` |
 
-Each rule's source line in Chromium (`e8bb4dd3bb25`) and WebRTC (`67c03390d234`) is beside it in the code. Cells: `crates/tunnel-core/src/transport/host_v6/tests.rs`, each OS's reader against an independent read of its own interfaces among them; the two filters from one list, and the session's line offering what they keep, on and off the mesh (`both_filters_offer_the_same_ipv6_set_from_the_same_list`, `agents/roomlerd/src/rc_overlay.rs:2031`; `the_rc_ice_line_says_what_the_session_offers`, `:2138`); and a two-row Mac's per-user half following its root half's switch, whose own off stands under a root half that says on (`a_node_less_half_follows_the_machines_ipv6_host_switch`, `agents/roomlerd/src/person_socket.rs:2627`; `a_node_less_halfs_own_off_stands_under_a_root_half_that_says_on`, `:2678`).
+Each rule's source line in Chromium (`e8bb4dd3bb25`) and WebRTC (`67c03390d234`) is beside it in the code. Cells: `crates/tunnel-core/src/transport/host_v6/tests.rs`, each OS's reader against an independent read of its own interfaces among them; the two filters from one list, and the session's line offering what they keep, on and off the mesh (`both_filters_offer_the_same_ipv6_set_from_the_same_list`, `agents/roomlerd/src/rc_overlay.rs:2031`; `the_rc_ice_line_says_what_the_session_offers`, `:2138`); and a two-row Mac's per-user half following its root half's switch, whose own off stands under a root half that says on (`a_node_less_half_follows_the_machines_ipv6_host_switch`, `agents/roomlerd/src/person_socket.rs:2628`; `a_node_less_halfs_own_off_stands_under_a_root_half_that_says_on`, `:2679`).
 
 ##### Where the readers ask otherwise than Chrome
 
@@ -406,8 +406,8 @@ flowchart LR
   - **The browser's end is its best device** (`browser_reach`, `crates/modules/network/src/hooks.rs:292`). One that measured the far TURN alive decides, because a WSL agent with no UDP out says nothing about the Windows browser beside it. Otherwise one that measured it dead decides, so a device that was not measured cannot hide a dead one.
   - **The rule** is `far_turn_verdict` (`crates/modules/network/src/hooks.rs:306`): either end measured dead is `false`; both measured alive is `true`; anything else is not measured.
   - The gate waits at most 500 ms, then sends no hint. A slow read costs the hint, never the session.
-- **Which devices are the browser's** follows the Hub's own precedence (`viewer_devices_of`, `controller.rs:736`). Probed descriptors win over named devices, and every one the Hub hands out counts, through the Hub's own `bounded_relays` and `named_devices` (`crates/modules/fleet/src/hub.rs:106`, `:127`). The browser sends them all: the first as `local_relay`, the rest as `local_relay_also` (`ui/src/composables/useRemoteControl.ts:4485`).
-- **The target folds in its own netcheck** at the offer (D8): one LocalAPI `status` call beside the `peers` call (`own_far_turn`, `agents/roomlerd/src/rc_overlay.rs:768`). If that netcheck found no UDP out, the far TURN is dead whatever the server saw (`with_own_reach`, `:787`). This is what measures a Mac: its RC target is the GUI worker's row, and that row has no overlay node for the hook to find (`find_live_by_agent`, `crates/services/src/dao/overlay_node.rs:547`). The per-user half answers `status` itself, so it lends the root daemon's netcheck along with the rest of the machine's network fields (`with_machine_network`, `agents/roomlerd/src/person_socket.rs:305`).
+- **Which devices are the browser's** follows the Hub's own precedence (`viewer_devices_of`, `controller.rs:736`). Probed descriptors win over named devices, and every one the Hub hands out counts, through the Hub's own `bounded_relays` and `named_devices` (`crates/modules/fleet/src/hub.rs:106`, `:127`). The browser sends them all: the first as `local_relay`, the rest as `local_relay_also` (`ui/src/composables/useRemoteControl.ts:3876`).
+- **The target folds in its own netcheck** at the offer (D8): one LocalAPI `status` call beside the `peers` call (`own_far_turn`, `agents/roomlerd/src/rc_overlay.rs:768`). If that netcheck found no UDP out, the far TURN is dead whatever the server saw (`with_own_reach`, `:787`). This is what measures a Mac: its RC target is the GUI worker's row, and that row has no overlay node for the hook to find (`find_live_by_agent`, `crates/services/src/dao/overlay_node.rs:547`). The per-user half answers `status` itself, so it lends the root daemon's netcheck along with the rest of the machine's network fields (`with_machine_network`, `agents/roomlerd/src/person_socket.rs:306`).
 - **The Hub** reads `auto` as `off` for an agent that does not advertise `rc-overlay-auto` (`effective_rc_overlay`, `crates/modules/fleet/src/hub.rs:3194`). It decides this once per request, for the relay and the session alike.
 - **Under `auto` the Hub hands out the browser's relays** to both ends, as under `on` (`resolve_local_relay`, `hub.rs:3352`; `forward_offer`, `:2633`). The agent may yet take them, and it filters out itself whichever it leaves off the mesh.
 - **Across pods** the relay envelope carries `rc_overlay_auto` and `rc_overlay_far_turn` beside the bool (`rc_overlay_to_relay`, `crates/modules/remote/src/relay.rs:595`; `rc_overlay_from_relay`, `:608`). An older pod reads only the bool, so `auto` reaches it as `off`.
@@ -653,7 +653,7 @@ A pair the agent reads no route for ends the follow without a line, and under `0
 
 The clamps: in the VP9 pump, the bitrate cap (`relay_max_bps`, 3 Mbps, against none), the buffered-amount watermark (256 KiB against `DC_BUFFERED_HIGH_BYTES`) and the worst-quality cap (`peer.rs:4618`); in the FFmpeg pump, everything it reads from the flag each frame (its rate ceiling and pipe estimate, its relay resolution cap, its queue budget and byte gate, its opener grace and IDR thrift) and, once a flip has held for two re-reads, its capture and encoder rebuilt at 30 or 60 fps, at most once a minute, under `rate_profile_rebuild` (`peer.rs:8325`). Its send depth and its rate memory's key stay the opening's. A relayed mesh and the far TURN read alike, so the move phase B exists for, mesh-relayed to TURN, keeps the clamp and changes the carrier under it. The cell `session_carrier::tests::the_constrained_flag_per_move_class` pins the table from the predicate's parts.
 
-**The toolbar's word does not follow the flag (FR-148 AC33).** A viewer that reads `rc:carrier` takes its relay or direct word from the session's carrier record ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)) once the agent has sent one. A move in the table re-sends `rc:video-info` with the new flag in `transport`, and the clamps follow it, but the word stays: the record is read once, after its 2 s settle, and after that only the viewer's own report reconciles it, so a move such as TURN to native leaves the word at `relay`. A viewer that has had no `rc:carrier`, as from an agent older than AC33, keeps today's word, `transport`'s, which flips with the flag (`pathWord`, `ui/src/composables/useRemoteControl.ts:1419`).
+**The toolbar's word does not follow the flag (FR-148 AC33).** A viewer that reads `rc:carrier` takes its relay or direct word from the session's carrier record ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)) once the agent has sent one. A move in the table re-sends `rc:video-info` with the new flag in `transport`, and the clamps follow it, but the word stays: the record is read once, after its 2 s settle, and after that only the viewer's own report reconciles it, so a move such as TURN to native leaves the word at `relay`. A viewer that has had no `rc:carrier`, as from an agent older than AC33, keeps today's word, `transport`'s, which flips with the flag (`pathWord`, `ui/src/composables/useRemoteControl.ts:1486`).
 
 **The cells** (`crates/vendored/webrtc-ice/src/agent/agent_carrier_rank_test.rs`, on a vnet like phase A's; a stand-in for Chrome nominates with checks that carry USE-CANDIDATE):
 
@@ -678,12 +678,12 @@ The roomlerd cells pin the line (`session_carrier::tests::the_moved_line_names_i
 
 The loopback relay the Hub appends is the viewer's OWN device's: a TURN server its agent hosts on loopback and on its
 overlay address. The viewer learns of it one of two ways, chosen per connect by `localRelayPlan`
-(`ui/src/composables/useRemoteControl.ts:4303`):
+(`ui/src/composables/useRemoteControl.ts:3694`):
 
 | | how | needs |
 |---|---|---|
 | **named** (FR-121) | Settings → "This browser runs on" names the person's own devices that advertise `local-relay`, one or more; the request carries `local_relay_from` (and `local_relay_from_also` for the rest), and the Hub answers on `rc:session.created` with the relay it holds from each device's `rc:agent.local_relay` report (`local_relay`, then `local_relay_also`), which the viewer adds with `setConfiguration` before its offer | nothing from the browser: no request to 127.0.0.1 |
-| **probed** (before FR-121) | while no device is named, `fetch http://127.0.0.1:<port>/rc-local-turn` on every port of the band at once (`probeLocalRelays`, `ui/src/composables/useRemoteControl.ts:4175`); every descriptor that names one of the person's own devices fills the choice in, so the next connect is named (someone else's device keeps the probe: its relay would be refused as `not_your_device`) | Chrome's per-origin local-network permission, which a managed browser may forbid |
+| **probed** (before FR-121) | while no device is named, `fetch http://127.0.0.1:<port>/rc-local-turn` on every port of the band at once (`probeLocalRelays`, `ui/src/composables/useRemoteControl.ts:3566`); every descriptor that names one of the person's own devices fills the choice in, so the next connect is named (someone else's device keeps the probe: its relay would be refused as `not_your_device`) | Chrome's per-origin local-network permission, which a managed browser may forbid |
 
 ```mermaid
 flowchart TD
@@ -713,7 +713,7 @@ credential, minted by the device and re-minted every 30 minutes, so nothing logs
 > ⚠️ **On Chrome 156, a TURN server on 127.0.0.1 is no path from roomler.ai** (measured on neo16, 2026-10-29). There
 > is no candidate and no error. Yet example.com reaches the same server, and roomler.ai reaches it on the device's
 > overlay address (FR-121 §3.7). A named device's relay is handed over and the target allocates on it, but the browser
-> gathers nothing from `turn:127.0.0.1:<port>` (`localRelayIceServer`, `ui/src/composables/useRemoteControl.ts:4636`),
+> gathers nothing from `turn:127.0.0.1:<port>` (`localRelayIceServer`, `ui/src/composables/useRemoteControl.ts:4005`),
 > and the session rides the far TURN. Which address to hand the browser is FR-121's open decision 5.
 
 **More than one agent on one computer (FR-121 P3b, #2774).** Windows and WSL under mirrored networking share
@@ -748,11 +748,11 @@ the mesh either, the sibling is dropped when the agent's gather ends, and the pa
 A browser paired with one device before P3b holds whichever agent answered first. On a later connect it looks once
 more for the others, but only where Chrome says the loopback permission is already granted (`loopback-network`, or
 `local-network-access` before Chrome split it), so the look never costs a prompt (`loopbackProbeIsSilent`,
-`ui/src/composables/useRemoteControl.ts:4402`). It also waits for a connect whose device list vouches for the stored
-device as the person's own (`mayLookAgain`, `ui/src/composables/useRemoteControl.ts:4348`): with another
+`ui/src/composables/useRemoteControl.ts:3793`). It also waits for a connect whose device list vouches for the stored
+device as the person's own (`mayLookAgain`, `ui/src/composables/useRemoteControl.ts:3739`): with another
 organization in view, it could not tell the person's devices from anyone else's. The pairing widens to every own
 device found, in probe order, and that connect names them, so the Hub checks each (`relayChoiceAfterProbe`,
-`ui/src/composables/useRemoteControl.ts:4370`).
+`ui/src/composables/useRemoteControl.ts:3761`).
 
 ## 5. Capture & encode pipeline
 
@@ -920,8 +920,8 @@ channel. Only where the device's plan is the virtual desktop
 nobody is told. **The viewer keeps that notice until the person connects
 again, even if frames reach the session later** (a follower promoted, a
 transport flip that reopens its capture): `mediaUnavailable` is cleared only
-by a new connect (`ui/src/composables/useRemoteControl.ts:10692`), never by a
-frame, so the overlay (`ui/src/views/remote/RemoteControl.vue:1403`) stays.
+by a new connect (`ui/src/composables/useRemoteControl.ts:9676`), never by a
+frame, so the overlay (`ui/src/views/remote/RemoteControl.vue:1453`) stays.
 That is the point: such a session has no input of the new desktop until it
 reconnects (§6.1c).
 
@@ -1331,7 +1331,7 @@ and the word says why. With no worker attached, a Mac's root row still says
 `no-gui-session`.
 
 `roomler status --json` gives the same `state` and `reason` under `gui_worker`
-(FR-157 D5, [`crates/localapi/src/lib.rs:622-633`](../crates/localapi/src/lib.rs#L622-L633)),
+(FR-157 D5, [`crates/localapi/src/lib.rs:628-639`](../crates/localapi/src/lib.rs#L628-L639)),
 beside `attached`, `permissions` and `one_row`, whose meaning does not change.
 That `one_row` is the host's: both switches on. The word's `one_row` is the
 config's `macos_one_row` alone, so the two differ only on a root daemon with
@@ -1444,9 +1444,9 @@ The pump ([`peer.rs:15328`](../agents/roomlerd/src/peer.rs#L15328)) sends it
 from every exit: a capture that does not open, an encoder that does not start,
 and a capture or encode that stops mid-session. The payload is built by
 [`peer.rs:6101`](../agents/roomlerd/src/peer.rs#L6101); the viewer parses it
-at [`useRemoteControl.ts:1831`](../ui/src/composables/useRemoteControl.ts#L1831)
+at [`useRemoteControl.ts:1898`](../ui/src/composables/useRemoteControl.ts#L1898)
 and puts it on the toggle's title
-([`RemoteControl.vue:3824`](../ui/src/views/remote/RemoteControl.vue#L3824)).
+([`RemoteControl.vue:3867`](../ui/src/views/remote/RemoteControl.vue#L3867)).
 
 | `code` | Means |
 |---|---|
@@ -1481,7 +1481,7 @@ machine awake while a session is live, per OS:
 | The lock signal | the lock state of the session the device shows, from WTS; the input desktop's name (`winsta0\Winlogon`) only when WTS cannot answer ([one lock state](#windows-one-lock-state-fr-164), FR-164) | logind's `LockedHint` for seat0's active session, polled every 2 s ([`lock_state.rs:1313`](../agents/roomlerd/src/lock_state.rs#L1313)); GNOME, KDE and light-locker set it | the session dictionary's `CGSSessionScreenIsLocked`, or another user on the console, polled every 2 s ([`lock_state.rs:1323`](../agents/roomlerd/src/lock_state.rs#L1323)); only the GUI session's half can ask, so the root half says nothing |
 | What the session does | paints the "Host locked" overlay and suppresses input: the worker can neither capture nor inject there. What the controller lets go of meanwhile is released when it is over (§6, #3316) | **nothing**: the lock screen is captured like any other screen, and input reaches it | **nothing**: no overlay, and input is not suppressed |
 | `rc:host_locked` | `{locked}` | `{locked, input: "passes"}` ([`peer.rs:11502`](../agents/roomlerd/src/peer.rs#L11502)), retried until the control DC carries it | `{locked, input: "unknown"}`, the same way: whether the lock screen's password field takes injected keys is not measured |
-| The viewer's chip | "input is suppressed" | "Your input reaches it, so you can type the password to unlock" | "The remote host is on its lock screen.", claiming neither way ([`useRemoteControl.ts:1744`](../ui/src/composables/useRemoteControl.ts#L1744) `hostLockedChipTitle`) |
+| The viewer's chip | "input is suppressed" | "Your input reaches it, so you can type the password to unlock" | "The remote host is on its lock screen.", claiming neither way ([`useRemoteControl.ts:1738`](../ui/src/composables/useRemoteControl.ts#L1738) `hostLockedChipTitle`) |
 | A request that waits for consent | `rc:consent.pending{host_locked}` (FR-34, §11.2) | not yet: the read is a `loginctl` run, which does not belong on the signalling loop | `rc:consent.pending{host_locked}`, from the same session dictionary ([`lock_state.rs:1265-1286`](../agents/roomlerd/src/lock_state.rs#L1265-L1286)) |
 | Holding the machine awake while a session is live (FR-55) | `PowerCreateRequest` | a logind **block** inhibitor ([`power.rs:948`](../agents/roomlerd/src/power.rs#L948)): `sleep:idle` for a root daemon, `idle` only for a per-user one | `IOPMAssertion` |
 
@@ -2862,7 +2862,7 @@ reads that count before each frame, and reads the verdict again only when the co
 ([`cross_adapter.rs:193-283`](../agents/roomlerd/src/system_context/cross_adapter.rs#L193-L283)),
 as the readback's gate does. The first landed frame reaches the encoder on the NVIDIA device,
 and the encoder reopens there once, as FR-118's late reopen does for any GPU frame after CPU
-ones ([`encoder.rs:2985-3005`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2985-L3005)):
+ones ([`encoder.rs:2991-3011`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2991-L3011)):
 one reopen, one key frame. The landing device carries the key's digest
 ([`gpu_frame.rs:216-249`](../agents/roomlerd/src/capture/gpu_frame.rs#L216-L249)). An
 encoder that opens its GPU input on a marked device needs its own cell's `cross_adapter`
@@ -3146,14 +3146,14 @@ flowchart LR
 
 | Reader | Where it snaps |
 |---|---|
-| The encoder's own move, in place or by a rebuild | `set_bitrate` ([`encoder.rs:3161`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L3161)), on `FfmpegEncoder::ladder` ([`encoder.rs:2673`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2673)) |
-| A background replacement, at a new rate or new dims | `rebuild_spec` and `rebuild_spec_at` ([`encoder.rs:2680`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2680), [`:2704`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2704)); `RebuildSpec` carries the switch ([`:2586`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2586)), so the replacement opens as the live encoder did |
+| The encoder's own move, in place or by a rebuild | `set_bitrate` ([`encoder.rs:3167`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L3167)), on `FfmpegEncoder::ladder` ([`encoder.rs:2678`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2678)) |
+| A background replacement, at a new rate or new dims | `rebuild_spec` and `rebuild_spec_at` ([`encoder.rs:2685`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2685), [`:2709`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2709)); `RebuildSpec` carries the switch ([`:2591`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2591)), so the replacement opens as the live encoder did |
 | FR-70's plan, and its shadow's every judgement | `PlanKnobs::high_refresh` and `ladder` ([`plan.rs:388`](../agents/roomlerd/src/encode/plan.rs#L379), [`:417`](../agents/roomlerd/src/encode/plan.rs#L408)); `rung` ([`plan.rs:770`](../agents/roomlerd/src/encode/plan.rs#L757)) |
 
 ⚠️ **The switch reaches the encoder through a scope**, a thread-local around the open
 ([`high_refresh.rs:35`](../agents/roomlerd/src/encode/ffmpeg/high_refresh.rs#L35)), as
 `gpu_hint`'s capture device does. The pump opens under both in one call, inside its
-`spawn_blocking` closure ([`opening`, `ffmpeg/mod.rs:73`](../agents/roomlerd/src/encode/ffmpeg/mod.rs#L73);
+`spawn_blocking` closure ([`opening`, `ffmpeg/mod.rs:76`](../agents/roomlerd/src/encode/ffmpeg/mod.rs#L76);
 [`peer.rs:9749`](../agents/roomlerd/src/peer.rs#L9749)), and the one constructor a session's
 cascade opens through reads it ([`encoder.rs:1764`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L1764)).
 A probe, a recording and the `gpu-cross` child never set it, so they open on today's options.
@@ -3807,12 +3807,12 @@ The agent does **not** render the cursor into the captured frame (it tells the O
 ### 6.3 One owner per key — the soft keyboard beside a hardware keyboard (#2888)
 
 The viewer has two places a key can enter the host from. The window-level
-CAPTURE listener (`attachInput`, `useRemoteControl.ts:13804`) sees every key
+CAPTURE listener (`attachInput`, `useRemoteControl.ts:12477`) sees every key
 first and forwards it — `key_text` for a printable character, a HID `key` frame
 otherwise. The soft keyboard (`MobileKeyboard.vue`) is an off-screen textarea
 whose focus brings up the OS keyboard; its typing arrives as `input` events
 (`MobileKeyboard.vue:233`), a composition as `compositionend` (`:293`), and a
-special key the OS keyboard sends as a `keydown` through `onKeyDown` (`:313`).
+special key the OS keyboard sends as a `keydown` through `onKeyDown` (`:326`).
 Both are needed: the keydown is the only way a Backspace on the always-empty
 textarea or a hardware chord reaches the host (#2878), and the `input` event
 is the only way the phone's letters do (their keydowns carry `keyCode` 229).
@@ -3850,9 +3850,9 @@ pre-fix run.
 | Ctrl+Alt+End | End forwarded, no SAS | SAS (derived) | SAS once, no End |
 | sticky toolbar Ctrl, then `c` | `L text:"c"` + `S` Ctrl+C — **twice, and the host's text first** | same | `S` Ctrl+C — once, the modifier cleared |
 
-The rule now, decided by `routeKeyEvent` (`useRemoteControl.ts:16163`, pure)
-and carried out by `applyKeyRoute` (`:16271`): a key whose target is the soft
-keyboard's textarea (`isSoftKeyboardTarget`, `:15979` — the same
+The rule now, decided by `routeKeyEvent` (`useRemoteControl.ts:14833`, pure)
+and carried out by `applyKeyRoute` (`:14952`): a key whose target is the soft
+keyboard's textarea (`isSoftKeyboardTarget`, `:14644` — the same
 `data-rc-capture` attribute `isViewerOwnInput` exempts) is **driving**, like a
 key over the stage or under keyboard lock, and has one owner — which one
 depends on the key.
@@ -3862,7 +3862,7 @@ depends on the key.
 | **forwards a HID frame** (a named key, a chord, a modifier): default prevented, propagation stopped, and any key but a modifier let go at its press | nothing — no `input` event, and `onKeyDown` never runs |
 | **leaves a printable character** (no chord) **or a dead key** untouched — `untouched / soft-keyboard` | the character, through `input` — with the toolbar's sticky Ctrl / Alt / Win applied (`consumeModBits`); a dead key composes with the next, and `compositionend` carries the composed character |
 | **drops** (IME, `keyCode` 229, a `code` it cannot map): untouched | the typed text, the composition, the code-less Enter / Tab / Backspace / Delete (#2909) |
-| **defers Ctrl+V**: default NOT prevented (the paste event must fire), propagation stopped | nothing — `routeDeferredPaste` consumes the paste event for `onPaste` (`useRemoteControl.ts:13512`) |
+| **defers Ctrl+V**: default NOT prevented (the paste event must fire), propagation stopped | nothing — `routeDeferredPaste` consumes the paste event for `onPaste` (`useRemoteControl.ts:12181`) |
 
 ```mermaid
 flowchart TD
@@ -3947,21 +3947,21 @@ composition.
 
 ⚠️ **A paste has one owner too** (#2910). Two `paste` listeners sit on
 `window`: the files drawer's `onWindowPasteForDrawer`
-(`RemoteControl.vue:3552`), registered at mount (`:5752`), and the deferred
-Ctrl+V's `onPaste` (`useRemoteControl.ts:13550`), registered later by
-`attachInput` (`:13785`). Same node, same phase, so the drawer's runs
+(`RemoteControl.vue:3611`), registered at mount (`:5783`), and the deferred
+Ctrl+V's `onPaste` (`useRemoteControl.ts:12219`), registered later by
+`attachInput` (`:12458`). Same node, same phase, so the drawer's runs
 **first** — and `preventDefault` stops no other listener on the same node.
 With the drawer open, a Ctrl+V over the stage with files on the clipboard
 uploaded every file twice: into the drawer's directory, then again into the
 default folder. Now each half steps aside for the other: `drawerPasteFiles`
-(`useRemoteControl.ts:16391`) returns nothing for a paste already consumed,
-and `routeDeferredPaste` (`:16335`) answers `taken` for one the drawer
+(`useRemoteControl.ts:15072`) returns nothing for a paste already consumed,
+and `routeDeferredPaste` (`:15046`) answers `taken` for one the drawer
 consumed — the deferred chord is dropped, with no keystroke and no second
-upload (`:13562`). Whichever listener runs first owns the paste, so a future
+upload (`:12231`). Whichever listener runs first owns the paste, so a future
 change to the registration order cannot bring the double back. With the
 drawer open, a files paste that does reach `onPaste` — one aimed at the soft
 keyboard's textarea, which the drawer leaves to it as a form field — uploads
-into the drawer's directory as well (`RemoteControl.vue:5688`).
+into the drawer's directory as well (`RemoteControl.vue:5719`).
 
 ```mermaid
 flowchart TD
@@ -4482,7 +4482,7 @@ coalesced onto a live session gets the same value (`:1981`).
 
 The viewer words two things for the person actually asked:
 - its wait (`awaitingConsentLabel`,
-  [`useRemoteControl.ts:927`](../ui/src/composables/useRemoteControl.ts#L927));
+  [`useRemoteControl.ts:975`](../ui/src/composables/useRemoteControl.ts#L975));
 - a `consent_timeout` or `user_denied` end (`friendlyEndReason`, `:917`).
 
 Before this, an `email` session nobody answered ended with "Nobody answered the
@@ -4534,7 +4534,7 @@ approves it. Before, the viewer read it only at the window's end, up to 5 minute
 - **The hub relays it once a session**, from the session's own device, while the question stands
   (`relay_no_surface`, [`hub.rs:3701`](../crates/modules/fleet/src/hub.rs#L3701)). The page shows it
   for its own session, and only while it waits (`consentNoSurface`,
-  [`useRemoteControl.ts:6235`](../ui/src/composables/useRemoteControl.ts#L6235)).
+  [`useRemoteControl.ts:5425`](../ui/src/composables/useRemoteControl.ts#L5425)).
 
 | Whose question | Told at once | At the window's end |
 |---|---|---|
@@ -4649,7 +4649,7 @@ panel connects to its display for a question, never at the daemon's start, and c
    - in a root process only, **the seat**: whether it has emptied or changed
      hands since the gate's first look at it (a log-out, a login as someone
      else, a user switch). The person socket's poll of `/dev/console`'s owner
-     tells the gate every 5 s (`person_socket.rs:895`, `indicator/mac.rs:1161`,
+     tells the gate every 5 s (`person_socket.rs:896`, `indicator/mac.rs:1161`,
      `indicator/panel_gate.rs:277`). The change is held for the process's
      life and never read at a question, since after the login someone is at
      the seat again. A seat that goes from nobody to a person (a boot, then a
@@ -5113,8 +5113,8 @@ profile sees it (`consent_cmd`, [`app.rs:2924`](../agents/roomlerd/src/app.rs#L2
 With the file channel off, no other folder stands in for the daemon's own. Until
 issue #3939 a folder below the system's temporary folder did, or that folder
 itself. The LocalAPI still lists every question and decides it
-([`consent_pending`](../agents/roomlerd/src/localapi_state.rs#L1346) reads the
-broker's books, `:1361`), so the tray, `roomlerd consent --list` and
+([`consent_pending`](../agents/roomlerd/src/localapi_state.rs#L1357) reads the
+broker's books, `:1372`), so the tray, `roomlerd consent --list` and
 `--approve` / `--deny` and a native panel all work, and a question nobody answers
 ends at its window, as before. A question then takes one answer: the first
 decides, and a second is refused. The broker keeps its configured mode either way,
@@ -5282,7 +5282,7 @@ org or a device that sets nothing.
 | | The org's switch (P2a) | The device's floor (P2b) |
 |---|---|---|
 | Stored in | `TenantSettings.rc_session` ([`tenant.rs:116`](../crates/db/src/models/tenant.rs#L116)) | `rc_clipboard`, `rc_files`, `rc_audio` in the device's `config.toml` |
-| Set through | `GET`/`PUT /api/tenant/{tid}/rc-session-policy` ([`session_policy.rs:85`](../crates/modules/remote/src/session_policy.rs#L85), [`:109`](../crates/modules/remote/src/session_policy.rs#L109)); `PUT` needs `MANAGE_TENANT`, is partial, and reads values strictly. The org settings card "Remote session features" | the LocalAPI, from **the person at the console only** ([`localapi/src/lib.rs:3812`](../crates/localapi/src/lib.rs#L3812), the `CONSOLE_PERSON_KEYS` entries since #2871); live, no restart |
+| Set through | `GET`/`PUT /api/tenant/{tid}/rc-session-policy` ([`session_policy.rs:85`](../crates/modules/remote/src/session_policy.rs#L85), [`:109`](../crates/modules/remote/src/session_policy.rs#L109)); `PUT` needs `MANAGE_TENANT`, is partial, and reads values strictly. The org settings card "Remote session features" | the LocalAPI, from **the person at the console only** ([`localapi/src/lib.rs:3823`](../crates/localapi/src/lib.rs#L3823), the `CONSOLE_PERSON_KEYS` entries since #2871); live, no restart |
 | Pushable by a server | — | **never**: absent from `DesiredConfig`, so a compromised server cannot switch back on what the owner switched off |
 | Reaches the session | in `rc:request.session_policy`, only when it restricts anything | advertised in `AgentCaps.session_policy` ([`models.rs:694`](../crates/remote_control/src/models.rs#L694)) and re-announced on the heartbeat when it changes |
 
@@ -5504,7 +5504,10 @@ before FR-100 P3; the record is what the fleet's audit week is counted over.
   ([`controllerKeyFor`, `peerAuth.ts:416`](../ui/src/utils/peerAuth.ts#L416)). The offer that asks (P2a) carries
   `key` and `sig` over the transcript with role `offer` and an empty answer fingerprint
   ([`offerAsk`, `peerAuth.ts:506`](../ui/src/utils/peerAuth.ts#L506)). A browser that cannot keep a key asks
-  unsigned, and the device records `absent`: a key made per page would reach it as a new browser on every visit.
+  unsigned, and the device records `absent`: a key made per page would reach it as a new browser on every visit. The
+  page reads its key once, as soon as it knows who is signed in, and keeps it while it is open; an offer waits for
+  that reading until 6 s after it began (`browserKeys`, `BROWSER_KEY_WAIT_MS`), because a key that is there but
+  comes late sends the offer unsigned too.
 
 > ⚠️ **The verdict is the device's word, kept on the server's row.** `remote_audit` otherwise holds the server's
 > own decisions, while a device's claims live apart (`transfer_activity`, `ssh_activity`, `privacy_activity`).
@@ -5775,7 +5778,7 @@ sequenceDiagram
 | Refused at | `rc:sdp.offer`, before the peer is built (`agents/roomlerd/src/signaling.rs:6137`). The warning names what the browser offered (`offered_video_codecs`, `peer.rs:15595`) |
 | Wire | the existing `error` plus `limit: "no_common_codec"` (`LIMIT_NO_COMMON_CODEC`, `crates/remote_control/src/signaling.rs:135`). No new `EndReason`: an older server drops a frame that carries one it does not know (the FR-27 P10 lesson) |
 | Hub | names it only from the agent and only with `error` (`device_end_limit`, `crates/modules/fleet/src/hub.rs:743`), on both ends' `rc:terminate` and in the `session_ended` audit row |
-| Viewer | never retries it (`isRetryableTerminateReason`, `ui/src/composables/useRemoteControl.ts:388`) and says: *"This device and this browser have no video format in common: the browser can't decode what the device sends, or the device can't send what the browser decodes. Try Chrome, Edge or Safari, or turn on the OpenH264 plugin in Firefox's add-ons."* (`friendlyEndReason`, `:981`). It names both sides since FR-167 R10a (#5029 review m2), where the same end also says the device has no cell table row for the session's path. An `rc:error` that arrives later for the same, already-ended session, from candidates still in flight, is ignored, so it cannot replace that sentence (`isFalloutOfEndedSession`, `:518`, #2326) |
+| Viewer | never retries it (`isRetryableTerminateReason`, `ui/src/composables/useRemoteControl.ts:388`) and says: *"This device and this browser have no video format in common: the browser can't decode what the device sends, or the device can't send what the browser decodes. Try Chrome, Edge or Safari, or turn on the OpenH264 plugin in Firefox's add-ons."* (`friendlyEndReason`, `:1033`). It names both sides since FR-167 R10a (#5029 review m2), where the same end also says the device has no cell table row for the session's path. An `rc:error` that arrives later for the same, already-ended session, from candidates still in flight, is ignored, so it cannot replace that sentence (`isFalloutOfEndedSession`, `:563`, #2326) |
 | Tests | the predicate on recorded offers (`codec_cap_tests` in `peer.rs`); the field's own offer, which `create_answer` fails on, is the one it refuses (`agents/roomlerd/tests/dc_track_codec.rs`); who may name the code (`only_the_device_names_no_common_codec`, `hub.rs:4936`); the real agent through a real server, with an H.264 offer as the control (`crates/tests/src/rc_no_common_codec_tests.rs:155`) |
 
 ⚠️ **The consent prompt has already been answered** by the time the offer
@@ -5849,7 +5852,7 @@ needs one road that is shut on the far side's word or by its silence, and none t
 | a TCP connection still in the making at 11 s: the name lookup, the connect or the TLS handshake | no proof, and no objection where another road is shut | a resolver that answers nothing, a slow first handshake |
 | a URL of a kind this build never asks (`turn:` over TCP) | left out | |
 
-**What the viewer does with a verdict** (`noPathRetryMs`, `ui/src/composables/useRemoteControl.ts:434`). A short fault
+**What the viewer does with a verdict** (`noPathRetryMs`, `ui/src/composables/useRemoteControl.ts:431`). A short fault
 on a good network reads the same as a network that blocks everything, so one verdict ends nothing by itself.
 The reason stands on the page from the first one, with a **Try again** that asks at once:
 
@@ -5867,7 +5870,7 @@ back, and the person's own click each start the count over.
 | Decided by | the **agent** (`verdict`, `agents/roomlerd/src/peer/no_path.rs:81`), not before 8 s (an unanswered TURN allocation makes its seven tries in 7.8 s) and not after 11 s (the viewer's own limit is 15 s, `RC_SIGNALING_TIMEOUT_MS`, and runs from `rc:ready`). Where the mesh is allowed it gets the whole 11 s |
 | Wire | `LIMIT_NO_PATH_MESH_OFF` and `LIMIT_NO_PATH` (`crates/remote_control/src/signaling.rs:145`, `:149`). They name no address and no network |
 | Hub | passes only these two words, only from the agent and only with `error` (`device_end_limit`, `crates/modules/fleet/src/hub.rs:746`) |
-| Words | `friendlyEndReason` (`ui/src/composables/useRemoteControl.ts:1009`): the cause, the Devices page's **Mesh: on** where the policy is the way out and who can set it, another network. On the page while it still asks (`ui/src/views/remote/RemoteControl.vue:1230`, ahead of what the redial keeps from the session before: that the computer sleeps, or why there was no picture) and after it stopped (`:1123`) |
+| Words | `friendlyEndReason` (`ui/src/composables/useRemoteControl.ts:1009`): the cause, the Devices page's **Mesh: on** where the policy is the way out and who can set it, another network. On the page while it still asks (`ui/src/views/remote/RemoteControl.vue:1235`, ahead of what the redial keeps from the session before: that the computer sleeps, or why there was no picture) and after it stopped (`:1128`) |
 | Switch | `ROOMLERD_SESSION_WATCHDOG=0` turns it off with the stuck-session watchdog |
 | Older halves | a device without it says nothing, a server without it drops the word, a viewer without it reads a plain `error`: each is the retry of before |
 
@@ -5892,7 +5895,7 @@ not the TURN server's own, with a close a few milliseconds after the handshake, 
 And the device cannot tell a network that blocks the relays from relays that are down, so the words say "seems to".
 
 **The cells.** The decision and its words (`no_path::tests`); the real signalling loop against a TURN server that never
-answers, without and with a STUN server that does (`agents/roomlerd/src/session_setup_cells.rs:874`, `:926`); the gather's report on a
+answers, without and with a STUN server that does (`agents/roomlerd/src/session_setup_cells.rs:895`, `:947`); the gather's report on a
 silent, a refusing, a closed, a standing and an inspected relay (`relay_report_tests` in `agent_gather.rs`); the TURN client's
 ends (`no_answer_test.rs`); the hub (`only_the_device_names_a_session_without_a_path`,
 `crates/modules/fleet/src/hub.rs:4977`); the viewer (`useRemoteControl.spec.ts`, `useRemoteControl.hold.spec.ts`).
@@ -6274,8 +6277,8 @@ sequenceDiagram
 
 | Piece | What it does | Where |
 |---|---|---|
-| the message | `{t: 'rc:decode-error', stage, path, codec, error}`: `stage` is `configure` (the decoder's `configure()`), `decode` (its error callback, or `decode()` throwing), `pipe` (the RTP transform's reader or pipe) or, since FR-148 P4b-6 step 6b, `restart` (the data-channel worker restarted its decode path in place, §11.20.2; an agent that knows only the first three reads it as `other`); `path` is `webcodecs`, `vp9-444` or `hevc`; the codec and the message are cut to 64 and 160 characters | `decodeErrorWireMessage`, `ui/src/composables/useRemoteControl.ts:2743`; sent by `reportDecodeError` (`:8328`) from all three worker handlers |
-| the counted marker | every `rc:decodestat` carries `de: 1`, so the agent knows this viewer counts and a zero is a measured one | `useRemoteControl.ts:2714`; read by `viewer_counts_decode_errors`, `agents/roomlerd/src/peer.rs:11656` |
+| the message | `{t: 'rc:decode-error', stage, path, codec, error}`: `stage` is `configure` (the decoder's `configure()`), `decode` (its error callback, or `decode()` throwing), `pipe` (the RTP transform's reader or pipe, until FR-135 R13's second PR deleted the transform) or, since FR-148 P4b-6 step 6b, `restart` (the data-channel worker restarted its decode path in place, §11.20.2; an agent that knows only the first three reads it as `other`); `path` is `vp9-444` or `hevc` (`webcodecs` was the RTP transform's); the codec and the message are cut to 64 and 160 characters | `decodeErrorWireMessage`, `ui/src/composables/useRemoteControl.ts:2812`; sent by `reportDecodeError` (`:7536`) from the data-channel worker's message handler |
+| the counted marker | every `rc:decodestat` carries `de: 1`, so the agent knows this viewer counts and a zero is a measured one | `useRemoteControl.ts:2708`; read by `viewer_counts_decode_errors`, `agents/roomlerd/src/peer.rs:11656` |
 | the agent's arm | counts the error, logs the first eight with their stage, path, codec and message (bounded, control characters dropped; the spellings matched by equality, `restart` among the stages since FR-148 P4b-6), and asks for one sample at once; past eight a flood is counted, never logged or sent early. The line reads `control: rc:decode-error — the viewer's decoder failed; stage=<stage>`, with `none` when the message names no stage (its `stage` field reads `other` there): the prefix is as it was, and until FR-148 P4b-6 the tail said the viewer falls back to `<video>`, which its restart in place (§11.11) made false | `"rc:decode-error"`, `peer.rs:12215`; `viewer_decode_error`, `peer.rs:11591`; `decode_error_message`, `:11619` |
 | the count | per session, saturating; `None` until the viewer counts, so absent means **not counted**; carried to a new peer when a re-offer replaces one, as the clipboard tallies are | `SessionCounters::note_decode_error` / `decode_errors` / `carry_decode_errors`, `agents/roomlerd/src/session_telemetry.rs:494` |
 | the early samples | the first `de` and each of the first eight errors send one `rc:session.stats` at once, by the carrier's road (§11.9): a session someone leaves right after a black screen still records its count, and a short clean one its zero | the FR-102 P9d channel, `peer.rs` `attach_control_handler` |
@@ -6310,21 +6313,20 @@ stateDiagram-v2
 
 | Piece | What it does | Where |
 |---|---|---|
-| the decision | Whether this failure recovers. Before the first frame it does not: the page bans the cell and renegotiates, because the browser's probe was wrong. Past 3 rebuilds in 10 s it does not: a stream this decoder cannot take fails again on every key frame. The worker then reports the error once, and since FR-148 P4b-6 step 6b the page restarts the decode path in place (§11.20.2), with none of this budget | `createDecodeRecovery`, `ui/src/workers/rc-decode-recovery.ts:81` |
-| the rebuild | A new decoder, configured as the old one was, and one `request-keyframe` at once. `reset()` is not an option, because the error already closed the codec and `reset()` then throws. The leading-delta gate drops deltas and keeps asking until the key frame lands. The restart in place (§11.20.2) is this function with `restart` set | `rebuildDecoder`, `ui/src/workers/rc-dc-worker.ts:828` |
-| both failure routes | The decoder's error callback and `decode()` throwing go through one function. Without recovery each still posts its old message | `onDecoderFailure`, `rc-dc-worker.ts:861` |
-| the page | `decode-recovering` sends the same `rc:decode-error` as §11.10 and leaves the path up, so the agent's count still counts every error. `decode-recovered` logs the outage's length: `[rc] vp9-444 decode recovered in N ms, attempts K` (`hevc` on an HEVC session) | `useRemoteControl.ts:9486` |
-| a lost frame | The deltas behind a lost frame reference it, so the loss also re-arms the gate, on the same decoder. Before R1 they were decoded, painting garbage until the IDR landed, or failing the decoder. Since FR-148 P4b-6 the viewer's frame order says what a loss is, on either channel (§11.20.1): a referenced frame lost re-arms the gate, a chunk gap on `video-bytes` or a hole in `frame_seq` on `video-deadline`, and a discardable frame lost does not. ⚠️ Until P4b-6 a gap on `video-deadline`, the unordered channel a framed session opens beside `video-bytes`, never re-armed the gate: a lost packet there kills its chunk, and at 1 % loss a key frame rarely survives whole, so a gate waiting for one freezes a picture that would otherwise keep moving. That exception is gone. Only an agent under `video_deadline = on`, a lab lever, sends referenced frames there, and it showed what the exception cost: the deltas behind a lost frame were decoded, the decoder failed past this budget, and the session was re-created every 31 to 38 s. A loss there now holds the picture at the gate until a key frame comes whole. The switch below leaves the gate open on every loss, as before R1 | `rc-dc-worker.ts:723`; `orderFrame`, `:1221` |
-| the watchdog | Once a data-channel path has decoded a frame, only its frames count as progress: RTP bytes on the silent m-section must not hold off the watchdog's restart or re-create (§11.20.2) while the canvas is frozen. Before that frame RTP still counts, because the viewer opens its channel speculatively and an agent that ignores it sends RTP | `mediaAdvanced`, `useRemoteControl.ts:761` |
+| the decision | Whether this failure recovers. Before the first frame it does not: the page bans the cell and renegotiates, because the browser's probe was wrong. Past 3 rebuilds in 10 s it does not: a stream this decoder cannot take fails again on every key frame. The worker then reports the error once, and since FR-148 P4b-6 step 6b the page restarts the decode path in place (§11.20.2), with none of this budget | `createDecodeRecovery`, `ui/src/workers/rc-decode-recovery.ts:79` |
+| the rebuild | A new decoder, configured as the old one was, and one `request-keyframe` at once. `reset()` is not an option, because the error already closed the codec and `reset()` then throws. The leading-delta gate drops deltas and keeps asking until the key frame lands. The restart in place (§11.20.2) is this function with `restart` set | `rebuildDecoder`, `ui/src/workers/rc-dc-worker.ts:827` |
+| both failure routes | The decoder's error callback and `decode()` throwing go through one function. Without recovery each still posts its old message | `onDecoderFailure`, `rc-dc-worker.ts:860` |
+| the page | `decode-recovering` sends the same `rc:decode-error` as §11.10 and leaves the path up, so the agent's count still counts every error. `decode-recovered` logs the outage's length: `[rc] vp9-444 decode recovered in N ms, attempts K` (`hevc` on an HEVC session) | `useRemoteControl.ts:8430` |
+| a lost frame | The deltas behind a lost frame reference it, so the loss also re-arms the gate, on the same decoder. Before R1 they were decoded, painting garbage until the IDR landed, or failing the decoder. Since FR-148 P4b-6 the viewer's frame order says what a loss is, on either channel (§11.20.1): a referenced frame lost re-arms the gate, a chunk gap on `video-bytes` or a hole in `frame_seq` on `video-deadline`, and a discardable frame lost does not. ⚠️ Until P4b-6 a gap on `video-deadline`, the unordered channel a framed session opens beside `video-bytes`, never re-armed the gate: a lost packet there kills its chunk, and at 1 % loss a key frame rarely survives whole, so a gate waiting for one freezes a picture that would otherwise keep moving. That exception is gone. Only an agent under `video_deadline = on`, a lab lever, sends referenced frames there, and it showed what the exception cost: the deltas behind a lost frame were decoded, the decoder failed past this budget, and the session was re-created every 31 to 38 s. A loss there now holds the picture at the gate until a key frame comes whole. The switch below leaves the gate open on every loss, as before R1 | `rc-dc-worker.ts:722`; `orderFrame`, `:1219` |
+| the watchdog | Once a data-channel path has decoded a frame, only its frames count as progress: RTP bytes on the silent m-section must not hold off the watchdog's restart or re-create (§11.20.2) while the canvas is frozen. Before that frame RTP still counts, because the viewer opens its channel speculatively and an agent that ignores it sends RTP | `mediaAdvanced`, `useRemoteControl.ts:806` |
 
 **The switch.** `localStorage.setItem('roomler-rc-decode-recover', '0')` in a browser, then reconnect, is the
-old path in all of the above, and in §11.20.2's restart in place (`storedDecodeRecover`, `useRemoteControl.ts:4560`). Rolling back the whole fleet is
+old path in all of the above, and in §11.20.2's restart in place (`storedDecodeRecover`, `useRemoteControl.ts:3951`). Rolling back the whole fleet is
 promoting the previous image: this phase changes the viewer only, and an agent of any version answers the same
 `rc:keyframe` it always did. The agent clamps those asks to two a second, so an ask just after another waits up
 to 500 ms for the gate's next one.
 
-**What it does not cover.** The RTP transform worker (`rc-webcodecs-worker.ts`) keeps its fallback, because
-there `<video>` has real samples to show. A decoder that hangs without an error is the watchdog's, which since
+**What it does not cover.** A decoder that hangs without an error is the watchdog's, which since
 FR-148 P4b-6 step 6b restarts the decode path in place rather than re-creating the session (§11.20.2).
 
 The field proof is [`ui/e2e/vmtest-decode-recover.spec.ts`](../ui/e2e/vmtest-decode-recover.spec.ts). It forces a
@@ -6520,9 +6522,9 @@ cumulative for the worker's session.
 
 | Piece | What it does | Where |
 |---|---|---|
-| the worker's window | hooks at the hops `rc-hop-stats` already timed; no new message and no new cadence | `createViewerMediaRecorder`, `ui/src/workers/rc-media-window.ts:156`; folded at `ui/src/workers/rc-dc-worker.ts:520` |
-| the freeze rule (N11) | a paint gap less the host's longest framing pause between the two frames, over 200 ms; each header is read as it is parsed, before the gate, the backlog shed and the decoder. On a framed session the header is read once the frame is whole and the frame order has taken it, before any hold, and not for a frame it drops as late (FR-148 P4b-6) | `createFreezeCounter`, `ui/src/workers/rc-freeze.ts:95`; fed at `ui/src/workers/rc-dc-worker.ts:1149`, and on a framed session at `:1234` |
-| the wire | drops a key it cannot read and keeps the rest; every key it sent before is unchanged | `decodeStatWireMessage`, `ui/src/composables/useRemoteControl.ts:2654` |
+| the worker's window | hooks at the hops `rc-hop-stats` already timed; no new message and no new cadence | `createViewerMediaRecorder`, `ui/src/workers/rc-media-window.ts:156`; folded at `ui/src/workers/rc-dc-worker.ts:519` |
+| the freeze rule (N11) | a paint gap less the host's longest framing pause between the two frames, over 200 ms; each header is read as it is parsed, before the gate, the backlog shed and the decoder. On a framed session the header is read once the frame is whole and the frame order has taken it, before any hold, and not for a frame it drops as late (FR-148 P4b-6) | `createFreezeCounter`, `ui/src/workers/rc-freeze.ts:95`; fed at `ui/src/workers/rc-dc-worker.ts:1147`, and on a framed session at `:1232` |
+| the wire | drops a key it cannot read and keeps the rest; every key it sent before is unchanged | `decodeStatWireMessage`, `ui/src/composables/useRemoteControl.ts:2721` |
 | the parse | the viewer is the untrusted side: a histogram must be exactly twelve counts that fit a `u32`, and a count must sit inside the row's bounds, so no viewer can make the agent send a reading the server drops whole | `ViewerReport::parse`, `agents/roomlerd/src/media_window.rs:499` |
 | the gate | kept only with `stats` on the session's new path | `note_viewer_decodestat`, `agents/roomlerd/src/peer.rs:11666` |
 | the tally | windows summed between two heartbeats, and the counts as last reported | `SessionCounters::note_viewer_report` / `take_viewer_window`, `agents/roomlerd/src/session_telemetry.rs:287` |
@@ -6547,7 +6549,7 @@ one-second windows the histograms sum, `Some(0)` when none came since the last l
 AC33, so it can differ from the toolbar word of a viewer that reads `rc:carrier`), and while a
 decode worker paints, `render` (`2d`, `fsr`, `rcas`) and `decoder_hw`. Each is absent when the
 page did not know it, and a value that is not a short lowercase name or a size is left out
-(`buildL4Upload`, `ui/src/composables/rcBench.ts:589`; `benchJoin`, `useRemoteControl.ts:7968`).
+(`buildL4Upload`, `ui/src/composables/rcBench.ts:591`; `benchJoin`, `useRemoteControl.ts:7177`).
 The record stays at `v: 1`, because the fields only add.
 Only an FFmpeg data-channel session has a `target_fps` to give. Its plan's `fps.granted` is the
 rate the encoder opened at without `fps-high`, and the grant's answer with it (the
@@ -6691,13 +6693,13 @@ flowchart LR
 | Piece | What it does | Where |
 |---|---|---|
 | the worker | one wire format and one decoder life: an assembler per video channel and the frame order between them (FR-148 P4b-6, §11.20.1), the key-frame gate, the backlog drop, R1's recovery, FR-130's colour space, the bench probe, the render modes, R0c's window and the capture hold. One paint and one 1 s `stats` message, with the keys both workers sent | `ui/src/workers/rc-dc-worker.ts` |
-| the codec | named by the page in `init-canvas` for every session; with none named it is VP9 profile 1, the VP9 worker's old default. HEVC Main is `HEVC_MAIN_CODEC_STRING`, the string the HEVC probe asks about too, so the two cannot drift | `startDcPath`, `ui/src/composables/useRemoteControl.ts:9180`; `:3298`; `DEFAULT_CODEC`, `rc-dc-worker.ts:217` |
-| the crop | `classifyCrop` classifies every codec's frames and the first frame says how, but only HEVC acts on the class: an alignment crop paints and reports the visible picture, and a spurious one is re-wrapped to the coded picture (rc.100, rc.102). Any other codec paints its decoder's visible picture at its natural size, as the VP9 worker did (below) | `classifyCrop`, `rc-dc-worker.ts:1521`, applied at `:940` |
-| the name | `vp9-444` on VP9, AV1 and H.264 sessions, `hevc` on HEVC ones. It is the `path` of `rc:decode-error` and of the bench record, which the agent and the L4 reads keep, so it stays as it was. Only `msg.codec` says which codec ran | `DcPathLabel`, `useRemoteControl.ts:5216` |
-| the ban | a decoder that fails before its first frame bans its cell for this page and remembers it for the device, and the legacy rank the transport the path was started for, as both workers did. A failure covers its own cell only (#5043, §11.23). So does the restart ladder's codec verdict (§11.20.2), through the same function | `onDcWorkerMessage`, `useRemoteControl.ts:9340`, `:9466`; `banDcTransport`, `:9585` |
-| a stale message | a message from a worker that is no longer the page's belongs to a stopped path and is dropped, so a stopped path cannot stop a newer one, now that one handle serves every codec | `useRemoteControl.ts:9341` |
+| the codec | named by the page in `init-canvas` for every session; with none named it is VP9 profile 1, the VP9 worker's old default. Since FR-135 R13 it is the string of the row the rank picked, the one R13's decode table asks about (`DECODE_QUESTIONS`, `ui/src/composables/videoCells.ts:396`), so the two cannot drift | `startDcPath`, `ui/src/composables/useRemoteControl.ts:8125`; `DEFAULT_CODEC`, `rc-dc-worker.ts:216` |
+| the crop | `classifyCrop` classifies every codec's frames and the first frame says how, but only HEVC acts on the class: an alignment crop paints and reports the visible picture, and a spurious one is re-wrapped to the coded picture (rc.100, rc.102). Any other codec paints its decoder's visible picture at its natural size, as the VP9 worker did (below) | `classifyCrop`, `rc-dc-worker.ts:1519`, applied at `:939` |
+| the name | `vp9-444` on VP9, AV1 and H.264 sessions, `hevc` on HEVC ones. It is the `path` of `rc:decode-error` and of the bench record, which the agent and the L4 reads keep, so it stays as it was. Only `msg.codec` says which codec ran | `DcPathLabel`, `useRemoteControl.ts:4548` |
+| the ban | a decoder that fails before its first frame bans its cell for this page and remembers it for the device. A failure covers its own cell only (#5043, §11.23). So does the restart ladder's codec verdict (§11.20.2), through the same function | `onDcWorkerMessage`, `useRemoteControl.ts:8285`, `:8410`; `banDcTransport`, `:8528` |
+| a stale message | a message from a worker that is no longer the page's belongs to a stopped path and is dropped, so a stopped path cannot stop a newer one, now that one handle serves every codec | `useRemoteControl.ts:8286` |
 | the view | one `<canvas class="remote-video dc-canvas">`, mounted while `dcActive` | `ui/src/views/remote/RemoteControl.vue:1388` |
-| the watchdog | one counter, `dcFrames`, where VP9 and HEVC each had one | `mediaAdvanced`, `useRemoteControl.ts:761` |
+| the watchdog | one counter, `dcFrames`, where VP9 and HEVC each had one | `mediaAdvanced`, `useRemoteControl.ts:806` |
 
 **What a session sees change.** Nothing on the wire. `rc:decodestat`, `rc:decode-error`, `rc:keyframe` and
 the `stats` message's keys are as they were, and `rcDcWorker.spec.ts` locks the keys for all six codec
@@ -6718,7 +6720,7 @@ strings. Four things changed inside the page:
   Under `roomler-rc-per-frame-msg` it also posts `frame-decoded` for a frame that changed size.
 - The backlog-drop line prints the backlog in ms, which is what the rule reads (ledger G05).
 - `dcStats`, the numbers the stats pill and the picture-size fallbacks read, start from zero with each path
-  (`stopDcPath`, `useRemoteControl.ts:9598`). One set serves every codec now, so a path must not show the last
+  (`stopDcPath`, `useRemoteControl.ts:8540`). One set serves every codec now, so a path must not show the last
   path's numbers, of another codec, until its own first `stats`. The two sets before R3 kept a stopped path's
   numbers, each for its own codec.
 
@@ -6745,13 +6747,13 @@ flowchart LR
 
 | Piece | What it does | Where |
 |---|---|---|
-| the switch | `localStorage.setItem('roomler-rc-dc-worker', '1')` turns it on and `'0'` off, then reconnect. Anything else is the default, read once per connect. The default is **off** until S11 (§ below), and it is one constant | `storedDcWorker`, `ui/src/composables/useRemoteControl.ts:4585`; `DC_WORKER_DEFAULT`, `:4583` |
-| the move | `startDcPath` posts the channel in the transfer list in the task that created it, the only task in which a channel can move: the spec ends its transferability at the end of that task, and at its first `send()`, which the viewer never calls on this channel. A browser that cannot transfer one throws `DataCloneError` from `postMessage` before anything is detached, so the channel is still the page's, whole, and the relay carries it. The console says which arm the session got, and why | `moveVideoChannelToWorker`, `ui/src/workers/rc-video-channel.ts:126`; `useRemoteControl.ts:9265` |
-| the worker's side | sets the channel's binary type, which does not travel with it, and feeds every message to the same `onChunk` the relay's `chunk` message feeds, with no `sentAt` | `attachVideoChannel`, `ui/src/workers/rc-dc-worker.ts:762`, and `readVideoChannel`, `:780`; `onChunk`, `:695` |
-| the word back | the page keeps no copy of a channel it moved, so a move `postMessage` took can still fail in the worker. The worker says `video-channel-attached` as it takes the channel, and `message-error` when a message could not be received in its realm. The page waits 2 s from the worker's first answer to `init-canvas` (`decoder-configured` or `decoder-configure-error`), which the worker sends just before it reads the channel, so a slow module load is not inside the wait. No word by then, or a `message-error`, and the page stops the path, relays the channel on every later session of this viewer, and reconnects at once rather than at the watchdog. The flag lives in the composable (`dcWorkerMoveFailed`, `useRemoteControl.ts:6475`), so leaving the remote page and coming back clears it | `createChannelMoveWatch`, `ui/src/workers/rc-video-channel.ts:54`; `DC_WORKER_ATTACH_GRACE_MS`, `useRemoteControl.ts:4632`; `onVideoChannelMoveFailed`, `:9630`, read at connect, `:12439`; the worker, `rc-dc-worker.ts:671`, `:680` |
-| open and close | the worker posts `video-channel-open` and `video-channel-closed`, once each. The page marks `dc_open` and logs `[rc] <path> DC opened` and `DC closed`, as the relay's own handlers do | `onDcWorkerMessage`, `useRemoteControl.ts:9385` |
-| the delivery gap | the 1.5 s network-silence warning (the 2026-07-24 freeze triangulation) moves with the channel. One clock, `createDeliveryGapClock`, runs on whichever side reads the channel, and the page prints the same line | `rc-video-channel.ts:25`; `useRemoteControl.ts:9019`, `:9024` |
-| the page's object | a moved channel leaves a closed husk behind. It stays out of `channels`, so `teardown()` has nothing to close there | `useRemoteControl.ts:9265` |
+| the switch | `localStorage.setItem('roomler-rc-dc-worker', '1')` turns it on and `'0'` off, then reconnect. Anything else is the default, read once per connect. The default is **off** until S11 (§ below), and it is one constant | `storedDcWorker`, `ui/src/composables/useRemoteControl.ts:3976`; `DC_WORKER_DEFAULT`, `:3974` |
+| the move | `startDcPath` posts the channel in the transfer list in the task that created it, the only task in which a channel can move: the spec ends its transferability at the end of that task, and at its first `send()`, which the viewer never calls on this channel. A browser that cannot transfer one throws `DataCloneError` from `postMessage` before anything is detached, so the channel is still the page's, whole, and the relay carries it. The console says which arm the session got, and why | `moveVideoChannelToWorker`, `ui/src/workers/rc-video-channel.ts:126`; `useRemoteControl.ts:8210` |
+| the worker's side | sets the channel's binary type, which does not travel with it, and feeds every message to the same `onChunk` the relay's `chunk` message feeds, with no `sentAt` | `attachVideoChannel`, `ui/src/workers/rc-dc-worker.ts:761`, and `readVideoChannel`, `:779`; `onChunk`, `:694` |
+| the word back | the page keeps no copy of a channel it moved, so a move `postMessage` took can still fail in the worker. The worker says `video-channel-attached` as it takes the channel, and `message-error` when a message could not be received in its realm. The page waits 2 s from the worker's first answer to `init-canvas` (`decoder-configured` or `decoder-configure-error`), which the worker sends just before it reads the channel, so a slow module load is not inside the wait. No word by then, or a `message-error`, and the page stops the path, relays the channel on every later session of this viewer, and reconnects at once rather than at the watchdog. The flag lives in the composable (`dcWorkerMoveFailed`, `useRemoteControl.ts:5772`), so leaving the remote page and coming back clears it | `createChannelMoveWatch`, `ui/src/workers/rc-video-channel.ts:54`; `DC_WORKER_ATTACH_GRACE_MS`, `useRemoteControl.ts:4001`; `onVideoChannelMoveFailed`, `:8572`, read at connect, `:11114`; the worker, `rc-dc-worker.ts:670`, `:679` |
+| open and close | the worker posts `video-channel-open` and `video-channel-closed`, once each. The page marks `dc_open` and logs `[rc] <path> DC opened` and `DC closed`, as the relay's own handlers do | `onDcWorkerMessage`, `useRemoteControl.ts:8330` |
+| the delivery gap | the 1.5 s network-silence warning (the 2026-07-24 freeze triangulation) moves with the channel. One clock, `createDeliveryGapClock`, runs on whichever side reads the channel, and the page prints the same line | `rc-video-channel.ts:25`; `useRemoteControl.ts:7982`, `:7987` |
+| the page's object | a moved channel leaves a closed husk behind. It stays out of `channels`, so `teardown()` has nothing to close there | `useRemoteControl.ts:8210` |
 
 **Every edge, on both arms.** The switch changes who reads the channel. Past that, the edges that differ are the
 moved channel's own: a path that stops while its session goes on, and a move the worker does not confirm, or
@@ -6760,7 +6762,7 @@ confirms and then never delivers on. Their rows say how.
 | Edge | Relay | Channel in the worker |
 |---|---|---|
 | the far end closes the channel | the page's `onclose` logs it, and nothing else happens | the worker's `onclose` posts `video-channel-closed`, the page logs it, and nothing else happens |
-| the path stops: a decode error before the first frame, or after it with `roomler-rc-decode-recover=0`, or a media plan that shows `<video>` | the worker is terminated. The channel stays open, and its messages reach the page and go nowhere, until the session's `pc.close()` | the worker is terminated with the channel in it, and nothing reads the channel. The page does not close it, as it does not close a relayed one (`detachVideoChannel`, `rc-dc-worker.ts:806`), but the browser may: by libwebrtc's source, a channel with no reader is closed once 16 MiB wait for one (`kMaxQueuedReceivedDataBytes`). The agent sends on an open channel only, so from then on its pump drops each frame and asks for a key frame (`agents/roomlerd/src/peer.rs:5440`, `:10608`) until the watchdog re-creates the session. A follower sharing that pipeline (FR-44) freezes with it, since the pump drops the frame before its fan-out (`peer.rs:5494`, `:10632`); on the relay the channel stays open and a follower is not touched. Only a decode error after the first frame, with that switch set, waits for the watchdog: one before it reconnects at once, a media plan that shows `<video>` sends nothing on the channel, and with the switch on, the default, the path does not stop, it restarts in place and the worker reads on (§11.20.2). Not read in a browser, and the default stays off until it is closed (ledger `r3:VIEW-1`) |
+| the path stops: a decode error before the first frame, or after it with `roomler-rc-decode-recover=0`, or a media plan that shows `<video>` | the worker is terminated. The channel stays open, and its messages reach the page and go nowhere, until the session's `pc.close()` | the worker is terminated with the channel in it, and nothing reads the channel. The page does not close it, as it does not close a relayed one (`detachVideoChannel`, `rc-dc-worker.ts:805`), but the browser may: by libwebrtc's source, a channel with no reader is closed once 16 MiB wait for one (`kMaxQueuedReceivedDataBytes`). The agent sends on an open channel only, so from then on its pump drops each frame and asks for a key frame (`agents/roomlerd/src/peer.rs:5440`, `:10608`) until the watchdog re-creates the session. A follower sharing that pipeline (FR-44) freezes with it, since the pump drops the frame before its fan-out (`peer.rs:5494`, `:10632`); on the relay the channel stays open and a follower is not touched. Only a decode error after the first frame, with that switch set, waits for the watchdog: one before it reconnects at once, a media plan that shows `<video>` sends nothing on the channel, and with the switch on, the default, the path does not stop, it restarts in place and the worker reads on (§11.20.2). Not read in a browser, and the default stays off until it is closed (ledger `r3:VIEW-1`) |
 | the worker does not confirm a move | (nothing moved) | the page stops the path, relays every later session of this viewer, and reconnects at once (the word back, above) |
 | the worker confirms a move, and the channel then never opens or delivers | (nothing moved) | `video-channel-attached` ends the page's wait, so only the watchdog notices the black page, and its next session moves the channel again: every session of that viewer stays black, and the relay is never tried. Not seen in Chromium; Firefox's and Safari's transfers are unread. The default stays off until a move that delivers no frame counts as failed (ledger `r3:VIEW-1`) |
 | the session ends, or the page navigates | `teardown()` closes `channels`, then `pc.close()`. A navigation closes the peer and ends the worker | `pc.close()` closes the channel wherever it lives. A navigation does the same |
@@ -6818,10 +6820,10 @@ release, so it stays as it is.
 
 | Piece | Where |
 |---|---|
-| fed at arrival | `rc-dc-worker.ts:1196` (`noteArrival`, `:1192`), beside N10's `onArrival` |
-| the old reading, fed at paint | `rc-dc-worker.ts:1034` (`queueDrift`, `:399`) |
-| into the 1 s `stats` message as `queueArrMs` | `rc-dc-worker.ts:509` (`arrivalQueueDrift`, `:404`) |
-| onto `rc:decodestat` | `decodeStatWireMessage`, `useRemoteControl.ts:2652` |
+| fed at arrival | `rc-dc-worker.ts:1194` (`noteArrival`, `:1190`), beside N10's `onArrival` |
+| the old reading, fed at paint | `rc-dc-worker.ts:1033` (`queueDrift`, `:398`) |
+| into the 1 s `stats` message as `queueArrMs` | `rc-dc-worker.ts:508` (`arrivalQueueDrift`, `:403`) |
+| onto `rc:decodestat` | `decodeStatWireMessage`, `useRemoteControl.ts:2719` |
 
 **Skew.** An agent of any version ignores the key, because its handler reads `rc:decodestat`'s keys by name, and
 an older viewer sends none. Every key the message carried before is unchanged (`useRemoteControl.spec.ts` locks
@@ -6847,9 +6849,9 @@ minute.
 
 | Reading | The page stamps | The worker stamps | Read through |
 |---|---|---|---|
-| `fwd_ms` (N9, §11.13.1) | each relayed chunk's `sentAt` (`ui/src/composables/useRemoteControl.ts:9289`) | the chunk's arrival (`ui/src/workers/rc-dc-worker.ts:700`) | `fwdHopMs`, `ui/src/workers/rc-clock-cal.ts:151`, then the band below (`fwdSampleMs`, `:174`) |
-| the age and the age at arrival (FR-1 P7, FR-70 M0), which FR-15's loop, the age split and FR-71's verdicts read | the agent's clock against its own, from `rc:clock` (`handleClockEcho`, `useRemoteControl.ts:7666`) | the paint and the arrival (`rc-dc-worker.ts:1018`) | `workerAgentOffsetUs`, `rc-clock-cal.ts:184` |
-| L4 (FR-16) | a bench probe's send (`createBenchProber`, `ui/src/composables/rcBench.ts:246`) | the paint that carried it (`rc-dc-worker.ts:1006`, `ui/src/workers/rc-webcodecs-worker.ts:207`) | `toPageEpochMs`, `rc-clock-cal.ts:191`: the worker hands its stamp back on the page's clock |
+| `fwd_ms` (N9, §11.13.1) | each relayed chunk's `sentAt` (`ui/src/composables/useRemoteControl.ts:8234`) | the chunk's arrival (`ui/src/workers/rc-dc-worker.ts:699`) | `fwdHopMs`, `ui/src/workers/rc-clock-cal.ts:151`, then the band below (`fwdSampleMs`, `:174`) |
+| the age and the age at arrival (FR-1 P7, FR-70 M0), which FR-15's loop, the age split and FR-71's verdicts read | the agent's clock against its own, from `rc:clock` (`handleClockEcho`, `useRemoteControl.ts:6862`) | the paint and the arrival (`rc-dc-worker.ts:1017`) | `workerAgentOffsetUs`, `rc-clock-cal.ts:184` |
+| L4 (FR-16) | a bench probe's send (`createBenchProber`, `ui/src/composables/rcBench.ts:248`) | the paint that carried it (`rc-dc-worker.ts:1005`) | `toPageEpochMs`, `rc-clock-cal.ts:191`: the worker hands its stamp back on the page's clock |
 
 Every other reading is one context's own: `queue_ms` and `queue_arr_ms` are differences of intervals on the worker's
 clock and on the agent's, where a constant offset cancels (§11.14.2), and so are the freezes since #3875 (a gap between
@@ -6861,7 +6863,7 @@ So the page measures the skew once per decode worker, as it starts the worker, t
 
 ```mermaid
 sequenceDiagram
-    participant P as page (startDcPath, installWebCodecsTransform)
+    participant P as page (startDcPath)
     participant W as decode worker
     loop 10 round trips, one at a time, 20 ms apart
         P->>W: clock-cal-ping {seq}, the page stamps t0
@@ -6875,13 +6877,13 @@ sequenceDiagram
 | Piece | What it does | Where |
 |---|---|---|
 | the page's half | pings one round trip at a time, 20 ms apart, ten to a round; keeps every sample, and posts the skew of the lowest RTT once a round has one of 1 ms or less. A ping with no answer in 1 s ends its round. A round with no trusted answer runs again 2 s later, three rounds in all, and then the page gives up. Nothing waits for it | `createClockCalibration`, `ui/src/workers/rc-clock-cal.ts:225`; `calSample` `:120`, `pickCalSample` `:130` |
-| the start | the data-channel worker's as `startDcPath` makes it, the RTP transform's as `installWebCodecsTransform` installs it. The data-channel worker starts before the session request goes out, so its pings normally finish before media flows | `startWorkerClockCal`, `useRemoteControl.ts:7690`, called at `:9332` and `:8932` |
-| the answer | the worker's first branch: stamped as the ping arrives, before anything else runs | `rc-dc-worker.ts:597`; `rc-webcodecs-worker.ts:146` |
-| the stamp of the answer | the page hands a pong to the calibration before any other handler. A pong from a worker that is no longer the page's never reaches a newer worker's calibration, and an answer to a ping the page gave up on is dropped by its number | `useRemoteControl.ts:9345`, `:8845` |
-| the skew | one number per worker, `pageSkewMs`, 0 until it arrives. Every reading through 0 is the arithmetic of before, bit for bit | `rc-dc-worker.ts:413`, set at `:641`; `rc-webcodecs-worker.ts:99`, `:156` |
-| the band (#3596) | the data-channel worker's second number, `pageSkewBandMs`: how far below zero a `fwd` reading can fall on a real hop, from the round trip the page posts beside the skew. 0 until the skew arrives with its round trip, and again when the session closes. The RTP transform has no relayed hop, and reads only the skew | `rc-dc-worker.ts:418`, set at `:645`, applied at `:700`, cleared at `:1443`; `calBandMs`, `rc-clock-cal.ts:165`; posted at `:256` |
-| the stop | a path that stops stops its calibration: no more pings, and no verdict | `stopDcPath`, `useRemoteControl.ts:9618`; `stopWebCodecsPath`, `:8999` |
-| the console | one line per worker: `[rc] vp9-444 decode worker clock: 7.25 ms behind the page's (the fastest of 10 round trips, 0.12 ms) - the worker reads the page's timestamps through it (#3566)`, or that it measured nothing, with the fastest round trip it saw. The line is the field read of the skew | `useRemoteControl.ts:7690` |
+| the start | the data-channel worker's, as `startDcPath` makes it. It starts before the session request goes out, so its pings normally finish before media flows | `startWorkerClockCal`, `useRemoteControl.ts:6886`, called at `:8277` |
+| the answer | the worker's first branch: stamped as the ping arrives, before anything else runs | `rc-dc-worker.ts:596` |
+| the stamp of the answer | the page hands a pong to the calibration before any other handler. A pong from a worker that is no longer the page's never reaches a newer worker's calibration, and an answer to a ping the page gave up on is dropped by its number | `useRemoteControl.ts:8290` |
+| the skew | one number per worker, `pageSkewMs`, 0 until it arrives. Every reading through 0 is the arithmetic of before, bit for bit | `rc-dc-worker.ts:412`, set at `:640` |
+| the band (#3596) | the data-channel worker's second number, `pageSkewBandMs`: how far below zero a `fwd` reading can fall on a real hop, from the round trip the page posts beside the skew. 0 until the skew arrives with its round trip, and again when the session closes | `rc-dc-worker.ts:417`, set at `:644`, applied at `:699`, cleared at `:1441`; `calBandMs`, `rc-clock-cal.ts:165`; posted at `:256` |
+| the stop | a path that stops stops its calibration: no more pings, and no verdict | `stopDcPath`, `useRemoteControl.ts:8560` |
+| the console | one line per worker: `[rc] vp9-444 decode worker clock: 7.25 ms behind the page's (the fastest of 10 round trips, 0.12 ms) - the worker reads the page's timestamps through it (#3566)`, or that it measured nothing, with the fastest round trip it saw. The line is the field read of the skew | `useRemoteControl.ts:6886` |
 
 **The error, and the band (#3596).** A round trip's skew is wrong by at most half its RTT, whichever leg was slow, so
 the kept one is wrong by at most 0.5 ms, and by about 0.1 ms on an idle page. Chrome coarsens `now()` to 100 µs
@@ -6902,7 +6904,7 @@ only to its grain, as it times every hop only to its grain.
 **The switch.** `localStorage.setItem('roomler-rc-clock-cal', '0')`, then reconnect, and the page measures no
 worker's clock: each worker reads the page's timestamps on its own clock, as before #3566, and the console says so
 once per connect. Anything else, no value, or storage that cannot be read leaves it on (`storedClockCal`,
-`rc-clock-cal.ts:59`, read at `useRemoteControl.ts:12445`). It is on by default, because it is a fix, and the switch
+`rc-clock-cal.ts:59`, read at `useRemoteControl.ts:11120`). It is on by default, because it is a fix, and the switch
 is there because FR-15's live law reads the age it corrects. It is ledger row `r0:CLOCK-1`, which retires after a
 week of field reads with it on.
 
@@ -6917,8 +6919,9 @@ a negative age never reaches the loop at all, and the split and the verdicts rea
 **The proof here, and what it is not.** `ui/src/__tests__/workers/rcClockCal.spec.ts` pins the arithmetic with the
 dev box's numbers (a 2 ms hop that read −5.25 ms reads 2 ms, an age 7.25 ms short reads true), each reading through
 a skew of 0 as bit for bit the old one, the page's half (one ping at a time, the spacing, a busy round run again,
-the give-up, a late or garbled answer, the stop, the round trip posted beside the skew), the switch, the RTP
-transform's bench stamp, and the band: a reading at minus the band counts as 0 and one just past it is dropped, a
+the give-up, a late or garbled answer, the stop, the round trip posted beside the skew), the switch (the RTP
+transform's bench stamp too, until FR-135 R13's second PR deleted the transform), and the band: a reading at minus
+the band counts as 0 and one just past it is dropped, a
 0.1 ms hop through a skew 0.15 ms off reads −0.05 ms and counts as 0, and with no band every reading is kept or
 dropped exactly as `HopStats` and `LogHist` kept or dropped it. `rcDcWorker.spec.ts` drives the data-channel worker
 on all six codecs: the answer, `fwd`, the age, the age at arrival and the bench stamp, before and after the skew
@@ -6962,12 +6965,12 @@ sequenceDiagram
 
 | Rule | Where |
 |---|---|
-| Only `redialing` is taken over: the ladder's timer waiting, the args known, not external. A request or a consent prompt in flight reads `live`, and a live session gets the banner, never a reload in the middle of it | `rcReloadState`, `ui/src/composables/useRemoteControl.ts:481` |
-| The redial is stopped, not failed: no request leaves a page that is unloading. If the page is still there 20 s later, `releaseRedial` re-arms the ladder with its backoff, and the recorded resume is deleted, or an F5 inside the minute would open a second session beside the redial and, on a device that asks, a second prompt | `reloadSurface`, `useRemoteControl.ts:10511`; `startReload`, `ui/src/utils/staleBuildWatch.ts:284` |
+| Only `redialing` is taken over: the ladder's timer waiting, the args known, not external. A request or a consent prompt in flight reads `live`, and a live session gets the banner, never a reload in the middle of it | `rcReloadState`, `ui/src/composables/useRemoteControl.ts:526` |
+| The redial is stopped, not failed: no request leaves a page that is unloading. If the page is still there 20 s later, `releaseRedial` re-arms the ladder with its backoff, and the recorded resume is deleted, or an F5 inside the minute would open a second session beside the redial and, on a device that asks, a second prompt | `reloadSurface`, `useRemoteControl.ts:9490`; `startReload`, `ui/src/utils/staleBuildWatch.ts:284` |
 | An external session (FR-52) is never taken over: its login opened one session, and another costs the device's password | `rcReloadState`; the banner says Reload ends it |
-| Work only this page holds keeps the redial: a transfer the redial would resume (rc.19), a recording's download | `reloadSurface.state`, `useRemoteControl.ts:10511` |
-| The next load resumes once, for the same signed-in person, through the redial's own ladder: the connect args set, the attempt count at least 1, the phase `reconnecting`, then the attempt. A first connect would start the ladder at 0, where `rc:error` gives up on `agent_offline`: a tab reloaded while its device restarted for an update would stop there. Its record is `after_drop`. A load with no resume recorded never connects by itself | `resumeAfterNewBuild`, `ui/src/views/remote/RemoteControl.vue:5515`; `resumeAfterReload`, `useRemoteControl.ts:10554`; `resumeArgsFor`, `ui/src/utils/staleBuildPolicy.ts:318` |
-| A session that ended within 5 minutes, or whose rating prompt is up, holds the page: its notice and its error are what the person is reading | `RC_ENDED_HOLD_MS`, `useRemoteControl.ts:506` |
+| Work only this page holds keeps the redial: a transfer the redial would resume (rc.19), a recording's download | `reloadSurface.state`, `useRemoteControl.ts:9490` |
+| The next load resumes once, for the same signed-in person, through the redial's own ladder: the connect args set, the attempt count at least 1, the phase `reconnecting`, then the attempt. A first connect would start the ladder at 0, where `rc:error` gives up on `agent_offline`: a tab reloaded while its device restarted for an update would stop there. Its record is `after_drop`. A load with no resume recorded never connects by itself | `resumeAfterNewBuild`, `ui/src/views/remote/RemoteControl.vue:5552`; `resumeAfterReload`, `useRemoteControl.ts:9533`; `resumeArgsFor`, `ui/src/utils/staleBuildPolicy.ts:318` |
+| A session that ended within 5 minutes, or whose rating prompt is up, holds the page: its notice and its error are what the person is reading | `RC_ENDED_HOLD_MS`, `useRemoteControl.ts:551` |
 
 The device decides consent for the resumed session the way it would have for the redial, per device and user,
 never per reconnect. The reload replaces the redial, so the host is asked nothing it would not have been asked
@@ -7210,21 +7213,21 @@ sequenceDiagram
 ```
 
 The machine is `createSessionHold` (`ui/src/composables/rcSessionHold.ts:167`), with its clocks, timers and
-socket handed in, so every row below is a unit test. The composable wires it (`ui/src/composables/useRemoteControl.ts:5793`).
+socket handed in, so every row below is a unit test. The composable wires it (`ui/src/composables/useRemoteControl.ts:5085`).
 
 | Event | What the page does | Where |
 |---|---|---|
-| `rc:session.created` carries `resume_secs` | The session may be held, for that many seconds at most, capped at the agent's own 120 s. An external session (FR-52, D3) never is | `holdWindowFor`, `ui/src/composables/rcSessionHold.ts:62`; `useRemoteControl.ts:9806` |
-| This page's socket drops while the session is live, or the session goes live while it is down | The hold starts. Its deadline is the drop plus `resume_secs` plus 5 s, because a dying pod may never send `rc:session.detached` | the status watch, `useRemoteControl.ts:10618`; `:11107` |
-| `rc:session.detached {resume_by}` | The hold starts if it has not, and the chip reads `connected · server link down` with this page's socket up. The deadline becomes `resume_by` plus 5 s, and a rejoin goes out a second later. The page also notes that the server called the session detached, until an `rc:session.resumed` or the hold's next arm or disarm, and the hold's own end leaves the note: until then no automatic redial of the session hangs up first (D5 = A, below) | `useRemoteControl.ts:10108`; `classifyDegraded`, `:1020`; `deviceDetached`, `ui/src/composables/rcSessionHold.ts:309` |
+| `rc:session.created` carries `resume_secs` | The session may be held, for that many seconds at most, capped at the agent's own 120 s. An external session (FR-52, D3) never is | `holdWindowFor`, `ui/src/composables/rcSessionHold.ts:62`; `useRemoteControl.ts:8738` |
+| This page's socket drops while the session is live, or the session goes live while it is down | The hold starts. Its deadline is the drop plus `resume_secs` plus 5 s, because a dying pod may never send `rc:session.detached` | the status watch, `useRemoteControl.ts:9601`; `:10058` |
+| `rc:session.detached {resume_by}` | The hold starts if it has not, and the chip reads `connected · server link down` with this page's socket up. The deadline becomes `resume_by` plus 5 s, and a rejoin goes out a second later. The page also notes that the server called the session detached, until an `rc:session.resumed` or the hold's next arm or disarm, and the hold's own end leaves the note: until then no automatic redial of the session hangs up first (D5 = A, below) | `useRemoteControl.ts:9048`; `classifyDegraded`, `:1087`; `deviceDetached`, `ui/src/composables/rcSessionHold.ts:309` |
 | The socket is back | `rc:session.rejoin {session_id}` at once, on the socket that just opened | `socketUp`, `ui/src/composables/rcSessionHold.ts:267` |
 | `rc:session.detached` again, the answer to a rejoin | Asks again a second later, until the deadline. Never without an answer, so a server that drops rejoins gets one rejoin a socket | `detached`, `ui/src/composables/rcSessionHold.ts:276` |
-| `rc:session.resumed` | The hold ends `resumed` and the chip clears. No `rc.connect` record, because no attempt starts | `useRemoteControl.ts:10114` |
-| `rc:terminate` | The hold ends `ended` with its reason, and the rest is today's: a retryable reason starts the ladder, a final one closes and says why. An admin's end now has a sentence (§2.5 of the spec) | `useRemoteControl.ts:10125`; `friendlyEndReason`, `:986` |
-| `rc:ended {reason, limit}` on the control channel | Read as an `rc:terminate` for the session: a retryable reason starts the ladder, a final one closes with no ladder and drops the replay arguments, so a reload resumes nothing either. The first of `rc:terminate` and `rc:ended` for a session wins, and the second does nothing. One from a peer the page has since replaced ends nothing | `onDeviceEnded`, `useRemoteControl.ts:5906`; `claimEnd`, `:5891` |
-| An `rc:error` | The server refused the rejoin: the hold ends `ended` with the code, and the page redials. A held session sends nothing but its rejoins, ICE included, so the error is never about a stray candidate | `useRemoteControl.ts:10215`; `:11090` |
-| A transport signal: the peer `failed`, `disconnected` past 4 s, the control channel closing, the media watchdog | Today's meaning: the peer failed, so the page redials. For a session the server called detached it sends no `rc:terminate controller_hangup` first (D5 = A): its device is away, so the session ended on the device's side, and the request's `replaces` ends the row as that (§11.18). A `derp` session lands here at a roll when its DERP path is not back before ICE gives up on the pair (§4.5 of the spec) | `scheduleReconnect`, `useRemoteControl.ts:10389`; the skipped hangup, `:10377` |
-| The deadline passes with no answer | The hold ends `expired`, the peer is closed and today's ladder starts, with no hangup first for a session the server called detached, as above | `onExpired`, `useRemoteControl.ts:5804` |
+| `rc:session.resumed` | The hold ends `resumed` and the chip clears. No `rc.connect` record, because no attempt starts | `useRemoteControl.ts:9054` |
+| `rc:terminate` | The hold ends `ended` with its reason, and the rest is today's: a retryable reason starts the ladder, a final one closes and says why. An admin's end now has a sentence (§2.5 of the spec) | `useRemoteControl.ts:9065`; `friendlyEndReason`, `:1049` |
+| `rc:ended {reason, limit}` on the control channel | Read as an `rc:terminate` for the session: a retryable reason starts the ladder, a final one closes with no ladder and drops the replay arguments, so a reload resumes nothing either. The first of `rc:terminate` and `rc:ended` for a session wins, and the second does nothing. One from a peer the page has since replaced ends nothing | `onDeviceEnded`, `useRemoteControl.ts:5195`; `claimEnd`, `:5180` |
+| An `rc:error` | The server refused the rejoin: the hold ends `ended` with the code, and the page redials. A held session sends nothing but its rejoins, ICE included, so the error is never about a stray candidate | `useRemoteControl.ts:9169`; `:10037` |
+| A transport signal: the peer `failed`, `disconnected` past 4 s, the control channel closing, the media watchdog | Today's meaning: the peer failed, so the page redials. For a session the server called detached it sends no `rc:terminate controller_hangup` first (D5 = A): its device is away, so the session ended on the device's side, and the request's `replaces` ends the row as that (§11.18). A `derp` session lands here at a roll when its DERP path is not back before ICE gives up on the pair (§4.5 of the spec) | `scheduleReconnect`, `useRemoteControl.ts:9351`; the skipped hangup, `:9338` |
+| The deadline passes with no answer | The hold ends `expired`, the peer is closed and today's ladder starts, with no hangup first for a session the server called detached, as above | `onExpired`, `useRemoteControl.ts:5096` |
 
 ⚠️ **`resume_by` is on the server's clock, never this browser's** (#3511). It is read once, at receipt, against
 this browser's wall clock, and what is left is bounded to `[0, resume_secs]` (`holdRemainingMs`,
@@ -7242,9 +7245,9 @@ the org's slot back before the request's gate (§11.18).
 
 | Rule | Where |
 |---|---|
-| A redial of a session the server called resumable, for any reason, keeps its id and sends it as `replaces` on every `rc:session.request` until an `rc:session.created` answers one. The hangup stays, except before a redial of a session the server called detached; a person's Disconnect always sends it | `scheduleReconnect`, `useRemoteControl.ts:10389`; the skipped hangup, `:10377`; the request, `:12546`; answered, `:9807`; `disconnect`, `:12654` |
-| A user's own Connect, a hangup, a failure or a final end replaces nothing, so every other request is the one a page before FR-138 sent | `useRemoteControl.ts:10758`, `:10280`, `:12667` |
-| A reload that takes a redial over (§11.15) carries the id to the next load, by shape only, and that load's first request names it. A reload of a live resumable session names that session | `withReloadReplaces`, `useRemoteControl.ts:10502`; `RcResumeArgs.replaces`, `ui/src/utils/staleBuildPolicy.ts:206`; `resumeAfterReload`, `useRemoteControl.ts:10559` |
+| A redial of a session the server called resumable, for any reason, keeps its id and sends it as `replaces` on every `rc:session.request` until an `rc:session.created` answers one. The hangup stays, except before a redial of a session the server called detached; a person's Disconnect always sends it | `scheduleReconnect`, `useRemoteControl.ts:9351`; the skipped hangup, `:9338`; the request, `:11200`; answered, `:8739`; `disconnect`, `:11316` |
+| A user's own Connect, a hangup, a failure or a final end replaces nothing, so every other request is the one a page before FR-138 sent | `useRemoteControl.ts:9742`, `:9239`, `:11329` |
+| A reload that takes a redial over (§11.15) carries the id to the next load, by shape only, and that load's first request names it. A reload of a live resumable session names that session | `withReloadReplaces`, `useRemoteControl.ts:9481`; `RcResumeArgs.replaces`, `ui/src/utils/staleBuildPolicy.ts:206`; `resumeAfterReload`, `useRemoteControl.ts:9538` |
 
 **`rc.resume`, a record of its own.** One record per hold, on the road `rc.connect` takes (`POST /api/log/browser`,
 §12.1.5), best effort and capped at 12 a minute (`buildResumeRecordUpload`, `ui/src/composables/rcResumeRecord.ts:104`).
@@ -7262,10 +7265,9 @@ It is AC2's instrument.
 | `hidden`, `agent_id`, `agent_org_id`, `build` | As `rc.connect` carries them |
 
 `gap_ms` is the paint path's to measure, so the page asks it. At the cut it posts `paint-gap-mark` to the
-data-channel worker (`ui/src/workers/rc-dc-worker.ts:649`) or the RTP-transform worker
-(`ui/src/workers/rc-webcodecs-worker.ts:158`), which answers at once how long ago it painted and, at its next
+data-channel worker (`ui/src/workers/rc-dc-worker.ts:648`), which answers at once how long ago it painted and, at its next
 painted frame, the gap (`createPaintGapMark`, `ui/src/workers/rc-paint-gap.ts:48`). On the `<video>` path the view's
-frame callback reports each frame (`ui/src/views/remote/RemoteControl.vue:5603`). A worker says nothing unless the
+frame callback reports each frame (`ui/src/views/remote/RemoteControl.vue:5634`). A worker says nothing unless the
 page marks a cut. ⚠️ On a still screen the RTP track carries no frames, so `gap_ms` reads the stillness there
 (`gap_open`). The data-channel pumps re-send the last frame every 60 ms, so a session on the data channel always
 paints. FR-138's §6 read runs a moving picture.
@@ -7281,7 +7283,7 @@ channel buffered about 3 s of video, and only the device's log showed it.
 What stays as it was:
 
 - **#3582's reload.** A held session's phase stays `connected`, so it reads `live`: a new build gets the banner,
-  never a reload in the middle of a hold (`rcReloadState`, `useRemoteControl.ts:481`).
+  never a reload in the middle of a hold (`rcReloadState`, `useRemoteControl.ts:526`).
 - **External sessions** (FR-52) never hold, whatever their create carries.
 - **The redial ladder, the stage mount and `rc.connect`.** A redial is today's, with one more field on its request.
   A held session writes no `rc.connect` record, and a redial writes today's.
@@ -7765,7 +7767,7 @@ session not yet live, and an external one, end as before FR-138.
 | What ends it | What the device does | Proven by |
 |---|---|---|
 | a stop or a restart | the `Shutdown` arm closes every peer | `arm_shutdown_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2414`); `a_terminal_exit_closes_kept_sessions_too` (`:2989`) |
-| an update | once the installer is running, the updater sends `true` on the daemon's shutdown watch, which the `Shutdown` arm reads | `an_update_reaches_the_shutdown_that_closes_every_peer` (`agents/roomlerd/src/updater.rs:12551`) |
+| an update | once the installer is running, the updater sends `true` on the daemon's shutdown watch, which the `Shutdown` arm reads | `an_update_reaches_the_shutdown_that_closes_every_peer` (`agents/roomlerd/src/updater.rs:12691`) |
 | sleep, a resume from suspend | the `Sleep` and `ResumeFromSuspend` arms close every peer. A pause of at least 120 s, measured at the RX deadline, is read as a resume (M2) | `arm_sleep_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2415`); `arm_resume_from_suspend_closes_every_peer` (`:2416`); `the_rx_deadline_reads_a_long_pause_as_a_resume_from_suspend` (`:3236`) |
 | `rc:goodbye`, a key rotation | the `Goodbye` and `KeyRotated` arms close every peer | `arm_goodbye_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2429`); `arm_key_rotated_closes_every_peer` (`:2430`) |
 | a token refused at the next dial | every peer closes, kept ones included | `a_refused_token_closes_every_peer_kept_ones_included` (`agents/roomlerd/src/session_table.rs:2977`); `a_device_removed_during_the_gap_is_refused_at_its_redial_and_its_session_ends` (`crates/tests/src/rc_resume_claim_tests.rs:1180`) |
@@ -7796,9 +7798,9 @@ What a rollback above the floor still costs:
 Since FR-148 P4b-2 a framed data-channel session has two video channels: `video-bytes`, reliable and
 ordered, and `video-deadline` beside it, unordered with `maxRetransmits: 0`, which the viewer opens in
 the same offer whenever chunk framing is negotiated (`videoDeadlineDcOptions`,
-`ui/src/composables/useRemoteControl.ts:5260`). Each feeds an assembler of its own in the viewer's
+`ui/src/composables/useRemoteControl.ts:4592`). Each feeds an assembler of its own in the viewer's
 worker (§11.14), and one frame order puts the whole frames of both in order, by `frame_seq` (`onChunk`,
-`ui/src/workers/rc-dc-worker.ts:695`; FR-148 P4b-6, §11.20.1). On a leg that is TCP
+`ui/src/workers/rc-dc-worker.ts:694`; FR-148 P4b-6, §11.20.1). On a leg that is TCP
 somewhere, TURN over TCP or TLS or a mesh path the overlay relays, a lost segment holds every message
 behind it on the ordered channel until the leg sends it again, and that wait has no bound
 ([the standing queue](rate-control.md#the-standing-queue-what-a-tcp-carrier-holds)). On
@@ -7854,8 +7856,8 @@ flag, from a third ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)):
 
 | Piece | Rule | Where |
 |---|---|---|
-| the read | a pure function over the report of the viewer's 500 ms stats poll, with no `getStats()` of its own. The pair is the one the `transport` report's `selectedCandidatePairId` names, else the `candidate-pair` whose `selected` is `true` (Firefox's shape), else none | `selectedRelayProtocol`, `ui/src/composables/useRemoteControl.ts:15360`; read by the poll, `:9681` |
-| onto `rc:decodestat` | the poll's newest value, on each message, whatever the agent's mode. The poll's stop clears it | `decodeStatWireMessage`, `useRemoteControl.ts:2697`; `sendDecodeStat`, `:8375`; `stopStatsPoll`, `:9742` |
+| the read | a pure function over the report of the viewer's 500 ms stats poll, with no `getStats()` of its own. The pair is the one the `transport` report's `selectedCandidatePairId` names, else the `candidate-pair` whose `selected` is `true` (Firefox's shape), else none | `selectedRelayProtocol`, `ui/src/composables/useRemoteControl.ts:14024`; read by the poll, `:8613` |
+| onto `rc:decodestat` | the poll's newest value, on each message, whatever the agent's mode. The poll's stop clears it | `decodeStatWireMessage`, `useRemoteControl.ts:2764`; `sendDecodeStat`, `:7583`; `stopStatsPoll`, `:8674` |
 | the parse | exact equality with `udp`, `tcp` or `tls`; anything else, a non-string included, is no report | `ViewerRelay::of_decodestat`, `agents/roomlerd/src/media_deadline.rs:275` |
 | where it is kept | in the session's `Session`: the newest report, with its arrival time. Each `rc:decodestat` overwrites it, so one without the key clears an earlier report, and it has no age bound. Under `off` nothing is kept: the slot keeps reports once a pump starts under `shadow` or `on`. The session's carrier keeps its own copy beside it under every value, by the same newest-wins rule | `ViewerRelayReport`, `media_deadline.rs:827`; noted by the control channel's `rc:decodestat` arm, `agents/roomlerd/src/peer.rs:12114`; the carrier's copy, `CarrierRecord::note`, `agents/roomlerd/src/session_carrier.rs:662`, noted at `peer.rs:12099` |
 | where it is read | with the class, at the pump's start and at each re-check, so a pump's lines read one report, and nothing decides by it. The session's carrier reads its copy at the record and at each report, and nothing decides by that one either | `Pump::note`, `media_deadline.rs:1227`; `CarrierRecord::record`, `session_carrier.rs:633` |
@@ -7979,7 +7981,7 @@ per pump ([rate-control.md](rate-control.md#the-lane-rule-fr-148-p4b-6-d76--a-fr
 | an agent older than P4b-6 | it reads `rc:decodestat`'s keys by name, so it ignores `lanes`; under `on` it moves the whole stream by P4b-3's pick, key frames included, as it did |
 | a viewer older than P4b-3b | it sends no `relay`, so `tcp_end` reads `agent` or `none` as the class is TCP or not, and the session's carrier stays the agent's own read |
 | an agent older than P4b-3b | it reads `rc:decodestat`'s keys by name, so it ignores `relay`, and every key the message carried before is unchanged (`useRemoteControl.spec.ts` locks it) |
-| a viewer older than FR-148 AC33 | it drops `rc:carrier`, as it drops any message whose `t` it does not know (`parseControlInbound`, `ui/src/composables/useRemoteControl.ts:1996`), and its toolbar word stays `transport`'s |
+| a viewer older than FR-148 AC33 | it drops `rc:carrier`, as it drops any message whose `t` it does not know (`parseControlInbound`, `ui/src/composables/useRemoteControl.ts:2063`), and its toolbar word stays `transport`'s |
 | an agent older than FR-148 AC33 | it sends no `rc:carrier`, so a viewer that reads it keeps the word `transport` gives, and its record never takes the viewer's report |
 
 **The lines,** each with `session`:
@@ -8100,11 +8102,11 @@ flowchart LR
 
 | Piece | Rule | Where |
 |---|---|---|
-| an assembler per channel | each channel keeps its own partial frames, `lastSeq`, straggler window and `MAX_PARTIAL_FRAMES`, so a frame is overtaken only by a newer frame on its own channel. FR-17's framing is otherwise unchanged | `framingStates`, `ui/src/workers/rc-dc-worker.ts:552`, fed at `:716`; `ui/src/workers/rc-chunk-framing.ts:59` |
+| an assembler per channel | each channel keeps its own partial frames, `lastSeq`, straggler window and `MAX_PARTIAL_FRAMES`, so a frame is overtaken only by a newer frame on its own channel. FR-17's framing is otherwise unchanged | `framingStates`, `ui/src/workers/rc-dc-worker.ts:551`, fed at `:715`; `ui/src/workers/rc-chunk-framing.ts:59` |
 | a whole frame | comes with its `frame_seq`, whether it is a key frame (bit 0 of the record's flags byte) and whether it is discardable (bit 1, `0x02`: nothing predicts from it; a key frame never is), read from the record's 13-byte header as the agent's `video_bytes_is_keyframe` reads bit 0 | `finish`, `rc-chunk-framing.ts:367`; `recordFlags`, `:398` |
 | a gap | comes with the partial frames it abandoned, in the order they began: each one's `frame_seq`, whether its first chunk, which carries the header, came, and its bit 1 if it did | `AbandonedFrame`, `rc-chunk-framing.ts:194`; `abandonedFrame`, `:406` |
-| the frame order | pure, with no WebCodecs and no clock of its own. It takes each whole frame and each gap, and says which frames go on, in what order | `createFrameOrder`, `ui/src/workers/rc-frame-order.ts:166`; the worker's `orderFrame`, `rc-dc-worker.ts:1221` |
-| the switch | R1's, `roomler-rc-decode-recover` (§11.11), in the same `init-canvas` | `rc-dc-worker.ts:633` |
+| the frame order | pure, with no WebCodecs and no clock of its own. It takes each whole frame and each gap, and says which frames go on, in what order | `createFrameOrder`, `ui/src/workers/rc-frame-order.ts:166`; the worker's `orderFrame`, `rc-dc-worker.ts:1219` |
+| the switch | R1's, `roomler-rc-decode-recover` (§11.11), in the same `init-canvas` | `rc-dc-worker.ts:632` |
 
 | Bits 0 and 1 of the flags byte | The frame |
 |---|---|
@@ -8120,10 +8122,10 @@ flowchart LR
 | 0 | a frame no newer than the last frame handed over, within `STRAGGLER_WINDOW` (64 frames) of it | dropped, and nothing asked: the old channel's frames after a switch, which the one assembler dropped as stragglers. Its chunks count in `chunkStragglers`. A frame further back reads as a new stream, a sender whose counter restarted, as the assembler's window reads it. A partial lost behind the last frame handed over is no gap either (`behind`, `rc-frame-order.ts:182`; `STRAGGLER_WINDOW`, `rc-chunk-framing.ts:217`) |
 | 1 | a key frame, off either channel | admitted. It mends a broken chain, and what is held older than it is dropped (`rc-frame-order.ts:228`) |
 | 2 | a referenced delta off `video-bytes` | admitted: every referenced frame before it came on the same ordered, reliable channel (`rc-frame-order.ts:232`) |
-| 3 | a referenced delta off `video-deadline` | admitted only if its `frame_seq` directly follows the last frame handed over. Otherwise it is a gap: the worker closes the gate (`closeGate`, `rc-dc-worker.ts:1249`), says `frame-rejected` with the reason `order-gap`, and asks for one key frame through the 250 ms debounce. That frame and the deltas behind it are dropped as the closed gate drops a delta, until a key frame (`rc-frame-order.ts:247`) |
+| 3 | a referenced delta off `video-deadline` | admitted only if its `frame_seq` directly follows the last frame handed over. Otherwise it is a gap: the worker closes the gate (`closeGate`, `rc-dc-worker.ts:1247`), says `frame-rejected` with the reason `order-gap`, and asks for one key frame through the 250 ms debounce. That frame and the deltas behind it are dropped as the closed gate drops a delta, until a key frame (`rc-frame-order.ts:247`) |
 | 4 | a discardable delta | admitted if the last frame handed over is the one just before it; dropped if a newer frame was handed over; otherwise held until the frame before it is handed over, at most 300 ms (`ORDER_HOLD_MS`, `rc-frame-order.ts:80`) and at most two frames (`ORDER_HOLD_FRAMES`, `:83`): a third drops the one that has waited longest (`rc-frame-order.ts:235`) |
-| 5 | a partial frame an assembler abandoned | on `video-deadline`, a gap only if it was referenced: its header said so, or its header never came and no discardable frame has come whole this session. A message no assembler could place at all reads as a partial with no header. On `video-bytes` every loss is a gap, as R1 had it. A gap closes the gate and asks for a key frame, with the reason `chunk-gap` (`rc-frame-order.ts:254`; the worker, `rc-dc-worker.ts:723`) |
-| 6 | what is handed over | the gate, the backlog shed and the decoder, as before (`decodeFrame`, `rc-dc-worker.ts:1257`) |
+| 5 | a partial frame an assembler abandoned | on `video-deadline`, a gap only if it was referenced: its header said so, or its header never came and no discardable frame has come whole this session. A message no assembler could place at all reads as a partial with no header. On `video-bytes` every loss is a gap, as R1 had it. A gap closes the gate and asks for a key frame, with the reason `chunk-gap` (`rc-frame-order.ts:254`; the worker, `rc-dc-worker.ts:722`) |
+| 6 | what is handed over | the gate, the backlog shed and the decoder, as before (`decodeFrame`, `rc-dc-worker.ts:1255`) |
 
 **The last frame handed over** is the frame order's own record, set in the call that hands the frame to
 the decoder (`handOver`, `rc-frame-order.ts:195`). It is never read from the decoder's output: a pipelined
@@ -8146,7 +8148,7 @@ session, such a partial there reads as discardable, and until then as referenced
 lands no discardable frame comes, so every loss there reads as referenced: the safe side, where a gap asks
 for a key frame it may not have needed.
 
-**What the worker does with each outcome** (`orderFrame`, `rc-dc-worker.ts:1221`):
+**What the worker does with each outcome** (`orderFrame`, `rc-dc-worker.ts:1219`):
 
 | Outcome | The worker | Counted in `order` |
 |---|---|---|
@@ -8157,8 +8159,8 @@ for a key frame it may not have needed.
 | `refused` | drops the frame as the closed gate drops a delta, which asks again through the debounce | |
 
 **The counts**, from the session's start: on the worker's 1 s `stats` as `order` on a framed session with
-the switch on (`rc-dc-worker.ts:497`), and on `rc:decodestat` as `order` while any of them is non-zero,
-each a non-negative integer, as `kf` rides (`decodeStatOrder`, `ui/src/composables/useRemoteControl.ts:15390`).
+the switch on (`rc-dc-worker.ts:496`), and on `rc:decodestat` as `order` while any of them is non-zero,
+each a non-negative integer, as `kf` rides (`decodeStatOrder`, `ui/src/composables/useRemoteControl.ts:14055`).
 
 | Key | Counts |
 |---|---|
@@ -8168,8 +8170,8 @@ each a non-negative integer, as `kf` rides (`decodeStatOrder`, `ui/src/composabl
 | `lost_discardable` | partial frames abandoned and read as discardable |
 
 **The declaration.** Every `rc:decodestat` of a session whose switch is on carries `lanes: 2`: this viewer
-orders frames across its two video channels (`sendDecodeStat`, `useRemoteControl.ts:8375`, the key at
-`:8397`). P4b-6's agent half is to write a discardable frame on `video-deadline` only for a viewer that
+orders frames across its two video channels (`sendDecodeStat`, `useRemoteControl.ts:7583`, the key at
+`:7605`). P4b-6's agent half is to write a discardable frame on `video-deadline` only for a viewer that
 declared. The switch is R1's, so there is no new storage key.
 
 **The switch.** With `roomler-rc-decode-recover=0`, rules 3 to 5 are off: a delta is admitted as it
@@ -8254,14 +8256,14 @@ flowchart TD
 
 | Piece | What it does | Where |
 |---|---|---|
-| the classifier | `decode`: no frame out, bytes moving, the peer `connected`, `control` open. Any other stall is `transport`. A frame out, or the agent having said why there are none (`rc:media-unavailable`, a consent wait), is no stall, as `nextStallTicks` reads it | `classifyStall`, `ui/src/composables/rcDecodeRestart.ts:52`; read by the watchdog, `ui/src/composables/useRemoteControl.ts:6050` |
-| bytes moving | the worker's byte count grew within the last 3 s. The worker reports the count on a chunk, a second apart at most, so a compare from tick to tick would read a late report as a stop | `bytesMoving`, `rcDecodeRestart.ts:62`; `STALL_BYTES_FRESH_MS`, `:60`; the time it grew, set on `stats`, `useRemoteControl.ts:9562` |
-| the ladder | tick 6 probes with `rc:keyframe`, as before. Tick 10 of a decode stall is restart 1, restart 2 comes 2 s on, restart 3 4 s after that, and 8 s after restart 3 the stall ends. Restarts never come closer than 2 s, a reset between them or not, so a stream that fails every new decoder at once asks one key frame a step | `createDecodeRestartLadder`, `rcDecodeRestart.ts:109`; `DECODE_RESTART_WAITS_MS`, `:75`; `tick`, `:155`; acted on by `onDecodeRestartStep`, `useRemoteControl.ts:6084` |
-| a restart | one `restart-decode` to the worker, which runs its one rebuild, R1's, with `restart` set: the decoder closed and never flushed, both channels' partial frames dropped, the frame order's held frames dropped and its chain broken, and R1's open outage closed with its budget untouched; then, as R1's rebuild does, the gate closed, the backlog cleared, a decoder built with the session's configuration and one key frame asked past the debounce. The worker answers `decode-restarted` with `attempt` (restarts since its last decoded frame), `framesDecoded` and `kfWhole` | `rebuildDecoder`, `ui/src/workers/rc-dc-worker.ts:828`, the restart's part at `:836`; `restartDecode`, `:882`; `dropPartials`, `ui/src/workers/rc-chunk-framing.ts:439`; `restart`, `ui/src/workers/rc-frame-order.ts:282`; `onRestart`, `ui/src/workers/rc-decode-recovery.ts:107` |
-| fed | a restart was fed when the worker's whole key frame count, its two channels summed, rose after the restart's answer: on a later `stats` window, or on the next restart's answer. An unframed session counts no key frames, so none of its restarts is ever fed | `restarted`, `rcDecodeRestart.ts:178`; `noteKf`, `:192`; `kfWholeSum`, `:68`; `kfWhole`, `rc-dc-worker.ts:889` |
-| the error branch | a decoder error after the first frame keeps the path. It is reported to the agent as before and joins the ladder: at once when no restart came in the last 2 s, else at the ladder's next step, which it names (`why error`). A rebuilt decoder's `decoder-configure-error` joins it too. The worker's failed decoder reports once and takes nothing more until the page restarts it | `useRemoteControl.ts:9439`; `error`, `rcDecodeRestart.ts:170`; `onDecoderFailure`, `rc-dc-worker.ts:861`, its `configured = false` at `:871` |
-| the codec verdict | bans the cell for this page (the transport, under the legacy rank) and remembers it for this device, as a failure before the first frame does (FR-77, #5043), then renegotiates: the codec's other chroma stays offered | `useRemoteControl.ts:6111`; `banDcTransport`, `:9585` |
-| what R1 keeps | R1's in-place rebuild and its budget, 3 rebuilds in 10 s (§11.11), come first and are unchanged. A restart uses none of the budget and posts no `decode-recovered`, which still counts R1's recoveries in budget alone | `createDecodeRecovery`, `rc-decode-recovery.ts:81` |
+| the classifier | `decode`: no frame out, bytes moving, the peer `connected`, `control` open. Any other stall is `transport`. A frame out, or the agent having said why there are none (`rc:media-unavailable`, a consent wait), is no stall, as `nextStallTicks` reads it | `classifyStall`, `ui/src/composables/rcDecodeRestart.ts:52`; read by the watchdog, `ui/src/composables/useRemoteControl.ts:5339` |
+| bytes moving | the worker's byte count grew within the last 3 s. The worker reports the count on a chunk, a second apart at most, so a compare from tick to tick would read a late report as a stop | `bytesMoving`, `rcDecodeRestart.ts:62`; `STALL_BYTES_FRESH_MS`, `:60`; the time it grew, set on `stats`, `useRemoteControl.ts:8506` |
+| the ladder | tick 6 probes with `rc:keyframe`, as before. Tick 10 of a decode stall is restart 1, restart 2 comes 2 s on, restart 3 4 s after that, and 8 s after restart 3 the stall ends. Restarts never come closer than 2 s, a reset between them or not, so a stream that fails every new decoder at once asks one key frame a step | `createDecodeRestartLadder`, `rcDecodeRestart.ts:108`; `DECODE_RESTART_WAITS_MS`, `:75`; `tick`, `:154`; acted on by `onDecodeRestartStep`, `useRemoteControl.ts:5373` |
+| a restart | one `restart-decode` to the worker, which runs its one rebuild, R1's, with `restart` set: the decoder closed and never flushed, both channels' partial frames dropped, the frame order's held frames dropped and its chain broken, and R1's open outage closed with its budget untouched; then, as R1's rebuild does, the gate closed, the backlog cleared, a decoder built with the session's configuration and one key frame asked past the debounce. The worker answers `decode-restarted` with `attempt` (restarts since its last decoded frame), `framesDecoded` and `kfWhole` | `rebuildDecoder`, `ui/src/workers/rc-dc-worker.ts:827`, the restart's part at `:835`; `restartDecode`, `:881`; `dropPartials`, `ui/src/workers/rc-chunk-framing.ts:439`; `restart`, `ui/src/workers/rc-frame-order.ts:282`; `onRestart`, `ui/src/workers/rc-decode-recovery.ts:105` |
+| fed | a restart was fed when the worker's whole key frame count, its two channels summed, rose after the restart's answer: on a later `stats` window, or on the next restart's answer. An unframed session counts no key frames, so none of its restarts is ever fed | `restarted`, `rcDecodeRestart.ts:177`; `noteKf`, `:191`; `kfWholeSum`, `:68`; `kfWhole`, `rc-dc-worker.ts:888` |
+| the error branch | a decoder error after the first frame keeps the path. It is reported to the agent as before and joins the ladder: at once when no restart came in the last 2 s, else at the ladder's next step, which it names (`why error`). A rebuilt decoder's `decoder-configure-error` joins it too. The worker's failed decoder reports once and takes nothing more until the page restarts it | `useRemoteControl.ts:8384`; `error`, `rcDecodeRestart.ts:169`; `onDecoderFailure`, `rc-dc-worker.ts:860`, its `configured = false` at `:870` |
+| the codec verdict | bans the cell for this page and remembers it for this device, as a failure before the first frame does (FR-77, #5043), then renegotiates: the codec's other chroma stays offered | `useRemoteControl.ts:5400`; `banDcTransport`, `:8528` |
+| what R1 keeps | R1's in-place rebuild and its budget, 3 rebuilds in 10 s (§11.11), come first and are unchanged. A restart uses none of the budget and posts no `decode-recovered`, which still counts R1's recoveries in budget alone | `createDecodeRecovery`, `rc-decode-recovery.ts:79` |
 
 **How every stall ends:**
 
@@ -8275,8 +8277,8 @@ flowchart TD
 | `decode` to the end, none fed or some | handed over to `transport`: re-created, about 24 s from the first stalled tick |
 
 A ladder an error started ends 14 s after its first restart (2 + 4 + 8 s). A ladder that has ended does
-nothing more until a frame comes out or a new path starts (`clear`, `rcDecodeRestart.ts:195`, from
-`stopDcPath`, `useRemoteControl.ts:9602`).
+nothing more until a frame comes out or a new path starts (`clear`, `rcDecodeRestart.ts:194`, from
+`stopDcPath`, `useRemoteControl.ts:8544`).
 
 **The lines**, which the kit reads:
 
@@ -8288,10 +8290,10 @@ nothing more until a frame comes out or a new path starts (`clear`, `rcDecodeRes
 | a `transport` stall at tick 10 | `[rc] media stalled 10 s, keyframe probe unanswered — re-creating session`, as before |
 | `transport` mid-ladder | `[rc] media stalled <s> s, <n> restarts in place, then bytes <moving or still>, pc <state>, control <open or closed> — re-creating session` |
 | the end, re-created | `[rc] media stalled <s> s, 3 restarts in place, <n> fed a whole key frame — re-creating session` |
-| the codec verdict | `[rc] <label> decoder cannot take this stream (<cell>, <codec>) - <cell> banned for this page, renegotiating`, which names the transport under the legacy rank |
+| the codec verdict | `[rc] <label> decoder cannot take this stream (<cell>, <codec>) - <cell> banned for this page, renegotiating` |
 
 **On the wire.** Each restart's answer is reported as `rc:decode-error` with the stage `restart` and the
-error `attempt <n>, why <error or stall>` (`decodeErrorStage`, `useRemoteControl.ts:2727`): a stage of its
+error `attempt <n>, why <error or stall>` (`decodeErrorStage`, `useRemoteControl.ts:2796`): a stage of its
 own, so `decode-recovered` keeps R1's meaning. An error after the first frame is reported first,
 with its own stage, as before. Since step 6c the agent knows `restart` beside `configure`, `decode` and
 `pipe`, each matched by equality, and reads any other spelling as `other`
@@ -8324,21 +8326,18 @@ data-channel session that never painted but has bytes moving gets the ladder too
 lasts about 24 s rather than 10 s, and its verdict can ban a cell before the first frame, as a decoder
 failure before the first frame already does. A stall that turns `transport` mid-ladder is re-created at the
 next tick, inside the 4 s the page otherwise gives a peer in `disconnected` to come back
-(`RC_PC_DISCONNECTED_GRACE_MS`, `useRemoteControl.ts:317`), and for a ladder an error started that can be
+(`RC_PC_DISCONNECTED_GRACE_MS`, `useRemoteControl.ts:315`), and for a ladder an error started that can be
 before tick 10.
 
 **What can still take a data-channel session to `<video>`:**
 
 | What | What the page does | Where |
 |---|---|---|
-| a decoder error after the first frame, the switch on | never: the path stays and restarts in place | `useRemoteControl.ts:9439` |
-| a decoder error before the first frame | stops the path, bans the cell (the transport, under the legacy rank; #5043) and renegotiates at once, as before: the `<video>` shows only until the new session | `useRemoteControl.ts:9466` |
-| an error after the first frame with `roomler-rc-decode-recover=0` | stops the path for a `<video>` nothing feeds, until the watchdog's re-create at tick 10, as before | `useRemoteControl.ts:9450` |
-| a media plan that says the device sends over WebRTC | stops the path and shows the `<video>` that device feeds | `onMediaPlan`, `useRemoteControl.ts:8621` |
-| the worker did not take a moved channel | stops the path, relays on the page from then on, and reconnects at once | `onVideoChannelMoveFailed`, `useRemoteControl.ts:9630` |
-
-The RTP transform path's two `auto-fallback to <video>` sites (`useRemoteControl.ts:8895`, `:8911`) are
-no data-channel path: an RTP session's `<video>` has samples, and they stay as they were.
+| a decoder error after the first frame, the switch on | never: the path stays and restarts in place | `useRemoteControl.ts:8384` |
+| a decoder error before the first frame | stops the path, bans the cell (#5043) and renegotiates at once, as before: the `<video>` shows only until the new session | `useRemoteControl.ts:8410` |
+| an error after the first frame with `roomler-rc-decode-recover=0` | stops the path for a `<video>` nothing feeds, until the watchdog's re-create at tick 10, as before | `useRemoteControl.ts:8395` |
+| a media plan that says the device sends over WebRTC | stops the path and shows the `<video>` that device feeds | `onMediaPlan`, `useRemoteControl.ts:7829` |
+| the worker did not take a moved channel | stops the path, relays on the page from then on, and reconnects at once | `onVideoChannelMoveFailed`, `useRemoteControl.ts:8572` |
 
 **Mixed versions.**
 
@@ -8448,12 +8447,12 @@ connection that keeps them).
 | Cell | What it holds |
 |---|---|
 | `an_offer_on_the_next_connection_is_built_from_the_requests_setup` | the request on one connection, its offer on the next: the peer's grant and name, chroma, chunk framing, input mode, idle limit and lock ask are the request's |
-| `an_offer_on_a_replacement_control_socket_is_built_from_the_requests_setup` (`agents/roomlerd/src/session_setup_cells.rs:537`) | the same, over a control connection the device replaced with a socket it dialled itself. It runs in a build without the overlay only: it moves the network through `signaling::simulate::major_netchange`, which a loop hears only when no network monitor is built in |
+| `an_offer_on_a_replacement_control_socket_is_built_from_the_requests_setup` (`agents/roomlerd/src/session_setup_cells.rs:558`) | the same, over a control connection the device replaced with a socket it dialled itself. It runs in a build without the overlay only: it moves the network through `signaling::simulate::major_netchange`, which a loop hears only when no network monitor is built in |
 | `an_offer_with_no_request_is_refused_and_builds_no_peer` | refused `no_request`: no answer, no peer |
 | `a_second_offer_is_built_from_the_same_setup` | the second peer is built as the first |
 | `the_servers_end_of_a_session_removes_its_setup`, `the_devices_end_of_a_session_removes_its_setup`, `a_refused_offer_removes_its_sessions_setup`, `a_connection_end_that_closes_a_sessions_peer_removes_its_setup` | each end removes it, and a session still waiting for its offer keeps its own |
-| `a_refused_token_keeps_the_setup_of_a_session_waiting_for_its_offer` (`agents/roomlerd/src/session_setup_cells.rs:757`) | the plane answers the next dial 401, as the server refuses a token: every peer closes and the setup of the session whose peer closed goes, while a session still waiting for its offer keeps its own, and its offer on the next connection reads it |
-| `a_rekeys_exit_keeps_the_setup_of_a_session_waiting_for_its_offer` (`agents/roomlerd/src/session_setup_cells.rs:830`) | FR-155's re-key ends the connection as a lost path does (`Rekey`, a transient exit): a session still waiting for its offer keeps its setup across it, and its offer on the next connection is built from the request's setup |
+| `a_refused_token_keeps_the_setup_of_a_session_waiting_for_its_offer` (`agents/roomlerd/src/session_setup_cells.rs:778`) | the plane answers the next dial 401, as the server refuses a token: every peer closes and the setup of the session whose peer closed goes, while a session still waiting for its offer keeps its own, and its offer on the next connection reads it |
+| `a_rekeys_exit_keeps_the_setup_of_a_session_waiting_for_its_offer` (`agents/roomlerd/src/session_setup_cells.rs:851`) | FR-155's re-key ends the connection as a lost path does (`Rekey`, a transient exit): a session still waiting for its offer keeps its setup across it, and its offer on the next connection is built from the request's setup |
 | `the_time_limit_drops_a_setup_whose_offer_never_came` (`agents/roomlerd/src/session_setup.rs:258`) | the limit, and a request sent again starting it over |
 | `a_setup_marked_read_stays_while_its_session_is_held` (`agents/roomlerd/src/session_setup.rs:288`) | a setup marked read at the crossing has no deadline, and stays while its session is held |
 | `a_setup_from_the_daemons_params_waits_out_the_longest_consent_window` | a GUI worker's setup from the params outwaits any consent window the server asks, and is bounded all the same |
@@ -8518,7 +8517,7 @@ additive `limit` `access_ended` on `rc:terminate` and in the `session_ended` aud
 string on the wire (`crates/remote_control/src/signaling.rs:2852`): a device logs it
 and passes it on in `rc:ended`, and the viewer names only the limits it knows, so it
 says the reason's own words and does not retry (`friendlyEndReason`,
-`ui/src/composables/useRemoteControl.ts:1055`; `isRetryableTerminateReason`, `:394`).
+`ui/src/composables/useRemoteControl.ts:1049`; `isRetryableTerminateReason`, `:388`).
 
 - ⚠️ **A read that fails decides nothing**: the session stands until the next pass.
 - **A pod that does not answer** is logged with `alert = rc_access_unreached`, and its
@@ -8578,7 +8577,7 @@ The viewer chooses a session's video in two places: the picker greys the cells t
 browser cannot run, and connect picks the transport, the codec and the chroma it asks
 the device for. Until R13 the two read what the browser decodes in different ways. The
 picker built its verdicts in the view from five probe results, and connect ran its own
-rank (`pickAutoTransport`, `ui/src/composables/useRemoteControl.ts:3773`) and four
+rank (`pickAutoTransport`, deleted by R13's second PR) and four
 explicit branches, each with its own probes. R13's RED, a truth table of ten rows on
 seven browser answer sets, found them disagreeing on 19 of its 70 cells, from six
 causes ([FR-135 §13](fr/FR-135-one-rc-media-pipeline.md#13-field-log), 2026-12-06). Now
@@ -8600,14 +8599,13 @@ flowchart TB
   PK --> W["rc-dc-worker<br/>configured with the row's string"]
   PK --> N["the page's caption<br/>when the session runs another row"]
   PK --> V3["rc.connect v3<br/>pick · rank · decodes"]
-  L["roomler-rc-rank-legacy=1"] -. "the rank before R13" .-> OLD["pickAutoTransport · connect's five readings<br/>legacyCellVerdicts"]
 ```
 
 **The twelve questions.** `probeDecodes` asks them once a page, at load, so the answers
-are there before a person opens the picker (`decodeTable`, `useRemoteControl.ts:6730`).
-Each string is asked once while the page lives (module scope, as the legacy probes'
-memo). A question that throws answers no and is asked again at the next connect. No
-timeout is added, as the legacy probes have none: a bound would turn a slow first start
+are there before a person opens the picker (`decodeTable`, `useRemoteControl.ts:5945`).
+Each string is asked once while the page lives (module scope, as the probes before R13
+were memoised). A question that throws answers no and is asked again at the next connect. No
+timeout is added, as the probes before R13 had none: a bound would turn a slow first start
 of the GPU process into a worse codec. Connect awaits the whole table before it ranks,
 on every pick, explicit ones included, so one call that never answers holds the
 connect, and the picker shows a pending table as `checking` until every answer is in.
@@ -8627,18 +8625,19 @@ connect, and the picker shows a pending table as `checking` until every answer i
 | M4 | the same | `avc1.64002A` | H.264 4:2:0's hardware grade |
 | R | `RTCRtpReceiver.getCapabilities('video')` lists `video/H264` | — | the RTP track. A list with no codec a negotiation picks is `unknown`, which the rank reads as yes, as before |
 
-The strings are the legacy probes' and the decode worker's, moved and not changed, and a
-test locks the two copies together until R13's second PR deletes the legacy ones
-(`DECODE_QUESTIONS`, `ui/src/composables/videoCells.ts:520`; `HARDWARE_QUESTIONS`,
-`:544`). `decodes(table, codec, chroma)` (`:680`) answers yes with the string the worker
+The strings are the ones the probes before R13 asked and the decode worker was
+configured with, moved and not changed. R13's second PR deleted those probes, and a
+test pins this table's strings, so that none can change silently
+(`DECODE_QUESTIONS`, `ui/src/composables/videoCells.ts:396`; `HARDWARE_QUESTIONS`,
+`:420`). `decodes(table, codec, chroma)` (`:556`) answers yes with the string the worker
 gets, no with the reason, or pending. MediaCapabilities orders the rank and never
 refuses a decode on its own, with one exception: HEVC needs M1 as well, because
 Chromium has no software HEVC decoder, so WebCodecs' yes without it is a platform
 decoder that cannot keep up (rc.186's hang at 1080p). The picker then greys HEVC as
 `browserHevcNotSmooth`, never as "can't decode".
 
-**A row's gates,** first failure wins, in the legacy picker's order (`dcRow`,
-`videoCells.ts:853`): the cell failed on real bytes here before (`failedBefore`); no
+**A row's gates,** first failure wins, in the order of the picker before R13 (`dcRow`,
+`videoCells.ts:729`): the cell failed on real bytes here before (`failedBefore`); no
 session runs that chroma (`av1NoHw444`); the browser does not decode it (`browserNo…`,
 `browserVp9Profile0Only`, `browserHevcNotSmooth`, or `checking` while pending); the
 device has no such cell (`agentNo…`); the device does not offer that codec on a data
@@ -8651,16 +8650,16 @@ every H.264 data-channel row waits for the record, greyed `deviceUnknown` ("Not 
 until this device's encoders are known"): 4:4:4 needs proof from both ends, because a
 chroma mismatch is a black screen, and only some devices send H.264 on a data channel,
 so an explicit H.264 pick runs the RTP track there, as before R13. The RTP row
-(`rtpRow`, `:886`) is H.264 4:2:0: `checking`, then `browserNoH264` where R is no. The
-failed cells are one reading for the picker and connect (`failedCellKeys`, `:814`), so
+(`rtpRow`, `:762`) is H.264 4:2:0: `checking`, then `browserNoH264` where R is no. The
+failed cells are one reading for the picker and connect (`failedCellKeys`, `:690`), so
 the picker greys before the first connect what connect would refuse. An external page
 reads them under the key connect files them under (`ext:<code>`).
 
 **A failure covers its own cell** (#5043), whichever chroma failed, and whether this
 browser build remembers it for the device (FR-77) or this page banned it.
 - **The page ban.** A ban adds the session's cell (`codec:chroma`) to `failedDcCells`
-  (`useRemoteControl.ts:6706`). `failedCells` (`:6745`) reads that set, and the ban function
-  itself is `banDcTransport` (`:9585`).
+  (`useRemoteControl.ts:5940`). `failedCells` (`:5958`) reads that set, and the ban function
+  itself is `banDcTransport` (`:8528`).
 - **Why per cell.** Each chroma of a codec is its own decoder path. Android's Chrome decodes
   VP9 profile 0 on the platform's decoder and profile 1 in software.
 - **What the old rule cost.** Until #5043 a 4:2:0 failure and every page ban covered both
@@ -8671,19 +8670,19 @@ browser build remembers it for the device (FR-77) or this page banned it.
   after the ladder's three restarts.
 - **A ban's redial is not dead air.** Media reached the decoder, so the cell failed, not the
   path. The redial that follows a ban neither raises the dead-air streak nor waits on its floor
-  (`useRemoteControl.ts:10413`, read from the redial's reason: the two bans alone name `codec_verdict` and `decoder_failed`, `:6121` and `:9469`), so the extra
+  (`useRemoteControl.ts:9380`, read from the redial's reason: the two bans alone name `codec_verdict` and `decoder_failed`, `:5410` and `:8413`), so the extra
   attempts cost only the reconnect ladder's own delays. Counted as dead air, the one rank's extra
   rows climbed the floors: on a host where every data-channel cell fails before its first frame,
   its six rows reached the RTP track behind 510 s of them. They now reach it 21.75 s after
-  connect, where master's four transport bans took 94.75 s. The legacy rank counts the redial as
-  dead air, as it always did. The cells, in `useRemoteControl.decodeRestart.spec.ts`: `every
-  data-channel cell fails before its first frame…` (the RED), `#5043's host class…` and `the
-  legacy rank (roomler-rc-rank-legacy=1)…`.
-- **The legacy rank keeps the old rule.** Under `roomler-rc-rank-legacy=1` it still reads the
-  page-scoped transport ban, `failedDcTransports`, as it always has.
+  connect, where the four transport bans before #5044 took 94.75 s. The cells, in
+  `useRemoteControl.decodeRestart.spec.ts`: `every data-channel cell fails before its first
+  frame…` (the RED) and `#5043's host class…`.
+- **The old rule is gone.** The page-scoped transport ban (`failedDcTransports`) and the redial
+  that counted as dead air were the legacy rank's alone after #5044, and R13's second PR deleted
+  them with it.
 
 **The order.** Codec Auto takes the first row that runs (`autoOrder`,
-`videoCells.ts:964`), rung for rung the legacy rank's. "Hardware on both ends" is the
+`videoCells.ts:840`), rung for rung the order of the rank before R13. "Hardware on both ends" is the
 cell's `hw` and the decode's hardware grade; Auto never takes an optimistic row.
 
 | # | Row | Taken when |
@@ -8701,7 +8700,7 @@ cell's `hw` and the decode's hardware grade; Auto never takes an optimistic row.
 | 11 | the best data-channel row that decodes, AV1, then HEVC, VP9, H.264 | the RTP track cannot decode here |
 | 12 | the RTP track anyway, with the reason `nothingDecodes`; before the device record, with the track's own, `browserNoH264`, as the page has read nothing the device sends | nothing decodes, or the record has not arrived and the track cannot decode here; the agent's `no_common_codec` follows (§11.7) |
 
-An explicit codec takes its own rows (`pickRow`, `videoCells.ts:1019`): the chroma the
+An explicit codec takes its own rows (`pickRow`, `videoCells.ts:895`): the chroma the
 dial resolves first, then the other one, and H.264's rows include the RTP track. If
 none of them runs, the Auto order does, and the page says why. A pick stored as the RTP
 track (`webrtc`, which the legacy `roomler-rc-h264-rtp=1` writes for a plain H.264
@@ -8709,22 +8708,22 @@ pick) stays on the track, unless the track cannot decode here.
 
 The row sets the request: `preferred_transport` is its transport, absent for the RTP
 track; `chroma_pref` is its chroma, sent where it always was (always for VP9, for HEVC
-and H.264 at 4:4:4); the worker starts with its string (`useRemoteControl.ts:12469`);
+and H.264 at 4:4:4); the worker starts with its string (`useRemoteControl.ts:11147`);
 the pill's HW decode reads its grade (`viewerDecodeHw`). The wire's shapes do not
 change, so an older agent sees nothing new.
 
-**The picker** binds `rc.cellVerdicts` (`useRemoteControl.ts:6789`;
-`ui/src/views/remote/RemoteControl.vue:4211`), `availabilityFromRows` of the same rows
-(`videoCells.ts:921`). A cell's verdict is its row's, and H.264 4:2:0 runs if either its
+**The picker** binds `rc.cellVerdicts` (`useRemoteControl.ts:5984`;
+`ui/src/views/remote/RemoteControl.vue:4255`), `availabilityFromRows` of the same rows
+(`videoCells.ts:797`). A cell's verdict is its row's, and H.264 4:2:0 runs if either its
 data-channel row or the RTP track does. Under codec Auto the chroma dial greys an entry
 no codec runs, and before the device record its reason is `deviceUnknown`, not "No 4:4:4
-cell exists for this device and browser" (`chromaSelectable`, `videoCells.ts:359`). When
+cell exists for this device and browser" (`chromaSelectable`, `videoCells.ts:274`). When
 the last connect runs another row than the pick, a caption under the picker says which
-and why (`rc-rank-note`, `RemoteControl.vue:1738`; `remote.codec.rankNote`): *"This
+and why (`rc-rank-note`, `RemoteControl.vue:1788`; `remote.codec.rankNote`): *"This
 session runs AV1 · Standard (4:2:0): This browser decodes HEVC, but not smoothly in
 hardware"*. Before R13 that was a console line. The caption describes that connect
-only: a hang-up clears it (`disconnect`, `useRemoteControl.ts:12686`), and so does a
-new codec, chroma or dial (`useRemoteControl.ts:8761`), which the next connect reads.
+only: a hang-up clears it (`disconnect`, `useRemoteControl.ts:11346`), and so does a
+new codec, chroma or dial (`useRemoteControl.ts:7951`), which the next connect reads.
 
 **What a person sees, by the RED's cause:**
 
@@ -8748,105 +8747,106 @@ new codec, chroma or dial (`useRemoteControl.ts:8761`), which the next connect r
 | An explicit codec none of whose rows runs | a fallback per codec: explicit HEVC where the browser decodes no HEVC ran VP9 4:2:0 | the Auto order, and the caption says why |
 | A remembered VP9 4:4:4 failure, on Sharper | the rank reset the chroma to Auto, and on Sharper the libvpx rung asked for 4:4:4 again | VP9 4:2:0 |
 | Before the device record (an external page never gets one) | 4:4:4 offered; an explicit VP9 4:4:4, or VP9 on Sharper, ran 4:4:4 | 4:4:4 greyed `deviceUnknown`, and VP9 runs 4:2:0 (an explicit 4:4:4 with the caption). An explicit H.264 runs the RTP track, as before |
-| The pill's HW/SW on the RTP track | a test on encoder names, which read every FFmpeg hardware encoder as software | the cells that serve the track (`rtpTrackEncodeHw`, `ui/src/composables/videoCells.ts:145`, read at `RemoteControl.vue:4895`). The track's H.264 is Media Foundation, then OpenH264, and the FFmpeg H.264 cells serve the data channel and the recorder, so H.264 reads HW on a hardware Media Foundation cell only. HEVC and AV1 read the device's cells |
+| The pill's HW/SW on the RTP track | a test on encoder names, which read every FFmpeg hardware encoder as software | the cells that serve the track (`rtpTrackEncodeHw`, `ui/src/composables/videoCells.ts:145`, read at `RemoteControl.vue:4932`). The track's H.264 is Media Foundation, then OpenH264, and the FFmpeg H.264 cells serve the data channel and the recorder, so H.264 reads HW on a hardware Media Foundation cell only. HEVC and AV1 read the device's cells |
 | The admin page's codec chips | a codec substring of the encoder names | the device's cells (`codecChips`, `ui/src/components/admin/agentCodecChips.ts:27`) |
 
 **Unchanged:** Firefox with H.264 stays on the RTP track (row 9's gate), until its field
 session compares VP9 4:2:0 over the data channel with it. The data-channel transfer
 stays off (§11.14.1; FR-135's D18 keeps it so until R13's reads per browser class), and the
-RTP transform path runs as before under both ranks.
+RTP track plays in `<video>`, as it did wherever the transform was not installed.
 
-**The switch.** `localStorage.setItem('roomler-rc-rank-legacy', '1')` and a reconnect
-bring back the rank before R13 for this browser: `pickAutoTransport`, connect's five
-readings, its eager probes and the picker's feed, which moved from the view into the
-composable unchanged (`legacyCellVerdicts`, `useRemoteControl.ts:6753`). It is read at
-each connect and by the picker (`storedRankLegacy`, `:4609`) as `roomler-rc-h264-rtp`
-is read: exactly `1`, with no trimming. Any other value, none, or storage that cannot
-be read is the one rank. The legacy arm reads nothing from the new table, so a bug in
-the table cannot reach the rollback. A page loaded with the switch set asks none of the
-twelve questions (`:6731`), so its records' `decodes` are twelve `U`s; a connect under
-the one rank asks them itself. The switch restores the rank and the picker's feed, not
-the whole page: the pill's HW/SW on the RTP track and the admin page's codec chips read
-the device's cells under both arms (ledger `view:M21`, `view:C18`). Ledger row
-`r13:RANK-1`; it retires with R13's second PR, after a field week per browser class
-with it unset.
+**The rank before R13, deleted.** PR 1 kept the rank before R13 behind a per-browser
+switch: `localStorage.setItem('roomler-rc-rank-legacy', '1')` and a reconnect brought
+back `pickAutoTransport`, connect's five readings, their eager probes and the picker's
+feed (ledger `r13:RANK-1`). R13's second PR
+([#4943](https://github.com/roomler/roomler-ai/pull/4943)) deleted them with the
+switch. A stored `1` is now ignored, so the key is dead and harmless, and a page asks the
+twelve questions at every load. The rollback is the previous web image. The same PR
+deleted the RTP transform worker (`rc-webcodecs-worker.ts`), which decoded the track on a
+canvas through `RTCRtpScriptTransform` and was gated off on Chromium 148 and later, and
+with it the render-path setting that chose it (`roomler-rc-render-path`, ledger
+`view:L04`). The RTP track plays in `<video>` in every browser, and a data-channel
+session paints on the worker's canvas as before.
 
 **What the record carries (`rc.connect` v3).** Six fields join the connect record
-(`RC_CONNECT_RECORD_VERSION`, `ui/src/composables/rcConnectTimingUpload.ts:200`). Each
-is taken by its shape (`:334-339`), so no free text can ride in, and none carries a
+(`RC_CONNECT_RECORD_VERSION`, `ui/src/composables/rcConnectTimingUpload.ts:206`). Each
+is taken by its shape (`:346-351`), so no free text can ride in, and none carries a
 user-agent string, a version or a device model.
 
 | Field | Values |
 |---|---|
-| `painted_by` | `dc` (the data-channel worker's first frame, `useRemoteControl.ts:9404`), `transform` (the RTP transform worker's, `:8872`) or `video` (the track's first media when neither runs, `:6020`). `<video>` marks no first frame, so its value rides the record that closes the attempt. Each painted attempt has one record that carries it, and the transform's share of them is what its retirement waits on (**Field**, below) |
-| `pick` | the row the attempt ran: `dc:<codec>:<chroma>` or `rtp:h264` (`useRemoteControl.ts:12563`), under either rank |
-| `rank` | `one`, or `legacy` under the switch |
-| `decodes` | the twelve answers W1-W7, M1-M4, then R, each `Y`, `N` or `U` (`decodeAnswers`, `videoCells.ts:724`) |
-| `ua` | the engine: `chromium`, `firefox`, `webkit` or `other`. Every browser on iOS is `webkit` (`uaFamily`, `rcConnectTimingUpload.ts:166`) |
-| `mobile` | a phone or a tablet: a user agent that names one; `navigator.userAgentData.platform` `Android` or `iOS` (Chrome on an Android tablet says `mobile` false, and in desktop mode its user agent is Linux's); or a Mac's user agent with more than one touch point (iPadOS Safari's default). Otherwise `navigator.userAgentData.mobile` (`mobileBrowser`, `rcConnectTimingUpload.ts:182`). Only the boolean is recorded, no platform and no touch count |
+| `painted_by` | `dc` (the data-channel worker's first frame, `useRemoteControl.ts:8349`) or `video` (the track's first media, `:5309`). `<video>` marks no first frame, so its value rides the record that closes the attempt. Each painted attempt has one record that carries it. A record from a page before R13's second PR may say `transform`, the RTP transform worker's first frame: that share is what the worker's deletion waited on (**Field**, below) |
+| `pick` | the row the attempt ran: `dc:<codec>:<chroma>` or `rtp:h264` (`useRemoteControl.ts:11217`) |
+| `rank` | `one`. A record from a page before R13's second PR may say `legacy`, the switch's arm |
+| `decodes` | the twelve answers W1-W7, M1-M4, then R, each `Y`, `N` or `U` (`decodeAnswers`, `videoCells.ts:600`) |
+| `ua` | the engine: `chromium`, `firefox`, `webkit` or `other`. Every browser on iOS is `webkit` (`uaFamily`, `rcConnectTimingUpload.ts:172`) |
+| `mobile` | a phone or a tablet: a user agent that names one; `navigator.userAgentData.platform` `Android` or `iOS` (Chrome on an Android tablet says `mobile` false, and in desktop mode its user agent is Linux's); or a Mac's user agent with more than one touch point (iPadOS Safari's default). Otherwise `navigator.userAgentData.mobile` (`mobileBrowser`, `rcConnectTimingUpload.ts:188`). Only the boolean is recorded, no platform and no touch count |
 
 The record grows by about 110 bytes a line (121 at most); the upload's rate cap is
 unchanged.
 
 | Piece | Where |
 |---|---|
-| the table and its reads | `probeDecodes`, `ui/src/composables/videoCells.ts:645`; `decodes`, `:680`; `decodeHw`, `:710`; `rtpH264`, `:718`; `receiverH264`, `:620` |
-| the rows and the pick | `rankRows`, `ui/src/composables/videoCells.ts:909`; `dcCodecsFromCaps`, `:790`; `availabilityFromRows`, `:921`; `pickRow`, `:1019` |
+| the table and its reads | `probeDecodes`, `ui/src/composables/videoCells.ts:521`; `decodes`, `:556`; `decodeHw`, `:586`; `rtpH264`, `:594`; `receiverH264`, `:496` |
+| the rows and the pick | `rankRows`, `ui/src/composables/videoCells.ts:785`; `dcCodecsFromCaps`, `:666`; `availabilityFromRows`, `:797`; `pickRow`, `:895` |
 | the pill's HW/SW on the RTP track | `rtpTrackEncodeHw`, `ui/src/composables/videoCells.ts:145` |
-| connect | the one-rank branch, `ui/src/composables/useRemoteControl.ts:12093`, ahead of the legacy chain at `:12138`; the request's transport, `:12565` |
-| the picker's rows, live | `rankRowsNow`, `ui/src/composables/useRemoteControl.ts:6774`, recomputed on each ban (`banDcTransport`, `:9585`); an external page's device by its key (`externalDeviceKey`, `:6772`, set by `connectExternal`, `:12650`) |
-| the caption | set at `ui/src/composables/useRemoteControl.ts:12135`; cleared at each connect (`:12095`), by a new codec, chroma or dial (`:8761`) and by `disconnect` (`:12686`) |
+| connect | the table, `ui/src/composables/useRemoteControl.ts:11030`, and the rank's pick, `:11034`; the request's transport, `:11219` |
+| the picker's rows, live | `rankRowsNow`, `ui/src/composables/useRemoteControl.ts:5969`, recomputed on each ban (`banDcTransport`, `:8528`); an external page's device by its key (`externalDeviceKey`, `:5967`, set by `connectExternal`, `:11312`) |
+| the caption | set at `ui/src/composables/useRemoteControl.ts:11068`; cleared at each connect (`:11028`), by a new codec, chroma or dial (`:7951`) and by `disconnect` (`:11346`) |
 | the strings | `en.json`'s `remote.codec.reason.*` (`ui/src/locales/en.json:61-71`) and `remote.codec.rankNote` (`:21`) |
-| tests | `ui/src/__tests__/composables/useRemoteControl.rankTruthTable.spec.ts`, the RED, now in two passes: the switch unset, all 70 cells agree; the switch set, exactly the 19 red cells disagree, asserted inverted (`RC_RANK_RED=1` asserts them plainly). Where nothing the device offers decodes (five cells, all on Firefox without H.264), the one-rank pass asserts the RTP track and the `nothingDecodes` caption in place of "what runs is offered". Each of the 51 cells outside the RED runs the same session under both ranks, pick by pick: the request's `preferred_transport` and `chroma_pref`, and the decoder's string. Every device there offers one data-channel codec, so a fallback from one codec to another is the rank spec's to test. Then what the switch and the caption leave behind: a page loaded with the switch asks nothing and records twelve `U`s, the caption's four clears, and an external page's remembered failures. `videoCells.rank.spec.ts`: the table against each legacy probe, the gates, the rows before the device record, the order rung by rung, the pill's HW/SW, the switch's exact read, and a sweep of tables, devices and choices for "what runs is offered", "an offered pick runs" and "the profile is the chroma", before the device record too, where no caption may name a device fact. `rcConnectTimingUpload.spec.ts`: v3, and `mobile` on phones, tablets and desktops |
+| tests | `ui/src/__tests__/composables/useRemoteControl.rankTruthTable.spec.ts`, the RED's table, asserted on the one rank: all 70 cells agree on the five checks. Where nothing the device offers decodes (five cells, all on Firefox without H.264), it asserts the RTP track and the `nothingDecodes` caption in place of "what runs is offered". Every device there offers one data-channel codec, so a fallback from one codec to another is the rank spec's to test. Then the caption's four clears, and an external page's remembered failures. Until R13's second PR it also ran under the switch, where exactly the RED's 19 cells disagreed, and compared each of the other 51 cells under both ranks, pick by pick. `videoCells.rank.spec.ts`: the table's strings pinned, the gates, the rows before the device record, the order rung by rung, a pick the device lacks (#3167), the pill's HW/SW, and a sweep of tables, devices and choices for "what runs is offered", "an offered pick runs" and "the profile is the chroma", before the device record too, where no caption may name a device fact. `rcConnectTimingUpload.spec.ts`: v3, and `mobile` on phones, tablets and desktops |
 
-**Field.** Not field-verified yet: each browser class in FR-135 §12 owes a session with
-the switch unset, phones included, before R13's second PR deletes the legacy rank and
-the switch. The transform worker goes in the same PR only once its share of painted
-attempts reads zero for 7 days. The read counts each attempt once, from the one record
-that carries its `painted_by`: the `first_frame` record when the data-channel or the
-transform worker painted it, and the record that closes it (`closed`, `retried` or
-`abandoned`) when `<video>` did, so `video` is in the denominator. A read of
-`first_frame` records alone would leave out every attempt `<video>` painted.
+**Field.** R13's second PR merged only after its three gates held
+([FR-167 §3.3](fr/FR-167-rc-media-pipeline-finished.md#33-r13s-second-pr)). One, on
+2026-12-16: the transform worker painted 0 of 226 painted attempts in 7 days (225 `dc`,
+1 `video`; [the read](https://github.com/roomler/roomler-ai/issues/4958#issuecomment-7769729640)).
+The others, on 2026-12-31: a session per browser class in FR-135 §12, switch unset, phones
+included, and R13's before and after in FR-135 §14. The 7-day read counted each attempt once,
+from the one record that carries its `painted_by`: the `first_frame` record when the
+data-channel or the transform worker painted it, and the record that closes it
+(`closed`, `retried` or `abandoned`) when `<video>` did, so `video` was in the
+denominator. A read of `first_frame` records alone would leave out every attempt
+`<video>` painted.
 
 **What v4 adds (`rc.connect` v4, #5043).** Four optional fields say why an attempt that
 never painted ended, and what its data channel carried. Each is taken by its shape
-(`rcConnectTimingUpload.ts:341-344`): a word from its list or a whole count from 0, never
+(`rcConnectTimingUpload.ts:353-356`): a word from its list or a whole count from 0, never
 free text. A v4 record is v3's plus these four, with no v3 field changed, so a reader of
 v3 reads it unchanged; the route keeps `fields` as sent, and the server's lock is
 `browser_connect_timing_v4_record_parses` (`crates/modules/fleet/src/agent_log.rs:596`).
 
 | Field | Values |
 |---|---|
-| `stall` | `decode` or `transport`: the media watchdog's class at the attempt's last stalled tick (`classifyStall`), set before step 6b acts on it (`useRemoteControl.ts:6060`). Absent on a painted attempt, when no tick stalled, and where the classifier does not run: the RTP track, `roomler-rc-decode-recover=0`, or a data-channel path stopped mid-attempt, whose later ticks clear it (`:6066`) |
+| `stall` | `decode` or `transport`: the media watchdog's class at the attempt's last stalled tick (`classifyStall`), set before step 6b acts on it (`useRemoteControl.ts:5349`). Absent on a painted attempt, when no tick stalled, and where the classifier does not run: the RTP track, `roomler-rc-decode-recover=0`, or a data-channel path stopped mid-attempt, whose later ticks clear it (`:5355`) |
 | `recreate` | why the page ended an attempt that did not paint, one of `RC_RECREATE_REASONS` (`rcConnectTimingUpload.ts:121`); on `retried` and `abandoned` only |
-| `dc_bytes` | the video bytes the data-channel decode worker had counted by the first frame or the attempt's end. It is 0 once the attempt's data-channel path is set up, past each of its setup's failure exits (`useRemoteControl.ts:9325`), so 0 is a path that counted nothing, and absent an attempt with no such path, a setup that failed included |
+| `dc_bytes` | the video bytes the data-channel decode worker had counted by the first frame or the attempt's end. It is 0 once the attempt's data-channel path is set up, past each of its setup's failure exits (`useRemoteControl.ts:8270`), so 0 is a path that counted nothing, and absent an attempt with no such path, a setup that failed included |
 | `dc_kf` | the whole key frames it had counted, both video channels summed (`kfWholeSum`); absent on an unframed session, which counts none |
 
 **Where the counts come from.** The record reads the attempt's own high-water
-(`attemptDcBytes`, `useRemoteControl.ts:5590`, cleared at `:10784`), because a stopped path
+(`attemptDcBytes`, `useRemoteControl.ts:4874`, cleared at `:9769`), because a stopped path
 zeroes `dcStats`, and a decoder that fails before its first frame stops its path before it
-re-creates. `noteAttemptDcCounts` (`:5599`) raises it from every worker message that
+re-creates. `noteAttemptDcCounts` (`:4890`) raises it from every worker message that
 carries a count. The worker's `stats` alone are not enough. They go out at most once a
-second and only on a chunk or a frame (`maybeEmitStats`, `rc-dc-worker.ts:458`), so a
+second and only on a chunk or a frame (`maybeEmitStats`, `rc-dc-worker.ts:457`), so a
 painted record would read the first 16 KiB message and no key frame, and a burst that stops
 would lose its last second, as #5043's attempt 4 did (the review of #5045, M1).
 
 | Source | When | Folded at |
 |---|---|---|
-| `stats` | at most once a second, on a chunk or a frame | `useRemoteControl.ts:9566` |
-| `dc-counts` | before the first frame: at once when a key frame completes whole (`rc-dc-worker.ts:721`), and in answer to the watchdog's ask on each tick (`counts`, `useRemoteControl.ts:5998`, answered at `rc-dc-worker.ts:662`) | `useRemoteControl.ts:9367` |
-| `first-frame` | the counts at the first frame (`rc-dc-worker.ts:983`), folded before its record | `useRemoteControl.ts:9406` |
-| `decode-restarted` | its `kfWhole` | `useRemoteControl.ts:9477` |
+| `stats` | at most once a second, on a chunk or a frame | `useRemoteControl.ts:8510` |
+| `dc-counts` | before the first frame: at once when a key frame completes whole (`rc-dc-worker.ts:720`), and in answer to the watchdog's ask on each tick (`counts`, `useRemoteControl.ts:5287`, answered at `rc-dc-worker.ts:661`) | `useRemoteControl.ts:8312` |
+| `first-frame` | the counts at the first frame (`rc-dc-worker.ts:982`), folded before its record | `useRemoteControl.ts:8351` |
+| `decode-restarted` | its `kfWhole` | `useRemoteControl.ts:8421` |
 
 So a painted record's counts are exact at its first frame, and those of an attempt that
 never painted are at most a tick behind. A `transport` stall read off bytes standing still needs 3 s without growth, so
 its re-create at tick 10 reads them exact. One that a peer out of `connected` or a closed `control` channel classed, its bytes still moving (`classifyStall`, `rcDecodeRestart.ts:54`), reads them up to a tick behind. The counts feed the record alone: the watchdog's
 readings (bytes moving, a restart fed a key frame) stay on `stats`, as step 6b wrote them.
 
-`scheduleReconnect` takes `why` as a required argument (`useRemoteControl.ts:10327`,
-recorded at `:10361`), so every caller names its reason and a new caller cannot leave the
+`scheduleReconnect` takes `why` as a required argument (`useRemoteControl.ts:9285`,
+recorded at `:9319`), so every caller names its reason and a new caller cannot leave the
 record silent. `codec_verdict` and `decoder_failed` belong to the two ban sites alone, and
-the back-off reads them as a cell's ban (`:10413`, #5044):
+the back-off reads them as a cell's ban (`:9380`, #5044):
 
 | `recreate` | Where |
 |---|---|
@@ -9143,7 +9143,7 @@ flowchart LR
 
 | mark | waits on | set at | server record | persisted (part 4) |
 |---|---|---|---|---|
-| `ws_ready` | the signalling socket — re-keyed and redialled when the device's org differs from the page's, up to `RC_PREFLIGHT_WS_WAIT_MS` (`useRemoteControl.ts:357`) | `connect()` pre-flight | — | ✅ |
+| `ws_ready` | the signalling socket — re-keyed and redialled when the device's org differs from the page's, up to `RC_PREFLIGHT_WS_WAIT_MS` (`useRemoteControl.ts:355`) | `connect()` pre-flight | — | ✅ |
 | `turn_ready` | `GET /turn/credentials` | pre-flight | — | ✅ |
 | `probes_ready` | the loopback-relay probe + the browser's decode-capability probes (cached since #861: 28 ms cold, 7 ms warm) | pre-flight | — | ✅ |
 | `request_sent` | nothing — the instant `rc:session.request` left | `connect()` | — | ✅ |
@@ -9165,7 +9165,7 @@ that dominate a relayed connect (a DERP-relayed LAN pair measured on 2026-08-29:
 ⚠️ **Marks are per ATTEMPT, never per connect.** A recorder shared across the
 ladder would let the fast retry overwrite the lost attempt's marks and report an
 18 s connect as a 3 s one — hiding the exact defect being hunted. Each retry
-calls `beginAttempt()` (`useRemoteControl.ts:10779`) and gets a fresh recorder.
+calls `beginAttempt()` (`useRemoteControl.ts:9764`) and gets a fresh recorder.
 
 ⚠️ **An unreached mark is the finding.** The console line prints it as
 `<name>:—` and the record omits the key; the first missing mark
@@ -9177,7 +9177,7 @@ phases**. A single total could not tell them apart.
 #### 12.1.2 The phase-aware bound (part 1)
 
 One timeout used to guard two different questions. `signalingTimeoutFor(phase)`
-(`useRemoteControl.ts:341`) is total over `RcPhase`, so a new phase must declare
+(`useRemoteControl.ts:339`) is total over `RcPhase`, so a new phase must declare
 its own bound instead of inheriting the ICE-sized one:
 
 | phase | waits on | bound | why |
@@ -9223,7 +9223,7 @@ sequenceDiagram
 
 The viewer surfaces the code (`rcErrorMessage`) — a first connect fails fast
 with an attributable reason, and an attempt already inside the ladder advances
-on it instead (`isRetryableRcErrorCode`, `useRemoteControl.ts:466`) — so the
+on it instead (`isRetryableRcErrorCode`, `useRemoteControl.ts:511`) — so the
 undeliverable case never waits for any timer. ⚠️ **What the server genuinely
 cannot see** is the case
 actually observed in the field: a session that *reached* the agent, gathered
@@ -9268,7 +9268,7 @@ leaves **no server row at all** (the request never reached a hub), and
 
 Part 4 is that caller (`ui/src/composables/rcConnectTimingUpload.ts`). When an
 attempt ends — first paint, a phase bound firing, the operator cancelling, or
-the ladder advancing past it — `logConnectTiming` (`useRemoteControl.ts:5618`)
+the ladder advancing past it — `logConnectTiming` (`useRemoteControl.ts:4909`)
 posts **one record**: the console line, persisted.
 
 ```jsonc
@@ -9302,9 +9302,9 @@ posts **one record**: the console line, persisted.
 | outcome | means | snackbar |
 |---|---|---|
 | `first_frame` | the attempt painted; `ttff_ms` is set | per the rules above |
-| `abandoned` | a phase bound fired (`armSignalingTimeout`, `useRemoteControl.ts:5937`) | stall warning |
+| `abandoned` | a phase bound fired (`armSignalingTimeout`, `useRemoteControl.ts:5226`) | stall warning |
 | `closed` | the operator hung up, the view unmounted, or a terminal `rc:error` failed it (`error_code` says which) | none |
-| `retried` | the ladder advanced past a live attempt for another reason — a transient `rc:error` it rides, an ICE failure, dead air before the first frame (`scheduleReconnect`, `useRemoteControl.ts:10327`) | none |
+| `retried` | the ladder advanced past a live attempt for another reason — a transient `rc:error` it rides, an ICE failure, dead air before the first frame (`scheduleReconnect`, `useRemoteControl.ts:9285`) | none |
 
 From v4 (#5043), a `retried` or `abandoned` record names its cause in `recreate`, and
 its stall class and data-channel counts in `stall`, `dc_bytes` and `dc_kf` (**What v4 adds**, §11.23).
@@ -9729,7 +9729,7 @@ page: no late answer ever arrived. The full read, with the server's routing, is
 |---|---|---|
 | The server | frames up: it ends a tab's socket that sends nothing for 90 s (`crates/core/src/ws/writer.rs:41`, `:50`) | the page's own `ping` kept the socket open |
 | The page, before #5041 | nothing: it sent its `ping` every 30 s and never read the `pong` | the socket stayed open |
-| The viewer's ladder | its 4 s bound, then a retry on the SAME socket (`armSignalingTimeout`, `useRemoteControl.ts:5937`; `scheduleReconnect`, `:10327`) | 18 requests in three minutes, all up the dead socket |
+| The viewer's ladder | its 4 s bound, then a retry on the SAME socket (`armSignalingTimeout`, `useRemoteControl.ts:5226`; `scheduleReconnect`, `:9285`) | 18 requests in three minutes, all up the dead socket |
 
 The only redials were `agent_on_other_pod` and the org pre-flight, and neither
 fires on a request that is never answered.
@@ -9740,7 +9740,7 @@ server within 60 s, or 30 s for a ping someone waits on, or the store ends the
 socket and dials again within 2 s
 ([real-time.md](real-time.md#a-socket-that-delivers-nothing-to-the-page-5041)).
 The viewer's part is one line: when the 4 s request bound fires it calls
-`ws.checkDownward()` (`useRemoteControl.ts:5958`), so the store asks now, held to
+`ws.checkDownward()` (`useRemoteControl.ts:5247`), so the store asks now, held to
 30 s, instead of at its next ping. The ladder runs as before. A dead socket is
 ended within 34 s of the first unanswered request; the attempt in flight then
 rides the ladder onto the new socket. Only the `requesting` bound asks: the 15 s
@@ -9749,11 +9749,11 @@ rides the ladder onto the new socket. Only the `requesting` bound asks: the 15 s
 **In the viewer's record** (`rc.connect` v4, the `recreate` table of
 [§11.23](#1123-one-codec-rank-over-the-devices-cells-fr-135-r13)). Each attempt a dead socket
 costs ends at its own request bound, so its record is `abandoned` with `recreate`
-`signalling_bound` (`useRemoteControl.ts:5951`). None of them reached `connected`, the only
-phase in which the media watchdog runs and classes a stall (`:5993`), so none carries a
+`signalling_bound` (`useRemoteControl.ts:5240`). None of them reached `connected`, the only
+phase in which the media watchdog runs and classes a stall (`:5282`), so none carries a
 `stall`: a dead signalling socket is never read as a transport or decode stall. The store's
 redial is no attempt and writes no record: a ladder retry that finds the socket down
-re-arms (`ws_down`, `:10474`) with no attempt open. Its why is the store's own console
+re-arms (`ws_down`, `:9443`) with no attempt open. Its why is the store's own console
 line, `[WS] no frame from the server …`, the tell under "Still open" below.
 
 A retry on the new socket cannot join the dead socket's session: the hub
@@ -10160,9 +10160,9 @@ to-activate, so the browser never sees a bait-and-switch.
   unattended desktop the channel carried about 125 messages a second,
   more than the video. Nothing is lost between changes: the viewer opens
   the channel reliable and ordered
-  (`ui/src/composables/useRemoteControl.ts:11188`) and keeps its copy of
+  (`ui/src/composables/useRemoteControl.ts:10148`) and keeps its copy of
   the pointer until the session is torn down
-  (`ui/src/composables/useRemoteControl.ts:10678`). Each pump writes one
+  (`ui/src/composables/useRemoteControl.ts:9662`). Each pump writes one
   INFO line when it ends, `cursor poller: ended (#4679)`
   (`agents/roomlerd/src/peer.rs:12529-12543`), with the session id,
   `ran_ms`, `polls`, `pos_sent`, `pos_restated`, `shapes_sent`,
@@ -10174,22 +10174,22 @@ to-activate, so the browser never sees a bait-and-switch.
   DRM capture, whose shape names none (`shape_info`,
   `agents/roomlerd/src/capture/drm_cursor.rs:190`). A stock pointer is
   the viewer's own CSS cursor (`remoteCursorCssFor`,
-  `ui/src/composables/useRemoteControl.ts:2275-2279`), and no
+  `ui/src/composables/useRemoteControl.ts:2342-2346`), and no
   `cursor:pos` places it. The view places a drawn pointer from its own
   reactive sizes, the stage's box as its ResizeObserver measures it and
   the decoded picture's size (`cursorMapping()`,
-  `ui/src/views/remote/RemoteControl.vue:5054`, through
-  `remoteCursorMapping`, `ui/src/composables/useRemoteControl.ts:15781`),
+  `ui/src/views/remote/RemoteControl.vue:5091`, through
+  `remoteCursorMapping`, `ui/src/composables/useRemoteControl.ts:14446`),
   so a window resize, a fullscreen toggle, a zoom or a rotation moves the
   pointer with no message; before, it read the page's sizes, which only a
   new message made it read again. It paints the bitmap after the render
   has sized the canvas (`watchRemoteCursorPaint`,
-  `ui/src/composables/useRemoteControl.ts:15832`), since sizing a canvas
+  `ui/src/composables/useRemoteControl.ts:14497`), since sizing a canvas
   clears it. The viewer takes a `cursor:pos` whose image id and place
   equal the copy it holds as nothing new and assigns nothing, so a
   re-statement, or an older device's 125 a second, re-runs and repaints
   nothing (`cursorAfterPos`,
-  `ui/src/composables/useRemoteControl.ts:15751`). A position after a
+  `ui/src/composables/useRemoteControl.ts:14416`). A position after a
   `cursor:hide` is always taken.
   **On a SYSTEM-context worker the pointer follows the input desktop
   (#4849):** `GetCursorInfo` answers for the desktop its thread is bound
@@ -10518,7 +10518,7 @@ to-activate, so the browser never sees a bait-and-switch.
   and says so, `capped` on its last page or its one frame, and the drawer
   shows a line under the list. The drawer applies only its latest
   navigation's answer (`createLatest`, `remoteDirListing.ts:250`, from `navigateTo` in
-  [`RemoteControl.vue:3407`](../ui/src/views/remote/RemoteControl.vue#L3407)):
+  [`RemoteControl.vue:3466`](../ui/src/views/remote/RemoteControl.vue#L3466)):
   pages widen the window in which an earlier folder's answer lands after a
   later one's.
   **One upload on the wire at a time** (#2929). The agent keeps ONE active
@@ -10527,16 +10527,16 @@ to-activate, so the browser never sees a bait-and-switch.
   together therefore both failed. The field saw it 9 ms apart, and a drop
   while a long upload runs does the same. Every upload source ends in
   `uploadOne`, so it takes a place in the session's queue there
-  ([`useRemoteControl.ts:14215`](../ui/src/composables/useRemoteControl.ts#L14215),
-  `createUploadQueue` at `useRemoteControl.ts:16453`). The transfer shows
+  ([`useRemoteControl.ts:12888`](../ui/src/composables/useRemoteControl.ts#L12888),
+  `createUploadQueue` at `useRemoteControl.ts:15134`). The transfer shows
   as `queued` at once, and its `files:begin` waits until every earlier
-  upload has settled (`useRemoteControl.ts:14463`). ⚠️ The next place
+  upload has settled (`useRemoteControl.ts:13136`). ⚠️ The next place
   waits for this one's turn AND its settle.
   So an upload cancelled while queued cannot let the one behind it start
   while an earlier one is still on the wire.
   **A refused begin is the upload's only answer** (#3785). The viewer sends
   an upload's `files:begin` and goes straight on to its chunks and its
-  `files:end` (`runOnce`, `useRemoteControl.ts:14354-14377`), without
+  `files:end` (`runOnce`, `useRemoteControl.ts:13027-13050`), without
   waiting for `files:accepted`. So a small file is wholly on the wire
   before a refusal comes back: nobody signed in to a Windows service's
   session (#3048), a seat0 lookup out of its time on a Linux system install
@@ -10544,7 +10544,7 @@ to-activate, so the browser never sees a bait-and-switch.
   its reason, and then the chunk and the end with one more `files:error`
   each, "no active transfer" and "no active transfer to end". The viewer
   settles a transfer on its first error and ignores the rest
-  (`useRemoteControl.ts:11295-11296`), so the row kept the right reason, and
+  (`useRemoteControl.ts:10255-10256`), so the row kept the right reason, and
   the extra errors were noise. Each files channel now keeps a record of
   what it refused (`RefusedBegins`, `agents/roomlerd/src/files.rs:2387`).
   The chunks behind a refused begin, up to the next begin or resume, land
@@ -10568,23 +10568,23 @@ to-activate, so the browser never sees a bait-and-switch.
   outside the active user's profile (FR-84 D4), a path that is not a
   directory, or the agent's own state. It says why only in its own log. The
   viewer learns of the fallback from the completed `path`
-  (`uploadLandedIn`, `useRemoteControl.ts:16598`, which compares whole segments:
+  (`uploadLandedIn`, `useRemoteControl.ts:15279`, which compares whole segments:
   `/tmp/x` does not hold `/tmp/xy`). A file that landed outside the folder
   the person chose is a warning that names where it went
-  (`uploadOutcomeMessage`, `useRemoteControl.ts:16626`), not "Uploaded".
+  (`uploadOutcomeMessage`, `useRemoteControl.ts:15307`), not "Uploaded".
   **A success says where, too** (#3048): "Uploaded report.pdf to
   `C:\Users\ana\Downloads`", and "Uploaded 3 files to `\\server\share\…\Downloads`"
-  for several in one folder (`useRemoteControl.ts:16669-16678`). On a
+  for several in one folder (`useRemoteControl.ts:15350-15359`). On a
   machine-wide Windows install that folder is the signed-in person's own
   Downloads, which Folder Redirection may have moved to a share, and the
   viewer is where the controller learns that path. The folder is `path`
   without the uploaded name's tree (`uploadLandingFolder`,
-  `useRemoteControl.ts:16609`), read without a verbatim prefix:
+  `useRemoteControl.ts:15290`), read without a verbatim prefix:
   `\\?\UNC\server\share` reads `\\server\share`. Files that landed in more
   than one folder say "to 2 folders (first: …)".
   **A dropped folder names itself once** (#3725). A drop on the stage and a
   drop on the files drawer both walk the folder with `walkFolderEntry`
-  (`useRemoteControl.ts:14883`), and each entry carries its own path: the
+  (`useRemoteControl.ts:13556`), and each entry carries its own path: the
   folder's name once, then the path below it, so `l2fold/l2-one.bin` and
   `l2fold/sub/l2-two.bin`. Until #3725 the walk added the folder's name a
   second time and every file landed in `<folder>/<folder>/…`, because the
@@ -10596,8 +10596,8 @@ to-activate, so the browser never sees a bait-and-switch.
   same limits (`pickedFolderEntries`, `ui/src/composables/fileTransfers.ts:27`).
   A folder with nothing to send, or over the file limit, says so. A paste carries flat files.
   **A Transfers row moves in one place** (#3726). Every change to a row is a
-  move that `moveTransfer` (`useRemoteControl.ts:16529`) applies, through
-  `patchTransfer` (`useRemoteControl.ts:7590`):
+  move that `moveTransfer` (`useRemoteControl.ts:15210`) applies, through
+  `patchTransfer` (`useRemoteControl.ts:6786`):
 
   | Move | Made by | What it does |
   |---|---|---|
@@ -10614,23 +10614,23 @@ to-activate, so the browser never sees a bait-and-switch.
   again, Cancel button and all, 0.4 s after it read Cancelled.
   ⚠️ **One byte count per direction.** An upload's bar is what the device
   has written (`files:progress`, every 256 KiB, the count a resume asks to
-  start from, `useRemoteControl.ts:11309`), never the pump's offset, which
-  runs up to 4 MiB ahead in the channel's buffer (`useRemoteControl.ts:14090`).
+  start from, `useRemoteControl.ts:10269`), never the pump's offset, which
+  runs up to 4 MiB ahead in the channel's buffer (`useRemoteControl.ts:12763`).
   With both writing, the bar read 13 → 1 → 22 → 4 → 25 % in a row's first
   seconds. A download's bar is what the browser received, never the device's
   send count. The one step back is a resume: after the row has read
   Reconnecting, it reads the device's accepted offset
-  (`useRemoteControl.ts:14375`), which is below what it showed when the
+  (`useRemoteControl.ts:13048`), which is below what it showed when the
   device kept less than it had acknowledged.
   A Cancel the person chose says so: the row reads Cancelled, and the
   snackbar "Upload cancelled: big.bin" or "Download cancelled: …"
-  (`isTransferCancelled`, `useRemoteControl.ts:16571`), never "Upload
+  (`isTransferCancelled`, `useRemoteControl.ts:15252`), never "Upload
   failed: cancelled by operator"; a failure keeps its wording. A download's
-  Cancel (`useRemoteControl.ts:14759`) settles its row in the viewer: the
+  Cancel (`useRemoteControl.ts:13432`) settles its row in the viewer: the
   device stops its pump on `files:cancel` and, since #1730, answers nothing,
   so the row used to stay running with its save target open. The viewer now
   aborts the save target and drops the chunks that arrive late. An upload's
-  Cancel (`useRemoteControl.ts:14791`) stops the pump and sends `files:cancel`
+  Cancel (`useRemoteControl.ts:13464`) stops the pump and sends `files:cancel`
   when its `files:begin` went out (#3738), so the device removes the partial
   from its `.roomler-partial` staging folder at once. The message goes behind
   the chunks already queued, or once the channel is back where it is down; if
@@ -10992,9 +10992,9 @@ from (`ui/src/workers/rc-decoder-config.ts:38`). The override wins over whatever
 
 | | |
 |---|---|
-| **Paths** | both decode workers: `rc-dc-worker` (every codec over the data channel; until FR-135 R3 this was `rc-vp9-444-worker` for VP9, AV1 and H.264 and `rc-hevc-worker`, §11.14) and `rc-webcodecs-worker` (the RTP transform; its flag rides the transform's options, because the transform can start before the canvas arrives). The `<video>` element has no such control and decodes true once the agent describes its stream (FR-130 P1) |
-| **Sessions** | every one, from every agent (`ui/src/composables/useRemoteControl.ts:12428`). Every agent so far converts with BT.601 limited, the oldest included. For VP9 this is the only fix: Chrome's WebCodecs ignores VP9's own colour space ([FR-130 §2.5](fr/FR-130-colours-decode-true.md#25-p0-what-chrome-does-with-each-description-2026-10-30)) |
-| **Kill switch** | `localStorage.setItem('roomler-rc-colorspace', 'off')`, then reconnect (`ui/src/composables/useRemoteControl.ts:4542`). The decoders are no longer told, and the console says so at connect |
+| **Paths** | the data-channel decode worker, `rc-dc-worker` (every codec over the data channel; until FR-135 R3 this was `rc-vp9-444-worker` for VP9, AV1 and H.264 and `rc-hevc-worker`, §11.14). The RTP transform's `rc-webcodecs-worker` took the same flag until FR-135 R13's second PR deleted it. The `<video>` element has no such control and decodes true once the agent describes its stream (FR-130 P1) |
+| **Sessions** | every one, from every agent (`ui/src/composables/useRemoteControl.ts:11103`). Every agent so far converts with BT.601 limited, the oldest included. For VP9 this is the only fix: Chrome's WebCodecs ignores VP9's own colour space ([FR-130 §2.5](fr/FR-130-colours-decode-true.md#25-p0-what-chrome-does-with-each-description-2026-10-30)) |
+| **Kill switch** | `localStorage.setItem('roomler-rc-colorspace', 'off')`, then reconnect (`ui/src/composables/useRemoteControl.ts:3933`). The decoders are no longer told, and the console says so at connect |
 | **A browser that refuses it** | keeps its picture (`ui/src/workers/rc-decoder-config.ts:93`). A `configure()` that throws on the colour space goes again without it. A decoder that fails before its first frame with it set is rebuilt once without it, and it waits for a key frame, which it asks the agent for. One console line names the case: `decoder colour space dropped (FR-130 P2)` |
 | **Reading it** | each worker's `decoder configured` line in the console names the colour space `configure()` was told, and its `first frame` line the one the decoder says it produced. With the override, that is `matrix=smpte170m primaries=bt709 transfer=iec61966-2-1 range=limited` |
 | **In the field** | on a capture with no colour management ([FR-130 §8](fr/FR-130-colours-decode-true.md#8-field-verification-log)). A VP9 4:4:4 session from a 0.4.187 agent, which writes no description, reads within 1 code value of the source with the override, on the blit and FSR paths, and shows #3049's shift with the kill switch on. From 0.4.188, which describes its stream, the same session reads the same with the override and still shifts without it: Chrome ignores VP9's own colour space. H.264 into `<video>`, which the override cannot reach, decodes true from 0.4.188 and shifts from 0.4.187 or with `color_description = off`. From the hardware encoders on 0.4.188 (NVENC, QSV, VideoToolbox), HEVC and AV1 read within 1 of the pixels as captured with the override, on blit and FSR, and without it on blit; H.264 was read without it (`h264_nvenc` 4:4:4 within 2, from quantization). The decoder reports the same set S either way, so the two levers agree and nothing is corrected twice |
@@ -11411,8 +11411,8 @@ otherwise keep (§11.16). The reconnect is the same either way.
 | control WS, a failed heartbeat send (`agents/roomlerd/src/signaling.rs:3581`) or read (`:4301`) | the larger of two: the keepalive's overdue time, which is the time since its last tick (`skew_mono`) less its 25 s period, and the remembered pause, the lateness of a tick that already ran at the thaw, kept for about 25 s, until a tick comes on time (`RememberedPause`, `:164`, set at `:2942`). Both are read before the send, or on a read error before the closes (`session_ended`, `:126`) | 2 × 25 s, and never under 30 s (`WS_PAUSE_MIN`, `:104`) | the reconnect's `why=heartbeat send: …: this agent did not run for ~N s before it (frozen or suspended)`, or `why=ws read: …` |
 | the reconnect after any of them (`signaling.rs:2042`) | the session's reason, `AgentDidNotRun` (`:88`), which a suspend's A5 cycle carries too | | `signaling: the session ended while this agent did not run; reconnecting`, not `signaling connect failed` |
 | `/derp` RX deadline (`agents/roomlerd/src/derp.rs:494`) | the keepalive's due instant (`:480`) | 2 × 25 s | `… but this agent did not run for ~N s of it (frozen or suspended): the silence is its own, not the relay's; reconnecting` |
-| direct carrier rx-stale, at 60 s (`crates/tunnel-core/src/overlay/runtime/establish.rs:729`) | the sweep tick's lateness, stored next to `mono_elapsed` (`runtime.rs:3361`, `tick_late_ms`) and read once a sweep (`establish.rs:658`) | 25 s + 2 ticks (`CARRIER_QUIET_WHILE_RUNNING`, `:28`) | `established direct carrier went silent while this agent did not run for ~N s (frozen or suspended): the silence is its own, not the path's …` |
-| relay carrier rx-stale, at 90 s (`crates/tunnel-core/src/overlay/runtime/establish.rs:829`) | the same | the same | `relay carrier went silent while this agent did not run for ~N s (frozen or suspended): the silence is its own, not the relay's …` |
+| direct carrier rx-stale, at 60 s (`crates/tunnel-core/src/overlay/runtime/establish.rs:743`) | the sweep tick's lateness, stored next to `mono_elapsed` (`runtime.rs:3359`, `tick_late_ms`) and read once a sweep (`establish.rs:775`) | 25 s + 2 ticks (`CARRIER_QUIET_WHILE_RUNNING`, `:28`) | `established direct carrier went silent while this agent did not run for ~N s (frozen or suspended): the silence is its own, not the path's …` |
+| relay carrier rx-stale, at 90 s (`crates/tunnel-core/src/overlay/runtime/establish.rs:843`) | the same | the same | `relay carrier went silent while this agent did not run for ~N s (frozen or suspended): the silence is its own, not the relay's …` |
 
 - ⚠️ The slack is what "about as long" means: how quiet the carrier gets
   while the loop runs. A carrier that had gone quiet before the agent
@@ -11694,7 +11694,7 @@ console with such a process is stand-in D. With the launcher's daemon
 (`roomlerdw.exe`) the record reached `SucceededVerified`, with no event 10002.
 Since #4302 a watcher the updater stages in its own staging folder is stand-in C:
 everything the copy loads sits beside it, and `CREATE_NO_WINDOW` alone gives it a
-console of its own (`watcher_creation_flags`, `agents/roomlerd/src/updater.rs:3165`).
+console of its own (`watcher_creation_flags`, `agents/roomlerd/src/updater.rs:3285`).
 Read on per-Machine hops ([the cells](https://github.com/gjovanov/roomler-ai/issues/4302#issuecomment-7099732479)):
 from the released 0.4.233 the installer's second Restart Manager session named the
 staged watcher (event 10002, application type console) and ended it before its verdict;
@@ -11709,7 +11709,7 @@ wedged.
 
 | Log | Written by | Lives |
 |---|---|---|
-| `<msi>.log` | the first attempt (`next_msi_log`, `agents/roomlerd/src/updater.rs:2131`) | next to the MSI, until the startup sweep removes the staging dir, 1 h or more later |
+| `<msi>.log` | the first attempt (`next_msi_log`, `agents/roomlerd/src/updater.rs:2251`) | next to the MSI, until the startup sweep removes the staging dir, 1 h or more later |
 | `<msi>.2.log`, `<msi>.3.log` | each later attempt on the same path | the same |
 | `<log_dir>/msi-wedged.log` | the watcher, copied before its retry (`keep_wedged_log`, `agents/roomlerd/src/post_install.rs:1138`) | until the next wedge moves it to `msi-wedged.prev.log` |
 
@@ -11946,12 +11946,12 @@ when digest is absent (pre-2024 releases or proxy that doesn't
 yet forward the field).
 
 **`updater::pin_version(tag)`**
-([`agents/roomlerd/src/updater.rs:1865`](../agents/roomlerd/src/updater.rs#L1865)) fetches one
+([`agents/roomlerd/src/updater.rs:1984`](../agents/roomlerd/src/updater.rs#L1984)) fetches one
 release by its tag, for the rollback and for an operator's pinned update (`rc:agent.update`). It
 looks the release up in the update feed on roomler.ai first (`/api/agent/latest-release`, or
 `ROOMLERD_UPDATE_URL`), the list the update check reads. Only when the feed cannot name the tag
 does it ask GitHub's by-tag endpoint, `https://api.github.com/repos/.../releases/tags/<tag>`, and
-it logs that fallback (#3818, `release_sources`, `:1711`). A tag can be missing from the feed
+it logs that fallback (#3818, `release_sources`, `:1828`). A tag can be missing from the feed
 because the feed lists only GitHub's newest page of releases (48 agent releases on 2026-11-13), or
 the feed can be down. A pinned lookup runs on one device, once per crash loop or once per pin, so
 there reaching the release counts for more than a single origin. Before #3818 it asked GitHub
@@ -11968,7 +11968,7 @@ again. That flag reads "handled" on Windows, where nothing is attempted.
 It is cleared by `record_clean_run_at`, so one sentinel per clean-run
 cycle. The rest depends on whether the installer here can go back at
 all (`updater::ROLLBACK_CAN_DOWNGRADE`,
-[`agents/roomlerd/src/updater.rs:1845`](../agents/roomlerd/src/updater.rs#L1845), #3289):
+[`agents/roomlerd/src/updater.rs:1964`](../agents/roomlerd/src/updater.rs#L1964), #3289):
 
 | Platform | What it does | Read |
 |---|---|---|

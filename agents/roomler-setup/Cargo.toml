@@ -38,6 +38,8 @@ test = false
 # PATH/symlink integration, tunnel-enroll HTTP. The app owns the
 # Tauri surface + the agent/tunnel lib calls; core owns the mechanics.
 roomler-setup-core = { path = "../../crates/roomler-setup-core" }
+# #3509 — how often a request was asked, for the words of a failure.
+roomler-fetch = { path = "../../crates/fetch" }
 
 # Lib dep on the agent — the daemon orchestrator reuses `config::
 # {save, machine_global_config_path, default_config_path}`,

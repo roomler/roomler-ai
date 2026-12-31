@@ -152,6 +152,8 @@ async fn run_install_inner(
         &platform,
         "latest",
         crate::proxy::USER_AGENT,
+        &crate::CANCEL_REQUESTED,
+        |event| emit(on_event, event),
     )
     .await
     .or_fail(ErrorCode::Resolve)?;
@@ -194,7 +196,8 @@ async fn run_install_inner(
         artifact_label: "CLI archive",
     };
     let progress_emitter = on_event.clone();
-    asset_resolver::download(&spec, &crate::CANCEL_REQUESTED, move |received| {
+    let told = |event| emit(on_event, event);
+    asset_resolver::download(&spec, &crate::CANCEL_REQUESTED, told, move |received| {
         // DownloadProgress fires many times per MB; skip the replay
         // log mirror — the SPA's live listener catches the stream.
         let _ = progress_emitter.send(ProgressEvent::DownloadProgress {

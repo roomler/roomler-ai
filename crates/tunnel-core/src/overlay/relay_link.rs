@@ -53,7 +53,7 @@ use super::netmap::PeerConfig;
 use super::wg::Carrier;
 use crate::transport::derp::{DerpConn, DerpMux, MuxEvent};
 use crate::transport::relay::RelayConn;
-use roomler_ai_remote_control::signaling::{ClientMsg, IceServer, RelayStrategyWire};
+use roomler_ai_remote_control::signaling::{ClientMsg, IceServer, RelayFor, RelayStrategyWire};
 use roomler_ai_remote_control::worker_pick::pick_worker_fnv1a;
 
 /// #5312 — how long a regrade that is made beside `/derp` may take to get its relay
@@ -146,6 +146,40 @@ pub(crate) fn relay_death_backoff(streak: u32) -> Option<Duration> {
     let base = Duration::from_secs(60);
     let cap = Duration::from_secs(300);
     Some(cap.min(base * 2u32.saturating_pow(streak - 3)))
+}
+
+/// #5321 — how long the memory of a dial goes back ([`Dial`]). Longer than the longest
+/// wait before the same address is dialled again.
+const DIAL_MEMORY: Duration = Duration::from_secs(900);
+
+/// #5321 — a dial that ran shorter than this had no chance to meet the anchor: it does
+/// not count.
+const DIAL_HAS_ITS_TIME: Duration = Duration::from_secs(20);
+
+/// #5321 — how long a dial that met nobody keeps another address of the anchor's waiting.
+/// One that is served answers within a round trip or two.
+const DIAL_TURN: Duration = Duration::from_secs(10);
+
+/// #5321 — a dial of a relay address while nobody answers over `/derp`
+/// ([`RelayCoordinator::link_of_a_mute`]).
+struct Dial {
+    to: SocketAddr,
+    at: Instant,
+    /// How often this address was dialled, and until when it is not dialled again: 60, 120,
+    /// 240 and then 300 s, the wait before a relay is asked for again
+    /// ([`relay_death_backoff`]).
+    times: u32,
+    next: Instant,
+}
+
+/// The relay deaths of a peer in a row (`RelayCoordinator::death_streaks`).
+struct DeathStreak {
+    deaths: u32,
+    /// Until when this end asks for no relay.
+    until: Instant,
+    /// #5321 — a relay was asked for since the last death was booked. Where none was, for
+    /// this very wait, a `/derp` link that dies says nothing new.
+    asked: bool,
 }
 
 /// Phase C (overlay v3) — shrunk from `[40 min, 2 h, 8 h, 24 h]`: with the
@@ -260,6 +294,10 @@ pub struct ReadyLink {
     /// and gates QUIC OFF (A2). Direct/test links are `Turn` (QUIC is separately
     /// gated off for them by `relay_parts.is_none()`).
     pub relay_kind: RelayKind,
+    /// #5321 — beside a `/derp` link that nobody has answered yet, this one takes its place
+    /// only when the peer answers on it, however long that is silent. Where the relay does
+    /// not carry either, the pair stays where it is. The coordinator's `leaves_mute_derp`.
+    pub beside_only: bool,
     /// Phase 1 — approved subnet routes this peer is a router for; `install_ready`
     /// registers them in the router + installs OS routes.
     pub subnets: Vec<super::router::Cidr>,
@@ -501,7 +539,18 @@ pub struct RelayCoordinator {
     /// hold (grants bypass `request`). Streak cleared by the sweep when a
     /// relay carrier for the peer completes a handshake. Entries for peers
     /// that never return leak ~32 bytes each — bounded by fleet size.
-    death_streaks: HashMap<ObjectId, (u32, Instant)>,
+    death_streaks: HashMap<ObjectId, DeathStreak>,
+    /// #5321 — a `/derp` link that nobody answers on is no carrier
+    /// ([`derp_mute_relay_enabled`](super::direct::derp_mute_relay_enabled)), read once at
+    /// construction like its siblings.
+    pub(super) leaves_mute_derp: bool,
+    /// #5321 — peers that do not answer over `/derp`
+    /// ([`note_derp_mute`](Self::note_derp_mute)).
+    derp_mute: HashSet<ObjectId>,
+    /// #5321 — the relay addresses this end dialled for such a peer. They outlive its
+    /// answer: a relay that passes the handshake and loses the data must not be dialled
+    /// every minute.
+    dialled: HashMap<ObjectId, Vec<Dial>>,
     /// U1 — STICKY: a `/derp` mux open was ATTEMPTED and failed (the
     /// [`force_derp`](Self::force_derp) veto fired with no mux to bind).
     /// Reported on every relay request so the server stops choosing/holding
@@ -649,6 +698,10 @@ impl RelayCoordinator {
             regrading: HashMap::new(),
             refresh_ctx: HashMap::new(),
             death_streaks: HashMap::new(),
+            leaves_mute_derp: super::direct::derp_mute_relay_enabled()
+                && super::direct::relay_mbb_enabled(),
+            derp_mute: HashSet::new(),
+            dialled: HashMap::new(),
             derp_mux_failed: false,
             derp_opener: None,
             derp_wait_log: HashMap::new(),
@@ -762,14 +815,75 @@ impl RelayCoordinator {
             return;
         }
         let now = Instant::now();
-        let entry = self.death_streaks.entry(node_id).or_insert((0, now));
-        entry.0 = entry.0.saturating_add(1);
-        if let Some(hold) = relay_death_backoff(entry.0) {
-            entry.1 = now + hold;
+        let entry = self.death_streaks.entry(node_id).or_insert(DeathStreak {
+            deaths: 0,
+            until: now,
+            asked: true,
+        });
+        // #5321 — a pair that nobody answers has a new `/derp` link about every 45 s, and
+        // each that died began the wait anew, so it never ran out. One under which no relay
+        // was asked for is no further try.
+        if self.leaves_mute_derp && kind == Some(RelayKind::Derp) && !entry.asked {
+            return;
+        }
+        entry.deaths = entry.deaths.saturating_add(1);
+        if let Some(hold) = relay_death_backoff(entry.deaths) {
+            entry.until = now + hold;
+            entry.asked = false;
             info!(
-                peer = %node_id, streak = entry.0, hold_s = hold.as_secs(),
+                peer = %node_id, streak = entry.deaths, hold_s = hold.as_secs(),
                 "overlay relay: peer unresponsive across consecutive relay deaths — deferring our re-request (their own request still pairs us instantly)"
             );
+        }
+    }
+
+    /// #5321 — nobody answers the peer's `/derp` link: it stood for 15 s without a
+    /// handshake (`RelayTry::derp_mute`), or one that had carried went silent. Ends with the
+    /// peer's handshake on whatever carrier ([`note_answered`](Self::note_answered)), or
+    /// with a change of the network.
+    pub fn note_derp_mute(&mut self, node_id: ObjectId) {
+        if self.leaves_mute_derp && self.derp_mute.insert(node_id) {
+            info!(
+                peer = %node_id,
+                "overlay relay: nobody answers over /derp — a relay link is tried beside it from now on, and the pair moves when the peer answers there"
+            );
+        }
+    }
+
+    /// #5321 — is this a peer that does not answer over `/derp`?
+    pub fn is_derp_mute(&self, node_id: &ObjectId) -> bool {
+        self.derp_mute.contains(node_id)
+    }
+
+    /// #5321 — the peer shook hands on the carrier it has.
+    pub fn note_answered(&mut self, node_id: &ObjectId) {
+        self.derp_mute.remove(node_id);
+    }
+
+    /// #5321 — this node is on another network now, or its sockets are new: what was
+    /// dialled before says nothing.
+    pub fn forget_dials(&mut self) {
+        self.derp_mute.clear();
+        self.dialled.clear();
+    }
+
+    /// #5321 — the peer left the netmap: when it is back it begins anew.
+    pub fn forget_dials_to(&mut self, node_id: &ObjectId) {
+        self.derp_mute.remove(node_id);
+        self.dialled.remove(node_id);
+    }
+
+    /// #5321 — the running dial ended before its time: with the `/derp` link it stood
+    /// beside, or for a direct path. The address may be dialled again at once.
+    pub fn dial_cut(&mut self, node_id: &ObjectId, now: Instant) {
+        let Some(dials) = self.dialled.get_mut(node_id) else {
+            return;
+        };
+        if let Some(d) = dials.iter_mut().max_by_key(|d| d.at)
+            && now.saturating_duration_since(d.at) < DIAL_HAS_ITS_TIME
+        {
+            d.times = d.times.saturating_sub(1);
+            d.next = now;
         }
     }
 
@@ -793,15 +907,15 @@ impl RelayCoordinator {
     /// which is exactly right: only silence earns the defer).
     pub fn note_peer_audible(&mut self, node_id: &ObjectId) {
         let now = Instant::now();
-        if let Some((streak, until)) = self.death_streaks.get_mut(node_id)
-            && relay_death_backoff(*streak).is_some()
-            && *until > now
+        if let Some(streak) = self.death_streaks.get_mut(node_id)
+            && relay_death_backoff(streak.deaths).is_some()
+            && streak.until > now
         {
             info!(
-                peer = %node_id, streak = *streak,
+                peer = %node_id, streak = streak.deaths,
                 "overlay relay: deferred peer is AUDIBLE — voiding the hold (a heard peer is not asleep; its own leg may be healthy and it will never re-request)"
             );
-            *until = now;
+            streak.until = now;
         }
     }
 
@@ -1885,16 +1999,16 @@ impl RelayCoordinator {
     }
 
     /// The same, for a re-join, which tells the server all of it.
-    pub(crate) fn rejoin_endpoints(&mut self) -> Vec<String> {
+    pub(crate) fn rejoin_endpoints(&mut self) -> RelayList {
         self.list_owed = false;
-        self.all_endpoints()
+        (self.all_endpoints(), self.relay_marks())
     }
 
     async fn send_list(&mut self) {
         let candidates = self.all_endpoints();
         let sent = self.outbound.send(ClientMsg::OverlayEndpoints {
             candidates,
-            relay_for: Vec::new(),
+            relay_for: self.relay_marks(),
         });
         self.list_owed &= sent.await.is_err();
     }
@@ -1936,15 +2050,15 @@ impl RelayCoordinator {
         // evidence stays stashed for the eventual real request). Only OUR
         // initiations defer; a server-pushed grant for a peer-initiated pair
         // never passes through here, so a waking peer pairs immediately.
-        if let Some((streak, until)) = self.death_streaks.get(&node_id)
-            && relay_death_backoff(*streak).is_some()
-            && *until > Instant::now()
-        {
-            debug!(
-                peer = %node_id, streak,
-                "overlay relay: re-request held (unresponsive-peer backoff)"
-            );
-            return;
+        if let Some(streak) = self.death_streaks.get_mut(&node_id) {
+            if relay_death_backoff(streak.deaths).is_some() && streak.until > Instant::now() {
+                debug!(
+                    peer = %node_id, streak = streak.deaths,
+                    "overlay relay: re-request held (unresponsive-peer backoff)"
+                );
+                return;
+            }
+            streak.asked = true;
         }
         // U1 — consume the one-shot refresh evidence UNCONDITIONALLY (the
         // no-wire strategies below send nothing, and stale evidence must not
@@ -2346,6 +2460,7 @@ impl RelayCoordinator {
             supports_quic: a.peer.supports_quic,
             single_relay: single_anchor.then_some(true),
             relay_kind: RelayKind::Turn,
+            beside_only: self.leaves_mute_derp,
             subnets: a.peer.subnets.clone(),
         };
         self.allocated.remove(node_id);
@@ -2373,21 +2488,133 @@ impl RelayCoordinator {
     /// by pubkey). `None` until the anchor advertises `R` (retry next netmap).
     fn try_build_dialer(&mut self, node_id: &ObjectId) -> Option<ReadyLink> {
         let peer = self.dialing.get(node_id)?;
-        // Rotation index over an ambiguous multi-R advert = the #496 relay
-        // death streak: each failed cycle walks to the next candidate; a
-        // completed handshake clears the streak and pins the working R.
-        let rotate = self
-            .death_streaks
-            .get(node_id)
-            .map(|(s, _)| *s as usize)
-            .unwrap_or(0);
         let r: SocketAddr = pick_anchor_relay_endpoint(
             &peer.endpoints,
             peer.warm_relay_endpoint.as_deref(),
             &self.coturn_ips,
             node_id,
-            rotate,
+            self.rotation(node_id),
         )?;
+        let peer = peer.clone();
+        self.dialer_link(node_id, &peer, r)
+    }
+
+    /// Rotation index over an ambiguous multi-R advert = the #496 relay
+    /// death streak: each failed cycle walks to the next candidate; a
+    /// completed handshake clears the streak and pins the working R.
+    fn rotation(&self, node_id: &ObjectId) -> usize {
+        self.death_streaks
+            .get(node_id)
+            .map_or(0, |s| s.deaths as usize)
+    }
+
+    /// #5321 — the relay link of a pair whose `/derp` link nobody answers on, one look a
+    /// tick. The establish walk builds a link only for a peer without a carrier, and the
+    /// give-up of such a `/derp` link puts the next one in its place, so nobody came to it.
+    ///
+    /// - The single-relay **dialer** dials an address of the anchor's that is out. That asks
+    ///   the server for nothing. One it has not dialled yet goes out at once, also in place
+    ///   of a dial that is running (`tries`), and one that met nobody again after its wait
+    ///   ([`Dial`]). So an anchor on an older release, whose list does not say whose address
+    ///   is whose, is dialled on one after the other.
+    /// - Any other end that has its allocation takes the peer's address if that came
+    ///   later. When it asks for a relay again is not decided here
+    ///   ([`note_refresh_context`](Self::note_refresh_context)).
+    ///
+    /// Nothing for a pair that belongs on `/derp`: a pin, the server's stamp, a path too
+    /// small for TURN.
+    pub async fn link_of_a_mute(
+        &mut self,
+        node_id: ObjectId,
+        peer: &PeerConfig,
+        tries: bool,
+        now: Instant,
+    ) -> Option<ReadyLink> {
+        if self.is_regrading(&node_id) {
+            return None; // it has a look of its own
+        }
+        match self.relay_strategy(&node_id, peer) {
+            RelayStrategy::Derp => None,
+            RelayStrategy::SingleRelay(false) => {
+                let r = self.next_dial(&node_id, peer, tries, now)?;
+                if self.pending.contains_key(&node_id) || self.allocated.contains_key(&node_id) {
+                    // It asked for an address of its own before the peer's srflx was there.
+                    self.forget(&node_id);
+                }
+                let link = self.dialer_link(&node_id, peer, r)?;
+                self.roles
+                    .insert(node_id, RelayStrategy::SingleRelay(false));
+                let dials = self.dialled.entry(node_id).or_default();
+                let times = match dials.iter().position(|d| d.to == r) {
+                    Some(i) => dials.swap_remove(i).times + 1,
+                    None => 1,
+                };
+                let wait = relay_death_backoff(times.saturating_add(2)).unwrap_or_default();
+                dials.push(Dial {
+                    to: r,
+                    at: now,
+                    times,
+                    next: now + wait,
+                });
+                info!(
+                    peer = %node_id, %r, times, again_in_s = wait.as_secs(),
+                    "overlay relay: nobody answers over /derp — dialling the peer's relay address beside it"
+                );
+                Some(link)
+            }
+            _ if tries || !self.is_tracking(&node_id) => None,
+            _ => {
+                let link = self.maybe_complete(node_id, peer);
+                if link.is_none() && !self.is_tracking(&node_id) {
+                    // Its role changed: once more, as the walk does for a peer without one.
+                    self.request(node_id, peer.clone()).await;
+                }
+                link
+            }
+        }
+    }
+
+    /// #5321 — which of the anchor's relay addresses is dialled now, if any is. `tries`: a
+    /// relay link is being tried already.
+    fn next_dial(
+        &mut self,
+        node_id: &ObjectId,
+        peer: &PeerConfig,
+        tries: bool,
+        now: Instant,
+    ) -> Option<SocketAddr> {
+        let out = anchor_relay_addresses(
+            &peer.endpoints,
+            peer.warm_relay_endpoint.as_deref(),
+            &self.coturn_ips,
+        );
+        let first = self.rotation(node_id);
+        let dials = self.dialled.entry(*node_id).or_default();
+        dials.retain(|d| now.saturating_duration_since(d.at) < DIAL_MEMORY);
+        if tries
+            && dials.iter().max_by_key(|d| d.at).is_some_and(|d| {
+                out.contains(&d.to) && now.saturating_duration_since(d.at) < DIAL_TURN
+            })
+        {
+            return None;
+        }
+        let due = |r: &SocketAddr| match dials.iter().find(|d| d.to == *r) {
+            // Of a running try, only an address that had no turn yet takes the place.
+            Some(d) => !tries && d.next <= now,
+            None => true,
+        };
+        (0..out.len())
+            .map(|i| out[(first + i) % out.len()])
+            .find(due)
+    }
+
+    /// The link of a single-relay dialer to the anchor's relay address `r`.
+    fn dialer_link(
+        &mut self,
+        node_id: &ObjectId,
+        peer: &PeerConfig,
+        r: SocketAddr,
+    ) -> Option<ReadyLink> {
         let (conn, src_ip) = self.dial_socket(r)?;
         let carrier = Carrier::relay(conn.clone(), r);
         let link = ReadyLink {
@@ -2400,6 +2627,7 @@ impl RelayCoordinator {
             supports_quic: peer.supports_quic,
             single_relay: Some(false),
             relay_kind: RelayKind::Turn,
+            beside_only: self.leaves_mute_derp,
             subnets: peer.subnets.clone(),
         };
         self.dialing.remove(node_id);
@@ -2490,6 +2718,7 @@ impl RelayCoordinator {
             supports_quic: false, // DERP raw v1: never QUIC-over-DERP (A2)
             single_relay: None,   // symmetric — no anchor/dialer role
             relay_kind: RelayKind::Derp,
+            beside_only: false,
             subnets: peer.subnets.clone(),
         };
         self.derping.remove(node_id);
@@ -2643,6 +2872,7 @@ impl RelayCoordinator {
             supports_quic: false,
             single_relay: None,
             relay_kind: RelayKind::Org,
+            beside_only: self.leaves_mute_derp,
             subnets: peer_cfg.subnets.clone(),
         })
     }
@@ -2728,6 +2958,7 @@ impl RelayCoordinator {
             supports_quic: false,
             single_relay: None,
             relay_kind: RelayKind::Derp,
+            beside_only: false,
             subnets: peer.subnets.clone(),
         };
         // rc.416 (#25) — the floor IS this peer's DERP link (same mux, same
@@ -2829,6 +3060,16 @@ impl RelayCoordinator {
         matches!(self.relay_strategy(node_id, peer), RelayStrategy::Derp)
     }
 
+    /// #5309 — whom each address was allocated for: nobody answers on it but that peer. It
+    /// goes out in the message that has the addresses, so none is everybody's for a moment.
+    fn relay_marks(&self) -> Vec<RelayFor> {
+        let mark = |(node_id, endpoint): (&ObjectId, &String)| RelayFor {
+            endpoint: endpoint.clone(),
+            node_id: *node_id,
+        };
+        self.advertised.iter().map(mark).collect()
+    }
+
     /// Drop all state for a peer (it left the netmap), including the relay
     /// we advertised for it — so when the peer's WG carrier is torn down
     /// (`wg.remove_peer`) and the underlying allocation closes, we stop
@@ -2928,6 +3169,9 @@ async fn pick_worker(pair_key: &str, ice: &[IceServer]) -> Option<IpAddr> {
     pick
 }
 
+/// A node's addresses, and whom the relay ones among them were allocated for (#5309).
+pub(crate) type RelayList = (Vec<String>, Vec<RelayFor>);
+
 /// W6 phase-2 VERDICT fix — positively identify the anchor's relayed
 /// address `R` among its advertised endpoints. The old pick ("first
 /// public, non-LAN entry") assumed the LAN + srflx buckets kept
@@ -2955,7 +3199,7 @@ async fn pick_worker(pair_key: &str, ice: &[IceServer]) -> Option<IpAddr> {
 /// `rotate` — the pick index over the coturn-matching entries, fed from the
 /// #496 per-peer relay-death streak. An anchor serving SEVERAL single-relay
 /// pairs advertises ALL its pair allocations in ONE flat `endpoints` list
-/// (nothing on the wire says which R belongs to which pair), so a fixed
+/// (one from before #5309 does not say which R belongs to which pair), so a fixed
 /// "first coturn match" sent EVERY dialer to the SAME R: the one pair owning
 /// it worked, every other dialer hit an allocation holding no permission for
 /// it — silently dropped by coturn, one-way, convicted, rebuilt to the same
@@ -2973,49 +3217,58 @@ fn pick_anchor_relay_endpoint(
     node_id: &ObjectId,
     rotate: usize,
 ) -> Option<SocketAddr> {
-    let parsed: Vec<SocketAddr> = endpoints
-        .iter()
-        .filter_map(|e| e.parse().ok())
-        .filter(|s: &SocketAddr| !is_lan_addr(s.ip()))
-        .collect();
-    if coturn_ips.is_empty() {
-        return parsed.first().copied();
-    }
-    let matches: Vec<SocketAddr> = parsed
-        .iter()
-        .filter(|s| coturn_ips.contains(&s.ip()))
-        .copied()
-        .collect();
-    if !matches.is_empty() {
-        let idx = rotate % matches.len();
-        if matches.len() > 1 {
-            info!(
-                peer = %node_id, r = %matches[idx], idx, of = matches.len(), rotate,
-                "overlay relay: dialer — anchor advertises MULTIPLE relay allocations \
-                 (flat list, pair-ownership unknown); picking by death-streak rotation"
+    let out = anchor_relay_addresses(endpoints, warm, coturn_ips);
+    let Some(&r) = out.get(rotate % out.len().max(1)) else {
+        if endpoints.iter().any(|e| public_addr(e).is_some()) {
+            // The anchor's relay advert is missing (rejoin wiped it) or stale —
+            // WITHHOLD rather than dial its host address as if it were coturn.
+            debug!(
+                peer = %node_id,
+                rejected = ?endpoints,
+                "overlay relay: dialer — peer advertises public endpoints but none on a \
+                 known coturn worker; withholding until its relay advert lands"
             );
         }
-        return Some(matches[idx]);
-    }
-    if let Some(w) = warm
-        .and_then(|w| w.parse::<SocketAddr>().ok())
-        .filter(|s| coturn_ips.contains(&s.ip()))
-    {
-        info!(peer = %node_id, warm = %w,
-              "overlay relay: dialer — per-pair relay advert absent; dialing the anchor's warm leg");
-        return Some(w);
-    }
-    if !parsed.is_empty() {
-        // The anchor's relay advert is missing (rejoin wiped it) or stale —
-        // WITHHOLD rather than dial its host address as if it were coturn.
-        debug!(
-            peer = %node_id,
-            rejected = ?parsed,
-            "overlay relay: dialer — peer advertises public endpoints but none on a \
-             known coturn worker; withholding until its relay advert lands"
+        return None;
+    };
+    if out.len() > 1 {
+        info!(
+            peer = %node_id, %r, idx = rotate % out.len(), of = out.len(), rotate,
+            "overlay relay: dialer — anchor advertises MULTIPLE relay allocations \
+             (flat list, pair-ownership unknown); picking by death-streak rotation"
         );
+    } else if !endpoints.iter().any(|e| public_addr(e) == Some(r)) {
+        info!(peer = %node_id, warm = %r,
+              "overlay relay: dialer — per-pair relay advert absent; dialing the anchor's warm leg");
     }
-    None
+    Some(r)
+}
+
+/// An advertised address that is not a LAN one.
+fn public_addr(e: &str) -> Option<SocketAddr> {
+    e.parse().ok().filter(|s: &SocketAddr| !is_lan_addr(s.ip()))
+}
+
+/// The addresses that [`pick_anchor_relay_endpoint`] picks among: those on a known coturn
+/// worker, or the warm leg where there is none, or the first public one where no worker is
+/// known.
+fn anchor_relay_addresses(
+    endpoints: &[String],
+    warm: Option<&str>,
+    coturn_ips: &[IpAddr],
+) -> Vec<SocketAddr> {
+    let public = endpoints.iter().filter_map(|e| public_addr(e));
+    if coturn_ips.is_empty() {
+        return public.take(1).collect();
+    }
+    let out: Vec<SocketAddr> = public.filter(|s| coturn_ips.contains(&s.ip())).collect();
+    if !out.is_empty() {
+        return out;
+    }
+    warm.and_then(|w| w.parse::<SocketAddr>().ok())
+        .filter(|s| coturn_ips.contains(&s.ip()))
+        .into_iter()
+        .collect()
 }
 
 /// W6 phase-2 — the dialer's OTHER public srflx addresses (distinct IPs,
@@ -3542,6 +3795,149 @@ mod tests {
         assert!(coord.death_streaks.contains_key(&node));
     }
 
+    /// Until when the coordinator asks for no relay to `node`.
+    fn asks_again_at(coord: &mut RelayCoordinator, node: ObjectId) -> &mut Instant {
+        &mut coord.death_streaks.get_mut(&node).unwrap().until
+    }
+
+    /// #5321 — the wait before a relay is asked for again runs out, although a pair that
+    /// nobody answers has a `/derp` link that dies every 45 s. Then it is asked for once, and
+    /// the next death begins the next wait.
+    #[tokio::test]
+    async fn the_wait_before_a_relay_is_asked_for_again_runs_out() {
+        for on in [true, false] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let mut coord = RelayCoordinator::new(tx, [0u8; 32], true, vec![], None);
+            coord.leaves_mute_derp = on;
+            let node = ObjectId::new();
+            let mut asked = 0;
+            for _ in 0..3 {
+                coord.forget(&node);
+                coord.note_refresh_context(node, Some(RelayKind::Derp), "handshake-deadline");
+                coord.request(node, base_peer()).await;
+                asked += usize::from(rx.try_recv().is_ok());
+            }
+            assert_eq!(asked, 2, "the third is held");
+            let until = *asks_again_at(&mut coord, node);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            for _ in 0..5 {
+                coord.note_refresh_context(node, Some(RelayKind::Derp), "handshake-deadline");
+                coord.request(node, base_peer()).await;
+            }
+            assert!(rx.try_recv().is_err(), "nothing sent while held");
+            let now = *asks_again_at(&mut coord, node);
+            if !on {
+                assert!(now > until, "switched off, each of them begins it anew");
+                continue;
+            }
+            assert_eq!(now, until, "each of them began it anew");
+
+            // It is over, and the next `/derp` link dies.
+            *asks_again_at(&mut coord, node) = Instant::now();
+            coord.note_refresh_context(node, Some(RelayKind::Derp), "handshake-deadline");
+            coord.request(node, base_peer()).await;
+            assert!(rx.try_recv().is_ok(), "it asks again");
+            for wait in [120, 240, 300, 300] {
+                coord.forget(&node);
+                coord.note_refresh_context(node, Some(RelayKind::Derp), "handshake-deadline");
+                coord.request(node, base_peer()).await;
+                assert!(rx.try_recv().is_err(), "once");
+                let left = *asks_again_at(&mut coord, node) - Instant::now();
+                assert!(left > Duration::from_secs(wait - 5), "{left:?} of {wait}");
+                *asks_again_at(&mut coord, node) = Instant::now();
+                coord.request(node, base_peer()).await;
+                assert!(rx.try_recv().is_ok(), "and again");
+            }
+            // A relay that dies counts, held or not.
+            coord.forget(&node);
+            for _ in 0..2 {
+                coord.note_refresh_context(node, Some(RelayKind::Turn), "rx-stale");
+                let left = *asks_again_at(&mut coord, node) - Instant::now();
+                assert!(left > Duration::from_secs(295), "{left:?}");
+                *asks_again_at(&mut coord, node) = Instant::now();
+            }
+        }
+    }
+
+    /// #5321 — while nobody answers over `/derp`, the end that dials takes an address of the
+    /// anchor's at once when it is new, and the same one again after 60 s to 5 min. That asks
+    /// the server for nothing.
+    #[tokio::test]
+    async fn a_relay_address_is_dialled_again_after_its_wait_and_a_new_one_at_once() {
+        const NODE: [u8; 12] = [9; 12];
+        const RELAY: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
+        async fn dial(
+            coord: &mut RelayCoordinator,
+            out: &[u16],
+            tries: bool,
+            now: Instant,
+        ) -> Option<u16> {
+            let peer = PeerConfig {
+                endpoints: out.iter().map(|p| format!("{RELAY}:{p}")).collect(),
+                supports_relay_single: true,
+                ..base_peer()
+            };
+            let node = ObjectId::from_bytes(NODE);
+            let link = coord.link_of_a_mute(node, &peer, tries, now).await?;
+            assert!(link.beside_only && link.single_relay == Some(false));
+            Some(link.relay_parts.unwrap().1.port())
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut c = RelayCoordinator::new(tx, [0u8; 32], true, vec![], None);
+        c.set_coturn_ips(vec![RELAY.into()]);
+        c.dials_from = Some(Arc::new(WarmTestConn));
+        let node = ObjectId::from_bytes(NODE);
+        c.note_derp_mute(node);
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+
+        assert_eq!(dial(&mut c, &[], false, at(0)).await, None, "none is out");
+        assert_eq!(dial(&mut c, &[1], false, at(0)).await, Some(1));
+        assert_eq!(dial(&mut c, &[1], true, at(5)).await, None, "it runs");
+        assert_eq!(dial(&mut c, &[1], false, at(59)).await, None);
+        assert_eq!(dial(&mut c, &[1], false, at(61)).await, Some(1), "again");
+        // A second address: it has its turn when the first had 10 s.
+        assert_eq!(dial(&mut c, &[1, 2], true, at(65)).await, None);
+        assert_eq!(dial(&mut c, &[1, 2], true, at(71)).await, Some(2));
+        // The one that is dialled left the list: a new one goes out at once.
+        assert_eq!(dial(&mut c, &[1, 3], true, at(72)).await, Some(3));
+        assert_eq!(
+            dial(&mut c, &[1, 2, 3], true, at(90)).await,
+            None,
+            "all had one"
+        );
+        assert_eq!(
+            dial(&mut c, &[1, 2, 3], false, at(100)).await,
+            None,
+            "nor a wait"
+        );
+        assert_eq!(
+            dial(&mut c, &[1, 2, 3], false, at(131)).await,
+            Some(2),
+            "60 s"
+        );
+        assert_eq!(dial(&mut c, &[1], false, at(180)).await, None);
+        assert_eq!(dial(&mut c, &[1], false, at(181)).await, Some(1), "120 s");
+        // A dial that a direct probe ended after 5 s had no chance; one of 30 s had.
+        c.dial_cut(&node, at(186));
+        assert_eq!(dial(&mut c, &[1], false, at(186)).await, Some(1));
+        c.dial_cut(&node, at(216));
+        assert_eq!(dial(&mut c, &[1], false, at(216)).await, None);
+        c.forget_dials();
+        c.note_derp_mute(node);
+        assert_eq!(
+            dial(&mut c, &[1], false, at(217)).await,
+            Some(1),
+            "a new network"
+        );
+        assert!(rx.try_recv().is_err(), "the server hears nothing of it");
+
+        // The peer answered: a link made now may go in at once, as before.
+        assert!(c.is_derp_mute(&node));
+        c.note_answered(&node);
+        assert!(!c.is_derp_mute(&node));
+    }
+
     /// C4 stage 2 (PR-B) — a fixed-address stand-in for the warm leg's
     /// [`RelayConn`]; `local_addr` is the allocation's relayed address.
     struct WarmTestConn;
@@ -3752,6 +4148,134 @@ mod tests {
         assert!(dst.is_none());
     }
 
+    /// #5309 — each address goes out with the peer it was allocated for, in one message: when
+    /// it is there, when another one goes, and at a re-join. A server from before that reads
+    /// the addresses as it always did.
+    #[tokio::test]
+    async fn each_relay_address_names_the_peer_it_is_for() {
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "t")]
+        enum OlderServer {
+            #[serde(rename = "rc:overlay.endpoints")]
+            OverlayEndpoints { candidates: Vec<String> },
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let lan = "203.0.113.5:51820".to_string();
+        let mut c = RelayCoordinator::new(tx, [0u8; 32], true, vec![lan.clone()], None);
+        let peers = [ObjectId::new(), ObjectId::new()];
+        let (first, second) = ("203.0.113.1:50000", "203.0.113.1:50001");
+        let says = |m: &ClientMsg| {
+            let ClientMsg::OverlayEndpoints {
+                candidates,
+                relay_for,
+            } = m
+            else {
+                panic!("{m:?}");
+            };
+            let text = serde_json::to_string(m).unwrap();
+            let OlderServer::OverlayEndpoints { candidates: same } =
+                serde_json::from_str(&text).unwrap();
+            assert_eq!(&same, candidates);
+            let mut marks: Vec<_> = relay_for
+                .iter()
+                .map(|m| (m.endpoint.clone(), m.node_id))
+                .collect();
+            marks.sort();
+            (candidates.len(), marks)
+        };
+        let is_for = |e: &str, i: usize| (e.to_string(), peers[i]);
+
+        c.advertised.insert(peers[0], first.into());
+        c.advertised.insert(peers[1], second.into());
+        c.send_list().await;
+        let both = vec![is_for(first, 0), is_for(second, 1)];
+        assert_eq!(says(&rx.try_recv().unwrap()), (3, both.clone()));
+        let (candidates, relay_for) = c.rejoin_endpoints();
+        let again = ClientMsg::OverlayEndpoints {
+            candidates,
+            relay_for,
+        };
+        assert_eq!(says(&again), (3, both), "a re-join says it too");
+
+        c.forget(&peers[0]);
+        c.send_owed_list().await;
+        assert_eq!(says(&rx.try_recv().unwrap()), (2, vec![is_for(second, 1)]));
+        c.forget(&peers[1]);
+        c.send_owed_list().await;
+        assert_eq!(says(&rx.try_recv().unwrap()), (1, vec![]));
+    }
+
+    /// #5309 — the whole way: the owner of two allocations tells the server, a row leaves out
+    /// what is for another peer only (as the server's `relay_marks` does), and each dialler
+    /// takes the one that is for it, at the first try. An address nobody is named for is
+    /// everybody's. One dialler's own is not there yet: it waits, and dials no other one.
+    #[tokio::test]
+    async fn each_dialler_takes_the_address_that_was_allocated_for_it() {
+        struct Held(SocketAddr);
+        #[async_trait::async_trait]
+        impl RelayConn for Held {
+            async fn send_to(&self, buf: &[u8], _: SocketAddr) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            async fn recv_from(&self, _: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+                std::future::pending().await
+            }
+            fn local_addr(&self) -> std::io::Result<SocketAddr> {
+                Ok(self.0)
+            }
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut owner = RelayCoordinator::new(tx, [0u8; 32], false, vec![], None);
+        owner.single_relay = true;
+        let (me, peers) = (ObjectId::new(), [ObjectId::new(), ObjectId::new()]);
+        let mut dialled = Vec::new();
+        for (allocations, peer) in peers.iter().enumerate() {
+            let cfg = PeerConfig {
+                public_key: [0xFF; 32],
+                supports_relay_single: true,
+                srflx_endpoints: vec!["203.0.113.9:40000".into()],
+                ..base_peer()
+            };
+            owner.request(*peer, cfg).await;
+            let granted = owner.grant_accept(*peer, vec![], "pair".into());
+            assert!(granted.is_some(), "it asked for a relay");
+            let own = SocketAddr::from(([203, 0, 113, 1], 50_000 + allocations as u16));
+            owner.commit_alloc(*peer, Arc::new(Held(own))).await;
+            let mut list = None;
+            while let Ok(m) = rx.try_recv() {
+                if let ClientMsg::OverlayEndpoints {
+                    candidates,
+                    relay_for,
+                } = m
+                {
+                    list = Some((candidates, relay_for));
+                }
+            }
+            let (candidates, relay_for) = list.expect("it tells the server");
+            for dialler in &peers {
+                let is_for = |e: &&String| {
+                    let mut named = relay_for.iter().filter(|m| m.endpoint == **e).peekable();
+                    named.peek().is_none() || named.any(|m| m.node_id == *dialler)
+                };
+                let cfg = PeerConfig {
+                    supports_relay_single: true,
+                    endpoints: candidates.iter().filter(is_for).cloned().collect(),
+                    ..base_peer()
+                };
+                let (tx, _rx) = tokio::sync::mpsc::channel(8);
+                let mut c = RelayCoordinator::new(tx, [0xFF; 32], true, vec![], None);
+                c.single_relay = true;
+                c.dials_from = Some(Arc::new(WarmTestConn));
+                c.request(me, cfg.clone()).await;
+                let link = c.maybe_complete(me, &cfg);
+                dialled.push(link.map(|l| l.relay_parts.unwrap().1.port()));
+            }
+        }
+        let first_only = [Some(50_000), None];
+        let both = [Some(50_000), Some(50_001)];
+        assert_eq!(dialled, [first_only, both].concat());
+    }
+
     /// #5312 — an anchor with many peers after a restart: the addresses of the tries that
     /// ended since the last tick leave the server's list together, and a tick with nothing
     /// new sends none.
@@ -3790,7 +4314,7 @@ mod tests {
         c.send_owed_list().await;
         c.advertised.insert(peers[0], "203.0.113.1:50000".into());
         c.beside_lost(&peers[0], None);
-        assert_eq!(c.rejoin_endpoints(), lan);
+        assert_eq!(c.rejoin_endpoints(), (lan, vec![]));
         c.send_owed_list().await;
         assert!(rx.try_recv().is_err());
         // Without a session it stays owed.

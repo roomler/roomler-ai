@@ -351,7 +351,7 @@ fn a_program_is_started_with_its_file_kept_open() {
         ("agents/roomlerd/src/ssh.rs", "sshd::serve_sftp"),
         ("agents/roomlerd/src/pty/windows.rs", "spawn_attached"),
         ("agents/roomlerd/src/service.rs", "windows::schtasks"),
-        ("crates/tunnel-core/src/overlay/dns.rs", "run_cmd"),
+        ("crates/tunnel-core/src/overlay/dns.rs", "run_blocking"),
         ("crates/tunnel-core/src/overlay/nat.rs", "hidden_powershell"),
         ("crates/tunnel-core/src/overlay/nat/stop.rs", "revert"),
         ("crates/tunnel-core/src/winfw.rs", "win::run_bounded"),

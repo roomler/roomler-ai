@@ -13,6 +13,11 @@
 //! the handshake, so TLS still verifies the server's NAME (SNI and certificate)
 //! and the `Host` header is unchanged. Only where the address comes from moves.
 //!
+//! #5385 — a name that nothing is remembered for is dialled as `connect_async`
+//! dials it, in its order and with no limit on one address. Only its lookup is
+//! `ctl_dns`'s: on a thread that no stop waits for, and remembered. No dial here
+//! reads a proxy setting, and none ever did.
+//!
 //! #3656 — and [`dial`] is how the daemon's long-lived credentials travel: the
 //! agent JWT on `/ws` and the control plane's `/derp`, and a regional relay's
 //! admission ticket. Each rides `Authorization: Bearer`, and the URL names the
@@ -22,7 +27,7 @@
 //! form for [`upgrade_auth::QUERY_FORM_FOR`]; a verdict on the credential
 //! itself never sends it into a URL.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use roomler_ai_remote_control::upgrade_auth::{self, Carrier};
@@ -268,10 +273,17 @@ async fn dial_with(
     carrier: Carrier,
     per_dial: Duration,
 ) -> Result<Result<(Ws, Response), tungstenite::Error>, Elapsed> {
-    match request(dial, carrier) {
-        Ok(request) => tokio::time::timeout(per_dial, connect(request)).await,
-        Err(e) => Ok(Err(e)),
+    let request = match request(dial, carrier) {
+        Ok(request) => request,
+        Err(e) => return Ok(Err(e)),
+    };
+    let front = front_of(request.uri());
+    let done = tokio::time::timeout(per_dial, connect(request)).await;
+    // Ended by its limit: as after a dial that failed, the next one gets a fresh look.
+    if let (Err(_), Some(front)) = (&done, front) {
+        tunnel_core::ctl_dns::distrust(&front);
     }
+    done
 }
 
 /// Whether a dial's answer is a refusal [`upgrade_auth::asks_for_query_form`]
@@ -289,8 +301,8 @@ fn asks_for_query_form(
     )
 }
 
-/// `connect_async`, with the host's address from `ctl_dns`. An address literal,
-/// or a name nothing knows, takes `connect_async`'s own path unchanged.
+/// `connect_async`, with the host's address from `ctl_dns`. An address literal
+/// takes `connect_async`'s own path unchanged.
 async fn connect_by_address(request: Request) -> Result<(Ws, Response), tungstenite::Error> {
     let Some((host, port)) = host_port(request.uri()) else {
         return connect_async(request).await;
@@ -299,38 +311,50 @@ async fn connect_by_address(request: Request) -> Result<(Ws, Response), tungsten
         return connect_async(request).await;
     }
     let hostport = tunnel_core::ctl_dns::hostport(&host, port);
-    let addrs = tunnel_core::ctl_dns::resolve(&hostport).await;
-    if addrs.is_empty() {
-        return connect_async(request).await;
+    let remembered = tunnel_core::ctl_dns::resolve_to_dial(&hostport).await;
+    let (addrs, per_addr) = if remembered.is_empty() {
+        let asked = tunnel_core::ctl_dns::ask_to_dial(&hostport).await;
+        (asked.map_err(tungstenite::Error::Io)?, None)
+    } else {
+        (remembered, Some(PER_ADDR_CONNECT))
+    };
+    let done = match first_to_connect(&addrs, per_addr).await {
+        Ok(stream) => client_async_tls_with_config(request, stream, None, None).await,
+        Err(e) => Err(tungstenite::Error::Io(e)),
+    };
+    // An HTTP answer (a 401, say) proves the address. With anything else, every
+    // address failed or the server may have moved: the next attempt gets a fresh look.
+    if let Err(e) = &done
+        && !matches!(e, tungstenite::Error::Http(_))
+    {
+        tunnel_core::ctl_dns::distrust(&hostport);
     }
-    let mut last = None;
-    for addr in &addrs {
-        match tokio::time::timeout(PER_ADDR_CONNECT, TcpStream::connect(addr)).await {
-            Ok(Ok(stream)) => {
-                let done = client_async_tls_with_config(request, stream, None, None).await;
-                // An HTTP answer (a 401, say) proves the address; anything else
-                // may be a server that moved, so look again behind the caller.
-                if let Err(e) = &done
-                    && !matches!(e, tungstenite::Error::Http(_))
-                {
-                    tunnel_core::ctl_dns::distrust(&hostport);
-                }
-                return done;
-            }
-            Ok(Err(e)) => last = Some(e),
-            Err(_) => {
-                last = Some(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("connect to {addr} timed out"),
-                ))
-            }
-        }
+    done
+}
+
+/// The first of `addrs`, in their order, that takes a connection, each within
+/// `per_addr`. Or the last one's error.
+async fn first_to_connect(
+    addrs: &[SocketAddr],
+    per_addr: Option<Duration>,
+) -> std::io::Result<TcpStream> {
+    let mut last = std::io::Error::other("no address to dial");
+    for addr in addrs {
+        let connect = TcpStream::connect(addr);
+        let done = match per_addr {
+            Some(limit) => tokio::time::timeout(limit, connect).await,
+            None => Ok(connect.await),
+        };
+        last = match done {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(e)) => e,
+            Err(_) => std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("connect to {addr} timed out"),
+            ),
+        };
     }
-    // Every remembered address failed: the next attempt gets a fresh look.
-    tunnel_core::ctl_dns::distrust(&hostport);
-    Err(tungstenite::Error::Io(last.unwrap_or_else(|| {
-        std::io::Error::other("no address to dial")
-    })))
+    Err(last)
 }
 
 /// [`connect_by_address`], the one way every WebSocket of this daemon dials.

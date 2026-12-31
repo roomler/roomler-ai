@@ -13,6 +13,7 @@
 //! snappy and laggy psql). The DC pump that wraps this socket lands
 //! in T2.7-9.
 
+use roomler_os_lookup::lookup_given;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::net::TcpStream;
@@ -34,7 +35,10 @@ pub enum DialError {
 /// effectively unbounded — the OS TCP-SYN retry budget).
 pub async fn dial_dst(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, DialError> {
     let addr = format!("{host}:{port}");
-    let connect = TcpStream::connect(&addr);
+    let connect = async {
+        let found = lookup_given(addr.clone()).await?;
+        TcpStream::connect(&found[..]).await
+    };
     let stream = match tokio::time::timeout(timeout, connect).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => return Err(DialError::Io(e)),
@@ -65,8 +69,8 @@ pub async fn dial_udp(
     let addr = format!("{host}:{port}");
     // Resolve first so we can pick the bind family + fail fast on a bad
     // host (mirrors `dial_dst`'s tight budget for interactive UX).
-    let target = match tokio::time::timeout(timeout, tokio::net::lookup_host(&addr)).await {
-        Ok(Ok(mut it)) => it.next().ok_or_else(|| {
+    let target = match tokio::time::timeout(timeout, lookup_given(addr)).await {
+        Ok(Ok(found)) => found.first().copied().ok_or_else(|| {
             DialError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "resolved to no addresses",

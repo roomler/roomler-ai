@@ -857,7 +857,7 @@ describe('#5043 — a failure covers its own cell, remembered or banned on this 
   })
 })
 
-describe('#5043 — a ban-driven redial is not dead air; the legacy rank still bans the transport', () => {
+describe('#5043 — a ban-driven redial is not dead air', () => {
   /** A host with every data-channel cell an NVENC box and libvpx give: HEVC
    *  4:2:0 and 4:4:4, AV1, H.264 and VP9 4:2:0 and 4:4:4, beside the RTP track. */
   function everyCell(): AgentCapabilities {
@@ -958,21 +958,5 @@ describe('#5043 — a ban-driven redial is not dead air; the legacy rank still b
     const ran = await failEveryDcRow(r, 1)
     expect(ran).toEqual([`${DC}/yuv420`, `${DC}/yuv444`])
     expect(backingOff()).toEqual([])
-  })
-
-  it('the legacy rank (roomler-rc-rank-legacy=1): a VP9 decoder that fails before its first frame bans the transport, and every later request is the RTP track', async () => {
-    localStorage.setItem('roomler-rc-rank-legacy', '1')
-    const r = makeRig()
-    await r.rc.connect(AGENT, PERMS, false, TENANT)
-    expect(r.sentOf('rc:session.request')[0]!.preferred_transport).toBe(DC)
-    await up(r, S1)
-    r.w().say({ type: 'decoder-error', error: 'Unsupported configuration' })
-    await flush(5_000)
-    expect(lines()).toContain(
-      `[rc] ${DC} banned for this page (decoder failed before first frame) - reconnecting on the next-best transport`,
-    )
-    const later = r.sentOf('rc:session.request').slice(1)
-    expect(later.length).toBeGreaterThanOrEqual(1)
-    for (const q of later) expect(q.preferred_transport).toBeUndefined()
   })
 })

@@ -1163,9 +1163,9 @@ writer busy. The rule was written before the counted runs, and it and every run 
 notice (`rc:host_locked`, `agents/roomlerd/src/peer.rs:11529`) was lost, and nothing the agent
 sent on the control channel after it was read. On this guest a locked session sends no video.
 The viewer's media watchdog spares only an agent that said it cannot capture or that it waits
-(`ui/src/composables/useRemoteControl.ts:6034`), and no such word could arrive. So it asked
-for a keyframe 6 s after the last picture and built a new connection at 10 s (`:358-360`,
-`:719-721`): 15.5 s after the lock. The new connection showed "Host locked".
+(`ui/src/composables/useRemoteControl.ts:5323`), and no such word could arrive. So it asked
+for a keyframe 6 s after the last picture and built a new connection at 10 s (`:356-358`,
+`:764-766`): 15.5 s after the lock. The new connection showed "Host locked".
 
 **The defect needs three things at once**, which is why it was rare, and why a one-way test
 never shows it:
@@ -1173,7 +1173,7 @@ never shows it:
 | Condition | Why | Anchor |
 |---|---|---|
 | the video writer is waiting for room in the pending queue | with a wide congestion window the DC pump stops at its own 1 MiB mark first (on a relayed session under `ROOMLERD_INFLIGHT_BUDGET=on`, at the in-flight budget instead, and the mark sheds nothing: [rate-control.md](rate-control.md#the-budget-acts-under-on-d46-b3)) and the queue is empty: a notice then only waits its turn, which was the first cut of every run. A retransmission timeout collapses the window, so the next stall meets a waiting writer | `agents/roomlerd/src/peer.rs:4476`, `:5457`, `crates/vendored/webrtc-sctp/src/association/association_internal.rs:2780` |
-| the stall is in both directions | the viewer's clock probe arrives twice a second. The agent's echo is a send with no timeout: it waits in the full queue and holds the channel's send turn, so the timed notice behind it is cut before it takes a sequence number. With the incoming packets cut too, no probe arrives and nothing covers the notice | `ui/src/composables/useRemoteControl.ts:7652`, `:2293`, `agents/roomlerd/src/peer.rs:12199`, `crates/vendored/webrtc/src/data_channel/mod.rs:403` |
+| the stall is in both directions | the viewer's clock probe arrives twice a second. The agent's echo is a send with no timeout: it waits in the full queue and holds the channel's send turn, so the timed notice behind it is cut before it takes a sequence number. With the incoming packets cut too, no probe arrives and nothing covers the notice | `ui/src/composables/useRemoteControl.ts:6734`, `:2287`, `agents/roomlerd/src/peer.rs:12199`, `crates/vendored/webrtc/src/data_channel/mod.rs:403` |
 | the stall outlasts the notice's first attempt | the lock state is polled every 2 s and an attempt has a budget of 2 s, so an attempt can start up to 2 s after the lock and is cut 2 s later | `agents/roomlerd/src/peer.rs:1552`, `:6579`, `agents/roomlerd/src/lock_state.rs:1299` |
 
 A real path failure cuts both directions. The second row is read from the source: two runs on
@@ -3260,7 +3260,7 @@ The tests: the decision's table in `tunnel_enrollment.rs`, and the integration t
 
 `roomler enroll` and the setup wizard's tunnel role take the request's two ids from one
 function, `enroll_ids` (`agents/roomler-cli/src/identity.rs:90`). The wizard passes them to
-`tunnel_enroll::enroll` (`agents/roomler-setup/src/orchestrator_tunnel.rs:330`,
+`tunnel_enroll::enroll` (`agents/roomler-setup/src/orchestrator_tunnel.rs:333`,
 `crates/roomler-setup-core/src/tunnel_enroll.rs:105`), so its mechanics crate keeps no
 tunnel dependency.
 
@@ -3634,14 +3634,14 @@ carries `SO_NOSIGPIPE`, so no socket write raises it there.
 |---|---|---|
 | `forward`, `socks5` | the session ends, and a refusal that cannot heal still ends the command with the status and the line above | a log line is dropped (`LogStdout`, `cli.rs:1003`), and it serves on |
 | `enroll` (`enroll_cmd`, `cli.rs:1414`) | it says what failed and exits 1, and no config is written | its line is dropped: 0 once the config is written, 1 when the enrollment fails |
-| `self-update` (`self_update`, `agents/roomler-cli/src/update.rs:131`) | it says what failed and exits 1, and nothing is installed | its lines are dropped: 0 once it has checked or installed, 1 when it fails |
+| `self-update` (`self_update`, `agents/roomler-cli/src/update.rs:140`) | it says what failed and exits 1, and nothing is installed | its lines are dropped: 0 once it has checked or installed, 1 when it fails |
 
 `enroll` and `self-update` say their lines with `say!` (`print_line`, `cli.rs:1042`) on
 every OS, which drops a line whose reader has gone (`unless_epipe`, `cli.rs:1026`).
 `println!` panics on such a line once the signal is ignored, and on Windows, which has
 no SIGPIPE, it panicked already (exit 101). Where its stdout or stderr is not a
 terminal, `self-update`'s `.deb` install gives dpkg a pipe in its place and says dpkg's
-lines through the same writer (`run_to_its_end`, `agents/roomler-cli/src/update.rs:652`;
+lines through the same writer (`run_to_its_end`, `agents/roomler-cli/src/update.rs:698`;
 `write_line`, `cli.rs:1054`), so dpkg runs to its end when that reader has gone. Every
 other command, the `--daemon` forms included, ends quietly on a closed pipe, as a Unix
 tool does.
@@ -3994,7 +3994,7 @@ to a running `roomlerd` without any token:
 | `RestartDaemon` | "Apply now" — restart only under a proven supervisor (FR-84 D3) |
 | `EncoderCaps` · `Devices` · `Mesh` | What the companion's Overview and Devices pages show (FR-84 D4, D5) |
 | `UpdateHolds` | The releases this daemon does not install now, each with its reason: one that is installed while its `roomlerd.exe` waits, and one held back because it failed here (#5132, #5125). `closed` says that the daemon cannot read the machine's record of the second kind. Asked by the companion and `self-update` on Windows before an install. Not on the person socket ([update-outcome.md §11](update-outcome.md#11-a-release-that-is-installed-and-waits-for-its-file-5132)) |
-| `LiveWork` · `AskForUpdate` | A Mac's update gate (FR-151). `{"t":"live_work"}` answers `{"t":"live_work","d":{…}}`: what an install that restarts this daemon would cut (`rc_sessions`, `ssh_connections`, `exec_runs`, `work` for transfers and recordings, `tunnel_flows` since FR-156 P1, absent from an older daemon's answer and read as none, `net_transition`) and `ask_age_secs`, the age of the newest update ask it recorded. The root update helper reads it from both halves before it installs. `{"t":"ask_for_update"}` records the person's own ask ("Apply update", a `roomlerd self-update` run as the person) and answers `{"t":"update_ask_recorded"}`; a daemon that runs as root refuses it. Neither is served on the person socket (`crates/localapi/src/lib.rs:1942`, `:1950`; `person_may`, `:3913`; [installation.md](installation.md#macos-the-root-update-helpers-gate-fr-151)) |
+| `LiveWork` · `AskForUpdate` | A Mac's update gate (FR-151). `{"t":"live_work"}` answers `{"t":"live_work","d":{…}}`: what an install that restarts this daemon would cut (`rc_sessions`, `ssh_connections`, `exec_runs`, `work` for transfers and recordings, `tunnel_flows` since FR-156 P1, absent from an older daemon's answer and read as none, `net_transition`) and `ask_age_secs`, the age of the newest update ask it recorded. The root update helper reads it from both halves before it installs. `{"t":"ask_for_update"}` records the person's own ask ("Apply update", a `roomlerd self-update` run as the person) and answers `{"t":"update_ask_recorded"}`; a daemon that runs as root refuses it. Neither is served on the person socket (`crates/localapi/src/lib.rs:1953`, `:1961`; `person_may`, `:3924`; [installation.md](installation.md#macos-the-root-update-helpers-gate-fr-151)) |
 
 ⚠️ **On Windows the pipe keeps a pool of listening instances** (`localapi_pipe_pool`,
 default 4; `1` is the pre-FR-84 single instance). With one instance, a client that
@@ -4059,7 +4059,7 @@ and the mesh (`roomler socks5` without `--agent`) bound its port and served
 nobody, because its start waited for that first roster fetch.
 
 Now every HTTP request the CLI sends goes out on a client from the daemon's
-shared builder, `roomler_node_core::http::builder` (`crates/agent-core/src/http.rs:90`),
+shared builder, `roomler_node_core::http::builder` (`crates/agent-core/src/http.rs:93`),
 with a `Bound` stated in a `const` beside the request: how long the whole request
 may take, and how long its connect phase may (the name, the TCP connect, a proxy's
 tunnel and the TLS handshake). The section on the daemon's crate in
@@ -4070,8 +4070,8 @@ has the builder and its refusals.
 |---|---|---|---|---|
 | `roomler enroll`: `POST /api/tunnel-client/enroll` | `ENROLL`, `agents/roomler-cli/src/cli.rs:1503`: every enrollment's (`crates/agent-core/src/enrollment.rs:38`) | 60 s | 30 s | none |
 | The mesh's roster: `GET /api/tunnel-client/agents` | `ROSTER`, `agents/roomler-cli/src/mesh.rs:72` | 10 s | 10 s | none |
-| `self-update`'s release lookup (`GET /api/tunnel/latest-release`) and the artifact's `.asc` | `LOOKUP`, `agents/roomler-cli/src/update.rs:267` | 30 s | 30 s | none |
-| `self-update`'s download (`GET /api/tunnel/installer/<platform>`) | `DOWNLOAD`, `update.rs:278` | 600 s | 30 s | none |
+| `self-update`'s release lookup (`GET /api/tunnel/latest-release`) and the artifact's `.asc` | `LOOKUP`, `agents/roomler-cli/src/update.rs:313` | 30 s | 30 s | none |
+| `self-update`'s download (`GET /api/tunnel/installer/<platform>`) | `DOWNLOAD`, `update.rs:324` | 600 s | 30 s | none |
 | The token renewal before `forward` and `socks5` connect: `POST /api/tunnel-client/renew` | `RENEW`, `agents/roomler-cli/src/credential.rs:191` | 20 s | 20 s | 20 s for the whole |
 
 - **One rule sets the values.** A request whose whole is a minute or less lets
@@ -4080,8 +4080,8 @@ has the builder and its refusals.
   download connects within 30 s, as the setup wizard's download does, so a
   handshake that never finishes ends in half a minute, not ten.
 - **The self-update keeps the daemon's own wholes**: 30 s for its update check
-  (`fetch_releases_from`, `agents/roomlerd/src/updater.rs:954`) and 600 s for its
-  download (`download_asset`, `:1449`). The largest tunnel artifact, the macOS
+  (`fetch_releases_from`, `agents/roomlerd/src/updater.rs:1078`) and 600 s for its
+  download (`download_asset`, `:1573`). The largest tunnel artifact, the macOS
   tarball (13.0 MiB at tunnel-v0.4.215), arrives within 600 s at an average of
   23 KB/s.
 - **The roster's is the shortest**, because a connection waits on it: a SOCKS
@@ -4096,7 +4096,7 @@ has the builder and its refusals.
 request that was sent before its time ran out may have spent it: the server may
 have used the token and lost its answer, and nothing on this side can tell.
 `late_enrollment` (`cli.rs:1548`) reads the error's causes for reqwest's own
-timeout (`RanOut::of`, `crates/agent-core/src/http.rs:111`), never their text,
+timeout (`RanOut::of`, `crates/agent-core/src/http.rs:134`), never their text,
 and words it as the daemon's `explained` does, in the CLI's terms. The command
 then exits 1, and no config is written.
 

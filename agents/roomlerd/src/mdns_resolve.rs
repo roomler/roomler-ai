@@ -98,14 +98,14 @@ fn rewrite_candidate_address(cand: &str, new_addr: &str) -> String {
 /// back to IPv6. IPv6 is emitted bare (no brackets) per candidate grammar.
 pub async fn resolve_mdns_candidate(cand: &str) -> Option<String> {
     let name = candidate_mdns_name(cand)?.to_string();
-    // lookup_host needs a port; reuse the candidate's own (value is
+    // A lookup needs a port; reuse the candidate's own (value is
     // irrelevant to A/AAAA resolution — a garbled port just fails the
     // lookup and we pass through).
     let port = cand.split_whitespace().nth(PORT_TOKEN_IDX)?;
     let started = std::time::Instant::now();
     let addrs = tokio::time::timeout(
         RESOLVE_TIMEOUT,
-        tokio::net::lookup_host(format!("{name}:{port}")),
+        roomler_os_lookup::lookup_given(format!("{name}:{port}")),
     )
     .await
     .ok()?

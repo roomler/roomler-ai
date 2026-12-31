@@ -29,9 +29,9 @@
 //! | the per-user arm of `cleanup-legacy-install` | the tasks of the account signed in to the step's session, each ended and then deleted, and then that account's daemon still running (`install_cleanup.rs`, #3885) |
 //!
 //! An install from before #3801 keeps its `Roomler` until its own account's
-//! update: the old product's `UnregisterAutostart` deletes it, as every update
-//! did, and the new `RegisterAutostart` registers `Roomler-<SID>`. Until then it
-//! starts that account's daemon, and no other account's code acts on it.
+//! update: the new `RegisterAutostart` registers `Roomler-<SID>` and then deletes
+//! it. Until then it starts that account's daemon, and no other account's code acts
+//! on it.
 //!
 //! FR-150 P1a (#3507) — a task registered from an elevated token was owned by
 //! Administrators and only readable by its account, so every self-update's
@@ -202,11 +202,12 @@ pub(crate) fn none_is_own(
 /// `StopOldDaemon`, find nothing to stop for the account `sid`? Yes when no
 /// daemon of its config holds a stop event this process can see
 /// (`event_held` false) and the account has no task to end
-/// ([`own_autostart`]). On a per-user update the old product's
-/// `UnregisterAutostart` has ended and deleted the task before this step
-/// (#4128's C10), so the hard stop the step falls back to would fail for want
-/// of a task, and the person's log would read every healthy update as a failed
-/// step.
+/// ([`own_autostart`]). The hard stop the step falls back to would fail for want
+/// of a task, and the person's log would read a healthy update as a failed step
+/// (#4128's C10). That was every update while the old product's
+/// `UnregisterAutostart` ended and deleted the task before this step. Since #5367
+/// it does not run in an update, because its program is aside by then, and the
+/// task is there.
 pub(crate) fn nothing_to_stop(lib: &impl Library, sid: &str, event_held: bool) -> bool {
     !event_held && own_autostart(lib, sid).is_none()
 }
@@ -1427,9 +1428,9 @@ mod tests {
         assert!(is_sid(A) && !is_sid("DOMAIN\\a") && !is_sid("S-1-") && !is_sid(""));
     }
 
-    /// FR-150 P1a (#4128's C10) — on a per-user update the old product's
-    /// `UnregisterAutostart` ends and deletes the task before the new one's
-    /// `StopOldDaemon` runs. With no daemon holding its stop event and no task
+    /// FR-150 P1a (#4128's C10) — on a per-user update from before #5367 the old
+    /// product's `UnregisterAutostart` ended and deleted the task before the new one's
+    /// `StopOldDaemon` ran. With no daemon holding its stop event and no task
     /// to end, the step has nothing to stop; a daemon still holding its event,
     /// or a task of the account's own, locked or legacy, is stopped as before.
     #[test]
