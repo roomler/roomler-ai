@@ -106,7 +106,9 @@
     setText('br-policy', policyText(list.policy));
     rows.replaceChildren(...(list.browsers || []).map(browserRow));
     if (!rows.childElementCount) {
-      rows.appendChild(textEl('p', 'muted small', 'No browser is on the list.'));
+      // A list that was not read is not an empty one.
+      const none = (list.problems || []).length ? 'No browser to show.' : 'No browser is on the list.';
+      rows.appendChild(textEl('p', 'muted small', none));
     }
     const refused = list.refused || [];
     $('br-refused-rows').replaceChildren(...refused.map(refusedRow));
@@ -151,8 +153,8 @@
     list = await invoke('cmd_browser_remove', { key });
     if ((list.problems || []).length) say('Not every list was changed. See below.', true);
     else if (!list.removed) say('This browser was not on the list any more.', false);
-    else if (list.policy === 'enforce') say('Removed. This device refuses that browser from now on.', false);
-    else say('Removed. This device meets that browser anew at its next session.', false);
+    else if (list.policy === 'enforce') say('Removed. A session it has open goes on. This device refuses its next one.', false);
+    else say('Removed. A session it has open goes on. This device meets that browser anew at its next one.', false);
   }
 
   async function trustOne(key) {

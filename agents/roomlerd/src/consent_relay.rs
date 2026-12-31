@@ -85,6 +85,12 @@ pub trait RootHalf: Send + Sync {
             .await
             .unwrap_or_else(|_| RootReply::NoAnswer(format!("none within {within:?}")))
     }
+
+    /// #2092 — is there a root half on this machine, running or not? What
+    /// tells one that is stopped from none ([`Relay::browsers`]).
+    fn installed(&self) -> bool {
+        false
+    }
 }
 
 /// #4011 — what an ask of the root half came to. A relaying process keeps
@@ -152,7 +158,21 @@ impl RootHalf for PersonSocket {
             RootReply::Gone
         }
     }
+
+    /// By launchd's job file, which stays while the root daemon is stopped and
+    /// which anyone may see: what the CLI's status goes by too (#3762).
+    fn installed(&self) -> bool {
+        cfg!(target_os = "macos")
+            && std::path::Path::new(crate::service::system::MACOS_PLIST).exists()
+    }
 }
+
+/// #2092 — why a root half that is installed and that nothing answers for gave
+/// no answer. Its socket is there for the person at the screen alone, and only
+/// while it runs.
+pub const INSTALLED_AND_SILENT: &str = "nothing answers for this account: it is stopped or \
+                                        starting, or somebody else is at the screen. `sudo \
+                                        roomler` asks it directly";
 
 /// #4011 — how long a relaying process keeps the root half's last list
 /// through lists the root half misses, from that list's answer: the bound
@@ -239,8 +259,19 @@ impl Relay {
 
     /// #2092 — the root half's list of browsers, read or changed
     /// ([`BROWSERS_WITHIN`]).
+    ///
+    /// ⚠️ [`RootReply::Gone`] says that nothing answers for this account, not
+    /// that this Mac has no root half: one that is stopped, or whose socket is
+    /// somebody else's while they are at the screen, reads the same. It keeps
+    /// its list all the while, so where it is installed this is no answer, and
+    /// `Gone` is left for a machine without one.
     pub async fn browsers(&self, req: &Request) -> RootReply {
-        self.root.ask_within(req, BROWSERS_WITHIN).await
+        match self.root.ask_within(req, BROWSERS_WITHIN).await {
+            RootReply::Gone if self.root.installed() => {
+                RootReply::NoAnswer(INSTALLED_AND_SILENT.into())
+            }
+            reply => reply,
+        }
     }
 
     /// [`merged`]: `own`, then the root half's questions, asked for

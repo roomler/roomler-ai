@@ -35,9 +35,9 @@ pub async fn remove(key: &str) -> Result<()> {
     let key = key.trim();
     let (info, note) = ask(BrowsersAsk::Remove { key }).await?;
     let gone = info.removed.unwrap_or(0) > 0;
-    if gone {
+    if gone && info.problems.is_empty() {
         println!(
-            "the browser is off the list; {}",
+            "the browser is off the list. A session it has open goes on; {}",
             when_it_is_back(&info.policy)
         );
     }
@@ -59,7 +59,7 @@ pub async fn trust(key: &str) -> Result<()> {
     let key = key.trim();
     let (info, note) = ask(BrowsersAsk::Trust { key }).await?;
     let new = info.added.unwrap_or(0) > 0;
-    if new {
+    if new && info.problems.is_empty() {
         println!("the browser is on the list; it can open a session here now");
     }
     say_the_rest(&info, note);
@@ -79,12 +79,19 @@ pub async fn trust(key: &str) -> Result<()> {
 /// `roomler rc browsers reset`.
 pub async fn reset() -> Result<()> {
     let (info, note) = ask(BrowsersAsk::Reset).await?;
-    println!("{}", reset_line(&info));
+    if let Some(line) = reset_line(&info) {
+        println!("{line}");
+    }
     say_the_rest(&info, note);
-    if !info.problems.is_empty() || !info.browsers.is_empty() {
+    if !emptied(&info) {
         bail!("not every list was emptied");
     }
     Ok(())
+}
+
+/// Did the reset reach every list?
+fn emptied(info: &TrustedBrowsersInfo) -> bool {
+    info.problems.is_empty() && info.browsers.is_empty()
 }
 
 /// The daemon's answer, and the note a Mac's root adds ([`other_half`]).
@@ -139,14 +146,23 @@ fn say_the_rest(info: &TrustedBrowsersInfo, note: Option<&str>) {
     }
 }
 
-fn reset_line(info: &TrustedBrowsersInfo) -> String {
+/// What the reset did. One that missed a list says what it took off elsewhere,
+/// if anything, and never that the list is empty.
+fn reset_line(info: &TrustedBrowsersInfo) -> Option<String> {
     let taken = match info.removed {
-        Some(0) => "the list was empty already".to_string(),
-        Some(1) => "the list is empty: 1 browser was taken off".to_string(),
-        Some(n) => format!("the list is empty: {n} browsers were taken off"),
-        None => "the list is empty".to_string(),
+        None | Some(0) => None,
+        Some(1) => Some("1 browser was taken off".to_string()),
+        Some(n) => Some(format!("{n} browsers were taken off")),
     };
-    format!("{taken}. {}", policy_line(&info.policy))
+    if !emptied(info) {
+        return taken;
+    }
+    let state = match (taken, info.removed) {
+        (Some(taken), _) => format!("the list is empty: {taken}"),
+        (None, Some(_)) => "the list was empty already".to_string(),
+        (None, None) => "the list is empty".to_string(),
+    };
+    Some(format!("{state}. {}", policy_line(&info.policy)))
 }
 
 /// What the device does with a browser it has not met, by its `peer_auth`.
@@ -161,15 +177,21 @@ fn policy_line(policy: &str) -> String {
 
 fn when_it_is_back(policy: &str) -> &'static str {
     match policy {
-        "enforce" => "this device refuses it from now on",
-        _ => "this device meets it anew at its next session",
+        "enforce" => "this device refuses its next one",
+        _ => "this device meets it anew at its next one",
     }
 }
 
 fn list_lines(info: &TrustedBrowsersInfo) -> Vec<String> {
     let mut lines = vec![policy_line(&info.policy)];
     if info.browsers.is_empty() {
-        lines.push("no browser is on the list".into());
+        // A list that was not read is not an empty one.
+        let none = if info.problems.is_empty() {
+            "no browser is on the list"
+        } else {
+            "no browser to show"
+        };
+        lines.push(none.into());
     }
     for b in &info.browsers {
         lines.push(String::new());
@@ -290,6 +312,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(list_lines(&empty)[1], "no browser is on the list");
+        let unread = TrustedBrowsersInfo {
+            problems: vec!["The list of browsers could not be read".into()],
+            ..empty
+        };
+        assert_eq!(list_lines(&unread)[1], "no browser to show");
     }
 
     /// A refused browser is printed after the list, with the minute of its
@@ -338,8 +365,38 @@ mod tests {
                 removed,
                 ..Default::default()
             };
-            let line = reset_line(&info);
+            let line = reset_line(&info).unwrap_or_default();
             assert!(line.starts_with(said), "{removed:?}: {line}");
+        }
+    }
+
+    /// A reset that missed a list never says that the list is, or was, empty:
+    /// a file that could not be written, a Mac's other service that did not
+    /// answer, or a browser that is still there.
+    #[test]
+    fn a_reset_that_missed_a_list_never_says_empty() {
+        let missed = TrustedBrowsersInfo {
+            problems: vec!["The list of browsers was not changed: disk full".into()],
+            ..Default::default()
+        };
+        let left = TrustedBrowsersInfo {
+            browsers: vec![row()],
+            ..Default::default()
+        };
+        for info in [missed, left] {
+            for (removed, said) in [
+                (None, None),
+                (Some(0), None),
+                (Some(1), Some("1 browser was taken off")),
+                (Some(3), Some("3 browsers were taken off")),
+            ] {
+                let info = TrustedBrowsersInfo {
+                    removed,
+                    ..info.clone()
+                };
+                assert!(!emptied(&info));
+                assert_eq!(reset_line(&info).as_deref(), said, "{removed:?}");
+            }
         }
     }
 

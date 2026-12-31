@@ -904,10 +904,12 @@ pub fn remove(config_path: &Path, tenant_id: &str, key: &str) -> Result<usize, S
     Ok(gone)
 }
 
-/// Forget every browser of `tenant_id`'s enrollment. How many went, `None`
-/// when what was there could not be read: a damaged file and a newer build's
-/// are replaced too, because this is a person's own order and the way back
-/// into a device whose list is of no use. No file, and nothing is written.
+/// Forget every browser of `tenant_id`'s enrollment. How many went. A damaged
+/// file and a newer build's are replaced too, because this is a person's own
+/// order and the way back into a device whose list is of no use: the damaged
+/// one was an empty list to this device, so it counts none ([`load_pins`]),
+/// and the newer build's was never read (`None`). No file, and nothing is
+/// written.
 /// The file is written before the memory changes. The refused browsers go too
 /// ([`refused`]): the device meets every browser anew.
 pub fn reset(config_path: &Path, tenant_id: &str) -> Result<Option<usize>, String> {
@@ -1412,8 +1414,10 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// A key file is a few hundred bytes; past this it is not one.
 const KEY_MAX: u64 = 64 * 1024;
-/// 256 users of 16 keys each stay well below this.
-const PINS_MAX: u64 = 1024 * 1024;
+/// A full list, [`MAX_USERS`] of [`MAX_KEYS_PER_USER`] with the longest names,
+/// stays below this. One past it would be started over at the next read, and an
+/// empty list under `enforce` lets nobody in.
+const PINS_MAX: u64 = 4 * 1024 * 1024;
 
 /// How this process keeps the `peer-auth` folder of a config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2972,6 +2976,30 @@ mod tests {
             assert!(left.iter().any(|k| k == stays), "{stays}: {left:?}");
         }
         assert!(!left.iter().any(|k| k == "key 3"), "{left:?}");
+    }
+
+    /// The longest list there can be still reads back: past [`PINS_MAX`] a
+    /// sealed folder's list is started over at the next read.
+    #[test]
+    fn a_full_list_with_the_longest_names_is_not_too_large_to_read() {
+        let longest = shown(&"\u{1d4d0}".repeat(SHOWN_MAX + 1));
+        assert_eq!(longest.as_ref().map(String::len), Some(4 * SHOWN_MAX));
+        let at = "2026-12-31T08:11:02.123456789Z".to_string();
+        let entry = PinnedKey {
+            key: browser().key,
+            first_seen: at.clone(),
+            last_used: Some(at),
+            person: longest.clone(),
+            browser: longest,
+        };
+        let full = PinFile {
+            version: VERSION,
+            users: (0..MAX_USERS)
+                .map(|n| (format!("{n:024x}"), vec![entry.clone(); MAX_KEYS_PER_USER]))
+                .collect(),
+        };
+        let bytes = serde_json::to_vec_pretty(&full).unwrap().len();
+        assert!((bytes as u64) < PINS_MAX, "{bytes} bytes");
     }
 
     /// A browser's last use is written once a day, and a name the entry never
