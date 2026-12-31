@@ -269,19 +269,17 @@ pub struct GoodputEstimator {
 /// stands still for 300 ms in a scroll is read as slow too, one window of it, and
 /// the estimate then stands for a minute. A slow path reads so again and again:
 /// so its floor is relieved from the second window on that read under it by
-/// itself, [`Self::APART`] after the first at least, with none over it between.
+/// itself, while the estimate lives and is under it too.
 #[derive(Debug, Default)]
 pub struct SlowPath {
-    /// The first of the windows in a row that read under the floor.
-    first: Option<Instant>,
     /// The window looked at last.
     seen: Option<Instant>,
+    /// Whether one read under the floor.
+    once: bool,
     slow: bool,
 }
 
 impl SlowPath {
-    const APART: Duration = Duration::from_secs(1);
-
     /// At each tick. `floor_bps` is the picture's floor.
     pub fn is_slow(&mut self, goodput: &GoodputEstimator, floor_bps: u32, now: Instant) -> bool {
         let (Some(at), Some(bps)) = (goodput.sampled_at(), goodput.estimate_bps(now)) else {
@@ -296,12 +294,9 @@ impl SlowPath {
                 *self = Self::default();
             }
             self.seen = Some(at);
-            if low(goodput.last_window_bps) {
-                let first = *self.first.get_or_insert(at);
-                self.slow |= at.saturating_duration_since(first) >= Self::APART;
-            } else {
-                self.first = None;
-            }
+            let read_low = low(goodput.last_window_bps);
+            self.slow |= read_low && self.once;
+            self.once |= read_low;
         }
         self.slow &= low(bps);
         self.slow
@@ -402,8 +397,8 @@ mod tests {
         }
     }
 
-    /// #5466 — one low window is a stall and not yet a slow path; the second, a
-    /// second later, is, until the estimate is over the floor again or too old.
+    /// #5466 — one low window is a stall and not yet a slow path; the second is,
+    /// until the estimate is over the floor again or too old.
     #[test]
     fn a_path_is_slow_from_the_second_low_window_on() {
         const FLOOR: u32 = 1_500_000;
@@ -423,11 +418,9 @@ mod tests {
             (told, e, s)
         };
         assert_eq!(run(&[(0, 400), (1_000, 400)]).0, [false, true]);
-        assert_eq!(run(&[(0, 400), (900, 400)]).0, [false, false]);
-        assert!(run(&[(0, 400), (900, 400), (1_800, 400)]).0[2]);
-        // Over the floor by itself in between, though the estimate is not yet.
-        let between = [(0, 400), (1_000, 9_000), (2_000, 400), (3_000, 400)];
-        assert_eq!(run(&between).0, [false, false, false, true]);
+        // Over the floor by itself, though the estimate is not yet.
+        let after = [(0, 400), (1_000, 1_900), (2_000, 400)];
+        assert_eq!(run(&after).0, [false, false, true]);
         // Two stalls more than a minute apart are two stalls.
         assert_eq!(run(&[(0, 400), (61_000, 400)]).0, [false, false]);
         // It ends with the estimate, and where the estimate is over the floor.

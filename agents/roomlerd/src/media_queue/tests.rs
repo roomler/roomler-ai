@@ -689,14 +689,25 @@ fn the_floor_of_a_large_desktop_goes_under_a_slow_direct_path() {
     let off = arc(steady(1_200_000), 20, Rules::Off, false, person);
     assert_eq!(off.floor, None);
     assert!(off.target.iter().skip(10).all(|&t| t >= floor));
-    // The ceiling is the path's as well: what SCTP took of a send is more.
-    let drag = arc(steady(800_000), 100, Rules::On, false, drags);
-    assert!(drag.age(10, 90) < 500, "{:?}", drag.three(10));
     // 4 Mbit/s is over the floor: 85 % of it is no lower.
     assert_eq!(
         arc(steady(4_000_000), 20, Rules::On, false, person).floor,
         None
     );
+}
+
+/// What SCTP took of a send is more than the path carried, so on a slow path the
+/// ceiling is the path's as well. The mean of a fall at 16 places in the scrolls.
+#[test]
+fn a_slow_path_bounds_the_ceiling_too() {
+    let late = |i: u64| {
+        let at = 40_000 + i * 375;
+        let way = move |t: u64, _: u64| (if t < at { 4_000_000 } else { 1_200_000 }, 0);
+        arc(way, 110, Rules::On, false, drags).age(41, 90)
+    };
+    let mean = (0..16).map(late).sum::<u64>() / 16;
+    println!("scrolls, 4 to 1.2: p90 {mean}");
+    assert!(mean < 450, "{mean}");
 }
 
 /// FR-74 P1's fault: at 2.5 Mbit/s one text frame of 47 KB cut the target six

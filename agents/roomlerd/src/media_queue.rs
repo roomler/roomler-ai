@@ -231,7 +231,8 @@ impl Waiting {
         self.queue.get().map(|q| &**q)
     }
 
-    /// The send task begins to write a frame of `len` that was handed over `at`. One it gives up waits no more ([`Writing`]'s drop).
+    /// The send task begins to write a frame of `len` that was handed over `at`.
+    /// One it gives up waits no more ([`Writing`]'s drop).
     pub fn writing(&self, len: usize, at: Instant) -> Writing<'_> {
         held(&self.frames).writing = Some(Handed { len, at });
         Writing {

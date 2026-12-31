@@ -368,8 +368,9 @@ pub struct RateGovernor {
     // holds. The heartbeat still reports the raw estimate + counts.
     goodput: GoodputEstimator,
     /// #5466 — the same of the whole path, a direct one's: what the far end
-    /// acknowledged of every channel, behind a shut gate too. `goodput` is the video's share of
-    /// it, as ever, and where a file runs beside the video that is no slow path.
+    /// acknowledged of every channel, behind a shut gate too. `goodput` is the
+    /// video's share of it, as ever, and where a file runs beside the video that
+    /// is no slow path.
     whole: GoodputEstimator,
     /// #5466 — whether a direct path read slow more than once.
     slow_path: SlowPath,
