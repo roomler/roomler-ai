@@ -1073,6 +1073,12 @@ impl OverlayRuntime {
                     crate::overlay::netcheck::current_fresh().and_then(|v| v.relay_band_udp),
                 );
                 if !tier.is_direct() {
+                    // #5309 — the walk dials nobody whose last dial is still waiting to be
+                    // met, and that goes on for up to 90 s. The link it was for is gone, and
+                    // the peer may have another address.
+                    if coord.was_dialer_for(&nid) {
+                        relay_bq.invalidate(&nid);
+                    }
                     coord.forget(&nid);
                 }
                 // U1 — ship the death as evidence with the re-request: the

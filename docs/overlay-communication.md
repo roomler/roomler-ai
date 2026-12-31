@@ -569,8 +569,14 @@ flowchart LR
   them all and is everybody's again, so it is never hidden from a peer it was marked for.
 - The marks are stored with the addresses in one write and go with them at a re-join. Whether a
   marked node is in the network is asked when a row is made for a peer, not when the message comes.
-- An older server ignores the field. Agents send it from the release that carries their half of
-  #5309; until then nothing changes.
+- An older server ignores the field, and shows every address to every peer as before.
+- **An agent sends the marks with every list**, the one at a re-join too (`relay_marks`,
+  `relay_link.rs`). So a dialler has nothing to choose: it is shown the address that is for it,
+  and until that is there, none, and it waits.
+- **An anchor on an older release sends none.** Its dialler takes the first address, and the next
+  one each time a link is given up (about 50 s). A dead link ends its own QUIC rendezvous now.
+  That went on for up to 90 s, and as long the walk passed the pair by: with three devices in a lab
+  the next address was dialled 80 to 85 s after the wrong one, and is after 50 to 60 s now.
 
 The signal for "is my peer UDP-capable?" is beautifully cheap: **does it have
 `srflx_endpoints` in the netmap?** A successful STUN round-trip *is* proof that
