@@ -28,6 +28,7 @@ import {
 import { friendlyExtauthRefusal } from './useExternalLogin'
 import {
   agentOffersDcTransport,
+  askDecodeClaim,
   availabilityFromRows,
   cellAvailability,
   cellCodecOfTransport,
@@ -47,7 +48,9 @@ import {
   type Availability,
   type CellChroma,
   type CellCodec,
+  type DecodeClaim,
   type DecodeTable,
+  type DecodeTarget,
   type RankPick,
   type RankTransport,
 } from '@/composables/videoCells'
@@ -135,6 +138,7 @@ import {
   probeCursorCell,
   probeTargetPointer,
   storedBenchMode,
+  storedMotionHz,
   type BenchMode,
   type BenchPath,
   type BenchProber,
@@ -150,6 +154,7 @@ import {
   type ScrollCollector,
   type VideoScrollSampler,
 } from './rcScrollBench'
+import { createPointerMotion, type PointerMotion } from './rcMotionBench'
 import type { ScrollSample } from '@/workers/rc-scroll-page'
 import { useSnackbar } from './useSnackbar'
 import { useRemoteRecording, type RecordChannel } from './useRemoteRecording'
@@ -169,6 +174,7 @@ import {
   frameRateAnswerOf,
   frameRateOptions,
   hostRefreshHzOf,
+  tierInputGapMs,
   toFrameRate,
   type FrameRate,
 } from './frameRate'
@@ -176,7 +182,9 @@ import {
   agentSaysMediaPlan,
   mediaPlanAction,
   nextMediaSilent,
+  HIGH_REFRESH_PATH,
   parseMediaPlan,
+  planRunsNew,
   viewerHzWireMessage,
   type MediaStopCopy,
   type RcMediaPlan,
@@ -2957,25 +2965,20 @@ export function storedFlowParams(): RcFlowParams {
   }
 }
 
-/** FR-98 C3 — `roomler-rc-input-gap`: the pointer-move coalescing gap in ms.
- *  Default 8 (≈125 Hz, FR-1 P6), clamped to 0..16; 0 sends every pointer
- *  event as it arrives. A knob for the field A/B: FR-98 keeps a cadence
- *  change only if L4 shows it moving input to photon. Read once per
- *  composable, like every other `roomler-rc-*` knob. Pure + exported for
- *  tests. */
+/** FR-98 C3 — `roomler-rc-input-gap`: the pointer-move coalescing gap in ms,
+ *  clamped to 0..16; 0 sends every pointer event as it arrives. A knob for the
+ *  field A/B: FR-98 keeps a cadence change only if L4 shows it moving input to
+ *  photon. Null with none stored, or one that is no number: the gap is then the
+ *  tier's (`tierInputGapMs`). Read once per composable, like every other
+ *  `roomler-rc-*` knob. Pure + exported for tests. */
 export const INPUT_GAP_STORAGE_KEY = 'roomler-rc-input-gap'
-export const DEFAULT_INPUT_GAP_MS = 8
 
-export function storedInputGapMs(): number {
+export function storedInputGapMs(): number | null {
   try {
-    return normalizeIntKnob(
-      globalThis.localStorage?.getItem(INPUT_GAP_STORAGE_KEY),
-      DEFAULT_INPUT_GAP_MS,
-      0,
-      16,
-    )
+    const ms = normalizeIntKnob(globalThis.localStorage?.getItem(INPUT_GAP_STORAGE_KEY), Number.NaN, 0, 16)
+    return Number.isNaN(ms) ? null : ms
   } catch {
-    return DEFAULT_INPUT_GAP_MS
+    return null
   }
 }
 
@@ -6347,6 +6350,12 @@ export function useRemoteControl(
   /** The newest plan's epoch this session. Apart from `mediaPlan`, because the
    *  next session's plan starts at 1 again. */
   let mediaPlanEpoch = 0
+  /** FR-167 R12 — this session's own plan names `high_refresh`. Apart from
+   *  `mediaPlan` too, which a redial can keep for the page's words. */
+  let sessionHighRefresh = false
+  /** FR-167 R12 — what this browser says of each stream asked about, by its
+   *  `claimKey`; null while it has not said. */
+  const decodeClaims = new Map<string, DecodeClaim | null>()
   /** Whether this session has painted, for `mediaSilent`. */
   let sessionPainted = false
   /** FR-97 P3c-1 — set when the agent says this session's audio track carries
@@ -6545,8 +6554,8 @@ export function useRemoteControl(
    *  answers). Resolved beside `sessionChunkFraming`, before any worker gets
    *  its `init-canvas`, which carries `sessionBench`. */
   let sessionBenchMode: BenchMode | null = null
-  /** The probe modes, `probe` and `target`: a prober runs and the workers
-   *  sample their markers. */
+  /** The probe modes, `probe`, `target` and `motion`: a prober runs and the
+   *  workers sample their markers. */
   let sessionBench = false
   /** FR-167 R12 part 3 (N15) — `scroll`: no prober; the painters read the
    *  scroll page twice a second (`rcScrollBench.ts`). */
@@ -6592,6 +6601,8 @@ export function useRemoteControl(
     onFailed: (why) => onVideoChannelMoveFailed(why),
   })
   let benchProber: BenchProber | null = null
+  /** N4 — `motion` mode's pointer; null otherwise. */
+  let benchMotion: PointerMotion | null = null
   /** N5 — the cell each cursor id carries (null: no cell), read once per id. */
   const benchCursorCells = new Map<number, number | null>()
   let videoBench: VideoBenchSampler | null = null
@@ -7832,9 +7843,11 @@ export function useRemoteControl(
   // and even idle, rAF adds up to a frame (~16 ms) before the FIRST send.
   // Now: send immediately when the min-gap has passed, else one timer for
   // the remainder; latest-wins. 8 ms ≈ 125 Hz ceiling, ~60 B/msg — noise
-  // even on a constrained relay. FR-98 C3: the gap is a knob for the field
-  // A/B (`roomler-rc-input-gap`, `storedInputGapMs`); 8 unless set.
-  const INPUT_MOVE_GAP_MS = storedInputGapMs()
+  // even on a constrained relay. FR-167 R12: half a period above 60 where the
+  // session runs on `high_refresh` (`tierInputGapMs`), which no relay is
+  // granted. FR-98 C3: a gap a person stored (`roomler-rc-input-gap`) wins.
+  const storedGapMs = storedInputGapMs()
+  const inputMoveGapMs = () => storedGapMs ?? tierInputGapMs(sessionHighRefresh, grantedFps())
   let moveTimer: ReturnType<typeof setTimeout> | null = null
   let lastMoveSentAt = 0
 
@@ -7843,6 +7856,7 @@ export function useRemoteControl(
     if (!pendingMove || !channels.input || channels.input.readyState !== 'open') return
     lastMoveSentAt = performance.now()
     sendInput({ t: 'mouse_move', ...pendingMove })
+    benchMotion?.sent()
     pendingMove = null
   }
 
@@ -7850,10 +7864,11 @@ export function useRemoteControl(
   function schedulePendingMove() {
     if (moveTimer !== null) return
     const since = performance.now() - lastMoveSentAt
-    if (since >= INPUT_MOVE_GAP_MS) {
+    const gap = inputMoveGapMs()
+    if (since >= gap) {
       flushPendingMove()
     } else {
-      moveTimer = setTimeout(flushPendingMove, INPUT_MOVE_GAP_MS - since)
+      moveTimer = setTimeout(flushPendingMove, gap - since)
     }
   }
 
@@ -7949,10 +7964,11 @@ export function useRemoteControl(
   function scheduleRel() {
     if (relTimer !== null) return
     const since = performance.now() - lastRelSentAt
-    if (since >= INPUT_MOVE_GAP_MS) {
+    const gap = inputMoveGapMs()
+    if (since >= gap) {
       flushRel()
     } else {
-      relTimer = setTimeout(flushRel, INPUT_MOVE_GAP_MS - since)
+      relTimer = setTimeout(flushRel, gap - since)
     }
   }
 
@@ -8049,10 +8065,7 @@ export function useRemoteControl(
     if (!inputGranted.value) return false
     const ch = channels.input
     if (!ch || ch.readyState !== 'open') return false
-    const video = benchSurface?.querySelector('video') as HTMLVideoElement | null
-    const monW = videoInfo.value?.native_w || mediaIntrinsicW.value || video?.videoWidth || 0
-    const monH = videoInfo.value?.native_h || mediaIntrinsicH.value || video?.videoHeight || 0
-    const p = probeTargetPointer(monW, monH, probe.seq)
+    const p = benchTargetPoint(probe.seq)
     if (!p) return false
     try {
       ch.send(JSON.stringify({ t: 'mouse_move', x: p.x, y: p.y, mon: 0 }))
@@ -8060,6 +8073,31 @@ export function useRemoteControl(
     } catch {
       return false
     }
+  }
+
+  /** Where a cell of the host's `probe-target` window is, or null while the
+   *  host's own size is not known. */
+  function benchTargetPoint(cell: number, row = 0) {
+    const video = benchSurface?.querySelector('video') as HTMLVideoElement | null
+    const monW = videoInfo.value?.native_w || mediaIntrinsicW.value || video?.videoWidth || 0
+    const monH = videoInfo.value?.native_h || mediaIntrinsicH.value || video?.videoHeight || 0
+    return probeTargetPointer(monW, monH, cell, row)
+  }
+
+  /** FR-167 R12 (N4) — one move of `motion` mode's pointer, by the road a
+   *  person's moves take. */
+  function benchMotionMove(cell: number, row: number) {
+    const p = benchTargetPoint(cell, row)
+    if (!p) return
+    pendingMove = { x: p.x, y: p.y, mon: 0 }
+    schedulePendingMove()
+  }
+
+  /** N4 — the move being made goes to cell `seq`, and is the probe. */
+  function aimBenchMotion(probe: { t: 'probe'; seq: number }): boolean {
+    if (!inputGranted.value || channels.input?.readyState !== 'open' || !benchTargetPoint(probe.seq)) return false
+    benchMotion?.aim(probe.seq)
+    return true
   }
 
   /** FR-16 L4 — a sampler read probe `seq` off a frame painted at
@@ -8094,10 +8132,11 @@ export function useRemoteControl(
    *  only while one paints. */
   function benchJoin(): RcL4Join {
     const vi = videoInfo.value
+    const target = sessionDecodeTarget()
     const video = benchSurface?.querySelector('video') as HTMLVideoElement | null
     const dc = dcActive.value
     return {
-      targetFps: vi?.fps ?? mediaPlan.value?.fps?.granted ?? null,
+      targetFps: grantedFps(),
       width: mediaIntrinsicW.value || video?.videoWidth || null,
       height: mediaIntrinsicH.value || video?.videoHeight || null,
       codec: vi?.codec || null,
@@ -8105,8 +8144,45 @@ export function useRemoteControl(
       carrier: vi?.transport || null,
       render: dc ? (renderInfo.value?.mode ?? null) : null,
       decoderHw: dc ? dcDecoderHw : null,
+      claim: target && decodeClaims.get(claimKey(target)),
+      motion: benchMotion && { ...benchMotion.rates(), gapMs: inputMoveGapMs() },
     }
   }
+
+  /** The rate the stream runs at: the agent's answer, else the plan's grant. */
+  function grantedFps(): number | null {
+    return videoInfo.value?.fps ?? mediaPlan.value?.fps?.granted ?? null
+  }
+
+  /** FR-167 R12 — the stream this session decodes, where R12's path runs it
+   *  above 60; null on every other session. */
+  function sessionDecodeTarget(): DecodeTarget | null {
+    const fps = grantedFps()
+    const codec = dcActive.value ? dcDecoderCodec.value : null
+    const width = mediaIntrinsicW.value
+    const height = mediaIntrinsicH.value
+    if (!sessionHighRefresh || fps === null || fps <= 60 || !codec || !width || !height) return null
+    return { codec, width, height, fps }
+  }
+
+  const claimKey = (t: DecodeTarget) => `${t.codec} ${t.width}x${t.height} at ${t.fps}`
+
+  /** FR-167 R12 (view:S33) — ask this browser about that stream, once each.
+   *  ⚠️ Said on the console and on an `rc.l4` record, and nothing follows it:
+   *  sizing a session to its viewer's decoder is D35, which is open. */
+  watch([mediaPlan, videoInfo, dcDecoderCodec, mediaIntrinsicW, mediaIntrinsicH], () => {
+    const target = sessionDecodeTarget()
+    if (!target || decodeClaims.has(claimKey(target))) return
+    const key = claimKey(target)
+    decodeClaims.set(key, null)
+    void askDecodeClaim(target).then((claim) => {
+      decodeClaims.set(key, claim)
+      const said = claim
+        ? `${claim.supported ? '' : 'not '}supported, ${claim.smooth ? '' : 'not '}smooth, ${claim.powerEfficient ? '' : 'not '}power efficient`
+        : 'no answer'
+      console.info(`[rc] this browser on the session's stream, ${key}: ${said} (recorded only, FR-167 R12)`)
+    })
+  })
 
   /** FR-16 L4 — start probing: called when the input channel opens, and a
    *  no-op unless this session resolved `sessionBench`. Every sampler is
@@ -8120,10 +8196,17 @@ export function useRemoteControl(
       onProbe: (seq, paintedAt) => onBenchProbe(seq, paintedAt, 'video'),
     })
     const target = sessionBenchMode === 'target'
+    const motionHz = sessionBenchMode === 'motion' ? storedMotionHz() : null
+    // The prober counts from cell 1, so the pointer waits for it on the last.
+    const motion = motionHz === null
+      ? null
+      : createPointerMotion({ hz: motionHz, cell: PROBE_TARGET.cells, move: benchMotionMove })
+    benchMotion = motion
     benchCursorCells.clear()
     benchProber = createBenchProber({
-      send: target ? sendBenchTargetMove : sendBenchProbe,
-      maxSeq: target ? PROBE_TARGET.cells : undefined,
+      send: motion ? aimBenchMotion : target ? sendBenchTargetMove : sendBenchProbe,
+      maxSeq: motion || target ? PROBE_TARGET.cells : undefined,
+      ...(motion && { setTimer: motion.setTimer, clearTimer: motion.clearTimer }),
       arm: (seq) => {
         dcWorker?.postMessage({ type: 'bench-arm', seq })
         webcodecsWorker?.postMessage({ type: 'bench-arm', seq })
@@ -8131,16 +8214,20 @@ export function useRemoteControl(
       },
       flush: (batch, final) => {
         const cursor = batch.cursor ? benchStats(batch.cursor.rtts, batch.cursor.lost) : null
-        console.info('[rc] bench', formatBenchLine(benchStats(batch.rtts, batch.lost), batch.paths, cursor))
-        l4Uploader.send(batch, { ...run, sessionId: run.sessionId ?? sessionId.value, join: benchJoin() }, { final })
+        const join = benchJoin()
+        console.info('[rc] bench', formatBenchLine(benchStats(batch.rtts, batch.lost), batch.paths, cursor, join.motion))
+        l4Uploader.send(batch, { ...run, sessionId: run.sessionId ?? sessionId.value, join }, { final })
       },
     })
+    motion?.start()
     benchProber.start()
   }
 
   function stopBench() {
     benchProber?.stop()
     benchProber = null
+    benchMotion?.stop()
+    benchMotion = null
     videoBench?.stop()
     videoBench = null
     videoScroll?.stop()
@@ -8749,6 +8836,7 @@ export function useRemoteControl(
     const action = mediaPlanAction(plan, mediaPlanEpoch, dcActive.value)
     if (!action) return
     mediaPlanEpoch = plan.epoch
+    sessionHighRefresh = planRunsNew(plan, HIGH_REFRESH_PATH)
     mediaPlan.value = plan
     console.info(`[rc] media plan ${JSON.stringify(plan)}`)
     if (action.stop) mediaStopSinceMs = Date.now()
@@ -10875,6 +10963,7 @@ export function useRemoteControl(
     mediaWaiting.value = null
     mediaPlan.value = null
     mediaPlanEpoch = 0
+    sessionHighRefresh = false
     mediaStop.value = null
     mediaSilent.value = false
     mediaDataArrived.value = false
@@ -12624,7 +12713,7 @@ export function useRemoteControl(
     // FR-16 L4 — the same rule for the bench probe: on only when the agent
     // will answer it, decided before any worker is told.
     sessionBenchMode = benchSessionMode(storedBenchMode(), agent?.value?.capabilities?.video)
-    sessionBench = sessionBenchMode === 'probe' || sessionBenchMode === 'target'
+    sessionBench = sessionBenchMode !== null && sessionBenchMode !== 'scroll'
     sessionScroll = sessionBenchMode === 'scroll'
     // FR-130 P2 — tell the decoders the colour space the agent converted with,
     // on every session from every agent (open decision 2): every agent so far
@@ -12662,6 +12751,8 @@ export function useRemoteControl(
       console.info('[rc] bench mode: the agent advertised `bench`; probing once the input channel opens (FR-16 L4)')
     } else if (sessionBenchMode === 'target') {
       console.info('[rc] bench mode: target — probing with pointer moves onto the host\'s `roomlerd probe-target` window (FR-16 L4)')
+    } else if (sessionBenchMode === 'motion') {
+      console.info(`[rc] bench mode: motion — ${storedMotionHz()} pointer moves a second over the host's \`roomlerd probe-target\` window, through the coalescer (FR-167 R12, N4)`)
     }
 
     // Everything above this point - the local-relay probe and the

@@ -20,6 +20,7 @@ import { createPinia, setActivePinia } from 'pinia'
 vi.mock('@/api/client', () => ({ api: { get: vi.fn(async () => ({ ice_servers: [] })) } }))
 
 import { useRemoteControl } from '@/composables/useRemoteControl'
+import { askDecodeClaim } from '@/composables/videoCells'
 import type { Agent, AgentCapabilities } from '@/stores/agents'
 import { useWsStore } from '@/stores/ws'
 
@@ -460,6 +461,17 @@ describe("R12 — the page asks this browser about the session's own stream (vie
     expect(askedOfTheSession()).toEqual([])
   })
 
+  it('a browser that cannot say, or whose answer fails, has made no claim', async () => {
+    const target = { codec: 'hev1.1.6.L153.B0', width: 1920, height: 1080, fps: 120 }
+    decodingInfo.mockRejectedValueOnce(new TypeError('no such type'))
+    expect(await askDecodeClaim(target)).toBeNull()
+    decodingInfo.mockResolvedValueOnce(undefined as never)
+    expect(await askDecodeClaim(target)).toBeNull()
+    expect(await askDecodeClaim(target)).toEqual(aboveSixty)
+    vi.stubGlobal('navigator', {})
+    expect(await askDecodeClaim(target)).toBeNull()
+  })
+
   it('a browser that says "not smooth" runs on as it was: no cell greyed, nothing sent, no new request (D35 is open)', async () => {
     aboveSixty = { supported: false, smooth: false, powerEfficient: false }
     const r = makeRig()
@@ -468,7 +480,8 @@ describe("R12 — the page asks this browser about the session's own stream (vie
       cells: JSON.stringify(r.rc.cellVerdicts.value),
       hw: r.rc.viewerDecodeHw.value,
       asked: r.sentOf('rc:session.request').length,
-      told: r.ch('control').sent.length,
+      // The clock's own ticks go on, plan or no plan.
+      told: r.ch('control').sent.filter((s) => s.m.t !== 'rc:clock').length,
       workers: FakeWorker.all.length,
       active: r.rc.dcActive.value,
     })
@@ -567,7 +580,7 @@ describe('R12 (N4) — input to photon under continuous motion, through the coal
     expect(r.l4()[0]).toMatchObject({ target_fps: 120, mc_smooth: false, mc_efficient: true })
   })
 
-  it('a session with no INPUT sends no motion, and it ends with its input channel', async () => {
+  it('ends with its input channel, and a session with no INPUT sends none', async () => {
     localStorage.setItem('roomler-rc-bench', 'motion:500')
     const r = makeRig()
     await live(r)
@@ -575,6 +588,13 @@ describe('R12 (N4) — input to photon under continuous motion, through the coal
     r.info(120)
     await run(r, 500, 40)
     expect(r.moves().length).toBeGreaterThan(50)
+    r.rc.inputGranted.value = false
+    const granted = r.moves().length
+    await flush(500)
+    expect(r.moves()).toHaveLength(granted)
+    r.rc.inputGranted.value = true
+    await flush(100)
+    expect(r.moves().length).toBeGreaterThan(granted)
     r.ch('input').close()
     const n = r.moves().length
     await flush(500)

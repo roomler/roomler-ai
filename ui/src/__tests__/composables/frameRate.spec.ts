@@ -2,6 +2,7 @@
 // Copyright (C) 2026 G ROX EOOD
 import { describe, expect, it } from 'vitest'
 import {
+  DEFAULT_INPUT_GAP_MS,
   FPS_CAP,
   FPS_RETRY_CAP,
   FRAME_RATES,
@@ -14,8 +15,28 @@ import {
   frameRateOptions,
   frameRateSummary,
   hostRefreshHzOf,
+  tierInputGapMs,
   toFrameRate,
 } from '@/composables/frameRate'
+
+describe('FR-167 R12 — the pointer-move gap per tier', () => {
+  it('is 8 ms at 60 and below, and without the switch at any rate', () => {
+    expect(DEFAULT_INPUT_GAP_MS).toBe(8)
+    for (const fps of [null, 0, Number.NaN, 15, 30, 60]) expect(tierInputGapMs(true, fps), String(fps)).toBe(8)
+    for (const fps of [null, 60, 120, 144, 240]) expect(tierInputGapMs(false, fps), String(fps)).toBe(8)
+  })
+
+  it('is at most half a period above 60, and never 0', () => {
+    expect(tierInputGapMs(true, 120)).toBe(4)
+    expect(tierInputGapMs(true, 144)).toBe(3)
+    for (let fps = 61; fps <= 240; fps++) {
+      const gap = tierInputGapMs(true, fps)
+      expect(gap, String(fps)).toBeLessThanOrEqual(500 / fps)
+      expect(gap, String(fps)).toBeGreaterThanOrEqual(1)
+    }
+    expect(tierInputGapMs(true, 1_000)).toBe(1)
+  })
+})
 
 describe('FR-119 P1 — the frame rate', () => {
   it('matches the agent capability by equality, as the agent spells it', () => {

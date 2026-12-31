@@ -173,7 +173,6 @@ import {
   storedFlowParams,
   storedInputGapMs,
   INPUT_GAP_STORAGE_KEY,
-  DEFAULT_INPUT_GAP_MS,
   diagHudEnabled,
   remoteCursorCssFor,
   storedSharpenMode,
@@ -5620,11 +5619,10 @@ describe('storedInputGapMs (FR-98 C3)', () => {
     localStorage.removeItem(INPUT_GAP_STORAGE_KEY)
   })
 
-  it('keeps the FR-1 P6 gap of 8 ms unless set', () => {
-    expect(DEFAULT_INPUT_GAP_MS).toBe(8)
-    expect(storedInputGapMs()).toBe(8)
+  it('is none unless a number is stored: the gap is then the tier\'s, 8 ms at 60 (FR-167 R12)', () => {
+    expect(storedInputGapMs()).toBeNull()
     localStorage.setItem(INPUT_GAP_STORAGE_KEY, 'fast')
-    expect(storedInputGapMs()).toBe(8)
+    expect(storedInputGapMs()).toBeNull()
   })
 
   it('takes 0..16, clamping the rest', () => {
