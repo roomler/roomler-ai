@@ -482,6 +482,9 @@ pub(crate) fn pin_record(ip: std::net::IpAddr) -> Option<PinRecord> {
 ///
 /// #5050 — a stop's own revert of a Windows router comes first, within a bound,
 /// and clears what it undid. What it did not undo is left alone and recorded.
+///
+/// #5310 — an exit's. A start undoes a Windows router beside itself:
+/// [`purge_at_start`].
 pub fn purge() {
     let router_undone = super::nat::wait_for_stop_revert();
     let on_disk = HostLedger::load().due(router_undone);
@@ -498,6 +501,34 @@ pub fn purge() {
     let mut ledger = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
     ledger.purged(router_undone, left);
     ledger.store();
+}
+
+/// #5310 — [`purge`] for a start, which waits for no PowerShell. A Windows router's
+/// half is undone on a thread of its own: on a busy PC that took 89 s, and the device
+/// was offline for as long. Until Windows has answered for it no router is set up
+/// (`nat::way_is_clear`), for a late removal would take the new instance out.
+///
+/// It is this run's record from here on, and stays until it is undone, so an end of
+/// this run at any point leaves it to the next start. The rest is undone here and now:
+/// a leftover pin can keep the control connection from its server.
+pub fn purge_at_start() {
+    purge_beside_the_start(&HostLedger::load());
+}
+
+pub(super) fn purge_beside_the_start(on_disk: &HostLedger) {
+    if on_disk.is_empty() {
+        return;
+    }
+    super::pf::purge(&on_disk.pf);
+    #[cfg(feature = "overlay-l3")]
+    super::tun::purge_pins(&on_disk.pins);
+    let (nat, forwarding) = super::nat::owe_an_earlier_runs(&on_disk.nat, &on_disk.forwarding);
+    {
+        let mut ledger = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+        ledger.purged(true, RouterLeft { nat, forwarding });
+        ledger.store();
+    }
+    super::nat::undo_an_earlier_runs();
 }
 
 impl HostLedger {

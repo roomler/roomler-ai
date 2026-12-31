@@ -535,6 +535,10 @@ pub const START_DNS_PURGE_WAIT: std::time::Duration = std::time::Duration::from_
 /// #3440 — a purge an earlier exit handed over is counted first, so the start's
 /// DNS changes wait for it as they wait for the start's own. So is a DNS change
 /// that outlived the start before (#5236), for a bound of its own.
+///
+/// #5310 — what a Windows router left is undone beside the start, which does not wait
+/// for it at all (`tunnel_core::overlay::host_ledger::purge_at_start`): a router's
+/// setup does.
 pub fn purge_exit_routes_at_start() {
     #[cfg(feature = "overlay-l3")]
     {
@@ -563,7 +567,7 @@ pub fn purge_exit_routes_at_start() {
                  goes on; the purge runs to its end on its own, and DNS changes wait for it (#3291)"
             );
         }
-        tunnel_core::overlay::host_ledger::purge();
+        tunnel_core::overlay::host_ledger::purge_at_start();
     }
 }
 

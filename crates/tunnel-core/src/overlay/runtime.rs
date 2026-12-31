@@ -3110,6 +3110,14 @@ impl OverlayRuntime {
                         }));
                     }
                 }
+                // #5310 — what an earlier router had left on this host is undone: the
+                // retry that waited for that comes now, not with its backoff.
+                _ = super::nat::way_is_clear(),
+                    if nat_task.is_none() && offer_tracker.is_behind_an_undo() =>
+                {
+                    offer_tracker.way_cleared(Instant::now());
+                    nat_retry_tick.reset_immediately();
+                }
                 // #3562 — a retry's outcome. Still failing: revert off-loop,
                 // and re-join only if the failing step changed. Recovered: the
                 // new guard serves, and the offer goes back to the server at
@@ -3125,6 +3133,8 @@ impl OverlayRuntime {
                     };
                     let changed =
                         offer_tracker.on_retry(retried, Instant::now(), rand::random::<f64>());
+                    // The status follows a new reason, which alone is no re-join.
+                    self.mirror_offer(&offer_tracker);
                     if offer_tracker.withdrawn() {
                         pending_revert = Some(crate::start::blocking(move || drop(guard)));
                     } else {
@@ -3134,7 +3144,6 @@ impl OverlayRuntime {
                         drop(crate::start::blocking(move || drop(old)));
                     }
                     if changed {
-                        self.mirror_offer(&offer_tracker);
                         log_offer_change(&offer_tracker);
                         wg.set_local_scope(Some(self_v4), &self.advertised_routes);
                         let plan = rejoin_plan(
@@ -4901,8 +4910,8 @@ pub(super) fn rejoin_plan(
     plan
 }
 
-/// FR-97 P0b — say that the host offers nothing, and why: it cannot serve, or it could
-/// not be asked yet.
+/// FR-97 P0b — say that the host offers nothing, and why: it cannot serve, or it was
+/// not asked yet.
 fn log_withheld(offer: &super::nat::RouteOffer) {
     let Some(why) = &offer.withheld else { return };
     if offer.unasked.is_empty() {
@@ -4910,7 +4919,7 @@ fn log_withheld(offer: &super::nat::RouteOffer) {
             "overlay: route offer WITHHELD (no /0, no subnet route advertised): this host cannot forward or NAT for its peers");
     } else {
         warn!(reason = %why, routes = ?offer.unasked,
-            "overlay: no route is offered yet: this host was not asked whether it can forward and NAT for its peers; it is asked again");
+            "overlay: no route is offered yet; this host is asked again whether it can forward and NAT for its peers");
     }
 }
 
@@ -11075,6 +11084,94 @@ mod tests {
                 "its own end"
             );
         }
+    }
+
+    /// #5310 — an earlier run's router left its WinNAT instance, and Windows takes its
+    /// time over it. The node joins and its overlay comes up meanwhile, with no route,
+    /// and it says why. Once the instance is out, and not before, the router is set up,
+    /// and a join offers the routes: at once, not with a retry's backoff. So the removal
+    /// cannot take out the new instance, which has the same name.
+    #[cfg(target_os = "windows")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)] // the routers' statics, for this test alone
+    async fn a_router_comes_only_behind_what_an_earlier_run_left_and_the_node_does_not_wait() {
+        use crate::overlay::nat::beside_the_start::{Windows, start_beside, until};
+        async fn next_join(out: &mut mpsc::Receiver<ClientMsg>) -> (Vec<String>, Option<String>) {
+            loop {
+                let next = tokio::time::timeout(Duration::from_secs(10), out.recv()).await;
+                if let ClientMsg::OverlayJoin {
+                    advertised_routes,
+                    route_offer_withheld,
+                    ..
+                } = next.expect("no join came").expect("the runtime ended")
+                {
+                    return (advertised_routes, route_offer_withheld);
+                }
+            }
+        }
+        static PURGES: dns::PurgeGate = dns::PurgeGate::new();
+        let _alone = crate::overlay::nat::owed_tests::alone();
+        let configured = vec!["10.9.0.0/24".to_string()];
+        let windows = Windows::default();
+        let start = start_beside(&windows);
+        let went_on = start.recv_timeout(Duration::from_secs(5));
+        went_on.expect("the device is offline for as long as Windows takes");
+        until("the removal did not begin", || {
+            windows.asked_for("Remove-NetNat") == 1
+        });
+
+        let (a, b) = (WgKeypair::generate(), WgKeypair::generate());
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let dst = sock.local_addr().unwrap();
+        let (out, mut out_rx) = mpsc::channel::<ClientMsg>(64);
+        let (evt, evt_rx) = mpsc::channel::<OverlayEvent>(16);
+        let (tun, _from_the_pc, _to_the_pc) = MockTun::new();
+        let tf: TunFactory = Box::new(move |_, _, _| Ok(tun.clone() as Arc<dyn TunIo>));
+        let links = Arc::new(LoopbackLinks { sock, dst });
+        let rt =
+            OverlayRuntime::new(a, out, links, tf, 1280).with_advertised_routes(configured.clone());
+        let run = dns::PURGES.scope(&PURGES, rt.run(evt_rx, vec![]));
+        let run = tokio::spawn(crate::start::STAND_IN.scope(windows.stand_in(), run));
+
+        let (routes, why) = next_join(&mut out_rx).await;
+        assert!(routes.is_empty(), "nobody serves them");
+        let why = why.expect("it says why");
+        assert!(why.contains("earlier router"), "{why}");
+        for _ in 0..2 {
+            let netmap = OverlayEvent::Netmap {
+                self_ip: "100.64.0.1".into(),
+                network: net(),
+                peers: vec![peer(&b, "100.64.0.2")],
+            };
+            evt.send(netmap).await.unwrap();
+            let t0 = Instant::now();
+            while evt.capacity() < evt.max_capacity() {
+                assert!(t0.elapsed() < Duration::from_secs(5), "the overlay waits");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // The first tick, and with it the first retry, is behind this.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(windows.asked().len(), 1, "{:?}", windows.asked());
+
+        windows.answers_with(0);
+        let t0 = Instant::now();
+        let (routes, why) = next_join(&mut out_rx).await;
+        assert_eq!((routes, why), (configured, None));
+        assert!(t0.elapsed() < Duration::from_secs(4), "{:?}", t0.elapsed());
+        let asked = windows.asked();
+        let at = |what: &str| asked.iter().position(|a| a.contains(what));
+        assert_eq!(
+            (at("Remove-NetNat"), at("Get-CimClass")),
+            (Some(0), Some(1))
+        );
+        assert!(at("New-NetNat") > at("Get-CimClass"), "{asked:?}");
+        assert_eq!(windows.asked_for("Remove-NetNat"), 1, "{asked:?}");
+
+        drop(evt);
+        let ends = tokio::time::timeout(Duration::from_secs(10), run);
+        assert!(ends.await.is_ok_and(|ran| ran.is_ok()), "it does not end");
+        assert_eq!(windows.asked_for("Remove-NetNat"), 2, "its own end");
     }
 
     /// A runtime ends with its exit's DNS steer in, and what takes that out is in use

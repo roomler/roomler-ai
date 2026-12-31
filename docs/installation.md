@@ -3740,7 +3740,7 @@ The console programs the daemon itself starts on these paths (`sc`, `taskkill`, 
 watcher's `roomlerd --version`) each get `CREATE_NO_WINDOW` of their own too, so a caller with no
 console cannot open one: `install_cleanup::service_exists`, `post_install::verify_new_binary` and
 `run_recovery_cmd`, the NRPT clean-up and the exit-DNS purge in `overlay/dns.rs`, and
-`hidden_powershell` in `overlay/nat.rs`.
+`undo::powershell` in `overlay/nat/undo.rs`.
 
 ### Where a step on the service account finds its folders (#3702)
 
