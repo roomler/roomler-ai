@@ -639,7 +639,8 @@ fn drags(k: u64) -> usize {
 /// A shut gate's readings also set the ceiling, so on a fast path they may not
 /// come from its own doing: under a window dragged at more than it carries, and
 /// over a stall that loses nothing, the target, the bytes and the ages are those
-/// without them.
+/// without them. And one stall, which a blocked send reads as a path of 1 Mbit/s,
+/// does not take the floor with it: they are those without `queue_time`, too.
 #[test]
 fn a_fast_path_and_its_stalls_read_nothing_new() {
     let mut shut = 0;
@@ -657,15 +658,17 @@ fn a_fast_path_and_its_stalls_read_nothing_new() {
                 (if stalled { 0 } else { bps * 1_000_000 }, 0)
             };
             for screen in [drags, person] {
-                let of = |rules| arc(way, 60, rules, false, screen);
-                let [agent, on] = [Rules::Agent, Rules::On].map(of);
+                let of = |rules| arc(way, 80, rules, false, screen);
+                let [off, agent, on] = [Rules::Off, Rules::Agent, Rules::On].map(of);
                 let named = format!("{bps} Mbit/s, {stall} ms at {from}");
                 assert_eq!(on.readings, agent.readings, "{named}");
-                for (on, agent) in on.target.iter().zip(&agent.target) {
-                    assert!(*on >= agent / 100 * 95, "{named}: {on} for {agent}");
+                for (is, was) in [(&agent, &off), (&on, &off), (&on, &agent)] {
+                    for (is, was) in is.target.iter().zip(&was.target) {
+                        assert!(*is >= was / 100 * 95, "{named}: {is} for {was}");
+                    }
+                    assert!(is.age(0, 99) <= was.age(0, 99) + 10, "{named}");
+                    assert!(is.bytes >= was.bytes / 100 * 99, "{named}");
                 }
-                assert!(on.age(0, 99) <= agent.age(0, 99) + 10, "{named}");
-                assert!(on.bytes >= agent.bytes / 100 * 99, "{named}");
                 shut += on.shut;
             }
         }

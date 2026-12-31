@@ -217,6 +217,8 @@ impl GoodputSink {
 pub struct GoodputEstimator {
     ewma_bps: Option<f64>,
     last_sample_at: Option<Instant>,
+    /// What the last accepted window read by itself, bits a second.
+    last_window_bps: u32,
     /// Windows that qualified. Reported in the heartbeat so a field
     /// reader can tell "no confidence because the link is unbound" from
     /// "no confidence because nothing is wired up".
@@ -225,6 +227,49 @@ pub struct GoodputEstimator {
     /// unbound link now shows `(0, 0)` — nothing blocked, nothing to
     /// reject (the v1 signature was `(0, N)`).
     rejected: u64,
+}
+
+/// #5466 — whether a direct path is SLOW, or stood still once. A fast path that
+/// stands still for 300 ms in a scroll is read as slow too, one window of it, and
+/// the estimate then stands for a minute. A slow path reads so again and again:
+/// so its floor is relieved from the second window on that read under it by
+/// itself, [`Self::APART`] after the first at least, with none over it between.
+#[derive(Debug, Default)]
+pub struct SlowPath {
+    /// The first of the windows in a row that read under the floor.
+    first: Option<Instant>,
+    /// The window looked at last.
+    seen: Option<Instant>,
+    slow: bool,
+}
+
+impl SlowPath {
+    const APART: Duration = Duration::from_secs(1);
+
+    /// At each tick. `floor_bps` is the picture's floor.
+    pub fn is_slow(&mut self, goodput: &GoodputEstimator, floor_bps: u32, now: Instant) -> bool {
+        let (Some(at), Some(bps)) = (goodput.sampled_at(), goodput.estimate_bps(now)) else {
+            *self = Self::default();
+            return false;
+        };
+        let low = |bps| under(bps) < floor_bps;
+        if self.seen != Some(at) {
+            // No tick may have come while the estimate was too old.
+            let old = |seen| at.saturating_duration_since(seen) > CONFIDENCE_TTL;
+            if self.seen.is_some_and(old) {
+                *self = Self::default();
+            }
+            self.seen = Some(at);
+            if low(goodput.last_window_bps) {
+                let first = *self.first.get_or_insert(at);
+                self.slow |= at.saturating_duration_since(first) >= Self::APART;
+            } else {
+                self.first = None;
+            }
+        }
+        self.slow &= low(bps);
+        self.slow
+    }
 }
 
 impl GoodputEstimator {
@@ -262,6 +307,7 @@ impl GoodputEstimator {
             }
         });
         self.last_sample_at = Some(now);
+        self.last_window_bps = sample as u32;
         self.accepted += 1;
         true
     }
@@ -317,6 +363,42 @@ mod tests {
             elapsed: Duration::from_millis(ms),
             keyframe: false,
         }
+    }
+
+    /// #5466 — one low window is a stall and not yet a slow path; the second, a
+    /// second later, is, until the estimate is over the floor again or too old.
+    #[test]
+    fn a_path_is_slow_from_the_second_low_window_on() {
+        const FLOOR: u32 = 1_500_000;
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // Each (ms, kbit/s) is one window of 100 ms; what is said after each.
+        let run = |windows: &[(u64, u64)]| {
+            let (mut e, mut s) = (GoodputEstimator::new(), SlowPath::default());
+            assert!(!s.is_slow(&e, FLOOR, t0), "no reading");
+            let told = windows.iter().map(|&(ms, kbps)| {
+                assert!(e.observe_window(&[sample(kbps * 100 / 8, 100)], at(ms)));
+                let told = s.is_slow(&e, FLOOR, at(ms));
+                assert_eq!(s.is_slow(&e, FLOOR, at(ms + 5)), told, "no window between");
+                told
+            });
+            let told: Vec<bool> = told.collect();
+            (told, e, s)
+        };
+        assert_eq!(run(&[(0, 400), (1_000, 400)]).0, [false, true]);
+        assert_eq!(run(&[(0, 400), (900, 400)]).0, [false, false]);
+        assert_eq!(run(&[(0, 400), (900, 400), (1_800, 400)]).0[2], true);
+        // Over the floor by itself in between, though the estimate is not yet.
+        let between = [(0, 400), (1_000, 9_000), (2_000, 400), (3_000, 400)];
+        assert_eq!(run(&between).0, [false, false, false, true]);
+        // Two stalls more than a minute apart are two stalls.
+        assert_eq!(run(&[(0, 400), (61_000, 400)]).0, [false, false]);
+        // It ends with the estimate, and where the estimate is over the floor.
+        let (_, e, mut s) = run(&[(0, 400), (1_000, 400)]);
+        assert!(s.is_slow(&e, FLOOR, at(61_000)));
+        assert!(!s.is_slow(&e, FLOOR, at(61_001)));
+        let up = [(0, 400), (1_000, 400), (2_000, 40_000)];
+        assert_eq!(run(&up).0, [false, true, false]);
     }
 
     /// FR-79 V5b — a forgotten estimate is gone, and the next window starts over

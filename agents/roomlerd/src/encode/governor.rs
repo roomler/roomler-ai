@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 
 use super::aimd::{AimdController, Cause, Causes, CeilingSource, Congestion, FloorSource};
 use super::encode_pressure::{DownscaleTier, EncodePressure};
-use super::goodput::{GoodputEstimator, GoodputSink};
+use super::goodput::{GoodputEstimator, GoodputSink, SlowPath};
 use super::pipe::{Basis, MeasuredBy, PathNumber, PathView};
 use super::send_limit::{Rungs, SendLimit};
 use super::viewer_rate::{self, ViewerRateController};
@@ -367,6 +367,8 @@ pub struct RateGovernor {
     // nominal ceiling to `derived_ceiling_bps(G)` while an estimate
     // holds. The heartbeat still reports the raw estimate + counts.
     goodput: GoodputEstimator,
+    /// #5466 — whether a direct path read slow more than once.
+    slow_path: SlowPath,
     goodput_sink: GoodputSink,
     /// Stage-1 kill switch, resolved once by the pump
     /// (`encode::measured_ceiling_enabled` — env/config
@@ -655,6 +657,7 @@ impl RateGovernor {
             tier: DownscaleTier::new(),
             auto_res_cap: None,
             goodput: GoodputEstimator::new(),
+            slow_path: SlowPath::default(),
             goodput_sink: GoodputSink::new(),
             pace: super::encode_pressure::FpsPace::new(),
             sw_pace: super::encode_pressure::SoftwarePace::new(),
@@ -1378,9 +1381,12 @@ impl RateGovernor {
         //
         // #5466 — and on a direct path under `queue_time`: there the ceiling
         // above already goes under the reading, and a large desktop's floor
-        // (2.46 Mbps at 2560x1600) raised it back.
+        // (2.46 Mbps at 2560x1600) raised it back. From the second low reading
+        // on: a fast path's one stall reads as slow a path as a slow one's.
         let mut floor_src = FloorSource::Area;
-        let floor_bps = match measured_bps.or_else(|| self.carried_bps(now, constrained)) {
+        let slow = self.slow_path.is_slow(&self.goodput, floor_bps, now);
+        let direct_bps = self.carried_bps(now, constrained).filter(|_| slow);
+        let floor_bps = match measured_bps.or(direct_bps) {
             Some(g) if self.slow_link.floor_relief => {
                 let relieved = super::goodput::measured_floor_bps(
                     g,
@@ -3721,10 +3727,18 @@ mod tests {
         );
     }
 
-    /// A DIRECT session of the shipped flags with `queue_time` as given, 12
-    /// sends of `bytes` behind it that took 20.2 ms each, 24 s ago, and a full
-    /// send channel ever since.
+    /// A DIRECT session of the shipped flags with `queue_time` as given, two
+    /// windows behind it with 12 sends of `bytes` each that took 20.2 ms, the
+    /// second 24 s ago, and a full send channel ever since.
     fn a_direct_session_measured(queue_time: bool, bytes: u64) -> (RateGovernor, Instant) {
+        a_direct_session_that_read(queue_time, bytes, 2)
+    }
+
+    fn a_direct_session_that_read(
+        queue_time: bool,
+        bytes: u64,
+        windows: u64,
+    ) -> (RateGovernor, Instant) {
         let start = Instant::now();
         let flags = GovernorFlags {
             queue_time,
@@ -3732,11 +3746,15 @@ mod tests {
         };
         let mut g = RateGovernor::new(30, DEPTH, flags, 0, None, start);
         let sink = g.goodput_sink();
-        for _ in 0..12 {
-            sink.record(bytes, Duration::from_micros(20_248));
+        let mut t = start;
+        for _ in 0..windows {
+            for _ in 0..12 {
+                sink.record(bytes, Duration::from_micros(20_248));
+            }
+            t += Duration::from_secs(2);
+            g.tick_viewer_window(t, 30, || 0, || 0, || 0, false, |o| o, 0);
+            g.pre_encode_tick(CEILING, crate::encode::MIN_BITRATE_BPS, false, 0, t);
         }
-        let mut t = start + Duration::from_secs(2);
-        g.tick_viewer_window(t, 30, || 0, || 0, || 0, false, |o| o, 0);
         for _ in 0..40 {
             t += Duration::from_millis(600);
             g.pre_encode_tick(CEILING, crate::encode::MIN_BITRATE_BPS, false, 0, t);
@@ -3771,6 +3789,11 @@ mod tests {
             a_direct_session_measured(true, 100).0.relieved_floor_bps(),
             Some(200_000)
         );
+        // One reading is a stall's as well: the floor stays the picture's.
+        let (once, t1) = a_direct_session_that_read(true, 1_000, 1);
+        assert_eq!(once.carried_bps(t1, false), Some(395_100));
+        assert_eq!(once.relieved_floor_bps(), None);
+        assert_eq!(once.applied_bps(), nominal);
         // 7.9 Mbit/s: no floor of 1.5 is over 85 % of that.
         let (fast, _) = a_direct_session_measured(true, 20_000);
         assert_eq!(fast.relieved_floor_bps(), None);
