@@ -2402,8 +2402,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_change_of_our_network_gives_an_address_one_more_try() {
         let one = Some((DirectTier::Lan, LAN_1.to_string()));
-        let changes: [fn(&mut PathShadow); 2] =
-            [|s| s.mon.on_network_changed(), |s| s.mon.on_local_rebuild()];
+        let changes: [fn(&mut PathShadow); 2] = [
+            |s| s.mon.on_network_changed(),
+            |s| s.mon.on_local_rebuild(&[]),
+        ];
         for change in changes {
             let mut p = Pair::new().await;
             p.at = Some(LAN_1.parse().unwrap());

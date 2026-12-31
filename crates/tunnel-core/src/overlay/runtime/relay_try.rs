@@ -1629,6 +1629,7 @@ mod tests {
             &mut e.bq,
             &mut alloc_q,
             &e.tun,
+            &[],
         )
         .await;
         assert!(e.probes.values().any(|p| p.beside.is_some()));

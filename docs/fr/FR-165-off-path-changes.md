@@ -24,7 +24,7 @@ to Ethernet. The bound on published Majors stays where netstate's flap guard put
 
 ### What a container's end does on master
 
-- The sample keeps every non-loopback address, link-local IPv4 and IPv6 included (`netstate.rs:1014-1026`). An
+- The sample keeps every non-loopback address, link-local IPv4 and IPv6 included (`netstate.rs:1042-1054`). An
   interface with no address is not in the snapshot.
 - `diff` counts IPv4 losses by address and IPv6 losses by count (`netstate.rs:307-323`), and any loss is a Major
   (`:337-341`). A host-side veth whose only address is link-local, a Docker bridge, `kube-ipvs0` dropping a
@@ -75,9 +75,9 @@ Master asserts this demotion today: the test
 
 - **The reconnect ladder's receiver is never drained** (`signaling.rs:1567-1576`, read at `:2090-2098`). It is
   subscribed once and read only while the ladder waits. A Major kept from the connected period ends its first wait.
-- **A lagged receiver reads as a Major for a tunnel flow's backoff** (`netstate.rs:678-682`). The flow does not read
+- **A lagged receiver reads as a Major for a tunnel flow's backoff** (`netstate.rs:691-695`). The flow does not read
   its receiver during a cycle's ladder, so on a busy host a lag alone cuts the backoff.
-- **The overlay's DNS probe restarts its waits on each Major** (`runtime.rs:3802-3807`). Those waits grow to 15 min
+- **The overlay's DNS probe restarts its waits on each Major** (`runtime.rs:3810-3815`). Those waits grow to 15 min
   and carry jitter, so that a SOC does not read the lookups as a beacon (`dns_probe.rs:30-37`). A Major every few
   minutes undoes that spacing.
 
@@ -96,11 +96,11 @@ Master asserts this demotion today: the test
 |---|---|---|---|
 | 1 | Control loop, connected (`signaling.rs:2852-2853`; `:3280-3337`) | resets the slowness treadmill, pings now with a 2×10 s verdict, starts FR-22's race; one receiver per org loop | a move of this socket's path |
 | 2 | Reconnect ladder (`:1536-1545`; `:2059-2067`) | ends the wait, restarts the flat redial, resets the treadmill | a control-path move during this wait |
-| 3 | Overlay DNS probe (`runtime.rs:2781-2782`; `:3802-3807`) | measures now and restarts its waits | the resolver's path |
-| 4 | Overlay roam lane (`runtime.rs:3816-3859`, `lifecycle.rs:592-603`) | every material delta, not Major-keyed | out of scope here: D4 |
-| 5 | Overlay Major fast lane (`runtime.rs:3884-3959`) | resets the dialer latch, drops netcheck's vector, wipes path evidence, revalidates every direct carrier | a control-path move, or a plane address lost |
-| 6 | Overlay route wave (`runtime.rs:3964-4001`) | every delta, 3 s apart | unchanged |
-| 7 | Overlay lag (`runtime.rs:4003-4018`) | regathers and re-selects | unchanged |
+| 3 | Overlay DNS probe (`runtime.rs:2784-2785`; `:3810-3815`) | measures now and restarts its waits | the resolver's path |
+| 4 | Overlay roam lane (`runtime.rs:3824-3867`, `lifecycle.rs:592-603`) | every material delta, not Major-keyed | out of scope here: D4 |
+| 5 | Overlay Major fast lane (`runtime.rs:3892-3967`) | resets the dialer latch, drops netcheck's vector, wipes path evidence, revalidates every direct carrier | a control-path move, or a plane address lost |
+| 6 | Overlay route wave (`runtime.rs:3972-4013`) | every delta, 3 s apart | unchanged |
+| 7 | Overlay lag (`runtime.rs:4015-4030`) | regathers and re-selects | unchanged |
 | 8 | Tunnel flow backoff (`client_mgr.rs:2163-2179`, `netwatch.rs:69-79`) | retries now | a control-path move during this wait |
 | 9 | Tunnel re-upgrade schedule (`client_mgr.rs:2433-2440`) | resets the probe timer | a control-path move |
 | 10 | Route reconciler (`route_reconciler.rs:318-335`) | clears every pending route's backoff | a control-path move |
@@ -112,7 +112,7 @@ Three comments rest on "at most one Major per 120 s" and move with the phase tha
 ### P0: the read, and the interface on the line
 
 - **The read** runs on the current deploy, before any change. Over a day it counts four kinds of line:
-  - `severity=Major control_path=false` on netstate's line (`netstate.rs:913-921`);
+  - `severity=Major control_path=false` on netstate's line (`netstate.rs:941-949`);
   - `MAJOR network change — probing the control WS now` (`signaling.rs:3293`);
   - the race's record (`handover.rs:70-71`);
   - on the pods, `agent WS closed before its hello: an unused hand-over probe`
@@ -166,13 +166,13 @@ review of P1 found these cases, and the field read expects them:
 
 - **The socket's local address is noted** beside its peer when it connects (`ws_connect.rs:435-451`). It is
   canonicalised, so a v4-mapped address compares as IPv4.
-- **netstate keeps those addresses** (`ControlPeers`, `netstate.rs:541-577`). The sample records which interfaces hold
-  one (`sample_snapshot`, `:1004-1061`), and so does the control-peer baseline (`:837-862`). `lost_on_control_path`
+- **netstate keeps those addresses** (`ControlPeers`, `netstate.rs:545-581`). The sample records which interfaces hold
+  one (`sample_snapshot`, `:1032-1089`), and so does the control-peer baseline (`:862-883`). `lost_on_control_path`
   adds those interfaces to the path. This needs no extra route lookup: the sample already lists every address.
 - **`NetDelta::control_known`** is true when the earlier snapshot held a route to a server or a socket's interface. It
-  is false in three cases: with the server-route switch off (`netstate.rs:529-531`, `crates/tunnel-core/src/env.rs:313-319`),
+  is false in three cases: with the server-route switch off (`netstate.rs:532-534`, `crates/tunnel-core/src/env.rs:313-319`),
   with P2's switch off, and before the first connect.
-- **`MoveKind::ControlPathMajor`** (beside `netstate.rs:690-716`) is a material Major with
+- **`MoveKind::ControlPathMajor`** (beside `netstate.rs:703-729`) is a material Major with
   `control_path_moved || !control_known`. A lag counts as one, and a closed stream does not.
 
 **Why P2 comes before P3.** Windows keeps a socket opened on Wi-Fi on Wi-Fi after Ethernet takes the far lookup. When
@@ -188,9 +188,9 @@ shipped without P2, that socket would not be probed and would wait for its keepa
   - The treadmill resets (`:3284`, `:2096`) follow the same rule, so container churn no longer re-arms cycling on a
     throttled corporate path (`:487-501`).
 - **P4, the overlay.**
-  - The DNS kick (`runtime.rs:3802`) reads `ControlPathMajor`.
-  - The fast lane (`:3875`) runs on `ControlPathMajor`, or on a published Major after which an address in
-    `direct_ctx.my_ips` is gone. The snapshot is sent before the delta (`netstate.rs:949-950`).
+  - The DNS kick (`runtime.rs:3810`) reads `ControlPathMajor`.
+  - The fast lane (`:3883`) runs on `ControlPathMajor`, or on a published Major after which an address in
+    `direct_ctx.my_ips` is gone. The snapshot is sent before the delta (`netstate.rs:977-978`).
 - **P5, tunnel flows and the route reconciler.**
   - `netstate::next_major` gains a sibling, `next_control_major`, with the same lag rule.
   - Each backoff starts on a fresh receiver (`client_mgr.rs:2163`), and the reconciler takes one after each pass
@@ -217,7 +217,7 @@ The integration race (`crates/tests/src/agent_handover_tests.rs:511-516`, throug
 
 Each cell fails on master first. The netstate cells use the module's own helpers:
 
-- `snap`, `under_exit` and `Logs` (`netstate.rs:1829`, `:1862`, `:2325-2365`);
+- `snap`, `under_exit` and `Logs` (`netstate.rs:1861`, `:1894`, `:2357-2397`);
 - `Nic`, `host` and `not_as_wanted` (`:2719-2753`);
 - the step-sampler monitor that `:2935-3028` uses.
 

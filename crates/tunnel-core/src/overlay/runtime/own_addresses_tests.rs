@@ -6,11 +6,15 @@
 
 use std::sync::{Condvar, Mutex, MutexGuard};
 
+use boringtun::noise::{Tunn, TunnResult};
+use boringtun::x25519::PublicKey;
+
 use super::super::carrier_plane::CarrierPlane;
+use super::super::direct::tests::fake_stun_server;
 use super::super::netstate::{NetDelta, Severity};
-use super::tests::{IdleTun, net};
+use super::tests::{IdleTun, net, peer};
 use super::*;
-use crate::env::test_env;
+use crate::env;
 use crate::look::Look;
 
 const A: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
@@ -29,6 +33,8 @@ struct Computer {
 struct State {
     lan: Ipv4Addr,
     held: bool,
+    /// So many of the next questions fail.
+    fails: usize,
     asked: usize,
     out: usize,
     most_out: usize,
@@ -39,6 +45,7 @@ impl Computer {
         let state = State {
             lan: A,
             held: false,
+            fails: 0,
             asked: 0,
             out: 0,
             most_out: 0,
@@ -57,6 +64,10 @@ impl Computer {
         let mut state = self.state();
         let ip = state.lan;
         state.asked += 1;
+        if state.fails > 0 {
+            state.fails -= 1;
+            return None;
+        }
         state.out += 1;
         state.most_out = state.most_out.max(state.out);
         self.moved.notify_all();
@@ -85,13 +96,14 @@ impl Computer {
 }
 
 /// The sockets that every interface has are off: a test binds loopback only.
-fn on_loopback() -> [test_env::Saved; 2] {
-    ["OVERLAY_PUBLIC_DIRECT", "OVERLAY_SRFLX"].map(|switch| {
-        let restore = test_env::Saved::cleared(switch);
-        // Before the runtimes of the cell, and the restore after them.
-        unsafe { test_env::set(switch, "0") };
-        restore
-    })
+pub(super) fn on_loopback() -> env::Switched {
+    env::switched(&[("OVERLAY_PUBLIC_DIRECT", "0"), ("OVERLAY_SRFLX", "0")])
+}
+
+/// One of the two is on, as it is outside of a test: this computer looks for its public
+/// address, and takes a handshake from an address it does not know.
+fn on_loopback_and_public() -> env::Switched {
+    env::switched(&[("OVERLAY_PUBLIC_DIRECT", "0"), ("OVERLAY_SRFLX", "1")])
 }
 
 /// A computer of the cell's own, and the question about it.
@@ -120,7 +132,8 @@ fn workers(n: usize) -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// What an overlay tells its server it listens on, one entry a join, and when.
+/// What an overlay tells its server it listens on, one entry a join, and when. Its public
+/// address is an entry of its own.
 type Told = Arc<Mutex<Vec<(Instant, Vec<String>)>>>;
 
 fn joins(on: &tokio::runtime::Runtime) -> (mpsc::Sender<ClientMsg>, Told) {
@@ -129,7 +142,12 @@ fn joins(on: &tokio::runtime::Runtime) -> (mpsc::Sender<ClientMsg>, Told) {
     let writes = told.clone();
     on.spawn(async move {
         while let Some(msg) = said.recv().await {
-            if let ClientMsg::OverlayJoin { endpoints, .. } = msg {
+            if let ClientMsg::OverlayJoin { endpoints, .. }
+            | ClientMsg::OverlaySrflx {
+                candidates: endpoints,
+                ..
+            } = msg
+            {
                 writes.lock().unwrap().push((Instant::now(), endpoints));
             }
         }
@@ -144,8 +162,15 @@ fn told(told: &Told, ip: Ipv4Addr) -> usize {
     told.lock().unwrap().iter().filter(has).count()
 }
 
+/// The last entry.
+fn told_last(told: &Told) -> Option<Vec<String>> {
+    let told = told.lock().unwrap();
+    told.last().map(|(_, endpoints)| endpoints.clone())
+}
+
 /// One organisation's overlay on the computer that `look` asks about.
 struct Org {
+    key: PublicKey,
     events: mpsc::Sender<OverlayEvent>,
     told: Told,
     task: tokio::task::JoinHandle<()>,
@@ -158,9 +183,23 @@ impl Org {
         plane: Option<&Arc<CarrierPlane>>,
         network: &tokio::sync::broadcast::Sender<NetDelta>,
     ) -> Self {
+        Self::start_with(on, look, plane, network, vec![], vec![])
+    }
+
+    /// Its netmap names these STUN servers and peers.
+    fn start_with(
+        on: &tokio::runtime::Runtime,
+        look: &'static Look<Arc<Adapters>>,
+        plane: Option<&Arc<CarrierPlane>>,
+        network: &tokio::sync::broadcast::Sender<NetDelta>,
+        stun_urls: Vec<String>,
+        peers: Vec<NetmapPeer>,
+    ) -> Self {
         let (out, told) = joins(on);
         let tun: TunFactory = Box::new(|_, _, _| Ok(Arc::new(IdleTun) as Arc<dyn TunIo>));
-        let mut runtime = OverlayRuntime::new_relay(WgKeypair::generate(), out, tun, 1280);
+        let keys = WgKeypair::generate();
+        let key = keys.public;
+        let mut runtime = OverlayRuntime::new_relay(keys, out, tun, 1280);
         runtime.adapters = look;
         runtime.test_net_watch = Some(network.subscribe());
         let (events, for_it) = mpsc::channel(16);
@@ -170,12 +209,38 @@ impl Org {
             self_ip: "198.51.100.1".into(),
             network: OverlayNetworkInfo {
                 cidr: "198.51.100.0/24".into(),
+                stun_urls,
                 ..net()
             },
-            peers: vec![],
+            peers,
         };
         events.blocking_send(netmap).unwrap();
-        Self { events, told, task }
+        Self {
+            key,
+            events,
+            told,
+            task,
+        }
+    }
+
+    /// The same on the shared sockets of a computer that does not say its address in time.
+    /// It says it once the overlay runs without one.
+    fn starts_late(
+        on: &tokio::runtime::Runtime,
+        (pc, look): (&Computer, &'static Look<Arc<Adapters>>),
+        network: &tokio::sync::broadcast::Sender<NetDelta>,
+        stun_urls: Vec<String>,
+        peers: Vec<NetmapPeer>,
+    ) -> Self {
+        let plane = CarrierPlane::asking(look);
+        pc.hold();
+        let org = Self::start_with(on, look, Some(&plane), network, stun_urls, peers);
+        until("a join", || told_last(&org.told).is_some());
+        // Its loop runs behind the first search for a public address.
+        until("the loop", || org.serves(on));
+        assert!(!plane.is_bound(), "there is no address yet");
+        pc.let_go();
+        org
     }
 
     /// Whether its loop does what comes in: a new control connection is told where the
@@ -322,6 +387,95 @@ fn a_start_does_not_wait_for_good() {
         on.shutdown_timeout(Duration::from_secs(5));
     }
     assert!(stood.is_empty(), "stood still (above), shared: {stood:?}");
+}
+
+/// #5346 — a computer that cannot list its addresses is not one without any. It fails once
+/// at the start, and later three times in a row while everything is bound anew: for the
+/// shared sockets twice, and for the overlay that has not got any. Its network does not
+/// change, and it is asked again.
+#[test]
+fn a_list_that_failed_is_asked_for_again() {
+    let _switches = on_loopback();
+    computer!(PC, LOOK);
+    let on = workers(4);
+    let (network, _) = tokio::sync::broadcast::channel(16);
+    let plane = CarrierPlane::asking(&LOOK);
+    PC.state().fails = 1;
+    let org = Org::start(&on, &LOOK, Some(&plane), &network);
+    let has_it = || told_last(&org.told).is_some_and(|e| !e.is_empty());
+    let has_none = || told_last(&org.told).is_some_and(|e| e.is_empty());
+    until("a join without an address", has_none);
+    until("its address", has_it);
+    until("the loop", || org.serves(&on));
+
+    PC.state().fails = 3;
+    on.block_on(async { plane.request_rebuild("resume", true) });
+    until("a join without an address, again", has_none);
+    until("its address, again", has_it);
+    assert_eq!(PC.state().fails, 0);
+    drop(org);
+    on.shutdown_timeout(Duration::from_secs(5));
+}
+
+/// #5346 — the sockets of a late start come behind the first search for a public address,
+/// which found none to ask through. The next one was 20 s later, then a minute.
+#[test]
+fn a_late_start_looks_for_its_public_address_at_once() {
+    let _switches = on_loopback_and_public();
+    computer!(PC, LOOK);
+    let on = workers(2);
+    let (network, _) = tokio::sync::broadcast::channel(16);
+    let (stun, _answers) = on.block_on(fake_stun_server([203, 0, 113, 9], 5000));
+    let stun_urls = vec![format!("stun:{stun}")];
+    let org = Org::starts_late(&on, (&PC, &LOOK), &network, stun_urls, vec![]);
+    let began = Instant::now();
+    // Behind the join with the sockets: the server forgets with a join what it had.
+    let public = Some(vec!["203.0.113.9:5000".to_string()]);
+    let is_told = || told(&org.told, A) > 0 && told_last(&org.told) == public;
+    while !is_told() && began.elapsed() < Duration::from_secs(12) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (is_told, after) = (is_told(), began.elapsed());
+    println!("the public address is told {is_told}, after {after:.1?}");
+    drop(org);
+    on.shutdown_timeout(Duration::from_secs(5));
+    assert!(is_told, "not in {after:?}");
+}
+
+/// #5346 — a late start had no sockets as its loop began. A peer that dials in from an
+/// address nobody knows, behind a NAT or on another port than before, is answered all the
+/// same once there are.
+#[test]
+fn a_late_start_answers_a_peer_from_an_address_it_does_not_know() {
+    let _switches = on_loopback_and_public();
+    computer!(PC, LOOK);
+    let on = workers(2);
+    let (network, _) = tokio::sync::broadcast::channel(16);
+    let keys = WgKeypair::generate();
+    let peers = vec![peer(&keys, "198.51.100.2")];
+    let org = Org::starts_late(&on, (&PC, &LOOK), &network, vec![], peers);
+    until("its address", || told(&org.told, A) > 0);
+
+    let from = std::net::UdpSocket::bind((C, 0)).unwrap();
+    from.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut session = Tunn::new(keys.secret, org.key, None, None, 1, None);
+    let (mut knocks, mut answered) = (0, false);
+    while !answered && knocks < 10 {
+        let mut buf = [0u8; 256];
+        let TunnResult::WriteToNetwork(knock) = session.format_handshake_initiation(&mut buf, true)
+        else {
+            panic!("no handshake");
+        };
+        from.send_to(knock, (A, direct::direct_port())).unwrap();
+        knocks += 1;
+        // The answer to a handshake is a message of the type 2.
+        answered = from.recv(&mut buf).is_ok() && buf[0] == 2;
+    }
+    println!("answered {answered}, after {knocks} handshakes");
+    drop(org);
+    on.shutdown_timeout(Duration::from_secs(5));
+    assert!(answered, "nobody answers");
 }
 
 /// The network changes a second time while the computer is asked after the first change:

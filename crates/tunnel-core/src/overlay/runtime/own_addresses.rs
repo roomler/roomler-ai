@@ -150,8 +150,16 @@ impl OverlayRuntime {
             own.ask();
         }
         let now_ips = listed.lan_ips();
-        let plane_ips = direct_ctx.map_or(&[][..], |c| &c.my_ips);
-        if pending_rebuild.is_none() && !direct::same_lan(&now_ips, plane_ips) {
+        let shared = self.carrier_plane.as_ref();
+        // #5346 — a loop that is behind on the plane's last rebuild goes by the plane's
+        // list: the next change may be here before its tick.
+        let plane_ips = match pending_rebuild {
+            Some(_) => shared.and_then(|p| p.bound_to()),
+            None => Some(direct_ctx.map_or_else(Vec::new, |c| c.my_ips.clone())),
+        };
+        if let Some(plane_ips) = plane_ips
+            && !direct::same_lan(&now_ips, &plane_ips)
+        {
             info!(
                 ?now_ips,
                 ?plane_ips,
