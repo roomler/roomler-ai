@@ -53,6 +53,9 @@ pub(crate) mod hevc_window;
 pub(crate) mod high_refresh;
 /// FR-77 P4 — the VAAPI device + frame pools (`*_vaapi` encoders only).
 pub(crate) mod hwframes;
+/// #4678 — the padding of an encoder's input holds the picture's edge.
+#[cfg(feature = "ffmpeg-encoder")]
+pub(crate) mod padding;
 /// FR-118 P5 — VideoToolbox takes the capture's IOSurface (macOS).
 #[cfg(all(
     target_os = "macos",

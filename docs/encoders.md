@@ -882,7 +882,7 @@ proved `copy_readback`; with it, every form proved, as the service's own run had
 A QSV cell's GPU input is a frame pool derived from the capture's own D3D11 device
 (`QsvGpuInput::open`, `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs:334`). A capture rebuild
 (a lock edge, a desktop switch, `ACCESS_LOST`) makes a new device, and the encoder reopens on it
-(`follow_capture_device`, `agents/roomlerd/src/encode/ffmpeg/encoder.rs:2995`), which blocks for
+(`follow_capture_device`, `agents/roomlerd/src/encode/ffmpeg/encoder.rs:3001`), which blocks for
 0.6-0.9 s on Iris Xe. R5 gives the encoder a device of its own
 ([FR-135 §6.3](fr/FR-135-one-rc-media-pipeline.md#63-zero-copy-on-each-os-and-backend),
 [FR-167 §3.1](fr/FR-167-rc-media-pipeline-finished.md#31-the-phases-fr-135-did-not-build)). The capture writes on its device A, the encoder reads on a device B made by A's adapter
@@ -1961,6 +1961,32 @@ as a remote desktop cannot carry reordering delay — and the Vulkan tuning hint
 (`tune=ull`, `usage=stream`) ride the tier-protected option group so a driver
 that rejects them costs the knob, never the open.
 
+### Who writes the padding (#4678)
+
+An encoder codes whole blocks, so it reads more rows and columns than the picture
+has. The stream's header hides them, and a viewer can still show a trace of them:
+where its GPU makes the colour of the last visible row from that chroma row and the
+next, hidden one, three parts to one. Zero is green in YUV, so padding that nobody
+wrote drew a dark green line (0, 38, 0) under a black desktop, with a header that was
+right. A viewer that cuts the picture out before it makes the colours shows nothing,
+so a clean browser is no proof: read the hidden rows (`ffmpeg -flags2 +ignorecrop`).
+
+| Encoder | The frame it is handed | Its padding is written by |
+|---|---|---|
+| `hevc_vaapi` | whole blocks, 64x16 | **us**, `padding::extend_edges`. FFmpeg 9.0.1 aligns to 8 rows and states 4 of the 12 for 900 rows, none for 1080, and Mesa's `radeonsi` reads what is not stated from the surface (`radeon_vcn_enc_hevc_get_session_param`) |
+| `h264_vaapi` | the picture | the chip: FFmpeg states all of it, and `radeonsi` repeats the last row for as much as is stated. Read in a stream of that chip: its hidden rows are the last row |
+| `av1_vaapi`, `vp9_vaapi` | the picture | the driver; no host with one was read |
+| `*_qsv` from memory | the picture | FFmpeg, which repeats the edge in a copy of its own (`qsvenc_fill_padding_area`) |
+| `*_qsv` on GPU frames (`zero_copy`, off by default) | a 16-aligned texture | ⚠️ nobody: `gpu_input.rs`'s converter writes the picture's rectangle and leaves the rest of the texture. By the source `h264_qsv` and `hevc_qsv` read those rows at 1080 lines; it was not read on a chip and is open |
+| `*_nvenc`, `*_amf`, `*_videotoolbox`, `*_mf` | the picture, in memory or on the GPU | the vendor's runtime |
+| `*_d3d12va`, `*_vulkan` | the picture | the driver: both are told the picture's size with the frame |
+| openh264, libvpx | the picture | the library |
+
+⚠️ Do not make every pool whole blocks. A D3D12 encoder takes its resolution from
+the pool's size (`d3d12va_encode.c`, `ctx->resolution`) and a Vulkan one the coded
+extent (`vulkan_encode.c`, `srcPictureResource`), so there it would change what is
+coded, not what is hidden.
+
 ### VAAPI on Linux (FR-77 P4)
 
 | Piece | Where | Note |
@@ -1971,6 +1997,7 @@ that rejects them costs the knob, never the open.
 | the device | `vaapi::device()` — a `OnceLock` | pinned `vaapi_device` → `/dev/dri/renderD128`…`135` that exist; every encoder, probe and rebuild in the process uses the same node |
 | options | `rc_mode=VBR` on `b:v` = the cap, HRD window, `profile=rext` for HEVC 4:4:4, `async_depth=1` (tier-protected) | no `qp`/`quality` on top of the driver's VBR; a forced I picture is an IDR in `vaapi_encode`. ⚠️ Measured on `h264_vaapi` (Raphael iGPU, 2026-11-02): one scroll delivered 10.7 Mbps under a cap of 2.55, 3.0 and 5.84 M alike, so that cap did not bound the bytes in this range ([FR-35](fr/FR-35-relay-ceiling-learns-the-pair.md#the-kill-switch-ab-2026-11-02)) |
 | the visible picture (#4678) | `hevc_window::exact`, called by `drain_packets` for every packet of `hevc_vaapi` and of no other encoder (`agents/roomlerd/src/encode/ffmpeg/hevc_window.rs`) | an encoder codes whole blocks and its header says how much to hide. FFmpeg 9.0.1 hides what IT added (900 rows → 904). Mesa's `radeonsi` codes 64x16 (→ 912), writes 912 into the header and keeps FFmpeg's window, so 908 rows were shown, 8 of them green, and a click near the bottom landed up to 8 rows too high. A 1080-row desktop got no window at all. Mesa reports its alignment only when it was built against libva 2.21 or newer, and Ubuntu 24.04 has 2.20. The window is therefore written again from the coded size and the size asked for; a header that is right leaves byte for byte as it came. `hevc_vulkan` needs none of it: RADV widens the window itself |
+| the padding (#4678) | `padding::input_size` and `padding::extend_edges` (`agents/roomlerd/src/encode/ffmpeg/padding.rs`) | hidden rows are still read: a viewer's GPU can make the last visible row's colour from that chroma row and the next one. `hevc_vaapi`'s frame pool is therefore whole blocks (64x16), and the frame it uploads repeats the picture's last column and row to its edges: [who writes the padding](#who-writes-the-padding-4678) |
 | cells | `*_vaapi` after the vendor names, `hw: true` by construction | `hevc_vaapi:yuv444` and `vp9_vaapi:yuv444` on the built-in denylist until a driver proves the packed 4:4:4 open |
 
 **The positive cell is AMD.** jupiter and zeus (Raphael iGPU, VCN 3.1, Mesa's
@@ -2409,7 +2436,7 @@ What a rate move costs decided the shape of the rate-control code: nine of its
 heuristics exist only to ration that cost
 ([FR-62](fr/FR-62-encoder-rate-changes-without-an-idr.md)). The pump hands every
 AIMD target to `FfmpegEncoder::set_bitrate`
-(`agents/roomlerd/src/encode/ffmpeg/encoder.rs:3161`), which snaps it to the
+(`agents/roomlerd/src/encode/ffmpeg/encoder.rs:3167`), which snaps it to the
 session's ladder first and returns when the rung is the one already running: today's,
 100 k … 25 M (`encode/aimd.rs:507`, `coarsen_bitrate` at `:527`), or on a session whose
 `high_refresh` path is on, the same rungs and eight more up to 160 M (`Ladder`,
@@ -2518,7 +2545,7 @@ FFmpeg it links cannot disagree. The macOS builder carries no patch today.
 | `encoder_inplace_rate` / `ROOMLERD_ENCODER_INPLACE_RATE` (`encode/mod.rs:390`) | off | ON: QSV applies in place (measured broken on Iris Xe) and NVENC sizes its buffer to the open's window (`inplace_rate_bufsize`, `:403`). OFF is the pre-A1 behaviour, pinned by `encode::tests::inplace_rate_off_writes_the_pre_a1_one_times_window` and `encoder::tests::rate_mode_resolves_per_backend_and_flag` | QSV has an in-place path (patch 0004) or the arm is dropped |
 | `ROOMLERD_ENCODER_NVENC_ASSUME_IDR` (`:371`) | off | reverts NVENC to the IDR-rationing pump path | a release of constrained NVENC heartbeats with `idr_count` flat across `rate_moves` |
 | `bg_rebuild_constrained` (`:515`) | on | a constrained session's rebuild runs off-thread (#1254), adopted at quiet | never while a rebuild backend exists |
-| `qsv_rate_mode` / `ROOMLERD_QSV_RATE_MODE` (`encode/ffmpeg/encoder.rs:3642`) | `cbr` | `qvbr`: an HEVC or H.264 QSV open leaves constant bitrate for QVBR, its target at 0.9 × the cap, and every rebuild follows ([below](#qsv-off-constant-bitrate-fr-148-p2)). `cbr` is today's open, byte for byte | FR-148 P5 deletes the constant-bitrate path, and the switch with it |
+| `qsv_rate_mode` / `ROOMLERD_QSV_RATE_MODE` (`encode/ffmpeg/encoder.rs:3648`) | `cbr` | `qvbr`: an HEVC or H.264 QSV open leaves constant bitrate for QVBR, its target at 0.9 × the cap, and every rebuild follows ([below](#qsv-off-constant-bitrate-fr-148-p2)). `cbr` is today's open, byte for byte | FR-148 P5 deletes the constant-bitrate path, and the switch with it |
 
 **Open**: QSV's `mfxExtEncoderResetOption` (patch 0004, an FFmpeg-level change),
 VideoToolbox's A0 on a Mac, and A4's per-backend retirements — NVENC can shed its
@@ -2541,11 +2568,11 @@ is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:104
 a rebuild-bound rate apply that waits for quiet waits for good: 0 rate moves in 16,719 s.
 
 `qsv_rate_mode = qvbr` (`ROOMLERD_QSV_RATE_MODE`) opens HEVC and H.264 QSV off that
-equality. `QsvRateOpen` (`encoder.rs:3615`) decides it once per open inside
+equality. `QsvRateOpen` (`encoder.rs:3621`) decides it once per open inside
 `build_encoder`, so every open that function makes is decided the same way: a session's
 first open (`new_with_dispatch_opts`, `encoder.rs:1768`), the probe's, the
-make-before-break rebuild (`open_rebuilt`, `:2735`), the rate, resolution and GPU-device
-reopens (`reopen`, `:2779`), the `vp9_qsv` probe (`:1518`) and a recording's.
+make-before-break rebuild (`open_rebuilt`, `:2740`), the rate, resolution and GPU-device
+reopens (`reopen`, `:2784`), the `vp9_qsv` probe (`:1518`) and a recording's.
 
 ```mermaid
 flowchart TD
@@ -2631,7 +2658,7 @@ Under `inflight_budget = on` the in-flight budget holds frames on a relayed sess
 ([FR-148](fr/FR-148-path-measured-plan-follows.md) D51, B4). Both data-channel pumps run
 that gate before they capture: the FFmpeg pump re-polls it every 2 ms
 (`agents/roomlerd/src/peer.rs:8760-8850`) and captures after it (`:8899`), and its
-encoder stamps each frame with the capture's time (`encoder.rs:96-99`, `:2455-2460`), so
+encoder stamps each frame with the capture's time (`encoder.rs:96-99`, `:2460-2465`), so
 a hold of H ms reaches the encoder as a pts gap of one interval plus H. libvpx, the
 VP9-444 pump's encoder, grants that gap: after a 500 ms hold its next three seconds
 carried 826, 500 and 411 kB against 389 kB for a second on time. That is why that pump
@@ -2642,7 +2669,7 @@ That charge does not reach the FFmpeg pump, so O18 asked what its encoders do wi
 same gap.
 
 **Every NVENC and AMF encoder holds, to the byte.** `o18_spend_after_a_hold`
-(`encoder.rs:5172-5584`) opens each encoder as a relayed session does (`new_preferred`
+(`encoder.rs:5178-5590`) opens each encoder as a relayed session does (`new_preferred`
 with `constrained`, as `FfmpegDcCodec::open` does at
 `agents/roomlerd/src/peer.rs:5733-5736`; `hevc_nvenc`
 4:4:4 through `new_hevc_adaptive`) and feeds it two arms, a fresh encoder each: three
