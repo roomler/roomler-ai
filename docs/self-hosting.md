@@ -66,9 +66,7 @@ runs, not what you run.
 
 ## Quickstart
 
-**You need** Docker with Compose v2, ~4 GB RAM, and ~10 GB disk. Below Docker Engine 29,
-a Docker restart can [cost you the relay until you run `up -d`](#after-a-reboot-or-a-docker-restart);
-the rest of the product comes back by itself.
+**You need** Docker with Compose v2, ~4 GB RAM, and ~10 GB disk.
 
 ```bash
 git clone https://github.com/roomler/roomler-ai.git
@@ -277,10 +275,9 @@ Two settings decide whether it works:
 
 - `ROOMLER_ANNOUNCED_IP` — the address browsers send to. `127.0.0.1` works only
   for calls made on the host itself.
-- the RTC port range — 32 ports are mapped by default, enough to try it out. To
-  widen it, change `40000-40031` in the `roomler` service's `ports:` and
-  `ROOMLER__MEDIASOUP__RTC_MAX_PORT` together. Docker runs a proxy process per
-  mapped port by default, so map what you need rather than all of 40000–49999.
+- `ROOMLER_MEDIA_MAX_PORT` — the last media port; the first is 40000. It decides how many
+  people can be in calls at once: 16 with the default, 40031. See
+  [more people in calls](#more-people-in-calls).
 
 ⚠️ Don't give the `roomler` service `network_mode: host` with this compose file.
 The compose service names stop resolving on the host network, so the server loops
@@ -290,9 +287,65 @@ If signalling looks perfect and no video arrives, this is nearly always the
 cause. `connect_transport` succeeding proves only that the client sent its DTLS
 parameters — it says nothing about whether packets can flow.
 
+### More people in calls
+
+Each participant of a call takes 2 media ports, one to send and one to receive, each over UDP and
+over TCP. The default range, 40000 to 40031, therefore holds **16 participants at once, in all
+calls together**. The 17th gets no media: the page stays at "Ready to join?", and the
+server logs `no more available ports`.
+
+One line in `.env.selfhost` raises it:
+
+```bash
+ROOMLER_MEDIA_MAX_PORT=40127   # 128 ports, 64 participants
+```
+
+1. Take the number from the table below: the last port is 39999 + 2 × the participants you want at once.
+2. Open the same range in the firewall in front of the host, UDP **and** TCP. TCP serves people
+   whose network blocks UDP.
+3. If you reserved the ports, [widen that line too](#ports-a-connection-of-the-host-can-take).
+4. Run `up -d`. It replaces the server's container, so calls in progress end.
+
+What a range costs, measured on a machine with 4 vCPUs and 16 GiB, Docker 28.0.4 and Compose
+2.38.2, with Docker's default settings. The time of a server restart is also what a crash costs:
+
+| `ROOMLER_MEDIA_MAX_PORT` | Participants at once | Memory more than the default | `up -d` | Server restart to `/health` | Docker restart to `/health` |
+|---|---|---|---|---|---|
+| 40031, the default | 16 | | 20 s | 16 s | 18 s |
+| 40063 | 32 | 0.3 GiB | 23 s | 21 s | 22 s |
+| **40127** | **64** | 0.6 GiB | 30 s | 34 s | 35 s |
+| 40255 | 128 | 1.4 GiB | 46 s | 68 s | 107 s |
+| 40511 | 256 | 3.0 GiB | 87 s | 160 s | 235 s |
+
+The memory is Docker's own: it runs two processes for each published port. With
+`{ "userland-proxy": false }` in `/etc/docker/daemon.json` it runs none, and every size measured
+took the same memory. That is a setting of the whole engine, for every container on the host, and it
+leaves the restart time as it is: 32 s for 40127, 66 s for 40255 and 163 s for 40511.
+
+**The limit.** `40127` is the size we suggest and `40255` is the largest we support, 128 participants on
+one server. Beyond it a crash or a restart takes minutes, because Docker sets up each port one by
+one. More than that needs a change in the server, not in this file.
+
+Measured with `40127`: 64 participants of one call each got answers on all their ports, over UDP
+and over TCP, and the 65th was refused, three times in three. With 16 of them in one call, two real
+browsers in another call saw each other in three of three; with the default range they could not join in three of
+three. The 64 were small test clients that hold their ports and send no video.
+
+The ports are not the only limit. A call's work is on the CPU: every camera is sent on to every
+other participant, and one meeting runs on one media worker, so on one core
+(`ROOMLER_MEDIASOUP_WORKERS` spreads several meetings, not one). How many cameras one core carries
+was not measured here. The [relay's own ports](#sizing-the-range) are a separate range and stay as they are.
+
+**Why not `network_mode: host`?** It needs no mapped port, and it takes away what the mapping
+gives. Everything in the container would listen on the host's own addresses, the API's own port
+behind nginx included. The relay may send to its own address, and that would be the host's, so
+anyone with an account could reach the host's UDP services through it. And the server could not
+find its datastores by name: they would have to be published on the host too. This file does not
+support it.
+
 ### Ports a connection of the host can take
 
-The media ports, 40000 to 40031, and the relay's, 49152 to 49252, lie in the range Linux
+The media ports, 40000 to 40031 by default, and the relay's, 49152 to 49252, lie in the range Linux
 gives outgoing connections a port from (32768 to 60999 by default). So any connection of the
 host can sit on one of them when `up -d` wants it, and then the server does not start:
 
@@ -312,7 +365,9 @@ sudo sysctl -p /etc/sysctl.d/90-roomler.conf
 It holds from then on, and the file brings it back after a reboot. A program that asks for one
 of these ports by number, as Docker does, still gets it; nothing else on the host changes. The
 line replaces the whole list, so if the first command printed ports, add them to it. A
-connection that already has one of the ports keeps it until it ends: then run `up -d` again.
+connection that already has one of the ports keeps it until it ends. Then run
+`up -d --force-recreate roomler`: after a failed start, Docker 29 starts the same container without a
+network, so a plain `up -d` reports success and the server never answers (3 of 3 on 29.1.3 and on 29.4.2, never on 28.0.4).
 If you widen a range, change it here too.
 
 To take it back, delete the file and run `sudo sysctl -w net.ipv4.ip_local_reserved_ports=`,
@@ -324,8 +379,8 @@ with what the first command printed after the `=`, or with nothing.
 
 coturn carries traffic for peers that have no direct path, and for a browser told
 to use nothing else. It is optional: the DERP floor over the API's own port keeps
-remote desktop, tunnels, SSH and the overlay connected without it. That is also
-how a broken coturn goes unnoticed. `/health` stays 200, the server keeps
+tunnels, SSH and the overlay connected without it. A browser cannot use that floor
+([what you give up](#running-without-the-relay)). A broken coturn goes unnoticed easily. `/health` stays 200, the server keeps
 advertising the TURN URLs, and the only sign is in a client's log:
 `TURN allocate failed … no answer to any try` when nothing answers on 3478
 (`attribute not found` from a daemon older than #2781).
@@ -338,7 +393,7 @@ Run this on the host:
 bash scripts/selfhost-coturn-check.sh
 ```
 
-It starts coturn if it is not running, watches it for 30 seconds, then drives the
+It starts the stack's server, with coturn in it, if it is not running, watches coturn for 30 seconds, then drives the
 image's own TURN client through the published port, with credentials minted the way
 the server mints them. It exits non-zero and names what failed. Each run leaves 9 relay
 ports held for up to 13 minutes, because the client does not end what it allocates over UDP.
@@ -348,33 +403,59 @@ of them came free 12 min 53 s after it ended.
 | It says | What is wrong |
 |---|---|
 | `coturn is not staying up` | A crash loop. See below. |
-| `coturn is running outside the roomler service's namespace` | The server's process died moments ago, and coturn has not found its way back yet. See [if the server's process dies](#if-the-servers-process-dies). |
+| `coturn does not run as nobody …` | An edited file starts it another way, so a fault in coturn could reach the server beside it. See [what coturn can reach](#why-coturn-runs-inside-the-servers-container). |
 | `no relay allocation` | Nothing answers on 3478. Check the `roomler` service's ports, and that it is running. |
 | `coturn has no free relay port` | Under any line. Allocations hold all 101 ports, so no client can get a relay until one ends, and coturn logs `create_relay_ioa_sockets: no available ports` as it refuses them. A relayed Chrome participant holds up to 4 for each network, and a Firefox one 6, relayed or not, so about 16 to 25 participants at once fill them. A client that vanished can keep its ports for up to an hour. See [sizing the range](#sizing-the-range) and [when the range is full](#when-the-range-is-full). |
 | `coturn hands out … but its --external-ip is …` | The relay address is not the public address. Clients would be told the wrong place. |
-| `CreatePermission to the public address … is refused` | No call can use this relay: every browser asks for this first. coturn logs `A peer IP … denied in the range`, because it rewrites the public address to its own before the deny list reads it. An edited file has lost the `--allowed-peer-ip` line. |
+| `CreatePermission to the public address … is refused` | No call can use this relay: every browser asks for this first. coturn logs `A peer IP … denied in the range`, because it rewrites the public address to its own before the deny list reads it. An edited file has lost `--allowed-peer-ip`. |
 | `relay to relay carried nothing` | Two relayed clients cannot reach each other. |
-| `does not run in the server's network namespace` | An edited file has lost `network_mode: service:roomler`. A relay to the public address lands on coturn itself, so a call signals and carries no media. |
+| `a listener in the server's container got nothing back` | An edited file runs coturn away from the server. A relay to the public address lands on coturn's own address, so a call signals and carries no media. |
 | `NOT refused` | The deny list has a hole. See [what it refuses](#what-the-relay-refuses). |
 | `could not ask about` | coturn gave no answer about that peer, so this proves nothing about the deny list. The lines under it say why. |
 | `NOTE the relay address is 127.0.0.1` | Not a failure, but only this machine can use it. See [the two addresses](#the-two-addresses-to-set). |
-| `NOTE coturn was not running, so this started it` | It had stopped, and the note says why. See [if the server's process dies](#if-the-servers-process-dies), [if the server is replaced](#if-the-server-is-replaced) and [after a reboot](#after-a-reboot-or-a-docker-restart). |
-| `NOTE coturn has restarted … and is not climbing` | Not a failure. Each server crash costs coturn one restart. |
+| `NOTE roomler was not running, so this started it` | The server had stopped, coturn with it, and the note says why. |
+
+### Running without the relay
+
+Put this in `.env.selfhost` and run `up -d`:
+
+```bash
+ROOMLER_RELAY=off
+```
+
+The server then starts no coturn and hands out no relay address. Take the line out and run `up -d`
+again, and the relay is back.
+
+- **What you give up.** Tunnels, SSH and the overlay fall back to the DERP floor when they find no
+  direct path. A browser has no such floor. Remote desktop then needs a direct path, or a browser on a
+  machine that is itself enrolled, and a person whose network lets nothing reach the
+  [media ports](#conference-media--the-one-part-that-is-not-a-proxy-problem) gets no sound
+  or picture in a call. The overlay also asks coturn which public address a device has, so two devices
+  behind different routers meet directly less often.
+- **What stays.** The coturn image is still pulled, and its service reads `Exited (0)`. The relay's
+  ports stay published with nothing behind them. If that matters, delete these three lines under
+  `roomler`'s `ports:`: `3478:3478/udp`, `3478:3478/tcp` and `49152-49252:49152-49252/udp`.
+- **Only `off` turns it off.** Any other value leaves the relay on, and the server's log says so in
+  one line.
+- **`off` means no relay at all**, so don't use it with a relay of your own elsewhere: it takes
+  `ROOMLER_TURN_URL` away too. For that, leave it out and set `ROOMLER_TURN_URL` to your relay. The
+  server signs its credentials with `ROOMLER_TURN_SECRET`, so that relay needs the same secret, as
+  coturn's `static-auth-secret`. This was read in the code and not tried.
 
 ### What a crash loop looks like
 
-```bash
-docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost ps -a coturn
-docker inspect -f '{{.RestartCount}}' "$(docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost ps -aq coturn)"
-```
-
-The status reads `Restarting (255)`, or `running` if you catch it between two exits,
-and `RestartCount` climbs. A count above 0 that holds still is not a loop: it has died
-since Docker last started it, and come back. Read the reason from the whole log:
+coturn runs inside the `roomler` container, so `docker compose ps` does not show its state. Its
+lines are in the server's log, each marked `coturn |`:
 
 ```bash
-docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost logs --no-log-prefix coturn | grep -a 'unrecognized option'
+docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost logs --no-log-prefix roomler | grep -a '^coturn |' | grep -aE 'coturn ended with|unrecognized option'
 ```
+
+`coturn ended with exit …, and starts again in 5 s` once is a coturn that came back. The same line
+every few seconds is a loop, and the reason stands above it. The server runs on either way.
+
+The `coturn` service in the list is not the relay. It lays coturn's files down for the server and
+ends, so `Exited (0)` is right for it.
 
 ⚠️ `logs --tail` hides it: coturn prints its full help text after the line that says
 why it quit.
@@ -389,88 +470,57 @@ configured, coturn opens no TLS or DTLS listener at all.
 To move the pin, change the line in both files and run the check. The
 `selfhost-coturn` lane runs it on any PR that changes either file.
 
-### Why coturn and the server share a namespace
+### Why coturn runs inside the server's container
 
 A browser asks the relay for the SFU at the public address, and coturn rewrites that
-address to its own before it sends. So the SFU has to listen on coturn's own address.
-`coturn` therefore runs in the `roomler` service's network namespace, with
-`network_mode: service:roomler`, and `roomler` publishes coturn's ports with its own.
+address to its own before it sends. So the SFU has to listen on coturn's own address, and the
+two have to share a network.
 
-The server owns the namespace because it has to come back by itself whatever happens to
-the relay, which is optional. A container that joins another's namespace can lose a race
-when Docker starts them. An owner cannot, on any engine. A separate small service
-holding the namespace for both was the first design, and it let the relay's plumbing
-keep the whole app down: on Docker 28.5.2 a member lost in 2 of 24 daemon restarts.
+Until #3383 coturn was a container of its own that joined the server's network. Docker ties such
+a container to one start of the other: when the server was down at the moment Docker started
+coturn, coturn stayed `exited`, and Docker did not try again. `/health` still answered 200, so
+nothing said that the relay was gone. Now coturn is a second process in the server's container:
 
-This costs three things, each below.
+- **Whatever brings the server back brings the relay back**, because there is no second container
+  to lose.
+- **The server never depends on the relay.** The container ends when the server does. When coturn
+  ends, a loop starts it again after 5 s, and the server runs on.
+- **coturn's bytes are still the pinned image's.** The `coturn` service copies the program and its
+  libraries out of that image into the `coturn_data` volume, and the server's container
+  mounts them read-only. A moved pin replaces the server's container too.
+- **coturn still sees only its own files.** It runs as `nobody`, with no capability and an empty
+  environment, in a root directory that holds nothing but the copied files. It cannot read the
+  server's files, its environment or its secrets. It does share the container's process list and
+  its memory and CPU, which a container of its own did not. The check reads the user, the
+  capabilities and the root directory at every run.
 
 ### If the server's process dies
 
-Docker brings `roomler` back in a new namespace and leaves `coturn` in the old one, with
-no address, still `running`. Nothing would ever move it: `up -d` sees nothing to do. So
-coturn's healthcheck ends it as soon as it has no address, and its restart policy brings
-it back into the new namespace. With `kill -9` of the server's process and Compose 2.40.3,
-coturn was back within 20 s in 8 of 8 crashes on Docker 29.1.3 and within 21 s in 6 of 6 on
-28.5.2, and the server answered after about 10 s. coturn's `RestartCount` goes up by one
-each time.
+Docker brings the container back, and the relay with it. There is nothing to do. The relayed
+calls of that moment end, as they do for every call when the server dies.
 
-Run the check in that gap and it says
-`coturn is running outside the roomler service's namespace`, with the repair if it
-persists. It leaves the server alone:
+Measured on Compose 2.38.2 with Docker 28.0.4 and 29.1.3, on the file before #3383 and on this one.
+After each fault nobody touched the stack, and "back" means that two relayed clients and a
+listener beside the SFU each got packets through the relay within 90 s of `/health`:
 
-```bash
-docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost restart coturn
-```
+| Fault | Relay back, before | Relay back, now |
+|---|---|---|
+| the server is killed once | 6 of 6 | 6 of 6 |
+| the server is killed 10 times in a row, each time as soon as it answers | **0 of 6** | 6 of 6 |
+| `docker restart`, and Compose's `restart roomler` | 12 of 12 | 12 of 12 |
+| `docker stop`, 20 s, `docker start` | **0 of 6** | 6 of 6 |
+| `up -d --force-recreate roomler` | **0 of 6** | 6 of 6 |
+| Docker is restarted | **23 of 24** | 24 of 24 |
+| Docker is restarted and Mongo is held back for 75 s | 6 of 6 | 6 of 6 |
+| coturn alone is killed | not run | 6 of 6, and the server was not restarted |
 
-`docker stop roomler` is different: coturn then has nothing to rejoin, and stays `exited`.
-A plain `up -d` brings both back.
-
-A server that crashes within seconds of starting can cost the relay the same way. coturn
-takes about 5 s to end once its healthcheck fires, and Docker tries to restart it once. If
-the server is still coming back at that moment, the attempt fails with
-`cannot join network namespace of container: … is restarting`, and Docker does not try
-again. In 10 crashes in a row, each as soon as the server was back, coturn was lost by the
-second, and it stayed `exited` after the server had recovered, until a plain `up -d`. A
-server that had run for at least 12 s healed wherever its crash fell: 6 of 6, with the kill
-placed from 0.7 to 8 s before coturn's next probe.
+Mongo held back means that the engine started without it for 75 s, as after a reboot with a slow
+disk. The server ends about every 30 s until Mongo answers, and Docker starts it again each time.
 
 ### If the server is replaced
 
-A new image or a changed setting replaces the server's container, and coturn has to be
-replaced with it, because it names that container by id. A plain `up -d` for the whole
-file does both, in order:
-
-```bash
-docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost up -d
-```
-
-⚠️ Naming the server replaces only the server: `up -d roomler`, also with
-`--force-recreate` or `--no-deps`. coturn then stays `exited`, `docker inspect` says
-`joining network namespace of container: No such container`, and a plain
-`docker compose ps` leaves it out. The relay is dark until the `up -d` above.
-
-A plain `up -d` and `restart coturn` behaved the same on Compose 2.17.3 and 2.20.3 with
-Docker 28.5.2, and on 2.29.7 and 2.40.3 with Docker 29.1.3. Docker 29 refuses the two older
-Compose releases outright: `client version 1.42 is too old`.
-
-### After a reboot or a Docker restart
-
-Docker 29 starts a namespace's owner before the containers that join it. Older engines
-start everything at once, so coturn can lose: it stays `Exited (128)`, the daemon does not
-retry it, and `docker inspect` says
-`cannot join network namespace of a non running container`.
-
-That costs the relay, not the app: the server comes back either way. `docker compose ps -a`
-shows it, and the check starts it and says why it had stopped. A plain `up -d` brings it back:
-
-```bash
-docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost up -d
-```
-
-Measured with the whole stack on Compose 2.40.3. On Docker 29.1.3, through 20 daemon
-restarts and 2 reboots, the server and coturn came back every time. On Docker 28.5.2, the
-server came back through 20 daemon restarts and 4 reboots, and coturn stayed
-`Exited (128)` after 4 of the restarts.
+A new image or a changed setting replaces the server's container, and coturn starts in the new
+one. `up -d` for the whole file, `up -d roomler` and `up -d --force-recreate roomler` all do.
 
 ### The two addresses to set
 
@@ -515,7 +565,7 @@ through it either.
 That includes the other containers on the stack's network and its gateway, which
 reaches every listener on the host. The check tries each of them.
 
-**One address passes:** the shared namespace's own, through `--allowed-peer-ip`. coturn
+**One address passes:** the server container's own, through `--allowed-peer-ip`. coturn
 needs it to reach the SFU. On it, a relay can reach only UDP ports that are already
 published to the world: coturn's, its relay ports and the SFU's.
 `--no-tcp-relay` answers a TCP relay allocation with 442, so the TCP listeners on that
@@ -672,8 +722,12 @@ again. The Firefox call was sampled for 66 minutes:
 ### Widening the range
 
 Change `--min-port`, `--max-port` and the `49152-49252` line under `roomler`'s `ports:`
-together, then run the check. To free the range now instead, `restart coturn` ends every
-allocation, including those of calls in progress.
+together, then run the check. To free the range now instead, end coturn: it starts again after
+5 s with every allocation gone, including those of calls in progress, and the server runs on:
+
+```bash
+docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost exec roomler sh -c 'kill $(pidof turnserver)'
+```
 
 The file keeps 101 on purpose: every port more costs every install memory and start time.
 Docker sets up every published port each time the server starts, and unless its userland
@@ -702,10 +756,8 @@ The userland proxy is a setting of the whole engine, for every container on the 
 `systemctl restart docker`. Docker then runs no process per port. That takes the memory
 away, not the time: the restart time grows with the range either way.
 
-⚠️ A server restart is also what a crash costs. The healing numbers in
-[if the server's process dies](#if-the-servers-process-dies), coturn back within 20 s and a
-server that has run for 12 s healing wherever its crash falls, were measured at 101 ports. A
-wider range makes every restart slower, so measure them again after widening.
+⚠️ A server restart is also what a crash costs, and the relay is back only after it. So a wider
+range makes every crash longer.
 
 ---
 
@@ -748,8 +800,9 @@ Schema migrations run at startup and are leader-gated, so it is safe to restart
 into a newer build. They only run forward, so take a [backup](#backups) before a
 large jump.
 
-Run `up -d` for the whole file, never for `roomler` alone: that
-[leaves the relay dark](#if-the-server-is-replaced).
+An install from before #3383 has coturn in a container of its own. This `up -d` replaces it with the
+one that lays coturn's files down and ends, so `coturn` reads `Exited (0)` from then on. Ports, the
+secret and the addresses stay as they are, and there is nothing else to do.
 
 ### Volumes an older install left behind
 
@@ -860,7 +913,7 @@ dropped a flag this file passed (#3287).
 | `redis` | `redis:7.4.12-alpine` | digest |
 | `minio`, `minio-init` | `ghcr.io/gjovanov/minio:RELEASE.2026-09-22T19-25-18Z` | digest, on our own registry |
 | `coturn` | `coturn/coturn:4.18.0-r0` | digest |
-| `roomler` | `ghcr.io/roomler/roomler-ai:v0.4.264` | exact tag |
+| `roomler` | `ghcr.io/roomler/roomler-ai:v0.4.271` | exact tag |
 
 **The cost.** Upstream fixes, security fixes included, reach you only when this file
 moves. Nothing updates on its own: `git pull` moves the pins, and `pull` then fetches
@@ -958,7 +1011,8 @@ anything; on this server that name carries no limits (`Core::plans_sold`,
   [`multi-pod-scale-out.md`](multi-pod-scale-out.md).
 - **No automatic TLS.** Deliberate: terminate it in whatever you already run.
 - **coturn is optional and off the critical path.** The DERP floor over the
-  API's own port already guarantees connectivity when no direct path exists.
+  API's own port already connects devices when no direct path exists. Only a
+  browser [needs a direct path without it](#running-without-the-relay).
   That also means nothing fails loudly when it breaks: [check it](#how-to-tell-that-it-is-healthy).
 
 ## Getting help

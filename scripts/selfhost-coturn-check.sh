@@ -4,8 +4,8 @@
 # A fresh install's coturn crash-looped on a flag its image had dropped, and nothing
 # noticed: /health stayed 200 and the server kept advertising the TURN URLs. With that
 # flag gone, the same coturn stayed up and answered 403 to every relay to the public
-# address, so a status read proves little either. This starts the file's own service,
-# with its image and command and never a copy, watches it, then drives the image's own
+# address, so a status read proves little either. This starts the file's own coturn,
+# with its image and flags and never a copy, watches it, then drives the image's own
 # TURN client through the published port, with credentials minted the way the server
 # mints them (crates/remote_control/src/turn_creds.rs).
 #
@@ -16,9 +16,11 @@
 #   --env-file  passed to compose. Default: .env.selfhost beside a selfhost file.
 #   --window    how long coturn must stay up, in seconds. Default: 30.
 #
-# It runs `up -d --no-build coturn`, which brings up what coturn needs, the server and its
-# datastores among them, and leaves a running, unchanged service alone. It starts no
-# image build, and it stops nothing and removes nothing of the stack's.
+# In docker-compose.selfhost.yml coturn runs inside the `roomler` container, beside the server
+# (#3383), and the `coturn` service only lays its files down. So for that file it runs
+# `up -d --no-build roomler`, and for the development file `up -d --no-build coturn`. That
+# brings up what they need, the datastores among them, and leaves a running, unchanged service
+# alone. It starts no image build, and it stops nothing and removes nothing of the stack's.
 # Run it on the Linux host that runs the stack. The client uses the host's network, so
 # it comes in through the published port as a real client does.
 #
@@ -51,6 +53,9 @@ if [ -n "$ENV_FILE" ] && [ ! -f "$ENV_FILE" ]; then
   exit 2
 fi
 DC=(docker compose -f "$FILE")
+# The service whose container coturn runs in.
+HOME_OF=coturn
+[ "$SELFHOST" = 1 ] && HOME_OF=roomler
 [ -n "$ENV_FILE" ] && DC+=(--env-file "$ENV_FILE")
 
 FAILS=0
@@ -74,43 +79,66 @@ cleanup() {
 trap cleanup EXIT
 
 echo "== coturn from $(basename "$FILE")"
-# `up -d` below starts a stopped coturn, and says nothing about why it had stopped.
-WAS="$("${DC[@]}" ps -aq coturn 2>/dev/null)"
+# `up -d` below starts a stopped container, and says nothing about why it had stopped.
+WAS="$("${DC[@]}" ps -aq "$HOME_OF" 2>/dev/null)"
 if [ -n "$WAS" ]; then
   case "$(docker inspect -f '{{.State.Status}}' "$WAS")" in
     # Restarting is Docker's own doing, and the watch below judges it.
     running | restarting) ;;
-    *) note "coturn was not running, so this started it. It had stopped with: $(docker inspect -f 'exit {{.State.ExitCode}} {{.State.Error}}' "$WAS")" ;;
+    *) note "$HOME_OF was not running, so this started it. It had stopped with: $(docker inspect -f 'exit {{.State.ExitCode}} {{.State.Error}}' "$WAS")" ;;
   esac
 fi
-"${DC[@]}" up -d --no-build coturn >"$OUT" 2>&1 || {
+"${DC[@]}" up -d --no-build "$HOME_OF" >"$OUT" 2>&1 || {
   fail "docker compose up"
   tail -5 "$OUT" | detail
   verdict
 }
-CID="$("${DC[@]}" ps -aq coturn)"
-[ -n "$CID" ] || { echo "$(basename "$FILE") started no coturn container" >&2; exit 2; }
+CID="$("${DC[@]}" ps -aq "$HOME_OF")"
+[ -n "$CID" ] || { echo "$(basename "$FILE") started no $HOME_OF container" >&2; exit 2; }
 
-IMAGE="$(docker inspect -f '{{.Config.Image}}' "$CID")"
+if docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CID" | grep -qx 'COTURN_RELAY=off'; then
+  echo "ROOMLER_RELAY is off: this server runs no relay, so there is nothing to check." >&2
+  exit 2
+fi
+
+IMAGE="$(docker inspect -f '{{.Config.Image}}' "$("${DC[@]}" ps -aq coturn)")"
 if [[ "$IMAGE" =~ ^coturn/coturn:[^@:]+@sha256:[0-9a-f]{64}$ ]]; then
   pass "the image is pinned: $IMAGE"
 else
   fail "the image is not pinned by tag and digest: $IMAGE"
 fi
 
-# A crash-looping container can read `running` between two exits, so one status read
-# proves nothing: it has to stay running with a count that holds still. A count above 0
-# that holds still means it died and came back, as coturn's healthcheck makes it do after
-# a server crash, so that is a note.
-state() { docker inspect -f '{{.State.Status}} {{.RestartCount}}' "$CID" 2>/dev/null; }
+# A crash-looping coturn can read `running` between two exits, so one status read
+# proves nothing: it has to stay running with a count that holds still. In the server's
+# container that count is coturn's process id, because a restart there is a new process and
+# Docker counts only the container's own. In the development file it is Docker's count.
+state() {
+  local pid
+  if [ "$SELFHOST" = 0 ]; then
+    docker inspect -f '{{.State.Status}} {{.RestartCount}}' "$CID" 2>/dev/null
+    return
+  fi
+  pid="$(docker exec "$CID" bash -c 'for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = turnserver ] && echo "${p#/proc/}" && break; done' 2>/dev/null)"
+  if [ -n "$pid" ]; then echo "running $pid"; else echo "not-running none"; fi
+}
+COUNT=RestartCount
+[ "$SELFHOST" = 1 ] && COUNT="process id"
 crashed() {
-  fail "coturn is not staying up: status=$1, RestartCount=$2"
+  fail "coturn is not staying up: status=$1, $COUNT=$2"
   # The grep reads the whole log, because a plain tail hides the reason: an unrecognized
   # option prints the full help text after the line that says so.
-  docker logs "$CID" 2>&1 | grep -aE 'unrecognized option|invalid option|Aborting|ERROR' \
-    | sed -E 's/^[0-9T:.+-]+ //' | sort | uniq -c | sort -rn | head -5 | detail
+  docker logs "$CID" 2>&1 | grep -aE 'unrecognized option|invalid option|Aborting|ERROR|coturn ended with' \
+    | sed -E 's/^coturn \| //; s/^[0-9T:.+-]+ //' | sort | uniq -c | sort -rn | head -5 | detail
   verdict
 }
+# A server that has only just come up, or a coturn that has just ended: its loop starts it
+# again after 5 s. A coturn that cannot stay up is caught by the watch.
+if [ "$SELFHOST" = 1 ]; then
+  for _ in $(seq 1 10); do
+    [[ "$(state)" = running* ]] && break
+    sleep 1
+  done
+fi
 END=$(( $(date +%s) + WINDOW ))
 FIRST=""
 while :; do
@@ -120,35 +148,22 @@ while :; do
   [ "$(date +%s)" -ge "$END" ] && break
   sleep 2
 done
-pass "it stayed up for ${WINDOW}s, RestartCount $RESTARTS"
-[ "$RESTARTS" = 0 ] || note "coturn has restarted $RESTARTS time(s) since Docker last started it, and is not climbing now. Each server crash costs one."
-
-# The service coturn takes its network from, as this file says.
-network_of() {
-  "${DC[@]}" config 2>/dev/null | awk -v s="  $1:" '
-    $0 == s { inside = 1; next }
-    inside && /^  [^ ]/ { exit }
-    inside && /^    network_mode:/ { print $2; exit }'
-}
-OURS="$(network_of coturn)"
-
-# coturn outlives the container it takes its network from. When the server's process dies,
-# Docker brings it back in a new namespace and leaves coturn in the old one with no address:
-# `docker ps` stays green and `up -d` sees nothing to do. coturn's healthcheck ends it, and
-# its restart policy brings it back in. This says so if that has not happened (yet).
-OWNER="${OURS#service:}"
-if [ "$OWNER" != "$OURS" ]; then
-  namespace() { docker exec "$1" readlink /proc/self/ns/net 2>/dev/null; }
-  stuck() { # stuck <what> <compose command that repairs it>
-    fail "$1"
-    echo "     If this persists: docker compose -f $(basename "$FILE") --env-file $(basename "${ENV_FILE:-.env.selfhost}") $2"
+pass "it stayed up for ${WINDOW}s, $COUNT $RESTARTS"
+if [ "$SELFHOST" = 1 ]; then
+  [ -n "$(docker exec "$CID" hostname -I 2>/dev/null | tr -d ' ')" ] || {
+    fail "the $HOME_OF container has no address, so nothing reaches coturn on a published port"
     verdict
   }
-  THEIRS="$(namespace "$("${DC[@]}" ps -q "$OWNER")")"
-  [ -n "$THEIRS" ] || stuck "the $OWNER service, whose namespace coturn runs in, is not running" "logs $OWNER"
-  [ "$(namespace "$CID")" = "$THEIRS" ] || stuck "coturn is running outside the $OWNER service's namespace, so nothing reaches it on a published port. Its healthcheck ends it within about 10 s, and it comes back inside" "restart coturn"
-  [ -n "$(docker exec "$CID" hostname -I 2>/dev/null | tr -d ' ')" ] || stuck "the namespace coturn shares with the $OWNER service has no address" "restart $OWNER"
-  pass "coturn is inside the $OWNER service's namespace, and it has an address"
+  # What keeps a fault in coturn away from the server it runs beside.
+  # As `nobody`: root in a container may not read another user's /proc/<pid>/root.
+  WHO="$(docker exec -u 65534:65534 "$CID" bash -c 'p=/proc/$1; echo $(sed -nE "s/^(Uid|CapEff|CapPrm):[[:space:]]*([^[:space:]]*).*/\2/p" "$p/status") "$(readlink "$p/root")"' _ "$RESTARTS" 2>/dev/null)"
+  if [ "$WHO" = "65534 0000000000000000 0000000000000000 /opt/coturn/relay" ]; then
+    pass "coturn runs as nobody, with no capability, and sees only its own files"
+  else
+    fail "coturn does not run as nobody, with no capability, in its own root directory: '$WHO'"
+  fi
+elif [ "$RESTARTS" != 0 ]; then
+  note "coturn has restarted $RESTARTS time(s) since Docker last started it, and is not climbing now."
 fi
 
 # The secret is what this coturn runs with, so a stale env file cannot make a healthy
@@ -185,7 +200,7 @@ received() { sed -n 's/.*start_mclient: tot_send_msgs=[0-9]*, tot_recv_msgs=\([0
 # Refusals reach `docker logs` only under --log-file=stdout; otherwise they are in a file in the container.
 coturn_says() {
   { docker logs "$CID" 2>&1; docker exec "$CID" sh -c 'cat /var/tmp/turn_*.log' 2>/dev/null; } \
-    | grep -a "$1" | tail -1 | sed -E 's/^[0-9T:.+-]+ //; s/session [0-9]+/session N/' | detail
+    | grep -a "$1" | tail -1 | sed -E 's/^coturn \| //; s/^[0-9T:.+-]+ //; s/session [0-9]+/session N/' | detail
 }
 
 # A peer nothing routes to, and not the public address, for the plain allocations. No
@@ -246,29 +261,23 @@ for how in UDP TCP; do
   fi
 done
 
-# A relay to the public address lands in coturn's own namespace, so the SFU has to live
-# there too. Without that, every check above passes and a call gets no media.
-if [ "$OURS" = service:roomler ]; then
-  pass "coturn runs in the server's network namespace ($OURS)"
-else
-  fail "coturn (network_mode: ${OURS:-none}) does not run in the server's network namespace, so a relay to the public address cannot reach the SFU"
-fi
-
-# A listener where the SFU's sockets are, reached the way a browser reaches them.
+# A listener where the SFU's sockets are, reached the way a browser reaches them. A relay
+# to the public address lands on coturn's own address, so the SFU has to listen there too:
+# without that, every check above passes and a call gets no media.
 if docker run -d --rm --name "$PEER" --network "container:$CID" --entrypoint turnutils_peer "$IMAGE" -p 3480 >/dev/null 2>&1; then
   sleep 1
   client -e "$RELAY" -r 3480 -n 20 -m 1 -l 120 -c
   rc=$?
   n="$(received)"
   if [ "$rc" = 0 ] && [ "${n:-0}" -gt 0 ]; then
-    pass "a listener in coturn's namespace answered through the relay: $n messages back"
+    pass "a listener in the server's container answered through the relay: $n messages back"
   else
-    fail "a listener in coturn's namespace got nothing back through the relay (client exit $rc, ${n:-0} messages back)"
+    fail "a listener in the server's container got nothing back through the relay (client exit $rc, ${n:-0} messages back)"
     said 'error|rror:'
   fi
   docker rm -f "$PEER" >/dev/null 2>&1
 else
-  fail "could not start a listener in coturn's namespace"
+  fail "could not start a listener in the server's container"
 fi
 
 # The deny list, and what coturn refuses by itself. A refusal counts only as its own
@@ -298,7 +307,7 @@ refused 169.254.169.254 'the cloud metadata address'
 refused 127.0.0.1 'loopback'
 refused 224.0.0.1 'multicast'
 # Every other address of this stack, the gateway above all: it reaches every listener on
-# the host. Only the namespace's own address may pass, and only for coturn's relay ports and the SFU's.
+# the host. Only the server container's own address may pass, and only for coturn's relay ports and the SFU's.
 OWN=" $(docker exec "$CID" hostname -I 2>/dev/null) "
 SEEN=" "
 for c in $("${DC[@]}" ps -q); do

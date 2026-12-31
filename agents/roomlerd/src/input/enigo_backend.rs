@@ -757,6 +757,11 @@ impl InputInjector for EnigoInjector {
     }
 
     #[cfg(target_os = "linux")]
+    fn is_an_x_client(&self) -> bool {
+        true
+    }
+
+    #[cfg(target_os = "linux")]
     fn x_generation(&self) -> Option<u64> {
         self.x_generation
     }

@@ -29,7 +29,7 @@ use std::sync::{Arc, OnceLock};
 use anyhow::{Context as _, Result, anyhow};
 use ffmpeg_next::{codec, format, frame, util};
 
-use super::hwframes;
+use super::{hevc_window, hwframes};
 
 use crate::capture::{DirtyRect, Frame, PixelFormat};
 use crate::encode::{EncodedPacket, EncoderSpent, VideoEncoder};
@@ -2482,14 +2482,14 @@ impl FfmpegEncoder {
             match self.encoder.receive_packet(&mut packet) {
                 Ok(()) => {
                     let data = packet.data().unwrap_or(&[]).to_vec();
-                    // FR-78 P3 — `av1_vulkan` emits temporal units without the
-                    // temporal delimiter OBU every other AV1 encoder starts
-                    // with; the viewer's decoders (Chrome's hardware AV1 and
-                    // dav1d) cannot consume them. See the helper.
+                    // FR-78 P3 — `av1_vulkan` leaves out the temporal delimiter
+                    // the viewer's decoders (Chrome's hardware AV1, dav1d) need.
+                    // #4678 — `hevc_vaapi` leaves padding in its visible picture,
+                    // and only that encoder's packets change. See the helpers.
                     let data = if self.encoder_name.starts_with("av1_") {
                         with_av1_temporal_delimiter(data)
                     } else {
-                        data
+                        hevc_window::exact(self.encoder_name, data, self.width, self.height)
                     };
                     let is_keyframe = packet.is_key();
                     // FR-62 A1 — count every IDR emitted (heartbeat); read

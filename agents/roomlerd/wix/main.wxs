@@ -630,7 +630,62 @@
             Impersonate='yes'
             Return='ignore' />
 
+        <!--
+          #5494: a program that has the old roomlerd.exe open as it is removed (a virus
+          scanner, a backup) leaves Windows Installer one way out, where the run has
+          administrator rights: the next start of Windows deletes the file. The new
+          roomlerd.exe comes to that same path moments later, so the delete would hit the
+          new one, and the run asks for a restart. A run without those rights cannot write
+          the list and leaves nothing there. The two steps the per-Machine package has for
+          it (its main.wxs tells more), from the same DLL:
+
+          - SpareInstalledFiles, once the new files are there, takes every waiting delete of
+            a file of this package out of the list, and touches no other entry.
+            ListInstalledFiles names it the files.
+          - DropNeedlessRestart, at the end, takes the restart back where nothing waits.
+
+          Impersonate="yes", unlike there: the step has the rights of the person who started
+          the run, and no others. Never "no": a per-User package is started by anybody, and
+          a step of its own must not run as the system for them. Without administrator
+          rights Windows refuses the step the list (error 5); it says so in the log and
+          the run goes on. Every step ends well whatever it met, and Return="ignore".
+          Not in an uninstall, whose deletes are wanted.
+        -->
+        <Binary Id='RoomlerMsiCa' SourceFile='target\release\roomler_msi_ca.dll' />
+        <Property Id='RoomlerBootListBefore' Hidden='yes' />
+        <CustomAction
+            Id='ListInstalledFiles'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='ListInstalledFiles'
+            Execute='immediate'
+            Return='ignore' />
+        <CustomAction
+            Id='SpareInstalledFiles'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='SpareInstalledFiles'
+            Execute='deferred'
+            Impersonate='yes'
+            Return='ignore' />
+        <CustomAction
+            Id='DropNeedlessRestart'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='DropNeedlessRestart'
+            Execute='immediate'
+            Return='ignore' />
+
         <InstallExecuteSequence>
+            <!-- #5494: the list once Windows Installer knows what stays, before anything is
+                 left to the next start; the deletes after the last copy; the restart after
+                 everything. -->
+            <Custom Action='ListInstalledFiles' After='InstallValidate'>
+                NOT (REMOVE="ALL")
+            </Custom>
+            <Custom Action='SpareInstalledFiles' After='InstallFiles'>
+                NOT (REMOVE="ALL")
+            </Custom>
+            <Custom Action='DropNeedlessRestart' After='InstallFinalize'>
+                NOT (REMOVE="ALL")
+            </Custom>
             <!--
               #3292: ahead of RemoveExistingProducts, because a rollback plays the
               script backwards: the old product's files must be back when these run.

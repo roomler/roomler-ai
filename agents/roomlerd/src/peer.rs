@@ -6153,12 +6153,13 @@ pub(crate) fn tell_the_screen(
     arm: Option<crate::capture::CaptureArm>,
     rc_sessions: &crate::rc_sessions::RcSessionRegistry,
 ) {
+    crate::session_given::note(session_id, "a picture"); // #5345 — whatever the arm.
     #[cfg(all(target_os = "linux", feature = "portal-capture"))]
     if arm == Some(crate::capture::CaptureArm::Drm) {
         crate::indicator::notify::viewing(session_id, rc_sessions.clone());
     }
     #[cfg(not(all(target_os = "linux", feature = "portal-capture")))]
-    let _ = (session_id, arm, rc_sessions);
+    let _ = (arm, rc_sessions);
 }
 
 /// FR-93 P2d-2 — `rc:media-waiting`: this session's capture is waiting for the
@@ -11749,6 +11750,9 @@ fn attach_control_handler(
                 debug!(%session_id, "control: message missing 't' tag, dropped");
                 return;
             };
+            if crate::session_given::reaches_the_computer(t) {
+                crate::session_given::note(session_id, t); // #5345 — ahead of it.
+            }
             match t {
                 "rc:quality" => {
                     let Some(q_str) = val.get("quality").and_then(|v| v.as_str()) else {
@@ -15425,6 +15429,9 @@ async fn audio_pump(
         };
 
         for packet in packets {
+            if packets_sent == 0 {
+                crate::session_given::note(session_id, "sound"); // #5345 — ahead of the first.
+            }
             let len = packet.len() as u64;
             let sample = Sample {
                 data: Bytes::from(packet),

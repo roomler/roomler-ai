@@ -706,6 +706,12 @@ impl PeerConnectionInternal {
                 }],
             })
             .await;
+        // Roomler patch (#5467): the peer's own close ended the start. Nothing
+        // failed, and the close says Closed itself, once it is done.
+        if let Err(Error::ErrConnectionClosed) = result {
+            log::debug!("the peer closed before dtls was up");
+            return;
+        }
         RTCPeerConnection::update_connection_state(
             &self.on_peer_connection_state_change_handler,
             &self.is_closed,

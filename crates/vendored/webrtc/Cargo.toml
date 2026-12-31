@@ -66,6 +66,20 @@
 #     on `RTCSctpTransport` needs. Both `select!`s poll the stop first
 #     (`biased;`): a stop already set never starts a handshake, and after a
 #     stop the accept loop takes up no further stream.
+#   - src/dtls_transport/mod.rs (#5467): the DTLS transport's stop is such a
+#     value too. Upstream's `stop()` closes only a stored connection, and
+#     `start()` stores one once its handshake is over. So a stop during the
+#     handshake closed nothing, and a server that had heard nothing waited
+#     for good, with the closed peer and its ICE pair's UDP sockets.
+#     `start()` waits for the handshake and the value together, and reads it
+#     again under the lock of each slot it stores into (the connection, the
+#     SRTP and SRTCP sessions). A handshake that finishes as the stop comes
+#     is closed, not stored, and after a stop `start()` stores no state and
+#     fires no handler. Dropping the handshake ends its two tasks, whose only
+#     senders it holds. src/peer_connection/peer_connection_internal.rs and
+#     mod.rs: a start that the peer's own close ended is not logged as a
+#     failure, and a peer closed meanwhile does not go on to `start_rtp`.
+#     src/dtls_transport/dtls_transport_test.rs holds it.
 #   - src/sctp_transport/mod.rs (FR-148 P4b-1, D55):
 #     `mark_deadline_stream(stream_id)`, which marks a stream of the
 #     association deadline-limited (`Association::mark_deadline_stream`, a
@@ -152,6 +166,16 @@
 #     sessions set it, tunnel-core's `TunnelPeer` does not.
 #     setting_engine_test.rs's `test_sctp_loss_recovery_roundtrip` locks the
 #     setter and the default.
+#   - src/ice_transport/mod.rs (#5458): `RTCIceTransport::start` moves its
+#     state from `New` to `Checking` itself once `dial` or `accept` has
+#     returned, when the agent's own task has not stored one yet. Upstream
+#     (0.17.4 too) leaves it to that task, which can be behind: the DTLS
+#     start then read `New`, refused with `ErrICEConnectionNotStarted`, and
+#     nothing tried again, so the peer connection stood still with ICE
+#     connected until its owner's limit. Nothing already stored is replaced.
+#     src/ice_transport/ice_transport_test.rs's
+#     `test_dtls_starts_while_the_offerers_ice_state_is_late` and
+#     `..._answerers_...` hold it.
 #
 # Default behaviour is unchanged — sctp_max_receive_buffer_size
 # defaults to 0, which preserves the upstream 1 MB fallback. Only

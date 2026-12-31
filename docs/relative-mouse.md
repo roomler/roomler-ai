@@ -236,7 +236,7 @@ stateDiagram-v2
 ## The arbiter
 
 `mouse_rel` is movement: only the session holding input injects it, the same as `mouse_move`. A
-`mouse_press` is held like any press ([`arbiter.rs:593`](../agents/roomlerd/src/input/arbiter.rs#L593)),
+`mouse_press` is held like any press ([`arbiter.rs:594`](../agents/roomlerd/src/input/arbiter.rs#L594)),
 so a session that ends mid-drag still has its button released, where the pointer is. Every injected
 relative event notes remote input, so keep busy and display match read it as the controller's, not a
 person's.
@@ -257,7 +257,7 @@ and the device puts in what is not there yet ([remote-control.md §6.5](remote-c
 
 - It never reads input on the host. The agent only injects; there is no hook and no raw-input reader in
   `roomlerd` (FR-92's rule). A unit test scans the relative-mouse code for any of them
-  ([`input/mod.rs:1108`](../agents/roomlerd/src/input/mod.rs#L1108) `fr109_relative_mouse_reads_no_input`).
+  ([`input/mod.rs:1115`](../agents/roomlerd/src/input/mod.rs#L1115) `fr109_relative_mouse_reads_no_input`).
 - No ghost cursor in relative mode: other viewers see the host's own cursor in the picture.
 - The host's pointer speed and acceleration settings are not changed.
 - Not measured on macOS: an app that reads the GameController framework (`GCMouse`). It reads the mouse

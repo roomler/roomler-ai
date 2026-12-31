@@ -315,7 +315,7 @@ the row (`conn_id`), and a teardown writes `Offline` only while the row still na
 late write a no-op, in whichever order the two land, on this pod or another.
 The losing order is pinned through the socket handler itself by
 `a_held_teardowns_late_offline_leaves_the_reconnect_online`
-(`crates/tests/src/agent_presence_tests.rs:610`). A test lifecycle holds the old connection's
+(`crates/tests/src/agent_presence_tests.rs:621`). A test lifecycle holds the old connection's
 teardown in `closed`, after its Hub removal and before its write
 (`crates/modules/fleet/src/socket.rs:1353`), while the reconnect's hello lands and registers.
 Then it lets the write go. With the pre-#2621 `mark_status(Offline)` the row reads `offline`

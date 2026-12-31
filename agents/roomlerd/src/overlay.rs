@@ -2361,3 +2361,28 @@ mod down_up_tun_kernel_tests {
         });
     }
 }
+
+/// #5369 — a running node for `cfg`'s org that takes nothing: its queue is
+/// full, so a re-attach waits for room. The node lives as long as the queue's
+/// end that this returns.
+#[cfg(test)]
+pub(crate) fn a_node_that_takes_nothing(cfg: &mut AgentConfig) -> mpsc::Receiver<OverlayEvent> {
+    let keypair = WgKeypair::generate();
+    cfg.overlay_enabled = true;
+    cfg.overlay_wg_secret_key = Some(keypair.secret_base64());
+    let (evt_tx, events) = mpsc::channel(1);
+    let filler = OverlayEvent::LanFound {
+        lan_ips: Vec::new(),
+    };
+    assert!(evt_tx.try_send(filler).is_ok(), "room for one");
+    let slot = RuntimeSlot {
+        fingerprint: fingerprint_of(cfg, &keypair),
+        lan_look: None,
+        evt_tx,
+    };
+    RUNTIME_SLOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(cfg.tenant_id.clone(), slot);
+    events
+}

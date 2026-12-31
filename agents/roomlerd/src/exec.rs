@@ -2662,6 +2662,18 @@ impl ExecEngine {
             }
         };
         tokio::pin!(timeout);
+        // #5457 — while the daemon stops, a session's client that leaves (the carrier goes
+        // with the daemon) does not end its programs: the stop does, politely first.
+        #[cfg(unix)]
+        let cancel = {
+            let in_a_session = job.is_some();
+            async move {
+                cancel.await;
+                if in_a_session {
+                    crate::session_stop::settled().await;
+                }
+            }
+        };
         tokio::pin!(cancel);
 
         // On Unix a session's shell is left uncollected here, its status
@@ -4946,7 +4958,9 @@ mod session_job {
 /// unreaped zombie keeps its pid reserved, and the group's id with it, so a
 /// `killpg` cannot land on a group the kernel has since handed to someone else
 /// (the rule `virtual_desktop.rs`'s teardown keeps). [`exited`] waits without
-/// collecting, and `spawn_and_wait` collects the shell after [`finish`].
+/// collecting, and `spawn_and_wait` collects the shell after [`finish`]. A stop of the
+/// daemon signals it too, for as long as the group is in its register
+/// (`crate::session_stop`, #5457).
 #[cfg(unix)]
 mod session_job {
     use std::future::Future;
@@ -4954,8 +4968,7 @@ mod session_job {
 
     use tracing::warn;
 
-    /// Worded as Windows' `NO_JOB`, so a fleet log search finds both.
-    const NO_GROUP: &str = "ssh: the session's command does not lead its own process group — descendants may outlive it";
+    use crate::session_stop::{self, Open};
 
     /// How long the output may take to reach its end once the group is ended.
     /// What was in the group is gone within milliseconds of a SIGKILL. A
@@ -4966,23 +4979,20 @@ mod session_job {
     /// The session's process group, by the id of the shell that leads it.
     pub(super) struct Group {
         pgid: i32,
+        /// #5457 — the group among those a stop of the daemon ends.
+        open: Open,
     }
 
-    /// The group the command leads. `process_group(0)` made it at the spawn; a
-    /// command in any other group runs without the guarantee, as a Windows
-    /// command whose job could not be made does, and says so.
+    /// The group the command leads. `process_group(0)` made it at the spawn, or
+    /// the spawn failed. Its shell may have ended by now. Never `None`: that is
+    /// Windows' shape, where a job may not be made.
     pub(super) fn start(child: &tokio::process::Child) -> Result<Option<Group>, String> {
         let Some(pid) = child.id() else {
             return Err("the process is gone before it ran".to_string());
         };
-        let pid = pid as i32;
-        // SAFETY: `getpgid(2)` only reads, on our own child, not yet collected.
-        let pgid = unsafe { libc::getpgid(pid) };
-        if pid <= 1 || pgid != pid {
-            warn!(pid, pgid, "{NO_GROUP}");
-            return Ok(None);
-        }
-        Ok(Some(Group { pgid }))
+        let pgid = pid as i32;
+        let open = session_stop::open_group(pgid);
+        Ok(Some(Group { pgid, open }))
     }
 
     /// End every process in the group. Called only while its leader is not
@@ -5001,6 +5011,8 @@ mod session_job {
                 warn!(%e, "ssh: could not end the session's process group");
             }
         }
+        // Its leader may be collected from here on.
+        group.open.close();
     }
 
     /// The command's exit. With a group the shell is left uncollected
@@ -5013,39 +5025,8 @@ mod session_job {
         let Some(group) = group else {
             return child.wait().await.map(Some);
         };
-        let pid = group.pgid;
-        tokio::task::spawn_blocking(move || wait_exit(pid))
-            .await
-            .map_err(std::io::Error::other)??;
+        session_stop::exited(group.pgid).await?;
         Ok(None)
-    }
-
-    /// Block until our child `pid` has exited, and leave it waitable. The
-    /// thread is the command's for its whole run, as `win_console`'s waiter
-    /// is, and the per-device permit bounds how many there are.
-    fn wait_exit(pid: i32) -> std::io::Result<()> {
-        loop {
-            // SAFETY: `siginfo_t` is plain data that `waitid` fills in;
-            // all-zero is a valid value for it.
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            // SAFETY: `waitid(2)` on our own child, with a live out-pointer.
-            // `WNOWAIT` leaves it waitable, so `Child::wait` collects it later.
-            let rc = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOWAIT,
-                )
-            };
-            if rc == 0 {
-                return Ok(());
-            }
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() != Some(libc::EINTR) {
-                return Err(e);
-            }
-        }
     }
 
     /// Stops the run's two readers when the run stops waiting on them
@@ -5065,7 +5046,8 @@ mod session_job {
     /// Windows' `finish` does with the job.
     ///
     /// A command that ended by itself, its output at its end, keeps what it
-    /// left running: nothing signals its group after this. A client gone ends
+    /// left running: nothing signals its group after this, and a stop of the
+    /// daemon that has begun ends it first (`Open::leave`). A client gone ends
     /// the group. After that the run waits for its output at most
     /// [`DRAIN_WITHIN`]: what left the group may hold the pipes past it, and
     /// is not the session's to end. With no group the wait is as it always
@@ -5088,7 +5070,10 @@ mod session_job {
         }
         tokio::pin!(readers);
         tokio::select! {
-            out = &mut readers => (out, None),
+            out = &mut readers => {
+                group.open.leave().await;
+                (out, None)
+            }
             _ = cancel => {
                 end(Some(&group));
                 (drained(readers).await, Some("cancelled by the caller".to_string()))
@@ -5109,6 +5094,45 @@ mod session_job {
                 T::default()
             }
         }
+    }
+}
+
+/// #5457 — a session's group is its command's from the spawn on, whatever its shell has
+/// done since. On macOS too, where CI's lane takes these by their name (`session_stop`).
+#[cfg(all(test, unix))]
+mod session_stop_group_tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    use super::session_job;
+
+    /// `ssh node 'sleep 600 & exit'`, with a shell that has ended before the engine
+    /// writes its group down. A client that goes ends what it left, and a stop of the
+    /// daemon does: both go by this group. macOS' `getpgid` does not know such a shell.
+    #[tokio::test]
+    async fn the_group_of_a_shell_that_left_at_once_is_ended() {
+        let mut shell = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 60 & echo started"])
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(shell.stdout.take().unwrap());
+        let mut said = String::new();
+        out.read_line(&mut said).await.unwrap();
+        assert_eq!(said, "started\n");
+        let leader = shell.id().unwrap() as i32;
+        crate::session_stop::exited(leader).await.unwrap();
+
+        let job = session_job::start(&shell).unwrap();
+        session_job::end(job.as_ref());
+        // The program has the pipe alone by now, so this ends when it does.
+        tokio::time::timeout(Duration::from_secs(10), out.read_to_string(&mut said))
+            .await
+            .expect("what the shell left runs on")
+            .unwrap();
+        shell.wait().await.unwrap();
     }
 }
 
