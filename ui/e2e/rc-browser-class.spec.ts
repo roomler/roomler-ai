@@ -125,9 +125,9 @@ const DISPLAY_MATCH_STORAGE_PREFIX = 'roomler-rc-display-match.v2:'
  *  viewer's only; each rewrite is in the summary (`forced_chroma`). */
 const FORCE_CHROMA = process.env.RC_CLASS_FORCE_CHROMA || ''
 
-/** The two per-browser switches gate 1 needs unset (`useRemoteControl.ts`:
- *  `RANK_LEGACY_STORAGE_KEY`, `RENDER_PATH_STORAGE_KEY`). Spelled out, not
- *  imported: a spec must not pull the app's module graph into the runner. */
+/** The two per-browser switches gate 1 needs unset. R13's second PR deleted
+ *  both, so a page built after it reads neither. They are still cleared: the
+ *  spec also runs against a deploy from before that PR. */
 const UNSET_KEYS = ['roomler-rc-rank-legacy', 'roomler-rc-render-path']
 
 const HEX24 = /^[0-9a-f]{24}$/

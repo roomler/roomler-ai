@@ -719,7 +719,7 @@ part:
   offers, never whether a session, a tunnel or a person is let in. Consent, the
   tunnel policies and SSH's gates read nothing of it.
 - **It cannot cut the device off.** The control socket is TCP and TLS, with no ICE
-  in it (`agents/roomlerd/src/ws_connect.rs:294`), and DERP dials the same way.
+  in it (`agents/roomlerd/src/ws_connect.rs:306`), and DERP dials the same way.
   Fleet RPC rides that socket (`agents/roomlerd/src/signaling.rs:7271`), and a
   SYSTEM exec claims its command over HTTPS
   (`agents/roomlerd/src/exec_service.rs:2118`). Roomler SSH rides the overlay,
@@ -768,7 +768,7 @@ restart` under exec's own gates.
 writes the file that the daemon holding the control socket loaded at its start
 (`RemoteConfigServices::new`, `agents/roomlerd/src/app.rs:5465`, in the `run_cmd`
 that registered that file's fallbacks at `:4674`). `roomler config set` writes the
-same file (`config_set`, `agents/roomlerd/src/localapi_state.rs:1656`), so the
+same file (`config_set`, `agents/roomlerd/src/localapi_state.rs:1667`), so the
 next start reads either the same way:
 
 - that daemon's own sessions and tunnels read the value as `ICE_HOST_IPV6`'s
@@ -790,7 +790,7 @@ next start reads either the same way:
   are both on: an off wins from either half (`switch_on`,
   `crates/tunnel-core/src/transport/host_v6/mod.rs:739`). The root half's word is
   its status, which the per-user half's footprint feed notes
-  (`record_machine_switch`, `agents/roomlerd/src/person_socket.rs:1200`). So an
+  (`record_machine_switch`, `agents/roomlerd/src/person_socket.rs:1201`). So an
   `off` pushed to the `-daemon` row reaches the root half's tunnels at its
   restart and the person's next session a few seconds after the root half serves
   its socket again; an `off` pushed to the person's row reaches the person's
@@ -1022,15 +1022,15 @@ which the daemon still refuses on the same terms as a local request.
    install does not have). Design A (the operator, 2026-10-25) admits two: the
    listing, and `ConfigSet` of exactly the keys that are the console person's
    own call — the table `localapi::CONSOLE_PERSON_KEYS`
-   (`crates/localapi/src/lib.rs:3701`): where incoming files land, whether a
+   (`crates/localapi/src/lib.rs:3712`): where incoming files land, whether a
    controller may record, keep busy, privacy mode, lock on end, display match,
    the browser check, what a session may use, external access. Where
    recordings are saved stays root's on a root-mode install, pending a check
    of the folder each time a recording starts. **Gate 4 is not among them.**
    `exec_enabled`, `ssh_enabled` and `remote_config_enabled` are served
    read-only there (`ConfigEntry::read_only = "root_only"`, `person_view`,
-   `:4042`), and a `ConfigSet` of them is refused by name with the
-   administrator's command (`not_on_the_person_socket_for_key`, `:4086`): on a
+   `:4053`), and a `ConfigSet` of them is refused by name with the
+   administrator's command (`not_on_the_person_socket_for_key`, `:4097`): on a
    root-mode install gate 4 stays `sudo roomler config set exec_enabled true`,
    on both OSes. The pane shows the root daemon's value of the switch, marked,
    instead of another daemon's — on a two-half Mac the machine-side rows come

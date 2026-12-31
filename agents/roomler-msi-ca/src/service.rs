@@ -260,7 +260,7 @@ fn using(files: &[String]) -> Result<BTreeSet<u32>, String> {
 /// `ask` on a thread of its own, for at most `bound`, and `meanwhile` on this one, again
 /// and again. A thread that has not come back runs this DLL's code, so the DLL then
 /// stays loaded until msiexec's process for it ends.
-fn within<T: Send + 'static>(
+pub(crate) fn within<T: Send + 'static>(
     bound: Duration,
     ask: impl FnOnce() -> Result<T, String> + Send + 'static,
     mut meanwhile: impl FnMut(),
@@ -464,6 +464,23 @@ impl<'a> Live<'a> {
             runs: RefCell::default(),
             seen: RefCell::default(),
         }
+    }
+
+    /// The programs that have the file open, by name, without our own: they can be
+    /// renamed as they run. Empty where Windows does not tell.
+    pub(crate) fn others_at(&self, file: &str) -> Vec<String> {
+        let asked = [file.to_string()];
+        let using = within(QUESTION_BOUND, move || using(&asked), || ());
+        let (Ok(pids), Ok(all)) = (using, processes()) else {
+            return Vec::new();
+        };
+        let mut names = BTreeSet::new();
+        for (pid, process) in pids.iter().filter_map(|pid| Some((pid, all.get(pid)?))) {
+            if !self.runs_ours(*pid, &process.name) {
+                names.insert(process.name.clone());
+            }
+        }
+        names.into_iter().collect()
     }
 
     fn has_file(&self, name: &str) -> bool {

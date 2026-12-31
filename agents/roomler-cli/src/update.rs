@@ -26,6 +26,14 @@
 //! Windows zip names no version inside, so there the offer stands once the
 //! signature does.
 //!
+//! ## What is asked for again (#3509)
+//!
+//! Each of the three requests (the list of releases, the artifact, its `.asc`) is made
+//! three times at most, 2 s and 5 s apart, where what failed can pass: a server's 5xx, no
+//! connection, a body that broke off ([`asked`]). A person waits for the command, so it
+//! says what failed and when it asks again. Every other answer is final at once. What
+//! is checked is checked on the bytes of the last try.
+//!
 //! ## What is installed, by OS
 //!
 //! | Host | Artifact | Install |
@@ -38,6 +46,7 @@
 //! always does: the command says to re-run under `sudo`.
 
 use anyhow::{Context, Result, bail};
+use roomler_fetch::{Tries, WAITS, is_passing, status_of};
 use sha2::{Digest, Sha256};
 use tunnel_core::pgp_verify;
 
@@ -145,16 +154,19 @@ async fn self_update_within(
     let http = client(lookup)?;
 
     // 1) Latest release (public endpoint — no auth).
-    let releases: Vec<Release> = http
-        .get(format!("{base}/api/tunnel/latest-release"))
-        .send()
-        .await
-        .context("GET /api/tunnel/latest-release")?
-        .error_for_status()
-        .context("latest-release HTTP status")?
-        .json()
-        .await
-        .context("parse latest-release")?;
+    let list = format!("{base}/api/tunnel/latest-release");
+    let releases: Vec<Release> = asked(&list, lookup, async |list| {
+        http.get(list)
+            .send()
+            .await
+            .context("GET /api/tunnel/latest-release")?
+            .error_for_status()
+            .context("latest-release HTTP status")?
+            .json()
+            .await
+            .context("parse latest-release")
+    })
+    .await?;
     let latest = releases
         .first()
         .context("server returned no tunnel releases")?;
@@ -195,18 +207,21 @@ async fn self_update_within(
     //    version the manifest offered, so a release published in between
     //    cannot swap the bytes under the check.
     say!("Downloading {} ...", asset.name)?;
-    let bytes = client(download)?
-        .get(format!(
-            "{base}/api/tunnel/installer/{token}?version={latest_ver}"
-        ))
-        .send()
-        .await
-        .context("download the release artifact")?
-        .error_for_status()
-        .context("artifact HTTP status")?
-        .bytes()
-        .await
-        .context("read the artifact bytes")?;
+    let artifact = format!("{base}/api/tunnel/installer/{token}?version={latest_ver}");
+    let from_the_server = client(download)?;
+    let bytes = asked(&artifact, download, async |artifact| {
+        from_the_server
+            .get(artifact)
+            .send()
+            .await
+            .context("download the release artifact")?
+            .error_for_status()
+            .context("artifact HTTP status")?
+            .bytes()
+            .await
+            .context("read the artifact bytes")
+    })
+    .await?;
 
     // 4) Verify: the manifest's digest when it has one, then the pinned key.
     if let Some(expected) = asset.digest.as_deref() {
@@ -219,21 +234,28 @@ async fn self_update_within(
             asset.name
         )
     })?;
-    let asc = http
-        .get(format!("{url}.asc"))
-        .send()
-        .await
-        .with_context(|| format!("fetching {url}.asc"))?
-        .error_for_status()
-        .with_context(|| {
-            format!(
-                "{}.asc is missing from the release; refusing to install an unsigned artifact",
-                asset.name
-            )
-        })?
-        .text()
-        .await
-        .context("reading the .asc")?;
+    let asc = asked(&format!("{url}.asc"), lookup, async |asc| {
+        http.get(asc)
+            .send()
+            .await
+            .with_context(|| format!("fetching {url}.asc"))?
+            .error_for_status()
+            .context("the signature's HTTP status")?
+            .text()
+            .await
+            .context("reading the .asc")
+    })
+    .await
+    .map_err(|e| {
+        let why = match status_of(&e) {
+            Some(status) if status.is_client_error() => "is missing from the release",
+            _ => "could not be fetched",
+        };
+        e.context(format!(
+            "{}.asc {why}; refusing to install an unsigned artifact",
+            asset.name
+        ))
+    })?;
     pgp_verify::verify_release_artifact(&bytes, &asc).with_context(|| {
         format!(
             "{} does not verify against the pinned release key",
@@ -257,6 +279,30 @@ async fn self_update_within(
     }
     say!("Updated to {latest_ver}. Restart roomler to run the new version.")?;
     Ok(())
+}
+
+/// #3509 — what `once` gets from `url`: up to three times, 2 s and 5 s apart, where what
+/// failed can pass ([`is_passing`]), and each later try under an address that no request
+/// had, unless `url` has a query of its own. No try begins later than `bound` allows one
+/// request: one that used up its time is not made again, so silence keeps a person no
+/// longer than before. Our server asks GitHub once for each, so a file is asked for three
+/// times at most.
+async fn asked<T>(
+    url: &str,
+    bound: roomler_node_core::http::Bound,
+    mut once: impl AsyncFnMut(String) -> Result<T>,
+) -> Result<T> {
+    let mut tries = Tries::new(&WAITS, bound.total());
+    loop {
+        let e = match once(tries.address(url)).await {
+            Ok(got) => return Ok(got),
+            Err(e) => e,
+        };
+        let passing = is_passing(&e);
+        let again = tries.again(e, passing)?;
+        say!("{again}")?;
+        tokio::time::sleep(again.wait).await;
+    }
 }
 
 /// #4869 — the bound of a release lookup: the latest-release list, and the
@@ -892,6 +938,87 @@ mod tests {
             format!("{err:#}").starts_with("GET /api/tunnel/latest-release"),
             "{err:#}"
         );
+    }
+
+    /// A server that answers the n-th request with the n-th of `answers`, the last one
+    /// for good: each is a status, the length it announces, and its body. What was asked
+    /// is kept.
+    async fn serving(
+        answers: &'static [(&'static str, usize, &'static str)],
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let mut n = 0;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let got = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..got]).to_string();
+                let path = head.split(' ').nth(1).unwrap_or_default().to_string();
+                log.lock().unwrap().push(path);
+                let (status, announced, body) = answers[n.min(answers.len() - 1)];
+                n += 1;
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {announced}\r\nConnection: close\r\n\r\n{body}"
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (origin, seen)
+    }
+
+    /// The file at `/file` of `origin`, as [`self_update`] asks for one.
+    async fn the_file(origin: &str) -> Result<String> {
+        let http = client(DOWNLOAD)?;
+        asked(&format!("{origin}/file"), DOWNLOAD, async |from| {
+            let answer = http.get(from).send().await.context("GET the file")?;
+            let answer = answer.error_for_status().context("HTTP status")?;
+            answer.text().await.context("read it")
+        })
+        .await
+    }
+
+    /// #3509 — a 504 and then a body that broke off: the third try has the file, and each
+    /// later try asked at an address of its own.
+    #[tokio::test]
+    async fn a_failure_that_passes_is_asked_again() {
+        let (origin, seen) = serving(&[
+            ("504 Gateway Timeout", 2, "no"),
+            ("200 OK", 9, "the "),
+            ("200 OK", 8, "the file"),
+        ])
+        .await;
+        assert_eq!(the_file(&origin).await.unwrap(), "the file");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!((seen.len(), seen[0].as_str()), (3, "/file"), "{seen:?}");
+        assert!(
+            seen[1..].iter().all(|p| p.starts_with("/file?retry=")) && seen[1] != seen[2],
+            "{seen:?}"
+        );
+    }
+
+    /// Three tries and no more, and the error says so; and one where the answer is final.
+    #[tokio::test]
+    async fn a_failure_that_stays_ends_after_three_tries_and_a_final_one_after_one() {
+        let (origin, seen) = serving(&[("503 Service Unavailable", 0, "")]).await;
+        let e = format!("{:#}", the_file(&origin).await.unwrap_err());
+        assert!(e.starts_with("asked 3 times: HTTP status"), "{e}");
+        assert!(e.contains("503 Service Unavailable"), "{e}");
+        assert_eq!(seen.lock().unwrap().len(), 3);
+
+        for answer in [
+            &[("404 Not Found", 0, "")],
+            &[("429 Too Many Requests", 0, "")],
+        ] {
+            let (origin, seen) = serving(answer).await;
+            let e = format!("{:#}", the_file(&origin).await.unwrap_err());
+            assert!(e.starts_with("HTTP status"), "{e}");
+            assert_eq!(seen.lock().unwrap().len(), 1, "{e}");
+        }
     }
 
     // FR-97 P6b — `sudo roomler self-update` reads the invoking user's config.
