@@ -1213,6 +1213,16 @@ function selfTest() {
       const built = wire.test(paths);
       console.log(`info ${p.switch}: ${built ? 'named in media_paths.rs' : 'not named in media_paths.rs yet (a phase not built)'}`);
     }
+    // FR-167 AC25: every name the agent takes in the two lists is told in rc-media-pipeline.md §2, by its own row or, with
+    // no code yet, in the sentence after the table. A person reads the names there and nowhere else: the server and the
+    // dialog take any well-formed name.
+    const doc = src('docs/rc-media-pipeline.md').replace(/\r\n/g, '\n');
+    const wires = [...(/fn wire\(self\)[^{]*\{([\s\S]*?)\n    \}/.exec(paths)?.[1] || '').matchAll(/=> "([a-z0-9_]+)"/g)].map((m) => m[1]);
+    const listed = /pub const ALL: \[MediaPath; (\d+)\]/.exec(paths)?.[1];
+    const untold = (text) => wires.filter((w) => !text.includes(`\n| \`${w}\` | `) && !(/The enum names [^\n]*/.exec(text)?.[0] || '').includes(`\`${w}\``));
+    ok(wires.length >= 17 && wires.length === Number(listed), `media_paths.rs lists every name it can read back (${wires.length} names, ALL holds ${listed})`);
+    ok(untold(doc).length === 0, `rc-media-pipeline.md §2 tells every media path's name (${untold(doc).join(', ') || 'none missing'})`);
+    ok(untold(doc.replace('\n| `dc_sink` | ', '\n| `dc_sunk` | ')).join() === 'dc_sink', 'a name whose row is gone is found missing');
     ok(carrier.includes(`"${CARRIER_LINE} (FR-102 P9c)"`) && carrier.includes('carrier = carrier.as_str()'), 'session_carrier.rs still logs the carrier line');
     // Every word `SessionCarrier::as_str` can log is in a freeze unit, or a new carrier's freezes read as "unknown".
     const words = [...carrier.matchAll(/SessionCarrier::\w+ => "([a-z_]+)"/g)].map((m) => m[1]);

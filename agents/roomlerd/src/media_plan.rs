@@ -1374,6 +1374,25 @@ mod tests {
         assert_eq!(p.ladder.len(), 2);
     }
 
+    /// FR-167 AC25 — a grant the viewer's screen took back is said on the wire
+    /// twice, in the rate and as an arrow, in the word the page reads.
+    #[test]
+    fn a_grant_the_viewers_screen_took_back_is_in_the_plan() {
+        use crate::encode::frame_rate::Reason;
+        let mut p = plan();
+        p.fps_answer(144, None, 1);
+        p.fps_answer(60, Some((144, Reason::ViewerRefresh.wire())), 2);
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(
+            v["fps"],
+            serde_json::json!({ "asked": 144, "granted": 60, "reason": "viewer_refresh" })
+        );
+        let step = &v["ladder"][0];
+        assert_eq!(step["from"], "144 fps");
+        assert_eq!(step["to"], "60 fps");
+        assert_eq!(step["why"], "viewer_refresh");
+    }
+
     /// FR-135 N2 — without `fps-high` nothing else writes `fps`, so an open
     /// names the rate it opened at: `granted` alone, where the session stands,
     /// with no arrow. An `rc.l4` record reads its `target_fps` from it.

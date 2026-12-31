@@ -944,6 +944,153 @@ mod tests {
         assert_eq!(a.refused, Some((144, Reason::Refresh)));
     }
 
+    /// What a viewer may have said of its screen; `None` for one that never
+    /// did: an older viewer, or a browser whose workers have no
+    /// `requestAnimationFrame`.
+    const SAID: [Option<u32>; 11] = [
+        None,
+        Some(1),
+        Some(30),
+        Some(59),
+        Some(60),
+        Some(75),
+        Some(100),
+        Some(119),
+        Some(120),
+        Some(144),
+        Some(VIEWER_HZ_MAX),
+    ];
+
+    /// Every ask of the grant with no viewer's refresh in it: each rate asked
+    /// or none, both caps, either transport, each host screen, and each rate
+    /// denied or not, never tried, proven or failed, with a pipe that covers it
+    /// or does not.
+    fn every_ask(mut check: impl FnMut(GrantInputs)) {
+        let mut facts = Vec::new();
+        for denied in [false, true] {
+            for verdict in [None, Some(Verdict::Proven), Some(Verdict::Failed)] {
+                for pipe_covers in [false, true] {
+                    facts.push(RateFacts {
+                        denied,
+                        verdict,
+                        pipe_covers,
+                    });
+                }
+            }
+        }
+        for asked in [None, Some(60), Some(120), Some(144)] {
+            for (cap, constrained) in [(60, false), (60, true), (30, false), (30, true)] {
+                for refresh_hz in [None, Some(60), Some(120), Some(144)] {
+                    for n in 0..facts.len().pow(3) {
+                        let k = facts.len();
+                        check(GrantInputs {
+                            asked,
+                            cap,
+                            constrained,
+                            refresh_hz,
+                            viewer_hz: None,
+                            rates: [facts[n % k], facts[n / k % k], facts[n / k / k]],
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// FR-167 AC25 — with no switch set, and on a device whose
+    /// `rc_media_legacy` holds the path back, the grant is the same for every
+    /// ask, whatever the viewers said of their screens: both loops read the
+    /// refresh only where the session runs `viewer_hz_cap`
+    /// (`peer::tests::the_viewers_refresh_reaches_the_grant_only_under_viewer_hz_cap`).
+    #[test]
+    fn with_no_switch_the_grant_is_the_same_for_every_ask() {
+        use crate::media_paths::{MediaPath, MediaPaths, parse, resolve};
+        let cap = MediaPath::from_wire("viewer_hz_cap").expect("a path of this build");
+        let key = parse(Some("viewer_hz_cap"));
+        // The two loops' own expression.
+        let read =
+            |paths: &MediaPaths, said: Option<u32>| paths.is_new(cap).then_some(said).flatten();
+        let off = [MediaPaths::default(), resolve(&key, &key)];
+        let on = resolve(&parse(None), &key);
+        for said in SAID {
+            assert_eq!(read(&on, said), said, "the canary lets it through");
+        }
+        let mut asks = 0;
+        every_ask(|i| {
+            asks += 1;
+            for paths in &off {
+                for said in SAID {
+                    let seen = GrantInputs {
+                        viewer_hz: read(paths, said),
+                        ..i
+                    };
+                    assert_eq!(grant(&seen), grant(&i), "{said:?}: {i:?}");
+                }
+            }
+        });
+        assert_eq!(asks, 4 * 4 * 4 * 1_728);
+    }
+
+    /// FR-167 AC25 — what the cap may do, over every ask. A viewer that never
+    /// said, and one whose screen keeps up with the ask, get today's grant.
+    /// Any other gets no rate its screen cannot show, the session's own cap
+    /// apart, and never a higher one than today's; and the reason names the
+    /// viewer's screen only where that screen is slower than the ask.
+    #[test]
+    fn the_cap_takes_only_what_the_viewers_screen_cannot_show() {
+        every_ask(|i| {
+            let today = grant(&i);
+            for said in SAID {
+                let g = grant(&GrantInputs {
+                    viewer_hz: said,
+                    ..i
+                });
+                let shows = |fps: u32| said.is_none_or(|hz| hz + VIEWER_HZ_SLACK >= fps);
+                if i.asked.is_none_or(|a| a <= i.cap || shows(a)) {
+                    assert_eq!(g, today, "{said:?}: {i:?}");
+                }
+                assert!(g.answer.fps <= today.answer.fps, "{said:?}: {i:?}");
+                assert!(
+                    g.answer.fps == i.cap || shows(g.answer.fps),
+                    "{said:?}: {i:?}"
+                );
+                if let Some((asked, Reason::ViewerRefresh)) = g.answer.refused {
+                    assert!(!shows(asked), "{said:?}: {i:?}");
+                }
+            }
+        });
+    }
+
+    /// FR-167 AC25 — a measured 59 is a 60 and a 119 a 120, where the session's
+    /// own cap does not already cover the rate.
+    #[test]
+    fn a_refresh_read_just_under_its_rate_is_that_rate() {
+        for (hz, fps) in [(59, 60), (58, 60), (119, 120), (118, 120), (143, 144)] {
+            let i = GrantInputs {
+                asked: Some(fps),
+                cap: 30,
+                refresh_hz: None,
+                viewer_hz: Some(hz),
+                ..inputs()
+            };
+            let i = at(i, fps, |f| f.verdict = Some(Verdict::Proven));
+            assert_eq!(
+                grant(&i).answer,
+                Answer { fps, refused: None },
+                "{hz} for {fps}"
+            );
+            let slow = GrantInputs {
+                viewer_hz: Some(fps - VIEWER_HZ_SLACK - 1),
+                ..i
+            };
+            assert_eq!(
+                grant(&slow).answer.refused,
+                Some((fps, Reason::ViewerRefresh)),
+                "{fps}"
+            );
+        }
+    }
+
     /// A wire spelling, read by every viewer's `describeFrameRateReason`.
     #[test]
     fn the_viewer_refresh_reason_keeps_its_wire_word() {
@@ -1856,6 +2003,121 @@ mod tests {
         let mut s = RateState::new(60, Vec::new());
         s.decide(ask(60), class("hevc_nvenc", 1920, 60));
         assert!(!s.open_failed());
+    }
+
+    /// [`ask`] with what the viewers said of their screens, as a session on
+    /// `viewer_hz_cap` reads it.
+    fn ask_on(asked: u32, viewer_hz: Option<u32>) -> GrantInputs {
+        GrantInputs {
+            viewer_hz,
+            ..ask(asked)
+        }
+    }
+
+    /// FR-167 AC25 — the refresh comes a second after the first picture, so
+    /// after the first grant, and moves when the window goes to another screen.
+    /// Until it comes the grant is today's. Then the rate is taken back, its
+    /// trial ends with no verdict, and the frames of the swap down judge
+    /// nothing. A faster screen lifts the grant again, and a trial there starts
+    /// from nothing and judges the rate that ran, never the one refused.
+    #[test]
+    fn a_refresh_that_comes_after_the_grant_moves_it_with_no_verdict() {
+        let k = class("hevc_nvenc", 2560, 144);
+        let mut s = RateState::new(60, Vec::new());
+        let mut at = 0;
+        s.decide(ask_on(144, None), k.clone());
+        assert_eq!(s.want(), 144, "nobody has said: today's grant");
+        s.running_at(144);
+        assert_eq!(
+            feed(&mut s, &mut at, 6_944, 5_000, 9),
+            None,
+            "a second short"
+        );
+
+        assert!(s.decide(ask_on(144, Some(60)), k.clone()));
+        assert_eq!((s.want(), s.trial_running()), (60, false));
+        assert_eq!(s.decided_refusal(), Some((144, Reason::ViewerRefresh)));
+        assert_eq!(
+            feed(&mut s, &mut at, 6_944, 5_000, 12),
+            None,
+            "the swap down"
+        );
+        s.running_at(60);
+        assert_eq!(
+            s.video_info_fields(),
+            r#","fps":60,"fps_asked":144,"fps_reason":"viewer_refresh""#
+        );
+        assert_eq!(
+            feed(&mut s, &mut at, 16_667, 16_000, 12),
+            None,
+            "nor does 60"
+        );
+
+        assert!(
+            s.decide(ask_on(144, Some(119)), k.clone()),
+            "a 120 Hz screen"
+        );
+        assert_eq!(s.want(), 120);
+        s.running_at(120);
+        assert_eq!(
+            s.video_info_fields(),
+            r#","fps":120,"fps_asked":144,"fps_reason":"viewer_refresh","fps_trial":true"#
+        );
+        assert_eq!(
+            feed(&mut s, &mut at, 8_333, 6_000, 12),
+            Some((k.at(120), Verdict::Proven)),
+            "the rate that ran"
+        );
+
+        assert!(
+            s.decide(ask_on(144, Some(144)), k.clone()),
+            "a 144 Hz screen"
+        );
+        assert_eq!(s.want(), 144);
+        s.running_at(144);
+        assert_eq!(
+            feed(&mut s, &mut at, 6_944, 5_000, 9),
+            None,
+            "the first nine seconds count nothing"
+        );
+        assert_eq!(
+            feed(&mut s, &mut at, 6_944, 5_000, 3),
+            Some((k, Verdict::Proven))
+        );
+    }
+
+    /// FR-167 AC25, red before it — the refresh comes while the first grant's
+    /// encoder is still opening. An open that then fails is the refused rate's:
+    /// it must not fail the rate the grant went down to, which nothing has
+    /// tried. The next open is that rate's own.
+    #[test]
+    fn an_open_the_viewers_refresh_overtook_fails_no_other_rate() {
+        let k = class("hevc_nvenc", 2560, 144);
+        let mut s = RateState::new(60, Vec::new());
+        s.decide(ask_on(144, None), k.clone());
+        assert_eq!(s.want(), 144, "its open starts");
+        s.decide(ask_on(144, Some(120)), k.clone());
+        assert_eq!(s.want(), 120);
+        assert!(s.open_failed(), "the open of 144 ends in an error");
+        assert_eq!(s.want(), 120, "120 was never tried");
+        assert!(s.open_failed(), "the open of 120 does too");
+        assert_eq!(s.want(), 60);
+
+        // Overtaken, and the open landed after all: what fails next is 120's.
+        let mut s = RateState::new(60, Vec::new());
+        s.decide(ask_on(144, None), k.clone());
+        s.decide(ask_on(144, Some(120)), k.clone());
+        s.running_at(120);
+        assert!(s.open_failed());
+        assert_eq!(s.want(), 60);
+
+        // A 60 Hz screen wants nothing above the cap, so nothing failed.
+        let mut s = RateState::new(60, Vec::new());
+        s.decide(ask_on(144, None), k.clone());
+        s.decide(ask_on(144, Some(60)), k.clone());
+        assert!(!s.open_failed());
+        s.decide(ask_on(144, Some(144)), k);
+        assert_eq!(s.want(), 144, "a faster screen tries it");
     }
 
     /// An ask the cap covers wants the cap, with no trial and nothing to

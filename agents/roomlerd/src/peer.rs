@@ -16663,6 +16663,43 @@ mod tests {
         );
     }
 
+    /// FR-167 AC25 — the viewers' refresh reaches the grant on one road in each
+    /// of the two FFmpeg DataChannel loops, and only under the session's
+    /// `viewer_hz_cap`, which the pump reads once at its start from the paths
+    /// decided at the session's open and hands to the encode stage. No
+    /// environment variable turns it on any more. Proved on the text, as the
+    /// fresh park's place is above: both loops compile only with
+    /// `ffmpeg-encoder`.
+    #[test]
+    fn the_viewers_refresh_reaches_the_grant_only_under_viewer_hz_cap() {
+        let src = include_str!("peer.rs").replace("\r\n", "\n");
+        let pump = ffmpeg_dc_pump(&src);
+        let stage = include_str!("peer/encode_stage_ffmpeg.rs").replace("\r\n", "\n");
+        let once = |text: &str, needle: &str| {
+            assert_eq!(text.matches(needle).count(), 1, "one `{needle}`");
+        };
+        once(
+            pump,
+            "let viewer_hz_cap = media_paths.is_new(crate::media_paths::MediaPath::ViewerHzCap);",
+        );
+        once(pump, "                viewer_hz_cap,\n");
+        once(pump, "merged_viewer_hz(");
+        once(
+            pump,
+            "let viewer_hz = viewer_hz_cap\n                .then(|| pipeline.merged_viewer_hz(viewer_report.viewer_hz()))\n                .flatten();",
+        );
+        once(&stage, "merged_viewer_hz(");
+        once(
+            &stage,
+            "let viewer_hz = self\n            .viewer_hz_cap\n            .then(|| st.pipeline.merged_viewer_hz(st.viewer_report.viewer_hz()))\n            .flatten();",
+        );
+        let grant = include_str!("encode/frame_rate.rs");
+        assert!(
+            !grant.contains(concat!("env::flag(\"VIEWER", "_HZ_CAP\"")),
+            "the environment variable is gone"
+        );
+    }
+
     /// #5039's review, m3 — the cell above fails on each regression it is
     /// there for, the two forms its first version let past included: a
     /// one-line let-else's `continue` and a labelled one, and a way out where

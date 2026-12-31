@@ -4858,6 +4858,14 @@ describe('rc:video-info frame rate (FR-119 P1)', () => {
     }
   })
 
+  it("carries the cap by a viewer's screen, in the agent's own bytes (FR-167 AC25)", () => {
+    const capped = parseControlInbound(`${head},"fps":60,"fps_asked":144,"fps_reason":"viewer_refresh","refresh_hz":144}`)
+    expect(capped?.kind).toBe('video_info')
+    if (capped?.kind === 'video_info') {
+      expect(frameRateAnswerOf(capped.info)).toEqual({ fps: 60, asked: 144, reason: 'viewer_refresh', trial: false })
+    }
+  })
+
   it('carries no frame rate from an agent without fps-high, and drops half a refusal', () => {
     const plain = parseControlInbound(`${head}}`)
     if (plain?.kind === 'video_info') {
