@@ -398,6 +398,12 @@ pub struct RateGovernor {
     /// #5466 — whether the session's encoder counts a relay's queue, as of the last pass
     /// that had one ([`Self::queue_bps`]). `held` is read behind no other.
     relay_counts: bool,
+    /// #5466 — whether the last window delivered twice an old reading of the gate
+    /// ([`Self::refute_old_held`]).
+    held_beaten: bool,
+    /// #5466 — the most a window's pictures took since the last key frame, that one's own
+    /// bytes left out, bits a second. For [`Self::rise_is_asked`].
+    took_bps: u32,
     /// #5466 — whether a direct path read slow more than once.
     slow_path: SlowPath,
     goodput_sink: GoodputSink,
@@ -692,6 +698,8 @@ impl RateGovernor {
             relayed: GoodputEstimator::new(),
             held: HeldGoodput::default(),
             relay_counts: false,
+            held_beaten: false,
+            took_bps: 0,
             slow_path: SlowPath::default(),
             goodput_sink: GoodputSink::new(),
             pace: super::encode_pressure::FpsPace::new(),
@@ -990,10 +998,10 @@ impl RateGovernor {
         ceiling_bps: u32,
     ) -> Option<u32> {
         if let Some(counts) = counts {
-            self.relay_counts = counts;
             if !counts {
                 self.forget_held();
             }
+            self.relay_counts = counts;
         }
         if !constrained {
             return self.carried_bps(now, false);
@@ -1005,9 +1013,11 @@ impl RateGovernor {
 
     /// #5466 — the gate's reading ends, and with it what the sends read behind that gate
     /// ([`Self::queue_bps`]), folded or still to be: the window has not ended yet.
-    /// Nothing where that gate read nothing.
+    /// Nothing where that gate read nothing: on a direct path its spans are that path's.
     fn forget_held(&mut self) {
-        if self.held.has_read() {
+        let gate = self.slow_link.relay_queue_time && self.relay_counts;
+        let unfolded = gate && self.path.constrained && self.goodput_sink.holds_shut();
+        if unfolded || self.held.has_read() {
             self.held.forget();
             self.goodput.forget();
             self.goodput_sink.drain();
@@ -1158,6 +1168,37 @@ impl RateGovernor {
              those readings no longer count"
         );
         Some(delivered_bps)
+    }
+
+    /// #5466 — an OLD reading of the gate keeps the blocked sends' out while nothing waits
+    /// ([`Self::held_alone`]), and on a relay that got better nothing does. So one valid
+    /// window that delivered twice as much ends it, whether the floor rose or not: what
+    /// raised the floor before may be a key frame that SCTP took at once, or the relay as
+    /// it was before the reading. A reading that still counts stands until the floor rises
+    /// ([`Self::refute_readings`]).
+    ///
+    /// ⚠️ Two windows in a row, for a way that stood still for a second hands over what
+    /// waited in it at once, and that is one window of twice the relay's rate.
+    /// `delivered_bps` is `None` where the window says nothing of the path.
+    fn refute_old_held(&mut self, delivered_bps: Option<u32>, now: Instant) {
+        let factor = u64::from(super::ceiling_learn::CONTRADICTION_FACTOR);
+        let refutes =
+            |bps: &u32| delivered_bps.is_some_and(|d| u64::from(d) >= u64::from(*bps) * factor);
+        let old = self.held_alone() && self.held.estimate_bps(now).is_none();
+        let beaten = self.held.last_bps().filter(|h| old && refutes(h));
+        let twice = std::mem::replace(&mut self.held_beaten, beaten.is_some());
+        if let Some(held_bps) = beaten.filter(|_| twice) {
+            self.held_beaten = false;
+            self.held.forget();
+            self.last_reading_bps = self.last_reading_bps.filter(|r| !refutes(r));
+            self.readings_refuted = self.readings_refuted.saturating_add(1);
+            tracing::info!(
+                delivered_bps,
+                held_bps,
+                "#5466: the relay delivered at least twice what its gate read last, two \
+                 windows in a row — that reading no longer counts"
+            );
+        }
     }
 
     /// FR-79 V5b — how many times a delivery took out what stood below it.
@@ -1730,6 +1771,12 @@ impl RateGovernor {
             let ms = elapsed.as_millis().max(1) as u64;
             (bytes.saturating_mul(8000) / ms).min(u32::MAX as u64) as u32
         };
+        // #5466 — and of it the pictures' that follow a key frame.
+        let keys = self.goodput_sink.take_key_bytes().saturating_mul(8_000);
+        let keys_bps = keys / elapsed.as_millis().max(1) as u64;
+        let took_bps = u64::from(sent_bps).saturating_sub(keys_bps) as u32;
+        let since_key = if keys > 0 { 0 } else { self.took_bps };
+        self.took_bps = took_bps.max(since_key);
         // Fold the window's blocked-send samples in one byte-weighted
         // aggregate. Deliberately inside the window gate rather than per
         // frame — the send task is a different task, and this is the
@@ -2172,6 +2219,8 @@ impl RateGovernor {
             }
             _ => None,
         };
+        let says = constrained && valid && self.slow_link.measured_evidence;
+        self.refute_old_held(link.filter(|_| says).map(|(rx_bps, _)| rx_bps), now);
         // FR-59 P3 — a growing transit queue folds into `struggling` exactly
         // as FR-15's age excess does: an instant, re-open-free byte cut
         // through machinery that already exists.
@@ -2808,6 +2857,41 @@ impl RateGovernor {
     /// another encoder, another path, or a delivery of twice as much ends it.
     fn held_alone(&self) -> bool {
         self.slow_link.relay_held_rate && self.held.has_read()
+    }
+
+    /// #5466 — whether the encoder's pictures asked for more than the `live_bps` it runs
+    /// at. Only while the gate's reading stands alone ([`Self::held_alone`]); until then
+    /// every rise is.
+    ///
+    /// An encoder that is rebuilt for a new rate begins with a key frame, and on a slow
+    /// relay that is a queue of seconds: the gate shuts, the target falls, and over a still
+    /// screen it climbs again, which is the next encoder and the next key frame. So such an
+    /// encoder takes a higher rate only once a window took half of the one it has, the test
+    /// of [`super::pair_memory::pushing_against_plan`]. Letters do not, and a page that
+    /// scrolls does. A lower rate is taken as ever.
+    pub fn rise_is_asked(&self, live_bps: u32) -> bool {
+        !self.held_alone() || u64::from(self.took_bps) * 2 >= u64::from(live_bps)
+    }
+
+    /// [`super::rebuild_apply_allowed`] of this session.
+    #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+    pub fn rebuild_apply_allowed(
+        &self,
+        constrained: bool,
+        thrift: bool,
+        since_last_apply: Option<Duration>,
+        current_bps: u32,
+        target_bps: u32,
+    ) -> bool {
+        let asked = self.rise_is_asked(current_bps);
+        super::rebuild_apply_allowed(
+            constrained,
+            thrift,
+            since_last_apply,
+            current_bps,
+            target_bps,
+            asked,
+        )
     }
 
     /// [`Self::sent_bps`], tagged, with its source: backlogged each way, the goodput's
@@ -4255,6 +4339,42 @@ mod tests {
         assert_eq!(g.pipe_bps(t, true), Some(1_000_000), "as it was left");
     }
 
+    /// #5466 — in a session's first window too, when nothing was folded yet, whether
+    /// another encoder ends it or another path. A direct path's spans are its own: they
+    /// stay, whatever the encoder.
+    #[test]
+    fn what_the_first_window_read_ends_with_the_encoder_and_the_path() {
+        let ends: [fn(&mut RateGovernor, Instant); 2] = [
+            |g, t| _ = g.queue_bps(t, true, Some(false), 3_000_000),
+            |g, _| g.note_path_moved(),
+        ];
+        for (relay_queue_time, stands) in [(true, None), (false, Some(8_000_000))] {
+            for (n, end) in ends.into_iter().enumerate() {
+                let mut t = Instant::now();
+                let flags = GovernorFlags {
+                    relay_queue_time,
+                    ..GovernorFlags::default()
+                };
+                let mut g = RateGovernor::new(30, DEPTH, flags, 0, None, t);
+                relay_window_ends(&mut g, &mut t, Some(true));
+                relay_reads(&g, (12, 2_500));
+                end(&mut g, t);
+                relay_window_ends(&mut g, &mut t, Some(n == 1));
+                assert_eq!(g.measured_bps(t, true), stands, "{relay_queue_time} {n}");
+            }
+        }
+        let (mut g, mut t) = (gov(Instant::now()), Instant::now());
+        g.slow_link.queue_time = true;
+        for counts in [true, false] {
+            g.queue_bps(t, false, Some(counts), 3_000_000);
+            relay_reads(&g, (12, 2_500));
+        }
+        g.queue_bps(t, false, Some(false), 3_000_000);
+        t += Duration::from_secs(2);
+        g.tick_viewer_window(t, 30, || 0, || 0, || 0, false, |o| o, 0);
+        assert_eq!(g.carried_bps(t, false), Some(1_000_000));
+    }
+
     /// #5466 — another path ends it as another encoder does, with what the sends read
     /// behind that gate and what no window has folded: all of it is the old relay's.
     /// Without that gate a path that changes takes no reading of the sends with it, as ever.
@@ -4270,6 +4390,117 @@ mod tests {
         };
         assert_eq!(after(true), (None, None), "at once, and a window later");
         assert_eq!(after(false), (Some(8_000_000), Some(8_000_000)));
+    }
+
+    /// A second of a relay that delivered `rx` bit/s and read nothing; `stalled` passes of
+    /// the pump make it no evidence.
+    fn relay_delivers(g: &mut RateGovernor, t: &mut Instant, rx: u32, stalled_passes: u32) {
+        *t += Duration::from_secs(1);
+        g.queue_bps(*t, true, Some(true), 3_000_000);
+        g.note_window_sender(WindowSenderStats {
+            stalled_passes,
+            ..v5b_sender()
+        });
+        let link = viewer_rate::pack_link(rx, 0);
+        g.tick_viewer_window(*t, 30, || 0, || 0, || link, true, |o| o, 0);
+    }
+
+    /// #5466 — a relay that got better ends the gate's old reading, though it carried as
+    /// much before and the floor of what it delivers does not rise: two valid windows in a
+    /// row of twice the reading do. One alone may be what waited while the way stood still.
+    /// A reading not yet a minute old waits for the floor, as every other.
+    #[test]
+    fn a_relay_that_got_better_ends_the_gate_s_old_reading() {
+        use crate::encode::goodput::BlockedSend;
+        const BEFORE: u32 = 2_950_000;
+        let shut = BlockedSend {
+            bytes: 0,
+            elapsed: Duration::from_millis(20),
+            keyframe: false,
+            path: Some(2_000),
+        };
+        // Seconds since the reading, what each window delivers (0: it stalled), the switch.
+        let left = |quiet_s: u32, windows: &[u32], relay_held_rate: bool| {
+            let start = Instant::now();
+            let mut g = RateGovernor::new(30, DEPTH, GovernorFlags::default(), 0, None, start);
+            g.slow_link.relay_held_rate = relay_held_rate;
+            let mut t = start;
+            (0..3).for_each(|_| relay_delivers(&mut g, &mut t, BEFORE, 0));
+            let floor = g.belief_bps(t).1;
+            assert_eq!(floor, Some(BEFORE));
+            for _ in 0..4 {
+                (0..12).for_each(|_| g.goodput_sink().offer(shut));
+                relay_delivers(&mut g, &mut t, 780_000, 0);
+            }
+            (0..quiet_s).for_each(|_| relay_delivers(&mut g, &mut t, 60_000, 0));
+            for &rx in windows {
+                match rx {
+                    0 => relay_delivers(&mut g, &mut t, 2_900_000, 1),
+                    rx => relay_delivers(&mut g, &mut t, rx, 0),
+                }
+            }
+            assert_eq!(g.belief_bps(t).1, floor, "nothing raised it");
+            (g.session_evidence_bps(t, true), g.readings_refuted())
+        };
+        let (stands, ended) = ((Some(800_000), 0), (None, 1));
+        for (quiet_s, windows, on, is) in [
+            (61, &[1_600_000, 1_600_000][..], true, ended),
+            (61, &[1_600_000, 1_599_999, 1_600_000], true, stands),
+            (61, &[2_900_000], true, stands),
+            (61, &[2_900_000, 0, 2_900_000], true, stands),
+            (40, &[2_900_000; 10], true, stands),
+            (61, &[2_900_000; 10], false, stands),
+        ] {
+            assert_eq!(left(quiet_s, windows, on), is, "{quiet_s} {windows:?} {on}");
+        }
+    }
+
+    /// #5466 — an encoder that is rebuilt for a new rate takes a higher one only once a
+    /// window's pictures took half of the one it has: not over a still screen or behind a
+    /// letter, and its own key frame does not count. Each key frame is another encoder's
+    /// first, or the viewer's wish, and asks again. A lower rate it takes as ever, and so
+    /// does every session whose gate has read nothing.
+    #[test]
+    fn a_rebuilt_encoder_takes_a_higher_rate_once_its_pictures_asked() {
+        const LIVE: u32 = 400_000;
+        let (mut g, mut t) = six_seconds_of_a_relay(true);
+        let mut sent = 0;
+        // A second with a key frame of so many bytes, and pictures of so many.
+        let mut second = |g: &mut RateGovernor, key: u64, pictures: u64| {
+            if key > 0 {
+                let took = Duration::from_micros(50); // It blocked nothing.
+                g.goodput_sink().record_on(key, took, true, None);
+            }
+            sent += key + pictures;
+            t += Duration::from_secs(1);
+            g.tick_viewer_window(t, 30, || 0, || 0, || 0, true, |o| o, sent);
+        };
+        let long = Some(Duration::from_secs(60));
+        let takes = |g: &RateGovernor, bps| g.rebuild_apply_allowed(true, true, long, LIVE, bps);
+        for (key, pictures, rises) in [
+            (0, 1_400, false),
+            (150_000, 1_400, false),
+            (0, 24_999, false),
+            (0, 25_000, true),
+            (0, 0, true), // It asked once.
+            (150_000, 24_999, false),
+            (150_000, 25_000, true),
+        ] {
+            second(&mut g, key, pictures);
+            assert_eq!(takes(&g, 3_000_000), rises, "{key} {pictures}");
+            assert_eq!(takes(&g, 550_000), rises, "{key} {pictures}, the next rung");
+            assert!(takes(&g, 200_000), "less it takes");
+        }
+        second(&mut g, 150_000, 0);
+        assert!(!takes(&g, 3_000_000));
+        // On a direct path, and with FR-10's thrift off, no rise waits.
+        assert!(g.rebuild_apply_allowed(false, true, long, LIVE, 3_000_000));
+        assert!(g.rebuild_apply_allowed(true, false, long, LIVE, 3_000_000));
+        g.slow_link.relay_held_rate = false;
+        assert!(takes(&g, 3_000_000), "the switch");
+        g.slow_link.relay_held_rate = true;
+        g.note_path_moved();
+        assert!(takes(&g, 3_000_000), "nothing read here yet");
     }
 
     /// #5466 — the gate's last reading is what the pair keeps. A minute after it no blocked
@@ -4294,9 +4525,14 @@ mod tests {
         let (mut g, mut t) = later(true);
         assert_eq!(g.blocked_send_bps(t), Some(8_000_000), "they do read");
         assert_eq!(says(&g, t), (None, None, Some(1_000_000)));
-        g.refute_readings(1_999_999, t);
+        for _ in 0..2 {
+            relay_delivers(&mut g, &mut t, 1_999_999, 0);
+        }
+        relay_window(&mut g, &mut t, (0, 0), Some(true));
         assert_eq!(says(&g, t), (None, None, Some(1_000_000)));
-        g.refute_readings(2_000_000, t);
+        for _ in 0..2 {
+            relay_delivers(&mut g, &mut t, 2_000_000, 0);
+        }
         relay_window(&mut g, &mut t, (0, 0), Some(true));
         assert_eq!(says(&g, t), sends, "the relay carries more after all");
         // Read again it is the gate's again, and at once.

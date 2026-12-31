@@ -10322,7 +10322,7 @@ async fn media_pump_ffmpeg_dc(
                 // not to the arm we happened to arrive through. A large
                 // move still lands promptly; a small one is held in
                 // `deferred_bps`, which re-evaluates every loop.
-                let allow = crate::encode::rebuild_apply_allowed(
+                let allow = governor.rebuild_apply_allowed(
                     constrained,
                     relay_idr_thrift,
                     last_deferred_apply_at.map(|t| t.elapsed()),
@@ -10367,7 +10367,7 @@ async fn media_pump_ffmpeg_dc(
             // sessions space small moves to ≥15 s; a ≥40 % move (genuine
             // collapse/recovery) still lands promptly. Held targets stay in
             // `deferred_bps` and re-evaluate every loop.
-            let allow = crate::encode::rebuild_apply_allowed(
+            let allow = governor.rebuild_apply_allowed(
                 constrained,
                 relay_idr_thrift,
                 last_deferred_apply_at.map(|t| t.elapsed()),
@@ -16707,6 +16707,19 @@ mod tests {
             pump.find(line).unwrap()
         });
         assert!(at.is_sorted(), "{at:?}");
+    }
+
+    /// #5466 — both ways of the pump to a new encoder ask the governor, who knows whether
+    /// the pictures asked for a higher rate.
+    /// `a_rebuilt_encoder_takes_a_higher_rate_once_its_pictures_asked` stands on these lines
+    /// and cannot reach them.
+    #[test]
+    fn the_pump_asks_the_governor_before_each_new_encoder() {
+        let src = include_str!("peer.rs").replace("\r\n", "\n");
+        let pump = ffmpeg_dc_pump(&src);
+        let asks = pump.matches("let allow = governor.rebuild_apply_allowed(");
+        assert_eq!(asks.count(), 2);
+        assert_eq!(pump.matches("rebuild_apply_allowed(").count(), 2);
     }
 
     /// #5466 — the pump asks for the slow pair's smaller picture with the Priority of the

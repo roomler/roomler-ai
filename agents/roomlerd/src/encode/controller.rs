@@ -167,7 +167,7 @@ impl RateMove {
         self.swap_wanted = None;
     }
 
-    fn allowed(&self, constrained: bool, live: Live, bps: u32, now: Instant) -> bool {
+    fn allowed(&self, constrained: bool, live: Live, bps: u32, asked: bool, now: Instant) -> bool {
         super::rebuild_apply_allowed(
             constrained,
             self.relay_idr_thrift,
@@ -175,22 +175,25 @@ impl RateMove {
                 .map(|t| now.saturating_duration_since(t)),
             live.maxrate_bps,
             bps,
+            asked,
         )
     }
 
     /// The tick's roads: the old pump's arms after `pre_encode_tick`, and the
-    /// quiet flush of a held target when the tick moved nothing.
+    /// quiet flush of a held target when the tick moved nothing. `asked` is
+    /// `RateGovernor::rise_is_asked` of the rate it is `live` at.
     pub(crate) fn on_tick(
         &mut self,
         applied: Option<AppliedBitrate>,
         live: Live,
         constrained: bool,
+        asked: bool,
         now: Instant,
     ) {
         let Some(applied) = applied else {
             if let Some(held) = self.held
                 && gap_passed(self.last_motion_at, DEFER_QUIET, now)
-                && self.allowed(constrained, live, held.bps, now)
+                && self.allowed(constrained, live, held.bps, asked, now)
             {
                 self.held = None;
                 self.last_deferred_apply_at = Some(now);
@@ -218,7 +221,7 @@ impl RateMove {
         } else if !constrained {
             self.swap_wanted = Some(applied.bps);
         } else if gap_passed(self.last_motion_at, DEFER_QUIET, now) {
-            if self.allowed(constrained, live, applied.bps, now) {
+            if self.allowed(constrained, live, applied.bps, asked, now) {
                 self.last_deferred_apply_at = Some(now);
                 self.swap_wanted = Some(applied.bps);
             } else {
@@ -847,8 +850,9 @@ impl SessionController {
         out.moved = applied.filter(|a| a.changed);
         out.ceiling_bps = ceiling;
         let live = Live::of(&ev.facts);
+        let asked = self.governor.rise_is_asked(live.maxrate_bps);
         self.rate
-            .on_tick(applied, live, self.constrained, ev.at_gate);
+            .on_tick(applied, live, self.constrained, asked, ev.at_gate);
         out.deferred = self.rate.held.is_some();
         self.rate.note_frame(ev.real, ev.bytes, ev.handed_at);
         path.on_handed(ev.handed as u64, ev.key_handed);
@@ -1112,7 +1116,7 @@ mod tests {
         let live = rebuild_bound(2_000_000);
         m.note_frame(true, 8 * 1024, t0);
 
-        m.on_tick(Some(applied(3_000_000)), live, true, t0);
+        m.on_tick(Some(applied(3_000_000)), live, true, true, t0);
         assert_eq!(
             m.held().map(|a| a.bps),
             Some(3_000_000),
@@ -1125,14 +1129,14 @@ mod tests {
         assert_eq!(m.held().map(|a| a.bps), Some(1_500_000));
 
         // And at the tick.
-        m.on_tick(Some(applied(4_500_000)), live, true, t0 + FRAME);
+        m.on_tick(Some(applied(4_500_000)), live, true, true, t0 + FRAME);
         assert_eq!(m.held().map(|a| a.bps), Some(4_500_000));
         assert_eq!(m.swap_wanted(), None);
 
         // The escape: the quiet passed with no motion, and a tick that moved
         // nothing flushes the held target, the newest, to the swap road.
         let quiet = t0 + DEFER_QUIET + FRAME;
-        m.on_tick(None, live, true, quiet);
+        m.on_tick(None, live, true, true, quiet);
         assert_eq!(m.held(), None);
         assert_eq!(m.swap_wanted(), Some(4_500_000));
         m.schedule(quiet, Some(live.maxrate_bps), Ladder::Legacy);
@@ -1146,13 +1150,13 @@ mod tests {
         let at3 = rebuild_bound(3_000_000);
         let later = quiet + SWAP_MIN_INTERVAL;
         for bps in [3_000_000, 3_100_000] {
-            m.on_tick(Some(applied(bps)), at3, false, later);
+            m.on_tick(Some(applied(bps)), at3, false, true, later);
             assert_eq!(m.swap_wanted(), Some(bps));
             m.schedule(later, Some(3_000_000), Ladder::Legacy);
             assert!(!m.swap_pending(), "{bps} is 3 M's rung");
             assert_eq!((m.swap_wanted(), m.run_bps()), (None, 3_000_000));
         }
-        m.on_tick(Some(applied(4_400_000)), at3, false, later);
+        m.on_tick(Some(applied(4_400_000)), at3, false, true, later);
         m.schedule(later, Some(3_000_000), Ladder::Legacy);
         assert!(m.swap_pending());
         assert_eq!(m.run_bps(), 4_400_000);
@@ -1166,7 +1170,7 @@ mod tests {
             forces_idr: true,
             maxrate_bps: 2_000_000,
         };
-        m.on_tick(Some(applied(4_000_000)), idr, true, t0);
+        m.on_tick(Some(applied(4_000_000)), idr, true, true, t0);
         assert_eq!(m.held().map(|a| a.bps), Some(4_000_000));
         m.on_decrease(applied(1_000_000), idr, true);
         assert_eq!(m.held(), None);
@@ -1329,6 +1333,56 @@ mod tests {
                 assert_eq!(bounded, counts && qsv, "{law:?} {name} {rate_move:?}");
                 assert_eq!(stage.carried_queue_ms, 150);
             }
+        }
+    }
+
+    /// #5466 — a QSV encoder at a slow relay's rate, with a target far over it: over a still
+    /// screen the target stays held once the gate has read, and is a new encoder's before,
+    /// behind the switch, and once the pictures took half of the encoder's rate.
+    #[test]
+    fn a_rise_that_no_picture_asked_for_stays_held() {
+        for (read, relay_held_rate, bytes, waits) in [
+            (true, true, 1_000, true),
+            (true, true, 60_000, false),
+            (true, false, 1_000, false),
+            (false, true, 1_000, false),
+        ] {
+            let t0 = Instant::now();
+            let flags = GovernorFlags {
+                relay_held_rate,
+                ..GovernorFlags::default()
+            };
+            let gov = RateGovernor::new(30, 6, flags, 0, None, t0);
+            let mut c = SessionController::new(gov, knobs(), true, true, None);
+            let s = session();
+            let open = c.on_open_asked(&ask(t0, 1, FHD, false), &s);
+            let qsv = BackendFacts {
+                name: "hevc_qsv",
+                rate_move: RateMoveCost::Rebuild,
+                ..facts(FHD, open.bps.min(400_000))
+            };
+            c.on_built(&built(t0, qsv, 1, 1));
+            if read {
+                (0..12).for_each(|_| c.governor.goodput_sink().offer(shut_gate(2_500)));
+            }
+            let at = t0 + Duration::from_secs(2);
+            c.governor.queue_bps(at, true, Some(true), 2_000_000);
+            c.governor
+                .tick_viewer_window(at, 30, || 0, || 0, || 0, true, |o| o, bytes);
+            c.on_encoded(&encoded(at, qsv, 1), &s, 0, &mut TodayPath);
+            let held = c.rate.held().is_some();
+            assert_eq!(held, waits, "{read} {relay_held_rate} {bytes}");
+            assert_eq!(c.rate.swap_wanted().is_none(), waits);
+        }
+    }
+
+    /// 20 ms behind the shut gate, in which the path carried so many bytes.
+    fn shut_gate(path: u64) -> super::super::goodput::BlockedSend {
+        super::super::goodput::BlockedSend {
+            bytes: 0,
+            elapsed: Duration::from_millis(20),
+            keyframe: false,
+            path: Some(path),
         }
     }
 

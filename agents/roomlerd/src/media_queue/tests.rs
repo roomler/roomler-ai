@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::encode::area_min_bitrate_bps;
-use crate::encode::controller::OpenerGrace;
+use crate::encode::controller::{DEFER_MOTION_MIN_BYTES, DEFER_QUIET, OpenerGrace};
 use crate::encode::governor::{GateSkip, GovernorFlags, RateGovernor, WindowSenderStats};
 use crate::encode::rate_profile as rp;
 use crate::encode::viewer_rate::pack_age;
@@ -395,6 +395,8 @@ struct Seen {
     bounded: Vec<bool>,
     /// The gate's edges by [`Waiting`], bytes sent, and the floor at the end.
     shut: u32,
+    /// How often another encoder took over ([`Others::rebuilt`]).
+    rebuilt: usize,
     /// Readings the estimate took.
     readings: u64,
     bytes: usize,
@@ -468,6 +470,10 @@ struct Others {
     unmeasured: bool,
     /// Its key frames, bytes, in place of [`OPENS`], and the second it is rebuilt in.
     keys: Option<(usize, u64)>,
+    /// An encoder that opens at the session's first target and is rebuilt as the pump does
+    /// it on a relay: once the screen was still and the governor lets it, another takes over
+    /// a second later, with such a key frame. Before it stands the pump's own byte gate.
+    rebuilt: bool,
 }
 
 /// Its position 125 times a second, and an image of it every 2 s.
@@ -533,6 +539,9 @@ fn arc_of(
     let opens = others.keys.map_or(OPENS, |k| k.0);
     let (mut key, mut grace) = (Some(opens), OpenerGrace::default());
     let (mut told, mut age) = (0, 0);
+    // The rebuilt encoder: its rate and since when; the one that opens; the last motion.
+    let (mut runs, mut next, mut moved) = (None::<(u32, u64)>, None::<(u64, u32)>, 0);
+    let mut key_frames = vec![0];
     for t in 0..secs * 1_000 {
         let now = t0 + ms(t);
         // The wire.
@@ -611,7 +620,8 @@ fn arc_of(
             // With no association to ask, the video's own bytes.
             let own = matches!(rules, Rules::Floor | Rules::Agent).then_some(f.len as u64);
             let carried = f.guard.as_ref().and_then(Writing::carried).or(own);
-            sink.record_on(f.len as u64, now - f.began, f.k == 0, carried);
+            let key = key_frames.contains(&f.k);
+            sink.record_on(f.len as u64, now - f.began, key, carried);
             if let Some(guard) = f.guard {
                 guard.taken();
             }
@@ -651,7 +661,10 @@ fn arc_of(
         let shuts = |w: &Waiting| w.shuts_at(ledger, ceiling, bound, 150, now);
         let in_time = w.as_ref().is_some_and(shuts);
         let gated = if relayed {
-            ledger >= rp::constrained_queue_budget_bytes(ceiling) || in_time
+            let most = crate::encode::relay_max_bps();
+            let read = || rp::constrained_queue_reference_bps(most, g.pipe_bps(now, true), true);
+            let counts = if others.rebuilt { read() } else { ceiling };
+            ledger >= rp::constrained_queue_budget_bytes(counts) || in_time
         } else {
             rp::direct_gate_trips(
                 ledger,
@@ -679,6 +692,18 @@ fn arc_of(
         });
         let ages = || std::mem::take(&mut age);
         g.tick_viewer_window(now, 30, || 0, ages, || 0, relayed, |o| o, out.bytes as u64);
+        if let Some((_, bps)) = next.take_if(|n| t >= n.0) {
+            runs = Some((bps, t));
+            (key, owed) = (Some(opens), owed.max(1));
+            out.rebuilt += 1;
+        }
+        if let Some((bps, since)) = runs.filter(|_| next.is_none())
+            && ms(t - moved) >= DEFER_QUIET
+            && g.applied_bps() != bps
+            && g.rebuild_apply_allowed(true, true, Some(ms(t - since)), bps, g.applied_bps())
+        {
+            next = Some((t + 1_000, g.applied_bps()));
+        }
         if owed == 0 {
             continue;
         }
@@ -687,9 +712,16 @@ fn arc_of(
         last = g.applied_bps();
         let span = (t - encoded_at).min(1_000);
         encoded_at = t;
-        let rate = held.unwrap_or(last);
+        if others.rebuilt {
+            runs.get_or_insert((last, t));
+        }
+        let rate = runs.map(|r| r.0).or(held).unwrap_or(last);
         let len = owed.min((u64::from(rate) * span / 8_000) as usize).max(16);
+        key_frames.extend(key.map(|_| k));
         let len = key.take().unwrap_or(len);
+        if len >= DEFER_MOTION_MIN_BYTES {
+            moved = t;
+        }
         grace.on_key(now);
         channel.push_back((k, len, now));
         ledger += len;
@@ -1414,6 +1446,43 @@ fn a_key_frame_in_a_pause_is_not_what_a_relay_carries() {
         let left = on.left.expect("the relay was read");
         assert!((bps / 100 * 80..bps / 100 * 120).contains(&left), "{left}");
         assert_eq!((on.ages, on.bytes), (was.ages, was.bytes), "{bps}");
+    }
+}
+
+/// #5466 — a window dragged for ten seconds on a slow relay, and then letters for minutes.
+/// The encoder is rebuilt at the relay's own rate and stays there: a letter needs no more,
+/// and each step of the target up to its ceiling and down again was a new encoder, whose
+/// key frame the next letters waited behind.
+#[test]
+fn letters_after_a_drag_do_not_wait_behind_new_encoders() {
+    let screen = |k: u64| match k {
+        0..300 => busy(k),
+        390.. if k.is_multiple_of(5) => 1_400,
+        _ => 0,
+    };
+    let told = Others {
+        ages: true,
+        keys: Some((150_000, u64::MAX / 30)),
+        rebuilt: true,
+        ..Others::default()
+    };
+    for bps in [400_000, 600_000, 1_000_000] {
+        let of = |r| arc_of(&|_| Some(FIELD), &told, steady(bps), 300, r, true, screen);
+        let [off, was, on] = [Rules::Off, Rules::Sends, Rules::On].map(of);
+        let mean = |r: &Seen| {
+            let of: Vec<u64> = r.ages.iter().filter(|a| a.0 >= 60).map(|a| a.1).collect();
+            of.iter().sum::<u64>() / of.len() as u64
+        };
+        let seen = [&off, &was, &on].map(|r| (mean(r), r.rebuilt));
+        println!("relay {bps}: before, without relay_held_rate, now {seen:?}");
+        let bar = mean(&off) * 11 / 10 + 20;
+        assert!(mean(&on) <= bar, "{bps}: {seen:?}");
+        assert!(on.rebuilt * 4 < was.rebuilt, "{bps}: {seen:?}");
+        assert_eq!(
+            mean(&was) > bar,
+            bps < 1_000_000,
+            "the fault, {bps}: {seen:?}"
+        );
     }
 }
 
