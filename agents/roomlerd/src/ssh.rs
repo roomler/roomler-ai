@@ -1760,6 +1760,10 @@ mod sshd {
         // session runs does.
         #[cfg(unix)]
         tunnel_core::child::inherit_only_stdio_async(&mut cmd);
+        // #3473 — a worker with no console of its own has none to give it, and
+        // the one it would get instead has a window.
+        #[cfg(windows)]
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
 
         let mut child = match crate::exec::start_kept(&mut cmd) {
             Ok(c) => c,

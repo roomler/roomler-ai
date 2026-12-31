@@ -741,6 +741,10 @@ mod hosts_stop_tests;
 /// FR-148 P4b-3 — the agent's half of the deadline-limited video channel:
 /// the pick per carrier class, the switch at a key frame, the drain rule, D.
 pub mod media_deadline;
+/// #3473 — a terminal and a command in a process with no console, as the
+/// service's worker is.
+#[cfg(all(test, target_os = "windows"))]
+mod no_console_tests;
 /// FR-133 — every needs-attention notice, rendered and read back whole.
 #[cfg(test)]
 mod notice_text_tests;

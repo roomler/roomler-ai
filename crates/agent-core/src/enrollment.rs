@@ -602,6 +602,7 @@ fn fresh_config(issued: Issued) -> AgentConfig {
         overlay_quic_async: None,
         overlay_vpn_vantage: None,
         overlay_netd: None,
+        worker_console: None,
         overlay_pathmon: None,
         overlay_route_events: None,
         overlay_route_tick_secs: None,

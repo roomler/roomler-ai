@@ -830,6 +830,10 @@ pub(crate) fn x11_would_open() -> bool {
 /// fall through to [`enigo_backend::EnigoInjector`] with no behaviour
 /// change.
 pub fn open_default() -> Box<dyn InputInjector + Send> {
+    // Which monitor a pointer lands on is read from these lines (#3473: no longer
+    // at the daemon's start).
+    #[cfg(target_os = "windows")]
+    crate::win32_monitors::log_monitor_diagnostic_once();
     #[cfg(all(
         feature = "system-context",
         target_os = "windows",

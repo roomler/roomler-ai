@@ -76,7 +76,8 @@ flowchart LR
 2. **Between the exit time and the signal.** Wintun's driver waits for its own receive thread, which runs at normal
    priority: 11 to 75 s. The pipe, the sockets, the ports and the open files are free only after it. The driver cannot
    be hurried from outside: raising that thread was refused in every try, on Windows Server 2022 and 2025.
-3. **The next worker's own start.** Each of these is a wait of its own:
+3. **The next worker's own start.** Each of these is a wait of its own (anchors at `6a0dfd5d0a`,
+   before any of the steps):
 
 | Where | What it waits for | How long |
 |---|---|---|
@@ -144,7 +145,7 @@ sequenceDiagram
 - **The 2 s bound.** A signal that comes within 2 s of the exit code leads to exactly today's path. That was so in all 47
   rows without a load or with one at Normal priority: 0.07 s in the middle, 1.7 s at worst. So a computer that is not
   busy sees no change at all.
-- **A stop of the service keeps waiting for the signal** (`supervisor.rs:1961`, `:1987`), because an installer
+- **A stop of the service keeps waiting for the signal** (`supervisor.rs:1972`, `:1998`), because an installer
   replaces files right after it, and the old program file cannot be deleted before the signal.
 - **Only the service's SYSTEM worker is replaced early.** For a worker that runs as the signed-in person nothing changes:
   what it needs is free only with the signal.
@@ -164,7 +165,8 @@ sequenceDiagram
 - **No console host.** The worker is started without a console, so there is no second process that has to run first. The
   danger is in the worker's children: a console program whose parent has no console gets a window of its own, in front of
   the person, unless it is started with `CREATE_NO_WINDOW`. So every start of a program is checked for it, by a test.
-- **The monitor lines are written beside the start.**
+- **The daemon's start asks for no monitor.** Its monitor lines are written when a session opens its input. With a
+  thread of their own beside the start, one starved start of five still stood until they were written.
 
 ### Our control part runs above the load
 
@@ -195,7 +197,7 @@ the code, not measured.
 |---|---|
 | the old worker never leaves | control works, the mesh stays down and `roomler status` says why; a restart of Windows helps. Today the whole device is offline |
 | no exit code comes | nobody told the worker to end. That is the watchdog's case, and it is unchanged |
-| the early start itself makes trouble | `early_start_after_secs = 0` in the machine's config is today's behaviour. The service reads it at each decision, as it reads `overlay_netd` (`supervisor.rs:1615-1640`) |
+| the early start itself makes trouble | `early_start_after_secs = 0` in the machine's config is today's behaviour. The service reads it at each decision, as it reads `overlay_netd` (`supervisor.rs:1615-1651`) |
 
 ## Alternatives
 

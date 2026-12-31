@@ -186,3 +186,23 @@ diff -ruN --strip-trailing-cr upstream/src/adapter.rs vendored/src/adapter.rs
  fn resolve_with_retry<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
      const NSI_RETRY_ATTEMPTS: usize = 3;
      const NSI_RETRY_DELAY_MS: u64 = 25;
+diff -ruN --strip-trailing-cr upstream/src/util.rs vendored/src/util.rs
+--- upstream/src/util.rs	2006-07-24 03:21:28.000000000 +0200
++++ vendored/src/util.rs	2026-12-31 11:11:38.203091200 +0100
+@@ -478,7 +478,15 @@
+ pub fn run_command(command: &str, args: &[&str]) -> std::io::Result<Vec<u8>> {
+     let full_cmd = format!("{} {}", command, args.join(" "));
+     log::debug!("Running command: \"{full_cmd}\"...");
+-    let out = match std::process::Command::new(command).args(args).output() {
++    // roomler (#3473): in a console with no window. The daemon's worker has no
++    // console, so `netsh` would open one on the person's screen.
++    use std::os::windows::process::CommandExt as _;
++    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
++    let out = match std::process::Command::new(command)
++        .args(args)
++        .creation_flags(CREATE_NO_WINDOW)
++        .output()
++    {
+         Ok(out) => out,
+         Err(e) => {
+             let e2 = e.to_string().trim().to_string();

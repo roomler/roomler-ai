@@ -796,6 +796,14 @@ const KEYS: &[KeyMeta] = &[
         description: "Track A stage 1 (SCAFFOLD): spawn the session-independent network daemon (roomlerd netd) as a second supervisor child. netd hosts nothing yet; flag read at service start. Built-in default: off.",
     },
     KeyMeta {
+        key: "worker_console",
+        group: Group::Device,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "Windows service: start the worker with a console of its own, one with no window, as before. Without one it starts faster on a busy computer. Turn it on if a program that the daemon runs shows a window. Read at each start of the worker. Built-in default: off.",
+    },
+    KeyMeta {
         key: "overlay_pathmon",
         group: Group::NetworkCarriers,
         tier: Tier::Advanced,
@@ -2157,6 +2165,7 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "overlay_quic_async" => cfg.overlay_quic_async.map(fmt_bool),
         "overlay_vpn_vantage" => cfg.overlay_vpn_vantage.map(fmt_bool),
         "overlay_netd" => cfg.overlay_netd.map(fmt_bool),
+        "worker_console" => cfg.worker_console.map(fmt_bool),
         "overlay_pathmon" => cfg.overlay_pathmon.clone(),
         "overlay_demote" => cfg.overlay_demote.clone(),
         "overlay_rpf" => cfg.overlay_rpf.clone(),
@@ -2606,6 +2615,7 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         "overlay_quic_async" => cfg.overlay_quic_async = parse_tribool(value)?,
         "overlay_vpn_vantage" => cfg.overlay_vpn_vantage = parse_tribool(value)?,
         "overlay_netd" => cfg.overlay_netd = parse_tribool(value)?,
+        "worker_console" => cfg.worker_console = parse_tribool(value)?,
         "overlay_pathmon" => {
             cfg.overlay_pathmon = match value.map(str::trim).filter(|s| !s.is_empty()) {
                 None => None,
@@ -4584,6 +4594,18 @@ mod tests {
         assert_eq!(cfg.overlay_netd, Some(true));
         apply(&mut cfg, "overlay_netd", None).unwrap();
         assert_eq!(cfg.overlay_netd, None, "clear → built-in default");
+    }
+
+    /// #3473 — the worker's console, read by the service at each start of a
+    /// worker and by nothing else: tribool, default OFF, not env-bridged.
+    #[test]
+    fn worker_console_set_echo_clear() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(cfg.worker_console, None, "built-in default is OFF");
+        apply(&mut cfg, "worker_console", Some("on")).unwrap();
+        assert_eq!(cfg.worker_console, Some(true));
+        apply(&mut cfg, "worker_console", None).unwrap();
+        assert_eq!(cfg.worker_console, None, "clear → built-in default");
     }
 
     /// The auth-first type-1 routing key set/echo/clear (per the
