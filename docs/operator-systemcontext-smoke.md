@@ -225,7 +225,7 @@ profile's own config, then the copy. A host with a SYSTEM-profile config that
 opens runs that config, and nothing is restored. The service host, the SYSTEM
 worker's start and the restore read the copy through one function
 (`crates/agent-core/src/machine_tree.rs:2022`), asked by the host after the two
-configs (`agents/roomlerd/src/win_service/supervisor.rs:990`), so they cannot
+configs (`agents/roomlerd/src/win_service/supervisor.rs:1026`), so they cannot
 disagree. Within a second of finding such a copy the service starts the SYSTEM
 worker, and its log has `config missing — RESTORED from the previous good copy;
 the live file was not there`: an ERROR, because the device now runs on an
@@ -294,7 +294,7 @@ account owns stops nothing, and the next save replaces it. With no
 as it is, before a start restores it (step 2d). A machine config
 that fails is not run: the device runs as in step 2a, and the service log says
 once which entry fails and why (step 6). The service host and the worker read
-it through one function (`agents/roomlerd/src/win_service/supervisor.rs:1006`),
+it through one function (`agents/roomlerd/src/win_service/supervisor.rs:1042`),
 so they cannot disagree, and a SYSTEM worker never loads a config the check
 refused (`agents/roomlerd/src/app.rs:2250`). `keep-system-context` reads a
 record that fails as no record, so SystemContext off (`machine_tree.rs:2615`).
