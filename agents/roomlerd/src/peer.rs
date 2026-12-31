@@ -8768,9 +8768,9 @@ async fn media_pump_ffmpeg_dc(
         };
         // #5466 — beside it, the same bound at the rate the path was measured
         // to carry, over all that has not left: it only ever shuts earlier. On a
-        // relay only behind QSV, asked of this pass's encoder.
+        // relay only behind QSV, asked of this pass's encoder, if one is open.
         let (now, bound) = (std::time::Instant::now(), direct_lag_bound_ms);
-        let counts = encoder.as_ref().is_some_and(|e| e.relay_counts_queue());
+        let counts = encoder.as_ref().map(|e| e.relay_counts_queue());
         let carried = governor.queue_bps(now, constrained, counts, last_ceiling_bps);
         let time_gate = waiting
             .as_ref()
@@ -16701,7 +16701,7 @@ mod tests {
         let src = include_str!("peer.rs").replace("\r\n", "\n");
         let pump = ffmpeg_dc_pump(&src);
         let lines = [
-            "let counts = encoder.as_ref().is_some_and(|e| e.relay_counts_queue());",
+            "let counts = encoder.as_ref().map(|e| e.relay_counts_queue());",
             "let carried = governor.queue_bps(now, constrained, counts, last_ceiling_bps);",
             ".is_some_and(|w| w.shuts_at(inflight_now, last_ceiling_bps, carried, bound, now));",
             "let gated = byte_gate || time_gate;",

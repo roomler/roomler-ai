@@ -501,8 +501,9 @@ impl GoodputEstimator {
 /// was shut.
 ///
 /// ⚠️ The highest, and not [`GoodputEstimator`]'s average. What was acknowledged is
-/// never more than the path carried, and often less: SCTP's window is still growing
-/// after a pause, or a loss has halved it. An average of such windows stands at two
+/// not more than the path carried, but in the window in which a path that stood still
+/// lets go of all at once, and often less: SCTP's window is still growing after a
+/// pause, or a loss has halved it. An average of such windows stands at two
 /// thirds of the path, and the pair memory then took relays of 1.2 to 1.4 Mbit/s for
 /// slow links, which open with fewer pixels (`rate_profile::slow_link_profile`).
 #[derive(Debug, Default)]

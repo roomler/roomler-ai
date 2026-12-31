@@ -399,7 +399,7 @@ pub(super) async fn over(
                     | Encoder::Rebuilt { .. }
                     | Encoder::Rung { rebuilds: true, .. }
             );
-            let carried = governor.queue_bps(now, relayed, rebuilds, ceiling);
+            let carried = governor.queue_bps(now, relayed, Some(rebuilds), ceiling);
             let waiting = waiting.as_ref();
             let in_time = waiting.is_some_and(|w| w.shuts_at(waits, ceiling, carried, 150, now));
             let bytes = if relayed {

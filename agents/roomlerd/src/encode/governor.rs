@@ -388,6 +388,9 @@ pub struct RateGovernor {
     /// #5466 — what a relay carries, read behind the gate that holds its queue in time
     /// and nowhere else, so there is none without that gate. For [`Self::sent_bps`].
     held: HeldGoodput,
+    /// #5466 — whether the session's encoder counts a relay's queue, as of the last pass
+    /// that had one ([`Self::queue_bps`]). `held` is read behind no other.
+    relay_counts: bool,
     /// #5466 — whether a direct path read slow more than once.
     slow_path: SlowPath,
     goodput_sink: GoodputSink,
@@ -681,6 +684,7 @@ impl RateGovernor {
             whole: GoodputEstimator::new(),
             relayed: GoodputEstimator::new(),
             held: HeldGoodput::default(),
+            relay_counts: false,
             slow_path: SlowPath::default(),
             goodput_sink: GoodputSink::new(),
             pace: super::encode_pressure::FpsPace::new(),
@@ -963,17 +967,29 @@ impl RateGovernor {
     /// that blocked: behind a short queue none does, the target then stays over the
     /// path, and the queue stands in the relay instead.
     ///
+    /// ⚠️ What was read behind the gate ends with that encoder too, at the first pass that
+    /// has another: SCTP's queue may stay full for minutes after the change, and the
+    /// gate's spans go on with it. `counts` is `None` while no encoder is open, as between
+    /// two sizes of the picture, and that is no other encoder.
+    ///
     /// While FR-148's budget acts it owns a relay's queue, and this is silent.
     pub fn queue_bps(
-        &self,
+        &mut self,
         now: Instant,
         constrained: bool,
-        counts: bool,
+        counts: Option<bool>,
         ceiling_bps: u32,
     ) -> Option<u32> {
+        if let Some(counts) = counts {
+            self.relay_counts = counts;
+            if !counts {
+                self.held.forget();
+            }
+        }
         if !constrained {
             return self.carried_bps(now, false);
         }
+        let counts = counts == Some(true);
         let on = self.slow_link.relay_queue_time && counts && !self.budget_acts();
         on.then(|| self.relayed.estimate_bps(now).unwrap_or(ceiling_bps))
     }
@@ -1918,7 +1934,9 @@ impl RateGovernor {
         let acked_bps = self.goodput_sink.take_acked_bps();
         // A relay's readings are kept apart from a direct path's.
         if valid && constrained {
-            self.held.observe_window(&shut, now);
+            if self.relay_counts {
+                self.held.observe_window(&shut, now);
+            }
             self.relayed.observe_window(&whole, now);
             whole.clear();
         }
@@ -2755,16 +2773,21 @@ impl RateGovernor {
         held.or_else(|| self.goodput.estimate_bps(now))
     }
 
-    /// [`Self::sent_bps`], tagged: backlogged each way, the goodput's and the gate's
-    /// aged from the last window they folded, the budget's from its last step.
-    fn sent_tagged(&self, now: Instant) -> Option<(u32, Tag)> {
+    /// [`Self::sent_bps`], tagged, with its source: backlogged each way, the goodput's
+    /// and the gate's aged from the last window they folded, the budget's from its last
+    /// step.
+    fn sent_tagged(&self, now: Instant) -> Option<(u32, Tag, MeasuredBy)> {
+        let read = |at| Tag::measured(Basis::Backlogged, at);
         if self.budget_acts() {
             let bps = self.budget_held_bps()?;
-            return Some((bps, Tag::measured(Basis::Backlogged, now)));
+            return Some((bps, read(now), MeasuredBy::Budget));
         }
         let held = self.held.estimate_bps(now).zip(self.held.sampled_at());
-        held.map(|(bps, at)| (bps, Tag::measured(Basis::Backlogged, at)))
-            .or_else(|| self.goodput_tagged(now))
+        held.map(|(bps, at)| (bps, read(at), MeasuredBy::Gate))
+            .or_else(|| {
+                let (bps, tag) = self.goodput_tagged(now)?;
+                Some((bps, tag, MeasuredBy::Goodput))
+            })
     }
 
     /// [`Self::blocked_send_bps`], tagged: backlogged by construction, aged
@@ -2777,8 +2800,9 @@ impl RateGovernor {
 
     /// [`Self::measured_bps`], tagged: the sender's tag ([`Self::sent_tagged`])
     /// or the held arrival rate's, whichever reading it is (the sender's on a
-    /// tie). FR-148 D51 B4g — with its source: the sender's is the goodput's,
-    /// or the budget's held rate while the budget acts, under the same basis.
+    /// tie). FR-148 D51 B4g — with its source: the sender's is the goodput's, what came
+    /// through behind a relay's shut gate (#5466), or the budget's held rate while the
+    /// budget acts, all under the same basis.
     fn measured_tagged(&self, now: Instant, constrained: bool) -> Option<(u32, Tag, MeasuredBy)> {
         if !constrained {
             return None;
@@ -2791,13 +2815,7 @@ impl RateGovernor {
             )),
             _ => None,
         };
-        let sender = if self.budget_acts() {
-            MeasuredBy::Budget
-        } else {
-            MeasuredBy::Goodput
-        };
-        let sent = self.sent_tagged(now).map(|(bps, tag)| (bps, tag, sender));
-        match (sent, link) {
+        match (self.sent_tagged(now), link) {
             (Some(g), Some(l)) => Some(if g.0 <= l.0 { g } else { l }),
             (g, l) => g.or(l),
         }
@@ -2824,7 +2842,7 @@ impl RateGovernor {
     /// ([`Self::sent_tagged`]), else the held arrival rate's.
     fn reading_origin(&self, now: Instant) -> Origin {
         match (self.sent_tagged(now), self.link_rx_bps) {
-            (Some((_, tag)), _) => tag.origin,
+            (Some((_, tag, _)), _) => tag.origin,
             (None, Some((_, at))) => Origin::At(at),
             (None, None) => Origin::At(now),
         }
@@ -3972,7 +3990,7 @@ mod tests {
                 ..GovernorFlags::default()
             };
             let mut g = RateGovernor::new(30, DEPTH, flags, 0, None, start);
-            let at_open = [true, false].map(|r| g.queue_bps(start, true, r, RELAY));
+            let at_open = [true, false].map(|r| g.queue_bps(start, true, Some(r), RELAY));
             let sink = g.goodput_sink();
             let mut t = start;
             for _ in 0..2 {
@@ -3995,26 +4013,53 @@ mod tests {
         assert_eq!(at_open, [Some(RELAY), None], "with no reading, the ceiling");
         // The encoder changes under the session, both ways, with no window between.
         for _ in 0..2 {
-            assert_eq!(g.queue_bps(t, true, true, RELAY), Some(790_201));
-            assert_eq!(g.queue_bps(t, true, false, RELAY), None);
+            assert_eq!(g.queue_bps(t, true, Some(true), RELAY), Some(790_201));
+            assert_eq!(g.queue_bps(t, true, Some(false), RELAY), None);
+            assert_eq!(g.queue_bps(t, true, None, RELAY), None, "none is open");
         }
         // No direct path reads it.
-        assert_eq!(g.queue_bps(t, false, true, RELAY), None);
+        assert_eq!(g.queue_bps(t, false, Some(true), RELAY), None);
         assert_eq!(g.pipe_bps(t, false), None);
         // It is as old as any after its minute, and another relay is another path.
         let late = t + Duration::from_secs(61);
-        assert_eq!(g.queue_bps(late, true, true, RELAY), Some(RELAY));
+        assert_eq!(g.queue_bps(late, true, Some(true), RELAY), Some(RELAY));
         let mut moved = read(true).0;
         moved.note_path_moved();
-        assert_eq!(moved.queue_bps(t, true, true, RELAY), Some(RELAY));
+        assert_eq!(moved.queue_bps(t, true, Some(true), RELAY), Some(RELAY));
         // The budget owns a relay's queue while it acts.
         g.note_path_rate(acting(2_000_000, true, 100));
-        assert_eq!(g.queue_bps(t, true, true, RELAY), None);
+        assert_eq!(g.queue_bps(t, true, Some(true), RELAY), None);
         // Without the media path nothing bounds it, and nothing is read.
-        let (off, t_off, at_open) = read(false);
+        let (mut off, t_off, at_open) = read(false);
         assert_eq!(at_open, [None; 2]);
-        assert_eq!(off.queue_bps(t_off, true, true, RELAY), None);
+        assert_eq!(off.queue_bps(t_off, true, Some(true), RELAY), None);
         assert_eq!(off.pipe_bps(t_off, true), None);
+    }
+
+    /// #5466 — two seconds of a relay's session: `spans` read behind the shut gate, of
+    /// `path` bytes in 20 ms each, and sends that blocked and read 8 Mbit/s. At their end
+    /// the pump asks, for the encoder of the pass.
+    fn relay_window(
+        g: &mut RateGovernor,
+        t: &mut Instant,
+        (spans, path): (usize, u64),
+        counts: Option<bool>,
+    ) {
+        use crate::encode::goodput::BlockedSend;
+        const TOOK: Duration = Duration::from_millis(10);
+        let sink = g.goodput_sink();
+        let shut = BlockedSend {
+            bytes: 0,
+            elapsed: Duration::from_millis(20),
+            keyframe: false,
+            path: Some(path),
+        };
+        (0..spans).for_each(|_| sink.offer(shut));
+        (0..8).for_each(|_| sink.record_on(10_000, TOOK, false, Some(1_250)));
+        *t += Duration::from_secs(2);
+        g.queue_bps(*t, true, counts, 3_000_000);
+        g.tick_viewer_window(*t, 30, || 0, || 0, || 0, true, |o| o, 0);
+        g.pre_encode_tick(3_000_000, crate::encode::MIN_BITRATE_BPS, true, 0, *t);
     }
 
     /// #5466 — what came through a relay behind the shut gate stands where a blocked
@@ -4024,14 +4069,12 @@ mod tests {
     #[test]
     fn what_a_held_relay_carried_stands_for_its_blocked_sends() {
         use crate::encode::goodput::BlockedSend;
-        const RELAY: u32 = 3_000_000;
         let shut = |path| BlockedSend {
             bytes: 0,
             elapsed: Duration::from_millis(20),
             keyframe: false,
             path: Some(path),
         };
-        const TOOK: Duration = Duration::from_millis(10);
         let read_at = |relay_queue_time: bool, spans: usize, path: u64| {
             let start = Instant::now();
             let flags = GovernorFlags {
@@ -4039,13 +4082,9 @@ mod tests {
                 ..GovernorFlags::default()
             };
             let mut g = RateGovernor::new(30, DEPTH, flags, 0, None, start);
-            let (sink, mut t) = (g.goodput_sink(), start);
+            let mut t = start;
             for _ in 0..3 {
-                (0..spans).for_each(|_| sink.offer(shut(path)));
-                (0..8).for_each(|_| sink.record_on(10_000, TOOK, false, Some(1_250)));
-                t += Duration::from_secs(2);
-                g.tick_viewer_window(t, 30, || 0, || 0, || 0, true, |o| o, 0);
-                g.pre_encode_tick(RELAY, crate::encode::MIN_BITRATE_BPS, true, 0, t);
+                relay_window(&mut g, &mut t, (spans, path), Some(true));
             }
             (g, t)
         };
@@ -4057,7 +4096,8 @@ mod tests {
         assert_eq!(g.session_evidence_bps(t, true), Some(1_000_000));
         let sent = g.sent_tagged(t + Duration::from_secs(5)).expect("read");
         let as_of = Tag::measured(Basis::Backlogged, t);
-        assert_eq!(sent, (1_000_000, as_of), "as old as its last window");
+        let last = (1_000_000, as_of, MeasuredBy::Gate);
+        assert_eq!(sent, last, "as old as its last window, by its name");
         // The sends' own reading is what it was, and stands again after the minute.
         assert_eq!(g.blocked_send_bps(t), Some(8_000_000));
         // No gate that shuts, as behind an encoder that follows its target, or none
@@ -4087,6 +4127,43 @@ mod tests {
         (0..12).for_each(|_| g.goodput_sink().offer(shut(5_000)));
         v5b_gap(&mut g, &mut t);
         assert_eq!(g.pipe_bps(t, true), Some(1_000_000));
+    }
+
+    /// #5466 — and it ends with the encoder it was read behind, at the first pass that has
+    /// another. The sends' reading stands again and stays, though SCTP's queue never ran
+    /// empty and the gate's spans go on: a session whose encoder follows its target has
+    /// what it always had, wherever the gate had shut before. Behind one that counts it
+    /// begins anew. No encoder, as while one opens for another size, is no other one.
+    #[test]
+    fn what_a_held_relay_carried_ends_with_its_encoder() {
+        let start = Instant::now();
+        let flags = GovernorFlags {
+            relay_queue_time: true,
+            ..GovernorFlags::default()
+        };
+        let mut g = RateGovernor::new(30, DEPTH, flags, 0, None, start);
+        let mut t = start;
+        let stands = |g: &RateGovernor, t: Instant| {
+            let by = g.path_view(t, None).measured_by.expect("read");
+            (g.pipe_bps(t, true).expect("read"), by)
+        };
+        let gate = (1_000_000, MeasuredBy::Gate);
+        let sends = (8_000_000, MeasuredBy::Goodput);
+        for round in 0..2 {
+            for _ in 0..3 {
+                relay_window(&mut g, &mut t, (12, 2_500), Some(false));
+                assert_eq!(stands(&g, t), sends, "in place, {round}");
+            }
+            for counts in [Some(true), Some(true), None] {
+                relay_window(&mut g, &mut t, (12, 2_500), counts);
+                assert_eq!(stands(&g, t), gate, "{counts:?}, {round}");
+            }
+            // Within the window, before another is over.
+            g.queue_bps(t, true, None, 3_000_000);
+            assert_eq!(stands(&g, t), gate, "none is open, {round}");
+            g.queue_bps(t, true, Some(false), 3_000_000);
+            assert_eq!(stands(&g, t), sends, "the encoder changed, {round}");
+        }
     }
 
     /// #5466 — on a relay nothing tries an old reading, so there it dies after its

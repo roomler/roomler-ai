@@ -986,9 +986,7 @@ impl SessionController {
                     .queue_bps(
                         now,
                         self.constrained,
-                        self.live
-                            .as_ref()
-                            .is_some_and(BackendFacts::relay_counts_queue),
+                        self.live.as_ref().map(BackendFacts::relay_counts_queue),
                         self.last_ceiling_bps,
                     )
                     .filter(|_| matches!(s.law, RateLaw::Ffmpeg)),

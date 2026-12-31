@@ -2127,9 +2127,9 @@ pub fn emit_model(session_id: ObjectId, v: &PathView) {
         goodput_bps = %Shown(v.goodput),
         pipe_belief = %belief,
         pipe_measured = %Shown(v.measured),
-        // FR-148 D51 B4g — which reading that is: `goodput`, `budget` (under
-        // `on`, its held rate in the goodput's place, the same basis) or
-        // `arrival`; `-` with none.
+        // FR-148 D51 B4g — which reading that is: `goodput`, `gate` (#5466, what
+        // came through behind a relay's shut gate) or `budget` (under `on`, its
+        // held rate) in its place on the same basis, or `arrival`; `-` with none.
         pipe_measured_by = %MeasuredBy::word_of(v.measured_by),
         prior_bps = %Shown(v.prior),
         learned_ceiling_bps = %Shown(v.learned_ceiling),
@@ -4004,7 +4004,7 @@ mod tests {
         let carried =
             "let carried = governor.queue_bps(now, constrained, counts, last_ceiling_bps);";
         assert_eq!(ffmpeg.matches(carried).count(), 1);
-        let counts = "let counts = encoder.as_ref().is_some_and(|e| e.relay_counts_queue());";
+        let counts = "let counts = encoder.as_ref().map(|e| e.relay_counts_queue());";
         assert_eq!(ffmpeg.matches(counts).count(), 1);
         // The VP9-444 loops, the old and the stage's, have no such gate, and their
         // sends do not say what the path carried: no `queue_time` in their governor.
@@ -5261,13 +5261,14 @@ mod tests {
     }
 
     /// FR-148 D51 B4g (C15) — the line names the measured reading's source,
-    /// right after it: `goodput`, `budget` (under `on`, where the budget's
-    /// held rate stands in the goodput's place with the same basis) or
+    /// right after it: `goodput`, `gate` (#5466) or `budget` (under `on`, where the
+    /// budget's held rate stands in the goodput's place with the same basis) or
     /// `arrival`; `-` with no reading (`the_model_line_names_its_fields`).
     #[test]
     fn the_model_line_names_the_measured_source() {
         for (by, word) in [
             (Some(MeasuredBy::Goodput), "goodput"),
+            (Some(MeasuredBy::Gate), "gate"),
             (Some(MeasuredBy::Budget), "budget"),
             (Some(MeasuredBy::Arrival), "arrival"),
             (None, "-"),

@@ -1158,6 +1158,9 @@ impl PushedBy {
 pub enum MeasuredBy {
     /// The blocked-send goodput, where the budget does not act.
     Goodput,
+    /// #5466 — what came through a relay behind the shut gate that holds its queue in
+    /// time, for the minute it stands in the goodput's place.
+    Gate,
     /// The in-flight budget's held rate, where it acts (`on`, a relay
     /// session).
     Budget,
@@ -1170,12 +1173,13 @@ impl MeasuredBy {
     pub fn word(self) -> &'static str {
         match self {
             MeasuredBy::Goodput => "goodput",
+            MeasuredBy::Gate => "gate",
             MeasuredBy::Budget => "budget",
             MeasuredBy::Arrival => "arrival",
         }
     }
 
-    /// `goodput`, `budget`, `arrival`, or `-` for no reading.
+    /// `goodput`, `gate`, `budget`, `arrival`, or `-` for no reading.
     pub fn word_of(by: Option<Self>) -> &'static str {
         by.map_or("-", Self::word)
     }

@@ -618,7 +618,7 @@ fn arc_of(
         // Asked on every pass, as the pump does, whatever the byte gate says.
         let held = encoder(t / 1_000);
         let counts = held.is_some() && !others.unmeasured;
-        let bound = g.queue_bps(now, relayed, counts, ceiling);
+        let bound = g.queue_bps(now, relayed, Some(counts), ceiling);
         if t % 1_000 < 34 && out.target.len() as u64 == t / 1_000 {
             out.target.push(g.applied_bps());
             out.bounded.push(bound.is_some());
