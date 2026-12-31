@@ -891,6 +891,34 @@ fn a_path_that_rises_is_used_as_soon() {
     }
 }
 
+/// A path that rises beside a file, or shortly after one: the video's share goes on
+/// reading low, and it does not keep the target under the desktop's floor. Once the
+/// path reads over that for a few seconds the floor is back.
+#[test]
+fn a_path_that_rises_beside_a_file_gives_the_floor_back() {
+    for (from, to, file) in [
+        (1_200_000, 8_000_000, 30..90),
+        (1_200_000, 3_000_000, 30..90),
+        (2_000_000, 20_000_000, 30..90),
+        (1_200_000, 8_000_000, 10..38),
+    ] {
+        for screen in [person as fn(u64) -> usize, busy] {
+            let named = format!("{from} to {to}, a file {file:?}");
+            let others = Others {
+                file: file.clone(),
+                pointer: &[],
+            };
+            let way = step(from, 40, to);
+            let on = arc_beside(&others, way, 120, Rules::On, false, screen);
+            let held = |s: &usize| on.reading[s - 4..=*s].iter().all(|&r| r > 2_900_000);
+            let low = |s: &usize| on.target[*s] < 2_400_000;
+            let low: Vec<_> = (45..120).filter(held).filter(low).collect();
+            println!("{named}: low at {low:?}, ages {:?}", on.three(40));
+            assert!(low.is_empty(), "{named}, {low:?}: {:?}", on.target);
+        }
+    }
+}
+
 /// A limit by loss (#5485) that climbs past what a fallen path carries does not
 /// hide it: the path is read behind it, and the target goes under it.
 #[test]

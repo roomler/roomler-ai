@@ -1219,14 +1219,20 @@ impl RateGovernor {
         );
         // #5466 — under `queue_time` the path's rate bounds it as well: it goes on
         // being read where a send blocks no more. The share alone takes it down to
-        // the picture's floor and no further: only a slow path lowers that.
+        // the picture's floor and no further: only a slow path lowers that. Said
+        // here, since a floor that a path let down comes back no higher than the
+        // ceiling, and a ceiling no lower than the floor: each held the other down.
         let ceiling_bps = if self.measured_ceiling && !constrained {
-            let share = self.goodput.estimate_bps(now);
-            let reads = [share, self.carried_bps(now, constrained)];
-            let derived = reads.iter().flatten();
-            derived.fold(ceiling_bps, |least, &g| {
-                least.min(super::goodput::derived_ceiling_bps(g))
-            })
+            use super::goodput::derived_ceiling_bps as derived;
+            let share = self.goodput.estimate_bps(now).map(derived);
+            let least = if self.slow_link.queue_time {
+                floor_bps
+            } else {
+                0
+            };
+            let whole = self.carried_bps(now, constrained).map(derived);
+            let reads = [share.map(|bps| bps.max(least)), whole];
+            reads.into_iter().flatten().fold(ceiling_bps, u32::min)
         } else {
             ceiling_bps
         };
