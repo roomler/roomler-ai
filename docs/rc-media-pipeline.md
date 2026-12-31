@@ -904,9 +904,18 @@ flowchart LR
      taken. The rest is over.
 
   What it costs: a viewer whose slow starts or whose limit ended opens at the old rest for what is
-  left of those windows, at most eight bursts of five seconds after a first rest and nineteen after
+  left of those windows: in a model up to 15 bursts of five seconds after a first rest, and 22 after
   the longest wait. A viewer good for about 20 frames a second or fewer is not told from a still
   screen in short bursts, and is treated as without the path.
+- **Four cases where the path can be worse than off.** Two readers found them in models of the
+  controller. None has been seen on a device, and each is measured before the path goes on by default:
+
+  | The case | What the model shows |
+  |---|---|
+  | Something keeps running on the screen, such as a video of 24 or 30 frames a second | The screen is never still, so the three rules above do nothing, and slow starts can read as a limit: at worst 30 frames decoded a second against 61 without the path, at 120 |
+  | A viewer good for about 13 to 25 of 60 in motion without a pause, whose reports are nearly a second old | The report after a climb still reads the cap before it. Two of those read as a still screen, and the rest is thrown away: 23 to 39 % of its windows struggle, against 3 to 6 % with fresh reports. It decodes about what it does without the path |
+  | A key frame that takes about 90 to 150 ms to decode, at the cap of 12 | The next frame comes 83 ms later and is shed, which asks for another key frame: 2 to 4 frames decoded a second, where the viewer recovers without the path |
+  | A lowest rate set by hand above what the viewer can take (`ROOMLERD_VIEWER_RATE_MIN_FPS`) | The cap cannot rest under the limit: 14 frames decoded a second against 30, at a lowest rate of 40 and a limit of 30 |
 - **Several viewers of one stream**: the lowest cap counts, as the largest divisor did. The spill
   gate reads each viewer's divisor as before.
 - **FR-119's trial takes no frame the cap spaced.** Its gaps are the viewer's, and the verdict is
@@ -926,10 +935,12 @@ flowchart LR
 
 The cells are `encode::viewer_pace_cells`, and `capture::stage`'s
 `a_viewer_s_cap_paces_the_cadence_and_moves_nothing_else`. Its pair in the field, off and on,
-is owed in four parts: a viewer good for about 50 at 60, one good for about 96 at 120, one that
-takes every frame but stutters for two seconds every 20, and one that is slow for the first two
-seconds of each burst of movement, five seconds of every minute. The last is the bar for ever
-turning the path on: on decodes no fewer frames than off.
+is owed in six parts: a viewer good for about 50 at 60, one good for about 96 at 120, one that
+takes every frame but stutters for two seconds every 20, one that is slow for the first two
+seconds of each burst of movement, five seconds of every minute, the same with a video running in
+a corner, and one good for about 20 of 60 in motion without a pause. The fourth is the bar for ever
+turning the path on: on decodes no fewer frames than off. In the last, read the asks for a key
+frame as well.
 
 ---
 

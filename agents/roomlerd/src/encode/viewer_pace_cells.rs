@@ -676,7 +676,8 @@ fn a_limit_is_found_in_bursts_too() {
 }
 
 /// A viewer good for 15 or 18 frames a second decodes in full motion what another
-/// decodes of a still screen, and is not taken for one: the cap rests.
+/// decodes of a still screen, and is not taken for one: the cap rests. No report is
+/// late here; one that is nearly a second old can be (`docs/rc-media-pipeline.md` §12).
 #[test]
 fn a_weak_viewer_in_motion_is_no_still_screen() {
     let mut wrong = Vec::new();

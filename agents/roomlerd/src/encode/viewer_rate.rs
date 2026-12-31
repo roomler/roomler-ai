@@ -115,7 +115,7 @@ const PROVEN_WINDOWS: usize = 4;
 const OPENING_WINDOWS: u32 = 2;
 /// So many movements in a row open with a bad spell before one of them counts.
 const BAD_OPENINGS: u32 = 4;
-/// A still screen's last frame is sent again 16 or 17 times a second
+/// A still screen's last frame is sent again up to 17 times a second
 /// (`IDLE_KEEPALIVE`), and at half the cap where that is less.
 const STILL_FPS: u32 = 18;
 
