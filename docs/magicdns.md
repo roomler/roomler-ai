@@ -236,8 +236,8 @@ What holds it (a macOS runner, as root, in CI's `macOS overlay against a real ut
 
 | Test | Asserts |
 |---|---|
-| `names_resolve_beside_macos_own_port_53_in_either_order` (`runtime.rs:10853`) | the whole runtime on a real utun: macOS resolves a peer's name through the key, is told port 953, and `dig @<self>` answers, with another program on `*:53` before or after it |
-| `the_exits_catch_all_names_the_resolvers_own_port` (`runtime.rs:10937`) | the exit's key carries 953 too |
+| `names_resolve_beside_macos_own_port_53_in_either_order` (`runtime.rs:10834`) | the whole runtime on a real utun: macOS resolves a peer's name through the key, is told port 953, and `dig @<self>` answers, with another program on `*:53` before or after it |
+| `the_exits_catch_all_names_the_resolvers_own_port` (`runtime.rs:10918`) | the exit's key carries 953 too |
 | `macos_and_the_resolver_have_port_53_in_either_order` (`tun.rs:12912`) | port 53 is answered from port 53, a second copy of the resolver is refused, `[<self v6>]:53` is still whoever's it was |
 | `a_peer_is_answered_on_port_53_and_on_neither_port_of_the_resolver` (`tun.rs:13003`) | a peer's query to 53 is answered with a good checksum, to 953 and 954 it is lost |
 | `an_answer_longer_than_the_utuns_mtu_arrives_from_port_53` (`tun.rs:13045`) | an answer of 1,400 bytes, which the utun carries in fragments, arrives from the port that was asked |

@@ -110,7 +110,7 @@ numbers. On `rc:overlay.join` the server looks the machine up by
   capability vector, the warm relay. So a node that joins again mid-session
   (a control-WS Reattach, or an exit whose setup changed its offer, #3562)
   follows the join with what it wiped (`rejoin_plan`,
-  `crates/tunnel-core/src/overlay/runtime.rs:4806`), and an exit's re-offer
+  `crates/tunnel-core/src/overlay/runtime.rs:4787`), and an exit's re-offer
   reaches the admin row and every peer at once
   ([`overlay-exit-nodes.md`](./overlay-exit-nodes.md#the-offer-follows-the-setup-3562)).
   The rehydrate updates a node only while that node is live: both of its
@@ -1754,7 +1754,7 @@ match this node`), and an org-relay grant that needs them is refused.
     in such a moment is back that much later. A waiting thread of a higher priority was
     no better.
   - **A wave that comes back late writes nothing.** The end of the overlay is told to it
-    at once (`crates/tunnel-core/src/overlay/runtime.rs:4834`, and when the run is given up), and
+    at once (`crates/tunnel-core/src/overlay/runtime.rs:4815`, and when the run is given up), and
     every step (`goes_on`, `route_pass.rs:125`) and every write (`may_write`,
     `route_pass.rs:138`) asks. On Windows the ask stands in one place, in front of the
     calls that change something (`changes`, `crates/tunnel-core/src/overlay/route_calls.rs:20`).
