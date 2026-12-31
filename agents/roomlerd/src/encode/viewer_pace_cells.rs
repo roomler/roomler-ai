@@ -53,6 +53,16 @@ enum Says {
 /// (`rc-hop-stats.ts`, `isBadDecodeWindow` and `StruggleWindow`).
 struct Decoder {
     limit: f64,
+    /// The backlog past which a frame is dropped.
+    shed: Duration,
+    /// After a drop every frame is dropped for this long, until a key frame is
+    /// there; `None` drops the one and decodes the next.
+    key: Option<Duration>,
+    key_at: Option<Instant>,
+    /// Every so many seconds, for the last two of them, it manages only this many
+    /// frames a second.
+    stutter: Option<(u64, f64)>,
+    first: Option<Instant>,
     free_at: Option<Instant>,
     done: Vec<Instant>,
     streak: u32,
@@ -62,25 +72,63 @@ impl Decoder {
     fn at(limit: u32) -> Self {
         Self {
             limit: f64::from(limit),
+            shed: Duration::from_millis(250),
+            key: None,
+            key_at: None,
+            stutter: None,
+            first: None,
             free_at: None,
             done: Vec::new(),
             streak: 0,
         }
     }
 
+    /// One that sheds as the web's does (`DEFAULT_MAX_BACKLOG_MS`). What it
+    /// decodes in a bad window is then well under what it can.
+    fn web(limit: u32) -> Self {
+        Self {
+            shed: Duration::from_millis(67),
+            key: Some(Duration::from_millis(150)),
+            ..Self::at(limit)
+        }
+    }
+
+    fn stutters(mut self, every: u64, low: u32) -> Self {
+        self.stutter = Some((every, f64::from(low)));
+        self
+    }
+
+    /// Frames a second it can take at `t`.
+    fn able(&mut self, t: Instant) -> f64 {
+        let first = *self.first.get_or_insert(t);
+        match self.stutter {
+            Some((every, low)) if (t - first).as_secs() % every >= every - 2 => low,
+            _ => self.limit,
+        }
+    }
+
     fn window(&mut self, frames: &[Instant], end: Instant) -> (u32, bool) {
         let (mut drops, mut waited) = (0u32, Duration::ZERO);
         for &t in frames {
+            let able = self.able(t);
+            if self.key_at.is_some_and(|k| t < k) {
+                continue;
+            }
+            let is_key = self.key_at.take().is_some();
             let from = self.free_at.map_or(t, |f| f.max(t));
             let wait = from - t;
-            if wait > Duration::from_millis(250) {
+            if wait > self.shed && !is_key {
                 drops += 1;
-                self.free_at = Some(t);
-                self.done.retain(|d| *d <= t);
+                if let Some(key) = self.key {
+                    self.key_at = Some(t + key);
+                } else {
+                    self.free_at = Some(t);
+                    self.done.retain(|d| *d <= t);
+                }
                 continue;
             }
             waited += wait;
-            let done = from + Duration::from_secs_f64(1.0 / self.limit);
+            let done = from + Duration::from_secs_f64(1.0 / able);
             self.free_at = Some(done);
             self.done.push(done);
         }
@@ -302,9 +350,9 @@ fn with_no_stage_a_capture_delivers_the_viewer_s_cap() {
 /// The cap's loop against a decoder with a fixed limit, over five minutes of
 /// motion: what the last two of them were, as (sent a second, windows that
 /// struggled in a hundred, windows).
-fn settles_at(fps: u32, limit: u32, paths: &MediaPaths) -> (f64, f64, usize) {
+fn settles_at(fps: u32, viewer: Decoder, paths: &MediaPaths) -> (f64, f64, usize) {
     let own = Own::Period(legacy_period(fps));
-    let mut rig = Rig::new(fps, own, Says::Limit(Decoder::at(limit)), paths);
+    let mut rig = Rig::new(fps, own, Says::Limit(viewer), paths);
     rig.run(300);
     let from = rig.start + SECOND * 180;
     let sent = Rig::count(&rig.sent, from, from + SECOND * 120) as f64 / 120.0;
@@ -318,10 +366,21 @@ fn settles_at(fps: u32, limit: u32, paths: &MediaPaths) -> (f64, f64, usize) {
 /// rarely, instead of climbing back over it every few seconds.
 #[test]
 fn the_cap_rests_under_a_fixed_limit_instead_of_hunting() {
+    rests_under(Decoder::at);
+}
+
+/// The same limits on a decoder that sheds as the web's does. In the window that
+/// says so it decodes well under its limit, and that reading is not the limit.
+#[test]
+fn the_cap_rests_under_the_limit_and_not_under_a_shedding_window() {
+    rests_under(Decoder::web);
+}
+
+fn rests_under(viewer: fn(u32) -> Decoder) {
     let on = paths("viewer_pace");
     let mut wrong = Vec::new();
     for (fps, limit) in [(60, 50), (120, 96), (60, 35), (120, 70)] {
-        let (sent, bad, windows) = settles_at(fps, limit, &on);
+        let (sent, bad, windows) = settles_at(fps, viewer(limit), &on);
         println!("{fps}, limit {limit}: {sent:.1} a second, {bad:.1} % of {windows} struggled");
         if sent < f64::from(limit) * 0.85 || sent > f64::from(limit) || bad > 6.0 {
             wrong.push(format!(
@@ -351,6 +410,175 @@ fn the_climb_as_it_was_hunts_once_each_step_reaches_the_picture() {
         }
         assert!(bad >= 60, "{fps}, limit {limit}: {bad} of 300 struggled");
     }
+}
+
+/// A second in the cells of [`over`]: its number, the frames sent in it, and its
+/// end, to what the viewer decoded and whether it struggled.
+type Viewer<'a> = Box<dyn FnMut(u32, &[Instant], Instant) -> (u32, bool) + 'a>;
+
+/// What a controller's cap sends a second: with `paced`, `viewer_pace`, the cap
+/// itself, and without it today's whole-number share of the frames.
+struct Loop {
+    ctl: ViewerRateController,
+    fps: u32,
+    paced: bool,
+}
+
+impl Loop {
+    fn new(fps: u32, paced: bool) -> Self {
+        let mut ctl = ViewerRateController::new(fps);
+        if paced {
+            ctl.rest_at_the_limit();
+        }
+        Self { ctl, fps, paced }
+    }
+
+    fn rate(&self) -> u32 {
+        if self.paced {
+            self.ctl.cap_fps()
+        } else {
+            self.fps / self.ctl.divisor()
+        }
+    }
+}
+
+/// The cap's loop against a viewer, over screens in motion, a window a second and
+/// no pump round it: the frames sent in each.
+fn over(fps: u32, paced: bool, secs: u32, mut viewer: Viewer<'_>) -> Vec<u32> {
+    let mut run = Loop::new(fps, paced);
+    let start = Instant::now();
+    (0..secs)
+        .map(|s| {
+            let (from, rate) = (start + SECOND * s, run.rate());
+            let frames: Vec<_> = (0..rate).map(|i| from + SECOND * i / rate).collect();
+            let (decoded, struggling) = viewer(s, &frames, from + SECOND);
+            run.ctl.observe(decoded, struggling, fps);
+            rate
+        })
+        .collect()
+}
+
+/// Frames a second over the whole of `sent`.
+fn mean(sent: &[u32]) -> f64 {
+    f64::from(sent.iter().sum::<u32>()) / sent.len() as f64
+}
+
+/// Where the path sends more than a frame a second fewer than today, over ten
+/// minutes of the same viewer.
+fn under_today<'a>(fps: u32, name: &str, viewer: impl Fn() -> Viewer<'a>) -> Option<String> {
+    let [today, paced] = [false, true].map(|on| mean(&over(fps, on, 600, viewer())));
+    println!("{fps}, {name}: {today:.1} a second today, {paced:.1} on the path");
+    (paced < today - 1.0).then(|| format!("{fps}, {name}: {paced:.1} a second against {today:.1}"))
+}
+
+/// A viewer that takes every frame, but for two seconds now and then manages only
+/// a few (a garbage collection, another tab, a busy laptop), has no limit the cap
+/// could rest at. It gets at least the frames it gets today.
+#[test]
+fn a_stutter_that_comes_back_is_no_limit() {
+    let mut wrong = Vec::new();
+    for fps in [60, 120] {
+        for low in [20, 35] {
+            for every in [12, 20, 30] {
+                let name = format!("down to {low} every {every} s");
+                wrong.extend(under_today(fps, &name, || {
+                    Box::new(move |s, frames, _| {
+                        let (n, into) = (frames.len() as u32, s % every);
+                        if into >= every - 2 {
+                            (n.min(low), into == every - 1 && n > low)
+                        } else {
+                            (n, false)
+                        }
+                    })
+                }));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A viewer with both, a limit and a stutter, rests at its limit and not at its
+/// stutter: no fewer frames than today.
+#[test]
+fn a_viewer_with_a_limit_and_a_stutter_rests_at_the_limit() {
+    let mut wrong = Vec::new();
+    let viewers: [(&str, fn(u32) -> Decoder); 2] =
+        [("one", Decoder::at), ("to a key", Decoder::web)];
+    for (sheds, viewer) in viewers {
+        for (fps, limit) in [(60, 50), (120, 96)] {
+            for every in [12, 20, 30] {
+                let name = format!("limit {limit}, down to 20 every {every} s, sheds {sheds}");
+                wrong.extend(under_today(fps, &name, || {
+                    let mut decoder = viewer(limit).stutters(every, 20);
+                    Box::new(move |_, frames, end| decoder.window(frames, end))
+                }));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A limit that ends is tried within the longest wait: a viewer good for the full
+/// rate, for 50 of 60 or 96 of 120 for some minutes, and for the full rate again
+/// has it back within 70 seconds of motion, however long the limit stood.
+#[test]
+fn a_limit_that_ends_gives_the_full_rate_back_within_seventy_windows() {
+    let mut wrong = Vec::new();
+    for (fps, limit) in [(60, 50), (120, 96)] {
+        for stood in (60..=180u32).step_by(10) {
+            let mut decoder = Decoder::web(limit);
+            let sent = over(
+                fps,
+                true,
+                400,
+                Box::new(move |s, frames, end| {
+                    let limited = (60..60 + stood).contains(&s);
+                    decoder.limit = f64::from(if limited { limit } else { fps * 2 });
+                    decoder.window(frames, end)
+                }),
+            );
+            let since = &sent[60 + stood as usize..];
+            let back = since.iter().position(|&r| r == fps);
+            if back.is_none_or(|b| b > 70) {
+                wrong.push(format!("{fps}, {limit} for {stood} s: {back:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A cut for the link goes as deep as today's, since the queue on the path has to
+/// drain, and no deeper or longer: with one congested window now and then the
+/// path sends no fewer frames than today.
+#[test]
+fn a_cut_for_the_link_is_today_s() {
+    let mut wrong = Vec::new();
+    for fps in [60, 120] {
+        for every in [8, 15, 30, 60] {
+            let [today, paced] = [false, true].map(|on| {
+                let mut run = Loop::new(fps, on);
+                (0..600)
+                    .map(|w| {
+                        let rate = run.rate();
+                        run.ctl.observe_by(rate, w % every == every - 1, false, fps);
+                        rate
+                    })
+                    .collect::<Vec<_>>()
+            });
+            println!(
+                "{fps} every {every} s: {:.1}, {:.1}",
+                mean(&today),
+                mean(&paced)
+            );
+            if today != paced {
+                let (today, paced) = (mean(&today), mean(&paced));
+                wrong.push(format!(
+                    "{fps}, every {every} s: {paced:.1} against {today:.1}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// A viewer that dips once gets its rate back as it does today: the rest is for
