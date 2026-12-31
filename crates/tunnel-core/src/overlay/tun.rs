@@ -8004,7 +8004,7 @@ mod system {
     }
 
     /// FR-97 P0e — remove the exit-client pins a run recorded and did not
-    /// remove (see [`crate::overlay::host_ledger::purge`], the one caller).
+    /// remove (see [`crate::overlay::host_ledger::purge`] and `purge_at_start`).
     /// Synchronous and context-free like the purges above. Each arm removes a
     /// route only while it still matches the record: Linux and Windows delete
     /// the exact (address, next hop, interface) route, and macOS deletes only

@@ -117,7 +117,7 @@ sequenceDiagram
 > the daemon's `started_at_ms` is 1792967954; the watcher's `finished_unix` is
 > 1792967960. For those seconds the record honestly reads `InProgress`, which
 > is why the daemon reads the file **on every answer** rather than once at
-> startup (`DaemonState::status`, `agents/roomlerd/src/localapi_state.rs:1280`),
+> startup (`DaemonState::status`, `agents/roomlerd/src/localapi_state.rs:1282`),
 > and why a fresh `InProgress` is "still at work", not a failure (§4).
 
 ### On a per-Machine hop: what ended the watcher, and what #4302 changes
@@ -334,7 +334,7 @@ held and nothing made to fail, ends with the same service and nothing for the wa
 ## 4. The eight words
 
 The daemon reports the record as `NodeStatus.last_install`
-(`crates/localapi/src/lib.rs:501`), a `LastInstallStatus` (`:635`) whose
+(`crates/localapi/src/lib.rs:506`), a `LastInstallStatus` (`:640`) whose
 `status` is one of eight words — the six a record can hold, spelled exactly
 as the file and the watcher's `post-install verdict:` stdout line spell them so
 one grep finds all three surfaces (locked by
@@ -372,12 +372,12 @@ the devices page shows what it showed and `roomler status` on the device gives t
 checks do is in
 [installation.md](installation.md#a-program-that-holds-our-file-through-the-update-5122).
 
-The 25 min line is `LastInstallStatus::STALE_AFTER_SECS` (`crates/localapi/src/lib.rs:713`): the
+The 25 min line is `LastInstallStatus::STALE_AFTER_SECS` (`crates/localapi/src/lib.rs:718`): the
 watcher has 10 min on the installer and 10 more on a Windows wedge retry, and
 writes its verdict then. What follows is bounded too, 2 min settling the
 service and about 16 more when the install left none, or 10 when it left the
 wrong mode (§3), but the verdict is on disk before it, so no watcher writes one for an `InProgress` older than
-that (`never_reported`, `:723`).
+that (`never_reported`, `:728`).
 
 > ⚠️ **Three states must stay apart, and they do by construction.** A daemon
 > that predates the field sends no `last_install` key, and the CLI prints
@@ -469,7 +469,7 @@ $ roomler status
   `.last_install`. The line sits right under `version` — the record and the
   binary it produced, together — and is printed only when the daemon reports
   the field (`print_status`, `agents/roomler-cli/src/localclient.rs:2575`;
-  the sentence per word, `last_install_line`, `:2997`).
+  the sentence per word, `last_install_line`, `:3001`).
 - **The startup log**: one line, always prefixed `last install:`, right after
   `agent starting` (`post_install::log_at_startup`, `post_install.rs:2618`,
   called from `run_cmd`, `agents/roomlerd/src/app.rs:4899`). `journalctl -u

@@ -1060,6 +1060,7 @@ impl LocalApiState for DaemonState {
         let overlay_ip6 = view.self_ip6.clone();
         let exit_node = view.exit_node.clone();
         let route_offer_withheld = view.route_offer_withheld.clone();
+        let route_offered_late = view.route_offered_late.clone();
         let host_firewall = view.host_firewall.clone();
         let dns = view.dns.clone();
         let srflx = view.srflx.clone();
@@ -1119,6 +1120,7 @@ impl LocalApiState for DaemonState {
             exit_node,
             // FR-97 P0b — why this node offers no routes it was configured to.
             route_offer_withheld,
+            route_offered_late,
             host_firewall,
             // S1b — the config file this daemon actually loaded, so the
             // desktop stops guessing which copy is live.
@@ -3353,6 +3355,7 @@ pub(crate) mod tests {
             }],
             exit_node: None,
             route_offer_withheld: None,
+            route_offered_late: None,
             host_firewall: None,
             dns: None,
             derp_inbound_drops: None,

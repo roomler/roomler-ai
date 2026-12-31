@@ -236,8 +236,8 @@ What holds it (a macOS runner, as root, in CI's `macOS overlay against a real ut
 
 | Test | Asserts |
 |---|---|
-| `names_resolve_beside_macos_own_port_53_in_either_order` (`runtime.rs:10762`) | the whole runtime on a real utun: macOS resolves a peer's name through the key, is told port 953, and `dig @<self>` answers, with another program on `*:53` before or after it |
-| `the_exits_catch_all_names_the_resolvers_own_port` (`runtime.rs:10846`) | the exit's key carries 953 too |
+| `names_resolve_beside_macos_own_port_53_in_either_order` (`runtime.rs:10836`) | the whole runtime on a real utun: macOS resolves a peer's name through the key, is told port 953, and `dig @<self>` answers, with another program on `*:53` before or after it |
+| `the_exits_catch_all_names_the_resolvers_own_port` (`runtime.rs:10920`) | the exit's key carries 953 too |
 | `macos_and_the_resolver_have_port_53_in_either_order` (`tun.rs:12847`) | port 53 is answered from port 53, a second copy of the resolver is refused, `[<self v6>]:53` is still whoever's it was |
 | `a_peer_is_answered_on_port_53_and_on_neither_port_of_the_resolver` (`tun.rs:12938`) | a peer's query to 53 is answered with a good checksum, to 953 and 954 it is lost |
 | `an_answer_longer_than_the_utuns_mtu_arrives_from_port_53` (`tun.rs:12980`) | an answer of 1,400 bytes, which the utun carries in fragments, arrives from the port that was asked |
@@ -475,9 +475,9 @@ measured 2 s after it (kicks that come together cost one lookup):
 
 | Kick | Where |
 |---|---|
-| the steer is written late, once the resolver binds | `runtime.rs:3397` |
-| the resolver gets its socket back, or (Linux) the steer is gone or back (#5363) | `runtime.rs:3422` |
-| the network materially moves (a VPN connects, the default route changes). netstate publishes at most two such changes per 120 s, and one while a VPN's route war flaps the default route, so the war never drives it | `runtime.rs:3817` |
+| the steer is written late, once the resolver binds | `runtime.rs:3454` |
+| the resolver gets its socket back, or (Linux) the steer is gone or back (#5363) | `runtime.rs:3479` |
+| the network materially moves (a VPN connects, the default route changes). netstate publishes at most two such changes per 120 s, and one while a VPN's route war flaps the default route, so the war never drives it | `runtime.rs:3874` |
 | the host slept: the wall clock ran more than 30 s past the monotonic one, which stops in a suspend on Linux and macOS | `dns_probe.rs:104` |
 
 Each reading says when the next one comes (`next_at_ms`), so a client reads a
