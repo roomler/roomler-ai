@@ -258,7 +258,7 @@ merges before 2027-01-04.
 | 3 | the local pipe is tried every 0.5 s for a minute, then every 30 s as today, and says so once | the first instance held for 3 s | none | with the release |
 | 4 | the control part above Normal | the lab's rows under a Normal load, with threads and not whole processes; the capture and encoder threads and the children stay at Normal | the setting itself; it ships off | canary, then the default |
 | 5 | the mesh waits for the process that is leaving; the adapter is made off the runtime's threads | a stand-in process that leaves late | without the word from the service it starts at once, as today | with the release |
-| 6 | the exit code is the word, the 2 s, the list of those leaving | a table of `ended()`; stand-in workers: not before 2 s, never a person's worker, never a third | `early_start_after_secs = 0` | canary, last |
+| 6 | the exit code is the word, the 2 s, the list of those leaving. Before it, in a pull request of its own on top of step 3: the new daemon's status can be read while the old worker still has the local pipe, also when that one never leaves | a table of `ended()`; stand-in workers: not before 2 s, never a person's worker, never a third; `roomler status` beside a pipe that stays held | `early_start_after_secs = 0` | canary, last |
 | 9 | the start asks no other Windows service for what the dial does not need, and leaves a firewall rule that stands | a registration that is never answered; a rule that stands; a check over the functions a start runs through | none: no answer is given up that the dial needs | with the release |
 | 10 | the service asks the security service for no access list at its start: one function in `agent-core` builds each from a constant list, and the text stays its definition | each list built equals the one Windows makes of its text, entry by entry; then the lab's rows, to show that the wait is gone and has not moved | none | with the release, after 9 |
 | 7 | docs | — | — | — |
@@ -292,8 +292,10 @@ Each is read on a real Windows computer with a system install, and each red read
 - [ ] **AC4 (step 4).** On the canary devices the control part's threads run at AboveNormal, and capture, encoders and
   child programs at Normal. With eight busy programs at Normal priority, birth to first dial is shorter than on the same
   device with the setting off, five starts each.
-- [ ] **AC5 (step 5).** While an old worker is leaving, `roomler status` says that the mesh waits for it. The mesh is up
-  within 10 s of its end, on the same UDP port as before.
+- [ ] **AC5 (step 5).** While an old worker is leaving, the server has the device online, its address in the private
+  network shows as offline to its peers, and the log says what the mesh waits for. `roomler status` and the app say it
+  too, as soon as the local pipe is the new daemon's. The mesh is up within 10 s of the old worker's end, on the same
+  UDP port as before.
 - [ ] **AC6 (step 6), the fault itself.** Eight busy programs at AboveNormal priority on a test computer, the server
   elsewhere. The daemon is ended three times and restarted three times. Each time the server has the next worker's hello
   within 40 s of the old one's exit code, while the load still runs, and the device's row says online. On the release
