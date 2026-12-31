@@ -2458,7 +2458,7 @@ direct `av1_nvenc` session at 144 fps on the dev box (0.4.186, 2026-10-29) climb
 coarsened to the top rung and `set_bitrate` returned. Until its first rung crossing the
 encoder runs at the maxrate it opened with, and after that at the rung, never at the target.
 
-**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:10995-11028`):
+**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:11003-11036`):
 
 | Field | Meaning |
 |---|---|
@@ -2513,7 +2513,7 @@ FFmpeg it links cannot disagree. The macOS builder carries no patch today.
 
 | Switch | Default | What it does | Retires when |
 |---|---|---|---|
-| `encoder_inplace_rate` / `ROOMLERD_ENCODER_INPLACE_RATE` (`encode/mod.rs:390`) | off | ON: QSV applies in place (measured broken on Iris Xe) and NVENC sizes its buffer to the open's window (`inplace_rate_bufsize`, `:403`). OFF is the pre-A1 behaviour, pinned by `encode::tests::inplace_rate_off_writes_the_pre_a1_one_times_window` and `encoder::tests::rate_mode_resolves_per_backend_and_flag` | QSV has an in-place path (patch 0004) or the arm is dropped |
+| `encoder_inplace_rate` / `ROOMLERD_ENCODER_INPLACE_RATE` (`encode/mod.rs:401`) | off | ON: QSV applies in place (measured broken on Iris Xe) and NVENC sizes its buffer to the open's window (`inplace_rate_bufsize`, `:414`). OFF is the pre-A1 behaviour, pinned by `encode::tests::inplace_rate_off_writes_the_pre_a1_one_times_window` and `encoder::tests::rate_mode_resolves_per_backend_and_flag` | QSV has an in-place path (patch 0004) or the arm is dropped |
 | `ROOMLERD_ENCODER_NVENC_ASSUME_IDR` (`:371`) | off | reverts NVENC to the IDR-rationing pump path | a release of constrained NVENC heartbeats with `idr_count` flat across `rate_moves` |
 | `bg_rebuild_constrained` (`:515`) | on | a constrained session's rebuild runs off-thread (#1254), adopted at quiet | never while a rebuild backend exists |
 | `qsv_rate_mode` / `ROOMLERD_QSV_RATE_MODE` (`encode/ffmpeg/encoder.rs:3642`) | `cbr` | `qvbr`: an HEVC or H.264 QSV open leaves constant bitrate for QVBR, its target at 0.9 × the cap, and every rebuild follows ([below](#qsv-off-constant-bitrate-fr-148-p2)). `cbr` is today's open, byte for byte | FR-148 P5 deletes the constant-bitrate path, and the switch with it |
@@ -2535,7 +2535,7 @@ constant bitrate (`libavcodec/qsvenc.c:628-631`). The runtime then pads every fr
 and `global_quality` is never read. [FR-148](fr/FR-148-path-measured-plan-follows.md)
 measured what follows on CORPLAP-1: a still screen spends the cap (about 0.9 Mbit/s of
 keepalive filler in a 1.64 Mbit/s session), and every real frame, a caret blink's too,
-is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:10461`), so
+is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:10467`), so
 a rebuild-bound rate apply that waits for quiet waits for good: 0 rate moves in 16,719 s.
 
 `qsv_rate_mode = qvbr` (`ROOMLERD_QSV_RATE_MODE`) opens HEVC and H.264 QSV off that
@@ -2628,7 +2628,7 @@ read on silicon.
 Under `inflight_budget = on` the in-flight budget holds frames on a relayed session
 ([FR-148](fr/FR-148-path-measured-plan-follows.md) D51, B4). Both data-channel pumps run
 that gate before they capture: the FFmpeg pump re-polls it every 2 ms
-(`agents/roomlerd/src/peer.rs:8760-8850`) and captures after it (`:8899`), and its
+(`agents/roomlerd/src/peer.rs:8769-8859`) and captures after it (`:8908`), and its
 encoder stamps each frame with the capture's time (`encoder.rs:96-99`, `:2455-2460`), so
 a hold of H ms reaches the encoder as a pts gap of one interval plus H. libvpx, the
 VP9-444 pump's encoder, grants that gap: after a 500 ms hold its next three seconds
@@ -2642,7 +2642,7 @@ same gap.
 **Every NVENC and AMF encoder holds, to the byte.** `o18_spend_after_a_hold`
 (`encoder.rs:5172-5584`) opens each encoder as a relayed session does (`new_preferred`
 with `constrained`, as `FfmpegDcCodec::open` does at
-`agents/roomlerd/src/peer.rs:5733-5736`; `hevc_nvenc`
+`agents/roomlerd/src/peer.rs:5741-5744`; `hevc_nvenc`
 4:4:4 through `new_hevc_adaptive`) and feeds it two arms, a fresh encoder each: three
 seconds at the frame interval, a 500 ms jump in the pts, three more seconds (`hold`);
 and the same frames with no jump (`interval`). The content is the libvpx cell's, a grey
@@ -2786,11 +2786,11 @@ flowchart LR
 - **Software paths target 60, paced to what they sustain** (P2). `SoftwarePace` (`encode/encode_pressure.rs:242`)
   runs FR-1's `FpsPace` over its own encode EWMA. It is its own EWMA so that `ROOMLERD_ENCODE_PRESSURE=0`, the
   hardware path's switch, cannot turn the software pace off as a side effect. The pace is never below 30
-  (`SW_PACE_FLOOR_FPS`, `encode/mod.rs:930`), so a host that cannot sustain 30 runs exactly as it did before.
+  (`SW_PACE_FLOOR_FPS`, `encode/mod.rs:941`), so a host that cannot sustain 30 runs exactly as it did before.
   The RTP pump starts at 60 under the tier (`target_fps_with_tier`, `peer.rs:123`). The auto-fps-cap that drops
   a software encoder to 30 applies only where the tier is off: Windows and macOS by default, where the WGC
   readback it was written for lives.
-  - ⚠️ **On by default on Linux only** (`sw_fps_60_enabled`, `encode/mod.rs:914`). On a host whose clock was
+  - ⚠️ **On by default on Linux only** (`sw_fps_60_enabled`, `encode/mod.rs:925`). On a host whose clock was
     never the limit, 60 frames cost twice the CPU of 30, and an attended desktop pays for it. So on P3's numbers
     the operator kept the tier off on Windows and macOS until a live read
     ([below](#what-the-numbers-recommend)): `ROOMLERD_SW_FPS_60=1` opts in, `=0` gives back 30 everywhere.
@@ -2802,7 +2802,7 @@ flowchart LR
     found it, window for window. The hardware pace keeps margin 0 until it is measured on hardware
     ([#2432](https://github.com/gjovanov/roomler-ai/issues/2432)).
 - **The bitrate base follows the rate the pump runs at**, by √(fps/30) (`bitrate_base_for_fps`,
-  `encode/mod.rs:899`): exactly the old figure at 30, ×1.41 at 60. A linear ×2 bought nothing when it was
+  `encode/mod.rs:910`): exactly the old figure at 30, ×1.41 at 60. A linear ×2 bought nothing when it was
   measured.
 
 ### The clock on macOS and Windows (FR-112 P3)
@@ -3121,12 +3121,12 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
   made; `media_deadline::Pump::layering`,
   `agents/roomlerd/src/media_deadline.rs:1276`), and the pump hands it to every
   encoder it builds (`Vp9Encoder::with_layering`,
-  `agents/roomlerd/src/encode/libvpx.rs:409`, at `peer.rs:5052`), so a rebuilt
+  `agents/roomlerd/src/encode/libvpx.rs:409`, at `peer.rs:5055`), so a rebuilt
   encoder keeps it. While it is on, frames alternate TL0 and TL1 from a key
   frame. A TL1 frame is asked with `VP8_EFLAG_NO_UPD_LAST`, `_GF`, `_ARF` and
   `_ENTROPY` (`TL1_FLAGS`, `libvpx.rs:947`): it refreshes no reference slot and
   stores no probabilities, and its packet is `EncodedPacket::discardable`
-  (`agents/roomlerd/src/encode/mod.rs:1346`). A forced key frame takes the TL0
+  (`agents/roomlerd/src/encode/mod.rs:1357`). A forced key frame takes the TL0
   slot and restarts the pattern, so no key frame is discardable, and a change of
   the switch lands on a key frame (D5, `libvpx.rs:824`). Error resilience goes
   on with the layering and off with it (`set_error_resilient`, `libvpx.rs:424`),
@@ -3139,9 +3139,9 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
   every TL0 frame decodes byte for byte the same with TL1 dropped, in both
   chroma forms (`tl0_decodes_the_same_without_tl1`, `libvpx.rs:2802`). The
   pump's `video-bytes` record sets bit 1 on a discardable packet
-  (`encode::layering::record_bytes`, `layering.rs:263`, at `peer.rs:5492`), and
+  (`encode::layering::record_bytes`, `layering.rs:263`, at `peer.rs:5500`), and
   its four shed arms ask a key frame only when a frame they shed is referenced
-  (`layering.rs:274`; `peer.rs:5437`, `:5443`, `:5472`, `:5525`). The layers
+  (`layering.rs:274`; `peer.rs:5445`, `:5451`, `:5480`, `:5533`). The layers
   cost bytes: at equal quantizer the layered stream spends 1.72–2.46× the
   unlayered stream's bytes per frame on the clip's scroll, 1.41–1.47× on the
   dragged window alone and up to 4.33× on a full-frame pan; error resilience
