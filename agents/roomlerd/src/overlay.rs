@@ -2271,7 +2271,9 @@ mod down_up_tun_kernel_tests {
                 look().await;
             }
             drop(tuns);
-            keys.map(release_org);
+            for key in keys {
+                release_org(key);
+            }
         });
     }
 
