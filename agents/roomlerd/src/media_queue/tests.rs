@@ -18,7 +18,7 @@ use crate::encode::rate_profile as rp;
 struct Moved {
     written: AtomicU64,
     sent: AtomicU64,
-    limited: AtomicBool,
+    limit: AtomicU64,
 }
 
 impl Queue for Arc<Moved> {
@@ -28,8 +28,8 @@ impl Queue for Arc<Moved> {
     fn sent(&self) -> u64 {
         self.sent.load(Relaxed)
     }
-    fn limited(&self) -> bool {
-        self.limited.load(Relaxed)
+    fn limit_bps(&self) -> u64 {
+        self.limit.load(Relaxed)
     }
 }
 
@@ -205,13 +205,16 @@ fn a_reading_counts_bytes_and_no_stall() {
     assert_eq!(read, [(8_000, 60), (6_000, 60)]);
 }
 
-/// None where the gate never shut, where loss limits what leaves, and over a
-/// time in which the queue ran empty.
+/// None where the gate never shut, where what left is what loss limits it to, and
+/// over a time in which the queue ran empty.
 #[test]
-fn only_a_full_queue_of_an_unlimited_path_is_a_reading() {
+fn only_a_full_queue_and_the_path_s_own_rate_is_a_reading() {
     assert_eq!(read(usize::MAX, |_| (), |_, _, _| ()), []);
-    let limited = |q: &Moved| q.limited.store(true, Relaxed);
-    assert_eq!(read(16_384, limited, |_, _, _| ()), []);
+    // It reads 1.6 Mbit/s: that is a limit of 2, and not one of 2.4.
+    let limited = |bps| move |q: &Moved| q.limit.store(bps, Relaxed);
+    assert_eq!(read(16_384, limited(2_000_000), |_, _, _| ()), []);
+    let (over, none) = (limited(2_400_000), |_: &Waiting, _: &Arc<Moved>, _| ());
+    assert_eq!(read(16_384, over, none), [(20_000, 100)]);
     // All four are out before the gate looks again, and three more came.
     let empty = |w: &Waiting, q: &Arc<Moved>, at: Instant| {
         q.sent.store(40_000, Relaxed);
@@ -427,7 +430,7 @@ fn arc_beside(
         let (bps, limit) = way(t, queued);
         let bps = if limit > 0 { bps.min(limit) } else { bps };
         g.note_send_limit(limit, now);
-        q.limited.store(limit > 0, Relaxed);
+        q.limit.store(limit, Relaxed);
         carried = if queued > 0 {
             carried + bps as f64 / 8e3
         } else {
@@ -750,9 +753,26 @@ fn a_path_that_rises_is_used_as_soon() {
     }
 }
 
-/// While loss limits what leaves (#5485) its rate is no reading of the path: the
-/// limit climbs and lets go as without the shut gate's readings, and the target
-/// with it.
+/// A limit by loss (#5485) that climbs past what a fallen path carries does not
+/// hide it: the path is read behind it, and the target goes under it.
+#[test]
+fn a_path_slower_than_its_limit_is_read() {
+    let way = |t: u64, _: u64| match t {
+        0..30_000 => (4_000_000, 0),
+        _ => (1_200_000, 2_400_000),
+    };
+    let falls = |rules| arc(way, 60, rules, false, person);
+    let [off, agent, on] = [Rules::Off, Rules::Agent, Rules::On].map(falls);
+    let told = [&off, &agent, &on].map(|r| r.three(30));
+    println!("4 to 1.2 under a limit of 2.4: off, agent, on {told:?}");
+    // Under what the path carries, 20 s after it fell.
+    assert!(on.target[50] < 1_200_000, "{:?}", on.target);
+    assert!(on.age(30, 50) <= agent.age(30, 50), "{told:?}");
+    assert!(on.age(30, 99) <= agent.age(30, 99), "{told:?}");
+}
+
+/// While what leaves is the limit's rate it is no reading of the path: the limit
+/// climbs and lets go as without the shut gate's readings, and the target with it.
 #[test]
 fn a_limit_by_loss_is_not_held_down() {
     for screen in [person as fn(u64) -> usize, busy] {

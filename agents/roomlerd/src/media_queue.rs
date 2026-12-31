@@ -35,8 +35,8 @@ pub trait Queue: Send + Sync {
     fn written(&self) -> u64;
     /// All of that which has left it.
     fn sent(&self) -> u64;
-    /// Loss limits what leaves it (#5485), so that is not what the path carries.
-    fn limited(&self) -> bool;
+    /// The rate loss limits what leaves it to (#5485), bits a second; 0 for none.
+    fn limit_bps(&self) -> u64;
 }
 
 impl Queue for GaugeReader {
@@ -49,9 +49,17 @@ impl Queue for GaugeReader {
     fn sent(&self) -> u64 {
         self.peek().sent_bytes
     }
-    fn limited(&self) -> bool {
-        self.peek().limit.is_some_and(|l| l.bps > 0)
+    fn limit_bps(&self) -> u64 {
+        self.peek().limit.map_or(0, |l| l.bps)
     }
+}
+
+/// Whether `read` is what the path carries, and not the rate loss limits it to:
+/// clearly under that one, a quarter for the repairs that go first. A limit
+/// climbs past what a slow path carries, so its being there says nothing.
+fn of_the_path(read: &BlockedSend, limit_bps: u64) -> bool {
+    let bps = read.bytes as f64 * 8.0 / read.elapsed.as_secs_f64();
+    limit_bps == 0 || bps < limit_bps as f64 * 0.75
 }
 
 /// A frame's bytes, when the pump handed it over, and whether it is a key frame.
@@ -263,7 +271,8 @@ impl Waiting {
         let shuts = direct_gate_trips(waits.bytes, budget, usize::MAX, waits.ms, bound_ms);
         let carried = frames.carried(shuts, sent, now);
         drop(frames);
-        if let Some(read) = carried.filter(|_| !queue.is_some_and(Queue::limited)) {
+        let limit_bps = || queue.map_or(0, Queue::limit_bps);
+        if let Some(read) = carried.filter(|r| of_the_path(r, limit_bps())) {
             self.goodput.offer(read);
         }
         self.most_ms.fetch_max(waits.ms as u64, Relaxed);
