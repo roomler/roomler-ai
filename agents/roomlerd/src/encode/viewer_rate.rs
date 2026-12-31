@@ -32,7 +32,8 @@
 //! climb would put a viewer good for 50 of 60 over its limit in more than a
 //! quarter of its windows. There the cap rests just under a limit the viewer has
 //! met twice, and tries above it more and more rarely. A viewer that stutters now
-//! and then has no limit, and nothing rests for it ([`Rest`]).
+//! and then has no limit, and nothing rests for it; nor for one that is slow now
+//! and then as a movement starts ([`Rest`]).
 //!
 //! Pure (no webrtc / capture / ffmpeg types) → unit-tests on the default
 //! `cargo test --lib`. The pump features are what USE it, hence the dead_code
@@ -109,6 +110,14 @@ const REST_FORGETS_AFTER: u32 = 30;
 /// decoded in them. A limit shows itself two or three windows after the climb, and
 /// between two stutters 12 s apart there are as many as this.
 const PROVEN_WINDOWS: usize = 4;
+/// So many windows open a movement. The web calls a viewer slow at the second bad
+/// one in a row.
+const OPENING_WINDOWS: u32 = 2;
+/// So many movements in a row open with a bad spell before one of them counts.
+const BAD_OPENINGS: u32 = 4;
+/// A still screen's last frame is sent again 16 or 17 times a second
+/// (`IDLE_KEEPALIVE`), and at half the cap where that is less.
+const STILL_FPS: u32 = 18;
 
 /// FR-167 D35a (`viewer_pace`) — where the climb stops under a limit it has met
 /// more than once.
@@ -121,6 +130,18 @@ const PROVEN_WINDOWS: usize = 4;
 /// a limit stands. Every other spell is a limit. A first one recovers the same
 /// way. Met again, the cap rests just under it, and each try above costs a longer
 /// wait than the last.
+///
+/// Movement comes in bursts, and a viewer may be slow as one starts: its decoder
+/// wakes, a large key frame comes. A viewer with a limit fails there too, and does
+/// so every time. Three rules follow, for the first [`OPENING_WINDOWS`] after a
+/// still screen:
+///
+/// 1. A bad spell there counts only once [`BAD_OPENINGS`] movements in a row have
+///    opened with one.
+/// 2. Once the cap rests, each movement opens at the rest and climbs from there,
+///    for as long as a bad spell would be the same limit met again.
+/// 3. A bad spell there, at the rest, met no limit: the viewer was offered no more
+///    than it had taken. The rest is over.
 #[derive(Debug)]
 struct Rest {
     /// The limit as the last two spells at it read it, frames a second, the newer
@@ -133,6 +154,14 @@ struct Rest {
     since: u32,
     /// The last window belonged to a bad spell.
     bad: bool,
+    /// Clean windows of motion since the screen was last still. A session starts as
+    /// if it had been moving.
+    moving: u32,
+    /// The last window was clean and read like a still screen. One alone may be the
+    /// first bad window of a spell, which the web does not report; two are one.
+    still: bool,
+    /// Movements in a row that opened with a bad spell.
+    bad_openings: u32,
     /// The most the viewer decoded in one clean window since the last bad spell.
     best: u32,
     /// Its best clean windows at this cap, the highest first.
@@ -154,6 +183,9 @@ impl Rest {
             wait: 0,
             since: u32::MAX,
             bad: false,
+            moving: OPENING_WINDOWS,
+            still: false,
+            bad_openings: 0,
             best: 0,
             held: [0; PROVEN_WINDOWS],
             draining: false,
@@ -170,12 +202,22 @@ impl Rest {
     /// its first: the viewer was flat out then, and each later one reads the cap
     /// that has fallen since. With no number at all there is no limit to rest at.
     fn fell_behind(&mut self, decoded: u32) {
+        self.still = false;
         if self.bad {
             return;
         }
         self.bad = true;
         let best = std::mem::take(&mut self.best);
         let [.., proven] = std::mem::take(&mut self.held);
+        if self.moving < OPENING_WINDOWS {
+            if self.opens_at().is_some() {
+                (self.wait, self.since, self.bad_openings) = (0, u32::MAX, 0);
+            }
+            self.bad_openings += 1;
+            if self.bad_openings < BAD_OPENINGS {
+                return;
+            }
+        }
         let read = decoded.max(best);
         if decoded < under(proven) || read == 0 {
             return;
@@ -194,9 +236,10 @@ impl Rest {
         self.since = 0;
     }
 
-    /// A clean window at `cap`. Only one with motion in it, near the cap, says
-    /// that the viewer takes the cap: a still screen decodes next to nothing.
-    fn clean(&mut self, decoded: u32, cap: u32) {
+    /// A clean window at `cap`, which is none at `capture_fps`. Only one with motion
+    /// in it, near the cap, says that the viewer takes the cap: a still screen
+    /// decodes next to nothing.
+    fn clean(&mut self, decoded: u32, cap: u32, capture_fps: u32) {
         self.bad = false;
         self.best = self.best.max(decoded);
         if let Some(i) = self.held.iter().position(|&h| h < decoded) {
@@ -205,6 +248,16 @@ impl Rest {
         }
         if decoded * 10 >= cap * 8 {
             self.since = self.since.saturating_add(1);
+        }
+        if decoded > STILL_FPS.min(cap / 2 + 1) {
+            self.still = false;
+            self.moving = self.moving.saturating_add(1);
+            // It opened well with no cap on it, so the row of bad ones is over.
+            if self.moving == OPENING_WINDOWS && cap >= capture_fps {
+                self.bad_openings = 0;
+            }
+        } else if std::mem::replace(&mut self.still, true) {
+            self.moving = 0;
         }
     }
 
@@ -219,7 +272,16 @@ impl Rest {
 
     /// Where the climb stops now: just under the limit.
     fn top(&self) -> Option<u32> {
-        (self.since < self.wait).then(|| under(self.limit()))
+        let waits = self.since < self.wait;
+        waits.then(|| under(self.limit())).or(self.opens_at())
+    }
+
+    /// Where a movement opens, and the still screen before it stays: at the rest, for
+    /// as long as a bad spell would be the same limit met again.
+    fn opens_at(&self) -> Option<u32> {
+        let opens = self.wait > 0 && self.moving < OPENING_WINDOWS;
+        let same = self.since <= self.wait + REST_FORGETS_AFTER;
+        (opens && same).then(|| under(self.limit()))
     }
 }
 
@@ -341,7 +403,10 @@ impl ViewerRateController {
         } else {
             let cap = self.cap_fps();
             if let Some(rest) = self.rest.as_mut() {
-                rest.clean(reported_fps, cap);
+                rest.clean(reported_fps, cap, self.capture_fps);
+                if let Some(at) = rest.opens_at() {
+                    self.cap_fps = self.cap_fps.min(at.max(self.min_fps));
+                }
             }
             self.clean_streak += 1;
             // Slow-start: only the FIRST probe after a struggle is lazy;
