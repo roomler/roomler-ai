@@ -69,6 +69,20 @@ impl StopGate {
         self.revert.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// #5310 — whether a stop has begun. One of our PowerShells that undoes something
+    /// ends then, and the revert begins behind it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// A test's stop is over: the gate is as it was at the start.
+    #[cfg(all(test, windows))]
+    pub(super) fn reset(&self) {
+        *self.revert() = Revert::None;
+        self.stopping.store(false, Ordering::SeqCst);
+    }
+
     /// Hold this for as long as a step changes the host and records what it
     /// changed. `None` once a stop has begun: the host is the revert's then.
     pub(super) fn enter(&self) -> Option<RwLockReadGuard<'_, ()>> {
@@ -147,8 +161,15 @@ pub(super) struct Record {
     whole: bool,
 }
 
+/// [`undo_script`] has read the host back, and an instance is still there.
+pub(super) const AN_INSTANCE_STAYS: i32 = 3;
+/// It has, the instances are gone, and an interface forwards again.
+pub(super) const FORWARDS_AGAIN: i32 = 4;
+
 /// The stop's one child: forwarding off on `if_indexes`, then our WinNAT
-/// instances out, then the host read back. Exit 0 = nothing of it is left.
+/// instances out, then the host read back. Exit 0 = nothing of it is left,
+/// [`AN_INSTANCE_STAYS`] and [`FORWARDS_AGAIN`] = what is, and 1 = it does not read.
+/// #5310 — what is still to be undone of a router goes out through it as well.
 ///
 /// With `record`, it ends with 1 at the first step that finds another run's in
 /// its place, or finds it gone where it stood, and clears it behind a read that
@@ -157,8 +178,9 @@ pub(super) struct Record {
 ///
 /// Both lists are read whole, and a read that fails is no answer. A read by
 /// index fails for an adapter that is gone as it does for a provider that
-/// never answered, and "nothing left" would drop the only record there is.
-fn undo_script(if_indexes: &[u32], nat: &[String], record: Option<&Record>) -> String {
+/// never answered, and "nothing left" would drop the only record there is. With no
+/// instance to take out none is read: a Windows without Hyper-V has no such list.
+pub(super) fn undo_script(if_indexes: &[u32], nat: &[String], record: Option<&Record>) -> String {
     let indexes: Vec<String> = if_indexes.iter().map(u32::to_string).collect();
     let nat: Vec<String> = nat.iter().map(|n| format!("'{n}'")).collect();
     // Cmdlets and string methods alone: a host that locks PowerShell down to its
@@ -199,13 +221,14 @@ fn undo_script(if_indexes: &[u32], nat: &[String], record: Option<&Record>) -> S
          foreach ($n in $nat) {{ {step}Remove-NetNat -Name $n -Confirm:$false \
            -ErrorAction SilentlyContinue }}; \
          try {{ \
-           $left = @(Get-NetNat -ErrorAction Stop | \
-             Where-Object {{ $nat -contains $_.Name }}).Count; \
-           $left += @(Get-NetIPInterface -AddressFamily IPv4 -ErrorAction Stop | \
+           $left = 0; if ($nat.Count) {{ $left = @(Get-NetNat -ErrorAction Stop | \
+             Where-Object {{ $nat -contains $_.Name }}).Count }}; \
+           $on = @(Get-NetIPInterface -AddressFamily IPv4 -ErrorAction Stop | \
              Where-Object {{ ($ifs -contains $_.ifIndex) -and \
                ($_.Forwarding -eq 'Enabled') }}).Count \
          }} catch {{ exit 1 }}; \
-         if ($left -gt 0) {{ exit 1 }}; {clear}exit 0",
+         if ($left -gt 0) {{ exit {AN_INSTANCE_STAYS} }}; \
+         if ($on -gt 0) {{ exit {FORWARDS_AGAIN} }}; {clear}exit 0",
         indexes.join(","),
         nat.join(",")
     )
@@ -265,6 +288,15 @@ pub(super) fn run_by_line(
 #[cfg(target_os = "windows")]
 pub(super) fn revert() -> bool {
     use crate::overlay::host_ledger;
+    // #5310 — no router of this run is there before that is undone, so it is all there
+    // is, and a child of ours would go on with it beside the next start's router.
+    if super::WAY.is_an_earlier_runs() {
+        tracing::info!(
+            "overlay: what an earlier run's router left on this device is still to be undone; \
+             the ledger keeps it for the next start (#5310)"
+        );
+        return false;
+    }
     let ours = super::FORWARDING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -683,9 +715,14 @@ mod tests {
             (
                 "the instance is there",
                 reads(&instance("roomler-overlay"), &off),
-                1,
+                AN_INSTANCE_STAYS,
             ),
-            ("forwarding is on", reads("", &on), 1),
+            ("forwarding is on", reads("", &on), FORWARDS_AGAIN),
+            (
+                "both are there",
+                reads(&instance("roomler-overlay"), &on),
+                AN_INSTANCE_STAYS,
+            ),
             ("the instances do not read", reads(fails, &off), 1),
             ("the interfaces do not read", reads("", ""), 1),
             ("neither module loads", CHANGES.to_string(), 1),
@@ -696,6 +733,10 @@ mod tests {
                 wrong.push(format!("{what}: {left_with:?}, not {code}"));
             }
         }
+        // #5310 — with no instance to take out, a Windows without WinNAT answers too.
+        let forwarding = undo_script(&[7], &[], None);
+        let (left_with, did) = behind_stubs(&reads(fails, &off), &forwarding);
+        assert_eq!((left_with, did), (Some(0), vec!["SET 7 Disabled".into()]));
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
@@ -826,11 +867,14 @@ mod tests {
         assert_eq!(run(&with_a_pin, true, ""), kept);
 
         // And all of it where something is left, or does not read.
-        for still_there in [
-            "[pscustomobject]@{ Name = 'roomler-overlay' }",
-            "Write-Error 'the provider does not answer'",
+        for (still_there, code) in [
+            (
+                "[pscustomobject]@{ Name = 'roomler-overlay' }",
+                AN_INSTANCE_STAYS,
+            ),
+            ("Write-Error 'the provider does not answer'", 1),
         ] {
-            let kept = (Some(1), undone.clone(), record.clone());
+            let kept = (Some(code), undone.clone(), record.clone());
             assert_eq!(run(&record, true, still_there), kept, "{still_there}");
         }
     }
