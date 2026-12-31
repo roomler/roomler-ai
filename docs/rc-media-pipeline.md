@@ -908,7 +908,10 @@ flowchart LR
   the longest wait. A viewer good for about 20 frames a second or fewer is not told from a still
   screen in short bursts, and is treated as without the path.
 - **Four cases where the path can be worse than off.** Two readers found them in models of the
-  controller. None has been seen on a device, and each is measured before the path goes on by default:
+  controller, and none has been seen on a device. **Nobody turns the path on, on no person's device and
+  not as a canary either, before the first two have been measured with a real browser and what shows
+  there is mended.** The second came with the rules above (3 % of windows before them), so it is
+  measured with reports that are really late:
 
   | The case | What the model shows |
   |---|---|
