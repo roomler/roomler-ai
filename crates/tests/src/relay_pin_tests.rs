@@ -16,6 +16,7 @@ use futures::{SinkExt, StreamExt};
 use roomler_ai_mod_network::overlay::{
     PairChurn, arm_grant, churn_note_request, pair_key, release_overlay_node,
 };
+use roomler_ai_remote_control::models::NodeRef;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::agent_presence_tests::{connect_agent, enroll};
@@ -780,8 +781,7 @@ struct TwoPins {
     ws: Vec<Ws>,
     ids: Vec<ObjectId>,
     tokens: Vec<String>,
-    /// D's device.
-    last_device: ObjectId,
+    org: ObjectId,
 }
 
 impl TwoPins {
@@ -790,10 +790,9 @@ impl TwoPins {
         let seeded = app.seed_tenant(name).await;
         let (mut ws, a, b, mut tokens) = a_pair_in(&app, &seeded, name, true).await;
         let mut ids = vec![a, b];
-        let mut devices = Vec::new();
         for (node, seed) in [("c", 6), ("d", 7)] {
             let machine = format!("{name}-{node}");
-            let (device, token) = enroll(&app, &seeded, &machine).await;
+            let (_, token) = enroll(&app, &seeded, &machine).await;
             let mut socket = connect_agent(&app, &token).await;
             tokio::time::sleep(Duration::from_millis(300)).await;
             join_derp(&mut socket, seed, true).await;
@@ -801,7 +800,6 @@ impl TwoPins {
             ids.push(row.id.unwrap());
             ws.push(socket);
             tokens.push(token);
-            devices.push(oid(&device));
         }
         a_pin_that_a_ended(&app, &mut ws, a, b).await;
         after_dead_links(&app, b, ids[2], 2);
@@ -814,7 +812,7 @@ impl TwoPins {
             ws,
             ids,
             tokens,
-            last_device: devices[1],
+            org: oid(&seeded.tenant_id),
         }
     }
 
@@ -856,13 +854,19 @@ async fn a_netmap_goes_out_with_the_verdicts_that_stand() {
     pins.the_rows_for_b_say_what_stands().await;
 }
 
-/// A node whose own row changed gets its peers' rows back in one message, put together one
-/// after the other, with reads for each. The read for D waits here, behind A's row and C's.
+/// A node whose own row changed gets its peers' rows back in one message, made from one
+/// reading of the network. The part of it that says who is there waits here.
 #[tokio::test]
 async fn the_rows_of_a_change_go_back_with_the_verdicts_that_stand() {
     let mut pins = TwoPins::up("i5321change").await;
-    let d = doc! { "_id": pins.last_device };
-    pins.stall.hold_where("find", "agents", d);
+    let network = network_of(&pins.app, pins.ids[1]).await;
+    let nodes = net(&pins.app).network_reads.nodes(pins.org, network).await;
+    let devices = nodes.unwrap().into_iter().map(|n| match n.node_ref {
+        NodeRef::Agent { agent_id } => agent_id,
+        other => panic!("{other:?}"),
+    });
+    let all = doc! { "_id": { "$in": devices.collect::<Vec<_>>() } };
+    pins.stall.hold_where("find", "agents", all);
     send_srflx(&mut pins.ws[1], 5).await;
     pins.the_rows_for_b_say_what_stands().await;
 }
