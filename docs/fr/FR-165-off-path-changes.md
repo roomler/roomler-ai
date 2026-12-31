@@ -217,7 +217,7 @@ The integration race (`crates/tests/src/agent_handover_tests.rs:511-516`, throug
 
 Each cell fails on master first. The netstate cells use the module's own helpers:
 
-- `snap`, `under_exit` and `Logs` (`netstate.rs:1825`, `:1858`, `:2321-2361`);
+- `snap`, `under_exit` and `Logs` (`netstate.rs:1829`, `:1862`, `:2325-2365`);
 - `Nic`, `host` and `not_as_wanted` (`:2719-2753`);
 - the step-sampler monitor that `:2935-3028` uses.
 
@@ -281,7 +281,7 @@ Each switch is also shown to restore master's lines.
   socket within 20 s.
 - [ ] **AC5 (P4, P5).** Each of these runs only after a control-path Major, or after a lost plane address:
   - the overlay's DNS kick;
-  - its Major fast lane: `from_major=true` on the forced revalidation (`establish.rs:600-605`) and netcheck's
+  - its Major fast lane: `from_major=true` on the forced revalidation (`establish.rs:606-611`) and netcheck's
     invalidation (`netcheck.rs:129`);
   - a tunnel flow's retry now (`client_mgr.rs:2159-2162`);
   - the reconciler's pass (`route_reconciler.rs:334`).

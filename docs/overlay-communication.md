@@ -262,7 +262,9 @@ device's own peer list says in between is in
 are bound to, and nothing waits for that look** (#3471, `tell_lan` in the same
 file). On a busy Windows computer listing the interfaces took over a minute, and
 it stood on the signalling loop, right behind the hello. Now it runs on a thread
-of its own, and its answer goes to the runtime as `OverlayEvent::LanFound`,
+of its own, as every
+question about the addresses does ([§8](#8-failure-handling)), and its answer
+goes to the runtime as `OverlayEvent::LanFound`,
 behind the re-attach and whenever it comes. It is compared with the set the last
 bind read (`CarrierPlane::follow_lan`), never with the last connect's: the LAN
 can move between the bind and the first answer, and the network monitor moves
@@ -713,7 +715,7 @@ does instead:
 
 - The overlay runtime asks firewalld, then ufw, what governs its adapter,
   once the adapter is up and every ten minutes
-  ([`runtime.rs:2272`](../crates/tunnel-core/src/overlay/runtime.rs#L2272),
+  ([`runtime.rs:2293`](../crates/tunnel-core/src/overlay/runtime.rs#L2293),
   [`hostfw.rs:220`](../crates/tunnel-core/src/overlay/hostfw.rs#L220)), off
   the run loop.
 - The answer is `HostFirewallStatus`
@@ -1713,7 +1715,7 @@ match this node`), and an org-relay grant that needs them is refused.
     in such a moment is back that much later. A waiting thread of a higher priority was
     no better.
   - **A wave that comes back late writes nothing.** The end of the overlay is told to it
-    at once (`crates/tunnel-core/src/overlay/runtime.rs:4793`, and when the run is given up), and
+    at once (`crates/tunnel-core/src/overlay/runtime.rs:4812`, and when the run is given up), and
     every step (`goes_on`, `route_pass.rs:125`) and every write (`may_write`,
     `route_pass.rs:138`) asks. On Windows the ask stands in one place, in front of the
     calls that change something (`changes`, `crates/tunnel-core/src/overlay/route_calls.rs:20`).
@@ -1721,12 +1723,65 @@ match this node`), and an org-relay grant that needs them is refused.
     Windows already has cannot be taken back: the daemon's stop leaves it 3 s before the
     routes are taken out, and the next start's purge takes out what came later still.
   - **What is owed** (`owed`, `route_pass.rs:278`; the loop's arm,
-    `crates/tunnel-core/src/overlay/runtime.rs:3808`) is of the routes as they are when it begins. On Linux
+    `crates/tunnel-core/src/overlay/runtime.rs:3835`) is of the routes as they are when it begins. On Linux
     and macOS a change that finds a wave out is dropped, as before.
   - **Logs.** A step that took a second or more is one WARN, `overlay: the route guard's
     pass waited on this step`, with `step`, `step_ms`, the slowest `call` in it and
     `call_ms`. The next ones within ten minutes are DEBUG, and the next WARN counts them
     (`untold`). A wave that is still out after 10 s is said once before it is back.
+
+* **Nor does anything wait for the list of this computer's addresses** (#3471,
+  `crates/tunnel-core/src/overlay/adapters.rs`). Windows' call for it
+  (`GetAdaptersAddresses`, which `if_addrs` makes) asks the DHCP client service first,
+  and on a PC with no processor time to spare the answer took 4 to 36 s. The overlay
+  asked on the daemon's own threads: in its loop after every change of an address, at
+  each bind of its sockets and for the way around a VPN to a TURN server. The TURN
+  client listed them too, at every allocation, and used none. Now there is one question,
+  asked on a thread of its own (`crates/tunnel-core/src/look.rs`):
+
+  ```mermaid
+  sequenceDiagram
+      participant W as Windows
+      participant Q as the question (one thread)
+      participant L as an overlay's loop
+      participant P as the shared sockets
+      W-->>Q: an address changed (counted in the callback)
+      W-->>L: the monitor's delta
+      L->>Q: which addresses?
+      Note over L: goes on: its timers,<br/>peers and server
+      W-->>Q: another change
+      Note over Q: what is out may have read<br/>before it: asked again
+      Q-->>L: the addresses after both
+      L->>P: not those the sockets have
+      Note over P: teardown, bind, tell the server
+  ```
+
+  | Who asks | Which answer it takes | How long it waits | While there is none |
+  |---|---|---|---|
+  | the loop, after a change of an address or an interface | one that began after the last change | not at all: the answer is one more thing the loop hears | the sockets stay |
+  | a rebuild of the sockets | the loop's, unless a change was heard of since; else a new one | before the teardown, for as long as it takes | the old sockets and carriers stay |
+  | the start of an overlay | a new one | 10 s at most | it joins without LAN addresses. The sockets follow the answer, and the server is told |
+  | the look at each connect (`LanFound`, §1) | one that began after the connect | not at all | nothing |
+  | the typing of the NAT: which STUN servers are this computer itself | a new one in the task that keeps the mapping; in a loop one not older than 5 s | 10 s in the task, not at all in a loop | the list the sockets were bound from |
+  | the opt-in egress by route (`ROOMLERD_OVERLAY_BIND_BY_ROUTE`) | not older than 5 s | not at all | the socket keeps the interface it is pinned to |
+  | the way around a VPN to a TURN server | a new one | 5 s, as an attempt over UDP | the TLS tier is next |
+  | the TURN client | none: it is told of no adapter | | |
+
+  - **An address from before a change is not told after it.** A change is counted in
+    Windows' own callback, not behind the monitor, whose sample asks for the same list.
+    An answer that began before the last count is asked for again, three times at most. A
+    computer whose addresses never rest gets the third one, and another look 30 s later.
+  - **One question is out at a time**, whichever part of the overlay asks: eight
+    organisations hear of the same change, and a call that never returns costs one
+    thread. The monitor's own sample is not one of them.
+  - **Which addresses are told, and in which order things follow a change, is as
+    before**: listed, bound, told. On Linux and macOS the kernel answers at once, and the
+    list is read in place.
+  - ⚠️ A WebRTC peer still lists the adapters by itself, on a runtime's thread, each time
+    it gathers (`webrtc-ice`, `Net::new`).
+  - **Logs.** `a look at this computer took over 1 s` and, once for a look that is still
+    out after 10 s, `a look at this computer has not answered`, each with `look="the
+    network adapters"`.
 
 * **The OS change feed survives its own monitor dying** (#1867). On Linux and
   macOS, netstate's feed is a child process (`ip -o monitor`, `route -n
@@ -1746,7 +1801,7 @@ match this node`), and an org-relay grant that needs them is refused.
   (`roomlerd::note_stopping`, `agents/roomlerd/src/app.rs:6352`, `:6390`,
   `:6402`). After the child exits, the supervisor waits out the first part of
   the backoff, at most 1 s (`STOP_GRACE`,
-  `crates/tunnel-core/src/overlay/netstate.rs:1742`), before it says anything:
+  `crates/tunnel-core/src/overlay/netstate.rs:1746`), before it says anything:
 
   | The child exits | Logged | Respawned |
   |---|---|---|

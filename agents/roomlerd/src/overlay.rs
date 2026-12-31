@@ -20,7 +20,6 @@
 //! Default-OFF regardless: `overlay_enabled` config **and** a build carrying
 //! the relevant feature are both required to join the mesh.
 
-use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use roomler_ai_remote_control::signaling;
@@ -40,7 +39,8 @@ use tunnel_core::overlay::tun::SystemTun;
 use tunnel_core::overlay::tun::TunIo;
 
 use crate::config::AgentConfig;
-use crate::host_looks::Look;
+use tunnel_core::look::Look;
+use tunnel_core::overlay::adapters::Adapters;
 
 /// Overlay MTU: 1280, the IPv6 minimum. A full packet is 1340 to 1382 B on the wire,
 /// by carrier, so an uplink below that carries it in fragments or not at all (#2819).
@@ -62,13 +62,8 @@ struct RuntimeFingerprint {
     server_url: String,
 }
 
-/// This computer's LAN addresses. The IPs only, not the ifindexes: Windows
-/// renumbers those on adapter events without the addresses changing, and the
-/// direct sockets are bound to addresses.
-pub(crate) static LAN: Look<Vec<Ipv4Addr>> = Look::new("the LAN addresses", || {
-    let found = tunnel_core::overlay::direct::read_lan_interfaces()?;
-    Some(found.into_iter().map(|(ip, _)| ip).collect())
-});
+/// This computer's LAN addresses: the overlay's own question about them.
+pub(crate) use tunnel_core::overlay::adapters::HERE as LAN;
 
 struct RuntimeSlot {
     fingerprint: RuntimeFingerprint,
@@ -94,14 +89,18 @@ struct RuntimeSlot {
 ///   can come between the bind and the first answer, and the network monitor
 ///   moves the sockets too.
 fn tell_lan(
-    lan: &'static Look<Vec<Ipv4Addr>>,
+    lan: &'static Look<Arc<Adapters>>,
     before: u64,
     evt_tx: &mpsc::Sender<OverlayEvent>,
 ) -> Option<crate::signaling::AbortOnDrop> {
     let evt_tx = evt_tx.downgrade();
     let tell = async move {
         let found = lan.after_or_say(before).await;
-        if let (Some(lan_ips), Some(evt_tx)) = (found, evt_tx.upgrade()) {
+        if let (Some(found), Some(evt_tx)) = (found, evt_tx.upgrade()) {
+            // The IPs only, not the ifindexes: Windows renumbers those on
+            // adapter events without the addresses changing, and the direct
+            // sockets are bound to addresses.
+            let lan_ips = found.lan_ips();
             let _ = evt_tx.send(OverlayEvent::LanFound { lan_ips }).await;
         }
     };
@@ -237,7 +236,7 @@ fn fingerprint_of(cfg: &AgentConfig, keypair: &WgKeypair) -> RuntimeFingerprint 
 pub(crate) async fn maybe_start(
     cfg: &AgentConfig,
     // #3471 — the look at the LAN addresses: [`LAN`], or a test's own.
-    lan: &'static Look<Vec<Ipv4Addr>>,
+    lan: &'static Look<Arc<Adapters>>,
     // FR-103 — this enrollment's LIVE token. The DERP dialer below outlives
     // the connection that built it (the runtime persists across reconnects),
     // so it reads this per dial rather than keeping a copy.
@@ -1831,6 +1830,7 @@ mod runtime_alive_tests {
 #[cfg(test)]
 mod lan_look_tests {
     use super::*;
+    use std::net::Ipv4Addr;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
@@ -1883,7 +1883,7 @@ mod lan_look_tests {
         }
 
         /// The overlay's part of a connect. `false`: the overlay is off.
-        async fn connects(&self, lan: &'static Look<Vec<Ipv4Addr>>) -> bool {
+        async fn connects(&self, lan: &'static Look<Arc<Adapters>>) -> bool {
             let (outbound, _) = mpsc::channel(1);
             maybe_start(
                 &self.cfg,
@@ -1919,6 +1919,14 @@ mod lan_look_tests {
         }
     }
 
+    /// What a look finds on a computer with this one LAN address.
+    fn one(ip: Ipv4Addr) -> Arc<Adapters> {
+        Arc::new(Adapters {
+            lan: vec![(ip, None)],
+            ..Default::default()
+        })
+    }
+
     /// A look that never returns holds no connect. Five of them leave one
     /// thread and one task behind, and the runtime is told nothing. It does
     /// not keep the overlay of an organisation that is switched off: with no
@@ -1926,7 +1934,7 @@ mod lan_look_tests {
     #[tokio::test]
     async fn a_lan_look_that_never_returns_holds_no_connect() {
         static ASKED: AtomicU32 = AtomicU32::new(0);
-        static NEVER: Look<Vec<Ipv4Addr>> = Look::new("the LAN addresses", || {
+        static NEVER: Look<Arc<Adapters>> = Look::new("the LAN addresses", || {
             ASKED.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(Duration::from_secs(30));
             None
@@ -1951,7 +1959,7 @@ mod lan_look_tests {
     /// A look that hangs is one line in the log, however many connects find it.
     #[test]
     fn a_hung_look_at_the_lan_is_one_line() {
-        static NEVER: Look<Vec<Ipv4Addr>> = Look::new("the LAN addresses", || {
+        static NEVER: Look<Arc<Adapters>> = Look::new("the LAN addresses", || {
             std::thread::sleep(Duration::from_secs(30));
             None
         });
@@ -1980,8 +1988,8 @@ mod lan_look_tests {
     /// place, which is not told by the old one's look.
     #[tokio::test]
     async fn a_task_that_waits_for_room_keeps_no_runtime() {
-        static LAN: Look<Vec<Ipv4Addr>> = Look::new("the LAN addresses", || {
-            Some(vec![Ipv4Addr::new(198, 51, 100, 7)])
+        static LAN: Look<Arc<Adapters>> = Look::new("the LAN addresses", || {
+            Some(one(Ipv4Addr::new(198, 51, 100, 7)))
         });
         for replaced in [false, true] {
             let mut node = Node::with_room("t-3471-room", 1);
@@ -2006,10 +2014,10 @@ mod lan_look_tests {
     #[tokio::test]
     async fn a_connect_does_not_take_an_answer_from_before_it() {
         static SAYS: Mutex<Ipv4Addr> = Mutex::new(Ipv4Addr::new(192, 0, 2, 5));
-        static LAN: Look<Vec<Ipv4Addr>> = Look::new("the LAN addresses", || {
+        static LAN: Look<Arc<Adapters>> = Look::new("the LAN addresses", || {
             let read = *SAYS.lock().unwrap();
             std::thread::sleep(Duration::from_millis(300));
-            Some(vec![read])
+            Some(one(read))
         });
         let mut node = Node::new("t-3471-joined");
         assert!(node.connects(&LAN).await);
@@ -2030,9 +2038,9 @@ mod lan_look_tests {
     #[tokio::test]
     async fn each_connect_tells_the_runtime_what_its_look_found() {
         static SAYS: Mutex<Option<Ipv4Addr>> = Mutex::new(None);
-        static LAN: Look<Vec<Ipv4Addr>> = Look::new("the LAN addresses", || {
+        static LAN: Look<Arc<Adapters>> = Look::new("the LAN addresses", || {
             std::thread::sleep(Duration::from_millis(100));
-            SAYS.lock().unwrap().map(|ip| vec![ip])
+            SAYS.lock().unwrap().map(one)
         });
         let home = Some(Ipv4Addr::new(192, 0, 2, 5));
         let away = Some(Ipv4Addr::new(198, 51, 100, 7));

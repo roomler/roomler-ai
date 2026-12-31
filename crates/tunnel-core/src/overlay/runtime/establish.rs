@@ -107,7 +107,7 @@ pub(super) struct DirectCtx {
 
 impl DirectCtx {
     /// The context of sockets just bound, on the shared plane or by this runtime.
-    /// `addrs`: [`direct::interface_prefixes`].
+    /// `addrs`: [`Adapters::prefixes`] of the reading they were bound from.
     fn bound(
         socks: Vec<(Ipv4Addr, Arc<UdpSocket>)>,
         my_ips: Vec<Ipv4Addr>,
@@ -127,6 +127,12 @@ impl DirectCtx {
             punch: None,
             my_nat: None,
         }
+    }
+
+    /// A view of the shared plane's sockets.
+    pub(super) fn on_the_plane(v: PlaneView) -> Self {
+        let addrs = &v.adapters.prefixes;
+        Self::bound(v.socks, v.my_ips, v.endpoints, v.public_sock, addrs)
     }
 }
 
@@ -339,10 +345,10 @@ pub(super) async fn lan_egress_socket(
         direct::Egress::Unknown => local_ip,
     };
     let sock = pick(chosen_ip).or(same_subnet)?;
-    // Re-pin egress to the CURRENT ifindex of the chosen interface (freshly
-    // read — the pin computed at `setup_direct` can go stale after a VPN
-    // connect). No-op off Windows / when `if-addrs` supplies no index.
-    if let Some(ix) = direct::ifindex_for(chosen_ip) {
+    // Re-pin egress to the CURRENT ifindex of the chosen interface (as the
+    // computer says it now — the pin computed at `setup_direct` can go stale
+    // after a VPN connect). No-op off Windows / when there is no index to say.
+    if let Some(ix) = adapters::index_at_hand(&adapters::HERE, chosen_ip) {
         direct::force_egress_interface(&sock, ix);
     }
     Some(sock)
@@ -1118,27 +1124,12 @@ impl OverlayRuntime {
     /// path) and when `ROOMLERD_OVERLAY_DIRECT` isn't disabled. `None` if
     /// disabled, not relay mode, the bind fails, or there's no usable LAN IP
     /// (offline / CGNAT-only) — the node then stays relay-only as before.
-    pub(super) async fn setup_direct(&self) -> Option<DirectCtx> {
-        if !matches!(self.mode, CarrierMode::Relay) || !direct::direct_enabled() {
-            return None;
-        }
-        // Multi-org v2 — plane mode: the process-wide socket set is bound
-        // ONCE by the plane; this runtime consumes a view of it instead of
-        // binding its own (the per-runtime band race this replaces). The
-        // punch socket + NAT class are stamped by the plane-side gather.
-        if let Some(plane) = &self.carrier_plane {
-            let v = plane.ensure_bound().await?;
-            let addrs = direct::interface_prefixes();
-            return Some(DirectCtx::bound(
-                v.socks,
-                v.my_ips,
-                v.endpoints,
-                v.public_sock,
-                &addrs,
-            ));
-        }
-        let ifaces = direct::gather_lan_interfaces();
-        let my_ips: Vec<Ipv4Addr> = ifaces.iter().map(|(ip, _)| *ip).collect();
+    ///
+    /// Without the shared plane. `listed`: this computer's addresses (#3471).
+    pub(super) async fn bind_direct(&self, listed: Option<&Arc<Adapters>>) -> Option<DirectCtx> {
+        let adapters = listed.cloned().unwrap_or_default();
+        let ifaces = &adapters.lan;
+        let my_ips = adapters.lan_ips();
         if my_ips.is_empty() {
             info!("overlay: no usable LAN interface; direct path off (relay only)");
             return None;
@@ -1159,7 +1150,7 @@ impl OverlayRuntime {
         let stable_port = direct::direct_port();
         let mut socks: Vec<(Ipv4Addr, Arc<UdpSocket>)> = Vec::new();
         let mut endpoints: Vec<String> = Vec::new();
-        for (ip, ifindex) in &ifaces {
+        for (ip, ifindex) in ifaces {
             let Some(s) = bind_direct_socket(*ip, stable_port, "lan").await else {
                 continue;
             };
@@ -1227,13 +1218,12 @@ impl OverlayRuntime {
         } else {
             None
         };
-        let addrs = direct::interface_prefixes();
         Some(DirectCtx::bound(
             socks,
             my_ips,
             endpoints,
             public_sock,
-            &addrs,
+            &adapters.prefixes,
         ))
     }
 
@@ -3553,6 +3543,7 @@ impl OverlayRuntime {
         alloc_q: &mut RelayAllocQueue,
         tun: &Arc<dyn TunIo>,
         direct_ctx: &mut Option<DirectCtx>,
+        own: &mut OwnAddresses,
     ) -> Option<mpsc::Receiver<crate::transport::stun::StunInbound>> {
         // 1+2 — every direct carrier and in-flight probe dies first (their
         //    Arcs pin the old sockets).
@@ -3579,7 +3570,7 @@ impl OverlayRuntime {
         // 5. Bind the new plane (the stable-port binder tolerates the old
         //    binds' lingering close with its ~900 ms retry window) and wire
         //    its demux loops eagerly, exactly like startup.
-        *direct_ctx = self.setup_direct().await;
+        *direct_ctx = self.setup_direct_anew(own).await;
         if let Some(ctx) = direct_ctx.as_ref()
             && (direct::public_direct_enabled() || direct::srflx_enabled())
         {
@@ -3723,6 +3714,14 @@ impl OverlayRuntime {
                     // (unknown) stays optimistic.
                     let my_nat = if let Some((_, ps)) = &punch {
                         let targets = direct::resolve_stun_targets(stun_urls, &own_ips).await;
+                        // W5(b) — self-hosted vantages produce hairpin mappings that fake
+                        // "symmetric" on NAT-less hosts; typing must never consult them.
+                        let here = self.adapters.at_hand(adapters::YOUNG);
+                        let targets = match &here {
+                            Some(here) => direct::exclude_vantages_in(&targets, &here.own),
+                            // Windows only, and not those of the sockets (`own_ips`).
+                            None => targets,
+                        };
                         direct::probe_nat_type(ps, &targets, SRFLX_ATTEMPT_TIMEOUT)
                             .await
                             .map(str::to_string)
@@ -3991,13 +3990,12 @@ mod tests {
     }
 
     /// #5150 — the context that the sockets are bound into knows the wide LANs, from
-    /// the prefixes this host reports.
+    /// the prefixes of the reading they were bound from.
     #[test]
     fn the_bound_sockets_know_the_wide_lans() {
         let (me, lo) = (Ipv4Addr::new(10, 1, 4, 10), Ipv4Addr::LOCALHOST);
         let c = DirectCtx::bound(vec![], vec![me], vec![], None, &[(me, 22), (lo, 8)]);
         assert_eq!(c.wide_lans, [(me, 22)]);
-        assert!(direct::interface_prefixes().contains(&(lo, 8)));
     }
 
     /// #5150 — a candidate found by our own wider prefix is dialed, and holds no

@@ -79,6 +79,9 @@ pub mod live_flows;
 /// flow was last heard, on a clock that counts the host's sleep, and the
 /// lists the update gate counts from.
 pub mod liveness;
+/// #3471 — a question to the operating system, asked where no thread of a runtime
+/// waits for the answer.
+pub mod look;
 pub mod mux;
 /// Overlay L3 data plane (userspace WireGuard mesh) — feature `overlay`.
 #[cfg(feature = "overlay")]
