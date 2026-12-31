@@ -23,7 +23,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::sctp::association::{delivery::DeliveryClock, gauges::GaugeReader};
@@ -39,8 +39,6 @@ pub trait Queue: Send + Sync {
     fn sent(&self) -> u64;
     /// All that the far end has acknowledged, each byte once.
     fn acked(&self) -> u64;
-    /// The rate loss limits what leaves it to (#5485), bits a second; 0 for none.
-    fn limit_bps(&self) -> u64;
 }
 
 /// An association's.
@@ -60,28 +58,13 @@ impl Queue for Sctp {
     fn acked(&self) -> u64 {
         self.1.read().acked_bytes
     }
-    fn limit_bps(&self) -> u64 {
-        self.0.peek().limit.map_or(0, |l| l.bps)
-    }
 }
 
-/// Whether `read` is what the path carries, and not the rate loss limits it to:
-/// clearly under that one, a quarter for the repairs that go first. A limit
-/// climbs past what a slow path carries, so its being there says nothing.
-fn of_the_path(read: &BlockedSend, limit_bps: u64) -> bool {
-    let bps = read.whole().bytes as f64 * 8.0 / read.elapsed.as_secs_f64();
-    limit_bps == 0 || bps < limit_bps as f64 * 0.75
-}
-
-/// A path that lets nothing through for so long stands still.
-const STILL: Duration = Duration::from_millis(200);
-
-/// A frame's bytes, when the pump handed it over, and whether it is a key frame.
+/// A frame's bytes, and when the pump handed it over.
 #[derive(Debug, Clone, Copy)]
 struct Handed {
     len: usize,
     at: Instant,
-    key: bool,
 }
 
 /// A time in which SCTP's queue never ran empty of video, whatever else was in it.
@@ -90,7 +73,6 @@ struct Span {
     from: Instant,
     /// What the far end had acknowledged by then, of every channel, bytes.
     acked: u64,
-    key: bool,
 }
 
 #[derive(Debug, Default)]
@@ -100,8 +82,6 @@ struct Frames {
     /// Those SCTP took and has not sent whole, each with what will have left
     /// its queue once it has.
     taken: VecDeque<(u64, Handed)>,
-    /// Whether a key frame left since the gate last looked.
-    key: bool,
     /// From the gate's shutting until the queue runs empty.
     full: bool,
     /// What was acknowledged when the gate last looked, bytes.
@@ -111,9 +91,7 @@ struct Frames {
 
 impl Frames {
     fn drop_sent(&mut self, sent: u64) {
-        while let Some((_, f)) = self.taken.pop_front_if(|(mark, _)| *mark <= sent) {
-            self.key |= f.key;
-        }
+        while self.taken.pop_front_if(|(mark, _)| *mark <= sent).is_some() {}
         // Empty even for a moment: some of the time since then is the screen's,
         // not the path's.
         if self.taken.is_empty() {
@@ -137,32 +115,22 @@ impl Frames {
     /// has not run empty since: all that was acknowledged, a file's bytes too, and
     /// not what was handed to the window, which grows into a deep queue on the way.
     /// From one acknowledgement to another, since a wireless line lets them go in
-    /// lumps, over [`MIN_WINDOW_BLOCKED`] at least. Where none came for [`STILL`]
-    /// the path stood still, and what follows is read anew.
+    /// lumps, over [`MIN_WINDOW_BLOCKED`] at least.
     fn carried(&mut self, shuts: bool, acked: u64, now: Instant) -> Option<BlockedSend> {
         let moved = acked > std::mem::replace(&mut self.seen, acked);
-        let first_is_key = self.taken.front().is_some_and(|(_, f)| f.key);
-        let key = std::mem::take(&mut self.key) || first_is_key;
         self.full |= shuts;
         if !self.full {
             return None;
         }
-        let next = Span {
-            from: now,
-            acked,
-            key: false,
-        };
-        let late = |s: &mut Span| now.saturating_duration_since(s.from) > STILL;
-        self.span.take_if(late);
-        let Some(span) = &mut self.span else {
+        let next = Span { from: now, acked };
+        let Some(span) = self.span else {
             self.span = moved.then_some(next);
             return None;
         };
-        span.key |= key;
         let read = BlockedSend {
             bytes: 0,
             elapsed: now.saturating_duration_since(span.from),
-            keyframe: span.key,
+            keyframe: false,
             path: Some(acked - span.acked),
         };
         if !moved || read.elapsed < MIN_WINDOW_BLOCKED {
@@ -263,10 +231,9 @@ impl Waiting {
         self.queue.get().map(|q| &**q)
     }
 
-    /// The send task begins to write a frame of `len`, a key frame or not, that
-    /// was handed over `at`. One it gives up waits no more ([`Writing`]'s drop).
-    pub fn writing(&self, len: usize, at: Instant, key: bool) -> Writing<'_> {
-        held(&self.frames).writing = Some(Handed { len, at, key });
+    /// The send task begins to write a frame of `len` that was handed over `at`. One it gives up waits no more ([`Writing`]'s drop).
+    pub fn writing(&self, len: usize, at: Instant) -> Writing<'_> {
+        held(&self.frames).writing = Some(Handed { len, at });
         Writing {
             waiting: self,
             len,
@@ -291,8 +258,7 @@ impl Waiting {
         let acked = queue.map_or(0, Queue::acked);
         let carried = frames.carried(shuts, acked, now);
         drop(frames);
-        let limit_bps = || queue.map_or(0, Queue::limit_bps);
-        if let Some(read) = carried.filter(|r| of_the_path(r, limit_bps())) {
+        if let Some(read) = carried {
             self.goodput.offer(read);
         }
         self.most_ms.fetch_max(waits.ms as u64, Relaxed);

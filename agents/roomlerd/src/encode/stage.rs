@@ -2760,7 +2760,7 @@ mod tests {
             let mut r = Rig::new(true);
             r.open_at(2_000_000);
             let waiting = Arc::clone(&r.sink.waiting);
-            let _frame = waiting.writing(1, Instant::now(), false);
+            let _frame = waiting.writing(1, Instant::now());
             r.sink.inflight.store(20_001, Ordering::Relaxed);
             r.sink.queue_time.store(on, Ordering::Relaxed);
             std::thread::sleep(Duration::from_millis(5));

@@ -210,7 +210,7 @@ pub(super) async fn over(
                 *head.lock().unwrap() = Some(k);
                 let began = Instant::now();
                 let writing = waiting.as_ref();
-                let writing = writing.map(|w| w.writing(len, captured(k), k == 0));
+                let writing = writing.map(|w| w.writing(len, captured(k)));
                 if !write_frame(&stream, k, len).await {
                     return;
                 }

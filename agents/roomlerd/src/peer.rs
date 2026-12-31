@@ -7820,7 +7820,7 @@ async fn media_pump_ffmpeg_dc(
                             let ser_start = std::time::Instant::now();
                             let key = video_bytes_is_keyframe(&wire);
                             let writing = waiting.as_ref(); // #5466
-                            let writing = writing.map(|w| w.writing(total, enqueued_at, key));
+                            let writing = writing.map(|w| w.writing(total, enqueued_at));
                             // FR-74 P1b — publish the head frame's enqueue instant
                             // so the pump's gate can age it while it is on the wire.
                             send_head_enqueued_us.store(

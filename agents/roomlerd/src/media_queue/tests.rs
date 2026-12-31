@@ -20,7 +20,6 @@ struct Moved {
     sent: AtomicU64,
     /// Of what was sent, how much the far end has not acknowledged.
     out: AtomicU64,
-    limit: AtomicU64,
 }
 
 impl Queue for Arc<Moved> {
@@ -32,9 +31,6 @@ impl Queue for Arc<Moved> {
     }
     fn acked(&self) -> u64 {
         self.sent.load(Relaxed) - self.out.load(Relaxed)
-    }
-    fn limit_bps(&self) -> u64 {
-        self.limit.load(Relaxed)
     }
 }
 
@@ -58,7 +54,7 @@ const fn ms(n: u64) -> Duration {
 fn what_waits_behind_the_frame_on_the_wire_shuts_the_gate() {
     let t0 = Instant::now();
     let w = alone();
-    let frame = w.writing(30_000, t0, false);
+    let frame = w.writing(30_000, t0);
     assert!(
         !w.shuts(50_000, 16_384, 150, t0 + ms(149)),
         "not for 150 ms"
@@ -76,7 +72,7 @@ fn what_waits_behind_the_frame_on_the_wire_shuts_the_gate() {
 fn the_frame_that_is_leaving_never_shuts_the_gate() {
     let t0 = Instant::now();
     let w = alone();
-    let _frame = w.writing(300_000, t0, false);
+    let _frame = w.writing(300_000, t0);
     assert!(!w.shuts(300_000, 16_384, 150, t0 + ms(2_000)));
     assert_eq!(
         w.take_window().ms,
@@ -87,7 +83,7 @@ fn the_frame_that_is_leaving_never_shuts_the_gate() {
 
 /// SCTP took `len` bytes of a frame handed over `at`.
 fn takes(w: &Waiting, q: &Moved, len: usize, at: Instant) {
-    let frame = w.writing(len, at, false);
+    let frame = w.writing(len, at);
     q.written.fetch_add(len as u64, Relaxed);
     frame.taken();
 }
@@ -111,7 +107,7 @@ fn a_frame_waits_until_sctp_has_sent_it() {
     assert!(w.shuts(16_384, 16_384, 150, t0 + ms(500)));
     q.sent.store(50_000, Relaxed);
     assert!(!w.shuts(16_384, 16_384, 150, t0 + ms(500)), "none waits");
-    drop(w.writing(9_000, t0, false));
+    drop(w.writing(9_000, t0));
     assert!(!w.shuts(20_000, 16_384, 150, t0 + ms(900)), "given up");
 }
 
@@ -158,9 +154,8 @@ fn read(
             at(&w, &q, t0 + ms(300));
         }
     }
-    let read = sink.drain();
-    assert!(read.iter().all(|s| !s.keyframe));
-    read.iter()
+    sink.drain()
+        .iter()
         .map(|s| (s.whole().bytes, s.elapsed.as_millis()))
         .collect()
 }
@@ -198,11 +193,11 @@ fn a_shut_gate_reads_what_the_path_carries() {
     assert_eq!(read, [(0, Some(10_000))], "whose they were nobody says");
 }
 
-/// It counts what came through, not frames; and where nothing does for 200 ms the
-/// path stands still: that time is in no reading. A wireless line lets go in lumps:
-/// each is read over the time it took.
+/// It counts what came through, not frames, from one time that something did to
+/// another: a wireless line lets go in lumps, and a path that stood still carried
+/// nothing for so long.
 #[test]
-fn a_reading_counts_bytes_and_no_stall() {
+fn a_reading_counts_bytes_from_lump_to_lump() {
     let (q, t0) = (Arc::<Moved>::default(), Instant::now());
     let sink = GoodputSink::default();
     let w = on(&q, sink.clone());
@@ -232,8 +227,8 @@ fn a_reading_counts_bytes_and_no_stall() {
         .iter()
         .map(|s| (s.whole().bytes, s.elapsed.as_millis()))
         .collect();
-    assert_eq!(read, [(8_000, 60), (6_000, 60)]);
-    // 1.6 Mbit/s in lumps of 100 ms, once the path stood still again.
+    assert_eq!(read, [(8_000, 60), (3_000, 300), (6_000, 60)]);
+    // 1.6 Mbit/s in lumps of 100 ms, after 250 with nothing, which are in the first.
     for _ in 0..4 {
         takes(&w, &q, 40_000, t0);
     }
@@ -244,19 +239,13 @@ fn a_reading_counts_bytes_and_no_stall() {
     let read: Vec<_> = sink.drain().iter().map(|s| s.whole()).collect();
     let bytes: u64 = read.iter().map(|s| s.bytes).sum();
     let took: u128 = read.iter().map(|s| s.elapsed.as_millis()).sum();
-    assert_eq!((read.len(), bytes, took), (4, 80_000, 396));
+    assert_eq!((read.len(), bytes, took), (5, 100_000, 778));
 }
 
-/// None where the gate never shut, where what left is what loss limits it to, and
-/// over a time in which the queue ran empty.
+/// None where the gate never shut, and over a time in which the queue ran empty.
 #[test]
-fn only_a_full_queue_and_the_path_s_own_rate_is_a_reading() {
+fn only_a_full_queue_is_a_reading() {
     assert_eq!(read(usize::MAX, 0, |_| (), |_, _, _| ()), []);
-    // It reads 1.6 Mbit/s: that is a limit of 2, and not one of 2.4.
-    let limited = |bps| move |q: &Moved| q.limit.store(bps, Relaxed);
-    assert_eq!(read(16_384, 0, limited(2_000_000), |_, _, _| ()), []);
-    let (over, none) = (limited(2_400_000), |_: &Waiting, _: &Arc<Moved>, _| ());
-    assert_eq!(read(16_384, 0, over, none), [(20_000, 100)]);
     // All four are out before the gate looks again, and three more came.
     let empty = |w: &Waiting, q: &Arc<Moved>, at: Instant| {
         q.sent.store(40_000, Relaxed);
@@ -279,7 +268,7 @@ fn a_send_counts_what_the_path_carried_meanwhile() {
     q.written.store(131_072, Relaxed);
     q.sent.store(9_000, Relaxed);
     q.out.store(5_000, Relaxed);
-    let frame = w.writing(2_000, t0, false);
+    let frame = w.writing(2_000, t0);
     assert_eq!(frame.carried(), Some(0));
     q.written.fetch_add(65_536 + 2_000, Relaxed);
     assert_eq!(frame.carried(), Some(0), "let in is not out");
@@ -287,31 +276,7 @@ fn a_send_counts_what_the_path_carried_meanwhile() {
     q.out.store(8_000, Relaxed);
     assert_eq!(frame.carried(), Some(9_000), "out is not there yet");
     drop(frame);
-    assert_eq!(alone().writing(2_000, t0, false).carried(), None);
-}
-
-/// A key frame's send is SCTP's window growing: its reading says so, as a
-/// blocked send's does, and the governor takes none of that window.
-#[test]
-fn a_key_frame_s_reading_says_so() {
-    let (q, t0, sink) = (
-        Arc::<Moved>::default(),
-        Instant::now(),
-        GoodputSink::default(),
-    );
-    let w = on(&q, sink.clone());
-    for n in 0..4 {
-        let frame = w.writing(10_000, t0, n == 1);
-        q.written.fetch_add(10_000, Relaxed);
-        frame.taken();
-    }
-    w.shuts(0, 16_384, 150, t0 + ms(200));
-    for n in 1..=3 {
-        q.sent.store(n * 10_000, Relaxed);
-        w.shuts(0, 16_384, 150, t0 + ms(200 + 70 * n));
-    }
-    let keys: Vec<bool> = sink.drain().iter().map(|s| s.keyframe).collect();
-    assert_eq!(keys, [true, false]);
+    assert_eq!(alone().writing(2_000, t0).carried(), None);
 }
 
 /// The pump's gate never waits for the send task: it keeps its last answer.
@@ -319,7 +284,7 @@ fn a_key_frame_s_reading_says_so() {
 fn the_gate_keeps_its_answer_while_the_send_task_holds_the_frame() {
     let t0 = Instant::now();
     let w = alone();
-    let _frame = w.writing(1_000, t0, false);
+    let _frame = w.writing(1_000, t0);
     for shut in [true, false] {
         let budget = if shut { 16_384 } else { usize::MAX };
         assert_eq!(w.shuts(21_000, budget, 150, t0 + ms(200)), shut);
@@ -335,7 +300,7 @@ fn the_heartbeat_tells_which_rule_was_in_force() {
     let t0 = Instant::now();
     let w = alone();
     assert_eq!(word(Some(&w)), "none:0x:0ms", "no rate measured");
-    let _frame = w.writing(1_000, t0, false);
+    let _frame = w.writing(1_000, t0);
     for (ledger, at) in [(31_000, 100), (31_000, 180), (31_000, 412), (1_000, 412)] {
         w.shuts(ledger, 22_500, 150, t0 + ms(at));
     }
@@ -507,7 +472,6 @@ fn arc_beside(
         let (bps, limit) = way(t, queued);
         let bps = if limit > 0 { bps.min(limit) } else { bps };
         g.note_send_limit(limit, now);
-        q.limit.store(limit, Relaxed);
         carried = if queued > 0 {
             carried + bps as f64 / 8e3
         } else {
@@ -538,7 +502,7 @@ fn arc_beside(
                     at,
                     began: now,
                     rest: len,
-                    guard: w.as_ref().map(|w| w.writing(len, at, k == 0)),
+                    guard: w.as_ref().map(|w| w.writing(len, at)),
                 });
             }
             let room = SCTP_HOLDS - (q.written.load(Relaxed) - sent) as usize;
@@ -813,8 +777,7 @@ fn a_fast_path_and_its_stalls_read_nothing_new() {
 /// share of the path. That bounds the target as without `queue_time`, to the desktop's
 /// floor: under it a lower target would make the share smaller again. Only the path's
 /// own rate goes under it, and that counts what left for the file too. So a change is
-/// no later than before, on a good path and on a slow one. With the agent's own bytes
-/// alone nothing tells of a file, and the relief's stop is where that ends.
+/// no later than before, on a good path and on a slow one.
 #[test]
 fn a_file_beside_the_video_is_as_before_on_a_good_path_and_no_later_on_a_slow_one() {
     for bps in [3_000_000, 8_000_000, 20_000_000, 50_000_000] {
@@ -828,7 +791,6 @@ fn a_file_beside_the_video_is_as_before_on_a_good_path_and_no_later_on_a_slow_on
             let told = |r: &Seen| (r.target[59], r.target[109], r.three(20));
             let all = [&off, &agent, &on].map(told);
             println!("a file at {bps}: target at 59 and 109, ages: {all:?}");
-            assert!(agent.target.iter().skip(1).all(|&t| t >= 500_000));
             assert!(on.target.iter().skip(20).all(|&t| t >= 2_457_600));
             // The base's own target, a second more or less.
             for (s, was) in off.target.iter().enumerate().skip(21) {

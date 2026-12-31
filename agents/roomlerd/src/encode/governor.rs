@@ -1407,11 +1407,11 @@ impl RateGovernor {
         let direct_bps = self.carried_bps(now, constrained).filter(|_| slow);
         let floor_bps = match measured_bps.or(direct_bps) {
             Some(g) if self.slow_link.floor_relief => {
-                let stop_bps = match super::slow_link_min_bitrate_bps() {
-                    relay if constrained => relay,
-                    relay => relay.max(super::DIRECT_MIN_BITRATE_BPS),
-                };
-                let relieved = super::goodput::measured_floor_bps(g, floor_bps, stop_bps);
+                let relieved = super::goodput::measured_floor_bps(
+                    g,
+                    floor_bps,
+                    super::slow_link_min_bitrate_bps(),
+                );
                 self.relieved_floor_bps = (relieved < floor_bps).then_some(relieved);
                 retag(&mut floor_src, floor_bps, relieved, FloorSource::Relief);
                 // FR-148 P0 — tagged as the reading or stand-in it came from.
@@ -1842,7 +1842,7 @@ impl RateGovernor {
         // FR-79 — the fold is the gate's first consumer: an invalid window's
         // blocked sends are DROPPED, not held. What they measured was the
         // stall, and the next valid window measures the pipe on its own merits.
-        if valid && !whole.iter().any(|s| s.keyframe) {
+        if valid {
             self.whole.observe_window(&whole, now);
         }
         if valid {
@@ -3804,7 +3804,7 @@ mod tests {
     }
 
     /// #5466 — under `queue_time` a live reading of a direct path takes the
-    /// floor under itself, 500 kbit/s at the lowest, and never raises it. A
+    /// floor under itself, as on a relay, and never raises it. A
     /// reading is live for a minute; without one the floor is the picture's.
     #[test]
     fn a_direct_floor_goes_under_a_live_reading() {
@@ -3815,10 +3815,9 @@ mod tests {
         assert_eq!(g.carried_bps(t, true), None, "a relay has rules of its own");
         assert_eq!(g.relieved_floor_bps(), Some(671_670), "85 % of it");
         assert!((671_670..nominal).contains(&g.applied_bps()));
-        // 395, as `a_measured_slow_pipe_lets_the_floor_and_the_target_descend`:
-        // a relay's floor goes to 335 there.
-        let stop = a_direct_session_measured(true, 1_000).0;
-        assert_eq!(stop.relieved_floor_bps(), Some(500_000));
+        // 395, as `a_measured_slow_pipe_lets_the_floor_and_the_target_descend`.
+        let slower = a_direct_session_measured(true, 1_000).0;
+        assert_eq!(slower.relieved_floor_bps(), Some(335_835));
         // One reading is a stall's as well: the floor stays the picture's.
         let (once, t1) = a_direct_session_that_read(true, 1_000, 1);
         assert_eq!(once.carried_bps(t1, false), Some(395_100));
@@ -3852,7 +3851,7 @@ mod tests {
     /// #5466 — the video's share of a path, where a file runs beside it, takes the
     /// target to the picture's floor and no further, as without `queue_time`: only
     /// the whole path's rate goes under that. What a shut gate offers is the path's
-    /// and no send, and in a window with a key frame it is SCTP's window growing.
+    /// and no send.
     #[test]
     fn a_share_of_a_path_is_not_its_rate() {
         use crate::encode::goodput::BlockedSend;
@@ -3895,13 +3894,6 @@ mod tests {
         };
         let gate = read(true, |s| s.offer(LEFT));
         assert_eq!((gate.0, gate.1), ((Some(800_000), Some(680_000)), None));
-        let key = read(true, |s| {
-            s.offer(BlockedSend {
-                keyframe: true,
-                ..LEFT
-            })
-        });
-        assert_eq!((key.0, key.1), ((None, None), None));
     }
 
     /// #5466 — `queue_time` is the session's media path, on by default.

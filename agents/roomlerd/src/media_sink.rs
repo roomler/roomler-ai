@@ -571,7 +571,7 @@ async fn send_one(p: &mut Parts, epoch: u64, stamped_at: Instant, taken_at: Inst
         let ser_start = Instant::now();
         let key = crate::peer::video_bytes_is_keyframe(&wire);
         let writing = p.waiting.as_ref();
-        let writing = writing.map(|w| w.writing(total, stamped_at, key));
+        let writing = writing.map(|w| w.writing(total, stamped_at));
         // FR-74 P1b — the head frame's stamp, aged by the direct gate.
         p.send_head_enqueued_us.store(
             stamped_at

@@ -440,15 +440,6 @@ pub fn slow_link_min_bitrate_bps() -> u32 {
         .clamp(50_000, MIN_BITRATE_BPS)
 }
 
-/// #5466 — the same stop on a DIRECT path (bps), higher: there other channels
-/// write into the video's queue, a file for one, and what is read is the video's
-/// share of the path, which a lower target makes smaller again.
-#[cfg_attr(
-    not(any(feature = "ffmpeg-encoder", feature = "vp9-444")),
-    allow(dead_code)
-)]
-pub const DIRECT_MIN_BITRATE_BPS: u32 = 500_000;
-
 /// FR-59 P2 kill switch (2026-09-01): when on (default), the CONSTRAINED
 /// send-queue byte budget is denominated in the MEASURED drain rate
 /// rather than the nominal relay ceiling. A budget expressed in
