@@ -1394,6 +1394,12 @@ struct Run {
     label: String,
 }
 
+/// `fps`, or the lowest of `limits` under it; a limit of 0 is none.
+fn lowest(fps: u32, limits: [u32; 2]) -> u32 {
+    let limits = limits.into_iter().filter(|&limit| limit > 0);
+    limits.fold(fps, u32::min)
+}
+
 impl Run {
     /// Hand the pump the facts as they stand.
     fn publish_facts(&self) {
@@ -1403,11 +1409,8 @@ impl Run {
     /// The cadence's rate: the capture's own, or the lower of the pump's pace
     /// and the viewers' cap below it.
     fn rate(&self) -> u32 {
-        [&self.shared.paced, &self.shared.viewer]
-            .into_iter()
-            .map(|limit| limit.load(Ordering::Acquire))
-            .filter(|&limit| limit > 0)
-            .fold(self.fps, u32::min)
+        let limits = [&self.shared.paced, &self.shared.viewer];
+        lowest(self.fps, limits.map(|limit| limit.load(Ordering::Acquire)))
     }
 
     /// The paced pump's next take, while its pace sets the cadence's rate: a
@@ -3530,6 +3533,71 @@ mod tests {
         drop((capture, stage));
     }
 
+    /// FR-167 D35a (#5551) — the lowest of the capture's rate, the pump's pace
+    /// and the viewers' cap is the stage's rate, and its cadence keeps it to the
+    /// frame, from the instant it moves. In virtual time, so that 96 of 120 is
+    /// read on a machine that cannot ask 120 times a second.
+    #[test]
+    fn the_lowest_limit_is_the_rate_and_the_cadence_keeps_it() {
+        for (fps, pace, cap, want) in [
+            (60, 0, 50, 50),
+            (120, 0, 96, 96),
+            (120, 60, 96, 60),
+            (120, 96, 60, 60),
+            (60, 90, 75, 60),
+            (60, 0, 0, 60),
+        ] {
+            let rate = lowest(fps, [pace, cap]);
+            assert_eq!(rate, want, "{fps}, a pace of {pace}, a cap of {cap}");
+            let t0 = Instant::now();
+            let mut cadence = FrameCadence::new(fps);
+            assert!(cadence.admit(t0));
+            cadence.set_fps(rate);
+            let mut asks = 0;
+            while let Some(tick) = cadence.next_tick().filter(|t| *t <= t0 + ms(10_000)) {
+                assert!(cadence.admit(tick));
+                asks += 1;
+            }
+            assert!(asks.abs_diff(rate * 10) <= 1, "{asks} in 10 s at {rate}");
+        }
+    }
+
+    /// Off `viewer_pace` a viewer window reads no follower and tells the stage
+    /// nothing, whether or not there is a stage.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn off_viewer_pace_the_stage_is_told_nothing() {
+        let seen = Arc::new(Seen::default());
+        let (capture, stage) = start(
+            Fake::new("fake", &[], Ask::Frame, &seen),
+            60,
+            "d35a-off",
+            opener(&seen, |s| Fake::new("fake", &[], Ask::Frame, s)),
+            ladder(&seen),
+        );
+        let stage = stage.expect("a stage");
+        let session = bson::oid::ObjectId::new();
+        let governor = |canary: &str| {
+            let paths = crate::encode::viewer_pace_cells::paths(canary);
+            crate::encode::governor::RateGovernor::new(
+                60,
+                6,
+                Default::default(),
+                0,
+                None,
+                Instant::now(),
+            )
+            .with_viewer_pace(&paths, session)
+        };
+        let mut off = governor("");
+        off.follow_viewers(|| panic!("a follower read"), 60, Some(&stage));
+        off.follow_viewers(|| panic!("a follower read"), 60, None);
+        assert_eq!(stage.shared.viewer.load(Ordering::Acquire), 0);
+        // The control: on the path, a follower's cap reaches it.
+        governor("viewer_pace").follow_viewers(|| Some(50), 60, Some(&stage));
+        assert_eq!(stage.shared.viewer.load(Ordering::Acquire), 50);
+        drop((capture, stage));
+    }
+
     /// FR-167 D35a (#5551) — the viewer's cap paces the stage: a capture at 60
     /// with a cap of 50 is asked 50 times a second, and one at 120 with a cap of
     /// 96, 96 times. Read on a capture with a gate of its own and on one the
@@ -3537,6 +3605,10 @@ mod tests {
     /// rate and its gate never move, so no bucket starts full and no
     /// `MinUpdateInterval` is set. The pump's own pace holds while it is lower,
     /// and lifted, the cap leaves the rate as it was.
+    ///
+    /// On the wall clock, so 120 is held to its cap from below only where the
+    /// machine asks 120 times a second with no cap, before and after: a shared
+    /// runner read 79 and 88. The number itself is the cell above's.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_viewer_s_cap_paces_the_cadence_and_moves_nothing_else() {
         let mut wrong = Vec::new();
@@ -3556,15 +3628,10 @@ mod tests {
             );
             let stage = stage.expect("a stage");
             let _ = ask_until(&mut capture, ms(2000), is_frame).await;
+            let before = asks_in(&seen, ms(1000)).await;
             stage.viewer_cap(Some(cap));
             tokio::time::sleep(ms(100)).await;
             let asked = asks_in(&seen, ms(2000)).await;
-            let want = cap as usize * 2;
-            if asked > want + 3 || asked < want * 9 / 10 {
-                wrong.push(format!(
-                    "{fps} at a cap of {cap}, one_clock {one_clock}: {asked} asks in 2 s"
-                ));
-            }
             stage.pace(Some(20));
             tokio::time::sleep(ms(100)).await;
             let slower = asks_in(&seen, ms(1000)).await;
@@ -3575,7 +3642,16 @@ mod tests {
             stage.viewer_cap(None);
             tokio::time::sleep(ms(100)).await;
             let free = asks_in(&seen, ms(1000)).await;
-            if free <= cap as usize {
+            let keeps = |asks: usize| asks * 10 >= fps as usize * 9;
+            let read = fps <= 60 || (keeps(before) && keeps(free));
+            println!("{fps}: {before} asks in 1 s, {asked} in 2 s at {cap}, then {free}");
+            let want = cap as usize * 2;
+            if asked > want + 3 || (read && asked < want * 9 / 10) {
+                wrong.push(format!(
+                    "{fps} at a cap of {cap}, one_clock {one_clock}: {asked} asks in 2 s"
+                ));
+            }
+            if read && free <= cap as usize {
                 wrong.push(format!("{free} asks in 1 s with no cap, at {fps}"));
             }
             if !lock(&seen.fps).is_empty() {
@@ -4341,7 +4417,7 @@ mod tests {
     #[test]
     fn with_the_switch_off_the_ffmpeg_pump_runs_its_own_clock_as_before() {
         let (code, mentions) = code_and_mentions(&ffmpeg_pump());
-        const FORMS: [&str; 15] = [
+        const FORMS: [&str; 16] = [
             "let mut stage = None;",
             // #5011 M1: decided before the first open, which it tells.
             "let staged = capture::stage::dc_capture_stage(&media_paths, pace_capture);",
@@ -4352,6 +4428,9 @@ mod tests {
             "if let Some(s) = stage.as_ref() { s.hold(); }",
             "if let Some(s) = stage.as_ref() { s.pace(governor.paced_fps()); }",
             "if let Some(s) = stage.as_ref() { s.due(pace_grid.due()); }",
+            // FR-167 D35a: off `viewer_pace` the call returns before it looks at
+            // the stage (`off_viewer_pace_the_stage_is_told_nothing`).
+            "governor.follow_viewers(|| pipeline.pace_viewers(), target_fps, stage.as_ref());",
             "if let Some(took) = stage.as_ref().and_then(|s| s.took()) {",
             "if stage.is_some() {",
             "if let Some(s) = stage.as_ref() && let Some(w) = media_window.as_mut() \
