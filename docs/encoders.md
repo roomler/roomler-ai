@@ -2786,11 +2786,11 @@ flowchart LR
 - **Software paths target 60, paced to what they sustain** (P2). `SoftwarePace` (`encode/encode_pressure.rs:242`)
   runs FR-1's `FpsPace` over its own encode EWMA. It is its own EWMA so that `ROOMLERD_ENCODE_PRESSURE=0`, the
   hardware path's switch, cannot turn the software pace off as a side effect. The pace is never below 30
-  (`SW_PACE_FLOOR_FPS`, `encode/mod.rs:940`), so a host that cannot sustain 30 runs exactly as it did before.
+  (`SW_PACE_FLOOR_FPS`, `encode/mod.rs:931`), so a host that cannot sustain 30 runs exactly as it did before.
   The RTP pump starts at 60 under the tier (`target_fps_with_tier`, `peer.rs:123`). The auto-fps-cap that drops
   a software encoder to 30 applies only where the tier is off: Windows and macOS by default, where the WGC
   readback it was written for lives.
-  - ⚠️ **On by default on Linux only** (`sw_fps_60_enabled`, `encode/mod.rs:924`). On a host whose clock was
+  - ⚠️ **On by default on Linux only** (`sw_fps_60_enabled`, `encode/mod.rs:915`). On a host whose clock was
     never the limit, 60 frames cost twice the CPU of 30, and an attended desktop pays for it. So on P3's numbers
     the operator kept the tier off on Windows and macOS until a live read
     ([below](#what-the-numbers-recommend)): `ROOMLERD_SW_FPS_60=1` opts in, `=0` gives back 30 everywhere.
@@ -2802,7 +2802,7 @@ flowchart LR
     found it, window for window. The hardware pace keeps margin 0 until it is measured on hardware
     ([#2432](https://github.com/gjovanov/roomler-ai/issues/2432)).
 - **The bitrate base follows the rate the pump runs at**, by √(fps/30) (`bitrate_base_for_fps`,
-  `encode/mod.rs:909`): exactly the old figure at 30, ×1.41 at 60. A linear ×2 bought nothing when it was
+  `encode/mod.rs:900`): exactly the old figure at 30, ×1.41 at 60. A linear ×2 bought nothing when it was
   measured.
 
 ### The clock on macOS and Windows (FR-112 P3)
@@ -3126,7 +3126,7 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
   frame. A TL1 frame is asked with `VP8_EFLAG_NO_UPD_LAST`, `_GF`, `_ARF` and
   `_ENTROPY` (`TL1_FLAGS`, `libvpx.rs:947`): it refreshes no reference slot and
   stores no probabilities, and its packet is `EncodedPacket::discardable`
-  (`agents/roomlerd/src/encode/mod.rs:1356`). A forced key frame takes the TL0
+  (`agents/roomlerd/src/encode/mod.rs:1347`). A forced key frame takes the TL0
   slot and restarts the pattern, so no key frame is discardable, and a change of
   the switch lands on a key frame (D5, `libvpx.rs:824`). Error resilience goes
   on with the layering and off with it (`set_error_resilient`, `libvpx.rs:424`),
