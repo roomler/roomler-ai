@@ -877,7 +877,8 @@ flowchart LR
   puts a viewer good for 50 of 60 over its limit in a fifth of its windows or more
   (`the_climb_as_it_was_hunts_once_each_step_reaches_the_picture`).
   So a viewer that meets the same limit twice gets a cap a sixteenth under it, and the next try
-  above comes after 8, 16, 32 and then 64 windows of motion.
+  above comes after 8, 16, 32 and then 64 windows of motion. A window is about a second, and a
+  still screen's do not count, so over short bursts of movement a wait lasts many minutes.
 - **A stutter is no limit.** A limit is a rate the viewer fails at each time it is offered; a
   stutter hits a rate it was taking (`Rest`):
 
@@ -888,8 +889,24 @@ flowchart LR
   | for its link, not its decoder | no limit | today's cut, window for window, since a queue has to drain |
 
   The best clean window counts because a viewer that sheds frames to its backlog decodes well under
-  its limit in the very window that says so. Stutters less than about ten seconds apart leave no four
-  windows, and can still cost frames against today.
+  its limit in the very window that says so. Stutters less than about ten seconds of motion apart
+  leave no four windows, and can still cost frames against today. Seconds of a still screen do not
+  count here either, so this holds for stutters in the middle of short bursts, minutes apart on the
+  clock.
+- **A slow start is no limit.** Movement comes in bursts, and a viewer may be slow as one starts: its
+  decoder wakes, a large key frame comes. A viewer with a limit fails there as well, and does so
+  every time. So the first two windows after a still screen have three rules of their own:
+
+  1. A bad spell there counts only once four movements in a row have opened with one.
+  2. Once the cap rests, each movement opens at the rest and climbs from there, for as long as a bad
+     spell would be the same limit met again: 30 windows of motion past the wait.
+  3. A bad spell there, at the rest, met no limit, since the viewer was offered no more than it had
+     taken. The rest is over.
+
+  What it costs: a viewer whose slow starts or whose limit ended opens at the old rest for what is
+  left of those windows, at most eight bursts of five seconds after a first rest and nineteen after
+  the longest wait. A viewer good for about 20 frames a second or fewer is not told from a still
+  screen in short bursts, and is treated as without the path.
 - **Several viewers of one stream**: the lowest cap counts, as the largest divisor did. The spill
   gate reads each viewer's divisor as before.
 - **FR-119's trial takes no frame the cap spaced.** Its gaps are the viewer's, and the verdict is
@@ -903,13 +920,16 @@ flowchart LR
 |---|---|
 | Turn it on | `rc_media_canary=viewer_pace`; `rc_media_legacy=viewer_pace` sends it back |
 | In the log | `FR-167 D35a: the viewer's cap paces the capture`, with `from_fps`, `to_fps`, `own_cap_fps`, `followers_cap_fps` and `staged`, only when the rate moves |
-| On the heartbeat | `skip_divisor=1`, `frames_skipped_decode` standing still, and the `viewer` slot of `frames_unencoded` at 0. #5036's sum still closes |
+| On the cap's own line | `skip_divisor=1`, and `frames_skipped_decode` standing still. The line ends in `viewer-rate fps cap` in each loop, and comes only in a window where the cap moved, the viewer or its link struggled, or a drain began |
+| On the heartbeat | the `viewer` slot of `frames_unencoded` at 0. #5036's sum still closes |
 | Off | every cap, skip, frame and log line as before (`off_every_cap_every_skip_and_every_frame_is_as_before`) |
 
 The cells are `encode::viewer_pace_cells`, and `capture::stage`'s
 `a_viewer_s_cap_paces_the_cadence_and_moves_nothing_else`. Its pair in the field, off and on,
-is owed in three parts: a viewer good for about 50 at 60, one good for about 96 at 120, and one
-that takes every frame but stutters for two seconds every 20.
+is owed in four parts: a viewer good for about 50 at 60, one good for about 96 at 120, one that
+takes every frame but stutters for two seconds every 20, and one that is slow for the first two
+seconds of each burst of movement, five seconds of every minute. The last is the bar for ever
+turning the path on: on decodes no fewer frames than off.
 
 ---
 
