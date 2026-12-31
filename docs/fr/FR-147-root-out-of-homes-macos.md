@@ -239,7 +239,7 @@ That is the heading of a section of its own there, below "macOS"; P1 adds one-ro
 An ephemeral row ([FR-51](../ephemeral-nodes.md)) is refused before anything changes (#4312, ruled 2026-11-23).
 One-row stops the half that holds it, the root half at its restart and a person's at the bootout, and on such a
 stop an ephemeral row deletes itself (`agents/roomlerd/src/app.rs:6578-6606`, by
-`updater::should_self_unenroll`, `agents/roomlerd/src/updater.rs:481-487`). One-row does not mark its own stops,
+`updater::should_self_unenroll`, `agents/roomlerd/src/updater.rs:604-610`). One-row does not mark its own stops,
 as the updater's `update-attempt` marker does (#1683): a retired row stays offline for as long as the Mac stays
 one row, and the server's reaper deletes an offline ephemeral row however it stopped.
 
