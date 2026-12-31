@@ -275,16 +275,16 @@ const KNOWN: &[KnownRow] = &[
         Row::Right("macOS: a caller that is not root: the read is not reached"),
     ),
     // FR-147: on a Mac, a root step of ours does nothing inside a person's
-    // home.
+    // home. macOS's sudo leaves `HOME` on the person's, so each of these asks
+    // `others_home` first.
     (
         "agents/roomlerd/src/files.rs",
         "process_home",
         Build::Macos,
         &["BaseDirs::new"],
-        Row::Tracked(
-            3834,
-            "macOS: `sudo roomlerd run` runs as root and keeps the caller's `HOME`, \
-             so the daemon's active home is the caller's, not root's `/var/root`",
+        Row::Right(
+            "macOS: this daemon's own home: a root `run` in another account's home is refused before \
+             this (`others_home::refuse`), and launchd gives the root service no `HOME`",
         ),
     ),
     (
@@ -292,10 +292,9 @@ const KNOWN: &[KnownRow] = &[
         "default_download_dir",
         Build::Macos,
         &["UserDirs::new"],
-        Row::Tracked(
-            3834,
-            "macOS: `sudo roomlerd run` runs as root and keeps the caller's `HOME`, \
-             so this names the caller's `~/Downloads`, not root's",
+        Row::Right(
+            "macOS: this daemon's own Downloads: a root `run` in another account's home is refused \
+             before this (`others_home::refuse`)",
         ),
     ),
     (
@@ -303,10 +302,9 @@ const KNOWN: &[KnownRow] = &[
         "unix_lock_path",
         Build::Macos,
         &["BaseDirs::new"],
-        Row::Tracked(
-            3834,
-            "macOS: `sudo roomlerd run` runs as root and keeps the caller's `HOME`, \
-             so its lock is in the caller's `~/Library/Caches`, not root's",
+        Row::Right(
+            "macOS: this daemon's own cache folder: a root `run` in another account's home is refused \
+             before it takes a lock (`others_home::refuse`, which asks for this folder)",
         ),
     ),
     (
@@ -314,11 +312,9 @@ const KNOWN: &[KnownRow] = &[
         "plist_path",
         Build::Macos,
         &["BaseDirs::new"],
-        Row::Tracked(
-            3834,
-            "macOS: `sudo roomlerd service install` or `uninstall` runs as root and \
-             keeps the caller's `HOME`, so this names the caller's \
-             `~/Library/LaunchAgents`, not root's",
+        Row::Right(
+            "macOS: this account's own LaunchAgents: `service install` as root in another account's \
+             home is refused before it writes; `uninstall`, which writes nothing there, reads it",
         ),
     ),
     (
@@ -326,21 +322,19 @@ const KNOWN: &[KnownRow] = &[
         "tunnel_dirs",
         Build::Macos,
         &["ProjectDirs::from"],
-        Row::Tracked(
-            3834,
-            "macOS: a `roomler` command typed with `sudo` keeps the caller's `HOME`, \
-             so this names the caller's tunnel config, not root's",
+        Row::Right(
+            "macOS: this account's own tunnel config: `roomler enroll` as root in another account's \
+             home is refused, and `forward` and `socks5` only read it there",
         ),
     ),
     (
         "agents/roomlerd/src/recording/folder.rs",
-        "default_choice",
+        "default_folders",
         Build::Macos,
         &["BaseDirs::new", "UserDirs::new"],
-        Row::Tracked(
-            3834,
-            "macOS: `roomlerd record` typed with `sudo` keeps the caller's `HOME`, \
-             so this names the caller's Movies folder, not root's",
+        Row::Right(
+            "macOS: this account's own home and Movies: `record` as root in another account's home is \
+             refused before a folder is made (`folder::refuse_as_root`)",
         ),
     ),
     // Linux: a root daemon that needs the seat person's settings.

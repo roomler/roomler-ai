@@ -2605,6 +2605,14 @@ mod macos {
 
     pub const PLIST: &str = "com.roomler.agent";
 
+    /// #3834 — the folder [`install`] writes the LaunchAgent to, in the home
+    /// `HOME` names: what a root command asks before it does.
+    pub fn launch_agents_folder() -> Result<std::path::PathBuf> {
+        let mut folder = plist_path()?;
+        folder.pop();
+        Ok(folder)
+    }
+
     pub fn install() -> Result<()> {
         let plist = plist_path()?;
         if !plist.exists() {
@@ -2949,6 +2957,9 @@ mod macos {
         Ok(())
     }
 }
+
+#[cfg(target_os = "macos")]
+pub use macos::launch_agents_folder;
 
 /// FR-150 P1a (#3507) — the answer to a plain `service status`: the
 /// `Auto-start:` line, then the note of [`unreplaceable_task_note`] when there

@@ -3843,7 +3843,7 @@ names: a daemon on the service account takes its folders from the system whateve
 entry says. A process on any other account keeps what its entry gives it.
 
 **The gate.** A source test, `folder_gate::only_appdirs_reads_a_folder_variable`
-(`crates/agent-core/src/folder_gate.rs:1308`), holds the daemon's code to this: a read of a
+(`crates/agent-core/src/folder_gate.rs:1302`), holds the daemon's code to this: a read of a
 folder variable outside `appdirs.rs` carries a row that says why it is there. Whatever the
 test's name says, `appdirs.rs` is not the only reader: Windows has a few reads outside it, and
 Linux and macOS have many, of `HOME`, the XDG folder variables and the lookups that read them.
@@ -3852,20 +3852,20 @@ It scans every package of this repository that `roomlerd` links, so a crate is s
 it is linked. It takes them from the link graph with no network:
 `cargo metadata --no-deps --offline` reads the workspace members' manifests, and `Cargo.lock`
 gives the edges through the packages that are not members (`Graph::read`,
-`crates/agent-core/src/folder_gate.rs:1841`). In each package it reads the files its library
+`crates/agent-core/src/folder_gate.rs:1835`). In each package it reads the files its library
 compiles, and the daemon's binary too, through every `mod` the build keeps
-(`crates/agent-core/src/folder_gate.rs:1168`), once as a Windows, once as a Linux and once as a
-macOS non-test build (`crates/agent-core/src/folder_gate.rs:369`). A `mod` whose file is moved
+(`crates/agent-core/src/folder_gate.rs:1162`), once as a Windows, once as a Linux and once as a
+macOS non-test build (`crates/agent-core/src/folder_gate.rs:363`). A `mod` whose file is moved
 by `#[path]`, or by a `cfg_attr` that applies one, fails the gate, which does not follow it
-(`moves_file`, `crates/agent-core/src/folder_gate.rs:1125`, refused at
-`crates/agent-core/src/folder_gate.rs:1147-1151`). The vendored forks are linked and not
-scanned, and each is listed with the reason (`crates/agent-core/src/folder_gate.rs:1804`);
-`the_scan_is_what_roomlerd_links` (`crates/agent-core/src/folder_gate.rs:1977`) fails on a
+(`moves_file`, `crates/agent-core/src/folder_gate.rs:1119`, refused at
+`crates/agent-core/src/folder_gate.rs:1141-1145`). The vendored forks are linked and not
+scanned, and each is listed with the reason (`crates/agent-core/src/folder_gate.rs:1798`);
+`the_scan_is_what_roomlerd_links` (`crates/agent-core/src/folder_gate.rs:1971`) fails on a
 linked package of this repository that is neither scanned nor listed.
 
 A function, `const`, `static` or macro outside `appdirs.rs` counts as a read when it reads the
 environment and names a folder variable of the build it is read as
-(`crates/agent-core/src/folder_gate.rs:373`):
+(`crates/agent-core/src/folder_gate.rs:367`):
 
 - on Windows, `ProgramData`, `ALLUSERSPROFILE`, `ProgramFiles`, `ProgramW6432`,
   `ProgramFiles(x86)`, `APPDATA`, `LOCALAPPDATA`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`,
@@ -3885,24 +3885,24 @@ Each of these shapes counts:
 - a read through a system call such as `GetEnvironmentVariableW`, `ExpandEnvironmentStringsW`
   or `getenv` (`crates/agent-core/src/folder_gate.rs:116`);
 - a call of a helper of the scanned code that reads by a name its caller gives it
-  (`crates/agent-core/src/folder_gate.rs:584`);
+  (`crates/agent-core/src/folder_gate.rs:578`);
 - the name in a literal, alone or inside a longer string such as `%APPDATA%\roomler` or
   `$HOME/.config` (`TEMP` and `TMP` inside a longer string only as `%TEMP%` or `$env:TEMP`,
-  `crates/agent-core/src/folder_gate.rs:634`);
-- the name in a macro's arguments (`crates/agent-core/src/folder_gate.rs:692`);
-- the name held by a `const` or `static` (`crates/agent-core/src/folder_gate.rs:586`).
+  `crates/agent-core/src/folder_gate.rs:628`);
+- the name in a macro's arguments (`crates/agent-core/src/folder_gate.rs:686`);
+- the name held by a `const` or `static` (`crates/agent-core/src/folder_gate.rs:580`).
 
 Two lookups count as a read on their own. A call of `std::env::home_dir`, by its path, imported
-or renamed (`crates/agent-core/src/folder_gate.rs:562`), counts on every build: it takes `HOME`
+or renamed (`crates/agent-core/src/folder_gate.rs:556`), counts on every build: it takes `HOME`
 on Linux and macOS and `USERPROFILE` on Windows (`crates/agent-core/src/folder_gate.rs:106-108`).
 A `directories` lookup (`ProjectDirs`, `BaseDirs`, `UserDirs`), which takes its folders from
 `HOME` and the XDG variables, counts on Linux and macOS
 (`crates/agent-core/src/folder_gate.rs:131`); on Windows `directories` asks the system for the
-folders, so there it is no read (`crates/agent-core/src/folder_gate.rs:1051-1058`).
-`the_gate_sees_what_it_is_for` (`crates/agent-core/src/folder_gate.rs:1444`) holds a case for
+folders, so there it is no read (`crates/agent-core/src/folder_gate.rs:1045-1052`).
+`the_gate_sees_what_it_is_for` (`crates/agent-core/src/folder_gate.rs:1438`) holds a case for
 each shape, `std::env::home_dir` on Windows among them
-(`crates/agent-core/src/folder_gate.rs:1757-1765`), and cases for names that are no read, such
-as `XDG_CURRENT_DESKTOP` and `HOME` on Windows (`crates/agent-core/src/folder_gate.rs:1604-1610`).
+(`crates/agent-core/src/folder_gate.rs:1751-1759`), and cases for names that are no read, such
+as `XDG_CURRENT_DESKTOP` and `HOME` on Windows (`crates/agent-core/src/folder_gate.rs:1598-1604`).
 
 Every read outside `appdirs.rs` has a row for each build that flags it
 (`crates/agent-core/src/folder_gate.rs:159`), of one of two kinds
@@ -3912,21 +3912,21 @@ platform, the account that runs that entry point and the folder the read returns
 names the issue that removes it. A row also names the reads it covers: the set of folder
 variables and lookups its function reads on that build
 (`crates/agent-core/src/folder_gate.rs:147-156`), the functions of one name in one file counted
-together (`crates/agent-core/src/folder_gate.rs:1222-1227`). The gate compares the two sets
-(`crates/agent-core/src/folder_gate.rs:1238-1253`): a read of a variable or lookup the row does
+together (`crates/agent-core/src/folder_gate.rs:1216-1221`). The gate compares the two sets
+(`crates/agent-core/src/folder_gate.rs:1232-1247`): a read of a variable or lookup the row does
 not name fails, added beside the row's or in place of one of them, and so does a name of the
 row that the function no longer reads; a second read of a variable the function already reads
 changes nothing. A row whose function reads none of them any more fails as stale, of either
-kind (`crates/agent-core/src/folder_gate.rs:1272`). A function has one row for a build: a second
-row for it, of either kind, fails (`crates/agent-core/src/folder_gate.rs:1255-1262`). Every run
+kind (`crates/agent-core/src/folder_gate.rs:1266`). A function has one row for a build: a second
+row for it, of either kind, fails (`crates/agent-core/src/folder_gate.rs:1249-1256`). Every run
 prints how many tracked rows there are and the issues they name
-(`crates/agent-core/src/folder_gate.rs:1329`), so the number is in the log of every run.
+(`crates/agent-core/src/folder_gate.rs:1323`), so the number is in the log of every run.
 
 The gate does not see a helper called with method syntax, a helper of a helper (a function that
 passes the name its caller gives it on to a helper), a helper outside the scanned code, or a
 name put together at run time (`crates/agent-core/src/folder_gate.rs:52-56`). It does not count
 `std::env::temp_dir()` either, though that takes the temp folder from the environment
-(`crates/agent-core/src/folder_gate.rs:1611-1612`).
+(`crates/agent-core/src/folder_gate.rs:1605-1606`).
 
 ## Linux
 
@@ -5212,8 +5212,11 @@ console user are skipped and every root row runs as on any install
 - **`sudo roomlerd one-row` writes nothing in a home as root (FR-147).** A home whose
   `~/Library/LaunchAgents` or roomler folder a root step made, or whose config its person
   cannot read, is refused before anything changes, with an administrator's command only
-  where the rule below fits, else words that name this section. Whether such a folder
-  ever comes back without an administrator's command is FR-147's D8, still open.
+  where the rule below fits, else words that name this section. Such a folder does not
+  come back by itself: that is FR-147's D8, ruled on 2026-12-23.
+- **A per-user command under `sudo` writes nothing in a home either (#3834)**: it
+  refuses. [Our commands under `sudo` on a Mac](#our-commands-under-sudo-on-a-mac-3834)
+  lists them.
 - **No root command writes in the person's folder (#3802).** macOS `sudo` keeps
   the caller's `HOME`, so on macOS the agent's folders hang off the home that the
   account database names for the account a process runs as, never `HOME`
@@ -5433,6 +5436,59 @@ mode 644. A later install over an agent item the person made immutable logs the
 not "installed and started", and the agent is still loaded. A last step fails if
 the script is missing or any command in it names a path in `/tmp`. No step of
 the job prints or checks a `sudo` line.
+
+### Our commands under `sudo` on a Mac (#3834)
+
+macOS's `sudo` leaves `HOME` on the person's home. So a per-user command of ours typed
+with `sudo` found its folders there and made them as root, and the person's own
+`roomlerd` or `roomler` could then not write in them. Since #3834 such a command
+refuses: it changes nothing, sends nothing, names the folder and its owner, says what to
+run instead, and exits 1.
+
+```mermaid
+flowchart TD
+  C["a per-user command of ours, on a Mac"] --> R{"is this process root?"}
+  R -- no --> G["it goes on"]
+  R -- yes --> H{"is the folder it would write to in the home of<br/>another account, by the account database?"}
+  H -- "no: root's own home, /etc, /var" --> G
+  H -- yes --> X["it refuses, exit 1"]
+```
+
+The rule is one function, `refuse` (`crates/agent-core/src/others_home.rs:45`). It does
+not ask whether `sudo` was used: `sudo -H`, a root shell with root's own home,
+`sudo -u <person>` and a root job of launchd's do not meet it.
+
+| Command, as root with `HOME` on a person's home | What it does | What to run instead |
+|---|---|---|
+| `roomlerd run`, and `roomlerd` with nothing behind it | refuses: its lock, and a received file, would be in that home | the same without `sudo`. The root service is started by the system |
+| `roomlerd service install` | refuses: the login item would be in that home | the same without `sudo`, or `service install --as-service` for the root service |
+| `roomlerd record`, also with `--out` on a folder in a home | refuses: the recording would be there | the same without `sudo` |
+| `roomler enroll`, also with `--config` on a file in a home, and `roomlerd cli enroll` | refuses before the enrollment token is sent | the same without `sudo` |
+| `roomler forward` and `roomler socks5` | go on, and write nothing: a token that is due is not renewed, and one line says how long it still works. When it has run out they end with an error | the same without `sudo`, once: that renews it |
+
+These go on as before, as root:
+
+- `roomlerd one-row` and `one-row --revert`;
+- `roomlerd service install`, `uninstall`, `start`, `stop` and `status` with
+  `--as-service`, and all of them but `install` without it;
+- `roomlerd enroll` and `adopt-enrollment`, which write root's own config or the one
+  `--config` names;
+- `roomlerd self-update` and `update-helper`, the package's scripts, `install.sh` and
+  its uninstall;
+- every `roomler` command that asks the running service (`status`, `peers`, `config`
+  and the others), and `roomler self-update`.
+
+**A Mac where an earlier run with `sudo` made the tunnel client's folder.** Nothing is
+repaired by itself. `roomler enroll`, without `sudo`, looks at the folder before it sends
+the token (`can_be_enrolled_at`, `agents/roomler-cli/src/config.rs:726`):
+
+| What is root's | What the person reads | Who can help |
+|---|---|---|
+| the config file only | from `forward` and `socks5`: enroll again, without `sudo` | the person: the enrollment replaces the file |
+| the folder | the folder, its owner, and that the token is not used | an administrator, who makes the folder the person's with everything in it. Without what is in it the Mac comes back as a second tunnel client |
+
+Linux needs none of this: a root command uses root's own folders there, whatever `HOME`
+says (#3866).
 
 ### Two configurations — which one the app and the CLI edit (#2871)
 
@@ -6945,7 +7001,7 @@ follows the same rule: its note is in
 | `roomlerd`, every verb | stdout | `crates/agent-core/src/logging.rs:224`, given to the console layer in both branches of `init` (`console_layer`, `:1361`) | `roomler_node_core::logging::colour` (`crates/agent-core/src/logging.rs:1340`) |
 | the companion | stderr | `agents/roomler-desktop/src/desktop_log.rs:143` | the same function |
 | the Setup wizard | stderr | `agents/roomler-setup/src/main.rs:77` | the same function, as `roomlerd::logging::colour` |
-| the CLI: `roomler`, and `roomlerd cli` behind the `roomler` shim | stdout | `agents/roomler-cli/src/cli.rs:1109` | a copy (`agents/roomler-cli/src/cli.rs:1644`) |
+| the CLI: `roomler`, and `roomlerd cli` behind the `roomler` shim | stdout | `agents/roomler-cli/src/cli.rs:1109` | a copy (`agents/roomler-cli/src/cli.rs:1645`) |
 | the DERP relay | stdout | `crates/derp-relay/src/main.rs:932` | a copy (`crates/derp-relay/src/main.rs:1657`) |
 | the server | stdout | `crates/api/src/main.rs:27` | `crates/api/src/logging.rs:58` |
 
@@ -7014,6 +7070,6 @@ start-up uses, into a buffer, under a scoped subscriber, and finds no ESC with c
 and the codes with colour on: the daemon's compact layer on stdout and through the
 log-file branch's filtered writer, #3230 (`crates/agent-core/src/logging.rs:2777`,
 `:2782`, `:2788`), the companion (`agents/roomler-desktop/src/desktop_log.rs:333`), the
-CLI (`agents/roomler-cli/src/cli.rs:2499`) and the relay
+CLI (`agents/roomler-cli/src/cli.rs:2500`) and the relay
 (`crates/derp-relay/src/main.rs:2739`). The wizard's binary has no tests (`test = false`,
 the UAC naming rule), so its chain is read, not run.

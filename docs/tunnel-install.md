@@ -233,7 +233,7 @@ This writes the long-lived `TunnelClient` JWT to:
 
 - Windows: `%LOCALAPPDATA%\roomler\roomler-tunnel\config\config.toml`, in the local app-data folder (FR-159). A client from before FR-159 kept it in `%APPDATA%\roomler\roomler-tunnel\config\config.toml`, and a newer one moves it from there ([below](#the-clients-own-id-fr-159))
 - Linux: `~/.config/roomler-tunnel/config.toml`, beneath `$XDG_CONFIG_HOME` where that names an absolute folder; a root command's is root's own, beneath `/root`, whatever `HOME` it was given (#3866)
-- macOS: `~/Library/Application Support/ai.roomler.roomler-tunnel/config.toml`
+- macOS: `~/Library/Application Support/ai.roomler.roomler-tunnel/config.toml`. Run `roomler enroll` without `sudo`: under `sudo` it refuses, and the token is not used ([installation.md](installation.md#our-commands-under-sudo-on-a-mac-3834))
 
 Verify on the **Devices** page, with the kind filter on **Tunnels**, that the row appears.
 

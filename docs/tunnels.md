@@ -3124,7 +3124,7 @@ is theirs.
 
 | id | what it is | who sends it |
 |---|---|---|
-| `machine_id` | a hash of the client's name, the `HOSTNAME` variable (`COMPUTERNAME` on Windows, `unknown` when it is not set), the OS and the architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1634`) | every client; every server keys by it |
+| `machine_id` | a hash of the client's name, the `HOSTNAME` variable (`COMPUTERNAME` on Windows, `unknown` when it is not set), the OS and the architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1635`) | every client; every server keys by it |
 | `instance_id` | 32 lowercase hex characters the install made at random and keeps on its machine ([FR-159](fr/FR-159-tunnel-client-identity.md) D1) | an FR-159 client, beside `machine_id` (D2): `roomler enroll` and the setup wizard from FR-159's P2 on ([below](#a-tunnel-clients-own-id-fr-159)) |
 
 The `machine_id` is a guess at the machine. Where `HOSTNAME` is not set, two machines
@@ -3265,9 +3265,9 @@ function, `enroll_ids` (`agents/roomler-cli/src/identity.rs:90`). The wizard pas
 tunnel dependency.
 
 - **`machine_id`** is the legacy hash, byte for byte (`legacy_machine_id`,
-  `agents/roomler-cli/src/cli.rs:1645`), pinned by a test to values computed from the
+  `agents/roomler-cli/src/cli.rs:1646`), pinned by a test to values computed from the
   derivation before FR-159. Its two environment reads stay in `cli.rs` (`hostname_lossy`,
-  `:1664`), by design: they are part of the hash.
+  `:1665`), by design: they are part of the hash.
 - **`instance_id`** is kept in a file of its own beside the config,
   `<config file name>.instance-id` (`id_file_path`, `identity.rs:73`): `config.toml.instance-id`,
   or beside the path `--config` names. Not inside `config.toml`: every released writer of that
@@ -3280,7 +3280,7 @@ gives about the machine the id was made on, the SHA-256 of the tag
 `roomler/tunnel-client-instance/v1`, the fact's name and its value, each followed by a 0 byte
 (`fact_hash`, `identity.rs:261`). It is written owner-only and
 replaced atomically, as the config is (`write_private_atomic`,
-`agents/roomler-cli/src/config.rs:633`), and before the request, so a request whose answer was
+`agents/roomler-cli/src/config.rs:632`), and before the request, so a request whose answer was
 lost sends the same id when it is tried again. The hash never leaves the machine.
 
 | OS | the facts (`machine_facts`, `identity.rs:281`) |
@@ -4029,7 +4029,7 @@ client; a second use answers 401 `This enrollment token has already been used`, 
 a retryable 503 means the server could not check, with the token still good. The
 client's `machine_id` is a hash of `--name`, the `HOSTNAME` environment variable
 (`COMPUTERNAME` on Windows, `unknown` where it is not set), the OS and the
-architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1634`), so running
+architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1635`), so running
 `enroll` again with the same name, in the same environment, re-enrolls the same client.
 The variable is often not set on Linux and macOS, and two machines enrolled there under
 one name then send one id, so the server takes the second for the first (#4479);
@@ -4068,7 +4068,7 @@ has the builder and its refusals.
 
 | Request | Its bound | Whole | Connect phase | Before |
 |---|---|---|---|---|
-| `roomler enroll`: `POST /api/tunnel-client/enroll` | `ENROLL`, `agents/roomler-cli/src/cli.rs:1503`: every enrollment's (`crates/agent-core/src/enrollment.rs:38`) | 60 s | 30 s | none |
+| `roomler enroll`: `POST /api/tunnel-client/enroll` | `ENROLL`, `agents/roomler-cli/src/cli.rs:1504`: every enrollment's (`crates/agent-core/src/enrollment.rs:38`) | 60 s | 30 s | none |
 | The mesh's roster: `GET /api/tunnel-client/agents` | `ROSTER`, `agents/roomler-cli/src/mesh.rs:72` | 10 s | 10 s | none |
 | `self-update`'s release lookup (`GET /api/tunnel/latest-release`) and the artifact's `.asc` | `LOOKUP`, `agents/roomler-cli/src/update.rs:313` | 30 s | 30 s | none |
 | `self-update`'s download (`GET /api/tunnel/installer/<platform>`) | `DOWNLOAD`, `update.rs:324` | 600 s | 30 s | none |

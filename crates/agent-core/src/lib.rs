@@ -67,6 +67,9 @@ pub mod machine_tree;
 #[cfg(windows)]
 pub use roomler_no_wait as no_wait;
 pub mod notify;
+/// #3834 — on a Mac, a per-user command that runs as root refuses to write in
+/// another account's home. One rule for every command of ours.
+pub mod others_home;
 /// FR-129 — the device-pairing client (`/api/pair/start`, `/api/pair/poll`):
 /// the wizard's half in A3, the daemon's `enroll --pair` in A4.
 pub mod pairing;
