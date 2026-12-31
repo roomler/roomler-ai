@@ -69,7 +69,9 @@ printed.
 
 #4943 deletes the legacy codec rank, its switch `roomler-rc-rank-legacy`, the RTP transform worker and
 `roomler-rc-render-path`. Its first gate is one field session per browser class in FR-135 §12, with the
-switch unset (FR-167 §3.3). The spec runs the classes an automated browser can honestly stand for.
+switch unset (FR-167 §3.3). The spec runs the classes an automated browser can honestly stand for. A web
+build with #4943 in it ignores both keys; the spec still clears them, because it also runs against a build
+from before it.
 
 ### 2.1 Which classes an automated browser stands for
 
@@ -118,7 +120,7 @@ sequenceDiagram
 
 | Step | Where | Why it is done this way |
 |---|---|---|
-| The two switches are removed before the app's code runs, then asserted absent | `UNSET_KEYS`, `ui/e2e/rc-browser-class.spec.ts:131`; init script `:339` | gate 1 is a session with the switch unset; a stored switch would read the old rank |
+| The two switches are removed before the app's code runs, then asserted absent | `UNSET_KEYS`, `ui/e2e/rc-browser-class.spec.ts:131`; init script `:339` | gate 1 is a session with the switch unset; on a build from before #4943 a stored switch would read the old rank |
 | Sign-in from inside the page | `signIn`, `:257` | the browser keeps the HttpOnly cookie the same way on every engine |
 | The device must be online, its build recorded | `deviceRow`, `:280` | a session to an offline device reads nothing |
 | A headless Chromium sends the headed user agent | `:328-334` | a headless UA says `HeadlessChrome/`, which `uaFamily` files as `webkit`: the record would name the wrong class |
