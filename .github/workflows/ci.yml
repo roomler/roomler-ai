@@ -1968,7 +1968,7 @@ jobs:
                   --no-run --message-format=json \
                 | jq -r 'select(.profile.test == true) | .executable' | head -1)
           echo "test binary: $BIN"
-          sudo ROOMLER_TUN_KERNEL_TEST=1 "$BIN" macos_kernel_tests \
+          sudo ROOMLER_TUN_KERNEL_TEST=1 "$BIN" macos_kernel_tests os_resolver_tests \
             --test-threads=1 --nocapture
 
       - name: The route monitor's supervisor (#4382), the liveness clock (FR-156), the IPv6 host reader (#4947) and the hosts file (#5247) on macOS
@@ -3923,10 +3923,10 @@ jobs:
       # #4947 (review R8) — the IPv6 host reader's cells again, with their output: the reader
       # cell prints how many addresses it compared with if-addrs, and says so where there was
       # nothing to compare (a runner with no IPv6 address but link-local ones), which libtest
-      # keeps for a cell that passes unless the run has `--nocapture`. The build above; no bind.
-      - name: The Windows IPv6 host reader's comparison, printed (#4947)
+      # keeps for a cell that passes unless the run has `--nocapture`. The build above. The resolver's cells bind loopback's port 53.
+      - name: The Windows IPv6 host reader's comparison (#4947) and the DNS Client's own time (#5385), printed
         if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
-        run: cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- transport::host_v6::tests::windows_ --nocapture
+        run: ROOMLER_TUN_KERNEL_TEST=1 cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- transport::host_v6::tests::windows_ os_resolver_tests --nocapture --test-threads=1
 
       # FR-6 wave 22 (#773): the job's LAST step. Only a master push
       # publishes, and an unchanged cache is not re-uploaded; see the action.
