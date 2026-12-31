@@ -431,9 +431,9 @@ fi
 # place the plist, so the two agree by construction.
 CONSOLE_USER=""
 CONSOLE_UID=""
-# An uninstall must also work on a Mac nobody is signed in to (a headless
-# Mac with only the root half): it reads the console user itself.
-if [ "$OS" = Darwin ] && [ "$UNINSTALL" != 1 ]; then
+# Only a daemon's install needs someone signed in: an uninstall reads the console user itself, and
+# also works on a headless Mac, and the tunnel role is a command-line client (#3834).
+if [ "$OS" = Darwin ] && [ "$UNINSTALL" != 1 ] && [ "$ROLE" = daemon ]; then
     CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || echo "")"
     if [ -z "$CONSOLE_USER" ] || [ "$CONSOLE_USER" = root ]; then
         echo "error: no GUI session is logged in (console user is '${CONSOLE_USER:-unknown}')." >&2
@@ -1352,6 +1352,10 @@ install_tunnel_linux() {
 }
 
 install_tunnel_macos() {
+    if [ -n "$TOKEN" ] && [ "$NO_ENROLL" != 1 ] && [ "$DOWNLOAD_ONLY" != 1 ]; then
+        person="$(tunnel_person)"
+        [ -z "$person" ] || person_can_enroll
+    fi
     tarball="$STAGE/roomler-cli.tar.gz"
     say "downloading the roomler CLI (universal tarball) via the proxy"
     download_tunnel macos "$tarball"
@@ -1364,20 +1368,124 @@ install_tunnel_macos() {
     enroll_tunnel
 }
 
-# Does the installed CLI run here? `command -v` alone is not enough: a binary
-# for another architecture, or one missing a library, is on PATH too.
+# The roomler CLI that runs here, as $cli: the one on PATH, else the one
+# install_tunnel_tarball puts in place, because a PATH need not name
+# /usr/local/bin (a single command over SSH, a device-management script). 1 when
+# neither runs: a binary for another architecture, or one missing a library, is
+# there too.
 tunnel_cli_runs() {
-    cli="$(command -v roomler || true)"
-    [ -n "$cli" ] && "$cli" --version </dev/null >/dev/null 2>&1
+    for cli in "$(command -v roomler || true)" /usr/local/bin/roomler; do
+        if [ -n "$cli" ] && "$cli" --version </dev/null >/dev/null 2>&1; then return 0; fi
+    done
+    return 1
 }
 
 # #2472 — never say "done" with nothing installed.
 require_tunnel_cli() {
     if ! tunnel_cli_runs; then
-        echo "error: the roomler CLI did not install: no working \`roomler\` on PATH" >&2
+        echo "error: the roomler CLI did not install: no working \`roomler\` on PATH or in /usr/local/bin" >&2
         exit 1
     fi
-    say "installed: $(printable_version "$(roomler --version </dev/null 2>/dev/null | head -n 1)" 'roomler ')"
+    say "installed: $(printable_version "$("$cli" --version </dev/null 2>/dev/null | head -n 1)" 'roomler ')"
+}
+
+# #3834 — whose tunnel client this is, on a Mac under sudo: the account that ran
+# sudo, by the name the account database gives SUDO_UID. The enrollment writes
+# into a home folder, and macOS's sudo leaves HOME on the person's: root wrote
+# the config there, in a file only root can read. Nothing where nobody is behind
+# sudo (a root shell, SSH as root), and root enrolls for itself, as ever.
+tunnel_person() {
+    [ "$OS" = Darwin ] && [ "$(id -u)" = 0 ] || return 0
+    case "${SUDO_UID:-}" in
+        ''|0*|*[!0-9]*) ;;
+        *) id -un "$SUDO_UID" 2>/dev/null || true ;;
+    esac
+}
+
+# The command that hands a folder of root's in a home back to its person, for
+# them to run: printed, never run here. It is the macOS package's own, under the
+# whole rule of its `sudo_line_fits` (agents/roomlerd/packaging/macos/postinstall)
+# and with its quoting; 1, and nothing printed, unless all of this holds:
+#   - the person (uid $1) is an administrator of this Mac. Only for the person who
+#     ran this script, so that they run it for themselves;
+#   - the home is an absolute path to a real folder, and every folder from its
+#     Library down to $2 is a real one of the person's own;
+#   - $2 is a real folder of root's.
+# `$3` = all, for a settings folder of ours: with everything in it, which then is
+# root's as well, 20 entries at most and each looked at.
+# Root only tests and reads. What does not fit the alphabet, or cannot be read, is a no.
+owner_command() {
+    owner_name="$(id -un "$1" 2>/dev/null)" || return 1
+    owner_home="$(home_of "$owner_name")" || return 1
+    case "$owner_name" in -*) return 1 ;; esac
+    fits_alphabet "$owner_name" && fits_alphabet "$(printf '%s' "$owner_home" | tr -d /)" || return 1
+    /usr/sbin/dseditgroup -o checkmember -m "$owner_name" admin </dev/null >/dev/null 2>&1 || return 1
+    case "$owner_home" in /*[!/]) ;; *) return 1 ;; esac
+    case "$2" in "$owner_home/Library/"?*) ;; *) return 1 ;; esac
+    { [ ! -L "$owner_home" ] && [ -d "$owner_home" ]; } || return 1
+    above="${2%/*}"
+    while [ "$above" != "$owner_home" ]; do
+        { [ ! -L "$above" ] && [ -d "$above" ] && [ "$(stat -f %u "$above" 2>/dev/null)" = "$1" ]; } || return 1
+        above="${above%/*}"
+    done
+    { [ ! -L "$2" ] && [ -d "$2" ] && [ "$(stat -f %u "$2" 2>/dev/null)" = 0 ]; } || return 1
+    if [ "${3:-}" != all ]; then
+        printf 'sudo chown %s "%s"\n' "$owner_name" "$2"
+        return 0
+    fi
+    # What find cannot read it says, and that counts as an entry that does not fit.
+    odd="$(as_root find "$2" \( ! -user root -o -perm +022 -o ! -type d ! -type f -o -type f ! -links 1 -o -acl \) -print 2>&1 | head -n 1)"
+    [ -z "$odd" ] || return 1
+    # shellcheck disable=SC2046 # a number
+    [ $(as_root find "$2" -print 2>&1 | head -n 21 | wc -l) -le 20 ] || return 1
+    printf 'sudo chown -RP %s "%s"\n' "$owner_name" "$2"
+}
+
+# #3834 — whether $person can write where the CLI keeps its config, asked before
+# anything is downloaded: the CLI would say so only after the server took the
+# token. The answer is the nearest folder that exists, when they cannot write
+# there. Runs of before made that folder as root, and the person can then not
+# empty it, nor (macOS 15; macOS 26 allows it) move it. Nothing is repaired
+# here: what is root's in a home is for an administrator.
+person_can_enroll() {
+    # RETIRED-NAME-ANCHOR(1): the folder the CLI keeps its config in on a Mac.
+    folder="Library/Application Support/ai.roomler.roomler-tunnel"
+    # shellcheck disable=SC2016 # expanded by the shell that runs as the person
+    in_the_way="$(sudo -H -u "#$SUDO_UID" /bin/sh -c '
+        [ -d "$HOME" ] || { echo "no home folder at $HOME" >&2; exit 1; }
+        d="$HOME/$1"
+        until [ -e "$d" ] || [ -L "$d" ]; do d="${d%/*}"; done
+        { [ -d "$d" ] && [ -w "$d" ] && [ -x "$d" ]; } || printf "%s\n" "$d"
+        ' sh "$folder" </dev/null)" || {
+        echo "error: not enrolled, and nothing was changed: the enrollment runs as $person, who ran sudo, and that did not work (see above)." >&2
+        exit 1
+    }
+    [ -n "$in_the_way" ] || return 0
+    owner="$(stat -f %Su "$in_the_way" 2>/dev/null || echo "another account")"
+    whole=""
+    case "$in_the_way" in *"/$folder") whole=all ;; esac
+    {
+        echo "error: not enrolled. Nothing was changed, and the token is not used."
+        echo "       The enrollment runs as $person, who ran sudo, and $person cannot write to"
+        echo "         $in_the_way"
+        if [ "$owner" = root ]; then
+            echo "       It belongs to root, probably from an earlier run with sudo."
+            if hand_back="$(owner_command "$SUDO_UID" "$in_the_way" "$whole")"; then
+                echo "       $person is an administrator of this Mac and can run this, then install again:"
+                echo "         $hand_back"
+            else
+                echo "       An administrator of this Mac has to make it $person's${whole:+, with everything in it}. Then run this again."
+            fi
+        else
+            echo "       It belongs to $owner. An administrator of this Mac has to let $person write to it."
+            echo "       Then run this again."
+        fi
+        if [ -n "$whole" ]; then
+            echo "       Do not delete it: this Mac's enrollment is in it, and without it this Mac comes back as a"
+            echo "       second tunnel client, beside the old one."
+        fi
+    } >&2
+    exit 1
 }
 
 install_tunnel_tarball() {
@@ -1397,22 +1505,42 @@ install_tunnel_tarball() {
     done
     [ -n "$bin" ] || { echo "error: no roomler/roomler-tunnel binary in the archive" >&2; exit 1; }
     say "installing $(basename "$bin") to /usr/local/bin/roomler (sudo required)"
+    # A Mac may have no /usr/local/bin yet. One that is there, a link too, stays as it is.
+    if [ ! -e /usr/local/bin ] && [ ! -L /usr/local/bin ]; then
+        sudo install -d -m 755 -o 0 -g 0 /usr/local/bin
+    fi
     sudo install -m 755 "$bin" /usr/local/bin/roomler
     # Legacy-name convenience symlink, matching the archives' compat alias.
     sudo ln -sf /usr/local/bin/roomler /usr/local/bin/roomler-tunnel
 }
-
-enroll_tunnel() {
-    cli="$(command -v roomler || command -v roomler-tunnel || true)"
 # RETIRED-NAME-ANCHOR-END
-    [ -n "$cli" ] || cli=/usr/local/bin/roomler
+
+# With $cli, the one require_tunnel_cli found.
+enroll_tunnel() {
+    person="$(tunnel_person)"
     if [ "$NO_ENROLL" = 1 ] || [ -z "$TOKEN" ]; then
         [ "$NO_ENROLL" = 1 ] || warn "no --token given — skipping enrollment"
-        say "enroll later with: $cli enroll --server $SERVER --token <tunnel-enrollment-jwt> --name \"$NAME\""
+        say "enroll later${person:+ as $person, without sudo,} with: $cli enroll --server $SERVER --token <tunnel-enrollment-jwt> --name \"$NAME\""
         return 0
     fi
     say "enrolling this tunnel client as '$NAME' against $SERVER (token is single-use, never echoed)"
-    "$cli" enroll --server "$SERVER" --token "$TOKEN" --name "$NAME" </dev/null
+    if [ -z "$person" ]; then
+        "$cli" enroll --server "$SERVER" --token "$TOKEN" --name "$NAME" </dev/null
+    else
+        say "it belongs to $person, who ran sudo: the enrollment runs as that account"
+        # In the home the account database names, never the one HOME names (-H).
+        # The token is handed over on stdin, a pipe of its own and never this
+        # script's, and after it the settings the enrollment reads, which sudo
+        # does not pass on. The CLI reads /dev/null, and its exit code is the
+        # script's.
+        # shellcheck disable=SC2016 # expanded by the shell that runs as the person
+        {
+            printf '%s\n' "$TOKEN"
+            env | grep -E '^((HTTPS?|ALL|NO)_PROXY|(https?|all|no)_proxy|ROOMLER_TUNNEL_INSTANCE_ID)=' || true
+        } | sudo -H -u "#$SUDO_UID" /bin/sh -c \
+            'IFS= read -r t; while IFS= read -r v; do export "$v"; done; exec "$@" --token "$t" </dev/null' \
+            sh "$cli" enroll --server "$SERVER" --name "$NAME"
+    fi
 }
 
 # FR-93 P6d — the tool that installs a local .rpm and resolves its

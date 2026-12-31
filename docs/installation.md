@@ -4094,7 +4094,8 @@ curl -fsSL https://roomler.ai/api/setup/install.sh | sh -s -- \
   daemon's `/proc/<pid>/ns/mnt` (the same means unsandboxed); the journal
   cannot say. The root system unit (`roomlerd.service`) has no sandbox
   either way.
-- `--role tunnel` installs just the CLI (tarball or `.deb`).
+- `--role tunnel` installs just the CLI (tarball or `.deb`). On a Mac it enrolls as the person, under `sudo`
+  too ([tunnel-install.md](tunnel-install.md), "On a Mac, with sudo or without").
 - **The system service from the CLI** (FR-97 P6c): `sudo roomlerd service install --as-service` (alias
   `--system`) enables `roomlerd.service`, the root unit `install.sh --system` uses, after the fact. It refuses
   until `/etc/roomler/config.toml` exists (`sudo roomlerd --config /etc/roomler/config.toml enroll …`): without
@@ -4114,7 +4115,7 @@ curl -fsSL https://roomler.ai/api/setup/install.sh | sh -s -- \
 A daemon install, on Linux and on a Mac, names the release its download came from and, at the end,
 what the installed daemon reports. Both lines are information for the person and for the labs that
 read this output. Neither is a verification, and neither changes a command the script runs or its
-exit code (`scripts/install.sh:2270-2349`):
+exit code (`scripts/install.sh:2398-2477`):
 
 ```text
 ==> resolving the latest roomlerd release from https://roomler.ai
@@ -4170,7 +4171,7 @@ flowchart TD
 
 | Rule | Where | Why |
 |---|---|---|
-| The whole script, below the header's comments, is one function, `main` | `scripts/install.sh:94` to `:2474` | the shell has read every byte before the first command runs |
+| The whole script, below the header's comments, is one function, `main` | `scripts/install.sh:94` to `:2602` | the shell has read every byte before the first command runs |
 | Its first statement is `exec </dev/null` | `:94` | what it starts reads an end of file in every mode: piped, from a file (where stdin would be the person's keystrokes) and from the wizard |
 | The last line, `main "$@"`, is its only call, and nothing follows it | `:2475` | dash runs bytes that arrive in the same read as the call, and any shell runs them from a file |
 | Its last statement is `exit` | `:2473` | a byte after the last line never runs, whatever path `main` takes |
@@ -4239,7 +4240,7 @@ and loses nothing: its daemon could not start before either, so no updater runs
 there, and re-running the install heals it.
 
 **`install.sh` installs a `.deb` in two steps** (`deb_install`,
-`scripts/install.sh:1583`), and the wizard's root half is the same code:
+`scripts/install.sh:1711`), and the wizard's root half is the same code:
 
 ```mermaid
 flowchart TD
@@ -5435,6 +5436,12 @@ console user are skipped and every root row runs as on any install
   `sudo chown <name> "<folder>"`, to run before installing again.
   Otherwise no command is printed: the message says the folder has to be the
   person's own before the next install, and names this section.
+- **`install.sh` does the same** (`owner_command`, `scripts/install.sh:1417`)
+  where a folder of root's keeps the
+  [tunnel client's enrollment](tunnel-install.md#on-a-mac-with-sudo-or-without-3834)
+  out: the script prints the command that hands the folder back, where it is safe
+  to. It is for the person who ran the script and their own home alone, and the
+  script never runs it.
 - **When no command is printed**, an administrator of the Mac checks with
   `ls -ld` that the home, its `Library` and `Library/LaunchAgents` are folders,
   not links, and that `Library` is the person's own; only then makes the folder
@@ -6905,8 +6912,8 @@ precisely so corporate networks can allow-list `roomler.ai` instead of
 
 ### The order is the design
 
-`scripts/install.sh:1544` (the section) — `uninstall_linux` at `:1988`,
-`uninstall_macos` at `:2065`, `uninstall_stop_macos` at `:2025`.
+`scripts/install.sh:1672` (the section) — `uninstall_linux` at `:2116`,
+`uninstall_macos` at `:2193`, `uninstall_stop_macos` at `:2153`.
 
 ```mermaid
 flowchart TD
@@ -6923,9 +6930,9 @@ flowchart TD
 
 | Step | Linux | macOS |
 |---|---|---|
-| 1 · stop | `roomler-update.timer` + `.path`, a `roomler-update.service` run still in `SubState=start` waited out, then `roomlerd.service`, then each account's `roomler.service` on its user bus (`stop_unit`, `:1825`) | `com.roomler.update` at once, or, while the process launchd runs for it has an `installer` child, once that child is gone (300 s at most; FR-151 P2), every account's `gui/<uid>/com.roomler.{desktop,agent}`, then `com.roomler.daemon` (`uninstall_stop_macos`, `:2025`) |
-| 1b · sweep | `roomlerd` and `roomler-desktop` by exact name — `pgrep -x`, or `/proc/*/comm` where procps is absent (`stop_leftovers`, `:1754`) | the same; it also reaches a companion opened from Finder, which runs under LaunchServices, out of any bootout's reach |
-| 2 · programs | `dpkg --purge` of the companion, the daemon, the tunnel CLI and the two names the daemon's `.deb` replaced (dependent first, one call); `rpm -e roomler-desktop`; the tarball payload of `scripts/stage-linux-tarball.sh` and the tunnel CLI's `/usr/local/bin` (`remove_tarball_linux`, `:1924`); every account's `roomler.service` enable links and the companion's own autostart entry (`X-Roomler-Managed`) | the two privacy grants, the two LaunchDaemons, every account's LaunchAgents, `/Library/Roomler`, `/Applications/Roomler.app`, `/usr/local/bin/roomler{,d}`, the `com.roomler.*` package receipts |
+| 1 · stop | `roomler-update.timer` + `.path`, a `roomler-update.service` run still in `SubState=start` waited out, then `roomlerd.service`, then each account's `roomler.service` on its user bus (`stop_unit`, `:1953`) | `com.roomler.update` at once, or, while the process launchd runs for it has an `installer` child, once that child is gone (300 s at most; FR-151 P2), every account's `gui/<uid>/com.roomler.{desktop,agent}`, then `com.roomler.daemon` (`uninstall_stop_macos`, `:2153`) |
+| 1b · sweep | `roomlerd` and `roomler-desktop` by exact name — `pgrep -x`, or `/proc/*/comm` where procps is absent (`stop_leftovers`, `:1882`) | the same; it also reaches a companion opened from Finder, which runs under LaunchServices, out of any bootout's reach |
+| 2 · programs | `dpkg --purge` of the companion, the daemon, the tunnel CLI and the two names the daemon's `.deb` replaced (dependent first, one call); `rpm -e roomler-desktop`; the tarball payload of `scripts/stage-linux-tarball.sh` and the tunnel CLI's `/usr/local/bin` (`remove_tarball_linux`, `:2052`); every account's `roomler.service` enable links and the companion's own autostart entry (`X-Roomler-Managed`) | the two privacy grants, the two LaunchDaemons, every account's LaunchAgents, `/Library/Roomler`, `/Applications/Roomler.app`, `/usr/local/bin/roomler{,d}`, the `com.roomler.*` package receipts |
 | 3 · config | `/etc/roomler`, `/etc/default/roomlerd`, `roomlerd.service.d/`; for the caller (the account behind `sudo`) and root: `~/.config/roomler`, `~/.local/share/roomler`, `~/.local/state/roomler`, the tunnel CLI's tree, the pre-rename trees | `/etc/roomler`, `/var/log/roomler`, the `/tmp` logs; for the caller, the console user and root: `~/Library/Application Support/live.roomler.roomler`, the tunnel CLI's tree, the pre-rename trees |
 
 ⚠️ **Typed in a session of the daemon that goes, it goes on outside of it** (#5457).
@@ -7074,7 +7081,7 @@ keeps them in memory only. The scripts that strip the codes with `sed`
 README's grep of the relay's log (`scripts/relay-pop/README.md:310`) matches message
 text, which was never coloured. `scripts/install-sh-output-check.sh` counts every
 control byte but newline and tab in the script's output
-(`scripts/install-sh-output-check.sh:478`) against a stand-in daemon (`:318`), so it
+(`scripts/install-sh-output-check.sh:498`) against a stand-in daemon (`:329`), so it
 never saw the real daemon's codes.
 
 Each place has a test that writes one event with a field through the function its

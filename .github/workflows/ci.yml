@@ -4128,3 +4128,23 @@ jobs:
       - name: Run them in a container with no service manager
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: docker run --rm -v "$PWD:/w:ro" debian:12 bash /w/scripts/uninstall-in-session-check.sh
+
+  tunnel-role-on-a-mac:
+    # #3834 — `install.sh --role tunnel` under sudo on a Mac: the tunnel client is
+    # the person's who ran sudo, and nothing in their home is root's afterwards.
+    # The real script with a Mac's own sudo and account database, against a
+    # stand-in for the server and the CLI (scripts/install-sh-tunnel-mac-check.sh
+    # says what each case checks).
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: The tunnel role under sudo on a Mac
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
+    runs-on: macos-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run every case
+        run: bash scripts/install-sh-tunnel-mac-check.sh
