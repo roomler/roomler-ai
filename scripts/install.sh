@@ -1690,6 +1690,7 @@ install_desktop_linux() {
 #   2. The packages, then what a tarball put down (only files no package
 #      owns), then the login registrations of EVERY account: a LaunchAgent
 #      left behind is respawned against a missing binary at every login.
+#      On a Mac a process of each person removes what is in that person's home.
 #   3. Unless --keep-config, the config. It holds the device's credential,
 #      and an uninstall that leaves a live token on disk is not one. Only the
 #      trees of the account running this (the one behind sudo; on a Mac also
@@ -1701,6 +1702,7 @@ install_desktop_linux() {
 # the server (only an ephemeral one may, in step 1), so the last line says how.
 
 UNINSTALL_FAILED=""
+SETTINGS_STAY=""
 
 # Recorded, never fatal: one part that will not go must not keep the rest on
 # disk. The summary names every one.
@@ -1735,17 +1737,41 @@ deb_install() {
 }
 
 # Relay a privileged helper's report: every line said, every FAILED line
-# recorded as a failure.
+# recorded as a failure, a HELD line (a settings folder that stays) kept for the
+# end, and an OWNED line answered with the command it asks for, if there is one.
 relay() {
     while IFS= read -r line; do
         case "$line" in
             '') ;;
             FAILED\ *) uninstall_failed "could not ${line#FAILED }" ;;
+            HELD\ *) SETTINGS_STAY="$SETTINGS_STAY
+${line#HELD }" ;;
+            OWNED\ *) say_owner_command "${line#OWNED }" </dev/null ;;
             *) say "$line" ;;
         esac
     done <<EOF
 $1
 EOF
+}
+
+# Below a failure: the command that hands a folder of root's back, for the person who
+# typed this and their own home alone. $1: "<name>/<folder>", or "<name>/<folder>/*"
+# for a settings folder, whose logs can be root's alone.
+say_owner_command() {
+    owned_name="${1%%/*}"; owned="/${1#*/}"
+    [ "$owned_name" = "$(typed_by)" ] || return 0
+    owned_uid="$(id -u "$owned_name" 2>/dev/null)" || return 0
+    case "$owned" in
+        */\*)
+            owned="${owned%/\*}"
+            hand_back="$(owner_command "$owned_uid" "$owned" all || owner_command "$owned_uid" "$owned/logs" all)" ;;
+        *) hand_back="$(owner_command "$owned_uid" "$owned")" ;;
+    esac || return 0
+    hand_back="    $owned_name is an administrator of this Mac and can run this first:
+      $hand_back"
+    printf '%s\n' "$hand_back" >&2
+    UNINSTALL_FAILED="$UNINSTALL_FAILED
+$hand_back"
 }
 
 # Run a small script as root, ONE privileged call for a whole list (a home
@@ -1759,15 +1785,123 @@ root_helper() {
 }
 
 # Remove each path given that exists: a file, a link or a whole directory.
-# Every caller passes a fixed Roomler name, absolute or under a home.
+# Every caller passes a fixed Roomler name, absolute or under a home. On a Mac
+# a person's home is not root's to change: remove_as_persons.
 remove_paths() {
     [ $# -gt 0 ] || return 0
     # shellcheck disable=SC2016 # the script expands as root, not here
     root_helper 'for p do
         if [ -L "$p" ] || [ -e "$p" ]; then
-            if rm -rf -- "$p"; then echo "removed $p"; else echo "FAILED remove $p"; fi
+            if rm -rf -- "$p"; then echo "removed $p"; else
+                echo "FAILED remove $p"
+                for f in "$p"/config.toml*; do
+                    if [ -e "$f" ]; then echo "HELD $p holds a credential of this device"; break; fi
+                done
+            fi
         fi
     done' "$@"
+}
+
+# What goes from a person's home on a Mac, a process of that person removes
+# (FR-147): the account's own uid and gid, no other group, `/` as its folder, and
+# nothing of the caller's environment, open files or terminal. Root starts it and
+# reads how it ended.
+# $1: the accounts, $2: the paths, each as "~/...", one a line (a name and a home
+# may have a space). An account has 30 s, so a step that waits for an answer nobody
+# gives, or for a home whose server is away, ends too. What stays is named with the
+# command its person can run, and the uninstall goes on.
+# perl, as for a session of its own below: macOS has no command that sets the group
+# list alone, and no timeout(1).
+remove_as_persons() {
+    # shellcheck disable=SC2016 # perl expands these
+    persons='use strict; use POSIX ();
+        $| = 1;
+        my ($names, $paths) = @ARGV;
+        my $roots = (getpwuid 0)[7];
+
+        # One process of the account, for one path. 0: removed, 1: nothing there, 2: no such
+        # home now, 3: refused, 4: the folder it is in belongs to another account, 5: something
+        # in it does, 6: it did not end in time. And where a settings folder stays, 8: its
+        # settings file does too, 16: that could not be read.
+        sub as_person {
+            my ($uid, $gid, $home, $path, $until) = @_;
+            my $stays = $path =~ /\.plist\z/ ? 0 : 16;
+            defined(my $pid = fork) or return 3 | $stays;
+            if (!$pid) {
+                POSIX::setsid(); chdir "/"; umask 077;
+                open STDIN, "<", "/dev/null";
+                open $_, ">", "/dev/null" for *STDOUT, *STDERR;
+                POSIX::close($_) for 3 .. 255;
+                $) = "$gid $gid"; POSIX::setgid($gid); POSIX::setuid($uid);
+                # That account alone and for good, or nothing. The groups are asked of the
+                # kernel (79, getgroups): the library gives the list of the account database.
+                my $kernels = "\0" x 64;
+                $< == $uid && $> == $uid && !POSIX::setuid(0) && $( == $gid && $) == $gid
+                    && syscall(79, 16, $kernels) == 1 && unpack("I", $kernels) == $gid
+                    or POSIX::_exit(3 | $stays);
+                my ($above) = $path =~ m{(.*)/};
+                my $whose = (stat $above)[4];
+                my $no = defined $whose && $whose != $uid ? 4 : 3;
+                if (!lstat $path) {
+                    POSIX::_exit($no | $stays) if $! != POSIX::ENOENT() && $! != POSIX::ENOTDIR();
+                    POSIX::_exit(-d $home ? 1 : 2);
+                }
+                system("/bin/rm", "-rf", "--", $path) or POSIX::_exit(0);
+                $stays = (grep /^config\.toml/, readdir DIR) ? 8 : 0 if $stays && opendir DIR, $path;
+                POSIX::_exit(4 | $stays) if $no == 4;
+                open my $find, "-|", "/usr/bin/find", $path, "!", "-user", $uid, "-print", "-quit";
+                POSIX::_exit((defined <$find> ? 5 : 3) | $stays);
+            }
+            while (!waitpid $pid, POSIX::WNOHANG()) {
+                if (time > $until) {
+                    kill "KILL", -$pid;
+                    select undef, undef, undef, 0.2;
+                    waitpid $pid, POSIX::WNOHANG();
+                    return 6 | $stays;
+                }
+                select undef, undef, undef, 0.005;
+            }
+            return $? & 127 ? 3 | $stays : $? >> 8;
+        }
+
+        for my $name (split /\n/, $names) {
+            my ($uid, $gid, $home) = (getpwnam $name)[2, 3, 7];
+            next unless $uid > 0 && $uid < 2**31 && $home =~ m{^/[^/]} && $home ne $roots;
+            my ($until, $end, $stays, @left, %why, %held, %owned) = (time + 30, 0, 0);
+            for my $path (split /\n/, $paths) {
+                $path =~ s/^~/$home/;
+                if ($end != 6) {
+                    $end = as_person($uid, $gid, $home, $path, $until);
+                    ($end, $stays) = ($end & 7, $end & 24);
+                } elsif ($path !~ /\.plist\z/) { $stays = 16 }
+                print "removed $path\n" if $end == 0;
+                if ($end == 2 && $uid >= 500) {
+                    print "NOTE: the home of $name ($home) is not there now. If Roomler was used in it, "
+                        . "run this again once it is.\n";
+                    last;
+                }
+                next if $end < 3;
+                my ($above) = $path =~ m{(.*)/};
+                $held{"$path " . ($stays == 8 ? "holds" : "may hold") . " a credential of this device"} = 1 if $stays;
+                $owned{"$name$above"} = 1 if $end == 4;
+                $owned{"$name$path/*"} = 1 if $end == 5;
+                $why{$end == 3 ? "macOS refused it to that account"
+                    : $end == 6 ? "it did not end within 30 seconds"
+                    : ($end == 4 ? $above : "something in $path") . " belongs to another account, probably to "
+                    . "root from an earlier install or run with sudo, and an administrator of this Mac has to "
+                    . "change that first"} = 1;
+                $path =~ s/\x27/\x27\\\x27\x27/g;
+                push @left, "\x27$path\x27";
+            }
+            print "FAILED remove what Roomler left in the home of $name: ", join("; ", sort keys %why),
+                ". As $name, run: rm -rf -- @left\n" if @left;
+            print "OWNED $_\n" for sort keys %owned;
+            print "HELD $_\n" for sort keys %held;
+        }'
+    rc=0
+    out="$(as_root env -i /usr/bin/perl -e "$persons" -- "$1" "$2" 2>&1)" || rc=$?
+    relay "$out"
+    [ "$rc" = 0 ] || uninstall_failed "remove what Roomler left in the homes (exit $rc)"
 }
 
 # Every local account as "name home", root included. A macOS service account
@@ -1789,16 +1923,21 @@ home_of() {
     fi
 }
 
+# Who typed this: the caller, or the account behind sudo.
+typed_by() {
+    if [ "$(id -u)" != 0 ]; then
+        id -un
+    elif [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+        echo "$SUDO_USER"
+    fi
+}
+
 # The accounts whose own install this removes, config included: the caller,
 # or the account behind sudo; on a Mac also the console user, who runs the
 # per-user half. Root's trees go with the system's.
 uninstall_accounts() {
     {
-        if [ "$(id -u)" != 0 ]; then
-            id -un
-        elif [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
-            echo "$SUDO_USER"
-        fi
+        typed_by
         if [ "$OS" = Darwin ]; then
             c="$(stat -f %Su /dev/console 2>/dev/null || true)"
             if [ -n "$c" ] && [ "$c" != root ]; then echo "$c"; fi
@@ -2205,15 +2344,8 @@ uninstall_macos() {
                 warn "could not reset the $svc grant (tccutil reset $svc com.roomler.agent)"
         done
     fi
-    agents=""
-    while read -r name home; do
-        case "$home" in ''|/) continue ;; esac
-        agents="$agents
-$home/Library/LaunchAgents/com.roomler.agent.plist
-$home/Library/LaunchAgents/com.roomler.desktop.plist"
-    done <<EOF
-$(local_accounts)
-EOF
+    roots="$(home_of root)"
+    roots="${roots:-/var/root}"
     # /Library/LaunchAgents too: no .pkg places them there, but a plist left
     # there by hand loads for EVERY login, against a missing binary.
     # RETIRED-NAME-ANCHOR(6): the pre-rc.457 /Applications bundle the .pkg
@@ -2225,8 +2357,14 @@ EOF
         /Library/LaunchAgents/com.roomler.desktop.plist /Library/Roomler \
         /Applications/Roomler.app /Applications/roomler-agent.app \
         /usr/local/bin/roomler /usr/local/bin/roomlerd /usr/local/bin/roomler-tunnel \
-        /private/var/tmp/roomler-update-check /var/run/roomler
-    remove_listed "$agents"
+        /private/var/tmp/roomler-update-check /var/run/roomler \
+        "$roots/Library/LaunchAgents/com.roomler.agent.plist" \
+        "$roots/Library/LaunchAgents/com.roomler.desktop.plist"
+    # Every account's login items: they name a program that is gone.
+    # shellcheck disable=SC2088 # perl puts each home in
+    remove_as_persons "$(dscl . -list /Users 2>/dev/null | grep -v '^_')" \
+        '~/Library/LaunchAgents/com.roomler.agent.plist
+~/Library/LaunchAgents/com.roomler.desktop.plist'
     for id in $(pkgutil --pkgs 2>/dev/null | grep '^com\.roomler\.' || true); do
         if as_root pkgutil --forget "$id" >/dev/null 2>&1; then
             say "forgot the package receipt $id"
@@ -2239,14 +2377,15 @@ EOF
         return 0
     fi
     accounts="$(uninstall_accounts)"
-    list="$(for a in $accounts root; do account_config_paths "$(home_of "$a")"; done)"
     # /etc/roomler holds the root half's credential; the logs follow it.
     # RETIRED-NAME-ANCHOR: the pre-rename system config and log dirs, which
     # the .pkg postinstall migrates but never deletes.
     remove_paths /etc/roomler /etc/roomler-agent /var/log/roomler /var/log/roomler-agent \
         /tmp/roomlerd.out.log /tmp/roomlerd.err.log \
         /tmp/roomler-desktop.out.log /tmp/roomler-desktop.err.log
-    remove_listed "$list"
+    remove_listed "$(account_config_paths "$roots")"
+    # shellcheck disable=SC2088 # perl puts each home in
+    remove_as_persons "$accounts" "$(account_config_paths '~')"
     report_other_config "$accounts"
 }
 
@@ -2379,9 +2518,10 @@ uninstall_from_outside() {
 uninstall_finish() {
     if [ -n "$UNINSTALL_FAILED" ]; then
         echo "error: the uninstall did not complete:$UNINSTALL_FAILED" >&2
-        exit 1
-    fi
-    if [ "$KEEP_CONFIG" = 1 ]; then
+        printf '%s' "$SETTINGS_STAY" | while IFS= read -r line || [ -n "$line" ]; do
+            [ -z "$line" ] || say "$line. It works until the device is removed in the dashboard."
+        done
+    elif [ "$KEEP_CONFIG" = 1 ]; then
         say "Roomler is removed from this machine; its config is kept."
     else
         say "Roomler is removed from this machine."
@@ -2391,6 +2531,7 @@ uninstall_finish() {
     if [ "$OS" = Darwin ]; then
         say "  A Mac that ran the root half is TWO devices there: remove both."
     fi
+    [ -z "$UNINSTALL_FAILED" ] || exit 1
     say "done."
     exit 0
 }
