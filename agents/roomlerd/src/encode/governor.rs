@@ -3805,6 +3805,11 @@ mod tests {
         g.pre_encode_tick(ceiling, nominal, false, DEPTH, t);
         assert!(g.applied_bps() <= 255_000, "{}", g.applied_bps());
         g.note_send_limit(0, t);
+        // It lets go: the floor raises the target, and the move says which one.
+        g.take_moves();
+        g.pre_encode_tick(CEILING, nominal, false, DEPTH, t);
+        assert_eq!(g.applied_bps(), 671_670);
+        assert_eq!(g.take_moves().to_string(), "floor(relief):1");
         // 24 s old at `t`, 61 s old here.
         let late = t + Duration::from_secs(37);
         assert_eq!(g.carried_bps(late, false), None);
@@ -7972,12 +7977,10 @@ mod tests {
     /// made it.
     #[test]
     fn every_move_of_the_replay_says_why() {
-        assert_eq!(replay(false, false).1, REPLAY_DIRECT_WHY, "direct");
-        // #5466 — the floor that rises there is relieved to 85 % of the pipe,
-        // which is where the ceiling held it already: the same target.
-        let relieved = REPLAY_DIRECT_WHY.replace("126:floor(area)", "126:floor(relief)");
-        assert_eq!(replay(false, true).1, relieved, "direct, queue_time");
         for queue_time in [false, true] {
+            // #5466 — one window only reads that path under its floor, so the
+            // session moves alike with the switch on.
+            assert_eq!(replay(false, queue_time).1, REPLAY_DIRECT_WHY, "direct");
             assert_eq!(
                 replay(true, queue_time).1,
                 REPLAY_CONSTRAINED_WHY,
