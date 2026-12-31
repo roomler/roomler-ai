@@ -1373,12 +1373,13 @@ lines as a per-Machine step (#3230), in the person's dated log: `service install
 `uninstall`, `start`, `stop` with and without `--for-upgrade`, and `cleanup-legacy-install
 --target-flavour perUser` (`is_per_user_step`, `agents/roomlerd/src/app.rs`). The same verb
 run by hand writes them too, and so does each start `Roomler start-<SID>` runs.
-On an update, `StopOldDaemon` usually has nothing to stop: the updater's daemon has already
-left, and the old product's `UnregisterAutostart` has deleted the task. With no daemon of
+On an update by the device itself, the daemon has already left when `StopOldDaemon` runs. Its task is
+still there since #5367, because the old product's `UnregisterAutostart`
+[no longer runs](#a-per-user-update-and-a-file-in-use-5367). With no daemon of
 this config holding its stop event and no task of the account's own to end, `stop
---for-upgrade` exits 0 and says so, where it used to fail for want of a task and so write a
-failed step into every healthy update (`nothing_to_stop`,
-`agents/roomlerd/src/service/user_task.rs:210`, #4128's C10). A task still there, or a
+--for-upgrade` exits 0 and says so, where it used to fail for want of a task and so wrote a
+failed step into every healthy update of that time (`nothing_to_stop`,
+`agents/roomlerd/src/service/user_task.rs:211`, #4128's C10). A task still there, or a
 daemon still holding its event, is stopped as before.
 
 **After every update the daemon runs, or the record says why not (FR-150 P1b).** The
@@ -1499,7 +1500,8 @@ that is online. Any other answer keeps the launcher, so a person who is not sign
 that moment gets the launcher, and the block, until the next registration. Once the policy
 allows the launcher, the next update takes the window away.
 
-**`last-install.json` can stay at `InProgress` on a self-update.** Restart Manager can shut
+**`last-install.json` can stay at `InProgress` on a self-update** from a version before
+[#5355](#a-per-user-update-and-a-file-in-use-5367). Restart Manager can shut
 the staged watcher down (event 10002) before it writes a verdict: read on both jumps, while
 another launcher-to-launcher update read `SucceededVerified`. The device comes back either
 way, and the next daemon settles the record at its clean-run threshold (#3302). A watcher
@@ -1612,9 +1614,10 @@ redirected stderr, and then the last lines before a crash die with it.
 #### When a per-user upgrade fails
 
 `RemoveExistingProducts` runs before any file of the new product, so by the time anything
-can fail the old product's `UnregisterAutostart` has deleted the task, and past
+could fail the old product's `UnregisterAutostart` had deleted the task, and past
 `StopOldDaemon` the daemon has gone too. A rollback restores the old files. Nothing
-restored the task until #3292, because the old table has no rollback action of its own.
+restored the task until #3292, because the old table has no rollback action of its own. Since #5367
+the old task stays until `RegisterAutostart` writes the new one; the rollback's two actions are as they were.
 
 | Failure, measured on signed candidates by a forced failing action | Before | Now |
 |---|---|---|
@@ -1634,16 +1637,20 @@ its task. An uninstall that fails gets the same pair (measured: exit 1603, "Remo
 daemon back within a second, row online). `InstallExecute` sits between them and
 `RemoveExistingProducts`, because that action refuses to run with anything spooled ahead of
 it: `Error 2613`, exit 1603, on every upgrade, healthy ones included (measured on signed
-candidates; ICE63 only warns). It flushes those two and nothing else, so the old product's
-removal still comes before any new file. Since #5348 the package has it only in an update. `installer-smoke` holds the order against the
-built MSI, because WiX orders actions that share a parent by itself.
+candidates; ICE63 only warns). It flushes those two and the two of #5367
+([below](#a-per-user-update-and-a-file-in-use-5367)), so the old product's
+removal still comes before any new file. Since #5348 the package has it only in an update, and since #5367 also over
+files without a record (`RoomlerUnlisted`). So whatever writes into the script ahead of it runs on the same condition:
+one step that also ran in a first install ended every first install with the same `Error 2613` (measured by
+`installer-smoke`, which holds the order and the conditions against the built MSI, because WiX orders actions that
+share a parent by itself).
 
 <a id="a-file-held-for-a-moment-in-an-upgrade-by-hand-5494"></a>
 
 **A file held for a moment in an upgrade by hand (#5494).** A person who is no administrator starts the
 package with a double click, our daemon runs, and another program, a virus scanner for one, has
 `roomlerd.exe` open for a moment just as the old version is removed. Read with an account made for it,
-signed in to a session of its own, from 0.4.266 to 0.4.267:
+signed in to a session of its own, from 0.4.266 to 0.4.267, so before #5367:
 
 | | Nothing held | The file open for 80 ms |
 |---|---|---|
@@ -1651,9 +1658,62 @@ signed in to a session of its own, from 0.4.266 to 0.4.267:
 | The copy of the new file | goes through | `Error 1310`, "Error writing to file": our own daemon runs from the file that stayed, because `StopOldDaemon` comes after `InstallFiles`. Retry does not help, Cancel ends the run with 1603 |
 | What the person has | exit 0, and the new version runs within a minute | the old version, whole and running, with its task and its commands. **Apps no longer lists it**, because the rollback of a standard account cannot restore the registration |
 
-With the daemon stopped by hand first, and nothing held, the upgrade goes through. The package does not
-stop it earlier by itself: while such a question stands on the screen, the daemon is the only way for somebody who works
-from afar to see it and to answer it. #5367 has what is left of this.
+The package does not stop the daemon earlier for this: while a question stands on the screen, the daemon is the
+only way for somebody who works from afar to see it and to answer it. Since #5367 the file is out of the way
+instead.
+
+<a id="a-per-user-update-and-a-file-in-use-5367"></a>
+
+**A per-user update and a file in use (#5367, #5355).** Without administrator rights Windows Installer can leave
+nothing to the next start of Windows, so a file in use ended the update, and the rollback of such an account does
+not bring the registration back: Windows then had no Roomler for that person. The package's own steps see to it
+now (`agents/roomler-msi-ca/src/look.rs`, `aside.rs`), all of them as the person who runs it:
+
+```mermaid
+flowchart TD
+    L["LookFirst, before anything is changed:<br/>does another program hold a file<br/>that the copy replaces?"]
+    L -->|"yes, for more than 10 s"| Q{"windows on<br/>the screen?"}
+    Q -->|yes| P["asks: Retry or Cancel,<br/>with the file and the program"]
+    P -->|Retry| L
+    P -->|Cancel| E["StopOverAHeldFile: exit 1602,<br/>the old version stays, registered"]
+    Q -->|no| E
+    L -->|no| M["MoveFilesAside: our files,<br/>the running daemon's too, are renamed"]
+    M --> R["the old version is removed"]
+    R --> C["InstallFiles, then StopOldDaemon"]
+    C --> D["ClearFilesAside deletes what was renamed"]
+    C -.->|"a later step fails"| B["PutFilesBackOnRollback"]
+```
+
+- **Only a program that does not share the deletion of the file is in the way.** One that runs, ours among them,
+  can be renamed while it runs. One that has the file open and shares everything is not in the way either.
+- **1602 and not 1603,** because nothing has failed: the updater leaves a release alone after two 1603, and
+  counts no 1602 (`agents/roomlerd/src/post_install.rs`). By itself it does not get that far: it asks for the
+  same files before it starts an update, and puts the update off.
+- **A run with administrator rights is not ended.** It leaves the file to the next start of Windows, as before: exit 3010.
+- **Only an update moves files aside,** and an install over files without a record. A first install has none there.
+- **The names aside** are `<file>.<eight hex digits>.old`. A program that still runs from one keeps it, and the
+  next run of the package deletes it. One whose own file is missing is never deleted: it may be the only copy.
+- **Restart Manager closes no program any more,** as in the per-Machine package (#5122): it closed whatever program
+  had a file of ours open. Now it only says who has (`MSIRESTARTMANAGERCONTROL=DisableShutdown`). In a run with
+  windows that would be a question about our own daemon, so there it is off (`Disable`), handed over by
+  `WindowsAskOnlyOurQuestion` in the UI sequence: Windows Installer reads the property as its session begins, and an
+  action of the execute sequence changes nothing any more. Off in every run it is not, because Windows Installer then
+  goes through every library of every process itself. That took 132 s on a runner with 430 processes, 250 of them
+  with 172 libraries, where Restart Manager took 0.1 s. An upgrade by hand still has one such look.
+- **The old version's removal has a look of its own,** by the old package's settings. It comes after
+  `MoveFilesAside`, so it finds none of our files in use, asks nothing and closes nobody.
+- **The old version's `UnregisterAutostart` no longer runs in an update.** Its program is aside, so Windows Installer
+  writes `1721` ("could not be run") into the log and goes on, as that step's own setting says. The account's task and
+  the `Roomler Desktop` entry for the sign-in stay through the update, where they used to be gone for some seconds, and
+  `RegisterAutostart` writes both again. A real uninstall runs the step.
+- **A step leaves no thread of its own behind.** Windows Installer unloads the DLL as soon as a step has returned, and
+  goes on. The thread that ends a rename or a delete at its limit is therefore gone before the step returns, whatever
+  the step did (`guarded`, `agents/roomler-msi-ca/src/msi.rs`; the test is `agents/roomler-msi-ca/tests/unload.rs`).
+- **Files that Windows Installer has no record of,** what an earlier failure left, are taken for an older version
+  (`RoomlerUnlisted`): the next version goes over them and is registered, with the daemon running, and that daemon
+  is stopped as in any update. The same after an update whose `msiexec` was killed. Its files are aside then, and
+  Windows Installer puts them back as the next installation begins, only after the look. So the look takes a file
+  aside for one that is here (`is_here`, `aside.rs`).
 
 <a id="a-failed-update-over-a-version-in-another-folder-5330"></a>
 
@@ -1753,10 +1813,10 @@ What it does not do:
   Uninstalling the current entry removes that version whole where the current one has #5348 and
   the stale one is 0.4.262 or older ([below](#an-uninstall-takes-its-own-version-whole-5348)).
   Any other stale product keeps the files, the `PATH` entry and the shortcut.
-- **It does not help a hand upgrade with the daemon running.** The old product did not leave
-  and `StopOldDaemon` comes after `InstallFiles`, so `roomlerd.exe` is in use: Error 1310,
-  exit 1603, no change, row online on the old version. `roomlerd service stop` first, and it
-  goes through.
+- **It did not help a hand upgrade with the daemon running** up to 0.4.271. The old product did not leave
+  and `StopOldDaemon` comes after `InstallFiles`, so `roomlerd.exe` was in use: Error 1310,
+  exit 1603, no change, row online on the old version. Since #5367 the file is moved aside
+  ([above](#a-per-user-update-and-a-file-in-use-5367)).
 - **It does not help the failed version again.** That answers 1612, so an updater retrying the
   same release gets that until a newer one publishes.
   The watcher's start after a failed verdict has the device back in seconds; on the first
@@ -1906,17 +1966,17 @@ and does not come back at the next sign-in, and an ephemeral device removes itse
   installed one ran: it leaves the task alone and says so.
 - After a removal by hand (`msiexec /x`), run `roomlerd service install`.
 
-**Two accounts on one version.** `InstallExecute` is in the package only in an update.
+**Two accounts on one version.** `InstallExecute` is in the package only in an update, or over files without a record.
 
 **Which package has to have it.** An uninstall runs the table of the version that is installed, and an
 update removes the old version by the OLD version's table. So the uninstall of a version with #5348 is
 whole, whatever version it came from, unless another version with #5348 is still registered ("What stays"
 below). A version up to 0.4.262 keeps its own uninstall as it was.
 
-**The way out of the 1603.** Run `roomlerd service stop` first: that uninstall leaves the daemon
-running, and with it running the next installation ends with 1603 too. Then install a version with
-#5348, by hand or with `scripts/install.ps1`, and uninstall that one: everything goes. The same version
-again ends with 1603, and a newer one up to 0.4.262 installs, but its uninstall takes nothing.
+**The way out of the 1603.** Install the newest version, by hand or with `scripts/install.ps1`, and uninstall
+that one: everything goes. The daemon that the failed uninstall left running does not have to be stopped first
+since #5367; with a version from before, `roomlerd service stop` comes first, or the installation ends with 1603
+too. The same version again ends with 1603, and a newer one up to 0.4.262 installs, but its uninstall takes nothing.
 
 **What stays:** an older version that has #5348 itself and stays registered uses the newer eight. Then the
 uninstall ends with 0 and takes the daemon and its task, but not the files, the `PATH` entry and the
@@ -1956,11 +2016,11 @@ One rule, in one file, decides which task a path acts on, and every path goes th
 
 | Path | Who runs it | What it acts on |
 |---|---|---|
-| `service install` | the MSI's `RegisterAutostart`, the tray, by hand | registers `Roomler-<SID>` with the account's own descriptor; an elevated run registers again one its account cannot replace, and a refused replace leaves `Roomler start-<SID>` ([FR-150](#what-the-per-user-scheduled-task-runs-3292)); then deletes `Roomler`, or the name before the P3d rename, when its principal is this account, never before its own task is registered (`register`, `agents/roomlerd/src/service/user_task.rs:298`). As one of Windows' service accounts (LocalSystem, LocalService, NetworkService) it registers nothing, exits 1 and says what to run instead: such an account has no per-user task (`install_for`, `agents/roomlerd/src/service.rs:953`). Run on a per-Machine install, by hand and without `--as-service`, it finds the launcher there too since FR-169, so its task runs `roomlerdw.exe` and opens no window (`task_command`, `agents/roomlerd/src/service.rs:1402`) |
-| `service start`; the hard stop's `schtasks /End` | the wizard, the tray's and `roomler restart`'s restart, the updater's watcher after a failed install, the Start menu entry; `service stop` and the MSI's `StopDaemon` and `StopOldDaemon` | `Roomler-<SID>`, else a legacy task whose principal is this account (`own_autostart`, `agents/roomlerd/src/service/user_task.rs:172`). With neither, and no daemon holding its stop event, `StopOldDaemon` has nothing to stop and exits 0 (`nothing_to_stop`, `agents/roomlerd/src/service/user_task.rs:210`) |
-| `service stop --for-upgrade` | the MSI's `StopOldDaemon` | ahead of the stop, where the account's own task runs an older version in another folder: registers `Roomler start-<SID>` with that version's program, for an update that fails ([#5330](#a-failed-update-over-a-version-in-another-folder-5330)) (`keep_a_start`, `agents/roomlerd/src/service/user_task.rs:247`) |
-| `service status` | by hand, and the tray up to 0.4.259 every 10 s; a newer tray asks Task Scheduler itself, by the same rule (#5204) | the same, read (`status`, `agents/roomlerd/src/service/user_task.rs:266`) |
-| `service uninstall` | the MSI's `UnregisterAutostart`, by hand | `Roomler-<SID>`, its start task and its launcher check, and the legacy ones whose principal is this account (`unregister`, `agents/roomlerd/src/service/user_task.rs:423`) |
+| `service install` | the MSI's `RegisterAutostart`, the tray, by hand | registers `Roomler-<SID>` with the account's own descriptor; an elevated run registers again one its account cannot replace, and a refused replace leaves `Roomler start-<SID>` ([FR-150](#what-the-per-user-scheduled-task-runs-3292)); then deletes `Roomler`, or the name before the P3d rename, when its principal is this account, never before its own task is registered (`register`, `agents/roomlerd/src/service/user_task.rs:299`). As one of Windows' service accounts (LocalSystem, LocalService, NetworkService) it registers nothing, exits 1 and says what to run instead: such an account has no per-user task (`install_for`, `agents/roomlerd/src/service.rs:953`). Run on a per-Machine install, by hand and without `--as-service`, it finds the launcher there too since FR-169, so its task runs `roomlerdw.exe` and opens no window (`task_command`, `agents/roomlerd/src/service.rs:1400`) |
+| `service start`; the hard stop's `schtasks /End` | the wizard, the tray's and `roomler restart`'s restart, the updater's watcher after a failed install, the Start menu entry; `service stop` and the MSI's `StopDaemon` and `StopOldDaemon` | `Roomler-<SID>`, else a legacy task whose principal is this account (`own_autostart`, `agents/roomlerd/src/service/user_task.rs:172`). With neither, and no daemon holding its stop event, `StopOldDaemon` has nothing to stop and exits 0 (`nothing_to_stop`, `agents/roomlerd/src/service/user_task.rs:211`) |
+| `service stop --for-upgrade` | the MSI's `StopOldDaemon` | ahead of the stop, where the account's own task runs an older version in another folder: registers `Roomler start-<SID>` with that version's program, for an update that fails ([#5330](#a-failed-update-over-a-version-in-another-folder-5330)) (`keep_a_start`, `agents/roomlerd/src/service/user_task.rs:248`) |
+| `service status` | by hand, and the tray up to 0.4.259 every 10 s; a newer tray asks Task Scheduler itself, by the same rule (#5204) | the same, read (`status`, `agents/roomlerd/src/service/user_task.rs:267`) |
+| `service uninstall` | the MSI's `UnregisterAutostart`, by hand | `Roomler-<SID>`, its start task and its launcher check, and the legacy ones whose principal is this account (`unregister`, `agents/roomlerd/src/service/user_task.rs:424`) |
 | the per-user arm of `cleanup-legacy-install` | an operator, by hand | the tasks of the account signed in to the step's session ([below](#what-the-per-user-arm-of-the-clean-up-removes-3801)), each ended and then deleted, and then that account's daemon still running ([#3885](#the-accounts-running-daemon-3885)) |
 
 A legacy task is this account's only when its principal says so (`is_own`, `agents/roomlerd/src/service/user_task.rs:165`). The
@@ -1974,10 +2034,10 @@ only its own tasks, so to it another account's task is simply not there.
 policy is in force ([above](#what-the-per-user-scheduled-task-runs-3292)). `service uninstall`
 deletes the one under the shared name only when its principal is this account.
 
-**An install from before #3801 moves on its own account's update.** The old product's
-`UnregisterAutostart` deletes its `Roomler`, as every update has, and the new product's
+**An install from before #3801 moves on its own account's update.** The new product's
 `RegisterAutostart`, run as the same account, registers `Roomler-<SID>` with the one-shot
-starts that bring the daemon back. Until that account updates, its `Roomler` keeps starting its
+starts that bring the daemon back, and then deletes the account's `Roomler`, if the old
+product's `UnregisterAutostart` has not. Until that account updates, its `Roomler` keeps starting its
 daemon, and no other account's code acts on it: not a registration, a start, a stop, an
 uninstall or the clean-up. Nothing falls back to the shared name: without `/F`, `schtasks
 /Create` asks on its input whether to replace a task, and with it, a registration could replace
@@ -2001,7 +2061,7 @@ install of the account signed in to the step's session: the same account whose d
 removes ([where a step finds its folders](#where-a-step-on-the-service-account-finds-its-folders-3702)).
 That account is read from the session (`account_cleaned`,
 `agents/roomlerd/src/install_cleanup.rs:533`), and the choice is
-`clean_up_choice` (`agents/roomlerd/src/service/user_task.rs:469`):
+`clean_up_choice` (`agents/roomlerd/src/service/user_task.rs:470`):
 
 | Task it finds | What it does | Its report line |
 |---|---|---|
@@ -2255,8 +2315,8 @@ management tool can, now that the entry is there. It would run the old file or
 none: Windows Installer moves a running file aside, and the SystemContext action
 restarts the service on the new one.
 
-installer-smoke runs it on a hosted runner (`.github/workflows/installer-smoke.yml:1345`,
-`:2228`): an upgrade and a self-update while a
+installer-smoke runs it on a hosted runner (`.github/workflows/installer-smoke.yml:1375`,
+`:2258`): an upgrade and a self-update while a
 process holds the service open, an upgrade with Restart Manager off by policy,
 three that fail with nobody watching, and the uninstall that still deletes the
 service. The updater there is not a child of the service it stops, which only a
@@ -2449,7 +2509,7 @@ one is out (#5125, [update-outcome.md §10](update-outcome.md#10-the-release-a-d
 
 installer-smoke runs a program of its own that has `roomlerd.exe` open through an upgrade,
 a reinstall, a repair and an uninstall, and through an update from a package without the
-change as the control (`.github/workflows/installer-smoke.yml:2769`).
+change as the control (`.github/workflows/installer-smoke.yml:2799`).
 
 #### The service stops before Windows Installer looks (#5196)
 
@@ -2513,7 +2573,7 @@ flowchart TD
   virus scanner that opens the file of each new process is there with it, and counts as the same visit.
 - **The app's runs are read from the list of processes**, because most of them are over before the next
   question. The action takes one list after another, also while a question is on its way, and every list it
-  takes keeps a program of ours whose parent is the app (`service.rs:477`, `Live::list`). An answer is
+  takes keeps a program of ours whose parent is the app (`service.rs:494`, `Live::list`). An answer is
   read against every list since the question before: a run that began and ended in one question was a
   stranger's until then, 5 of 32 on a PC under load. With no run in 11 s it was missed, so the action
   watches a second round; after 22 s it takes the app for one that asks nothing.
@@ -2651,7 +2711,7 @@ Now the rollback puts back what was there:
 
 | Action | Runs | Does |
 |---|---|---|
-| `CaptureSystemContext` (`agents/roomler-msi-ca/src/msi.rs:414`) | immediate, before `InstallInitialize`, so before the old product's removal; wherever `ENABLE_SYSTEM_CONTEXT="1"` schedules the rollback action | reads the switch in the live service's `Environment`, as the service host reads it (`carry.rs:113`, `system_context_on`), and when it is on writes `enable-system-context` into the private property `RoomlerSystemContextUndo` |
+| `CaptureSystemContext` (`agents/roomler-msi-ca/src/msi.rs:422`) | immediate, before `InstallInitialize`, so before the old product's removal; wherever `ENABLE_SYSTEM_CONTEXT="1"` schedules the rollback action | reads the switch in the live service's `Environment`, as the service host reads it (`carry.rs:113`, `system_context_on`), and when it is on writes `enable-system-context` into the private property `RoomlerSystemContextUndo` |
 | `RollbackSystemContext` (`main.wxs:632`) | only in a rollback, before `EnableSystemContext` in the sequence | runs the verb in that property. The MSI declares it as `disable-system-context` |
 
 - **It counts from the first update INTO a release that has it.** Both actions
@@ -2726,9 +2786,9 @@ DLL, `agents/roomler-msi-ca`:
 
 | Action | Runs | Does |
 |---|---|---|
-| `CaptureServiceEnvironment` (`agents/roomler-msi-ca/src/msi.rs:395`) | immediate, before `InstallInitialize`, on an upgrade (`main.wxs:887`): before the old product's removal | reads the old service's `Environment` into the hidden private property `RoomlerServiceEnvironment` |
+| `CaptureServiceEnvironment` (`agents/roomler-msi-ca/src/msi.rs:403`) | immediate, before `InstallInitialize`, on an upgrade (`main.wxs:887`): before the old product's removal | reads the old service's `Environment` into the hidden private property `RoomlerServiceEnvironment` |
 | `SetRestoreServiceEnvironment` (`main.wxs:942`) | after `RegisterService` | hands that value to the restore as its `CustomActionData` |
-| `RestoreServiceEnvironment` (`msi.rs:405`) | deferred, as LocalSystem, before every SystemContext action (`main.wxs:945`) | puts the carried entries back into the new service's `Environment` and writes it once |
+| `RestoreServiceEnvironment` (`msi.rs:413`) | deferred, as LocalSystem, before every SystemContext action (`main.wxs:945`) | puts the carried entries back into the new service's `Environment` and writes it once |
 
 Each SystemContext action restarts the service, so what was carried is in
 effect from its first start. The capture belongs to the NEW package, so the
@@ -2789,7 +2849,7 @@ checks its imports with a negative control, and checks that it carries the
 payload's signature (`.github/workflows/release-agent.yml:2203`). `ROOMLER_TEST_CA_FAIL=capture` or
 `=restore` (`main.wxs:752`) fails one of the two on purpose; installer-smoke uses
 it to show an upgrade from an older release completing through either failure
-(`.github/workflows/installer-smoke.yml:1345`). Its only effect is that nothing is
+(`.github/workflows/installer-smoke.yml:1375`). Its only effect is that nothing is
 carried.
 
 ```mermaid
@@ -2884,8 +2944,8 @@ actions in the custom-action DLL of [#3375](#what-the-services-environment-keeps
 
 | Action | Runs | Does |
 |---|---|---|
-| `ListInstalledFiles` (`agents/roomler-msi-ca/src/msi.rs:820`) | immediate, after `InstallValidate` (1401 in the built MSI), where the component states are final; every run but an uninstall | lists the full path of every file whose component is installed when the run ends (`crates/boot-ops/src/pending_ops.rs:59`, `stays_local`) and hands the list on as the spare's `CustomActionData` |
-| `SpareInstalledFiles` (`msi.rs:830`) | deferred, as LocalSystem, after `InstallFiles` and after every action scheduled after it (4009, after `EnableSystemContext`'s 4008); every run but an uninstall | takes every delete of a listed file out of `PendingFileRenameOperations` and `PendingFileRenameOperations2` (`pending_ops.rs:220`, `plan`) and writes each value back with every other operation byte for byte as it was |
+| `ListInstalledFiles` (`agents/roomler-msi-ca/src/msi.rs:847`) | immediate, after `InstallValidate` (1401 in the built MSI), where the component states are final; every run but an uninstall | lists the full path of every file whose component is installed when the run ends (`crates/boot-ops/src/pending_ops.rs:60`, `stays_local`) and hands the list on as the spare's `CustomActionData` |
+| `SpareInstalledFiles` (`msi.rs:857`) | deferred, as LocalSystem, after `InstallFiles` and after every action scheduled after it (4009, after `EnableSystemContext`'s 4008); every run but an uninstall | takes every delete of a listed file out of `PendingFileRenameOperations` and `PendingFileRenameOperations2` (`pending_ops.rs:221`, `plan`) and writes each value back with every other operation byte for byte as it was |
 
 ```mermaid
 sequenceDiagram
@@ -2985,13 +3045,13 @@ The MSI log says what it did, by path, in lines that start
 **How it is tested.** installer-smoke upgrades pm-6 to pm-7 (one binary, one
 version apart) while a test process holds `roomlerd.exe` open the way the lab's
 did, and fails on any boot-time delete of a file in the install folder
-(`.github/workflows/installer-smoke.yml:2064`). A runner cannot boot again, so the
+(`.github/workflows/installer-smoke.yml:2094`). A runner cannot boot again, so the
 cell reads what the next boot would run. Its positive control is the log's own
 1903 line for the file: without it the hold did nothing, and the cell fails. The
 built-MSI step checks the two actions' order, their `Return="ignore"`, the
 spare's deferred LocalSystem type and the DLL's exports
-(`installer-smoke.yml:1196`). The parsing and the plan are unit-tested on every
-platform (`pending_ops.rs:654`), on the value as Windows 11 writes it.
+(`installer-smoke.yml:1226`). The parsing and the plan are unit-tested on every
+platform (`pending_ops.rs:655`), on the value as Windows 11 writes it.
 
 ### A restart is asked for only where a file waits for it (#5216)
 
@@ -3074,6 +3134,13 @@ With nothing held both ended 0 and nothing waited. Held to the end, the new pack
 back about a minute after the end, with the steps and without them. The test build with its two steps switched off has
 the fault again (2 of 2).
 
+These runs are from before [#5367](#a-per-user-update-and-a-file-in-use-5367). An update moves the old
+files aside now before the old version goes, so a program that comes in that moment finds nothing of ours to hold. The
+two steps are for the program that had `roomlerd.exe` open before the update began: the file cannot be renamed then, the
+update gives up on it after 20 s, and its delete is left to the next start as before. With windows, Windows Installer
+asks once to close that program, because it is still there when the old version goes; a silent run asks nothing.
+`scripts/installer-smoke/restart-question-user.ps1` makes both.
+
 An ordinary account's daemon has no full token, not even an administrator's, because its task runs
 with `LeastPrivilege` (`agents/roomlerd/src/service.rs`). It has one where Windows makes no
 split token: for the built-in Administrator, as on that runner, and where User Account Control is off
@@ -3150,14 +3217,14 @@ hops 2 and 5).
 
 **Whose it is, is a matter of time.** `ListInstalledFiles` runs before anything of
 this install is scheduled, so a rename onto one of its files that is pending THEN is
-older (`crates/boot-ops/src/pending_ops.rs:334`, `replacements_of`). It names
+older (`crates/boot-ops/src/pending_ops.rs:335`, `replacements_of`). It names
 those to two more actions of the same DLL. Where it finds none, on almost every
 device, the first is not even scheduled:
 
 | Action | Runs | Does |
 |---|---|---|
-| `DropOlderReplacements` (`agents/roomler-msi-ca/src/msi.rs:858`) | commit, as LocalSystem, after the spare (4010); a first install or an upgrade, never a maintenance run | takes the older renames out, then every delete of the same file that no rename still completes (`pending_ops.rs:562`, `drop_older`), and has the boot delete the older copies |
-| `SpareInstalledFilesOnRollback` (`msi.rs:846`) | only in a rollback, right after `RemoveExistingProducts` in the sequence (1502), so right before the old product's removal is undone; every run but an uninstall | puts this install's own deletes, the ones nothing completes, in front of the older pair (`pending_ops.rs:248`, `plan_rollback`). With no pair there it drops them, as the spare does ([#5128](#the-next-boot-leaves-roomlerdexe-in-place-after-every-run-5128-5133)) |
+| `DropOlderReplacements` (`agents/roomler-msi-ca/src/msi.rs:885`) | commit, as LocalSystem, after the spare (4010); a first install or an upgrade, never a maintenance run | takes the older renames out, then every delete of the same file that no rename still completes (`pending_ops.rs:563`, `drop_older`), and has the boot delete the older copies |
+| `SpareInstalledFilesOnRollback` (`msi.rs:873`) | only in a rollback, right after `RemoveExistingProducts` in the sequence (1502), so right before the old product's removal is undone; every run but an uninstall | puts this install's own deletes, the ones nothing completes, in front of the older pair (`pending_ops.rs:249`, `plan_rollback`). With no pair there it drops them, as the spare does ([#5128](#the-next-boot-leaves-roomlerdexe-in-place-after-every-run-5128-5133)) |
 
 ```mermaid
 sequenceDiagram
@@ -3220,7 +3287,7 @@ The limits:
    before the spare.
 
 **How it is tested.** installer-smoke runs six upgrades in a row
-(`.github/workflows/installer-smoke.yml:2630`): a rollback held to its end, an upgrade
+(`.github/workflows/installer-smoke.yml:2660`): a rollback held to its end, an upgrade
 that works after it, one that works held to its end, two that fail after that, and one
 more that works. After each it replays the pending entries as `MoveFileEx` documents
 them, and asks what is at `roomlerd.exe` then. That a boot does the same was measured on a
@@ -3260,7 +3327,7 @@ flowchart TD
 removal after that. The action comes in between, right after `RemoveExistingProducts` (1502), so a
 delete of a new file that was held is there to be found, and the old file is not back yet. Up to
 #5128 it ran only where an older pair was pending. Now `ListInstalledFiles` hands it every file of
-the product that is at its path when the run starts (`crates/boot-ops/src/pending_ops.rs:411`,
+the product that is at its path when the run starts (`crates/boot-ops/src/pending_ops.rs:412`,
 `rollback_files`), so on a first install, whose rollback leaves no product, it does not run. A file
 whose delete was pending before the run is left out: that one is not this run's, and a rollback
 leaves what it found. The delete of the old product's removal goes with it where there is one, and
@@ -3270,9 +3337,9 @@ delete and the old file's rename behind it, so the boot has a file to put there 
 [run 51338235213](https://github.com/roomler/roomler-ai/actions/runs/51338235213)).
 
 **After a run over the installed product (#5133).** `DropFinishedReplacements` is a commit action
-(4011, `agents/roomler-msi-ca/src/msi.rs:869`) for `REINSTALL`, a repair and the same MSI again,
+(4011, `agents/roomler-msi-ca/src/msi.rs:896`) for `REINSTALL`, a repair and the same MSI again,
 where `DropOlderReplacements` does not run. It does not ask how the run went but what the file at the
-path is (`pending_ops.rs:461`, `finished`): only where that is the waiting copy, byte for byte, or the
+path is (`pending_ops.rs:462`, `finished`): only where that is the waiting copy, byte for byte, or the
 copy is gone, does the pair go, and the boot deletes the copy. After the same MSI again, which
 replaces nothing, and after a finishing run over a file held still, the file is another one and the
 pair stays. A repair's own pair was not there when the repair started, so it stays too.
@@ -3306,7 +3373,7 @@ service host and no such entries.
 - The host's rename of a lost copy stays, since it does nothing at the boot. In an upgrade that fails
   after that, `SpareInstalledFilesOnRollback` takes it for an older pair and puts a delete of the new
   file in front of it, where it would have taken it out. That is a delete whose copy is gone, so the
-  host takes it out at its next look, about a minute after the install (`pending_ops.rs:1573`).
+  host takes it out at its next look, about a minute after the install (`pending_ops.rs:1574`).
 - The host looks at `Program Files\Roomler` only. In an install folder that somebody chose in the
   MSI's own dialog it takes nothing out.
 - A path that an entry spells with a short name (`PROGRA~1`) is not recognised. Windows Installer
@@ -3563,7 +3630,7 @@ installer role and `Impersonate='yes'` to none, so a verb added to either MSI ca
 The per-user MSI does not change. Its actions run as the person (`Impersonate='yes'`), who
 cannot write the service log folder, and none of its verbs takes the role: its `service install`
 has no `--as-service`, and its cleanup is `--target-flavour perUser`
-(`agents/roomlerd/wix/main.wxs:608`), which keeps the person's profile log (#3640).
+(`agents/roomlerd/wix/main.wxs:611`), which keeps the person's profile log (#3640).
 
 Run by hand in a terminal, a step shows what it always showed: its answer once, and the
 verb's lines. The start and end lines go to the file only: the console's writer drops them
@@ -3592,8 +3659,8 @@ step shows what it always showed (`crates/agent-core/src/logging.rs:2316`). A da
 run in a child with a log file and a console, leaves tracing at the default filter's own level,
 INFO, not TRACE (`crates/agent-core/src/logging.rs:2359`). The Windows lane runs the module
 beside `stderr_capture` (`.github/workflows/ci.yml:2105`). In `roomlerd`,
-`the_log_role_of_each_command` (`agents/roomlerd/src/app.rs:9112`) and
-`a_failed_step_ends_with_its_whole_chain_and_its_exit_code` (`agents/roomlerd/src/app.rs:9148`)
+`the_log_role_of_each_command` (`agents/roomlerd/src/app.rs:9115`) and
+`a_failed_step_ends_with_its_whole_chain_and_its_exit_code` (`agents/roomlerd/src/app.rs:9219`)
 pin the role per command and the end line of a failure.
 
 ### No installer step opens a window (FR-169)
@@ -3733,8 +3800,8 @@ What holds it:
 | Check | Where |
 |---|---|
 | every per-Machine EXE custom action names `roomlerdw_exe`, the per-user ones too except their two rollback actions, and both MSIs ship the launcher's component | `every_msi_step_runs_the_windowless_launcher`, `agents/roomlerd/src/app.rs:8790` |
-| the BUILT per-Machine MSI's `CustomAction` table: nine EXE actions, all from `roomlerdw_exe`, `EnableSystemContext` without `msidbCustomActionTypeContinue`; the built launcher hands back `--version`'s 0, an unknown verb's 2, its own 127000002 with no `roomlerd.exe` beside it, and 127000216 within 20 s beside one that is a text file | installer-smoke, `.github/workflows/installer-smoke.yml:1094` |
-| over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 3 `service uninstall`, 2 `service stop --for-upgrade`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1945` |
+| the BUILT per-Machine MSI's `CustomAction` table: nine EXE actions, all from `roomlerdw_exe`, `EnableSystemContext` without `msidbCustomActionTypeContinue`; the built launcher hands back `--version`'s 0, an unknown verb's 2, its own 127000002 with no `roomlerd.exe` beside it, and 127000216 within 20 s beside one that is a text file | installer-smoke, `.github/workflows/installer-smoke.yml:1124` |
+| over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 3 `service uninstall`, 2 `service stop --for-upgrade`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1975` |
 | a step started as the launcher starts it says `console_window=no` and leaves its whole record | `a_step_the_launcher_starts_says_its_console_has_no_window`, `crates/agent-core/src/logging.rs:2283` |
 | the launcher is in both shipping MSIs' payloads | release-agent's import audit, `.github/workflows/release-agent.yml:2108`, `:2156` |
 
@@ -3758,7 +3825,7 @@ folder they name from the system, never from the environment they were started w
 | The one-time folder move | Only for the account that owns the folders (`may_migrate`): never in an installer step, and only over folders in the profile the system names for the account the process runs as (its profile list entry, found by its SID; on Unix its home in the account database, `own_home`), by no link below it (`kept_in_place`). On Linux the move of root's config into `/etc/roomler` keeps the same rule. A folder left in place says why in the daemon's log, and the read-both resolution keeps working. The Windows machine folder is never moved (FR-145 P3b): a device installed before rc.194 may keep the older machine folder (its path is under **How the folder move runs** in [this section](#where-a-step-on-the-service-account-finds-its-folders-3702)), and the agent uses whichever one is present, the newer `%ProgramData%\roomler\roomler` when it is there (`resolve_machine_global`). | `crates/agent-core/src/appdirs.rs:1150`, `crates/agent-core/src/appdirs.rs:1159`, `crates/agent-core/src/appdirs.rs:1052`, `crates/agent-core/src/appdirs.rs:1345`, `crates/agent-core/src/appdirs.rs:963`, `crates/agent-core/src/appdirs.rs:833` |
 | The one-time sweep of the vacated install folder | Reached by handle from the folder it lives below (FR-145): the machine's `Program Files` for a per-Machine install; for a per-User one, the profile the system records for the step's own account, found by its SID, then `AppData\Local\Programs`. Each folder on the way is opened below the one above it, never through a link. The product files are deleted below the held folder, and the folder itself, when empty, through the held folder above it. A folder that is a link, or sits below one, is left as it is, with a line that names it. | `agents/roomlerd/src/install_cleanup.rs:310`, `agents/roomlerd/src/install_cleanup.rs:351` |
 | The service logs of the cleanup step (`cleanup-legacy-install --target-flavour perUser`, run by hand) | Both segments' `service-logs` (the `roomler` app segment's and the retired one's, below `ProgramData\roomler`), FR-145: `ProgramData` held by handle, `roomler\<segment>` walked below it, never through a link, and `service-logs` removed bottom-up by handle through that walk (`HeldPath::remove_tree`). A link on the way or in the tree is never followed and never deleted: that tree stays, with a line that names the link, and the other segment's is still handled. | `agents/roomlerd/src/install_cleanup.rs:1136`, `agents/roomlerd/src/install_cleanup.rs:1167` |
-| The per-user data trees of the cleanup step (`cleanup-legacy-install --target-flavour perMachine`, run by hand; the package's own custom action stops at the same-flavour check) | The step deletes the Scheduled Tasks of the account signed in to its session, and no other account's ([#3801](#what-the-per-user-arm-of-the-clean-up-removes-3801)): that account's `Roomler-<SID>`, and `Roomler` or the one under the retired name when their principal is that account, each ended before it is deleted, and then it stops that account's daemon still running ([#3885](#the-accounts-running-daemon-3885)). Then it removes the four data trees (the `roomler` app segment and the retired one, each under `AppData\Local` and `AppData\Roaming`) below the profile the system records for the account signed in to the step's session (`plan_per_user_removal`). FR-145: that account is told by its SID, from the session's user and domain names (`session_account_sid`: `WTSQuerySessionInformationW`, then `LookupAccountNameW`, a user account only), and its profile is `ProfileList\<SID>` (`profile_of_account`), never a folder named after the user. Each tree is reached by handle from that profile, each folder on the way opened below the one above it and never through a link, and removed bottom-up by handle through the walk that checked it (`remove_per_user_trees`). A link on the way or in a tree is never followed and never deleted: that tree is left in place with a line that names the link, and the other trees are still handled. When the step cannot read the SID of the account it runs as, or runs on the service account, which `is_service_account` names as the pin does, it looks up no profile and removes no tree, the Scheduled Task clean-up still runs, and its line says both. With nobody signed in to its session, or an account it cannot tell, it removes no tree and no task; when the system records no profile for that account, it removes no tree. Its lines say which. | `agents/roomlerd/src/install_cleanup.rs:235`, `agents/roomlerd/src/install_cleanup.rs:456`, `agents/roomlerd/src/service/user_task.rs:469`, `agents/roomlerd/src/install_cleanup.rs:560`, `agents/roomlerd/src/install_cleanup.rs:1000`, `agents/roomlerd/src/install_cleanup.rs:1052`, `agents/roomlerd/src/system_context/user_profile.rs:62`, `crates/agent-core/src/appdirs.rs:450`, `crates/agent-core/src/appdirs.rs:512` |
+| The per-user data trees of the cleanup step (`cleanup-legacy-install --target-flavour perMachine`, run by hand; the package's own custom action stops at the same-flavour check) | The step deletes the Scheduled Tasks of the account signed in to its session, and no other account's ([#3801](#what-the-per-user-arm-of-the-clean-up-removes-3801)): that account's `Roomler-<SID>`, and `Roomler` or the one under the retired name when their principal is that account, each ended before it is deleted, and then it stops that account's daemon still running ([#3885](#the-accounts-running-daemon-3885)). Then it removes the four data trees (the `roomler` app segment and the retired one, each under `AppData\Local` and `AppData\Roaming`) below the profile the system records for the account signed in to the step's session (`plan_per_user_removal`). FR-145: that account is told by its SID, from the session's user and domain names (`session_account_sid`: `WTSQuerySessionInformationW`, then `LookupAccountNameW`, a user account only), and its profile is `ProfileList\<SID>` (`profile_of_account`), never a folder named after the user. Each tree is reached by handle from that profile, each folder on the way opened below the one above it and never through a link, and removed bottom-up by handle through the walk that checked it (`remove_per_user_trees`). A link on the way or in a tree is never followed and never deleted: that tree is left in place with a line that names the link, and the other trees are still handled. When the step cannot read the SID of the account it runs as, or runs on the service account, which `is_service_account` names as the pin does, it looks up no profile and removes no tree, the Scheduled Task clean-up still runs, and its line says both. With nobody signed in to its session, or an account it cannot tell, it removes no tree and no task; when the system records no profile for that account, it removes no tree. Its lines say which. | `agents/roomlerd/src/install_cleanup.rs:235`, `agents/roomlerd/src/install_cleanup.rs:456`, `agents/roomlerd/src/service/user_task.rs:470`, `agents/roomlerd/src/install_cleanup.rs:560`, `agents/roomlerd/src/install_cleanup.rs:1000`, `agents/roomlerd/src/install_cleanup.rs:1052`, `agents/roomlerd/src/system_context/user_profile.rs:62`, `crates/agent-core/src/appdirs.rs:450`, `crates/agent-core/src/appdirs.rs:512` |
 
 **Which tree an account's folders are in (#3747).** An account's tree is the one that holds its
 config folder: the NEW one when it holds one, else the OLD one when it holds one. Only when
@@ -6657,7 +6724,7 @@ daemon stops by itself: it marks the run as ended well (`terminate_signal`) and 
 exit routes and its DNS steer out of the Mac (`purge_after_daemon`, both in `app.rs`). One
 that still runs 5 s later (`exit timeout` in `launchctl print`) is killed. CI's macOS 15
 runner reads that whenever the package changes, and also that launchd starts a program
-with other bytes in the job it holds (`.github/workflows/installer-smoke.yml:4252-4304`).
+with other bytes in the job it holds (`.github/workflows/installer-smoke.yml:4312-4364`).
 
 The plist is written beside the one in place and moved over it, so a copy that fails
 leaves the old one whole.
