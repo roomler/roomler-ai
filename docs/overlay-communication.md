@@ -339,7 +339,7 @@ datagrams before the daemon reads them, and TCP inside the tunnel reads every
 drop as congestion: CPU idle, throughput low. So every direct carrier socket
 asks for **7 MiB each way** as it is bound. That is `tune_carrier`
 (`crates/tunnel-core/src/overlay/sockbuf.rs:145`), called from the one seam that
-binds them all, `bind_direct_socket` (`direct.rs:1743`).
+binds them all, `bind_direct_socket` (`direct.rs:1754`).
 
 ```mermaid
 flowchart LR
@@ -1155,7 +1155,7 @@ with the floor off the other two did nothing: the stamp's probe never started, a
 establishing pair waited in `derping` with no carrier and no deadline. The relay
 coordinator now holds the opener, and the first DERP verdict that finds no mux opens
 it, once (`RelayCoordinator::open_derp_mux_for_verdict`,
-`crates/tunnel-core/src/overlay/relay_link.rs:876`).
+`crates/tunnel-core/src/overlay/relay_link.rs:990`).
 
 ```mermaid
 flowchart TD
@@ -1189,10 +1189,10 @@ flowchart TD
   `ROOMLERD_OVERLAY_DERP_START_BOUND` (§9).
 - **A WS that never registers reads down from the moment it was opened.** After
   `DERP_WS_DOWN_EVIDENCE` (60 s, `relay_link.rs:123`) the verdict is one this node
-  cannot serve (`derp_servable`, `:911`): the pair takes the tier it would have had
+  cannot serve (`derp_servable`, `:1025`): the pair takes the tier it would have had
   without the verdict, and its relay requests report `derp_mux_failed`
-  (`derp_evidence_failed`, `:971`). A single-relay dialer asks the server for nothing
-  (its anchor does), so it sends one request only to report (`request`, `:1931`). The
+  (`derp_evidence_failed`, `:1085`). A single-relay dialer asks the server for nothing
+  (its anchor does), so it sends one request only to report (`request`, `:2045`). The
   grant that answers it is dropped, as PR-B2's warm leg drops its own; the re-stamp is
   what moves the anchor back to TURN, and the dialer dials the anchor's relayed address
   as before.
@@ -1261,7 +1261,7 @@ flowchart TD
   through a regional outage, as before: falling back without the evidence would only
   make the server push the pin again.
 - **Each wait says why**, one line a peer per reason per 5 minutes
-  (`note_derp_wait`, `:907`): the stamp waits on the mux, a carrier build is withheld
+  (`note_derp_wait`, `:1062`): the stamp waits on the mux, a carrier build is withheld
   until it registers, or the node cannot serve the verdict. Before #2992 a stamped pair
   that never moved logged nothing.
 
@@ -1442,7 +1442,7 @@ match this node`), and an org-relay grant that needs them is refused.
       T -->|"the peer's WireGuard handshake on it"| M["the pair moves"]
       T -->|"nobody within its window"| S["the pair stays on /derp<br/>no strike, no second try"]
       T -->|"a direct probe wants the slot"| S
-      T -->|"/derp unanswered, or down,<br/>15 s after the link was ready"| I
+      T -->|"the /derp socket is down,<br/>15 s after the link was ready"| I
       style M fill:#d7f8d7
       style S fill:#d7f8d7
   ```
@@ -1475,6 +1475,54 @@ match this node`), and an org-relay grant that needs them is refused.
   during which nobody looks. A regrade tries one address. The anchor's list does not say
   which of its addresses is for whom, so that one can be another device's or a dead one, and
   the pair then stays on `/derp` until a later regrade.
+* **A `/derp` link that nobody answers on is no carrier** (#5321). The floor is up at this
+  end and reaches nobody, because the peer's own `/derp` is down. The sweep gives such a
+  link up after 20 to 45 s and puts the next one in its place in the same moment, and the walk
+  builds a relay link only for a peer without a carrier. So nobody came to that pair: the end
+  that dials the anchor's address stayed on its floor with the address in its netmap, and an
+  anchor asked for a relay twice more and never again, because each dead floor began the wait
+  before the next request anew. Now such a pair is looked at on every 5 s tick
+  (`try_beside_a_mute_derp`,
+  `crates/tunnel-core/src/overlay/runtime/relay_try.rs:302`):
+
+  ```mermaid
+  flowchart TD
+      F["the pair is on a /derp link"] --> A{"was it ever answered?"}
+      A -->|"yes"| N["nothing of this applies"]
+      A -->|"no: 15 s old, or the one before it went silent"| P{"is /derp the pair's place?<br/>a pin, a DERP verdict, a path<br/>too small for TURN"}
+      P -->|"yes"| N
+      P -->|"no"| R{"which end is this?"}
+      R -->|"the dialler"| D["dial an address of the anchor's:<br/>a new one at once, the same one<br/>again after 60 s to 5 min"]
+      R -->|"the anchor"| K["ask for an allocation as before:<br/>from the third dead link on<br/>after 60 s to 5 min"]
+      D --> B["tried beside /derp"]
+      K --> B
+      B -->|"the peer's WireGuard handshake on it"| M["the pair moves"]
+      B -->|"nobody"| S["the pair stays on /derp,<br/>which answers when it is back"]
+      style N fill:#d7f8d7
+      style M fill:#d7f8d7
+  ```
+
+  - **It moves on an answer only.** While its own `/derp` socket is up, an end does not put a
+    relay link in the place of a `/derp` link that was never answered, however long that is
+    silent (`ReadyLink::beside_only`). It used to after 15 s. At a start the server's first
+    word can make the end that dials the owner of an address for a moment. That end then sat
+    on its own address, where nobody dials it, for a minute. Where TURN is stopped
+    too, the pair does not go to and fro between two dead links, no dialler is held to be
+    unable to dial, and `/derp` is there when it comes back.
+  - **The `/derp` link is not given up while the try runs**, or the try would end with it.
+  - **What it costs.** A dial costs the server nothing: no request, no allocation. The wait
+    before an anchor asks again is the one there was (60, 120, 240, then 300 s,
+    `relay_death_backoff`). It runs out now, and one request ends it. The fourth request
+    inside 10 minutes lets the server pin the pair to `/derp` for 30 minutes, as ever. An
+    end that cannot hold `/derp` reports so, and that report ends the pin
+    ([§6](#6-derp-in-detail)).
+  - **Several addresses.** The list of an anchor on an older release does not say whose
+    address is whose. The dialler goes through them, 10 s each, and does not stop at one that
+    is another device's.
+  - **An older peer.** Each end acts for itself. A dialler with this change brings the pair up
+    with any anchor. An older dialler stays on its `/derp` link as long as its `/derp` socket is up, as before.
+
+  The switch is `ROOMLERD_OVERLAY_DERP_MUTE_RELAY` (§9). It needs `…_RELAY_MBB`.
 * **Strategy recompute** — a peer's `srflx_endpoints` arrive on a *later* trickle
   than its join, so during that window a UDP-capable peer briefly looks
   UDP-blocked. The relay coordinator therefore stores the strategy each link was
@@ -1843,8 +1891,8 @@ counters. When boringtun's own handshake expiry marks a carrier dead, the
 rebuild WARN now says so (`overlay: relay carrier's WireGuard handshake expired
 (its own initiation went unanswered for 90 s …)`), where it used to blame a
 `/derp` WS that never closed
-(`crates/tunnel-core/src/overlay/runtime/establish.rs:684`, `:800`, and the
-direct carrier's line at `:763`).
+(`crates/tunnel-core/src/overlay/runtime/establish.rs:698`, `:814`, and the
+direct carrier's line at `:777`).
 
 ### Only the daemon holds the TUN device
 
@@ -2308,6 +2356,7 @@ prefix is still honoured.
 | `…_DATA_PROOF` | **on** (#3618) | a direct carrier that never brought a data packet is asked before the one-way count gives it up, and the address of one that answers is passed by for 15 minutes: from its tier's second loss in an hour on, and in place of a direct path that works from the first ([a path that passes handshakes and loses data](overlay-nat-traversal.md#a-path-that-passes-handshakes-and-loses-data)); off = 60 s each time. It acts on its own node only |
 | `…_DERP_QUIET` | **on** (FR-139) | the `/derp` writer drops a carrier frame that was queued before its socket registered, for a carrier a direct one has replaced since: a restart's stray frame, which an older peer follows ([verify, then follow](overlay-nat-traversal.md#verify-then-follow-the-demote-follow-is-make-before-break-fr-139)); off = it goes out |
 | `…_DERP_START_BOUND` | **on** (#5321) | the `/derp` socket of the start reads down when it has not registered within 60 s, so its floors give way to a relay and the server is told (§6); off = it reads up until a socket it had closes. It acts on its own node only |
+| `…_DERP_MUTE_RELAY` | **on** (#5321) | a pair on a `/derp` link that nobody answers on gets its relay link tried beside it, dialled or allocated, and the wait before a relay is asked for again runs out (§8); off = the end that dials stays on `/derp` until somebody answers there, and after three dead links in a row no relay is asked for, as before. It needs `…_RELAY_MBB`, and acts on its own node only |
 | `…_ORG_RELAY` | off | ride a tenant-owned org relay when the server mints a session for a pair (FR-19 P4b); serving is `RELAY_SERVER_ENABLED` |
 | `…_PATHMON` | **on** | path-monitor telemetry (`on`/`shadow`/`off`). Selection is always monitor-driven since rc.282 — non-`on` values only silence the 10-min decision summaries |
 | `…_ROUTE_EVENTS` | **on** | event-driven route guard: OS route-change subscription driving immediate re-asserts; off = 2 s blind tick only |

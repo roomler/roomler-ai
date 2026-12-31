@@ -793,6 +793,17 @@ pub fn derp_start_bound_enabled() -> bool {
     on_unless_switched_off("OVERLAY_DERP_START_BOUND")
 }
 
+/// #5321 — a `/derp` link that nobody answers on is no carrier
+/// (`ROOMLERD_OVERLAY_DERP_MUTE_RELAY`, default ON; `runtime/relay_try.rs`,
+/// "A `/derp` link that nobody answers on"): after 15 s without an answer this end tries
+/// the relay address it has beside it, and it asks for a relay again when its wait is over.
+/// `=0` ⇒ it stays on `/derp` until somebody answers there, and after three dead links it
+/// asks no more, as before. It needs `ROOMLERD_OVERLAY_RELAY_MBB`, and acts on this node
+/// only.
+pub fn derp_mute_relay_enabled() -> bool {
+    on_unless_switched_off("OVERLAY_DERP_MUTE_RELAY")
+}
+
 /// A default-ON node switch: only an explicit `0`/`false`/`no`/`off` turns it
 /// off.
 fn on_unless_switched_off(suffix: &str) -> bool {

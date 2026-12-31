@@ -3918,6 +3918,8 @@ impl OverlayRuntime {
                                 super::netcheck::invalidate_on_network_change();
                                 netcheck_next = Instant::now() + Duration::from_secs(60);
                                 if let Some(coord) = relay.as_mut() {
+                                    // #5321 — nor does a relay address that met nobody.
+                                    coord.forget_dials();
                                     coord.set_udp_dialer_ok(super::dialer::udp_dialer_ok());
                                     // B3 — the invalidate above just emptied
                                     // the slot; mirror the absence so roles
@@ -6817,6 +6819,7 @@ mod tests {
                 supports_quic: true,
                 single_relay: Some(false),
                 relay_kind: RelayKind::Turn,
+                beside_only: false,
                 subnets: Vec::new(),
             };
             g.rt.install_built(&mut g.wg, &mut g.by_node, &g.tun, link, Some(ours))
