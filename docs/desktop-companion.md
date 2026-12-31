@@ -2793,7 +2793,7 @@ flowchart TD
 - **A restart, not a loop.** launchd relaunches the net's exit as it does any non-zero exit, one start per 10 s at most
   (the plist's `ThrottleInterval`). The net marks no clean shutdown, so a run that it ends before the run has been
   healthy for 5 minutes counts as a crash at the next start, as any other would, and the crash-loop rollback still
-  counts it (`app.rs:4912`). A relaunched daemon makes a new connection at its start, and the first read decides for it.
+  counts it (`app.rs:4900`). A relaunched daemon makes a new connection at its start, and the first read decides for it.
 - **Why a code of its own.** 9, `RESTART_REQUESTED_EXIT_CODE`, is a requested restart: it says no failure happened, and
   the macOS (FR-43) and Windows supervisors keep it out of their crash records. The net's exit is a failure, so it
   leaves with 32, `APPKIT_ENDED_EXIT_CODE`, which no other exit in the tree uses, which is outside the Linux units'
@@ -3100,7 +3100,7 @@ most 480 × 240 logical. On a Mac, since #3999, that screen is the one the point
 |---|---|---|
 | macOS | 480 × 240 pt | `agents/roomlerd/src/indicator/mac.rs:132`, `:809` |
 | X11 | 480 × 236 at the desktop's scale | `agents/roomlerd/src/indicator/x11.rs:102`, `:628` |
-| Windows | 460 × 232 physical px, no larger in logical units | `agents/roomlerd/src/indicator/win.rs:135`, `:610` |
+| Windows | 460 × 232 physical px, no larger in logical units | `agents/roomlerd/src/indicator/win.rs:135`, `:623` |
 
 The prompt opens in the middle of its screen. Where the middle comes within 16 of that
 box, the prompt opens 16 below it instead, at y 304. On a screen too short for that, the

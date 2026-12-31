@@ -75,6 +75,9 @@ struct RuntimeSlot {
     /// [`tell_lan`] of the newest connect, which ends the one before it.
     lan_look: Option<crate::signaling::AbortOnDrop>,
     evt_tx: mpsc::Sender<OverlayEvent>,
+    /// #5343 — the runtime's task, which [`end_org`] waits for. A slot that goes
+    /// another way lets it run to its end by itself.
+    run: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// #3471 — tells a runtime what the look at the LAN addresses found, once more
@@ -448,7 +451,7 @@ pub(crate) async fn maybe_start(
         .with_org_primary(!cfg.derived_org);
     // FIELD: endpoints are advertised lazily — the relay coordinator
     // trickles each relayed address post-allocation — so join carries none.
-    tokio::spawn(rt.run(evt_rx, Vec::new()));
+    let run = tokio::spawn(rt.run(evt_rx, Vec::new()));
     info!("overlay: node runtime started (relay mode)");
     // rc.307 (B) — remember it for the next session's re-attach, under THIS
     // org's key. Replacing a fingerprint-mismatched entry drops the old
@@ -463,6 +466,7 @@ pub(crate) async fn maybe_start(
                 fingerprint,
                 lan_look: tell_lan(lan, looks, &evt_tx),
                 evt_tx: evt_tx.clone(),
+                run: Some(run),
             },
         );
     Some(evt_tx)
@@ -607,26 +611,79 @@ fn systun_tun_factory() -> Option<TunFactory> {
     None
 }
 
-/// Multi-org — release everything process-wide an org held: its per-org TUN
-/// device claim, and the netstack surface if it owned that.
+/// #5343 — how long [`end_org`] waits for the runtime to end: it reverts its
+/// NAT, its names and its resolver first, some of them with a program of the
+/// system.
+const RUNTIME_ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// #5343 — ends what an org holds of the network in this process, and returns
+/// when it is free: its overlay runtime, then its interface and its SOCKS port.
+/// The end of an org's loop calls it, whether another loop follows or none.
 ///
-/// Called when an org's supervised loop ENDS for good (disabled, removed,
-/// terminal error) — until now the address stayed up until the daemon
-/// restarted (docs/multi-org.md §12). Harmless but untidy, and on a
-/// long-lived multi-org host the litter accumulates.
+/// ⚠️ Only once the loop has ended, for that holds the runtime's channel too and
+/// the runtime ends when the last holder lets go. Nothing is said to the server:
+/// the device's row there and its address stay what they are.
+pub async fn end_org(tenant: &str) {
+    let slot = RUNTIME_SLOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(tenant);
+    if let Some(RuntimeSlot {
+        lan_look,
+        evt_tx,
+        run,
+        ..
+    }) = slot
+    {
+        drop(lan_look);
+        drop(evt_tx);
+        if let Some(run) = run
+            && tokio::time::timeout(RUNTIME_ENDS_WITHIN, run)
+                .await
+                .is_err()
+        {
+            warn!(
+                org = %tenant,
+                waited_secs = RUNTIME_ENDS_WITHIN.as_secs(),
+                "overlay: the org's node runtime has not ended in time"
+            );
+        }
+    }
+    // Letting an interface go can wait for the system.
+    let key = tenant.to_string();
+    let fronts = tokio::task::spawn_blocking(move || release_org(&key)).await;
+    for front in fronts.unwrap_or_default() {
+        // Aborted: its listener closes when the task is dropped.
+        let _ = front.await;
+    }
+}
+
+/// Multi-org — release everything process-wide an org held: its per-org TUN
+/// device claim, and the netstack surface if it owned that. The part of
+/// [`end_org`] that holds a handle and no runtime.
+///
+/// Until it was called the address stayed up until the daemon restarted
+/// (docs/multi-org.md §12). Harmless but untidy, and on a long-lived multi-org
+/// host the litter accumulates.
 ///
 /// No-op for anything the org never claimed (single-org daemons never
-/// register), so it is safe to call unconditionally on teardown.
-pub fn release_org(org_key: &str) {
+/// register), so it is safe to call unconditionally on teardown. Returns the
+/// SOCKS fronts it aborted, as [`release_netstack`] does.
+fn release_org(org_key: &str) -> Vec<tokio::task::JoinHandle<()>> {
     release_per_org_tun(org_key);
-    release_netstack(org_key);
+    release_netstack(org_key)
 }
 
 /// Hand this org's loopback SOCKS port back when its loop ends, so an org
 /// configured onto the same port can take it on its next reconnect instead
 /// of withholding forever.
+///
+/// #5343 — and its front with it, whose task this aborts and returns: the port
+/// is free once that has ended. A front that stayed answered on the port for a
+/// stack that was gone, and kept the port from the org that claimed it next.
 #[cfg(feature = "overlay-netstack")]
-fn release_netstack(org_key: &str) {
+fn release_netstack(org_key: &str) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut fronts = Vec::new();
     let mut ports = SOCKS_PORTS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ports) = ports.as_mut() {
         let freed: Vec<u16> = ports
@@ -636,13 +693,37 @@ fn release_netstack(org_key: &str) {
             .collect();
         for p in freed {
             ports.remove(&p);
+            if let Some(front) = socks_fronts().remove(&p) {
+                front.abort();
+                fronts.push(front);
+            }
+            if let Some(listening) = SOCKS_LISTENING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+            {
+                listening.remove(&p);
+            }
             info!(org = %org_key, port = p,
                 "overlay netstack: released the org's loopback SOCKS port");
         }
     }
+    drop(ports);
+    // The stack is gone with the runtime: `roomler ping` says so.
+    if let Some(handles) = NS_HANDLES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        && let Some(handle) = handles.get(org_key)
+    {
+        handle.send_replace(None);
+    }
+    fronts
 }
 #[cfg(not(feature = "overlay-netstack"))]
-fn release_netstack(_org_key: &str) {}
+fn release_netstack(_org_key: &str) -> Vec<tokio::task::JoinHandle<()>> {
+    Vec::new()
+}
 
 /// Multi-org v2 — per-org TUN devices, keyed by tenant. Same process-lifetime
 /// reuse contract as [`SYSTUN_CACHE`] (incl. the `overlay_tun_persist` kill
@@ -823,21 +904,15 @@ fn netstack_tun_factory(
     // Bind this org's front exactly once — a repeat call for the same port
     // is a reconnect, and the running front is already subscribed to the
     // org's channel.
-    let bind_needed = {
-        let mut bound = SOCKS_BOUND.lock().unwrap_or_else(|e| e.into_inner());
-        bound
-            .get_or_insert_with(Default::default)
-            .insert(socks_port)
-    };
-    if bind_needed {
+    socks_fronts().entry(socks_port).or_insert_with(|| {
         let handle_rx = handle_tx.subscribe();
         let org = org_key.to_string();
         tokio::spawn(async move {
             let l = bind_socks_front(socks_port, &org, SOCKS_BIND_FIRST_WAIT, SOCKS_BIND_MAX_WAIT)
                 .await;
             serve_socks5(handle_rx, view_rx, l).await;
-        });
-    }
+        })
+    });
 
     let org = org_key.to_string();
     Some(Box::new(move |ip, nm, mtu| {
@@ -853,13 +928,20 @@ fn netstack_tun_factory(
     }))
 }
 
-/// Ports whose SOCKS front task is already running — from its first bind
-/// attempt on, so a reconnect never starts a second one.
+/// The SOCKS front's task of each port, from its first bind attempt on, so a
+/// reconnect never starts a second one. [`release_netstack`] ends it (#5343).
 #[cfg(feature = "overlay-netstack")]
-static SOCKS_BOUND: std::sync::Mutex<Option<std::collections::BTreeSet<u16>>> =
-    std::sync::Mutex::new(None);
+static SOCKS_FRONTS: std::sync::Mutex<
+    std::collections::BTreeMap<u16, tokio::task::JoinHandle<()>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Ports whose SOCKS front is LISTENING. [`SOCKS_BOUND`] holds a port from
+#[cfg(feature = "overlay-netstack")]
+fn socks_fronts()
+-> std::sync::MutexGuard<'static, std::collections::BTreeMap<u16, tokio::task::JoinHandle<()>>> {
+    SOCKS_FRONTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Ports whose SOCKS front is LISTENING. [`SOCKS_FRONTS`] holds a port from
 /// the moment its task starts trying; this one only once the bind succeeded.
 #[cfg(feature = "overlay-netstack")]
 static SOCKS_LISTENING: std::sync::Mutex<Option<std::collections::BTreeSet<u16>>> =
@@ -1331,6 +1413,44 @@ mod netstack_front_bind_tests {
         assert_eq!(l.local_addr().expect("the front's address").port(), port);
         assert!(socks_front_listening(port), "and then says it is listening");
     }
+
+    /// #5343 — the port is free when its org has ended: nobody answers on it, and the
+    /// next org that names it gets a front of its own, on its own stack. The front used
+    /// to stay for the life of the process, on the stack of the org that had left.
+    #[tokio::test]
+    async fn the_end_of_an_org_frees_its_socks_port() {
+        use super::{OverlayView, end_org, netstack_tun_factory, watch};
+        let port = {
+            let any = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a free port");
+            any.local_addr().expect("its address").port()
+        };
+        let (view, _) = watch::channel(OverlayView::default());
+        let answers = || tokio::net::TcpStream::connect(("127.0.0.1", port));
+        let listening = async || {
+            for _ in 0..500 {
+                if socks_front_listening(port) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        };
+        for (org, other) in [("t-5343-a", "t-5343-b"), ("t-5343-b", "t-5343-a")] {
+            assert!(netstack_tun_factory(port, view.subscribe(), org).is_some());
+            assert!(listening().await, "{org}");
+            answers().await.expect("the front");
+            assert!(
+                netstack_tun_factory(port, view.subscribe(), other).is_none(),
+                "one org a port"
+            );
+            end_org(org).await;
+            assert!(!socks_front_listening(port), "{org}");
+            assert!(
+                answers().await.is_err(),
+                "{org} left, and its front with it"
+            );
+        }
+    }
 }
 
 /// #2836 — a child process never holds a socket this daemon opened.
@@ -1651,6 +1771,7 @@ mod runtime_alive_tests {
                     },
                     lan_look: None,
                     evt_tx,
+                    run: None,
                 },
             );
         assert!(runtime_alive(tenant), "the runtime runs");
@@ -1665,6 +1786,44 @@ mod runtime_alive_tests {
             .unwrap_or_else(|e| e.into_inner())
             .remove(tenant);
         assert!(!runtime_alive(tenant), "the overlay was turned off");
+    }
+
+    /// #5343 — what follows an org's loop begins on a network that is free: the
+    /// runtime is told by the end of its channel, and waited for.
+    #[tokio::test]
+    async fn the_end_of_an_org_waits_for_its_runtime() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tenant = "t-5343-end-org";
+        end_org(tenant).await; // an org that holds nothing
+        let (evt_tx, mut evt_rx) = mpsc::channel::<OverlayEvent>(1);
+        let reverted = Arc::new(AtomicBool::new(false));
+        let reverts = reverted.clone();
+        let run = tokio::spawn(async move {
+            while evt_rx.recv().await.is_some() {}
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            reverts.store(true, Ordering::SeqCst);
+        });
+        let slot = RuntimeSlot {
+            fingerprint: RuntimeFingerprint {
+                wg_public_key: "pk".into(),
+                netstack_port: None,
+                advertised_routes: Vec::new(),
+                exit_node: None,
+                tenant_id: tenant.into(),
+                server_url: "https://example.invalid".into(),
+            },
+            lan_look: None,
+            evt_tx,
+            run: Some(run),
+        };
+        RUNTIME_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tenant.to_string(), slot);
+        assert!(runtime_alive(tenant));
+        end_org(tenant).await;
+        assert!(reverted.load(Ordering::SeqCst), "it ended first");
+        assert!(!runtime_alive(tenant));
     }
 }
 
@@ -1716,6 +1875,7 @@ mod lan_look_tests {
                 fingerprint: fingerprint_of(&cfg, &keypair),
                 lan_look: None,
                 evt_tx,
+                run: None,
             };
             RUNTIME_SLOTS.lock().unwrap().insert(tenant.into(), slot);
             let dir = tempfile::tempdir().unwrap();
@@ -2379,6 +2539,7 @@ pub(crate) fn a_node_that_takes_nothing(cfg: &mut AgentConfig) -> mpsc::Receiver
         fingerprint: fingerprint_of(cfg, &keypair),
         lan_look: None,
         evt_tx,
+        run: None,
     };
     RUNTIME_SLOTS
         .lock()

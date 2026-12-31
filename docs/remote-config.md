@@ -653,7 +653,7 @@ is a tribool carried as a word, which the server reads with `pushed_tribool` and
 keeps in one spelling (`crates/modules/fleet/src/remote_config.rs:458`).
 It needs `MANAGE_AGENTS` alone. It reports `needs_restart`, because that read
 reaches it through the config fallbacks, registered once per process
-(`agents/roomlerd/src/app.rs:4674`).
+(`agents/roomlerd/src/app.rs:4662`).
 
 | pushed `ice_host_ipv6` | what the device's key becomes | what its sessions and tunnels offer after the restart |
 |---|---|---|
@@ -770,8 +770,8 @@ restart` under exec's own gates.
 
 **After the restart, a pushed value reaches what a local edit reaches.** A push
 writes the file that the daemon holding the control socket loaded at its start
-(`RemoteConfigServices::new`, `agents/roomlerd/src/app.rs:5465`, in the `run_cmd`
-that registered that file's fallbacks at `:4674`). `roomler config set` writes the
+(`RemoteConfigServices::new`, `agents/roomlerd/src/app.rs:5450`, in the `run_cmd`
+that registered that file's fallbacks at `:4662`). `roomler config set` writes the
 same file (`config_set`, `agents/roomlerd/src/localapi_state.rs:1745`), so the
 next start reads either the same way:
 
