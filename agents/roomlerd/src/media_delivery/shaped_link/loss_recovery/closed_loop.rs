@@ -219,7 +219,9 @@ pub(super) async fn over(
                 written.fetch_add(len as u64, Ordering::Relaxed);
                 inflight.fetch_sub(len as u64, Ordering::Relaxed);
                 *head.lock().unwrap() = None;
-                let carried = writing.as_ref().and_then(Writing::carried);
+                // With no association to ask, the video's own bytes.
+                let own = (queue_time == QueueTime::Agent).then_some(len as u64);
+                let carried = writing.as_ref().and_then(Writing::carried).or(own);
                 sink.record_on(len as u64, began.elapsed(), k == 0, carried);
                 if let Some(w) = writing {
                     w.taken();

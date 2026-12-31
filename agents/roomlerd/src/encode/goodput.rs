@@ -161,12 +161,10 @@ pub struct BlockedSend {
 }
 
 impl BlockedSend {
-    /// #5466 — the path's, not the video's share of it.
-    pub fn whole(self) -> Self {
-        Self {
-            bytes: self.path.unwrap_or(self.bytes),
-            ..self
-        }
+    /// #5466 — the path's, not the video's share of it, where that is known.
+    pub fn whole(self) -> Option<Self> {
+        let bytes = self.path?;
+        Some(Self { bytes, ..self })
     }
 }
 
@@ -536,8 +534,8 @@ mod tests {
             path: Some(75_000),
             ..sample(10_000, 200)
         };
-        let alone = sample(10_000, 200).whole();
-        for (read, bps) in [(sent, 400_000), (sent.whole(), 3_000_000), (alone, 400_000)] {
+        assert_eq!(sample(10_000, 200).whole(), None, "nobody said");
+        for (read, bps) in [(sent, 400_000), (sent.whole().unwrap(), 3_000_000)] {
             let mut e = GoodputEstimator::new();
             assert!(e.observe_window(&[read], t0));
             assert_eq!(e.estimate_bps(t0), Some(bps));

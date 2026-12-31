@@ -297,17 +297,17 @@ impl GovernorFlags {
             viewer_rate_clamp: super::viewer_rate_clamp_enabled(),
             queue_drain: super::queue_drain_enabled(),
             measured_evidence: super::measured_evidence_enabled(),
-            queue_time: true,
+            // #5466 — off in a pump whose sends do not say what the path carried,
+            // the VP9-444 one's: the video's share would pass for the path's rate.
+            queue_time: false,
             slow_start: super::rate_slow_start_enabled(),
             ratectl: super::ratectl_mode(),
         }
     }
 
-    /// [`Self::from_env`] for a session on `paths`, read once at its open.
-    #[cfg_attr(
-        not(any(feature = "ffmpeg-encoder", feature = "vp9-444")),
-        allow(dead_code)
-    )]
+    /// [`Self::from_env`] for the FFmpeg pump's session on `paths`, read once at its
+    /// open.
+    #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
     pub(crate) fn for_session(paths: &crate::media_paths::MediaPaths) -> Self {
         Self {
             queue_time: paths.is_new(crate::media_paths::MediaPath::QueueTime),
@@ -1671,7 +1671,7 @@ impl RateGovernor {
         // #5466 — a direct path's, whole; the video's share is of its sends alone.
         let mut whole = Vec::new();
         if !constrained {
-            whole.extend(samples.iter().map(|s| s.whole()));
+            whole.extend(samples.iter().filter_map(|s| s.whole()));
         }
         samples.retain(|s| s.bytes > 0);
         let blocked_sends_n = samples.len() as u32;
@@ -3792,7 +3792,7 @@ mod tests {
         let mut t = start;
         for _ in 0..windows {
             for _ in 0..12 {
-                sink.record(bytes, Duration::from_micros(20_248));
+                sink.record_on(bytes, Duration::from_micros(20_248), false, Some(bytes));
             }
             t += Duration::from_secs(2);
             g.tick_viewer_window(t, 30, || 0, || 0, || 0, false, |o| o, 0);
@@ -3879,8 +3879,9 @@ mod tests {
         let start = Instant::now();
         let mut g = RateGovernor::new(30, DEPTH, GovernorFlags::default(), 0, None, start);
         let (sink, nominal, mut t) = (g.goodput_sink(), crate::encode::MIN_BITRATE_BPS, start);
+        const TOOK: Duration = Duration::from_micros(20_248);
         for _ in 0..3 {
-            (0..12).for_each(|_| sink.record(2_000, Duration::from_micros(20_248)));
+            (0..12).for_each(|_| sink.record_on(2_000, TOOK, false, Some(2_000)));
             t += Duration::from_secs(2);
             g.tick_viewer_window(t, 30, || 0, || 0, || 0, true, |o| o, 0);
             g.pre_encode_tick(CEILING, nominal, true, 0, t);
@@ -3924,6 +3925,9 @@ mod tests {
         assert_eq!(on, ((Some(8_000_000), None), Some(400_000), nominal));
         let off = read(false, share);
         assert_eq!((off.1, off.2), (on.1, on.2), "as without it");
+        // A send that does not say what the path carried is no reading of it.
+        let silent = read(true, |s| s.record_frame(1_000, TOOK, false));
+        assert_eq!(silent, ((None, None), Some(400_000), nominal));
         // 400 kbit/s of a path of 800.
         let slow = read(true, |s| s.record_on(1_000, TOOK, false, Some(2_000)));
         assert_eq!(slow.0, (Some(800_000), Some(680_000)));
@@ -3952,6 +3956,7 @@ mod tests {
         };
         assert!(of("") && of("sctp_pace"));
         assert!(!of("queue_time"));
+        assert!(!GovernorFlags::from_env().queue_time, "the VP9-444 pump");
     }
 
     /// FR-59 P3 — the case the whole program exists for: the agent's own

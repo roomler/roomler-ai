@@ -168,7 +168,7 @@ fn read(
     }
     sink.drain()
         .iter()
-        .map(|s| (s.whole().bytes, s.elapsed.as_millis()))
+        .filter_map(|s| Some((s.whole()?.bytes, s.elapsed.as_millis())))
         .collect()
 }
 
@@ -237,7 +237,7 @@ fn a_reading_counts_bytes_from_lump_to_lump() {
     let read = sink.drain();
     let read: Vec<_> = read
         .iter()
-        .map(|s| (s.whole().bytes, s.elapsed.as_millis()))
+        .filter_map(|s| Some((s.whole()?.bytes, s.elapsed.as_millis())))
         .collect();
     assert_eq!(read, [(8_000, 60), (3_000, 300), (6_000, 60)]);
     // 1.6 Mbit/s in lumps of 100 ms, after 250 with nothing, which are in the first.
@@ -248,7 +248,7 @@ fn a_reading_counts_bytes_from_lump_to_lump() {
         q.sent.store(out + (at - 900) / 100 * 20_000, Relaxed);
         w.shuts(0, 16_384, 150, t0 + ms(at));
     }
-    let read: Vec<_> = sink.drain().iter().map(|s| s.whole()).collect();
+    let read: Vec<_> = sink.drain().iter().filter_map(|s| s.whole()).collect();
     let bytes: u64 = read.iter().map(|s| s.bytes).sum();
     let took: u128 = read.iter().map(|s| s.elapsed.as_millis()).sum();
     assert_eq!((read.len(), bytes, took), (5, 100_000, 778));
@@ -546,7 +546,9 @@ fn arc_beside(
             out.bytes += f.len;
             marks.push_back((q.written.load(Relaxed), f.k));
             waits.push((now - f.at).as_secs_f64() * 1e3);
-            let carried = f.guard.as_ref().and_then(Writing::carried);
+            // With no association to ask, the video's own bytes.
+            let own = matches!(rules, Rules::Floor | Rules::Agent).then_some(f.len as u64);
+            let carried = f.guard.as_ref().and_then(Writing::carried).or(own);
             sink.record_on(f.len as u64, now - f.began, f.k == 0, carried);
             if let Some(guard) = f.guard {
                 guard.taken();

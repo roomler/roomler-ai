@@ -4506,7 +4506,7 @@ async fn media_pump_vp9_444_dc(
     let mut governor = crate::encode::governor::RateGovernor::new(
         target_fps,
         send_depth,
-        crate::encode::governor::GovernorFlags::for_session(&media_paths),
+        crate::encode::governor::GovernorFlags::from_env(),
         // FR-35 — the ceiling learner is field-verified on the FFmpeg pump
         // only; this pump keeps today's fixed ceiling in P1.
         0,
