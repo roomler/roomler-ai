@@ -4,6 +4,7 @@
 //! real [`RateGovernor`], a send task and SCTP's queue of 128 KiB onto a path
 //! that carries so much and loses nothing, on a clock the test turns.
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -308,6 +309,9 @@ enum Rules {
 
 /// SCTP's queue of what is not sent (`PENDING_QUEUE_BYTES`).
 const SCTP_HOLDS: usize = 128 * 1024;
+/// What a file's download and the video's send task write at once.
+const FILE_MESSAGE: usize = 64 * 1024;
+const VIDEO_MESSAGE: usize = 16 * 1024;
 const DESKTOP: (u32, u32) = (2560, 1600);
 const CEILING: u32 = 64_000_000;
 const DEPTH: usize = 6;
@@ -370,6 +374,19 @@ fn step(from: u64, at: u64, to: u64) -> impl FnMut(u64, u64) -> Way {
 /// `screen` says what frame `k` of 30 a second changes, bytes, for `secs` on
 /// the path `way` tells; as the pump on a direct session or on a relay.
 fn arc(
+    way: impl FnMut(u64, u64) -> Way,
+    secs: u64,
+    rules: Rules,
+    relayed: bool,
+    screen: impl Fn(u64) -> usize,
+) -> Seen {
+    arc_beside(0..0, way, secs, rules, relayed, screen)
+}
+
+/// [`arc`] with a file on its way in the seconds `file`: its messages and the
+/// video's wait for room in SCTP's queue one after the other.
+fn arc_beside(
+    file: Range<u64>,
     mut way: impl FnMut(u64, u64) -> Way,
     secs: u64,
     rules: Rules,
@@ -402,7 +419,7 @@ fn arc(
     let (mut carried, mut ledger, mut wait_ema, mut waits) = (0.0_f64, 0, 0.0_f64, Vec::new());
     let mut changes: Vec<(u64, u64)> = Vec::new();
     let (mut owed, mut encoded_at, mut out) = (0, 0, Seen::default());
-    let mut last = 0;
+    let (mut last, mut files_turn) = (0, false);
     for t in 0..secs * 1_000 {
         let now = t0 + ms(t);
         // The wire.
@@ -434,11 +451,25 @@ fn arc(
                     guard: w.as_ref().map(|w| w.writing(len, at, k == 0)),
                 });
             }
+            let room = SCTP_HOLDS - (q.written.load(Relaxed) - sent) as usize;
+            let on_file = file.contains(&(t / 1_000));
+            if on_file && (files_turn || writing.is_none()) {
+                if room < FILE_MESSAGE {
+                    break;
+                }
+                q.written.fetch_add(FILE_MESSAGE as u64, Relaxed);
+                files_turn = false;
+                continue;
+            }
             let Some(mut f) = writing.take() else {
                 break;
             };
-            let holds = (q.written.load(Relaxed) - sent) as usize;
-            let part = (SCTP_HOLDS - holds).min(f.rest);
+            let mut part = room.min(f.rest);
+            if on_file {
+                let whole = f.rest.min(VIDEO_MESSAGE);
+                part = if room < whole { 0 } else { whole };
+            }
+            files_turn = part > 0;
             q.written.fetch_add(part as u64, Relaxed);
             f.rest -= part;
             if f.rest > 0 {
@@ -527,6 +558,11 @@ fn person(k: u64) -> usize {
         (180..300, _) if k.is_multiple_of(15) => 200,
         _ => 0,
     }
+}
+
+/// 40 KB every other frame.
+fn busy(k: u64) -> usize {
+    if k.is_multiple_of(2) { 40_000 } else { 0 }
 }
 
 /// #5466 — on a direct path that carries less than the floor and loses nothing, a
@@ -677,11 +713,31 @@ fn a_fast_path_and_its_stalls_read_nothing_new() {
     assert!(shut > 0, "the stalls shut the gate, or this shows nothing");
 }
 
+/// A file on its way takes most of SCTP's queue, a reading is then the video's
+/// share of the path, and a lower target makes the share smaller again. The floor
+/// is where that ends, and a change is no later for it than without `queue_time`.
+#[test]
+fn a_file_beside_the_video_does_not_take_the_target_to_nothing() {
+    for bps in [3_000_000, 8_000_000] {
+        for screen in [person as fn(u64) -> usize, busy] {
+            let beside = |rules| arc_beside(20..60, steady(bps), 110, rules, false, screen);
+            let [off, agent, on] = [Rules::Off, Rules::Agent, Rules::On].map(beside);
+            let told = |r: &Seen| (r.target[59], r.target[109], r.three(20));
+            let all = [&off, &agent, &on].map(told);
+            println!("a file at {bps}: target at 59 and 109, ages: {all:?}");
+            for is in [&agent, &on] {
+                assert!(is.target.iter().skip(1).all(|&t| t >= 500_000), "{is:?}");
+                assert!(is.age(20, 50) <= off.age(20, 50), "{all:?}");
+                assert!(is.age(20, 90) <= off.age(20, 90), "{all:?}");
+            }
+        }
+    }
+}
+
 /// A path that gets faster is used as soon as with the agent's bytes alone, a few
 /// seconds more or less, and no later than without `queue_time`.
 #[test]
 fn a_path_that_rises_is_used_as_soon() {
-    let busy = |k: u64| if k.is_multiple_of(2) { 40_000 } else { 0 };
     for screen in [person as fn(u64) -> usize, busy] {
         let rises = |rules| {
             let r = arc(step(1_200_000, 30, 20_000_000), 120, rules, false, screen);
@@ -699,7 +755,6 @@ fn a_path_that_rises_is_used_as_soon() {
 /// with it.
 #[test]
 fn a_limit_by_loss_is_not_held_down() {
-    let busy = |k: u64| if k.is_multiple_of(2) { 40_000 } else { 0 };
     for screen in [person as fn(u64) -> usize, busy] {
         let limited = |rules| {
             // From second 20 on, half a second at a time, 5 % more while something

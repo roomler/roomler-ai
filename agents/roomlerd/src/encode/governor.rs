@@ -1388,11 +1388,11 @@ impl RateGovernor {
         let direct_bps = self.carried_bps(now, constrained).filter(|_| slow);
         let floor_bps = match measured_bps.or(direct_bps) {
             Some(g) if self.slow_link.floor_relief => {
-                let relieved = super::goodput::measured_floor_bps(
-                    g,
-                    floor_bps,
-                    super::slow_link_min_bitrate_bps(),
-                );
+                let stop_bps = match super::slow_link_min_bitrate_bps() {
+                    relay if constrained => relay,
+                    relay => relay.max(super::DIRECT_MIN_BITRATE_BPS),
+                };
+                let relieved = super::goodput::measured_floor_bps(g, floor_bps, stop_bps);
                 self.relieved_floor_bps = (relieved < floor_bps).then_some(relieved);
                 retag(&mut floor_src, floor_bps, relieved, FloorSource::Relief);
                 // FR-148 P0 — tagged as the reading or stand-in it came from.
@@ -3774,21 +3774,21 @@ mod tests {
     }
 
     /// #5466 — under `queue_time` a live reading of a direct path takes the
-    /// floor under itself, 200 kbit/s at the lowest, and never raises it. A
+    /// floor under itself, 500 kbit/s at the lowest, and never raises it. A
     /// reading is live for a minute; without one the floor is the picture's.
     #[test]
     fn a_direct_floor_goes_under_a_live_reading() {
         let nominal = crate::encode::MIN_BITRATE_BPS;
-        // 395 kbit/s, as `a_measured_slow_pipe_lets_the_floor_and_the_target_descend`.
-        let (mut g, t) = a_direct_session_measured(true, 1_000);
-        assert_eq!(g.carried_bps(t, false), Some(395_100));
+        // 790 kbit/s.
+        let (mut g, t) = a_direct_session_measured(true, 2_000);
+        assert_eq!(g.carried_bps(t, false), Some(790_201));
         assert_eq!(g.carried_bps(t, true), None, "a relay has rules of its own");
-        assert_eq!(g.relieved_floor_bps(), Some(335_835), "85 % of it");
-        assert!((335_835..nominal).contains(&g.applied_bps()));
-        assert_eq!(
-            a_direct_session_measured(true, 100).0.relieved_floor_bps(),
-            Some(200_000)
-        );
+        assert_eq!(g.relieved_floor_bps(), Some(671_670), "85 % of it");
+        assert!((671_670..nominal).contains(&g.applied_bps()));
+        // 395, as `a_measured_slow_pipe_lets_the_floor_and_the_target_descend`:
+        // a relay's floor goes to 335 there.
+        let stop = a_direct_session_measured(true, 1_000).0;
+        assert_eq!(stop.relieved_floor_bps(), Some(500_000));
         // One reading is a stall's as well: the floor stays the picture's.
         let (once, t1) = a_direct_session_that_read(true, 1_000, 1);
         assert_eq!(once.carried_bps(t1, false), Some(395_100));
