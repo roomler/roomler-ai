@@ -626,6 +626,9 @@ impl OverlayRuntime {
             {
                 c.clear_death_streak(nid);
             }
+            if handshake_done && let Some(c) = relay.as_mut() {
+                c.note_answered(nid);
+            }
             // #22 — a peer we HEARD this sweep is not asleep: void any
             // active relay-death defer for it (the defer exists for silent
             // peers; an audible peer whose pair still churns will never
@@ -655,7 +658,18 @@ impl OverlayRuntime {
             let forced = force_poke != ForcedPoke::No
                 && e.is_direct
                 && should_poke_on_netchange(handshake_done);
-            if let Some(reason) = v.death {
+            // #5321 — a `/derp` link that nobody answers on is not given up while a relay
+            // link is tried beside it: the next would be the same one, and the try would end
+            // with it, before its 90 s.
+            let stays = !handshake_done
+                && matches!(
+                    v.death,
+                    Some(DeathReason::HandshakeDeadline | DeathReason::OneWay)
+                )
+                && e.relay_kind == Some(crate::overlay::relay_link::RelayKind::Derp)
+                && relay_bq.in_flight.contains_key(nid)
+                && relay.as_ref().is_some_and(|c| c.is_derp_mute(nid));
+            if let Some(reason) = v.death.filter(|_| !stays) {
                 dead.push((*nid, e.tier, reason));
             } else if forced {
                 if wg.poke_handshake(&e.pubkey) {
@@ -1004,6 +1018,7 @@ impl OverlayRuntime {
             // #5312 — a relay link that was tried beside this `/derp` link has nothing to
             // stand beside any more. The pair starts anew, and the next link it gets goes
             // in at once.
+            let ran = relay_bq.in_flight.contains_key(&nid);
             if self.relay_try.on && e.relay_kind == Some(RelayKind::Derp) {
                 relay_bq.invalidate(&nid);
                 if wg.has_relay_probe(&e.pubkey) {
@@ -1042,6 +1057,16 @@ impl OverlayRuntime {
                     && e.relay_kind == Some(crate::overlay::relay_link::RelayKind::Derp)
                 {
                     coord.clear_too_small(&nid);
+                }
+                if e.relay_kind == Some(crate::overlay::relay_link::RelayKind::Derp) {
+                    // #5321 — it went for silence: the next `/derp` link has no 15 s to
+                    // wait. A closed socket says nothing of the peer.
+                    if reason != DeathReason::HardDead || expired {
+                        coord.note_derp_mute(nid);
+                    }
+                    if ran {
+                        coord.dial_cut(&nid, now); // it ended with this link
+                    }
                 }
                 coord.set_udp_dialer_ok(crate::overlay::dialer::udp_dialer_ok());
                 coord.set_relay_band_udp(
@@ -1525,6 +1550,9 @@ impl OverlayRuntime {
         // accumulated an entry per peer that ever churned (the monitor's
         // per-peer state is dropped by `on_peer_removed` above).
         relay_refresh_cooldown.remove(&node_id);
+        if let Some(r) = relay.as_mut() {
+            r.forget_dials_to(&node_id);
+        }
         if removed.is_some() {
             info!(peer = %node_id, "overlay: peer removed");
         }
@@ -2190,6 +2218,7 @@ impl OverlayRuntime {
                             supports_quic: cfg.supports_quic,
                             single_relay: None,
                             relay_kind: RelayKind::Turn,
+                            beside_only: false,
                             subnets: cfg.subnets.clone(),
                         },
                         relay_bq,
@@ -2534,6 +2563,16 @@ impl OverlayRuntime {
         if cause == SweepCause::Tick {
             self.move_too_small_to_derp(wg, by_node, relay, current_peers, upgrade_probes)
                 .await;
+            self.try_beside_a_mute_derp(
+                wg,
+                by_node,
+                relay,
+                tun,
+                current_peers,
+                upgrade_probes,
+                relay_bq,
+            )
+            .await;
         }
         if upgrade_probes.is_empty() {
             return;
@@ -3012,7 +3051,7 @@ impl OverlayRuntime {
     ) {
         let ready = Instant::now();
         let beside = link.relay_kind != RelayKind::Derp
-            && self.derp_holds(wg, by_node, &link.node_id, ready, true);
+            && self.derp_holds(wg, by_node, &link.node_id, ready, true, link.beside_only);
         if beside {
             self.open_beside(by_node, &link).await;
         } else {
@@ -3550,6 +3589,7 @@ impl OverlayRuntime {
         self.shadow(|s| s.mon.on_local_rebuild());
         if let Some(r) = relay.as_mut() {
             r.forget_too_small();
+            r.forget_dials();
         }
         Some(stun_rx)
     }
