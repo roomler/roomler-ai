@@ -46,12 +46,13 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 
 #### Overlay address leases (`docs/overlay-communication.md` §1)
 
-- **The release order is load-bearing:** read peers while live → CAS-tombstone → pool the host → fan `netmap_delta{removes}`.
+- **The release order is load-bearing:** CAS-tombstone → pool the host → hand the node in as gone (`teller::gone`), which tells the devices.
   - Winning the CAS is the release token, so two concurrent removals can't pool one host twice. This order only ever leaks a host.
 - ⚠️ **Pooling before the tombstone** would hand the address out while the old row still held it, and the unique index would lock that joiner out permanently.
 - ⚠️ Rows are tombstoned, not deleted, and lookups are live-scoped ⇒ **removal is final**: a re-enrolled machine gets a fresh lease, never the revived tombstone.
   - Its agent row comes back as a new device (#3627). Before the row is live, `agent_revived` releases a lease the removal left, through `release_overlay_node` (the same order), and takes the device out of the tunnel policies. Evict = "force a new lease", not a ban.
 - ⚠️ Client-side teardown is keyed by pubkey, never by IP.
+- **Every message about other devices is made in `crates/modules/network/src/teller/pass.rs`**, from one reading of the network (#5564). A handler writes its change first, then hands in *who* changed (`teller::said`, `changed`, `gone`, `everything`), never a row. A netmap or a delta made anywhere else has no place in the order of the others; a test refuses it.
 
 #### The OS TUN (`docs/overlay-communication.md`, "A TUN that is taken away")
 

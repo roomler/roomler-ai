@@ -2463,8 +2463,8 @@ empty grep can be the file's boundary rather than the absence of a disconnect. M
 those lines were one DEBUG line per item: two for each request, one for each peer of an
 overlay fan-out, one for each inserted row and one for each WS message sent or received.
 Since #4402 they write at TRACE, except a request's finished line for a 4xx, a 5xx or an
-answer of 1 s or more (`crates/api/src/request_log.rs:32`), and a fan-out pass writes one
-`overlay: delta fanned out` line with its counts (`crates/modules/network/src/overlay.rs:2441`).
+answer of 1 s or more (`crates/api/src/request_log.rs:32`), and a pass over a network writes one
+`overlay: delta fanned out` line with its counts (`crates/modules/network/src/teller.rs:546`).
 The other part of the size was colour codes. The server coloured every line whatever its output
 was, and in the first hour after that change the codes were 41 % of the busier pod's bytes. It
 now colours only when stdout is a terminal and `NO_COLOR` is unset or empty

@@ -373,13 +373,14 @@ impl TenantLifecycle for NetworkTenantHooks {
                 .await
                 .unwrap_or_default();
             for n in &nodes {
-                if crate::overlay::release_overlay_node(state, n, reason)
+                if crate::overlay::release_and_go_on(state, n, reason)
                     .await
                     .is_some()
                 {
                     nodes_released += 1;
                 }
             }
+            crate::teller::settled(state, tenant_id, net_id).await;
         }
 
         let mut block_quarantined = None;

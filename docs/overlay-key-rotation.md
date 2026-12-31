@@ -461,8 +461,9 @@ The server cannot see the device switch, so a switched-off device is still order
    under the new key within a minute: `roomler exec <device> -- roomler logs --grep
    key_rotate` (never a path guess, `fleet-rpc.md`). On a corp-VPN host, expect the
    re-join to land on relay first.
-6. **DERP transient, bounded**: `derp_acl::rebuild` is spawned at the join, so the
-   first DERP frames under the new key may be denied for milliseconds until the table
+6. **DERP transient, bounded**: the `/derp` table follows the join with the network's
+   next reading (`derp_acl::publish`), before any device hears of the new key, so the
+   node's own first DERP frames under it may be denied for milliseconds until the table
    lands; WireGuard's handshake retry covers it. Measured, not barriered.
 7. Nothing in the audit or on the row ever holds a private key — a test asserts the
    order frame has no key-shaped field, and the audit row stores `request_id`,
