@@ -670,7 +670,7 @@ mod win {
         if !begun {
             AT_WORK.store(false, Ordering::SeqCst);
             let no_thread = std::io::Error::other("no thread for it");
-            return missing.then(|| EnsureOutcome::Failed(RunError::Spawn(no_thread)));
+            return missing.then_some(EnsureOutcome::Failed(RunError::Spawn(no_thread)));
         }
         if !missing {
             return None;
@@ -1784,7 +1784,7 @@ mod tests {
             edited("Protocol=17", "Protocol=6"),
             stored("Action=Allow|Active=TRUE|Dir=In|Protocol=17"),
         ] {
-            assert_eq!(due(&[changed.clone()]), anew, "{changed:?}");
+            assert_eq!(due(std::slice::from_ref(&changed)), anew, "{changed:?}");
             assert_eq!(due(&[our_allow(), at(old), changed]), anew);
         }
         assert_eq!(calls_due_with(None, &rule, env), anew);
