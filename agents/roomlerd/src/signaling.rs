@@ -2513,8 +2513,8 @@ async fn connect_once(
     // or the hand-over's: netstate looks up the route toward it, and a move
     // of that route is a move of the control path.
     crate::ws_connect::note_control_peer(&cfg.ws_url(), &ws);
-    // FR-171 — and the next start may need it.
-    crate::ws_connect::keep_address(&ctx.last_addresses, &cfg.ws_url(), &ws);
+    // FR-171 — the next start may need it, and an exit's route leaves it out while this stands.
+    let _stands = crate::ws_connect::keep_address(&ctx.last_addresses, &cfg.ws_url(), &ws);
 
     // rc.58: now that the WS handshake is done, flip the watchdog's
     // `signaling` pump on for the lifetime of this connection. The

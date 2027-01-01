@@ -61,6 +61,8 @@ use roomler_ai_remote_control::signaling::{ClientMsg, IceServer, NetmapPeer, Ove
 // [`OverlayRuntime`]/[`Installed`] and its `use super::*` inherits this import
 // block unchanged — a pure move, no behavior change.
 mod establish;
+#[cfg(test)]
+mod exit_servers_tests;
 mod follow;
 mod inbound;
 #[cfg(test)]
@@ -1369,7 +1371,11 @@ pub struct OverlayRuntime {
     /// the agent (which knows `server_url`) BEFORE any `/1` is installed, so DNS
     /// still worked when they were resolved. Coturn worker IPs are added
     /// dynamically from live relay carriers. Empty unless `exit_node` is set.
+    /// What the exemptions start with: from there they follow `exit_server_names`.
     exit_server_ips: Vec<IpAddr>,
+    /// FR-171 — the `host:port`s that those are the addresses of. Set via
+    /// [`with_exit_server_names`](Self::with_exit_server_names).
+    exit_server_names: Vec<String>,
     /// FR-97 P0c-3 — the netstack SOCKS5 front's port, when the agent built
     /// this runtime over the userspace netstack. Copied onto the exit state:
     /// such a node's exit carries only what that front dials, and it never
@@ -1670,6 +1676,7 @@ impl OverlayRuntime {
             org_primary: false,
             exit_node: None,
             exit_server_ips: Vec::new(),
+            exit_server_names: Vec::new(),
             netstack_socks: None,
             derp_mux_factory: None,
             regional_derp_factory: None,
@@ -1719,6 +1726,7 @@ impl OverlayRuntime {
             org_primary: false,
             exit_node: None,
             exit_server_ips: Vec::new(),
+            exit_server_names: Vec::new(),
             netstack_socks: None,
             derp_mux_factory: None,
             regional_derp_factory: None,
@@ -1818,6 +1826,15 @@ impl OverlayRuntime {
     pub fn with_exit_node(mut self, exit_node: Option<String>, server_ips: Vec<IpAddr>) -> Self {
         self.exit_node = exit_node;
         self.exit_server_ips = server_ips;
+        self
+    }
+
+    /// FR-171 — the coordination server's names, each a `host:port` as its connections
+    /// are dialled. The list given to [`with_exit_node`](Self::with_exit_node) can be
+    /// one address that no lookup has named yet, so the exemptions follow what
+    /// [`ctl_dns`](crate::ctl_dns) learns of these. With none the list stays as it is.
+    pub fn with_exit_server_names(mut self, names: Vec<String>) -> Self {
+        self.exit_server_names = names;
         self
     }
 
@@ -11856,11 +11873,11 @@ mod tests {
 
     // ---- P5 exit-node pure helpers ----
 
-    fn exit_oid(b: u8) -> ObjectId {
+    pub(super) fn exit_oid(b: u8) -> ObjectId {
         ObjectId::from_bytes([b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
     }
 
-    fn exit_np(id: ObjectId, name: &str, routes: Vec<String>) -> NetmapPeer {
+    pub(super) fn exit_np(id: ObjectId, name: &str, routes: Vec<String>) -> NetmapPeer {
         NetmapPeer {
             node_id: id,
             overlay_ip: "100.64.0.1".into(),
@@ -12343,17 +12360,20 @@ mod tests {
         ));
     }
 
-    /// A device for the exit gate: pins succeed or fail on demand, the device
+    /// A device for the exit gate: pins succeed or fail on demand (all, or those of
+    /// `refused`), the device
     /// names the pins it scripts as stale, and every route call is recorded.
-    struct ExemptionTun {
-        pin_ok: std::sync::atomic::AtomicBool,
+    pub(super) struct ExemptionTun {
+        pub(super) pin_ok: std::sync::atomic::AtomicBool,
+        pub(super) refused: std::sync::Mutex<Vec<IpAddr>>,
         stale: std::sync::Mutex<Vec<IpAddr>>,
         calls: std::sync::Mutex<Vec<String>>,
     }
     impl ExemptionTun {
-        fn new() -> Arc<Self> {
+        pub(super) fn new() -> Arc<Self> {
             Arc::new(Self {
                 pin_ok: std::sync::atomic::AtomicBool::new(true),
+                refused: std::sync::Mutex::new(Vec::new()),
                 stale: std::sync::Mutex::new(Vec::new()),
                 calls: std::sync::Mutex::new(Vec::new()),
             })
@@ -12361,7 +12381,7 @@ mod tests {
         fn log(&self, call: String) {
             self.calls.lock().unwrap().push(call);
         }
-        fn take_calls(&self) -> Vec<String> {
+        pub(super) fn take_calls(&self) -> Vec<String> {
             std::mem::take(&mut *self.calls.lock().unwrap())
         }
     }
@@ -12382,7 +12402,8 @@ mod tests {
         }
         async fn add_host_exemption(&self, ip: IpAddr) -> io::Result<()> {
             self.log(format!("pin {ip}"));
-            if self.pin_ok.load(std::sync::atomic::Ordering::SeqCst) {
+            let refused = self.refused.lock().unwrap().contains(&ip);
+            if self.pin_ok.load(std::sync::atomic::Ordering::SeqCst) && !refused {
                 Ok(())
             } else {
                 Err(io::Error::other(

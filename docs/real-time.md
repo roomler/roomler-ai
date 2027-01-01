@@ -2189,7 +2189,7 @@ sequenceDiagram
 - Beside sockets that keep opening and dropping, the loop dials through the wake at most
   once every 10 s (`PATH_WAKE_SPACING`). The limit is the loop's own. The relay redials
   1 s only after a session that lived 10 s, and after a shorter one it waits its ladder's
-  next step, up to 10 s (#4802, `agents/roomlerd/src/derp.rs:664`, `:635`).
+  next step, up to 10 s (#4802, `agents/roomlerd/src/derp.rs:666`, `:637`).
 - A MAJOR network change still ends the wait at once, as before.
 
 **What it can add.** A dial that ran out its 30 s is one with no HTTP answer, whether it
@@ -2200,8 +2200,8 @@ socket that stays up counts once, so this takes a second socket that keeps dropp
 
 | Step | Code |
 |---|---|
-| Each upgrade the dial completes counts once for its `host:port`, on every path of the dial. A refusal, an I/O failure and a timeout count nothing | `connect` (`agents/roomlerd/src/ws_connect.rs:477`), `upgraded` (`:569`) |
-| A loop listens to its server's count where the switch is on | `upgrades_to` (`agents/roomlerd/src/ws_connect.rs:559`), at the top of `run` (`agents/roomlerd/src/signaling.rs:1567`) |
+| Each upgrade the dial completes counts once for its `host:port`, on every path of the dial. A refusal, an I/O failure and a timeout count nothing | `connect` (`agents/roomlerd/src/ws_connect.rs:477`), `upgraded` (`:575`) |
+| A loop listens to its server's count where the switch is on | `upgrades_to` (`agents/roomlerd/src/ws_connect.rs:565`), at the top of `run` (`agents/roomlerd/src/signaling.rs:1567`) |
 | The count is read as seen when an attempt starts | `agents/roomlerd/src/signaling.rs:1707` |
 | A dial that ends with no HTTP answer is marked, by the last answer where #3656's one redial in the query form followed a refusal, and its log text stays today's | `got_no_http_answer` (`agents/roomlerd/src/signaling.rs:755`), `dial_failed` (`:766`), `NoHttpAnswer` (`:728`), at the dial (`:2443`) and its timeout (`:2446`) |
 | The wait's arm, and the moment it moves the dial to | the arm (`agents/roomlerd/src/signaling.rs:2116`), `path_wake_after` (`:711`), `PATH_WAKE_SPACING` (`:703`) |
@@ -2216,7 +2216,7 @@ signaling: a socket of this daemon reached the server, so the reconnect wait is 
 **The switch.** `ws_path_wake` in the device's config, on unless set off
 (`roomler config set ws_path_wake off`, or `ROOMLERD_WS_PATH_WAKE=0`;
 `crates/agent-core/src/config_surface.rs:734`). Each loop reads it once, when it starts
-(`path_wake_from_config`, `agents/roomlerd/src/ws_connect.rs:529`), so a change takes
+(`path_wake_from_config`, `agents/roomlerd/src/ws_connect.rs:535`), so a change takes
 effect at the next restart. It is the device's own, as `ws_flat_redial` is: the server's
 remote config has no such field.
 
