@@ -72,8 +72,14 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 #### A changed LAN address on Linux (`docs/overlay-nat-traversal.md`, #5336)
 
 - ⚠️ **The lines of `ip -o monitor route addr link` hold no class, and `label` must not be asked for**: it would open the arm of the forced pokes (`lifecycle::netchange_action`) for every container that comes or goes.
-  - The snapshots say which address changed (`overlay/lan_follow.rs`), and the sockets are bound anew only when no address *worth* a socket is left that has one. A rebuild cuts every direct carrier of every organisation, so a wider rule is a storm on container hosts, cluster nodes and VPN clients.
+  - The snapshots say which address changed (`overlay/lan_follow.rs`), and the sockets are bound anew only when no address *worth* a socket is left that has one. A rebuild re-joins and re-gathers for every organisation and cuts the carriers on every socket it closes, so a wider rule is a storm on container hosts, cluster nodes and VPN clients.
   - ⚠️ The filter cuts both ways: an address that wrongly counts as worth a socket is "one left", and keeps a host off its LAN. A new kind needs its cell in both directions.
+
+#### A rebuild of the shared direct sockets (`docs/overlay-communication.md`, #5346)
+
+- **A rebuild for a changed ADDRESS (`rebuild_on`) keeps the sockets that a bind would open again just as they are, and every other one (`request_rebuild`: a resume, the watchdog) keeps none.** A new cause takes `request_rebuild` unless an address is all that can have changed.
+  - ⚠️ What stays is named once, in `Teardown { stay }`. A runtime that ends other carriers than those leaves one on a closed socket, or keeps a port from the next bind.
+  - ⚠️ Whatever else holds a socket's `Arc` over a rebuild (the last gather's punch socket did) sends that address to the next port of the band.
 
 #### Overlay exit nodes (`docs/overlay-exit-nodes.md`, default-OFF)
 

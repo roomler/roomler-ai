@@ -3542,6 +3542,9 @@ impl OverlayRuntime {
     /// step (P1-d): every direct carrier and in-flight upgrade probe dies —
     /// their `Carrier`/pump/timer-task Arcs pin the old sockets, and the
     /// plane may only re-bind once every engine has released them.
+    ///
+    /// #5346 — but for those whose socket is one of `stay`. The answer: the peers whose
+    /// carrier stays.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn teardown_direct_carriers(
         &self,
@@ -3552,15 +3555,18 @@ impl OverlayRuntime {
         relay_bq: &mut RelayBuildQueue,
         alloc_q: &mut RelayAllocQueue,
         tun: &Arc<dyn TunIo>,
-    ) {
+        stay: &[std::net::SocketAddr],
+    ) -> Vec<ObjectId> {
+        let stays = |on: Option<std::net::SocketAddr>| on.is_some_and(|on| stay.contains(&on));
         // 1. Direct carriers die first — the shared teardown also drops each
         //    peer's in-flight probe.
-        let direct_nids: Vec<ObjectId> = by_node
+        let (stayed, gone): (Vec<_>, Vec<_>) = by_node
             .iter()
             .filter(|(_, e)| e.is_direct)
-            .map(|(n, _)| *n)
-            .collect();
-        for nid in direct_nids {
+            .partition(|(_, e)| stays(e.carrier_local));
+        let stayed = stayed.into_iter().map(|(n, _)| *n).collect();
+        let gone: Vec<ObjectId> = gone.into_iter().map(|(n, _)| *n).collect();
+        for nid in gone {
             self.remove_peer_state(
                 nid,
                 wg,
@@ -3580,7 +3586,7 @@ impl OverlayRuntime {
         //    `/derp` has a socket of its own, and stays.
         let probe_nids: Vec<ObjectId> = upgrade_probes
             .iter()
-            .filter(|(_, p)| p.beside.is_none())
+            .filter(|(_, p)| p.beside.is_none() && !stays(p.local))
             .map(|(nid, _)| *nid)
             .collect();
         for nid in probe_nids {
@@ -3589,6 +3595,7 @@ impl OverlayRuntime {
                 self.shadow(|s| s.mon.on_probe_aborted(&nid));
             }
         }
+        stayed
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3603,10 +3610,22 @@ impl OverlayRuntime {
         tun: &Arc<dyn TunIo>,
         direct_ctx: &mut Option<DirectCtx>,
         own: &mut OwnAddresses,
+        stay: &[std::net::SocketAddr],
     ) -> Option<mpsc::Receiver<crate::transport::stun::StunInbound>> {
         // 1+2 — every direct carrier and in-flight probe dies first (their
-        //    Arcs pin the old sockets).
-        self.teardown_direct_carriers(wg, by_node, upgrade_probes, relay, relay_bq, alloc_q, tun)
+        //    Arcs pin the old sockets). #5346 — but for those on the shared plane's
+        //    sockets that `stay`.
+        let stayed = self
+            .teardown_direct_carriers(
+                wg,
+                by_node,
+                upgrade_probes,
+                relay,
+                relay_bq,
+                alloc_q,
+                tun,
+                stay,
+            )
             .await;
         // 3. Retire the old demux slots (aborts their recv loops) and drop
         //    the plane's own Arcs — with 1+2 done, the ports actually free.
@@ -3642,7 +3661,7 @@ impl OverlayRuntime {
         }
         // 6. Every direct-tier measurement was made through sockets that no
         //    longer exist — reset that evidence (relay evidence survives).
-        self.shadow(|s| s.mon.on_local_rebuild());
+        self.shadow(|s| s.mon.on_local_rebuild(&stayed));
         if let Some(r) = relay.as_mut() {
             r.forget_too_small();
             r.forget_dials();

@@ -63,6 +63,8 @@ use roomler_ai_remote_control::signaling::{ClientMsg, IceServer, NetmapPeer, Ove
 mod establish;
 mod follow;
 mod inbound;
+#[cfg(test)]
+mod kept_sockets_tests;
 mod own_addresses;
 #[cfg(test)]
 mod own_addresses_tests;
@@ -2560,21 +2562,20 @@ impl OverlayRuntime {
         // here so an inbound INIT is read even before any peer is installed (an
         // exit with no other direct peers would otherwise never spawn a recv
         // loop for its public socket).
-        let mut direct_events = if direct_ctx.is_some()
-            && (direct::public_direct_enabled() || direct::srflx_enabled())
-        {
-            if let Some(ctx) = &direct_ctx {
-                for (_ip, s) in &ctx.socks {
-                    wg.ensure_direct_demux(s.clone());
-                }
-                if let Some(ps) = &ctx.public_sock {
-                    wg.ensure_direct_demux(ps.clone());
-                }
+        //
+        // #5346 — also without a socket now: the first may come with a rebuild. And with
+        // both tiers off nobody may leave the events lying there: each one holds the
+        // socket it came in on, which then keeps its port through every rebuild.
+        let accepts = direct::public_direct_enabled() || direct::srflx_enabled();
+        if accepts && let Some(ctx) = &direct_ctx {
+            for (_ip, s) in &ctx.socks {
+                wg.ensure_direct_demux(s.clone());
             }
-            wg.take_direct_events()
-        } else {
-            None
-        };
+            if let Some(ps) = &ctx.public_sock {
+                wg.ensure_direct_demux(ps.clone());
+            }
+        }
+        let mut direct_events = wg.take_direct_events().filter(|_| accepts);
 
         // Phase C (D5) — spawn the srflx keepalive/re-gather task. It re-queries
         // the PINNED STUN server on the punch socket every interval (via the
@@ -2645,6 +2646,8 @@ impl OverlayRuntime {
         // interface-event storms.
         let mut pending_rebuild: Option<&'static str> = left_behind.then_some("plane-rebind");
         let mut last_rebuild: Option<Instant> = None;
+        // #5346 — the plane's sockets that stay through its rebuild, by its last teardown.
+        let mut plane_stay: Arc<[std::net::SocketAddr]> = Arc::default();
         let mut last_netcheck: Option<Instant> = None;
 
         // Latest netmap view (node_id → peer), so the fallback sweep can drive
@@ -3646,10 +3649,15 @@ impl OverlayRuntime {
                             if let Some(h) = srflx_keepalive.take() {
                                 h.abort();
                             }
+                            // #5346 — the plane may have let one more go since the
+                            // teardown: its list was a newer one.
+                            let plane = self.carrier_plane.as_ref();
+                            let stay = plane.map(|p| p.still_reads(&plane_stay));
                             let stun_rx = self
                                 .rebuild_direct_plane_sockets(
                                     &mut wg, &mut by_node, &mut upgrade_probes, &mut relay,
                                     &mut relay_bq, &mut alloc_q, &tun, &mut direct_ctx, &mut own,
+                                    &stay.unwrap_or_default(),
                                 )
                                 .await;
                             // Fresh join FROM THE NEW PLANE (the server's
@@ -3983,6 +3991,10 @@ impl OverlayRuntime {
                                     }
                                     // #3471 — compared where the answer comes in, the
                                     // arm below.
+                                    own.ask();
+                                } else if delta.material && self.carrier_plane.is_some() {
+                                    // #5346 — this loop has the plane's last rebuild
+                                    // still before it, and the plane needs another.
                                     own.ask();
                                 }
                             }
@@ -4353,16 +4365,17 @@ impl OverlayRuntime {
                     }
                 } => {
                     match pev {
-                        Some(super::carrier_plane::PlaneEvent::Teardown { ack }) => {
+                        Some(super::carrier_plane::PlaneEvent::Teardown { ack, stay }) => {
                             let t_arm = Instant::now();
-                            self.teardown_direct_carriers(
+                            let stayed = self.teardown_direct_carriers(
                                 &mut wg, &mut by_node, &mut upgrade_probes,
-                                &mut relay, &mut relay_bq, &mut alloc_q, &tun,
+                                &mut relay, &mut relay_bq, &mut alloc_q, &tun, &stay,
                             ).await;
                             // Our view of the old sockets goes too — holding
                             // it would keep the ports alive past the ack.
                             direct_ctx = None;
-                            self.shadow(|s| s.mon.on_local_rebuild());
+                            self.shadow(|s| s.mon.on_local_rebuild(&stayed));
+                            plane_stay = stay;
                             let _ = ack.send(()).await;
                             warn_if_slow("arm:plane_teardown", t_arm);
                         }
@@ -7247,6 +7260,7 @@ mod tests {
             &g.tun,
             &mut None,
             &mut OwnAddresses::new(&adapters::IN_PLACE),
+            &[],
         )
         .await;
         g.rt.mode = CarrierMode::Relay;
