@@ -155,6 +155,8 @@ pub mod key_order;
 /// carries the overlay feature split inside so the handler compiles the same
 /// in every build (see the module doc for the rustc ICE that forced this).
 pub mod key_rotation;
+/// FR-171 — the address a server last answered at, kept beside the config.
+pub mod last_address;
 /// #3695 — the line reader with a limit, for the channels to the helpers the
 /// daemon starts in a person's session. Ungated, as the delegation channel
 /// that reads with it is.

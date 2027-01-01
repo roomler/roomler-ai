@@ -2,6 +2,7 @@
 // Copyright (C) 2026 G ROX EOOD
 //! #5364, #5385 — a stop does not wait for a lookup that the system's resolver does
 //! not answer, and such a lookup does not keep the daemon from finding its server.
+//! FR-171 — nor does it keep a start from the server, where an address of before is kept.
 //!
 //! The daemon's own parts, on a host whose usual DNS server says nothing: the check
 //! ([`OsProbe`]), the lookup of the daemon's own names ([`ctl_dns`]) and the dial of
@@ -12,12 +13,14 @@
 //! the host it runs on is touched.
 
 mod tun_kernel_tests {
+    use crate::last_address::LastAddresses;
     use crate::ws_connect::{self, Credential, Dial, test_front};
     use std::future::Future;
     use std::io::Read;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
     use std::pin::Pin;
-    use std::sync::mpsc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
     use tokio::runtime::Runtime;
     use tunnel_core::ctl_dns;
@@ -426,6 +429,337 @@ mod tun_kernel_tests {
                 }
             };
             assert_eq!(now_at, ((v6, 8443).into(), true));
+            rt.shutdown_background();
+        });
+    }
+
+    /// A server at `at` that proves to be `name`. It takes each websocket, or refuses
+    /// each one with a 401. Its certificate, and how many upgrades it was asked for.
+    fn tls_server(
+        rt: &Runtime,
+        at: SocketAddr,
+        name: &str,
+        takes: bool,
+    ) -> (String, Arc<AtomicUsize>) {
+        slow_tls_server(rt, at, name, takes, Duration::ZERO)
+    }
+
+    /// [`tls_server`], which says its first word `after` that time.
+    fn slow_tls_server(
+        rt: &Runtime,
+        at: SocketAddr,
+        name: &str,
+        takes: bool,
+        after: Duration,
+    ) -> (String, Arc<AtomicUsize>) {
+        use tokio_rustls::rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+        let key = rcgen::KeyPair::generate().unwrap();
+        let names = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+        let cert = names.self_signed(&key).unwrap();
+        let secret = PrivatePkcs8KeyDer::from(key.serialize_der()).into();
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], secret)
+            .unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&asked);
+        let listener = rt.block_on(tokio::net::TcpListener::bind(at)).unwrap();
+        rt.spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (tls, counter) = (tls.clone(), Arc::clone(&counter));
+                tokio::spawn(async move {
+                    tokio::time::sleep(after).await;
+                    let Ok(stream) = tls.accept(stream).await else {
+                        return;
+                    };
+                    // tungstenite's handshake `Callback` fixes the closure's error type.
+                    #[allow(clippy::result_large_err)]
+                    let answer = |_: &Request, taken: Response| {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        let mut refused = ErrorResponse::new(None);
+                        *refused.status_mut() = 401.try_into().unwrap();
+                        if takes { Ok(taken) } else { Err(refused) }
+                    };
+                    if let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, answer).await {
+                        use futures::StreamExt as _;
+                        while let Some(Ok(_)) = ws.next().await {}
+                    }
+                });
+            }
+        });
+        (cert.pem(), asked)
+    }
+
+    /// Has the host trust the servers with these certificates.
+    fn trusts(certificates: &[&str]) {
+        lay_over("/etc/ssl/certs/ca-certificates.crt", &certificates.concat());
+    }
+
+    /// What the last run has kept: `server` was reached at these addresses, the first
+    /// one last.
+    fn kept(folder: &tempfile::TempDir, server: &str, addresses: &[SocketAddr]) -> LastAddresses {
+        let config = folder.path().join("config.toml");
+        let run_before = LastAddresses::beside(&config);
+        for address in addresses.iter().rev() {
+            run_before.reached(server, *address);
+        }
+        let since = Instant::now();
+        loop {
+            let last = LastAddresses::beside(&config);
+            let read = last.of(server);
+            if read.iter().map(|(at, _)| at).eq(addresses) {
+                return last;
+            }
+            assert!(since.elapsed() < SOON * 10, "not written: {read:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// FR-171 — a start whose lookup does not come back. The connection stands at the
+    /// address of before well before a dial gives up on its first lookup, and from then
+    /// on everybody who asks for the server has that address: `/derp`, and the list of
+    /// what an exit node's default route leaves out, whatever port the server is at. A
+    /// lookup's answer replaces it.
+    #[test]
+    fn a_start_goes_by_the_address_of_before_while_nobody_answers_for_the_name() {
+        const NAME: &str =
+            "a_start_goes_by_the_address_of_before_while_nobody_answers_for_the_name";
+        const HOST: &str = "server.t171start.test";
+        alone(NAME, |rt, silent| {
+            let at = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 7), 8443));
+            let (certificate, asked) = tls_server(&rt, at, HOST, true);
+            trusts(&[&certificate]);
+            let folder = tempfile::tempdir().unwrap();
+            let server = format!("{HOST}:8443");
+            let last = kept(&folder, &server, &[at]);
+            let dial = dial_of(format!("wss://{server}/ws"));
+
+            // The relay's dial has no address of its own.
+            let derp = rt.block_on(ws_connect::dial(&dial, SOON * 3));
+            assert!(derp.is_err(), "it waits for the lookup");
+            assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+            let began = Instant::now();
+            let dialled = rt.block_on(ws_connect::dial_control(&dial, SOON * 20, &last));
+            let (ws, _) = dialled.expect("in time").expect("connected");
+            let took = began.elapsed();
+            eprintln!("{NAME}: connected after {took:?}");
+            assert_eq!(ws_connect::tcp_peer(&ws), Some(at));
+            assert!(
+                took >= ws_connect::LAST_ADDRESS_AFTER,
+                "the lookup has its time"
+            );
+            assert!(took < ctl_dns::FIRST_LOOKUP_BOUND, "it took {took:?}");
+
+            // Nobody has answered yet, and an exit node is set.
+            let began = Instant::now();
+            let mut cfg = crate::config::test_fixture();
+            cfg.server_url = format!("https://{server}");
+            cfg.ws_url = None;
+            cfg.overlay_exit_node = Some("exit".into());
+            let left_out = rt.block_on(crate::overlay::exit_server_ips(&cfg));
+            assert_eq!(left_out, [at.ip()]);
+            let derp = rt.block_on(ws_connect::dial(&dial, SOON * 3));
+            assert!(matches!(derp, Ok(Ok(_))), "/derp goes there too");
+            assert!(began.elapsed() < SOON * 2, "at once");
+            assert_eq!(asked.load(Ordering::SeqCst), 2);
+
+            // The resolver answers at last, with another address.
+            let moved = Ipv4Addr::new(192, 0, 2, 8);
+            answers(silent, moved);
+            let since = Instant::now();
+            while rt.block_on(ctl_dns::resolve(&server)) != [SocketAddr::from((moved, 8443))] {
+                assert!(since.elapsed() < SOON * 40, "the answer replaces it");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            rt.shutdown_background();
+        });
+    }
+
+    /// An address that says neither yes nor no to a connection: its queue is full, so
+    /// Linux drops what asks. What it returns keeps it so.
+    fn swallows_connections(at: SocketAddr) -> impl Sized {
+        use std::os::fd::AsRawFd as _;
+        let listener = TcpListener::bind(at).unwrap();
+        // SAFETY: a descriptor that `listener` owns, and a number.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let fills_it = std::net::TcpStream::connect(at).unwrap();
+        let next = std::net::TcpStream::connect_timeout(&at, Duration::from_millis(300));
+        assert_eq!(next.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        (listener, fills_it)
+    }
+
+    /// FR-171 — what is not the server is never taken for it, and holds nothing back. At
+    /// the first address of before is another machine with a name of its own. At the
+    /// second one the certificate is right and the answer is a 401. The third one
+    /// swallows the connection. The server has moved: the dial ends at the server as soon
+    /// as the lookup says where it is.
+    #[test]
+    fn what_stands_at_an_address_of_before_is_not_taken_for_the_server() {
+        const NAME: &str = "what_stands_at_an_address_of_before_is_not_taken_for_the_server";
+        const HOST: &str = "server.t171moved.test";
+        alone(NAME, |rt, silent| {
+            drop(silent);
+            let ip = |last| Ipv4Addr::new(127, 0, 0, last);
+            let at = |last| SocketAddr::from((ip(last), 8444));
+            let (of_other, other) = tls_server(&rt, at(7), "other.t171moved.test", true);
+            let (of_old, old) = tls_server(&rt, at(8), HOST, false);
+            let (of_server, asked) = tls_server(&rt, at(9), HOST, true);
+            trusts(&[&of_other, &of_old, &of_server]);
+            let folder = tempfile::tempdir().unwrap();
+            let server = format!("{HOST}:8444");
+            let _held = swallows_connections(at(6));
+            let last = kept(&folder, &server, &[at(7), at(8), at(6)]);
+
+            let answered = SOON * 4;
+            let resolver = usual_server(Ipv4Addr::LOCALHOST, "options timeout:1 attempts:5");
+            answers_from(Instant::now() + answered, resolver, &[ip(9).into()]);
+            let began = Instant::now();
+            let dial = dial_of(format!("wss://{server}/ws"));
+            let dialled = rt.block_on(ws_connect::dial_control(&dial, SOON * 20, &last));
+            let (ws, _) = dialled.expect("in time").expect("connected");
+            let took = began.elapsed();
+            eprintln!("{NAME}: connected after {took:?}");
+            assert_eq!(ws_connect::tcp_peer(&ws), Some(at(9)));
+            assert!(took < answered + SOON * 3, "it took {took:?}");
+            let upgrades = [&other, &old, &asked].map(|n| n.load(Ordering::SeqCst));
+            assert_eq!(upgrades, [0, 1, 1], "the other machine is told nothing");
+            rt.shutdown_background();
+        });
+    }
+
+    /// FR-171 — a server that is slow for once is waited for as long as at an address
+    /// from a lookup: the limit for an address is for its TCP connection.
+    #[test]
+    fn a_slow_server_at_an_address_of_before_is_waited_for() {
+        const NAME: &str = "a_slow_server_at_an_address_of_before_is_waited_for";
+        const HOST: &str = "server.t171slow.test";
+        alone(NAME, |rt, _silent| {
+            let at = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 7), 8447));
+            let (certificate, _) = slow_tls_server(&rt, at, HOST, true, SOON * 11);
+            trusts(&[&certificate]);
+            let folder = tempfile::tempdir().unwrap();
+            let server = format!("{HOST}:8447");
+            let last = kept(&folder, &server, &[at]);
+            let dial = dial_of(format!("wss://{server}/ws"));
+            let dialled = rt.block_on(ws_connect::dial_control(&dial, SOON * 30, &last));
+            let (ws, _) = dialled.expect("in time").expect("connected");
+            assert_eq!(ws_connect::tcp_peer(&ws), Some(at));
+            rt.shutdown_background();
+        });
+    }
+
+    /// FR-171 — the loop dials no more often for an address of before. Something there
+    /// takes each connection and ends it, and each lookup fails after 3 s: the loop's
+    /// dials are as long as without that address, and its pauses between them grow. In
+    /// each dial the address is dialled once.
+    #[test]
+    fn a_failed_dial_at_an_address_of_before_counts_like_any_other() {
+        const NAME: &str = "a_failed_dial_at_an_address_of_before_counts_like_any_other";
+        alone(NAME, |rt, silent| {
+            let _probe = crate::encode::caps::loop_fixture();
+            drop(silent);
+            let _silent = usual_server(Ipv4Addr::LOCALHOST, "options timeout:3 attempts:1");
+            let at = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 7), 8448));
+            let ends_each = TcpListener::bind(at).unwrap();
+            let (dialled, dials) = mpsc::channel();
+            std::thread::spawn(move || {
+                while ends_each.accept().is_ok() && dialled.send(Instant::now()).is_ok() {}
+            });
+            let folder = tempfile::tempdir().unwrap();
+            let server = "server.t171ladder.test:8448";
+            let last = kept(&folder, server, &[at]);
+            let device = {
+                let _in = rt.enter();
+                crate::session_setup_cells::Device::toward_over_tls(server, last)
+            };
+            let next = || dials.recv_timeout(SOON * 30).expect("a dial in time");
+            let (first, second, third) = (next(), next(), next());
+            let gaps = [second - first, third - second];
+            eprintln!("{NAME}: dialled again after {gaps:?}");
+            // Two lookups of 3 s in a dial, and a pause of 1 s, then of 2 s.
+            assert!(gaps[0] > SOON * 13 / 2, "{gaps:?}");
+            assert!(gaps[1] > SOON * 15 / 2, "{gaps:?}");
+            rt.block_on(device.stop());
+            rt.shutdown_background();
+        });
+    }
+
+    /// FR-171 — a server without TLS is waited for as before, whatever is kept for its
+    /// host and port.
+    #[test]
+    fn a_server_without_tls_is_never_dialled_at_an_address_of_before() {
+        const NAME: &str = "a_server_without_tls_is_never_dialled_at_an_address_of_before";
+        alone(NAME, |rt, _silent| {
+            let (base, log) = rt.block_on(test_front::start(|_| test_front::Verdict::Accept));
+            let port: u16 = base.rsplit_once(':').unwrap().1.parse().unwrap();
+            let server = format!("server.t171plain.test:{port}");
+            let folder = tempfile::tempdir().unwrap();
+            let last = kept(&folder, &server, &[(Ipv4Addr::LOCALHOST, port).into()]);
+            let dial = dial_of(format!("ws://{server}/ws"));
+            let dialled = rt.block_on(ws_connect::dial_control(&dial, SOON * 7, &last));
+            assert!(dialled.is_err(), "nobody answers for the name");
+            assert!(test_front::seen(&log).is_empty(), "and nobody was dialled");
+            assert_eq!(last.of(&server).len(), 1);
+            rt.shutdown_background();
+        });
+    }
+
+    /// FR-171 — the daemon's own loop keeps where its connection stood, and a start
+    /// goes there while nobody answers for the name. The second run's server has a name
+    /// of its own, for this process knows the first one's by then.
+    #[test]
+    fn the_loop_keeps_where_it_stood_and_the_next_start_goes_there() {
+        const NAME: &str = "the_loop_keeps_where_it_stood_and_the_next_start_goes_there";
+        const FIRST: &str = "first.t171loop.test";
+        const NEXT: &str = "next.t171loop.test";
+        alone(NAME, |rt, silent| {
+            let _probe = crate::encode::caps::loop_fixture();
+            let at = |port| SocketAddr::from((Ipv4Addr::new(127, 0, 0, 7), port));
+            let (of_first, _) = tls_server(&rt, at(8445), FIRST, true);
+            let (of_next, asked) = tls_server(&rt, at(8446), NEXT, true);
+            trusts(&[&of_first, &of_next]);
+            let folder = tempfile::tempdir().unwrap();
+            let config = folder.path().join("config.toml");
+            let toward = |host: &str| {
+                let _in = rt.enter();
+                let last = LastAddresses::beside(&config);
+                crate::session_setup_cells::Device::toward_over_tls(host, last)
+            };
+            let within = |what: &str, seconds: u32, it: &dyn Fn() -> bool| {
+                let since = Instant::now();
+                while !it() {
+                    assert!(since.elapsed() < SOON * seconds, "{what}: not in time");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                since.elapsed()
+            };
+
+            // A run whose resolver answers.
+            drop(silent);
+            let resolver = usual_server(Ipv4Addr::LOCALHOST, "");
+            answers(resolver.try_clone().unwrap(), Ipv4Addr::new(127, 0, 0, 7));
+            let device = toward(&format!("{FIRST}:8445"));
+            let first = format!("{FIRST}:8445");
+            within("the address is kept", 20, &|| {
+                let kept = LastAddresses::beside(&config).of(&first);
+                kept.first().map(|(at, _)| *at) == Some(at(8445))
+            });
+            rt.block_on(device.stop());
+
+            // The next start. Its server is where the first one was, at another port, and
+            // the resolver says nothing any more: its questions go to a silent one.
+            let file = folder.path().join(crate::last_address::FILE);
+            let text = std::fs::read_to_string(&file).unwrap();
+            let text = text.replace(FIRST, NEXT).replace("8445", "8446");
+            std::fs::write(&file, text).unwrap();
+            let _silent = usual_server(Ipv4Addr::new(127, 0, 0, 2), "");
+            let device = toward(&format!("{NEXT}:8446"));
+            let took = within("the next start", 20, &|| asked.load(Ordering::SeqCst) > 0);
+            eprintln!("{NAME}: the server heard from it after {took:?}");
+            rt.block_on(device.stop());
             rt.shutdown_background();
         });
     }
