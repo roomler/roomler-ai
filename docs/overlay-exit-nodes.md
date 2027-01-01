@@ -244,12 +244,12 @@ shows on the admin row and in `roomler status`, where the probe's reason does.
 
 | Rule | Where | Why |
 |---|---|---|
-| The failed setup is reverted first, off the select loop, and its retry starts only once the revert has finished | `runtime.rs:3165` (the retry arm), `pending_revert` | WinNAT skips an identical prefix and pf reuses the anchor's name: a retry over a half-reverted setup would stack rules that one revert cannot undo |
+| The failed setup is reverted first, off the select loop, and its retry starts only once the revert has finished | `runtime.rs:3178` (the retry arm), `pending_revert` | WinNAT skips an identical prefix and pf reuses the anchor's name: a retry over a half-reverted setup would stack rules that one revert cannot undo |
 | A retry waits 30 s · 2ⁿ, at most 30 min, minus up to 20 % jitter, and runs only while the offer is withdrawn | `nat_retry_delay` `nat.rs:527` | A host that keeps failing costs one setup per half hour, and a fleet does not retry in step |
 | (Windows) What an earlier router left is still to be undone: the host is not asked, nothing is offered, and the reason says so. As soon as that is done the retry is due, with no backoff. A setup that such an undo comes between says the same (`SetupStep::EarlierRouter`), and `ROOMLERD_ROUTE_OFFER_UNPROBED=1` does not override it | `Unproven::EarlierRouter`, `nat::way_is_clear`, `OfferTracker::way_cleared` | A late removal would take the new WinNAT instance out: [below](#a-start-undoes-an-earlier-router-beside-itself-5310) |
 | (Windows) A probe whose program another program has open was not asked. Nothing is offered then, and the reason says that the device checks again. The first join does not wait for it: the probe is asked again right after the first netmap, and then ever less often until it answers. Its yes runs the setup, and the re-join carries the routes; its no withholds them, as at the start | `Unproven::NotAsked`, `try_again`, `OfferTracker::on_retry` in `nat.rs`, `start::Again` | A question that was not put says nothing about the host |
 | A re-join goes out only when the routes, the failing step or the IPv6 statement change; a new reason text alone never sends one | `OfferTracker::on_setup` `nat.rs:701` | A command's stderr can differ from run to run, and every join rehydrates the node's row |
-| Every re-join is followed by what the server's rehydrate wipes: srflx (the keepalive task's own advert, else the startup snapshot), the relayed endpoint union, and a fresh netcheck | `rejoin_plan` `runtime.rs:4926`, shared with the control-WS Reattach (which sends no netcheck) | A join is an update on the server, and its rehydrate clears srflx, the NAT type, the dialer bit, the relayed endpoints and the measured capability vector |
+| Every re-join is followed by what the server's rehydrate wipes: srflx (the keepalive task's own advert, else the startup snapshot), the relayed endpoint union, and a fresh netcheck | `rejoin_plan` `runtime.rs:4952`, shared with the control-WS Reattach (which sends no netcheck) | A join is an update on the server, and its rehydrate clears srflx, the NAT type, the dialer bit, the relayed endpoints and the measured capability vector |
 | `ROOMLERD_ROUTE_OFFER_UNPROBED=1` keeps the offer whatever the setup did: no withdrawal, no retry, the partial setup kept | `OfferTracker::new` | The probe's own kill switch now covers the setup too |
 
 ### The exit states whether it serves IPv6
@@ -271,7 +271,7 @@ netmap peer (`crates/remote_control/src/signaling.rs:4294`, `to_netmap_peer`
 `crates/modules/network/src/overlay.rs:3473`). Absent stays absent on every
 hop: never `null`, never read as `false`.
 
-A client decides with `v6_egress` (`crates/tunnel-core/src/overlay/runtime/route_guard.rs:454`):
+A client decides with `v6_egress` (`crates/tunnel-core/src/overlay/runtime/route_guard.rs:465`):
 
 | The exit says | The client pinned its v6 exemptions | IPv6 through the exit | `roomler status` |
 |---|---|---|---|
@@ -474,7 +474,7 @@ reads like a stale-route find.
 
 On Linux it finds prefix routes only. It lists `ip route show dev <tun>` and
 keeps the first fields that carry a length
-(`crates/tunnel-core/src/overlay/tun.rs:8016`), and iproute2 prints a host route
+(`crates/tunnel-core/src/overlay/tun.rs:8048`), and iproute2 prints a host route
 without its `/32`. The per-peer routes need no purge there, because the TUN is
 not persistent (`persist off`): the kernel removes it, and every route on it,
 when its last descriptor closes. So a Linux exit logs the exit line only when
@@ -1007,12 +1007,12 @@ sequenceDiagram
 
 | Step | Where | What it guards against |
 |---|---|---|
-| Capture the uplink per family, re-read before every pin | `tun.rs:6250`, `current_uplink` `tun.rs:8827`, `bsd_default_uplink` `tun.rs:369` | A Mac changes networks under a running daemon. A default on our own utun, a route narrower than `/0`, or one with no next-hop address (another VPN's interface route) is never an uplink |
-| Read pins from the table, never a lookup | `BsdTableRow` `tun.rs:415`, `bsd_pin_row` `tun.rs:451`, `bsd_pin_holds` `tun.rs:464`, `bsd_table` `tun.rs:8264` | The pin is the **unscoped static** host route for the address (`H`+`S`, never `W` or `I`), flagged `G` through the uplink's next hop. A lookup answers with the scoped clone a connection left instead (below) |
-| Look first, then add; replace with delete + add | `add_host_exemption` `tun.rs:7274` | BSD `route` has no idempotent write, and a re-write is a route-monitor event (#1856). `route change` resolves its target the way the lookup does, so it cannot repoint a pin |
-| Re-check the pins | `stale_host_exemptions` `tun.rs:7362`, the gate `route_guard.rs:897` | Wi-Fi ↔ Ethernet, a new network: a `/32` left on the old next hop black-holes the endpoint it was pinned for, the coordination server included |
-| A pin that cannot follow is deleted before it is forgotten | `route_guard.rs:889` | An untracked host route outlives every teardown, and turns into a black hole at the next network change |
-| One WARN per cause, and the cause in `roomler status` | `note_exemption_failure` `route_guard.rs:584`, `exemption_withheld_reason` `route_guard.rs:596` | The gate retries every few seconds; 0.4.132 logged the same failure every ~5 s and reported a guess (`no original default route?`) |
+| Capture the uplink per family, re-read before every pin | `tun.rs:6257`, `current_uplink` `tun.rs:8873`, `bsd_default_uplink` `tun.rs:369` | A Mac changes networks under a running daemon. A default on our own utun, a route narrower than `/0`, or one with no next-hop address (another VPN's interface route) is never an uplink |
+| Read pins from the table, never a lookup | `BsdTableRow` `tun.rs:415`, `bsd_pin_row` `tun.rs:451`, `bsd_pin_holds` `tun.rs:464`, `bsd_table` `tun.rs:8296` | The pin is the **unscoped static** host route for the address (`H`+`S`, never `W` or `I`), flagged `G` through the uplink's next hop. A lookup answers with the scoped clone a connection left instead (below) |
+| Look first, then add; replace with delete + add | `add_host_exemption` `tun.rs:7306` | BSD `route` has no idempotent write, and a re-write is a route-monitor event (#1856). `route change` resolves its target the way the lookup does, so it cannot repoint a pin |
+| Re-check the pins | `stale_host_exemptions` `tun.rs:7394`, the gate `route_guard.rs:908` | Wi-Fi ↔ Ethernet, a new network: a `/32` left on the old next hop black-holes the endpoint it was pinned for, the coordination server included |
+| A pin that cannot follow is deleted before it is forgotten | `route_guard.rs:900` | An untracked host route outlives every teardown, and turns into a black hole at the next network change |
+| One WARN per cause, and the cause in `roomler status` | `note_exemption_failure` `route_guard.rs:595`, `exemption_withheld_reason` `route_guard.rs:607` | The gate retries every few seconds; 0.4.132 logged the same failure every ~5 s and reported a guess (`no original default route?`) |
 
 > ⚠️ **A lookup does not show a pin.** A destination a connection has used
 > keeps an interface-scoped clone of the default route (`WASCLONED,IFSCOPE`).
@@ -1135,7 +1135,7 @@ A node in netstack mode (`ROOMLERD_OVERLAY_NETSTACK_SOCKS`, or
 mesh lives in a userspace stack inside the daemon, reached through a SOCKS5
 front on `127.0.0.1`. Selecting an exit there installs the split-default in
 that userspace router only
-([`route_guard.rs:964`](../crates/tunnel-core/src/overlay/runtime/route_guard.rs#L964)),
+([`route_guard.rs:975`](../crates/tunnel-core/src/overlay/runtime/route_guard.rs#L975)),
 so the exit carries exactly what the front dials and nothing else.
 
 ```mermaid
@@ -1167,7 +1167,7 @@ Before P0c-3 it printed `active, v6 on, DNS NOT steered`, as if every app on
 the host left through the exit (field, 2026-10-17; FR-97 §8).
 
 ⚠️ **A netstack node never steers the host's DNS**
-([`dns_steer_allowed`](../crates/tunnel-core/src/overlay/runtime/route_guard.rs#L542)).
+([`dns_steer_allowed`](../crates/tunnel-core/src/overlay/runtime/route_guard.rs#L553)).
 The steer is host-wide on Windows (an NRPT catch-all) and macOS (a resolver
 entry). On a node whose OS routes nothing through the exit it would only move
 every app to the public upstream over the uplink, and on a managed laptop cut

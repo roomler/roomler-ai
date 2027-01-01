@@ -54,6 +54,11 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
   - Its agent row comes back as a new device (#3627). Before the row is live, `agent_revived` releases a lease the removal left, through `release_overlay_node` (the same order), and takes the device out of the tunnel policies. Evict = "force a new lease", not a ban.
 - ⚠️ Client-side teardown is keyed by pubkey, never by IP.
 
+#### The route guard's pass (`docs/overlay-communication.md` §8, "On Windows nothing waits for a wave")
+
+- ⚠️ **A write in one of its steps asks `route_pass::may_write()` first** (#3471): a pass can come back long after its overlay ended. On Windows the calls of `overlay/route_calls.rs` ask by themselves.
+- ⚠️ **Never ask Windows for its adapters (`if_addrs`) on a thread of a runtime**: on a full processor the answer took up to 36 s, and one thread that waits can stop every timer and socket of the daemon.
+
 #### The OS TUN (`docs/overlay-communication.md`, "A TUN that is taken away")
 
 - ⚠️ **Only the read says that the TUN is gone** (#5253): the runtime ends on it, and the control connection's keepalive starts a new one. Three things carry that, and without any one of them the mesh stays down until a restart, with its peers still listed.
