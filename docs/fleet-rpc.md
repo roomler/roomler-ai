@@ -861,6 +861,65 @@ argument for shipping free-form exec before a typed verb catalog.
 - **Execution policy** — device menu → Access → *Execution policy*
 - **Org switch + audit** — workspace Settings
 
+### What an owner should know first
+
+A command can run as the account with the most rights on the device: SYSTEM on
+Windows, root on Linux and on a Mac ([Who runs the command](#who-runs-the-command)).
+
+- **Security software on the device judges such commands, and it decides, not
+  Roomler.** It can stop the command. It can also end the Roomler daemon that ran
+  it, and then remote desktop, SSH and the private network of that device are gone
+  until the daemon starts again.
+- **Two kinds of command are stopped most**: one that compiles code on the device,
+  and one that carries encoded text in place of a command that can be read.
+- **Use plain commands, and scripts that are files.** Whoever looks after the device
+  can then read what ran, before it runs and afterwards.
+- **Whether a device trusts Roomler is its owner's decision.** Roomler changes no
+  setting of security software. On a device that somebody else looks after, ask
+  them before you run a command as SYSTEM or root.
+
+### When a daemon ended without a word
+
+A daemon that is asked to stop says so, and so does one that leaves by its own
+choice. Where the last run did neither, the next start says it: once in the log, and
+in `roomler status` for as long as that start runs (#5554):
+
+```
+  last run    ENDED WITHOUT A WORD: nobody had asked it to stop, and it left no crash record (between 2026-12-31 07:50:47Z and 2026-12-31 07:50:55Z). The last roomler exec command: <id> at 2026-12-31 07:50:46Z (the audit says what it was)
+```
+
+```mermaid
+flowchart TD
+    A["a start reads last-run.json,<br/>the note of the run before it"] --> B{"a note of the run<br/>directly before?"}
+    B -->|"no, or nobody can tell"| U["says nothing"]
+    B -->|yes| C{"its own word, or the service's,<br/>that it left in order?"}
+    C -->|yes| U
+    C -->|no| D{"did the computer restart?"}
+    D -->|yes| U
+    D -->|no| E{"a crash record of it?"}
+    E -->|yes| F["CRASHED, or ENDED UNEXPECTEDLY<br/>where only the service saw it"]
+    E -->|no| G["ENDED WITHOUT A WORD"]
+```
+
+- ⚠️ **The line names no cause.** A program that was ended from outside, a crash too
+  hard to leave a record and a computer out of memory look the same from the next
+  start. The last command is the last one, not the reason.
+- **The id is the audit's `request_id`** ([Audit](#audit)): there stand the command and
+  who asked for it. The line has neither, because every account of the device can read
+  the status.
+- **Only `roomler exec` commands are in it**, from the command line, the web or a
+  bundle. What ran in an SSH session is not.
+- **A command's id is on the disk before the command starts**, so a command that ends
+  its daemon is named too. It waits for that at most half a second
+  (`EXEC_WAIT`, `agents/roomlerd/src/last_run.rs:69`): on a disk that does not answer,
+  each command starts that much later and may be missing from the line.
+- **The first start of a release that keeps the note says nothing**, and neither does
+  one after an older release ran in between.
+
+The note changes no decision: crashes are counted, and a release is taken back, by
+the bookkeeping of
+[remote-control.md §19.2](remote-control.md#192-update-path-hardening-0151).
+
 ### Turning it on for a device
 
 ```

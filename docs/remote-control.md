@@ -11835,6 +11835,15 @@ flowchart TD
     J -->|Windows| L["raise rollback_failed, stay up"]
 ```
 
+⚠️ **`Clean` is not "ended in order".** The mark goes off after five minutes, so a
+run that is killed after them reads `Clean` too, and up to #5554 nothing said that it
+had been. That is told now, and only told: each run keeps `last-run.json` beside the
+config, and the next start judges it
+([`last_run`](../agents/roomlerd/src/last_run.rs)) for one line in the log and one in
+`roomler status`. No count and no rollback reads it, and there a doubt is silent, where
+here it counts. The words, and what the line leaves out:
+[fleet-rpc.md](fleet-rpc.md#when-a-daemon-ended-without-a-word).
+
 ⚠️ **When in doubt it counts.** A real crash loop must still reach the
 ladder, so an unknown boot reads as the same boot, and a code nobody
 named counts. A stall counts too (`STALL_EXIT_CODE`): it is the build's
