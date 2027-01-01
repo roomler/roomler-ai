@@ -2869,8 +2869,8 @@ one reopen, one key frame. The landing device carries the key's digest
 ([`gpu_frame.rs:216-249`](../agents/roomlerd/src/capture/gpu_frame.rs#L216-L249)). An
 encoder that opens its GPU input on a marked device needs its own cell's `cross_adapter`
 verdict under that key, besides the `gpu` phase's proof
-([`gpu_input.rs:153-159`](../agents/roomlerd/src/encode/ffmpeg/gpu_input.rs#L153-L159),
-[`:177-188`](../agents/roomlerd/src/encode/ffmpeg/gpu_input.rs#L177-L188),
+([`gpu_input.rs:154-160`](../agents/roomlerd/src/encode/ffmpeg/gpu_input.rs#L154-L160),
+[`:178-189`](../agents/roomlerd/src/encode/ffmpeg/gpu_input.rs#L178-L189),
 [`gpu_cross.rs:897-910`](../agents/roomlerd/src/encode/gpu_cross.rs#L897-L910)). A cell
 the child refused reads `unproven`, keeps its CPU input, and reads the landed frames back. A
 process that never made a landing device reads no mark at all.
@@ -2931,7 +2931,7 @@ D3D11 reads of a texture given back before its take therefore come first: the en
 conversion, a frame's readback, the box scale. NVENC itself never reads a landing texture.
 The encoder converts it to NV12 with one `VideoProcessorBlt` on that same context and copies
 the result into FFmpeg's own pool frame
-([`gpu_input.rs:417-463`](../agents/roomlerd/src/encode/ffmpeg/gpu_input.rs#L417-L463)),
+([`gpu_input.rs:418-464`](../agents/roomlerd/src/encode/ffmpeg/gpu_input.rs#L418-L464)),
 which is what NVENC reads. FFmpeg 9.0.1's `nvenc.c` holds that frame until the encode's
 bitstream is locked, as on every same-device NVENC session.
 
