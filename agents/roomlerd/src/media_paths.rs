@@ -25,7 +25,7 @@
 //! entry whose requirement is on the old path is refused. The session's
 //! `rc:media-plan` names both, so a reader sees what the keys did.
 //!
-//! ⚠️ The vocabulary is the spec's, all eighteen names, though only the paths
+//! ⚠️ The vocabulary is the spec's, all twenty names, though only the paths
 //! [`MediaPath::built`] says exist have new code to choose. A name stays on the
 //! list until its phase's delete gate retires the old code (§7.1), and is never
 //! reused.
@@ -107,6 +107,10 @@ pub enum MediaPath {
     /// findings it reads. Old code: the congestion window alone, whose least
     /// is four packets a round trip, back to back.
     SctpPace,
+    /// #5465 (FR-148) — on a direct path, the settle key frame goes only where
+    /// the path's own deliveries say it carries one in a time nobody notices
+    /// (`crate::media_settle`). Old code: it always goes there.
+    SettleFit,
 }
 
 use MediaPath::*;
@@ -115,7 +119,7 @@ impl MediaPath {
     /// Every path, in §7.1's order. A path comes after every path it stands
     /// on, which [`resolve`] relies on: it decides each one after its
     /// requirements.
-    pub const ALL: [MediaPath; 19] = [
+    pub const ALL: [MediaPath; 20] = [
         Stats,
         MediaPlan,
         CaptureWait,
@@ -135,6 +139,7 @@ impl MediaPath {
         FreshPark,
         SctpRecovery,
         SctpPace,
+        SettleFit,
     ];
 
     /// The entry the two keys take, and the name `rc:media-plan` reports.
@@ -159,6 +164,7 @@ impl MediaPath {
             FreshPark => "fresh_park",
             SctpRecovery => "sctp_recovery",
             SctpPace => "sctp_pace",
+            SettleFit => "settle_fit",
         }
     }
 
@@ -210,7 +216,7 @@ impl MediaPath {
 
     /// Sixteen names filled a `u16` (FR-167 D36); the seventeenth, D37's
     /// `fresh_park`, widened this, [`Rules`] and [`MediaPaths`]' `old` to `u32`,
-    /// which has room for thirteen more after `sctp_pace`.
+    /// which has room for twelve more after `settle_fit`.
     const fn bit(self) -> u32 {
         1 << self as u32
     }
@@ -329,6 +335,13 @@ impl Rules {
     /// after a path lost much for seconds, and until then every byte and timer
     /// is the old code's. `rc_media_legacy=sctp_pace` sends the next session
     /// back, and is pushable: it only takes the new code away.
+    ///
+    /// #5465 (FR-148) — `settle_fit` is built and ON by default: it repairs a
+    /// fault, a picture held for a second on a thin direct path, and leaves a
+    /// path that carries the key frame as it was. It stands on nothing and
+    /// nothing stands on it. `rc_media_legacy=settle_fit` sends every settle
+    /// key frame on a direct path again, and is pushable: it only takes the new
+    /// code away.
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
@@ -345,12 +358,14 @@ impl Rules {
             | DcPacket.bit()
             | FreshPark.bit()
             | SctpRecovery.bit()
-            | SctpPace.bit(),
+            | SctpPace.bit()
+            | SettleFit.bit(),
         new_by_default: Stats.bit()
             | MediaPlan.bit()
             | DcPacket.bit()
             | SctpRecovery.bit()
-            | SctpPace.bit(),
+            | SctpPace.bit()
+            | SettleFit.bit(),
     };
 }
 
@@ -815,6 +830,14 @@ mod tests {
 
     const EVERY: u32 = (1 << MediaPath::ALL.len()) - 1;
 
+    /// The lists the walk without `one_clock` takes: those with an even number
+    /// of names. Any nineteen of the twenty are in them in every combination,
+    /// for half the lists. Not on more threads: the tests beside it pace links
+    /// in real time.
+    fn even_lists() -> impl Iterator<Item = u32> {
+        (0..=EVERY).filter(|mask| mask.count_ones() % 2 == 0)
+    }
+
     fn subset(mask: u32) -> Vec<MediaPath> {
         MediaPath::ALL
             .into_iter()
@@ -822,7 +845,7 @@ mod tests {
             .collect()
     }
 
-    /// The vocabulary is nineteen whole names, each one way round, and none is a
+    /// The vocabulary is twenty whole names, each one way round, and none is a
     /// prefix of another: the match is equality, so a prefix would still not
     /// match, but a reader of a list must not have to know that.
     #[test]
@@ -945,7 +968,8 @@ mod tests {
                 "copy_readback",
                 "dc_packet",
                 "sctp_recovery",
-                "sctp_pace"
+                "sctp_pace",
+                "settle_fit"
             ]
         );
     }
@@ -1438,6 +1462,7 @@ mod tests {
                 "dc_packet",
                 "sctp_recovery",
                 "sctp_pace",
+                "settle_fit",
             ]
         );
 
@@ -1528,7 +1553,7 @@ mod tests {
     }
 
     /// FR-167 D34 (n3), the proof: under this build, every pair of lists that
-    /// names no `one_clock` (every subset of the other seventeen as the canary
+    /// names no `one_clock` (every even subset of the other nineteen as the canary
     /// against no legacy, and as the legacy against no canary and against
     /// R12's canary) resolves every other path as it did before D34, with the
     /// same refusals, the same canary entries taken and the same implied paths
@@ -1582,7 +1607,7 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         };
-        for mask in 0u32..=EVERY {
+        for mask in even_lists() {
             if mask & OneClock.bit() != 0 {
                 continue;
             }

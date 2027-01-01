@@ -92,6 +92,7 @@ a viewer part reaches a browser with the server image named, or at the promote a
 | D37 (FR-167) | On a relayed path, R7's park also waits out the frame on the wire, so no frame waits encoded behind a slow send; nothing dropped, no key frame asked (§9) | this decision's PR (#4958's lead) | the agent release after its merge | `fresh_park`, which stands on `dc_sink` | off |
 | #5424 (FR-148 D100) | A packet that a session's data channels lost is found by time, its copy too, and repaired within a few round trips ([rate-control.md](rate-control.md#loss-recovery-by-time-5424--a-direct-path-that-loses-packets)) | #5424's fix PR | the agent release after its merge | `sctp_recovery`, which stands on nothing | on |
 | #5485 (FR-148 D101) | Once a path loses much, what the data channels send is spaced to a rate that follows the loss, and a direct session's ceiling follows that rate ([rate-control.md](rate-control.md#the-limit-by-loss-5485--a-direct-path-that-drops-what-comes-too-fast)) | #5485's fix PR | the agent release after its merge | `sctp_pace`, which stands on `sctp_recovery` | on |
+| #5465 (FR-148) | On a direct path, the settle key frame goes only where the path's own deliveries say it carries one in 150 ms ([rate-control.md](rate-control.md#the-settle-key-frame-goes-only-where-the-path-carries-it-5465)) | #5465's fix PR | the agent release after its merge | `settle_fit`, which stands on nothing | on |
 
 FR-148's P4b-6 (#4626, #4644) is not FR-135's, and it moved R1's rule (§4).
 
@@ -122,7 +123,7 @@ default. Two keys of the device's config move a session between the two, as list
   by its entry or its flipped default, brings `one_clock` when it takes only with it (FR-167 D34,
   §12), listed `brought`, not `canary`.
 - **What this build has and turns on** is one table (`THIS_BUILD`, `media_paths.rs:190-198`):
-  sixteen paths built, and `stats`, `media_plan`, D36's `dc_packet`, #5424's `sctp_recovery` and #5485's `sctp_pace` new by default. R7's `dc_sink` and
+  seventeen paths built, and `stats`, `media_plan`, D36's `dc_packet`, #5424's `sctp_recovery`, #5485's `sctp_pace` and #5465's `settle_fit` new by default. R7's `dc_sink` and
   D37's `fresh_park` (§9), R12's
   `high_refresh` and D34's `one_clock` (§12), R5's `zero_copy_shared` (§13), R8's `encode_stage`
   (§14) and R10's `cell_table` (§15) are seven of the eleven built and off.
@@ -148,6 +149,7 @@ default. Two keys of the device's config move a session between the two, as list
 | `dc_packet` | FR-167 D36 (#5043) | the data channels' SCTP packet at 1,188 B, every DATA packet counted with its headers and padding (`rc_transport::Policy::for_paths`; `docs/remote-control.md` §11.25) | **on**; pushable back, since it only takes the new size away. The session's `rc ICE: overlay` line names it, `sctp_packet=1188` (0 on the old code) | webrtc-sctp's own 1,228 B packet and its upstream count, byte for byte, whose full packet no 1,280 B IPv6 path through TURN carries |
 | `sctp_recovery` | #5424 (FR-148 D100) | the data channels' association finds a lost packet by time, copies included, and probes for one that nothing sent later can show ([rate-control.md](rate-control.md#loss-recovery-by-time-5424--a-direct-path-that-loses-packets)) | **on**; pushable back, since it only takes the new code away. The session's `rc ICE: overlay` line names it, `sctp_recovery=true`, and its `path delivery` line carries `recovery=` | webrtc-sctp's own recovery, byte for byte: a copy that is lost as well waits for T3-rtx's 1 s |
 | `sctp_pace` | #5485 (FR-148 D101) | once a path loses much, the data channels' association spaces what it sends to a rate that follows the loss, and a direct session's ceiling and floor stay at 85 % of it or under ([rate-control.md](rate-control.md#the-limit-by-loss-5485--a-direct-path-that-drops-what-comes-too-fast)) | **on**; it stands on `sctp_recovery`, and is pushable back, since it only takes the new code away. The session's `rc ICE: overlay` line names it, `sctp_pace=true`, and its `path delivery` line carries `limit=` | the congestion window alone, whose least is four packets a round trip, back to back |
+| `settle_fit` | #5465 (FR-148) | on a direct path, the settle key frame after a motion burst goes only where the path's own deliveries say it carries one in 150 ms (`crate::media_settle`; [rate-control.md](rate-control.md#the-settle-key-frame-goes-only-where-the-path-carries-it-5465)) | **on**; pushable back, since it only takes the new code away. The heartbeat's `settle_kf_suppressed` rises with `constrained=false` | every settle key frame on a direct path goes. A relay's is FR-10's `relay_idr_thrift` either way |
 
 The enum names three more (`sctp_rto`, `rtp_sink`, `recording_door`,
 `media_paths.rs:37-76`): R14's, which is dropped (FR-167 §8; `sctp_recovery` does that row's job another way), and R11's and R11b's, which are

@@ -1060,3 +1060,128 @@ async fn the_spacing_on_this_host() {
         r.lost as f64 * 100.0 / r.packets as f64,
     );
 }
+
+/// What a pump with settle key frames of 600 KB did at a light desk: how many
+/// went after the opening one, how many were withheld, and the letters that
+/// waited over 500 ms for the picture that shows them.
+#[derive(Debug, Clone, Copy)]
+struct Settled {
+    went: u32,
+    withheld: u32,
+    late: usize,
+}
+
+/// `secs` at a light desk on `way` with the limit by loss, and with
+/// `media_settle`'s rule or without it: the pump's order of calls, frames of a
+/// 30 Hz encoder that keeps to 85 % of the limit, and a key frame each time a
+/// motion burst ends.
+async fn settled(way: &Way, seed: u64, secs: u64, rule: bool) -> Settled {
+    use crate::encode::rate_profile::SettleKeyframeGate;
+    use crate::media_settle::SettleWatch;
+    const KEY: usize = 600_000;
+    let ticks = desk(Screen::Light, seed, secs);
+    let tap = Arc::new(Tap::default());
+    let path = way.path(seed, &tap);
+    let came = Arc::new(StdMutex::new(vec![None; ticks.len()]));
+    let (agent, viewer) = associate(path.agent, path.viewer, Arc::clone(&came), true).await;
+    agent.limit_by_loss().await;
+    let video = agent
+        .open_stream(1, PayloadProtocolIdentifier::Binary)
+        .await
+        .unwrap();
+    let (clock, gauges) = (agent.delivery_clock(), agent.gauges());
+    let mut watch = SettleWatch::new(Arc::default());
+    let count = watch.pump_count();
+    let (tx, mut rx) = mpsc::channel::<(usize, usize)>(2);
+    let sender = tokio::spawn(async move {
+        while let Some((k, len)) = rx.recv().await {
+            let unsent = count.unsent(len);
+            if !write_frame(&video, k, len).await {
+                return;
+            }
+            drop(unsent);
+        }
+    });
+    let mut gate = SettleKeyframeGate::new(10, Duration::from_secs(5));
+    let start = link_now();
+    let (mut went, mut withheld) = (0, 0);
+    let (mut owed, mut encoded) = (0_usize, start);
+    for (k, &(at, new)) in ticks.iter().enumerate() {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(start + at)).await;
+        let limit = crate::media_delivery::limit_by_loss(&gauges, false);
+        watch.pass(link_now(), || Some(clock.clone()), || Some(gauges.clone()));
+        owed = owed.max(new.len);
+        if tx.capacity() == 0 {
+            continue;
+        }
+        let mut key = k == 0;
+        if new.len > 0 {
+            gate.note_real_frame();
+        } else if gate.should_fire_on_settle(link_now()).is_some() {
+            if rule && watch.withholds(link_now()) {
+                withheld += 1;
+            } else {
+                went += 1;
+                key = true;
+            }
+        }
+        let now = link_now();
+        let span = (now - encoded).min(Duration::from_secs(1)).max(ms(33));
+        encoded = now;
+        let ceiling = if limit == 0 {
+            8_000_000
+        } else {
+            8_000_000.min(limit * 85 / 100)
+        };
+        let most = (ceiling as f64 * span.as_secs_f64() / 8.0) as usize;
+        let len = if key { KEY } else { owed.min(most).max(200) };
+        if tx.try_send((k, len)).is_ok() {
+            owed = 0;
+            watch.handed(link_now(), len as u64, true);
+            if key {
+                watch.key();
+            }
+        }
+    }
+    drop(tx);
+    let _ = tokio::time::timeout(Duration::from_secs(20), sender).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let _ = agent.close().await;
+    let _ = viewer.close().await;
+    // A letter is shown by its own frame or the first one after it.
+    let came = came.lock().unwrap();
+    let (mut shows, mut late): (Option<Instant>, _) = (None, 0);
+    for (k, &(at, new)) in ticks.iter().enumerate().rev() {
+        shows = came[k].map_or(shows, |at| Some(shows.map_or(at, |s| s.min(at))));
+        let waited = shows.map(|t| t.saturating_duration_since(start + at));
+        late += usize::from(new.letter && waited.is_some_and(|w| w > ms(500)));
+    }
+    Settled {
+        went,
+        withheld,
+        late,
+    }
+}
+
+/// #5465 beside #5485: while the limit runs, its rate says what a settle key
+/// frame costs, so none is sent into it to find out. Where the limit lifts they
+/// go again once it has let go.
+#[tokio::test(start_paused = true)]
+async fn a_settle_key_frame_does_not_go_into_a_limit() {
+    let lifts = Way {
+        limit: vec![(0, LIMIT), (90, FREE)],
+        depth: DEPTH,
+        own: None,
+    };
+    for (name, way, ends) in [
+        ("limited throughout", Way::limited(LIMIT), false),
+        ("free after 90 s", lifts, true),
+    ] {
+        // One seed: a second one takes as long again and says the same.
+        let all = settled(&way, 1, 240, false).await;
+        let some = settled(&way, 1, 240, true).await;
+        println!("{name}: every one {all:?}, the rule {some:?}");
+        assert!(some.withheld > 0 && some.late * 4 < all.late, "{name}");
+        assert_eq!(some.went > 1, ends, "{name}: {some:?}");
+    }
+}

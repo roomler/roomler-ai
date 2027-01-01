@@ -616,7 +616,10 @@ impl ShellHooks for Vp9Hooks {
         if real {
             self.settle_kf.note_real_frame();
         } else if let Some(burst) = self.settle_kf.should_fire_on_settle(Instant::now()) {
-            if st.constrained && self.relay_idr_thrift {
+            if st
+                .delivery
+                .holds_settle(st.constrained, self.relay_idr_thrift)
+            {
                 self.settle_kf_suppressed += 1;
             } else {
                 st.controller.ask_key_frame();

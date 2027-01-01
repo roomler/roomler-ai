@@ -3167,7 +3167,7 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
   TL0 alone differently from frame 2 on and was refused as corrupt at frame 4,
   though libvpx's own `VPX_FRAME_IS_DROPPABLE` marked every TL1 frame; with it
   every TL0 frame decodes byte for byte the same with TL1 dropped, in both
-  chroma forms (`tl0_decodes_the_same_without_tl1`, `libvpx.rs:2803`). The
+  chroma forms (`tl0_decodes_the_same_without_tl1`, `libvpx.rs:2849`). The
   pump's `video-bytes` record sets bit 1 on a discardable packet
   (`encode::layering::record_bytes`, `layering.rs:263`, at `peer.rs:5492`), and
   its four shed arms ask a key frame only when a frame they shed is referenced
@@ -3176,7 +3176,7 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
   unlayered stream's bytes per frame on the clip's scroll, 1.41–1.47× on the
   dragged window alone and up to 4.33× on a full-frame pan; error resilience
   on an unlayered stream costs 1.14–3.43× by itself (`fr148_6d_layer_cost`,
-  `libvpx.rs:3138`). Since step 6e only the lane's layering verdict turns the
+  `libvpx.rs:3184`). Since step 6e only the lane's layering verdict turns the
   switch on, under `video_deadline=on`, where the path loses or queues; the
   encoder tells the switch whether it runs CBR, whether libvpx refused error
   resilience (its cached config then keeps the value libvpx holds, so a later

@@ -803,6 +803,10 @@ pub struct DeliverySampler {
     /// FR-148 P3-3 — under `session`, the facts the probe task's terms read
     /// between heartbeats; `None` under `off` and `open`, master's.
     watch: Option<Box<crate::media_probe::session::Watch>>,
+    /// #5465 — whether the path carries the settle key frame unnoticed
+    /// ([`Self::holds_settle`]). `None`, as before it, when this sampler is
+    /// off or the session is sent back (`rc_media_legacy=settle_fit`).
+    pub(crate) settle: Option<Box<crate::media_settle::SettleWatch>>,
 }
 
 impl DeliverySampler {
@@ -825,6 +829,65 @@ impl DeliverySampler {
         sampler
     }
 
+    /// #5465 — [`Self::from_env`], for a session on `paths`: what the pumps
+    /// call. With `settle_fit` on its new code it watches whether the path
+    /// carries the settle key frame.
+    pub fn for_paths(paths: &crate::media_paths::MediaPaths) -> Self {
+        Self::from_env().on_paths(paths)
+    }
+
+    pub(crate) fn on_paths(mut self, paths: &crate::media_paths::MediaPaths) -> Self {
+        let on = self.on && paths.is_new(crate::media_paths::MediaPath::SettleFit);
+        self.settle = on.then(|| {
+            let budget = self.budget.as_deref().map(Shadow::pump_bytes);
+            Box::new(crate::media_settle::SettleWatch::new(
+                budget.unwrap_or_default(),
+            ))
+        });
+        self
+    }
+
+    /// #5465 — whether the settle key frame the pump would ask for now is
+    /// withheld: the pumps' one question of it, asked where a motion burst has
+    /// ended and nowhere else, so no other key frame is ever held back. On a
+    /// constrained path FR-10's `relay_idr_thrift` alone answers. On a direct
+    /// one, whether the path carries a key frame in a time nobody notices
+    /// (`crate::media_settle`).
+    pub fn holds_settle(&self, constrained: bool, relay_idr_thrift: bool) -> bool {
+        if constrained {
+            return relay_idr_thrift;
+        }
+        let settle = self.settle.as_deref();
+        settle.is_some_and(|s| s.withholds(Instant::now()))
+    }
+
+    /// #5465 — the pump's look at how its last heavy frame goes, at each pass,
+    /// with the clock and the gauges as [`Self::observe`] takes them. A
+    /// verdict that turned is said once, on a relay too, where it only says
+    /// what the path is like.
+    fn look_at_settle(
+        &mut self,
+        session_id: ObjectId,
+        clock: impl FnOnce() -> Option<DeliveryClock>,
+        gauges: impl FnOnce() -> Option<GaugeReader>,
+    ) {
+        let Some(settle) = self.settle.as_mut() else {
+            return;
+        };
+        if let Some(t) = settle.pass(Instant::now(), clock, gauges) {
+            tracing::info!(
+                %session_id,
+                carries = !t.withheld,
+                load_bytes = t.load_bytes,
+                took_ms = ms_of(t.took),
+                key_bytes = t.key_bytes,
+                hold_s = t.hold.as_secs(),
+                "whether the path carries a settle key frame unnoticed; a direct one that does \
+                 not gets none (#5465)"
+            );
+        }
+    }
+
     /// FR-148 P3-3 — a sampler whose pump probes in the session keeps the
     /// probe task's facts between heartbeats.
     fn watch_session(&mut self) {
@@ -845,6 +908,9 @@ impl DeliverySampler {
     pub fn note_key_frame(&mut self) {
         if let Some(w) = self.watch.as_mut() {
             w.note_key_frame(tokio::time::Instant::now());
+        }
+        if let Some(s) = self.settle.as_mut() {
+            s.key();
         }
     }
 
@@ -906,6 +972,7 @@ impl DeliverySampler {
             pair: PairWatch::default(),
             moved: false,
             watch: None,
+            settle: None,
         }
     }
 
@@ -1637,11 +1704,18 @@ impl DeliverySampler {
     /// ([`Shadow::on_pair`], D46 B1), and resets the shadow model's bracket
     /// (C11, [`RateGovernor::note_path_moved`]). A first pair is no change,
     /// and none read keeps the last ([`PairWatch`]).
-    fn on_pair(&mut self, pair: Option<RTCIceCandidatePair>, governor: &mut RateGovernor) {
+    pub(crate) fn on_pair(
+        &mut self,
+        pair: Option<RTCIceCandidatePair>,
+        governor: &mut RateGovernor,
+    ) {
         if self.pair.changed(pair.clone()) {
             governor.note_path_moved();
             if let Some(w) = self.watch.as_mut() {
                 w.note_carrier(tokio::time::Instant::now());
+            }
+            if let Some(s) = self.settle.as_mut() {
+                s.moved();
             }
         }
         if let Some(b) = self.budget.as_mut() {
@@ -1696,6 +1770,11 @@ impl DeliverySampler {
             None => Pass::today(byte_gate),
         };
         self.gate_pass(governor, session_id, pass);
+        self.look_at_settle(
+            session_id,
+            || pc.sctp().delivery_clock(),
+            || pc.sctp().gauges(),
+        );
     }
 
     /// [`Self::gate`] on the association's own handles, as the tcp_shape
@@ -1722,7 +1801,9 @@ impl DeliverySampler {
             ),
             None => Pass::today(byte_gate),
         };
-        self.gate_pass(governor, ObjectId::from_bytes([0; 12]), pass);
+        let session_id = ObjectId::from_bytes([0; 12]);
+        self.gate_pass(governor, session_id, pass);
+        self.look_at_settle(session_id, || Some(clock.clone()), || Some(gauges.clone()));
     }
 
     /// The gate's end: the pass is kept for the gate's terms, a stall the
@@ -1843,14 +1924,20 @@ impl DeliverySampler {
             b.on_handed(len);
             self.largest.note(Instant::now(), len);
         }
+        if let Some(s) = self.settle.as_mut() {
+            // With a budget the count is its own, and holds the frame already.
+            s.handed(Instant::now(), len, self.budget.is_none());
+        }
     }
 
     /// FR-148 D46 B1 — the send task's handle on the pump's unsent bytes, one
-    /// that counts nothing with the budget off.
+    /// that counts nothing with the budget and #5465's watch both off.
     pub fn pump_count(&self) -> PumpCount {
+        let settle = self.settle.as_deref();
         self.budget
             .as_deref()
             .map(Shadow::pump_count)
+            .or_else(|| settle.map(crate::media_settle::SettleWatch::pump_count))
             .unwrap_or_default()
     }
 

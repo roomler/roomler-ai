@@ -1791,7 +1791,8 @@ mod tests {
                 "media_plan",
                 "dc_packet",
                 "sctp_recovery",
-                "sctp_pace"
+                "sctp_pace",
+                "settle_fit"
             ]),
             "FR-167 #4995 and D36 (#5043): what runs on new code, the defaults here"
         );
@@ -1844,7 +1845,8 @@ mod tests {
                 "high_refresh",
                 "dc_packet",
                 "sctp_recovery",
-                "sctp_pace"
+                "sctp_pace",
+                "settle_fit"
             ])
         );
         end.cancel();
@@ -1904,7 +1906,8 @@ mod tests {
                 "dc_sink",
                 "dc_packet",
                 "sctp_recovery",
-                "sctp_pace"
+                "sctp_pace",
+                "settle_fit"
             ]),
             "the paths it ran stay"
         );

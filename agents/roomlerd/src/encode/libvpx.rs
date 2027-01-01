@@ -2764,6 +2764,52 @@ mod fr148_p4b6 {
         out
     }
 
+    /// #5465 — a page that stops scrolling gets sharp without a settle key
+    /// frame: the pump sends the last frame again every 60 ms at rest, and each
+    /// refines it. A second after the last movement the page is as sharp as
+    /// with one, within 1 dB, and no later frame weighs what the key frame did.
+    #[test]
+    fn a_page_gets_as_sharp_after_a_scroll_without_a_key_frame() {
+        const SCROLLED: u64 = 60;
+        const RESTS: u64 = 33;
+        let scene = Scene::new();
+        let rest = |settle_key: bool| -> Vec<(f64, usize)> {
+            let mut enc = encoder(Vp9Chroma::Yuv444);
+            enc.set_bitrate(1_500_000);
+            let mut dec = Decoder::new();
+            for k in 0..SCROLLED {
+                let p = one(&mut enc, &scene, Clip::Scroll, k);
+                dec.decode(&p.data).expect("decode");
+            }
+            if settle_key {
+                enc.request_keyframe();
+            }
+            let still = scene.frame(Clip::Scroll, SCROLLED - 1);
+            let again = |i: u64| {
+                let us = (SCROLLED - 1) * 33_333 + i * 60_000;
+                let at = scene.t0 + Duration::from_micros(us);
+                let out = enc.encode_at(&still, at, None).expect("encode");
+                let got = dec.decode(&out[0].data).expect("decode");
+                (psnr(&got[0], &enc.y_plane), out[0].data.len())
+            };
+            (1..=RESTS).map(again).collect()
+        };
+        let (with, without) = (rest(true), rest(false));
+        for i in [0, 4, 8, 16, 32] {
+            let ((a, la), (b, lb)) = (with[i], without[i]);
+            eprintln!(
+                "#5465 {} ms at rest: {a:.1} dB, {la} B with a settle key frame; \
+                 {b:.1} dB, {lb} B without",
+                (i + 1) * 60
+            );
+        }
+        for i in [16, 32] {
+            assert!(without[i].0 > with[i].0 - 1.0, "at {} ms", (i + 1) * 60);
+        }
+        let heaviest = without.iter().map(|&(_, len)| len).max().unwrap();
+        assert!(heaviest < with[0].1, "{heaviest} of {}", with[0].1);
+    }
+
     /// Cell 1's control: the clip unlayered, with every second frame dropped,
     /// decodes differently from the first frame after a drop, so the cell can
     /// fail.

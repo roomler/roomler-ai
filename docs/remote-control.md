@@ -3185,8 +3185,8 @@ MacBook proves what it buys.
 `capture_wait`, `capture_stage`, R7's `dc_sink` (FR-135 §7.1) and D34's `one_clock` (FR-167 D34).
 A device turns it on with `rc_media_canary=capture_wait,capture_stage,dc_sink,high_refresh`, and
 the entry brings `one_clock` (`media_paths::resolve_guarded`, below). A canary that leaves one of
-the first three out is refused `high_refresh:requires:<path>` ([`media_paths.rs:720`](../agents/roomlerd/src/media_paths.rs#L699)).
-A flipped default takes only where the first three are new (`:732`), so R12's flip waits for
+the first three out is refused `high_refresh:requires:<path>` ([`media_paths.rs:720`](../agents/roomlerd/src/media_paths.rs#L714)).
+A flipped default takes only where the first three are new (`:747`), so R12's flip waits for
 R7's, and there it brings `one_clock` as a canary entry does (#5040's review, m1). So a release
 that flips `high_refresh`'s default takes it with `one_clock`'s default still off, and it can never
 run new code over an old `one_clock`.
@@ -8994,7 +8994,7 @@ The remote-desktop peer sets it, and since [#5063](https://github.com/roomler/ro
 
 **What it costs.** 1,160 B of payload in 1,253 B on an IPv4 wire instead of 1,200 in 1,293: 0.25 % of goodput, and 3.4 % more packets for the same bytes. The agent's rate and delivery code reads the payload from the association's gauges (`max_payload`, FR-148 P0), not a constant, so it follows. FR-148's path report converts a train's edges to the wire's rate only at D42's packet (`message_len=1200`, `scripts/rc-path-report.cjs:1932`); a `dc_packet` session's train says `message_len=1160`, which the report converts nothing for, and says why. Its path timeline reads a T3's one-packet window as the session's own packet (`packetOf`, `scripts/rc-path-timeline.cjs:319`).
 
-**The switch.** The media path `dc_packet` ([FR-167](fr/FR-167-rc-media-pipeline-finished.md) D36, `agents/roomlerd/src/media_paths.rs:88`), built and on by default (`:316`). The packet is the switch's alone, never the environment's: a forced test policy is set from the paths too. `rc_media_legacy=dc_packet` sends a session back to webrtc-sctp's own packet and count, byte for byte, and is pushable, since it only takes the new size away; the session's `sctp_packet=0` says so. It stands on nothing and nothing stands on it.
+**The switch.** The media path `dc_packet` ([FR-167](fr/FR-167-rc-media-pipeline-finished.md) D36, `agents/roomlerd/src/media_paths.rs:88`), built and on by default (`:322`). The packet is the switch's alone, never the environment's: a forced test policy is set from the paths too. `rc_media_legacy=dc_packet` sends a session back to webrtc-sctp's own packet and count, byte for byte, and is pushable, since it only takes the new size away; the session's `sctp_packet=0` says so. It stands on nothing and nothing stands on it.
 
 **What it does not cover.** Before TURN binds a channel, data rides Send and Data indications, 36 B or more of header instead of 4, which no packet near this size fits on a 1,280 B IPv6 path (libwebrtc's 1,191 has the same gap). The browser binds on its first DTLS packet, so at a session's start it is brief there. D36's canary measured it on the viewer's leg (FR-167 §8): 13 Data indications of 1,300 B on IPv4, in the first key-frame burst of 4 opens out of 15, and every one of those opens painted on its first attempt. **It can recur mid-session under loss, for a cause not yet known.** The canary's 3-minute session at 1 % loss had 15 datagrams of 1,300 B dropped mid-session. No class rule ran there, but the code leaves only one reading:
 - every SCTP packet is whole 4-byte words (`crates/vendored/webrtc-sctp/src/packet.rs:172`), so none is the 1,231 B that a 1,300 B ChannelData datagram would carry;

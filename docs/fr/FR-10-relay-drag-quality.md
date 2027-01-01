@@ -66,7 +66,8 @@ direct path entirely, and every FR-1 mechanism.
       (counter climbing instead); ≤1 `deferred bitrate applied` per 15 s
 - [x] Field: CORPLAP-3-from-neo16 drag no longer "bulky" (or clearly reduced); post-motion
       text still crystallises within ~1–2 s via deltas
-- [x] Direct sessions byte-identical in behaviour (settle IDRs still fire there)
+- [x] Direct sessions byte-identical in behaviour (settle IDRs still fire there).
+      Since #5465 a direct session keeps them where its path carries one in 150 ms
 - [ ] `relay_idr_thrift=0` restores the previous relay behaviour
 
 ## Open decisions
