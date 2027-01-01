@@ -377,23 +377,19 @@ sequenceDiagram
     N-->>S: Validation, every ordinal up to 1022 is leased
     Note over S: ERROR overlay.join refused, alert = overlay_join_refused
     S-->>D: rc:overlay.join_refused { address_space_exhausted, detail }
-    Note over D: ERROR, kept in a process-global slot, no TUN and no netmap
+    Note over D: ERROR, no TUN and no netmap, and this reason is not asked again
     C->>D: LocalAPI status
     D-->>C: join_refusal { reason, detail, at_unix, retryable = false }
     Note over C: join REFUSED 17s ago, address_space_exhausted
 ```
 
-| `reason` | the server sends it when | `roomler status` says |
+| `reason` | the server sends it when | the device |
 |---|---|---|
-| `address_space_exhausted` | every ordinal of the block is leased and the pool is empty: `allocate_host` answers `Validation` ([`overlay.rs:574-577`](../crates/modules/network/src/overlay.rs#L574-L577)) | retrying will not help; an operator has to act |
-| `network_unavailable` | the tenant's network row cannot be read or created, or an allocated ordinal falls outside the network's address space | retrying will not help; an operator has to act |
-| `store_unavailable` | any other allocation failure: a store fault | transient — a retry may succeed |
-| `unknown` | a reason this build does not know, from a newer server | retrying will not help; an operator has to act |
-
-Only `store_unavailable` is retryable ([`signaling.rs:532`](../crates/remote_control/src/signaling.rs#L532)).
-An unknown reason takes the conservative arm. The device does not retry on its own in
-either case: its signalling loop reconnects on its own ladder, and a retry at the
-refusal would race it.
+| `address_space_exhausted` | every ordinal of the block is leased and the pool is empty: `allocate_host` answers `Validation` ([`overlay.rs:574-577`](../crates/modules/network/src/overlay.rs#L574-L577)) | does not ask again; an operator has to act |
+| `network_unavailable` | the tenant's network row cannot be read or created, or an allocated ordinal falls outside the network's address space | asks again, and seldom: up to 0.4.273 a plain fault of the database is this reason too |
+| `store_unavailable` | any other allocation failure: a store fault | asks again |
+| `key_retired` | the organisation refuses retired keys, and this is one ([overlay-key-rotation.md](overlay-key-rotation.md#retired-keys)) | does not ask again; it is ordered to rotate |
+| `unknown` | a reason this build does not know, from a newer server | does not ask again; an operator has to act |
 
 - **The wire.** `rc:overlay.join_refused { reason, detail }`
   ([`signaling.rs:3613-3619`](../crates/remote_control/src/signaling.rs#L3613-L3619)) goes only to a
@@ -403,10 +399,9 @@ refusal would race it.
   ([`overlay.rs:309-326`](../crates/modules/network/src/overlay.rs#L309-L326)), is then the only
   trace. The frame is a new top-level variant, which an old agent drops as an unknown
   frame, so it needed no forward-compatible pre-roll.
-- **The device.** The daemon logs `overlay: the server REFUSED our join` at ERROR and
-  keeps the refusal in a process-global slot
-  ([`overlay.rs:1117-1127`](../agents/roomlerd/src/overlay.rs#L1117-L1127)). No overlay runtime
-  exists to hold it, because the runtime is exactly what never came up.
+- **The device.** The daemon logs `overlay: the server REFUSED our join` at ERROR and hands
+  it to the organisation's overlay runtime, which waits for a netmap or runs a mesh
+  already, and which asks again (below).
 - **`roomler status`** prints it
   ([`localclient.rs:2720-2742`](../agents/roomler-cli/src/localclient.rs#L2720-L2742)):
 
@@ -418,15 +413,80 @@ refusal would race it.
   ```
 
   `server connected` with no overlay address is the shape that used to read as offline.
-  The line stays for the daemon's lifetime, even after a later join succeeds: "refused
-  twenty minutes ago" is the only trace left once the log rotates, and `server` already
-  says what is true now. A daemon that predates the field sends no `join_refusal`
+  The line goes with the next netmap of the same organisation, and the daemon's log keeps
+  it. Before #5582 it stayed for the daemon's lifetime: nobody asked again, so it was nearly
+  always still true. A daemon that predates the field sends no `join_refusal`
   ([`lib.rs:319`](../crates/localapi/src/lib.rs#L319)), and then nothing is printed, never a
   false "clear". `roomler status --json` carries it as
-  `join_refusal { reason, detail, at_unix, retryable }`.
+  `join_refusal { reason, detail, at_unix, retryable, next_try_unix }`, for the primary
+  organisation at the top and for each other one in its row of `orgs`.
 
 Field-verified 2026-10-30 on a throwaway stack: FR-47 AC3, reads in
 [`fr/FR-47-overlay-multi-block-ipam.md`](fr/FR-47-overlay-multi-block-ipam.md) §8.
+
+#### A join that brought no netmap goes out again (#5582)
+
+A server can be unable to take a join for a moment, above all when its database is away. The
+control connection is well all the while, so nobody dials it anew, and a device that asked
+once stayed out of the network for hours or days: online, with remote desktop, without an
+address. And most of these joins end in **silence**, not in a refusal. Up to 0.4.273 the
+server answers nothing when it cannot read the device's row, check its key, find or write
+its node, or list its peers. Nor does any server say anything to a device that was removed,
+in an archived organisation, or with a key that another live device holds.
+
+So the runtime asks again, on the same connection
+([`join_again.rs`](../crates/tunnel-core/src/overlay/runtime/join_again.rs)):
+
+```mermaid
+stateDiagram-v2
+    [*] --> Out: a join is sent
+    Out --> In: a full netmap
+    Out --> Refused: store_unavailable or network_unavailable
+    Out --> Silent: nothing comes
+    Out --> Over: another reason
+    Refused --> Out: the wait is over
+    Silent --> Out: at once
+    In --> Out: a new connection, or another LAN address
+    Over --> Out: a new connection
+```
+
+| After | The join goes out again in |
+|---|---|
+| `store_unavailable` | 5 to 15 s, then 10 to 30, 20 to 60, then 60 to 120 s each time |
+| no answer | 60 to 90 s from the join, then 90 to 180, then 150 to 300 s each time |
+| `network_unavailable` | 150 to 300 s each time |
+
+- **Each wait is a random point of its range.** 500 devices whose joins were refused in the
+  same second come back at no more than about 75 joins in any one second, where their first
+  joins were 500. That is computed, not measured.
+- **The runtime does it, and not the signalling loop.** The runtime sends every join. The
+  refusal, the netmap and a new connection (`OverlayEvent::Reattach`) reach it through one
+  channel in their order, so a retry cannot race a new connection. A new connection starts
+  the count anew, and where there is none the send fails and nothing more is asked for.
+- **One join is open at a time.** The server takes a device's frames one after the other,
+  and a join holds them up for as long as the database driver waits, 30 s. A silent join is
+  given 60 s for that reason.
+- **A join that is taken twice changes nothing.** The second one finds the device's live
+  node and writes it again: the same address, no second lease, no tombstone, and no entry in
+  the ledger of retired keys, since the key is the same. It wipes the public and the relayed
+  addresses on the row, as every re-join on a new connection does. So a device that is in
+  the mesh already sends them again right behind the join (`rejoin_plan`), and its peers see
+  it with its LAN addresses alone in between. A pair that runs keeps its carrier.
+- **A device of the mesh asks again too.** When its join on a new connection is not taken its
+  peers have it as gone, while its own pairs run on.
+- **The switch.** `ROOMLERD_OVERLAY_JOIN_AGAIN=0`, read when the runtime starts: no join goes
+  out again by itself, as before. The refusal is still shown, and there is no line about a
+  join without an answer.
+
+`roomler status` says when the next join goes out, and the desktop app says it in the same
+words where the address would be:
+
+```
+  overlay ip  —
+  server      connected
+  join        NO ANSWER 12s ago (Roomler asks again in 104 s)
+              the server has not answered this device's request to join the network
+```
 
 #### Growth, and the allocator's two races (FR-47 P5c · FR-68)
 

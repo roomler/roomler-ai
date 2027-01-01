@@ -89,7 +89,8 @@
       ? st.overlay_ip6
         ? st.overlay_ip + ' · ' + st.overlay_ip6
         : st.overlay_ip
-      : '(no overlay IP)';
+      // #5582: why there is none, and when Roomler asks again.
+      : dv.join_trouble || '(no overlay IP)';
     // #2892 — on a Mac's per-user half the address is the ROOT half's (FR-97
     // P2h lends it) and the daemon says so (`network_from`): label it as the
     // machine's, served by that daemon, not as this daemon's own.

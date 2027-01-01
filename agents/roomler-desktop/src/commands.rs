@@ -668,6 +668,9 @@ pub struct DeviceView {
     /// words `roomler status` prints, so the two can never disagree. `None`
     /// when the daemon publishes no DNS status.
     pub dns_health: Option<String>,
+    /// #5582 — why this computer is not in the network and when it asks again
+    /// (`JoinRefusalStatus::line`). `None` once the server has taken it.
+    pub join_trouble: Option<String>,
 }
 
 impl DeviceView {
@@ -678,8 +681,18 @@ impl DeviceView {
             status: None,
             peers: Vec::new(),
             dns_health: None,
+            join_trouble: None,
         }
     }
+}
+
+/// #5582 — the line for a join that the server has not taken, read at this moment.
+fn join_trouble_line(status: &NodeStatus) -> Option<String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    status.join_refusal.as_ref().map(|r| r.line(now))
 }
 
 /// #1363 — the DNS section's line for `status`, read at this moment.
@@ -742,6 +755,7 @@ async fn device_view(connected: std::io::Result<localapi::Client>) -> DeviceView
         available: true,
         reason: None,
         dns_health: dns_health_line(&status),
+        join_trouble: join_trouble_line(&status),
         status: Some(status),
         peers,
     }
@@ -7040,6 +7054,35 @@ mod tests {
         for own in ["resolver DOWN", "OS steer failed", "steered but bypassed"] {
             assert!(!js.contains(own), "{own}");
         }
+    }
+
+    /// #5582 — a join that the server has not taken is said in place of the address, and at
+    /// the end of the first steps, with the time of the next one, in the app's own words.
+    #[test]
+    fn a_join_that_is_not_taken_is_said_where_the_address_would_be() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let status: NodeStatus = serde_json::from_str(&format!(
+            r#"{{"node_id":"n","name":"n","version":"v","mode":"service","connected":true,
+                "join_refusal":{{"reason":"no_answer","detail":"","at_unix":{now},
+                                 "retryable":true,"next_try_unix":{}}}}}"#,
+            now + 600
+        ))
+        .unwrap();
+        let line = join_trouble_line(&status).expect("a line");
+        assert!(
+            line.starts_with("The server has not answered this computer's request")
+                && line.contains("Roomler asks again in "),
+            "{line}"
+        );
+        assert_eq!(join_trouble_line(&daemon_status("n", None)), None);
+        let overview = include_str!("front/overview.js");
+        assert!(overview.contains("dv.join_trouble || '(no overlay IP)'"));
+        let welcome = include_str!("front/welcome.js");
+        assert!(welcome.contains("if (dv.join_trouble) return dv.join_trouble;"));
+        assert!(!welcome.contains("st.join_refusal"), "words of its own");
     }
 
     /// What the service says it does not install now, on a device that runs 0.4.254.
