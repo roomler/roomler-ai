@@ -26,6 +26,8 @@ const NONE: &str = "-";
 
 /// The desktop app's program, as `companion.rs` names it.
 pub const APP: &str = "roomler-desktop.exe";
+/// The daemon's, which every install of ours has beside it.
+const DAEMON: &str = "roomlerd.exe";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
@@ -153,6 +155,10 @@ pub trait Place {
     fn is_there(&self, path: &str) -> bool;
     /// Whether [`drive`]'s root is that of a fixed disk of this computer.
     fn is_fixed(&self, drive: &str) -> bool;
+    /// Whether none of `paths` is there and their disk is a fixed one, for the person of
+    /// `hive` and asked with that person's own rights. Any doubt is no, and so is a person
+    /// who is not signed in.
+    fn are_gone(&self, hive: &str, paths: [String; 2]) -> bool;
     /// Ends every program that runs from the desktop app's files in `folder`; the ones
     /// that stay, in words.
     fn end_the_app(&self, folder: &str) -> Vec<String>;
@@ -167,6 +173,18 @@ pub trait Place {
     /// The firewall rule that names the daemon in `folder`.
     fn remove_the_rule(&self, folder: &str);
     fn log(&self, line: &str);
+}
+
+/// Whether `program`, which the entry in `hive` starts, is the desktop app of an install
+/// that was removed: by our program's own name, and where neither it nor an install's daemon
+/// is any more. An app that is there stays in the entry, whoever has put it there, and so
+/// does one that is only away for a moment beside its daemon.
+fn of_a_removed_install(m: &impl Place, hive: &str, program: &str) -> bool {
+    let Some((folder, name)) = program.rsplit_once('\\') else {
+        return false;
+    };
+    let beside = format!("{folder}\\{DAEMON}");
+    same(name, APP) && drive(program).is_some() && m.are_gone(hive, [program.into(), beside])
 }
 
 pub fn sweep(m: &impl Place, plan: &Plan) {
@@ -206,14 +224,16 @@ pub fn sweep(m: &impl Place, plan: &Plan) {
         let Some(program) = program(&entry) else {
             continue;
         };
-        // The machine's package takes only the entries that name the app in its own folder.
-        // The person's takes theirs also where it names a program that is gone from a fixed
-        // disk: one that is there is another install's.
+        // The entry of the app in this folder, and one whose program is gone from a fixed
+        // disk: one that is there is another install's. The person's package has that
+        // person's entry alone, and runs as that person. The machine's goes through the
+        // entries of everybody who is signed in, and looks at no path in one of them itself.
         let gone = if same(program, &app) {
             !m.is_there(&app)
+        } else if plan.whole {
+            drive(program).is_some_and(|drive| m.is_fixed(drive)) && !m.is_there(program)
         } else {
-            let fixed = || drive(program).is_some_and(|drive| m.is_fixed(drive));
-            plan.whole && fixed() && !m.is_there(program)
+            of_a_removed_install(m, &hive, program)
         };
         if !gone {
             continue;
@@ -250,6 +270,9 @@ mod tests {
         rule: RefCell<u32>,
         /// What was looked for outside the folder.
         looked: RefCell<Vec<String>>,
+        /// What was asked as the person of a hive, and what is there.
+        asked: RefCell<Vec<(String, [String; 2])>>,
+        theirs: Vec<&'static str>,
         said: RefCell<Vec<String>>,
     }
 
@@ -284,6 +307,13 @@ mod tests {
         fn is_fixed(&self, drive: &str) -> bool {
             assert!(drive.len() == 3 && drive.ends_with(":\\"), "{drive}");
             drive != "N:\\"
+        }
+        fn are_gone(&self, hive: &str, paths: [String; 2]) -> bool {
+            let none = !paths
+                .iter()
+                .any(|path| self.theirs.contains(&path.as_str()));
+            self.asked.borrow_mut().push((hive.into(), paths));
+            hive.starts_with("S-1-5-21-") && none
         }
         fn end_the_app(&self, _: &str) -> Vec<String> {
             if self.stubborn {
@@ -430,13 +460,14 @@ mod tests {
         assert_eq!(*pc.entries.borrow(), [other, odd]);
     }
 
+    /// What another entry names, the machine's package looks at with the rights of the
+    /// person whose entry it is, and never with its own.
     #[test]
     fn the_machines_package_goes_by_the_text_of_an_entry() {
         let pc = pc(&["roomler-desktop.exe"]);
         let others = [
-            entry("S-1-5-21-1", ELSEWHERE),
-            entry("S-1-5-21-2", r"E:\gone\roomler-desktop.exe"),
             entry("S-1-5-21-3", r"\\nas\tools\roomler-desktop.exe"),
+            entry("S-1-5-21-5", r"E:\gone\somebody-elses.exe"),
         ];
         let own = format!("{}\\{APP}", DIR.to_uppercase());
         let mut entries = vec![entry("HKLM", &own), entry("S-1-5-21-4", &own)];
@@ -444,6 +475,49 @@ mod tests {
         pc.entries.replace(entries);
         sweep(&pc, &plan(false));
         assert_eq!(*pc.entries.borrow(), others);
+        assert_eq!(*pc.looked.borrow(), Vec::<String>::new());
+        assert_eq!(pc.asked.borrow().len(), 0);
+
+        // The machine's own entry is nobody's, so there is nobody whose rights it has.
+        let machines = [entry("HKLM", r"E:\gone\roomler-desktop.exe")];
+        pc.entries.replace(machines.to_vec());
+        sweep(&pc, &plan(false));
+        assert_eq!(*pc.entries.borrow(), machines);
+        assert_eq!(*pc.looked.borrow(), Vec::<String>::new());
+        assert_eq!(pc.asked.borrow()[0].0, "HKLM");
+    }
+
+    /// #5356 — after the machine's package is gone, nobody who is signed in has an entry of
+    /// ours that names a program that is not there. One that is there is never touched.
+    #[test]
+    fn the_machines_package_takes_a_persons_entry_whose_program_is_gone() {
+        let mut pc = pc(&["roomler-desktop.exe"]);
+        pc.theirs = vec![
+            r"D:\here\roomler-desktop.exe",
+            // The app is away for a moment, as in its own update: the install is there.
+            r"D:\update\roomlerd.exe",
+        ];
+        let stay = [
+            entry("S-1-5-21-2", r"D:\here\roomler-desktop.exe"),
+            entry("S-1-5-21-3", r"D:\update\roomler-desktop.exe"),
+            // Not signed in as far as Windows tells: a service's account.
+            entry("S-1-5-19", r"E:\gone\roomler-desktop.exe"),
+        ];
+        let mut entries = vec![entry("S-1-5-21-1", r"E:\gone\Roomler-Desktop.exe")];
+        entries.extend(stay.clone());
+        pc.entries.replace(entries);
+        sweep(&pc, &plan(false));
+        assert_eq!(*pc.entries.borrow(), stay);
+        assert_eq!(
+            pc.asked.borrow()[0],
+            (
+                "S-1-5-21-1".to_string(),
+                [
+                    r"E:\gone\Roomler-Desktop.exe".to_string(),
+                    r"E:\gone\roomlerd.exe".to_string()
+                ]
+            )
+        );
         assert_eq!(*pc.looked.borrow(), Vec::<String>::new());
     }
 

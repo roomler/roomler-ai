@@ -867,7 +867,7 @@ file back. The entry that starts the desktop app at the sign-in is watched throu
 it, and gives it an entry for the sign-in and a firewall rule. A repair has to leave all of it and an uninstall none,
 while another install's app, which runs from another folder, and its rule stay.
 
-**An uninstall and a repair as a signed-in person (#5633, #5631).** The job `windows-signed-in` runs after the
+**An uninstall and a repair as a signed-in person (#5633, #5631, #5356).** The job `windows-signed-in` runs after the
 main Windows job. Its accounts are no administrators and have a session of their own, by Remote Desktop from the
 runner to itself (`scripts/installer-smoke/signed-in.ps1`): only there does an account's own task start the daemon,
 and only there does Windows call a person signed in. A helper in that session writes down every question of the
@@ -876,6 +876,8 @@ Windows' list of apps: no question, and nothing left. An uninstall that is cance
 has to leave every file and the same daemon, and one that fails at its last step a daemon that runs again. A repair has to
 end 0, with every file the package's own and a new daemon. The controls are the same package without the step that hides the
 files, where the question has to come, and without the one that moves them aside, where the repair has to end 1603.
+`two-people.ps1` has two people signed in at once, one at the screen and one who has switched away, and the per-Machine
+package: the desktop app of both ends, an entry of a removed install goes, and one whose program is there stays.
 
 **A step that stands still.** `scripts/installer-smoke/watched.ps1 <script> -Seconds <n>` runs a script of cells, with
 any further arguments of its own, and with a limit below the step's. At the limit it saves every window with its text,

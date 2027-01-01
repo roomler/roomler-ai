@@ -37,7 +37,9 @@ while ($true) {
 }
 '@ | Set-Content -LiteralPath "$share\in-session.ps1" -Encoding ascii
 
-# An account that is no administrator, signed in. Two at a time are what a server lets in.
+# An account that is no administrator, signed in. A server lets two active sessions in, and
+# the runner's own at the console is one of them: before a second person signs in, the first
+# one's session has to be disconnected.
 function New-SignedIn([string]$name) {
   $who = New-Person $name
   Add-LocalGroupMember -SID 'S-1-5-32-555' -Member $name
@@ -60,11 +62,19 @@ function New-SignedIn([string]$name) {
   if (-not (Test-Path "$share\$name.ready")) { throw "$name got no session in two tries: nothing here proves anything" }
   $said = "$(Get-Content "$share\$name.ready")"
   Write-Host "${name}: $said, after $([int]$clock.Elapsed.TotalSeconds) s"
-  if ($said -notmatch '^session [1-9]\d*, administrator False$') { throw "${name}: want a session of its own and no administrator, it says: $said" }
+  if ($said -notmatch '^session ([1-9]\d*), administrator False$') { throw "${name}: want a session of its own and no administrator, it says: $said" }
+  $who | Add-Member Session ([int]$Matches[1])
   $who | Add-Member Rdp $rdp
   $who | Add-Member Asked 0
   $who | Add-Member Home (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$($who.Sid)").ProfileImagePath
   $who
+}
+# As after "Switch user": signed in, with every program running, and not at the screen.
+function Disconnect-Session($who) {
+  & tsdiscon.exe $who.Session 2>&1 | Out-Host
+  $global:LASTEXITCODE = 0
+  Start-Sleep -Seconds 2
+  if (-not $who.Rdp.HasExited) { $who.Rdp.Kill() }
 }
 function Close-Session($who) {
   $theirs = @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe' OR Name='powershell.exe'" -OperationTimeoutSec 60 |

@@ -2044,7 +2044,7 @@ flowchart LR
     G -->|no| S["SweepLeftovers, once the<br/>uninstall has gone through"]
     S --> A["the desktop app is ended<br/>and its files are deleted"]
     S --> F["per user: the package's files, PATH,<br/>the shortcut, the registry values"]
-    S --> R["the entries for the sign-in and the<br/>firewall rule that name this folder"]
+    S --> R["the entries for the sign-in that name<br/>this folder or a removed install, and<br/>the firewall rule of this folder"]
 ```
 
 | | per-user package | per-Machine package |
@@ -2052,13 +2052,17 @@ flowchart LR
 | Runs as | the person who uninstalls | LocalSystem |
 | Ends the desktop app | of that person | of everybody who is signed in |
 | Entries for the sign-in | that person's | the machine's, and those of everybody who is signed in |
-| Which of them | the one that names the app in this folder, or a program that is gone from a fixed disk | those that name the app in this folder |
+| Which of them | the one that names the app in this folder, or a program that is gone from a fixed disk | those that name the app in this folder, and a signed-in person's that names the app of a removed install |
 | The package's own files | yes | no: Windows Installer deletes them, now or at the next start |
 | The firewall rule | with administrator rights, without which there is none | yes |
 
 - **By name, and in this folder alone.** The nine files of the package, what an update moved aside, and
   `roomler-desktop.exe` with its `.version`, `.new` and `.old` files. Any other file stays, and the folder with it.
   A firewall rule goes only where its name and its program are both ours. The `PATH` entry is the sweep's only where Windows Installer kept it for a version that failed; running programs are not told then, so an open Explorer hands the old `PATH` on until the next sign-in.
+- **An entry of a removed install** is one where `roomler-desktop.exe` is gone from a fixed disk and no `roomlerd.exe` is
+  beside it. The per-Machine package looks for both with the rights of the person whose entry it is, in that person's
+  session. A program that is there stays in the entry, whoever put it there. Any doubt leaves the entry, and so does a person who
+  is not signed in: Windows finds no program at the next sign-in, and starts nothing.
 - **Not in an upgrade, a repair or an uninstall that fails:** the second step is a commit action. None of it
   fails or holds up the uninstall: each part has a limit, and the log says what stays (`roomler_msi_ca: sweep:`).
 - **The failed version's record stays** in Windows Installer, and after a failure past `InstallFiles` in the list of

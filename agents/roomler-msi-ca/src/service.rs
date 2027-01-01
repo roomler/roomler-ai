@@ -62,7 +62,7 @@ fn last_error() -> u32 {
     unsafe { GetLastError() }
 }
 
-struct Owned(HANDLE);
+pub(crate) struct Owned(pub(crate) HANDLE);
 impl Drop for Owned {
     fn drop(&mut self) {
         // SAFETY: a handle this module opened and nobody else closes.
