@@ -2464,7 +2464,7 @@ those lines were one DEBUG line per item: two for each request, one for each pee
 overlay fan-out, one for each inserted row and one for each WS message sent or received.
 Since #4402 they write at TRACE, except a request's finished line for a 4xx, a 5xx or an
 answer of 1 s or more (`crates/api/src/request_log.rs:32`), and a fan-out pass writes one
-`overlay: delta fanned out` line with its counts (`crates/modules/network/src/overlay.rs:2444`).
+`overlay: delta fanned out` line with its counts (`crates/modules/network/src/overlay.rs:2539`).
 The other part of the size was colour codes. The server coloured every line whatever its output
 was, and in the first hour after that change the codes were 41 % of the busier pod's bytes. It
 now colours only when stdout is a terminal and `NO_COLOR` is unset or empty
@@ -2581,7 +2581,7 @@ stateDiagram-v2
   admission of its client's join over it (`after_join`,
   `crates/modules/network/src/tunnel.rs:446`). A join is admitted once its node's row is
   written and kept, past the owner's settlement (`handle_overlay_join` answers `true`,
-  `crates/modules/network/src/overlay.rs:274`, through
+  `crates/modules/network/src/overlay.rs:275`, through
   `relay_overlay_msg_from_node_judged`, `:103`). A join the overlay refuses is no work: the
   socket stays as it was, waiting and held against its number. A socket the budget ended
   first enters no session, and its loop drops it. A join the overlay admits on a socket

@@ -5,8 +5,9 @@
 //! hold `/derp`, at the other end's next join if it could not be told at once, and none is
 //! set while that report stands, which is until that end's `/derp` registers. Once that
 //! `/derp` has answered, the pin is back as well, once and for the rest of its time: the end
-//! that reported still holds its copy. For a pair that reports nothing, every push is the one
-//! it always got. And whatever an end is sent, the last word on a pair is the verdict that
+//! that reported still holds its copy. The word that the other end does not answer over
+//! `/derp` ends the pin as well, and for good. For a pair that says nothing, every push is the
+//! one it always got. And whatever an end is sent, the last word on a pair is the verdict that
 //! stands.
 
 use std::time::{Duration, Instant};
@@ -23,7 +24,7 @@ use crate::fixtures::{mongo_stall::MongoStall, seed::SeededTenant, test_app::Tes
 use crate::peer_relay_mint_tests::Rig;
 use crate::relay_allowance_tests::{
     Ws, join_derp, join_derp_saying, live_node, net, oid, recv_t, relay_request_reporting,
-    send_join, send_srflx, verdict_for,
+    relay_request_unanswered, send_join, send_srflx, verdict_for,
 };
 use crate::token_rotation_tests::{open_derp, send_registration, wait_derp};
 
@@ -916,6 +917,73 @@ async fn a_report_behind_the_registration_ends_no_pin() {
         assert!((was_for - 60_000..was_for).contains(&left), "{left}");
     }
     assert!(!granted(&mut ws[0], Duration::from_secs(1)).await);
+}
+
+/// The server holds the pair on `/derp`, and A gets no answer there. Its word ends the pin: A
+/// has its own tier again and a relay, and B hears both, as with a report. B says it a moment
+/// later and gets its relay too. But A's own `/derp` is up, and neither end holds a copy of
+/// the pin any more. So no `/derp` that registers brings it back, and no join speaks of it.
+#[tokio::test]
+async fn a_word_that_nobody_answers_ends_the_pin_for_good() {
+    let app = TestApp::spawn().await;
+    let (mut ws, a_id, b_id, tokens) = a_pair_with_tokens(&app, "i5321word").await;
+    after_dead_links(&app, a_id, b_id, 2);
+    relay_request_reporting(&mut ws[0], b_id, false).await;
+    assert!(pin(&mut ws[1], FIVE_S).await.is_some(), "pinned");
+    quiet(&mut ws).await;
+
+    relay_request_unanswered(&mut ws[0], b_id).await;
+    let [at_a, at_b] = both_hear(&mut ws, a_id, b_id).await;
+    assert_eq!(at_a, ["single-relay-anchor", "grant"]);
+    assert_eq!(at_b, ["single-relay-dialer", "pin ends"]);
+    relay_request_unanswered(&mut ws[1], a_id).await;
+    let [at_a, at_b] = both_hear(&mut ws, a_id, b_id).await;
+    assert!(at_a.is_empty(), "{at_a:?}");
+    assert_eq!(at_b, ["grant"]);
+
+    let _derp_a = derp_answers(&app, &tokens[0], a_id, 4).await;
+    let _derp_b = derp_answers(&app, &tokens[1], b_id, 5).await;
+    for at in both_hear(&mut ws, a_id, b_id).await {
+        assert!(at.is_empty(), "the pin is over: {at:?}");
+    }
+    for (end, about, seed) in [(0, b_id, 4), (1, a_id, 5)] {
+        ws[end] = connect_agent(&app, &tokens[end]).await;
+        let netmap = join_derp(&mut ws[end], seed, true).await;
+        assert_eq!(netmap["network"]["takes_derp_unanswered"], true);
+        let peers = netmap["peers"].as_array().unwrap();
+        let row = peers.iter().find(|p| p["node_id"] == about.to_hex());
+        assert_ne!(row.unwrap()["relay_strategy"], "derp", "end {end}");
+        let pushed = pin(&mut ws[end], Duration::from_secs(2)).await;
+        assert_eq!(pushed, None, "end {end}");
+    }
+}
+
+/// A request with that word is no dead link: a pair with two of them is not pinned by it. But
+/// the word is taken eight times in ten minutes, whichever end says it. The ninth request is
+/// one like any other, and so the third dead link pins the pair. That pin stands, whatever
+/// either end says of it.
+#[tokio::test]
+async fn the_word_is_no_dead_link_and_is_taken_only_so_often() {
+    let app = TestApp::spawn().await;
+    let (mut ws, a_id, b_id) = a_pair(&app, "i5321often").await;
+    after_dead_links(&app, a_id, b_id, 2);
+    let about = [b_id, a_id];
+    for word in 0..8 {
+        let end = word % 2;
+        relay_request_unanswered(&mut ws[end], about[end]).await;
+        assert_eq!(
+            next_pin_or_grant(&mut ws[end], FIVE_S).await.as_deref(),
+            Some("rc:overlay.relay_grant"),
+            "word {word}"
+        );
+    }
+    for end in 0..2 {
+        quiet(&mut ws).await;
+        relay_request_unanswered(&mut ws[end], about[end]).await;
+        for at in both_hear(&mut ws, a_id, b_id).await {
+            assert_eq!(at, ["pin", "derp"], "end {end} asks");
+        }
+    }
 }
 
 /// A pair that reports nothing, which is every pair whose `/derp` works, gets what it

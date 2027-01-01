@@ -325,7 +325,8 @@ async fn without_marks_the_list_is_everybodys() {
 
 /// What the server sent before #5309 of a node that holds two relay addresses and a standing
 /// one: to a peer that is there, and to one that joins. Taken from a run of this cell on the
-/// commit before it. In place of what differs from run to run stand names.
+/// commit before it. In place of what differs from run to run stand names. One word is newer:
+/// since #5321 the server says that it takes `derp_unanswered`.
 const DELTA_BEFORE: &str = concat!(
     r#"{"t":"rc:overlay.netmap_delta","epoch":<n>,"upserts":[{"node_id":"<node a>","#,
     r#""overlay_ip":"<ip a>","name":"presence-test-box","#,
@@ -339,7 +340,8 @@ const DELTA_BEFORE: &str = concat!(
 const NETMAP_BEFORE: &str = concat!(
     r#"{"t":"rc:overlay.netmap","self_ip":"<ip b>","network":{"cidr":"100.65.0.0/22","#,
     r#""cidrs":["100.65.0.0/22"],"mtu":1280,"nameservers":[],"#,
-    r#""self_name":"presence-test-box-2"},"peers":[{"node_id":"<node a>","#,
+    r#""self_name":"presence-test-box-2","takes_derp_unanswered":true},"#,
+    r#""peers":[{"node_id":"<node a>","#,
     r#""overlay_ip":"<ip a>","name":"presence-test-box","#,
     r#""wg_public_key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","#,
     r#""endpoints":["192.168.1.1:41641","203.0.113.7:50001","203.0.113.7:50002"],"#,
