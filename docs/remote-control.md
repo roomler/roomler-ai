@@ -11735,9 +11735,10 @@ The record's `note` in `last-install.json` names the kept copy.
 watcher used to end every `msiexec.exe` on the computer after 10 min, also
 another program's. Now it waits up to 45 min while the `Roomler` service
 runs, and then ends only what belongs to our install, one process after the
-other: our client, the step that hangs, and last the process of Windows
-Installer's service. What is at work is not ended, for up to 15 min more. Then it
-runs the package once more, and never ends that second try. The steps, what the record says and the way back
+other: our client, the program or library step that hangs, and last the process of
+Windows Installer's service. What is at work is not ended, for up to 15 min more. Then it
+runs the package once more, and never ends that second try. In a per-user install
+without administrator rights it can end our client alone. The steps, what the record says and the way back
 (`ROOMLERD_WATCHER_ONLY_OURS=0`) are in
 [update-outcome.md](update-outcome.md#on-windows-an-install-that-does-not-come-to-its-end-5379-5196).
 
@@ -11765,7 +11766,8 @@ QUERY_STATUS, waits out a STOP_PENDING / START_PENDING it did not
 cause, starts the service whenever it reads STOPPED (at most 3 starts),
 and believes RUNNING only once it has held for 15 s, all inside a 2 min
 budget. While an install runs on the computer it starts nothing, for 3 min
-at most beside that budget (#5196). On a per-Machine hop the installer's Restart Manager session
+at most beside that budget (#5196). That is for each settle, and there are
+two where the watcher also registers the service or puts its mode back. On a per-Machine hop the installer's Restart Manager session
 could end the watcher before it got here, until #4302
 ([update-outcome.md](update-outcome.md) §3).
 

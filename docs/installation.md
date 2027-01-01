@@ -1480,7 +1480,7 @@ flowchart TD
   the old arm: a start only after a failure (`start_user_daemon_after_a_failure`,
   `post_install.rs:1303`; the switch, `:1355`).
 - `ROOMLERD_WATCHER_ONLY_OURS=0`, in the same place or in the service's `Environment`, is another
-  switch: it brings back how the watcher ended an installer that does not come to its end, every
+  switch: it brings back how the watcher ENDED an installer that does not come to its end, every
   `msiexec.exe` after 10 min ([below](#an-update-that-does-not-come-to-its-end-5379-5196)).
 
 **The first update onto the launcher looks a little different.** It runs the old
@@ -2520,7 +2520,7 @@ one is out (#5125, [update-outcome.md §10](update-outcome.md#10-the-release-a-d
   short, Windows Installer came to the end of it all the same, and the new version is registered (#5379).
   Until the first try is over the registry can name a product whose install is about to be undone, and
   with that property the second try would install nothing. With `ROOMLERD_WATCHER_ONLY_OURS=0` it never
-  passes it, and where the product was in, the next check finishes it.
+  passes it, and where the product was in, the next check finishes it. A per-user install is never run with it.
 - The setup wizard run again over a held file replaces nothing either, and does not say so (read, not run).
 - A silent install that a management tool starts without `/norestart` used to restart the
   machine when it had to. It now ends 3010, and the tool decides.
@@ -2553,14 +2553,16 @@ does with one that takes too long:
 | The update | What the watcher does | What a person at the computer sees |
 |---|---|---|
 | is slow, and the `Roomler` service runs | waits, up to 45 min in all | nothing: the device is online |
-| takes 10 min with the service away | ends our installer. An install that is at work all the same gets up to 15 min more. Of one that hangs it ends the step that hangs, and last the process of Windows Installer's service, one after the other and only as far as it takes; then it runs the package once more | the device is offline until then. An installer of another program that is open stays open and of use, but for the last step: then that one has to be started again |
+| takes 10 min with the service away | ends our installer. An install that is at work all the same gets up to 15 min more. Of one that hangs it ends the program or the library step that hangs, and last the process of Windows Installer's service, one after the other and only as far as it takes; then it runs the package once more | the device is offline until then. An installer of another program that is open stays open and of use, but for the last step: then that one has to be started again |
+| is per-user, and the watcher has no administrator rights | ends our installer and nothing else, waits up to 10 min for Windows Installer, and runs the package once more only if that is over by then | as above, and an installer of another program is never touched |
 | hangs in the second try too | leaves it at work, and starts our service | the device comes back on the version whose files are there |
 
 - Before this every `msiexec.exe` was ended after 10 min, also one of another program.
 - ⚠️ **It counts from the first update FROM a release that has it**: the watcher is the outgoing
   release's.
-- `ROOMLERD_WATCHER_ONLY_OURS=0` brings the old way back: in the daemon's environment, or set for
-  the service with `roomlerd set-service-env-var`.
+- `ROOMLERD_WATCHER_ONLY_OURS=0` brings the old way of ending back: in the daemon's environment, or set
+  for the service with `roomlerd set-service-env-var`. That an update is being installed is still said
+  to whoever asks for one meanwhile.
 
 How it tells our install from another's, and what the record says, are in
 [update-outcome.md](update-outcome.md#on-windows-an-install-that-does-not-come-to-its-end-5379-5196).
