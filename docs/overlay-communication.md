@@ -1667,20 +1667,20 @@ match this node`), and an org-relay grant that needs them is refused.
     select loop at `crates/tunnel-core/src/overlay/runtime.rs:3753` and
     `crates/tunnel-core/src/overlay/runtime.rs:3988`) that the network map
     still approves (`defended_subnets_of`,
-    `crates/tunnel-core/src/overlay/runtime/route_guard.rs:139`). An approved
+    `crates/tunnel-core/src/overlay/runtime/route_guard.rs:140`). An approved
     subnet that no install has routed yet is not defended: an OS route with
     no crypto-router entry behind it would pull the range into the TUN and
     drop it there. A revoked subnet is not defended, and nothing deletes its
     route either: the next carrier install does, as before.
   - **Never a default route.** The set goes through install's own P5/A1
-    filter (`installable_subnets`, `route_guard.rs:115`, which install applies
-    at `route_guard.rs:725`), so no prefix of length 0 or 1 enters it. An exit
+    filter (`installable_subnets`, `route_guard.rs:116`, which install applies
+    at `route_guard.rs:726`), so no prefix of length 0 or 1 enters it. An exit
     node's `0.0.0.0/0` approval and the `/1` halves an exit client's
     crypto-router holds stay with the exit path, which re-asserts them inline.
   - **Once per CIDR**, however many routers claim it (`defended_routes`,
-    `route_guard.rs:167`): one OS route serves them all, and the
+    `route_guard.rs:168`): one OS route serves them all, and the
     crypto-router's tie-break picks the carrier. The wave hands each one
-    (`route_guard.rs:263`) to `TunIo::defend_subnet_route`
+    (`route_guard.rs:264`) to `TunIo::defend_subnet_route`
     (`crates/tunnel-core/src/overlay/tun.rs:150`), whose default does nothing:
     the userspace netstack has no OS routes, and `SplitTun` forwards the call
     to its OS device (`crates/tunnel-core/src/overlay/split_tun.rs:351`).
@@ -1705,23 +1705,23 @@ match this node`), and an org-relay grant that needs them is refused.
     make an INFO a flood. A holder is named once, when it starts, by one INFO,
     `overlay: another route holds this subnet's prefix …`, whose `holder`
     field is the interface that holds it, or `unnamed` when the OS did not say
-    (Linux and macOS: `say_subnet_held`, `tun.rs:6304`, called from
-    `subnet_restored`, `tun.rs:6258`). It is named again only after our route
+    (Linux and macOS: `say_subnet_held`, `tun.rs:6320`, called from
+    `subnet_restored`, `tun.rs:6268`). It is named again only after our route
     was back in between. On Windows a route that keeps going missing gets
     #1328's WARN and stand-down instead.
   - **Kill switch:** `ROOMLERD_OVERLAY_SUBNET_GUARD=0` (default on,
-    `subnet_guard_enabled`, `route_guard.rs:206`, read on every wave). Off, a
+    `subnet_guard_enabled`, `route_guard.rs:207`, read on every wave). Off, a
     wave writes no subnet route and every other arm runs as before; a subnet
     route that goes missing stays missing until its router peer's next carrier
     install, as before #4279, and the first wave that carries a subnet logs
-    one INFO per process naming the switch (`route_guard.rs:269`). Its use: a
+    one INFO per process naming the switch (`route_guard.rs:270`). Its use: a
     host that deletes our route on purpose, such as a Linux host whose own LAN
     is the advertised subnet and that wants the LAN's route back. Whether our
     route should be installed over a connected LAN route at all is install's
     policy, not the guard's.
   - **Both INFO lines reach the log on every packaged host** (#4380). They
     are said on a target of their own, `tunnel_core::overlay::route_guard`
-    (`ROUTE_GUARD_LOG`, `crates/tunnel-core/src/overlay/mod.rs:137`), which
+    (`ROUTE_GUARD_LOG`, `crates/tunnel-core/src/overlay/mod.rs:140`), which
     the daemon's log filter keeps at INFO whatever `RUST_LOG` says
     (`crates/agent-core/src/logging.rs:533`), as FR-110 does for `sockbuf`
     ([fleet-rpc.md](fleet-rpc.md)). The Linux package's units and the macOS
@@ -1736,9 +1736,9 @@ match this node`), and an org-relay grant that needs them is refused.
 
   | OS | The guard reads | It writes | A route that already holds the prefix |
   |---|---|---|---|
-  | Linux | `ip [-6] route show exact <cidr> dev <if>`, our device only (`linux_subnet_show_args`, `tun.rs:636`; `linux_route_shown`, `tun.rs:8146`) | install's argv with `replace` → `add`, only when ours is not listed (`linux_subnet_restore_writes`, `tun.rs:620`) | holds install's exact key (the prefix at metric 0 in the main table), so it refuses the `add` with EEXIST (`File exists`), the quiet held answer. A refused netlink write is answered to the writer alone, so no route monitor sees it |
-  | macOS | install's exact `route -n get`, read three ways as #4117 reads the utun's block: ours, another interface's, absent (`utun_block_held`, `tun.rs:1198`) | install's `add` alone, never its `delete`, and only when nothing holds the prefix (`bsd_subnet_restore_writes`, `tun.rs:734`; `bsd_subnet_restore`, `tun.rs:8571`) | is never added over. `route` exits 0 when the kernel refuses a write, and the refused add still reaches every routing-socket listener as `RTM_ADD … errno 17`, which the route monitor counts (`classify_bsd_monitor_line`, below), so an add over a holder would arm the next wave, be refused, and arm the one after |
-  | Windows | `winroute::ensure` on our adapter's LUID: the row install makes, on-link at metric 1 (`SystemTun::defend_subnet_route`, `tun.rs:6659`; `ensure`, `tun.rs:3135`) | that row, only when it is missing | is another interface's row, which Windows keys apart from ours, so nothing touches it |
+  | Linux | `ip [-6] route show exact <cidr> dev <if>`, our device only (`linux_subnet_show_args`, `tun.rs:636`; `linux_route_shown`, `tun.rs:8172`) | install's argv with `replace` → `add`, only when ours is not listed (`linux_subnet_restore_writes`, `tun.rs:620`) | holds install's exact key (the prefix at metric 0 in the main table), so it refuses the `add` with EEXIST (`File exists`), the quiet held answer. A refused netlink write is answered to the writer alone, so no route monitor sees it |
+  | macOS | install's exact `route -n get`, read three ways as #4117 reads the utun's block: ours, another interface's, absent (`utun_block_held`, `tun.rs:1198`) | install's `add` alone, never its `delete`, and only when nothing holds the prefix (`bsd_subnet_restore_writes`, `tun.rs:734`; `bsd_subnet_restore`, `tun.rs:8597`) | is never added over. `route` exits 0 when the kernel refuses a write, and the refused add still reaches every routing-socket listener as `RTM_ADD … errno 17`, which the route monitor counts (`classify_bsd_monitor_line`, below), so an add over a holder would arm the next wave, be refused, and arm the one after |
+  | Windows | `winroute::ensure` on our adapter's LUID: the row install makes, on-link at metric 1 (`SystemTun::defend_subnet_route`, `tun.rs:6677`; `ensure`, `tun.rs:3135`) | that row, only when it is missing | is another interface's row, which Windows keys apart from ours, so nothing touches it |
 
   Windows restores through `ensure`, not install's `add_cidr_route`, because
   only `ensure` carries #1328's stand-down: a subnet is a peer-class route, so
@@ -2141,7 +2141,7 @@ an installer the old daemon started is still running.
 
 | Platform | How | Window in which a fork on another thread gets a copy |
 |---|---|---|
-| Linux | the daemon opens `/dev/net/tun` itself, close-on-exec in the `open`, attaches it with `TUNSETIFF`, and hands the descriptor to the `tun` crate, then applies the address, netmask, MTU and up as tun's own create would (`create_device`, `crates/tunnel-core/src/overlay/tun.rs:4361`) | none |
+| Linux | the daemon opens `/dev/net/tun` itself, close-on-exec in the `open`, attaches it with `TUNSETIFF`, and hands the descriptor to the `tun` crate, then applies the address, netmask, MTU and up as tun's own create would (`create_device`, `crates/tunnel-core/src/overlay/tun.rs:4371`) | none |
 | macOS | a utun is a socket, and macOS takes no close-on-exec flag at `socket()`, so the descriptor is marked on the line after the create | create → mark. The long-lived children and every child that runs a caller's code sweep everything above stderr ([`roomler-ssh.md`](roomler-ssh.md#interactive-sessions-p4a-unix-p4b-windows)) |
 | Windows | Wintun has no descriptor to inherit | — |
 
@@ -2191,7 +2191,7 @@ name, and waited on it.
 
 Now the kernel puts it back itself. At the bring-up the daemon sets
 `keep_addr_on_down` (Linux 4.6) for its own interface (`keep_v6_over_a_down`,
-`crates/tunnel-core/src/overlay/tun.rs:13345`). There is no event to hear and no
+`crates/tunnel-core/src/overlay/tun.rs:13372`). There is no event to hear and no
 timer, so two quick downs and ups are not missed either.
 
 | Gone while the link is down | Put back when it is up again by |
@@ -2204,7 +2204,7 @@ The IPv4 address and the MTU stay through it.
 
 | | On the host |
 |---|---|
-| Written | `/proc/sys/net/ipv6/conf/<interface>/keep_addr_on_down`, from 0 to 1, once a device, and again with an address that is written again (#5371). The name is the kernel's answer for the daemon's own TUN descriptor (`ask_to_keep_v6`, `tun.rs:13361`) |
+| Written | `/proc/sys/net/ipv6/conf/<interface>/keep_addr_on_down`, from 0 to 1, once a device, and again with an address that is written again (#5371). The name is the kernel's answer for the daemon's own TUN descriptor (`ask_to_keep_v6`, `tun.rs:13388`) |
 | Taken back at a stop | nothing is left to take back: the value goes with the interface, and the interface with the daemon, after a crash too |
 | Never touched | `all`, `default`, and any other interface. A value that is not 0, which is an administrator's |
 
@@ -2234,7 +2234,7 @@ daemon's next start, while every other device got that address first for its nam
 and waited on it.
 
 Now each wave of the route guard looks (`Kept::look`,
-`crates/tunnel-core/src/overlay/link_v6.rs:280`), for each organization's interface
+`crates/tunnel-core/src/overlay/link_v6.rs:313`), for each organization's interface
 apart. The kernel's own notice of the change wakes the guard, so the address is
 back about one to four seconds after IPv6 is on.
 
@@ -2254,7 +2254,13 @@ link-local address along, and makes it anew.
 | IPv6 is on, and the stamp is no new one | somebody took this one address away | leaves it away until the daemon's next start, also over IPv6 off and on, and says so in one INFO line. Once somebody writes it, it is looked after again |
 
 The lines are on the route guard's target, which the packaged log keeps. `roomler
-status` says `not on the interface` for as long as the address is away.
+status` says `not on the interface` for as long as the address is away. A look that
+the kernel does not answer writes nothing and says nothing.
+
+Each write, `keep_addr_on_down` and then the address, asks first whether the overlay
+of this wave has ended, as every write of the guard does ("A wave that comes back
+late writes nothing", above). What is not written then does not count as written, and
+the next overlay's first look writes both.
 
 **Why a removal by hand is left alone.** It is what #5318 decided, and it needs no
 limit: nothing here writes against somebody who takes the address away each time.
@@ -2298,10 +2304,10 @@ guard, above), which is why a mesh with peers kept working.
 
 The bring-up now gives the first address the shape wg-quick gives a utun on
 macOS, routes the block on it while the gate below allows it, and reads both
-back (`shape_utun_v4`, `crates/tunnel-core/src/overlay/tun.rs:8659`, called
-from `up_with` at `tun.rs:5942`). Every route-guard wave then decides the
+back (`shape_utun_v4`, `crates/tunnel-core/src/overlay/tun.rs:8685`, called
+from `up_with` at `tun.rs:5952`). Every route-guard wave then decides the
 block's route again, with the function the bring-up used
-(`decide_utun_block`, `tun.rs:8516`):
+(`decide_utun_block`, `tun.rs:8542`):
 
 ```mermaid
 flowchart TD
@@ -2337,15 +2343,15 @@ fails withholds (`utun_block_gate`, `tun.rs:1116`).
 
 | Input | Read from | Withholds when |
 |---|---|---|
-| Every IPv4 address of every other interface | `getifaddrs`, through the `if-addrs` crate (`bsd_non_overlay_v4_now`, `tun.rs:8462`). Left out: loopback's, this utun's, and those of every utun this daemon created, by the name the kernel gave each one (`own_adapters`; `bsd_non_overlay_v4`, `tun.rs:1265`) | one of them sits inside the block; or the list cannot be read, or does not show this utun |
-| The default gateway | `route -n get -inet default`, read again for every decision (`bsd_default_gateway_v4_now`, `tun.rs:8480`). When the default route has no next hop, as a full-tunnel VPN's interface route has none, the IPv4 uplink the overlay holds for its exit pins (`utun_gate_gateway`, `tun.rs:1149`). The bring-up holds none yet | it sits inside the block; or `route` cannot run |
+| Every IPv4 address of every other interface | `getifaddrs`, through the `if-addrs` crate (`bsd_non_overlay_v4_now`, `tun.rs:8488`). Left out: loopback's, this utun's, and those of every utun this daemon created, by the name the kernel gave each one (`own_adapters`; `bsd_non_overlay_v4`, `tun.rs:1265`) | one of them sits inside the block; or the list cannot be read, or does not show this utun |
+| The default gateway | `route -n get -inet default`, read again for every decision (`bsd_default_gateway_v4_now`, `tun.rs:8506`). When the default route has no next hop, as a full-tunnel VPN's interface route has none, the IPv4 uplink the overlay holds for its exit pins (`utun_gate_gateway`, `tun.rs:1149`). The bring-up holds none yet | it sits inside the block; or `route` cannot run |
 
 "Ours" is never a name prefix: another product's utun is named the same way.
 A sibling org's utun carries an address inside this one's block whenever the
 two blocks nest or are the same (the legacy `/10`), and counting it would
 withhold the block, which is the trap #1237 was on Windows. So `up_with`
 registers each utun as soon as the kernel has named it, before its own
-decision runs (`tun.rs:5940`); the registration at the end of `up_with` stays.
+decision runs (`tun.rs:5950`); the registration at the end of `up_with` stays.
 
 **The decision** (`utun_block_step`, `tun.rs:1243`) takes the gate and the
 block's own lookup (`utun_block_held`, `tun.rs:1198`), and writes at most once:
@@ -2374,9 +2380,9 @@ add would start the next wave every time.
 
 * **Every wave decides again.** The route guard's wave runs
   `defend_block_floor` on every platform
-  (`crates/tunnel-core/src/overlay/runtime/route_guard.rs:279`). Windows keeps
+  (`crates/tunnel-core/src/overlay/runtime/route_guard.rs:280`). Windows keeps
   its block floors there; a Mac has none, and its arm is this decision for
-  the utun's block, on the blocking pool (`tun.rs:6715`, `tun.rs:6823`). A
+  the utun's block, on the blocking pool (`tun.rs:6733`, `tun.rs:6844`). A
   Mac that joins a network with an address or a gateway inside the block
   loses the block's route on the next wave, and gets it back on the first wave
   after it leaves. A route something else deleted, such as a VPN that reaps
@@ -2412,7 +2418,7 @@ add would start the next wave every time.
   is its own peer and the block routes on it`. macOS `route` exits 0 when the
   kernel refuses a write (`route: writing to routing socket: File exists`,
   measured), so the read-back decides, never an exit status (`run_bringup`,
-  `tun.rs:8618`).
+  `tun.rs:8644`).
 * **Another product may route the CGNAT range.** Another mesh on the same Mac
   can hold `100.64.0.0/10`. A per-org block is usually narrower than that, so
   its route is added beside the other one and wins by longest prefix. A route
@@ -2431,7 +2437,7 @@ add would start the next wave every time.
 * **Kill switch:** `ROOMLERD_OVERLAY_UTUN_BLOCK_ROUTE=0` leaves the utun as the
   `tun` crate made it, as through 0.4.228, logs `overlay: utun left as
   created`, and no wave decides anything for the block
-  (`utun_block_route_enabled`, `tun.rs:8260`). It is read from the daemon's
+  (`utun_block_route_enabled`, `tun.rs:8286`). It is read from the daemon's
   environment; there is no `config.toml` key.
 
 The `macos_kernel_tests` run as root against a real utun in the CI step `macOS
@@ -2439,17 +2445,17 @@ overlay against a real utun`:
 
 | Test | Asserts |
 |---|---|
-| `the_first_address_is_its_own_peer_and_the_block_routes_on_the_utun` (`tun.rs:10414`) | the shape |
-| `a_block_another_product_holds_is_left_alone_and_the_bring_up_stands` (`tun.rs:10487`) | a route for exactly the block on `lo0` stays there, and the address still gets its shape and its host route |
-| `the_kill_switch_leaves_the_utun_as_the_tun_crate_made_it` (`tun.rs:10573`) | 0.4.228's shape, and no wave routes the block |
-| `a_peer_route_comes_and_goes_beside_the_block_route` (`tun.rs:10625`) | a peer's `/32` beside the block |
-| `an_address_inside_the_block_withholds_the_block_route_at_bring_up` (`tun.rs:10686`) | an `lo0` alias inside the block withholds at the bring-up, with one WARN naming it; the address keeps its shape and its host route |
-| `a_wave_takes_our_block_route_back_while_an_address_sits_inside_and_restores_it` (`tun.rs:10737`) | the alias added after the bring-up: the next wave deletes our route, one WARN for two waves; the alias gone: the next wave routes the block again, one INFO |
-| `a_reaped_block_route_is_restored_by_the_next_wave` (`tun.rs:10801`) | a deleted block route is back after one wave |
-| `a_withhold_never_deletes_another_products_route_for_the_block` (`tun.rs:10848`) | with the block on `lo0` and an address inside it, the wave withholds and the `lo0` route stays |
-| `no_utun_of_ours_withholds_a_siblings_block` (`tun.rs:10967`) | three utuns of ours, one block nested in another and two sharing one, withhold nothing |
-| `a_wave_that_finds_the_block_route_as_decided_writes_nothing` (`tun.rs:11010`) | three waves write nothing under `route -n monitor`, routed and withheld alike |
-| `a_subnet_route_is_restored_when_missing_and_never_added_over_a_holder` (`tun.rs:11203`) | #4279: a deleted subnet route is back after one restore; while `lo0` holds exactly the prefix, three restores write nothing (no `RTM_ADD` under `route -n monitor`, not even a refused one, with a positive control) and name the holder once; the holder gone, the next restore routes it on the utun |
+| `the_first_address_is_its_own_peer_and_the_block_routes_on_the_utun` (`tun.rs:10440`) | the shape |
+| `a_block_another_product_holds_is_left_alone_and_the_bring_up_stands` (`tun.rs:10513`) | a route for exactly the block on `lo0` stays there, and the address still gets its shape and its host route |
+| `the_kill_switch_leaves_the_utun_as_the_tun_crate_made_it` (`tun.rs:10599`) | 0.4.228's shape, and no wave routes the block |
+| `a_peer_route_comes_and_goes_beside_the_block_route` (`tun.rs:10651`) | a peer's `/32` beside the block |
+| `an_address_inside_the_block_withholds_the_block_route_at_bring_up` (`tun.rs:10712`) | an `lo0` alias inside the block withholds at the bring-up, with one WARN naming it; the address keeps its shape and its host route |
+| `a_wave_takes_our_block_route_back_while_an_address_sits_inside_and_restores_it` (`tun.rs:10763`) | the alias added after the bring-up: the next wave deletes our route, one WARN for two waves; the alias gone: the next wave routes the block again, one INFO |
+| `a_reaped_block_route_is_restored_by_the_next_wave` (`tun.rs:10827`) | a deleted block route is back after one wave |
+| `a_withhold_never_deletes_another_products_route_for_the_block` (`tun.rs:10874`) | with the block on `lo0` and an address inside it, the wave withholds and the `lo0` route stays |
+| `no_utun_of_ours_withholds_a_siblings_block` (`tun.rs:10993`) | three utuns of ours, one block nested in another and two sharing one, withhold nothing |
+| `a_wave_that_finds_the_block_route_as_decided_writes_nothing` (`tun.rs:11036`) | three waves write nothing under `route -n monitor`, routed and withheld alike |
+| `a_subnet_route_is_restored_when_missing_and_never_added_over_a_holder` (`tun.rs:11229`) | #4279: a deleted subnet route is back after one restore; while `lo0` holds exactly the prefix, three restores write nothing (no `RTM_ADD` under `route -n monitor`, not even a refused one, with a positive control) and name the holder once; the holder gone, the next restore routes it on the utun |
 
 The parsers, the argv builders, the gate and the decision are pure and tested
 on every platform (`utun_shape_tests`, `tun.rs:1286`; `utun_block_gate_tests`,
@@ -2474,8 +2480,8 @@ The utun's read path now hands such a packet back to the OS. It writes the
 packet back into the same utun, unchanged but for the checksum of an IPv6 TCP
 or UDP packet and the port of a DNS query (below). The kernel takes it as
 inbound and delivers it, as it delivers a peer's packet (`past_own_packets`,
-`crates/tunnel-core/src/overlay/tun.rs:8393`, called from `read_packet` at
-`tun.rs:6335`). A reply to it is a packet to the same address, so it takes the
+`crates/tunnel-core/src/overlay/tun.rs:8419`, called from `read_packet` at
+`tun.rs:6351`). A reply to it is a packet to the same address, so it takes the
 same way back:
 
 ```mermaid
@@ -2492,7 +2498,7 @@ flowchart TD
 
 | Rule | What the read path does |
 |---|---|
-| Which packets | those whose destination is the utun's own address (`utun_hands_back`, `tun.rs:9527`), read as `Router::dst_of_ip_packet` reads it (`crates/tunnel-core/src/overlay/router.rs:475`): an IPv4 destination, or the IPv4 a derived overlay IPv6 carries. So the node's derived IPv6 is handed back too, and no other IPv6 is |
+| Which packets | those whose destination is the utun's own address (`utun_hands_back`, `tun.rs:9553`), read as `Router::dst_of_ip_packet` reads it (`crates/tunnel-core/src/overlay/router.rs:475`): an IPv4 destination, or the IPv4 a derived overlay IPv6 carries. So the node's derived IPv6 is handed back too, and no other IPv6 is |
 | As it came | no TTL or hop-limit change: the node is not routing it. Two things change: the checksum of an IPv6 TCP or UDP packet, finished before the write (below), and, while MagicDNS runs, port 53 of a DNS query to this address and the port of its answer ([#5308](magicdns.md#macos-port-53-is-the-virtual-machines-5308)) |
 | Never forwarded | a handed-back packet never reaches the outbound path |
 | A failed write | drops the packet, and it is never written again. The write is the device's own non-blocking one, without the wait for writability that the write of a peer's packet has, so a write the kernel does not take at once fails as well, and a hand-back never holds up the read. A DEBUG line, at most once a minute, reads `overlay: a packet to this node's own overlay address could not be handed back to the OS; dropped`, with the count of failed writes |
@@ -2500,8 +2506,8 @@ flowchart TD
 | Platforms | macOS only. Linux and Windows read as before |
 
 * **The utun's own address** is the one it was brought up with, read once, at
-  the bring-up (`SelfDelivery`, `tun.rs:8288`, from `up_with` at
-  `tun.rs:6169`). It does not change while the utun lives: a runtime whose
+  the bring-up (`SelfDelivery`, `tun.rs:8314`, from `up_with` at
+  `tun.rs:6179`). It does not change while the utun lives: a runtime whose
   netmap names another address exits for a rebuild (`runtime.rs:4375`), and
   the daemon reuses a utun only for the same address. Each utun hands back only
   its own address; a sibling org's utun hands back its own.
@@ -2517,21 +2523,21 @@ flowchart TD
   dropped and counted `with bad checksum`; a TCP connection whose segments
   are written back as they came gets no answer. The hand-back therefore
   computes that checksum again, in full, before the write
-  (`finish_v6_transport_checksum`, `tun.rs:9550`, called at
-  `tun.rs:8398`): an IPv6 packet whose Next Header is TCP or UDP and whose
+  (`finish_v6_transport_checksum`, `tun.rs:9576`, called at
+  `tun.rs:8424`): an IPv6 packet whose Next Header is TCP or UDP and whose
   lengths agree gets it over the pseudo-header and the whole segment with the
   field zeroed, and a UDP checksum of 0 is written as `0xffff`. A complete
   checksum computes to itself, so there is no test for "unfinished". Anything
   else goes back as it came: ICMPv6, whose checksum the kernel computes
   itself, a packet with an extension header, and every IPv4 packet, whose
   checksum macOS finishes (measured).
-* **The count.** `SystemTun::self_delivered` (`tun.rs:8417`) counts the packets
+* **The count.** `SystemTun::self_delivered` (`tun.rs:8443`) counts the packets
   a utun has handed back. The first one logs ONE INFO, `overlay: a packet to
   this node's own overlay address was handed back to the OS; the next ones are
   counted, not logged`. There is no line per packet.
 * **Kill switch:** `ROOMLERD_OVERLAY_UTUN_SELF_DELIVERY=0` stops the hand-back:
   such a packet is then read like any other and gets no answer, as with #4117
-  alone (`utun_self_delivery_enabled`, `tun.rs:8271`). It is read
+  alone (`utun_self_delivery_enabled`, `tun.rs:8297`). It is read
   once, at the bring-up, which then logs `overlay: packets to this node's own
   overlay address are not handed back to the OS
   (ROOMLERD_OVERLAY_UTUN_SELF_DELIVERY=0)`. It is independent of
@@ -2544,21 +2550,21 @@ utun in #4117's shape, in the CI step `macOS overlay against a real utun`:
 
 | Test | Asserts |
 |---|---|
-| `a_datagram_to_its_own_address_is_delivered_and_answered` (`tun.rs:12000`) | a UDP datagram the Mac sends to `<self>:53` reaches a socket bound there, and its reply comes back |
-| `a_ping_to_its_own_address_is_answered` (`tun.rs:12039`) | `ping -c 3 -t 5 <self>` gets its 3 answers, two hand-backs per echo |
-| `a_handed_back_packet_is_delivered_once_and_never_read_again` (`tun.rs:12080`) | one datagram is one hand-back and its reply one more; no packet to `<self>` comes out of the read, nothing more comes into the utun in the 2 s after, and one INFO is logged |
-| `the_kill_switch_hands_nothing_back` (`tun.rs:12181`) | switched off, the datagram is read from the utun and never delivered, and the bring-up's INFO says so |
-| `a_datagram_to_its_own_derived_v6_is_delivered_and_answered` (`tun.rs:12251`) | the same datagram to the derived IPv6 reaches a socket bound to `[<self v6>]:53`, and its reply comes back. The route macOS answers for the address, and what `ping6 -c 3` to it gets, are printed |
-| `a_handed_back_v6_datagram_is_delivered_once_and_never_read_again` (`tun.rs:12332`) | for that datagram, one hand-back and one more for its reply; no packet to the address comes out of the read, and nothing more comes into the utun in the 2 s after |
-| `measure_what_the_utun_reads_for_a_datagram_to_its_own_derived_v6` (`tun.rs:12405`) | with the hand-back off: the checksum of that datagram as the utun reads it, beside the IPv4 one's, and whether macOS delivers it when it is written back in as read, with its checksum finished, or from a peer's derived address. Printed; it asserts only that both datagrams are read |
-| `the_resolver_on_its_own_address_answers_a_lookup_from_the_mac` (`tun.rs:12485`) | the overlay's resolver, bound to `<self>:53` as the runtime binds it, answers a lookup the Mac sends it |
-| `a_tcp_connection_to_its_own_derived_v6_carries_bytes_both_ways` (`tun.rs:12639`) | a TCP connection from the Mac to a listener on the derived IPv6 carries a few bytes each way, and its segments are handed back. How much of a 64 KiB write arrives within 3 s is printed |
-| `a_tcp_connection_to_its_own_address_carries_bytes_both_ways` (`tun.rs:12670`) | the same over the IPv4 address, as a control |
+| `a_datagram_to_its_own_address_is_delivered_and_answered` (`tun.rs:12026`) | a UDP datagram the Mac sends to `<self>:53` reaches a socket bound there, and its reply comes back |
+| `a_ping_to_its_own_address_is_answered` (`tun.rs:12065`) | `ping -c 3 -t 5 <self>` gets its 3 answers, two hand-backs per echo |
+| `a_handed_back_packet_is_delivered_once_and_never_read_again` (`tun.rs:12106`) | one datagram is one hand-back and its reply one more; no packet to `<self>` comes out of the read, nothing more comes into the utun in the 2 s after, and one INFO is logged |
+| `the_kill_switch_hands_nothing_back` (`tun.rs:12207`) | switched off, the datagram is read from the utun and never delivered, and the bring-up's INFO says so |
+| `a_datagram_to_its_own_derived_v6_is_delivered_and_answered` (`tun.rs:12277`) | the same datagram to the derived IPv6 reaches a socket bound to `[<self v6>]:53`, and its reply comes back. The route macOS answers for the address, and what `ping6 -c 3` to it gets, are printed |
+| `a_handed_back_v6_datagram_is_delivered_once_and_never_read_again` (`tun.rs:12358`) | for that datagram, one hand-back and one more for its reply; no packet to the address comes out of the read, and nothing more comes into the utun in the 2 s after |
+| `measure_what_the_utun_reads_for_a_datagram_to_its_own_derived_v6` (`tun.rs:12431`) | with the hand-back off: the checksum of that datagram as the utun reads it, beside the IPv4 one's, and whether macOS delivers it when it is written back in as read, with its checksum finished, or from a peer's derived address. Printed; it asserts only that both datagrams are read |
+| `the_resolver_on_its_own_address_answers_a_lookup_from_the_mac` (`tun.rs:12511`) | the overlay's resolver, bound to `<self>:53` as the runtime binds it, answers a lookup the Mac sends it |
+| `a_tcp_connection_to_its_own_derived_v6_carries_bytes_both_ways` (`tun.rs:12665`) | a TCP connection from the Mac to a listener on the derived IPv6 carries a few bytes each way, and its segments are handed back. How much of a 64 KiB write arrives within 3 s is printed |
+| `a_tcp_connection_to_its_own_address_carries_bytes_both_ways` (`tun.rs:12696`) | the same over the IPv4 address, as a control |
 
 The rules are pure and tested on every platform: the hand-back's
-(`utun_self_delivery_tests`, `tun.rs:9599`), and the checksum's, against
+(`utun_self_delivery_tests`, `tun.rs:9625`), and the checksum's, against
 checksums the tests compute another way (`v6_transport_checksum_tests`,
-`tun.rs:9716`).
+`tun.rs:9742`).
 
 ### The peer list while the control socket is down (#4367)
 
