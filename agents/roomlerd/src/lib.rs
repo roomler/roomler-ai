@@ -133,6 +133,8 @@ pub mod host_looks;
 /// FR-99 P4 — the host's speakers are muted while a privacy curtain is up, and
 /// restored after it, after a crash too; the controller keeps the audio.
 pub mod host_mute;
+/// #5385 — the one place the daemon builds an HTTP client of its own.
+pub(crate) mod http_client;
 /// #1740 — a closed ICE agent (the vendored `webrtc-ice`) leaves nothing
 /// running behind it; black-box over the agent this daemon's sessions use.
 #[cfg(test)]
@@ -192,6 +194,9 @@ pub mod media_plan;
 /// FR-148 P0 step 4b — the open-time train's task beside a session, every way
 /// it ends, and its switch; under `open` the leader pump runs it (4b-8).
 pub mod media_probe;
+/// #5465 (FR-148) — whether the path carries the settle key frame in a time
+/// nobody notices.
+pub mod media_settle;
 /// FR-135 R7 — the data-channel sink: the FFmpeg pump's send side without the
 /// `video-bytes` mutex on the encode path, behind `dc_sink`.
 pub mod media_sink;
@@ -235,6 +240,8 @@ pub mod one_row;
 /// `one-row` starts for what has to change inside that person's home.
 pub mod one_row_home;
 pub mod org_join;
+/// #5343 — the one owner of the `[[orgs]]` loops: one an org, each stoppable alone.
+pub mod org_loops;
 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
 pub mod overlay;
 pub mod peer;
@@ -304,6 +311,9 @@ pub mod service;
 /// the overlay's own carrier under an overlay pair: DERP, an org relay),
 /// recorded once the session reaches Active. Record, never decide.
 pub mod session_carrier;
+/// #5345 — whether a session was given anything of this computer yet: until
+/// then the companion's banner leaves the screen to the desktop's own dialog.
+pub mod session_given;
 /// FR-101 P4b-2 — the idle limit, kept by the device: no input from the
 /// controller and no significant change on the screen for `idle_secs` ends
 /// the session.
@@ -528,6 +538,10 @@ pub const START_DNS_PURGE_WAIT: std::time::Duration = std::time::Duration::from_
 /// #3440 — a purge an earlier exit handed over is counted first, so the start's
 /// DNS changes wait for it as they wait for the start's own. So is a DNS change
 /// that outlived the start before (#5236), for a bound of its own.
+///
+/// #5310 — what a Windows router left is undone beside the start, which does not wait
+/// for it at all (`tunnel_core::overlay::host_ledger::purge_at_start`): a router's
+/// setup does.
 pub fn purge_exit_routes_at_start() {
     #[cfg(feature = "overlay-l3")]
     {
@@ -556,7 +570,7 @@ pub fn purge_exit_routes_at_start() {
                  goes on; the purge runs to its end on its own, and DNS changes wait for it (#3291)"
             );
         }
-        tunnel_core::overlay::host_ledger::purge();
+        tunnel_core::overlay::host_ledger::purge_at_start();
     }
 }
 
@@ -669,8 +683,13 @@ pub fn purge_exit_routes_unless_owned(daemon_running: bool) -> bool {
 ///
 /// #4853 — and a lock that waits for a dropped session's controller is taken,
 /// a second at most: nobody is left to wait for them.
+///
+/// #5457 — and what the open SSH sessions run is asked to end, ahead of whatever here
+/// may take its time: their second runs beside it.
 pub fn note_stopping() {
     runtime_exit::begin();
+    #[cfg(unix)]
+    session_stop::begin();
     lock_on_end::note_stopping();
     #[cfg(feature = "overlay-l3")]
     say_late_dns_changes(&tunnel_core::overlay::dns::note_stopping());
@@ -721,7 +740,8 @@ pub mod daemon_error;
 /// FR-133 P2c — the viewer's sentences, the CLI and LocalAPI output, `--help`.
 #[cfg(test)]
 mod daemon_text_tests;
-/// #5364 — a stop does not wait for a lookup that the system's resolver does not answer.
+/// #5364, #5385 — a stop does not wait for a lookup that the system's resolver does not
+/// answer, and one that never ends keeps the daemon from nothing.
 #[cfg(all(test, feature = "overlay-l3", target_os = "linux"))]
 mod dns_check_stop_tests;
 /// FR-151 — the Mac's root update helper waits for live work: the pure
@@ -743,6 +763,15 @@ mod router_stop_tests;
 /// connections.
 #[cfg(test)]
 mod session_setup_cells;
+/// #5457 — a stop ends what the open SSH sessions run, on Linux and macOS.
+#[cfg(unix)]
+pub mod session_stop;
+/// #5457 — and that end, whole, in a copy of the test binary.
+#[cfg(all(test, unix))]
+mod session_stop_cells;
+/// #3473 — a start asks no other Windows service on its way to its first dial.
+#[cfg(test)]
+mod start_path_tests;
 /// #4500 — how this crate's tests bind: on loopback (docs/testing.md, "How
 /// tests bind"). Its switches into production code are the identity outside
 /// the lib's own tests.

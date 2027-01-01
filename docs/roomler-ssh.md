@@ -92,7 +92,7 @@ the DERP floor with its org over the Free allowance (a 1 Mbit/s bucket):
 Typing stayed fine throughout: keystroke echo p50 3–4 ms and p95 about 45 ms,
 while a bulk transfer held the bucket full. The netstack now runs **Reno** on
 every socket (`crates/tunnel-core/src/overlay/netstack.rs:646-665`,
-`crates/tunnel-core/Cargo.toml:159-166`).
+`crates/tunnel-core/Cargo.toml:161-168`).
 
 ⚠️ Not smoltcp 0.13's Cubic. It evaluates RFC 8312's curve in bytes rather
 than segments, so after each update the window sits at its 2 KiB floor for
@@ -118,7 +118,7 @@ flowchart LR
   F -->|"0.14: one segment, RTO unchanged"| R["recovered in a round trip"]
 ```
 
-The netstack is on smoltcp 0.14 (`crates/tunnel-core/Cargo.toml:150`). It
+The netstack is on smoltcp 0.14 (`crates/tunnel-core/Cargo.toml:152`). It
 resends one segment, enters Reno fast recovery, and backs off only when the
 timer expires. Measured on the same pair as above, held on the DERP floor with
 its org over the Free allowance, each run a 1 MiB `scp` over roomler SSH:
@@ -452,7 +452,7 @@ one since P4. The channel owns the lifetime:
 | the grant's `session_secs` deadline, or the end of its access | the same `SessionEnd` ([How a granted session ends](#how-a-granted-session-ends)) |
 | the session itself vanishes under the pump | `handle.data` fails → the pump cancels the abort |
 | any of the above after the command has exited, while something it started holds its output | the same abort, heard in the run's final wait (`session_job::finish`, every OS): the session's job on Windows, its process group on Linux and macOS; the run then stops waiting within 0.5 s, whoever holds the pipes (#3361) |
-| the daemon leaves, by any route | on Windows the kernel ends the session's job as the process goes (§ [What outlives a session](#what-outlives-a-session-3303)) |
+| the daemon leaves, by any route | on Windows the kernel ends the session's job as the process goes (§ [What outlives a session](#what-outlives-a-session-3303)). On Linux and macOS a stop ends its process group (#5457), and a crash leaves that to a systemd unit where there is one |
 | a key-list (break-glass) session | unbounded, as its pty is; the 600 s inactivity timeout still reaps a dead carrier, 600 s after the last pass that was not a keepalive's (an idle session whose client answers the keepalives stays open, below) |
 
 **Keepalives, and when a connection counts as live (FR-156 P1).** Both
@@ -550,7 +550,7 @@ Mechanics worth knowing:
 - **A session's descriptors stay with the session.** Both ends of the pty are
   close-on-exec, so no other program the daemon starts holds either end, and
   the shell keeps its terminal on 0-2 and nothing else
-  (`agents/roomlerd/src/pty/unix.rs:53`, `:95`):
+  (`agents/roomlerd/src/pty/unix.rs:57`, `:99`):
 
   | Platform | How the ends are opened | Window in which a fork on another thread gets a copy |
   |---|---|---|
@@ -558,13 +558,13 @@ Mechanics worth knowing:
   | macOS | `openpty`, then both ends marked on the next line (`tunnel_core::child::set_cloexec`). macOS has no `ptsname_r`, and its `ptsname` answers in one static buffer that two sessions opening at once would share | `openpty` → the mark, covered by the sweep below |
 
   The macOS lane compiles this code on every PR that changes code
-  (`cargo check -p roomlerd --lib --features ssh-server`). Its tests do not
-  run on a Mac in CI: the Mac test build carries no `ssh-server`.
+  (`cargo check -p roomlerd --lib --features ssh-server`), and runs the
+  pty's own tests on a Mac (`pty::`, since #5457).
 - **The shell sweeps.** In the child, after the privilege drop, every
   descriptor above stderr is marked close-on-exec
   (`tunnel_core::child::inherit_only_stdio_async`,
   `crates/tunnel-core/src/child.rs:465`; registered at
-  `agents/roomlerd/src/pty/unix.rs:277`). It marks and never closes, so it
+  `agents/roomlerd/src/pty/unix.rs:281`). It marks and never closes, so it
   cannot undo the drop. A one-shot command and a Fleet RPC command
   (`agents/roomlerd/src/exec.rs:2525`) and `sftp-server`
   (`agents/roomlerd/src/ssh.rs:1762`) sweep the same way. The overlay's TUN
@@ -699,7 +699,7 @@ set time runs on the device's own monotonic clock.
   `nohup` over the Mac's own OpenSSH. Write
   `(trap '' HUP; exec cmd) >/dev/null 2>&1 </dev/null &` there: it stayed after its
   client was killed, after the shell had ended by itself, and after the daemon was
-  stopped, restarted or killed.
+  killed. While its shell is open, a stop of the daemon ends it (#5457).
 
 Tested in `ssh::tests::session_end_tests` (Linux): a session with a command, a
 shell, a file transfer and a forward ends with all four, by each of the three ends
@@ -868,7 +868,8 @@ devices (the second table):
 | the set time, or the end of its access | its process group ends | every process of its session id ends ([What the end reaches](#how-a-granted-session-ends)) |
 | the client goes while the command runs | its process group ends | its process group ends (`a_client_vanishing_ends_a_quiet_interactive_shell`) |
 | the client goes after the command has exited, while something it started holds its output | its process group ends, and the run stops waiting within 1 s (`a_client_gone_after_the_command_exited_ends_its_group`). Until #3361 the run waited for as long as that process lived | not a case: the session is the shell |
-| the daemon stops, or crashes | the next table | the next table |
+| the daemon stops, restarts or updates | every program of its process group ends, politely first ([below](#a-stop-ends-what-the-open-sessions-run-5457)). Under systemd the unit ends it | the same for every program of its session id, a `nohup` job too |
+| the daemon crashes or is killed | the next table | the next table |
 
 **Measured on lab devices**: Linux under the system unit on 0.4.257 (its killed row
 on 0.4.262), the other Linux columns on 0.4.262. macOS: read on a test build whose
@@ -879,7 +880,9 @@ one-shot whose shell had exited while a background program held it open,
 `ssh -tt node 'script'`, a busy shell, a shell at a prompt with three jobs, and sftp,
 beside what a finished one-shot had left running. On macOS the `nohup` job never started,
 so no row there names it; a job beside it that ignores the hang-up by itself,
-`(trap '' HUP; exec cmd) &`, stayed in every row.
+`(trap '' HUP; exec cmd) &`, stayed in every row. **The row of a stop is from before
+#5457**, which changed it in the two columns on the right:
+[read before and after](#a-stop-ends-what-the-open-sessions-run-5457).
 
 | Event | Linux, system unit | Linux, per-user unit | Linux, nothing supervises the daemon | macOS, launchd |
 |---|---|---|---|---|
@@ -892,19 +895,99 @@ so no row there names it; a job beside it that ignores the hang-up by itself,
 **Under systemd the unit's cgroup is the container.** No unit sets `KillMode=`
 (`roomlerd.service:70-71`, `roomler.service:27-28`), so the default `control-group`
 reaches every process of every session on a stop and on a crash, also one that had left
-its process group.
+its process group. The unit asks with `SIGTERM` and gives them 90 s, but the reader of their
+output is the daemon, which has gone by then: a program that still writes to it ends by
+that (`SIGPIPE`), a shell script too that says `Terminated` about its own child. The
+one-shot's own shell, or the lone command that it gives its place to, is the daemon's
+child and has less than that: it is killed as the daemon goes (`kill_on_drop`). Read on
+Ubuntu 24.04, on 0.4.268 and with #5457 alike: such a shell ended after 0.2 s without
+the half second it needed to put its work away, the same script behind another shell had
+that half second, and a program deaf to `SIGTERM` was killed after 90.2 s.
 
-**Where no cgroup holds them, a one-shot's program outlives the daemon**: under launchd,
-and under a daemon started by hand. It runs on after a stop and after a crash, with
-nobody at its output. On a stop the daemon ends the command's direct child
-(`kill_on_drop`, `agents/roomlerd/src/exec.rs:2568`), which is its shell, and hangs a
-terminal's group up (`agents/roomlerd/src/pty/unix.rs:508-516`). On a crash it does
-neither. A shell at a terminal ends there too, because its terminal closes with the daemon.
+**Where no cgroup holds them, a stop and a crash differ**: under launchd, in a container,
+and under a daemon started by hand. On a stop the daemon ends them itself (the next
+section). On a crash nobody does: a one-shot's program runs on, with nobody at its output.
+A shell at a terminal ends there too, because its terminal closes with the daemon.
 
 The shell is not collected while its group may still be signalled: an unreaped
 zombie keeps its pid, and with it the group's id, reserved, so the `killpg` cannot
 land on a group the kernel has handed to someone else since. `virtual_desktop.rs`'s
-teardown keeps the same rule.
+teardown keeps the same rule. A stop of the daemon asks the kernel once more before each
+signal whether the shell is still such a child of its own, and sends none otherwise
+(`a_number_that_is_somebody_elses_by_now_is_never_signalled`).
+
+The group's id is the shell's pid from the spawn on, and nobody is asked for it. macOS'
+`getpgid` does not know a process that has ended, so until #5457 a session whose shell
+had left at once (`ssh node 'sleep 600 & exit'`) could be found in no group at all.
+Neither a stop nor a client that left ended what it had started, and its run waited for
+as long as that lived. Read on macOS 15 with the clients killed: on 0.4.268 the program
+ran on in 8 of 112 sessions, with #5457 in none of 96. Linux answers for such a process,
+and has never had the gap.
+
+#### A stop ends what the open sessions run (#5457)
+
+A stop is a deliberate act, and means the same on every system: what the open sessions
+run ends with the daemon. Windows has the job for it, and our systemd units have the
+cgroup. Everywhere else the daemon does it, in one place
+([`session_stop.rs`](../agents/roomlerd/src/session_stop.rs)):
+
+```mermaid
+flowchart TD
+  O["a session opens"] --> R["the register: a one-shot's process group,<br/>a terminal's session id"]
+  R -->|"it ends by itself"| L["it leaves the register, then its leader is collected:<br/>what it left running stays"]
+  S["a deliberate end of the daemon"] --> Q{"the main process of<br/>one of our systemd units?"}
+  Q -->|"yes"| D["nothing here: the unit ends its cgroup,<br/>in the unit's own time (90 s)"]
+  Q -->|"no, or not certain"| A["SIGTERM to every group and session at once,<br/>SIGHUP too to a terminal"]
+  R --> A
+  A -->|"1 s after the stop began"| K["SIGKILL to what is left"]
+  K --> E["the runtime goes (3 s at most), the process leaves"]
+```
+
+| | |
+|---|---|
+| **Every deliberate end passes it** | `SIGTERM` (`kill`, `launchctl bootout`, `kickstart -k` and with it every package update on a Mac, a shutdown), Ctrl-C, `roomler restart`, the daemon's own update and rollback, an error that ends the run loop: `note_stopping` begins it and `runtime_exit::shut_down` waits for it. A removed device, a lost duel and a Mac's log-out have no stop, and call the same pair (`run_end.rs`) |
+| **A crash does not** | the watchdog's exits, a panic, a `SIGKILL`: the table above |
+| **The time** | 1 s from the start of the stop, for all sessions together and beside the rest of it. With no session open it takes none. The kill, the runtime's 3 s and that second fit in the 5 s after which launchd kills a job (`the_budget_and_the_sessions_time_fit_inside_launchds`) |
+| **A session that starts during the stop** | ends with the others |
+| **A client that goes during the stop** | takes nothing of that second away. On any other day it ends the group at once |
+| **How the daemon knows its unit** | by its own cgroup, and by the pid that systemd started (`SYSTEMD_EXEC_PID`; before systemd 248, by its parent at the start). A daemon somebody started from a shell of the unit has the unit's cgroup and environment too, and the unit does not end with it, so it ends its sessions itself (`supervision::systemd_ends_the_rest`) |
+
+**Read before and after**, on GitHub's runners on 2026-12-30: macOS 15 under launchd
+(`launchctl bootout`, `kickstart -k`, `roomler restart`) and a Debian 12 container with
+nothing over the daemon (`SIGTERM`), with every shape open at the same time and the
+process list looked at every 0.1 s (on the Mac about every 0.3 s, at worst 1.3 s):
+
+| At a stop | 0.4.268 | With #5457 |
+|---|---|---|
+| the program of a one-shot and of a `-tt` script, what a one-shot had put in the background, a job that ignores the hang-up, a `nohup` job (Linux) | **run on** | end within 0.3 s |
+| a plain `&` job at a prompt | ends with its shell; once in ten reads on the Mac it ran on | ends within 0.3 s |
+| a one-shot that needs 0.5 s after `SIGTERM` | its shell is killed with the daemon, its work not put away | ends after 0.5 to 0.7 s, its work put away |
+| a one-shot deaf to `SIGTERM` and `SIGHUP` | **runs on** | killed after 1.0 to 1.2 s |
+| what an ended one-shot had left, and a program in a session of its own | stay | stay |
+| the daemon's own exit | after 0.2 to 0.8 s | after 0.3 to 1.0 s, with a deaf program 1.1 to 1.5 s |
+| the same with no session open | after 0.2 to 0.5 s | after 0.3 to 0.5 s |
+
+What it cannot reach is in the list below. The `ssh` client is not told why, as before: a
+stopping daemon sends no disconnect.
+
+**Fleet RPC is not in it, on purpose.** Such a command often is what stops, updates or
+repairs this daemon, on a device where nobody is: ended with it, it would leave the device
+half way, with no road back in. The price is that a program it started can run on after a
+stop, where no cgroup holds it. Windows made the same choice
+([above](#what-outlives-a-session-3303)), and `a_stop_leaves_what_no_open_session_holds`
+locks it.
+
+**A command that stops its own daemon**, typed in a session on a Mac or under a daemon
+that nobody supervises, ends with it. What it was for is done all the same:
+
+| Typed in the session | Who does the work after the stop |
+|---|---|
+| `roomler restart` | the daemon and its supervisor; the command only waits and says so |
+| `sudo installer -pkg … -target /` | the system's own `installd`, as Windows Installer does. Read on macOS 15.8 and 26.7: with `installer` ended by `SIGTERM`, `SIGKILL` and `SIGHUP` in the middle of the package's script, the script ran to its end and the receipt was written |
+| `roomlerd self-update` | Linux: the package is installed before it asks for the restart. A Mac: the root helper's own job, or with `sudo` the `installer` it starts. That one and the watcher that reports the outcome lead sessions of their own (`in_its_own_session`) |
+| `sudo roomlerd one-row`, `sudo roomlerd service install --as-service` and `service uninstall --as-service` on a Mac | a copy of the command in a session of its own. The first one waits for it and leaves with its exit code |
+| `sudo apt install ./<deb>` | nobody has to: no script of the package stops the daemon (`no_script_of_the_linux_package_stops_the_daemon`) |
+| `install.sh --uninstall` | a copy of the script, as root: under systemd in a unit of its own, elsewhere in a session of its own ([Uninstalling](installation.md#uninstall-every-platform)). Where it has no way out it refuses before it stops anything. An older copy of the script is cut in the middle: the service is off, and the config with the device's credential stays. The same script once more, from a login that is not Roomler's, finishes |
 
 **What a group cannot promise.**
 - A process that left the session's group is out of its reach: `setsid`, a
@@ -915,19 +998,18 @@ teardown keeps the same rule.
   reads that output after that, so the holder's next write to it fails (`SIGPIPE`),
   as when an OpenSSH session's reader goes. What the buffered path had collected by
   then is not sent.
-- A command found outside a group of its own runs without the guarantee, and the
-  daemon's log says `ssh: the session's command does not lead its own process group
-  — descendants may outlive it`.
-- Fleet RPC has no group, and its final wait is as it always was:
+- A terminal is reached by its session id where its access ends and on a stop, so a job
+  with a group of its own ends there; what called `setsid` does not.
+- A daemon that is not root cannot signal what became root by `sudo`; neither can a user's
+  systemd.
+- Fleet RPC has no container, and its final wait is as it always was:
   `a_fleet_rpc_commands_final_wait_is_as_it_was` locks it.
 - `ssh_exec_streaming = false` changes none of this: a client that leaves is
   heard by the run and by its final wait there too (#4612, the kill switch in
   § [One-shot commands stream](#one-shot-commands-stream-fr-89)).
 
-**Not read:** a program that ignores `SIGTERM` under systemd (its own rule gives such a
-program 90 s), a Mac with the per-user LaunchAgent alone, a Mac session with a person's
-account mode, and a lost network path outside the system unit. No lane runs the
-interactive test on macOS.
+**Not read on a device:** a Mac with the per-user LaunchAgent alone, a Mac session with a
+person's account mode, and a lost network path outside the system unit.
 
 **Upgrading from inside a session, on Linux.** Read under the system unit, 0.4.261 to
 0.4.262:
@@ -935,7 +1017,7 @@ interactive test on macOS.
 | Typed at the prompt of `ssh node` | The install | The session | The device on the new version |
 |---|---|---|---|
 | `sudo apt install ./<deb>` | finishes, exit code 0, about 3 s | lives: a command typed a minute later answered | not by itself: three minutes after the session it still ran the old program. `roomler restart` had the new one up in 6 s |
-| `roomlerd self-update` | finishes before the restart, about 4 s | ends at the restart the command asks for. It says so first: "That ends the sessions it serves" (`agents/roomlerd/src/app.rs:7485-7488`) | 5 s after that line |
+| `roomlerd self-update` | finishes before the restart, about 4 s | ends at the restart the command asks for. It says so first: "That ends the sessions it serves" (`agents/roomlerd/src/app.rs:7321-7324`) | 5 s after that line |
 
 The package's scripts never stop or restart the daemon
 (`agents/roomlerd/packaging/linux/debian/postinst:18-22`), so an `apt install` leaves the
@@ -1590,7 +1672,7 @@ a grant longer: the caller's `expires_at_ms`, the row's `claim_by`
 (`agent_ssh.rs:496`) and the row's TTL stay on the server's clock. The device's
 daemon also measures its skew against the server's HTTP `Date` at start and
 warns past 60 s (`preflight: clock skew vs server`,
-`agents/roomlerd/src/preflight.rs:117`).
+`agents/roomlerd/src/preflight.rs:118`).
 
 **What bounds a grant that arrives late.** The absolute timestamp was the guard
 against a late grant, and only on a device whose clock was not behind the
@@ -1694,7 +1776,7 @@ as `grant_refused`. The wire gets no new value, so every server release reads
 it. It is not `other`, a reason this build would not know, and not `expired`,
 which #3511 retired. The worker logs it as it logs any refusal of
 `record_grant`, `rc:ssh.grant rejected` with the grant id
-([`signaling.rs:7723`](../agents/roomlerd/src/signaling.rs#L7723)), and the
+([`signaling.rs:7725`](../agents/roomlerd/src/signaling.rs#L7725)), and the
 error names the case: "a grant id is honoured at most once, and its first copy
 was redeemed" (or is still pending, expired unredeemed, or was dropped from a
 full table).
@@ -1705,7 +1787,7 @@ differently so that it does:
 | Path | A copy is | Why the first copy's answer stands |
 |---|---|---|
 | the worker's own table | refused, `invalid` | One loop records and acknowledges each grant in order (`handle_server_msg`, [`signaling.rs:4201`](../agents/roomlerd/src/signaling.rs#L4201)), and its answers leave on one queue ([`signaling.rs:3627`](../agents/roomlerd/src/signaling.rs#L3627)). The server reads one socket's frames in order ([`socket.rs:753-776`](../crates/modules/fleet/src/socket.rs#L753)), and the first answer removes the caller's wait ([`ssh_grant_acks.rs:108-120`](../crates/modules/network/src/ssh_grant_acks.rs#L108)). The copy's refusal finds no wait, and the server logs `ssh: grant ack with no waiter` at debug ([`agent_socket.rs:224-238`](../crates/modules/network/src/agent_socket.rs#L224)) |
-| the SYSTEM service (FR-105) | dropped by the worker: no second ring and no acknowledgement, only a warning, `rc:ssh.grant already handed to the SYSTEM service (or refused); this copy is dropped, no ack` ([`signaling.rs:7623-7632`](../agents/roomlerd/src/signaling.rs#L7623)) | Here a refusal could undo the first copy. The service's claim is single use ([`ssh_pending.rs:44-68`](../crates/services/src/dao/ssh_pending.rs#L44)), so a copy's ring ends in a 404 ([`agent_ssh.rs:1275-1302`](../crates/modules/network/src/routes/agent_ssh.rs#L1275)), which the worker would answer as a refusal. The first copy's claim can land on a server instance other than the one holding the caller's wait. That wait reads the claim from the shared row every 400 ms, and until then it still takes a worker's refusal ([`ssh_grant_acks.rs:115`](../crates/modules/network/src/ssh_grant_acks.rs#L115)): its refusal arm would deny the caller ([`agent_ssh.rs:545-566`](../crates/modules/network/src/routes/agent_ssh.rs#L545)) while the service holds the grant. So the worker remembers each via-service id at first sight, before any outcome (`first_sight_via_service`, [`ssh.rs:4244`](../agents/roomlerd/src/ssh.rs#L4244)), in a memory of its own with the same horizon and bound, never the table's. A grant the worker refused is as dead as one the service took, and its first refusal already answered |
+| the SYSTEM service (FR-105) | dropped by the worker: no second ring and no acknowledgement, only a warning, `rc:ssh.grant already handed to the SYSTEM service (or refused); this copy is dropped, no ack` ([`signaling.rs:7625-7634`](../agents/roomlerd/src/signaling.rs#L7625)) | Here a refusal could undo the first copy. The service's claim is single use ([`ssh_pending.rs:44-68`](../crates/services/src/dao/ssh_pending.rs#L44)), so a copy's ring ends in a 404 ([`agent_ssh.rs:1275-1302`](../crates/modules/network/src/routes/agent_ssh.rs#L1275)), which the worker would answer as a refusal. The first copy's claim can land on a server instance other than the one holding the caller's wait. That wait reads the claim from the shared row every 400 ms, and until then it still takes a worker's refusal ([`ssh_grant_acks.rs:115`](../crates/modules/network/src/ssh_grant_acks.rs#L115)): its refusal arm would deny the caller ([`agent_ssh.rs:545-566`](../crates/modules/network/src/routes/agent_ssh.rs#L545)) while the service holds the grant. So the worker remembers each via-service id at first sight, before any outcome (`first_sight_via_service`, [`ssh.rs:4244`](../agents/roomlerd/src/ssh.rs#L4244)), in a memory of its own with the same horizon and bound, never the table's. A grant the worker refused is as dead as one the service took, and its first refusal already answered |
 
 Left as they are:
 
@@ -1779,11 +1861,11 @@ a pass goes to the primary, whatever the connection string prefers: the grants
 (`granted_pairs`, [`ssh_audit.rs:100`](../crates/services/src/dao/ssh_audit.rs#L100);
 `granted_rows`, [`:153`](../crates/services/src/dao/ssh_audit.rs#L153)), the
 person's permissions and roles (`get_member_permissions_on_the_primary`,
-[`tenant.rs:808`](../crates/services/src/dao/tenant.rs#L808);
+[`tenant.rs:928`](../crates/services/src/dao/tenant.rs#L928);
 `member_live_role_ids_on_the_primary`,
-[`:879`](../crates/services/src/dao/tenant.rs#L879)) and the device's row
+[`:999`](../crates/services/src/dao/tenant.rs#L999)) and the device's row
 (`find_live_in_tenant_on_the_primary`,
-[`agent.rs:562`](../crates/services/src/dao/agent.rs#L562)). It decides at
+[`agent.rs:565`](../crates/services/src/dao/agent.rs#L565)). It decides at
 most 10 000 people and devices (`MAX_PAIRS_PER_PASS`,
 [`access.rs:82`](../crates/modules/network/src/access.rs#L82); reaching it is a
 WARN, and the rest are decided at a later pass) and reads at most 20 000 grants
@@ -1831,8 +1913,8 @@ sequenceDiagram
     S->>S: the same, over the service's own tables
 ```
 
-**On the device** (the arm, [`signaling.rs:7763`](../agents/roomlerd/src/signaling.rs#L7763);
-`revoke_grants`, [`ssh.rs:4418`](../agents/roomlerd/src/ssh.rs#L4418)):
+**On the device** (the arm, [`signaling.rs:7754`](../agents/roomlerd/src/signaling.rs#L7754);
+`revoke_grants`, [`ssh.rs:4420`](../agents/roomlerd/src/ssh.rs#L4420)):
 
 | A named grant | What the device does |
 |---|---|
@@ -1843,10 +1925,10 @@ sequenceDiagram
 
 - **The registry.** A granted session takes its place in a registry of live
   granted sessions as it authenticates (`register_live`,
-  [`ssh.rs:4353`](../agents/roomlerd/src/ssh.rs#L4353)) and gives it back when
+  [`ssh.rs:4355`](../agents/roomlerd/src/ssh.rs#L4355)) and gives it back when
   it ends (`Drop for Handler`, [`ssh.rs:2151`](../agents/roomlerd/src/ssh.rs#L2151)).
   It holds 1024 sessions (`MAX_LIVE_GRANT_SESSIONS`,
-  [`ssh.rs:4272`](../agents/roomlerd/src/ssh.rs#L4272)); a granted session past
+  [`ssh.rs:4274`](../agents/roomlerd/src/ssh.rs#L4274)); a granted session past
   it is ended as it authenticates, with `roomler-ssh: this device serves no
   more granted sessions now`.
 - **The remembered ids** keep #3558's horizon and bound (ten minutes, 256 ids).
@@ -1855,11 +1937,11 @@ sequenceDiagram
 - **A grant named again.** The server names a grant the SYSTEM service holds
   at every pass that refuses it. The worker writes its `rc:ssh.revoke` line at
   INFO when it dropped a grant or ended a session, and at debug otherwise
-  ([`signaling.rs:7771`](../agents/roomlerd/src/signaling.rs#L7771)). It
+  ([`signaling.rs:7766`](../agents/roomlerd/src/signaling.rs#L7766)). It
   writes the doorbell's answer at INFO when the service ended something, at
   debug when it ended nothing, and at WARN when a service that serves SSH for
   the device did not take the request
-  ([`:7794`](../agents/roomlerd/src/signaling.rs#L7794)). The service writes
+  ([`:7796`](../agents/roomlerd/src/signaling.rs#L7796)). The service writes
   its own line as the worker does, and answers whether it ended something
   (`answer_ssh_revoke`,
   [`exec_service.rs:653`](../agents/roomlerd/src/exec_service.rs#L653)).
@@ -1868,22 +1950,22 @@ sequenceDiagram
   gone. A granted session's deadline runs from the moment it
   authenticates ([`ssh.rs:2238`](../agents/roomlerd/src/ssh.rs#L2238)).
 - **The verb.** A build with the `ssh-server` feature advertises `ssh-revoke`
-  ([`caps.rs:5051`](../agents/roomlerd/src/encode/caps.rs#L5051)), and
+  ([`caps.rs:5161`](../agents/roomlerd/src/encode/caps.rs#L5161)), and
   `ROOMLERD_ACCESS_ENDS=0` withdraws it (`access_ends`,
-  [`signaling.rs:9107`](../agents/roomlerd/src/signaling.rs#L9107);
-  `apply_revoke_word`, [`:9154`](../agents/roomlerd/src/signaling.rs#L9154)).
+  [`signaling.rs:9110`](../agents/roomlerd/src/signaling.rs#L9110);
+  `apply_revoke_word`, [`:9157`](../agents/roomlerd/src/signaling.rs#L9157)).
   The device reads its switch at each announcement, and the switch changes
   only with the daemon's environment or config, so at a restart. On a Windows
   service install it is set in the service's `Environment` value, where the
   daemon's other settings go: a worker the service host starts as the person
   runs from the person's own environment, so it reads that value as well, and
   off in either is off (`service_allows_access_ends`,
-  [`signaling.rs:9118`](../agents/roomlerd/src/signaling.rs#L9118); the reader,
-  `switch_on_in`, [`companion.rs:633`](../agents/roomlerd/src/companion.rs#L633)).
+  [`signaling.rs:9121`](../agents/roomlerd/src/signaling.rs#L9121); the reader,
+  `switch_on_in`, [`companion.rs:635`](../agents/roomlerd/src/companion.rs#L635)).
   While the switch is off, a frame that still arrives ends nothing. The server
   reads the verb from the live connection, at registration and at each caps
   announcement ([`socket.rs:446`](../crates/modules/fleet/src/socket.rs#L446),
-  [`:1060`](../crates/modules/fleet/src/socket.rs#L1060)), and matches it by
+  [`:1086`](../crates/modules/fleet/src/socket.rs#L1086)), and matches it by
   equality: `ssh` is its prefix, as it is of `ssh-consent` and `ssh-grant-ack`.
 
 **Within what time.** The pod that took a change runs its pass 750 ms after it
@@ -2005,7 +2087,7 @@ so an answer given while the surfaces went up was refused ("no active prompt"),
 and the native panel went down with it, leaving the question asking with
 nothing on the screen. The window still runs from the show: the prompt starts
 its clock at its first look. A screen-control request and `rc:rpc.exec` arm
-first the same way ([`signaling.rs:5668`](../agents/roomlerd/src/signaling.rs#L5668), [`:7397`](../agents/roomlerd/src/signaling.rs#L7397)), as the recording question does
+first the same way ([`signaling.rs:5670`](../agents/roomlerd/src/signaling.rs#L5670), [`:7399`](../agents/roomlerd/src/signaling.rs#L7399)), as the recording question does
 (`docs/recording.md` §10).
 
 **One question per grant and activity, each under an id of its own (#3442,
@@ -2677,7 +2759,7 @@ stay, each for a reason that outlives it:
 
 | What stays | Why | Where | It may go when |
 |---|---|---|---|
-| `ssh_ticket` on `ClientMsg::SshRequest`, parse-only, sent by no build | a 0.4.199 agent still sends it, and `ClientMsg` ignores a field it does not know: dropped from the wire, a ticketed request would parse as the device owner's own | `crates/remote_control/src/signaling.rs:899` | no agent at 0.4.199 or older is left (FR-137 D8) |
+| `ssh_ticket` on `ClientMsg::SshRequest`, parse-only, sent by no build | a 0.4.199 agent still sends it, and `ClientMsg` ignores a field it does not know: dropped from the wire, a ticketed request would parse as the device owner's own | `crates/remote_control/src/signaling.rs:907` | no agent at 0.4.199 or older is left (FR-137 D8) |
 | a request that carries one is refused `TicketRefused` and audited, never served as the owner's | the same | bound to a refused caller at `crates/modules/network/src/agent_arms.rs:193`, refused at `crates/modules/network/src/routes/agent_ssh.rs:348`, and recorded by `dispatch` like any refusal | with the field |
 | `SshDenyReason::{TicketRefused, SessionNotAllowed, TargetTooOld}` (`ticket_refused`, `session_not_allowed`, `target_too_old`) | `ssh_audit` keeps its rows for 90 days and the enum is strict, with no `#[serde(other)]`: one unknown word fails a whole listing. No build writes the last two now | `crates/remote_control/src/models.rs:5941-5951` | 90 days after P1's roll of 2026-11-04, so 2027-02-02 at the earliest (FR-137 D7); `ticket_refused` goes with the field |
 

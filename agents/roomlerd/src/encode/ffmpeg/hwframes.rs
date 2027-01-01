@@ -371,6 +371,7 @@ mod real {
     /// One encoder's frame pool on a shared device.
     pub(crate) struct Frames {
         buf: *mut ff::AVBufferRef,
+        size: (u32, u32),
     }
     // SAFETY: the frames context is reference-counted; the encoder that
     // owns this handle is the only user of the pool from the media thread.
@@ -414,7 +415,17 @@ mod real {
                     ff_err(rc)
                 ));
             }
-            Ok(Self { buf })
+            Ok(Self {
+                buf,
+                size: (width, height),
+            })
+        }
+
+        /// The size of its frames, and of the software frame [`Self::upload`]
+        /// takes: larger than the picture where its padding is ours
+        /// (`padding::input_size`, #4678).
+        pub(crate) fn size(&self) -> (u32, u32) {
+            self.size
         }
 
         /// A NEW reference for an encoder's `hw_frames_ctx` (the codec
@@ -494,6 +505,9 @@ mod stub {
         }
         pub(crate) fn new_ref(&self) -> *mut ff::AVBufferRef {
             std::ptr::null_mut()
+        }
+        pub(crate) fn size(&self) -> (u32, u32) {
+            (0, 0)
         }
         pub(crate) fn upload(&self, _sw: &frame::Video) -> Result<frame::Video> {
             Err(anyhow!("hardware frames are Linux/Windows-only"))

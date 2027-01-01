@@ -6,17 +6,21 @@
 //!
 //! The person's side is read from the device's own list of its live sessions:
 //! the companion's "Being viewed" banner comes up as soon as one row of it is
-//! not `asking` (`wants_banner` in `agents/roomler-desktop/src/main.rs`).
+//! neither `asking` nor `nothing_yet` (`wants_banner` in
+//! `agents/roomler-desktop/src/main.rs`).
 
 // The guard only serializes the registry tests, as in `tests`.
 #![allow(clippy::await_holding_lock)]
 
 use super::tests::sink;
 use super::*;
-use crate::capture::{CaptureArm, OnOpenWait, OpenWait, WaitFor};
+use crate::capture::{
+    CaptureArm, Frame, NoopCapture, OnOpenWait, OpenWait, ScreenCapture, WaitFor,
+};
 use crate::input::reach::{InputReach, Reach};
 use crate::media_pair_memory::PairFacts;
 use crate::rc_sessions::{KillOrder, RcSessionRegistry};
+use crate::session_given::cells::the_desktop_here_asks_first;
 use crate::session_notices::{self, SessionNotices};
 use bson::oid::ObjectId;
 
@@ -125,6 +129,12 @@ impl Device {
     /// [`Self::connects`], and an answer is sent to it for `sends_for`.
     fn connects_and_is_sent_for(&self, sends_for: Duration, name: &str) -> Viewer {
         let id = ObjectId::new();
+        self.lists(id, name);
+        self.starts(id, sends_for, name)
+    }
+
+    /// The session is on the list: the answer to its offer goes out.
+    fn lists(&self, id: ObjectId, name: &str) {
         self.sessions.insert(
             id,
             name.to_owned(),
@@ -132,6 +142,10 @@ impl Device {
             String::new(),
             self.kill.clone(),
         );
+    }
+
+    /// The session's media task starts, which is before it is on the list.
+    fn starts(&self, id: ObjectId, sends_for: Duration, name: &str) -> Viewer {
         let control_dc = sink(id).control_dc;
         let at_the_screen = Arc::new(Mutex::new(Vec::new()));
         let put_up = at_the_screen.clone();
@@ -175,7 +189,10 @@ impl Device {
 
     /// The banner's rule, as `wants_banner` has it.
     fn wants_banner(&self) -> bool {
-        self.sessions.list().iter().any(|row| !row.asking)
+        self.sessions
+            .list()
+            .iter()
+            .any(|row| !row.asking && !row.nothing_yet)
     }
 }
 
@@ -870,6 +887,259 @@ async fn a_second_window_is_not_asked_for_while_the_capture_is_opened_again() {
     other.hangs_up().await;
 }
 
+/// A capture on a stage of its own, as each DC pump has it on `capture_stage`:
+/// the stage lets a lost capture go, waits its backoff and opens it again, all
+/// by itself, while the pump goes on and sends its last picture again.
+struct OnAStage {
+    /// The pump's end of the stage, and its handle on it.
+    pump: Box<dyn ScreenCapture>,
+    stage: crate::capture::stage::Stage,
+    lost: Arc<AtomicBool>,
+    let_go: Arc<AtomicBool>,
+    /// What the open that runs comes to.
+    comes_to: tokio::sync::watch::Sender<Option<OpensTo>>,
+}
+
+/// What a stage's open comes to.
+#[derive(Clone, Copy)]
+enum OpensTo {
+    ACapture,
+    NoCapture,
+}
+
+/// A desktop on which nothing moves, until its session goes.
+struct Still {
+    lost: Arc<AtomicBool>,
+    let_go: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl ScreenCapture for Still {
+    async fn next_frame(&mut self) -> anyhow::Result<Option<Frame>> {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        anyhow::ensure!(!self.lost.load(Relaxed), "the desktop's session is gone");
+        Ok(None)
+    }
+    fn monitor_count(&self) -> u8 {
+        1
+    }
+    fn refresh_hz(&self) -> Option<u16> {
+        None
+    }
+}
+
+impl Drop for Still {
+    fn drop(&mut self) {
+        self.let_go.store(true, Relaxed);
+    }
+}
+
+impl OnAStage {
+    fn of(session: &Viewer, owner: &Pipeline) -> Self {
+        let (lost, let_go) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+        let (comes_to, opens_to) = tokio::sync::watch::channel(None);
+        let first = Still {
+            lost: lost.clone(),
+            let_go: let_go.clone(),
+        };
+        let (id, control_dc, opens) = (session.id, session.control_dc.clone(), owner.opens());
+        let (pump, stage) = owner.on_a_stage(crate::capture::stage::start(
+            Box::new(first),
+            60,
+            "5337",
+            Box::new(move |_fps| {
+                let hook =
+                    crate::peer::shared_media_waiting_hook_as(id, control_dc.clone(), &opens, true);
+                let mut opens_to = opens_to.clone();
+                Box::pin(async move {
+                    let to = match opens_to.wait_for(Option::is_some).await {
+                        Ok(to) => *to,
+                        Err(_) => None,
+                    };
+                    drop(hook);
+                    let fresh: Box<dyn ScreenCapture> = match to {
+                        Some(OpensTo::ACapture) => Box::new(Still {
+                            lost: Arc::default(),
+                            let_go: Arc::default(),
+                        }),
+                        Some(OpensTo::NoCapture) | None => Box::new(NoopCapture::new()),
+                    };
+                    fresh
+                })
+            }),
+            Box::new(|_, _, _| {}),
+        ));
+        Self {
+            pump,
+            stage: stage.expect("a stage"),
+            lost,
+            let_go,
+            comes_to,
+        }
+    }
+
+    /// The capture is lost, and the stage has let it go. It waits its backoff
+    /// (500 ms) now, and then its open runs until [`Self::opens_again`] or
+    /// [`Self::finds_no_capture`].
+    async fn is_lost(&self) {
+        self.lost.store(true, Relaxed);
+        for _ in 0..400 {
+            if self.let_go.load(Relaxed) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the stage never let its lost capture go");
+    }
+
+    async fn opens_again(&self) {
+        self.comes_to.send_replace(Some(OpensTo::ACapture));
+        for _ in 0..400 {
+            if self.stage.take_reopens() > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the stage never opened its capture again");
+    }
+
+    /// The open finds none, and the stage ends: the pump's next ask says so.
+    async fn finds_no_capture(&mut self) {
+        self.comes_to.send_replace(Some(OpensTo::NoCapture));
+        for _ in 0..400 {
+            if self.pump.next_frame().await.is_err() {
+                return;
+            }
+        }
+        panic!("the stage never ended");
+    }
+}
+
+/// On a capture stage the pump goes on while the capture is opened again, and
+/// sends its last picture again: every 60 ms, and as a key frame for who joins.
+/// That is no first picture. The input route is gone with the old capture, so
+/// the device would say that nothing is reached, and the page would keep the
+/// warning. The device is asked once the capture is there again, also when the
+/// loss is a moment old and the stage still waits its backoff.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picture_sent_again_while_a_stage_opens_the_capture_is_no_first_picture() {
+    let _s = test_serial();
+    let key = PipelineKey::FfmpegDc("TEST-5337-STAGE");
+    let device = Device::new();
+    let (first, mut second) = (device.connects("first"), device.connects("second"));
+    second.listens().await;
+    let input = Input::is(answer(Reach::Full, "the portal's session"));
+    let owner = Pipeline::register(key, first.id);
+    tell_reach(&owner.inner, answer(Reach::Full, "the portal's session"));
+    let capture = OnAStage::of(&first, &owner);
+    shows(&owner);
+
+    capture.is_lost().await;
+    input.is_now(answer(Reach::None, "no input path"));
+    let follower = second.joins(key);
+    let heard = while_it_shows(&owner, second.input_answers()).await;
+    assert_eq!(heard, NOTHING, "the last picture, sent again");
+    assert_eq!(input.was_asked(), 0);
+
+    input.is_now(answer(Reach::XwaylandOnly, "some windows"));
+    capture.opens_again().await;
+    let heard = while_it_shows(&owner, second.input_answers()).await;
+    assert_eq!(heard, ["xwayland_only: some windows"], "it is there again");
+    assert_eq!(input.was_asked(), 1);
+    drop((capture, follower, owner));
+    second.hangs_up().await;
+}
+
+/// The two windows of one person again, on a capture stage: the time after which
+/// the second one is asked for is over while the capture is opened again. The
+/// pump sends its last picture again, so that a picture goes out does not say
+/// that the capture is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_window_is_not_asked_for_while_a_stage_opens_the_capture() {
+    let _s = test_serial();
+    let key = PipelineKey::FfmpegDc("TEST-5337-WINDOWS-STAGE");
+    let device = Device::new();
+    let (one, mut other) = (device.connects("one person"), device.connects("one person"));
+    other.listens().await;
+    let input = Input::is(answer(Reach::Full, "the portal's session"));
+    let owner = Pipeline::register(key, one.id);
+    tell_reach(&owner.inner, answer(Reach::Full, "the portal's session"));
+    let capture = OnAStage::of(&one, &owner);
+    let follower = other.joins(key);
+    shows(&owner);
+
+    capture.is_lost().await;
+    input.is_now(answer(Reach::None, "no input path"));
+    let later = async {
+        tokio::time::sleep(MAY_COME_BACK).await;
+        other.input_answers().await
+    };
+    let heard = while_it_shows(&owner, later).await;
+    assert_eq!(heard, NOTHING, "the last picture, sent again");
+    assert_eq!(input.was_asked(), 0);
+
+    input.is_now(answer(Reach::XwaylandOnly, "some windows"));
+    capture.opens_again().await;
+    let later = async {
+        tokio::time::sleep(MAY_COME_BACK).await;
+        other.input_answers().await
+    };
+    let heard = while_it_shows(&owner, later).await;
+    assert_eq!(heard, ["xwayland_only: some windows"], "it is there again");
+    assert_eq!(input.was_asked(), 1);
+    drop((capture, follower, owner));
+    other.hangs_up().await;
+}
+
+/// A stage that ends with its capture still gone holds nobody back: what the
+/// pump sends from then on is what there is to see.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stage_that_ended_holds_no_question_back() {
+    let _s = test_serial();
+    let key = PipelineKey::FfmpegDc("TEST-5337-STAGE-ENDS");
+    let device = Device::new();
+    let (first, mut second) = (device.connects("first"), device.connects("second"));
+    second.listens().await;
+    let input = Input::is(answer(Reach::XwaylandOnly, "some windows"));
+    let owner = Pipeline::register(key, first.id);
+    tell_reach(&owner.inner, answer(Reach::Full, "all of it"));
+    let mut capture = OnAStage::of(&first, &owner);
+    capture.is_lost().await;
+    capture.finds_no_capture().await;
+    let follower = second.joins(key);
+    let heard = while_it_shows(&owner, second.input_answers()).await;
+    assert_eq!(heard, ["xwayland_only: some windows"]);
+    assert_eq!(input.was_asked(), 1);
+    drop((capture, follower, owner));
+    second.hangs_up().await;
+}
+
+/// Each pump that puts its capture on a stage says so to its pipeline, which
+/// then knows when the stage opens it again. Read from the code as compiled: a
+/// pump that starts a stage beside its pipeline fails here.
+#[test]
+fn each_pumps_stage_is_known_to_its_pipeline() {
+    let code = |src: &str| -> String {
+        src.lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .flat_map(str::split_whitespace)
+            .collect()
+    };
+    for (file, src) in [
+        ("peer.rs", include_str!("../peer.rs")),
+        ("peer/vp9_stage.rs", include_str!("../peer/vp9_stage.rs")),
+    ] {
+        let code = code(src);
+        let starts = code.matches("capture::stage::start(").count();
+        let known = ["", "crate::"]
+            .map(|at| format!("pipeline.on_a_stage({at}capture::stage::start("))
+            .iter()
+            .map(|known| code.matches(known.as_str()).count())
+            .sum::<usize>();
+        assert_eq!((starts, known), (1, 1), "{file}");
+    }
+}
+
 /// Two answers, one after the other, before the page is there: it hears the
 /// newer one, and not the older one after it.
 #[tokio::test]
@@ -1229,4 +1499,168 @@ async fn the_persons_answer_reaches_both_viewers_from_one_open() {
         second.hangs_up().await;
         third.hangs_up().await;
     }
+}
+
+// ─── #5345, the first viewer: from the listing to the first picture ─────────
+
+/// One viewer, and a desktop that asks the person at the screen first. From the
+/// moment the session is on the list, through the 2 s in which the open does not
+/// tell yet that it waits, and through the dialog, the banner stays away. It is
+/// there with the answer, whatever that is: with the picture, and also where the
+/// person refused or nobody came, for the session goes on.
+#[tokio::test]
+async fn the_banner_stays_away_from_the_first_viewers_start_to_the_answer() {
+    let _s = test_serial();
+    let _desktop = the_desktop_here_asks_first(true);
+    for arm in [Some(CaptureArm::Portal), Some(CaptureArm::X11), None] {
+        let device = Device::new();
+        let viewer = device.connects("first");
+        assert!(!device.wants_banner(), "{arm:?}: on the list, nothing more");
+        let owner = Pipeline::register(PipelineKey::FfmpegDc("TEST-5345-FIRST"), viewer.id);
+        let open = viewer.opens(&owner);
+        assert!(!device.wants_banner(), "{arm:?}: its capture opens");
+        assert_eq!(device.asking(), NOBODY, "{arm:?}: nobody told of a dialog");
+        open(DIALOG);
+        assert_eq!(device.asking(), ["first"]);
+        assert!(!device.wants_banner(), "{arm:?}: the dialog is up");
+        drop(open);
+        owner.opened(arm);
+        assert!(device.wants_banner(), "{arm:?}: answered");
+        drop(owner);
+        device.ends(viewer);
+    }
+}
+
+/// Nothing asks first: a stored permission, or any desktop but the portal's. The
+/// banner is there from the session's start, as it always was.
+#[tokio::test]
+async fn the_banner_is_there_from_the_start_where_nothing_asks_first() {
+    let _s = test_serial();
+    let _desktop = the_desktop_here_asks_first(false);
+    let device = Device::new();
+    let viewer = device.connects("first");
+    assert!(device.wants_banner());
+    let owner = Pipeline::register(PipelineKey::FfmpegDc("TEST-5345-STORED"), viewer.id);
+    let open = viewer.opens(&owner);
+    assert!(device.wants_banner(), "its capture opens");
+    drop(open);
+    owner.opened(Some(CaptureArm::Portal));
+    assert!(device.wants_banner());
+}
+
+/// The second viewer has another profile, so a pump and an open of their own,
+/// which waits for the same dialog. Until it tells so, 2 s later, their row is no
+/// reason for the banner either.
+#[tokio::test]
+async fn a_second_viewer_on_a_pump_of_their_own_brings_no_banner_up_either() {
+    let _s = test_serial();
+    let _desktop = the_desktop_here_asks_first(true);
+    let device = Device::new();
+    let first = device.connects("first");
+    let owner = Pipeline::register(PipelineKey::FfmpegDc("TEST-5345-OWN-A"), first.id);
+    let open = first.opens(&owner);
+    open(DIALOG);
+    let second = device.connects("second");
+    let own = Pipeline::register(PipelineKey::FfmpegDc("TEST-5345-OWN-B"), second.id);
+    let its_open = second.opens(&own);
+    assert_eq!(device.asking(), ["first"], "its open told nothing yet");
+    assert!(!device.wants_banner());
+    its_open(DIALOG);
+    assert!(!device.wants_banner());
+    // The answer goes to the newest open; the older one ends without a capture.
+    drop(its_open);
+    own.opened(Some(CaptureArm::Portal));
+    assert!(device.wants_banner(), "the second one sees the screen");
+    drop((open, owner));
+}
+
+/// A viewer joins a pump while its capture opens, and nothing asks yet: nothing
+/// was given to either. With the open's end both have it.
+#[tokio::test]
+async fn who_joins_a_pump_that_opens_was_given_nothing_until_it_is_open() {
+    let _s = test_serial();
+    let _desktop = the_desktop_here_asks_first(true);
+    let key = PipelineKey::FfmpegDc("TEST-5345-OPENS");
+    let device = Device::new();
+    let first = device.connects("first");
+    let owner = Pipeline::register(key, first.id);
+    let open = first.opens(&owner);
+    let second = device.connects("second");
+    let follower = second.joins(key);
+    assert!(!device.wants_banner());
+    drop(open);
+    owner.opened(Some(CaptureArm::Portal));
+    let rows = device.sessions.list();
+    assert!(rows.iter().all(|row| !row.nothing_yet), "{rows:?}");
+    assert!(device.wants_banner());
+    drop((follower, owner));
+}
+
+/// Both viewers leave while the dialog is up: their peers take the counters along.
+/// The open returns after that, and nothing is noted for them: they were given
+/// nothing, and no counters stay behind. Who joined and stayed has the picture,
+/// also where the open returned before their session was on the list.
+#[tokio::test]
+async fn who_left_during_the_dialog_was_given_nothing() {
+    let _s = test_serial();
+    let _desktop = the_desktop_here_asks_first(true);
+    let key = PipelineKey::FfmpegDc("TEST-5345-LEFT");
+    let device = Device::new();
+    let first = device.connects("first");
+    let owner = Pipeline::register(key, first.id);
+    let open = first.opens(&owner);
+    let second = device.connects("second");
+    let left = second.joins(key);
+    let id = ObjectId::new();
+    let stays = device.starts(id, Duration::from_secs(30), "stays");
+    let follower = stays.joins(key);
+    open(DIALOG);
+    for gone in [first.id, second.id] {
+        crate::session_telemetry::forget(gone);
+    }
+    drop(open);
+    owner.opened(Some(CaptureArm::Portal));
+    for gone in [first.id, second.id] {
+        assert!(crate::session_telemetry::peek(gone).is_none());
+        device.sessions.remove(&gone);
+    }
+    device.lists(id, "stays");
+    let rows = device.sessions.list();
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].nothing_yet, "who stayed was given the picture");
+    drop((left, follower, owner));
+}
+
+/// A viewer who joins a pump that runs has its picture from then on, and that is
+/// before their session is on the list. Their row brings the banner up by itself,
+/// also when the first viewer is gone. A capture that is opened again, with the
+/// dialog once more, takes nothing back: they saw the desktop.
+#[tokio::test]
+async fn who_joins_a_pump_that_runs_is_viewing_from_the_listing_on() {
+    let _s = test_serial();
+    let _desktop = the_desktop_here_asks_first(true);
+    let key = PipelineKey::FfmpegDc("TEST-5345-RUNS");
+    let device = Device::new();
+    let first = device.connects("first");
+    let owner = Pipeline::register(key, first.id);
+    drop(first.opens(&owner));
+    owner.opened(Some(CaptureArm::Portal));
+    shows(&owner);
+
+    let id = ObjectId::new();
+    let second = device.starts(id, Duration::from_secs(30), "second");
+    let follower = second.joins(key);
+    device.lists(id, "second");
+    device.sessions.remove(&first.id);
+    assert_eq!(device.sessions.list().len(), 1);
+    assert!(device.wants_banner(), "the joiner alone");
+
+    let again = first.opens(&owner);
+    assert!(device.wants_banner(), "opened again");
+    again(DIALOG);
+    assert_eq!(device.asking(), ["second"], "as before: the dialog is up");
+    assert!(device.sessions.list().iter().all(|row| !row.nothing_yet));
+    drop(again);
+    assert!(device.wants_banner(), "answered");
+    drop((follower, owner));
 }

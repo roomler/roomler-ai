@@ -95,6 +95,8 @@ webrtc-util = { workspace = true }
 # tunnel-core no longer depends on the fork at all; the fork's gather arm
 # consumes the same crate).
 tcp-turn-conn = { path = "../tcp-turn-conn" }
+# #5385 — names, on threads that no stop waits for.
+roomler-os-lookup = { path = "../os-lookup" }
 
 # Overlay L3 data plane (`overlay` feature): userspace WireGuard via
 # boringtun (pure-Rust Noise state machine — `Tunn::encapsulate` /
@@ -191,6 +193,7 @@ features = [
     "Win32_NetworkManagement_IpHelper",                 # ConvertInterfaceAliasToLuid (fallback)
     "Win32_NetworkManagement_Ndis",                     # NET_LUID_LH (fallback)
     "Win32_Networking_WinSock",                         # setsockopt IP_UNICAST_IF (rc.144 direct egress pin)
+    "Win32_System_JobObjects",                          # KILL_ON_JOB_CLOSE: a router's undo ends with the daemon (#5310)
     "Win32_System_Registry",                            # RegOpenKeyExW/RegEnumValueW — read the firewall rule store (winfw, #1698)
     "Win32_System_Threading",                           # OpenProcess/GetProcessTimes/WaitForSingleObject — the exit-DNS purge handoff (#3440)
 ]
@@ -235,6 +238,9 @@ overlay-l3 = ["overlay", "dep:tun"]
 # point: no OS routing. Off by default; independent of `overlay-l3` (a node
 # runs one surface or the other).
 overlay-netstack = ["overlay", "dep:smoltcp"]
+# #5459: exposes `transport::lossy_link` to another crate's tests, whose build
+# of this crate has no `cfg(test)`. Enabled from [dev-dependencies] only.
+test-fixtures = []
 
 [dev-dependencies]
 tokio-test = { workspace = true }

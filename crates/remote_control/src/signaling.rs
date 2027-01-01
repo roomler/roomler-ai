@@ -251,6 +251,14 @@ pub struct PeerAuthOffer {
     /// base64url without padding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sig: Option<String>,
+    /// #2092 — what the browser says it is (`Chrome on Windows`), for the list
+    /// of browsers a person reads at the device.
+    ///
+    /// ⚠️ Nothing signs it and nothing may decide by it: it is what the other
+    /// side says, shown as that. The device cuts it and takes out what a
+    /// terminal would act on before it keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// FR-100 P1c — what the device concluded about the browser that offered a
@@ -5453,10 +5461,22 @@ mod tests {
                 nonce: nonce_0_to_15(),
                 key: None,
                 sig: None,
+                label: None,
             }),
         };
         let v = serde_json::to_value(&offer).unwrap();
         assert_eq!(v["peer_auth"]["nonce"], nonce_0_to_15());
+        // #2092 — a browser that names itself, and one that does not.
+        assert!(v["peer_auth"].get("label").is_none(), "{v}");
+        let mut named = v.clone();
+        named["peer_auth"]["label"] = "Chrome on Windows".into();
+        match serde_json::from_value::<ClientMsg>(named).unwrap() {
+            ClientMsg::SdpOffer { peer_auth, .. } => assert_eq!(
+                peer_auth.and_then(|a| a.label).as_deref(),
+                Some("Chrome on Windows")
+            ),
+            other => panic!("wrong variant: {other:?}"),
+        }
         let mut old = v.clone();
         old.as_object_mut().unwrap().remove("peer_auth");
         match serde_json::from_value::<ClientMsg>(old).unwrap() {

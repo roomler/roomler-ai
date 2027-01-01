@@ -513,6 +513,53 @@ async fn the_store_is_a_compare_and_swap_on_the_revision_read() {
     assert_eq!(stored(&app, &seeded, &aid).await, (Some(1), json!("none")));
 }
 
+/// #4991 (P5) — an allowed request whose store fails with a database error
+/// leaves its audit row, `store_failed`, and is answered 500 as before. The
+/// route returned before its one audit call, so an administrator's push left
+/// no trace of who asked for what.
+///
+/// The error is the database's own: this test's database refuses a row that
+/// holds the pushed list (a validator on `agents`, MongoDB's error 121), so
+/// the route's real write runs and fails, and its audit is written.
+#[tokio::test]
+async fn an_allowed_push_whose_store_fails_is_audited_store_failed() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("canarystorefail").await;
+    let (aid, desired) = device(&app, &seeded, "mach-canarystorefail").await;
+    hello_says(&app, &aid, WITH_VERB).await;
+    let owner = seeded.admin.access_token.clone();
+    let push = |list: &str| json!({ "rc_media_canary": list });
+    let (s, body) = put_json(&app, &desired, &owner, push("capture_wait")).await;
+    assert_eq!(s, 200, "{body}");
+    let before = stored(&app, &seeded, &aid).await;
+    audited_once(&app, &aid, 0, None, "the push that is stored").await;
+
+    app.db
+        .run_command(doc! {
+            "collMod": "agents",
+            "validator": { "desired_config.rc_media_canary": { "$ne": "copy_readback" } },
+        })
+        .await
+        .expect("the database refuses the next list");
+    let (s, body) = put_json(&app, &desired, &owner, push("copy_readback")).await;
+    assert_eq!(s, 500, "{body}");
+    assert_eq!(
+        stored(&app, &seeded, &aid).await,
+        before,
+        "nothing was stored"
+    );
+    audited_once(&app, &aid, 1, Some("store_failed"), "the store failed").await;
+
+    // The same request once the database takes it: stored, and one row more.
+    app.db
+        .run_command(doc! { "collMod": "agents", "validator": {} })
+        .await
+        .expect("the database takes it again");
+    let (s, body) = put_json(&app, &desired, &owner, push("copy_readback")).await;
+    assert_eq!(s, 200, "{body}");
+    audited_once(&app, &aid, 2, None, "the same push again").await;
+}
+
 /// The device's own gate, which no server can move: an agent of this build
 /// advertises `media-canary` in its hello, so the owner's add is accepted at
 /// the door, and a device that has not opted in refuses it, `not_opted_in`,

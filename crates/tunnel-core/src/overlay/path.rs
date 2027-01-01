@@ -986,10 +986,14 @@ impl PathMonitor {
     /// through a socket that is gone. Kept, it held a pair off its LAN for up to
     /// [`LAN_PROBE_SPACING`] behind the second of two address changes. It was
     /// kept to pace the probes behind a rebuild. Two things do that:
-    /// [`PROBE_CAP`] bounds how many are out at once, and a rebuild for a changed
-    /// network comes no sooner than `REBUILD_COOLDOWN` after the last.
-    pub(crate) fn on_local_rebuild(&mut self) {
-        for p in self.peers.values_mut() {
+    /// [`PROBE_CAP`] bounds how many are out at once, and the rebuilds for a changed
+    /// network have a pace ([`Pace`](super::lan_follow::Pace)).
+    ///
+    /// #5346 — `but` for the peers whose direct carrier stays, its socket with it: what
+    /// was measured of them still holds.
+    pub(crate) fn on_local_rebuild(&mut self, but: &[ObjectId]) {
+        let others = |(id, _): &(&ObjectId, &mut PeerPath)| !but.contains(id);
+        for (_, p) in self.peers.iter_mut().filter(others) {
             for t in &mut p.tiers {
                 t.lift_lost();
                 t.penalty = None;
@@ -2216,7 +2220,7 @@ mod tests {
         assert!(relay_q_before > 0.0, "precondition: relay q credited");
         assert!(!m.eligible(&a, DirectTier::Lan, t0 + Duration::from_secs(1)));
 
-        m.on_local_rebuild();
+        m.on_local_rebuild(&[]);
 
         let p = m.peers.get(&a).unwrap();
         assert!(
@@ -2229,6 +2233,21 @@ mod tests {
             relay_q_before,
             "relay evidence survives the rebuild"
         );
+    }
+
+    /// #5346 — a peer whose carrier stays through the rebuild keeps what was measured of
+    /// it, and another one does not.
+    #[test]
+    fn a_rebuild_keeps_the_evidence_of_a_peer_whose_carrier_stays() {
+        let (mut m, t) = (PathMonitor::default(), Instant::now());
+        let (stays, ends) = (oid(1), oid(2));
+        for peer in [&stays, &ends] {
+            let died = DeathReason::HandshakeDeadline;
+            m.on_death(peer, DirectTier::Lan, died, true, t);
+        }
+        m.on_local_rebuild(&[stays]);
+        let strikes = |id| m.strikes(id, DirectTier::Lan);
+        assert_eq!((strikes(&stays), strikes(&ends)), (1, 0));
     }
 
     /// #5336 — what holds a pair off its LAN is an attempt through the sockets it
@@ -2268,7 +2287,7 @@ mod tests {
                 m.on_probe_aborted(&a); // the teardown's part of a rebuild
             }
             if then == BoundAnew {
-                m.on_local_rebuild();
+                m.on_local_rebuild(&[]);
             }
             assert_eq!(m.probes_in_flight, 0, "{what}: the slot is free");
             let next = m.decide(&a, Incumbent::Relay, lan, true, soon, true);
@@ -3658,7 +3677,7 @@ mod tests {
         let ours: [(&str, Change); 3] = [
             ("major", |m| m.on_network_changed()),
             ("resume", |m| m.on_resume()),
-            ("rebuild", |m| m.on_local_rebuild()),
+            ("rebuild", |m| m.on_local_rebuild(&[])),
         ];
         let each = |tier| ours.map(|(what, change)| (what, change, tier));
         for (what, change, tier) in DIRECT.into_iter().flat_map(each) {
@@ -3804,7 +3823,7 @@ mod tests {
         m.on_passed_by(&a, &[]);
         assert_eq!((row(&m, LAN, t).3, row(&m, SRFLX, t).3), (None, None));
         m.on_passed_by(&a, &passed);
-        m.on_local_rebuild();
+        m.on_local_rebuild(&[]);
         assert_eq!((row(&m, LAN, t).3, row(&m, SRFLX, t).3), (None, None));
     }
 

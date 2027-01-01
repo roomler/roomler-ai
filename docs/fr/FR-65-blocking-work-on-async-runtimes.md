@@ -145,8 +145,8 @@ speculatively.
 > section designed was built under FR-70 (M2, "make-before-break, as designed
 > and built", 2026-09-05) and field-verified as M2a on 0.4.75 the next day: a
 > dims change opens the replacement off the frame path while the pump serves
-> at the old dims (`peer.rs:9438`, "FR-70 M2: dims change"), adopts it in one
-> pass (`peer.rs:8130`, "dims swap adopted — the picture never froze"), and
+> at the old dims (`peer.rs:9440`, "FR-70 M2: dims change"), adopts it in one
+> pass (`peer.rs:8132`, "dims swap adopted — the picture never froze"), and
 > counts it in the heartbeat's `dims_swaps`. On CORPLAP-3 (`av1_qsv`, direct)
 > both moves adopted in 252–285 ms off-path with an in-path adoption of
 > `apply=15 ms`; on CORPLAP-2 (`av1_nvenc`, relay) four moves, `apply=41–44 ms`,
@@ -679,7 +679,7 @@ _(every entry must carry a before/after from the stall watch.)_
     region such a pass can sit in.
   - **Six phases named** from those shapes: `dc_lock`; `enc_cmd`; `close` — a
     dropped encoder JOINS its thread on the runtime worker
-    (`encode/thread.rs:277`), blocking work on a shared runtime that nothing
+    (`encode/thread.rs:279`), blocking work on a shared runtime that nothing
     timed; `recapture`; `poll` — a 2 ms sleep that comes back late is runtime
     starvation, so it doubles as P2's canary; `heartbeat`. Naming never changes
     a verdict.

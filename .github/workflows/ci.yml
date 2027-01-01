@@ -76,9 +76,9 @@ jobs:
           heavy=true; binds=true; manifests=true
           docs='^(docs/|\.claude/)|^[^/]+\.md$'
           # #4550 — what tunnel-core's and the CLI's tests are built from, where a bind can
-          # change (no-wait starts programs for tunnel-core, the vendored webrtc-rs gathers):
+          # change (no-wait starts programs for tunnel-core, os-lookup asks its names, the vendored webrtc-rs gathers):
           # windows-agent-extras audits those suites' binds on a change here and on master.
-          bindsrc='^(crates/(no-wait|tunnel-core|tcp-turn-conn|vendored)/|agents/roomler-cli/|scripts/test-binds-|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml$)'
+          bindsrc='^(crates/(no-wait|os-lookup|tunnel-core|tcp-turn-conn|vendored)/|agents/roomler-cli/|scripts/test-binds-|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml$)'
           # #4640 — what the Dockerfile's dependency stage reads; image-manifests builds it.
           imagesrc='(^|/)Cargo\.toml$|^Cargo\.lock$|^crates/vendored/|^Dockerfile$|^\.dockerignore$|^rust-toolchain\.toml$|^\.github/workflows/ci\.yml$'
           if files=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files?per_page=100" \
@@ -582,10 +582,10 @@ jobs:
         run: >-
           cargo test --lib
           -p roomler-ai-remote-control -p roomler-ai-mod-network
-          -p roomler-node-core -p roomler-cli -p roomler-localapi
+          -p roomler-node-core -p roomler-cli -p roomler-localapi -p roomler-os-lookup
           -p roomler-ai-services -p roomler-ai-db -p roomler-ai-config
           -p roomler-ai-mod-chat -p roomler-ai-mod-saas
-          -p tcp-turn-conn -p roomler-setup-core -p roomler-setup
+          -p tcp-turn-conn -p roomler-setup-core -p roomler-setup -p roomler-fetch
           -p roomler-ai-mod-remote
           -p roomler-ai-mod-conference
 
@@ -880,6 +880,16 @@ jobs:
           cargo test -p roomlerd --features recording,openh264-encoder,synthetic-frame-source --test recorder
           cargo test -p roomlerd --features recording,openh264-encoder,synthetic-frame-source --test control_dc_record
           cargo test -p roomlerd --features recording,openh264-encoder,synthetic-frame-source --test export
+
+      - name: One control connection for each organization (#5343) — the daemon as a process
+        # `tests/two_orgs.rs`: `roomlerd run` on a config that names two
+        # organizations, against a server the test scripts. It counts the
+        # connections by organization while the mode of the second is changed,
+        # three times in a row, while that org removes the device and adds it
+        # again, and at the daemon's stop.
+        # ⚠️ Named explicitly, as the steps around it are. It needs no feature;
+        # it is built with the recorder step's, whose daemon it runs.
+        run: cargo test -p roomlerd --features recording,openh264-encoder,synthetic-frame-source --test two_orgs
 
       - name: The privacy channel (FR-99 P1b) — the production handler over a loopback pair
         # The `privacy` DataChannel's handlers as `peer.rs` routes them, with a
@@ -1701,8 +1711,8 @@ jobs:
       # and a thread it starts does not inherit it, which only a Mac can say.
       # And `exec::tests::a_command_keeps_only_its_standard_streams`: a command
       # keeps 0-2 only, which on a Mac rests on the sweep alone. A filter on
-      # the build already made here; the pty's own tests need `ssh-server`,
-      # which this build does not carry.
+      # the build already made here. That one has `ssh-server` since #5457,
+      # for the pty's own tests and for what a stop ends.
       # #3853: and `exec::mac_console_lookup_tests`: with the console's owner
       # (`stat /dev/console`) or the account database held up, `console_user`
       # and `named` are refused within 1.5 s with the try-again text, off the
@@ -1719,11 +1729,11 @@ jobs:
       # the root update helper's wait for live work, beside the child's
       # `live-work` verb (H6 runs here alone: the child's socket folder). #4053: and `indicator::panel_gate::` (the panel's gate, on the Mac it serves) with `indicator::console_watch::` (the console-session reader on a real notify(3), a name of its own). #4119: and `indicator::exit_net::` (the panel's exit net, in copies of the test binary: an exit inside a marked call leaves with its own code, 32, never the requested restart's 9, and every other keeps its code, on the libc whose `exit` it hooks). #4071: and `daemon_error::` with `app::no_enrollment_exit_tests::`: a `run --supervised` with no config leaves with 78 on a Mac, the one platform where `detect_here` answers FR-43's supervisor. #4157: and `app::config_at_start::`, with `app::no_enrollment_exit_tests::` above (what a root daemon's `run` does with a missing config: an enrolled copy is restored, and with none it ends with `NoConfig` as before). FR-149 P1: and `indicator::session_panel::` (a one-row Mac's questions on the screen worker's panel: the chain, the worker's gate, a late `shown` taken down, D4's two cases, with stood-in readers and the real delegation channel), which compiles in every build, the panel's own `mac` half only with `viewer-indicator-macos` (the check above), with P1's three cells in other modules: the frames and the word (`delegate::tests::`) and the click on the app's road (`localapi_state::tests::`). Its C2 cell is `indicator::panel_gate::`'s. #3559: and `consent::tests::` (the prompt wait on paused time). And `instance_lock::`: the single-instance lock on a Mac's own file system. A fresh path and a file already there are taken; a FIFO or a folder at the lock's path is refused and left as it is.
       # FR-155 P3-2: and `credential_rotation::`, root's daemon carrying the re-key on the platform that runs it: the look's order, its stops and the server's answers, on paused time with stood-in records, config and server, and one cell on a real config file.
-      # FR-155 P3-3: and `key_order::` with `signaling::key_order_tests::` and M16 (`remote_config::tests::a_key_order_changes_an_overlay_off_orgs_entry`): a key order on an `[[orgs]]` entry of root's daemon on a Mac waits for live work while the entry's overlay is off, and these cells run on the platform whose daemon waits. FR-167 R12 part 3 (N17): and `probe_target::`, the contract every OS's probe window shares (its cells, its pixels, its pad cursor, the Wayland refusal, and the pin against the viewer's mirror in `ui/`); the AppKit window (`probe_target::mac`) compiles in the `viewer-indicator-macos` check above, since it needs the main thread a test does not have. FR-135 R12 (#5011 m4): and `capture::pace::`, the DataChannel pumps' capture hold, whose Mac arm (R4a's `macos` hold, lifted only on the `high_refresh` path in a pump with a stage) no other lane runs. FR-167 #5036: and `media_window::` with the stage's two counting cells by name (`capture::stage::tests::a_staged_frame_counts_every_frame_it_replaced_past_the_motion_s_cap`, `capture::stage::tests::a_reopen_counts_every_frame_it_drains_from_the_slot`), the heartbeat's `frames_unencoded` and the stage that counts what its slot replaced and its reopens drained, on the platform the 120 read was taken on. Not the whole `capture::stage::`: its first Mac runs read `the_pump_encodes_at_one_over_the_slower_of_its_capture_and_its_encode` at 6.6 and 7.3 frames a second against more than 27, a reading not yet explained (#4996), so no Mac number is pinned until it is.
+      # FR-155 P3-3: and `key_order::` with `signaling::key_order_tests::` and M16 (`remote_config::tests::a_key_order_changes_an_overlay_off_orgs_entry`): a key order on an `[[orgs]]` entry of root's daemon on a Mac waits for live work while the entry's overlay is off, and these cells run on the platform whose daemon waits. FR-167 R12 part 3 (N17): and `probe_target::`, the contract every OS's probe window shares (its cells, its pixels, its pad cursor, the Wayland refusal, and the pin against the viewer's mirror in `ui/`); the AppKit window (`probe_target::mac`) compiles in the `viewer-indicator-macos` check above, since it needs the main thread a test does not have. FR-135 R12 (#5011 m4): and `capture::pace::`, the DataChannel pumps' capture hold, whose Mac arm (R4a's `macos` hold, lifted only on the `high_refresh` path in a pump with a stage) no other lane runs. FR-167 #5036: and `media_window::` with the stage's two counting cells by name (`capture::stage::tests::a_staged_frame_counts_every_frame_it_replaced_past_the_motion_s_cap`, `capture::stage::tests::a_reopen_counts_every_frame_it_drains_from_the_slot`), the heartbeat's `frames_unencoded` and the stage that counts what its slot replaced and its reopens drained, on the platform the 120 read was taken on. Not the whole `capture::stage::`: its first Mac runs read `the_pump_encodes_at_one_over_the_slower_of_its_capture_and_its_encode` at 6.6 and 7.3 frames a second against more than 27, a reading not yet explained (#4996), so no Mac number is pinned until it is. #5457: and `session_stop` (what a stop of the daemon ends: no service manager does it on a Mac, so a copy of the test binary is the daemon there) with the pty's own tests (`pty::`).
       - name: cargo test the agent's Mac-only units
         if: matrix.part == 1
         run: |
-          cargo test -p roomlerd --lib --features clipboard,enigo-input -- macos_supervisor:: input::layout_mac:: apps:: macos_spawn:: thread_dump:: encode::clock:: exec::tests::a_command_keeps_only_its_standard_streams exec::mac_console_lookup_tests companion::tray_start_tests:: power:: consent_relay:: person_socket::machine_reply_tests:: one_row:: one_row_home:: helper_gate:: indicator::panel_gate:: indicator::console_watch:: indicator::exit_net:: daemon_error:: app::no_enrollment_exit_tests:: app::config_at_start:: indicator::session_panel:: delegate::tests::a_panel_question_is_read_on_the_attached_channel_only delegate::tests::the_panel_word_is_kept_by_equality localapi_state::tests::a_session_panel_click_on_the_roots_question_takes_the_apps_road consent::tests:: instance_lock:: credential_rotation:: key_order:: signaling::key_order_tests:: remote_config::tests::a_key_order_changes_an_overlay_off_orgs_entry probe_target:: capture::pace:: media_window:: post_install::mac_record:: capture::stage::tests::a_staged_frame_counts_every_frame_it_replaced_past_the_motion_s_cap capture::stage::tests::a_reopen_counts_every_frame_it_drains_from_the_slot
+          cargo test -p roomlerd --lib --features clipboard,enigo-input,ssh-server -- macos_supervisor:: input::layout_mac:: apps:: macos_spawn:: thread_dump:: encode::clock:: exec::tests::a_command_keeps_only_its_standard_streams exec::mac_console_lookup_tests companion::tray_start_tests:: power:: consent_relay:: person_socket::machine_reply_tests:: one_row:: one_row_home:: helper_gate:: indicator::panel_gate:: indicator::console_watch:: indicator::exit_net:: daemon_error:: app::no_enrollment_exit_tests:: app::config_at_start:: indicator::session_panel:: delegate::tests::a_panel_question_is_read_on_the_attached_channel_only delegate::tests::the_panel_word_is_kept_by_equality localapi_state::tests::a_session_panel_click_on_the_roots_question_takes_the_apps_road consent::tests:: instance_lock:: credential_rotation:: key_order:: signaling::key_order_tests:: remote_config::tests::a_key_order_changes_an_overlay_off_orgs_entry probe_target:: capture::pace:: media_window:: post_install::mac_record:: capture::stage::tests::a_staged_frame_counts_every_frame_it_replaced_past_the_motion_s_cap capture::stage::tests::a_reopen_counts_every_frame_it_drains_from_the_slot session_stop pty::
 
       # #4054 — a root daemon's own steps of the menu-bar app's start: it opens
       # the app on a one-row Mac alone, and reads the bundle's owner and mode
@@ -1734,7 +1744,7 @@ jobs:
         if: matrix.part == 1
         run: |
           set -euo pipefail
-          cargo test -p roomlerd --lib --features clipboard,enigo-input --no-run --message-format=json > /tmp/as-root.json
+          cargo test -p roomlerd --lib --features clipboard,enigo-input,ssh-server --no-run --message-format=json > /tmp/as-root.json
           BIN=$(jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | .executable' /tmp/as-root.json | head -1)
           if [ -z "$BIN" ]; then echo "::error::no roomlerd lib test binary in the build output"; exit 1; fi
           sudo ROOMLERD_TEST_REQUIRE_ROOT=1 "$BIN" companion::tray_start_tests::as_root_ 2>&1 | tee /tmp/as-root.log
@@ -1776,11 +1786,11 @@ jobs:
           SENTINEL="roomler-3813-sentinel-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           printf %s "$SENTINEL" | pbcopy
           [ "$(pbpaste)" = "$SENTINEL" ] || { echo "::error::the pasteboard did not take the sentinel"; exit 1; }
-          env -u ROOMLERD_TEST_REAL_CLIPBOARD cargo test -p roomlerd --lib --features clipboard,enigo-input -- clipboard:: --nocapture --test-threads=1 2>&1 | tee /tmp/clip-plain.log
+          env -u ROOMLERD_TEST_REAL_CLIPBOARD cargo test -p roomlerd --lib --features clipboard,enigo-input,ssh-server -- clipboard:: --nocapture --test-threads=1 2>&1 | tee /tmp/clip-plain.log
           [ "$(pbpaste)" = "$SENTINEL" ] || { echo "::error::a test replaced the pasteboard without ROOMLERD_TEST_REAL_CLIPBOARD=1"; exit 1; }
           grep -q "ROOMLERD_TEST_REAL_CLIPBOARD unset: skipping mac_real_the_gate_counts_a_copy" /tmp/clip-plain.log
           grep -q "ROOMLERD_TEST_REAL_CLIPBOARD unset: skipping write_then_read_round_trip_and_survives_clone_drop" /tmp/clip-plain.log
-          ROOMLERD_TEST_REAL_CLIPBOARD=1 cargo test -p roomlerd --lib --features clipboard,enigo-input -- clipboard::mac_gate_tests clipboard::tests::write_then_read_round_trip_and_survives_clone_drop --nocapture --test-threads=1 2>&1 | tee /tmp/clip-real.log
+          ROOMLERD_TEST_REAL_CLIPBOARD=1 cargo test -p roomlerd --lib --features clipboard,enigo-input,ssh-server -- clipboard::mac_gate_tests clipboard::tests::write_then_read_round_trip_and_survives_clone_drop --nocapture --test-threads=1 2>&1 | tee /tmp/clip-real.log
           grep -q "mac-real: the clipboard gate counted a write" /tmp/clip-real.log
           grep -q "real-clipboard: the round trip ran and outlived a clone's drop" /tmp/clip-real.log
 
@@ -1794,8 +1804,8 @@ jobs:
         if: matrix.part == 1
         run: |
           set -eu
-          cargo test -p roomlerd --lib --features clipboard,enigo-input -- peer::files_channel_tests:: encode::caps::tests::a_macs_root_half_still_offers_file_transfer files::drawer_edges:: --nocapture
-          cargo test -p roomlerd --lib --features clipboard,enigo-input --no-run --message-format=json > /tmp/files3757.json
+          cargo test -p roomlerd --lib --features clipboard,enigo-input,ssh-server -- peer::files_channel_tests:: encode::caps::tests::a_macs_root_half_still_offers_file_transfer files::drawer_edges:: --nocapture
+          cargo test -p roomlerd --lib --features clipboard,enigo-input,ssh-server --no-run --message-format=json > /tmp/files3757.json
           BIN=$(jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | .executable' /tmp/files3757.json | head -1)
           if [ -z "$BIN" ]; then echo "::error::no roomlerd lib test binary in the build output"; exit 1; fi
           RC=0
@@ -1813,7 +1823,7 @@ jobs:
       - name: cargo test the exit's kept tunnel sessions on a Mac (FR-158 P3a)
         if: matrix.part == 1
         run: |
-          cargo test -p roomlerd --lib --features clipboard,enigo-input -- tunnel::kept:: tunnel::reap:: signaling::tests::tunnel_keep:: signaling::announce_tests::the_hello_says_tunnel_resume_exactly_while_the_switch_is_on
+          cargo test -p roomlerd --lib --features clipboard,enigo-input,ssh-server -- tunnel::kept:: tunnel::reap:: signaling::tests::tunnel_keep:: signaling::announce_tests::the_hello_says_tunnel_resume_exactly_while_the_switch_is_on
 
       # FR-158 P3b — the client's kept tunnel sessions on a Mac: the hub's
       # cells (what a socket's loss keeps, the claim, the sends that wait and
@@ -1826,7 +1836,7 @@ jobs:
       - name: cargo test the client's kept tunnel sessions on a Mac (FR-158 P3b)
         if: matrix.part == 1
         run: |
-          cargo test -p roomlerd --lib --features clipboard,enigo-input -- tunnel::client_mgr::tests::a_kept_ tunnel::client_mgr::tests::a_session_opened_as_its_socket_dropped_is_not_kept tunnel::client_mgr::tests::a_promoted_session_on_a_kept_route_is_kept_or_ended_as_it_was_live tunnel::client_mgr::tests::a_terminal_exit_ends_the_kept_client_sessions tunnel::client_mgr::tests::a_stranded_exit_ends_the_client_sessions_its_loss_kept tunnel::client_mgr::tests::the_hub_claims_its_kept_sessions_with_role_client tunnel::client_mgr::tests::resumed_is_consumed_by_the_hub_only_for_a_session_it_holds tunnel::client_mgr::tests::the_client_keeps_only_with_the_switch_on_and_a_window tunnel::client_mgr::tests::every_way_out_of_the_clients_kept_table_ends_its_session tunnel::client_mgr::tests::a_quic_session_ tunnel::client_mgr::tests::a_session_outside_fr_158
+          cargo test -p roomlerd --lib --features clipboard,enigo-input,ssh-server -- tunnel::client_mgr::tests::a_kept_ tunnel::client_mgr::tests::a_session_opened_as_its_socket_dropped_is_not_kept tunnel::client_mgr::tests::a_promoted_session_on_a_kept_route_is_kept_or_ended_as_it_was_live tunnel::client_mgr::tests::a_terminal_exit_ends_the_kept_client_sessions tunnel::client_mgr::tests::a_stranded_exit_ends_the_client_sessions_its_loss_kept tunnel::client_mgr::tests::the_hub_claims_its_kept_sessions_with_role_client tunnel::client_mgr::tests::resumed_is_consumed_by_the_hub_only_for_a_session_it_holds tunnel::client_mgr::tests::the_client_keeps_only_with_the_switch_on_and_a_window tunnel::client_mgr::tests::every_way_out_of_the_clients_kept_table_ends_its_session tunnel::client_mgr::tests::a_quic_session_ tunnel::client_mgr::tests::a_session_outside_fr_158
 
       # #3736 — the LocalAPI on a real Mac: the per-user socket lives in the
       # person's own temp folder and nowhere shared, a client keeps a socket
@@ -1968,7 +1978,7 @@ jobs:
                   --no-run --message-format=json \
                 | jq -r 'select(.profile.test == true) | .executable' | head -1)
           echo "test binary: $BIN"
-          sudo ROOMLER_TUN_KERNEL_TEST=1 "$BIN" macos_kernel_tests \
+          sudo ROOMLER_TUN_KERNEL_TEST=1 "$BIN" macos_kernel_tests os_resolver_tests \
             --test-threads=1 --nocapture
 
       - name: The route monitor's supervisor (#4382), the liveness clock (FR-156), the IPv6 host reader (#4947) and the hosts file (#5247) on macOS
@@ -2130,12 +2140,12 @@ jobs:
       # carry's encoding and merge rule, and read the per-Machine wxs for the
       # entry points, the hidden properties and the order the carry needs.
       # roomler-no-wait is Windows' alone, so no Linux lane compiles it. Its tests
-      # have a file open from a second handle of their own.
+      # have a file open from a second handle of their own. #5367 — `--test unload`: the DLL itself, unloaded after each step.
       - name: The MSI's custom-action DLL, roomler-boot-ops and roomler-no-wait on Windows — clippy + unit tests (#3375, #5133)
         if: ${{ !cancelled() && matrix.part == 1 }}
         run: |
           cargo clippy -p roomler-msi-ca -p roomler-boot-ops -p roomler-no-wait --all-targets -- -D warnings
-          cargo test -p roomler-msi-ca -p roomler-boot-ops -p roomler-no-wait --lib
+          cargo test -p roomler-msi-ca -p roomler-boot-ops -p roomler-no-wait --lib --test unload
       # #3116 — the setup wizard's Windows half ran in NO lane: its unit tests
       # run on Linux and its `cargo check` on macOS, so every
       # `#[cfg(target_os = "windows")]` arm of the daemon pipeline (the MSI,
@@ -2154,8 +2164,8 @@ jobs:
         env:
           ROOMLERD_TEST_REQUIRE_ELEVATED: "1"
         run: |
-          cargo clippy -p roomler-setup -p roomler-setup-core --all-targets -- -D warnings
-          cargo test -p roomler-setup -p roomler-setup-core --lib
+          cargo clippy -p roomler-setup -p roomler-setup-core -p roomler-fetch --all-targets -- -D warnings
+          cargo test -p roomler-setup -p roomler-setup-core -p roomler-fetch --lib
       # FR-129 C — the linker flag that keeps the wizard's own imports out of the
       # person's Downloads, read back from the file the linker wrote: a string in
       # build.rs says nothing about the EXE. The release lane reads the signed one.
@@ -3715,6 +3725,27 @@ jobs:
             exit 1
           fi
 
+      - name: The link's DNS settings against a real systemd-resolved (#5363)
+        # What another program takes off our link is written again, and nothing is
+        # once it was let go. Each test makes a network and a mount namespace of its
+        # own, with a bus, a systemd-resolved and a link named as ours: this
+        # machine's links and DNS stay as they are. The limit and the races have unit
+        # tests in "Test tunnel-core" above, with a clock of their own. Root, and a
+        # test that says it was SKIPPED fails the step.
+        run: |
+          set -o pipefail
+          BIN=$(cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib \
+                  --no-run --message-format=json \
+                | jq -r 'select(.profile.test == true) | .executable' | head -1)
+          echo "test binary: $BIN"
+          sudo ROOMLER_TUN_KERNEL_TEST=1 "$BIN" overlay::dns::link::resolved_tests:: \
+            --test-threads=1 --nocapture 2>&1 | tee link-dns.txt
+          if ! grep -qE '^test result: ok\. [1-9][0-9]* passed' link-dns.txt \
+             || grep -q 'SKIPPED' link-dns.txt; then
+            echo "::error::the cells did not run against systemd-resolved"
+            exit 1
+          fi
+
       - name: Test the tunnel CLI (roomler-cli --lib)
         # FR-97 P6b: no lane ran the CLI's own tests before this one, so its
         # self-update (the artifact picked per host, the version an archive
@@ -3822,7 +3853,7 @@ jobs:
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
     runs-on: windows-latest
     # The other steps took up to 11 min warm on master; tunnel-core's and the
-    # CLI's audited runs may take up to 15 and 5 more, and a cold build more yet.
+    # CLI's audited runs may take up to 25 and 5 more, and a cold build more yet.
     timeout-minutes: 60
     # #3352 — the first failing command fails the step; see windows-overlay-clippy.
     defaults:
@@ -3907,7 +3938,7 @@ jobs:
       # so a red in one suite never hides another's report. Built first, outside
       # the audit; each run is cut off by GNU `timeout`, by path (Windows has a
       # timeout.exe that only waits), so a test that hangs still leaves a report:
-      # tunnel-core's at 900 s, where the run took 545 to 589 s on 2026-12-29.
+      # tunnel-core's at 1500 s, where the run took 543 to 609 s on 2026-12-31.
       - name: Build tunnel-core's and the CLI's tests (#4550)
         id: binds-build
         if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.binds == 'true') }}
@@ -3916,17 +3947,17 @@ jobs:
           cargo test -p roomler-cli --lib --no-run
       - name: tunnel-core's tests on Windows, every bind on loopback (#4550)
         if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
-        run: bash scripts/test-binds-run.sh 'tunnel_core-*.exe' /usr/bin/timeout 900 cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- --test-threads=1
+        run: bash scripts/test-binds-run.sh 'tunnel_core-*.exe' /usr/bin/timeout 1500 cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- --test-threads=1
       - name: The CLI's tests on Windows, every bind on loopback (#4550)
         if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
         run: bash scripts/test-binds-run.sh 'roomler_cli-*.exe' /usr/bin/timeout 300 cargo test -p roomler-cli --lib
       # #4947 (review R8) — the IPv6 host reader's cells again, with their output: the reader
       # cell prints how many addresses it compared with if-addrs, and says so where there was
       # nothing to compare (a runner with no IPv6 address but link-local ones), which libtest
-      # keeps for a cell that passes unless the run has `--nocapture`. The build above; no bind.
-      - name: The Windows IPv6 host reader's comparison, printed (#4947)
+      # keeps for a cell that passes unless the run has `--nocapture`. The build above. The resolver's cells bind loopback's port 53.
+      - name: The Windows IPv6 host reader's comparison (#4947) and the DNS Client's own time (#5385), printed
         if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
-        run: cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- transport::host_v6::tests::windows_ --nocapture
+        run: ROOMLER_TUN_KERNEL_TEST=1 cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- transport::host_v6::tests::windows_ os_resolver_tests --nocapture --test-threads=1
 
       # FR-6 wave 22 (#773): the job's LAST step. Only a master push
       # publishes, and an unchanged cache is not re-uploaded; see the action.
@@ -4102,3 +4133,68 @@ jobs:
         run: |
           docker buildx build --progress plain --target manifests --output type=cacheonly \
             --cache-from "type=registry,ref=ghcr.io/${GITHUB_REPOSITORY}:buildcache-hosted" .
+
+  uninstall-in-session:
+    # #5457 — `install.sh --uninstall`, started inside a session of the daemon that
+    # it stops first, goes on outside of it or refuses before it has stopped
+    # anything. The real script against a stand-in for the daemon: a systemd unit, a
+    # launchd job, and a container that has neither.
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: Uninstall from inside a session (${{ matrix.os }})
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run every case under this system's service manager
+        run: bash scripts/uninstall-in-session-check.sh
+      - name: Run them in a container with no service manager
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: docker run --rm -v "$PWD:/w:ro" debian:12 bash /w/scripts/uninstall-in-session-check.sh
+
+  tunnel-role-on-a-mac:
+    # #3834 — `install.sh --role tunnel` under sudo on a Mac: the tunnel client is
+    # the person's who ran sudo, and nothing in their home is root's afterwards.
+    # The real script with a Mac's own sudo and account database, against a
+    # stand-in for the server and the CLI (scripts/install-sh-tunnel-mac-check.sh
+    # says what each case checks).
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: The tunnel role under sudo on a Mac
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
+    runs-on: macos-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run every case
+        run: bash scripts/install-sh-tunnel-mac-check.sh
+
+  uninstall-over-a-macs-homes:
+    # #5556 — `install.sh --uninstall` on a Mac removes what is in each account's home
+    # through a process of that account, and root removes none of it (FR-147, P3). The
+    # real script over five accounts, none of the made ones ever signed in
+    # (scripts/uninstall-homes-mac-check.sh says what each case checks).
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: The uninstall over the homes of a Mac
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
+    runs-on: macos-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run every case
+        run: bash scripts/uninstall-homes-mac-check.sh

@@ -76,6 +76,23 @@ pub fn queue_max_age() -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
+/// #3618 — how long a WireGuard question may wait there: as long as its asker does before it
+/// asks again (the overlay's `ASK_AGAIN_EVERY`). Waiting does not spoil it as it spoils data.
+/// At a start the first question to each peer is queued before `/derp` is up. Where that took
+/// longer than [`queue_max_age`], a peer read of the start only at the first repeat, and one
+/// that asks nothing itself, as up to 0.4.271, had to wait for the second.
+pub const QUESTION_MAX_AGE: Duration = Duration::from_millis(500);
+
+/// Did `frame` (`[dst_pubkey(32) || payload]`) wait since `queued_at` for longer than it is
+/// good for? That is `max_age`, or [`QUESTION_MAX_AGE`] if it is a WireGuard question.
+pub fn waited_too_long(queued_at: Instant, frame: &[u8], max_age: Duration) -> bool {
+    let good_for = match frame.get(32..) {
+        Some([1, 0, 0, 0, ..]) => max_age.max(QUESTION_MAX_AGE),
+        _ => max_age,
+    };
+    queued_at.elapsed() > good_for
+}
+
 /// Depth of a single peer's inbound payload queue. Same drop-on-overflow.
 const INBOUND_QUEUE: usize = 256;
 

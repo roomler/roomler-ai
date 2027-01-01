@@ -619,7 +619,7 @@ const PUBLISH_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[cfg(all(windows, feature = "ssh-server"))]
 fn http(total: Duration) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    crate::http_client::builder()
         .user_agent(concat!("roomlerd-ssh-service/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(5))
         .timeout(total)

@@ -8,6 +8,8 @@ import { describe, it, expect } from 'vitest'
 import { toBase64Url } from '@/utils/extauth'
 import {
   applyPeerAuthVerdict,
+  browserKeys,
+  browserLabel,
   browserStorage,
   controllerKeyFor,
   controllerPublicKey,
@@ -492,10 +494,73 @@ describe('FR-100 P2b: the browser signs its offer', () => {
     expect(await verifyPeerAuth(ask.key!, asAnswer, ask.sig!)).toBe(false)
 
     expect(await offerAsk({ ...ids, pair: null })).toEqual({ nonce: NONCE })
+
+    // #2092 — its name goes with the key, never without one, and an absent
+    // name leaves the ask as it was.
+    expect(ask).not.toHaveProperty('label')
+    const named = await offerAsk({ ...ids, pair, label: 'Chrome on Windows' })
+    expect(named.label).toBe('Chrome on Windows')
+    expect(await verifyPeerAuth(named.key!, transcript, named.sig!)).toBe(true)
+    expect(await offerAsk({ ...ids, pair: null, label: 'Chrome on Windows' })).toEqual({
+      nonce: NONCE,
+    })
+  })
+
+  it.each([
+    ['Chrome on Windows', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36', 0],
+    ['Edge on Windows', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36 Edg/149.0.0.0', 0],
+    ['Opera on Linux', 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36 OPR/120.0.0.0', 0],
+    ['Firefox on Linux', 'Mozilla/5.0 (X11; Linux x86_64; rv:145.0) Gecko/20100101 Firefox/145.0', 0],
+    ['Safari on macOS', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Safari/605.1.15', 0],
+    ['Safari on iPad', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Safari/605.1.15', 5],
+    ['Chrome on iPhone', 'Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/149.0.0.0 Mobile/15E148 Safari/604.1', 5],
+    ['Chrome on Android', 'Mozilla/5.0 (Linux; Android 16; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36', 5],
+    ['A browser', '', 0],
+  ])('names itself: %s', (label, ua, touch) => {
+    expect(browserLabel(ua, touch)).toBe(label)
   })
 
   it('gives up on a key store that never answers', async () => {
     const never = new Promise<CryptoKeyPair | null>(() => {})
     expect(await withinMs(never, 20)).toBeNull()
+  })
+
+  // #2092 — a key that is there but comes late sent the offer out unsigned.
+  it('reads a key once for the page, and does not lose one that comes late', async () => {
+    const key = {} as CryptoKeyPair
+    const answers: ((pair: CryptoKeyPair | null) => void)[] = []
+    const read: string[] = []
+    const keyOf = browserKeys((userId) => {
+      read.push(userId)
+      return new Promise((resolve) => answers.push(resolve))
+    }, 60)
+
+    // Two askers of one reading, answered in time.
+    const both = Promise.all([keyOf('u1'), keyOf('u1')])
+    answers[0](key)
+    expect(await both).toEqual([key, key])
+    expect(await keyOf('u1')).toBe(key)
+    expect(read).toEqual(['u1'])
+
+    // Past the limit there is no key, and the next asker does not wait again.
+    expect(await keyOf('u2')).toBeNull()
+    const none = Symbol('still waiting')
+    const soon = new Promise<symbol>((resolve) => setTimeout(() => resolve(none), 20))
+    expect(await Promise.race([keyOf('u2'), soon])).toBeNull()
+    // The late key is there from then on, and was not asked for twice.
+    answers[1](key)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(await keyOf('u2')).toBe(key)
+    expect(read).toEqual(['u1', 'u2'])
+  })
+
+  it('asks for a key again where there was none', async () => {
+    const key = {} as CryptoKeyPair
+    const found = [() => Promise.resolve(null), () => Promise.reject(new Error('no store')), () => Promise.resolve(key)]
+    const keyOf = browserKeys(() => found.shift()!())
+    expect(await keyOf('u1')).toBeNull()
+    expect(await keyOf('u1')).toBeNull()
+    expect(await keyOf('u1')).toBe(key)
+    expect(await keyOf('u1')).toBe(key)
   })
 })

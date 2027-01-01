@@ -127,6 +127,7 @@ pub mod rate_memory;
 /// once hid an unused test helper from the default lane while the
 /// `ffmpeg-encoder` lane (no `-A dead_code`) caught it (PR #3102's first CI run).
 pub mod ratectl;
+pub mod send_limit;
 /// FR-63 B0 — the deterministic rate-law simulator. TEST-ONLY: it ships zero
 /// bytes, and it exists so the cells the field cannot summon (a genuinely thin
 /// pipe, a link that stalls on cue) can still be run against the SHIPPED laws.

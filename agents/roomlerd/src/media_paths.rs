@@ -25,7 +25,7 @@
 //! entry whose requirement is on the old path is refused. The session's
 //! `rc:media-plan` names both, so a reader sees what the keys did.
 //!
-//! ⚠️ The vocabulary is the spec's, all eighteen names, though only the paths
+//! ⚠️ The vocabulary is the spec's, all twenty-one names, though only the paths
 //! [`MediaPath::built`] says exist have new code to choose. A name stays on the
 //! list until its phase's delete gate retires the old code (§7.1), and is never
 //! reused.
@@ -92,6 +92,25 @@ pub enum MediaPath {
     /// code: `dc_sink`'s park, which ends once nothing is queued, one frame
     /// still on the wire.
     FreshPark,
+    /// #5424 (FR-148) — the data channels' association finds a lost packet by
+    /// time, copies included, and probes for one that nothing sent later can
+    /// show, so a lossy path is repaired within a few round trips
+    /// (webrtc-sctp's `Config::loss_recovery`). Old code: webrtc-sctp's own
+    /// recovery, byte for byte, where a copy that is lost as well waits for
+    /// T3-rtx's second. `sctp_rto` was another idea, a lower floor for that
+    /// timer, and was dropped; here the floor stays.
+    SctpRecovery,
+    /// #5485 — once a path loses much, what the data channels' association
+    /// sends is spaced to a rate that follows the loss, and a direct session's
+    /// ceiling follows that rate (webrtc-sctp's
+    /// `Association::limit_by_loss`). It stands on `sctp_recovery`, whose
+    /// findings it reads. Old code: the congestion window alone, whose least
+    /// is four packets a round trip, back to back.
+    SctpPace,
+    /// #5465 (FR-148) — on a direct path, the settle key frame goes only where
+    /// the path's own deliveries say it carries one in a time nobody notices
+    /// (`crate::media_settle`). Old code: it always goes there.
+    SettleFit,
     /// FR-148 (#5484) — a frame of an encoder that is short of bits is given
     /// the target over the time since the last frame, where the encoder moves
     /// its rate in place at no key frame (NVENC, `encode::frame_share`). Old
@@ -106,7 +125,7 @@ impl MediaPath {
     /// Every path, in §7.1's order. A path comes after every path it stands
     /// on, which [`resolve`] relies on: it decides each one after its
     /// requirements.
-    pub const ALL: [MediaPath; 18] = [
+    pub const ALL: [MediaPath; 21] = [
         Stats,
         MediaPlan,
         CaptureWait,
@@ -124,6 +143,9 @@ impl MediaPath {
         CopyReadback,
         DcPacket,
         FreshPark,
+        SctpRecovery,
+        SctpPace,
+        SettleFit,
         FrameShare,
     ];
 
@@ -147,6 +169,9 @@ impl MediaPath {
             CopyReadback => "copy_readback",
             DcPacket => "dc_packet",
             FreshPark => "fresh_park",
+            SctpRecovery => "sctp_recovery",
+            SctpPace => "sctp_pace",
+            SettleFit => "settle_fit",
             FrameShare => "frame_share",
         }
     }
@@ -172,6 +197,8 @@ impl MediaPath {
             // FR-167 D33: the cell table's DataChannel open is the stage's
             // opener, so `cell_table` stands on `encode_stage`.
             EncodeStage => &[CellTable, RtpSink],
+            // #5485: the rate follows the losses that the recovery by time finds.
+            SctpRecovery => &[SctpPace],
             _ => &[],
         }
     }
@@ -197,7 +224,7 @@ impl MediaPath {
 
     /// Sixteen names filled a `u16` (FR-167 D36); the seventeenth, D37's
     /// `fresh_park`, widened this, [`Rules`] and [`MediaPaths`]' `old` to `u32`,
-    /// which has room for fourteen more beside #5484's `frame_share`.
+    /// which has room for eleven more after `frame_share`.
     const fn bit(self) -> u32 {
         1 << self as u32
     }
@@ -304,6 +331,26 @@ impl Rules {
     /// `dc_sink`, so its canary is `rc_media_canary=dc_sink,fresh_park`, and
     /// `rc_media_legacy=dc_sink` sends it back too. Nothing stands on it.
     ///
+    /// #5424 (FR-148) — `sctp_recovery` is built and ON by default: it repairs
+    /// a fault that freezes a session for seconds on a path that loses
+    /// packets, and does what the old code does on one that loses none
+    /// (`crate::rc_transport::Policy::for_paths`). It stands on nothing, and
+    /// `sctp_pace` stands on it. `rc_media_legacy=sctp_recovery` sends a session
+    /// back to webrtc-sctp's own recovery, byte for byte, and is pushable: it
+    /// only takes the new code away.
+    ///
+    /// #5485 — `sctp_pace` is built and ON by default: it starts only
+    /// after a path lost much for seconds, and until then every byte and timer
+    /// is the old code's. `rc_media_legacy=sctp_pace` sends the next session
+    /// back, and is pushable: it only takes the new code away.
+    ///
+    /// #5465 (FR-148) — `settle_fit` is built and ON by default: it repairs a
+    /// fault, a picture held for a second on a thin direct path, and leaves a
+    /// path that carries the key frame as it was. It stands on nothing and
+    /// nothing stands on it. `rc_media_legacy=settle_fit` sends every settle
+    /// key frame on a direct path again, and is pushable: it only takes the new
+    /// code away.
+    ///
     /// FR-148 (#5484) — `frame_share` is built and ON by default: an NVENC
     /// frame that follows a short one is given its share of the target by the
     /// time since the last frame (`encode::frame_share`), on the FFmpeg pump and
@@ -325,8 +372,17 @@ impl Rules {
             | CopyReadback.bit()
             | DcPacket.bit()
             | FreshPark.bit()
+            | SctpRecovery.bit()
+            | SctpPace.bit()
+            | SettleFit.bit()
             | FrameShare.bit(),
-        new_by_default: Stats.bit() | MediaPlan.bit() | DcPacket.bit() | FrameShare.bit(),
+        new_by_default: Stats.bit()
+            | MediaPlan.bit()
+            | DcPacket.bit()
+            | SctpRecovery.bit()
+            | SctpPace.bit()
+            | SettleFit.bit()
+            | FrameShare.bit(),
     };
 }
 
@@ -791,6 +847,14 @@ mod tests {
 
     const EVERY: u32 = (1 << MediaPath::ALL.len()) - 1;
 
+    /// The lists the walk without `one_clock` takes: those with an even number
+    /// of names. Any twenty of the twenty-one are in them in every combination,
+    /// for half the lists. Not on more threads: the tests beside it pace links
+    /// in real time.
+    fn even_lists() -> impl Iterator<Item = u32> {
+        (0..=EVERY).filter(|mask| mask.count_ones() % 2 == 0)
+    }
+
     fn subset(mask: u32) -> Vec<MediaPath> {
         MediaPath::ALL
             .into_iter()
@@ -798,7 +862,7 @@ mod tests {
             .collect()
     }
 
-    /// The vocabulary is eighteen whole names, each one way round, and none is a
+    /// The vocabulary is twenty-one whole names, each one way round, and none is a
     /// prefix of another: the match is equality, so a prefix would still not
     /// match, but a reader of a list must not have to know that.
     #[test]
@@ -920,6 +984,9 @@ mod tests {
                 "capture_wait",
                 "copy_readback",
                 "dc_packet",
+                "sctp_recovery",
+                "sctp_pace",
+                "settle_fit",
                 "frame_share"
             ]
         );
@@ -1433,6 +1500,9 @@ mod tests {
                 "one_clock",
                 "high_refresh",
                 "dc_packet",
+                "sctp_recovery",
+                "sctp_pace",
+                "settle_fit",
                 "frame_share",
             ]
         );
@@ -1524,7 +1594,7 @@ mod tests {
     }
 
     /// FR-167 D34 (n3), the proof: under this build, every pair of lists that
-    /// names no `one_clock` (every subset of the other sixteen as the canary
+    /// names no `one_clock` (every even subset of the other twenty as the canary
     /// against no legacy, and as the legacy against no canary and against
     /// R12's canary) resolves every other path as it did before D34, with the
     /// same refusals, the same canary entries taken and the same implied paths
@@ -1578,7 +1648,7 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         };
-        for mask in 0u32..=EVERY {
+        for mask in even_lists() {
             if mask & OneClock.bit() != 0 {
                 continue;
             }
@@ -1897,7 +1967,8 @@ mod tests {
             let own = groups.iter().find(|g| *g & p.bit() != 0).unwrap();
             assert!(p.requires().all(|r| own & r.bit() != 0), "{p}");
         }
-        assert!(groups.contains(&Stats.bit()));
+        let pace = SctpRecovery.bit() | SctpPace.bit();
+        assert!(groups.contains(&pace) && groups.contains(&Stats.bit()));
     }
 
     fn check_all(rules: Rules) {

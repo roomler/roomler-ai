@@ -28,15 +28,15 @@ const BOUND: Duration = Duration::from_secs(10);
 
 /// What the path did with both peers' datagrams.
 #[derive(Default)]
-struct Path {
+pub(super) struct Path {
     dropped: AtomicU64,
     largest_dropped: AtomicUsize,
     largest_passed: AtomicUsize,
 }
 
-/// Two tunnel peers joined by a path that drops every UDP payload over
-/// `budget`, with their pools open.
-async fn joined(budget: usize) -> (Arc<Mutex<Router>>, [TunnelPeer; 2], Arc<Path>) {
+/// Two tunnel peers on a network whose path drops every UDP payload over
+/// `budget`. Neither has heard of the other.
+pub(super) async fn apart(budget: usize) -> (Arc<Mutex<Router>>, [TunnelPeer; 2], Arc<Path>) {
     let path = Arc::new(Path::default());
     let router = Arc::new(Mutex::new(
         Router::new(RouterConfig {
@@ -89,6 +89,12 @@ async fn joined(budget: usize) -> (Arc<Mutex<Router>>, [TunnelPeer; 2], Arc<Path
     }
     router.lock().await.start().await.expect("start");
     let peers: [TunnelPeer; 2] = peers.try_into().ok().expect("two peers");
+    (router, peers, path)
+}
+
+/// The two of [`apart`], joined and with their pools open.
+async fn joined(budget: usize) -> (Arc<Mutex<Router>>, [TunnelPeer; 2], Arc<Path>) {
+    let (router, peers, path) = apart(budget).await;
 
     // #5224 — a peer refuses a candidate that comes before its remote
     // description, and each peer has one only: both go over once both

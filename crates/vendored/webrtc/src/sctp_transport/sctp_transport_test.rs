@@ -159,6 +159,7 @@ async fn transport_over_a_pipe() -> Result<(RTCSctpTransport, Arc<Association>, 
             max_receive_buffer_size: 0,
             max_message_size: 0,
             max_packet_size: 0,
+            loss_recovery: false,
             name: "server".to_owned(),
         })
         .await
@@ -168,6 +169,7 @@ async fn transport_over_a_pipe() -> Result<(RTCSctpTransport, Arc<Association>, 
         max_receive_buffer_size: 0,
         max_message_size: 0,
         max_packet_size: 0,
+        loss_recovery: false,
         name: "client".to_owned(),
     })
     .await?;

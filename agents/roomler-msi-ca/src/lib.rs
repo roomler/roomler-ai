@@ -67,9 +67,10 @@
 //! equal version, and neither cancels that delete: the session manager deleted
 //! the NEW `roomlerd.exe` at the next boot, and the service could not start
 //! (SCM 7000). Measured both ways in the #4196 lab, with a neutral process
-//! holding the file. The per-user install does not have it: Windows Installer
-//! never schedules a boot-time delete in a folder the person can write
-//! ("unsafe path"), so it ends 0 and the file stays.
+//! holding the file. The per-user package has it too where its run has
+//! administrator rights (#5494, below). Without them Windows Installer schedules
+//! no boot-time delete in a folder the person can write ("unsafe path"): such a run
+//! ends 0 and the file stays.
 //!
 //! What held the file does not matter, and the fix does not ask: the old
 //! service's process, a worker it started in a session, the process of the old
@@ -83,7 +84,8 @@
 //!   run but an uninstall. It lists the full path of every file whose
 //!   component stays installed ([`pending_ops::stays_local`]) and hands the
 //!   list on as the next action's `CustomActionData`.
-//! - [`msi::SpareInstalledFiles`]: deferred, as LocalSystem, after
+//! - [`msi::SpareInstalledFiles`]: deferred, as LocalSystem (in the per-user
+//!   package as the person), after
 //!   `InstallFiles`, so after the old product's removal and after whatever
 //!   the new copy had to schedule. It takes every pending delete of a listed
 //!   file out of both values ([`pending_ops::plan`]), unless a later operation
@@ -192,6 +194,21 @@
 //!   thing that can come. Where nothing came and no file of ours waits, it takes the note
 //!   back (`MsiSetMode`). An entry it cannot place counts as one that waits, and with no
 //!   list from before, or under `REBOOT=Force`, it leaves the note alone.
+//!
+//! ## #5367, #5355 — a per-user update meets no file in use
+//!
+//! In the per-User package alone, as the person who runs it, and never as the system.
+//! Without administrator rights nothing can be left to the next start of Windows, and an
+//! update that fails past the old version's removal leaves that person with no version
+//! registered.
+//!
+//! - [`msi::LookFirst`]: immediate, before `InstallValidate`: whether another program
+//!   holds a file that the copy replaces ([`look`]). [`msi::StopOverAHeldFile`] then ends
+//!   the run, before anything is changed. It is the one entry point that can.
+//! - [`msi::MoveFilesAside`], its rollback [`msi::PutFilesBackOnRollback`],
+//!   [`msi::SettleFilesAside`] and [`msi::ClearFilesAside`]: our own files, which are in
+//!   use as the daemon runs, have another name while the old version goes and the new
+//!   files come ([`aside`]).
 #![cfg_attr(
     test,
     allow(
@@ -200,7 +217,9 @@
     )
 )]
 
+pub mod aside;
 pub mod carry;
+pub mod look;
 pub mod restart;
 pub mod stop_first;
 

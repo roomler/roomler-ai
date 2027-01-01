@@ -4742,6 +4742,8 @@ mod tests {
             // FR-100 P2b's fields ride the same struct, so verbatim covers them.
             key: Some("a key the hub never reads".into()),
             sig: Some("a signature the hub never reads".into()),
+            // And #2092's name of the browser.
+            label: Some("a name the hub never reads".into()),
         };
         hub.forward_offer(sid, "v=0".into(), None, Some(ask.clone()))
             .unwrap();

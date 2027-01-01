@@ -552,6 +552,15 @@ pub fn session_connected(session: ObjectId) {
     keeper().connected(session);
 }
 
+/// #5512 — whether a remote-control session of any kind is open here: its peer
+/// has connected, and it has not ended. Of this process, which is the one that
+/// serves the sessions and reads who is at the screen (on a supervised Mac the
+/// GUI worker). Presence asks with its tracker held, so that two of its readers
+/// cannot be told in the wrong order: nothing asks presence with the keeper held.
+pub fn in_session() -> bool {
+    keeper().in_session()
+}
+
 /// FR-164 — what `auto` found, from one lock reading and presence's tracker.
 /// The lock as every caller reads it: locked, or input on a secure desktop
 /// (`lock_state::console_lock_or_secure_desktop`); when nothing could answer
@@ -839,6 +848,84 @@ mod tests {
         let found = found_from(unlocked, t.person_ms_ago(tick + minute / 2 + minute));
         assert!(!found.unattended, "{found:?}");
         assert!(!wants_lock(LockOnEnd::Auto, found));
+    }
+
+    /// #5512 — nor does the controller's own input, whatever it sends next:
+    /// one that Windows never gets leaves the one before it the controller's.
+    #[test]
+    fn a_controllers_late_notes_leave_the_console_unattended() {
+        let mut seat = crate::presence::cells::Seat::with_a_person();
+        for _ in 0..200 {
+            seat.controller();
+            seat.passes(300);
+            seat.controller_in_vain();
+            seat.passes(1_637);
+        }
+        let found = found_from(seat.lock(), seat.person_ms_ago());
+        assert!(found.unattended && !found.locked, "{found:?}");
+        assert!(wants_lock(LockOnEnd::Auto, found));
+        // A person's touch still counts.
+        seat.person();
+        seat.passes(60_000);
+        let found = found_from(seat.lock(), seat.person_ms_ago());
+        assert!(!found.unattended, "{found:?}");
+    }
+
+    /// #5512 — a computer that nobody has touched for weeks is unattended, so
+    /// the end of a session locks it, on both sides of the tick clock's end.
+    /// Before, from day 25 to day 49 it was "attended" and stayed open.
+    #[test]
+    fn a_computer_left_alone_for_months_is_unattended() {
+        let mut seat = crate::presence::cells::Seat::with_a_person();
+        let mut wrong = Vec::new();
+        seat.rests(110 * 24 * 3_600_000, |seat, gone| {
+            let found = found_from(seat.lock(), seat.person_ms_ago());
+            if gone >= 300_000 && !wants_lock(LockOnEnd::Auto, found) {
+                wrong.push(gone / (24 * 3_600_000));
+            }
+        });
+        wrong.dedup();
+        assert_eq!(wrong, [0u64; 0], "days since the last touch");
+    }
+
+    /// #5512 — `auto` counts from the last touch, also from one that belonged
+    /// to leaving: five minutes after it nobody is there, and not before.
+    #[test]
+    fn the_idle_time_counts_from_the_touch_that_left() {
+        let mut seat = crate::presence::cells::Seat::with_a_person();
+        seat.passes(400_000);
+        seat.person();
+        seat.locks();
+        seat.passes(1_200);
+        seat.person();
+        for (after, unattended) in [(200_000, false), (100_000, true)] {
+            seat.passes(after);
+            let found = found_from(seat.lock(), seat.person_ms_ago());
+            assert_eq!((found.unattended, found.locked), (unattended, true));
+        }
+        seat.controller_signs_in();
+        let found = found_from(seat.lock(), seat.person_ms_ago());
+        assert!(found.unattended && !found.locked, "{found:?}");
+    }
+
+    /// #5512 — somebody who signed in by face or finger is at the computer, so
+    /// the end of a session does not lock it under their hands. After the
+    /// controller's own sign-in nobody is, and it does.
+    #[test]
+    fn a_sign_in_without_a_touch_is_a_person_at_the_computer() {
+        use crate::presence::cells::Seat;
+        let mut seat = Seat::locked_for(600_000);
+        seat.unlocks();
+        seat.passes(2_000);
+        let found = found_from(seat.lock(), seat.person_ms_ago());
+        assert!(!found.unattended && !found.locked, "{found:?}");
+        assert!(!wants_lock(LockOnEnd::Auto, found));
+
+        let mut seat = Seat::locked_for(600_000);
+        seat.controller_signs_in();
+        let found = found_from(seat.lock(), seat.person_ms_ago());
+        assert!(found.unattended && !found.locked, "{found:?}");
+        assert!(wants_lock(LockOnEnd::Auto, found));
     }
 
     /// FR-164 AC3 — the window's edge, and no person's input known: never an

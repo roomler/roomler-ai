@@ -152,6 +152,8 @@ pub enum CeilingSource {
     Budget,
     /// FR-63 — the slow-start ramp's cap (constrained).
     Opener,
+    /// #5485 — the rate loss limits SCTP to (direct).
+    Limit,
 }
 
 impl CeilingSource {
@@ -163,6 +165,7 @@ impl CeilingSource {
             CeilingSource::Arrival => "arrival",
             CeilingSource::Budget => "budget",
             CeilingSource::Opener => "opener",
+            CeilingSource::Limit => "limit",
         }
     }
 }

@@ -40,7 +40,7 @@ const FULL_CHECK = [
   /^agents\/roomlerd\/(Cargo\.toml|build\.rs)$/,
   /^agents\/roomlerd\/src\/(updater|update_holds|update_push|post_install|install_detect|install_cleanup|old_folder|held_files|held_release|replaced_binary|version_sweep|artifact_version|code_signature|service|win_service|system_context|supervision|macos_supervisor)(\.rs$|\/)/,
   /^agents\/(roomler-msi-ca|roomlerdw|roomler-setup)\//,
-  /^crates\/(boot-ops|no-wait|roomler-setup-core)\//,
+  /^crates\/(boot-ops|fetch|no-wait|roomler-setup-core)\//,
   /^crates\/tunnel-core\/src\/(pgp_verify|dpkg|child|env|liveness)(\.rs$|\/)/,
   /^crates\/agent-core\/src\/(machine_tree|logging|appdirs|config)(\.rs$|\/)/,
   /^crates\/localapi\/src\/update_push\.rs$/,
@@ -229,8 +229,17 @@ const allRuns = (workflow, count) => { const r = runs(workflow, '-L', String(cou
 // The newest finished-or-running push run of master that the base contains. For a workflow with a path
 // filter that is the last commit it had anything to say about.
 function masterCheck(workflow, base, exact) {
-  const r = runs(workflow, '--branch', 'master', '--event', 'push', '-L', '40').find((x) => isAncestor(x.headSha, base));
+  let r = runs(workflow, '--branch', 'master', '--event', 'push', '-L', '40').find((x) => isAncestor(x.headSha, base));
   if (!r) return { ok: false, why: `${workflow}: no run on the base or before it` };
+  // That list came without its newest runs twice on 2026-12-30: a green run of the day before stood in for one that was
+  // still going, and one of weeks before for the base's own. So before an older run is judged, every commit behind it
+  // is asked for a run of its own, the newest first.
+  if (r.status === 'completed' && r.headSha !== base) {
+    for (const sha of lines(sys.git(['rev-list', `${r.headSha}..${base}`]))) {
+      const own = runs(workflow, '--branch', 'master', '--event', 'push', '--commit', sha, '-L', '5')[0];
+      if (own) { r = own; break; }
+    }
+  }
   const at = `${workflow}: run ${r.databaseId} on ${r.headSha.slice(0, 10)}`;
   if (r.status !== 'completed') return { ok: false, pending: true, why: `${at} is ${r.status}` };
   if (r.conclusion !== 'success') return { ok: false, why: `${at} ended ${r.conclusion}` };

@@ -4,7 +4,8 @@
 //! Every path returns success unless installer-smoke forced a failure
 //! ([`carry::FAIL_PROPERTY`]): what went wrong is logged, by name, and the
 //! install goes on: with nothing carried, as every upgrade did before #3375,
-//! or with nothing spared, as every install did before #4196.
+//! or with nothing spared, as every install did before #4196. One of them ends a run on
+//! purpose, before it has changed anything ([`StopOverAHeldFile`]).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
@@ -194,14 +195,21 @@ fn names(entries: &[String]) -> String {
 /// Run `body`, and report a panic in it as a logged miss (`missed` says what
 /// was not done): no panic may cross into msiexec, and no failure here may
 /// fail the install.
+///
+/// ⚠️ msiexec unloads the DLL after each step and lives on, so no thread of ours may be
+/// left: the one that ends a rename or a delete at its limit is ended here, after whatever
+/// the step did (`tests/unload.rs`). A thread that cannot be waited for keeps the DLL
+/// loaded instead ([`service::within`]).
 fn guarded(install: MSIHANDLE, action: &str, missed: &str, body: impl FnOnce() -> u32) -> u32 {
-    match catch_unwind(AssertUnwindSafe(body)) {
+    let rc = match catch_unwind(AssertUnwindSafe(body)) {
         Ok(rc) => rc,
         Err(_) => {
             log(install, &format!("{action}: stopped by a panic; {missed}"));
             ERROR_SUCCESS
         }
-    }
+    };
+    no_wait::end_the_thread();
+    rc
 }
 
 fn capture(install: MSIHANDLE) -> u32 {
@@ -483,10 +491,26 @@ impl Drop for Handle {
     }
 }
 
-/// The full path of every file whose component is on this machine once the
+/// A file of the package that is on this machine once the install ends.
+struct PackageFile {
+    path: String,
+    /// The File table's `FileName`, `File` and `Version`, which is empty for a file that
+    /// has none.
+    name: String,
+    key: String,
+    version: String,
+}
+
+/// The full path of each of [`package_files`].
+fn installed_files(install: MSIHANDLE) -> Result<(Vec<String>, usize), String> {
+    let (files, unread) = package_files(install)?;
+    Ok((files.into_iter().map(|file| file.path).collect(), unread))
+}
+
+/// Every file whose component is on this machine once the
 /// install ends ([`pending_ops::stays_local`]), and how many rows could not be
 /// read. Valid from `CostFinalize`, final from `InstallValidate`.
-fn installed_files(install: MSIHANDLE) -> Result<(Vec<String>, usize), String> {
+fn package_files(install: MSIHANDLE) -> Result<(Vec<PackageFile>, usize), String> {
     let query = wide(pending_ops::FILES_QUERY);
     // SAFETY: MSI handle calls on null-terminated strings that outlive them;
     // every handle is closed by its guard, the view's after `MsiViewClose`.
@@ -533,9 +557,12 @@ fn installed_files(install: MSIHANDLE) -> Result<(Vec<String>, usize), String> {
             }
             let directory = wide(&directory);
             match msi_string(|buf, len| MsiGetTargetPathW(install, directory.as_ptr(), buf, len)) {
-                Some(dir) if !dir.is_empty() => {
-                    files.push(pending_ops::file_path(&dir, pending_ops::long_name(&name)))
-                }
+                Some(dir) if !dir.is_empty() => files.push(PackageFile {
+                    path: pending_ops::file_path(&dir, pending_ops::long_name(&name)),
+                    key: field(4).unwrap_or_default(),
+                    version: field(5).unwrap_or_default(),
+                    name,
+                }),
                 _ => unread += 1,
             }
         };
@@ -880,7 +907,8 @@ pub extern "system" fn ListInstalledFiles(install: MSIHANDLE) -> u32 {
 }
 
 /// #4196 — deferred, as LocalSystem, after `InstallFiles`, on every run but an
-/// uninstall: takes the boot-time deletes of the listed files out of the
+/// uninstall (#5494: in the per-user package with the rights of the person who started
+/// the run): takes the boot-time deletes of the listed files out of the
 /// session manager's pending operations ([`pending_ops::plan`]), whoever held
 /// the file when Windows Installer scheduled them. msiexec calls it with the
 /// install session's handle.
@@ -931,6 +959,11 @@ pub extern "system" fn DropFinishedReplacements(install: MSIHANDLE) -> u32 {
 }
 
 mod needless_restart;
+mod per_user;
+pub use per_user::{
+    ClearFilesAside, LookFirst, MoveFilesAside, PutFilesBackOnRollback, SettleFilesAside,
+    StopOverAHeldFile,
+};
 
 #[cfg(test)]
 mod tests {

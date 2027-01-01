@@ -118,7 +118,7 @@ answers `rc:rpc.cancel` with an `rc:rpc.result` carrying `error`
 the command has reached. On an agent from the release that carries this change
 (FR-163 P2), a question still waiting on the device's person is withdrawn and
 its panel taken down, and a command approved and not started does not start
-(`withdraw_exec`, [`signaling.rs:10422`](../agents/roomlerd/src/signaling.rs#L10422)).
+(`withdraw_exec`, [`signaling.rs:10424`](../agents/roomlerd/src/signaling.rs#L10424)).
 Its SYSTEM service keeps each cancel for as long as a request may run, the last
 256 of them, so a command it claims after its cancel does not start either, and
 its result says the caller cancelled it (`cancelled_first`,
@@ -205,7 +205,7 @@ its roles. `authorize` and the decision share the two rules, `the_right`
 Gate 1, the device's mode and shells, the device a command came from and
 `exec_require_system` are not decided again. Each parked call holds the device's
 org and the person who asked (`ExecCall`,
-[`hub.rs:4048`](../crates/modules/fleet/src/hub.rs#L4048)), so the pod that
+[`hub.rs:4157`](../crates/modules/fleet/src/hub.rs#L4157)), so the pod that
 holds it lists its calls without a read (`exec_holders`,
 [`hub/access.rs:111`](../crates/modules/fleet/src/hub/access.rs#L111)).
 
@@ -219,11 +219,11 @@ A pass reads the person's membership and roles and the device's row from the
 database (`decision_for`, [`access.rs:313`](../crates/modules/fleet/src/access.rs#L313)),
 each on the primary, whatever the connection string prefers
 (`get_member_permissions_on_the_primary`,
-[`tenant.rs:808`](../crates/services/src/dao/tenant.rs#L808);
+[`tenant.rs:928`](../crates/services/src/dao/tenant.rs#L928);
 `member_live_role_ids_on_the_primary`,
-[`:879`](../crates/services/src/dao/tenant.rs#L879);
+[`:999`](../crates/services/src/dao/tenant.rs#L999);
 `find_live_in_tenant_on_the_primary`,
-[`agent.rs:562`](../crates/services/src/dao/agent.rs#L562)). A unit cell for
+[`agent.rs:565`](../crates/services/src/dao/agent.rs#L565)). A unit cell for
 each read shows it does not go by a preference the connection string names
 (`dao::tenant::tests::an_access_pass_reads_a_members_permissions_on_the_primary`,
 `an_access_pass_reads_a_members_roles_on_the_primary`,
@@ -268,10 +268,10 @@ An end (`end_call`, [`access.rs:356`](../crates/modules/fleet/src/access.rs#L356
    connection on the pod that holds the call, as the caller's own cancel route
    sends it. A device that is away at that moment, or connected to another pod,
    runs the command to its own limit (at most 5 min, `exec_limits::MAX_TIMEOUT_MS`,
-   [`models.rs:1956`](../crates/remote_control/src/models.rs#L1956)), and its
+   [`models.rs:2009`](../crates/remote_control/src/models.rs#L2009)), and its
    late result is dropped. The waiter is parked just before the call is sent
-   (`exec_on_agent`, [`hub.rs:3444-3453`](../crates/modules/fleet/src/hub.rs#L3444);
-   `start_exec`, [`hub.rs:3494-3501`](../crates/modules/fleet/src/hub.rs#L3494)),
+   (`exec_on_agent`, [`hub.rs:3510-3519`](../crates/modules/fleet/src/hub.rs#L3510);
+   `start_exec`, [`hub.rs:3560-3567`](../crates/modules/fleet/src/hub.rs#L3560)),
    so an end that lands in that instant can send its cancel first. A worker that
    does not hold the request then runs the command to its own limit. On the
    SYSTEM service path the row's withdrawal comes first (item 2), so the claim
@@ -694,7 +694,7 @@ run the command as root:
 | The policy `PUT` | `console_user` off Windows needs the agent's stored `console-user` word | [`agent_exec.rs:1108`](../crates/modules/fleet/src/agent_exec.rs#L1108) |
 | Every command (`authorize`) | the connection on this pod advertises `console-user`, else `run_as_unavailable` | [`agent_exec.rs:407`](../crates/modules/fleet/src/agent_exec.rs#L407) |
 | The push itself | the hub refuses a frame carrying `run_as` to a connection without the word, whoever the caller | [`hub.rs:3439`](../crates/modules/fleet/src/hub.rs#L3439) |
-| The device | `run_as` is honoured through `exec_service::run_as_of`; an unknown word is refused before the consent prompt | [`signaling.rs:7316`](../agents/roomlerd/src/signaling.rs#L7316) |
+| The device | `run_as` is honoured through `exec_service::run_as_of`; an unknown word is refused before the consent prompt | [`signaling.rs:7318`](../agents/roomlerd/src/signaling.rs#L7318) |
 
 The word is kept per connection, never read from the stored row, for the reason
 `ssh-grant-ack` is: after a rollback the row still promises what the running
@@ -747,7 +747,8 @@ unbounded run (`models::exec_limits`):
   measured, until the watchdog forced `exit(2)`. The daemon now shuts its runtime down
   within `runtime_exit::SHUTDOWN_BUDGET` (3 s) and logs `runtime shut down at
   its budget` when it leaves such a read behind. A command here runs in no job,
-  on purpose: it has to outlive the daemon it stopped. A Roomler SSH command is the
+  on purpose: it has to outlive the daemon it stopped. On Linux and macOS a stop
+  leaves its programs alone for the same reason (#5457). A Roomler SSH command is the
   opposite ([`roomler-ssh.md`](roomler-ssh.md) § What outlives a session).
 
 Output is swept for the agent token(s), `Bearer …` headers and JWT-shaped
@@ -906,12 +907,12 @@ sequenceDiagram
 
 | Tag | Direction | Purpose |
 |-----|-----------|---------|
-| `rc:update.request` | agent → server | the `roomler update push` leg (`ClientMsg::UpdateRequest`, `crates/remote_control/src/signaling.rs:881`) |
+| `rc:update.request` | agent → server | the `roomler update push` leg (`ClientMsg::UpdateRequest`, `crates/remote_control/src/signaling.rs:889`) |
 | `rc:update.response` | server → agent | its answer: a request's refusal, or one row a target (`ServerMsg::UpdateResponse`, `:3246`) |
 
 A server older than FR-168 drops the request it does not know, and the daemon's
 call ends after 60 s with "it may predate `roomler update push`"
-(`agents/roomlerd/src/localapi_state.rs:2341`). The leg needs no capability gate
+(`agents/roomlerd/src/localapi_state.rs:2459`). The leg needs no capability gate
 in the other direction: the origin asks, and only a daemon that knows the verb
 sends it.
 
@@ -923,7 +924,7 @@ spawned from the origin's read loop (`crates/modules/fleet/src/socket.rs:853`).
 
 | # | Gate | Refusal | Rows written | Anchor |
 |---|---|---|---|---|
-| 0 | The LocalAPI caller: `person_may` answers false, as for `ExecRemote`, so only the system socket (root, SYSTEM, the daemon's administrators) reaches the verb | an `Error` on the pipe | none (the server never hears it) | `crates/localapi/src/lib.rs:4049` |
+| 0 | The LocalAPI caller: `person_may` answers false, as for `ExecRemote`, so only the system socket (root, SYSTEM, the daemon's administrators) reaches the verb | an `Error` on the pipe | none (the server never hears it) | `crates/localapi/src/lib.rs:4104` |
 | 1 | `rc.update_request` (`ROOMLER__RC__UPDATE_REQUEST`), **off** by default | `disabled` | none | `update_push.rs:946` |
 | 2 | One request per origin per 60 s (`REQUEST_WINDOW`, `:98`), charged before anything in the request is read, keyed by the socket's own origin | `rate_limited` | one per origin per window, however many frames (`RequestLimiter`, `:117`) | `:964` |
 | 3a | At most 1,000 named targets as sent (`MAX_TARGETS`, `:101`), the bulk route's page | `too_many_targets` | one | `:980` |
@@ -1000,7 +1001,7 @@ completed, one write per outcome (`push_all`, `update_push.rs:530`). So a
 push that left no row cannot happen even when the pod dies between the two
 writes, and a request of 1,000 targets costs a handful of round trips, not
 several thousand. A row still `pending` is such a death. The web routes write
-theirs the same way (`crates/modules/fleet/src/agent.rs:2587`, `:2742`), with
+theirs the same way (`crates/modules/fleet/src/agent.rs:2570`, `:2725`), with
 the admin as `caller` and the request's `force`; their rows keep at most 32
 characters of the pin, as the CLI's do. Both web routes send a pin in the
 release grammar as its canonical release tag too (`web_pin`,
@@ -1033,7 +1034,7 @@ only to a flagged origin (`crates/api/src/routes/agent_self.rs:235`): the word
 names a peer's live work, which only a push's origin needs. The rows are the
 ones the origin's netmap carries, and always its own. The daemon serves the
 words on its system socket only: the person socket's `person_view` drops them
-from every row (`crates/localapi/src/lib.rs:4105`), so `roomler devices` run
+from every row (`crates/localapi/src/lib.rs:4160`), so `roomler devices` run
 by the person at a flagged device lists no peer's live work.
 
 ### Using it

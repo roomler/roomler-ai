@@ -107,6 +107,12 @@ pub fn derived_ceiling_bps(goodput_bps: u32) -> u32 {
     (((goodput_bps as u64) * MEASURED_CEILING_PCT / 100) as u32).max(1_000_000)
 }
 
+/// [`MEASURED_CEILING_PCT`] of a rate that is set and not measured, so with no
+/// floor under it (#5485).
+pub fn under(bps: u32) -> u32 {
+    (u64::from(bps) * MEASURED_CEILING_PCT / 100) as u32
+}
+
 /// FR-59 P1 — the bitrate FLOOR a measured pipe justifies.
 ///
 /// `MIN_BITRATE_BPS` (1.5 Mbps) is a legibility floor calibrated for the

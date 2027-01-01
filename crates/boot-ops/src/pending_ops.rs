@@ -42,9 +42,10 @@ pub const SPARE_ACTION: &str = "SpareInstalledFiles";
 /// What joins the listed paths in `CustomActionData`: no Windows path holds it.
 pub const LIST_SEPARATOR: char = '|';
 
-/// Every file of the MSI with its component and that component's directory.
+/// Every file of the MSI with its component and that component's directory, its key and
+/// its version.
 pub const FILES_QUERY: &str = "SELECT `File`.`FileName`, `Component`.`Component`, \
-     `Component`.`Directory_` FROM `File`, `Component` \
+     `Component`.`Directory_`, `File`.`File`, `File`.`Version` FROM `File`, `Component` \
      WHERE `File`.`Component_` = `Component`.`Component`";
 
 /// `INSTALLSTATE_LOCAL` (msi.h).
@@ -1596,17 +1597,7 @@ mod tests {
     #[test]
     fn the_per_machine_msi_schedules_what_this_module_names() {
         let wxs = include_str!("../../../agents/roomlerd/wix-perMachine/main.wxs");
-        // The `<CustomAction … Id='id' … />` element, whatever the line ends.
-        let declared = |id: &str| -> String {
-            wxs.match_indices(&format!("Id='{id}'"))
-                .map(|(at, _)| wxs[..at].rfind('<').expect("inside an element"))
-                .find(|&open| wxs[open + 1..].starts_with("CustomAction"))
-                .map(|open| {
-                    let rest = &wxs[open..];
-                    rest[..rest.find("/>").expect("closed")].to_string()
-                })
-                .unwrap_or_else(|| panic!("<CustomAction Id='{id}'> declared"))
-        };
+        let declared = |id: &str| declared(wxs, id);
         // The older replacements go in the commit script, which runs only once
         // the install has succeeded: a failed one still needs them.
         for (id, entry, execute) in [
@@ -1633,12 +1624,7 @@ mod tests {
             assert!(declared(id).contains("Impersonate='no'"), "{id}");
         }
 
-        let scheduled = |action: &str, after: &str| -> String {
-            let head = format!("<Custom Action='{action}' After='{after}'>");
-            let at = wxs.find(&head).unwrap_or_else(|| panic!("{head}"));
-            let rest = &wxs[at + head.len()..];
-            rest[..rest.find("</Custom>").unwrap()].trim().to_string()
-        };
+        let scheduled = |action: &str, after: &str| scheduled(wxs, action, after);
         // The list once the component states are final; the spare once the
         // new files are in place, so after the old product's removal and
         // after Windows Installer scheduled whatever it could not do now.
@@ -1670,10 +1656,54 @@ mod tests {
             scheduled(SPARE_ROLLBACK_ACTION, "RemoveExistingProducts"),
             format!(r#"{SPARE_ROLLBACK_ACTION} AND NOT (REMOVE="ALL")"#)
         );
-        // The per-user MSI has no DLL, and its install runs as the person,
-        // who cannot write the Session Manager key; Windows Installer never
-        // schedules a boot-time delete in a folder the person can write.
-        let per_user = include_str!("../../../agents/roomlerd/wix/main.wxs");
-        assert!(!per_user.contains(SPARE_ACTION) && !per_user.contains(LIST_ACTION));
+    }
+
+    /// #5494 — the per-user MSI has the list and the spare too, from the same DLL and in
+    /// the same places, for a run with administrator rights. The spare has the rights of
+    /// the person who started the run and never the system's: anybody may start this
+    /// package, and Windows refuses the list to whoever may not write it. None of the
+    /// actions that this module has for an older replacement is in it.
+    #[test]
+    fn the_per_user_msi_takes_a_delete_back_as_the_person_and_never_as_the_system() {
+        let wxs = include_str!("../../../agents/roomlerd/wix/main.wxs");
+        for (id, execute) in [(LIST_ACTION, "immediate"), (SPARE_ACTION, "deferred")] {
+            let ca = declared(wxs, id);
+            assert!(ca.contains("BinaryKey='RoomlerMsiCa'"), "{ca}");
+            assert!(ca.contains(&format!("DllEntry='{id}'")), "{ca}");
+            assert!(ca.contains(&format!("Execute='{execute}'")), "{ca}");
+            assert!(ca.contains("Return='ignore'"), "{ca}");
+        }
+        assert!(declared(wxs, SPARE_ACTION).contains("Impersonate='yes'"));
+        assert!(!wxs.contains("Impersonate='no'"));
+        for (id, after) in [
+            (LIST_ACTION, "InstallValidate"),
+            // Itself right behind InstallFiles (#5367).
+            (SPARE_ACTION, "SettleFilesAside"),
+        ] {
+            assert_eq!(scheduled(wxs, id, after), r#"NOT (REMOVE="ALL")"#);
+        }
+        for id in [SPARE_ROLLBACK_ACTION, OLDER_ACTION, FINISHED_ACTION] {
+            assert!(!wxs.contains(&format!("Id='{id}'")), "{id}");
+        }
+    }
+
+    /// The `<CustomAction … Id='id' … />` element of an MSI's source, whatever the line ends.
+    fn declared(wxs: &str, id: &str) -> String {
+        wxs.match_indices(&format!("Id='{id}'"))
+            .map(|(at, _)| wxs[..at].rfind('<').expect("inside an element"))
+            .find(|&open| wxs[open + 1..].starts_with("CustomAction"))
+            .map(|open| {
+                let rest = &wxs[open..];
+                rest[..rest.find("/>").expect("closed")].to_string()
+            })
+            .unwrap_or_else(|| panic!("<CustomAction Id='{id}'> declared"))
+    }
+
+    /// The condition under which an MSI's source schedules `action` right after `after`.
+    fn scheduled(wxs: &str, action: &str, after: &str) -> String {
+        let head = format!("<Custom Action='{action}' After='{after}'>");
+        let at = wxs.find(&head).unwrap_or_else(|| panic!("{head}"));
+        let rest = &wxs[at + head.len()..];
+        rest[..rest.find("</Custom>").unwrap()].trim().to_string()
     }
 }

@@ -73,7 +73,7 @@ use bson::oid::ObjectId;
 use webrtc::ice_transport::ice_candidate_pair::RTCIceCandidatePair;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::sctp::association::delivery::{Delivery, DeliveryClock};
-use webrtc::sctp::association::gauges::{GaugeReader, Gauges};
+use webrtc::sctp::association::gauges::{GaugeReader, Gauges, LetGo};
 
 use crate::encode::charge::{Gate, GateClock};
 use crate::encode::governor::{GateSkip, RateGovernor};
@@ -206,6 +206,11 @@ pub struct Sample {
     pub queue: Option<QueueReading>,
 }
 
+/// #5424 — what SCTP's loss recovery did: chunks found lost by time, those of
+/// them that were a copy already, probes sent, chunks the viewer reported it
+/// received twice, and cuts taken back, whose losses are in no `loss` count.
+pub type Recovered = (u64, u64, u64, u64, u64);
+
 /// What SCTP's gauges said over one sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueReading {
@@ -219,6 +224,8 @@ pub struct QueueReading {
     pub gauges: Gauges,
     /// Fast retransmissions and T3-rtx expiries in the sample.
     pub loss: (u64, u64),
+    /// #5424 — what the loss recovery did in it; `None` where it is off.
+    pub recovery: Option<Recovered>,
 }
 
 impl QueueReading {
@@ -610,6 +617,14 @@ pub struct QueueLine {
     pub pending_high: u64,
     /// Fast retransmissions and T3-rtx expiries over the line's samples.
     pub loss: (u64, u64),
+    /// #5424 — what the association's loss recovery did over them
+    /// ([`Recovered`]); `None` where it is off (`rc_media_legacy=sctp_recovery`).
+    pub recovery: Option<Recovered>,
+    /// #5485 — the rate limit that loss turns on, at the last sample's
+    /// close: its rate, how often it started, the thousandths lost then, and
+    /// why it last let go; `None` where it is off
+    /// (`rc_media_legacy=sctp_pace`).
+    pub limit: Option<(u64, u64, u32, Option<LetGo>)>,
 }
 
 /// The samples of the line being built.
@@ -646,6 +661,18 @@ impl Fold {
             line.loss.0.saturating_add(q.loss.0),
             line.loss.1.saturating_add(q.loss.1),
         );
+        line.limit = g.limit.map(|l| (l.bps, l.starts, l.start_loss, l.let_go));
+        line.recovery = q.recovery.map(|r| {
+            let was = line.recovery.unwrap_or_default();
+            let sum = |a: u64, b: u64| a.saturating_add(b);
+            (
+                sum(was.0, r.0),
+                sum(was.1, r.1),
+                sum(was.2, r.2),
+                sum(was.3, r.3),
+                sum(was.4, r.4),
+            )
+        });
         if let (Some(least), Some(standing)) = (q.least_ms, q.standing_ms) {
             // The session's least as of the line's latest sample that counts:
             // it only falls, until a new association starts it over.
@@ -782,6 +809,10 @@ pub struct DeliverySampler {
     /// FR-148 P3-3 — under `session`, the facts the probe task's terms read
     /// between heartbeats; `None` under `off` and `open`, master's.
     watch: Option<Box<crate::media_probe::session::Watch>>,
+    /// #5465 — whether the path carries the settle key frame unnoticed
+    /// ([`Self::holds_settle`]). `None`, as before it, when this sampler is
+    /// off or the session is sent back (`rc_media_legacy=settle_fit`).
+    pub(crate) settle: Option<Box<crate::media_settle::SettleWatch>>,
 }
 
 impl DeliverySampler {
@@ -802,6 +833,65 @@ impl DeliverySampler {
         sampler.path_probe = crate::media_probe::mode();
         sampler.watch_session();
         sampler
+    }
+
+    /// #5465 — [`Self::from_env`], for a session on `paths`: what the pumps
+    /// call. With `settle_fit` on its new code it watches whether the path
+    /// carries the settle key frame.
+    pub fn for_paths(paths: &crate::media_paths::MediaPaths) -> Self {
+        Self::from_env().on_paths(paths)
+    }
+
+    pub(crate) fn on_paths(mut self, paths: &crate::media_paths::MediaPaths) -> Self {
+        let on = self.on && paths.is_new(crate::media_paths::MediaPath::SettleFit);
+        self.settle = on.then(|| {
+            let budget = self.budget.as_deref().map(Shadow::pump_bytes);
+            Box::new(crate::media_settle::SettleWatch::new(
+                budget.unwrap_or_default(),
+            ))
+        });
+        self
+    }
+
+    /// #5465 — whether the settle key frame the pump would ask for now is
+    /// withheld: the pumps' one question of it, asked where a motion burst has
+    /// ended and nowhere else, so no other key frame is ever held back. On a
+    /// constrained path FR-10's `relay_idr_thrift` alone answers. On a direct
+    /// one, whether the path carries a key frame in a time nobody notices
+    /// (`crate::media_settle`).
+    pub fn holds_settle(&self, constrained: bool, relay_idr_thrift: bool) -> bool {
+        if constrained {
+            return relay_idr_thrift;
+        }
+        let settle = self.settle.as_deref();
+        settle.is_some_and(|s| s.withholds(Instant::now()))
+    }
+
+    /// #5465 — the pump's look at how its last heavy frame goes, at each pass,
+    /// with the clock and the gauges as [`Self::observe`] takes them. A
+    /// verdict that turned is said once, on a relay too, where it only says
+    /// what the path is like.
+    fn look_at_settle(
+        &mut self,
+        session_id: ObjectId,
+        clock: impl FnOnce() -> Option<DeliveryClock>,
+        gauges: impl FnOnce() -> Option<GaugeReader>,
+    ) {
+        let Some(settle) = self.settle.as_mut() else {
+            return;
+        };
+        if let Some(t) = settle.pass(Instant::now(), clock, gauges) {
+            tracing::info!(
+                %session_id,
+                carries = !t.withheld,
+                load_bytes = t.load_bytes,
+                took_ms = ms_of(t.took),
+                key_bytes = t.key_bytes,
+                hold_s = t.hold.as_secs(),
+                "whether the path carries a settle key frame unnoticed; a direct one that does \
+                 not gets none (#5465)"
+            );
+        }
     }
 
     /// #5484 — the pump hands its encodes their share of the target
@@ -860,6 +950,9 @@ impl DeliverySampler {
     pub fn note_key_frame(&mut self) {
         if let Some(w) = self.watch.as_mut() {
             w.note_key_frame(tokio::time::Instant::now());
+        }
+        if let Some(s) = self.settle.as_mut() {
+            s.key();
         }
     }
 
@@ -922,6 +1015,7 @@ impl DeliverySampler {
             pair: PairWatch::default(),
             moved: false,
             watch: None,
+            settle: None,
         }
     }
 
@@ -1387,6 +1481,15 @@ impl DeliverySampler {
                 to.fast_retransmits.saturating_sub(from.fast_retransmits),
                 to.t3_expiries.saturating_sub(from.t3_expiries),
             ),
+            recovery: to.loss_recovery.then(|| {
+                (
+                    to.lost_by_time.saturating_sub(from.lost_by_time),
+                    to.lost_again.saturating_sub(from.lost_again),
+                    to.probes.saturating_sub(from.probes),
+                    to.reported_twice.saturating_sub(from.reported_twice),
+                    to.cuts_taken_back.saturating_sub(from.cuts_taken_back),
+                )
+            }),
         })
     }
 
@@ -1507,6 +1610,9 @@ impl DeliverySampler {
         }
         let target = encoder.map(|e| e.current_maxrate_bps());
         self.deadline.note_rate(self.measured_rate_bps(), target);
+        if let Some(encoder) = encoder {
+            governor.note_rungs(encoder.rungs()); // #5485
+        }
         if self.pass.acts() {
             return;
         }
@@ -1644,11 +1750,18 @@ impl DeliverySampler {
     /// ([`Shadow::on_pair`], D46 B1), and resets the shadow model's bracket
     /// (C11, [`RateGovernor::note_path_moved`]). A first pair is no change,
     /// and none read keeps the last ([`PairWatch`]).
-    fn on_pair(&mut self, pair: Option<RTCIceCandidatePair>, governor: &mut RateGovernor) {
+    pub(crate) fn on_pair(
+        &mut self,
+        pair: Option<RTCIceCandidatePair>,
+        governor: &mut RateGovernor,
+    ) {
         if self.pair.changed(pair.clone()) {
             governor.note_path_moved();
             if let Some(w) = self.watch.as_mut() {
                 w.note_carrier(tokio::time::Instant::now());
+            }
+            if let Some(s) = self.settle.as_mut() {
+                s.moved();
             }
         }
         if let Some(b) = self.budget.as_mut() {
@@ -1691,6 +1804,10 @@ impl DeliverySampler {
         byte_gate: bool,
     ) {
         self.beside_train(governor, Instant::now());
+        // #5485 — a slot held for a moment leaves the last rate standing.
+        if let Some(g) = pc.sctp().gauges() {
+            governor.note_send_limit(limit_by_loss(&g, constrained), Instant::now());
+        }
         let pass = match self.budget.as_mut() {
             Some(b) => b.gate(
                 pc,
@@ -1702,6 +1819,11 @@ impl DeliverySampler {
             None => Pass::today(byte_gate),
         };
         self.gate_pass(governor, session_id, pass);
+        self.look_at_settle(
+            session_id,
+            || pc.sctp().delivery_clock(),
+            || pc.sctp().gauges(),
+        );
     }
 
     /// [`Self::gate`] on the association's own handles, as the tcp_shape
@@ -1728,7 +1850,9 @@ impl DeliverySampler {
             ),
             None => Pass::today(byte_gate),
         };
-        self.gate_pass(governor, ObjectId::from_bytes([0; 12]), pass);
+        let session_id = ObjectId::from_bytes([0; 12]);
+        self.gate_pass(governor, session_id, pass);
+        self.look_at_settle(session_id, || Some(clock.clone()), || Some(gauges.clone()));
     }
 
     /// The gate's end: the pass is kept for the gate's terms, a stall the
@@ -1849,14 +1973,20 @@ impl DeliverySampler {
             b.on_handed(len);
             self.largest.note(Instant::now(), len);
         }
+        if let Some(s) = self.settle.as_mut() {
+            // With a budget the count is its own, and holds the frame already.
+            s.handed(Instant::now(), len, self.budget.is_none());
+        }
     }
 
     /// FR-148 D46 B1 — the send task's handle on the pump's unsent bytes, one
-    /// that counts nothing with the budget off.
+    /// that counts nothing with the budget and #5465's watch both off.
     pub fn pump_count(&self) -> PumpCount {
+        let settle = self.settle.as_deref();
         self.budget
             .as_deref()
             .map(Shadow::pump_count)
+            .or_else(|| settle.map(crate::media_settle::SettleWatch::pump_count))
             .unwrap_or_default()
     }
 
@@ -1925,6 +2055,15 @@ impl DeliverySampler {
     pub(crate) fn budget_mut(&mut self) -> Option<&mut Shadow> {
         self.budget.as_deref_mut()
     }
+}
+
+/// #5485 — the limit by loss, bits a second, for the governor; 0 for none. Only
+/// a pump lets it, and on a direct path only, where its encoder follows: a
+/// relayed session's does not, nor does that of a pipeline a session only
+/// follows, which has no pump of its own.
+fn limit_by_loss(g: &GaugeReader, constrained: bool) -> u64 {
+    g.let_limit(!constrained);
+    g.peek().limit.map_or(0, |l| l.bps)
 }
 
 impl Drop for DeliverySampler {
@@ -2002,6 +2141,8 @@ pub fn emit(session_id: ObjectId, line: &LineReport) {
                 rwnd_low = $q.rwnd_low,
                 pending_high = $q.pending_high,
                 loss = ?$q.loss,
+                recovery = ?$q.recovery,
+                limit = ?$q.limit,
             ] $($rest)*)
         };
         ([$($fields:tt)*] budget($b:ident) $($rest:tt)*) => {
@@ -2575,6 +2716,8 @@ mod tests {
                 rwnd_low: 0,
                 pending_high: 131_072,
                 loss: (0, 1),
+                recovery: Some((5, 2, 3, 1, 1)),
+                limit: Some((2_300_000, 1, 181, Some(LetGo::NotOurs))),
             }),
             budget: None,
             deadline: None,
@@ -2605,6 +2748,10 @@ mod tests {
             "rwnd_low=0",
             "pending_high=131072",
             "loss=(0, 1)",
+            // #5424 — the loss recovery's counts, where it is on.
+            "recovery=Some((5, 2, 3, 1, 1))",
+            // #5485 — the rate, why it started, and why it last let go.
+            "limit=Some((2300000, 1, 181, Some(NotOurs)))",
         ] {
             let at = rest
                 .find(want)
@@ -2783,6 +2930,8 @@ mod tests {
                 rwnd_low = q.rwnd_low,
                 pending_high = q.pending_high,
                 loss = ?q.loss,
+                recovery = ?q.recovery,
+                limit = ?q.limit,
                 "{LINE}"
             ),
             (None, None) => tracing::info!(
@@ -2812,6 +2961,8 @@ mod tests {
                 rwnd_low = q.rwnd_low,
                 pending_high = q.pending_high,
                 loss = ?q.loss,
+                recovery = ?q.recovery,
+                limit = ?q.limit,
                 budget_held = ?b.held,
                 budget_max = b.budget_max,
                 budget_out_max = b.out_max,
@@ -4001,7 +4152,8 @@ mod tests {
             .expect("the pump")..];
         let pump = &rest[..rest.find("\n}\n").expect("the pump's end")];
         for (call, n) in [
-            ("DeliverySampler::from_env().sharing(&media_paths)", 1),
+            ("DeliverySampler::for_paths(&media_paths)", 1),
+            (".sharing(&media_paths)", 1),
             (".encode_charged(&frame, delivery.share(target_fps))", 1),
             ("enc.encode(", 0),
             ("delivery.note_gate(", 1),
@@ -4331,6 +4483,7 @@ mod tests {
                 standing_ms,
                 gauges: Gauges::default(),
                 loss: (0, 0),
+                recovery: None,
             }),
         }
     }
@@ -5057,6 +5210,8 @@ mod tests {
                 rwnd_low: 700_000,
                 pending_high: 131_072,
                 loss: (3, 2),
+                recovery: None,
+                limit: None,
             })
         );
     }
@@ -6154,6 +6309,9 @@ pub(crate) mod shaped_link {
     /// queue's wire time counts them.
     struct Policer {
         bps: u64,
+        /// #5485 — from each instant on, another rate; `u64::MAX` is none:
+        /// everything passes.
+        then: Vec<(Instant, u64)>,
         /// The bucket's depth, bits times 10^9.
         depth: u64,
         /// The last fill's instant, and what the bucket held after it.
@@ -6167,8 +6325,9 @@ pub(crate) mod shaped_link {
             let depth = depth_bytes.saturating_mul(8_000_000_000);
             Self {
                 bps,
+                then: Vec::new(),
                 depth,
-                bucket: StdMutex::new((Instant::now(), depth)),
+                bucket: StdMutex::new((link_now(), depth)),
                 drops: AtomicU64::new(0),
             }
         }
@@ -6180,9 +6339,11 @@ pub(crate) mod shaped_link {
             let (last, held) = *bucket;
             let ns =
                 u64::try_from(now.saturating_duration_since(last).as_nanos()).unwrap_or(u64::MAX);
-            let held = held
-                .saturating_add(ns.saturating_mul(self.bps))
-                .min(self.depth);
+            let then = self.then.iter().rev().find(|t| t.0 <= now);
+            let held = match then.map_or(self.bps, |t| t.1) {
+                u64::MAX => self.depth,
+                bps => held.saturating_add(ns.saturating_mul(bps)).min(self.depth),
+            };
             let cost = (len as u64).saturating_mul(8_000_000_000);
             let passes = held >= cost;
             *bucket = (now.max(last), if passes { held - cost } else { held });
@@ -6450,7 +6611,7 @@ pub(crate) mod shaped_link {
 
     impl Shaper {
         fn send(&self, b: &[u8]) {
-            let now = Instant::now();
+            let now = link_now();
             // FR-148 P3-3 (R7): a packet the link drops is in the tap too.
             let dropped = || self.watch.tapped(|t| t.put(now, None, b));
             if self.drop_every > 0
@@ -6536,6 +6697,19 @@ pub(crate) mod shaped_link {
         /// its queue, filled at `bps` and `depth_bytes` deep ([`Policer`]).
         pub(crate) fn with_policer(mut self, bps: u64, depth_bytes: u64) -> Self {
             self.out.policer = Some(Policer::new(bps, depth_bytes));
+            self
+        }
+
+        /// #5485 — as [`Self::with_policer`], and from each instant of
+        /// `then` on it is filled at another rate.
+        pub(crate) fn with_policer_then(
+            mut self,
+            bps: u64,
+            depth_bytes: u64,
+            then: Vec<(Instant, u64)>,
+        ) -> Self {
+            let policer = Policer::new(bps, depth_bytes);
+            self.out.policer = Some(Policer { then, ..policer });
             self
         }
 
@@ -6706,7 +6880,7 @@ pub(crate) mod shaped_link {
             bps,
             one_way,
             queue,
-            next_free: StdMutex::new(Instant::now()),
+            next_free: StdMutex::new(link_now()),
             due: due_tx,
             drop_every,
             full_packets: AtomicU64::new(0),
@@ -6744,7 +6918,7 @@ pub(crate) mod shaped_link {
             bps,
             one_way,
             queue,
-            next_free: StdMutex::new(Instant::now()),
+            next_free: StdMutex::new(link_now()),
             due: due_tx,
             drop_every: 0,
             full_packets: AtomicU64::new(0),
@@ -6969,7 +7143,7 @@ pub(crate) mod shaped_link {
             bps,
             one_way,
             queue,
-            next_free: StdMutex::new(Instant::now()),
+            next_free: StdMutex::new(link_now()),
             due: due_tx,
             drop_every: 0,
             full_packets: AtomicU64::new(0),
@@ -7027,17 +7201,17 @@ pub(crate) mod shaped_link {
         async fn recv(&self, buf: &mut [u8]) -> UResult<usize> {
             // FR-148 4b-4 — the reader waits from here until a packet is
             // handed to it.
-            *self.out.watch.parked.lock().unwrap() = Some(Instant::now());
+            *self.out.watch.parked.lock().unwrap() = Some(link_now());
             let got = self.inbox.lock().await.recv().await;
             *self.out.watch.parked.lock().unwrap() = None;
             match got {
                 Some(p) => {
                     self.out.watch.note(|m| {
-                        m.first_in.get_or_insert_with(Instant::now);
+                        m.first_in.get_or_insert_with(link_now);
                     });
                     // FR-148 P3-3 (R7): what the association is handed, and
                     // when.
-                    self.out.watch.tapped(|t| t.hand(Instant::now(), &p));
+                    self.out.watch.tapped(|t| t.hand(link_now(), &p));
                     let n = p.len().min(buf.len());
                     buf[..n].copy_from_slice(&p[..n]);
                     Ok(n)
@@ -7053,12 +7227,12 @@ pub(crate) mod shaped_link {
             // mark on.
             self.out
                 .watch
-                .note(|m| m.sent.push((Instant::now(), b.len() as u64)));
+                .note(|m| m.sent.push((link_now(), b.len() as u64)));
             // FR-148 D51 — a full first hop holds the write until the
             // bottleneck has taken enough of what waits.
             if let Some(hop) = self.out.hop {
                 loop {
-                    let want = self.out.backlog(Instant::now()) + b.len() as u64;
+                    let want = self.out.backlog(link_now()) + b.len() as u64;
                     if want <= hop {
                         break;
                     }
@@ -7137,6 +7311,7 @@ pub(crate) mod shaped_link {
             max_receive_buffer_size: rwnd,
             max_message_size: 0,
             max_packet_size: 0,
+            loss_recovery: false,
             name: name.to_owned(),
         };
         let (agent, viewer) = match path {
@@ -9539,6 +9714,7 @@ pub(crate) mod shaped_link {
                 max_receive_buffer_size: rwnd,
                 max_message_size: 0,
                 max_packet_size: 0,
+                loss_recovery: false,
                 name: name.to_owned(),
             };
             let (agent, viewer) = match path {
@@ -13831,7 +14007,7 @@ pub(crate) mod shaped_link {
                 let counts = Arc::clone(&counts);
                 async move {
                     while let Some(f) = queued.recv().await {
-                        if bound.is_some_and(|bound| f.queued_at.elapsed() > bound) {
+                        if bound.is_some_and(|bound| link_now() - f.queued_at > bound) {
                             counts.dropped_stale.fetch_add(1, Ordering::Relaxed);
                             counts.dropped(f.packet);
                             continue;
@@ -13848,7 +14024,7 @@ pub(crate) mod shaped_link {
                 mux,
                 fragments,
                 counts,
-                start: Instant::now(),
+                start: link_now(),
             }
         }
 
@@ -13889,12 +14065,12 @@ pub(crate) mod shaped_link {
                 let frames = frames_of(b, packet, self.fragments);
                 packets.push(RelayPacket {
                     frames: u8::try_from(frames.len()).unwrap(),
-                    at_ms: u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    at_ms: u64::try_from((link_now() - self.start).as_millis()).unwrap_or(u64::MAX),
                     ..read_packet(b)
                 });
                 (packet, frames)
             };
-            let queued_at = Instant::now();
+            let queued_at = link_now();
             for bytes in frames {
                 self.counts.frames.fetch_add(1, Ordering::Relaxed);
                 let frame = RelayFrame {
@@ -14011,6 +14187,15 @@ pub(crate) mod shaped_link {
             self
         }
     }
+
+    /// #5424 — the link's clock: tokio's, which is std's in a running test and
+    /// stands still between events in one started paused, so a cell on it is
+    /// the same on every run and on every host, whatever its timer's tick.
+    fn link_now() -> Instant {
+        tokio::time::Instant::now().into_std()
+    }
+
+    mod loss_recovery;
 }
 
 /// FR-148 P0 step 4b-6 — the fences, as the delivery sampler holds them. With
@@ -14079,6 +14264,8 @@ mod fences {
                     rwnd_low = $q.rwnd_low,
                     pending_high = $q.pending_high,
                     loss = ?$q.loss,
+                    recovery = ?$q.recovery,
+                    limit = ?$q.limit,
                 ] $($rest)*)
             };
             ([$($fields:tt)*] budget($b:ident) $($rest:tt)*) => {

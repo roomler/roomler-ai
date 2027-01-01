@@ -25,8 +25,11 @@
 #   ROOMLER__MEDIASOUP__ANNOUNCED_IP  the address browsers send RTP to. `127.0.0.1`
 #                                     works only for calls made on this machine.
 #                                     Set it to the host's LAN or public IP.
-#   RTC_MIN_PORT / RTC_MAX_PORT       mapped below. 32 ports is enough to try
-#                                     the product; widen for real use.
+#   ROOMLER_MEDIA_MAX_PORT            the last media port; the first is 40000. Each
+#                                     participant takes 2, so the default, 40031, holds
+#                                     16 at once in all calls together. One line in
+#                                     .env.selfhost raises it: docs/self-hosting.md,
+#                                     "More people in calls".
 #
 # Don't give the `roomler` service `network_mode: host` to get past this: the
 # server finds its datastores by service name, those names stop resolving on the
@@ -129,65 +132,53 @@ services:
 
   # TURN relay. Only needed when two peers can punch no direct path AND you want
   # a relay you own; the DERP floor over the API's own :443 already guarantees
-  # connectivity without it. Comment the service out if you don't want it —
-  # nothing else depends on it, and its ports on `roomler` can go with it.
+  # connectivity without it. Don't want one? Put `ROOMLER_RELAY=off` in .env.selfhost: the
+  # server then starts no relay and hands out no relay address (docs/self-hosting.md,
+  # "Running without the relay").
+  #
+  # This service runs no relay. It lays coturn's program and libraries, the pinned
+  # image's own, into a volume and ends with `Exited (0)`, as `minio-init` does. The relay
+  # runs inside the `roomler` container, below, so whatever brings the server back brings
+  # the relay back with it (#3383). Its flags are in `roomler`'s `command:`.
   #
   # Pinned by digest because `latest` once moved to a release that exits on a flag
   # this file passed, and the only symptom was a relay that never answered. Before
   # you move the pin, and whenever you wonder if it is healthy:
   #   bash scripts/selfhost-coturn-check.sh       (docs/self-hosting.md, "The TURN relay")
-  #
-  # It runs in the server's network namespace, because a browser asks the relay for
-  # the SFU at the public address, and coturn rewrites that address to its own before
-  # it sends. Only when the SFU listens on coturn's own address does that packet
-  # reach a call. So its ports are published by `roomler`, below, and `up -d` runs for
-  # the whole file: `up -d roomler` replaces the server and leaves coturn stopped.
   coturn:
-    image: coturn/coturn:4.18.0-r0@sha256:bbefd3e1fdfdc0d58770fe01b581fd8b00d9f3a5580d00acb77cf719a6bc78e3
-    restart: unless-stopped
-    network_mode: service:roomler
-    # The user database the image ships. With --use-auth-secret coturn keeps nothing here.
+    image: &coturn_image coturn/coturn:4.18.0-r0@sha256:bbefd3e1fdfdc0d58770fe01b581fd8b00d9f3a5580d00acb77cf719a6bc78e3
+    restart: "no"
+    network_mode: none
+    user: "0:0"
     volumes:
       - coturn_data:/var/lib/coturn
-    # When the server's process dies, Docker brings it back in a new namespace and
-    # leaves coturn in the old one, with no address, still `running`. So coturn ends
-    # itself, and its restart policy brings it back into the new one. `init` makes
-    # PID 1 a process that always takes that signal and passes it on.
-    init: true
-    healthcheck:
-      test: ["CMD-SHELL", "hostname -I | grep -q '[0-9]' || { kill 1; exit 1; }"]
-      interval: 10s
-      timeout: 5s
+    environment:
+      COTURN_RELAY: "${ROOMLER_RELAY:-on}"
+    entrypoint: ["sh", "-ec"]
+    # `cp` leaves the file's capabilities behind, on purpose: the relay needs none.
     command:
-      - --listening-port=3478
-      - --fingerprint
-      - --use-auth-secret
-      - --static-auth-secret=${ROOMLER_TURN_SECRET:?set ROOMLER_TURN_SECRET in .env.selfhost}
-      - --realm=${ROOMLER_TURN_REALM:-roomler.local}
-      - --no-tls
-      # The image's own default command sets this; a `command:` here replaces it.
-      - --log-file=stdout
-      - --no-multicast-peers
-      # A relay can only be UDP. Browsers and the agent's TURN client never ask for
-      # anything else, and TCP to this server stays. A TCP relay would reach every
-      # TCP listener on the address allowed below, the API included.
-      - --no-tcp-relay
-      # Refuse to relay to private ranges — an open TURN server that can reach
-      # your LAN is a proxy into your LAN for anyone who obtains a credential.
-      - --denied-peer-ip=10.0.0.0-10.255.255.255
-      - --denied-peer-ip=172.16.0.0-172.31.255.255
-      - --denied-peer-ip=192.168.0.0-192.168.255.255
-      # The same for the range overlay meshes use, this product's included.
-      - --denied-peer-ip=100.64.0.0-100.127.255.255
-      - --external-ip=${ROOMLER_PUBLIC_IP:-127.0.0.1}
-      # The one exception to those lines: this namespace's own address, computed at
-      # each start because it moves. It is what coturn rewrites the public address
-      # to. On it, UDP reaches only ports published above. Docker's other containers
-      # and its gateway stay refused.
-      - --relay-ip=$$(hostname -I | grep -oE '[0-9]+([.][0-9]+){3}' | head -1)
-      - --allowed-peer-ip=$$(hostname -I | grep -oE '[0-9]+([.][0-9]+){3}' | head -1)
-      - --min-port=49152
-      - --max-port=49252
+      - |
+        cd /var/lib/coturn
+        rm -rf next
+        if [ "$$COTURN_RELAY" = off ]; then
+          rm -rf relay
+          echo "ROOMLER_RELAY is off: no relay"
+          exit 0
+        fi
+        mkdir -p next/var/lib/coturn next/var/run next/tmp
+        for f in /usr/bin/turnserver $$(ldd /usr/bin/turnserver | grep -o '/[^ ]*'); do
+          cp -L --parents "$$f" next/
+        done
+        cp turndb next/var/lib/coturn/
+        # Every `up -d` runs this again. The same files stay where they are, because the
+        # relay that runs has them open.
+        if diff -r next relay > /dev/null 2>&1; then
+          rm -rf next
+        else
+          rm -rf relay
+          mv next relay
+        fi
+        echo "coturn's files are ready"
 
   roomler:
     # Two ways to get this running, and the fast one is the default:
@@ -206,7 +197,7 @@ services:
     # image has an exact tag and no digest: `up -d --build` cannot tag a build with
     # one (`failed to solve: build tag cannot contain a digest`). A release moves
     # this default in a commit, so `git pull` then `pull` is the upgrade.
-    image: ${ROOMLER_IMAGE:-ghcr.io/roomler/roomler-ai:v0.4.267}
+    image: ${ROOMLER_IMAGE:-ghcr.io/roomler/roomler-ai:v0.4.271}
     build:
       context: .
       args:
@@ -223,11 +214,80 @@ services:
       mongo: { condition: service_healthy }
       redis: { condition: service_healthy }
       minio: { condition: service_healthy }
+      coturn: { condition: service_completed_successfully }
+    # The server, and beside it the relay: a loop that starts coturn again whenever it ends.
+    # The server stays the container's first process, so the container ends when the server
+    # does and never because of the relay, which is optional.
+    #
+    # They share the container for two reasons. A browser asks the relay for the SFU at the
+    # public address, and coturn rewrites that address to its own before it sends, so the SFU
+    # has to listen on coturn's own address. And a second container that joins this one's
+    # network is lost for good when Docker starts it at a moment this one is down (#3383).
+    #
+    # coturn still sees only its own files: it runs as `nobody`, in a root directory that
+    # holds nothing but them, with an empty environment and no capability.
+    command:
+      - bash
+      - -c
+      - |
+        relay() {
+          while :; do
+            # This container's own address. It moves, so it is read at each start.
+            ip="$$(hostname -I | grep -oE '[0-9]+([.][0-9]+){3}' | head -1)"
+            env -i /usr/sbin/chroot --userspec=65534:65534 --groups= /opt/coturn/relay \
+              /usr/bin/turnserver "$$@" --relay-ip="$$ip" --allowed-peer-ip="$$ip" 2>&1
+            echo "coturn ended with exit $$?, and starts again in 5 s"
+            sleep 5
+          done | sed -u 's/^/coturn | /'
+        }
+        case "$$COTURN_RELAY" in
+          # No relay here, so no address of one is handed out.
+          off) unset ROOMLER__TURN__URL ROOMLER__TURN__SHARED_SECRET ;;
+          on) relay "$$@" & ;;
+          *)
+            echo "coturn | ROOMLER_RELAY is neither on nor off, so the relay runs: '$$COTURN_RELAY'"
+            relay "$$@" &
+            ;;
+        esac
+        exec /entrypoint.sh
+      - relay
+      # coturn's flags, from here to the end of the list.
+      - --listening-port=3478
+      - --fingerprint
+      - --use-auth-secret
+      - --static-auth-secret=${ROOMLER_TURN_SECRET:?set ROOMLER_TURN_SECRET in .env.selfhost}
+      - --realm=${ROOMLER_TURN_REALM:-roomler.local}
+      - --no-tls
+      - --log-file=stdout
+      - --no-multicast-peers
+      # A relay can only be UDP. Browsers and the agent's TURN client never ask for
+      # anything else, and TCP to this server stays. A TCP relay would reach every
+      # TCP listener on the address allowed below, the API included.
+      - --no-tcp-relay
+      # Refuse to relay to private ranges — an open TURN server that can reach
+      # your LAN is a proxy into your LAN for anyone who obtains a credential.
+      # The one exception is --allowed-peer-ip above, this container's own address. It is
+      # what coturn rewrites the public address to. On it, UDP reaches only ports published
+      # below. Docker's other containers and its gateway stay refused.
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
+      # The same for the range overlay meshes use, this product's included.
+      - --denied-peer-ip=100.64.0.0-100.127.255.255
+      - --external-ip=${ROOMLER_PUBLIC_IP:-127.0.0.1}
+      - --min-port=49152
+      - --max-port=49252
+    volumes:
+      - coturn_data:/opt/coturn:ro
+    # A moved coturn pin replaces this container too, or the old coturn would run on.
+    labels:
+      ai.roomler.coturn-image: *coturn_image
     ports:
       - "${ROOMLER_HTTP_PORT:-8080}:80"
-      # Conference media. Must match RTC_MIN_PORT/RTC_MAX_PORT below.
-      - "40000-40031:40000-40031/udp"
-      - "40000-40031:40000-40031/tcp"
+      # Conference media: 2 ports a participant, over UDP and over TCP. The server is told
+      # the same range below, so ROOMLER_MEDIA_MAX_PORT moves both.
+      - "40000-${ROOMLER_MEDIA_MAX_PORT:-40031}:40000-${ROOMLER_MEDIA_MAX_PORT:-40031}/udp"
+      - "40000-${ROOMLER_MEDIA_MAX_PORT:-40031}:40000-${ROOMLER_MEDIA_MAX_PORT:-40031}/tcp"
       # TURN and the ports it relays on: coturn runs in this service's namespace.
       - "3478:3478/udp"
       - "3478:3478/tcp"
@@ -253,11 +313,13 @@ services:
       # ── conference media ───────────────────────────────────────────────────
       ROOMLER__MEDIASOUP__ANNOUNCED_IP: ${ROOMLER_ANNOUNCED_IP:-127.0.0.1}
       ROOMLER__MEDIASOUP__RTC_MIN_PORT: "40000"
-      ROOMLER__MEDIASOUP__RTC_MAX_PORT: "40031"
+      ROOMLER__MEDIASOUP__RTC_MAX_PORT: "${ROOMLER_MEDIA_MAX_PORT:-40031}"
       ROOMLER__MEDIASOUP__NUM_WORKERS: ${ROOMLER_MEDIASOUP_WORKERS:-2}
-      # ── TURN (see the coturn service above) ────────────────────────────────
+      # ── TURN (see `command:` above) ────────────────────────────────
       ROOMLER__TURN__URL: ${ROOMLER_TURN_URL:-turn:127.0.0.1:3478}
       ROOMLER__TURN__SHARED_SECRET: ${ROOMLER_TURN_SECRET}
+      # `off` starts no relay and takes the two lines above away.
+      COTURN_RELAY: "${ROOMLER_RELAY:-on}"
       # ── first-run ergonomics ───────────────────────────────────────────────
       # No SMTP is configured out of the box, so activation mail cannot be sent
       # and an account that must be activated by email would be unreachable.

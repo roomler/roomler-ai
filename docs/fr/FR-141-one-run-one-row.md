@@ -115,7 +115,7 @@ What each layer has to do. The daemon needs nothing new: FR-43 P3a, P3b and P3d 
 |---|---|---|
 | Pages (`app.js`, `index.html`) | "both" = two rows; a second token field | "Screen and private network" = one row while `wizard_macos_one_row` is on; one token field; Done names one row |
 | Roles and tokens (`role.rs`, `commands.rs`, `pairing.rs`) | `wants_root_half` → `halves: 2`, a root token and a person's token | a third shape beside "screen only" and "two rows": one token, `halves: 1`, which enrolls the ROOT half |
-| Enrollment (`orchestrator_unix.rs:1017-1118`) | the root half as `<name>-daemon`, overlay on | the root half under the person's own name, overlay on, with `macos_supervise_gui_worker` and `macos_one_row` set as `enroll --one-row` sets them (`agents/roomlerd/src/app.rs:9977-9980`); no person's enrollment, no `--user-steps` |
+| Enrollment (`orchestrator_unix.rs:1017-1118`) | the root half as `<name>-daemon`, overlay on | the root half under the person's own name, overlay on, with `macos_supervise_gui_worker` and `macos_one_row` set as `enroll --one-row` sets them (`agents/roomlerd/src/app.rs:9886-9889`); no person's enrollment, no `--user-steps` |
 | Privileged half (`install.sh --privileged-steps --config-from`) | marker, package, config placed, daemon started | as built (#4152), `--privileged-steps --one-row --config-from FILE`, in `install_macos_one_row_half` (`install.sh:1139-1184`): a root config there already stops it, unless it holds this attempt's own `agent_id` (a Retry's); the marker; root's config placed, or the Retry's kept; ONE package run, whose guard reads the switch, removes the LaunchAgent and starts the root half (`postinstall:380-432`); then the binary's `enroll --help` must list `--one-row`, the belt the terminal's form has too (`install.sh:1077-1082`). The terminal's `--one-row` on a Mac that is one row already runs the package only (`install.sh:1047-1065`). The two-row form stops on a root config that is one row already (the 2026-11-21 line below) |
 | Server pairing (`crates/modules/fleet/src/pairing.rs:326-334`) | `halves: 2` for a macOS daemon only | no change: `halves: 1` is accepted for every OS. `halves: 2` stays for two-row installs and older wizards. The `/pair` page shows its two-entries note only for `halves === 2` (`ui/src/views/pair/PairView.vue:110-111`) |
 | Server features (`/api/setup/features`) | `wizard_macos_daemon` | a new key, `wizard_macos_one_row`, default off |
@@ -229,14 +229,14 @@ P0 decides its shape. What the code already gives: the root half's hardware id a
 (`orchestrator_unix.rs:974-1012`). What it lacks on a Mac: any look at the root daemon before the enroll
 (`root_identity.rs:67-79`). The privileged half runs as root and can read the root's config as
 `root_config_says` does (`install.sh:1019-1023`), and the root daemon's `Status` already reports `gui_worker.one_row`
-(`crates/localapi/src/lib.rs:496`, `:561-573`). So a one-row or supervised Mac is told apart, and the wizard enrolls no
+(`crates/localapi/src/lib.rs:512`, `:577-589`). So a one-row or supervised Mac is told apart, and the wizard enrolls no
 person's half on it and says why.
 
 - **2026-11-20, narrowed and built first (decision D2-A, the operator's 2A on #971's part 2):** a Mac whose root daemon
   says it is one row gets no install and no pairing at all, not a package-only road (which waits for a field need).
   The wizard runs as the person and cannot read root's config, so it asks the root daemon itself over the person
   socket root serves the console user (`/var/run/roomler-person/<uid>.sock`), which admits `status`
-  (`crates/localapi/src/lib.rs:3903-3905`) and passes it through whole (`:4032-4054`). The read is bounded to 3 s and
+  (`crates/localapi/src/lib.rs:3958-3960`) and passes it through whole (`:4087-4109`). The read is bounded to 3 s and
   believed only from a socket root serves; unknown is never one row. The stop is one decision
   (`agents/roomler-setup/src/reinstall_guard.rs`, `stop`) asked on the Welcome page, at pairing start and in the
   install's preflight. It sits behind `wizard_reinstall_guard`, default on, NOT behind P2's switch: the terminal makes
@@ -254,9 +254,9 @@ person's half on it and says why.
     writes it, a finished revert removes it (`:4639-4651`), and with no copy the revert says only "nothing to revert"
     (`:4739-4744`). `/etc/roomler` is 0755, so the person's wizard can `stat` it. `roomlerd uninstall --as-service`
     is not named: it keeps the config. The words are `stop_text`'s (`agents/roomler-setup/src/reinstall_guard.rs`).
-  - **A wizard started as root asks as well.** Root has no person socket (`crates/localapi/src/lib.rs:6020-6024`), so
-    it asks the system socket (`:5076-5078`), the root daemon's own, through the same root-only connect
-    (`:6357-6360`): `status` alone, under the same 3 s bound, believed only through `one_row_from`. A person's road is
+  - **A wizard started as root asks as well.** Root has no person socket (`crates/localapi/src/lib.rs:6127-6131`), so
+    it asks the system socket (`:5134-5136`), the root daemon's own, through the same root-only connect
+    (`:6425-6428`): `status` alone, under the same 3 s bound, believed only through `one_row_from`. A person's road is
     unchanged, and a person with no person socket asks nothing, never the system socket (`socket_to_ask`). The only
     root road on a Mac is a person starting the wizard as root: it never elevates itself there
     (`crates/roomler-setup-core/src/elevation.rs:231-235`), its command line has no headless mode
@@ -266,7 +266,7 @@ person's half on it and says why.
 ### 4. The terminal and the web dialog (P4)
 
 - `install.sh --overlay` on Linux, opt-in: with `--system` the TUN, per-user the netstack, as the wizard does. The
-  default stays off, as the daemon's hint says (`service.rs:556-567`, and its test at `:2990-3002`).
+  default stays off, as the daemon's hint says (`service.rs:556-567`, and its test at `:3002-3014`).
 - The dialog's Linux note says what a system install shows today (`enrollCommands.ts:239-241`). Its macOS block
   puts the wizard first where the server offers it (`enrollCommands.ts:198-203`) and says what the one-liner
   installs.
@@ -322,6 +322,10 @@ on the Devices page.
 - [ ] **AC11**: the web dialog's Linux and macOS blocks say what each path installs, read on the live page.
 - [ ] **AC12**: docs updated in house style (tables, mermaid where a flow is drawn, `file:line` anchors), linked
   from a row in `docs/README.md`.
+- [ ] **AC13** (from FR-43, #971, merged here on 2026-12-31): the plain install command makes a Mac that is not
+  enrolled yet one row, and a Mac that is enrolled keeps its layout (#4106, built and reviewed). It merges after AC1's
+  and AC2's read (D2). Read in the field: two rows before, one row that streams after, and a two-row Mac that stays two.
+  With it `docs/platform-support.md` stops saying two rows by default.
 
 ## Open decisions
 
@@ -339,8 +343,8 @@ runs (the last item).
   person's delete.
 - **D2. Does `macos_one_row`'s default flip for script installs too (#971), or only the wizard's? Decided
   2026-11-11, as recommended:** the wizard's first (P2's switch), and the script's after the same field read, as
-  #971's own decision. Cost: for a while the wizard and the one-liner give a Mac different row counts, and the
-  dialog has to say which.
+  #971's own decision (AC13, since #971 was merged here). Cost: for a while the wizard and the one-liner give a Mac
+  different row counts, and the dialog has to say which.
 - **D3. What the Linux system card says until FR-142 ships. Decided 2026-11-11, as recommended:** name the three
   missing features and the two desktops, point at the per-user card for them, with its outbound-only mesh named,
   and promise nothing on Wayland beyond the clipboard: a per-user install does not read or switch the layout or

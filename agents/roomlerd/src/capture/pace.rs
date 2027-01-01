@@ -2626,11 +2626,18 @@ mod tests {
         const READS: &[(&str, usize)] =
             &[("capture/mod.rs", 2), ("system_context/capture_pump.rs", 2)];
         // A file that is a test module of its own.
-        const TEST_FILES: &[(&str, &str, &str)] = &[(
-            "peer/vp9_stage/two_clocks.rs",
-            "peer/vp9_stage.rs",
-            "mod two_clocks;",
-        )];
+        const TEST_FILES: &[(&str, &str, &str)] = &[
+            (
+                "peer/vp9_stage/two_clocks.rs",
+                "peer/vp9_stage.rs",
+                "mod two_clocks;",
+            ),
+            (
+                "media_share/notice_tests.rs",
+                "media_share.rs",
+                "mod notice_tests;",
+            ),
+        ];
         // The override, at whatever indent its impl stands.
         const OVERRIDE: &str = "fn paced_by_stage(&self) -> bool {";
 

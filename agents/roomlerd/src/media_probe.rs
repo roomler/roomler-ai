@@ -3565,7 +3565,7 @@ mod line_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicU32, AtomicUsize};
 
@@ -5288,7 +5288,7 @@ mod tests {
     /// `Pair` connects them (every candidate in the SDP) and the viewer's
     /// `video` channel open. The viewer's end of each channel the device
     /// opens comes on the receiver.
-    pub(super) async fn connected() -> (
+    pub(crate) async fn connected() -> (
         Arc<RTCPeerConnection>,
         Arc<RTCPeerConnection>,
         mpsc::UnboundedReceiver<Arc<RTCDataChannel>>,

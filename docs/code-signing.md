@@ -195,7 +195,7 @@ installing it, and is also bound to the release it claims to be: the Windows
 | Artifact | Workflow | Mechanism |
 |---|---|---|
 | `roomlerd.exe`, `roomler.exe` **inside** both MSIs | release-agent | sign-windows, *before* `cargo wix` harvests |
-| `roomler_msi_ca.dll` in the perMachine MSI's Binary table (#3375: msiexec extracts and loads it on every upgrade) | release-agent | sign-windows with the payload; the lane then reads it out of the built MSI and asserts the payload's signer and its imports (`.github/workflows/release-agent.yml:2203`) |
+| `roomler_msi_ca.dll` in the Binary table of both MSIs (#3375, the perUser one since #5494: msiexec extracts and loads it on every upgrade) | release-agent | sign-windows with the payload; the lane then reads it out of the built MSI and asserts the payload's signer and its imports (`.github/workflows/release-agent.yml:2203`) |
 | perUser + perMachine `.msi` | release-agent | sign-windows, before the size-budget/sha256 steps |
 | `roomler-desktop-<v>….exe` | release-agent | sign-windows |
 | `roomlerd-<v>-aarch64-apple-darwin.pkg` | release-agent | inline codesign → productbuild → notarytool → staple → **verify** |
@@ -317,7 +317,7 @@ signs.
 Both halves check every file's **build provenance**, the `.sha256` and `.asc` sidecars and the
 release key included, and a file with no attestation fails the gate (#4914). The release workflows
 attest exactly the folder they publish (`subject-path: 'release/*'`, after the GPG step,
-`.github/workflows/release-agent.yml:3819`), so a file without one is not what the build
+`.github/workflows/release-agent.yml:3827`), so a file without one is not what the build
 published: a hand upload or a swap. Provenance has two eras. GitHub keeps an attestation with the
 owner it was made under, and the repository's move from the user `gjovanov` to the `roomler`
 organisation on 2026-12-08 at 20:45Z left the older ones with the user:
@@ -363,7 +363,7 @@ keeps the version it is already running.
 | Embedded version vs manifest claim | `artifact_version::verify_artifact_version` | *Which release* are they? | every installable: the `.msi`, and since FR-97 P6a the `.deb`, `.pkg` and tarball |
 
 Before any of them, the asset's name is checked: an asset's name must be a plain file name
-(`plain_file_name`, `agents/roomlerd/src/updater.rs:1614`). Any other name is refused before
+(`plain_file_name`, `agents/roomlerd/src/updater.rs:1738`). Any other name is refused before
 anything is downloaded or written. Where the manifest comes from does not change these gates. The
 update check, the tray refresh, the Linux companion's sync and a pinned release all read it from
 the update feed on roomler.ai (#3818), and a pinned release can also come from GitHub's by-tag
@@ -401,7 +401,7 @@ installed. Measured on 0.4.143 before the fix: a feed offering `agent-v0.4.999`
 with the signed 0.4.142 `.deb` passed the `.asc` gate and was staged for
 install (FR-97 §8). Each format now states its own version inside the signed
 bytes, and the updater refuses when it disagrees with the tag
-(`updater.rs:1581`):
+(`updater.rs:1705`):
 
 | Format | Where the artifact states its version | Read by | Anchor |
 |---|---|---|---|
