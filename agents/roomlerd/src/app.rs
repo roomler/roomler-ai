@@ -5056,6 +5056,13 @@ async fn run_cmd(
     if let Some(guard) = &canary_guard {
         roomlerd::run_end::share_canary_guard(guard);
     }
+    // FR-171 — where the servers answered before, for a start whose lookup takes long.
+    // Not on a view either: its server is this computer's own.
+    let last_addresses = if unenrolled {
+        Default::default()
+    } else {
+        roomlerd::last_address::LastAddresses::beside(config_path)
+    };
 
     // If the crash counter has tripped the rollback threshold AND we
     // have a known-good fallback to roll back TO that isn't this same
@@ -5347,6 +5354,7 @@ async fn run_cmd(
     // #4352 — the row this run starts as, kept for its stop: an ephemeral run
     // removes this row and no other, whatever the file names by then.
     let run_row = updater::RunRow::of(&cfg);
+    let org_addresses = last_addresses.clone();
     let org_ctx_for = move |org: &config::OrgEntry| {
         signaling::OrgCtx::secondary(
             &org.label,
@@ -5355,6 +5363,7 @@ async fn run_cmd(
         .with_renewal(token_renewal)
         .with_rekey(rekey_for())
         .with_key_orders(key_orders_for())
+        .with_last_addresses(org_addresses.clone())
     };
     let org_ctxs: Vec<signaling::OrgCtx> = org_partition
         .iter()
@@ -5588,7 +5597,9 @@ async fn run_cmd(
     // registry `NodeStatus.orgs` reads. A secondary's row holds the handles of
     // its loop (connected flag / terminal-error slot / OrgCtx), so the start of
     // a loop puts a row of its own in the place of the one from here.
-    let primary_ctx = signaling::OrgCtx::primary(primary_token.clone()).with_renewal(token_renewal);
+    let primary_ctx = signaling::OrgCtx::primary(primary_token.clone())
+        .with_renewal(token_renewal)
+        .with_last_addresses(last_addresses.clone());
     let primary_ctx = if unenrolled {
         primary_ctx.unenrolled()
     } else {

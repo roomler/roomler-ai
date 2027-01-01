@@ -466,8 +466,8 @@ TUN, and the end of a generation that logs it tells the two cases apart:
 
 | Line | Logged by | Means |
 |---|---|---|
-| `overlay: boot reconcile — dropped stale routes left by a previous generation …` | a start (`agents/roomlerd/src/lib.rs:555`) | the process before it never purged them: it crashed, was killed or lost power, or its purge failed |
-| `overlay: exit purge — dropped the overlay's routes from its TUN …` | an exit (`agents/roomlerd/src/lib.rs:505`) | routine: an exit drops the routes it leaves, so none black-holes while no daemon runs |
+| `overlay: boot reconcile — dropped stale routes left by a previous generation …` | a start (`agents/roomlerd/src/lib.rs:557`) | the process before it never purged them: it crashed, was killed or lost power, or its purge failed |
+| `overlay: exit purge — dropped the overlay's routes from its TUN …` | an exit (`agents/roomlerd/src/lib.rs:507`) | routine: an exit drops the routes it leaves, so none black-holes while no daemon runs |
 
 Older agents log the boot line at both ends, so on them an update's own exit
 reads like a stale-route find.
@@ -586,14 +586,14 @@ sequenceDiagram
 
 | Rule | Where | Why |
 |---|---|---|
-| The start waits for the DNS purge for `START_DNS_PURGE_WAIT`, 10 s | `agents/roomlerd/src/lib.rs:521`, `:542`, called at `agents/roomlerd/src/app.rs:4897` | Unloaded, the purge ends in under 2 s. Only a host that cannot run the child reaches the bound |
+| The start waits for the DNS purge for `START_DNS_PURGE_WAIT`, 10 s | `agents/roomlerd/src/lib.rs:523`, `:544`, called at `agents/roomlerd/src/app.rs:4897` | Unloaded, the purge ends in under 2 s. Only a host that cannot run the child reaches the bound |
 | Past the bound the purge still runs to its end | `crates/tunnel-core/src/overlay/dns.rs:1455` (`purge_exit_dns_within`), `:2243` (`tries_within`) | A stale `.`-root rule outlives a crash and a reboot, and it must still go |
 | No DNS change begins while a purge is in flight, and nobody waits for it | `crates/tunnel-core/src/overlay/dns.rs:947` (`run_cmd`), `:2305` (`PurgeGate::busy`) | A purge that ended after a steer would delete the steer. The change is `Step::NotStarted` then, the overlay's bring-up and its loop go on, and the purge's end pulls the tick that makes it (`changes_go_on`). A stop ends that, on Windows (#5223): then no change starts any more. Putting it off has no bound on purpose: the steer needs the order, and it is itself a child the same load would hold. Only behind a DNS change of the start before is there one (#5236) |
 | A DNS change whose program was not started has not happened (Windows) | `start::Step`, `start::Again` | A zone's or an exit's steer is made by a later tick (`start::Again`). One whose program does not start at all (`Step::CannotStart`) reads as a failure in `roomler status`. An exit's steer that could not be taken out stays `dns_steered`, and a later reconcile takes it out; until then the status of a withheld exit says that DNS still goes to it (`ExitNodeStatus.dns_steer_stays`). What a runtime's end leaves of its own is taken out by a thread that counts as a purge in flight |
 | A purge counts in before its thread starts, and out however it ends | `crates/tunnel-core/src/overlay/dns.rs:2201` (`PurgeGate`) | No DNS change slips in between, and a purge that panics holds nothing |
 | With no thread to run it on, the purge runs inline and unbounded, with one try | `crates/tunnel-core/src/overlay/dns.rs:2275` | The purge is load-bearing and the bound is not |
 | The purge's child has null stdio | `crates/tunnel-core/src/overlay/dns.rs:1407` | A child that outlives its waiter must not hold pipes to it |
-| The route purges stay synchronous | `agents/roomlerd/src/lib.rs:542` | They are typed IP Helper calls, with no child to wait for |
+| The route purges stay synchronous | `agents/roomlerd/src/lib.rs:544` | They are typed IP Helper calls, with no child to wait for |
 
 What the bound leaves as it was:
 
@@ -655,17 +655,17 @@ sequenceDiagram
 
 | Rule | Where | Why |
 |---|---|---|
-| The two watchdog exits wait for the DNS purge for `EXIT_DNS_PURGE_WAIT`, 5 s | `agents/roomlerd/src/lib.rs:578`, `:613`, called at `agents/roomlerd/src/watchdog.rs:761`, `:854` | Unloaded, the purge ends in under 2 s, so an unloaded exit still finishes it |
-| So does a daemon that leaves for an update, a rollback or a requested restart (#5223) | `purge_exit_routes_after_daemon`, `agents/roomlerd/src/lib.rs:630`, by `runtime_exit::leaves` | The package waits for that worker to be gone, and the next one for the service host. A requested restart purged twice, and waited for each slow step twice |
+| The two watchdog exits wait for the DNS purge for `EXIT_DNS_PURGE_WAIT`, 5 s | `agents/roomlerd/src/lib.rs:580`, `:615`, called at `agents/roomlerd/src/watchdog.rs:761`, `:854` | Unloaded, the purge ends in under 2 s, so an unloaded exit still finishes it |
+| So does a daemon that leaves for an update, a rollback or a requested restart (#5223) | `purge_exit_routes_after_daemon`, `agents/roomlerd/src/lib.rs:632`, by `runtime_exit::leaves` | The package waits for that worker to be gone, and the next one for the service host. A requested restart purged twice, and waited for each slow step twice |
 | With the MagicDNS zones' rules alone to remove it does not wait (#5223) | `ours::Left::wait` | Only the overlay's names go to the resolver that is gone, and the next start sets those rules again, behind this purge |
 | A purge still running at the bound is recorded and left running, never killed | `crates/tunnel-core/src/overlay/dns.rs:1505` (`purge_exit_dns_before_exit`), `:1728` (`hand_over`) | If nothing comes back on the host, it still removes the rule |
 | On Windows a purge starts its program with the file kept open (`spawn_exit_dns_purge`), and a start's makes sure that it ran (`run_a_starts_purge`), its second look too, once an earlier start's DNS change has ended (`purge_what_a_change_left`) | `crates/tunnel-core/src/overlay/dns.rs` | Our program never waits for another program that has a file open (`crates/tunnel-core/src/start.rs`). Every start looks for our rules again |
 | If the record cannot be written, the exit waits with no bound, as before | `crates/tunnel-core/src/overlay/dns.rs:1505` | The bound is only safe with the handoff |
 | The record lives below `HKLM\SOFTWARE`, beside the host ledger, never in a file | `crates/tunnel-core/src/overlay/dns.rs:1597`, `crates/tunnel-core/src/overlay/host_ledger.rs:509` | Any account may create a file under `%ProgramData%`, and a planted record would hold the SYSTEM daemon's DNS changes for a process of the planter's |
-| A start counts every live entry in flight before its own purge | `crates/tunnel-core/src/overlay/dns.rs:1554` (`adopt_handed_over_purges`), called at `agents/roomlerd/src/lib.rs:545` | None of its DNS changes can come before the old purge ends, so the old purge cannot delete a steer the start makes |
+| A start counts every live entry in flight before its own purge | `crates/tunnel-core/src/overlay/dns.rs:1554` (`adopt_handed_over_purges`), called at `agents/roomlerd/src/lib.rs:547` | None of its DNS changes can come before the old purge ends, so the old purge cannot delete a steer the start makes |
 | An entry is live only if its pid runs and was created when the entry says | `crates/tunnel-core/src/overlay/dns.rs:1696` (`open_running`) | A pid is reused; an ended process stays openable while a handle to it is held |
 | The live entries stay in the record, the newest 16 | `crates/tunnel-core/src/overlay/dns.rs:1554`, `:1599` | A second stall before the first purge ends hands both over |
-| `ROOMLERD_EXIT_PURGE_WAIT_S=0` waits with no bound. A watchdog's exit then takes the purge without a bound too, and that one writes a log line | `agents/roomlerd/src/lib.rs:584` | The kill switch |
+| `ROOMLERD_EXIT_PURGE_WAIT_S=0` waits with no bound. A watchdog's exit then takes the purge without a bound too, and that one writes a log line | `agents/roomlerd/src/lib.rs:586` | The kill switch |
 
 What it leaves as it was:
 
@@ -1233,16 +1233,59 @@ client of it would have black-holed.
   | resolved before, TTL past | the last good answer **at once**, and one refresh behind the caller |
   | refresh failed | the last good answer; the next lookup a minute later, where the newest one failed |
   | never resolved | waits for its first lookup, at most 5 s. A dial then asks anew, for as long as the dial itself lasts, and what it hears is remembered |
+  | never resolved, and a control connection stands at the address its server answered at before (FR-171) | that address **at once**, and a lookup behind the caller. Any lookup's answer replaces it |
 
   The control WS and DERP dial the remembered address with the URL itself
   (`roomlerd::ws_connect`), so TLS still checks the server's name. When every
   remembered address fails, the answer is distrusted and looked up again.
-  Every one of these names resolves before any steer exists (the control WS
+  Every one of these names is known before any steer exists (the control WS
   connects before the overlay comes up), so this is a memory rather than a
   second resolver: the lookups still go through the steer, but no caller waits
   on them. Each of these lookups runs on a thread of its own, so the daemon's stop
   does not wait for it (#5364), nor for that of a dial by a name that nothing has
   resolved yet (#5385).
+- **At a start the address of before stands in for a lookup that takes long** (FR-171).
+  The system's name service answers a lookup, and on a Windows computer whose processors
+  are all taken it gets no turn, so a restarted daemon was ready and did not know where
+  to dial. The daemon keeps where its control connection stood in
+  `server-addresses.json`, beside `config.toml`, and a start uses it:
+
+  ```mermaid
+  sequenceDiagram
+      participant D as the daemon's start
+      participant L as the lookup
+      participant S as the server
+      D->>L: where is the server's name?
+      alt it answers within 2 s
+          L-->>D: an address
+          D->>S: dials it, and the file is not used
+      else nothing after 2 s
+          D->>S: dials the address of before, beside the lookup
+          S-->>D: proves its name (TLS) and opens the websocket
+          Note over D: this address is now what everybody<br/>here gets for the name
+          L-->>D: an answer at last, and it replaces that address
+      end
+  ```
+
+  - What stands first is the connection. When the lookup answers first, its address is
+    dialled as ever, so a server that has moved costs what it cost.
+  - Only a connection that stands counts. A machine at the old address that cannot prove
+    the server's name is told nothing, and a refusal from there is not the server's word.
+  - Only for a server that is reached over TLS and by a name. `ws://` and an address
+    literal go as before.
+  - Kept are the last four addresses of a server, the last one first, for eight servers.
+    Each is dialled once in every dial, beside the lookup, for as long as no lookup has
+    answered. A dial that fails there counts for the loop's pauses like any other. The
+    file is a hint: one that is missing, damaged, too large or of a later version is no
+    answer and no error.
+  - `/derp` to the same host and port goes to the same address, for it asks the same
+    memory. The names of STUN and TURN servers are not kept: at a start each one's first
+    lookup can hold the mesh for up to 5 s, as before.
+  - What an exit node's default route leaves out is asked for by the host and port of
+    `ws_url` (and of `server_url`, where that is another one), so the list has the
+    address the connection stands on. Before, it was asked for by port 443.
+  - The log says `dialling the address it was reached at before` and `connected at the
+    address of before`.
 - **A lookup can last for ever, and the next one must not wait for it** (#5385). On
   Linux nothing ends a `getaddrinfo` whose question a server took over TCP and never
   answered. Every later caller used to join that one lookup, so a device whose server

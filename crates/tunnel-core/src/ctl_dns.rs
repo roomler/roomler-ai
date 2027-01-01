@@ -13,11 +13,16 @@
 //! dropped could not reconnect at all, because resolving the server went through
 //! the same dead exit.
 //!
-//! Every one of these names resolves at least once before any steer exists (the
-//! control WS connects before the overlay comes up), so the fix is a memory, not
+//! Every one of these names is known before any steer exists (the control WS
+//! connects before the overlay comes up), so the fix is a memory, not
 //! a second resolver: every success is kept, a remembered name is answered at
 //! once and refreshed behind the caller, and only a name never resolved waits,
 //! and only [`FIRST_LOOKUP_BOUND`].
+//!
+//! FR-171 — a control WS can stand before the first lookup of its server's name has
+//! answered, on an address kept from the last run. That address is known here from
+//! then on ([`reached`]): it is old from the start, and any lookup's answer
+//! replaces it.
 //!
 //! FR-48 still holds: within [`TTL`] nothing is looked up at all. Each lookup is
 //! a blocking `getaddrinfo` on a thread of its own (#5364), which no stop waits for
@@ -230,6 +235,24 @@ impl CtlDns {
         let _ = self.ask(&mut names, hostport, Who::Dial);
     }
 
+    /// What [`reached`] does.
+    fn reached(&self, hostport: &str, addr: SocketAddr) {
+        let mut names = self.lock();
+        let name = names.entry(hostport.to_string()).or_default();
+        if name.known.is_some() {
+            return;
+        }
+        // Whoever waits for the first lookup has an address now. `known_from` stays
+        // before every lookup, those that are out included.
+        for asked in &name.out {
+            tell(asked, Ok(vec![addr]));
+        }
+        name.known = Some(Entry {
+            addrs: vec![addr],
+            until: Instant::now(),
+        });
+    }
+
     /// Joins the newest lookup of `hostport` that is out, or starts one beside it
     /// ([`fresh_after`], [`due_by_sign`]).
     fn ask(self: &Arc<Self>, names: &mut Names, hostport: &str, who: Who) -> Outcome {
@@ -364,6 +387,21 @@ pub async fn ask_to_dial(hostport: &str) -> io::Result<Vec<SocketAddr>> {
 /// the lookup finds, or the same answer if it finds nothing.
 pub fn distrust(hostport: &str) {
     global().distrust(hostport)
+}
+
+/// Whether an address of `hostport` is known, however old.
+pub fn knows(hostport: &str) -> bool {
+    let names = global().lock();
+    names.get(hostport).is_some_and(|n| n.known.is_some())
+}
+
+/// FR-171 — a connection to `hostport` stands on `addr` while no lookup of its name
+/// has answered. The caller has seen the server prove its NAME there (TLS). Whoever
+/// asks from now on gets that address at once, with a lookup behind it, and the
+/// answer of any lookup replaces it, also of one that is out already. Nothing where
+/// an address is known.
+pub fn reached(hostport: &str, addr: SocketAddr) {
+    global().reached(hostport, addr)
 }
 
 /// Record an answer learned some other way, trusted for [`TTL`]. Its test use
@@ -671,6 +709,56 @@ mod tests {
         hand.end(2, Err(io::ErrorKind::TimedOut.into())).await;
         assert_eq!(dns.resolve(SERVER, Who::Dial).await, found);
         assert_eq!(hand.asked(), 2);
+    }
+
+    /// FR-171 — the address that a connection stands on, before any lookup has answered:
+    /// everybody gets it at once, those too who wait already, and the lookup goes on
+    /// behind them. Its answer replaces the address, though it was asked before.
+    #[tokio::test(start_paused = true)]
+    async fn an_address_that_was_reached_is_known_until_a_lookup_answers() {
+        let (dns, hand) = ByHand::dns();
+        let (stands_on, answer) = (server_at(1), server_at(2));
+        assert!(dns.resolve(SERVER, Who::Dial).await.is_empty());
+        let waits = tokio::spawn({
+            let dns = Arc::clone(&dns);
+            async move { dns.ask_to_dial(SERVER).await }
+        });
+        later(1).await;
+        assert_eq!(hand.asked(), 2);
+
+        dns.reached(SERVER, stands_on);
+        let told = tokio::time::timeout(Duration::from_secs(1), waits).await;
+        assert_eq!(told.expect("at once").unwrap().unwrap(), [stands_on]);
+        let at = Instant::now();
+        assert_eq!(dns.resolve(SERVER, Who::Other).await, [stands_on]);
+        assert_eq!(at.elapsed(), Duration::ZERO, "nobody waits");
+        assert_eq!(hand.asked(), 2, "the newest lookup is joined");
+        later(5).await;
+        assert_eq!(dns.resolve(SERVER, Who::Other).await, [stands_on]);
+        assert_eq!(hand.asked(), 3, "it is old from the start");
+
+        // The very first lookup answers at last.
+        hand.end(1, Ok(vec![answer])).await;
+        assert_eq!(dns.resolve(SERVER, Who::Dial).await, [answer]);
+    }
+
+    /// FR-171 — a lookup's answer is worth more than an address that was reached, and an
+    /// address that failed a dial is looked up again like any other.
+    #[tokio::test(start_paused = true)]
+    async fn an_address_that_was_reached_gives_way_like_any_other() {
+        let (dns, hand) = ByHand::dns();
+        let (stands_on, answer) = (server_at(1), server_at(2));
+        dns.reached(SERVER, stands_on);
+        assert_eq!(hand.asked(), 0, "nothing is asked for it");
+        dns.distrust(SERVER);
+        assert_eq!(hand.asked(), 1);
+        assert_eq!(dns.resolve(SERVER, Who::Dial).await, [stands_on]);
+        hand.end(1, Ok(vec![answer])).await;
+        assert_eq!(dns.resolve(SERVER, Who::Dial).await, [answer]);
+
+        dns.reached(SERVER, stands_on);
+        assert_eq!(dns.resolve(SERVER, Who::Dial).await, [answer]);
+        assert_eq!(hand.asked(), 1, "the answer keeps its time");
     }
 
     /// #5385 — a dial by a name that nothing has resolved: it waits as long as before

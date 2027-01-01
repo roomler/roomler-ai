@@ -358,11 +358,7 @@ pub(crate) async fn maybe_start(
     // P5 exit-node client — resolve the coordination server's IPs NOW, while the
     // uplink is still clean (before any split-default is installed), so exit
     // routing can exempt them. Only when this node opts into an exit node.
-    let exit_server_ips = if cfg.overlay_exit_node.is_some() {
-        resolve_server_ips(&cfg.server_url).await
-    } else {
-        Vec::new()
-    };
+    let exit_server_ips = exit_server_ips(cfg).await;
 
     // Phase D (DERP) — when enabled, provide a factory that opens the persistent
     // `/derp` WS. The runtime calls it lazily when THIS node is UDP-blocked
@@ -478,38 +474,35 @@ pub(crate) async fn maybe_start(
 /// an empty result just means the runtime's exemption gate withholds default
 /// routing (fail-safe — never a wedge). roomler.ai sits behind nginx/HAProxy and
 /// may be multi-A, so every returned address is exempted.
-async fn resolve_server_ips(server_url: &str) -> Vec<std::net::IpAddr> {
+///
+/// FR-171 — asked for by the host and port that the control connection is dialled by
+/// (`ws_url`, and `server_url` where that is another one), so the list has the address
+/// the connection stands on, also where no lookup has answered yet.
+pub(crate) async fn exit_server_ips(cfg: &AgentConfig) -> Vec<std::net::IpAddr> {
     use std::collections::HashSet;
-    use std::net::IpAddr;
 
-    // Host out of `scheme://host[:port][/path]` (server_url is never a v6 literal).
-    let authority = server_url
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(server_url)
-        .split('/')
-        .next()
-        .unwrap_or("");
-    let host = authority
-        .rsplit_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(authority)
-        .trim();
-    if host.is_empty() {
+    if cfg.overlay_exit_node.is_none() {
+        return Vec::new();
+    }
+    let mut hosts: Vec<String> = [cfg.ws_url(), cfg.server_url.clone()]
+        .iter()
+        .filter_map(|url| crate::ws_connect::front_of_url(url))
+        .collect();
+    hosts.dedup();
+    if hosts.is_empty() {
         return Vec::new();
     }
     // #2187 — through `ctl_dns`: the control WS resolves the server the same
     // way, so the exemption pins and the connection agree on the addresses, and
     // a name resolved before never waits on a dead resolver. A first lookup is
     // bounded at `ctl_dns::FIRST_LOOKUP_BOUND` (5 s, as before).
-    let ips: Vec<IpAddr> =
-        tunnel_core::ctl_dns::resolve(&tunnel_core::ctl_dns::hostport(host, 443))
-            .await
-            .into_iter()
-            .map(|s| s.ip())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
+    let mut ips = HashSet::new();
+    for host in &hosts {
+        let found = tunnel_core::ctl_dns::resolve(host).await;
+        ips.extend(found.into_iter().map(|s| s.ip()));
+    }
+    let host = hosts.join(", ");
+    let ips: Vec<_> = ips.into_iter().collect();
     if ips.is_empty() {
         warn!(%host, "overlay exit-node: coordination-server DNS resolve failed; exit routing withholds until exemptions are known");
         return ips;
@@ -1218,6 +1211,36 @@ pub fn intercept(
 /// tunnel-core binds) with NO direct dependency — this lock keeps the two
 /// halves arithmetically consistent, or the sibling de-confliction silently
 /// re-collides.
+#[cfg(test)]
+mod exit_server_ips_tests {
+    use super::exit_server_ips;
+    use tunnel_core::ctl_dns;
+
+    /// FR-171 — the exemption list has the address that the control connection stands
+    /// on, at whatever port the server is: by the port its name is dialled with, not by
+    /// 443. `.invalid` has no address (RFC 2606), so nothing else can fill the list.
+    #[tokio::test]
+    async fn the_list_has_the_address_the_connection_stands_on() {
+        const HOST: &str = "server.t171exit.invalid:8443";
+        let stands_on = "192.0.2.17:8443".parse().unwrap();
+        ctl_dns::reached(HOST, stands_on);
+        let mut cfg = crate::config::test_fixture();
+        cfg.server_url = format!("https://{HOST}");
+        cfg.ws_url = None;
+        assert!(exit_server_ips(&cfg).await.is_empty(), "no exit node");
+        cfg.overlay_exit_node = Some("exit".into());
+        assert_eq!(exit_server_ips(&cfg).await, [stands_on.ip()]);
+
+        // A connection that goes to another host than the rest: both are on the list.
+        let other = "192.0.2.18:443".parse().unwrap();
+        ctl_dns::reached("ws.t171exit.invalid:443", other);
+        cfg.ws_url = Some("wss://ws.t171exit.invalid/ws".into());
+        let mut both = exit_server_ips(&cfg).await;
+        both.sort();
+        assert_eq!(both, [stands_on.ip(), other.ip()]);
+    }
+}
+
 #[cfg(test)]
 mod derived_port_layout_lock {
     #[test]

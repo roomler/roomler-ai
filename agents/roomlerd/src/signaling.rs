@@ -889,6 +889,10 @@ pub struct OrgCtx {
     /// lock, on every loop: the connection's retry carries it out once the
     /// lock is free. Every clone of the context is the same loop's.
     pub write_kept: crate::one_row::write::Kept,
+    /// FR-171 — where the servers answered before, for a start's dial. The same one
+    /// for every loop of the daemon ([`Self::with_last_addresses`]). It keeps
+    /// nothing unless `run_cmd` passes the one beside the daemon's config.
+    last_addresses: crate::last_address::LastAddresses,
 }
 
 impl OrgCtx {
@@ -913,6 +917,7 @@ impl OrgCtx {
             rekey: Default::default(),
             key_orders: crate::key_order::KeyOrders::inert(),
             write_kept: Default::default(),
+            last_addresses: Default::default(),
         }
     }
 
@@ -939,6 +944,7 @@ impl OrgCtx {
             rekey: Default::default(),
             key_orders: crate::key_order::KeyOrders::inert(),
             write_kept: Default::default(),
+            last_addresses: Default::default(),
         }
     }
 
@@ -998,6 +1004,13 @@ impl OrgCtx {
     /// daemon's on a Mac; every other loop keeps the inert default).
     pub fn with_rekey(mut self, rekey: crate::credential_rotation::Rekey) -> Self {
         self.rekey = rekey;
+        self
+    }
+
+    /// FR-171 — the addresses kept beside the daemon's config (`run_cmd` passes them
+    /// to every loop, and none to a process that writes nothing).
+    pub fn with_last_addresses(mut self, last: crate::last_address::LastAddresses) -> Self {
+        self.last_addresses = last;
         self
     }
 
@@ -2460,7 +2473,9 @@ async fn connect_once(
         // arms below read the last answer.
         // FR-138 — and the dial serves what the last connection kept meanwhile.
         // #5369 — and it ends at the order to stop.
-        let dial = crate::ws_connect::dial(&control, WS_CONNECT_TIMEOUT);
+        // FR-171 — a start whose lookup takes long goes by the address of before.
+        let last = &ctx.last_addresses;
+        let dial = crate::ws_connect::dial_control(&control, WS_CONNECT_TIMEOUT, last);
         let dial = unless_stopped(&mut shutdown, Box::pin(dial));
         let dialled = serving_kept(dial, peers, side, kill_rx, idle_rx, &indicator).await?;
         let (ws, response) = match dialled {
@@ -2498,6 +2513,8 @@ async fn connect_once(
     // or the hand-over's: netstate looks up the route toward it, and a move
     // of that route is a move of the control path.
     crate::ws_connect::note_control_peer(&cfg.ws_url(), &ws);
+    // FR-171 — and the next start may need it.
+    crate::ws_connect::keep_address(&ctx.last_addresses, &cfg.ws_url(), &ws);
 
     // rc.58: now that the WS handshake is done, flip the watchdog's
     // `signaling` pump on for the lifetime of this connection. The
