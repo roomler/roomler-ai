@@ -375,6 +375,9 @@ mod overlay_fan_log_tests;
 mod overlay_first_join_tests;
 #[cfg(test)]
 mod overlay_growth_tests;
+/// #5600 — a server whose database does not answer still answers its devices.
+#[cfg(test)]
+mod database_away_tests;
 /// #5564 — a device that joins beside another ends with it, whichever of the
 /// server's messages was made first.
 #[cfg(test)]

@@ -78,6 +78,8 @@ enum Loss {
 
 #[derive(Default)]
 struct Shared {
+    /// Every command is held.
+    all: AtomicBool,
     /// How many of each command came by.
     sent: Mutex<HashMap<String, u64>>,
     /// What is held now.
@@ -94,6 +96,9 @@ struct Shared {
 
 impl Shared {
     fn holds(&self, sent: &Command) -> bool {
+        if self.all.load(Ordering::SeqCst) {
+            return true;
+        }
         // A std mutex, held for the read only, never across an await.
         let holds = self.holds.lock().expect("holds");
         holds.iter().any(|hold| hold.takes(sent))
@@ -191,6 +196,12 @@ impl MongoStall {
         self.hold_where(command, collection, Document::new());
     }
 
+    /// Hold every command on a collection, from now on: a database that takes no query.
+    /// The driver's monitors pass, so it is a primary to the driver all the while.
+    pub fn hold_all(&self) {
+        self.shared.all.store(true, Ordering::SeqCst);
+    }
+
     /// [`hold`](Self::hold), of those alone whose filter has every field of `filter`
     /// with its value: `hold_where("find", "agents", doc! { "_id": id })` holds the
     /// reads of one row, and none that lists it among others.
@@ -251,6 +262,7 @@ impl MongoStall {
 
     /// Forward every held message, late, and hold nothing more.
     pub fn release(&self) {
+        self.shared.all.store(false, Ordering::SeqCst);
         self.shared.holds.lock().expect("holds").clear();
         self.shared.next.lock().expect("next").clear();
         self.released.send_modify(|n| *n += 1);
