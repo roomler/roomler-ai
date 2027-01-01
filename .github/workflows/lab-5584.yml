@@ -1,0 +1,30 @@
+# Throwaway (#5584): a netsh that comes late, on master's code, and what the real netsh does. Not for master.
+name: lab-5584
+on:
+  push:
+    branches: [lab/5584-late]
+permissions: { contents: read }
+jobs:
+  facts:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: lab5584 }
+      - shell: pwsh
+        run: Get-Content lab5584/bars.txt; ./lab5584/facts.ps1
+  cells:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults: { run: { shell: bash } }
+    env: { CARGO_INCREMENTAL: 0, SHOW: "under the load" }
+    steps:
+      - run: git config --global core.autocrlf input
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - name: the cargo cache of the lane
+        continue-on-error: true
+        uses: ./.github/actions/ci-seed-restore
+        env: { GH_TOKEN: "${{ github.token }}" }
+        with: { family: windows-sessions, max-target-mb: "7000" }
+      - run: cat lab5584/bars.txt; bash lab5584/cells.sh roomler-ai-tunnel-core crates/tunnel-core overlay-l3,overlay-netstack 3 winfw::win::late

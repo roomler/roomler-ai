@@ -1,0 +1,9 @@
+==== BARS, written before any reading of this run ==== (#5584)
+The code is master's, fcb594ad10, with two seams of the test and no other line changed: a stand-in for netsh answers on the
+helper thread, so the call's own bound holds, and a stand-in has a rule store of its own.
+The cell: the first netsh of a start takes effect only when the load has ended. Three stores before the start: no rule of ours,
+one for another folder, one of ours that somebody narrowed.
+R1 on master the cell is red, and the line of "no rule" says that no rule of ours stands at the end. If it is green, the cause
+   in #5584 is not shown.
+Real netsh beside it, no load (shown, not judged, it decides the design): is the rule in the registry as soon as netsh add has
+ended; two equal adds; delete with the program's path; the policy that forbids local rules.

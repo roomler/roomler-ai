@@ -514,18 +514,19 @@ mod win {
         let mut cmd = crate::start::system_command(program);
         cmd.args(args);
         #[cfg(test)]
-        if let Some(answer) = crate::start::stand_in(&cmd) {
-            return answer.map_err(|e| match e.kind() {
-                std::io::ErrorKind::TimedOut => RunError::TimedOut,
-                _ => RunError::Spawn(e),
-            });
-        }
+        let stand_in = crate::start::STAND_IN.try_with(Clone::clone).ok();
         let asks = timeout.saturating_sub(NOT_STARTED_IS_HEARD);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("roomler-winfw".into())
             .spawn(move || {
-                let _ = tx.send(crate::start::output_kept_within(&mut cmd, asks));
+                let run = move || crate::start::output_kept_within(&mut cmd, asks);
+                #[cfg(test)]
+                if let Some(stand_in) = stand_in {
+                    let _ = tx.send(crate::start::STAND_IN.sync_scope(stand_in, run));
+                    return;
+                }
+                let _ = tx.send(run());
             })
             .map_err(RunError::Spawn)?;
         match rx.recv_timeout(timeout) {
@@ -860,6 +861,168 @@ mod win {
         }
     }
 
+    /// What a stand-in for the firewall is asked for its rules by, instead of `netsh`.
+    #[cfg(test)]
+    const THE_STORE: &str = "the store of the firewall";
+
+    /// The rules of such a stand-in: on each line an id, a tab and the stored text.
+    #[cfg(test)]
+    fn rules_of(store: &str) -> Vec<StoredRule> {
+        let lines = store.lines().filter_map(|line| line.split_once('\t'));
+        lines
+            .filter_map(|(id, value)| parse_stored_rule(id, value))
+            .collect()
+    }
+
+    /// A firewall of the test's own, and a `netsh` that takes effect on it as the real
+    /// one does: when it gets to it, and not when its caller stops waiting.
+    #[cfg(test)]
+    mod late {
+        use super::*;
+        use crate::start::{STAND_IN, StandIn, WAITS};
+        use std::process::Command;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        const OURS: &str = r"C:\x\late-roomlerd.exe";
+        const OLD: &str = r"D:\before\late-roomlerd.exe";
+        /// What the start waits for a call.
+        const BOUND: Duration = Duration::from_millis(50);
+
+        #[derive(Default)]
+        struct Firewall {
+            /// Id and text of each rule, as the registry has them.
+            rules: Vec<(String, String)>,
+            /// What has taken effect, in that order.
+            ran: Vec<&'static str>,
+            begun: usize,
+            /// While the computer is busy the first call does not get on.
+            busy: bool,
+        }
+
+        type Shared = Arc<(Mutex<Firewall>, Condvar)>;
+
+        fn said(name: &str, program: &str, rest: &str) -> String {
+            format!(
+                "v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=17|{rest}App={program}|Name={name}|Desc=|EmbedCtxt=|"
+            )
+        }
+
+        fn output(code: u32, text: String) -> Output {
+            use std::os::windows::process::ExitStatusExt as _;
+            Output {
+                status: std::process::ExitStatus::from_raw(code),
+                stdout: text.into_bytes(),
+                stderr: Vec::new(),
+            }
+        }
+
+        fn netsh(firewall: &Shared) -> StandIn {
+            let shared = firewall.clone();
+            Arc::new(move |command: &Command| {
+                let (firewall, changed) = &*shared;
+                let mut now = firewall.lock().unwrap();
+                if command.get_program() == THE_STORE {
+                    let lines = now.rules.iter().map(|(id, rule)| format!("{id}\t{rule}\n"));
+                    return Ok(output(0, lines.collect()));
+                }
+                let args: Vec<String> = command
+                    .get_args()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                let value = |key: &str| args.iter().find_map(|a| a.strip_prefix(key));
+                let name = value("name=").expect("a rule has a name");
+                now.begun += 1;
+                if now.begun == 1 {
+                    now = changed.wait_while(now, |now| now.busy).unwrap();
+                }
+                let code = if args.iter().any(|a| a == "add") {
+                    let program = value("program=").expect("a program");
+                    let id = format!("{{{}}}", now.begun);
+                    now.rules.push((id, said(name, program, "")));
+                    now.ran.push("add");
+                    0
+                } else {
+                    let before = now.rules.len();
+                    let program = value("program=").map(|p| format!("|App={p}|"));
+                    now.rules.retain(|(_, rule)| {
+                        let theirs = rule.contains(&format!("|Name={name}|"));
+                        !theirs || program.as_ref().is_some_and(|p| !rule.contains(p))
+                    });
+                    now.ran.push("delete");
+                    u32::from(now.rules.len() == before)
+                };
+                changed.notify_all();
+                Ok(output(code, String::new()))
+            })
+        }
+
+        /// #5584 — the first `netsh` of a start is not heard of until the load ends, and
+        /// then it takes effect. The rule stands at the end, once, and alone.
+        #[test]
+        fn a_netsh_that_comes_late_takes_no_rule_out() {
+            let rule = UdpInAllowRule::for_exe(Path::new(OURS));
+            let mut wrong = Vec::new();
+            for (what, before) in [
+                ("no rule", vec![]),
+                ("a rule for another folder", vec![said(&rule.name, OLD, "")]),
+                (
+                    "our rule, and somebody narrowed it",
+                    vec![said(&rule.name, OURS, "LPort=7|")],
+                ),
+            ] {
+                let firewall = Shared::default();
+                {
+                    let mut now = firewall.0.lock().unwrap();
+                    let rules = before.into_iter().enumerate();
+                    now.rules = rules.map(|(n, r)| (format!("{{old-{n}}}"), r)).collect();
+                    now.busy = true;
+                }
+                let from = std::time::Instant::now();
+                let made = WAITS.sync_scope(Duration::from_millis(1), || {
+                    STAND_IN.sync_scope(netsh(&firewall), || {
+                        ensure_udp_in_allow_where_missing(&rule, BOUND)
+                    })
+                });
+                let waited = from.elapsed();
+                assert!(
+                    waited < Duration::from_secs(2),
+                    "{what}: the start waited {waited:?}"
+                );
+                assert!(
+                    matches!(made, Some(EnsureOutcome::Failed(RunError::TimedOut))),
+                    "{what}: {made:?}"
+                );
+                // What is done beside the late call is done by now.
+                std::thread::sleep(Duration::from_millis(500));
+                let meanwhile = firewall.0.lock().unwrap().ran.clone();
+                firewall.0.lock().unwrap().busy = false;
+                firewall.1.notify_all();
+                std::thread::sleep(Duration::from_secs(1));
+                let now = firewall.0.lock().unwrap();
+                let store = now
+                    .rules
+                    .iter()
+                    .map(|(id, r)| parse_stored_rule(id, r).unwrap());
+                let store: Vec<_> = store.collect();
+                let ours = store
+                    .iter()
+                    .filter(|r| r.display_name.as_ref() == Some(&rule.name));
+                let (ours, right) = (ours.count(), rule_is_current(&store, &rule));
+                println!(
+                    "{what}: under the load {meanwhile:?}, in all {:?}, rules of ours {ours}, right {right}",
+                    now.ran
+                );
+                if !right || ours != 1 {
+                    wrong.push(what);
+                }
+            }
+            assert!(
+                wrong.is_empty(),
+                "the rule does not stand at the end: {wrong:?}"
+            );
+        }
+    }
+
     /// RAII wrapper so the HKEY is closed on every exit path.
     struct OpenKey(HKEY);
     impl Drop for OpenKey {
@@ -874,6 +1037,10 @@ mod win {
     /// Read every rule in the local persistent store. Read-only; values
     /// that are not rule strings are skipped.
     pub fn read_local_store() -> std::io::Result<Vec<StoredRule>> {
+        #[cfg(test)]
+        if let Some(store) = crate::start::stand_in(&std::process::Command::new(THE_STORE)) {
+            return store.map(|o| rules_of(&String::from_utf8_lossy(&o.stdout)));
+        }
         let wpath: Vec<u16> = FIREWALL_RULES_SUBKEY
             .encode_utf16()
             .chain(std::iter::once(0))
