@@ -146,11 +146,12 @@ pub(crate) fn with_proven<T>(names: &[&str], f: impl FnOnce() -> T) -> T {
 /// `Ok` when `name` opens in its GPU form, or the reason it takes CPU frames
 /// (the heartbeat's `input_reason`). Every gate is read here, at the open: the
 /// switch (unset, the default list: FR-132 P2) first, then the session's record
-/// of a GPU form that kept failing (`encode::gpu_form`).
+/// of a GPU form that kept failing and the process's of one that hangs
+/// (`encode::gpu_form`).
 pub(crate) fn plan(name: &str, chroma444: bool) -> std::result::Result<(), &'static str> {
     crate::capture::zero_copy_admits(name)?;
-    if crate::encode::gpu_form::must_give_way() {
-        return Err(crate::encode::gpu_form::GAVE_WAY);
+    if let Some(reason) = crate::encode::gpu_form::refusal(name) {
+        return Err(reason);
     }
     if !gpu_cell(name, chroma444) {
         return Err("no_gpu_cell");
@@ -614,6 +615,29 @@ mod tests {
             unsafe { set("ZERO_COPY", "0") };
             assert_eq!(session(), Err("switch_off"));
         });
+    }
+
+    /// FR-132 — while a thread of this process hangs in a cell's GPU form, that
+    /// cell opens on CPU frames, before the cell itself is looked at (the name
+    /// here is no cell's).
+    #[test]
+    fn a_cell_whose_gpu_form_hangs_opens_on_cpu_frames() {
+        use crate::encode::gpu_form::StuckThread;
+        use tunnel_core::env::test_env::{Saved, set};
+        let _guard = crate::encode::DENY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _switch = Saved::cleared("ZERO_COPY");
+        let _deny = Saved::cleared("ZERO_COPY_DENY");
+        // SAFETY: serialised by DENY_ENV_LOCK; the guards restore both.
+        unsafe { set("ZERO_COPY", "1") };
+        let stuck = StuckThread::default();
+        let hung = "hung_in_this_test_videotoolbox";
+        assert_eq!(plan(hung, false), Err("no_gpu_cell"));
+        stuck.left_behind(hung);
+        assert_eq!(plan(hung, false), Err("encode_hung"));
+        stuck.ended();
+        assert_eq!(plan(hung, false), Err("no_gpu_cell"));
     }
 
     /// A surface frame is the IOSurface as it is, in `data[3]`, and holds the

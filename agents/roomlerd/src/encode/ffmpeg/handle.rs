@@ -74,4 +74,7 @@ impl EncoderOps for FfmpegEncoder {
     fn is_fresh(&self) -> bool {
         FfmpegEncoder::is_fresh(self)
     }
+    fn gpu_form(&self) -> Option<crate::encode::gpu_form::GpuForm> {
+        FfmpegEncoder::gpu_form(self)
+    }
 }

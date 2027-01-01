@@ -9991,13 +9991,12 @@ async fn media_pump_ffmpeg_dc(
             }
         }
 
-        // Force-ignored fallback — see `kf_policy::KEYFRAME_FORCE_REBUILD_
-        // AFTER`. Arm on the first unanswered force (origin kept); the send
-        // loop stands the gate down when a key-flagged packet actually goes
-        // out. If the encoder sat on the force past the window (vp9_qsv
-        // ignores pict_type=I), rebuild it — the fresh encoder's first
-        // frame is a guaranteed flagged IDR, which is exactly what the
-        // browser's keyframe gate is starving for. Cooldown per rc.217.
+        // Force-ignored fallback — see `kf_policy::KEYFRAME_FORCE_REBUILD_AFTER`.
+        // Arm on the first unanswered force (origin kept); the send loop stands
+        // the gate down when a key-flagged packet goes out. An encoder that sat
+        // on the force past the window (vp9_qsv ignores pict_type=I) is rebuilt:
+        // the fresh one's first frame is a flagged IDR, which the browser's gate
+        // starves for. Cooldown: rc.217. On CPU frames, if its GPU form gave nothing.
         kf_gate.arm_if_forced(force_keyframe_this_iter, std::time::Instant::now());
         if let crate::encode::kf_policy::RebuildVerdict::Rebuild { pending_ms } =
             kf_gate.rebuild_fallback(std::time::Instant::now())
@@ -10008,6 +10007,7 @@ async fn media_pump_ffmpeg_dc(
                 pending_ms,
                 "FFmpeg DC pump: encoder ignored forced keyframe — rebuilding to emit a guaranteed IDR (vp9_qsv-class runtime-force bug)"
             );
+            err_ladder.gpu_form().rebuilt_for_a_key_frame();
             let t = watch.start();
             encoder = None;
             PassWatch::stop(t, &mut close_us);
