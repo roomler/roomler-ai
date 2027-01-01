@@ -437,6 +437,8 @@ async fn run(
                 // committed latency. The BDP of these paths is tens of KB
                 // (3 Mbps × 200 ms ≈ 75 KB), so this cap costs no throughput.
                 cap_send_buffer(&ws, &relay);
+                // FR-171 — an exit can be carried by this very connection.
+                let _stands = crate::ws_connect::stands(&ws);
                 let (mut tx, mut rx) = ws.split();
                 // Register our pubkey as the first frame.
                 if tx

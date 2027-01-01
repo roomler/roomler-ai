@@ -4862,7 +4862,7 @@ pub async fn run_periodic(
             after_hold = matches!(arm, CycleArm::Held { .. });
         }
         let defers_before = consecutive_defers;
-        consecutive_defers = arm.defers_after(consecutive_defers);
+        consecutive_defers = books_after(&arm, consecutive_defers, &mut early);
         match arm {
             // FR-156 P2b — the push waits for live work until its deadline, and
             // waits out a wedge: it is the pending push now, looked at at once.
@@ -5584,6 +5584,23 @@ impl CycleArm {
             | CycleArm::Push(_) => consecutive_defers,
         }
     }
+}
+
+/// What a cycle of [`run_periodic`] leaves of the loop's books before its arm runs: the
+/// consecutive defers ([`CycleArm::defers_after`]), and the release that the early looks
+/// are for, where an operator's push named one that failed in passing (#3509). The looks
+/// keep it only while the next one still comes for it:
+///
+/// - The timer's own cycle is that look, or puts it off.
+/// - A push is a later word, on either of its arms.
+/// - A cycle in the cooldown leaves the next check to the interval, which is for the
+///   newest release.
+fn books_after(arm: &CycleArm, consecutive_defers: u32, early: &mut EarlyLooks) -> u32 {
+    match arm {
+        CycleArm::Gated { .. } | CycleArm::Held { .. } => {}
+        CycleArm::Push(_) | CycleArm::Forced { .. } | CycleArm::Cooldown => early.pin = None,
+    }
+    arm.defers_after(consecutive_defers)
 }
 
 /// [`cycle_arm_with`] with the switch on and the backstop not due: the cells'
@@ -14842,6 +14859,47 @@ mod tests {
             [newer, None, None, None, None],
             "a newer release, an older one, the running one, none named, a 404"
         );
+    }
+
+    /// #3509 — and the early looks keep the name only while the next one comes for it: a
+    /// push on either arm is a later word, also one that fails in passing itself, and after
+    /// a cycle in the cooldown the next check comes at the interval.
+    #[test]
+    fn the_early_look_keeps_its_pin_only_while_it_still_comes() {
+        let push = UpdateAsk::Operator(a_push(Some("agent-v99.0.2")));
+        let recheck = UpdateAsk::OutageRecheck;
+        let idle = crate::busy::Busy::IDLE;
+        let moved_in_a_session = crate::busy::Busy {
+            rc_sessions: 1,
+            ..busy_moved()
+        };
+        let (on, before) = (GateRules::ON, GateRules::AS_BEFORE);
+        for (what, ask, busy, in_cooldown, rules, keeps) in [
+            ("the look", None, &idle, false, on, true),
+            (
+                "waits for live work",
+                None,
+                &busy_in_a_session(),
+                false,
+                on,
+                true,
+            ),
+            ("held", Some(&recheck), &moved_in_a_session, false, on, true),
+            ("a push", Some(&push), &idle, false, on, false),
+            ("forced", Some(&push), &idle, false, before, false),
+            ("not now", Some(&push), &idle, true, before, false),
+            ("cooldown", Some(&recheck), &idle, true, on, false),
+        ] {
+            let mut early = EarlyLooks::default();
+            early.one_more(Duration::ZERO, 0.0, CHECK_INTERVAL);
+            let row = early.clone();
+            early.pin = Some("agent-v99.0.1".into());
+            let arm = cycle_arm_with(ask, busy, 0, in_cooldown, false, rules);
+            assert_eq!(books_after(&arm, 2, &mut early), arm.defers_after(2));
+            assert_eq!(early.pin.is_some(), keeps, "{what}: {arm:?}");
+            early.pin = None;
+            assert_eq!(early, row, "{what}: the row of failures stays");
+        }
     }
 
     /// Classified by TYPE: a real `reqwest` connect failure, under `anyhow`

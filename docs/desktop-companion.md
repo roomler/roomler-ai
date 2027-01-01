@@ -40,7 +40,7 @@ flowchart LR
 
 ⚠️ The LocalAPI is the trust boundary. On Windows its SDDL grants **SYSTEM, Administrators
 and the daemon's own account** in full and **Interactive Users** reading and writing data
-only, at medium integrity (`crates/localapi/src/lib.rs:4803-4804`): any person logged in at
+only, at medium integrity (`crates/localapi/src/lib.rs:4807-4808`): any person logged in at
 the machine can call it, but only the first three add an instance of the pipe, and a
 sandboxed low-integrity process cannot call it. Everything
 below that lets the companion *change* something is therefore something any interactive user
@@ -118,12 +118,12 @@ sequenceDiagram
    flow id (`routeRows`, `:55`) so a button never moves under the cursor. Refresh failures
    are also written to the companion's own log (`src/desktop_log.rs`, capped at 2 MiB,
    one rolled generation; its stderr is coloured only on a terminal: [installation.md](installation.md#console-lines-colour-only-on-a-terminal-3938)).
-2. **The pipe always has a spare.** `serve_windows_at` (`crates/localapi/src/lib.rs:5155`)
-   binds the first instance, then runs a pool of accept tasks (`accept_pipe`, `:5281`), each
+2. **The pipe always has a spare.** `serve_windows_at` (`crates/localapi/src/lib.rs:5159`)
+   binds the first instance, then runs a pool of accept tasks (`accept_pipe`, `:5285`), each
    owning one listening instance and re-creating it before handing a connected one off. While
    another process holds the name it asks again every 0.5 s for a minute, with one warning in
    the log, and then every 30 s with a warning each time (`pipe_bind_pause`, #3473). Default 4
-   (`DEFAULT_PIPE_POOL`, `:4988`); config `localapi_pipe_pool` (1–16) — **`1` is the kill
+   (`DEFAULT_PIPE_POOL`, `:4992`); config `localapi_pipe_pool` (1–16) — **`1` is the kill
    switch** and reproduces the old single-instance behaviour.
 3. **The client backs off instead of giving up.** `pipe_busy_backoff` (`:6375`) retries a
    busy pipe at 5, 10, 20, 40, 80, 160 ms (≤ 315 ms in total); any other error (the daemon
@@ -171,7 +171,7 @@ with its last endpoint's error: the system socket's `PermissionDenied`, in a fol
 may enter (§10.9.2). The pages took only `NotFound` for "not running", so in the 0.4.225 lab the
 Overview's encoders and files cards read **Error** and "Could not read the encoders: connect:
 Permission denied …", where they mean **Offline** and "The device service is not running."
-(`src/front/overview.js:396-402`, `:596-603`).
+(`src/front/overview.js:398-404`, `:598-605`).
 
 Every connect of the companion whose error is read now goes through `connect_service`
 (`src/commands.rs:3230`), the proof §10.9.2 made for the prompt, the banner and the tray's red:
@@ -318,8 +318,8 @@ flowchart TD
 
 Open Roomler and View screen take their server from the config in use, or from the device
 service's own answer when it holds no enrollment (`server_origin_from`,
-`agents/roomler-desktop/src/commands.rs:2280`; `view_screen_target`, `:2356`), and Re-enroll
-refreshes the enrollment the config in use holds (`re_enroll_base`, `:860`).
+`agents/roomler-desktop/src/commands.rs:2285`; `view_screen_target`, `:2361`), and Re-enroll
+refreshes the enrollment the config in use holds (`re_enroll_base`, `:865`).
 
 - **Tested** in "The desktop companion on Windows — clippy + unit tests (#3940)", which runs
   elevated with `ROOMLERD_TEST_REQUIRE_ELEVATED=1`, by `commands::tests::machine_config`, each
@@ -415,7 +415,7 @@ compile.
   (#2871, the operator, 2026-10-25):** the root half's person socket now serves the
   configuration — the listing, with every key it will not set marked
   `read_only = "root_only"`, and `ConfigSet` of exactly the keys that are the console
-  person's own call (`localapi::CONSOLE_PERSON_KEYS`, `crates/localapi/src/lib.rs:3745`;
+  person's own call (`localapi::CONSOLE_PERSON_KEYS`, `crates/localapi/src/lib.rs:3749`;
   the device-owned gates are not among them) — and the page shows the Mac as one device:
   each row comes from, and a change goes to, the half that READS the key. The split is the
   key's group (`config_surface::Owner`, `crates/agent-core/src/config_surface.rs:212`):
@@ -425,24 +425,24 @@ compile.
   | **session** — the per-user half, which serves the remote-desktop session | Remote desktop · Capture & input · Video encoding · Video rate · Files | the worker's row, edited on the worker as before | `rc_clipboard`, `privacy_mode_allowed`, `lock_on_end`, `display_match`, `peer_auth`, `keep_busy_enabled`, `record_*`, `files_dir`, `encoder_preference` |
   | **machine** — the root half, the device `roomler ssh` / `roomler exec` reach | Access & consent · Private network · Carriers · Routing · Tunnels · Roomler SSH · Device & service | the root half's row, over its person socket: editable where that socket sets the key (`external_*`), otherwise read-only with the administrator's command | `exec_enabled`, `ssh_enabled`, `remote_config_enabled`, `overlay_enabled`, `auto_grant_session`, `auto_update`, `external_access_enabled` |
 
-  `merge_two_halves` (`agents/roomler-desktop/src/commands.rs:1015`) builds the rows —
+  `merge_two_halves` (`agents/roomler-desktop/src/commands.rs:1020`) builds the rows —
   machine-side keys from the root half's listing, in the worker's order — and
-  `cmd_config_set` (`:1210`) sends a machine-side key to the root half
-  (`root_half_config_set_beside`, `:1135`), whose answer is final: the worker's copy of
+  `cmd_config_set` (`:1215`) sends a machine-side key to the root half
+  (`root_half_config_set_beside`, `:1140`), whose answer is final: the worker's copy of
   such a key is a file the Mac's device never reads, so it is not written. The worker's
   own copies of machine keys stay reachable with `roomler config …` in a terminal, and
   the CLI's note says so. ⚠️ Two caveats the split cannot express, both P3's to dissolve:
   the root half forwards its own value of a few session knobs to the worker as a floor
   (FR-43's `WORKER_ENV_FORWARD`), and a delegated session's policies are judged by both
   halves' configs, so the worker's copy — the one this edits — can only tighten the
-  root's. The banner (`cmd_config_target`, `agents/roomler-desktop/src/commands.rs:1570`;
-  `two_halves_note`, `:1390`) names both
+  root's. The banner (`cmd_config_target`, `agents/roomler-desktop/src/commands.rs:1575`;
+  `two_halves_note`, `:1395`) names both
   halves' files and says which rows change here. It is shown only when the reached daemon
   says it runs unprivileged AND a root daemon of another identity answers `Status` over the
-  person socket (`two_halves`, `agents/roomler-desktop/src/commands.rs:1373`) — one daemon behind both sockets, a root daemon's
+  person socket (`two_halves`, `agents/roomler-desktop/src/commands.rs:1378`) — one daemon behind both sockets, a root daemon's
   legacy per-user bind, is not two halves. A root half older than design A still refuses
   the listing; the rows are then the worker's alone and the banner carries the #2879 words
-  (`two_halves_legacy_note`, `agents/roomler-desktop/src/commands.rs:1411`): the root half's switches are
+  (`two_halves_legacy_note`, `agents/roomler-desktop/src/commands.rs:1416`): the root half's switches are
   `sudo roomler config set <key> <value>`.
 - **A Linux system install, and a Mac with a root half alone (#2891, #2871).** There the
   daemon the page reaches runs as root and this app does not: `connect()`'s first candidate
@@ -454,17 +454,17 @@ compile.
   written, a file no daemon reads (#2871's failure, on Linux). #2891 made a root daemon's
   refusal final for `cmd_config_entries`, `cmd_config_set` and `cmd_set_device_name`: none
   falls back to the file (`refused_by_root_daemon`,
-  `agents/roomler-desktop/src/commands.rs:1525`). Since design A the same socket serves the
-  listing, marked: `cmd_config_target` (`:1570`) reports `root_only` (`root_daemon_only`,
-  `:1436`, pure: the reached daemon says it runs as root, this process does not, and the OS
+  `agents/roomler-desktop/src/commands.rs:1530`). Since design A the same socket serves the
+  listing, marked: `cmd_config_target` (`:1575`) reports `root_only` (`root_daemon_only`,
+  `:1441`, pure: the reached daemon says it runs as root, this process does not, and the OS
   is not Windows, whose pipe admits interactive users to those verbs), the person's own keys
   are editable, and the rest — the device-owned gates, the network, SSH, the updater, the
   recordings folder — show the root daemon's value with "administrator's" and
   `sudo roomler config set <key> <value>`
-  (`settings.js`, the `read_only` row; `root_only_note`, `:1463`). From a daemon older than
+  (`settings.js`, the `read_only` row; `root_only_note`, `:1468`). From a daemon older than
   design A the card still shows the daemon, its file (`Status.config_path`:
   `/etc/roomler/config.toml`) and the administrator's commands in place of rows
-  (`root_only_legacy_note`, `:1485`).
+  (`root_only_legacy_note`, `:1490`).
 - **The Service line on Linux and macOS (#2871).** `probe_service_state` reads the root
   daemon's own `--as-service` answer — `com.roomler.daemon: running, enabled`,
   `roomlerd.service: active, enabled` (`system_answer`, `:3959`) — as
@@ -492,7 +492,7 @@ compile.
   `KeyMeta` entry, the `current_value` / `apply` arms, and a set/echo test.
 - **No config file is a normal state for the companion (#3996).** The companion never runs on
   a config; the device service does. So every read it makes of one goes through
-  `load_if_there` (`agents/roomler-desktop/src/commands.rs:4052`): no file is no config, with
+  `load_if_there` (`agents/roomler-desktop/src/commands.rs:4057`): no file is no config, with
   nothing logged. A file that is there goes through `config::load`, so a broken one is always
   logged at ERROR (`config::read_if_present` would hide it, FR-66). If its `.prev` loads, the
   read returns that copy and puts it back as the live file:
@@ -505,11 +505,11 @@ compile.
 
   | Read | With no file | Where |
   |---|---|---|
-  | the configuration listing, when no service answers it; the Welcome reads it as it opens | "There is no configuration file at … yet, and the device service did not answer." | `entries_from_file`, `agents/roomler-desktop/src/commands.rs:973` |
+  | the configuration listing, when no service answers it; the Welcome reads it as it opens | "There is no configuration file at … yet, and the device service did not answer." | `entries_from_file`, `agents/roomler-desktop/src/commands.rs:978` |
   | a setting's or the device name's direct write, when no service takes it | the same words, and nothing is written | `config_set_blocking`, `set_device_name_blocking` |
-  | Open Roomler and View screen | no enrollment: the daemon's server and tenant, as for a one-row Mac's file (FR-43 P3a) | `server_origin_from`, `agents/roomler-desktop/src/commands.rs:2280`; `cmd_open_remote` |
-  | a re-enroll | the device service holds the enrollment, and the administrator's command | `enrollment_elsewhere`, `agents/roomler-desktop/src/commands.rs:774` |
-  | the Overview's status | not enrolled by the file, so the daemon is asked (#1701), as before; with no answer that names the device and the service's own config there, the enrollment is not known (§3.2) | `load_optional_config`, `agents/roomler-desktop/src/commands.rs:4034`; `status_report_from`, `:113` |
+  | Open Roomler and View screen | no enrollment: the daemon's server and tenant, as for a one-row Mac's file (FR-43 P3a) | `server_origin_from`, `agents/roomler-desktop/src/commands.rs:2285`; `cmd_open_remote` |
+  | a re-enroll | the device service holds the enrollment, and the administrator's command | `enrollment_elsewhere`, `agents/roomler-desktop/src/commands.rs:779` |
+  | the Overview's status | not enrolled by the file, so the daemon is asked (#1701), as before; with no answer that names the device and the service's own config there, the enrollment is not known (§3.2) | `load_optional_config`, `agents/roomler-desktop/src/commands.rs:4039`; `status_report_from`, `:113` |
 
   Until #3996 most of these went straight to `config::load`. A start with no service
   answering logged that ERROR about a healthy one-row Mac: each start of its script install,
@@ -545,7 +545,7 @@ flowchart TD
 ```
 
 - **The same code decides both.** `shape_full_netmap`
-  (`crates/modules/network/src/overlay.rs:3328`) was extracted from the overlay join and is
+  (`crates/modules/network/src/overlay.rs:3331`) was extracted from the overlay join and is
   what the join itself now calls, so the list can never show a peer the netmap withholds:
   ACL `off` / `warn` list every live node, `enforce` only the shaped set.
 - ⚠️ **The device's node is found before any ACL read.** Loading the ACL can create the
@@ -642,7 +642,7 @@ sequenceDiagram
   column's dot reads `online`, the server's word from before the loss, so it is amber or
   off, never green, and its tip says when the device last heard the server
   (`src/front/devices.js:307`). The fallback table reads such a peer as `stale` (`:632`),
-  and the Overview count says "(last known)" (`paintCounts`, `src/front/overview.js:133`).
+  and the Overview count says "(last known)" (`paintCounts`, `src/front/overview.js:135`).
   An older app shows the kept rows with their old dots.
 - **Older sides still work.** A daemon that predates the verbs, or a server without the
   routes, gets the pre-FR-84 peers table with a one-line note to update. `overlay:
@@ -720,7 +720,7 @@ sequenceDiagram
   from the root half's status while its own file keeps whatever it holds (#4947). The
   same socket tells the companion, and
   the CLI's `config ls` / `config set` note (`localapi::other_daemon_socket`,
-  `crates/localapi/src/lib.rs:6095`), that a root half exists: `/var/run/roomler` is
+  `crates/localapi/src/lib.rs:6099`), that a root half exists: `/var/run/roomler` is
   `0700`, so the console user's `stat` of the root socket fails and that note had been
   silent for them.
 - The root half's person socket, its directory and the uid check: §12 and the
@@ -731,7 +731,7 @@ sequenceDiagram
 Most settings are read once at startup, so saving one is not the same as applying it. The
 Settings page collects the saved restart-required keys in a bar with an **Apply now** button;
 `roomler restart` is the same thing from a terminal. Both send `Request::RestartDaemon`
-(`crates/localapi/src/lib.rs:1940`), and **the daemon decides**.
+(`crates/localapi/src/lib.rs:1944`), and **the daemon decides**.
 
 It restarts only when it can prove that something will start it again — exiting an
 unsupervised `roomlerd run` would take the device offline for good:
@@ -766,7 +766,7 @@ sequenceDiagram
 
 - **It is not a crash.** The restart leaves through the same internal shutdown an auto-update
   uses, so the clean shutdown is recorded and the crash / rollback accounting never sees it
-  (`exit_for_requested_restart`, `agents/roomlerd/src/app.rs:2676`).
+  (`exit_for_requested_restart`, `agents/roomlerd/src/app.rs:2679`).
 - ⚠️ **A virtual-desktop host reaps its own desktop before it exits (#1684).** On Linux the
   daemon may run a virtual desktop (Xvfb + WM + apps, `ROOMLERD_VIRTUAL_DESKTOP=1`), and under
   systemd `KillMode=control-group` whatever it spawned that outlives it — the desktop's
@@ -851,15 +851,15 @@ struck through, and how long the probe took.
   since #4020 (§3.1); so does the Incoming files card (§9).
 - **A Linux system install** (#3831). The companion runs as the person and reaches the root
   daemon over its person socket (§12), which serves `EncoderCaps` as well (`person_may`,
-  `crates/localapi/src/lib.rs:4018`): the answer is the cached summary
+  `crates/localapi/src/lib.rs:4022`): the answer is the cached summary
   (`caps::summarize_cached`, `agents/roomlerd/src/encode/caps.rs:326`), so the verb starts no
   probe and changes nothing on the host. Up to 0.4.222 the socket refused it, and the card read
   **Error**. On such a daemon a newer companion reads **Unavailable**: "The encoders are shown
   to this device's administrator." (`root_only`). Only an *answer* that refuses reads that way,
   and only from a root daemon that this unprivileged app reached, which one `Status` on the
   same connection confirms (`refused_by_root_daemon`,
-  `agents/roomler-desktop/src/commands.rs:1525`, the test the config verbs use, #2891; the
-  decision is `encoder_caps_view`, `:1775`). No answer at all (a failed write or read, a closed
+  `agents/roomler-desktop/src/commands.rs:1530`, the test the config verbs use, #2891; the
+  decision is `encoder_caps_view`, `:1780`). No answer at all (a failed write or read, a closed
   connection) stays **Error**, with its stage. Windows serves the verb to every interactive
   user (the pipe's `IU` ace), and a Mac's companion asks its per-user half, which answers from
   its own probe.
@@ -1069,7 +1069,7 @@ flowchart TD
 #3669 made each step a read takes run as the person. What a read touched outside such a step, or
 with no bound, and what its refusal said, is gathered in `agents/roomlerd/src/files/reads.rs`, with
 its tests in `files::drawer_edges` (`agents/roomlerd/src/files/drawer_edges.rs`) and
-`peer::dir_listing_tests` (`agents/roomlerd/src/peer.rs:19739`).
+`peer::dir_listing_tests` (`agents/roomlerd/src/peer.rs:19743`).
 
 ```mermaid
 sequenceDiagram
@@ -1100,17 +1100,17 @@ sequenceDiagram
 ```
 
 - **The read loop never awaits a listing.** The files channel's message handler hands `files:dir`
-  to a task of its own (`spawn_dir_listing`, `agents/roomlerd/src/peer.rs:14423`, from the arm at
-  `:14352`) and goes on reading, so a download's `files:cancel`, the next listing or an upload's
+  to a task of its own (`spawn_dir_listing`, `agents/roomlerd/src/peer.rs:14427`, from the arm at
+  `:14356`) and goes on reading, so a download's `files:cancel`, the next listing or an upload's
   chunks never wait behind a share: the channel's worst-case hold for a listing is none. It used to
   be awaited inline, and webrtc-rs reads a channel's next message only once the handler of the last
   one returns. A later listing's answer can now come before an earlier one's; the viewer matches
   each by its `req_id` (`onFilesMessage`, `ui/src/composables/remoteDirListing.ts:215`), so no wire changed. Once the
   channel closes or its session ends, a listing still running drops its answer and sends nothing
   (`FilesHandler::channel_closed`, `agents/roomlerd/src/files/reads.rs:323`, from the channel's
-  `on_close`, `agents/roomlerd/src/peer.rs:14018`; `end_session`). An answer already being sent
-  races that end too (`answer_dir_listing`, `agents/roomlerd/src/peer.rs:14442`, through
-  `or_stopped`, `:15013`): after a network drop a send can park for good on a channel that still
+  `on_close`, `agents/roomlerd/src/peer.rs:14022`; `end_session`). An answer already being sent
+  races that end too (`answer_dir_listing`, `agents/roomlerd/src/peer.rs:14446`, through
+  `or_stopped`, `:15017`): after a network drop a send can park for good on a channel that still
   reads open (#1730), and the task kept the channel and its handler for as long as the agent ran.
 - **One listing step at a time per channel** (the folder lane, `reads::Lane`). A step on a blocking thread
   cannot be cancelled, so a share that stops answering keeps its thread, and a timeout frees the
@@ -1150,7 +1150,7 @@ sequenceDiagram
   request said `paged`, and as one `files:dir-error` naming the folder, its count and the
   listing's size to a viewer that did not, which every viewer shows. The task sends the pages in
   order behind the same end as a whole answer (`send_listing_frames`,
-  `agents/roomlerd/src/peer.rs:14491`, through `or_stopped`), so a channel that closes mid-listing
+  `agents/roomlerd/src/peer.rs:14495`, through `or_stopped`), so a channel that closes mid-listing
   stops them, and the viewer waits 5 s again at each page. A send that fails is a WARN,
   `files: answer not sent`, with its error. A folder over 10 000 entries is listed to that limit
   and says so (`capped`). The answers by viewer and agent, the limit and the budget:
@@ -1216,9 +1216,9 @@ sequenceDiagram
 |---|---|---|
 | The end's first half, on the loop | `FilesHandler::begin_end` (`files.rs:2927`) | quick: under the channel's `incoming` lock it takes the upload out of the slot and marks it as ending (`ENDING`, `files.rs:1539`, read by `upload_ending`, `:1542`) before the lock goes, so whatever is read next finds the slot free and the upload ending. Its refusals keep their words ("no active transfer to end", "files:end id=… but active transfer is …"), and the read loop answers them, as before |
 | The placement | `Ending::place` (`files.rs:2974`) | the end's body from the flush on, unchanged: the short-transfer check, the rename, the copy across volumes or the copy across to the person, then the staging and its registry entry removed. It keeps the upload's busy mark for the updater (`ActiveTransferGuard`) until the file is durable, and its ending mark until it returns, however it ends. It holds neither the handler nor the channel |
-| The lane | `spawn_placement_lane` (`peer.rs:14103`), made by `attach_files_handler` (`:14024`) | one per channel: the placements run one at a time, each in a task of its own, in the order their ends came, so their answers keep that order. It holds the channel only weakly, and its end by the token a listing drops its answer on (`listings_closed`). Its sender lives in the channel's message callback, which `on_session_end` (`:14071`) lets go, and the lane ends once the placements queued by then are done |
-| The answer | `answer_upload_end` (`peer.rs:14130`) | one per upload, `files:complete` or the end's `files:error`, with the fields and the words the read loop sent; logged ("files: complete", "files: end failed") and noted for the session's audit as before. Sent only while the channel lives, the send racing the channel's end (`or_stopped`, `:15013`) |
-| The End arm | `handle_files_control` (`peer.rs:14249`, `:14254`, `:14263`) | the end of an upload refused at its begin is dropped (#3785), and so is a second end of an upload being placed, so it is answered once. Any other end takes `begin_end`, and the loop never waits for its placement |
+| The lane | `spawn_placement_lane` (`peer.rs:14107`), made by `attach_files_handler` (`:14028`) | one per channel: the placements run one at a time, each in a task of its own, in the order their ends came, so their answers keep that order. It holds the channel only weakly, and its end by the token a listing drops its answer on (`listings_closed`). Its sender lives in the channel's message callback, which `on_session_end` (`:14075`) lets go, and the lane ends once the placements queued by then are done |
+| The answer | `answer_upload_end` (`peer.rs:14134`) | one per upload, `files:complete` or the end's `files:error`, with the fields and the words the read loop sent; logged ("files: complete", "files: end failed") and noted for the session's audit as before. Sent only while the channel lives, the send racing the channel's end (`or_stopped`, `:15017`) |
+| The End arm | `handle_files_control` (`peer.rs:14253`, `:14258`, `:14267`) | the end of an upload refused at its begin is dropped (#3785), and so is a second end of an upload being placed, so it is answered once. Any other end takes `begin_end`, and the loop never waits for its placement |
 
 - **A cancel of the upload being placed does nothing to it** (`cancel_incoming`,
   `agents/roomlerd/src/files.rs:3276`): the copy is one step that cannot stop, and its staging is
@@ -1249,7 +1249,7 @@ sequenceDiagram
   channel.
 - **No bound on the copy.** A large file legitimately copies for long, so only a bound on progress
   would be sound, and none is set.
-- The tests are `peer::upload_end_tests` (`agents/roomlerd/src/peer.rs:20195`). A test holds a
+- The tests are `peer::upload_end_tests` (`agents/roomlerd/src/peer.rs:20199`). A test holds a
   placement where its copy runs (`files::drawer_edges::seams::hold_placing`), a download before
   its first chunk (`hold_sending`), and a begin between its two makes (`before_the_id`).
 
@@ -1277,11 +1277,11 @@ flowchart TD
 
 | What | Where (`agents/roomlerd/src/files.rs`) | Why |
 |---|---|---|
-| Who reads | `FsAs::for_read` (`:480`) → `linux_fs_as` (`:964`), the function `FsAs::now` (`:449`) asks for a write | a read and a write cannot take different people. The person is seat0's (`seat_now`, `:871`, through `companion::seat0_account`, `agents/roomlerd/src/companion.rs:7472`, FR-97 P5a's rule), fixed when the request arrives. A name that resolves to another uid than the one logind recorded for the session is nobody (`seat_of`, `files.rs:887`): that account's rights are not the person's |
-| The lookup | `seat_within` (`:1074`), `SEAT_LOOKUP_WAIT` (`:1043`), `FsAs::CannotTell` (`:333`), `linux_fs_as_within` (`:1016`), one lookup in flight `SEAT0` (`:1052`, `OneInFlight`, `agents/roomlerd/src/one_in_flight.rs:72`) | logind and the account database are other processes: the lookup runs on a thread of its own, never a stalled async worker, and each caller waits for it 1.5 s. #3796 — one lookup at a time, on a thread named `seat0-lookup`: a caller who asks while one runs waits on it, within its own 1.5 s, and starts none of its own, so retries during a hang hold one thread, not one each. A caller takes only the answer of a lookup that began at or after it asked (the list below says why). A listing then waits for its own 3 s timeout, and the viewer's drawer gives up on `files:dir` after 5 s, so the two leave room inside it; `files:get` and `files:get-folder` have no timer of their own in the viewer. Only seat0's own answer is nobody (`companion::is_nobody_at_the_screen`, `agents/roomlerd/src/companion.rs:7593`), and so is a host with no logind at all, which has no seat: `loginctl` is not installed (`loginctl_did_not_start`, `companion.rs:7508`), or systemd did not boot the host (`loginctl_failed`, `:7524`). Any other lookup that fails cannot tell who is there (`Seat::CannotTell`), and one that runs out of time does not know yet (`Seat::OutOfTime`, `files.rs:865`): the read is refused with its own text either way, logged |
+| Who reads | `FsAs::for_read` (`:480`) → `linux_fs_as` (`:964`), the function `FsAs::now` (`:449`) asks for a write | a read and a write cannot take different people. The person is seat0's (`seat_now`, `:871`, through `companion::seat0_account`, `agents/roomlerd/src/companion.rs:8315`, FR-97 P5a's rule), fixed when the request arrives. A name that resolves to another uid than the one logind recorded for the session is nobody (`seat_of`, `files.rs:887`): that account's rights are not the person's |
+| The lookup | `seat_within` (`:1074`), `SEAT_LOOKUP_WAIT` (`:1043`), `FsAs::CannotTell` (`:333`), `linux_fs_as_within` (`:1016`), one lookup in flight `SEAT0` (`:1052`, `OneInFlight`, `agents/roomlerd/src/one_in_flight.rs:72`) | logind and the account database are other processes: the lookup runs on a thread of its own, never a stalled async worker, and each caller waits for it 1.5 s. #3796 — one lookup at a time, on a thread named `seat0-lookup`: a caller who asks while one runs waits on it, within its own 1.5 s, and starts none of its own, so retries during a hang hold one thread, not one each. A caller takes only the answer of a lookup that began at or after it asked (the list below says why). A listing then waits for its own 3 s timeout, and the viewer's drawer gives up on `files:dir` after 5 s, so the two leave room inside it; `files:get` and `files:get-folder` have no timer of their own in the viewer. Only seat0's own answer is nobody (`companion::is_nobody_at_the_screen`, `agents/roomlerd/src/companion.rs:8436`), and so is a host with no logind at all, which has no seat: `loginctl` is not installed (`loginctl_did_not_start`, `companion.rs:8351`), or systemd did not boot the host (`loginctl_failed`, `:8367`). Any other lookup that fails cannot tell who is there (`Seat::CannotTell`), and one that runs out of time does not know yet (`Seat::OutOfTime`, `files.rs:865`): the read is refused with its own text either way, logged |
 | A received file's lookup (#3711) | `FsAs::for_write` (`:502`), from `FilesHandler::begin` (`:2559`), `FilesHandler::resume_incoming` (`:3400`) and `sweep_orphans` (`:1819`) | the same path as a read's, with the same wait. These three asked inline on the async worker, with no time limit, so a slow account database (SSSD or LDAP refreshing a large group list) stalled that worker for as long as the lookup took, and the startup sweep, which signalling waits for, held the daemon's start as long. What a received file takes with each answer is in the list below |
-| A files folder's set (#3769) | `FilesDirSet` (`files.rs:1386`): `check` (`:1400`), `saved` (`:1430`), `refresh_status` (`:1440`), from `config_set` (`agents/roomlerd/src/localapi_state.rs:1745`) | a `ConfigSet` of `files_dir` asks who a drop would be written as once, as a received file asks it, and runs §9's set-time check for and as that person before it takes the config write lock (`:1765`, the lock `:1780`). Under the lock are only the load, the change, the save and the live folder. The status answer is recomputed for the same person after the lock (`:1873`), and published only while what the set saved is still the configured value (`publish_effective`, `files.rs:1285`), so an earlier set's late answer never shows after a later set. Both checks used to ask under the lock with no time limit, so a slow logind or account database held every other config read and write behind it. What a set answers is in the list below |
-| The person socket's check (#3796) | `person_socket::at_the_seat_now` (`agents/roomlerd/src/person_socket.rs:500`), its own lookup in flight `PERSON_AT_SEAT0` (`:528`), from the dispatch (`crates/localapi/src/lib.rs:4492`) | before it applies a `ConfigSet`, the person-at-the-device socket asks again whether its caller is still the person at seat0 (#2871's review). That is logind's answer, so it is asked as a received file's is: one lookup in flight (`seat0-person`), 1.5 s at most. It used to wait as long as logind took, a blocking thread for each request. With no answer in time the set is refused with "Could not tell who is signed in at this computer's screen. Try again." (`AtTheSeat::NotKnownYet`, `crates/localapi/src/lib.rs:4169`), the text a read or a received file gets then, never "the seat changed". #3845 — the socket's 5 s poll, which moves it to whoever is at the seat, now asks through the same lookup in flight, 5 s at most. A look that cannot tell keeps the socket where it is, and a consent answer is checked as a set is (§12.3) |
+| A files folder's set (#3769) | `FilesDirSet` (`files.rs:1386`): `check` (`:1400`), `saved` (`:1430`), `refresh_status` (`:1440`), from `config_set` (`agents/roomlerd/src/localapi_state.rs:1782`) | a `ConfigSet` of `files_dir` asks who a drop would be written as once, as a received file asks it, and runs §9's set-time check for and as that person before it takes the config write lock (`:1802`, the lock `:1817`). Under the lock are only the load, the change, the save and the live folder. The status answer is recomputed for the same person after the lock (`:1910`), and published only while what the set saved is still the configured value (`publish_effective`, `files.rs:1285`), so an earlier set's late answer never shows after a later set. Both checks used to ask under the lock with no time limit, so a slow logind or account database held every other config read and write behind it. What a set answers is in the list below |
+| The person socket's check (#3796) | `person_socket::at_the_seat_now` (`agents/roomlerd/src/person_socket.rs:500`), its own lookup in flight `PERSON_AT_SEAT0` (`:528`), from the dispatch (`crates/localapi/src/lib.rs:4496`) | before it applies a `ConfigSet`, the person-at-the-device socket asks again whether its caller is still the person at seat0 (#2871's review). That is logind's answer, so it is asked as a received file's is: one lookup in flight (`seat0-person`), 1.5 s at most. It used to wait as long as logind took, a blocking thread for each request. With no answer in time the set is refused with "Could not tell who is signed in at this computer's screen. Try again." (`AtTheSeat::NotKnownYet`, `crates/localapi/src/lib.rs:4173`), the text a read or a received file gets then, never "the seat changed". #3845 — the socket's 5 s poll, which moves it to whoever is at the seat, now asks through the same lookup in flight, 5 s at most. A look that cannot tell keeps the socket where it is, and a consent answer is checked as a set is (§12.3) |
 | The status answer (#3796) | `spawn_effective_refresh` (`files.rs:1326`), `refresh_effective_files_dir_as` (`:1267`), `FsAs::now` (`:449`), the read `effective_files_dir` (`:1236`) | the card's folder comes from one background refresh at a time, which asks who a drop would be written as. It asked seat0 inline, with no time limit: while a lookup hung the refresh never finished, and the card kept the folder it showed before, perhaps for a person who had left. It now asks through `SEAT0`, 1.5 s at most. With no answer in time it publishes the folder as pending (no folder, not fresh: #3769's shape), and the next status read starts another refresh, which waits on the same lookup. The status read itself answers from its cache and never waits for a lookup |
 | How | `FsIdentity::begin_reading` (`agents/roomlerd/src/fs_identity.rs:233`), from `run_here` (`files.rs:754`) | §9.1's fsuid, fsgid and groups, and the thread's effective capabilities emptied for the step. An fsuid that is not 0 takes away only the file-system capabilities, and the rest would still answer for root wherever a check asks for one. The drop gives the capabilities back first (the groups' restore needs `CAP_SETGID`), then the identity, then the capabilities again, and checks all of it: a thread it cannot restore aborts the daemon |
 | Exec and SSH as `console_user` (#3822) | `exec::console_account` (`agents/roomlerd/src/exec.rs:933`), `exec::console_person` (`agents/roomlerd/src/exec.rs:986`), through `ask_seat0` (`agents/roomlerd/src/files.rs:1061`) | Fleet RPC's exec, SSH's exec and shell, and SFTP find the person at the screen through the same lookup in flight, `SEAT0`, 1.5 s at most, awaited from their own task. They used to run `loginctl` inline on the async worker, with no time limit. Only `Seat::Person` is an account. No answer in time, or a lookup that failed, refuses with the try-again text; nobody and root at the screen refuse. Nothing else stands in for the person. Details: `docs/roomler-ssh.md` § `console_user` on Linux and macOS |
@@ -1623,10 +1623,10 @@ flowchart TD
 
 | What | Where (`agents/roomlerd/src/peer.rs`) | Why |
 |---|---|---|
-| The decision | `files_channel` (`agents/roomlerd/src/peer.rs:13821`), asked as the channel opens (`files_channel_here`, `:13835`, from the `"files"` arm, `:1350`) | a Mac process whose effective uid, the uid its file access runs under, is 0 declines; every other process serves. It needs no word from the delegation: a session's data channels live in its peer, an offer a worker takes builds that peer in the worker (`agents/roomlerd/src/signaling.rs:5183`), which runs as the person (the supervisor starts none for the login window, `agents/roomlerd/src/macos_supervisor.rs:1298`, and starts it with `sudo -u`), and an offer no worker takes builds it in the root daemon (`agents/roomlerd/src/signaling.rs:6199`) |
+| The decision | `files_channel` (`agents/roomlerd/src/peer.rs:13825`), asked as the channel opens (`files_channel_here`, `:13839`, from the `"files"` arm, `:1354`) | a Mac process whose effective uid, the uid its file access runs under, is 0 declines; every other process serves. It needs no word from the delegation: a session's data channels live in its peer, an offer a worker takes builds that peer in the worker (`agents/roomlerd/src/signaling.rs:5200`), which runs as the person (the supervisor starts none for the login window, `agents/roomlerd/src/macos_supervisor.rs:1298`, and starts it with `sudo -u`), and an offer no worker takes builds it in the root daemon (`agents/roomlerd/src/signaling.rs:6216`) |
 | Mid-session | the peer stays where its offer was answered | a worker that attaches after the offer moves no peer, so a declined channel stays declined until the session ends, and the next session is the worker's. On a one-row Mac, one that attaches between the session's request and its offer serves the session since #4543: the parameters the root daemon held cross with the offer (`hold`, `agents/roomlerd/src/delegate.rs:2064`; `cross_held`, `:2164`), and a session whose offer the root daemon answered stays there (`served_here`, `:2209`). A worker that leaves takes its own peer with it, never to the daemon. A new offer is decided again wherever it lands |
-| The channel | `attach_files` (`agents/roomlerd/src/peer.rs:13865`), `attach_files_declined` (`:13888`), `declined_reply` (`:13919`) | a grant without FILES gets the FILES-denied channel first, as before. A declined one answers each request with the reason in the frame its waiter in the viewer settles on: `files:dir-error` for a listing, `files:error` for an upload, a download, a folder download, a resume, an end or a cancel; a chunk is dropped. Nothing on the host is read or written, and nothing ends the channel or the session |
-| The reason | `FILES_IN_THE_PERSONS_SESSION` (`agents/roomlerd/src/peer.rs:13775`) on a Mac with two rows; since #4566, `FILES_ON_A_ONE_ROW_MAC` (`:13785`) on a one-row Mac's root daemon (`consent_relay::one_row`, the read the no-screen sentence uses) | Two rows: "File transfer on this Mac needs someone signed in at its screen and runs in their session, not in this one. Reconnect once someone is signed in, or connect to the Mac's user-session roomlerd." One row, where that daemon is the Mac's only row and there is no user-session roomlerd: "File transfer on this Mac runs as the person signed in at its screen, in their screen worker, and none served this session. Reconnect once someone is signed in at the Mac." |
+| The channel | `attach_files` (`agents/roomlerd/src/peer.rs:13869`), `attach_files_declined` (`:13892`), `declined_reply` (`:13923`) | a grant without FILES gets the FILES-denied channel first, as before. A declined one answers each request with the reason in the frame its waiter in the viewer settles on: `files:dir-error` for a listing, `files:error` for an upload, a download, a folder download, a resume, an end or a cancel; a chunk is dropped. Nothing on the host is read or written, and nothing ends the channel or the session |
+| The reason | `FILES_IN_THE_PERSONS_SESSION` (`agents/roomlerd/src/peer.rs:13779`) on a Mac with two rows; since #4566, `FILES_ON_A_ONE_ROW_MAC` (`:13789`) on a one-row Mac's root daemon (`consent_relay::one_row`, the read the no-screen sentence uses) | Two rows: "File transfer on this Mac needs someone signed in at its screen and runs in their session, not in this one. Reconnect once someone is signed in, or connect to the Mac's user-session roomlerd." One row, where that daemon is the Mac's only row and there is no user-session roomlerd: "File transfer on this Mac runs as the person signed in at its screen, in their screen worker, and none served this session. Reconnect once someone is signed in at the Mac." |
 | What stays | the device's caps (`agents/roomlerd/src/encode/caps.rs:4575`) | the row still offers file transfer: on a one-row Mac it is the row the worker serves whenever someone is signed in, and the hub puts FILES in a grant, which consent names, from these words when a session is asked. Consent, the session request and every other channel are unchanged |
 
 What a viewer notices:
@@ -1651,7 +1651,7 @@ What a viewer notices:
   `-daemon` row still sends the viewer to the person's own row.
 - Windows, Linux, a per-user Mac and every session a GUI worker serves are unchanged.
 
-**Tested**: `peer::files_channel_tests` (`agents/roomlerd/src/peer.rs:18824`), on every lane's lib
+**Tested**: `peer::files_channel_tests` (`agents/roomlerd/src/peer.rs:18828`), on every lane's lib
 tests: the decision and its reason's words; since #4566, one row's reason, which names no row
 (`a_one_row_macs_declined_files_channel_names_no_row`), two rows' byte for byte
 (`a_two_row_macs_declined_files_channel_keeps_its_reason`), and each whole in an answer
@@ -1795,11 +1795,11 @@ flowchart TD
 
 | Piece | Where | What |
 |---|---|---|
-| the start, off the worker | `ensure_running_inner`, [`companion.rs:2239`](../agents/roomlerd/src/companion.rs#L2239) (one for Linux, Windows and macOS since #3858, §10.4); `TrayStarts::start`, [`:2880`](../agents/roomlerd/src/companion.rs#L2880) | the prompt's task awaits the start; it never runs a step itself |
-| one start in flight | `TRAY_STARTS`, [`companion.rs:2854`](../agents/roomlerd/src/companion.rs#L2854), a `one_in_flight::OneInFlight` on a thread named `tray-start` | while a step hangs, every prompt that asks waits on that one start and starts none of its own, so a hang holds one thread however often a viewer asks. A start that began before an ask is waited out, and the ask then starts afresh: the person at the screen may have changed meanwhile |
-| the steps | `TraySteps`, [`companion.rs:2979`](../agents/roomlerd/src/companion.rs#L2979); `start_tray`, [`:3027`](../agents/roomlerd/src/companion.rs#L3027) | in the order the start always took them, each recorded as it begins (`TrayStep`, [`:2912`](../agents/roomlerd/src/companion.rs#L2912)). Who the tray is for (logind's active graphical session, `pgrep -u` per uid), the user manager for a per-user daemon and the system manager as the person for a root one, #2713's environment and #2729's `KillMode=process` are as before. Since #3887 the companion's argv carries `--for-prompt` (§10.6), and since #3973 a root daemon's unit carries the session's `DISPLAY` when logind has none (§14.1.1) |
-| the bound | `TRAY_START_WAIT`, [`companion.rs:3089`](../agents/roomlerd/src/companion.rs#L3089): 2.5 s | under the callers' 3 s, so the start's own reason lands before their fallback fires (with equal timers the hub's fallback fired first, FR-27). A start that works takes tens to a few hundred milliseconds, under half the wait, which one start in flight needs to answer an ask that comes just after another began |
-| the failure | `started_in_time`, [`companion.rs:2951`](../agents/roomlerd/src/companion.rs#L2951) | a start's own failure keeps its words (`finding a graphical login session: …`, `systemd-run failed: …`); no answer in time is `the tray's start did not finish within 2.5s: it was still waiting on logind (…)`, naming the step. `ensure_running` logs either as `could not start the desktop companion` and the prompt has no surface, as for any failed start. The start goes on on its thread: if it later brings the tray up, the tray reads the `.pending` marker and shows the question. Since #3884 that verdict stands 2 s, not 20 s, so the next prompt asks again (§10.5) |
+| the start, off the worker | `ensure_running_inner`, [`companion.rs:2267`](../agents/roomlerd/src/companion.rs#L2267) (one for Linux, Windows and macOS since #3858, §10.4); `TrayStarts::start`, [`:2998`](../agents/roomlerd/src/companion.rs#L2998) | the prompt's task awaits the start; it never runs a step itself |
+| one start in flight | `TRAY_STARTS`, [`companion.rs:2972`](../agents/roomlerd/src/companion.rs#L2972), a `one_in_flight::OneInFlight` on a thread named `tray-start` | while a step hangs, every prompt that asks waits on that one start and starts none of its own, so a hang holds one thread however often a viewer asks. A start that began before an ask is waited out, and the ask then starts afresh: the person at the screen may have changed meanwhile |
+| the steps | `TraySteps`, [`companion.rs:3091`](../agents/roomlerd/src/companion.rs#L3091); `start_tray`, [`:3149`](../agents/roomlerd/src/companion.rs#L3149) | in the order the start always took them, each recorded as it begins (`TrayStep`, [`:3023`](../agents/roomlerd/src/companion.rs#L3023)). Who the tray is for is §10.2.1's rule since #5431 (until then logind's first active graphical session), with `pgrep -u` for that uid. The user manager for a per-user daemon and the system manager as the person for a root one, #2713's environment and #2729's `KillMode=process` are as before. Since #3887 the companion's argv carries `--for-prompt` (§10.6), and since #3973 a root daemon's unit carries the session's `DISPLAY` when logind has none (§14.1.1) |
+| the bound | `TRAY_START_WAIT`, [`companion.rs:3227`](../agents/roomlerd/src/companion.rs#L3227): 2.5 s | under the callers' 3 s, so the start's own reason lands before their fallback fires (with equal timers the hub's fallback fired first, FR-27). A start that works takes tens to a few hundred milliseconds, under half the wait, which one start in flight needs to answer an ask that comes just after another began |
+| the failure | `started_in_time`, [`companion.rs:3062`](../agents/roomlerd/src/companion.rs#L3062) | a start's own failure keeps its words (`finding a graphical login session: …`, `systemd-run failed: …`); no answer in time is `the tray's start did not finish within 2.5s: it was still waiting on logind (…)`, naming the step. `ensure_running` logs either as `could not start the desktop companion` and the prompt has no surface, as for any failed start. The start goes on on its thread: if it later brings the tray up, the tray reads the `.pending` marker and shows the question. Since #3884 that verdict stands 2 s, not 20 s, so the next prompt asks again (§10.5) |
 
 The session's environment is read as the person through `exec::drop_to_std`, whose account lookup
 is bounded too (1.5 s, `docs/roomler-ssh.md`, "The blocking callers"); a lookup that does not answer
@@ -1816,18 +1816,81 @@ start goes on without it.
   stopped, the WS loop waited out `loginctl`'s own D-Bus timeout (~25 s) there. #3857 takes
   the notification off the loop and bounds the walk (§10.3).
 - Tested with the steps stood in for each test's own tasks (`tray_start_tests`,
-  [`companion.rs:3238`](../agents/roomlerd/src/companion.rs#L3238); rust-agent's "Test agent under
+  [`companion.rs:3378`](../agents/roomlerd/src/companion.rs#L3378); rust-agent's "Test agent under
   vp9-444"): with logind, the environment or systemd-run held, a start fails within 2.5 s naming
   the step; a 10 ms timer on a two-worker runtime stays on time while prompts ask; asks at once
   and in a row share one start; and a start in time does what it always did, the argv included.
   Field cells: a paused logind during a prompt, the start after it resumes, and the control.
+
+#### 10.2.1 Whose app a question asks (#5431, #5299)
+
+A question is for the person who can see it. Until #5431 and #5299 two platforms took "the app
+runs somewhere" for that:
+
+- **At a Linux login screen** the start took the first active graphical session on the machine,
+  and a login screen's session is one. It started the app in the login screen's own account and
+  counted it as a surface. The viewer waited the whole window and read a time-out, as if somebody
+  had been asked.
+- **On a Windows PC with two people signed in** the app of the one in the background counted for
+  the one at the screen, and none was started for them.
+- On both, the verdict was kept for the process for 20 s, so a switch between two people inside
+  them answered for the wrong one.
+
+The rule is one on every OS now, the Mac's since #4054 (§10.4): look who is asked, ask for that
+person's app alone, look again when the start ends, and start over once if somebody else has come.
+
+```mermaid
+flowchart TD
+    Q([a question, no native panel]) --> W{whose session is asked?}
+    W -->|"Linux, a system daemon"| S["the person whose desktop seat0 shows<br/>(asked_session)"]
+    W -->|"Linux, a per-user daemon"| U["its own person, in an active<br/>graphical session of theirs"]
+    W -->|Windows| X["the session whose person may answer<br/>(screen_session), while it is on a screen"]
+    W -->|macOS| M["the owner of /dev/console"]
+    S & U & X & M --> P{anybody?}
+    P -->|"no: the login screen, a text console,<br/>no session"| N["no app is started: not up.<br/>The viewer hears so at once,<br/>and the end is no_prompt_surface"]
+    P -->|yes| A{"does THEIR app run?"}
+    A -->|yes| L[look again: still them?]
+    A -->|no| T[start it, as before] --> L
+    L -->|"no, once"| W
+    L -->|yes| V["the verdict, kept for that person"]
+```
+
+| Who is in front | A system daemon asks | A per-user daemon asks |
+|---|---|---|
+| nobody signed in: the login screen | nobody, and starts nothing | nobody |
+| the login screen, a person signed in behind it | nobody. That person's app does not count | nobody |
+| a person, their screen locked or not | that person: a locked screen is still theirs, and the viewer is told that it is locked | its person, when it is them; else nobody |
+| another person, after a switch | the one in front now | nobody, once its own person is behind |
+| on Linux, somebody signed in from afar (a seatless session) | not them: seat0 decides | its person, if that session is theirs |
+| no session at all (a server, a container) | nobody | nobody |
+
+- **The answer comes from the session that was asked.** On Windows it is the session that the
+  answer's gate reads (`screen_session`, §12.4), so the two cannot part. On Linux a root daemon's
+  person socket serves the person at seat0 (§12.3), the one who is asked.
+- **The verdict has a name.** "The app is up" is kept for the person the start looked at. Another
+  person's question finds no verdict of theirs and starts afresh. With nobody there no "up" is
+  kept at all. Who is there is read before each question, off the async worker and within 0.25 s
+  (`WHO_WAIT`); no answer counts as nobody's verdict, so the start asks for itself.
+- **The notification follows the same person** (§10.3). A question's notification used to take the
+  first graphical session too.
+- **Nothing starts that did not start before.** A question that no surface shows still waits its
+  window, and `roomlerd consent` still answers it.
+- **Not changed.** The being-viewed notice, the capture, the audio and keep busy still find their
+  session as before. On Windows the native panel of a per-user daemon whose person has switched
+  away still counts as shown. A person who comes back to the screen inside the window, with no
+  app of theirs running, sees no question: nothing looks again after the start.
+- **Tested** with logind's answers, the process list and the start stood in: `tray_start_tests`
+  (`a_question_at_the_login_screen_is_said_to_show_nowhere_at_once`,
+  `an_app_that_runs_only_behind_shows_no_question`, `a_verdict_is_the_persons_it_was_reached_for`,
+  `a_question_asks_the_person_at_the_screen_locked_or_not`,
+  `a_headless_host_is_said_to_show_nothing_at_once` and their neighbours). Read with a real logind and a real LightDM on a build runner, the app and its start stood in; not read on a device, nor with GDM.
 
 ### 10.3 The notification fallback on Linux, off the WS loop (#3857)
 
 Where neither the native panel nor the tray can show a remote-control question (no tray
 installed, its start failed, or no marker for it to read), FR-93 P6f puts it up as a desktop
 notification ([remote-control.md §11.2](remote-control.md#112-consent), "Prompt surfaces"). The
-session helper that posts it runs as the person at the screen, so its start asks logind for the
+session helper that posts it runs as the person who is asked (§10.2.1), so its start asks logind for the
 graphical session (`loginctl list-sessions`, then `show-session` for each), the account database
 for the person's account, and the person's session bus. Until #3857 the org's WS loop waited for all
 of that inline, and the session walk had no bound: with logind stopped, every `loginctl` waits
@@ -1859,10 +1922,10 @@ sequenceDiagram
 
 | Piece | Where | What |
 |---|---|---|
-| the start | `notification_for_rc`, [`signaling.rs:10079`](../agents/roomlerd/src/signaling.rs#L10079); `ViewerIndicator::start_notification_prompt`, [`indicator/mod.rs:295`](../agents/roomlerd/src/indicator/mod.rs#L295) | only where the tray cannot show the question, in FR-27's order. It STARTS the show and returns: the show runs on the blocking pool as it always did, and nothing waits for it there. The loop started it until #3888; the consent task starts it now, once the tray's verdict is in (§10.5) |
-| the consent task | `rc_surfaces_up`, [`signaling.rs:10010`](../agents/roomlerd/src/signaling.rs#L10010); `notification_shown`, [`:10094`](../agents/roomlerd/src/signaling.rs#L10094) | waits for the show's verdict. Since #4000 it does so on a task of its own beside the prompt's window, which runs from the request (#3888 had the window start after the show, see §10.5). Then it writes the marker's `Notification` and logs `consent prompt surface` (`native`, `companion` since #3888, `notified`, `have_surface`), as the loop did |
-| the session walk | `graphical_session_within`, [`companion.rs:11995`](../agents/roomlerd/src/companion.rs#L11995); `SESSION_WALKS`, [`:12023`](../agents/roomlerd/src/companion.rs#L12023) | one walk in flight per kind of ask (the uid asked for, and whether only a person's session will do), on a thread named `session-walk`. Each caller waits `SESSION_WALK_WAIT`, 1.5 s ([`:11979`](../agents/roomlerd/src/companion.rs#L11979)), the seat and account lookups' wait. No answer in time is "not known" with its reason (`walked_in_time`, [`:12036`](../agents/roomlerd/src/companion.rs#L12036)), never "nobody at the screen" |
-| a question that ends on the way | `Prompts::coming`, [`indicator/notify.rs:358`](../agents/roomlerd/src/indicator/notify.rs#L358); `launch`, [`:505`](../agents/roomlerd/src/indicator/notify.rs#L505) | the question is on the books as coming before its show starts. `hide_prompt` (a `Terminate`, an answer from another surface, the closed socket the consent task watches) takes it off, and the show then starts no helper, or drops the one it started, whose helper closes the notification and exits. Its verdict is `its question ended while the notification was being put up`, once |
+| the start | `notification_for_rc`, [`signaling.rs:10096`](../agents/roomlerd/src/signaling.rs#L10096); `ViewerIndicator::start_notification_prompt`, [`indicator/mod.rs:295`](../agents/roomlerd/src/indicator/mod.rs#L295) | only where the tray cannot show the question, in FR-27's order. It STARTS the show and returns: the show runs on the blocking pool as it always did, and nothing waits for it there. The loop started it until #3888; the consent task starts it now, once the tray's verdict is in (§10.5) |
+| the consent task | `rc_surfaces_up`, [`signaling.rs:10027`](../agents/roomlerd/src/signaling.rs#L10027); `notification_shown`, [`:10111`](../agents/roomlerd/src/signaling.rs#L10111) | waits for the show's verdict. Since #4000 it does so on a task of its own beside the prompt's window, which runs from the request (#3888 had the window start after the show, see §10.5). Then it writes the marker's `Notification` and logs `consent prompt surface` (`native`, `companion` since #3888, `notified`, `have_surface`), as the loop did |
+| the session walk | `graphical_session_within`, [`companion.rs:12971`](../agents/roomlerd/src/companion.rs#L12971); `SESSION_WALKS`, [`:12999`](../agents/roomlerd/src/companion.rs#L12999) | one walk in flight per kind of ask (the uid asked for, and whether only a person's session will do), on a thread named `session-walk`. Each caller waits `SESSION_WALK_WAIT`, 1.5 s ([`:12932`](../agents/roomlerd/src/companion.rs#L12932)), the seat and account lookups' wait. No answer in time is "not known" with its reason (`walked_in_time`, [`:13012`](../agents/roomlerd/src/companion.rs#L13012)), never "nobody at the screen" |
+| a question that ends on the way | `Prompts::coming`, [`indicator/notify.rs:365`](../agents/roomlerd/src/indicator/notify.rs#L365); `launch`, [`:513`](../agents/roomlerd/src/indicator/notify.rs#L513) | the question is on the books as coming before its show starts. `hide_prompt` (a `Terminate`, an answer from another surface, the closed socket the consent task watches) takes it off, and the show then starts no helper, or drops the one it started, whose helper closes the notification and exits. Its verdict is `its question ended while the notification was being put up`, once |
 
 Every caller of the portal's session helper takes the walk through `helper_session`
 ([`capture/portal/mod.rs:1330`](../agents/roomlerd/src/capture/portal/mod.rs#L1330)), all on
@@ -1922,7 +1985,7 @@ closes, and it takes down a notification it did post, then exits. It is killed o
 still there 1 s later. The verdict, "not up", still comes at 5 s.
 
 In that 1 s an answer the helper reports still counts. Its reader passes it on
-([`:591`](../agents/roomlerd/src/indicator/notify.rs#L591)) to the consent broker, and the
+([`:677`](../agents/roomlerd/src/indicator/notify.rs#L677)) to the consent broker, and the
 question is still being asked: "not up" only means that no surface was seen, and the question's
 window runs on. So an Approve reaches the viewer as `granted`, and a Deny as the person's
 refusal, where the viewer would otherwise be told `no_prompt_surface` at the window's end. On a
@@ -1931,8 +1994,8 @@ a press's `ActionInvoked` comes after that reply. Until #3942 the helper took th
 closed the notification and returned, so such a press reached no one.
 
 Now the daemon's close starts a take-down
-([`:1626`](../agents/roomlerd/src/indicator/notify.rs#L1626); `take_down`,
-[`:1660`](../agents/roomlerd/src/indicator/notify.rs#L1660)). The helper sends
+([`:1713`](../agents/roomlerd/src/indicator/notify.rs#L1713); `take_down`,
+[`:1747`](../agents/roomlerd/src/indicator/notify.rs#L1747)). The helper sends
 `CloseNotification` at once, so the notification comes down as early as before. Then it reads
 the server's signals until the server says the notification closed. On the one stream, a press
 the server took while the notification was up comes before the `NotificationClosed` that the
@@ -1947,16 +2010,16 @@ close brings, so the helper passes it on, as an `ACTION` line, and exits.
 | nothing, until the wait is over | exits |
 
 - **The wait** ends 500 ms after the helper heard the daemon's close, at most (`TAKE_DOWN_WAIT`,
-  [`:1395`](../agents/roomlerd/src/indicator/notify.rs#L1395)). That is half of the daemon's 1 s
+  [`:1482`](../agents/roomlerd/src/indicator/notify.rs#L1482)). That is half of the daemon's 1 s
   grace. The other half is margin for the helper's exit and for the daemon's read of it on a
   loaded host, so the helper exits before the kill. It lasts at least 50 ms after the helper's
-  own close (`TAKE_DOWN_LEAST`, [`:1402`](../agents/roomlerd/src/indicator/notify.rs#L1402)).
+  own close (`TAKE_DOWN_LEAST`, [`:1489`](../agents/roomlerd/src/indicator/notify.rs#L1489)).
   That matters for a `Notify` that answered later than the 500 ms. A bus that stalled delivers
   the answer and a press behind it at once, and the press comes off the bus on the signals' own
   thread. A server that keeps the spec says the notification closed within milliseconds of the
   close, and the wait ends there.
 - **The close is sent without waiting for its reply** (`call_noreply`,
-  [`:1440`](../agents/roomlerd/src/indicator/notify.rs#L1440)). A reply on the slow bus could
+  [`:1527`](../agents/roomlerd/src/indicator/notify.rs#L1527)). A reply on the slow bus could
   otherwise hold the helper past the grace. The call returns once the whole message is written to
   the bus's socket, so the close is on its way before the helper exits. That holds on every path
   that closes: an answer, the lifetime's end, the daemon's close (the close goes before the wait),
@@ -1999,11 +2062,11 @@ sequenceDiagram
 
 | Piece | Where | What |
 |---|---|---|
-| the give-up | `put_up`, [`indicator/notify.rs:543`](../agents/roomlerd/src/indicator/notify.rs#L543); the stdin's drop, [`:616`](../agents/roomlerd/src/indicator/notify.rs#L616) | no "up" line within `SHOW_BUDGET`: the helper's stdin is dropped, which is what takes any of its notifications down, and the verdict is returned at once, as before: `the session helper did not post it within 5 s` |
-| the kill, 1 s later | `let_go`, [`:665`](../agents/roomlerd/src/indicator/notify.rs#L665); `Ended`, [`:632`](../agents/roomlerd/src/indicator/notify.rs#L632); `GIVE_UP_GRACE`, [`:319`](../agents/roomlerd/src/indicator/notify.rs#L319) | a thread named `notify-let-go` waits up to 1 s for the helper's stdout to close, and sends `SIGKILL` only if it has not. The reader marks that close under a lock before it reaps the helper ([`:596`](../agents/roomlerd/src/indicator/notify.rs#L596)), and the kill is sent under the same lock only while unmarked: it reaches our own unreaped child, never a process that took its pid. With no thread for the wait, the kill comes at once, as before |
-| the helper's side | `helper::run`, [`:1490`](../agents/roomlerd/src/indicator/notify.rs#L1490); `serve`, [`:1576`](../agents/roomlerd/src/indicator/notify.rs#L1576) | the helper listens for its stdin's close from its start. A close that comes while it is still reaching the session bus posts nothing, and its stderr says `the daemon took it down before it was posted; nothing posted`. After its `Notify` has answered, the close starts the take-down |
-| the take-down (#3942) | `serve`, [`:1626`](../agents/roomlerd/src/indicator/notify.rs#L1626); `take_down`, [`:1660`](../agents/roomlerd/src/indicator/notify.rs#L1660); the close, [`:1440`](../agents/roomlerd/src/indicator/notify.rs#L1440) | the close goes at once, its reply not waited for. Then the server's signals are read until it says the notification closed: 500 ms from the daemon's close at most, 50 ms from the helper's own close at least. A press the server took before the close is passed on, and the stderr says `passed on a press of notification N that came after the daemon's close` |
-| the expiry | `expire_timeout`, [`:1736`](../agents/roomlerd/src/indicator/notify.rs#L1736); the question's end, [`:1483`](../agents/roomlerd/src/indicator/notify.rs#L1483) | the question is posted to expire at its end: what is left of `lifetime_ms`, counted from the request's arrival, and never 0, which is "never expires". A server that keeps the spec's `expire_timeout` then takes down a notification whose helper was killed with its `Notify` still in flight |
+| the give-up | `put_up`, [`indicator/notify.rs:629`](../agents/roomlerd/src/indicator/notify.rs#L629); the stdin's drop, [`:702`](../agents/roomlerd/src/indicator/notify.rs#L702) | no "up" line within `SHOW_BUDGET`: the helper's stdin is dropped, which is what takes any of its notifications down, and the verdict is returned at once, as before: `the session helper did not post it within 5 s` |
+| the kill, 1 s later | `let_go`, [`:751`](../agents/roomlerd/src/indicator/notify.rs#L751); `Ended`, [`:718`](../agents/roomlerd/src/indicator/notify.rs#L718); `GIVE_UP_GRACE`, [`:324`](../agents/roomlerd/src/indicator/notify.rs#L324) | a thread named `notify-let-go` waits up to 1 s for the helper's stdout to close, and sends `SIGKILL` only if it has not. The reader marks that close under a lock before it reaps the helper ([`:682`](../agents/roomlerd/src/indicator/notify.rs#L682)), and the kill is sent under the same lock only while unmarked: it reaches our own unreaped child, never a process that took its pid. With no thread for the wait, the kill comes at once, as before |
+| the helper's side | `helper::run`, [`:1577`](../agents/roomlerd/src/indicator/notify.rs#L1577); `serve`, [`:1663`](../agents/roomlerd/src/indicator/notify.rs#L1663) | the helper listens for its stdin's close from its start. A close that comes while it is still reaching the session bus posts nothing, and its stderr says `the daemon took it down before it was posted; nothing posted`. After its `Notify` has answered, the close starts the take-down |
+| the take-down (#3942) | `serve`, [`:1713`](../agents/roomlerd/src/indicator/notify.rs#L1713); `take_down`, [`:1747`](../agents/roomlerd/src/indicator/notify.rs#L1747); the close, [`:1527`](../agents/roomlerd/src/indicator/notify.rs#L1527) | the close goes at once, its reply not waited for. Then the server's signals are read until it says the notification closed: 500 ms from the daemon's close at most, 50 ms from the helper's own close at least. A press the server took before the close is passed on, and the stderr says `passed on a press of notification N that came after the daemon's close` |
+| the expiry | `expire_timeout`, [`:1823`](../agents/roomlerd/src/indicator/notify.rs#L1823); the question's end, [`:1570`](../agents/roomlerd/src/indicator/notify.rs#L1570) | the question is posted to expire at its end: what is left of `lifetime_ms`, counted from the request's arrival, and never 0, which is "never expires". A server that keeps the spec's `expire_timeout` then takes down a notification whose helper was killed with its `Notify` still in flight |
 
 - **The bounds:** the verdict comes at 5 s, as before, so the viewer's `no_prompt_surface` keeps
   its timing against the hub's timer (5 s past the window). The 1 s runs on its own thread, after
@@ -2028,7 +2091,7 @@ sequenceDiagram
   Disconnect passed on after its session ended ends nothing (above).
 - **Tested** in rust-agent's "Test agent under vp9-444" (`portal-capture`), with `sh` standing in
   for the helper and a file for its notification: `indicator::notify::parent::given_up_tests`
-  ([`:1097`](../agents/roomlerd/src/indicator/notify.rs#L1097)). A helper that posts and answers
+  ([`:1184`](../agents/roomlerd/src/indicator/notify.rs#L1184)). A helper that posts and answers
   only after the give-up gets the verdict "not up" at the give-up, then takes its notification
   down and is gone. It was red before #3886: killed at the give-up, with its notification left
   up. The controls: a helper that ignores its stdin is still killed within the bound, and one
@@ -2036,9 +2099,9 @@ sequenceDiagram
   `indicator::notify::helper::tests::the_notification_expires_with_its_question` pins the
   expiry: never 0, and capped at `i32::MAX`, never wrapped.
 - **Tested (#3942)** in the same step, with a stand-in for the notification server behind the
-  helper's `Server` seam ([`:1421`](../agents/roomlerd/src/indicator/notify.rs#L1421)) and no
+  helper's `Server` seam ([`:1508`](../agents/roomlerd/src/indicator/notify.rs#L1508)) and no
   session bus: `indicator::notify::helper::tests`
-  ([`:1741`](../agents/roomlerd/src/indicator/notify.rs#L1741)).
+  ([`:1828`](../agents/roomlerd/src/indicator/notify.rs#L1828)).
   - `a_press_behind_a_late_notify_answer_is_passed_on`: the server answers `Notify` after the
     daemon's close, with a press behind its answer. The press is passed on and the notification
     closed once, also for an answer later than the wait. Red before #3942: the helper returned at
@@ -2055,7 +2118,7 @@ sequenceDiagram
   - `after_a_late_notify_answer_the_helper_reads_a_moment_after_its_close`: after a late answer
     the helper still reads 50 ms after its close.
   - On the daemon's side, `given_up_tests::a_press_passed_on_after_the_give_up_reaches_the_consent_sender`
-    ([`:1290`](../agents/roomlerd/src/indicator/notify.rs#L1290)): a press the helper passes on
+    ([`:1377`](../agents/roomlerd/src/indicator/notify.rs#L1377)): a press the helper passes on
     after the give-up reaches the consent sender within the grace.
 - **Field cells:** a Linux system install with no companion and a session bus slowed so that the
   helper answers after 5 s: after the viewer is told `no_prompt_surface`, no consent
@@ -2071,7 +2134,7 @@ The same start runs off the async worker on Windows and macOS. Until #3858 their
 `ensure_running_inner` was what §10.2 describes on Linux before #3855: an async function that never
 awaited, so the process list, `CreateProcessAsUserW`, `pgrep`, `stat`, `id -u` and `launchctl` ran
 on the worker that polled it, and the callers' 3 s budget could not fire. There is now one
-`ensure_running_inner` for the three OSes ([`companion.rs:2239`](../agents/roomlerd/src/companion.rs#L2239)), over §10.2's start in flight (`TRAY_STARTS`,
+`ensure_running_inner` for the three OSes ([`companion.rs:2267`](../agents/roomlerd/src/companion.rs#L2267)), over §10.2's start in flight (`TRAY_STARTS`,
 a thread named `tray-start`), its 2.5 s wait (`TRAY_START_WAIT`) and its failure
 (`started_in_time`: `the tray's start did not finish within 2.5s: it was still waiting on <step>`).
 Each OS has only its own steps: `TrayStep` (what a refusal names), `TraySteps` (the seams a test
@@ -2082,7 +2145,7 @@ order the start always took them; on macOS whose tray it is has come before the 
 ```mermaid
 flowchart LR
     P(["a prompt: ensure_running_inner,<br/>one for the three OSes"]) --> F["TRAY_STARTS: one start in flight<br/>on the tray-start thread, a 2.5 s wait"]
-    F --> W["Windows: the tray check, the install path,<br/>the daemon's own token, start_desktop"]
+    F --> W["Windows: the daemon's own token, whose session,<br/>its tray check, the install path, the start there"]
     F --> M["macOS: the app, who owns /dev/console,<br/>pgrep -u for that person, launchctl kickstart,<br/>else, on one row, open in their session"]
     F --> L["Linux: §10.2's steps"]
     F -->|"no answer in 2.5 s"| E["an error naming the step<br/>the start was still waiting on"]
@@ -2090,11 +2153,12 @@ flowchart LR
 
 | OS | Step, in order | What runs | A refusal out of time names |
 |---|---|---|---|
-| Windows: `start_tray`, [`companion.rs:2337`](../agents/roomlerd/src/companion.rs#L2337); `TrayStep`, [`:2254`](../agents/roomlerd/src/companion.rs#L2254) | the tray check | `desktop_running`: `win_service::companion_procs::find`, a process snapshot, then each candidate's loaded image (#1686) | `the process list (…)` |
+| Windows: `start_tray`, [`companion.rs:2458`](../agents/roomlerd/src/companion.rs#L2458); `TrayStep`, [`:2321`](../agents/roomlerd/src/companion.rs#L2321) | the daemon's own token | `respawn_context_for_self`: is this the SYSTEM service? | `the daemon's own token (…)` |
+| | whose tray (#5299) | `session_asked`: the session the answer's gate reads (`screen_session`), and no session while Terminal Services says it is disconnected, which is on no screen | `Terminal Services (which session is at the screen)` |
+| | the tray check | the sessions the app runs in, from `win_service::companion_procs::find`: a process snapshot, then each candidate's loaded image (#1686). Only that session's app counts | `the process list (…)` |
 | | the install path | `installed_desktop`: the companion beside the daemon | `the companion's install path` |
-| | the daemon's own token | `respawn_context_for_self`: is this the SYSTEM service? | `the daemon's own token (…)` |
-| | the start | `start_desktop`, #3848's, with its session choice: the SYSTEM service starts the tray in the console session as its person (`WTSQueryUserToken`, `CreateEnvironmentBlock`, `CreateProcessAsUserW`), the person's own daemon a plain `CreateProcessW` in its session; since #3887 with `--for-prompt` (§10.6) | `the start in the console session (…)`, or `the start in the daemon's own session (…)` |
-| macOS: `start_tray`, [`companion.rs:2617`](../agents/roomlerd/src/companion.rs#L2617), then `start_persons_tray`, [`:2661`](../agents/roomlerd/src/companion.rs#L2661); `TrayStep`, [`:2412`](../agents/roomlerd/src/companion.rs#L2412) | the app | `/Applications/Roomler.app` exists | `the companion's app bundle (…)` |
+| | the start | `start_desktop_for`, #3848's, in that session: the SYSTEM service starts the tray there as its person (`WTSQueryUserToken`, `CreateEnvironmentBlock`, `CreateProcessAsUserW`), the person's own daemon a plain `CreateProcessW` in its own session, and in no other; since #3887 with `--for-prompt` (§10.6) | `the start in the session at the screen (…)`, or `the start in the daemon's own session (…)` |
+| macOS: `start_tray`, [`companion.rs:2749`](../agents/roomlerd/src/companion.rs#L2749), then `start_persons_tray`, [`:2779`](../agents/roomlerd/src/companion.rs#L2779); `TrayStep`, [`:2548`](../agents/roomlerd/src/companion.rs#L2548) | the app | `/Applications/Roomler.app` exists | `the companion's app bundle (…)` |
 | | whose tray (#4054) | `person_at_the_screen`: the uid that owns `/dev/console`, one `stat` in the daemon. At the login window there is nobody, and a daemon that runs as a person counts only that person | `the console's owner (/dev/console)` |
 | | the tray check | `companion_running_for_uid`: `pgrep -x -u <uid> roomler-desktop`, that person's app and nobody else's | `the process list (pgrep)` |
 | | the account | `a_persons_account`: a system account that holds the console (Setup Assistant's) gets no app. Asked only for a start | `the account database (…)` |
@@ -2148,7 +2212,7 @@ flowchart LR
   support specified action`), then 113 for 0.4 s at most, then it starts the app by itself.
   - After a 113 a one-row Mac's root daemon waits 0.5 s and asks again.
   - After a 125 every daemon asks again each 0.5 s, for 5 s at most and only while that person is at the
-    screen (#5375, `start_persons_tray`, [`companion.rs:2661`](../agents/roomlerd/src/companion.rs#L2661)),
+    screen (#5375, `start_persons_tray`, [`companion.rs:2779`](../agents/roomlerd/src/companion.rs#L2779)),
     and once more after a 113 that follows. A person with no LaunchAgent of the app then gets it as
     above.
   - A question waits 2.5 s for that. If launchd still takes no start by then, the app is late, not
@@ -2174,7 +2238,7 @@ flowchart LR
   stands 2 s, §10.5).
 - `one_in_flight` compiles on Windows for this. Its per-key lookups (`OneInFlightPerKey`) followed
   with #3844, for the tray's start in each session (§13.5).
-- Tested in `tray_start_tests` ([`companion.rs:3238`](../agents/roomlerd/src/companion.rs#L3238)), now one module for the three OSes: a shared harness
+- Tested in `tray_start_tests` ([`companion.rs:3378`](../agents/roomlerd/src/companion.rs#L3378)), now one module for the three OSes: a shared harness
   and three tests that run on each OS against its own stood-in steps (`on_linux`, `on_windows`,
   `on_mac`): a held step fails the start within 2.5 s naming it, a 10 ms timer on a two-worker
   runtime stays on time while prompts ask, and asks at once and in a row share one start. Each OS
@@ -2204,7 +2268,7 @@ long as it can stay true (`EnsureVerdicts`, [`companion.rs:1571`](../agents/room
 | the tray is up (`AlreadyRunning`, `Started`) | 20 s, `ENSURE_COOLDOWN` ([`companion.rs:1554`](../agents/roomlerd/src/companion.rs#L1554)); on a Mac for the person the start looked at (`VerdictsByPerson`, #4054), who can be another than the one at the screen when it was asked, so the next person there is asked about afresh | a tray that started is visible within a second |
 | no companion on this host (`Unsupported`) | 20 s | it changes only with an install, so no prompt in those 20 s starts anything |
 | the start failed, or ran out of its wait | 2 s, `ENSURE_RETRY_AFTER_ERROR` ([`companion.rs:1565`](../agents/roomlerd/src/companion.rs#L1565)) | it can change at once: a late tray, a person who signed in. Still a rate limit: the prompts in those 2 s are answered from it with no start of their own, and one that asks while a start still hangs joins that start (`TRAY_STARTS`, one in flight), never a second |
-| another program had the app's file open for as long as the start asked for it, 5 s (`InUse`, [`companion.rs:2226`](../agents/roomlerd/src/companion.rs#L2226); Windows only, #5383) | 2 s, `ENSURE_RETRY_AFTER_ERROR` | whoever has the file open can let go at any moment, so the app may come up yet. The verdict is `TrayVerdict::Late`, as for a start that ran out of its wait, and not a failure's `NotUp`: the question has no surface now, and its viewer is not told that nothing showed it. The prompt that began the start has run out of its own 2.5 s by then (the row above), so this is the answer of one that joined it late. The log line is `could not start the desktop companion: another program has its file open`, with `asks_again_in=2s` |
+| another program had the app's file open for as long as the start asked for it, 5 s (`InUse`, [`companion.rs:2254`](../agents/roomlerd/src/companion.rs#L2254); Windows only, #5383) | 2 s, `ENSURE_RETRY_AFTER_ERROR` | whoever has the file open can let go at any moment, so the app may come up yet. The verdict is `TrayVerdict::Late`, as for a start that ran out of its wait, and not a failure's `NotUp`: the question has no surface now, and its viewer is not told that nothing showed it. The prompt that began the start has run out of its own 2.5 s by then (the row above), so this is the answer of one that joined it late. The log line is `could not start the desktop companion: another program has its file open`, with `asks_again_in=2s` |
 
 A start that ran out of time answers 2.5 s after its prompt, and its verdict stands until 4.5 s,
 so a prompt 5 s after that one asks afresh. A short hold was chosen over a look at whether the
@@ -2251,8 +2315,8 @@ window runs from the request").
 
 | Piece | Where | What |
 |---|---|---|
-| the loop's side | `start_for_prompt`, [`companion.rs:1729`](../agents/roomlerd/src/companion.rs#L1729); the hand-off, [`signaling.rs:5803`](../agents/roomlerd/src/signaling.rs#L5803) | starts the tray on a task of its own (`verdict_for_a_question`, [`companion.rs:1692`](../agents/roomlerd/src/companion.rs#L1692): the start 3 s at most, then since #3983 the road to the tray, 1 s at most, §10.8) and returns its handle (`Starting`, [`companion.rs:1747`](../agents/roomlerd/src/companion.rs#L1747)) at once. The loop hands it to the consent task with the question (on Linux with the X11 panel, the way there: #2029, above), in `RcSurfaces` ([`signaling.rs:9980`](../agents/roomlerd/src/signaling.rs#L9980)) |
-| the consent task's side | `rc_surfaces_up`, [`signaling.rs:10010`](../agents/roomlerd/src/signaling.rs#L10010), called at [`:10131`](../agents/roomlerd/src/signaling.rs#L10131) on the task `rc_consent_task` spawns ([`:10170`](../agents/roomlerd/src/signaling.rs#L10170)) | waits for the start's verdict, then for the notification where the tray cannot show the question. Since #4000 that is beside the prompt's window, and `rc_shown_by_now` ([`:10296`](../agents/roomlerd/src/signaling.rs#L10296)) reads it when the question ends; #3888 had it before the first look at the prompt started the window. `have_surface` is the native panel, or the marker with the tray up, or a notification that came up, so a start that failed or ran out of time is still `no_prompt_surface`, never a timeout |
+| the loop's side | `start_for_prompt`, [`companion.rs:1757`](../agents/roomlerd/src/companion.rs#L1757); the hand-off, [`signaling.rs:5820`](../agents/roomlerd/src/signaling.rs#L5820) | starts the tray on a task of its own (`verdict_for_a_question`, [`companion.rs:1720`](../agents/roomlerd/src/companion.rs#L1720): the start 3 s at most, then since #3983 the road to the tray, 1 s at most, §10.8) and returns its handle (`Starting`, [`companion.rs:1775`](../agents/roomlerd/src/companion.rs#L1775)) at once. The loop hands it to the consent task with the question (on Linux with the X11 panel, the way there: #2029, above), in `RcSurfaces` ([`signaling.rs:9997`](../agents/roomlerd/src/signaling.rs#L9997)) |
+| the consent task's side | `rc_surfaces_up`, [`signaling.rs:10027`](../agents/roomlerd/src/signaling.rs#L10027), called at [`:10148`](../agents/roomlerd/src/signaling.rs#L10148) on the task `rc_consent_task` spawns ([`:10187`](../agents/roomlerd/src/signaling.rs#L10187)) | waits for the start's verdict, then for the notification where the tray cannot show the question. Since #4000 that is beside the prompt's window, and `rc_shown_by_now` ([`:10313`](../agents/roomlerd/src/signaling.rs#L10313)) reads it when the question ends; #3888 had it before the first look at the prompt started the window. `have_surface` is the native panel, or the marker with the tray up, or a notification that came up, so a start that failed or ran out of time is still `no_prompt_surface`, never a timeout |
 | a question that ends while the start runs | `ConsentBroker::is_asking`, [`consent.rs:853`](../agents/roomlerd/src/consent.rs#L853) | a `Terminate` the loop reads meanwhile takes the question off the broker's books and finds no notification to take down. The consent task starts none for a question off the books, or whose socket closed, and takes down one started just as it was withdrawn |
 
 - **The bound is as before:** the start's 2.5 s and the 3 s budget, on the start's own task and
@@ -2266,20 +2330,20 @@ window runs from the request").
   never waited on the start), and a recording's and an SSH session's `Companion::up`, which keep
   their own bounded wait. Each benefits from the 2 s verdict all the same.
 - **Tested** in `companion::tray_start_tests`
-  ([`companion.rs:3238`](../agents/roomlerd/src/companion.rs#L3238)) against each OS's stood-in
-  host (`Host`, [`:3554`](../agents/roomlerd/src/companion.rs#L3554), and `host_steps` in
+  ([`companion.rs:3378`](../agents/roomlerd/src/companion.rs#L3378)) against each OS's stood-in
+  host (`Host`, [`:3698`](../agents/roomlerd/src/companion.rs#L3698), and `host_steps` in
   `on_linux`, `on_windows`, `on_mac`): a prompt a few seconds after a start that ran out of time
   finds the tray that start brought up
-  ([`:3623`](../agents/roomlerd/src/companion.rs#L3623)); a failed start is asked again 2 s on,
+  ([`:3768`](../agents/roomlerd/src/companion.rs#L3768)); a failed start is asked again 2 s on,
   not per prompt, and finds a person who signed in
-  ([`:3671`](../agents/roomlerd/src/companion.rs#L3671)); no companion, and a tray that is up,
+  ([`:3816`](../agents/roomlerd/src/companion.rs#L3816)); no companion, and a tray that is up,
   stand with no start per prompt (the control,
-  [`:3700`](../agents/roomlerd/src/companion.rs#L3700)); while the start is held the loop handles a
-  frame within 0.5 s ([`:3753`](../agents/roomlerd/src/companion.rs#L3753)); a start that failed
+  [`:3845`](../agents/roomlerd/src/companion.rs#L3845)); while the start is held the loop handles a
+  frame within 0.5 s ([`:3898`](../agents/roomlerd/src/companion.rs#L3898)); a start that failed
   or ran out of time is still `no_prompt_surface`, and one that worked is the person's timeout
-  ([`:4281`](../agents/roomlerd/src/companion.rs#L4281)); and on Linux a question withdrawn while
+  ([`:4426`](../agents/roomlerd/src/companion.rs#L4426)); and on Linux a question withdrawn while
   the start is held gets no notification
-  ([`:4890`](../agents/roomlerd/src/companion.rs#L4890)). They run in rust-agent's "Test agent
+  ([`:5035`](../agents/roomlerd/src/companion.rs#L5035)). They run in rust-agent's "Test agent
   under vp9-444", in "Agent unit tests on Windows (the whole --lib suite)" and in the macOS job's
   "cargo test the agent's Mac-only units" (`companion::tray_start_tests::`).
 - **Field cells:** a Linux system install whose tray start is held by a paused logind, where the
@@ -2299,8 +2363,8 @@ Now the start says what it is for, and the tour waits for the person's own start
 
 | The start | Made by | Its argument | The tour, while it is not done |
 |---|---|---|---|
-| for a question or a banner, Windows and Linux | the daemon's `start_tray`: Windows [`companion.rs:2356`](../agents/roomlerd/src/companion.rs#L2356), Linux [`:3054`](../agents/roomlerd/src/companion.rs#L3054) | `--for-prompt` (`FOR_PROMPT_ARG`, `crates/agent-core/src/companion_autostart.rs:36`) | held back: the companion stays in the tray, and the question's or the banner's own window shows as before |
-| for a question, macOS | the daemon's `launchctl kickstart` ([`companion.rs:2682`](../agents/roomlerd/src/companion.rs#L2682)) | none: launchd's start carries none | the companion asks the daemon why it came (below), and holds the tour back when there is a question |
+| for a question or a banner, Windows and Linux | the daemon's `start_tray`: Windows [`companion.rs:2494`](../agents/roomlerd/src/companion.rs#L2494), Linux [`:3192`](../agents/roomlerd/src/companion.rs#L3192) | `--for-prompt` (`FOR_PROMPT_ARG`, `crates/agent-core/src/companion_autostart.rs:36`) | held back: the companion stays in the tray, and the question's or the banner's own window shows as before |
+| for a question, macOS | the daemon's `launchctl kickstart` ([`companion.rs:2800`](../agents/roomlerd/src/companion.rs#L2800)) | none: launchd's start carries none | the companion asks the daemon why it came (below), and holds the tour back when there is a question |
 | for a question, macOS, a person with no LaunchAgent of the app (#4054) | a one-row Mac's root daemon's opening of the app in their session (§10.4) | `--for-prompt` | held back, as on Windows and Linux |
 | at login | the `Run` value, the XDG entry, the LaunchAgent | `--autostart` (macOS: none) | shows |
 | after install | `launch_once` | `--first-run` | shows |
@@ -2336,10 +2400,10 @@ flowchart TD
   the `--autostart` restart of a tray the refresh lost, and the restart of a companion a Linux
   package update stopped (`companion/package_sync.rs`).
 - **Every caller of the start is a question or a banner:** the remote-control prompt
-  (`start_for_prompt`, `companion.rs:1729`, from `agents/roomlerd/src/signaling.rs:5803`), the exec prompt
-  (`exec_surfaces_up`, `agents/roomlerd/src/signaling.rs:10245`), a recording's and an SSH session's question
-  (`Companion::verdict`, `companion.rs:1799`, which a recording reads through `Companion::up`),
-  and Linux's being-viewed banner (`indicator/notify.rs:747`). The other callers are
+  (`start_for_prompt`, `companion.rs:1757`, from `agents/roomlerd/src/signaling.rs:5820`), the exec prompt
+  (`exec_surfaces_up`, `agents/roomlerd/src/signaling.rs:10262`), a recording's and an SSH session's question
+  (`Companion::verdict`, `companion.rs:1827`, which a recording reads through `Companion::up`),
+  and Linux's being-viewed banner (`indicator/notify.rs:833`). The other callers are
   `tray_start_tests`' own.
 - **Tested:** the companion's `first_run::tests` (`startup_table`, the forwarded launches, the
   held tour offered once, `--for-prompt` read by equality, which starts ask on a Mac and what
@@ -2419,11 +2483,11 @@ relay can work:
 
 | Part | What it does | Where |
 |---|---|---|
-| the screen worker's list | its own questions, then the root half's, asked over the root daemon's person socket for this person, 1 s at most (`RELAY_WITHIN`). A root half that is gone (no socket for this person, or nothing listening on it) or refuses the list leaves the worker's own list, at once. Since #4011 a list the root half misses (no answer within 1 s, or any other failure) keeps the root half's last list in its place, without a question past its deadline or, since #4027, one the root half took an answer for (next row), for 10 s from that list's answer at most (`ROOT_LIST_KEPT_FOR`, the companion's own `QUESTIONS_KEPT_FOR`, §10.9.2); until #4011 a miss listed the worker's own questions alone, so the app's prompt went down for a poll and came back placed anew | `consent_pending_view`, [`localapi_state.rs:2615`](../agents/roomlerd/src/localapi_state.rs#L2615); `Relay::listed`, [`consent_relay.rs:280`](../agents/roomlerd/src/consent_relay.rs#L280), and the kept list's rule, `through_a_miss`, [`:363`](../agents/roomlerd/src/consent_relay.rs#L363); the ask's three outcomes, `machine_reply`, [`person_socket.rs:399`](../agents/roomlerd/src/person_socket.rs#L399) |
-| the screen worker's answers | an answer to a question its own broker is not asking goes to the root half, 5 s at most (`DECIDE_WITHIN`). The root half's refusal comes back in its own words, and no answer is refused with a try-again. Since #4027 an answer the root half took (`ConsentDecided { ok: true }`) takes its question off the kept list at once, so the misses after it no longer list it. The root half's `ok: false`, its refusal and no answer leave that list as it was (below) | `consent_decide_view`, [`localapi_state.rs:2627`](../agents/roomlerd/src/localapi_state.rs#L2627); `Relay::decided`, [`consent_relay.rs:293`](../agents/roomlerd/src/consent_relay.rs#L293), which takes the question off (`answer_taken`, [`:405`](../agents/roomlerd/src/consent_relay.rs#L405)); `decided`, [`:426`](../agents/roomlerd/src/consent_relay.rs#L426) |
+| the screen worker's list | its own questions, then the root half's, asked over the root daemon's person socket for this person, 1 s at most (`RELAY_WITHIN`). A root half that is gone (no socket for this person, or nothing listening on it) or refuses the list leaves the worker's own list, at once. Since #4011 a list the root half misses (no answer within 1 s, or any other failure) keeps the root half's last list in its place, without a question past its deadline or, since #4027, one the root half took an answer for (next row), for 10 s from that list's answer at most (`ROOT_LIST_KEPT_FOR`, the companion's own `QUESTIONS_KEPT_FOR`, §10.9.2); until #4011 a miss listed the worker's own questions alone, so the app's prompt went down for a poll and came back placed anew | `consent_pending_view`, [`localapi_state.rs:2652`](../agents/roomlerd/src/localapi_state.rs#L2652); `Relay::listed`, [`consent_relay.rs:280`](../agents/roomlerd/src/consent_relay.rs#L280), and the kept list's rule, `through_a_miss`, [`:363`](../agents/roomlerd/src/consent_relay.rs#L363); the ask's three outcomes, `machine_reply`, [`person_socket.rs:399`](../agents/roomlerd/src/person_socket.rs#L399) |
+| the screen worker's answers | an answer to a question its own broker is not asking goes to the root half, 5 s at most (`DECIDE_WITHIN`). The root half's refusal comes back in its own words, and no answer is refused with a try-again. Since #4027 an answer the root half took (`ConsentDecided { ok: true }`) takes its question off the kept list at once, so the misses after it no longer list it. The root half's `ok: false`, its refusal and no answer leave that list as it was (below) | `consent_decide_view`, [`localapi_state.rs:2664`](../agents/roomlerd/src/localapi_state.rs#L2664); `Relay::decided`, [`consent_relay.rs:293`](../agents/roomlerd/src/consent_relay.rs#L293), which takes the question off (`answer_taken`, [`:405`](../agents/roomlerd/src/consent_relay.rs#L405)); `decided`, [`:426`](../agents/roomlerd/src/consent_relay.rs#L426) |
 | the worker's word | `relay-consent` in its caps frames, the first and the one it sends again when the person's recording gates change, said only by a worker with no enrollment. The daemon keeps it as a known word, and it goes with the channel | [`delegate_worker.rs:430`](../agents/roomlerd/src/delegate_worker.rs#L430), [`:640`](../agents/roomlerd/src/delegate_worker.rs#L640); `worker_features`, [`delegate.rs:269`](../agents/roomlerd/src/delegate.rs#L269); `relays_consent`, [`:2753`](../agents/roomlerd/src/delegate.rs#L2753) |
-| the LocalAPI | a list and an answer are the daemon's views, `consent_pending_view` and `consent_decide_view`, on its own endpoint and on the person socket alike, after the same gates. Their defaults are the daemon's own lists | [`crates/localapi/src/lib.rs:4402`](../crates/localapi/src/lib.rs#L4402), [`:4514`](../crates/localapi/src/lib.rs#L4514), [`:4533`](../crates/localapi/src/lib.rs#L4533); the defaults, [`:3300`](../crates/localapi/src/lib.rs#L3300) and [`:3308`](../crates/localapi/src/lib.rs#L3308) |
-| the root daemon's verdict | the app is a question's surface only while the road is open: a worker is attached that said `relay-consent`, its account is known, and the person socket for that account answers a list within 1 s. Asked fresh at every prompt, after the tray's own verdict and outside the start's 3 s budget, within its own 1 s (#3983, below). Since #4140 a closed road is kept apart from a tray that is not up (`TrayVerdict::RoadClosed`), so an exec or SSH question that no surface showed names it (the floor, below) | `reaches_the_tray`, [`companion.rs:3101`](../agents/roomlerd/src/companion.rs#L3101), asked by `TrayVerdict::of_a_tray` ([`:1437`](../agents/roomlerd/src/companion.rs#L1437)) for `ensure_running_verdict` ([`:1406`](../agents/roomlerd/src/companion.rs#L1406)), which `ensure_running` reads, and for `verdict_for_a_question` ([`:1692`](../agents/roomlerd/src/companion.rs#L1692)); `reach_from`, [`consent_relay.rs:485`](../agents/roomlerd/src/consent_relay.rs#L485); the host is registered by `set_one_row`, [`delegate.rs:1453`](../agents/roomlerd/src/delegate.rs#L1453) |
+| the LocalAPI | a list and an answer are the daemon's views, `consent_pending_view` and `consent_decide_view`, on its own endpoint and on the person socket alike, after the same gates. Their defaults are the daemon's own lists | [`crates/localapi/src/lib.rs:4406`](../crates/localapi/src/lib.rs#L4406), [`:4518`](../crates/localapi/src/lib.rs#L4518), [`:4537`](../crates/localapi/src/lib.rs#L4537); the defaults, [`:3304`](../crates/localapi/src/lib.rs#L3304) and [`:3312`](../crates/localapi/src/lib.rs#L3312) |
+| the root daemon's verdict | the app is a question's surface only while the road is open: a worker is attached that said `relay-consent`, its account is known, and the person socket for that account answers a list within 1 s. Asked fresh at every prompt, after the tray's own verdict and outside the start's 3 s budget, within its own 1 s (#3983, below). Since #4140 a closed road is kept apart from a tray that is not up (`TrayVerdict::RoadClosed`), so an exec or SSH question that no surface showed names it (the floor, below) | `reaches_the_tray`, [`companion.rs:3239`](../agents/roomlerd/src/companion.rs#L3239), asked by `TrayVerdict::of_a_tray` ([`:1437`](../agents/roomlerd/src/companion.rs#L1437)) for `ensure_running_verdict` ([`:1406`](../agents/roomlerd/src/companion.rs#L1406)), which `ensure_running` reads, and for `verdict_for_a_question` ([`:1720`](../agents/roomlerd/src/companion.rs#L1720)); `reach_from`, [`consent_relay.rs:485`](../agents/roomlerd/src/consent_relay.rs#L485); the host is registered by `set_one_row`, [`delegate.rs:1453`](../agents/roomlerd/src/delegate.rs#L1453) |
 
 ```mermaid
 sequenceDiagram
@@ -2452,8 +2516,8 @@ sequenceDiagram
   `/var/run/roomler-person/<uid>.sock` (FR-97 P2g). That socket is served for `/dev/console`'s owner alone
   ([`person_socket.rs:436`](../agents/roomlerd/src/person_socket.rs#L436)). It drops every connection whose kernel
   uid is neither that person's nor root's (`person_peer_ok`,
-  [`crates/localapi/src/lib.rs:5554`](../crates/localapi/src/lib.rs#L5554), applied at `:5736`). It is 0600 and the
-  person's, in a folder only root writes (`bind_root_owned`, `:5783`). An answer is taken only after the seat is asked again (#3845).
+  [`crates/localapi/src/lib.rs:5558`](../crates/localapi/src/lib.rs#L5558), applied at `:5740`). It is 0600 and the
+  person's, in a folder only root writes (`bind_root_owned`, `:5787`). An answer is taken only after the seat is asked again (#3845).
   The worker's own socket is 0600 in the person's private temporary folder. Nothing is written anywhere: the root's
   folder stays in root's home.
 - **The floor is every host's.** With the road closed, the app is not the question's surface: no
@@ -2472,16 +2536,16 @@ sequenceDiagram
   gives the tray's start 3 s, `COMPANION_START_BUDGET`
   ([`signaling.rs:345`](../agents/roomlerd/src/signaling.rs#L345)). The road is asked after that
   budget, within its own 1 s (`RELAY_WITHIN`), not inside it: `verdict_for_a_question`,
-  [`companion.rs:1692`](../agents/roomlerd/src/companion.rs#L1692), read with its cause kept by
-  `start_for_prompt` ([`:1729`](../agents/roomlerd/src/companion.rs#L1729); #3962)
-  and by `Companion::verdict` ([`:1799`](../agents/roomlerd/src/companion.rs#L1799); #4140). Until #3983
+  [`companion.rs:1720`](../agents/roomlerd/src/companion.rs#L1720), read with its cause kept by
+  `start_for_prompt` ([`:1757`](../agents/roomlerd/src/companion.rs#L1757); #3962)
+  and by `Companion::verdict` ([`:1827`](../agents/roomlerd/src/companion.rs#L1827); #4140). Until #3983
   the 3 s held both. The start waits up to 2.5 s (`TRAY_START_WAIT`) and the road up to 1 s, so a
   slow first start and a person socket slow to answer ran out of the budget. The question then read
   as having no surface, though the tray came up and the road was open.
 
   | Host | The wait before the window starts (#3888) |
   |---|---|
-  | a Mac's root daemon: one row, or a two-row Mac's root half | at most 4.5 s: the panel's 0.5 s (on one row FR-149's ask of the screen worker's panel, §10.8.3, which takes the place of #4063's probe of the root daemon's own panel, never adds to it), the start's 3 s budget, then the road's 1 s. In practice 3.5 s, since a start that works answers within its own 2.5 s. All are under the 5 s that the hub gives the agent's verdict past the window (`CONSENT_VERDICT_GRACE`, `crates/remote_control/src/consent.rs:149`), and a compile-time assertion keeps the panel's wait, the budget and the road under it ([`companion.rs:1713`](../agents/roomlerd/src/companion.rs#L1713)) |
+  | a Mac's root daemon: one row, or a two-row Mac's root half | at most 4.5 s: the panel's 0.5 s (on one row FR-149's ask of the screen worker's panel, §10.8.3, which takes the place of #4063's probe of the root daemon's own panel, never adds to it), the start's 3 s budget, then the road's 1 s. In practice 3.5 s, since a start that works answers within its own 2.5 s. All are under the 5 s that the hub gives the agent's verdict past the window (`CONSENT_VERDICT_GRACE`, `crates/remote_control/src/consent.rs:149`), and a compile-time assertion keeps the panel's wait, the budget and the road under it ([`companion.rs:1741`](../agents/roomlerd/src/companion.rs#L1741)) |
   | Linux, Windows, a Mac's per-user daemon | the start's alone, as before: the road is `Direct` there and answers at once |
 
   An exec question waits for neither: its surfaces go up beside its window, and
@@ -2595,10 +2659,10 @@ for it in the per-user half, was dropped on 2026-12-23 and is not built.
 
 | Part | What it does | Where |
 |---|---|---|
-| the per-user half's list and answers | as §10.8's worker: its own questions, then the root half's, over the root half's person socket for this person, 1 s at most. Since #4011 a list the root half misses keeps the root half's last list, 10 s from its answer at most, and one that proves it gone or refuses takes those questions off at once (§10.8). An answer to an id its own broker is not asking goes to the root half, 5 s at most, and since #4027 one the root half took takes its question off that kept list at once (§10.8). Every Mac daemon that runs as a person relays: a one-row Mac's worker and a two-row Mac's per-user half | `relays_the_root_half`, [`localapi_state.rs:794`](../agents/roomlerd/src/localapi_state.rs#L794); `consent_pending_view`, [`:2615`](../agents/roomlerd/src/localapi_state.rs#L2615); `consent_decide_view`, [`:2627`](../agents/roomlerd/src/localapi_state.rs#L2627) |
-| the announcement | a two-row Mac's per-user half (a Mac daemon that runs as a person and holds an enrollment) says `consent_relaying` over the root half's person socket for its person, then holds that connection. It dials again after the connection ends or a dial finds no socket: 1 s, doubling to 5 s while the root half is out of reach. A root half that refused, and whose connection then ended within 30 s (`HELD_STEADY`), is dialled on that backoff too: at an update the per-user half restarts about 3 s before the root half and meets the old one. Only a second such refusal in a row, with no take between them, waits a minute (`ANNOUNCE_AFTER_A_REFUSAL`, [`consent_relay.rs:851`](../agents/roomlerd/src/consent_relay.rs#L851); the dial's end, [`:897`](../agents/roomlerd/src/consent_relay.rs#L897)). Each change of state is logged once, never a retry | `keep_telling`, [`consent_relay.rs:875`](../agents/roomlerd/src/consent_relay.rs#L875); `tell_the_root_half`, [`:1069`](../agents/roomlerd/src/consent_relay.rs#L1069); started by `person_socket::not_root`, [`person_socket.rs:1263`](../agents/roomlerd/src/person_socket.rs#L1263), beside the overlay footprint's feed since #4591 (`run` calls it at [`:759`](../agents/roomlerd/src/person_socket.rs#L759)), for `announces_consent_relay`, [`localapi_state.rs:2650`](../agents/roomlerd/src/localapi_state.rs#L2650) |
-| what the root half keeps | the announcement, in memory, for as long as that connection stays open. It is taken only on the person socket and only from that socket's own person, never root. The connection's loop holds it, and it ends when the per-user half closes the connection (it stopped or restarted), or when the listener stops serving the connection (the seat changed, or the daemon is stopping) | `Request::ConsentRelaying`, [`crates/localapi/src/lib.rs:1646`](../crates/localapi/src/lib.rs#L1646); the dispatcher's arm, [`:4409`](../crates/localapi/src/lib.rs#L4409); `HeldForTheConnection`, [`:3216`](../crates/localapi/src/lib.rs#L3216); `Announcements`, [`consent_relay.rs:756`](../agents/roomlerd/src/consent_relay.rs#L756); `consent_relaying`, [`localapi_state.rs:2643`](../agents/roomlerd/src/localapi_state.rs#L2643) |
-| the root half's verdict | the app is a question's surface only while an announcement is live for the person at the screen and that person's socket answers a list within 1 s. Asked fresh at every prompt, after the tray's own verdict and outside the start's 3 s budget, within its own 1 s (§10.8, #3983) | `reach`, [`consent_relay.rs:684`](../agents/roomlerd/src/consent_relay.rs#L684); `reach_two_rows`, [`:734`](../agents/roomlerd/src/consent_relay.rs#L734); `reaches_the_tray`, [`companion.rs:3101`](../agents/roomlerd/src/companion.rs#L3101) |
+| the per-user half's list and answers | as §10.8's worker: its own questions, then the root half's, over the root half's person socket for this person, 1 s at most. Since #4011 a list the root half misses keeps the root half's last list, 10 s from its answer at most, and one that proves it gone or refuses takes those questions off at once (§10.8). An answer to an id its own broker is not asking goes to the root half, 5 s at most, and since #4027 one the root half took takes its question off that kept list at once (§10.8). Every Mac daemon that runs as a person relays: a one-row Mac's worker and a two-row Mac's per-user half | `relays_the_root_half`, [`localapi_state.rs:794`](../agents/roomlerd/src/localapi_state.rs#L794); `consent_pending_view`, [`:2652`](../agents/roomlerd/src/localapi_state.rs#L2652); `consent_decide_view`, [`:2664`](../agents/roomlerd/src/localapi_state.rs#L2664) |
+| the announcement | a two-row Mac's per-user half (a Mac daemon that runs as a person and holds an enrollment) says `consent_relaying` over the root half's person socket for its person, then holds that connection. It dials again after the connection ends or a dial finds no socket: 1 s, doubling to 5 s while the root half is out of reach. A root half that refused, and whose connection then ended within 30 s (`HELD_STEADY`), is dialled on that backoff too: at an update the per-user half restarts about 3 s before the root half and meets the old one. Only a second such refusal in a row, with no take between them, waits a minute (`ANNOUNCE_AFTER_A_REFUSAL`, [`consent_relay.rs:851`](../agents/roomlerd/src/consent_relay.rs#L851); the dial's end, [`:897`](../agents/roomlerd/src/consent_relay.rs#L897)). Each change of state is logged once, never a retry | `keep_telling`, [`consent_relay.rs:875`](../agents/roomlerd/src/consent_relay.rs#L875); `tell_the_root_half`, [`:1069`](../agents/roomlerd/src/consent_relay.rs#L1069); started by `person_socket::not_root`, [`person_socket.rs:1263`](../agents/roomlerd/src/person_socket.rs#L1263), beside the overlay footprint's feed since #4591 (`run` calls it at [`:759`](../agents/roomlerd/src/person_socket.rs#L759)), for `announces_consent_relay`, [`localapi_state.rs:2687`](../agents/roomlerd/src/localapi_state.rs#L2687) |
+| what the root half keeps | the announcement, in memory, for as long as that connection stays open. It is taken only on the person socket and only from that socket's own person, never root. The connection's loop holds it, and it ends when the per-user half closes the connection (it stopped or restarted), or when the listener stops serving the connection (the seat changed, or the daemon is stopping) | `Request::ConsentRelaying`, [`crates/localapi/src/lib.rs:1650`](../crates/localapi/src/lib.rs#L1650); the dispatcher's arm, [`:4413`](../crates/localapi/src/lib.rs#L4413); `HeldForTheConnection`, [`:3220`](../crates/localapi/src/lib.rs#L3220); `Announcements`, [`consent_relay.rs:756`](../agents/roomlerd/src/consent_relay.rs#L756); `consent_relaying`, [`localapi_state.rs:2680`](../agents/roomlerd/src/localapi_state.rs#L2680) |
+| the root half's verdict | the app is a question's surface only while an announcement is live for the person at the screen and that person's socket answers a list within 1 s. Asked fresh at every prompt, after the tray's own verdict and outside the start's 3 s budget, within its own 1 s (§10.8, #3983) | `reach`, [`consent_relay.rs:684`](../agents/roomlerd/src/consent_relay.rs#L684); `reach_two_rows`, [`:734`](../agents/roomlerd/src/consent_relay.rs#L734); `reaches_the_tray`, [`companion.rs:3239`](../agents/roomlerd/src/companion.rs#L3239) |
 
 ```mermaid
 sequenceDiagram
@@ -2631,7 +2695,7 @@ sequenceDiagram
   only when the kernel's uid for the connection is the socket's own person; root is refused. Nothing is
   written anywhere: the root half keeps the announcement in memory, for the connection's life. The
   person socket holds an idle connection with no deadline (`serve_person_listener`,
-  [`crates/localapi/src/lib.rs:5705`](../crates/localapi/src/lib.rs#L5705)), so a held one does not
+  [`crates/localapi/src/lib.rs:5709`](../crates/localapi/src/lib.rs#L5709)), so a held one does not
   flap and needs no keepalive. It still ends when the seat moves, since the listener aborts every
   connection it holds.
 - **The floor.** The app is not counted when no announcement is live, or when the person socket does
@@ -2794,7 +2858,7 @@ flowchart TD
 - **A restart, not a loop.** launchd relaunches the net's exit as it does any non-zero exit, one start per 10 s at most
   (the plist's `ThrottleInterval`). The net marks no clean shutdown, so a run that it ends before the run has been
   healthy for 5 minutes counts as a crash at the next start, as any other would, and the crash-loop rollback still
-  counts it (`app.rs:4900`). A relaunched daemon makes a new connection at its start, and the first read decides for it.
+  counts it (`app.rs:4909`). A relaunched daemon makes a new connection at its start, and the first read decides for it.
 - **Why a code of its own.** 9, `RESTART_REQUESTED_EXIT_CODE`, is a requested restart: it says no failure happened, and
   the macOS (FR-43) and Windows supervisors keep it out of their crash records. The net's exit is a failure, so it
   leaves with 32, `APPKIT_ENDED_EXIT_CODE`, which no other exit in the tree uses, which is outside the Linux units'
@@ -2863,7 +2927,7 @@ root half's questions in the per-user half, was dropped on 2026-12-23 and is not
 | the word and the frames | the worker says `consent-panel` in its caps frames, beside `relay-consent`, only with no enrollment, in a build with the macOS panel, and with the switch on. The daemon keeps the word by equality, and it goes with the channel. `PanelAsk { id, question }` carries the question's 24-hex id, the panel's text and the time left in milliseconds; `PanelTold { id, state }` says `shown`, `busy` or `not_up` with a reason, and, unasked, `not_up` says the panel no longer shows a question it showed (the click's row); `PanelHide { id }` takes it down. A reader skips a frame it does not know (a debug line), so they are additive both ways | `hosts_the_panel`, [`session_panel.rs:831`](../agents/roomlerd/src/indicator/session_panel.rs#L831); `worker_features`, [`delegate.rs:269`](../agents/roomlerd/src/delegate.rs#L269); the frames, [`:231`](../agents/roomlerd/src/delegate.rs#L231), [`:245`](../agents/roomlerd/src/delegate.rs#L245), [`:251`](../agents/roomlerd/src/delegate.rs#L251); `ask_panel`, [`:1491`](../agents/roomlerd/src/delegate.rs#L1491); `panel_told`, [`:1542`](../agents/roomlerd/src/delegate.rs#L1542) |
 | the worker's gate and its panel | `/dev/console`'s owner is the worker's own account (the root's read, made again), its panel shows no other question, the id is 24 hex, and time is left. Then ONE main-thread job puts the panel up and reads its window number: above 0 is `shown`; 0 or less takes it down and is `not_up`. The job is answered within 400 ms (`SHOW_WITHIN`): one not begun by then never runs, and one running then takes its panel down again at its end. The window is built with no lock held, and the slot is read before and filled after it, so a window server that stalls the build stalls the main thread alone. The question sits in the one slot every question shares | `worker_gate`, [`session_panel.rs:564`](../agents/roomlerd/src/indicator/session_panel.rs#L564); `show_root_question`, [`indicator/mac.rs:304`](../agents/roomlerd/src/indicator/mac.rs#L304); `put_up`, [`:335`](../agents/roomlerd/src/indicator/mac.rs#L335); `put_up_within`, [`:400`](../agents/roomlerd/src/indicator/mac.rs#L400) |
 | the worker's frame loop (review F5) | the loop never waits for the panel's main thread. Its desk shows a `PanelAsk` on a task of its own, and the loop writes the answer as it writes a delegated session's replies; a `PanelHide` is one take-down that waits for nothing. While a show waits for a stalled main thread, the delegated sessions' frames, the liveness ping and the next `PanelHide` pass. A `shown` the root daemon no longer waits for gets a `PanelHide`, and a show that ends after its attach finds nobody to hear it and takes itself down, so a late show never stays on the panel | `Desk`, [`session_panel.rs:724`](../agents/roomlerd/src/indicator/session_panel.rs#L724); `Desk::ask`, [`:762`](../agents/roomlerd/src/indicator/session_panel.rs#L762); the panel it drives, `ThePanel`, [`:661`](../agents/roomlerd/src/indicator/session_panel.rs#L661); the desk in the loop, [`delegate_worker.rs:440`](../agents/roomlerd/src/delegate_worker.rs#L440), its arms [`:560`](../agents/roomlerd/src/delegate_worker.rs#L560) and [`:608`](../agents/roomlerd/src/delegate_worker.rs#L608) |
-| the click | a click on a question the worker's own broker is not asking takes the app's road: `consent_decide_view` on the worker's LocalAPI state, to the root half over the root's person socket, which asks the seat again before its broker takes it, 5 s at most (`DECIDE_WITHIN`). On a task, so the worker's signalling loop reads on. The panel cleared its slot at the click, so a click the root half did not take leaves the question on no panel: the worker says so, unasked (`PanelTold` with `not_up`, `why=the_answer_was_not_taken`), and the root daemon moves the question to the app as at a channel's end, only while its broker asks it and it is on the panel's books; anything else it drops with a debug line. The question is never put back on the panel: the refusal may mean it ended, was answered elsewhere or the seat moved, which the root half knows (review F1) | `panel_road`, [`consent_relay.rs:559`](../agents/roomlerd/src/consent_relay.rs#L559); `panel_clicked`, [`:576`](../agents/roomlerd/src/consent_relay.rs#L576); `panel_answered`, [`:610`](../agents/roomlerd/src/consent_relay.rs#L610); registered by `register_panel_road`, [`:552`](../agents/roomlerd/src/consent_relay.rs#L552); the consent arm, [`signaling.rs:3778`](../agents/roomlerd/src/signaling.rs#L3778); `tell_the_root`, [`session_panel.rs:701`](../agents/roomlerd/src/indicator/session_panel.rs#L701); `panel_let_go`, [`delegate.rs:1588`](../agents/roomlerd/src/delegate.rs#L1588) |
+| the click | a click on a question the worker's own broker is not asking takes the app's road: `consent_decide_view` on the worker's LocalAPI state, to the root half over the root's person socket, which asks the seat again before its broker takes it, 5 s at most (`DECIDE_WITHIN`). On a task, so the worker's signalling loop reads on. The panel cleared its slot at the click, so a click the root half did not take leaves the question on no panel: the worker says so, unasked (`PanelTold` with `not_up`, `why=the_answer_was_not_taken`), and the root daemon moves the question to the app as at a channel's end, only while its broker asks it and it is on the panel's books; anything else it drops with a debug line. The question is never put back on the panel: the refusal may mean it ended, was answered elsewhere or the seat moved, which the root half knows (review F1) | `panel_road`, [`consent_relay.rs:559`](../agents/roomlerd/src/consent_relay.rs#L559); `panel_clicked`, [`:576`](../agents/roomlerd/src/consent_relay.rs#L576); `panel_answered`, [`:610`](../agents/roomlerd/src/consent_relay.rs#L610); registered by `register_panel_road`, [`:552`](../agents/roomlerd/src/consent_relay.rs#L552); the consent arm, [`signaling.rs:3795`](../agents/roomlerd/src/signaling.rs#L3795); `tell_the_root`, [`session_panel.rs:701`](../agents/roomlerd/src/indicator/session_panel.rs#L701); `panel_let_go`, [`delegate.rs:1588`](../agents/roomlerd/src/delegate.rs#L1588) |
 | the take-down | the root's `hide_prompt` sends `PanelHide` for a question on the session panel. The worker's pump takes a root question down at its time's end, and the worker's desk takes it down when its channel ends. A `shown` after its wait gets a `PanelHide` | `hide_prompt`, [`indicator/mod.rs:344`](../agents/roomlerd/src/indicator/mod.rs#L344); `hide_panel`, [`delegate.rs:1677`](../agents/roomlerd/src/delegate.rs#L1677); the time's end, [`indicator/mac.rs:726`](../agents/roomlerd/src/indicator/mac.rs#L726); the desk's end, [`session_panel.rs:807`](../agents/roomlerd/src/indicator/session_panel.rs#L807) |
 | the channel's end (D4), and every move to the app | a question the worker said `shown` for, whose channel then ends (the worker crashed, the person logged out, the seat moved), is marked for the app for the rest of its window: its marker says `companion` with the deadline it had, rewritten while the broker asks it, as #4000 rewrites one for a notification. Each move, this one and the click's, also starts the app, by the start a question whose surface is the app makes from the outset (`companion::start_for_prompt`), detached, best-effort and with no lock held (review F2); a marker that is the app's already is not moved again, so a question starts it once. A channel that ends between `shown` and the caller's first write of the marker finds no marker to rewrite; that write reads the panel's books after it and moves the question then, so the question ends with the app in either order (review F3). Every caller writes its marker that way | `panel_channel_ended`, [`delegate.rs:1710`](../agents/roomlerd/src/delegate.rs#L1710); `to_the_app`, [`:1615`](../agents/roomlerd/src/delegate.rs#L1615); `start_the_app`, [`:1636`](../agents/roomlerd/src/delegate.rs#L1636); `to_the_companion_while_asking`, [`consent.rs:1165`](../agents/roomlerd/src/consent.rs#L1165); `write_marker`, [`session_panel.rs:296`](../agents/roomlerd/src/indicator/session_panel.rs#L296) |
 | the main loop's promise (P0's C2) | `main` promises the AppKit loop before it starts the daemon's thread, so a panel built before the loop pumps is kept; the loop's first pass opens it to questions. A worker whose loop started late had no panel for its life on 0.4.228 | `promise_main_loop`, [`indicator/mac.rs:190`](../agents/roomlerd/src/indicator/mac.rs#L190), called at [`app.rs:1622`](../agents/roomlerd/src/app.rs#L1622); `MainLoop`, [`panel_gate.rs:473`](../agents/roomlerd/src/indicator/panel_gate.rs#L473); the first pass, [`indicator/mac.rs:677`](../agents/roomlerd/src/indicator/mac.rs#L677) |
@@ -2911,7 +2975,7 @@ sequenceDiagram
   question waits as long as on 0.4.228. It stays in `show_prompt`: each caller writes the question's marker once
   `native` is known, and an ask moved off that path would mark it before the panel's word. The compile-time assertion
   that keeps an SSH or a recording question's wait under the hub's grace counts `PANEL_WITHIN` too
-  ([`companion.rs:1713`](../agents/roomlerd/src/companion.rs#L1713)).
+  ([`companion.rs:1741`](../agents/roomlerd/src/companion.rs#L1741)).
 - **Old and new together.** The worker is the root daemon's own binary, started by it, and an update restarts both. A
   worker that never says `consent-panel` is never asked, and an older root daemon drops the word: either way master's
   chain.
@@ -3014,7 +3078,7 @@ No step of a click said anything, and none had a bound:
 | the page's `decide()` | left early, without a word, while an earlier answer was "on its way" or after the page had let go of the question |
 | the page's words | "Approving…" and "Failed: …" went into the countdown, which repaints every second |
 | the app's `consent_decide` | no line on any outcome |
-| the LocalAPI reply | read with no deadline (`Client::request`, [`crates/localapi/src/lib.rs:6504`](../crates/localapi/src/lib.rs#L6504)) |
+| the LocalAPI reply | read with no deadline (`Client::request`, [`crates/localapi/src/lib.rs:6508`](../crates/localapi/src/lib.rs#L6508)) |
 | the page's read of the questions | a failure read as "no question": the page let go of the question while it stayed on screen |
 
 The answer never reached the daemon: 0.4.221 answers a `ConsentDecide` at once, and logs a
@@ -3051,10 +3115,10 @@ sequenceDiagram
 
 | Piece | Where | What |
 |---|---|---|
-| the click, in the log | `answer_click`, [`agents/roomler-desktop/src/commands.rs:3098`](../agents/roomler-desktop/src/commands.rs#L3098) | `consent: a click arrived` with the verb and the question's id, then `consent: the device service took the answer`, or a WARN with the reason: `consent: the answer was not taken` (the daemon's own words, `connect: …`, or no such question any more) or `consent: no answer from the device service in time`. A click with no question on the page is logged, and nothing is sent (the commands take `Option<String>`). Since #3987 a click whose question came to the front under 1 s ago is logged as one WARN, `consent: a click arrived too soon after the question came to the front; nothing was sent`, and nothing is sent (§10.9.1) |
-| the bound | `CONSENT_ANSWER_WITHIN`, [`commands.rs:3062`](../agents/roomler-desktop/src/commands.rs#L3062): 10 s | the connect and the daemon's reply. Above the daemon's own bounds on an answer: who is at the seat (1.5 s, #3796) and a Mac's relay (5 s, §10.8, §10.8.1) |
+| the click, in the log | `answer_click`, [`agents/roomler-desktop/src/commands.rs:3103`](../agents/roomler-desktop/src/commands.rs#L3103) | `consent: a click arrived` with the verb and the question's id, then `consent: the device service took the answer`, or a WARN with the reason: `consent: the answer was not taken` (the daemon's own words, `connect: …`, or no such question any more) or `consent: no answer from the device service in time`. A click with no question on the page is logged, and nothing is sent (the commands take `Option<String>`). Since #3987 a click whose question came to the front under 1 s ago is logged as one WARN, `consent: a click arrived too soon after the question came to the front; nothing was sent`, and nothing is sent (§10.9.1) |
+| the bound | `CONSENT_ANSWER_WITHIN`, [`commands.rs:3067`](../agents/roomler-desktop/src/commands.rs#L3067): 10 s | the connect and the daemon's reply. Above the daemon's own bounds on an answer: who is at the seat (1.5 s, #3796) and a Mac's relay (5 s, §10.8, §10.8.1) |
 | the page | `decide`, [`panel-consent.js:138`](../agents/roomler-desktop/src/front/panel-consent.js#L138); `paintButtons`, [`:71`](../agents/roomler-desktop/src/front/panel-consent.js#L71); `PAGE_LIMIT_MS`, [`:54`](../agents/roomler-desktop/src/front/panel-consent.js#L54); the status line, `panel-consent.html:103` | the click is sent before anything else can stop it, with how long its question has been shown (`shown`, #3987). The buttons are off only while no question is shown, an answer is on its way, or this window answered the question, and the status line says which. It is an element of its own (`p-status`), so the countdown never overwrites it, and its words stay until the next click or question. The page's own 15 s limit fires only when the app never replies, and the buttons then come back. Escape acts as the Deny button does |
-| the read | `cmd_get_pending_consents` and `pending_answer`, [`commands.rs:3195`](../agents/roomler-desktop/src/commands.rs#L3195) | a failed read is an error, not an empty list. The page keeps the question it shows and clears it only on an empty list. The failure is in the log through the refresh ledger (`refresh failed surface="consent_pending"`, once a streak; §3); a daemon that is not running is quiet |
+| the read | `cmd_get_pending_consents` and `pending_answer`, [`commands.rs:3200`](../agents/roomler-desktop/src/commands.rs#L3200) | a failed read is an error, not an empty list. The page keeps the question it shows and clears it only on an empty list. The failure is in the log through the refresh ledger (`refresh failed surface="consent_pending"`, once a streak; §3); a daemon that is not running is quiet |
 | the fallback modal | `decide`, [`consent.js:70`](../agents/roomler-desktop/src/front/consent.js#L70) | the same: the click is sent first, the buttons are off while an answer is on its way, the same 15 s limit, and an answered question is not shown again |
 
 - **The WARN at every start** (`refresh failed surface="encoder_caps" … person-at-the-device
@@ -3100,7 +3164,7 @@ most 480 × 240 logical. On a Mac, since #3999, that screen is the one the point
 | Daemon panel | Size | Where |
 |---|---|---|
 | macOS | 480 × 240 pt | `agents/roomlerd/src/indicator/mac.rs:132`, `:809` |
-| X11 | 480 × 236 at the desktop's scale | `agents/roomlerd/src/indicator/x11.rs:102`, `:628` |
+| X11 | 480 × 236 at the desktop's scale | `agents/roomlerd/src/indicator/x11.rs:109`, `:685` |
 | Windows | 460 × 232 physical px, no larger in logical units | `agents/roomlerd/src/indicator/win.rs:135`, `:623` |
 
 The prompt opens in the middle of its screen. Where the middle comes within 16 of that
@@ -3237,8 +3301,8 @@ was for the tray (FR-85).
 
 `connect` returns its last endpoint's error, and a running daemon's system socket answers the
 person `PermissionDenied` as well. So the own endpoint decides, asked again when a connect fails
-(`own_endpoint_gone`, [`crates/localapi/src/lib.rs:7310`](../crates/localapi/src/lib.rs#L7310);
-`endpoint_gone`, [`:7333`](../crates/localapi/src/lib.rs#L7333)). Until #3998 a click on
+(`own_endpoint_gone`, [`crates/localapi/src/lib.rs:7314`](../crates/localapi/src/lib.rs#L7314);
+`endpoint_gone`, [`:7337`](../crates/localapi/src/lib.rs#L7337)). Until #3998 a click on
 Approve with the daemon stopped read "Could not reach the device service: Permission denied (os
 error 13)" (the 0.4.224 Linux lab), and on those hosts the tray's red never came down with a
 stopped daemon.
@@ -3260,10 +3324,10 @@ flowchart TD
 |---|---|---|
 | the watch | one poll at a time, each list its own answer, and a list that failed keeps the last answer's | `SessionWatch::poll`, [`main.rs:467`](../agents/roomler-desktop/src/main.rs#L467) |
 | the poll's bound | 5 s for the connect and both lists (`WATCH_READ_WITHIN`, `main.rs:376`). A poll past it is a failed one. Until #3998 nothing bounded it, and a read that never ended stopped the watch with whatever it showed | `read_within`, [`main.rs:385`](../agents/roomler-desktop/src/main.rs#L385) |
-| the proof | a connect that failed while the own endpoint is gone comes back as `NotFound`, which the tray reads as no service (`tray::no_service`, unchanged). Since #4020 every connect of the app whose error is read goes through it (§3.1) | `connect_service` and `proven`, [`commands.rs:3280`](../agents/roomler-desktop/src/commands.rs#L3280), [`:3294`](../agents/roomler-desktop/src/commands.rs#L3294) |
+| the proof | a connect that failed while the own endpoint is gone comes back as `NotFound`, which the tray reads as no service (`tray::no_service`, unchanged). Since #4020 every connect of the app whose error is read goes through it (§3.1) | `connect_service` and `proven`, [`commands.rs:3285`](../agents/roomler-desktop/src/commands.rs#L3285), [`:3299`](../agents/roomler-desktop/src/commands.rs#L3299) |
 | the tray's red | the same answer as the banner (`tray_answer`, `main.rs:411`). The recording watch connects through the same proof, so the red comes down with a stopped daemon on every host | `spawn_recording_watch`, `tray.rs:438` |
-| the banner's page | `cmd_rc_sessions` answers an error for a failed read, and the page keeps its words | `sessions_answer`, [`commands.rs:3259`](../agents/roomler-desktop/src/commands.rs#L3259); `poll`, `panel-viewing.js:68` |
-| a click with no service | "Could not reach the device service: it is not running." on the prompt's status line, and `device service not running` in the log | `answer_click`, [`commands.rs:3153`](../agents/roomler-desktop/src/commands.rs#L3153) |
+| the banner's page | `cmd_rc_sessions` answers an error for a failed read, and the page keeps its words | `sessions_answer`, [`commands.rs:3264`](../agents/roomler-desktop/src/commands.rs#L3264); `poll`, `panel-viewing.js:68` |
+| a click with no service | "Could not reach the device service: it is not running." on the prompt's status line, and `device service not running` in the log | `answer_click`, [`commands.rs:3158`](../agents/roomler-desktop/src/commands.rs#L3158) |
 
 - **Logs.** A run of failed reads with something on the screen is logged once, at INFO:
   `session watch: a read of the device service failed; the screen keeps what its last answer said`,
@@ -3569,9 +3633,9 @@ registered the moment it connects, and the banner used to come up then. It said 
 while nothing was shared yet. On a desktop that centres new windows, it also sat right over the
 dialog the person had to answer. Measured on Plasma 6.6, its **Disconnect** sat beside the
 dialog's **Approve**. Now the capture open's wait hook marks its session `asking` while that
-dialog is the wait (`agents/roomlerd/src/peer.rs:6452`, `AskingMark`
+dialog is the wait (`agents/roomlerd/src/peer.rs:6456`, `AskingMark`
 `agents/roomlerd/src/rc_sessions.rs:45`). The LocalAPI row carries the mark (`asking`,
-`crates/localapi/src/lib.rs:1605`), and the banner comes up only for a session that sees the
+`crates/localapi/src/lib.rs:1609`), and the banner comes up only for a session that sees the
 screen (`wants_banner`, `agents/roomler-desktop/src/main.rs:550`). The mark goes
 when the open does, whether the dialog was approved, denied or timed out, so a dialog nobody
 answers still ends with the banner. A viewer who shares the first one's picture has no open of
@@ -3842,7 +3906,7 @@ flowchart TD
   to follow a slow logind that still answers.
 - **A consent answer comes from whoever is at the seat now.** A consent answer lets someone
   see and control this screen. So the socket asks the seat again before it takes one, an
-  approval or a denial, as it does before a change (`crates/localapi/src/lib.rs:4510`). It
+  approval or a denial, as it does before a change (`crates/localapi/src/lib.rs:4514`). It
   used to take the answer from whoever held the socket. A person who had switched away could
   answer for the next person's screen until the next look, up to 5 s, and while who was at the
   seat was not known, for as long as that lasted. Root, and the daemon's own socket, are not
@@ -3881,7 +3945,7 @@ and `RcDisconnect` only from these callers, as the OS read them when they connec
 | another signed-in account; LocalService or NetworkService; a peer whose session and account could not be read | — | refused in words, with a warn line; nothing reaches the daemon |
 
 On Windows the screen's session depends on what serves the pipe (`screen_session`,
-`crates/localapi/src/lib.rs:2877`):
+`crates/localapi/src/lib.rs:2881`):
 
 | The daemon serving the pipe | The screen's session |
 |---|---|
@@ -3905,7 +3969,7 @@ flowchart TD
 
 | Piece | Where | What |
 |---|---|---|
-| the decision | `peer_may_decide_for_the_screen`, `crates/localapi/src/lib.rs:2904` | pure: the peer, the console session, the daemon's own session and uid. SYSTEM is named by its SID, because `ClientPeer::is_root` reads a uid, which a pipe client never has |
+| the decision | `peer_may_decide_for_the_screen`, `crates/localapi/src/lib.rs:2908` | pure: the peer, the console session, the daemon's own session and uid. SYSTEM is named by its SID, because `ClientPeer::is_root` reads a uid, which a pipe client never has |
 | the daemon's own session | `own_session_id`, `:2783` | `ProcessIdToSessionId` of this process; `None` off Windows |
 | the dispatch | `:4330` (consent), `:4339` (Disconnect) | after the person socket's seat check (`:4313`), on every scope but the person socket's, so a new scope starts refused |
 | the refusals | `not_the_screens_person`, `:4032` | "The answer was not taken: …" and "The session was not ended: …", which the tray and the CLI show as they arrive |
@@ -3914,8 +3978,8 @@ Who calls them, and how each is read:
 
 | Caller | Runs | Taken as |
 |---|---|---|
-| the tray's Approve and Deny (`cmd_consent_approve`, `agents/roomler-desktop/src/commands.rs:3013`) and the banner's Disconnect (`cmd_rc_disconnect`, `:3309`) | as the person, in their session | the screen's session |
-| `roomlerd consent --session <id> --approve` and `roomler rc --disconnect <id>` (`consent_cmd`, `agents/roomlerd/src/app.rs:2924`; `rc_cmd`, `:2821`) from the person's own shell | the same | the screen's session, and from an elevated prompt as an elevated administrator too |
+| the tray's Approve and Deny (`cmd_consent_approve`, `agents/roomler-desktop/src/commands.rs:3018`) and the banner's Disconnect (`cmd_rc_disconnect`, `:3314`) | as the person, in their session | the screen's session |
+| `roomlerd consent --session <id> --approve` and `roomler rc --disconnect <id>` (`consent_cmd`, `agents/roomlerd/src/app.rs:2927`; `rc_cmd`, `:2824`) from the person's own shell | the same | the screen's session, and from an elevated prompt as an elevated administrator too |
 | the native consent panel and the Windows badge's Disconnect | in the daemon | never on the pipe |
 
 The tests, in `crates/localapi`: `the_screen_decision_table` (every row above, a per-user daemon
@@ -3937,7 +4001,7 @@ is. Each gate's other conditions are as they were:
 
 | Gate | Where | Taken on Windows | Also, as before |
 |---|---|---|---|
-| the external-access password's set and clear (`is_console_user`) | `peer_is_console_user`, `crates/localapi/src/lib.rs:2802`; the dispatch `:4541` | a peer in the screen's session | Unix: the daemon's own uid, or root |
+| the external-access password's set and clear (`is_console_user`) | `peer_is_console_user`, `crates/localapi/src/lib.rs:2806`; the dispatch `:4545` | a peer in the screen's session | Unix: the daemon's own uid, or root |
 | a console person's key | `peer_may_set_console_key`, `:2707`; the dispatch `:4285` | the same | the person socket: its person, and the seat asked again (§12.3) |
 | the recording verbs: start, stop, delete | `peer_may_record`, `:2641`; the dispatch `:4387` | the same | the person socket: its person |
 | keep busy on | `peer_may_start_keep_busy`, `:2608`; the dispatch `:4383` | a peer in the screen's session whose token reads as a person's account | never root, SYSTEM, LocalService, NetworkService or an account that could not be read; stopping is open to every peer |
@@ -3954,7 +4018,7 @@ session, as before, and Unix reads no session, so there each gate decides by the
 
 Each refusal names the person these gates take (#3907): "only the person at this device's screen
 can …", in its gate's own words (`not_the_console_user`, `not_the_console_user_for_external_access`
-and `not_the_person_for_keep_busy`, `crates/localapi/src/lib.rs:3608-3636`, and each
+and `not_the_person_for_keep_busy`, `crates/localapi/src/lib.rs:3612-3640`, and each
 `CONSOLE_PERSON_KEYS` entry's `refusal`). On a machine-wide install the screen is the console's,
 so they read as before. On a per-user install used over Remote Desktop the person at the console
 is the one refused, whom the words of 0.4.222 and earlier ("only the person at this device's
@@ -3998,12 +4062,12 @@ both were measured on 0.4.228 in the lab:
 
 **The listener lives only while its path names it.** A person socket records the socket file
 it bound as its filesystem's device and its inode (`BoundSocket`,
-`crates/localapi/src/lib.rs:5666`). Both are needed: a runtime directory made again is a new
+`crates/localapi/src/lib.rs:5670`). Both are needed: a runtime directory made again is a new
 filesystem, whose inode numbers start over, and whose device number can be one an earlier
 directory had (measured: 54, 53, 54, 53 across three re-logins, root inode 1 each time). Every
 second it looks at its path (`PATH_CHECK`, `agents/roomlerd/src/person_socket.rs:124`). Once
 the path is gone, or names anything else, it stops, and so does every connection it serves
-(`serve_person_socket`, `crates/localapi/src/lib.rs:5596`). The poll serves the person again
+(`serve_person_socket`, `crates/localapi/src/lib.rs:5600`). The poll serves the person again
 at once, at the same path, with no pause (`Ended`, `agents/roomlerd/src/person_socket.rs:655`;
 `follow_the_seat`, `agents/roomlerd/src/person_socket.rs:854`).
 
@@ -4026,7 +4090,7 @@ it is bound is served again at most once a second, never in a loop.
 sessions (`RcSessions`), every 750 ms. That read is now the evidence:
 
 - The person socket's own person reading `RcSessions` over it is noted as theirs
-  (`rc_sessions_for_person`, `crates/localapi/src/lib.rs:3340`, dispatched at `:4432`;
+  (`rc_sessions_for_person`, `crates/localapi/src/lib.rs:3344`, dispatched at `:4436`;
   `RcSessionRegistry::list_for_person`, `agents/roomlerd/src/rc_sessions.rs:276`). The time is
   taken before the list, so a read counts only for sessions it could list. Root over the same
   socket, and every client of the daemon's own endpoint, read as before, with nothing noted.
@@ -4043,7 +4107,7 @@ sessions (`RcSessions`), every 750 ms. That read is now the evidence:
 - A told session's companion must go on reading. One that reads nothing for longer than 6 s
   (closed, or its socket lost) brings the notification up
   (`gone_quiet`, `agents/roomlerd/src/rc_sessions.rs:470`;
-  `while_the_companion_reads`, `agents/roomlerd/src/indicator/notify.rs:866`). The notification
+  `while_the_companion_reads`, `agents/roomlerd/src/indicator/notify.rs:952`). The notification
   then stays until the session ends or the person closes it, even if the companion comes back.
 
 ```mermaid
@@ -4065,7 +4129,7 @@ flowchart TD
 | the path check, 1 s | `PATH_CHECK`, `agents/roomlerd/src/person_socket.rs:124` | one `lstat` in a tmpfs; a lost socket is served again within it and one look |
 | the look, 5 s | `POLL`, as before | unchanged |
 | told within, 6 s | `TOLD_WITHIN`, `agents/roomlerd/src/rc_sessions.rs:434` | above the longest gap between two reads of a working companion: it sleeps 750 ms between polls and gives a read 5 s (`WATCH_READ_WITHIN`, `agents/roomler-desktop/src/main.rs:376`). A companion started for the session is waited for 2.5 s at most (`TRAY_START_WAIT`), and polls 750 ms after it is up. One slower than that to its first read gets the notification as well as its banner: the bound errs toward telling |
-| the quiet check, 1 s | `QUIET_CHECK`, `agents/roomlerd/src/indicator/notify.rs:707` | a companion gone quiet is caught within 7 s |
+| the quiet check, 1 s | `QUIET_CHECK`, `agents/roomlerd/src/indicator/notify.rs:793` | a companion gone quiet is caught within 7 s |
 
 **Unchanged:** whom the socket serves and what it answers (`Scope::Person`), the kill switches
 (`ROOMLERD_PERSON_SOCKET=0` now means no read can show the banner, so a DRM session gets the
@@ -4085,8 +4149,8 @@ The tests:
 | `a_removed_socket_file_is_served_again_within_a_look` | `agents/roomlerd/src/person_socket.rs:2057` | the real poll and a real socket (Linux, as the runner): a removed file is served again within a look, with no pause |
 | `a_replaced_socket_file_ends_the_listener_and_a_live_one_is_left_alone` | `agents/roomlerd/src/person_socket.rs:2100` | a stale replacement is cleared and served; a live one ends the listener, is kept and waits out the pause |
 | `a_runtime_directory_not_there_yet_is_tried_again_at_the_next_look` | `agents/roomlerd/src/person_socket.rs:2166` | a missing runtime directory is tried again at each look, said once for each log-in |
-| `a_person_socket_ends_when_its_path_no_longer_names_it` | `crates/localapi/src/lib.rs:12716` | the listener and its way out: unlinked or replaced, it ends with its connection, and removes nothing it did not bind |
-| `the_live_sessions_read_by_the_sockets_person_are_noted_as_theirs` | `crates/localapi/src/lib.rs:12808` | the dispatcher: only the socket's own person's read is noted, never root's nor the daemon's own endpoint's |
+| `a_person_socket_ends_when_its_path_no_longer_names_it` | `crates/localapi/src/lib.rs:12820` | the listener and its way out: unlinked or replaced, it ends with its connection, and removes nothing it did not bind |
+| `the_live_sessions_read_by_the_sockets_person_are_noted_as_theirs` | `crates/localapi/src/lib.rs:12912` | the dispatcher: only the socket's own person's read is noted, never root's nor the daemon's own endpoint's |
 | `a_session_is_told_only_by_a_read_after_its_registration` | `agents/roomlerd/src/rc_sessions.rs:484` | the decision, with a stubbed clock and record (every OS) |
 | `a_companion_that_stops_reading_for_longer_than_the_bound_has_gone_quiet` | `agents/roomlerd/src/rc_sessions.rs:517` | a told session's companion gone quiet |
 | `a_persons_read_is_noted_for_them_and_a_reannounce_keeps_the_registration` | `agents/roomlerd/src/rc_sessions.rs:541` | the record: per person, after the registration, kept across a re-announce |
@@ -4099,7 +4163,7 @@ step differently:
 
 | OS | How the companion ships | What moves it with the daemon |
 |---|---|---|
-| Windows | a standalone EXE beside the daemon, in neither MSI | `refresh_if_stale` (`agents/roomlerd/src/companion.rs:7659`): at the start of the process that owns it (#1686), and from FR-117 P2 again every 4 h (`refresh_periodically`, `companion.rs:95`), within minutes while the tray is too old to connect (§13.2), and within a minute while a tray it stopped is not running again (§13.3). It goes by the EXE's own version when the marker does not name the daemon's (§13.4), and starts the tray again in each session it stopped one in (§13.5) |
+| Windows | a standalone EXE beside the daemon, in neither MSI | `refresh_if_stale` (`agents/roomlerd/src/companion.rs:8502`): at the start of the process that owns it (#1686), and from FR-117 P2 again every 4 h (`refresh_periodically`, `companion.rs:95`), within minutes while the tray is too old to connect (§13.2), and within a minute while a tray it stopped is not running again (§13.3). It goes by the EXE's own version when the marker does not name the daemon's (§13.4), and starts the tray again in each session it stopped one in (§13.5) |
 | macOS | inside the daemon's `.pkg` (`/Applications/Roomler.app`) | the same `.pkg`: one install moves both |
 | Linux | its own `.deb`, or `.rpm` (§10.1) | FR-117 P1: the root update owner moves the package (`companion/package_sync.rs`) |
 
@@ -4147,7 +4211,7 @@ flowchart TD
   a password. That is a system install's root daemon, or a per-user install's root update
   helper (FR-96). A per-user daemon that sees the skew wakes its helper. Mechanics:
   [linux-self-update.md](linux-self-update.md#the-desktop-companion-follows-the-daemon-fr-117).
-- **What it reads:** `installed_package` (`companion.rs:1944`) asks dpkg, then rpm. ⚠️ dpkg's
+- **What it reads:** `installed_package` (`companion.rs:1972`) asks dpkg, then rpm. ⚠️ dpkg's
   answer counts only for an INSTALLED package (`dpkg_installed_version`,
   `companion/package_sync.rs:56`). `dpkg-query -W` also answers, with a version, for one that was
   removed with its config kept, and a companion a person removed must stay removed.
@@ -4175,7 +4239,7 @@ flowchart TD
   graphical session where one was stopped, through FR-27's `systemd_run_command`, as the Windows
   swap does (#1686). A companion that was not running stays stopped.
 - **The grid catches up at once:** the sync drops `installed_version`'s 10-minute cache
-  (`forget_installed_version`, `companion.rs:1878`).
+  (`forget_installed_version`, `companion.rs:1906`).
 - **Kill switch:** `ROOMLERD_COMPANION_SYNC=0` turns off FR-117's two additions, the Linux sync and
   the Windows retry (§13.2's faster one with it). Windows' refresh at start is older and stays.
 
@@ -4205,11 +4269,11 @@ sequenceDiagram
 |---|---|---|
 | the tray's half | `check_updates`, `src/tray.rs:603` | it used to run the check on the menu thread and show the window only afterwards, at the top of Overview. So: seconds of nothing, then a result in the last card, below the fold, and people scrolled down and clicked again |
 | the event and the flag | `tray_check_update_js`, `src/tray.rs:589` | the flag covers a page that is not listening yet. A test pins the event name on both sides (`the_tray_update_check_fires_what_the_overview_listens_for`) |
-| one check | `runUpdateCheck`, `src/front/overview.js:217` | the card's button and the tray share it: a stale "Install update" is hidden first, the button is disabled while it runs, and a failure lands in the card |
-| a check you can see | `MIN_CHECKING_MS`, `src/front/overview.js:188` | "Checking for updates…" stays up at least 0.7 s, and the answer carries the time it was asked ("Checked at 21:45:25."). On 0.4.177 an answer that came back at once read as no check at all (field, a Mac, 2026-10-26) |
-| into view | `scrollToUpdates`, `src/front/overview.js:243`; `revealUpdates`, `:263` | the Updates card is the last one on Overview, and `#content` is what scrolls. The scroll is INSTANT and repeated: once the page is visible, and when the answer lands. On 0.4.177 a smooth scroll never happened on a Mac: it is driven by animation frames, and the tray runs it while the window is still coming up |
-| the ring | `flashUpdates`, `src/front/overview.js:249`; `.card.flash` in `styles.css` | draws the eye to the card. A static outline instead when the OS asks for reduced motion |
-| off the main thread | `cmd_check_update`, `agents/roomler-desktop/src/commands.rs:2559` | a synchronous Tauri command runs on the app's main thread, and this one waits for a spawned `roomlerd` and a network round-trip |
+| one check | `runUpdateCheck`, `src/front/overview.js:219` | the card's button and the tray share it: a stale "Install update" is hidden first, the button is disabled while it runs, and a failure lands in the card |
+| a check you can see | `MIN_CHECKING_MS`, `src/front/overview.js:190` | "Checking for updates…" stays up at least 0.7 s, and the answer carries the time it was asked ("Checked at 21:45:25."). On 0.4.177 an answer that came back at once read as no check at all (field, a Mac, 2026-10-26) |
+| into view | `scrollToUpdates`, `src/front/overview.js:245`; `revealUpdates`, `:265` | the Updates card is the last one on Overview, and `#content` is what scrolls. The scroll is INSTANT and repeated: once the page is visible, and when the answer lands. On 0.4.177 a smooth scroll never happened on a Mac: it is driven by animation frames, and the tray runs it while the window is still coming up |
+| the ring | `flashUpdates`, `src/front/overview.js:251`; `.card.flash` in `styles.css` | draws the eye to the card. A static outline instead when the OS asks for reduced motion |
+| off the main thread | `cmd_check_update`, `agents/roomler-desktop/src/commands.rs:2564` | a synchronous Tauri command runs on the app's main thread, and this one waits for a spawned `roomlerd` and a network round-trip |
 
 **A release the service does not install now (#5132).** There are two, and the app has no right to
 find out about either by itself: it runs as the signed-in person. So on Windows the check and the
@@ -4270,10 +4334,10 @@ flowchart TD
 | the floor | `MIN_COMPANION_VERSION`, `agents/roomlerd/src/companion.rs:150`; `predates_min_companion`, `:156` | `0.4.216`, the first release whose tray opens the pipe exactly (`agent-v0.4.215` was cut before #3742). It moves only with the pipe's DACL or the client's open. A marker that is missing, unreadable or names no version counts as older, unless the EXE's own version resource names one (#3850, §13.4): nothing else vouches for the open such a tray makes |
 | the schedule | `next_refresh_wait`, `companion.rs:493`; `FAST_REFRESH_WAITS`, `:124`; `RefreshSchedule::next`, `:465` | keyed on the version marker. While it reads too old the waits are 2, 5, 10 and 15 minutes, then 15 to the end of the first hour, so the tries land 2, 7, 17, 32, 47 and 62 minutes after the loop starts; after that the updater's 4 h. A marker that reads current starts them over. While a tray the refresh stopped is not running again, the waits are 1, 5 and 15 minutes when those are shorter (§13.3) |
 | the loop | `retry_refresh`, `companion.rs:515` | one plan per wait, so one line per wait while the tray is too old: `desktop companion is too old to connect to this daemon; its refresh is retried`, with `installed`, `needs` and `next_try_in_min`. It runs in the one refresher per install (#1686): on a machine-wide install the service host, whose log is `roomler logs --source service`. The version it plans from is read off the async worker (`sibling_version`, §13.4) |
-| what status is told | `too_old_to_connect`, `companion.rs:572`; `too_old_here`, `:685`; `too_old_beside`, `:718` | `NodeStatus.companion_too_old` (`crates/localapi/src/lib.rs:526`), read fresh on every answer, because the service host, another process, may have just refreshed the tray. The tray's version is the one the refresh goes by (§13.4, #3908): the marker when it names the daemon's, else the EXE's own. Absent means fine or not applicable, never unknown: a tray whose version neither names is reported without one, and a token or a file the daemon cannot read counts as reportable |
+| what status is told | `too_old_to_connect`, `companion.rs:572`; `too_old_here`, `:685`; `too_old_beside`, `:718` | `NodeStatus.companion_too_old` (`crates/localapi/src/lib.rs:530`), read fresh on every answer, because the service host, another process, may have just refreshed the tray. The tray's version is the one the refresh goes by (§13.4, #3908): the marker when it names the daemon's, else the EXE's own. Absent means fine or not applicable, never unknown: a tray whose version neither names is reported without one, and a token or a file the daemon cannot read counts as reportable |
 | the log the hint names | `newest_service_log`, `crates/agent-core/src/logging.rs:1123` | `--source service` reads the service host's `roomlerd-service.log` alone, the newest of its daily files (#3814). It used to take whichever was newer of that and the SystemContext worker's `roomlerd.log` in the same `service-logs` folder. The busier worker's nearly always was, so the hint's own command showed none of the warn lines. The worker's log is `--source daemon`, since the worker answers the verb |
 | whether the retry is off | `retry_off_where_it_runs`, `companion.rs:602`; `sync_enabled_in`, `:624`; `service_sync_enabled`, `:663` | `companion_too_old.retry_off` (#3814): `ROOMLERD_COMPANION_SYNC=0` is set where the retry runs. A daemon that runs the retry itself reads its own environment. So does the SystemContext worker: the service host starts it with the host's own environment. A worker the host starts as the person gets the person's environment, which leaves the service's `Environment` value out, so it reads that value: once a process, because a restart of the service starts a new worker. A value it cannot read, or one that does not name the switch, leaves the retry on |
-| what status says | `tray_lines`, `agents/roomler-cli/src/localclient.rs:2518` | the lines below |
+| what status says | `tray_lines`, `agents/roomler-cli/src/localclient.rs:2522` | the lines below |
 
 `roomler status` on a machine-wide install whose tray is 0.4.212:
 
@@ -4327,12 +4391,12 @@ flowchart TD
 
 | Piece | Where | Why |
 |---|---|---|
-| the order | `swap`, `agents/roomlerd/src/companion.rs:8001`, over `SwapOps`, `:7866`; on disk `FsSwap`, `:8413` | NTFS renames a running image aside, while it refuses a delete of that file or a replace onto it (`a_running_program_is_found_by_its_started_from_path_and_stopped_by_pid`, `agents/roomlerd/src/win_service/companion_procs.rs:497`). So the rename aside and the promote both run while the tray runs, and the tray is stopped only after both worked. What refuses the rename is an ACL, a handle opened without `FILE_SHARE_DELETE` (a scanner's, #3005's err 32) or endpoint protection: each now leaves the tray running, and the retry tries again |
-| a tray that would not stop | `swap`'s branch, `companion.rs:8036` | it keeps the single-instance lock, so a new tray could not take over. The old EXE goes back over the new one, which nothing runs, what was stopped is started again, and the marker stays as it was, so the retry tries again |
-| a name for the copy | `free_aside_name`, `companion.rs:8385`; `ASIDE_NAMES`, `:8377`; the sweep, `FsSwap::remove_old`, `:8515`, with `is_aside_name`, `:8401` | a copy an earlier swap left that is still mapped (a tray that would not stop) or held (a scanner) refuses a delete and a replace onto it alike, and used to fail the next swap's rename. The copy now takes the first free name of `.exe.old`, `.exe.old.1` … `.exe.old.8`, and a swap that lands removes every one it can. The sweep takes nothing else: never the marker (`.exe.version`) or the staged `.exe.new` |
+| the order | `swap`, `agents/roomlerd/src/companion.rs:8844`, over `SwapOps`, `:8709`; on disk `FsSwap`, `:9256` | NTFS renames a running image aside, while it refuses a delete of that file or a replace onto it (`a_running_program_is_found_by_its_started_from_path_and_stopped_by_pid`, `agents/roomlerd/src/win_service/companion_procs.rs:667`). So the rename aside and the promote both run while the tray runs, and the tray is stopped only after both worked. What refuses the rename is an ACL, a handle opened without `FILE_SHARE_DELETE` (a scanner's, #3005's err 32) or endpoint protection: each now leaves the tray running, and the retry tries again |
+| a tray that would not stop | `swap`'s branch, `companion.rs:8879` | it keeps the single-instance lock, so a new tray could not take over. The old EXE goes back over the new one, which nothing runs, what was stopped is started again, and the marker stays as it was, so the retry tries again |
+| a name for the copy | `free_aside_name`, `companion.rs:9228`; `ASIDE_NAMES`, `:9220`; the sweep, `FsSwap::remove_old`, `:9358`, with `is_aside_name`, `:9244` | a copy an earlier swap left that is still mapped (a tray that would not stop) or held (a scanner) refuses a delete and a replace onto it alike, and used to fail the next swap's rename. The copy now takes the first free name of `.exe.old`, `.exe.old.1` … `.exe.old.8`, and a swap that lands removes every one it can. The sweep takes nothing else: never the marker (`.exe.version`) or the staged `.exe.new` |
 | a file in use | `FsSwap::until`, `companion.rs`; `no_wait::{rename_by_path, remove_by_path}` | our program never waits for another program that has a file open. Each step asks for its files for at most 5 s (`HELD_WAIT`), and one that does not get them has failed: what moved is put back, and the retry tries again |
-| the line | `refresh_line`, `companion.rs:8251`, logged by `log_refresh`, `:7779` | one renderer, tested: "respawned" only after a start that worked, and a start that failed is a warning with its error. The prefixes are the ones the lab kits read |
-| the consent prompt's start | `started_outcome`, `companion.rs:2382` | FR-27's `ensure_running` was told the tray started even when its start had failed, so the prompt waited out its window for nobody. It now reports `no_prompt_surface` then |
+| the line | `refresh_line`, `companion.rs:9094`, logged by `log_refresh`, `:8622` | one renderer, tested: "respawned" only after a start that worked, and a start that failed is a warning with its error. The prefixes are the ones the lab kits read |
+| the consent prompt's start | `started_outcome`, `companion.rs:2518` | FR-27's `ensure_running` was told the tray started even when its start had failed, so the prompt waited out its window for nobody. It now reports `no_prompt_surface` then |
 
 The refresh's lines, message first, then its fields:
 
@@ -4370,11 +4434,11 @@ flowchart TD
 
 | Piece | Where | What |
 |---|---|---|
-| the flag | `TrayLost`, `companion.rs:8172`, one per process (`TRAY_LOST`, `:8231`), set and cleared by `start_stopped`, `:8061` | set when a swap stopped the tray and its start did not bring it back; cleared when a start works or a tray is seen running. In memory only: after a restart the sign-in start owns the tray |
-| when it is tried | `refresh_if_stale`, `companion.rs:7659`; `bring_back_lost_tray`, `:7802`; `restore_lost_tray`, `:8325` | after every pass that stopped no tray: nothing to swap (the marker reads current, the case after a swap whose start failed), a swap with none running, one that gave up before any stop, or a failed download. A pass that stopped a tray has tried its own start already |
-| how it is started | `start_lost_tray`, `companion.rs:8749`; `signed_in_session`, `:8783`; `set_to_start_at_sign_in`, `:8800` | in the session it was lost in, while its person is signed in there (#3844), or, for a tray whose session was not known, where someone is signed in (the console session's person, for the service); no tray runs in that session, and the tray is set to start at sign-in: the `Roomler Desktop` Run value, in `HKLM` for a machine-wide install (present while the device's switch is on) or in `HKCU` for a per-user one (gone once its person opted out). With `--autostart`, the sign-in start's argument, so a person who switched that off sees nothing (`decide_startup` exits) |
+| the flag | `TrayLost`, `companion.rs:9015`, one per process (`TRAY_LOST`, `:9074`), set and cleared by `start_stopped`, `:8904` | set when a swap stopped the tray and its start did not bring it back; cleared when a start works or a tray is seen running. In memory only: after a restart the sign-in start owns the tray |
+| when it is tried | `refresh_if_stale`, `companion.rs:8502`; `bring_back_lost_tray`, `:8645`; `restore_lost_tray`, `:9168` | after every pass that stopped no tray: nothing to swap (the marker reads current, the case after a swap whose start failed), a swap with none running, one that gave up before any stop, or a failed download. A pass that stopped a tray has tried its own start already |
+| how it is started | `start_lost_tray`, `companion.rs:9628`; `signed_in_session`, `:9662`; `set_to_start_at_sign_in`, `:9679` | in the session it was lost in, while its person is signed in there (#3844), or, for a tray whose session was not known, where someone is signed in (the console session's person, for the service); no tray runs in that session, and the tray is set to start at sign-in: the `Roomler Desktop` Run value, in `HKLM` for a machine-wide install (present while the device's switch is on) or in `HKCU` for a per-user one (gone once its person opted out). With `--autostart`, the sign-in start's argument, so a person who switched that off sees nothing (`decide_startup` exits) |
 | the retry | `LOST_TRAY_WAITS`, `companion.rs:137`; `RefreshSchedule::next`, `:465` | a lost tray is tried again within a minute, then at 5 and 15 min, then at the next refresh or sign-in. While it is lost the loop waits 1, 5 and 15 minutes (§13.2's wait when that is shorter), then its usual period, and each refresh tries the start |
-| the lines | `bring_back_lost_tray`, `companion.rs:7802` | `desktop companion is back after a refresh stopped it`, with `session=` and `how=` (INFO); `desktop companion is still not running after a refresh stopped it; it is tried again`, with `session=` and `why=`: WARN for the first try that did not bring it back, DEBUG for the rest; `desktop companion is not started again after a refresh stopped it: nobody is signed in to that session any more …` (INFO, #3844) |
+| the lines | `bring_back_lost_tray`, `companion.rs:8645` | `desktop companion is back after a refresh stopped it`, with `session=` and `how=` (INFO); `desktop companion is still not running after a refresh stopped it; it is tried again`, with `session=` and `why=`: WARN for the first try that did not bring it back, DEBUG for the rest; `desktop companion is not started again after a refresh stopped it: nobody is signed in to that session any more …` (INFO, #3844) |
 
 - While a lost tray is being retried, a tray the person quits within those minutes can be started
   once more.
@@ -4383,7 +4447,7 @@ flowchart TD
 - Each place is tried on its own (#3844, §13.5): the session the tray was lost in, or, for a tray
   whose session could not be read, the console session as before. One verdict per pass: its first
   try that did not bring a tray back is the WARN.
-- The tests (`swap_tests`, `companion.rs:8821`) drive the order through a fake swap and start that
+- The tests (`swap_tests`, `companion.rs:9700`) drive the order through a fake swap and start that
   fail on cue: a refused rename or promote stops nothing, a tray that would not stop gets the old
   EXE back, a start that failed is never "respawned" and marks the tray lost, the next pass starts
   it, and a tray the person quit, or a first run, gets none.
@@ -4443,10 +4507,10 @@ INFO desktop companion is stale/missing — refreshing own="0.4.223" recorded="0
     (`ExeVersions::while_marker_held`). A version that is not known is not reported as too old;
   - the EXE is read the same way (`exe_version`, over `no_wait::keep`), and only what was read is
     kept as its answer. The refresh's start of the app asks for it for 5 s (`RESPAWN_ASKS`).
-- Tests, in `swap_tests` ([`companion.rs:8821`](../agents/roomlerd/src/companion.rs#L8821)):
+- Tests, in `swap_tests` ([`companion.rs:9700`](../agents/roomlerd/src/companion.rs#L9700)):
   `a_marker_that_cannot_be_written_is_no_reason_to_swap_again` (no second swap, one WARN, no fast
   waits) and its control `the_version_check_swaps_what_it_always_did`; in `version_resource_tests`
-  ([`:9828`](../agents/roomlerd/src/companion.rs#L9828)) a good
+  ([`:10707`](../agents/roomlerd/src/companion.rs#L10707)) a good
   resource, a truncated, garbage or lying one, and on Windows a real EXE's read, freed afterwards.
 
 #### Status and the heartbeat (#3908)
@@ -4466,15 +4530,15 @@ flowchart TD
 
 | Piece | Where | What |
 |---|---|---|
-| the readers | `too_old_beside`, [`:718`](../agents/roomlerd/src/companion.rs#L718); `installed_beside`, [`:1903`](../agents/roomlerd/src/companion.rs#L1903); both through `known_beside`, [`:967`](../agents/roomlerd/src/companion.rs#L967) | status's and the heartbeat's cores, over the folder beside the daemon: the marker, then `known_version` with the EXE's answer for the files there now. With no EXE there is no tray to refuse or report, and nothing is read |
+| the readers | `too_old_beside`, [`:718`](../agents/roomlerd/src/companion.rs#L718); `installed_beside`, [`:1931`](../agents/roomlerd/src/companion.rs#L1931); both through `known_beside`, [`:967`](../agents/roomlerd/src/companion.rs#L967) | status's and the heartbeat's cores, over the folder beside the daemon: the marker, then `known_version` with the EXE's answer for the files there now. With no EXE there is no tray to refuse or report, and nothing is read |
 | the read and its answer | `ExeVersions`, [`:820`](../agents/roomlerd/src/companion.rs#L820), one for the process (`EXE_VERSIONS`, [`:809`](../agents/roomlerd/src/companion.rs#L809)); `Stamp`, [`:927`](../agents/roomlerd/src/companion.rs#L927) | `exe_version` on a thread of its own, through `OneInFlight::start_unless_running` ([`one_in_flight.rs:222`](../agents/roomlerd/src/one_in_flight.rs#L222)): one read at a time, so a read that a filter driver holds keeps one thread however often status is asked. Its answer stands while the marker's last write and the EXE's last write and size are what they were when it was read. The EXE's part covers a swap whose marker write failed, which changes the EXE and not the marker. A read that finds an answer for its files already stored reads nothing (#4009). Before, a caller that looked just before a read stored its answer, and found that read ended when it went on to start one, read the same files a second time |
 | a cold read | `known_beside`; `BesideNow`, [`:951`](../agents/roomlerd/src/companion.rs#L951) | no answer yet for the files there now (a daemon that just started, or a swap since the last read): the marker's words, not settled, and the read starts. The next ask has the EXE's answer |
-| the heartbeat's cache | `kept_version`, [`:1852`](../agents/roomlerd/src/companion.rs#L1852) | `installed_version` keeps an answer for 10 minutes, and only a settled one: an answer from the marker while the read runs goes out once, and the next heartbeat, 30 s later, reads again. The first heartbeat after a connect starts the read, so a `roomler status` a minute after a start has the EXE's answer |
+| the heartbeat's cache | `kept_version`, [`:1880`](../agents/roomlerd/src/companion.rs#L1880) | `installed_version` keeps an answer for 10 minutes, and only a settled one: an answer from the marker while the read runs goes out once, and the next heartbeat, 30 s later, reads again. The first heartbeat after a connect starts the read, so a `roomler status` a minute after a start has the EXE's answer |
 
 - On a machine-wide install the worker answers status and sends the heartbeat, so the two share one
   answer. The refresh runs in the service host and reads the EXE itself (`sibling_version`,
   `look_beside`), uncached.
-- Tests, in `beside_version_tests` ([`companion.rs:10082`](../agents/roomlerd/src/companion.rs#L10082)),
+- Tests, in `beside_version_tests` ([`companion.rs:10961`](../agents/roomlerd/src/companion.rs#L10961)),
   each on a real EXE in a folder of its own (a copy of `cmd.exe`, given a version resource with
   `UpdateResourceW`; until #4009 a copy of the whole test binary, whose first read, with the tests in
   parallel on a CI runner's disk, could outlast the tests' 20 s wait): the issue's case, a read-only
@@ -4486,7 +4550,7 @@ flowchart TD
   (`a_read_that_ends_while_a_caller_looks_is_not_made_again`); and an EXE swapped under a marker
   that cannot be written, read again. In
   `version_tests`, `the_heartbeat_keeps_only_a_settled_answer`
-  ([`:2024`](../agents/roomlerd/src/companion.rs#L2024)).
+  ([`:2052`](../agents/roomlerd/src/companion.rs#L2052)).
 
 ### 13.5 The tray starts again in each session it was stopped in (Windows, #3844)
 
@@ -4510,12 +4574,12 @@ flowchart TD
 
 | Piece | Where | What |
 |---|---|---|
-| the plan | `restart_plan`, [`companion.rs:8089`](../agents/roomlerd/src/companion.rs#L8089), over `swap`'s stopped trays, [`:8031`](../agents/roomlerd/src/companion.rs#L8031) | for the service, once in each session a stopped tray ran in, in order, and nowhere else. A tray whose session could not be read starts where the start has always gone, the console session's person. A per-user install's daemon starts one, in its own session, as before. None stopped, none started |
-| the start | `start_desktop_in_session`, [`:8648`](../agents/roomlerd/src/companion.rs#L8648); `query_session_user_token`, [`win_service/supervisor.rs:218`](../agents/roomlerd/src/win_service/supervisor.rs#L218) | that session's own person's token (`WTSQueryUserToken`), its environment, and `CreateProcessAsUserW` on `winsta0\default`, as the console start does. No token (`ERROR_NO_TOKEN`), or no such session any more (`ERROR_CTX_WINSTATION_NOT_FOUND`), is a person who signed out: nothing is created. A disconnected Remote Desktop session still has its person, so the tray starts there and waits for them |
-| the bound | `start_again`, [`:8707`](../agents/roomlerd/src/companion.rs#L8707); `start_within`, [`:8727`](../agents/roomlerd/src/companion.rs#L8727); `RESPAWN_WAIT`, [`:8693`](../agents/roomlerd/src/companion.rs#L8693) | each start runs on the thread of the one start in flight for its session (`RESPAWNS`, threads named `tray-respawn`, `one_in_flight`'s rules), and the refresh waits 10 s at most for it. A start that hangs fails in time, saying so, holds that session alone, and the next session's start goes ahead. Never on the async worker: the swap and the lost-tray retry run on the blocking pool |
-| the line | `refresh_line`, [`:8251`](../agents/roomlerd/src/companion.rs#L8251); `TrayRestart`, [`:7911`](../agents/roomlerd/src/companion.rs#L7911) | one part per session, `; ` between them: `respawned (pid …, session …)`, `session 3: nobody is signed in to that session any more, so none was started`, or `session 3: ` and why the start failed. INFO when every session got its tray back or has nobody to get one; WARN `…could not be started again` when a start failed |
-| a tray lost | `TrayLost`, [`:8172`](../agents/roomlerd/src/companion.rs#L8172); `start_lost_tray`, [`:8749`](../agents/roomlerd/src/companion.rs#L8749) | per session: §13.3's retry goes to the session the tray was lost in, while its person is signed in there, never to the console, whose person may be someone else. A session signed out of since is forgotten, with an INFO line |
-| unchanged | `start_desktop`, [`:8601`](../agents/roomlerd/src/companion.rs#L8601) | the console start of the consent prompt (§10.4) when no tray runs, and a per-user daemon's start in its own session |
+| the plan | `restart_plan`, [`companion.rs:8932`](../agents/roomlerd/src/companion.rs#L8932), over `swap`'s stopped trays, [`:8874`](../agents/roomlerd/src/companion.rs#L8874) | for the service, once in each session a stopped tray ran in, in order, and nowhere else. A tray whose session could not be read starts where the start has always gone, the console session's person. A per-user install's daemon starts one, in its own session, as before. None stopped, none started |
+| the start | `start_desktop_in_session`, [`:9499`](../agents/roomlerd/src/companion.rs#L9499); `query_session_user_token`, [`win_service/supervisor.rs:254`](../agents/roomlerd/src/win_service/supervisor.rs#L254) | that session's own person's token (`WTSQueryUserToken`), its environment, and `CreateProcessAsUserW` on `winsta0\default`, as the console start does. No token (`ERROR_NO_TOKEN`), or no such session any more (`ERROR_CTX_WINSTATION_NOT_FOUND`), is a person who signed out: nothing is created. A disconnected Remote Desktop session still has its person, so the tray starts there and waits for them |
+| the bound | `start_again`, [`:9586`](../agents/roomlerd/src/companion.rs#L9586); `start_within`, [`:9606`](../agents/roomlerd/src/companion.rs#L9606); `RESPAWN_WAIT`, [`:9572`](../agents/roomlerd/src/companion.rs#L9572) | each start runs on the thread of the one start in flight for its session (`RESPAWNS`, threads named `tray-respawn`, `one_in_flight`'s rules), and the refresh waits 10 s at most for it. A start that hangs fails in time, saying so, holds that session alone, and the next session's start goes ahead. Never on the async worker: the swap and the lost-tray retry run on the blocking pool |
+| the line | `refresh_line`, [`:9094`](../agents/roomlerd/src/companion.rs#L9094); `TrayRestart`, [`:8754`](../agents/roomlerd/src/companion.rs#L8754) | one part per session, `; ` between them: `respawned (pid …, session …)`, `session 3: nobody is signed in to that session any more, so none was started`, or `session 3: ` and why the start failed. INFO when every session got its tray back or has nobody to get one; WARN `…could not be started again` when a start failed |
+| a tray lost | `TrayLost`, [`:9015`](../agents/roomlerd/src/companion.rs#L9015); `start_lost_tray`, [`:9628`](../agents/roomlerd/src/companion.rs#L9628) | per session: §13.3's retry goes to the session the tray was lost in, while its person is signed in there, never to the console, whose person may be someone else. A session signed out of since is forgotten, with an INFO line |
+| unchanged | `start_desktop`, [`:9452`](../agents/roomlerd/src/companion.rs#L9452) | the console start of the consent prompt (§10.4) when no tray runs, and a per-user daemon's start in its own session |
 
 The lines, message first:
 
@@ -4530,7 +4594,7 @@ INFO desktop companion is not started again after a refresh stopped it: nobody i
   `a_session_signed_out_of_since_gets_no_start_and_the_line_says_so`,
   `where_no_session_is_known_the_start_goes_where_it_always_went` and
   `a_lost_tray_is_tried_again_in_the_session_it_was_lost_in`; in `start_within_tests`
-  ([`:10921`](../agents/roomlerd/src/companion.rs#L10921))
+  ([`:11802`](../agents/roomlerd/src/companion.rs#L11802))
   `a_start_that_hangs_holds_its_session_alone`. They run in the Windows agent unit lane
   (`windows-agent-sessions`, step "Agent unit tests on Windows (the whole --lib suite)") and in the
   Linux lanes that run the agent's whole `--lib` suite.
@@ -4576,11 +4640,11 @@ The lookup above reads the desktop's own defaults, which depends on the companio
 
 A companion the desktop starts (its autostart entry) has all of these. One the **daemon** starts
 did not. A root daemon starts it on three roads, and all three build the same unit
-(`systemd_run_command_with`, `agents/roomlerd/src/companion.rs:7219`): the tray's start for a
-prompt (`start_tray`, `companion.rs:3027`, §10.2), FR-117's restart after an update
+(`systemd_run_command_with`, `agents/roomlerd/src/companion.rs:8003`): the tray's start for a
+prompt (`start_tray`, `companion.rs:3149`, §10.2), FR-117's restart after an update
 (`restart_replaced`, `agents/roomlerd/src/companion/package_sync.rs:417`) and the post-install
 first run (`agents/roomlerd/src/companion/launch_once.rs:688`), the last two through
-`systemd_run_command` (`agents/roomlerd/src/companion.rs:7042`). For a root daemon that is a
+`systemd_run_command` (`agents/roomlerd/src/companion.rs:7826`). For a root daemon that is a
 transient **system** unit, which inherits nothing of the desktop; its environment was logind's
 four variables (`XDG_RUNTIME_DIR`, the session bus, `DISPLAY`, `WAYLAND_DISPLAY`) and nothing
 else.
@@ -4588,15 +4652,15 @@ else.
 Since #2713 a root daemon reads the session user's systemd manager environment, the store the
 desktop fills at login, by running `systemctl --user show-environment` **as that user** (the one
 privilege-drop path, `exec::drop_to_std`), bounded at 5 s (`user_manager_environment`,
-`companion.rs:7144`). It passes on an **allowlist** of it (`SESSION_ENV_KEYS`, `companion.rs:7070`;
-parsing in `session_env_pairs`, `companion.rs:7096`):
+`companion.rs:7928`). It passes on an **allowlist** of it (`SESSION_ENV_KEYS`, `companion.rs:7854`;
+parsing in `session_env_pairs`, `companion.rs:7880`):
 
 - ⚠️ **An allowlist, not the whole environment.** The values are the user's own, and the companion
   runs as that user, so no privilege crosses. But loader plumbing (`LD_*`, `GTK_MODULES`) has no
   business in a process the daemon starts, and the bus and runtime dir keep coming from logind.
   So does `DISPLAY` when logind has one. When it has none, the session's own is taken (§14.1.1).
 - ⚠️ A value systemd had to shell-escape (`KEY=$'…'`), an empty one, or one with a control
-  character is skipped, never decoded (`plain_value`, `companion.rs:7115`). Nothing on the
+  character is skipped, never decoded (`plain_value`, `companion.rs:7899`). Nothing on the
   allowlist needs one.
 - A per-user daemon's `systemd-run --user` unit inherits the manager's environment already, so it
   reads nothing. When the manager's environment cannot be read, the companion starts as it always
@@ -4624,8 +4688,8 @@ install, at 1280 × 800:
 
 Since #3973, when logind gives the session no `Display`, a root daemon takes the session's own from
 the person's user manager. That is the environment it already reads for the allowlist. It passes
-the value on as `--setenv=DISPLAY=…` (`systemd_run_command_with`, `companion.rs:7247`;
-`session_display`, `companion.rs:7129`):
+the value on as `--setenv=DISPLAY=…` (`systemd_run_command_with`, `companion.rs:8031`;
+`session_display`, `companion.rs:7913`):
 
 ```mermaid
 flowchart TD
@@ -4640,7 +4704,7 @@ flowchart TD
 
 - **logind's value wins** when it has one, and `DISPLAY` is set once.
 - **Only the `DISPLAY` key**, by the allowlist's own value checks (`plain_value`,
-  `companion.rs:7115`). Never `GNOME_SETUP_DISPLAY`, the second display GNOME sets
+  `companion.rs:7899`). Never `GNOME_SETUP_DISPLAY`, the second display GNOME sets
   (`:1` beside `DISPLAY=:0` in the real GNOME session's environment the tests below read), and
   never an empty, shell-escaped or control-character value. `SESSION_ENV_KEYS` is unchanged.
 - **Only a root daemon's roads change**, all three of them: the start for a prompt, the restart
@@ -4673,7 +4737,7 @@ session's `DISPLAY`, as it does from a sign-in start.
   not at the work area's top-left.
 - **Tested** in "Agent tests (vp9-444) N/3", step "Test agent under vp9-444":
   `a_prompts_start_on_wayland_gives_the_companion_the_sessions_display`
-  ([`companion.rs:5091`](../agents/roomlerd/src/companion.rs#L5091): the start for a prompt, its
+  ([`companion.rs:5236`](../agents/roomlerd/src/companion.rs#L5236): the start for a prompt, its
   whole argv, for a root and a per-user daemon),
   `a_root_daemons_companion_takes_the_sessions_display_when_logind_has_none` (also on the real
   GNOME session's environment), `loginds_display_wins_over_the_sessions`,
@@ -4762,7 +4826,7 @@ kills everything left in its cgroup. Quitting the companion, a crash, and FR-117
 crashed with them (the field check below).
 
 Since #2729 the daemon starts the companion with `--property=KillMode=process`
-(`systemd_run_command_with`, `agents/roomlerd/src/companion.rs:7231`), in a root daemon's system
+(`systemd_run_command_with`, `agents/roomlerd/src/companion.rs:8015`), in a root daemon's system
 unit and a per-user daemon's `--user` unit alike: stopping the unit signals the companion only.
 
 **Its own WebKit helpers end after it** (#3972). WebKitGTK runs the companion's pages and their

@@ -1366,6 +1366,9 @@ unsafe extern "system" fn border_wnd_proc(
                 // it may have changed.
                 sync_curtain(p, hwnd, true);
                 if has_session(p) {
+                    // Never activated: nobody types into it, and the active window
+                    // of a thread gets Windows' text input, which can hold the
+                    // thread for two seconds and outlives it.
                     let _ = SetWindowPos(
                         hwnd,
                         HWND_TOPMOST,
@@ -1373,7 +1376,7 @@ unsafe extern "system" fn border_wnd_proc(
                         0,
                         0,
                         0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
                     );
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                     let _ = InvalidateRect(hwnd, None, true);
@@ -1889,6 +1892,81 @@ mod tests {
 
     fn window(of: &super::Inner) -> isize {
         of.hwnd.lock().unwrap().expect("the pump has a window")
+    }
+
+    /// The border says that somebody is watching. It is raised, and it is never the
+    /// active window of its thread: one that is gets Windows' text input.
+    ///
+    /// On a desktop of the test's own, so that nothing comes up on the screen.
+    ///
+    /// Red before: the border was the thread's active window.
+    #[test]
+    fn a_session_raises_the_border_and_activates_nothing() {
+        use super::{Inner, State, WM_APP_REDRAW, run_pump};
+        use std::sync::{Arc, Mutex, mpsc};
+        use tokio::sync::mpsc::channel;
+        use windows_sys::Win32::System::StationsAndDesktops::{CreateDesktopW, SetThreadDesktop};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId, IsWindowVisible,
+            SendMessageW,
+        };
+        const GENERIC_ALL: u32 = 0x1000_0000;
+        let state = Arc::new(Mutex::new(State::default()));
+        let hwnd = Arc::new(Mutex::new(None));
+        let (tx, rx) = mpsc::channel();
+        let own = Inner {
+            state: state.clone(),
+            hwnd: hwnd.clone(),
+            tx,
+            share: Some(Arc::new(())),
+        };
+        let name = format!("roomler-test-border-{}\0", std::process::id());
+        let name: Vec<u16> = name.encode_utf16().collect();
+        let none = std::ptr::null();
+        // SAFETY: a name that ends, and nothing else is handed over.
+        let desktop =
+            unsafe { CreateDesktopW(name.as_ptr(), none, none as _, 0, GENERIC_ALL, none as _) };
+        assert!(!desktop.is_null(), "no desktop of the test's own");
+        let desktop = desktop as isize;
+        let move_there = move || {
+            // SAFETY: a desktop that stays open, and a thread that has no window yet.
+            let moved = unsafe { SetThreadDesktop(desktop as _) };
+            assert_ne!(moved, 0, "not on the test's desktop");
+        };
+        // This thread too: nothing is said of a thread on another desktop.
+        move_there();
+        std::thread::spawn(move || {
+            move_there();
+            run_pump(state, hwnd, rx, channel(4).0, channel(4).0)
+        });
+        let from = std::time::Instant::now();
+        while own.hwnd.lock().unwrap().is_none() {
+            assert!(from.elapsed().as_secs() < 20, "the pump comes up");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        own.show("s".into(), "Alice".into());
+        let border = window(&own) as _;
+        // SAFETY: a message of the border's own, answered once the border is up; then
+        // what the system says of that window and of its thread.
+        let (visible, active) = unsafe {
+            SendMessageW(border, WM_APP_REDRAW, 0, 0);
+            let mut thread: GUITHREADINFO = std::mem::zeroed();
+            thread.cbSize = size_of::<GUITHREADINFO>() as u32;
+            let id = GetWindowThreadProcessId(border, std::ptr::null_mut());
+            assert_ne!(
+                GetGUIThreadInfo(id, &mut thread),
+                0,
+                "nothing is said of it"
+            );
+            (IsWindowVisible(border) != 0, thread.hwndActive)
+        };
+        assert!(visible, "no border for the session");
+        assert!(
+            active.is_null(),
+            "{active:?} is active, the border is {border:?}"
+        );
+        drop(own);
     }
 
     /// #5343 — each org loop makes an indicator, and a change of an org's

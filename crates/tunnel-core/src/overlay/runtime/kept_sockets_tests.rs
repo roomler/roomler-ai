@@ -54,7 +54,7 @@ macro_rules! computer {
             Some(Arc::new(Adapters {
                 lan: lan.iter().map(|ip| (*ip, None)).collect(),
                 prefixes: lan.iter().map(|ip| (*ip, 24)).collect(),
-                own: Default::default(),
+                ..Default::default()
             }))
         });
         Computer::new(&LAN, &LOOK, $orgs, $lan)

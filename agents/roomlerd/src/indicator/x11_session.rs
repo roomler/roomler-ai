@@ -18,6 +18,10 @@
 //!   holds that one thread and nothing else.
 //! - An answer is a yes or a no. Without one, as on a host with no logind, it
 //!   is not known, and the log says why.
+//!
+//! #5299 — a server that the account itself runs needs no session to be the
+//! account's own, and it runs on while the login screen or another person's
+//! desktop is in front of it. [`Logind::is_behind`] asks for that.
 
 #![cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
 
@@ -32,8 +36,17 @@ use crate::one_in_flight::{Asked, OneInFlightPerKey};
 /// What `loginctl <args>` prints, or why it printed nothing.
 type Loginctl = Arc<dyn Fn(&[&str]) -> Result<String> + Send + Sync>;
 
-/// The reads that run, one for each account, or anyone, and display.
-type Reads = OneInFlightPerKey<(Option<u32>, u32), Result<bool, String>>;
+/// What is asked about a display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Asks {
+    /// [`Logind::has_session`].
+    HasSession,
+    /// [`Logind::is_behind`], of `wayland` sessions or of X11 ones.
+    IsBehind { wayland: bool },
+}
+
+/// The reads that run, one for each question, account, or anyone, and display.
+type Reads = OneInFlightPerKey<(Asks, Option<u32>, u32), Result<bool, String>>;
 
 /// logind, as the panel asks it.
 pub(super) struct Logind {
@@ -60,6 +73,41 @@ impl Logind {
         display: &str,
         by: Instant,
     ) -> Result<bool, String> {
+        self.ask(
+            Asks::HasSession,
+            whose,
+            display,
+            by,
+            move |number, loginctl| has_session(whose, number, loginctl),
+        )
+    }
+
+    /// #5299 — whether `uid`'s sessions on `display`, `wayland` ones or X11
+    /// ones, are all behind another session, or why that is not known by `by`.
+    /// An account with no session on it is behind nothing.
+    pub(super) fn is_behind(
+        &self,
+        uid: u32,
+        display: &str,
+        wayland: bool,
+        by: Instant,
+    ) -> Result<bool, String> {
+        let asks = Asks::IsBehind { wayland };
+        self.ask(asks, Some(uid), display, by, move |number, loginctl| {
+            is_behind(uid, number, wayland, loginctl)
+        })
+    }
+
+    /// `read` of `display`'s number, on the thread of the one read that runs for
+    /// what is asked, until `by`.
+    fn ask(
+        &self,
+        asks: Asks,
+        whose: Option<u32>,
+        display: &str,
+        by: Instant,
+        read: impl FnOnce(u32, &dyn Fn(&[&str]) -> Result<String>) -> Result<bool> + Send + 'static,
+    ) -> Result<bool, String> {
         const LATE: &str = "logind did not say in time whose session is on it";
         let Some(number) = number(display) else {
             return Ok(false);
@@ -69,8 +117,8 @@ impl Logind {
             return Err(LATE.into());
         }
         let loginctl = self.loginctl.clone();
-        let read = move || has_session(whose, number, &*loginctl).map_err(|e| format!("{e:#}"));
-        match self.reads.ask_blocking((whose, number), left, read) {
+        let read = move || read(number, &*loginctl).map_err(|e| format!("{e:#}"));
+        match self.reads.ask_blocking((asks, whose, number), left, read) {
             Asked::Answer(answer) => answer,
             Asked::Failed(why) => Err(format!("the read of its session ended: {why}")),
             Asked::OutOfTime => Err(LATE.into()),
@@ -118,6 +166,38 @@ fn has_session(
         named()?;
     }
     Ok(false)
+}
+
+/// #5299 — whether `uid` has sessions on display `:number` and each is behind
+/// another one. A Wayland session, and an X11 one that a display manager starts
+/// without saying so to logind, names no display: it counts for the one asked
+/// about. A session that cannot be read leaves it not known.
+fn is_behind(
+    uid: u32,
+    number: u32,
+    wayland: bool,
+    loginctl: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result<bool> {
+    let kind = if wayland { "wayland" } else { "x11" };
+    let user = loginctl(&["show-user", &uid.to_string()])?;
+    let mut behind = false;
+    for id in show_field(&user, "Sessions")
+        .unwrap_or_default()
+        .split_whitespace()
+    {
+        let session = loginctl(&["show-session", id])?;
+        let elsewhere = show_field(&session, "Display")
+            .is_some_and(|display| self::number(&display) != Some(number));
+        if show_field(&session, "Type").as_deref() != Some(kind) || elsewhere {
+            continue;
+        }
+        // `online` is signed in and not in front; `closing` is on its way out.
+        match show_field(&session, "State").as_deref() {
+            Some("online" | "closing") => behind = true,
+            _ => return Ok(false),
+        }
+    }
+    Ok(behind)
 }
 
 /// Whether `session`, as `loginctl show-session` prints it, is an active X11
@@ -303,6 +383,98 @@ mod tests {
         for (whose, sessions, display, has) in rows {
             let (logind, _) = Logind::with(sessions);
             assert_eq!(asked(&logind, display, SOON), Ok(has), "{whose}");
+        }
+    }
+
+    /// #5299 — an account is behind on a display where logind names sessions of
+    /// its own on it, of the kind asked for, and none of them is in front. An
+    /// X11 session that names no display counts for the one asked about.
+    #[test]
+    fn an_account_is_behind_where_none_of_its_sessions_there_is_in_front() {
+        let rows: [(&str, &[Session<'_>], bool, bool); 14] = [
+            ("in front", &[(1000, "x11", "active", ":0")], false, false),
+            ("behind", &[(1000, "x11", "online", ":0")], false, true),
+            ("closing", &[(1000, "x11", "closing", ":0")], false, true),
+            ("coming", &[(1000, "x11", "opening", ":0")], false, false),
+            (
+                "behind, naming no display",
+                &[(1000, "x11", "online", "")],
+                false,
+                true,
+            ),
+            (
+                "behind, and in front with no display named",
+                &[(1000, "x11", "online", ":0"), (1000, "x11", "active", "")],
+                false,
+                false,
+            ),
+            (
+                "behind, and in front on another display",
+                &[(1000, "x11", "online", ":0"), (1000, "x11", "active", ":1")],
+                false,
+                true,
+            ),
+            (
+                "behind on another display",
+                &[(1000, "x11", "online", ":1")],
+                false,
+                false,
+            ),
+            (
+                "behind, with a text console in front",
+                &[(1000, "x11", "online", ":0"), (1000, "tty", "active", "")],
+                false,
+                true,
+            ),
+            (
+                "another account's behind",
+                &[(1001, "x11", "online", ":0")],
+                false,
+                false,
+            ),
+            ("no session", &[], false, false),
+            (
+                "on Wayland, in front",
+                &[(1000, "wayland", "active", "")],
+                true,
+                false,
+            ),
+            (
+                "on Wayland, behind",
+                &[(1000, "wayland", "online", "")],
+                true,
+                true,
+            ),
+            (
+                "of the other kind",
+                &[(1000, "wayland", "online", "")],
+                false,
+                false,
+            ),
+        ];
+        for (whose, sessions, wayland, behind) in rows {
+            let (logind, _) = Logind::with(sessions);
+            let said = logind.is_behind(1000, ":0", wayland, Instant::now() + SOON);
+            assert_eq!(said, Ok(behind), "{whose}");
+        }
+    }
+
+    /// #5299 — with no logind, or with a session that it names and does not
+    /// describe, it is not known.
+    #[test]
+    fn whether_an_account_is_behind_is_not_known_without_an_answer() {
+        let gone = Logind::that(|args| match args[0] {
+            "show-user" => Ok("Sessions=c1\n".into()),
+            _ => Err(anyhow::anyhow!("No session 'c1' known")),
+        });
+        for (logind, words) in [
+            (Logind::none(), "loginctl is not installed"),
+            (gone, "No session 'c1' known"),
+        ] {
+            let why = logind
+                .is_behind(1000, ":0", false, Instant::now() + SOON)
+                .unwrap_err();
+            assert!(why.contains(words), "{why}");
         }
     }
 

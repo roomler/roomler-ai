@@ -326,6 +326,10 @@ pub struct NodeStatus {
     /// later join succeeds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub join_refusal: Option<JoinRefusalStatus>,
+    /// #3473 — what the mesh waits for before it starts. `None` = it does not wait, or
+    /// the daemon predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_wait: Option<MeshWaitStatus>,
     /// B4 (overlay v3) — the measured netcheck capability vector + its age
     /// (`roomler netcheck`). `None` from a pre-B4 daemon or before the
     /// first measurement completes (~45 s after start).
@@ -7525,6 +7529,51 @@ pub struct JoinRefusalStatus {
     pub retryable: bool,
 }
 
+/// #3473 — the mesh waits for the Roomler process before this one, which Windows has not
+/// finished ending: its network adapter is not free before that. The daemon is online
+/// meanwhile, and everything but the mesh works.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct MeshWaitStatus {
+    /// The processes that are not gone yet.
+    #[serde(default)]
+    pub pids: Vec<u32>,
+    /// For how long the mesh has waited, in seconds.
+    #[serde(default)]
+    pub secs: u64,
+}
+
+impl MeshWaitStatus {
+    /// For so long the mesh waits at most. From here on it tries beside the old process,
+    /// and a person is told what they can do.
+    pub const LONG_SECS: u64 = 5 * 60;
+
+    /// The state in words, the same in `roomler status` and in the app.
+    pub fn line(&self) -> String {
+        let so_far = match self.secs {
+            s @ 0..120 => format!("{s} s"),
+            s @ 120..7200 => format!("{} min", s / 60),
+            s => format!("{} h", s / 3600),
+        };
+        let pids: Vec<String> = self.pids.iter().map(u32::to_string).collect();
+        let who = match pids.as_slice() {
+            [] => "the previous Roomler process has not ended and still has".to_string(),
+            [one] => format!("the previous Roomler process ({one}) has not ended and still has"),
+            all => format!(
+                "the previous Roomler processes ({}) have not ended and still have",
+                all.join(", ")
+            ),
+        };
+        let mut line = format!(
+            "waiting for {so_far}: {who} the network adapter. Remote desktop, terminal and \
+             commands work."
+        );
+        if self.secs >= Self::LONG_SECS {
+            line += " If it does not end by itself, restart Windows.";
+        }
+        line
+    }
+}
+
 /// FR-33 — one captured LAN prefix, as [`NodeStatus::lan_captures`] reports it.
 /// Detect-and-report only: the daemon never routes around a capture.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
@@ -7825,6 +7874,7 @@ mod tests {
                 lan_captures: None,
                 lan_capture_probe: None,
                 join_refusal: None,
+                mesh_wait: None,
                 orgs: Vec::new(),
                 direct_socks: Vec::new(),
                 direct_bind_walks: None,
@@ -9584,6 +9634,60 @@ mod tests {
         );
         let back: NodeStatus = serde_json::from_str(&wire).unwrap();
         assert!(back.waiting_for_machine_enrollment);
+    }
+
+    /// #3473 — `mesh_wait` is additive both ways: a daemon that does not wait, or is older,
+    /// sends nothing of it and reads as one that does not wait, and a newer one's extra
+    /// fields do not hide it.
+    #[test]
+    fn mesh_wait_is_additive_both_ways() {
+        let old = r#"{"node_id":"n","name":"h","version":"v","mode":"service","connected":true}"#;
+        let st: NodeStatus = serde_json::from_str(old).unwrap();
+        assert_eq!(st.mesh_wait, None);
+        let quiet = serde_json::to_string(&st).unwrap();
+        assert!(!quiet.contains("mesh_wait"), "{quiet}");
+        let waits = MeshWaitStatus {
+            pids: vec![4711],
+            secs: 34,
+        };
+        let with = NodeStatus {
+            mesh_wait: Some(waits.clone()),
+            ..st
+        };
+        let wire = serde_json::to_string(&with).unwrap();
+        assert!(
+            wire.contains(r#""mesh_wait":{"pids":[4711],"secs":34}"#),
+            "{wire}"
+        );
+        assert_eq!(serde_json::from_str::<NodeStatus>(&wire).unwrap(), with);
+        let newer = wire.replace(r#""secs":34"#, r#""secs":34,"later":1"#);
+        let read: NodeStatus = serde_json::from_str(&newer).unwrap();
+        assert_eq!(read.mesh_wait, Some(waits));
+    }
+
+    /// #3473 — the words a person reads, and what they can do once it has taken long.
+    #[test]
+    fn a_waiting_mesh_says_what_it_waits_for() {
+        let line = |pids: &[u32], secs| {
+            let pids = pids.to_vec();
+            MeshWaitStatus { pids, secs }.line()
+        };
+        assert_eq!(
+            line(&[4711], 34),
+            "waiting for 34 s: the previous Roomler process (4711) has not ended and still has \
+             the network adapter. Remote desktop, terminal and commands work."
+        );
+        assert_eq!(
+            line(&[4711, 12], 119),
+            "waiting for 119 s: the previous Roomler processes (4711, 12) have not ended and \
+             still have the network adapter. Remote desktop, terminal and commands work."
+        );
+        let advice = " If it does not end by itself, restart Windows.";
+        assert!(!line(&[1], 299).contains(advice));
+        assert!(line(&[1], 300).starts_with("waiting for 5 min: "));
+        assert!(line(&[1], 300).ends_with(advice));
+        assert!(line(&[1], 7199).starts_with("waiting for 119 min: "));
+        assert!(line(&[1], 7200).starts_with("waiting for 2 h: "));
     }
 
     /// #3781 — `companion_too_old` is additive both ways: absent from an older

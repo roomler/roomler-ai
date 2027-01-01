@@ -182,7 +182,7 @@ fn replaced(install: MSIHANDLE, file: &PackageFile) -> bool {
     read.unwrap_or(true)
 }
 
-fn version_of(path: &str) -> Option<String> {
+pub(super) fn version_of(path: &str) -> Option<String> {
     let path = wide(path);
     // SAFETY: a null-terminated path that outlives the calls, and a buffer with its
     // length; no language is asked for.

@@ -1677,7 +1677,7 @@ mod turn_tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc_b.add_ice_candidate(init).await;
+                    crate::transport::webrtc_dc::hand_over(&pc_b, init).await;
                 }
             })
         }));
@@ -1688,7 +1688,7 @@ mod turn_tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc_a.add_ice_candidate(init).await;
+                    crate::transport::webrtc_dc::hand_over(&pc_a, init).await;
                 }
             })
         }));

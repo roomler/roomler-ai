@@ -1066,6 +1066,10 @@ pub(crate) mod windows {
     /// margin.
     pub(crate) const USER_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
+    /// #5367 — how long the hard stop waits for the processes of the task it ended.
+    /// Measured about one second.
+    const END_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
     /// FR-97 P4d — ask the per-user daemon of `config_path` to leave through
     /// its own stop event (`win_service::stop_event`), wait for it to go, and
     /// only then end the task, which is a `TerminateProcess`. A daemon from
@@ -1198,15 +1202,47 @@ pub(crate) mod windows {
 
     /// `schtasks /End` this account's task (#3801: never another account's):
     /// a hard stop.
+    ///
+    /// #5367 — it returns once the launcher and the daemon are gone, or after
+    /// [`END_GRACE`]: `schtasks /End` answers about a second before they are, and the
+    /// installer's next steps delete the files they run from.
     fn end_task() -> Result<()> {
-        let Some(name) = user_task::own_autostart(&Schtasks, &own_account()?) else {
+        use crate::win_service::companion_procs::Leaving;
+        let account = own_account()?;
+        let Some(name) = user_task::own_autostart(&Schtasks, &account) else {
             bail!(
                 "no per-user auto-start task is registered, so there is no task to end. A \
                  device that runs as the Roomler service stops with `roomlerd service stop \
                  --as-service`, elevated"
             );
         };
-        end_named(&name)
+        // The folder of the program the task runs: an older version can be in another one
+        // than this program (#5330).
+        let folder_of = |program: &Path| program.parent().map(Path::to_path_buf);
+        let runs = task_runs(&name).unwrap_or_default();
+        let folder = match runs.first() {
+            Some(program) => folder_of(Path::new(program.trim_matches('"'))),
+            None => std::env::current_exe().ok().as_deref().and_then(folder_of),
+        };
+        let leaving = folder.map(|folder| Leaving::with_the_task_of(&account, &folder));
+        let leaving = leaving.unwrap_or_default();
+        end_named(&name)?;
+        let asked = std::time::Instant::now();
+        let stay = leaving.wait(END_GRACE);
+        let waited = asked.elapsed().as_millis();
+        // Another account's launcher, or one that this process may not read.
+        let unread = leaving.unread;
+        if stay.is_empty() {
+            tracing::info!(waited_ms = %waited, unread, "the task is ended and its processes are gone");
+        } else {
+            tracing::warn!(
+                waited_ms = %waited,
+                unread,
+                "the task is ended, and these still run: {}",
+                stay.join(", ")
+            );
+        }
+        Ok(())
     }
 
     /// `schtasks /End /TN <name>`: Task Scheduler ends the launcher the task
@@ -2603,6 +2639,44 @@ mod macos {
 
     pub const PLIST: &str = "com.roomler.agent";
 
+    /// #3834 — the folder [`install`] writes the LaunchAgent to, in the home
+    /// `HOME` names: what a root command asks before it does.
+    pub fn launch_agents_folder() -> Result<std::path::PathBuf> {
+        let mut folder = plist_path()?;
+        folder.pop();
+        Ok(folder)
+    }
+
+    /// #3834 — `service uninstall` as root in another account's home would say
+    /// that the login item is gone, and it would still be there: launchd holds
+    /// it for that person, not for root. So it changes nothing and says so.
+    /// With no login item there, nothing is refused.
+    pub fn refuse_anothers_login_item() -> Result<()> {
+        match plist_path() {
+            Ok(plist) => anothers_login_item(&plist),
+            // A home that cannot be found is the command's own error to say.
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// [`refuse_anothers_login_item`] for a login item at `plist`.
+    pub fn anothers_login_item(plist: &std::path::Path) -> Result<()> {
+        if !plist.exists() {
+            return Ok(());
+        }
+        if let Err(theirs) = roomler_node_core::others_home::refuse(plist, "") {
+            bail!(
+                "the login item is still there: {}. It belongs to {}, and this command runs as \
+                 root. Nothing was changed. {} turns it off with `roomlerd service uninstall`, \
+                 without sudo.",
+                plist.display(),
+                theirs.account,
+                theirs.account
+            );
+        }
+        Ok(())
+    }
+
     pub fn install() -> Result<()> {
         let plist = plist_path()?;
         if !plist.exists() {
@@ -2947,6 +3021,9 @@ mod macos {
         Ok(())
     }
 }
+
+#[cfg(target_os = "macos")]
+pub use macos::{anothers_login_item, launch_agents_folder, refuse_anothers_login_item};
 
 /// FR-150 P1a (#3507) — the answer to a plain `service status`: the
 /// `Auto-start:` line, then the note of [`unreplaceable_task_note`] when there

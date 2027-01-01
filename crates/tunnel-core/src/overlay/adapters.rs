@@ -22,6 +22,7 @@
 //! | the STUN task, which looks for a public address for hours | asked then |
 //! | a relay that is retried beside a VPN | asked then |
 //! | the interface a LAN dial is pinned to (`OVERLAY_BIND_BY_ROUTE`) | 5 s, and no change since |
+//! | which of the routers' subnets is a network of ours (`runtime/own_lan.rs`) | the same on Windows, and asked then elsewhere |
 //!
 //! Windows' own callbacks count the changes (`netstate`), before the monitor has slept
 //! on them.
@@ -58,9 +59,21 @@ pub struct Adapters {
     pub lan: Vec<(Ipv4Addr, Option<u32>)>,
     /// Every IPv4 address with the prefix of its interface.
     pub prefixes: Vec<(Ipv4Addr, u8)>,
+    /// The same addresses, each with the name of its interface and whether that one's
+    /// link is up.
+    pub links: Vec<LinkV4>,
     /// Every address, the loopback ones excepted: a co-hosted STUN server is on one of
     /// the others, and only a test's is on loopback.
     pub own: HashSet<IpAddr>,
+}
+
+/// An IPv4 address and the interface that has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkV4 {
+    pub name: String,
+    pub up: bool,
+    pub ip: Ipv4Addr,
+    pub prefix: u8,
 }
 
 impl Adapters {
@@ -78,12 +91,38 @@ pub(crate) fn read() -> Option<Arc<Adapters>> {
         if_addrs::IfAddr::V4(v4) => Some((v4.ip, v4.prefixlen)),
         if_addrs::IfAddr::V6(_) => None,
     };
+    let link = |a: &if_addrs::Interface| {
+        v4(a).map(|(ip, prefix)| LinkV4 {
+            name: a.name.clone(),
+            up: a.is_oper_up(),
+            ip,
+            prefix,
+        })
+    };
     let own = all.iter().map(|a| a.ip()).filter(|ip| !ip.is_loopback());
     Some(Arc::new(Adapters {
         lan,
         prefixes: all.iter().filter_map(v4).collect(),
+        links: all.iter().filter_map(link).collect(),
         own: own.collect(),
     }))
+}
+
+/// #3473 — every address on a network adapter of Roomler's, whichever process has made
+/// it.
+pub static OURS: Look<HashSet<IpAddr>> =
+    Look::new("Roomler's own network adapters", read_ours).on_a_thread(cfg!(windows));
+
+fn read_ours() -> Option<HashSet<IpAddr>> {
+    let all = if_addrs::get_if_addrs().ok()?;
+    let ours = all.iter().filter(|a| is_ours(&a.name));
+    Some(ours.map(|a| a.ip()).collect())
+}
+
+/// `roomler`, or `roomler-<organisation>` for one of several.
+fn is_ours(name: &str) -> bool {
+    let rest = name.trim().strip_prefix(super::tun::IF_NAME);
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
 }
 
 /// The CURRENT index of the interface that holds `ip`, one of our LAN addresses, for a
@@ -125,9 +164,28 @@ mod tests {
         let here = read().expect("a list");
         assert!(here.prefixes.contains(&(Ipv4Addr::LOCALHOST, 8)));
         assert!(!here.own.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        let of_links: Vec<_> = here.links.iter().map(|l| (l.ip, l.prefix)).collect();
+        assert_eq!(of_links, here.prefixes);
         for ip in here.lan_ips() {
             assert!(here.own.contains(&IpAddr::V4(ip)));
             assert!(here.prefixes.iter().any(|(own, _)| *own == ip));
+        }
+    }
+
+    #[test]
+    fn only_roomlers_own_adapters_are_ours() {
+        let own = super::super::tun::IF_NAME;
+        for name in [own.to_string(), format!("{own}-6a712a5")] {
+            assert!(is_ours(&name), "{name:?}");
+        }
+        for name in [
+            "",
+            "Ethernet",
+            "-1",
+            &format!("{own}x"),
+            &format!("my {own}"),
+        ] {
+            assert!(!is_ours(name), "{name:?}");
         }
     }
 

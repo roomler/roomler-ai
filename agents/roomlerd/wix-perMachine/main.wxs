@@ -926,6 +926,31 @@
             Execute='immediate'
             Return='ignore' />
 
+        <!--
+          #5368, #5356: an uninstall takes what is Roomler's and nothing else (sweep.rs tells
+          more). PlanSweep decides, while the product is still registered, whether the folder
+          is this product's to clear: not where a version as new can still be uninstalled
+          itself. SweepLeftovers is a commit action, so an uninstall that fails has taken
+          nothing. It ends the desktop app that runs from this folder and deletes its files,
+          the entries for the sign-in that name it in this folder, the machine's and those of
+          who is signed in, and the daemon's own firewall rule, by its name and its program.
+          The package's own files are Windows Installer's to delete.
+          Every step has a limit, says in the log what stays, and Return="ignore".
+        -->
+        <CustomAction
+            Id='PlanSweep'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='PlanSweep'
+            Execute='immediate'
+            Return='ignore' />
+        <CustomAction
+            Id='SweepLeftovers'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='SweepLeftovers'
+            Execute='commit'
+            Impersonate='no'
+            Return='ignore' />
+
         <InstallExecuteSequence>
             <!-- #5122: before anything can decide that a restart is needed. -->
             <Custom Action='SilentRunNeverRestarts' Before='FindRelatedProducts'>
@@ -1040,6 +1065,14 @@
             <!-- #5216: once nothing more can come that waits for the next boot. -->
             <Custom Action='DropNeedlessRestart' After='InstallFinalize'>
                 NOT (REMOVE="ALL")
+            </Custom>
+            <!-- #5368, #5356: never in an upgrade, whose removal of the old product has
+                 REMOVE="ALL" too. -->
+            <Custom Action='PlanSweep' After='InstallValidate'>
+                REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE
+            </Custom>
+            <Custom Action='SweepLeftovers' After='RemoveFiles'>
+                REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE
             </Custom>
         </InstallExecuteSequence>
 

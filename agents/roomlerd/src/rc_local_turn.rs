@@ -130,7 +130,19 @@ pub fn spawn(
     if !enabled() && !bridge_enabled() {
         return;
     }
-    tokio::spawn(serve(overlay_view, agent_id, shutdown));
+    let last_daemon = tunnel_core::leaving::gate();
+    let ports = probe_ports();
+    tokio::spawn(serve(ports, overlay_view, agent_id, shutdown, last_daemon));
+}
+
+/// The first of `ports` that is free.
+async fn first_free(ports: impl Iterator<Item = u16>) -> Option<TcpListener> {
+    for port in ports {
+        if let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+            return Some(listener);
+        }
+    }
+    None
 }
 
 /// FR-121 — how often the reported relay is re-minted: half the credential's
@@ -218,10 +230,20 @@ async fn reconcile_host(host: &mut Option<LocalTurnHost>, want_ip: Option<IpAddr
 /// Main supervisor: serve the loopback probe + keep the TURN host synced to the
 /// overlay IP, until shutdown.
 async fn serve(
+    ports: impl Iterator<Item = u16> + Clone,
     overlay_view: watch::Receiver<OverlayView>,
     agent_id: String,
     mut shutdown: watch::Receiver<bool>,
+    last_daemon: tunnel_core::leaving::Gate,
 ) {
+    // #3473 — the daemon before this one may still have the usual port. This one
+    // would take the next, and keep it for its whole life.
+    tokio::select! {
+        () = last_daemon.opened() => {}
+        _ = shutdown.wait_for(|stop| *stop) => return,
+    }
+    // Still there after the wait: the next port is for as long as that one is.
+    let mut beside = last_daemon.waiting().is_some();
     // Bind the FIRST FREE port in the candidate range (rc.232), not a
     // single fixed port. A host can run MORE THAN ONE agent — e.g.
     // DEVBOX's Windows agent + a WSL agent under Win11 mirrored
@@ -234,21 +256,21 @@ async fn serve(
     // Windows-only capability header, so it naturally skips a WSL
     // agent answering on 47989 and finds the Windows agent on 47990.
     // The outer retry still covers the handover window.
-    let listener = {
+    let port_of = |l: &TcpListener| l.local_addr().map_or(PROBE_PORT, |a| a.port());
+    let mut listener = {
         let mut bound: Option<TcpListener> = None;
-        'retry: for attempt in 1..=BIND_MAX_ATTEMPTS {
-            for port in probe_ports() {
-                if let Ok(l) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
-                    if attempt > 1 || port != PROBE_PORT {
-                        info!(port, attempt, "loopback probe: bound (range walk)");
-                    }
-                    bound = Some(l);
-                    break 'retry;
+        for attempt in 1..=BIND_MAX_ATTEMPTS {
+            if let Some(l) = first_free(ports.clone()).await {
+                let port = port_of(&l);
+                if attempt > 1 || port != PROBE_PORT {
+                    info!(port, attempt, "loopback probe: bound (range walk)");
                 }
+                bound = Some(l);
+                break;
             }
             if attempt == BIND_MAX_ATTEMPTS {
                 warn!(
-                    ports = ?probe_ports().collect::<Vec<_>>(),
+                    ports = ?ports.clone().collect::<Vec<_>>(),
                     attempts = attempt,
                     "loopback probe: no free port in the candidate range after retries; disabled"
                 );
@@ -267,12 +289,8 @@ async fn serve(
             None => return,
         }
     };
-    let bound_port = listener
-        .local_addr()
-        .map(|a| a.port())
-        .unwrap_or(PROBE_PORT);
     info!(
-        port = bound_port,
+        port = port_of(&listener),
         "loopback-TURN: probe on 127.0.0.1 (ROOMLERD_LOCAL_TURN)"
     );
 
@@ -312,6 +330,18 @@ async fn serve(
                     if host.as_ref().map(|h| h.local_addr()) != before {
                         publish_report(&host, &agent_id);
                     }
+                }
+            }
+            // #3473 — that one is gone after all: the usual port, where it had it.
+            () = last_daemon.gone(), if beside => {
+                beside = false;
+                let taken = port_of(&listener);
+                if let Some(l) = first_free(ports.clone().take_while(|p| *p != taken)).await {
+                    listener = l;
+                    info!(
+                        port = port_of(&listener),
+                        "loopback probe: the usual port is free again"
+                    );
                 }
             }
             _ = remint.tick() => {
@@ -782,6 +812,75 @@ mod tests {
         // read_body completes from the leftover alone.
         let body = read_body(&mut server, leftover, Some(9)).await.unwrap();
         assert_eq!(body, b"{\"x\":1}ab");
+    }
+
+    /// #3473 — the daemon before this one has the usual port. This one takes it once that
+    /// one is gone, not the next port for the rest of its life.
+    #[tokio::test]
+    async fn the_usual_port_is_waited_for_while_the_last_daemon_leaves() {
+        let mut ports = probe_ports();
+        let old = ports.find_map(|p| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, p)).ok());
+        let old = old.expect("one of the usual ports is free");
+        let usual = old.local_addr().unwrap();
+        let (holder, last_daemon) = tunnel_core::leaving::Gate::held(vec![4711]);
+        let (_view, view) = watch::channel(OverlayView::default());
+        let (_stop, shutdown) = watch::channel(false);
+        let ports = probe_ports();
+        let serves = tokio::spawn(serve(ports, view, "aid".into(), shutdown, last_daemon));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(old);
+        holder.still_there(Vec::new());
+        assert!(answers_at(usual).await, "nobody at the usual port");
+        serves.abort();
+    }
+
+    /// Somebody answers at `at` before long.
+    async fn answers_at(at: std::net::SocketAddr) -> bool {
+        let answers = async {
+            while tokio::net::TcpStream::connect(at).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let answers = tokio::time::timeout(Duration::from_secs(20), answers).await;
+        answers.is_ok()
+    }
+
+    /// #3473 — it is not gone after the wait either, and has the usual port. A browser is
+    /// answered at the next one, which it asks too, and at the usual one, and there alone,
+    /// as soon as that daemon is gone.
+    #[tokio::test]
+    async fn the_next_port_is_only_for_as_long_as_the_last_daemon_stays() {
+        let a_port = || {
+            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            (listener.local_addr().unwrap(), listener)
+        };
+        let ((usual, old), (next, free)) = (a_port(), a_port());
+        drop(free);
+        let ports = [usual.port(), next.port()].into_iter();
+        let bound = Duration::from_millis(300);
+        let (holder, last_daemon) = tunnel_core::leaving::Gate::held_for(vec![4711], bound);
+        let (_view, view) = watch::channel(OverlayView::default());
+        let (_stop, shutdown) = watch::channel(false);
+        let serves = tokio::spawn(serve(ports, view, "aid".into(), shutdown, last_daemon));
+        assert!(answers_at(next).await, "nobody at the next port");
+        drop(old);
+        holder.still_there(Vec::new());
+        assert!(answers_at(usual).await, "nobody at the usual port");
+        assert!(tokio::net::TcpStream::connect(next).await.is_err());
+        serves.abort();
+    }
+
+    /// #3473 — a daemon that is told to stop while it waits has nothing to wait for.
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_for_the_last_daemon() {
+        let (_holder, last_daemon) = tunnel_core::leaving::Gate::held(vec![4711]);
+        let (_view, view) = watch::channel(OverlayView::default());
+        let (stop, shutdown) = watch::channel(false);
+        let ports = probe_ports();
+        let serves = tokio::spawn(serve(ports, view, "aid".into(), shutdown, last_daemon));
+        stop.send(true).unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(10), serves).await;
+        ended.expect("it still waits").unwrap();
     }
 
     #[tokio::test]

@@ -1751,7 +1751,7 @@ pub(crate) mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    crate::transport::webrtc_dc::hand_over(&pc, init).await;
                 }
             })
         });
@@ -1762,7 +1762,7 @@ pub(crate) mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    crate::transport::webrtc_dc::hand_over(&pc, init).await;
                 }
             })
         });
@@ -1838,7 +1838,7 @@ pub(crate) mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    crate::transport::webrtc_dc::hand_over(&pc, init).await;
                 }
             })
         });
@@ -1849,7 +1849,7 @@ pub(crate) mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    crate::transport::webrtc_dc::hand_over(&pc, init).await;
                 }
             })
         });
@@ -1969,7 +1969,7 @@ pub(crate) mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    crate::transport::webrtc_dc::hand_over(&pc, init).await;
                 }
             })
         });
@@ -1980,7 +1980,7 @@ pub(crate) mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    crate::transport::webrtc_dc::hand_over(&pc, init).await;
                 }
             })
         });
@@ -2031,7 +2031,7 @@ pub(crate) mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    crate::transport::webrtc_dc::hand_over(&pc, init).await;
                 }
             })
         });
@@ -2042,7 +2042,7 @@ pub(crate) mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    crate::transport::webrtc_dc::hand_over(&pc, init).await;
                 }
             })
         });
@@ -2196,7 +2196,7 @@ pub(crate) mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    crate::transport::webrtc_dc::hand_over(&pc, init).await;
                 }
             })
         });
@@ -2207,7 +2207,7 @@ pub(crate) mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    crate::transport::webrtc_dc::hand_over(&pc, init).await;
                 }
             })
         });
@@ -2435,7 +2435,7 @@ pub(crate) mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    crate::transport::webrtc_dc::hand_over(&pc, init).await;
                 }
             })
         });
@@ -2446,7 +2446,7 @@ pub(crate) mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    crate::transport::webrtc_dc::hand_over(&pc, init).await;
                 }
             })
         });
@@ -2664,7 +2664,7 @@ pub(crate) mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    crate::transport::webrtc_dc::hand_over(&pc, init).await;
                 }
             })
         });
@@ -2675,7 +2675,7 @@ pub(crate) mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    crate::transport::webrtc_dc::hand_over(&pc, init).await;
                 }
             })
         });

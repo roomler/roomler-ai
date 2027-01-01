@@ -511,6 +511,14 @@ fn installed_files(install: MSIHANDLE) -> Result<(Vec<String>, usize), String> {
 /// install ends ([`pending_ops::stays_local`]), and how many rows could not be
 /// read. Valid from `CostFinalize`, final from `InstallValidate`.
 fn package_files(install: MSIHANDLE) -> Result<(Vec<PackageFile>, usize), String> {
+    files_of(install, pending_ops::stays_local)
+}
+
+/// Every file of the package whose component's states, before and after, are `wanted`.
+fn files_of(
+    install: MSIHANDLE,
+    wanted: impl Fn(INSTALLSTATE, INSTALLSTATE) -> bool,
+) -> Result<(Vec<PackageFile>, usize), String> {
     let query = wide(pending_ops::FILES_QUERY);
     // SAFETY: MSI handle calls on null-terminated strings that outlive them;
     // every handle is closed by its guard, the view's after `MsiViewClose`.
@@ -552,7 +560,7 @@ fn package_files(install: MSIHANDLE) -> Result<(Vec<PackageFile>, usize), String
                 unread += 1;
                 continue;
             }
-            if !pending_ops::stays_local(installed, action) {
+            if !wanted(installed, action) {
                 continue;
             }
             let directory = wide(&directory);
@@ -958,8 +966,10 @@ pub extern "system" fn DropFinishedReplacements(install: MSIHANDLE) -> u32 {
     })
 }
 
+mod leftovers;
 mod needless_restart;
 mod per_user;
+pub use leftovers::{PlanSweep, SweepLeftovers};
 pub use per_user::{
     ClearFilesAside, LookFirst, MoveFilesAside, PutFilesBackOnRollback, SettleFilesAside,
     StopOverAHeldFile,

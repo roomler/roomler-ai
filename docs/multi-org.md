@@ -54,7 +54,7 @@ So: **one daemon, many orgs**. Everything below follows from that.
 
 A `roomlerd run` takes a guard that belongs to the machine, not to its config, before anything
 above: before the start's purge of the overlay's routes, the LocalAPI pipe and the first connect
-(`start_gate`, `agents/roomlerd/src/app.rs:4422`; the guard is
+(`start_gate`, `agents/roomlerd/src/app.rs:4425`; the guard is
 `agents/roomlerd/src/machine_guard.rs`). A run that finds it held leaves there, whatever config it
 loaded and elevated or not, and marks, saves and counts nothing.
 
@@ -86,19 +86,19 @@ loaded and elevated or not, and marks, saves and counts nothing.
   machine's guard, which already makes it the only privileged daemon on the machine, so the
   config's single-instance lock no longer decides whether that worker runs, and the worker still
   takes the lock, so every other start finds it as before (`config_lock`,
-  `agents/roomlerd/src/app.rs:4486`; the rule is `machine_guard::relaxes_config_lock`).
+  `agents/roomlerd/src/app.rs:4489`; the rule is `machine_guard::relaxes_config_lock`).
 - A start that can neither take nor read the guard runs without it and logs
   `machine guard unavailable; running without it` at WARN: a machine left with no daemon is the one
   answer the guard must never give.
 - A daemon that runs unprivileged holds no guard, so a privileged start beside it still runs. That
   is a per-user install's daemon on Linux, and two daemons on Windows: every per-user install's,
-  because its scheduled task runs at `LeastPrivilege` (`agents/roomlerd/src/service.rs:1570`), and
+  because its scheduled task runs at `LeastPrivilege` (`agents/roomlerd/src/service.rs:1606`), and
   the service's user-context worker whenever the service starts it with the person's standard
   rights: a standard user, `ROOMLERD_ELEVATE_WORKER=0`, or SystemContext waiting for a machine
-  enrollment (`user_arm_elevates`, `agents/roomlerd/src/win_service/supervisor.rs:1053`). None of
+  enrollment (`user_arm_elevates`, `agents/roomlerd/src/win_service/supervisor.rs:1089`). None of
   them can create the overlay interface: an unprivileged process cannot create a WireGuard TUN
   ([vmtest.md](vmtest.md)); on Windows `WintunCreateAdapter` is a privileged device install
-  (`supervisor.rs:412`), and the service's optional `netd` child hosts nothing yet.
+  (`supervisor.rs:448`), and the service's optional `netd` child hosts nothing yet.
 
 ---
 
@@ -183,7 +183,7 @@ enrollment is ephemeral, `set-primary` refuses, whatever label it is given:
 `promote_org_to_primary` checks it before anything else
 (`crates/agent-core/src/config.rs:2453-2466`), and the file stays as it was,
 since `org_cmd` saves only after its arm succeeds
-(`agents/roomlerd/src/app.rs:4060-4067`). The swap would put the ephemeral row
+(`agents/roomlerd/src/app.rs:4063-4070`). The swap would put the ephemeral row
 beside another org, which #4352 rules out. An `[[orgs]]` entry has no
 `ephemeral`, so the swap would leave:
 - **the moved row** in `[[orgs]]`, where the device no longer knows it is
@@ -385,7 +385,7 @@ sequenceDiagram
 
 | `reason` | the server sends it when | `roomler status` says |
 |---|---|---|
-| `address_space_exhausted` | every ordinal of the block is leased and the pool is empty: `allocate_host` answers `Validation` ([`overlay.rs:574-577`](../crates/modules/network/src/overlay.rs#L574-L577)) | retrying will not help; an operator has to act |
+| `address_space_exhausted` | every ordinal of the block is leased and the pool is empty: `allocate_host` answers `Validation` ([`overlay.rs:575-578`](../crates/modules/network/src/overlay.rs#L575-L578)) | retrying will not help; an operator has to act |
 | `network_unavailable` | the tenant's network row cannot be read or created, or an allocated ordinal falls outside the network's address space | retrying will not help; an operator has to act |
 | `store_unavailable` | any other allocation failure: a store fault | transient — a retry may succeed |
 | `unknown` | a reason this build does not know, from a newer server | retrying will not help; an operator has to act |
@@ -396,19 +396,19 @@ either case: its signalling loop reconnects on its own ladder, and a retry at th
 refusal would race it.
 
 - **The wire.** `rc:overlay.join_refused { reason, detail }`
-  ([`signaling.rs:3613-3619`](../crates/remote_control/src/signaling.rs#L3613-L3619)) goes only to a
+  ([`signaling.rs:3621-3627`](../crates/remote_control/src/signaling.rs#L3621-L3627)) goes only to a
   node whose join set `supports_join_refusal`
   ([`signaling.rs:1735`](../crates/remote_control/src/signaling.rs#L1735)). An older node keeps the
   old silence, and the server's ERROR line, `alert = "overlay_join_refused"`
-  ([`overlay.rs:309-326`](../crates/modules/network/src/overlay.rs#L309-L326)), is then the only
+  ([`overlay.rs:310-327`](../crates/modules/network/src/overlay.rs#L310-L327)), is then the only
   trace. The frame is a new top-level variant, which an old agent drops as an unknown
   frame, so it needed no forward-compatible pre-roll.
 - **The device.** The daemon logs `overlay: the server REFUSED our join` at ERROR and
   keeps the refusal in a process-global slot
-  ([`overlay.rs:1117-1127`](../agents/roomlerd/src/overlay.rs#L1117-L1127)). No overlay runtime
+  ([`overlay.rs:1121-1131`](../agents/roomlerd/src/overlay.rs#L1121-L1131)). No overlay runtime
   exists to hold it, because the runtime is exactly what never came up.
 - **`roomler status`** prints it
-  ([`localclient.rs:2720-2742`](../agents/roomler-cli/src/localclient.rs#L2720-L2742)):
+  ([`localclient.rs:2724-2753`](../agents/roomler-cli/src/localclient.rs#L2724-L2753)):
 
   ```
     overlay ip  —
@@ -951,9 +951,9 @@ side now lets go of the other within seconds:
   up to 4 s more for its own spill (the second row).
 - That follower is the watch's to spill, not the owner's gate's. The gate reads
   no follower on a pass that the owner's own full queue shuts (the send
-  channel's term comes first in both DC pumps, `agents/roomlerd/src/peer.rs:4736`, `:8785`).
+  channel's term comes first in both DC pumps, `agents/roomlerd/src/peer.rs:4740`, `:8789`).
   On the `dc_sink` path the FFmpeg pump waits on its own sink before the gate
-  (`agents/roomlerd/src/peer.rs:8619`), and a wedged owner reads nothing. Before
+  (`agents/roomlerd/src/peer.rs:8623`), and a wedged owner reads nothing. Before
   #5081 a full follower held the release, so the owner's viewer and a
   follower's viewer gone together starved a third, healthy viewer until the
   owner's session ended. The R8 stage path reads its followers on every pass
@@ -962,7 +962,7 @@ side now lets go of the other within seconds:
   closed, re-dispatches (joins a pipeline, or runs a pump of its own) only
   while its own viewer may be served (#5081). Both DC session dispatchers
   await `FollowerGuard::detached_for` (`agents/roomlerd/src/media_share.rs:1638`;
-  `agents/roomlerd/src/peer.rs:3916`, `:4034`), which after the detach reads
+  `agents/roomlerd/src/peer.rs:3920`, `:4038`), which after the detach reads
   the session's peer every 250 ms (`until_a_pump_may_start`,
   `agents/roomlerd/src/media_share.rs:1908`). So the spill no longer opens a
   capture and an encoder (and on a portal host without a restore token a
@@ -1272,7 +1272,7 @@ too ([fleet-rpc.md](fleet-rpc.md)). An SSH prompt shows no org line yet:
 | An org removes the device and adds it again while the daemon runs | Its loop ended with the removal, and the join starts it again. Where that join is what turns `overlay_multi_org` on, no loop starts, neither control connection nor mesh, until the daemon restarts; the web app's notice names the restart. Before, it stayed offline there until the daemon restarted | #5343 |
 | Pod roll | Every org's WS reconnects independently and re-lands on the current LB hash; rc/tunnel/media/derp rehome per the S6 cluster layer | P1 + S6 |
 | Half-open WS (middlebox ACKs pings after the upstream leg dies) | Per-connection receive-liveness deadline (rc.293): no inbound frames for 80–90 s ⇒ reconnect | pre-existing, per-org since P1 |
-| A netstack org's loopback SOCKS port is still held when its front starts | The front waits it out with a bind retry that doubles from 1 s to 30 s. It WARNs on the first failure and every 10th, and the stack logs `socks_front="not bound yet"` until the bind succeeds (`agents/roomlerd/src/overlay.rs:966-1025`). Before the fix it tried ONCE, and the org had no front until the next daemon restart while its log said the stack was up. The holder, measured on Windows: across a self-update, the post-install watcher held an inherited copy of the old front's socket, now impossible (`docs/remote-control.md`, the watcher) | #2836 |
+| A netstack org's loopback SOCKS port is still held when its front starts | The front waits it out with a bind retry that doubles from 1 s to 30 s. It WARNs on the first failure and every 10th, and the stack logs `socks_front="not bound yet"` until the bind succeeds (`agents/roomlerd/src/overlay.rs:970-1029`). Before the fix it tried ONCE, and the org had no front until the next daemon restart while its log said the stack was up. The holder, measured on Windows: across a self-update, the post-install watcher held an inherited copy of the old front's socket, now impossible (`docs/remote-control.md`, the watcher) | #2836 |
 | Redis down | Presence sweeper aborts rather than mass-emitting from a partial view; per-pod fan-out degrades to pod-local; the UI's slow poll is the belt | P4 |
 | Agent crash mid-renumber | Node rows are written before the network row, so the worst case is nodes already on new addresses with the network still describing the old range — re-running the renumber is idempotent from there | P2b |
 | Renumber loses the block-allocation race | The old block is already quarantined and the network keeps its old CIDR — safe, and the retry allocates above | P2b |
@@ -1328,7 +1328,7 @@ too ([fleet-rpc.md](fleet-rpc.md)). An SSH prompt shows no org line yet:
   module with it; each organization now gets its own adapter. The CI step
   that ran it ran no test from then until `tun_kernel_tests` came back with
   one about the overlay TUN's descriptor
-  (`agents/roomlerd/src/overlay.rs:1530`, root +
+  (`agents/roomlerd/src/overlay.rs:1568`, root +
   `ROOMLER_TUN_KERNEL_TEST=1`, a named skip everywhere else). The step,
   "Overlay TUN against real kernel networking", now fails unless the test
   ran.
