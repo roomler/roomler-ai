@@ -114,6 +114,15 @@ pub trait TunIo: Send + Sync {
     /// Remove a CIDR route installed by [`add_cidr_route`]. Best-effort.
     async fn del_cidr_route(&self, _cidr: &str) {}
 
+    /// The IPv4 networks that this computer has an address in, on an interface that is
+    /// not one of ours, sorted. A route of ours for one of them takes it away from the
+    /// computer (`runtime/own_lan.rs`). `here` is what it says of itself. Empty, the
+    /// default, where this device routes nothing in the OS. A wrapper device must forward
+    /// this.
+    fn own_networks(&self, _here: &super::adapters::Adapters) -> Vec<super::router::Cidr> {
+        Vec::new()
+    }
+
     /// #4279 — the route guard's re-assert of a router peer's subnet route,
     /// one that [`add_cidr_route`](Self::add_cidr_route) installed: put ours
     /// back via this device when it is MISSING, and never displace a route
@@ -128,7 +137,8 @@ pub trait TunIo: Send + Sync {
     ///
     /// - Linux reads `ip route show exact <cidr> dev <if>`, and only when ours
     ///   is not listed runs install's argv with `replace` → `add`, which a
-    ///   held key refuses.
+    ///   held key refuses. A network of this computer's own is always held, by
+    ///   its own route, so there it is install's `prepend` again.
     /// - macOS reads install's `route -n get` three ways, as #4117 reads a
     ///   utun's block (ours, held on another interface, absent), and only when
     ///   nothing holds the prefix runs install's `add` alone, never its
@@ -599,13 +609,47 @@ fn mask_plen(mask: std::net::IpAddr) -> Option<u8> {
     (ones == total).then_some(ones as u8)
 }
 
+/// The networks behind these interface addresses, sorted and each one once, without the
+/// loopback's.
+#[cfg(any(feature = "overlay-l3", test))]
+pub(crate) fn own_networks_among(
+    addrs: impl Iterator<Item = (std::net::Ipv4Addr, u8)>,
+) -> Vec<super::router::Cidr> {
+    let addrs = addrs.filter(|(ip, _)| !ip.is_loopback());
+    let mut own: Vec<_> = addrs
+        .filter_map(|(ip, plen)| super::router::Cidr::parse(&format!("{ip}/{plen}")))
+        .collect();
+    own.sort_unstable_by_key(|c| c.to_string());
+    own.dedup();
+    own
+}
+
 /// Phase 1 — install's Linux write of a CIDR route on the overlay device,
 /// `ip [-6] route replace <cidr> dev <if>` (no metric, the main table). It
 /// takes the exact key (prefix, metric 0, main table) from whatever held it,
 /// so the last carrier install wins. The exit `/1`s are written this way too.
+///
+/// `own` is a network that this computer is in itself: `prepend` puts ours before
+/// the network's own route, which stays and counts again once ours is gone. The
+/// kernel makes that one as the address is set, and not again if it is taken.
 #[cfg(any(all(target_os = "linux", feature = "overlay-l3"), test))]
-pub(crate) fn linux_cidr_install_args(cidr: &str, v6: bool, if_name: &str) -> Vec<String> {
-    linux_cidr_route_args("replace", cidr, v6, if_name)
+pub(crate) fn linux_cidr_install_args(
+    cidr: &str,
+    v6: bool,
+    if_name: &str,
+    own: bool,
+) -> Vec<String> {
+    let verb = if own { "prepend" } else { "replace" };
+    linux_cidr_route_args(verb, cidr, v6, if_name)
+}
+
+/// A `prepend` refuses only where exactly our route stands already, which is done.
+#[cfg(any(all(target_os = "linux", feature = "overlay-l3"), test))]
+pub(crate) fn linux_prepended(answer: std::io::Result<()>) -> std::io::Result<()> {
+    match answer {
+        Err(e) if e.to_string().contains("File exists") => Ok(()),
+        answer => answer,
+    }
 }
 
 /// #4279 — the route guard's Linux writes for a subnet route, given what
@@ -2323,7 +2367,7 @@ mod subnet_restore_tests {
     use super::{
         SubnetRestore, UtunBlockHeld, bsd_cidr_get_args, bsd_cidr_install_writes,
         bsd_subnet_outcome, bsd_subnet_prefix, bsd_subnet_restore_writes, linux_cidr_install_args,
-        linux_route_listed, linux_subnet_restore_writes, linux_subnet_show_args,
+        linux_prepended, linux_route_listed, linux_subnet_restore_writes, linux_subnet_show_args,
         note_subnet_holder, parse_bsd_route_get, subnet_restore_outcome, utun_block_held,
     };
 
@@ -2331,18 +2375,52 @@ mod subnet_restore_tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
+    /// The networks of this computer's own come from its interfaces' addresses: each one
+    /// once, as the router writes it, and never the loopback's.
+    #[test]
+    fn own_networks_are_those_of_the_addresses() {
+        let addrs = [
+            ("10.77.0.10", 24),
+            ("127.0.0.1", 8),
+            ("10.77.0.11", 24),
+            ("10.9.3.1", 16),
+        ];
+        let addrs = addrs.map(|(ip, plen)| (ip.parse().unwrap(), plen));
+        let own = super::own_networks_among(addrs.into_iter());
+        let own: Vec<String> = own.iter().map(|c| c.to_string()).collect();
+        assert_eq!(own, ["10.77.0.0/24", "10.9.0.0/16"]);
+    }
+
     /// Install's Linux write is unchanged: `replace` takes the exact key from
     /// whatever held it. v6 too, because the exit `/1` halves ride this path.
     #[test]
     fn linux_install_still_replaces() {
         assert_eq!(
-            linux_cidr_install_args("10.1.0.0/16", false, "roomler0"),
+            linux_cidr_install_args("10.1.0.0/16", false, "roomler0", false),
             argv(&["route", "replace", "10.1.0.0/16", "dev", "roomler0"])
         );
         assert_eq!(
-            linux_cidr_install_args("::/1", true, "roomler0"),
+            linux_cidr_install_args("::/1", true, "roomler0", false),
             argv(&["-6", "route", "replace", "::/1", "dev", "roomler0"])
         );
+    }
+
+    /// But for a network of this computer's own, whose route stays behind ours. The
+    /// second time the kernel says that ours is there.
+    #[test]
+    fn linux_goes_before_this_computers_own_route() {
+        assert_eq!(
+            linux_cidr_install_args("10.77.0.0/24", false, "roomler0", true),
+            argv(&["route", "prepend", "10.77.0.0/24", "dev", "roomler0"])
+        );
+        for (said, done) in [
+            ("RTNETLINK answers: File exists", true),
+            ("RTNETLINK answers: Operation not permitted", false),
+        ] {
+            let answer = linux_prepended(Err(std::io::Error::other(said)));
+            assert_eq!(answer.is_ok(), done, "{said}");
+        }
+        assert!(linux_prepended(Ok(())).is_ok());
     }
 
     /// The guard's Linux write is install's argv with `replace` → `add`, and
@@ -2357,7 +2435,7 @@ mod subnet_restore_tests {
             ("192.168.50.0/24", false),
             ("fd00:1::/64", true),
         ] {
-            let install = linux_cidr_install_args(cidr, v6, "roomler0-ab12cd");
+            let install = linux_cidr_install_args(cidr, v6, "roomler0-ab12cd", false);
             let swapped: Vec<String> = install
                 .iter()
                 .map(|t| {
@@ -6526,6 +6604,14 @@ mod system {
     /// where it reads before it writes. Windows has `winroute`'s strikes.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     impl SystemTun {
+        /// Is this subnet a network that the computer is in itself, as far as it can tell?
+        #[cfg(target_os = "linux")]
+        fn is_own_network(&self, cidr: &str) -> bool {
+            let here = crate::overlay::adapters::read().unwrap_or_default();
+            let own = self.own_networks(&here);
+            crate::overlay::router::Cidr::parse(cidr).is_some_and(|c| own.contains(&c))
+        }
+
         /// Our route for `cidr` is in place: a holder named earlier is gone.
         fn subnet_is_ours(&self, cidr: &str) {
             let mut held = self.subnet_held.lock().unwrap_or_else(|e| e.into_inner());
@@ -6897,11 +6983,14 @@ mod system {
             }
             #[cfg(target_os = "linux")]
             {
-                run_cmd(
-                    "ip",
-                    super::linux_cidr_install_args(cidr, v6, &self.if_name),
-                )
-                .await
+                let own = self.is_own_network(cidr);
+                let write = super::linux_cidr_install_args(cidr, v6, &self.if_name, own);
+                let answer = run_cmd("ip", write).await;
+                if own {
+                    super::linux_prepended(answer)
+                } else {
+                    answer
+                }
             }
             #[cfg(target_os = "macos")]
             {
@@ -6950,6 +7039,13 @@ mod system {
                 let writes = super::linux_subnet_restore_writes(cidr, v6, &self.if_name, listed);
                 if writes.is_empty() {
                     return self.subnet_restored(cidr, Ok(super::SubnetRestore::Ours));
+                }
+                // This computer's own route holds the key, and an `add` would be refused
+                // for good. Install's write leaves that one where it is.
+                if self.is_own_network(cidr) {
+                    let back = self.add_cidr_route(cidr).await;
+                    let back = back.map(|()| super::SubnetRestore::Restored);
+                    return self.subnet_restored(cidr, back);
                 }
                 let mut answer = Ok(());
                 for step in writes {
@@ -7335,6 +7431,25 @@ mod system {
             }
         }
 
+        fn own_networks(
+            &self,
+            here: &crate::overlay::adapters::Adapters,
+        ) -> Vec<crate::overlay::router::Cidr> {
+            let ours = |name: &str| {
+                #[cfg(windows)]
+                let sibling = is_roomler_adapter_name(name);
+                #[cfg(not(windows))]
+                let sibling = own_adapters::is_own_name(name);
+                name == self.if_name || sibling
+            };
+            // An address that outlives its link for a moment (a cable, a switch that is
+            // started anew) keeps its route as well, and Linux lets ours take that one's
+            // place. Windows takes the route away with the link, and ours stands beside it.
+            let addrs = here.links.iter().filter(|l| !cfg!(windows) || l.up);
+            let addrs = addrs.filter(|l| !ours(&l.name));
+            super::own_networks_among(addrs.map(|l| (l.ip, l.prefix)))
+        }
+
         async fn del_cidr_route(&self, cidr: &str) {
             let v6 = is_v6_cidr(cidr);
             #[cfg(target_os = "windows")]
@@ -7363,6 +7478,12 @@ mod system {
             #[cfg(target_os = "macos")]
             {
                 let (net, plen) = cidr.split_once('/').unwrap_or((cidr, ""));
+                // `route delete` takes the prefix from whoever has it. A subnet may be
+                // another interface's by now: a sibling org's, or the host's own LAN.
+                let half = plen.parse::<u8>().is_ok_and(|n| n <= 1);
+                if !half && !bsd_cidr_is_ours(cidr, v6, &self.if_name).await {
+                    return;
+                }
                 let family = if v6 { "-inet6" } else { "-inet" };
                 let mut args: Vec<String> = vec![
                     "-n".into(),

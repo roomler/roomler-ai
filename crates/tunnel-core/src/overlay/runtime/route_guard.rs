@@ -127,14 +127,13 @@ pub(super) fn installable_subnets(
 /// [`OverlayRuntime::install_subnets`] routed to it (`installed`, its
 /// crypto-router entry right now) that the netmap STILL approves (`approved`,
 /// the peer's `routes`), through [`installable_subnets`]. Both halves, because
-/// a route approval reaches an installed peer's crypto-router only at its
-/// next carrier install, so the two can disagree for as long as a carrier
-/// lives:
+/// a wave is made of what the loop held when it was armed, and the entry follows
+/// the netmap in a step of its own ([`OverlayRuntime::follow_subnets`]):
 ///
 /// - approved but not yet installed: no crypto-router entry, so an OS route
 ///   would pull the range into the TUN and drop it there. Not defended.
 /// - installed but no longer approved: the guard must not keep a revoked
-///   route alive. Not defended; nothing here deletes it either.
+///   route alive. Not defended; the entry's own step deletes it.
 ///
 /// Pure.
 pub(super) fn defended_subnets_of(
@@ -421,6 +420,14 @@ pub(super) fn exit_exemption_set(
     // is the server WS, whose IPs are already in `server_ips`.
     set.retain(|ip| !ip.is_loopback());
     set
+}
+
+/// Is an address that this STUN server saw the exit's, and not ours? One that is pinned
+/// around the exit ([`exit_exemption_set`]) sees ours, and says nothing new when the exit
+/// goes off.
+pub(super) fn seen_through_exit(exit: &ExitRoutingState, stun: Option<SocketAddr>) -> bool {
+    let around = stun.is_some_and(|server| exit.exemptions.contains(&server.ip()));
+    exit.split_default_installed && !around
 }
 
 /// P5 — the exit peer's WG `allowed_ips` while it carries this node's default
@@ -872,6 +879,78 @@ fn note_dns_is_due(state: &mut ExitRoutingState, step: Step) -> bool {
     state.dns_again.first()
 }
 
+/// How long the select loop stands still at most, for the wave under way and then for
+/// the routes it takes out ([`OverlayRuntime::follow_subnets`]). Neither a wave nor a
+/// program that it or a removal runs has an end of its own.
+pub(super) const LOOP_WAITS: Duration = Duration::from_secs(5);
+
+/// This overlay's wave that is out, for the loop that takes a route away behind it. That
+/// there is one at a time is the adapter's ([`route_pass`]).
+#[derive(Default)]
+pub(super) struct Waves {
+    one: Arc<tokio::sync::Mutex<()>>,
+    /// The loop has waited for the wave under way once, and it did not end.
+    overdue: std::sync::atomic::AtomicBool,
+}
+
+impl Waves {
+    /// `wave`, which is under way until it ends.
+    pub(super) fn holds<W>(&self, wave: W) -> impl Future<Output = ()> + Send + use<W>
+    where
+        W: Future<Output = ()> + Send,
+    {
+        let under_way = self.try_start();
+        async move {
+            let _under_way = under_way;
+            wave.await
+        }
+    }
+
+    /// What a new wave holds while it runs. `None` while one is under way.
+    pub(super) fn try_start(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let free = self.one.clone().try_lock_owned().ok()?;
+        self.overdue
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        Some(free)
+    }
+
+    /// Waits until no wave is under way, for [`LOOP_WAITS`] at most, and never twice for
+    /// the same one: `None` is a wave that has not ended.
+    async fn ended(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(free) = self.try_start() {
+            return Some(free);
+        }
+        if self.overdue.load(Relaxed) {
+            return None;
+        }
+        let free = tokio::time::timeout(LOOP_WAITS, self.one.clone().lock_owned()).await;
+        if free.is_err() {
+            self.overdue.store(true, Relaxed);
+            warn!(
+                waited = ?LOOP_WAITS,
+                "overlay: the route guard's wave does not end; subnet routes are taken out \
+                 beside it"
+            );
+        }
+        free.ok()
+    }
+}
+
+/// Take these subnet routes out of the OS, one after the other. One whose removal does
+/// not end is left to itself, and the others still go.
+async fn take_out(tun: Arc<dyn TunIo>, gone: Vec<crate::overlay::router::Cidr>) {
+    for cidr in gone {
+        let route = cidr.to_string();
+        let out = tokio::time::timeout(LOOP_WAITS, tun.del_cidr_route(&route));
+        if out.await.is_ok() {
+            info!(%cidr, "overlay: no route of ours for this subnet now");
+        } else {
+            warn!(%cidr, waited = ?LOOP_WAITS, "overlay: the removal of a subnet route does not end");
+        }
+    }
+}
+
 impl OverlayRuntime {
     /// Phase 1 — register a peer's approved subnet routes in the crypto-router
     /// (so packets to those CIDRs encapsulate to it) and install the matching OS
@@ -895,7 +974,9 @@ impl OverlayRuntime {
         // through the same filter (`installable_subnets`), so it never defends
         // a prefix this refused.
         let filtered = installable_subnets(subnets);
-        if filtered.len() != subnets.len() {
+        let refused = filtered.len() != subnets.len();
+        let filtered = self.not_our_own(filtered);
+        if refused {
             warn!(
                 peer = %node_id,
                 "overlay: dropped advertised default route(s) from a peer's subnets \
@@ -939,10 +1020,186 @@ impl OverlayRuntime {
             .and_then(peer_config_from_netmap)
             .map(|c| installable_subnets(&c.subnets))
             .unwrap_or_default();
+        let approved = self.not_our_own(approved);
         if installable_subnets(&wg.peer_subnets(&pubkey)) != approved {
             self.install_subnets(wg, tun, node_id, pubkey, &approved)
                 .await;
         }
+    }
+
+    /// What is known of the view from outside. Never held across an await.
+    pub(super) fn outside(&self) -> std::sync::MutexGuard<'_, Outside> {
+        self.outside.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Without the networks that this computer is in itself, as the last look says
+    /// ([`Outside`]). Only the same network: a larger one leaves the computer's own
+    /// alone, whose prefix is the longer one, and the rest of it is wanted.
+    fn not_our_own(
+        &self,
+        mut subnets: Vec<crate::overlay::router::Cidr>,
+    ) -> Vec<crate::overlay::router::Cidr> {
+        let outside = self.outside();
+        subnets.retain(|c| !outside.leaves_out(c));
+        subnets
+    }
+
+    /// The exit peer's entry while it carries our egress ([`exit_peer_allowed_ips`]),
+    /// without a network of our own.
+    fn exit_entry(&self, exit: &NetmapPeer) -> Vec<crate::overlay::router::Cidr> {
+        self.not_our_own(exit_peer_allowed_ips(exit))
+    }
+
+    /// The list of this computer's networks, if it is at hand. If not it is asked for, and
+    /// the answer is an arm of the loop (`networks`), which never waits for it (#3471).
+    /// Without a router's subnet nobody needs it.
+    pub(super) fn networks_at_hand(
+        &self,
+        networks: &mut OwnAddresses,
+        current_peers: &HashMap<ObjectId, NetmapPeer>,
+    ) -> Option<Listed> {
+        if current_peers.values().all(|p| p.routes.is_empty()) {
+            return None;
+        }
+        let listed = self.adapters.at_hand(own_lan::LISTED);
+        if listed.is_none() {
+            networks.ask();
+        }
+        listed
+    }
+
+    /// Look which networks this computer is in, and which of them are a router's. Returns
+    /// what [`Outside::look`] does.
+    pub(super) fn look_at_own_networks(
+        &self,
+        tun: &Arc<dyn TunIo>,
+        current_peers: &HashMap<ObjectId, NetmapPeer>,
+        listed: Option<Listed>,
+    ) -> Option<Vec<crate::overlay::router::Cidr>> {
+        let own = listed.map(|here| tun.own_networks(&here));
+        self.outside().look(own, current_peers)
+    }
+
+    /// The computer may be in another network than before, or the view from outside has
+    /// changed: a subnet that is its own network now comes out, and one that is not any
+    /// more goes in.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn follow_own_networks(
+        &self,
+        wg: &mut WgDevice,
+        tun: &Arc<dyn TunIo>,
+        by_node: &HashMap<ObjectId, Installed>,
+        current_peers: &HashMap<ObjectId, NetmapPeer>,
+        listed: Option<Listed>,
+        waves: &Waves,
+    ) {
+        let Some(joined) = self.look_at_own_networks(tun, current_peers, listed) else {
+            return;
+        };
+        let routers = current_peers.iter().filter(|(_, p)| !p.routes.is_empty());
+        let routers: Vec<_> = routers.map(|(id, p)| (*id, p.routes.clone())).collect();
+        self.follow_routes(wg, tun, by_node, current_peers, &routers, &joined, waves)
+            .await;
+    }
+
+    /// The subnet routes of a connected router follow each netmap: one that was approved
+    /// or offered since its connection was installed goes in now, and one that was taken
+    /// away leaves the crypto-router and the OS together. `before` is what the netmap's
+    /// peers had before it. Until now a route waited for the peer's next carrier, and a
+    /// standing one could go without it for days.
+    ///
+    /// The rules are [`install_subnets`](Self::install_subnets)': no default route goes in
+    /// here, and the split-default of our exit stays in its entry. Only a peer with a
+    /// carrier has routes: the others' go in as they are installed. An OS route is one for
+    /// all routers of a CIDR, so it stays while another connected one has it. Nothing is
+    /// written where nothing changed.
+    pub(super) async fn follow_subnets(
+        &self,
+        wg: &mut WgDevice,
+        tun: &Arc<dyn TunIo>,
+        by_node: &HashMap<ObjectId, Installed>,
+        current_peers: &HashMap<ObjectId, NetmapPeer>,
+        before: &[(ObjectId, Vec<String>)],
+        waves: &Waves,
+    ) {
+        self.follow_routes(wg, tun, by_node, current_peers, before, &[], waves)
+            .await;
+    }
+
+    /// [`follow_subnets`](Self::follow_subnets). `joined` are the subnets that are left
+    /// out since: their routes come out also where the router has no connection now.
+    #[allow(clippy::too_many_arguments)]
+    async fn follow_routes(
+        &self,
+        wg: &mut WgDevice,
+        tun: &Arc<dyn TunIo>,
+        by_node: &HashMap<ObjectId, Installed>,
+        current_peers: &HashMap<ObjectId, NetmapPeer>,
+        before: &[(ObjectId, Vec<String>)],
+        joined: &[crate::overlay::router::Cidr],
+        waves: &Waves,
+    ) {
+        use crate::overlay::router::Cidr;
+        let parsed = |routes: &[String]| -> Vec<Cidr> {
+            let cidrs = routes.iter().filter_map(|r| Cidr::parse(r));
+            installable_subnets(&cidrs.collect::<Vec<_>>())
+        };
+        let mut gone: Vec<Cidr> = Vec::new();
+        for (id, had) in before {
+            let approved = current_peers.get(id).map(|np| parsed(&np.routes));
+            let approved = approved.unwrap_or_default();
+            let had = parsed(had);
+            gone.extend(
+                had.iter()
+                    .filter(|c| !approved.contains(c) || joined.contains(c)),
+            );
+            let Some(peer) = by_node.get(id) else {
+                continue;
+            };
+            let approved = self.not_our_own(approved);
+            let entry = wg.peer_subnets(&peer.pubkey);
+            let held = installable_subnets(&entry);
+            let new: Vec<Cidr> = approved
+                .iter()
+                .copied()
+                .filter(|c| !held.contains(c))
+                .collect();
+            let left = held.iter().filter(|c| !approved.contains(c));
+            let left: Vec<Cidr> = left.copied().collect();
+            if new.is_empty() && left.is_empty() {
+                continue;
+            }
+            let ours = entry.into_iter().filter(|c| c.is_default_route());
+            let entry: Vec<Cidr> = approved.into_iter().chain(ours).collect();
+            warn_subnet_conflicts(*id, &wg.set_peer_subnets(peer.pubkey, &entry));
+            for cidr in new {
+                match tun.add_cidr_route(&cidr.to_string()).await {
+                    Ok(()) => {
+                        info!(peer = %id, %cidr, "overlay: subnet route installed (its router was connected already)");
+                    }
+                    Err(e) => debug!(peer = %id, %cidr, %e, "overlay: subnet route not installed"),
+                }
+            }
+            gone.extend(left);
+        }
+        // Behind every entry: a CIDR handed to another router keeps its OS route.
+        let served: Vec<Cidr> = by_node
+            .values()
+            .flat_map(|peer| wg.peer_subnets(&peer.pubkey))
+            .collect();
+        gone.retain(|c| !served.contains(c));
+        gone.sort_unstable_by_key(|c| c.to_string());
+        gone.dedup();
+        if gone.is_empty() {
+            return;
+        }
+        // A wave under way was made while they were defended, and would put them back. One
+        // that does not end may still do that, which is less than a loop that stands still.
+        let _wave = waves.ended().await;
+        // What is not out by then goes on behind the loop. A route that is offered again
+        // meanwhile may go with it, and the next wave puts that one back.
+        let out = tokio::spawn(take_out(tun.clone(), gone));
+        let _ = tokio::time::timeout(LOOP_WAITS, out).await;
     }
 
     /// P5 exit-node — reconcile default-route capture toward the chosen exit
@@ -1134,7 +1391,7 @@ impl OverlayRuntime {
         // FORWARD (v6 egress) or blackhole (fail-closed) depending on `v6_exit`,
         // set below — the routes themselves are identical either way.
         if !(state.split_default_installed && state.active_peer == Some(exit_id)) {
-            let allowed = exit_peer_allowed_ips(&exit_np);
+            let allowed = self.exit_entry(&exit_np);
             warn_subnet_conflicts(exit_id, &wg.set_peer_subnets(exit_pubkey, &allowed));
             state
                 .through_exit
@@ -1145,6 +1402,7 @@ impl OverlayRuntime {
                 }
             }
             state.split_default_installed = true;
+            self.outside().on_exit = true;
             state.active_peer = Some(exit_id);
             state.withheld_reason = None;
             info!(peer = %exit_id, exit = %selector, "overlay exit-node: v4 default egress now routes through the exit peer");
@@ -1159,7 +1417,7 @@ impl OverlayRuntime {
             // `dropped advertised default route(s) … peer=<the exit>`, with
             // `roomler status` still saying `active`. Re-asserted on every
             // reconcile, as `v6_exit` is below (MAJOR-3).
-            let allowed = exit_peer_allowed_ips(&exit_np);
+            let allowed = self.exit_entry(&exit_np);
             warn_subnet_conflicts(exit_id, &wg.set_peer_subnets(exit_pubkey, &allowed));
             warn!(peer = %exit_id, exit = %selector, "overlay exit-node: a re-install of the exit peer had dropped its split-default — re-asserted (v4 egress was black-holed since)");
         }
@@ -1307,6 +1565,7 @@ impl OverlayRuntime {
             unsteer_dns(state).await;
         }
         state.split_default_installed = false;
+        self.outside().on_exit = false;
         state.active_peer = None;
         state.v6_active = None;
         state.v6_withheld_reason = None;
