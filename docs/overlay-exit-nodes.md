@@ -607,7 +607,8 @@ What the bound leaves as it was:
   ([below](#a-stall-exit-hands-a-slow-dns-purge-to-its-replacement-3440)).
 - The ledger's own purge ran `Remove-NetNat` in line and waited for it, until
   [#5310](#a-start-undoes-an-earlier-router-beside-itself-5310).
-- The service's two `netsh` steps before it starts the worker, and the
+- The service's `netsh` for a missing firewall rule, for which a start waits 10 s at
+  most ([`overlay-wfp.md`](./overlay-wfp.md#a-busy-computer-one-netsh-at-a-time-5584)), and the
   capability probe's own child, are children the same load holds.
 
 ### A stall exit hands a slow DNS purge to its replacement (#3440)
