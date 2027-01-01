@@ -2398,6 +2398,20 @@ pub(crate) mod stand_in {
         locked_or_secure(lock, || false)
     }
 
+    /// Only the input desktop's name answered, as under the kill switch.
+    pub(crate) fn desktop_name(state: LockState) -> LockedOrSecure {
+        let lock = answer(
+            Reading::DesktopName,
+            LockSource::Wts,
+            |_| unreachable!("the session's own state is not asked"),
+            || NameSays {
+                fallback: Some(state),
+                before: state,
+            },
+        );
+        locked_or_secure(lock, || unreachable!("the name has answered"))
+    }
+
     /// Nothing answered (D3). `no_console`: WTS said no session is on the
     /// console.
     pub(crate) fn nothing(no_console: bool) -> LockedOrSecure {

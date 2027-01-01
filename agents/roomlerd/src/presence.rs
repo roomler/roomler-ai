@@ -14,6 +14,10 @@
 //!   input arbiter for every injected event);
 //! - keep busy's own pointer moves (`keep_busy::note_own_move`).
 //!
+//! Somebody who signs in by face or finger moves no idle clock. The end of the
+//! session's lock shows them, where no controller sent anything before it
+//! (#5512, [`Tracker::observe_session_lock`]).
+//!
 //! What it answers ([`Presence`]):
 //! - **Locked:** the secure desktop is up. The worker cannot switch it anyway
 //!   (P0: `ChangeDisplaySettingsExW` returned `-1` there).
@@ -49,6 +53,7 @@
     all(target_os = "macos", feature = "enigo-input")
 ))]
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// A move of the idle clock within this of a machine input's tick is that
@@ -65,6 +70,34 @@ pub const SAMPLE_EVERY: Duration = Duration::from_millis(500);
 /// own latency from one reading to the next, and the tracker would take every
 /// such move for a new input, a person's.
 pub const STEADY_MS: u32 = 50;
+
+/// #5512 — an input this soon after the screen was first seen locked still
+/// belongs to leaving: the keys of Win+L come up, a hand lets go of the mouse.
+/// The lock shows some 60 ms after it was asked for, and a sampler twice a
+/// second can see it before the hand is off the keys. Whoever stays touches
+/// the computer again after that.
+pub const LEAVING_MS: u32 = 3_000;
+
+/// #5512 — a change between two readings of the lock further apart than this
+/// is not known to have happened when it was read. The sampler reads twice a
+/// second; Linux's hint is read only while a session is connected.
+pub const LOCK_READ_WITHIN_MS: u32 = 10_000;
+
+/// #5512 — a controller who signed in sent something this shortly before the
+/// lock ended. Long on purpose: a sign-in that Windows takes its time over must
+/// not turn the controller into a person.
+pub const SIGNING_IN_MS: u32 = 60_000;
+
+/// #5512 — "long ago": nothing is remembered as older. The tick clock is 32
+/// bits and starts again every 49.7 days, and a computer that nobody sits at
+/// runs for longer. So every reading lets go of what is past a day, or holds
+/// it at a day ([`Tracker::let_go`], [`Notes::let_go`]): far beyond every
+/// window here, and far before a tick can be taken for one of the next round.
+pub const LONG_AGO_MS: u32 = 24 * 3_600_000;
+
+/// #5512 — a tick up to this far AHEAD of the one it is asked at came just
+/// then: another thread noted it between two reads.
+const AHEAD_MS: u32 = 60_000;
 
 /// Who is at the screen, as display match needs to know it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,27 +135,310 @@ pub fn decide(
     }
 }
 
-/// `a - b` on the wrapping 32-bit tick clock, signed.
+/// `a - b` on the wrapping 32-bit tick clock, signed: for two ticks that are
+/// close to each other. How long ago something came is [`ms_since`], for half of
+/// the clock (24.8 days) reads as "before" here.
 fn tick_delta(a: u32, b: u32) -> i64 {
     i64::from(a.wrapping_sub(b) as i32)
 }
 
+/// #5512 — how long before `now` `at` was, right for 49.7 days less a minute
+/// ([`AHEAD_MS`]). Beyond that the OS' own clock says no more than "within the
+/// round": a daemon whose FIRST reading finds the last touch just past a full
+/// round takes it for a fresh one, until that is five minutes old.
+pub(crate) fn ms_since(now: u32, at: u32) -> u32 {
+    let ms = now.wrapping_sub(at);
+    if ms > u32::MAX - AHEAD_MS { 0 } else { ms }
+}
+
+/// #5512 — holds `at` at [`LONG_AGO_MS`] once it is older.
+fn hold(at: &mut u32, now: u32) {
+    if ms_since(now, *at) > LONG_AGO_MS {
+        *at = now.wrapping_sub(LONG_AGO_MS);
+    }
+}
+
+/// #5512 — when the inputs of one source (the controller, or keep busy) came,
+/// on [`os_tick`]'s clock, for the last seconds.
+///
+/// The latest one alone is not enough. An input is noted before it is injected
+/// (#3701), and not every one reaches the OS: a window with more rights
+/// refuses it, this host has no such key, a wheel turn is below one step. With
+/// such a note behind it, the real input a moment before had no note any more,
+/// and was a person's.
+///
+/// Kept are the first and the last note of each [`Self::SPAN_MS`]. That loses
+/// nothing and widens nothing: two notes of one span are less than twice
+/// [`MACHINE_SLACK_MS`] apart, so an input is within the slack of one of a
+/// span's notes exactly when it is within the slack of its first or its last.
+#[derive(Debug, Default)]
+pub struct Notes([AtomicU64; Notes::SPANS]);
+
+impl Notes {
+    const SPAN_MS: u32 = 2 * MACHINE_SLACK_MS;
+    /// More than three seconds of notes: a reading comes every half second
+    /// ([`SAMPLE_EVERY`]), and later on a busy computer.
+    const SPANS: usize = 8;
+    /// How many ticks [`Self::ticks`] gives.
+    pub const TICKS: usize = 2 * Self::SPANS;
+
+    pub const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; Self::SPANS])
+    }
+
+    /// An input came at `tick`. Takes no lock: the input arbiter calls it for
+    /// every event.
+    pub fn note(&self, tick: u32) {
+        // Two ticks of 0 are a slot with no note.
+        let tick = tick.max(1);
+        let span = tick / Self::SPAN_MS;
+        let slot = &self.0[span as usize % Self::SPANS];
+        let _ = slot.fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            let (first, last) = ((held >> 32) as u32, held as u32);
+            let (first, last) = if held != 0 && first / Self::SPAN_MS == span {
+                (first.min(tick), last.max(tick))
+            } else {
+                (tick, tick)
+            };
+            Some((u64::from(first) << 32) | u64::from(last))
+        });
+    }
+
+    /// #5512 — lets go of what is older than [`LONG_AGO_MS`]. A slot keeps its
+    /// note until a later one takes it, and one round of the clock later an old
+    /// note would explain a person's input. A note that comes meanwhile stays.
+    pub fn let_go(&self, now: u32) {
+        for slot in &self.0 {
+            let held = slot.load(Ordering::Acquire);
+            if held != 0 && ms_since(now, held as u32) > LONG_AGO_MS {
+                let _ = slot.compare_exchange(held, 0, Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+    }
+
+    /// The ticks of the notes kept, for [`Tracker::observe`].
+    pub fn ticks(&self) -> [Option<u32>; Self::TICKS] {
+        let mut out = [None; Self::TICKS];
+        for (slot, two) in self.0.iter().zip(out.chunks_exact_mut(2)) {
+            let held = slot.load(Ordering::Acquire);
+            if held != 0 {
+                two[0] = Some((held >> 32) as u32);
+                two[1] = Some(held as u32);
+            }
+        }
+        out
+    }
+}
+
+/// The ticks of the machine's inputs, as [`Tracker::observe`] takes them.
+pub type MachineTicks = [Option<u32>; 2 * Notes::TICKS + 1];
+
+/// The controller's notes, keep busy's after them, and last an input that
+/// display match's own mode switch explains (`switch`, X11 only).
+#[cfg_attr(
+    not(any(
+        target_os = "windows",
+        all(target_os = "linux", feature = "enigo-input"),
+        all(target_os = "macos", feature = "enigo-input")
+    )),
+    allow(dead_code)
+)]
+fn ticks_of(controller: &Notes, keep_busy: &Notes, switch: Option<u32>) -> MachineTicks {
+    let mut out = [switch; 2 * Notes::TICKS + 1];
+    out[..Notes::TICKS].copy_from_slice(&controller.ticks());
+    out[Notes::TICKS..2 * Notes::TICKS].copy_from_slice(&keep_busy.ticks());
+    out
+}
+
+/// #5512 — a lock, as its readings show it.
+#[derive(Debug, Default)]
+struct LockReadings {
+    /// The last reading, and its tick.
+    last: Option<(bool, u32)>,
+    /// The latest lock: the tick of the reading that first saw it, and whether
+    /// an unlocked one stood right before it ([`LOCK_READ_WITHIN_MS`]), so
+    /// that the lock is as young as it looks.
+    since: Option<(u32, bool)>,
+}
+
+/// What one more reading of a lock says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockChange {
+    /// As before.
+    None,
+    /// Locked; `seen` as in [`LockReadings::since`].
+    Began { seen: bool },
+    /// Unlocked.
+    Ended(Lock),
+}
+
+/// A lock that has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Lock {
+    /// The reading that first saw it, and whether it began right there.
+    since: u32,
+    began_seen: bool,
+    /// The last locked reading stands right before the first unlocked one.
+    end_seen: bool,
+}
+
+impl Lock {
+    /// #5512 — it ended at `now`: did a PERSON end it? Whoever signs in by
+    /// face or finger touches nothing, so the idle clock cannot tell. It was a
+    /// person when no controller sent anything while the screen was locked in
+    /// the last minute ([`SIGNING_IN_MS`]).
+    ///
+    /// `false` wherever that is not known, which leaves the answer to the
+    /// touches as before: an end that nobody watched, a lock seen for a moment
+    /// only (two readers can be told of one change in the wrong order), and a
+    /// daemon that started less than a minute ago with the screen locked, for
+    /// it does not know what the controller sent to the one before it.
+    fn ended_by_a_person(self, now: u32, controller: &[Option<u32>]) -> bool {
+        let held = ms_since(now, self.since);
+        let known = self.began_seen || held >= SIGNING_IN_MS;
+        let theirs = |n: u32| ms_since(now, n) <= held.min(SIGNING_IN_MS);
+        self.end_seen
+            && known
+            && held >= LEAVING_MS
+            && !controller.iter().flatten().any(|&n| theirs(n))
+    }
+}
+
+impl LockReadings {
+    const fn new() -> Self {
+        Self {
+            last: None,
+            since: None,
+        }
+    }
+
+    fn read(&mut self, locked: bool, now: u32) -> LockChange {
+        let before = self.last.replace((locked, now));
+        let was = before.is_some_and(|(locked, _)| locked);
+        let seen = before.is_some_and(|(_, at)| ms_since(now, at) <= LOCK_READ_WITHIN_MS);
+        match (was, locked) {
+            (false, true) => {
+                self.since = Some((now, seen));
+                LockChange::Began { seen }
+            }
+            (true, false) => {
+                let (since, began_seen) = self.since.unwrap_or((now, false));
+                LockChange::Ended(Lock {
+                    since,
+                    began_seen,
+                    end_seen: seen,
+                })
+            }
+            _ => LockChange::None,
+        }
+    }
+
+    /// #5512 — see [`Tracker::let_go`].
+    fn let_go(&mut self, now: u32) {
+        if let Some((_, at)) = &mut self.last {
+            hold(at, now);
+        }
+        if let Some((at, _)) = &mut self.since {
+            hold(at, now);
+        }
+    }
+}
+
+/// P1b — did the person leave by locking the screen?
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Left {
+    /// They did not, or they have touched it since.
+    #[default]
+    No,
+    /// They did, and an input of theirs up to `until` belongs to it.
+    Leaving { until: u32 },
+    /// They did, and their next input is a return.
+    Gone,
+}
+
+/// #5512 — what the log says of who is at the screen, and only while a
+/// remote-control session is open: once as it starts, then once a change,
+/// never once a reading ([`Tracker::changed`]). When something came, and how
+/// far from what; never what it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Verdict {
+    /// Somebody is there, or nobody.
+    pub person: bool,
+    /// What says so. A person: `first_reading`, `input` (a move of the idle
+    /// clock that no input of the machine's explains), `sign_in`, or
+    /// `unknown` (no person's input known). Nobody: `lock` or `idle`.
+    pub by: &'static str,
+    /// How long ago it came.
+    pub ms_ago: Option<u64>,
+    /// How long after the controller's nearest input it came; below zero,
+    /// before it.
+    pub controller_ms: Option<i64>,
+    /// How long after the screen was last seen to lock it came.
+    pub lock_ms: Option<i64>,
+}
+
+/// `+293`, `-40`, or `-` where there is nothing to measure from.
+struct Signed(Option<i64>);
+
+impl std::fmt::Display for Signed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(ms) => write!(f, "{ms:+}"),
+            None => f.write_str("-"),
+        }
+    }
+}
+
+impl Verdict {
+    /// The line. Said by whoever took the reading, with no lock held, and
+    /// never on the input arbiter's thread.
+    pub fn say(self, lock: crate::lock_state::LockedOrSecure) {
+        let who = if self.person { "a person" } else { "nobody" };
+        let ms_ago = self.ms_ago.map_or("-".to_string(), |ms| ms.to_string());
+        tracing::info!(by = %self.by, ms_ago = %ms_ago,
+            controller_ms = %Signed(self.controller_ms), lock_ms = %Signed(self.lock_ms),
+            lock = %lock.state_word(), "presence: {who} at the screen");
+    }
+}
+
 /// Follows the idle clock and keeps the last move that was a person's, and
-/// when the screen last locked.
+/// whether they left by locking the screen.
 #[derive(Debug, Default)]
 pub struct Tracker {
     last_input: Option<u32>,
     last_person: Option<u32>,
-    /// P1b — the tick of the reading that first saw the screen locked (after
-    /// an unlocked one, or as the very first reading).
-    last_lock: Option<u32>,
-    was_locked: bool,
+    /// #5512 — for the log: what showed them, and how far from the controller's
+    /// nearest input it was.
+    shown_by: &'static str,
+    controller_ms: Option<i64>,
+    /// And what it said last, in the session that is open.
+    said: Option<bool>,
+    left: Left,
+    /// P1b — the screen as display match takes it: locked, or input on a
+    /// secure desktop.
+    screen: LockReadings,
+    /// #5512 — the session's own lock state alone.
+    session: LockReadings,
 }
 
 impl Tracker {
-    /// One reading of the idle clock (`input`), with the ticks of the latest
-    /// machine inputs (the controller's injection, keep busy's move). The first
-    /// reading is a person's whatever it is: nothing proves otherwise.
+    pub const fn new() -> Self {
+        Self {
+            last_input: None,
+            last_person: None,
+            shown_by: "",
+            controller_ms: None,
+            said: None,
+            left: Left::No,
+            screen: LockReadings::new(),
+            session: LockReadings::new(),
+        }
+    }
+
+    /// One reading of the idle clock (`input`), with the ticks of the
+    /// machine's inputs of the last seconds ([`Notes`]: the controller's
+    /// injections, before keep busy's moves). The first reading is a person's
+    /// whatever it is: nothing proves otherwise.
     pub fn observe(&mut self, input: u32, machine: &[Option<u32>]) {
         let first = self.last_input.is_none();
         if self.last_input == Some(input) {
@@ -135,29 +451,145 @@ impl Tracker {
             .any(|&m| tick_delta(input, m).abs() <= i64::from(MACHINE_SLACK_MS));
         if first || !explained {
             self.last_person = Some(input);
+            self.shown_by = if first { "first_reading" } else { "input" };
+            self.controller_ms = nearest(input, &machine[..machine.len().min(Notes::TICKS)]);
+            self.left = match self.left {
+                // Up to a day before its end is before it, all else is behind.
+                Left::Leaving { until } if until.wrapping_sub(input) <= LONG_AGO_MS => self.left,
+                _ => Left::No,
+            };
         }
     }
 
-    /// How long ago the last person's input was, at `now`.
+    /// How long ago the last person's input was, at `now`. No more than a day
+    /// and one reading, however long it is ([`Self::let_go`]).
     pub fn person_ms_ago(&self, now: u32) -> Option<u64> {
-        self.last_person.map(|p| tick_delta(now, p).max(0) as u64)
+        self.last_person.map(|p| u64::from(ms_since(now, p)))
     }
 
-    /// P1b — one reading of the lock state, at `now`.
-    pub fn observe_lock(&mut self, locked: bool, now: u32) {
-        if locked && !self.was_locked {
-            self.last_lock = Some(now);
+    /// #5512 — at every reading, behind [`Self::observe`]: what is remembered
+    /// does not grow older than [`LONG_AGO_MS`]. Unheld, the last touch turned
+    /// into "just now" after 24.8 days, on the computer that nobody sits at,
+    /// and a lock a round old was a fresh one.
+    ///
+    /// Who is leaving has left once their time is up. The clock was read before
+    /// that, so what comes now is later.
+    pub fn let_go(&mut self, now: u32) {
+        if let Some(p) = &mut self.last_person {
+            hold(p, now);
         }
-        self.was_locked = locked;
+        if let Left::Leaving { until } = self.left
+            && ms_since(now, until) > 0
+        {
+            self.left = Left::Gone;
+        }
+        self.screen.let_go(now);
+        self.session.let_go(now);
+    }
+
+    /// P1b — one reading, at `now`, of whether the screen is locked or on a
+    /// secure desktop. An input at the very tick of the reading that first saw
+    /// it counts as before it (the press that locked).
+    pub fn observe_lock(&mut self, locked: bool, now: u32) {
+        self.let_go(now);
+        if let LockChange::Began { .. } = self.screen.read(locked, now) {
+            self.left = Left::Leaving { until: now };
+        }
+    }
+
+    /// #5512 — and the session's OWN lock state, at the same `now`, where it
+    /// is known: never a secure desktop, which a UAC prompt is too, and nobody
+    /// leaves by one.
+    ///
+    /// An input up to [`LEAVING_MS`] after the lock was first seen is still
+    /// part of leaving. Not where the lock may be much older than its first
+    /// reading: a daemon that starts, or a Linux session that connects, with
+    /// the screen locked. And not where that input is as close to the lock's
+    /// END: whoever changes their mind signs straight back in.
+    ///
+    /// `controller`: the ticks of the controllers' inputs of the last seconds
+    /// ([`Notes`]). A lock that ended with none of them was ended by a person,
+    /// who counts as here from that moment ([`Lock::ended_by_a_person`]).
+    /// `None` where an end that is read is no proof of one.
+    pub fn observe_session_lock(
+        &mut self,
+        locked: bool,
+        now: u32,
+        controller: Option<&[Option<u32>]>,
+    ) {
+        match self.session.read(locked, now) {
+            LockChange::Began { seen: true } => {
+                self.left = Left::Leaving {
+                    until: now.wrapping_add(LEAVING_MS),
+                };
+            }
+            LockChange::Ended(lock) => {
+                // Nobody is leaving a screen that is unlocked.
+                if let Left::Leaving { .. } = self.left {
+                    self.left = Left::Gone;
+                }
+                let back = |p| {
+                    ms_since(now, p) <= LEAVING_MS && ms_since(now, p) < ms_since(now, lock.since)
+                };
+                if self.last_person.is_some_and(back) {
+                    self.left = Left::No;
+                }
+                if let Some(controller) = controller.filter(|c| lock.ended_by_a_person(now, c)) {
+                    self.last_person = Some(now);
+                    self.left = Left::No;
+                    self.shown_by = "sign_in";
+                    self.controller_ms = nearest(now, controller);
+                }
+            }
+            LockChange::Began { seen: false } | LockChange::None => {}
+        }
     }
 
     /// P1b — the screen locked after the person's last input: they left, and
-    /// whoever unlocked it since did so as the machine. An input at the very
-    /// tick of the lock reading counts as before it (the press that locked).
-    /// With no person's input known this is false: never an empty chair.
+    /// whoever unlocked it since did so as the machine. With no person's input
+    /// known this is false: never an empty chair.
     pub fn away_since_lock(&self) -> bool {
-        matches!((self.last_lock, self.last_person), (Some(l), Some(p)) if tick_delta(p, l) <= 0)
+        self.last_person.is_some() && self.left != Left::No
     }
+
+    /// #5512 — who is at the screen at `now`, locked or not, for the log:
+    /// the answer as it stands at the first reading in a remote-control session
+    /// (`in_session`, [`crate::lock_on_end::in_session`]), and then when it has
+    /// changed. With no session open nobody asked, and nothing is said.
+    pub fn changed(&mut self, now: u32, in_session: bool) -> Option<Verdict> {
+        if !in_session {
+            self.said = None;
+            return None;
+        }
+        let (ago, away) = (self.person_ms_ago(now), self.away_since_lock());
+        let window = crate::lock_on_end::UNATTENDED_AFTER;
+        let person = decide(false, ago, away, window) == Presence::Attended;
+        if self.said.replace(person) == Some(person) {
+            return None;
+        }
+        let since_lock = |p| {
+            let (lock, _) = self.screen.since?;
+            Some(i64::from(ms_since(now, lock)) - i64::from(ms_since(now, p)))
+        };
+        Some(Verdict {
+            person,
+            by: match (person, away, self.last_person) {
+                (true, _, None) => "unknown",
+                (true, ..) => self.shown_by,
+                (false, true, _) => "lock",
+                (false, false, _) => "idle",
+            },
+            ms_ago: ago,
+            controller_ms: self.controller_ms,
+            lock_ms: self.last_person.and_then(since_lock),
+        })
+    }
+}
+
+/// How long after the nearest of `notes` it came; below zero, before it.
+fn nearest(input: u32, notes: &[Option<u32>]) -> Option<i64> {
+    let from = |&n: &u32| tick_delta(input, n);
+    notes.iter().flatten().map(from).min_by_key(|ms| ms.abs())
 }
 
 /// #3701 — one reading for [`Tracker::observe`]: the idle clock, and the
@@ -173,30 +605,86 @@ pub fn clock_then_notes<const N: usize>(
     Some((input, notes(input)))
 }
 
-/// The ticks of the controller's latest injection and keep busy's latest move.
+/// One reading of the idle clock at `now`, with the notes behind it. #5512 —
+/// old notes are let go of first, also where no clock answers. `switch`: an
+/// input that display match's own mode switch explains ([`ticks_of`]).
+#[cfg_attr(
+    not(any(
+        target_os = "windows",
+        all(target_os = "linux", feature = "enigo-input"),
+        all(target_os = "macos", feature = "enigo-input")
+    )),
+    allow(dead_code)
+)]
+fn read_clock(
+    now: u32,
+    clock: impl FnOnce() -> Option<u32>,
+    (controller, keep_busy): (&Notes, &Notes),
+    switch: impl FnOnce(u32) -> Option<u32>,
+) -> Option<(u32, MachineTicks)> {
+    controller.let_go(now);
+    keep_busy.let_go(now);
+    clock_then_notes(clock, |input| {
+        ticks_of(controller, keep_busy, switch(input))
+    })
+}
+
+/// One reading into the tracker: the idle clock with the notes read behind it
+/// ([`clock_then_notes`]), then the lock as it was read. What it gives back is
+/// for the log ([`Verdict::say`]) of a remote-control session that is open
+/// (`in_session`): nothing while input is on a secure desktop and the session
+/// is not locked, for who answers a UAC prompt shows after it.
+#[cfg_attr(
+    not(any(
+        target_os = "windows",
+        all(target_os = "macos", feature = "enigo-input")
+    )),
+    allow(dead_code)
+)]
+fn take(
+    t: &mut Tracker,
+    clock: Option<(u32, MachineTicks)>,
+    read: crate::lock_state::LockedOrSecure,
+    now: u32,
+    in_session: bool,
+) -> Option<Verdict> {
+    if let Some((input, machine)) = &clock {
+        t.observe(*input, machine);
+    }
+    t.let_go(now);
+    // A reading nothing could answer neither locks nor unlocks (FR-164 D3).
+    if let Some(held) = read.held() {
+        t.observe_lock(held, now);
+    }
+    if let Some(locked) = session_lock(read) {
+        // The lock was read before the notes, so the key that ended it is there.
+        let controller = clock.as_ref().map(|(_, m)| &m[..Notes::TICKS]);
+        t.observe_session_lock(locked, now, controller);
+    }
+    // With no session open, `changed` only forgets what it said in the last.
+    if read.secure_desktop && in_session {
+        return None;
+    }
+    t.changed(now, in_session)
+}
+
+/// This process's own notes: the controller's, and keep busy's.
 #[cfg(any(
     target_os = "windows",
     all(target_os = "linux", feature = "enigo-input"),
     all(target_os = "macos", feature = "enigo-input")
 ))]
-fn machine_ticks() -> [Option<u32>; 2] {
-    [
-        crate::keep_busy::last_remote_input_tick(),
-        crate::keep_busy::last_own_move_tick(),
-    ]
-}
+static OURS: (&Notes, &Notes) = (
+    &crate::keep_busy::REMOTE_INPUTS,
+    &crate::keep_busy::OWN_MOVES,
+);
 
 #[cfg(any(
     target_os = "windows",
     all(target_os = "linux", feature = "enigo-input"),
     all(target_os = "macos", feature = "enigo-input")
 ))]
-static TRACKER: Mutex<Tracker> = Mutex::new(Tracker {
-    last_input: None,
-    last_person: None,
-    last_lock: None,
-    was_locked: false,
-});
+static TRACKER: Mutex<Tracker> = Mutex::new(Tracker::new());
 
 /// The OS input clock: Windows' `GetTickCount`, the clock `GetLastInputInfo`
 /// reports in. Linux (FR-97 P3e-2) and a Mac (P2d-2b): this process's
@@ -307,6 +795,18 @@ mod x11_idle {
     }
 }
 
+/// FR-97 P2d-2b — a Mac's "seconds since the last input" as the tick of that
+/// input; `None` for what no tick can be made of. #5512 — for any length: held
+/// at the clock's 49.7 days, the tick moved on with every reading from there,
+/// and each was a person's input. Pure.
+#[cfg_attr(
+    not(all(target_os = "macos", feature = "enigo-input")),
+    allow(dead_code)
+)]
+fn mac_tick(now: u32, secs: f64) -> Option<u32> {
+    (secs.is_finite() && secs >= 0.0).then(|| now.wrapping_sub((secs * 1_000.0) as u64 as u32))
+}
+
 /// FR-97 P2d-2b — a Mac: the HID idle clock, read from the session the process
 /// runs in (the GUI worker's), turned into a tick of [`os_tick`]'s clock and
 /// held steady across the read's own jitter, as X11's is.
@@ -333,12 +833,9 @@ mod mac_idle {
         // SAFETY: a plain getter over constants; no preconditions.
         let secs =
             unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, ANY_INPUT_EVENT) };
-        if !secs.is_finite() || secs < 0.0 {
-            return None;
-        }
-        let ago_ms = (secs * 1000.0).min(f64::from(u32::MAX)) as u32;
+        let read = super::mac_tick(now, secs)?;
         let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
-        let tick = super::steady(*last, now.wrapping_sub(ago_ms));
+        let tick = super::steady(*last, read);
         *last = Some(tick);
         Some(tick)
     }
@@ -350,15 +847,20 @@ mod mac_idle {
 /// to switch).
 #[cfg(all(target_os = "macos", feature = "enigo-input"))]
 fn sample() -> crate::lock_state::LockedOrSecure {
-    let locked = crate::keep_busy::mac_screen_locked().unwrap_or(false);
-    let mut t = TRACKER.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((input, machine)) =
-        clock_then_notes(|| mac_idle::last_input_tick(os_tick()), |_| machine_ticks())
-    {
-        t.observe(input, &machine);
+    use crate::lock_state::LockedOrSecure;
+    let locked = crate::keep_busy::mac_screen_locked();
+    let read = locked.map_or(LockedOrSecure::UNREAD, LockedOrSecure::hint);
+    let changed = {
+        let mut t = TRACKER.lock().unwrap_or_else(|p| p.into_inner());
+        let now = os_tick();
+        let clock = read_clock(now, || mac_idle::last_input_tick(now), OURS, |_| None);
+        let in_session = crate::lock_on_end::in_session();
+        take(&mut t, clock, read, os_tick(), in_session)
+    };
+    if let Some(verdict) = changed {
+        verdict.say(read);
     }
-    t.observe_lock(locked, os_tick());
-    crate::lock_state::LockedOrSecure::hint(locked)
+    LockedOrSecure::hint(locked.unwrap_or(false))
 }
 
 #[cfg(target_os = "windows")]
@@ -386,17 +888,21 @@ fn sample(caller: crate::lock_state::Caller) -> crate::lock_state::LockedOrSecur
 /// Windows: the idle clock, and a lock already read, into the tracker.
 #[cfg(target_os = "windows")]
 fn note(read: crate::lock_state::LockedOrSecure) {
-    let mut t = TRACKER.lock().unwrap_or_else(|p| p.into_inner());
-    follow_clock(&mut t);
-    t.observe_lock(lock_seen(read), os_tick());
+    let changed = {
+        let mut t = TRACKER.lock().unwrap_or_else(|p| p.into_inner());
+        let clock = clock_now();
+        let in_session = crate::lock_on_end::in_session();
+        take(&mut t, clock, read, os_tick(), in_session)
+    };
+    if let Some(verdict) = changed {
+        verdict.say(read);
+    }
 }
 
-/// Windows: the idle clock as it stands now, into the tracker.
+/// Windows: the idle clock as it stands now, with the notes behind it.
 #[cfg(target_os = "windows")]
-fn follow_clock(t: &mut Tracker) {
-    if let Some((input, machine)) = clock_then_notes(last_input_tick, |_| machine_ticks()) {
-        t.observe(input, &machine);
-    }
+fn clock_now() -> Option<(u32, MachineTicks)> {
+    read_clock(os_tick(), last_input_tick, OURS, |_| None)
 }
 
 /// #3316 — Windows: how long ago a person last touched the machine, read now.
@@ -407,8 +913,12 @@ fn follow_clock(t: &mut Tracker) {
 #[cfg(target_os = "windows")]
 pub fn person_idle() -> Option<Duration> {
     let mut t = TRACKER.lock().unwrap_or_else(|p| p.into_inner());
-    follow_clock(&mut t);
-    t.person_ms_ago(os_tick()).map(Duration::from_millis)
+    if let Some((input, machine)) = clock_now() {
+        t.observe(input, &machine);
+    }
+    let now = os_tick();
+    t.let_go(now);
+    t.person_ms_ago(now).map(Duration::from_millis)
 }
 
 /// FR-164 P2a — Windows: one reading from a lock read elsewhere, with no
@@ -422,12 +932,22 @@ pub fn read_with(lock: crate::lock_state::LockedOrSecure) -> Reading {
     reading_of(lock)
 }
 
-/// Pure: what the tracker records as the screen locked (P1b): the session's
-/// lock, or input on a secure desktop. FR-164 D3 — a reading nothing could
-/// answer is no lock the person left behind.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn lock_seen(read: crate::lock_state::LockedOrSecure) -> bool {
-    read.held() == Some(true)
+/// Pure, #5512: the session's own word about its lock (WTS, a Mac's session
+/// dictionary). `None` where nothing answered, and where only the input
+/// desktop's name did: that one names a UAC prompt too.
+#[cfg_attr(
+    not(any(
+        target_os = "windows",
+        all(target_os = "macos", feature = "enigo-input")
+    )),
+    allow(dead_code)
+)]
+fn session_lock(read: crate::lock_state::LockedOrSecure) -> Option<bool> {
+    use crate::lock_state::LockSource;
+    match read.lock.source()? {
+        LockSource::Wts | LockSource::Hint => Some(read.lock.is_locked()),
+        LockSource::Desktop => None,
+    }
 }
 
 /// FR-97 P3e-2 — Linux: logind's `LockedHint`, as the session's P3b emitter
@@ -443,10 +963,12 @@ pub fn note_linux_lock_hint(locked: bool) {
     #[cfg(all(target_os = "linux", feature = "enigo-input"))]
     {
         LINUX_LOCKED.store(locked, std::sync::atomic::Ordering::Relaxed);
-        TRACKER
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .observe_lock(locked, os_tick());
+        let mut t = TRACKER.lock().unwrap_or_else(|p| p.into_inner());
+        let now = os_tick();
+        t.observe_lock(locked, now);
+        // Never "a person signed in" from here (#5512): a `loginctl` that fails
+        // or a seat that shows another session reads as unlocked too.
+        t.observe_session_lock(locked, now, None);
     }
     #[cfg(not(all(target_os = "linux", feature = "enigo-input")))]
     let _ = locked;
@@ -457,23 +979,32 @@ pub fn note_linux_lock_hint(locked: bool) {
 #[cfg(all(target_os = "linux", feature = "enigo-input"))]
 fn sample() -> crate::lock_state::LockedOrSecure {
     let locked = LINUX_LOCKED.load(std::sync::atomic::Ordering::Relaxed);
-    let read = clock_then_notes(|| x11_idle::last_input_tick(os_tick()), |_| machine_ticks());
-    if let Some((input, [remote, own])) = read {
-        // An input inside display match's own mode switch was the switch's:
-        // the X server clamping the pointer into a smaller mode moves the idle
-        // clock as a person would (FR-97 §8, 0.4.148's release check).
-        let switched =
-            crate::display_match::own_switch_explains(input, MACHINE_SLACK_MS).then_some(input);
-        TRACKER
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .observe(input, &[remote, own, switched]);
-    } else {
-        // No clock, so nobody is known: never an empty chair ([`decide`]).
+    let now = os_tick();
+    crate::display_match::let_own_switch_go(now);
+    // An input inside display match's own mode switch was the switch's: the X
+    // server clamping the pointer into a smaller mode moves the idle clock as a
+    // person would (FR-97 §8, 0.4.148's release check).
+    let switched =
+        |input| crate::display_match::own_switch_explains(input, MACHINE_SLACK_MS).then_some(input);
+    let read = read_clock(now, || x11_idle::last_input_tick(now), OURS, switched);
+    let changed = {
         let mut t = TRACKER.lock().unwrap_or_else(|p| p.into_inner());
-        (t.last_input, t.last_person) = (None, None);
+        if let Some((input, machine)) = read {
+            t.observe(input, &machine);
+        } else {
+            // No clock, so nobody is known: never an empty chair ([`decide`]).
+            (t.last_input, t.last_person) = (None, None);
+        }
+        // The lock too, which only a connected session tells of (#5512).
+        let now = os_tick();
+        t.let_go(now);
+        t.changed(now, crate::lock_on_end::in_session())
+    };
+    let read = crate::lock_state::LockedOrSecure::hint(locked);
+    if let Some(verdict) = changed {
+        verdict.say(read);
     }
-    crate::lock_state::LockedOrSecure::hint(locked)
+    read
 }
 
 /// One reading for `caller`: Windows reads the lock as that caller (FR-164's
@@ -637,6 +1168,11 @@ pub fn read() -> Option<Reading> {
 pub fn now() -> Presence {
     read().map_or(Presence::Attended, |r| r.presence)
 }
+
+/// #5512 — who is at the screen, on a stand-in computer.
+#[cfg(test)]
+#[path = "presence_tests.rs"]
+pub(crate) mod cells;
 
 #[cfg(test)]
 mod tests {
@@ -811,15 +1347,37 @@ mod tests {
 
     /// FR-164 D3 — the tracker records the session's lock and a secure
     /// desktop as the screen locked (P1b), and never a reading nothing could
-    /// answer: that is no lock the person left behind.
+    /// answer: that is no lock the person left behind, and no end of one.
     #[test]
     fn a_reading_nothing_answers_is_no_lock_left_behind() {
         use crate::lock_state::{LockState, stand_in};
-        assert!(lock_seen(stand_in::wts(LockState::Locked)));
-        assert!(lock_seen(stand_in::secure_desktop()));
-        assert!(!lock_seen(stand_in::wts(LockState::Unlocked)));
-        assert!(!lock_seen(stand_in::nothing(false)));
-        assert!(!lock_seen(stand_in::nothing(true)));
+        let away_after = |reads: &[crate::lock_state::LockedOrSecure]| {
+            let mut t = Tracker::default();
+            t.observe(1_000, &[]);
+            for (n, read) in (1..).zip(reads) {
+                take(&mut t, None, *read, 1_000 + 500 * n, false);
+            }
+            t.away_since_lock()
+        };
+        let locked = stand_in::wts(LockState::Locked);
+        let unlocked = stand_in::wts(LockState::Unlocked);
+        assert!(away_after(&[locked]));
+        assert!(away_after(&[stand_in::secure_desktop()]));
+        assert!(!away_after(&[unlocked]));
+        for nothing in [stand_in::nothing(false), stand_in::nothing(true)] {
+            assert!(!away_after(&[nothing]));
+            assert!(!away_after(&[unlocked, nothing, unlocked]));
+            assert!(away_after(&[locked, nothing, unlocked]));
+        }
+        // #5512 — whose word it is: a UAC prompt is no lock of the session's.
+        assert_eq!(session_lock(locked), Some(true));
+        assert_eq!(session_lock(unlocked), Some(false));
+        assert_eq!(session_lock(stand_in::secure_desktop()), Some(false));
+        assert_eq!(session_lock(stand_in::nothing(false)), None);
+        assert_eq!(
+            session_lock(stand_in::desktop_name(LockState::Locked)),
+            None
+        );
     }
 
     #[test]

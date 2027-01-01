@@ -262,6 +262,12 @@ impl Tracker {
             .is_some()
     }
 
+    /// #5512 — a live session's peer has been connected: somebody views or
+    /// controls this computer. One that only began has no viewer yet.
+    pub fn in_session(&self) -> bool {
+        self.live.values().any(|live| live.connected)
+    }
+
     /// A session ended. An end for a session never started here changes
     /// nothing. The last live session's end locks, waits, or changes nothing;
     /// an earlier one's leaves what it owes to the last.
@@ -447,6 +453,10 @@ impl Keeper {
             self.changed.notify_all();
             info!(%session, "lock_on_end: the controller of the dropped session is back; the lock waits for this session's end");
         }
+    }
+
+    pub(super) fn in_session(&self) -> bool {
+        self.tracker().in_session()
     }
 
     pub(super) fn ended(self: &Arc<Self>, session: ObjectId, how: End) {

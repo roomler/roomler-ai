@@ -211,8 +211,79 @@ async fn the_shipped_hooks_wait_after_a_drop_and_lose_no_lock() {
     comes_to(15, "a drop after the stop");
 }
 
+/// #5512 — the log says who is at the screen while a session is open, through
+/// the hooks the daemon calls. One whose viewer has not connected is none; the
+/// second of two is not told again; and the first one's end leaves the changes
+/// to the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_sessions_are_told_who_is_there_as_one() {
+    use crate::presence::cells::{Seat, log_of};
+    if !in_a_process_of_its_own("two_sessions_are_told_who_is_there_as_one") {
+        return;
+    }
+    let ind = ViewerIndicator::disabled();
+    let (a, b) = (somebody(), somebody());
+    let mut seat = Seat::with_a_person();
+    seat.in_session = in_session;
+    // Somebody touches it, and nobody does for ten minutes.
+    let came_and_went = |seat: &mut Seat| {
+        log_of(|| {
+            seat.person();
+            seat.passes(600_000);
+        })
+        .len()
+    };
+    let within_a_second = |seat: &mut Seat| log_of(|| seat.passes(1_000)).len();
+
+    assert_eq!(came_and_went(&mut seat), 0, "no session");
+    let first = begins(&ind, &a).await;
+    assert_eq!(came_and_went(&mut seat), 0, "nobody has connected");
+    session_connected(first);
+    assert_eq!(within_a_second(&mut seat), 1, "the first one's start");
+    assert_eq!(came_and_went(&mut seat), 2, "one session");
+    let second = live(&ind, &b).await;
+    assert_eq!(within_a_second(&mut seat), 0, "the second one's start");
+    assert_eq!(came_and_went(&mut seat), 2, "two sessions");
+    ind.hide_session(first.to_hex(), End::AtOnce);
+    assert_eq!(within_a_second(&mut seat), 0, "the first one's end");
+    assert_eq!(came_and_went(&mut seat), 2, "the second one goes on");
+    ind.hide_session(second.to_hex(), End::AtOnce);
+    assert_eq!(came_and_went(&mut seat), 0, "both have ended");
+    live(&ind, &a).await;
+    assert_eq!(within_a_second(&mut seat), 1, "the next one's start");
+}
+
+/// #5512 — and the daemon's own sampler asks for them.
+#[cfg(any(
+    target_os = "windows",
+    all(target_os = "linux", feature = "enigo-input"),
+    all(target_os = "macos", feature = "enigo-input")
+))]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sampler_says_who_is_there_only_in_a_session() {
+    use crate::presence::cells::{log_of, the_sampler_reads};
+    if !in_a_process_of_its_own("the_sampler_says_who_is_there_only_in_a_session") {
+        return;
+    }
+    let ind = ViewerIndicator::disabled();
+    let a = somebody();
+    let lines = || log_of(the_sampler_reads).len();
+
+    assert_eq!(lines(), 0, "no session");
+    let s = begins(&ind, &a).await;
+    assert_eq!(lines(), 0, "nobody has connected");
+    session_connected(s);
+    assert_eq!(lines(), 1, "its start");
+    assert_eq!(lines(), 0, "nothing has changed");
+    ind.hide_session(s.to_hex(), End::AtOnce);
+    assert_eq!(lines(), 0, "it has ended");
+    live(&ind, &a).await;
+    assert_eq!(lines(), 1, "the next one's start");
+}
+
 /// The peer's own state handler says who is back: a peer that only gathers and
-/// tries cancels nothing, and the one that connects ends the wait.
+/// tries cancels nothing, and the one that connects ends the wait. #5512 — nor
+/// is a session open before it.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_peer_that_connects_ends_the_wait() {
     use tunnel_core::transport::webrtc_dc::Gather;
@@ -270,6 +341,7 @@ async fn only_a_peer_that_connects_ends_the_wait() {
     // The device's peer tries, and the viewer has not heard its answer.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let before = keeper().meets(Some(&a));
+    let open_before = in_session();
     viewer
         .set_remote_description(RTCSessionDescription::answer(answer).unwrap())
         .await
@@ -279,9 +351,15 @@ async fn only_a_peer_that_connects_ends_the_wait() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let after = keeper().meets(Some(&a));
+    let open_after = in_session();
     let _ = viewer.close().await;
     device.close().await;
     assert_eq!(before, Meets::Own, "a peer that is not connected ended it");
     assert_eq!(after, Meets::None, "the peer that connected did not end it");
+    assert_eq!(
+        (open_before, open_after),
+        (false, true),
+        "a session is open"
+    );
     assert_eq!(locks(), 0);
 }
