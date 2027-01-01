@@ -237,6 +237,8 @@ pub mod one_row;
 /// `one-row` starts for what has to change inside that person's home.
 pub mod one_row_home;
 pub mod org_join;
+/// #5343 — the one owner of the `[[orgs]]` loops: one an org, each stoppable alone.
+pub mod org_loops;
 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
 pub mod overlay;
 pub mod peer;
@@ -533,6 +535,10 @@ pub const START_DNS_PURGE_WAIT: std::time::Duration = std::time::Duration::from_
 /// #3440 — a purge an earlier exit handed over is counted first, so the start's
 /// DNS changes wait for it as they wait for the start's own. So is a DNS change
 /// that outlived the start before (#5236), for a bound of its own.
+///
+/// #5310 — what a Windows router left is undone beside the start, which does not wait
+/// for it at all (`tunnel_core::overlay::host_ledger::purge_at_start`): a router's
+/// setup does.
 pub fn purge_exit_routes_at_start() {
     #[cfg(feature = "overlay-l3")]
     {
@@ -561,7 +567,7 @@ pub fn purge_exit_routes_at_start() {
                  goes on; the purge runs to its end on its own, and DNS changes wait for it (#3291)"
             );
         }
-        tunnel_core::overlay::host_ledger::purge();
+        tunnel_core::overlay::host_ledger::purge_at_start();
     }
 }
 
@@ -760,6 +766,9 @@ pub mod session_stop;
 /// #5457 — and that end, whole, in a copy of the test binary.
 #[cfg(all(test, unix))]
 mod session_stop_cells;
+/// #3473 — a start asks no other Windows service on its way to its first dial.
+#[cfg(test)]
+mod start_path_tests;
 /// #4500 — how this crate's tests bind: on loopback (docs/testing.md, "How
 /// tests bind"). Its switches into production code are the identity outside
 /// the lib's own tests.

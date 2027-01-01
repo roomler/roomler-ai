@@ -19,10 +19,11 @@
 //!    appears online in the new org within seconds instead of at the next
 //!    daemon restart.
 //!
-//! Step 3 is why [`OrgSpawner`] exists: `run_cmd` builds the shared handles
-//! (encoder preference, shutdown signal, consent broker) once at startup and
-//! installs them here, so a join arriving hours later can spawn a supervisor
-//! that is indistinguishable from one started at boot.
+//! Step 3 goes through [`OrgLoops`], the one owner of the additional orgs'
+//! loops (#5343): `run_cmd` builds it once at startup, starts the loops of the
+//! `[[orgs]]` entries with it and installs it here, so the loop of a join
+//! arriving hours later is started, replaced and stopped like one of the
+//! daemon's start.
 
 use std::sync::Arc;
 
@@ -33,6 +34,7 @@ use crate::config::{AgentConfig, OrgEntry, OrgOverlayMode};
 use crate::enrollment::{
     Asked, EnrollInputs, EnrollOutcome, EnrollingProgram, EnrollingProgramName, apply_enrollment,
 };
+use crate::org_loops::OrgLoops;
 
 /// What `run_cmd` hands over so a join arriving hours later can write the
 /// config the daemon actually loaded and start a supervisor for the result.
@@ -40,7 +42,7 @@ use crate::enrollment::{
 /// A static rather than nine more parameters on `signaling::run`: the
 /// handler is three call-frames deep in the message loop, and every field
 /// here is a process-wide singleton anyway (one config path, one write
-/// lock, one supervisor factory).
+/// lock, one owner of the loops).
 pub struct JoinRuntime {
     /// The config path THIS daemon resolved at startup (perUser vs
     /// machine-global vs `--config`) — never re-resolved, or a
@@ -52,14 +54,10 @@ pub struct JoinRuntime {
     /// FR-155 P3b — the run's one-row gate: a join takes the lock before its
     /// exchange, so its token is spent only with the lock in hand.
     pub gate: crate::one_row::write::Gate,
-    /// Starts a joined org's loop ([`SpawnOrg`]).
-    pub spawn_org: Box<SpawnOrg>,
+    /// Runs the orgs' loops. A join hands it the org's config as it has just
+    /// saved it, never to be read from the file once more.
+    pub loops: Arc<OrgLoops>,
 }
-
-/// Starts a supervised signaling loop for an org, in the place of the one that may run
-/// for it, on the config that is handed over: the org's own, made from the file as the
-/// join saved it. Returns whether a loop runs on it now.
-pub type SpawnOrg = dyn Fn(OrgEntry, AgentConfig) -> bool + Send + Sync;
 
 static JOIN_RUNTIME: std::sync::OnceLock<JoinRuntime> = std::sync::OnceLock::new();
 
@@ -69,10 +67,44 @@ pub fn install(runtime: JoinRuntime) {
     let _ = JOIN_RUNTIME.set(runtime);
 }
 
-/// Handle a pushed `rc:agent.join_org` using the installed runtime.
-/// `cfg` is the calling loop's config (its `server_url` / `machine_id` are
-/// what the enrollment is performed with).
+/// #5343 — the place of a pushed join among them, taken when its frame arrives.
+/// One join is carried out at a time, in the order they came: of two changes of
+/// one org in a row the last has to be what is saved and what runs, and each
+/// makes a request of its own, which can overtake the other's.
+pub struct Place {
+    before: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// Dropped with the place, which lets the next one go.
+    _done: tokio::sync::oneshot::Sender<()>,
+}
+
+/// Takes the next [`Place`]. Not async: the caller takes it on the loop that
+/// reads the frames, before it hands the join to a task.
+pub fn place() -> Place {
+    static LAST: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>> =
+        std::sync::Mutex::new(None);
+    let (done, ends) = tokio::sync::oneshot::channel();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    Place {
+        before: last.replace(ends),
+        _done: done,
+    }
+}
+
+impl Place {
+    /// Waits until the joins before this one are done with.
+    async fn comes(&mut self) {
+        if let Some(before) = self.before.take() {
+            // An error is the end of the one before: it never sends.
+            let _ = before.await;
+        }
+    }
+}
+
+/// Handle a pushed `rc:agent.join_org` using the installed runtime, at its
+/// `place` among them. `cfg` is the calling loop's config (its `server_url` /
+/// `machine_id` are what the enrollment is performed with).
 pub async fn join_from_push(
+    mut place: Place,
     cfg: &AgentConfig,
     enrollment_token: &str,
     label: Option<&str>,
@@ -81,6 +113,7 @@ pub async fn join_from_push(
     let rt = JOIN_RUNTIME
         .get()
         .context("rc:agent.join_org received but no join runtime is installed")?;
+    place.comes().await;
     join_org(
         cfg,
         &rt.config_path,
@@ -130,7 +163,7 @@ pub async fn join_org(
     label: Option<&str>,
     overlay_mode: Option<&str>,
 ) -> Result<JoinOutcome> {
-    let spawn_org = JOIN_RUNTIME.get().map(|rt| &*rt.spawn_org);
+    let loops = JOIN_RUNTIME.get().map(|rt| &*rt.loops);
     let locks = (write_lock, gate);
     let mode = overlay_mode;
     join_and_run(
@@ -140,12 +173,12 @@ pub async fn join_org(
         enrollment_token,
         label,
         mode,
-        spawn_org,
+        loops,
     )
     .await
 }
 
-/// [`join_org`], with what starts the org's loop given, so that a test can be that.
+/// [`join_org`], with what runs the org's loop given, so that a test can be that.
 async fn join_and_run(
     cfg: &AgentConfig,
     config_path: &std::path::Path,
@@ -153,7 +186,7 @@ async fn join_and_run(
     enrollment_token: &str,
     label: Option<&str>,
     overlay_mode: Option<&str>,
-    spawn_org: Option<&SpawnOrg>,
+    loops: Option<&OrgLoops>,
 ) -> Result<JoinOutcome> {
     use crate::one_row::write::{JOIN_EVERY, JOIN_EXCHANGE, JOIN_WITHIN};
     // FR-155 P3b (W16) — the one-row lock before the exchange. The pushed
@@ -349,24 +382,31 @@ async fn join_and_run(
         .find(|o| o.label == joined_label)
         .cloned()
         .context("appended org vanished from the merged config")?;
-    drop(_guard);
-    drop(permit);
 
     // A NEW org needs a supervisor. An EXISTING one needs a RE-start, and
     // only when something it was spawned with actually changed: a running
     // loop holds the config it was given, so a mode written to disk is inert
     // until its loop is rebuilt. Re-starting on every refresh would churn a
     // healthy mesh for nothing.
+    // #5343 — and one whose loop has ended (the org had removed the device and
+    // now adds it again) needs a start, whatever was changed. Not where the
+    // person at the device switched the org off (`org disable`): that keeps
+    // its loop off, as it does at the daemon's start.
     // A flag flip means the whole daemon has to come back before the mesh
     // can work; restarting the org loop alone would just fail its TUN
     // bring-up in a retry cycle.
-    let restart = (was_new || mode_changed) && !flag_flipped;
-    let supervised = match (spawn_org, restart) {
+    let runs = loops.is_none_or(|loops| loops.runs(&entry));
+    let switched_off = !entry.enabled && !runs;
+    if switched_off {
+        info!(org = %joined_label, "join_org: the org is switched off on this device; its loop stays off");
+    }
+    let restart = (was_new || mode_changed || !runs) && !flag_flipped && !switched_off;
+    let supervised = match (loops, restart) {
         // The config that was just saved, not the file once more: another program can
         // have that open again by now, and then the org would be down until the next start.
-        (Some(spawn_org), true) => {
+        (Some(loops), true) => {
             let org_cfg = merged.for_org(&entry);
-            let runs = spawn_org(entry, org_cfg);
+            let runs = loops.run(entry, org_cfg);
             if !runs {
                 warn!(
                     org = %joined_label,
@@ -380,12 +420,16 @@ async fn join_and_run(
         (None, _) => {
             warn!(
                 org = %joined_label,
-                "join_org: no supervisor factory installed; the change applies \
+                "join_org: nothing installed that runs its loop; the change applies \
                  at the next daemon start"
             );
             false
         }
     };
+    // #5343 — only now: the next join saves and starts after this one, so what
+    // runs is what the file says.
+    drop(_guard);
+    drop(permit);
     if was_new {
         info!(org = %joined_label, supervised, "rc:agent.join_org — joined a new org");
         Ok(JoinOutcome::Joined {
@@ -568,6 +612,133 @@ mod tests {
         );
     }
 
+    /// A device in one more org, `acme`, whose loop runs since the daemon's start, on a
+    /// server that answers each join with the same row.
+    struct TwoOrgs {
+        cfg: AgentConfig,
+        path: std::path::PathBuf,
+        _dir: tempfile::TempDir,
+        lock: Arc<tokio::sync::Mutex<()>>,
+        seen: crate::org_loops::test_support::Seen,
+    }
+
+    impl TwoOrgs {
+        async fn new() -> Self {
+            let row = r#"{"agent_id":"aid-acme","tenant_id":"tid-acme","agent_token":"TOK"}"#;
+            let (server, _) =
+                roomler_node_core::pairing::test_http::scripted_server(vec![("200 OK", row)]).await;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let mut cfg = base();
+            cfg.server_url = server;
+            let mut acme = crate::org_loops::test_support::entry("acme", "tid-acme");
+            acme.server_url = cfg.server_url.clone();
+            cfg.orgs = vec![acme];
+            crate::config::save(&path, &cfg).unwrap();
+            let ends_after = std::time::Duration::from_millis(20);
+            let seen = crate::org_loops::test_support::Seen::new(&cfg, ends_after);
+            assert!(
+                seen.loops
+                    .run(cfg.orgs[0].clone(), cfg.for_org(&cfg.orgs[0]))
+            );
+            assert_eq!(seen.said().await, ["acme up off"]);
+            Self {
+                cfg,
+                path,
+                _dir: dir,
+                lock: Arc::new(tokio::sync::Mutex::new(())),
+                seen,
+            }
+        }
+
+        async fn join(&self, mode: Option<&str>) -> JoinOutcome {
+            let gate = crate::one_row::write::Gate::off();
+            let locks = (self.lock.clone(), &gate);
+            let loops = Some(&*self.seen.loops);
+            join_and_run(&self.cfg, &self.path, locks, "a-token", None, mode, loops)
+                .await
+                .expect("the server answers")
+        }
+
+        fn saved(&self) -> OrgEntry {
+            crate::config::load(&self.path).unwrap().orgs.remove(0)
+        }
+    }
+
+    fn refreshed(restarted: bool) -> JoinOutcome {
+        JoinOutcome::Refreshed {
+            label: "acme".into(),
+            restarted,
+            restart_required: false,
+        }
+    }
+
+    /// #5343 — an administrator changes the mode of an org that was there when the
+    /// daemon started: its one loop is replaced, and a push that changes nothing leaves
+    /// it alone.
+    #[tokio::test]
+    async fn a_pushed_change_replaces_the_loop_of_an_org_from_the_start() {
+        let at = TwoOrgs::new().await;
+        assert_eq!(at.join(Some("netstack")).await, refreshed(true));
+        let said = at.seen.said().await;
+        assert_eq!(said, ["acme down", "tid-acme free", "acme up on"]);
+        assert_eq!(at.seen.up("tid-acme"), (1, 1), "never two at once");
+        assert_eq!(at.saved().overlay_mode, OrgOverlayMode::Netstack);
+
+        assert_eq!(at.join(Some("netstack")).await, refreshed(false));
+        assert_eq!(at.join(None).await, refreshed(false));
+        assert_eq!(at.seen.said().await, [""; 0]);
+    }
+
+    /// #5343 — the org removed the device and then adds it again, with the daemon
+    /// running: the loop that had ended begins again, though no mode changed.
+    #[tokio::test]
+    async fn a_pushed_join_starts_the_loop_that_had_ended() {
+        let at = TwoOrgs::new().await;
+        at.seen.refuse("tid-acme");
+        assert_eq!(at.seen.said().await, ["acme down", "tid-acme free"]);
+        assert_eq!(at.join(None).await, refreshed(true));
+        assert_eq!(at.seen.said().await, ["acme up off"]);
+    }
+
+    /// #5343 — an org that is switched off on the device (`org disable`) has no loop,
+    /// and a push starts none: what it says is saved for when it is switched on.
+    #[tokio::test]
+    async fn a_push_starts_no_loop_for_an_org_that_is_switched_off() {
+        let at = TwoOrgs::new().await;
+        let mut file = crate::config::load(&at.path).unwrap();
+        file.orgs[0].enabled = false;
+        crate::config::save(&at.path, &file).unwrap();
+        at.seen.refuse("tid-acme");
+        at.seen.said().await;
+        assert_eq!(at.join(Some("netstack")).await, refreshed(false));
+        assert_eq!(at.seen.said().await, [""; 0]);
+        assert_eq!(at.saved().overlay_mode, OrgOverlayMode::Netstack);
+    }
+
+    /// #5343 — pushed joins are carried out one at a time, in the order their frames
+    /// came, whichever task runs first.
+    #[tokio::test]
+    async fn pushed_joins_keep_their_order() {
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (first, second, third) = (place(), place(), place());
+        let come = |mut place: Place, n: u8, takes_ms: u64| {
+            let order = order.clone();
+            async move {
+                place.comes().await;
+                order.lock().unwrap().push(n);
+                tokio::time::sleep(std::time::Duration::from_millis(takes_ms)).await;
+                order.lock().unwrap().push(n);
+            }
+        };
+        tokio::join!(come(third, 3, 0), come(second, 2, 5), come(first, 1, 20));
+        assert_eq!(*order.lock().unwrap(), [1, 1, 2, 2, 3, 3]);
+        // One whose task ended early lets the next one go.
+        let (gone, mut next) = (place(), place());
+        drop(gone);
+        next.comes().await;
+    }
+
     /// A join starts its org's loop on the config it has just saved: another program has
     /// the file open again from then on, and nothing reads it once more. What the join
     /// answers is whether that loop runs.
@@ -586,19 +757,22 @@ mod tests {
             crate::config::save(&path, &cfg).unwrap();
             let lock = Arc::new(tokio::sync::Mutex::new(()));
             let gate = crate::one_row::write::Gate::off();
-            let ran = std::sync::Mutex::new(Vec::new());
-            let join = async |mode: Option<&str>, runs: bool| {
-                let of = path.clone();
-                let given = Arc::new(std::sync::Mutex::new(Vec::new()));
-                let told = given.clone();
-                let spawn: Box<SpawnOrg> = Box::new(move |org, cfg: AgentConfig| {
-                    let holder = Holder::of(&of, Kind::Batch);
+            let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            let told = ran.clone();
+            let loops = OrgLoops::new(
+                &cfg,
+                stopped,
+                Box::new(move |org, cfg: AgentConfig, mut stop| {
                     let net = cfg.derived_netstack;
-                    told.lock()
-                        .unwrap()
-                        .push((org.label, cfg.agent_token, net, holder));
-                    runs
-                });
+                    told.lock().unwrap().push((org.label, cfg.agent_token, net));
+                    tokio::spawn(async move {
+                        let _ = stop.wait_for(|stop| *stop).await;
+                    })
+                }),
+                Box::new(|_| Box::pin(async {})),
+            );
+            let join = async |mode: Option<&str>, runs: bool| {
                 let locks = (lock.clone(), &gate);
                 let outcome = join_and_run(
                     &cfg,
@@ -607,13 +781,18 @@ mod tests {
                     "a-token",
                     Some("acme"),
                     mode,
-                    Some(&*spawn),
+                    Some(&loops),
                 )
                 .await
                 .expect("it was free until the loop was started");
-                for (label, token, net, _holder) in given.lock().unwrap().drain(..) {
-                    ran.lock().unwrap().push((label, token, net));
+                // One thread: no loop has begun when the join returns. The file is held
+                // from here until this one has.
+                let holder = Holder::of(&path, Kind::Batch);
+                let before = ran.lock().unwrap().len();
+                while runs && ran.lock().unwrap().len() == before {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 }
+                drop(holder);
                 outcome
             };
             let label = || "acme".to_string();
@@ -628,10 +807,11 @@ mod tests {
             };
             assert_eq!(join(None, true).await, joined(true));
             assert_eq!(join(Some("netstack"), true).await, refreshed(true, false));
+            // The daemon stops: the change is saved, and the next start runs it.
+            stop.send_replace(true);
             assert_eq!(join(Some("off"), false).await, refreshed(false, true));
-            let ran = ran.into_inner().unwrap();
             let one = |net| (label(), "TOK".to_string(), net);
-            assert_eq!(ran, [one(false), one(true), one(false)]);
+            assert_eq!(*ran.lock().unwrap(), [one(false), one(true)]);
         };
         let run = move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -647,9 +827,14 @@ mod tests {
     #[test]
     fn the_loop_of_a_joined_org_is_started_with_no_second_read() {
         let source = include_str!("app.rs").replace("\r\n", "\n");
-        let from = source.find("spawn_org: Box::new(").expect("it is there");
-        let to = from + source[from..].find("\n            }),\n").expect("its end");
+        let from = source.find("let start_org = move |").expect("it is there");
+        let to = from + source[from..].find("\n        };\n").expect("its end");
         let starts = &source[from..to];
+        assert_eq!(
+            source.matches("signaling::run(").count(),
+            2,
+            "and the primary's"
+        );
         assert!(starts.contains("signaling::run("), "the whole of it");
         assert!(!starts.contains("config::load"), "{starts}");
         assert!(!starts.contains("config_path"), "{starts}");

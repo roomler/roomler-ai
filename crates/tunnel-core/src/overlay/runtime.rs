@@ -34,6 +34,8 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 use super::WgKeypair;
+use super::adapters::{self, Adapters};
+use super::carrier_plane::PlaneView;
 use super::direct;
 use super::dns;
 use super::dns_probe;
@@ -61,10 +63,18 @@ use roomler_ai_remote_control::signaling::{ClientMsg, IceServer, NetmapPeer, Ove
 mod establish;
 mod follow;
 mod inbound;
+#[cfg(test)]
+mod kept_sockets_tests;
+mod own_addresses;
+#[cfg(test)]
+mod own_addresses_tests;
 mod relay_try;
 mod route_guard;
+#[cfg(test)]
+mod route_guard_beat_tests;
 
 use establish::*;
+use own_addresses::OwnAddresses;
 use relay_try::*;
 // Path-compat re-export: `tun.rs` purge names these as
 // `crate::overlay::runtime::SPLIT_DEFAULT_V4`/`_V6`.
@@ -674,15 +684,39 @@ enum Built {
 ///   forget→re-request ABA a plain "is in flight" set would have.
 /// * Call sites that would start duplicate work consult `in_flight` first
 ///   (see the per-alias docs below for each pipeline's specifics).
+/// * What supersedes a relay build also ENDS it ([`runs`](Self::runs)). One that only
+///   lost its epoch went on for the rest of its 90 s: it waited or dialled at the address
+///   that the pair's next build has too, and the peer that shook hands with it was on a
+///   carrier that nobody had at this end.
 struct EpochQueue<T> {
     in_flight: HashMap<ObjectId, u64>,
+    /// The task of the epoch in `in_flight`, for a pipeline that hands it over.
+    tasks: HashMap<ObjectId, tokio::task::AbortHandle>,
     epoch: u64,
     tx: mpsc::Sender<T>,
 }
 
 impl<T> EpochQueue<T> {
+    fn new(tx: mpsc::Sender<T>) -> Self {
+        Self {
+            in_flight: HashMap::new(),
+            tasks: HashMap::new(),
+            epoch: 0,
+            tx,
+        }
+    }
+    /// `task` does the work that was stamped last for `node`.
+    fn runs(&mut self, node: ObjectId, task: tokio::task::AbortHandle) {
+        self.tasks.insert(node, task);
+    }
+    fn end(&mut self, node: &ObjectId) {
+        if let Some(task) = self.tasks.remove(node) {
+            task.abort();
+        }
+    }
     /// Stamp new in-flight work for `node` (supersedes any prior stamp).
     fn stamp(&mut self, node: ObjectId) -> u64 {
+        self.end(&node);
         self.epoch += 1;
         self.in_flight.insert(node, self.epoch);
         self.epoch
@@ -690,13 +724,14 @@ impl<T> EpochQueue<T> {
     /// Invalidate any in-flight work for `node` — its completion will be
     /// dropped on arrival.
     fn invalidate(&mut self, node: &ObjectId) {
+        self.end(node);
         self.in_flight.remove(node);
     }
     /// `true` iff `(node, epoch)` is still the CURRENT work for its peer;
     /// clears the entry either way (the completion consumes the slot).
     fn take_if_current(&mut self, node: &ObjectId, epoch: u64) -> bool {
         if self.in_flight.get(node) == Some(&epoch) {
-            self.in_flight.remove(node);
+            self.invalidate(node);
             true
         } else {
             false
@@ -1310,6 +1345,9 @@ pub struct OverlayRuntime {
     /// configured. #3562 — also why a setup that failed withdrew the offer
     /// ([`super::nat::OfferTracker`]).
     route_offer_withheld: Option<String>,
+    /// #5310 — that this runtime's first routes came after a join without them, for
+    /// `roomler status` ([`offered_late`]). A connected client may miss them.
+    route_offered_late: Option<String>,
     /// #3562 — whether this exit serves IPv6, as its join states it: `None`
     /// for a node that offers no default route, or with
     /// `ROOMLERD_EXIT_V6_STATEMENT=0`.
@@ -1409,6 +1447,8 @@ pub struct OverlayRuntime {
     /// ([`data_proof_enabled`](crate::overlay::direct::data_proof_enabled), read once
     /// at construction).
     data_proof: bool,
+    /// #3471 — where this runtime asks for the computer's addresses: with the plane.
+    adapters: &'static crate::look::Look<Arc<Adapters>>,
     /// P1 (S6) test hook — when non-zero, the Netmap arm sleeps this long at its
     /// top (async — the arm is genuinely busy on the loop for the duration).
     /// Lets `control_stall_does_not_delay_outbound` prove a fat control arm can
@@ -1416,6 +1456,12 @@ pub struct OverlayRuntime {
     /// netmaps of whatever test ran beside it.
     #[cfg(test)]
     test_netmap_stall_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// #3471 test hook: the route guard's beat, in place of [`route_guard_cadence`]'s.
+    #[cfg(test)]
+    test_route_tick: Option<Duration>,
+    /// The network's changes, from the test instead of the host's monitor.
+    #[cfg(test)]
+    test_net_watch: Option<tokio::sync::broadcast::Receiver<super::netstate::NetDelta>>,
 }
 
 /// Opens the node's `/derp` WS (the agent owns `server_url` + the token +
@@ -1568,6 +1614,7 @@ fn build_overlay_view(
         // and DNS bring-up state (S2).
         exit_node: None,
         route_offer_withheld: None,
+        route_offered_late: None,
         host_firewall: None,
         dns: None,
         srflx: None,
@@ -1617,6 +1664,7 @@ impl OverlayRuntime {
             key_epoch: 0,
             advertised_routes: Vec::new(),
             route_offer_withheld: None,
+            route_offered_late: None,
             exit_serves_v6: None,
             peer_view: None,
             org_primary: false,
@@ -1638,8 +1686,13 @@ impl OverlayRuntime {
             follow_mbb: crate::overlay::direct::follow_mbb_enabled(),
             relay_try: RelayTry::from_env(),
             data_proof: crate::overlay::direct::data_proof_enabled(),
+            adapters: &adapters::HERE,
             #[cfg(test)]
             test_netmap_stall_ms: Arc::default(),
+            #[cfg(test)]
+            test_route_tick: None,
+            #[cfg(test)]
+            test_net_watch: None,
         }
     }
 
@@ -1660,6 +1713,7 @@ impl OverlayRuntime {
             key_epoch: 0,
             advertised_routes: Vec::new(),
             route_offer_withheld: None,
+            route_offered_late: None,
             exit_serves_v6: None,
             peer_view: None,
             org_primary: false,
@@ -1681,8 +1735,13 @@ impl OverlayRuntime {
             follow_mbb: crate::overlay::direct::follow_mbb_enabled(),
             relay_try: RelayTry::from_env(),
             data_proof: crate::overlay::direct::data_proof_enabled(),
+            adapters: &adapters::HERE,
             #[cfg(test)]
             test_netmap_stall_ms: Arc::default(),
+            #[cfg(test)]
+            test_route_tick: None,
+            #[cfg(test)]
+            test_net_watch: None,
         }
     }
 
@@ -1731,6 +1790,9 @@ impl OverlayRuntime {
         mut self,
         plane: Option<Arc<super::carrier_plane::CarrierPlane>>,
     ) -> Self {
+        if let Some(plane) = &plane {
+            self.adapters = plane.adapters();
+        }
         self.carrier_plane = plane;
         self
     }
@@ -2054,6 +2116,7 @@ impl OverlayRuntime {
             view.exit_node = exit_status;
             // FR-97 P0b — why this node offers no routes it was configured to.
             view.route_offer_withheld = self.route_offer_withheld.clone();
+            view.route_offered_late = self.route_offered_late.clone();
             // S2 — ditto for the DNS bring-up outcome.
             view.dns = self.dns_status.clone();
             // NAT-traversal — ditto for the srflx gather outcome. An empty
@@ -2160,9 +2223,17 @@ impl OverlayRuntime {
     /// #3562 — publish the tracker's offer where the join, the view and the
     /// ingress scope read it.
     fn mirror_offer(&mut self, t: &super::nat::OfferTracker) {
+        // The join before this one had no route, and said why.
+        let had_none = self.route_offer_withheld.is_some();
         self.advertised_routes = t.offer().routes.clone();
         self.route_offer_withheld = t.offer().withheld.clone();
         self.exit_serves_v6 = t.exit_serves_v6();
+        if had_none && let Some(late) = offered_late(&self.advertised_routes) {
+            warn!("overlay: {late}");
+            self.route_offered_late = Some(late);
+        } else if self.route_offer_withheld.is_some() {
+            self.route_offered_late = None;
+        }
     }
 
     /// #3562 — run a [`rejoin_plan`] on the live socket. `false` when the
@@ -2195,6 +2266,42 @@ impl OverlayRuntime {
     /// node's overlay IP), brings up the TUN + inbound writer, then
     /// steady-state pumps TUN traffic and applies netmap deltas.
     pub async fn run(mut self, mut events: mpsc::Receiver<OverlayEvent>, endpoints: Vec<String>) {
+        // #3471 — what a look at the LAN found before the loop can bind anew.
+        let mut found_lan: Option<Vec<Ipv4Addr>> = None;
+
+        // #5310 — what an earlier router left here is being undone, and no route is
+        // offered before that is over. A client takes a router's subnets in as it installs
+        // its connection to it, and a published one never does so later: with a first join
+        // that has no route it would keep a connection without them. So that join waits for
+        // the undo, however it ends, and not for long. Nothing else of the daemon does.
+        if super::nat::joins_behind_an_undo(&self.advertised_routes, self.netstack_socks.is_some())
+        {
+            let waits = super::nat::join_waits();
+            let over = tokio::time::timeout(waits, super::nat::way_is_clear());
+            let mut over = std::pin::pin!(over);
+            loop {
+                tokio::select! {
+                    over = &mut over => {
+                        if over.is_err() {
+                            warn!(
+                                waited_s = waits.as_secs(), routes = ?self.advertised_routes,
+                                "overlay: Windows has not undone yet what an earlier router on this device left; this device joins without its routes, and offers them as soon as it has (#5310)"
+                            );
+                        }
+                        break;
+                    }
+                    event = events.recv() => match event {
+                        Some(OverlayEvent::Reattach { outbound }) => {
+                            self.outbound.swap(outbound);
+                        }
+                        Some(OverlayEvent::LanFound { lan_ips }) => found_lan = Some(lan_ips),
+                        Some(_) => {} // pre-join; ignore
+                        None => return,
+                    }
+                }
+            }
+        }
+
         // FR-97 P0b — offer `/0` and subnet routes only if this host can
         // forward and NAT for the overlay, decided BEFORE the first join: every
         // join below sends `advertised_routes`, and `nat::enable` (after the
@@ -2224,7 +2331,8 @@ impl OverlayRuntime {
         // relay. Off in Direct mode (the test/helper path) and when disabled.
         // `mut` — the srflx gather (below, after the first netmap) records the
         // punch socket into it (Phase C).
-        let mut direct_ctx = self.setup_direct().await;
+        let mut own = OwnAddresses::new(self.adapters);
+        let mut direct_ctx = self.setup_direct(&mut own).await;
         // R3 — the non-plane half of the advertised set (agent-config
         // extras), kept so a rebuild can recompose `advertised` from the NEW
         // plane instead of replaying the startup snapshot.
@@ -2248,9 +2356,6 @@ impl OverlayRuntime {
         } else {
             info!("overlay: rc:overlay.join sent");
         }
-
-        // #3471 — what a look at the LAN found before the loop can bind anew.
-        let mut found_lan: Option<Vec<Ipv4Addr>> = None;
 
         // Phase 1 — wait for the first full netmap (it carries self_ip).
         let (self_ip, network, first_peers) = loop {
@@ -2457,21 +2562,20 @@ impl OverlayRuntime {
         // here so an inbound INIT is read even before any peer is installed (an
         // exit with no other direct peers would otherwise never spawn a recv
         // loop for its public socket).
-        let mut direct_events = if direct_ctx.is_some()
-            && (direct::public_direct_enabled() || direct::srflx_enabled())
-        {
-            if let Some(ctx) = &direct_ctx {
-                for (_ip, s) in &ctx.socks {
-                    wg.ensure_direct_demux(s.clone());
-                }
-                if let Some(ps) = &ctx.public_sock {
-                    wg.ensure_direct_demux(ps.clone());
-                }
+        //
+        // #5346 — also without a socket now: the first may come with a rebuild. And with
+        // both tiers off nobody may leave the events lying there: each one holds the
+        // socket it came in on, which then keeps its port through every rebuild.
+        let accepts = direct::public_direct_enabled() || direct::srflx_enabled();
+        if accepts && let Some(ctx) = &direct_ctx {
+            for (_ip, s) in &ctx.socks {
+                wg.ensure_direct_demux(s.clone());
             }
-            wg.take_direct_events()
-        } else {
-            None
-        };
+            if let Some(ps) = &ctx.public_sock {
+                wg.ensure_direct_demux(ps.clone());
+            }
+        }
+        let mut direct_events = wg.take_direct_events().filter(|_| accepts);
 
         // Phase C (D5) — spawn the srflx keepalive/re-gather task. It re-queries
         // the PINNED STUN server on the punch socket every interval (via the
@@ -2542,6 +2646,8 @@ impl OverlayRuntime {
         // interface-event storms.
         let mut pending_rebuild: Option<&'static str> = left_behind.then_some("plane-rebind");
         let mut last_rebuild: Option<Instant> = None;
+        // #5346 — the plane's sockets that stay through its rebuild, by its last teardown.
+        let mut plane_stay: Arc<[std::net::SocketAddr]> = Arc::default();
         let mut last_netcheck: Option<Instant> = None;
 
         // Latest netmap view (node_id → peer), so the fallback sweep can drive
@@ -2751,6 +2857,10 @@ impl OverlayRuntime {
             debug!("overlay: net-change consumer disabled (OVERLAY_ROUTE_EVENTS=0)");
             None
         };
+        #[cfg(test)]
+        if let Some(from_the_test) = self.test_net_watch.take() {
+            net_watch = Some(from_the_test);
+        }
         let mut last_route_wave: Option<Instant> = None;
         // #1282 — set by the event arm's trailing edge, consumed by the tick it
         // pulled forward, so a wave an EVENT caused is not read as the blind
@@ -2784,6 +2894,8 @@ impl OverlayRuntime {
             net_watch.is_some(),
             crate::env::node_env("OVERLAY_ROUTE_TICK_SECS"),
         );
+        #[cfg(test)]
+        let route_cadence = self.test_route_tick.unwrap_or(route_cadence);
         let mut route_guard = tokio::time::interval(route_cadence);
         route_guard.tick().await;
         info!(
@@ -2895,26 +3007,14 @@ impl OverlayRuntime {
         // rc.211 — off-loop relay carrier builds (see `RelayBuildQueue`).
         // Created before the FIRST install so the startup batch can spawn too.
         let (built_tx, mut built_rx) = mpsc::channel::<BuiltRelay>(16);
-        let mut relay_bq = RelayBuildQueue {
-            in_flight: HashMap::new(),
-            epoch: 0,
-            tx: built_tx,
-        };
+        let mut relay_bq = RelayBuildQueue::new(built_tx);
         // rc.218 — off-loop relay ALLOCATES (see `RelayAllocQueue`).
         // FR-19 P4b — off-loop org-relay binds, the same shape as the TURN
         // allocate queue right below.
         let (org_tx, mut org_rx) = mpsc::channel::<OrgBindDone>(16);
-        let mut org_q = OrgBindQueue {
-            in_flight: HashMap::new(),
-            epoch: 0,
-            tx: org_tx,
-        };
+        let mut org_q = OrgBindQueue::new(org_tx);
         let (alloc_tx, mut alloc_rx) = mpsc::channel::<AllocDone>(16);
-        let mut alloc_q = RelayAllocQueue {
-            in_flight: HashMap::new(),
-            epoch: 0,
-            tx: alloc_tx,
-        };
+        let mut alloc_q = RelayAllocQueue::new(alloc_tx);
         self.install_peers(
             &mut wg,
             &mut by_node,
@@ -2954,10 +3054,12 @@ impl OverlayRuntime {
         let mut reupgrade_ticks: u32 = 0;
 
         // rc.206 — serializes the DETACHED route-guard re-assert (see the
-        // `route_guard.tick()` arm): an owned `try_lock` drops any tick whose
-        // predecessor batch is still running, so a slow Windows `netsh` sweep
-        // never stacks concurrent delete-then-add mutations on the same prefix.
-        let route_reassert_lock = Arc::new(tokio::sync::Mutex::new(()));
+        // `route_guard.tick()` arm): a tick whose predecessor is still running
+        // begins no pass, so a slow Windows sweep never stacks concurrent
+        // delete-then-add mutations on the same prefix. #3471 — the adapter's
+        // passes, off this runtime's threads on Windows, and mute from the end of
+        // this function on, however it ends (`route_pass`).
+        let passes = super::route_pass::Passes::on(tun.os_name());
 
         // P8 — resume-from-suspend detector state (see `resumed_from_suspend`):
         // one (monotonic, wall) sample per sweep tick.
@@ -3110,6 +3212,14 @@ impl OverlayRuntime {
                         }));
                     }
                 }
+                // #5310 — what an earlier router had left on this host is undone: the
+                // retry that waited for that comes now, not with its backoff.
+                _ = super::nat::way_is_clear(),
+                    if nat_task.is_none() && offer_tracker.is_behind_an_undo() =>
+                {
+                    offer_tracker.way_cleared(Instant::now());
+                    nat_retry_tick.reset_immediately();
+                }
                 // #3562 — a retry's outcome. Still failing: revert off-loop,
                 // and re-join only if the failing step changed. Recovered: the
                 // new guard serves, and the offer goes back to the server at
@@ -3125,6 +3235,8 @@ impl OverlayRuntime {
                     };
                     let changed =
                         offer_tracker.on_retry(retried, Instant::now(), rand::random::<f64>());
+                    // The status follows a new reason, which alone is no re-join.
+                    self.mirror_offer(&offer_tracker);
                     if offer_tracker.withdrawn() {
                         pending_revert = Some(crate::start::blocking(move || drop(guard)));
                     } else {
@@ -3134,7 +3246,6 @@ impl OverlayRuntime {
                         drop(crate::start::blocking(move || drop(old)));
                     }
                     if changed {
-                        self.mirror_offer(&offer_tracker);
                         log_offer_change(&offer_tracker);
                         wg.set_local_scope(Some(self_v4), &self.advertised_routes);
                         let plan = rejoin_plan(
@@ -3499,6 +3610,8 @@ impl OverlayRuntime {
                         // P3 PR-A — same clean slate in the monitor (probe
                         // bookkeeping survives, like `upgrade_probes` does).
                         self.shadow(|s| s.mon.on_resume());
+                        // #3471 — a question from before the sleep does not count.
+                        self.adapters.changed();
                         // R3 — a laptop resumes on a DIFFERENT network more
                         // often than the same one, and the old sockets are
                         // pinned (IP_UNICAST_IF) to pre-sleep interfaces —
@@ -3526,7 +3639,7 @@ impl OverlayRuntime {
                     if let Some(reason) = pending_rebuild {
                         let rebuild_due =
                             last_rebuild.is_none_or(|t| t.elapsed() >= REBUILD_COOLDOWN);
-                        if rebuild_due {
+                        if rebuild_due && self.can_rebuild(&mut own) {
                             pending_rebuild = None;
                             last_rebuild = Some(Instant::now());
                             let t0 = Instant::now();
@@ -3536,10 +3649,15 @@ impl OverlayRuntime {
                             if let Some(h) = srflx_keepalive.take() {
                                 h.abort();
                             }
+                            // #5346 — the plane may have let one more go since the
+                            // teardown: its list was a newer one.
+                            let plane = self.carrier_plane.as_ref();
+                            let stay = plane.map(|p| p.still_reads(&plane_stay));
                             let stun_rx = self
                                 .rebuild_direct_plane_sockets(
                                     &mut wg, &mut by_node, &mut upgrade_probes, &mut relay,
-                                    &mut relay_bq, &mut alloc_q, &tun, &mut direct_ctx,
+                                    &mut relay_bq, &mut alloc_q, &tun, &mut direct_ctx, &mut own,
+                                    &stay.unwrap_or_default(),
                                 )
                                 .await;
                             // Fresh join FROM THE NEW PLANE (the server's
@@ -3741,13 +3859,14 @@ impl OverlayRuntime {
                     // re-poll a sibling arm while the chosen handler awaits), so
                     // outbound packets piled unread in the wintun ring → ~1.8 s
                     // Windows RTT (lossless, just delayed) vs Linux's ~40 ms (one
-                    // fast `ip route replace`). The owned `try_lock` drops a tick
-                    // whose predecessor is still running (a slow batch must never
-                    // stack concurrent delete-then-add on the same prefix) and
-                    // releases on task end/panic. Worst case a since-removed peer
+                    // fast `ip route replace`). A tick whose predecessor is still
+                    // running begins no pass (a slow batch must never
+                    // stack concurrent delete-then-add on the same prefix); its
+                    // end or panic frees the next. Worst case a since-removed peer
                     // leaves a harmless dangling /32 to a dead overlay IP (traffic
                     // there drops anyway; `store=active` clears on reboot).
-                    if let Ok(guard) = route_reassert_lock.clone().try_lock_owned() {
+                    // A pulled tick stands for a change of the network (#3471).
+                    if let Some(pass) = passes.begin(pulled) {
                         let tun2 = tun.clone();
                         // rc.285 — the wave runs the DECLARATIVE defended set
                         // (every peer /32, every installed router peer's
@@ -3763,10 +3882,7 @@ impl OverlayRuntime {
                             crate::evidence::ROUTE_WAVES_PULLED
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        tokio::spawn(async move {
-                            let _guard = guard;
-                            run_defense_wave(tun2, set).await;
-                        });
+                        pass.run(run_defense_wave(tun2, set));
                     }
                     // P5 — the exit split-default /1 re-assert stays INLINE (NOT
                     // detached): a background task with a stale `split` snapshot
@@ -3786,6 +3902,21 @@ impl OverlayRuntime {
                             tun.add_cidr_route(cidr).await.ok();
                         }
                         warn_if_slow("arm:route_guard(exit /1)", t0);
+                    }
+                },
+                // #3471 — a change of the network came while a pass waited for
+                // Windows (or this overlay's first beat while the last one's did),
+                // and that pass is back: the one that is owed, of what is to be
+                // defended now.
+                _ = passes.owed() => {
+                    if let Some(pass) = passes.begin(true) {
+                        last_route_wave = Some(Instant::now());
+                        let set = defended_routes(&by_node, &current_peers, self_v4, |pk| {
+                            wg.peer_subnets(pk)
+                        });
+                        crate::evidence::ROUTE_WAVES_EVENT
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        pass.run(run_defense_wave(tun.clone(), set));
                     }
                 },
                 // P4 — OS route-table change → re-assert NOW (same body as the
@@ -3858,24 +3989,13 @@ impl OverlayRuntime {
                                         netchange_poke_due = true;
                                         last_netchange_poke = Some(Instant::now());
                                     }
-                                    let mut now_ips = direct::gather_lan_ips();
-                                    now_ips.sort_unstable();
-                                    let mut plane_ips: Vec<Ipv4Addr> = direct_ctx
-                                        .as_ref()
-                                        .map(|c| c.my_ips.clone())
-                                        .unwrap_or_default();
-                                    plane_ips.sort_unstable();
-                                    if now_ips != plane_ips {
-                                        info!(
-                                            ?now_ips, ?plane_ips,
-                                            "overlay: LAN address set changed — scheduling a direct-plane rebuild"
-                                        );
-                                        if let Some(plane) = &self.carrier_plane {
-                                            plane.request_rebuild("net-change", false);
-                                        } else {
-                                            pending_rebuild = Some("net-change");
-                                        }
-                                    }
+                                    // #3471 — compared where the answer comes in, the
+                                    // arm below.
+                                    own.ask();
+                                } else if delta.material && self.carrier_plane.is_some() {
+                                    // #5346 — this loop has the plane's last rebuild
+                                    // still before it, and the plane needs another.
+                                    own.ask();
                                 }
                             }
                             // netstate PR-2 — the MAJOR fast lane: the network
@@ -3958,7 +4078,7 @@ impl OverlayRuntime {
                                     material = delta.material, first = %summary_short,
                                     "overlay: network change — re-asserting peer routes now (netstate event-driven; heartbeat tick is the backstop)"
                                 );
-                                if let Ok(guard) = route_reassert_lock.clone().try_lock_owned() {
+                                if let Some(pass) = passes.begin(true) {
                                     let tun2 = tun.clone();
                                     // rc.285 — the same declarative set as the
                                     // tick arm. A VPN connect is exactly the
@@ -3971,10 +4091,7 @@ impl OverlayRuntime {
                                     // #1282 — attribute the wave to the EVENT arm.
                                     crate::evidence::ROUTE_WAVES_EVENT
                                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    tokio::spawn(async move {
-                                        let _guard = guard;
-                                        run_defense_wave(tun2, set).await;
-                                    });
+                                    pass.run(run_defense_wave(tun2, set));
                                 }
                                 // P5 exit /1 — INLINE for the same teardown-
                                 // mutual-exclusion reason as the tick arm.
@@ -4034,6 +4151,13 @@ impl OverlayRuntime {
                             net_watch = None;
                             route_guard = tokio::time::interval(ROUTE_GUARD_TICK);
                         }
+                    }
+                },
+                // #3471 — this computer has said its addresses: what the loop asked
+                // after a change, or for the rebuild that the next tick goes on with.
+                listed = own.answer() => {
+                    if self.addresses_are_in(&mut own, listed, direct_ctx.as_ref(), &mut pending_rebuild) {
+                        fallback.reset_immediately();
                     }
                 },
                 // W5 — the plane's shared srflx state changed (mapping moved,
@@ -4241,16 +4365,17 @@ impl OverlayRuntime {
                     }
                 } => {
                     match pev {
-                        Some(super::carrier_plane::PlaneEvent::Teardown { ack }) => {
+                        Some(super::carrier_plane::PlaneEvent::Teardown { ack, stay }) => {
                             let t_arm = Instant::now();
-                            self.teardown_direct_carriers(
+                            let stayed = self.teardown_direct_carriers(
                                 &mut wg, &mut by_node, &mut upgrade_probes,
-                                &mut relay, &mut relay_bq, &mut alloc_q, &tun,
+                                &mut relay, &mut relay_bq, &mut alloc_q, &tun, &stay,
                             ).await;
                             // Our view of the old sockets goes too — holding
                             // it would keep the ports alive past the ack.
                             direct_ctx = None;
-                            self.shadow(|s| s.mon.on_local_rebuild());
+                            self.shadow(|s| s.mon.on_local_rebuild(&stayed));
+                            plane_stay = stay;
                             let _ = ack.send(()).await;
                             warn_if_slow("arm:plane_teardown", t_arm);
                         }
@@ -4700,30 +4825,11 @@ impl OverlayRuntime {
                                 &peer_node_id, &mut wg, &mut by_node, r,
                                 &mut upgrade_probes, &mut relay_bq,
                             ).await;
-                            let mut link = r.force_derp(peer_node_id, Duration::from_millis(ttl_ms), derp_url.as_deref());
-                            // rc.222 — stamp-only + an INSTALLED TURN relay for
-                            // the pair: tear it down NOW and rebuild under the
-                            // pin. The server just certified the pair's TURN
-                            // broken, and a half-dead (one-way) relay keeps rx
-                            // alive, so the liveness sweep would never cycle it
-                            // (the field-observed ZOMBIE wedge). Direct
-                            // carriers are left alone — the escalation is about
-                            // the TURN tier.
-                            if link.is_none()
-                                && by_node.get(&peer_node_id).is_some_and(|e| !e.is_direct)
-                                && let Some(e) = by_node.remove(&peer_node_id)
-                            {
-                                wg.remove_peer(&e.pubkey).await;
-                                del_peer_route_if_unowned(&tun, &by_node, e.overlay_ip).await;
-                                r.forget(&peer_node_id);
-                                if let Some(cfg) = current_peers
-                                    .get(&peer_node_id)
-                                    .and_then(peer_config_from_netmap)
-                                {
-                                    r.request(peer_node_id, cfg.clone()).await;
-                                    link = r.maybe_complete(peer_node_id, &cfg);
-                                }
-                            }
+                            let pin = Duration::from_millis(ttl_ms);
+                            let link = self.pin_to_derp(
+                                &mut wg, &mut by_node, &tun, r, &current_peers,
+                                peer_node_id, pin, derp_url.as_deref(),
+                            ).await;
                             if let Some(link) = link {
                                 let t0 = Instant::now();
                                 self.install_ready(&mut wg, &mut by_node, &tun, link, &mut relay_bq).await;
@@ -4765,6 +4871,9 @@ impl OverlayRuntime {
                 },
             }
         }
+
+        // #3471 — from here on nothing is defended: a pass that is out writes no more.
+        passes.over();
 
         // P5 — revert exit-node default routing on a clean exit (WS disconnect /
         // shutdown). An UNCLEAN exit self-heals too (the OS default was never
@@ -4903,8 +5012,8 @@ pub(super) fn rejoin_plan(
     plan
 }
 
-/// FR-97 P0b — say that the host offers nothing, and why: it cannot serve, or it could
-/// not be asked yet.
+/// FR-97 P0b — say that the host offers nothing, and why: it cannot serve, or it was
+/// not asked yet.
 fn log_withheld(offer: &super::nat::RouteOffer) {
     let Some(why) = &offer.withheld else { return };
     if offer.unasked.is_empty() {
@@ -4912,8 +5021,25 @@ fn log_withheld(offer: &super::nat::RouteOffer) {
             "overlay: route offer WITHHELD (no /0, no subnet route advertised): this host cannot forward or NAT for its peers");
     } else {
         warn!(reason = %why, routes = ?offer.unasked,
-            "overlay: no route is offered yet: this host was not asked whether it can forward and NAT for its peers; it is asked again");
+            "overlay: no route is offered yet; this host is asked again whether it can forward and NAT for its peers");
     }
+}
+
+/// #5310 — what a person has to know where `routes` come after a join without them: a
+/// published client takes a node's subnets in only as it installs its connection to it.
+/// `None` for a default route alone, which an exit's client takes from each netmap.
+fn offered_late(routes: &[String]) -> Option<String> {
+    let cidrs = routes.iter().filter_map(|r| super::router::Cidr::parse(r));
+    let subnets = installable_subnets(&cidrs.collect::<Vec<_>>());
+    let subnets: Vec<String> = subnets.iter().map(|c| c.to_string()).collect();
+    (!subnets.is_empty()).then(|| {
+        format!(
+            "the way through this computer to {} was not ready when it started, and is now. A \
+             computer that still gets no answer from there reaches it again after Roomler is \
+             restarted on that computer",
+            subnets.join(", ")
+        )
+    })
 }
 
 /// #3562 — say what the exit setup made of the offer.
@@ -5038,11 +5164,7 @@ mod tests {
     /// QUIC build, and a send into a closed channel is simply ignored.
     pub(super) fn test_relay_bq() -> RelayBuildQueue {
         let (tx, _rx) = mpsc::channel(4);
-        RelayBuildQueue {
-            in_flight: HashMap::new(),
-            epoch: 0,
-            tx,
-        }
+        RelayBuildQueue::new(tx)
     }
 
     /// rc.211 (P2: generic `EpochQueue`) — the off-loop queue's staleness
@@ -5088,11 +5210,7 @@ mod tests {
     #[tokio::test]
     async fn relay_alloc_queue_epoch_guards() {
         let (tx, _rx) = mpsc::channel::<AllocDone>(4);
-        let mut q = RelayAllocQueue {
-            in_flight: HashMap::new(),
-            epoch: 0,
-            tx,
-        };
+        let mut q = RelayAllocQueue::new(tx);
         let n = ObjectId::from_bytes([7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
         // (a) current epoch commits, and the slot is consumed.
@@ -7131,11 +7249,7 @@ mod tests {
             dst: "127.0.0.1:9".parse().unwrap(),
         }));
         let (tx, _rx) = mpsc::channel(4);
-        let mut allocs = RelayAllocQueue {
-            in_flight: HashMap::new(),
-            epoch: 0,
-            tx,
-        };
+        let mut allocs = RelayAllocQueue::new(tx);
         g.rt.rebuild_direct_plane_sockets(
             &mut g.wg,
             &mut g.by_node,
@@ -7145,6 +7259,8 @@ mod tests {
             &mut allocs,
             &g.tun,
             &mut None,
+            &mut OwnAddresses::new(&adapters::IN_PLACE),
+            &[],
         )
         .await;
         g.rt.mode = CarrierMode::Relay;
@@ -7683,11 +7799,7 @@ mod tests {
     /// The off-loop ALLOCATE queue's test twin (see `test_relay_bq`).
     fn test_alloc_q() -> RelayAllocQueue {
         let (tx, _rx) = mpsc::channel(4);
-        RelayAllocQueue {
-            in_flight: HashMap::new(),
-            epoch: 0,
-            tx,
-        }
+        RelayAllocQueue::new(tx)
     }
 
     /// Build an `Installed` for a peer whose carrier details don't matter.
@@ -9486,9 +9598,9 @@ mod tests {
 
     /// A factory that always hands back a fixed loopback carrier (one
     /// peer per node in the test).
-    struct LoopbackLinks {
-        sock: Arc<UdpSocket>,
-        dst: SocketAddr,
+    pub(super) struct LoopbackLinks {
+        pub(super) sock: Arc<UdpSocket>,
+        pub(super) dst: SocketAddr,
     }
     #[async_trait]
     impl LinkFactory for LoopbackLinks {
@@ -9511,7 +9623,7 @@ mod tests {
         p
     }
 
-    fn net() -> OverlayNetworkInfo {
+    pub(super) fn net() -> OverlayNetworkInfo {
         OverlayNetworkInfo {
             cidr: "100.64.0.0/10".into(),
             cidrs: vec![],
@@ -9522,7 +9634,7 @@ mod tests {
             stun_urls: vec![],
         }
     }
-    fn peer(kp: &WgKeypair, ip: &str) -> NetmapPeer {
+    pub(super) fn peer(kp: &WgKeypair, ip: &str) -> NetmapPeer {
         NetmapPeer {
             node_id: ObjectId::new(),
             overlay_ip: ip.into(),
@@ -9809,8 +9921,10 @@ mod tests {
         rebuilt.task.abort();
     }
 
+    use super::super::carrier_plane::CarrierPlane;
+
     /// An adapter that never has a packet.
-    struct IdleTun;
+    pub(super) struct IdleTun;
 
     #[async_trait]
     impl TunIo for IdleTun {
@@ -9831,11 +9945,12 @@ mod tests {
     }
 
     impl Joined {
-        async fn start(plane: Option<Arc<super::super::carrier_plane::CarrierPlane>>) -> Self {
+        async fn start(plane: Option<Arc<CarrierPlane>>) -> Self {
             let (out, said) = mpsc::channel(1024);
             let tun: TunFactory = Box::new(|_, _, _| Ok(Arc::new(IdleTun) as Arc<dyn TunIo>));
-            let runtime = OverlayRuntime::new_relay(WgKeypair::generate(), out, tun, 1280)
-                .with_carrier_plane(plane);
+            let mut runtime = OverlayRuntime::new_relay(WgKeypair::generate(), out, tun, 1280);
+            runtime.adapters = &adapters::IN_PLACE;
+            let runtime = runtime.with_carrier_plane(plane);
             let (events, for_it) = mpsc::channel(16);
             let task = tokio::spawn(runtime.run(for_it, vec![]));
             let mut joined = Self {
@@ -9881,9 +9996,10 @@ mod tests {
     /// #3471 — what a look at the LAN found, on its way through a runtime:
     /// another set than the one the sockets are bound to is one rebuild, also
     /// before the first netmap, and the same set is none.
+    #[cfg_attr(windows, ignore = "binds this computer's LAN addresses")]
     #[tokio::test(start_paused = true)]
     async fn another_lan_is_one_rebuild_and_the_same_one_is_none() {
-        let here = direct::gather_lan_ips();
+        let here = adapters::read().unwrap().lan_ips();
         if here.is_empty() {
             eprintln!("no LAN address here: nothing to compare with");
             return;
@@ -9893,8 +10009,8 @@ mod tests {
         for shared in [true, false] {
             for early in [false, true] {
                 for (lan, rebuilds) in [(&here, 0), (&away, 1)] {
-                    let plane = shared.then(super::super::carrier_plane::CarrierPlane::new);
-                    let mut runtime = Joined::start(plane).await;
+                    let plane = || CarrierPlane::asking(&adapters::IN_PLACE);
+                    let mut runtime = Joined::start(shared.then(plane)).await;
                     if early {
                         runtime.hears_of(lan).await;
                     }
@@ -9914,9 +10030,10 @@ mod tests {
     /// The shared sockets are bound anew, for another organisation, while this
     /// one's runtime waits for its first netmap and is not told: it moves off
     /// the old ones all the same. Nobody reads those any more.
+    #[cfg_attr(windows, ignore = "binds this computer's LAN addresses")]
     #[tokio::test(start_paused = true)]
     async fn a_plane_bound_anew_before_the_first_netmap_is_followed() {
-        let plane = super::super::carrier_plane::CarrierPlane::new();
+        let plane = CarrierPlane::asking(&adapters::IN_PLACE);
         let Some(first) = plane.ensure_bound().await else {
             eprintln!("no LAN address here: nothing to bind");
             return;
@@ -9942,9 +10059,10 @@ mod tests {
     /// old sockets go, and then binds the next ports, which a company's
     /// firewall does not know. Here STUN servers that do not answer hold the
     /// setup for longer: 2 s each, at least.
+    #[cfg_attr(windows, ignore = "binds this computer's LAN addresses")]
     #[test]
     fn the_plane_waits_for_no_runtime_that_sets_up() {
-        if direct::gather_lan_ips().is_empty() {
+        if adapters::read().unwrap().lan.is_empty() {
             eprintln!("no LAN address here: nothing to bind");
             return;
         }
@@ -9952,7 +10070,7 @@ mod tests {
         let silent = ["192.0.2.1", "198.51.100.1", "203.0.113.1"];
         let stun = silent.map(|ip| format!("stun:{ip}:3478")).to_vec();
         let cell = async {
-            let plane = super::super::carrier_plane::CarrierPlane::new();
+            let plane = CarrierPlane::asking(&adapters::IN_PLACE);
             let mut runtime = Joined::start(Some(plane)).await;
             runtime.hears_of(&[Ipv4Addr::new(198, 51, 100, 7)]).await;
             runtime.gets_its_netmap(stun).await;
@@ -10029,7 +10147,7 @@ mod tests {
         };
 
         // What each runtime tells its server it listens on, one entry a bind.
-        let plane = super::super::carrier_plane::CarrierPlane::new();
+        let plane = CarrierPlane::new();
         plane.ensure_bound().await.expect("an address to bind to");
         let (first, second) = tokio::join!(
             Joined::start(Some(plane.clone())),
@@ -11078,6 +11196,255 @@ mod tests {
                 "its own end"
             );
         }
+    }
+
+    /// #5310 — clients take a router's subnets in as they install their connection to it,
+    /// and a published one never does so later. So the first join of a node with routes
+    /// waits for an undo: until it is over, however it ended, or for as long as it may.
+    /// It waits for nothing else, and a stop does not wait for it.
+    #[cfg(target_os = "windows")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)] // the routers' statics, for this test alone
+    async fn the_first_join_waits_for_an_undo_and_for_nothing_else() {
+        use crate::overlay::nat::TESTS_JOIN_WAITS;
+        use crate::overlay::nat::beside_the_start::{Windows, start_beside, until};
+        use crate::overlay::nat::owed_tests::alone;
+        type Out = mpsc::Receiver<ClientMsg>;
+        /// The next join's routes, and why it has none.
+        async fn join_within(
+            out: &mut Out,
+            wait: Duration,
+        ) -> Option<(Vec<String>, Option<String>)> {
+            match tokio::time::timeout(wait, out.recv()).await.ok()?? {
+                ClientMsg::OverlayJoin {
+                    advertised_routes,
+                    route_offer_withheld,
+                    ..
+                } => Some((advertised_routes, route_offer_withheld)),
+                other => panic!("{other:?} before a join"),
+            }
+        }
+        static PURGES: dns::PurgeGate = dns::PurgeGate::new();
+        const SOON: Duration = Duration::from_secs(10);
+        const A_WHILE: Duration = Duration::from_millis(400);
+        let routes = vec!["10.9.0.0/24".to_string()];
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let dst = sock.local_addr().unwrap();
+        // A node on that Windows, whose first join waits for `waits` at most.
+        let node = |windows: &Windows, routes: &[String], waits: Duration| {
+            let (out, out_rx) = mpsc::channel::<ClientMsg>(64);
+            let (evt, evt_rx) = mpsc::channel::<OverlayEvent>(1);
+            let (tun, _, _) = MockTun::new();
+            let tf: TunFactory = Box::new(move |_, _, _| Ok(tun.clone() as Arc<dyn TunIo>));
+            let links = Arc::new(LoopbackLinks {
+                sock: sock.clone(),
+                dst,
+            });
+            let rt = OverlayRuntime::new(WgKeypair::generate(), out, links, tf, 1280)
+                .with_advertised_routes(routes.to_vec());
+            let run = dns::PURGES.scope(&PURGES, rt.run(evt_rx, vec![]));
+            let run = TESTS_JOIN_WAITS.scope(waits, run);
+            let run = tokio::spawn(crate::start::STAND_IN.scope(windows.stand_in(), run));
+            (evt, out_rx, run)
+        };
+        // An earlier router's instance is there, and Windows has begun to take it out.
+        let undoing = |windows: &Windows| {
+            let went_on = start_beside(windows).recv_timeout(SOON);
+            went_on.expect("the start waits");
+            until("the removal did not begin", || {
+                windows.asked_for("Remove-NetNat") > 0
+            });
+        };
+
+        // Nothing is undone: at once.
+        {
+            let _alone = alone();
+            let (_evt, mut out, run) = node(&Windows::default(), &routes, 60 * SOON);
+            let join = join_within(&mut out, SOON).await;
+            assert_eq!(join, Some((routes.clone(), None)));
+            run.abort();
+        }
+        // This node offers nothing: at once.
+        {
+            let (_alone, windows) = (alone(), Windows::default());
+            undoing(&windows);
+            let (_evt, mut out, run) = node(&windows, &[], 60 * SOON);
+            assert_eq!(join_within(&mut out, SOON).await, Some((vec![], None)));
+            run.abort();
+            windows.answers_with(0);
+            until("it is not over", || windows.asked().len() == 1);
+        }
+        // It is over in time: one join, with the routes, to the server of now.
+        {
+            let (_alone, windows) = (alone(), Windows::default());
+            undoing(&windows);
+            let (evt, mut out, run) = node(&windows, &routes, 60 * SOON);
+            assert_eq!(join_within(&mut out, A_WHILE).await, None, "it waits");
+            let (outbound, mut anew) = mpsc::channel::<ClientMsg>(64);
+            evt.send(OverlayEvent::Reattach { outbound }).await.unwrap();
+            // The control connection's own work goes on: nothing piles up here.
+            for _ in 0..3 {
+                let (upserts, removes) = (vec![], vec![]);
+                let delta = OverlayEvent::NetmapDelta { upserts, removes };
+                let taken = tokio::time::timeout(SOON, evt.send(delta)).await;
+                taken.expect("its events are not read").unwrap();
+            }
+            assert_eq!(join_within(&mut anew, A_WHILE).await, None, "it waits");
+            windows.answers_with(0);
+            let join = join_within(&mut anew, SOON).await;
+            assert_eq!(join, Some((routes.clone(), None)));
+            assert!(
+                out.recv().await.is_none(),
+                "a join to the connection before"
+            );
+            run.abort();
+        }
+        // Windows did not do it: over is over.
+        {
+            let (_alone, windows) = (alone(), Windows::default());
+            undoing(&windows);
+            let (_evt, mut out, run) = node(&windows, &routes, 60 * SOON);
+            assert_eq!(join_within(&mut out, A_WHILE).await, None, "it waits");
+            windows.answers_with(3);
+            let (offered, why) = join_within(&mut out, SOON).await.expect("a join");
+            assert!(offered.is_empty(), "nobody serves them");
+            assert!(why.expect("it says why").contains("earlier router"));
+            run.abort();
+            windows.answers_with(0);
+            until("it is not tried again", || {
+                crate::overlay::host_ledger::recorded_nat().is_empty()
+            });
+        }
+        // It takes longer than the join may wait.
+        {
+            let (_alone, windows) = (alone(), Windows::default());
+            undoing(&windows);
+            let (_evt, mut out, run) = node(&windows, &routes, A_WHILE);
+            let (offered, why) = join_within(&mut out, SOON).await.expect("a join");
+            assert!(offered.is_empty(), "nobody serves them");
+            assert!(why.expect("it says why").contains("earlier router"));
+            run.abort();
+            windows.answers_with(0);
+        }
+        // The daemon stops meanwhile: no join, and the runtime is gone at once.
+        {
+            let (_alone, windows) = (alone(), Windows::default());
+            undoing(&windows);
+            let (evt, mut out, run) = node(&windows, &routes, 60 * SOON);
+            assert_eq!(join_within(&mut out, A_WHILE).await, None, "it waits");
+            drop(evt);
+            let ends = tokio::time::timeout(SOON, run).await;
+            assert!(ends.is_ok_and(|ran| ran.is_ok()), "it does not end");
+            assert!(out.recv().await.is_none(), "a join at the end");
+            windows.answers_with(0);
+        }
+    }
+
+    /// #5310 — an earlier run's router left its WinNAT instance, and Windows takes longer
+    /// over it than the first join waits. The node joins then and its overlay comes up,
+    /// with no route, and it says why. Once the instance is out, and not before, the router is set up,
+    /// and a join offers the routes: at once, not with a retry's backoff. So the removal
+    /// cannot take out the new instance, which has the same name.
+    #[cfg(target_os = "windows")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)] // the routers' statics, for this test alone
+    async fn a_router_comes_only_behind_an_undo_and_the_node_does_not_wait_for_long() {
+        use crate::overlay::nat::beside_the_start::{Windows, start_beside, until};
+        async fn next_join(out: &mut mpsc::Receiver<ClientMsg>) -> (Vec<String>, Option<String>) {
+            loop {
+                let next = tokio::time::timeout(Duration::from_secs(10), out.recv()).await;
+                if let ClientMsg::OverlayJoin {
+                    advertised_routes,
+                    route_offer_withheld,
+                    ..
+                } = next.expect("no join came").expect("the runtime ended")
+                {
+                    return (advertised_routes, route_offer_withheld);
+                }
+            }
+        }
+        static PURGES: dns::PurgeGate = dns::PurgeGate::new();
+        let _alone = crate::overlay::nat::owed_tests::alone();
+        let configured = vec!["10.9.0.0/24".to_string()];
+        let windows = Windows::default();
+        let start = start_beside(&windows);
+        let went_on = start.recv_timeout(Duration::from_secs(5));
+        went_on.expect("the device is offline for as long as Windows takes");
+        until("the removal did not begin", || {
+            windows.asked_for("Remove-NetNat") == 1
+        });
+
+        let (a, b) = (WgKeypair::generate(), WgKeypair::generate());
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let dst = sock.local_addr().unwrap();
+        let (out, mut out_rx) = mpsc::channel::<ClientMsg>(64);
+        let (evt, evt_rx) = mpsc::channel::<OverlayEvent>(16);
+        let (tun, _from_the_pc, _to_the_pc) = MockTun::new();
+        let tf: TunFactory = Box::new(move |_, _, _| Ok(tun.clone() as Arc<dyn TunIo>));
+        let links = Arc::new(LoopbackLinks { sock, dst });
+        let (view, seen) = watch::channel(OverlayView::default());
+        let rt = OverlayRuntime::new(a, out, links, tf, 1280)
+            .with_advertised_routes(configured.clone())
+            .with_peer_view(view);
+        let run = dns::PURGES.scope(&PURGES, rt.run(evt_rx, vec![]));
+        let run = crate::overlay::nat::TESTS_JOIN_WAITS.scope(Duration::from_millis(200), run);
+        let run = tokio::spawn(crate::start::STAND_IN.scope(windows.stand_in(), run));
+
+        let (routes, why) = next_join(&mut out_rx).await;
+        assert!(routes.is_empty(), "nobody serves them");
+        let why = why.expect("it says why");
+        assert!(why.contains("earlier router"), "{why}");
+        for _ in 0..2 {
+            let netmap = OverlayEvent::Netmap {
+                self_ip: "100.64.0.1".into(),
+                network: net(),
+                peers: vec![peer(&b, "100.64.0.2")],
+            };
+            evt.send(netmap).await.unwrap();
+            let t0 = Instant::now();
+            while evt.capacity() < evt.max_capacity() {
+                assert!(t0.elapsed() < Duration::from_secs(5), "the overlay waits");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // The first tick, and with it the first retry, is behind this.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(windows.asked().len(), 1, "{:?}", windows.asked());
+        let said = |seen: &watch::Receiver<OverlayView>| {
+            let view = seen.borrow();
+            let late = view.route_offered_late.as_deref();
+            (
+                view.route_offer_withheld.is_some(),
+                late.is_some_and(|why| why.contains("to 10.9.0.0/24 was")),
+            )
+        };
+        assert_eq!(said(&seen), (true, false));
+
+        windows.answers_with(0);
+        let t0 = Instant::now();
+        let (routes, why) = next_join(&mut out_rx).await;
+        assert_eq!((routes, why), (configured, None));
+        assert!(t0.elapsed() < Duration::from_secs(4), "{:?}", t0.elapsed());
+        // The status is written with the next thing that comes from the server.
+        let (upserts, removes) = (vec![], vec![]);
+        let delta = OverlayEvent::NetmapDelta { upserts, removes };
+        evt.send(delta).await.unwrap();
+        until("the status does not say it", || {
+            said(&seen) == (false, true)
+        });
+        let asked = windows.asked();
+        let at = |what: &str| asked.iter().position(|a| a.contains(what));
+        assert_eq!(
+            (at("Remove-NetNat"), at("Get-CimClass")),
+            (Some(0), Some(1))
+        );
+        assert!(at("New-NetNat") > at("Get-CimClass"), "{asked:?}");
+        assert_eq!(windows.asked_for("Remove-NetNat"), 1, "{asked:?}");
+
+        drop(evt);
+        let ends = tokio::time::timeout(Duration::from_secs(10), run);
+        assert!(ends.await.is_ok_and(|ran| ran.is_ok()), "it does not end");
+        assert_eq!(windows.asked_for("Remove-NetNat"), 2, "its own end");
     }
 
     /// A runtime ends with its exit's DNS steer in, and what takes that out is in use

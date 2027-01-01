@@ -2837,6 +2837,10 @@ fn print_status(s: &NodeStatus, half: SystemHalf) {
     if let Some(why) = &s.route_offer_withheld {
         println!("  routes      offer withheld — {why}");
     }
+    // #5310 — it offers them, and a client may still miss them.
+    if let Some(why) = &s.route_offered_late {
+        println!("  routes      offered late — {why}");
+    }
     // FR-97 P3i — said only when the host's firewall limits what a mesh peer
     // reaches here, so an open host's output is unchanged.
     if let Some(line) = s.host_firewall.as_ref().and_then(host_firewall_line) {

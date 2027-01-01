@@ -68,24 +68,25 @@ pub mod session_helper;
 pub use wire::SetRequest;
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bson::oid::ObjectId;
 
+use crate::presence::Notes;
 use engine::{Engine, Host, Reason, Settings, Snapshot};
 
 /// Bumped by the input arbiter on every controller-caused injection, so the
 /// engine knows — exactly — that a remote person is active.
 static REMOTE_INPUT_EPOCH: AtomicU64 = AtomicU64::new(0);
 
-/// FR-108 — the OS input-clock tick of the latest controller injection and of
-/// keep busy's latest own move (`presence::os_tick`, the clock
-/// `GetLastInputInfo` reports in), so a person's input can be told from the
-/// machine's by WHEN it came. `0` = none yet in this process.
-static LAST_REMOTE_INPUT_TICK: AtomicU32 = AtomicU32::new(0);
-static LAST_OWN_MOVE_TICK: AtomicU32 = AtomicU32::new(0);
+/// FR-108 — when the controller's injections and keep busy's own moves came,
+/// on the OS input clock (`presence::os_tick`, the clock `GetLastInputInfo`
+/// reports in), so a person's input can be told from the machine's by WHEN it
+/// came. #5512 — of the last seconds, not the latest one alone.
+pub(crate) static REMOTE_INPUTS: Notes = Notes::new();
+pub(crate) static OWN_MOVES: Notes = Notes::new();
 
 #[cfg(test)]
 thread_local! {
@@ -100,7 +101,7 @@ pub fn note_remote_input() {
     #[cfg(test)]
     NOTED_HERE.with(|n| n.set(n.get() + 1));
     REMOTE_INPUT_EPOCH.fetch_add(1, Ordering::Relaxed);
-    LAST_REMOTE_INPUT_TICK.store(crate::presence::os_tick(), Ordering::Relaxed);
+    REMOTE_INPUTS.note(crate::presence::os_tick());
 }
 
 /// The current remote-input epoch.
@@ -110,23 +111,7 @@ pub fn remote_input_epoch() -> u64 {
 
 /// FR-108 — keep busy moved the pointer itself (a move the arbiter executed).
 pub fn note_own_move() {
-    LAST_OWN_MOVE_TICK.store(crate::presence::os_tick(), Ordering::Relaxed);
-}
-
-/// FR-108 — when the controller last injected, on the OS input clock.
-pub fn last_remote_input_tick() -> Option<u32> {
-    match LAST_REMOTE_INPUT_TICK.load(Ordering::Relaxed) {
-        0 => None,
-        t => Some(t),
-    }
-}
-
-/// FR-108 — when keep busy last moved the pointer, on the OS input clock.
-pub fn last_own_move_tick() -> Option<u32> {
-    match LAST_OWN_MOVE_TICK.load(Ordering::Relaxed) {
-        0 => None,
-        t => Some(t),
-    }
+    OWN_MOVES.note(crate::presence::os_tick());
 }
 
 /// Is keep-busy built for this host at all? Windows (FR-92 P1), Linux X11

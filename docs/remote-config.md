@@ -587,8 +587,10 @@ read where no media code can still run (review F5): `run`'s graceful door only
 asks for it (`CanaryGuard::ask_clean_stop`), and `main` clears the records after
 the runtime has shut down within its budget (`run_end::finish_clean_stop`; a
 blocking task left behind keeps them); a deliberate end of the daemon's own
-clears them last, just before its exit (`run_end::mark_deliberate_end`). A
-process the OS or a supervisor ends between the two keeps its records, and the
+clears them last, just before its exit (`run_end::mark_deliberate_end`). Both
+hold for a run whose start could not save its crash mark too (#4991): that run
+has no mark to take off, and `run_end` keeps its guard beside the run's book,
+not in it. A process the OS or a supervisor ends between the two keeps its records, and the
 next start holds them. A false hold costs one
 `ADMINISTRATOR` re-add; a false clear risks a crash loop on a fleet device. A
 record that cannot be read holds every entry beyond the default the list names,
@@ -643,7 +645,7 @@ device offers ICE host candidates on its IPv6 addresses. One read decides that
 (`HostV6::now`, `crates/tunnel-core/src/transport/host_v6/mod.rs:522`), and two
 filters apply it: each remote-desktop session's (`RcOverlay::local_ip_filter`,
 `agents/roomlerd/src/rc_overlay.rs:866`) and each tunnel data-channel peer's
-(`host_ip_filter`, `crates/tunnel-core/src/transport/webrtc_dc.rs:405`). It is on
+(`host_ip_filter`, `crates/tunnel-core/src/transport/webrtc_dc.rs:431`). It is on
 by default, and the daemon never turns it off by itself, so on a device where
 nobody can run `roomler config set`, such as a GPO-locked desktop, a push is an
 admin's only lever. It rides the same document on `color_description`'s terms. It
@@ -651,7 +653,7 @@ is a tribool carried as a word, which the server reads with `pushed_tribool` and
 keeps in one spelling (`crates/modules/fleet/src/remote_config.rs:458`).
 It needs `MANAGE_AGENTS` alone. It reports `needs_restart`, because that read
 reaches it through the config fallbacks, registered once per process
-(`agents/roomlerd/src/app.rs:4674`).
+(`agents/roomlerd/src/app.rs:4662`).
 
 | pushed `ice_host_ipv6` | what the device's key becomes | what its sessions and tunnels offer after the restart |
 |---|---|---|
@@ -726,7 +728,7 @@ part:
   SYSTEM exec claims its command over HTTPS
   (`agents/roomlerd/src/exec_service.rs:2118`). Roomler SSH rides the overlay,
   whose WireGuard carriers gather LAN endpoints on IPv4 only
-  (`crates/tunnel-core/src/overlay/direct.rs:219-222`) and read no ICE filter. So a
+  (`crates/tunnel-core/src/overlay/direct.rs:212-215`) and read no ICE filter. So a
   wrong push degrades the path of a session or a tunnel, and the push that undoes
   it arrives the same way. On a host with no IPv4 address at all, `off` can leave
   a session or a data-channel tunnel with no path. All that is left there is a
@@ -768,9 +770,9 @@ restart` under exec's own gates.
 
 **After the restart, a pushed value reaches what a local edit reaches.** A push
 writes the file that the daemon holding the control socket loaded at its start
-(`RemoteConfigServices::new`, `agents/roomlerd/src/app.rs:5465`, in the `run_cmd`
-that registered that file's fallbacks at `:4674`). `roomler config set` writes the
-same file (`config_set`, `agents/roomlerd/src/localapi_state.rs:1743`), so the
+(`RemoteConfigServices::new`, `agents/roomlerd/src/app.rs:5450`, in the `run_cmd`
+that registered that file's fallbacks at `:4662`). `roomler config set` writes the
+same file (`config_set`, `agents/roomlerd/src/localapi_state.rs:1745`), so the
 next start reads either the same way:
 
 - that daemon's own sessions and tunnels read the value as `ICE_HOST_IPV6`'s
@@ -1024,15 +1026,15 @@ which the daemon still refuses on the same terms as a local request.
    install does not have). Design A (the operator, 2026-10-25) admits two: the
    listing, and `ConfigSet` of exactly the keys that are the console person's
    own call — the table `localapi::CONSOLE_PERSON_KEYS`
-   (`crates/localapi/src/lib.rs:3738`): where incoming files land, whether a
+   (`crates/localapi/src/lib.rs:3745`): where incoming files land, whether a
    controller may record, keep busy, privacy mode, lock on end, display match,
    the browser check, what a session may use, external access. Where
    recordings are saved stays root's on a root-mode install, pending a check
    of the folder each time a recording starts. **Gate 4 is not among them.**
    `exec_enabled`, `ssh_enabled` and `remote_config_enabled` are served
    read-only there (`ConfigEntry::read_only = "root_only"`, `person_view`,
-   `:4080`), and a `ConfigSet` of them is refused by name with the
-   administrator's command (`not_on_the_person_socket_for_key`, `:4124`): on a
+   `:4087`), and a `ConfigSet` of them is refused by name with the
+   administrator's command (`not_on_the_person_socket_for_key`, `:4131`): on a
    root-mode install gate 4 stays `sudo roomler config set exec_enabled true`,
    on both OSes. The pane shows the root daemon's value of the switch, marked,
    instead of another daemon's — on a two-half Mac the machine-side rows come

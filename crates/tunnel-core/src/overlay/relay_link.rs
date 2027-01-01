@@ -52,6 +52,7 @@ use tracing::{debug, info, warn};
 use super::netmap::PeerConfig;
 use super::wg::Carrier;
 use crate::transport::derp::{DerpConn, DerpMux, MuxEvent};
+use crate::transport::one_reader::OneReader;
 use crate::transport::relay::RelayConn;
 use roomler_ai_remote_control::signaling::{ClientMsg, IceServer, RelayFor, RelayStrategyWire};
 use roomler_ai_remote_control::worker_pick::pick_worker_fnv1a;
@@ -720,7 +721,8 @@ impl RelayCoordinator {
         if conn.is_none() {
             self.warm_committed = None;
         }
-        self.warm_leg = conn;
+        // One reader for its life: it goes from link to link.
+        self.warm_leg = conn.map(OneReader::over);
     }
 
     /// R2 — replace the LAN endpoints after a direct-plane rebuild. These
@@ -2449,13 +2451,14 @@ impl RelayCoordinator {
         } else {
             Vec::new()
         };
-        let carrier = Carrier::relay(a.conn.clone(), dst);
+        let conn = OneReader::over(a.conn.clone());
+        let carrier = Carrier::relay(conn.clone(), dst);
         let link = ReadyLink {
             node_id: *node_id,
             public_key: a.peer.public_key,
             overlay_ip: a.peer.overlay_ip,
             carrier,
-            relay_parts: Some((a.conn.clone(), dst)),
+            relay_parts: Some((conn, dst)),
             extra_permission_targets,
             supports_quic: a.peer.supports_quic,
             single_relay: single_anchor.then_some(true),
@@ -2616,6 +2619,7 @@ impl RelayCoordinator {
         r: SocketAddr,
     ) -> Option<ReadyLink> {
         let (conn, src_ip) = self.dial_socket(r)?;
+        let conn = OneReader::over(conn);
         let carrier = Carrier::relay(conn.clone(), r);
         let link = ReadyLink {
             node_id: *node_id,
@@ -3582,6 +3586,12 @@ mod tests {
         ObjectId::from_bytes([0x42; 12])
     }
 
+    /// Its raw carrier and the QUIC handshake behind it are on one connection.
+    fn one_reader_of(link: &ReadyLink) {
+        let (conn, _) = link.relay_parts.as_ref().expect("relay parts present");
+        assert!(conn.one_reader().is_some(), "two loops would read it");
+    }
+
     fn base_peer() -> PeerConfig {
         PeerConfig {
             public_key: [1u8; 32],
@@ -4006,6 +4016,7 @@ mod tests {
             "203.0.113.9:40000".parse().unwrap(),
             "anchor dials the dialer's srflx for the IP-only permit"
         );
+        one_reader_of(&link);
 
         // SINGLE-PAIR: a second anchor pair goes down today's request path.
         let node2 = ObjectId::new();
@@ -4032,9 +4043,17 @@ mod tests {
             "fast re-commit trickles the leg again"
         );
         assert!(rx.try_recv().is_err());
+        let again = coord
+            .maybe_complete(node3, &peer)
+            .expect("re-commit builds without any grant");
+        one_reader_of(&again);
+        let (conn, _) = link.relay_parts.as_ref().unwrap();
+        let (earlier, _) = crate::transport::one_reader::for_quic(conn.clone());
+        let mut buf = [0u8; 64];
+        let ends = tokio::time::timeout(Duration::from_secs(1), earlier.recv_from(&mut buf)).await;
         assert!(
-            coord.maybe_complete(node3, &peer).is_some(),
-            "re-commit builds without any grant"
+            matches!(ends, Ok(Err(_))),
+            "a handshake of the first link reads beside the second one's raw carrier"
         );
 
         // A LOST leg closes the fast path.
@@ -4658,6 +4677,7 @@ mod tests {
              carrier AND makes us the QUIC CLIENT (the anchor serves on its \
              allocation — only the server-side consumes observed sources)"
         );
+        one_reader_of(&link);
         let (_conn, dst) = link.relay_parts.expect("relay parts present");
         assert_eq!(
             dst,

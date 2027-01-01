@@ -76,6 +76,31 @@ flowchart TB
   classic UDP hole-punch, described in detail below.
 - **Phase D (relay)** — last resort; see "Relay" below.
 
+### Which of its addresses a device tells its peers
+
+The IPv4 addresses on its real network cards: `lan_card_denied` in
+`crates/tunnel-core/src/overlay/direct.rs`. An address on a virtual one (a switch, a
+VPN, a container's bridge) is one that no other computer can reach. A device without
+any such address has no direct LAN path and binds no direct socket.
+
+- **By words** in the interface's name and, on Windows, in the driver's name for it.
+- **On Windows also by what Windows says itself**: an adapter that it does not call
+  hardware is left out, whatever its name.
+
+**A Windows guest's own card is a real one**, although two makers name it with a
+word from that list. It counts if Windows calls it hardware:
+
+| Card | Its driver's name | Hardware | Told |
+|---|---|---|---|
+| a guest's, on Hyper-V and Azure | `Microsoft Hyper-V Network Adapter` | yes | yes |
+| a part of the host's card that is handed to the guest (SR-IOV; older Amazon instance types) | `Intel(R) 82599 Virtual Function` | yes | yes |
+| a host's switch: WSL, Default Switch, Docker, one its owner made | `Hyper-V Virtual Ethernet Adapter` | no | no |
+
+⚠️ **On a Windows host whose Hyper-V switch is bound to its network card, Windows
+moves the host's own address to that switch**, and the host tells no LAN address. The
+way out is `ROOMLERD_OVERLAY_LAN_IFACE_FILTER=0`, which leaves nothing out, or a
+switch that the host itself does not use.
+
 ### Which peer counts as on our LAN
 
 A device sends its peers its LAN addresses without their prefix, so each end
@@ -134,7 +159,7 @@ already held the stale row, so a VPN reconnect does not cure it.
 
 That case is repaired, not reported
 (`crates/tunnel-core/src/overlay/lan_repair.rs:165`, run from the network-state
-sample before the capture probe at `netstate.rs:1129`):
+sample before the capture probe at `netstate.rs:1161`):
 
 ```mermaid
 flowchart TD
@@ -340,11 +365,12 @@ cascade's guarantees while replacing its reactive counters:
   fleets by construction).
 - **An attempt counts only for the sockets and the address it was made with
   (#5336).** The 60 s run from the last LAN attempt, and two events forget it:
-  - *Our own sockets are bound anew* (`on_local_rebuild`). The attempt left
-    through one that is gone. Kept, it held the LAN back behind the second of
+  - *Our own sockets are bound anew* (`on_local_rebuild`), but for a peer whose
+    carrier stays with its socket (#5346). The attempt left through one that is
+    gone. Kept, it held the LAN back behind the second of
     two address changes within a minute, since the return from the first is an
     attempt too. What paces the probes behind a rebuild is the cap of 16 at once
-    and the 30 s between two rebuilds.
+    and the pace of the rebuilds.
   - *The peer no longer names the address a probe is out to* (`probe_outrun`).
     The probe ends as soon as the netmap says so, without a verdict. Left to its
     deadline it would turn away the initiation the peer sends from its new
@@ -489,9 +515,11 @@ cascade's guarantees while replacing its reactive counters:
   direct socket (`NetSnapshot::lan`, `lan_follow::addresses`), and after every
   change the plane asks one question (`CarrierPlane::follow_change`,
   `lan_follow::Left`): **is one of them left that has its socket?** Only when
-  none is, it binds the sockets anew. A rebuild cuts every direct carrier of
-  every organisation, and asked this way it cuts none on a LAN address that is
-  still there.
+  none is, it binds the sockets anew. A rebuild cut every direct carrier of
+  every organisation, and asked this way it cut none on a LAN address that is
+  still there. Since #5346 a rebuild keeps those by itself
+  (`docs/overlay-communication.md`), and the question still spares a container
+  host the joins and gathers of every organisation.
 
   ```mermaid
   flowchart TD
@@ -657,14 +685,14 @@ cascade's guarantees while replacing its reactive counters:
   direction is clean at once, the fixed-to-old one once the old end upgrades.
 - **A retired Hive frame is dropped and counted, never `Unrouted` (FR-137 S-B1).** FR-90's
   Hive replica streams put `RMHIVE01` · a 12-byte tag · a QUIC packet on a DERP payload
-  ([`derp.rs:171`](../crates/tunnel-core/src/transport/derp.rs#L171)). Hive is parked and no build sends one, but a 0.4.199
+  ([`derp.rs:188`](../crates/tunnel-core/src/transport/derp.rs#L188)). Hive is parked and no build sends one, but a 0.4.199
   peer still does, so `deliver` drops such a frame FIRST and counts it in `hive_drops()`
-  ([`derp.rs:613`](../crates/tunnel-core/src/transport/derp.rs#L613), [`derp.rs:528`](../crates/tunnel-core/src/transport/derp.rs#L528)).
+  ([`derp.rs:630`](../crates/tunnel-core/src/transport/derp.rs#L630), [`derp.rs:545`](../crates/tunnel-core/src/transport/derp.rs#L545)).
   Left to the tunnel/WG split below it, the frame would reach a tunnel's QUIC endpoint,
   boringtun or `Unrouted`, and `Unrouted` sends the overlay after a healthy DIRECT pair onto
   the relay, with a hold-down that grows to 15 minutes. The test is
   `a_parked_hive_frame_is_dropped_and_never_unrouted`
-  ([`derp.rs:1002`](../crates/tunnel-core/src/transport/derp.rs#L1002)). ⚠️ Nothing outside `derp.rs` reads `hive_drops()`, so
+  ([`derp.rs:1019`](../crates/tunnel-core/src/transport/derp.rs#L1019)). ⚠️ Nothing outside `derp.rs` reads `hive_drops()`, so
   `roomler status` does not print it. ⚠️ The stub goes only once no deployed agent can send
   the magic: past the rollback reach of the last release that compiled Hive
   ([retired-names.md](retired-names.md#reserved-after-fr-90-was-parked-fr-137)).
@@ -819,7 +847,54 @@ sequenceDiagram
   (`Installed::since`). If another replaced it, the follow ends with no verdict. A
   direct initiation from the peer takes the probe slot from a follow.
 - **A peer with no carrier, or with one that never handshook, is followed at once**,
-  as before: there is no session to protect.
+  as before: there is no session to protect. So is a peer held on a relay while a direct
+  probe has the slot.
+- ⚠️ **An end that follows at once asks for the handshake itself** (#3618). The frame that
+  it follows is mostly the peer's own question, the first of the `/derp` floor that a
+  starting daemon builds. No session was there to answer it, and WireGuard repeats a
+  question only after 5 s. Where the peer's was the smaller key, nobody else asked before
+  that: a restart on a TURN pair was dark for 5.0 s in 5 of 5. Now the follower asks as
+  soon as its `/derp` carrier is in, whichever key is the smaller. That is enough against
+  a peer of any release.
+- **And a `/derp` carrier asks again** (`WgDevice::ask_again`): the end whose turn it is
+  to ask repeats its first question after 0.5, 1 and 1.5 s, for as long as the carrier has
+  no session. That is for the floor, and for the link that a pin of the server's puts in
+  its place. It is for a peer of an older release, which follows and does not ask. It is
+  also for a question that never went out, because `/derp` registered too late for it. The
+  queue sheds data that waited for 100 ms
+  ([FR-18](fr/FR-18-carrier-queue-discipline.md)). A question may wait for 0.5 s there, as
+  long as this end does before it repeats it (`waited_too_long`): where `/derp` needs more
+  than 100 ms to come up, the first one used to be lost at every start. ⚠️ Both are
+  `/derp` frames. A peer from before FR-139 that holds this end on a direct carrier follows
+  one, so against such a peer a direct way that proves itself later than `/derp` comes up
+  can cost the follow that it used to cost at 5 s.
+- ⚠️ **An end that has just answered the peer's question asks nothing for 0.5 s**
+  (`SendPeer::question`, #3618). Both ends can ask in one moment, as when two daemons
+  start together. Each then answers the other's question, and its own
+  is still good, but boringtun keeps it only until this end asks once more. With a packet
+  waiting it did so at once, at both ends, and each refused the answer that was on its way:
+
+  ```mermaid
+  sequenceDiagram
+      participant A
+      participant B
+      par both ask in one moment
+          A->>B: question a1
+      and
+          B->>A: question b1
+      end
+      par each answers the other
+          A->>B: answer to b1
+      and
+          B->>A: answer to a1
+      end
+      Note over A,B: before: each asked anew here, for the packet that waits,<br/>and so forgot a1 or b1 and refused its answer, again and again
+      Note over A,B: now: neither asks, both answers are taken, both sessions stand
+  ```
+
+  Two runtimes with 60 ms each way to `/derp` took 1.0 to 1.35 s for the first echo that
+  way, on Windows and on Linux alike. If the answer is lost, this end looks once more after
+  the 0.5 s, and asks if something still waits (`WgSender::wake_waiting`).
 - **A resume and a Major net change clear the relayed-instead holdoff** and its
   strikes (`PathMonitor::on_resume`). Where the peer was before the world moved is
   no evidence of where it is.

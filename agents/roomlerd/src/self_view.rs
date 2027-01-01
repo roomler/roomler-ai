@@ -154,12 +154,14 @@ impl std::fmt::Debug for OrgHttp {
 /// Shared registry of [`OrgHttp`] rows (primary first).
 pub type OrgHttpRegistry = Arc<Mutex<Vec<OrgHttp>>>;
 
-/// Replace the row for `row.label` (or add it) — the live join path, where
-/// a re-spawned org must not leave its old token behind.
+/// Replace the row for `row.label` in its place (or add it) — at each start of
+/// an org's loop, where a re-spawned org must not leave its old token behind.
 pub fn upsert(registry: &OrgHttpRegistry, row: OrgHttp) {
     let mut rows = registry.lock().unwrap_or_else(|p| p.into_inner());
-    rows.retain(|r| r.label != row.label);
-    rows.push(row);
+    match rows.iter_mut().find(|r| r.label == row.label) {
+        Some(old) => *old = row,
+        None => rows.push(row),
+    }
 }
 
 /// How long answers stay fresh — a struct so tests can shrink it.

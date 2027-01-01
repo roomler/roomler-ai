@@ -217,7 +217,7 @@ tests; ceiling_learn (12) → 4 prior tests; goodput/rate_profile/encode_pressur
 
 **Risks:** lumpy TURN-TCP (rx_bps primary on Relay, goodput only a stall detector, 2-window
 confirmation, 0.5× per-window floor; fixture 2); DERP stalls (no evidence, bounded relay-only
-pauses); multi-viewer (fold the worst follower's `rx_bps/queue_ms`, `media_share.rs:798`); VP9
+pauses); multi-viewer (fold the worst follower's `rx_bps/queue_ms`, `media_share.rs:813`); VP9
 parity (libvpx takes raw kbps with no IDR — same controller; unify the `mirror_only` divergence
 before B2: done in #4061).
 
@@ -248,7 +248,7 @@ and in the FR-35 memory key (`peer.rs:5034` → `"{ip}|{class}"`, which fixes "a
 onto a slow one"); an additive `carrier` field on the LocalAPI peer entry (`localapi/src/lib.rs:28–47`
 has only `Relay`) so DERP / TURN / org relay are distinguishable. Mitigation for the one path lost
 (proxy-only egress, 443 only): a `turns:` listener on 443 on coturn, or the loopback-TURN opt-in.
-Update `docs/multi-org.md:636–637` (its "ICE never gathers on roomler-*" is true only on Linux) and
+Update `docs/multi-org.md:678–680` (its "ICE never gathers on roomler-*" is true only on Linux) and
 `docs/overlay-nat-traversal.md` with the rule.
 
 **Field verification** (CORPLAP-1 multi-org with the VPN on; CORPLAP-3 LAN): `ICE: gathered local
@@ -259,22 +259,22 @@ brings the old `100.65.0.5 ↔ 100.65.0.6` pair back.
 
 **C2 — #1237, the sibling route war (independent; do first).** Two facts from the design pass:
 each per-org adapter already holds a **narrowed** on-link `/(96+plen)` v6 address
-(`agents/roomlerd/src/overlay.rs:686–688` → `tun.rs:7991–8006`), but `defend_self_route` (`tun.rs:6466`) evicted and
+(`agents/roomlerd/src/overlay.rs:766–768` → `tun.rs:8023–8038`), but `defend_self_route` (`tun.rs:6473`) evicted and
 asserted the **whole /96** on every adapter — the damage was the route-change notification storm, not
 a routing hole; and the same missing notion of "own adapters" made `non_overlay_v4_addrs`
-(`tun.rs:6204`) count the sibling's address as a foreign CGNAT address, so the primary's
+(`tun.rs:6211`) count the sibling's address as a foreign CGNAT address, so the primary's
 **block floor was silently withheld** on multi-org hosts. Since #1246 `defend_self_route` defends only
-the adapter's narrowed prefix (`tun.rs:6508–6516`), and the whole /96 only with its switch off
-(`OVERLAY_V6_DEFEND_NARROW=0`, `tun.rs:4964`; the branch at `tun.rs:6511–6514`).
+the adapter's narrowed prefix (`tun.rs:6517–6525`), and the whole /96 only with its switch off
+(`OVERLAY_V6_DEFEND_NARROW=0`, `tun.rs:4971`; the branch at `tun.rs:6520–6523`).
 - Own-adapter registry in tunnel-core (`tun.rs` `mod system`: `OWN_TUNS: Mutex<BTreeMap<luid,
   if_name>>`, registered at the end of `SystemTun::up_with`, deregistered in a new `Drop`;
   `is_own_luid`/`own_if_names`; alias belt `IF_NAME`, `IF_NAME-*` for a second process).
-- Exempt own LUIDs in `evict_competing_v4/v6` (`crates/tunnel-core/src/overlay/tun.rs:3328`,
-  `:3544`), `evict_foreign_in_block_v4` (`:3422`), `foreign_in_block_fp` (`:3486`); exclude own
+- Exempt own LUIDs in `evict_competing_v4/v6` (`crates/tunnel-core/src/overlay/tun.rs:3335`,
+  `:3551`), `evict_foreign_in_block_v4` (`:3429`), `foreign_in_block_fp` (`:3493`); exclude own
   if_names in `non_overlay_v4_addrs`; `evict_warn` gains `competitor_alias`. (Shipped: the three
-  eviction helpers ask `route_belongs_to_us` (`:5368`) where they compared `!= ours`,
-  `foreign_in_block_fp` asks `adapter_is_ours` (FR-68 C2(a)), `non_overlay_v4_addrs` (`:6204`) counts
-  every roomler adapter as its own, and the eviction warn carries `competitor_alias` (`:3248`).)
+  eviction helpers ask `route_belongs_to_us` (`:5375`) where they compared `!= ours`,
+  `foreign_in_block_fp` asks `adapter_is_ours` (FR-68 C2(a)), `non_overlay_v4_addrs` (`:6211`) counts
+  every roomler adapter as its own, and the eviction warn carries `competitor_alias` (`:3255`).)
 - Nobody asserts the whole /96: defend `derive_overlay_v6(connected_v4.net)` masked to
   `v6_onlink_plen` (byte-identical for legacy single-org; longest-prefix still beats AnyConnect's
   mirrored /96); WARN at org bring-up when two orgs' blocks overlap. Linux/macOS have no

@@ -117,7 +117,7 @@ sequenceDiagram
 > the daemon's `started_at_ms` is 1792967954; the watcher's `finished_unix` is
 > 1792967960. For those seconds the record honestly reads `InProgress`, which
 > is why the daemon reads the file **on every answer** rather than once at
-> startup (`DaemonState::status`, `agents/roomlerd/src/localapi_state.rs:1280`),
+> startup (`DaemonState::status`, `agents/roomlerd/src/localapi_state.rs:1282`),
 > and why a fresh `InProgress` is "still at work", not a failure (§4).
 
 ### On a per-Machine hop: what ended the watcher, and what #4302 changes
@@ -334,7 +334,7 @@ held and nothing made to fail, ends with the same service and nothing for the wa
 ## 4. The eight words
 
 The daemon reports the record as `NodeStatus.last_install`
-(`crates/localapi/src/lib.rs:501`), a `LastInstallStatus` (`:635`) whose
+(`crates/localapi/src/lib.rs:506`), a `LastInstallStatus` (`:640`) whose
 `status` is one of eight words — the six a record can hold, spelled exactly
 as the file and the watcher's `post-install verdict:` stdout line spell them so
 one grep finds all three surfaces (locked by
@@ -372,12 +372,12 @@ the devices page shows what it showed and `roomler status` on the device gives t
 checks do is in
 [installation.md](installation.md#a-program-that-holds-our-file-through-the-update-5122).
 
-The 25 min line is `LastInstallStatus::STALE_AFTER_SECS` (`crates/localapi/src/lib.rs:713`): the
+The 25 min line is `LastInstallStatus::STALE_AFTER_SECS` (`crates/localapi/src/lib.rs:718`): the
 watcher has 10 min on the installer and 10 more on a Windows wedge retry, and
 writes its verdict then. What follows is bounded too, 2 min settling the
 service and about 16 more when the install left none, or 10 when it left the
 wrong mode (§3), but the verdict is on disk before it, so no watcher writes one for an `InProgress` older than
-that (`never_reported`, `:723`).
+that (`never_reported`, `:728`).
 
 > ⚠️ **Three states must stay apart, and they do by construction.** A daemon
 > that predates the field sends no `last_install` key, and the CLI prints
@@ -469,10 +469,10 @@ $ roomler status
   `.last_install`. The line sits right under `version` — the record and the
   binary it produced, together — and is printed only when the daemon reports
   the field (`print_status`, `agents/roomler-cli/src/localclient.rs:2575`;
-  the sentence per word, `last_install_line`, `:2997`).
+  the sentence per word, `last_install_line`, `:3001`).
 - **The startup log**: one line, always prefixed `last install:`, right after
   `agent starting` (`post_install::log_at_startup`, `post_install.rs:2618`,
-  called from `run_cmd`, `agents/roomlerd/src/app.rs:4899`). `journalctl -u
+  called from `run_cmd`, `agents/roomlerd/src/app.rs:4887`). `journalctl -u
   roomlerd -g "last install"`, `roomler logs --grep "last install"`, or the
   dashboard's log viewer, since WARN lines ride the centralized upload. The
   level is `startup_level`'s (`post_install.rs:2602`): the two quiet states and a watcher
@@ -607,7 +607,7 @@ can name a person.
 - ⚠️ **The signalling loop never reads a record** (#3439's rule). The
   refresher is a thread of its own (`health_words::start`,
   `health_words.rs:95`, started by `run_cmd` once enrolled,
-  `agents/roomlerd/src/app.rs:5859`), and the hello and the heartbeat read only
+  `agents/roomlerd/src/app.rs:5829`), and the hello and the heartbeat read only
   its cache (`Announcer::now`, `agents/roomlerd/src/signaling.rs:9333`).
   `start` waits up to 2 s for the first read (`FIRST_READ_WAIT`,
   `health_words.rs:43`), before the loop connects; a hello sent before it
@@ -621,7 +621,7 @@ can name a person.
   `Announced` whole (`if now == last.0`, `signaling.rs:9530`), so the
   `InProgress` of the first hello after an update is replaced on the first beat
   after the verdict lands: within the refresher's 30 s, or at once, since the
-  settle asks for a read (`refresh_soon`, `app.rs:6372`).
+  settle asks for a read (`refresh_soon`, `app.rs:6296`).
 - ⚠️ **`rolled_back` compares like for like.** `last_known_good_version` is
   written only by the clean-run promotion (`record_clean_run_at`,
   `crates/agent-core/src/config.rs:2760`), from the running daemon's own
@@ -631,7 +631,7 @@ can name a person.
   daemon still on the accused build holds it too
   (`rolled_back_needs_the_last_known_good_running_not_the_mark_alone`). Five
   minutes into a clean run the promotion resets the count and the mark, and
-  asks for a read (`app.rs:6361`), and the word goes back to `ok`.
+  asks for a read (`app.rs:1263`), and the word goes back to `ok`.
 - **Host-wide.** One daemon, one updater, one ladder: every org's connection
   of a multi-org device announces the same two words.
 - **The devices page** (`docs/ui.md`, the "needs a person" chips): the install
