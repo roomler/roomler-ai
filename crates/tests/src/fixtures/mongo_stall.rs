@@ -27,6 +27,10 @@
 //!   the server, or once the server has carried it out, so that its answer
 //!   never reaches the driver. Either way the driver sees a network error, and
 //!   only the row says which of the two it was.
+//! - **away**: [`MongoStall::go_away`] ends every connection, the monitors' too, and
+//!   takes no new one until [`MongoStall::come_back`]: the driver finds no server, and
+//!   each operation ends with that error once the driver has looked for as long as its
+//!   URL says.
 //!
 //! The forwarder runs on a runtime of its own, on a thread of its own, so it
 //! forwards while the test's thread is busy. A `TestApp`'s teardown does not
@@ -129,6 +133,7 @@ pub struct MongoStall {
     shared: Arc<Shared>,
     /// Bumped by every release; a held message waits for a bump.
     released: watch::Sender<u64>,
+    away: watch::Sender<bool>,
     runtime: Option<tokio::runtime::Runtime>,
 }
 
@@ -151,16 +156,19 @@ impl MongoStall {
             .expect("the forwarder's runtime");
         let shared = Arc::new(Shared::default());
         let (released, _) = watch::channel(0u64);
+        let (away, _) = watch::channel(false);
         runtime.spawn(accept_loop(
             listener,
             upstream,
             shared.clone(),
             released.clone(),
+            away.clone(),
         ));
         Self {
             addr,
             shared,
             released,
+            away,
             runtime: Some(runtime),
         }
     }
@@ -270,6 +278,15 @@ impl MongoStall {
         self.released.send_modify(|n| *n += 1);
     }
 
+    /// The database is away from now on, for every connection there is and every new one.
+    pub fn go_away(&self) {
+        self.away.send_replace(true);
+    }
+
+    pub fn come_back(&self) {
+        self.away.send_replace(false);
+    }
+
     /// How many messages have been held, released or not: proof that the
     /// command a test names was sent.
     pub fn held(&self) -> u64 {
@@ -321,12 +338,16 @@ async fn accept_loop(
     upstream: String,
     shared: Arc<Shared>,
     released: watch::Sender<u64>,
+    away: watch::Sender<bool>,
 ) {
     let listener = TcpListener::from_std(listener).expect("the forwarder's listener");
     loop {
         let Ok((client, _)) = listener.accept().await else {
             continue;
         };
+        if *away.borrow() {
+            continue;
+        }
         let Ok(server) = TcpStream::connect(&upstream).await else {
             // No upstream: close the client, as a refused server would.
             drop(client);
@@ -337,14 +358,24 @@ async fn accept_loop(
         let (client_rx, client_tx) = client.into_split();
         let (server_rx, server_tx) = server.into_split();
         let answer_lost = Arc::new(AtomicBool::new(false));
-        tokio::spawn(up(
+        let up = up(
             client_rx,
             server_tx,
             shared.clone(),
             released.subscribe(),
             answer_lost.clone(),
-        ));
-        tokio::spawn(down(server_rx, client_tx, answer_lost));
+        );
+        tokio::spawn(unless(away.subscribe(), up));
+        let down = down(server_rx, client_tx, answer_lost);
+        tokio::spawn(unless(away.subscribe(), down));
+    }
+}
+
+/// One side of a connection, until it ends or the database goes away.
+async fn unless(mut away: watch::Receiver<bool>, side: impl Future<Output = ()>) {
+    tokio::select! {
+        () = side => {}
+        _ = away.wait_for(|away| *away) => {}
     }
 }
 

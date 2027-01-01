@@ -536,6 +536,10 @@ mod role_reconcile_tests;
 mod role_tests;
 #[cfg(test)]
 mod room_visibility_tests;
+/// #5600 — what a device said while the database was away, and the one end of its
+/// connection that makes it say it again.
+#[cfg(test)]
+mod said_in_vain_tests;
 /// #3950 — the seat check's follow-ups: a document that does not decode costs
 /// only the seats it bears on their verdict, the room guard decides each end,
 /// a pass ends only the seats it read, and an ended seat settles its call once.
