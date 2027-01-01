@@ -649,7 +649,7 @@ or removal is its own issue and pull request, designed there; P1 does not touch 
 |---|---|---|
 | `crates/agent-core/src/logging.rs:239-258`, through appdirs | a root command made `<F>/logs` under its caller's `HOME` (#3802) | write; fixed by #3825 (`appdirs.rs:327-361`) |
 | `agents/roomlerd/src/instance_lock.rs:393-409` | the lock's path from `BaseDirs`, which reads `$HOME` (`:402-403`); reached by `run`. Typed by hand as `sudo roomlerd run`, the daemon takes its lock under the CALLER's `~/Library/Caches`. That is not the file the launchd daemon holds for the same config (`/var/root/Library/Caches`; the name is a hash of the config path, `lock_id`, `:108-112`, held by `flock`, `unix_acquire`, `:317-385`), so the second daemon is not refused as a second instance | write |
-| `agents/roomlerd/src/service.rs:2958-2990` | `plist_path()` from `BaseDirs`, then `create_dir_all` and `write` (`:2988-2990`): typed as `sudo roomlerd service install` (or `uninstall`), a root-owned `<L>` and plist in the caller's home, the #3763 state | write |
+| `agents/roomlerd/src/service.rs:2988-3020` | `plist_path()` from `BaseDirs`, then `create_dir_all` and `write` (`:3018-3020`): typed as `sudo roomlerd service install` (or `uninstall`), a root-owned `<L>` and plist in the caller's home, the #3763 state | write |
 | `scripts/install.sh:2363-2367` | the uninstall removes every account's `<L>/com.roomler.agent.plist` and `com.roomler.desktop.plist`, as root up to 0.4.271 | remove; since #5556 by a process of that person (`remove_as_persons`, `:1815`), and only `/var/root`'s two by root |
 | `scripts/install.sh:2386-2388` | the uninstall removes the roomler folders of the account that ran it and of the person at the console (`account_config_paths`, `:1950`), as root up to 0.4.271; another account's are listed | remove; since #5556 by a process of that person, and only `/var/root`'s by root. What root made in a home stays there and is named ([installation.md](../installation.md#on-a-mac-a-persons-files-go-through-that-person-5556)) |
 | `scripts/install.sh:1115` | `as_root grep` of the console person's `config.toml` | read |
@@ -679,14 +679,16 @@ root job of launchd's. No refusal prints a command that would run as root in a h
 | Row of the table above | Entered by | Now |
 |---|---|---|
 | `instance_lock.rs`, `process_home`, `default_download_dir` | `sudo roomlerd run`, `sudo roomlerd` | refused, before the lock |
-| `plist_path` | `sudo roomlerd service install` | refused. `uninstall`, `start`, `stop` and `status` write nothing there and go on |
+| `plist_path` | `sudo roomlerd service install` | refused. `uninstall` writes nothing there, but where the person has our login item it is refused too, since that item would stay and the command said it was gone. `start`, `stop` and `status` go on |
 | `default_choice` | `sudo roomlerd record`, `--out` on a folder in a home too | refused, before the folder is made |
 | `default_config_path` | `sudo roomler enroll`, `--config` on a file in a home too | refused, before the token is sent |
+| `default_config_path`, and the tunnel client's program folder | the setup wizard opened as root, its tunnel role | refused, before a pairing is asked for or a token is sent. Its device install goes on |
 | `default_config_path` | `sudo roomler forward`, `socks5` | go on, renew nothing and write nothing there; one line says how long the token still works, and a token that has run out is an error |
 
-Which commands are refused and which go on is in `docs/installation.md`, "Our commands under `sudo` on a Mac". What a
-command names as its own `--config` is that command's: `roomlerd --config <a file in a home> run` as root with root's
-own `HOME` is not refused.
+Which commands are refused and which go on is in `docs/installation.md`, "Our commands under `sudo` on a Mac". `roomlerd --config <a file in a home> run` as root is refused too, whatever `HOME` says, because the daemon writes that
+file and beside it. One start is left out: launchd's own (the parent process is 1). No launchd job, conversion, revert,
+update or package of any published version names a config in a home (read on 2026-12-31 over every `agent-v*` tag), but
+an administrator's own job may, and that Mac keeps its daemon.
 
 **What the ruling takes away and what stays.** P2, C16 and AC6 fall away, because they are the automatic reclaim. AC1 to
 AC5 are P1's and do not depend on it. AC7 to AC10 stay.

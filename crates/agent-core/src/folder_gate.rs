@@ -314,7 +314,7 @@ const KNOWN: &[KnownRow] = &[
         &["BaseDirs::new"],
         Row::Right(
             "macOS: this account's own LaunchAgents: `service install` as root in another account's \
-             home is refused before it writes; `uninstall`, which writes nothing there, reads it",
+             home is refused before it writes; `uninstall`, which writes nothing, where our item is",
         ),
     ),
     (

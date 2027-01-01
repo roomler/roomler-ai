@@ -90,7 +90,7 @@ token at enrollment either way.
   clock, so a wall-clock step does not move it. It is used for 5
   minutes by either clock; after that the check asks the server again
   (`agents/roomler-setup/src/server_clock.rs:112`).
-- **The verdict** (`agents/roomler-setup/src/commands.rs:608`, `judge_expiry`):
+- **The verdict** (`agents/roomler-setup/src/commands.rs:615`, `judge_expiry`):
 
 | The server's clock | Expired by the server's clock | Expired by this computer's clock only | Neither |
 |---|---|---|---|
@@ -164,12 +164,12 @@ panels of their own. The daemon's and the companion's downloads are separate
 rows. No row names an MSI flavour: `AssetResolving` is drawn nowhere, and the
 preflight says what is installed here already and what the install does to it,
 in a person's words (`label_existing`, `orchestrator_agent.rs:1804`,
-`orchestrator_unix.rs:1592`; `orchestrator_tunnel.rs:455`), for example
+`orchestrator_unix.rs:1592`; `orchestrator_tunnel.rs:480`), for example
 "Roomler is installed for the whole computer (version 0.4.207): this install
 replaces it". A switch to the other kind is the switch's warning row to say.
 Done lists every warning the run raised, each once (`Steps::warnings`,
 `steps.rs:479`, into `DoneReport.warnings`,
-`agents/roomler-setup/src/commands.rs:745`; `renderDone`, `app.js:1934`): the
+`agents/roomler-setup/src/commands.rs:752`; `renderDone`, `app.js:1934`): the
 anchor's note there carries only its manual command.
 
 **The failure.** An error site hands over the error itself (`.or_fail(code)`
@@ -5348,10 +5348,11 @@ console user are skipped and every root row runs as on any install
   above).
   The give-up line names the same folder, owner and mode
   (`agents/roomlerd/src/macos_supervisor.rs:667`, read by `:1212` and `:1319`),
-  and says in words that only an administrator of the Mac can move it aside:
-  macOS renames a folder only for an account that may write in it, so the
-  person's own `mv` answers `Permission denied` and moves nothing, in any
-  parent folder. The line prints a command (`:757`) only under the package's
+  and says in words that only an administrator of the Mac can move it aside.
+  That is so on macOS 15.8.3: it renames a folder only for an account that may
+  write in it, so the person's own `mv` answers `Permission denied` and moves
+  nothing. macOS 26.7.3 lets a person move a folder of root's out of a folder
+  of their own (both read on 2026-12-31). The line prints a command (`:757`) only under the package's
   rule (see "A command is printed only for an administrator's own home"
   below), read once per give-up, off the supervisor's thread and within 5 s
   (`:1375`, `:896`): the person at the console is a member of `admin`
@@ -5563,21 +5564,25 @@ flowchart TD
 
 The rule is one function, `refuse` (`crates/agent-core/src/others_home.rs:45`). It does
 not ask whether `sudo` was used: `sudo -H`, a root shell with root's own home,
-`sudo -u <person>` and a root job of launchd's do not meet it.
+`sudo -u <person>` and a root job of launchd's do not meet it, unless the command
+itself names a file or a folder in a person's home.
 
 | Command, as root with `HOME` on a person's home | What it does | What to run instead |
 |---|---|---|
 | `roomlerd run`, and `roomlerd` with nothing behind it | refuses: its lock, and a received file, would be in that home | the same without `sudo`. The root service is started by the system |
+| `roomlerd run` with `--config` on a file in a home, with root's own `HOME` too | refuses: the daemon writes that file, and beside it. A job of launchd's goes on, so no Mac loses a daemon it has | the same without `sudo`, as the person whose config it is |
 | `roomlerd service install` | refuses: the login item would be in that home | the same without `sudo`, or `service install --as-service` for the root service |
+| `roomlerd service uninstall`, where that person has our login item | refuses: it changes nothing, and says that the login item is that person's and still there. With no login item there it goes on as before | the same without `sudo`, or `service uninstall --as-service` for the root service |
 | `roomlerd record`, also with `--out` on a folder in a home | refuses: the recording would be there | the same without `sudo` |
 | `roomler enroll`, also with `--config` on a file in a home, and `roomlerd cli enroll` | refuses before the enrollment token is sent | the same without `sudo` |
+| The setup wizard opened as root, for the tunnel client | stops before a pairing is asked for or a token is sent, and installs nothing (`refuse_in_anothers_home`, `agents/roomler-setup/src/orchestrator_tunnel.rs:419`). For the device install it goes on as before | close it, and open Roomler Setup normally |
 | `roomler forward` and `roomler socks5` | go on, and write nothing: a token that is due is not renewed, and one line says how long it still works. When it has run out they end with an error | the same without `sudo`, once: that renews it |
 
 These go on as before, as root:
 
 - `roomlerd one-row` and `one-row --revert`;
 - `roomlerd service install`, `uninstall`, `start`, `stop` and `status` with
-  `--as-service`, and all of them but `install` without it;
+  `--as-service`, and `start`, `stop` and `status` without it;
 - `roomlerd enroll` and `adopt-enrollment`, which write root's own config or the one
   `--config` names;
 - `roomlerd self-update` and `update-helper`, the package's scripts, `install.sh` and
