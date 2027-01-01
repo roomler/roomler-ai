@@ -1,0 +1,24 @@
+[package]
+name = "roomler-fetch"
+license = "MPL-2.0"
+publish = false
+version.workspace = true
+edition.workspace = true
+description = "Whether a download that failed is worth asking for again, and at which address: one rule for the server, the setup wizard, the CLI and the daemon's updater."
+
+# A crate of its own because its users share no other: `roomler-setup-core` stays free of
+# the daemon's crates, and the server's `fleet` module of every client crate.
+[lib]
+name = "roomler_fetch"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true

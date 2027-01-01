@@ -33,9 +33,10 @@ impl ConfigAuditDao {
         }
     }
 
-    /// Record one decision. `denied` carries the refusal's wire string, or
-    /// `None` when the write was allowed — both arms come through here so a
-    /// new refusal cannot forget to audit itself.
+    /// Record one decision: `denied` is the refusal's wire string, or an allowed
+    /// write's word: not stored (`stale_revision`, `device_removed`), not known
+    /// to be stored (`store_failed`: it can have landed); `None` = stored. Every
+    /// arm comes through here so a new refusal cannot forget to audit itself.
     pub async fn record(
         &self,
         tenant_id: ObjectId,

@@ -414,6 +414,79 @@ impl AgentInternal {
         }
     }
 
+    /// Roomler patch (#5480): what the far end signalled at the transport
+    /// address of `remote`, a peer-reflexive one: the candidate of the highest
+    /// priority, the one RFC 8445 keeps where two are redundant. `None` for a
+    /// remote of any other type, and while nothing signalled is there.
+    ///
+    /// A check that arrives before its sender's candidate teaches this agent the
+    /// address as peer-reflexive, whatever it is: a host address, or a relay seen
+    /// from outside. RFC 8838 section 11 lets the pair already there take the
+    /// priority of the signalled one's; libwebrtc
+    /// (`Connection::MaybeUpdatePeerReflexiveCandidate`) and pion
+    /// (`replaceRedundantPeerReflexiveCandidates`) put the signalled candidate in
+    /// its place. Here both candidates and both pairs stay as they are, since
+    /// remote desktop reads them, and only the controlling agent's choice asks.
+    pub(crate) async fn signalled_at(
+        &self,
+        remote: &Arc<dyn Candidate + Send + Sync>,
+    ) -> Option<Arc<dyn Candidate + Send + Sync>> {
+        if remote.candidate_type() != CandidateType::PeerReflexive {
+            return None;
+        }
+        let remote_candidates = self.remote_candidates.lock().await;
+        remote_candidates
+            .get(&remote.network_type())?
+            .iter()
+            .filter(|c| {
+                c.candidate_type() != CandidateType::PeerReflexive && c.addr() == remote.addr()
+            })
+            .max_by_key(|c| c.priority())
+            .cloned()
+    }
+
+    /// Roomler patch (#5480): the controlling agent's best pair of those whose
+    /// state `admits` lets in, and the remote candidate it counts as: what was
+    /// signalled at the remote's address ([`Self::signalled_at`]), or the remote
+    /// itself. That candidate gives the pair its rank here and its wait
+    /// ([`Self::is_nominatable`]), so the pair is chosen as if the signalling had
+    /// come first. Of two pairs that rank alike the first formed stays, as
+    /// upstream: the learnt one, not the one its signalled candidate formed
+    /// beside it, which no answer ever reaches (`find_remote_candidate` gives
+    /// every packet from the address to the first candidate at it).
+    async fn best_pair_as_signalled(
+        &self,
+        admits: fn(u8) -> bool,
+    ) -> Option<(Arc<CandidatePair>, Arc<dyn Candidate + Send + Sync>)> {
+        let pairs: Vec<_> = {
+            let checklist = self.agent_conn.checklist.lock().await;
+            checklist
+                .iter()
+                .filter(|p| admits(p.state.load(Ordering::SeqCst)))
+                .cloned()
+                .collect()
+        };
+        let mut best: Option<(u64, Arc<CandidatePair>, Arc<dyn Candidate + Send + Sync>)> = None;
+        for p in pairs {
+            let (priority, remote) = match self.signalled_at(&p.remote).await {
+                Some(remote) => (
+                    CandidatePair::new(
+                        p.local.clone(),
+                        remote.clone(),
+                        p.ice_role_controlling.load(Ordering::SeqCst),
+                    )
+                    .priority(),
+                    remote,
+                ),
+                None => (p.priority(), p.remote.clone()),
+            };
+            if best.as_ref().is_none_or(|(b, ..)| *b < priority) {
+                best = Some((priority, p, remote));
+            }
+        }
+        best.map(|(_, p, remote)| (p, remote))
+    }
+
     async fn nominate_pair(&self) {
         let result = {
             let nominated_pair = self.nominated_pair.lock().await;
@@ -558,25 +631,24 @@ impl ControllingSelector for AgentInternal {
         } else if nominated_pair_is_some {
             self.nominate_pair().await;
         } else {
-            let has_nominated_pair =
-                if let Some(p) = self.agent_conn.get_best_valid_candidate_pair().await {
-                    self.is_nominatable(&p.local) && self.is_nominatable(&p.remote)
-                } else {
-                    false
-                };
+            // Roomler patch (#5480): the best valid pair and what its remote
+            // counts as (upstream: `AgentConn::get_best_valid_candidate_pair`,
+            // whose one caller this was, and the wait of `p.remote`'s own type).
+            let nominatable = self
+                .best_pair_as_signalled(|state| state == CandidatePairState::Succeeded as u8)
+                .await
+                .filter(|(p, remote)| self.is_nominatable(&p.local) && self.is_nominatable(remote));
 
-            if has_nominated_pair {
-                if let Some(p) = self.agent_conn.get_best_valid_candidate_pair().await {
-                    log::trace!(
-                        "Nominatable pair found, nominating ({}, {})",
-                        p.local.to_string(),
-                        p.remote.to_string()
-                    );
-                    p.nominated.store(true, Ordering::SeqCst);
-                    {
-                        let mut nominated_pair = self.nominated_pair.lock().await;
-                        *nominated_pair = Some(p);
-                    }
+            if let Some((p, _)) = nominatable {
+                log::trace!(
+                    "Nominatable pair found, nominating ({}, {})",
+                    p.local.to_string(),
+                    p.remote.to_string()
+                );
+                p.nominated.store(true, Ordering::SeqCst);
+                {
+                    let mut nominated_pair = self.nominated_pair.lock().await;
+                    *nominated_pair = Some(p);
                 }
 
                 self.nominate_pair().await;
@@ -724,14 +796,20 @@ impl ControllingSelector for AgentInternal {
                 && nominated_pair_is_none
                 && self.agent_conn.get_selected_pair().is_none()
             {
-                if let Some(best_pair) = self.agent_conn.get_best_available_candidate_pair().await {
+                // Roomler patch (#5480): as in `contact_candidates` (upstream:
+                // `get_best_available_candidate_pair`, and the wait of
+                // `p.remote`'s own type).
+                if let Some((best_pair, remote)) = self
+                    .best_pair_as_signalled(|state| state != CandidatePairState::Failed as u8)
+                    .await
+                {
                     log::trace!(
                         "controllingSelector: getBestAvailableCandidatePair {}",
                         best_pair
                     );
                     if best_pair == p
                         && self.is_nominatable(&p.local)
-                        && self.is_nominatable(&p.remote)
+                        && self.is_nominatable(&remote)
                     {
                         log::trace!("The candidate ({}, {}) is the best candidate available, marking it as nominated",
                             p.local, p.remote);

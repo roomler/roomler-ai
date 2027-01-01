@@ -817,6 +817,24 @@
           <div id="cfg-rows"><p class="muted small">Loading…</p></div>
         </div>
 
+        <!-- #2092 (FR-100): the browsers this device has met, taking one off
+             the list, and starting the list over. Filled by browsers.js from
+             cmd_browsers. -->
+        <div class="card" id="br-card">
+          <h3>Browsers</h3>
+          <p class="muted small" style="margin: 0 0 8px">
+            The browsers that opened a remote session on this device. Each name
+            is what the browser says of itself.
+          </p>
+          <p id="br-policy" class="small"></p>
+          <div id="br-result" class="banner" hidden></div>
+          <p id="br-problems" class="banner banner-warn" style="white-space: pre-line" hidden></p>
+          <div id="br-rows"><p class="muted small">Loading…</p></div>
+          <div id="br-actions" class="actions" style="margin-top: 10px" hidden>
+            <button type="button" id="btn-br-reset" class="danger">Reset the list</button>
+          </div>
+        </div>
+
         <div class="card">
           <h3>Files</h3>
           <dl class="kv">
@@ -1152,6 +1170,7 @@
     <script src="recordings.js"></script>
     <script src="editor.js"></script>
     <script src="settings.js"></script>
+    <script src="browsers.js"></script>
     <script src="onboarding.js"></script>
     <script src="welcome.js"></script>
     <script src="consent.js"></script>

@@ -8,25 +8,20 @@
 //! work, that service got no turn, and each call held a runtime thread, and the
 //! hello with it, for up to 73 s.
 //!
-//! So each look runs on a thread of its own, and a hello takes what is there
-//! after [`HELLO_WAITS`]: this look's answer, or the last one, or none. The
-//! overlay's look at the LAN addresses (`overlay::LAN`) is one too, and
-//! nothing waits for that one.
+//! So each look runs on a thread of its own ([`tunnel_core::look`]), at most
+//! one for each, and a hello takes what is there after [`HELLO_WAITS`]: this
+//! look's answer, or the last one, or none. The overlay's look at the LAN
+//! addresses (`overlay::LAN`) is one too, and nothing waits for that one.
 //!
-//! - ⚠️ A thread, not `spawn_blocking`: a runtime's shutdown waits for those,
-//!   and a look can hang for good.
-//! - At most one thread for each look, whatever it does: a reconnect finds a
-//!   hung one running and starts no second.
 //! - No answer is said as none. The displays become the stub every hello has
 //!   without a list, and the routes stay out of the hello, never as an empty or
 //!   a shorter list (`ClientMsg::AgentHello::advertised_routes`).
 
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use roomler_ai_remote_control::models::DisplayInfo;
-use tokio::sync::Notify;
 use tracing::warn;
+use tunnel_core::look::Look;
 
 use crate::config::AgentConfig;
 
@@ -35,14 +30,9 @@ use crate::config::AgentConfig;
 /// them costs little: the next one carries them.
 const HELLO_WAITS: Duration = Duration::from_secs(2);
 
-/// A look, or a step on the way to the hello, that took longer than this is a
-/// line in the log.
+/// A step on the way to the hello that took longer than this is a line in the
+/// log, and so is a look.
 const SLOW: Duration = Duration::from_secs(1);
-
-/// A look that no connect waits for is a line in the log once it is out this
-/// long: a hung one never ends, and [`SLOW`]'s line comes at the end.
-#[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-const OUT_LONG: Duration = Duration::from_secs(10);
 
 /// The two looks a hello needs: the attached displays, and the local subnets
 /// it suggests as routes.
@@ -87,167 +77,17 @@ impl HostLooks {
     ) -> (Vec<DisplayInfo>, Option<Vec<String>>) {
         let subnets = async {
             if cfg.advertise_local_subnets {
-                self.subnets.answer().await
+                self.subnets.within(HELLO_WAITS).await
             } else {
                 Some(Vec::new())
             }
         };
-        let (displays, subnets) = tokio::join!(self.displays.answer(), subnets);
+        let (displays, subnets) = tokio::join!(self.displays.within(HELLO_WAITS), subnets);
         (
             displays.unwrap_or_else(|| vec![crate::displays::stub_primary()]),
             subnets
                 .map(|local| crate::subnet_detect::advertised_routes(&cfg.advertise_routes, local)),
         )
-    }
-}
-
-/// One question to the operating system.
-pub(crate) struct Look<T: 'static> {
-    what: &'static str,
-    ask: fn() -> Option<T>,
-    state: Mutex<State<T>>,
-    /// Rung as a look ends.
-    ended: Notify,
-}
-
-struct State<T> {
-    running: bool,
-    /// How many looks have ended.
-    ended: u64,
-    /// The last answer there was: a failed look keeps it.
-    last: Option<T>,
-    /// The look that ended last had an answer.
-    answered: bool,
-    /// The running look was said to be late.
-    said_late: bool,
-}
-
-impl<T: Clone + Send + 'static> Look<T> {
-    pub(crate) const fn new(what: &'static str, ask: fn() -> Option<T>) -> Self {
-        Self {
-            what,
-            ask,
-            state: Mutex::new(State {
-                running: false,
-                ended: 0,
-                last: None,
-                answered: false,
-                said_late: false,
-            }),
-            ended: Notify::const_new(),
-        }
-    }
-
-    /// Never held across a look.
-    fn state(&self) -> MutexGuard<'_, State<T>> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Starts a look unless one runs. Returns how many had ended by then.
-    fn begin(&'static self) -> u64 {
-        let mut state = self.state();
-        if !state.running {
-            let thread = std::thread::Builder::new().name("host-look".into());
-            match thread.spawn(|| self.run()) {
-                Ok(_) => (state.running, state.said_late) = (true, false),
-                Err(e) => warn!(look = self.what, %e, "no thread to look at this computer"),
-            }
-        }
-        state.ended
-    }
-
-    /// [`Self::begin`] for an answer that is read from now on: a look that runs
-    /// already may have read before what the caller asks about, so it does not
-    /// count.
-    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-    pub(crate) fn begin_anew(&'static self) -> u64 {
-        let ran = u64::from(self.state().running);
-        self.begin() + ran
-    }
-
-    fn run(&self) {
-        let began = Instant::now();
-        let answer = std::panic::catch_unwind(self.ask).ok().flatten();
-        let took = began.elapsed();
-        if took > SLOW {
-            warn!(
-                look = self.what,
-                took_ms = took.as_millis() as u64,
-                answered = answer.is_some(),
-                "a look at this computer took over 1 s (#3471)"
-            );
-        }
-        let mut state = self.state();
-        state.running = false;
-        state.ended += 1;
-        state.answered = answer.is_some();
-        if answer.is_some() {
-            state.last = answer;
-        }
-        drop(state);
-        self.ended.notify_waiters();
-    }
-
-    /// The answer once more looks have ended than `before`, what [`Self::begin`]
-    /// or [`Self::begin_anew`] returned: however long that takes. `None` where
-    /// the look failed: an older answer says nothing about now.
-    async fn after(&'static self, before: u64) -> Option<T> {
-        loop {
-            // Made before the read: a look that ends in between rings it.
-            let ended = self.ended.notified();
-            {
-                let state = self.state();
-                if state.ended > before {
-                    return state.last.clone().filter(|_| state.answered);
-                }
-            }
-            // The look that did not count is over: the one that does.
-            self.begin();
-            ended.await;
-        }
-    }
-
-    /// [`Self::after`] for a task that no connect waits for. A look that hangs
-    /// is one line in the log, however many connects find it.
-    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-    pub(crate) async fn after_or_say(&'static self, before: u64) -> Option<T> {
-        let mut answer = std::pin::pin!(self.after(before));
-        if let Ok(answer) = tokio::time::timeout(OUT_LONG, &mut answer).await {
-            return answer;
-        }
-        if !std::mem::replace(&mut self.state().said_late, true) {
-            warn!(
-                look = self.what,
-                waited_ms = OUT_LONG.as_millis() as u64,
-                "a look at this computer has not answered; nothing waits for it, and what it \
-                 would show is not seen until it does (#3471)"
-            );
-        }
-        answer.await
-    }
-
-    /// The answer of a look that ends from now on, or after [`HELLO_WAITS`] the
-    /// last one there was.
-    async fn answer(&'static self) -> Option<T> {
-        let asked = Instant::now();
-        let ends = self.after(self.begin());
-        let in_time = tokio::time::timeout(HELLO_WAITS, ends).await.is_ok();
-        let (last, say) = {
-            let mut state = self.state();
-            // Once for a look, so a hung one is not a line at every reconnect.
-            let say = !in_time && !std::mem::replace(&mut state.said_late, true);
-            (state.last.clone(), say)
-        };
-        if say {
-            warn!(
-                look = self.what,
-                waited_ms = asked.elapsed().as_millis() as u64,
-                last_answer = last.is_some(),
-                "a look at this computer has not answered; the hello goes out with the last \
-                 answer, or with none (#3471)"
-            );
-        }
-        last
     }
 }
 
@@ -515,10 +355,12 @@ pub(crate) mod tests {
     /// step, a dial of a second, and the wait for the looks, are none.
     #[test]
     fn what_takes_over_a_second_is_named() {
+        // On this thread: its line is read here.
         static LOOK: Look<()> = Look::new("a-look", || {
             std::thread::sleep(Duration::from_millis(1_050));
             None
-        });
+        })
+        .on_a_thread(false);
         let slow = Duration::from_millis(1_050);
         let ((), said) = lines_with("took over 1 s", || {
             let mut way = Way::begin("a-pump", DIAL);
@@ -528,7 +370,7 @@ pub(crate) mod tests {
             way.next(LOOKS);
             std::thread::sleep(slow);
             way.next("setup");
-            LOOK.run();
+            LOOK.begin();
         });
         assert_eq!(said.len(), 2, "{said:?}");
         assert!(said[0].contains("setup.keys"), "{said:?}");

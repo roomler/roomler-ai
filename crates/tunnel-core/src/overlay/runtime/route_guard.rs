@@ -7,6 +7,7 @@
 //! defend our own `/32` against a full-tunnel VPN) is anchored here.
 
 use super::*;
+use crate::overlay::route_pass;
 use crate::start::{Again, Step};
 
 /// The route-guard blind-tick cadence WITHOUT a live route-event
@@ -213,10 +214,11 @@ static SUBNET_GUARD_OFF_SAID: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Execute one defense wave — the ONLY consumer of [`defended_routes`].
-/// Runs detached from the select! loop under the caller's owned re-assert
-/// lock (rc.206: a slow Windows route batch must never stack concurrent
-/// delete-then-add on the same prefix, and awaiting it inline would stall
-/// the outbound TUN arm).
+/// Runs detached from the select! loop, as the adapter's one
+/// [pass](route_pass) (rc.206: a slow Windows route batch must never stack
+/// concurrent delete-then-add on the same prefix, and awaiting it inline would
+/// stall the outbound TUN arm). It ends with its overlay (#3471): the step it
+/// is in is the last one.
 pub(super) async fn run_defense_wave(tun: Arc<dyn TunIo>, set: Vec<Defend>) {
     run_defense_wave_with(tun, set, subnet_guard_enabled(), &SUBNET_GUARD_OFF_SAID).await;
 }
@@ -246,6 +248,15 @@ pub(super) async fn run_defense_wave_with(
         })
         .collect();
     for entry in set {
+        let step = match entry {
+            Defend::AssertPeer(_) => "a peer's route",
+            Defend::AssertSubnet(_) => "a subnet's route",
+            Defend::EvictSelf(_) => "our own address",
+            Defend::BlockFloor => "the block floor",
+        };
+        if !route_pass::goes_on(step) {
+            return;
+        }
         match entry {
             Defend::AssertPeer(ip) => {
                 tun.add_peer_route(ip).await.ok();
@@ -274,7 +285,7 @@ pub(super) async fn run_defense_wave_with(
     // every tie outright, so this only has work to do when the pin was
     // reverted (adapter reset / profile change) or a third product outranks
     // us — both of which it reports rather than fights.
-    if !peers.is_empty() {
+    if !peers.is_empty() && route_pass::goes_on("who wins each peer") {
         tun.verify_peer_path_ownership(&peers).await;
     }
 }
@@ -657,9 +668,9 @@ pub(super) struct ExitRoutingState {
     pub(super) dns_steered: bool,
     /// A steer that is not in may have left a part of it: on Linux it is two programs.
     pub(super) dns_part: bool,
-    /// The zone's own steer stands ([`dns::ZoneSteer`]): what is left of the link's DNS
-    /// once the exit's is taken out (Linux).
-    pub(super) dns_zone_stands: bool,
+    /// #5363 — the steer is looked after for as long as this is there: never beyond the
+    /// runtime that asked for it (Linux).
+    pub(super) dns_runtime: Arc<()>,
     /// When a change of that steer that was not started is tried again.
     pub(super) dns_again: Again,
     /// The node a NAME selector first resolved to, this process lifetime.
@@ -716,21 +727,25 @@ tokio::task_local! {
 
 /// The exit's DNS change. It runs programs of the OS, so it can take minutes on a
 /// busy host. Beside one of the start before (#3291) it is not started.
-async fn steer_dns(target: std::net::SocketAddrV4, magic_domain: Option<&str>) -> Step {
+async fn steer_dns(target: std::net::SocketAddrV4, state: &ExitRoutingState) -> Step {
     #[cfg(test)]
     if let Ok(held) = HELD_STEER.try_with(Clone::clone) {
         let _ = held.send(target);
         return std::future::pending().await;
     }
-    dns::steer_default_dns(target, magic_domain).await
+    dns::steer_default_dns(
+        target,
+        state.dns_magic_domain.as_deref(),
+        &state.dns_runtime,
+    )
+    .await
 }
 
 /// Take the exit's DNS steer out. Where that was not started the steer is still
 /// there, so `dns_steered` stays, and [`OverlayRuntime::withdraw_exit_routing`] tries
 /// it again.
 async fn unsteer_dns(state: &mut ExitRoutingState) {
-    let zone = state.dns_magic_domain.as_deref();
-    let out = dns::unsteer_default_dns(zone.filter(|_| state.dns_zone_stands)).await;
+    let out = dns::unsteer_default_dns().await;
     if out.is_due() {
         if note_dns_is_due(state, out) {
             warn!("overlay exit-node: the DNS steer is still to be taken out; this is tried again");
@@ -1029,7 +1044,7 @@ impl OverlayRuntime {
             && state.dns_again.due(Instant::now())
             && let Some(target) = state.dns_target
         {
-            let steer = steer_dns(target, state.dns_magic_domain.as_deref()).await;
+            let steer = steer_dns(target, state).await;
             state.dns_part = cfg!(target_os = "linux") && steer != Step::Done;
             match steer {
                 Step::Done => {

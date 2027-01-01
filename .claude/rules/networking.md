@@ -10,6 +10,7 @@ paths:
   - "crates/localapi/**"
   - "crates/agent-core/**"
   - "crates/no-wait/**"
+  - "crates/os-lookup/**"
   - "crates/modules/network/**"
   - "crates/modules/fleet/**"
   - "crates/remote_control/src/models.rs"
@@ -55,6 +56,11 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 - ⚠️ Client-side teardown is keyed by pubkey, never by IP.
 - **Every message about other devices is made in `crates/modules/network/src/teller/pass.rs`**, from one reading of the network (#5564). A handler writes its change first, then hands in *who* changed (`teller::said`, `changed`, `gone`, `everything`), never a row. A netmap or a delta made anywhere else has no place in the order of the others; a test refuses it.
 
+#### The route guard's pass (`docs/overlay-communication.md` §8, "On Windows nothing waits for a wave")
+
+- ⚠️ **A write in one of its steps asks `route_pass::may_write()` first** (#3471): a pass can come back long after its overlay ended. On Windows the calls of `overlay/route_calls.rs` ask by themselves.
+- ⚠️ **Never ask Windows for its adapters (`if_addrs`) on a thread of a runtime**: on a full processor the answer took up to 36 s, and one thread that waits can stop every timer and socket of the daemon. Ask `overlay::adapters::HERE`: `settled()` where you can wait, `at_hand()` where you cannot. A loop makes the answer an arm of its `select!` (`runtime/own_addresses.rs`), it does not await it in one.
+
 #### The OS TUN (`docs/overlay-communication.md`, "A TUN that is taken away")
 
 - ⚠️ **Only the read says that the TUN is gone** (#5253): the runtime ends on it, and the control connection's keepalive starts a new one. Three things carry that, and without any one of them the mesh stays down until a restart, with its peers still listed.
@@ -68,8 +74,14 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 #### A changed LAN address on Linux (`docs/overlay-nat-traversal.md`, #5336)
 
 - ⚠️ **The lines of `ip -o monitor route addr link` hold no class, and `label` must not be asked for**: it would open the arm of the forced pokes (`lifecycle::netchange_action`) for every container that comes or goes.
-  - The snapshots say which address changed (`overlay/lan_follow.rs`), and the sockets are bound anew only when no address *worth* a socket is left that has one. A rebuild cuts every direct carrier of every organisation, so a wider rule is a storm on container hosts, cluster nodes and VPN clients.
+  - The snapshots say which address changed (`overlay/lan_follow.rs`), and the sockets are bound anew only when no address *worth* a socket is left that has one. A rebuild re-joins and re-gathers for every organisation and cuts the carriers on every socket it closes, so a wider rule is a storm on container hosts, cluster nodes and VPN clients.
   - ⚠️ The filter cuts both ways: an address that wrongly counts as worth a socket is "one left", and keeps a host off its LAN. A new kind needs its cell in both directions.
+
+#### A rebuild of the shared direct sockets (`docs/overlay-communication.md`, #5346)
+
+- **A rebuild for a changed ADDRESS (`rebuild_on`) keeps the sockets that a bind would open again just as they are, and every other one (`request_rebuild`: a resume, the watchdog) keeps none.** A new cause takes `request_rebuild` unless an address is all that can have changed.
+  - ⚠️ What stays is named once, in `Teardown { stay }`. A runtime that ends other carriers than those leaves one on a closed socket, or keeps a port from the next bind.
+  - ⚠️ Whatever else holds a socket's `Arc` over a rebuild (the last gather's punch socket did) sends that address to the next port of the band.
 
 #### Overlay exit nodes (`docs/overlay-exit-nodes.md`, default-OFF)
 
@@ -79,6 +91,7 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 - ⚠️ **What must be undone on a stop starts with the stop, never in a `Drop` the runtime runs** (#5050): the runtime is let go within 3 s and the service host ends the worker at 8 s, so a Windows router's revert behind the DNS reverts never came. The stop's PowerShell outlives a worker that is ended, so it clears the ledger itself, and it gives way to the next start by the RUN in the record: the names in the two records are the same.
   - A new step a Windows router takes on the host enters `STOP` (`overlay/nat/stop.rs`) and is in the host ledger BEFORE it changes anything. One recorded after reads as the administrator's own setting to the next start, and stays on for good.
   - ⚠️ Its script outlives the daemon, so it looks for the daemon before each change, and a read-back that fails is never "nothing left": the ledger keeps the entry. Nor is an adapter with no IPv4 interface: unplugged, it still has an index, and it may forward again once it is back.
+  - ⚠️ **A start undoes an earlier router beside itself, and only a router's setup and, for 20 s at most, its first join wait for it** (#5310, `overlay/nat/undo.rs`): a `Remove-NetNat` that comes late takes out the new instance, which has the same name. So its PowerShell has a bound and ends with the daemon (`undo::powershell`), and one that was ended at the bound still blocks the way (`undo::Way`): only a try that ended by itself says that nothing can come late.
 - ⚠️ **A DNS rule of ours on Windows is known by its comment, never by its namespace** (#5223, `overlay/dns/ours.rs`, `docs/overlay-exit-nodes.md`): another program's rule can be for the same one.
   - The purge starts its `powershell` only where the registry shows such a rule. Whatever does not read is a doubt, and a doubt runs it: never turn an error there into "nothing left".
   - A new change of the rules holds `ours::CHANGES` while its program runs, and none starts once a stop has begun: a late one outlives the daemon and works against the next start's.
@@ -87,6 +100,15 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 - ⚠️ An exit reroutes the host's own inbound-reply traffic, so it breaks un-exempted SSH. Never run the exit field-test on a prod cluster node.
 
 - ⚠️ **A step whose program was not started has not happened** (`start::Step::is_due`, or an error of `output_kept`): its record stays, no log line says it was done, and somebody in this process tries it again (`start::Again`, `start::later`, `nat::try_again_later`). A new caller that throws that answer away drops the only record of what is still on the host.
+
+#### The daemon's own names (`docs/overlay-exit-nodes.md`, `crates/tunnel-core/src/ctl_dns.rs`)
+
+- ⚠️ **A lookup can last for ever, so nobody may wait for another one's without an end** (#5385). On Linux nothing ends a `getaddrinfo` whose question a server took over TCP and never answered: "one at a time for a name" kept a device away from its server until a restart.
+  - What is left behind has a bound (`fresh_after`), for each holds a thread and a socket. A dial of a connection to a server asks through `resolve_to_dial` and `ask_to_dial`, whose bound is the loosest: it is the way back.
+  - An older lookup that ends late never replaces a newer one's answer, and its failure puts nothing off.
+- ⚠️ **A name is looked up on a thread of its own (`crates/os-lookup`), never by `lookup_host`, a connect by name or reqwest's own resolver**: those run on the runtime's blocking pool, and a stop waits 3 s for it. `lookup_gate` (`crates/agent-core`) fails on a new one.
+  - A name of the daemon's own goes through `lookup_own`, one that somebody gave it through `lookup_given`, and an HTTP client comes from `crate::http_client::builder` or `roomler_node_core::http::builder`.
+  - Left out, with its numbers in the doc: WebRTC's own lookups of its STUN and TURN names.
 
 #### MagicDNS on a Mac (`docs/magicdns.md`, "macOS: port 53 is the virtual machines'")
 
@@ -103,11 +125,16 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 - ⚠️ **Every legacy tenant shares `100.64.0.0/10`**: tenant A's and tenant B's `100.64.0.7` are the same address.
   - Carved blocks are disjoint by construction (uniquely-indexed `slot`, buddy-aligned starts; the index arbitrates concurrent claims, no lock).
   - Freed blocks are quarantined, never re-issued: a device that missed the migration still believes it holds an address there.
-- ⚠️ **Joining a secondary org does not start its WS loop**: the daemon must be restarted. Signature: `last_seen_at == created_at` forever.
+- ⚠️ **A secondary org enrolled on the device (`enroll --label`) starts no WS loop**: the daemon must be restarted. Signature: `last_seen_at == created_at` forever. A join pushed from the web app starts it in-process.
+- ⚠️ **Every `[[orgs]]` loop begins and ends through `org_loops::OrgLoops`** (#5343, `docs/multi-org.md` §3). Never spawn `signaling::run` for an org elsewhere: two loops on one enrollment replace each other on the server every minute or few, and each time that org's sessions and mesh are cut.
 - ⚠️ **One daemon per machine is enforced at `run`'s gate** (`start_gate`, #4280, `docs/multi-org.md` §2).
   - The machine's guard is taken before the start's purge of the overlay's routes, the LocalAPI pipe and the first connect.
   - A run that finds it held leaves with 8 (0 on macOS), having marked, saved and counted nothing.
   - New host-global work at start goes AFTER the gate, never ahead of it.
+
+#### Relay links (`docs/overlay-communication.md`, UC-4)
+
+- ⚠️ **A relay connection has ONE reader** (`transport/one_reader.rs`): a second loop on its `recv_from` takes every other datagram from the first. A new owner of what arrives there gets it from that reader, sorted, and never reads beside it.
 
 #### Peer relays (FR-19)
 

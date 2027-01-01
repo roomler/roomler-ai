@@ -48,6 +48,9 @@ mod folder_gate;
 pub mod http;
 pub mod logging;
 pub mod logs_upload;
+/// #5385 — no name of the daemon is looked up on the runtime's blocking pool.
+#[cfg(test)]
+mod lookup_gate;
 pub mod machine;
 /// FR-145 D8 — a write in the Windows machine folder goes through
 /// `machine_tree::HeldPath`, or has a row with its reason.

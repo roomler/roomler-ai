@@ -38,6 +38,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use syn::Token;
+use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 
 /// The folder of this crate's source, scanned with every folder below it,
@@ -67,14 +69,23 @@ struct Site {
     call: String,
 }
 
-/// Is the item these attributes sit on test code? Only `cfg(test)` is: every
-/// platform's code ships somewhere.
-fn test_only(attrs: &[syn::Attribute]) -> bool {
+/// Is the item these attributes sit on test code? Only `cfg(test)` is, alone or
+/// as one of an `all(…)`: every platform's code ships somewhere.
+pub(crate) fn test_only(attrs: &[syn::Attribute]) -> bool {
+    fn needs_test(meta: &syn::Meta) -> bool {
+        match meta {
+            syn::Meta::Path(p) => p.is_ident("test"),
+            syn::Meta::List(list) if list.path.is_ident("all") => list
+                .parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)
+                .is_ok_and(|metas| metas.iter().any(needs_test)),
+            _ => false,
+        }
+    }
     attrs.iter().any(|attr| {
         attr.path().is_ident("cfg")
             && attr
                 .parse_args::<syn::Meta>()
-                .is_ok_and(|meta| matches!(&meta, syn::Meta::Path(p) if p.is_ident("test")))
+                .is_ok_and(|meta| needs_test(&meta))
     })
 }
 
@@ -229,7 +240,7 @@ fn repo_root() -> PathBuf {
 /// The files a crate ships, each as its path from the repository root (with
 /// `/`) and its text: every `.rs` file under `folder` ([`FOLDER`],
 /// [`CLI_FOLDER`]) but a test module's.
-fn shipped_files(folder: &str) -> Vec<(String, String)> {
+pub(crate) fn shipped_files(folder: &str) -> Vec<(String, String)> {
     let root = repo_root();
     let all: Vec<(PathBuf, String)> = rust_files(&root.join(folder))
         .into_iter()
