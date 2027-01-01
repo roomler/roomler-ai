@@ -256,6 +256,11 @@ pub struct NodeStatus {
     /// ways: an older daemon omits it, an older CLI ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_offer_withheld: Option<String>,
+    /// #5310 — this node's routes came after a join without them, and what a person does
+    /// where a computer gets no answer from there. `None` = they did not, and it is left
+    /// out then. Additive both ways.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_offered_late: Option<String>,
     /// FR-97 P3i — what the host's own firewall lets a mesh peer reach on this
     /// node's overlay address, copied from [`OverlayView::host_firewall`].
     /// `None` when no firewalld or ufw is active (or the daemon cannot ask),
@@ -3354,6 +3359,8 @@ pub struct OverlayView {
     /// by the overlay runtime. The daemon copies it verbatim into
     /// [`NodeStatus::route_offer_withheld`].
     pub route_offer_withheld: Option<String>,
+    /// #5310 — copied verbatim into [`NodeStatus::route_offered_late`].
+    pub route_offered_late: Option<String>,
     /// FR-97 P3i — what the host's firewall lets a mesh peer reach on this
     /// node's overlay adapter, probed by the overlay runtime at bring-up and
     /// every ten minutes. The daemon copies it verbatim into
@@ -7776,6 +7783,7 @@ mod tests {
                 ephemeral: false,
                 exit_node: None,
                 route_offer_withheld: None,
+                route_offered_late: None,
                 host_firewall: None,
                 config_path: None,
                 waiting_for_machine_enrollment: false,
