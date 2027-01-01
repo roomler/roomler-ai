@@ -11743,7 +11743,7 @@ front stayed taken 0.8 s past the new daemon's one bind attempt, and the
 org had no front until the next restart. Two things now prevent it:
 - mio 1.2.1 creates sockets with `WSA_FLAG_NO_HANDLE_INHERIT`. That is
   locked by `overlay::socket_inherit_tests`
-  (`agents/roomlerd/src/overlay.rs:1462-1517`), which a child process
+  (`agents/roomlerd/src/overlay.rs:1449-1504`), which a child process
   spawned in the test cannot get past.
 - The front waits out a busy port (`agents/roomlerd/src/overlay.rs:964-1023`).
 

@@ -5,11 +5,12 @@
 
 use tokio::time::Instant as Clock;
 
-use super::join_again::{NO_ANSWER, SLOWEST};
+use super::join_again::{LOUD_AGAIN, NO_ANSWER, SLOWEST};
 use super::tests::{IdleTun, net, peer, test_relay_bq};
 use super::*;
 use crate::env;
 use crate::localapi::JoinRefusalStatus;
+use crate::overlay::said::{Lines, Said};
 use OverlayJoinRefusal::*;
 
 /// Longer than the longest wait there is, by far.
@@ -381,4 +382,75 @@ async fn a_refusal_while_a_later_join_is_out_sends_no_third() {
     join.sent(true);
     join.refused(OverlayJoinRefusal::StoreUnavailable, String::new());
     within(due_after(&join).await, (60, 90));
+}
+
+/// Of a server that says nothing for good (an organisation that was archived, a key that
+/// another live device holds) the log has the first three and then one an hour, and the
+/// rest for who looks closer.
+#[tokio::test(start_paused = true)]
+async fn a_silence_for_good_is_in_the_log_once_an_hour() {
+    let _on = env::switched(&[("OVERLAY_JOIN_AGAIN", "1")]);
+    let (lines, _said) = Lines::start();
+    let mut node = Node::start();
+    let (began, mut joins) = (Clock::now(), 0);
+    while began.elapsed() < Duration::from_secs(12 * 3600) {
+        node.joins_after().await.expect("no join goes out again");
+        joins += 1;
+    }
+    let all = lines.with("the server has not answered our join");
+    assert_eq!(all.len(), joins - 1, "one for each that got no answer");
+    let loud = loud_ones(&all, tracing::Level::WARN);
+    assert_eq!(loud[..3], [1, 2, 3]);
+    assert!((12..=15).contains(&loud.len()), "{loud:?} of {joins}");
+}
+
+/// And of a refusal that is the same each time. Another reason has a count of its own, and
+/// a netmap ends them all.
+#[tokio::test(start_paused = true)]
+async fn the_same_refusal_is_in_the_log_once_an_hour() {
+    let _on = env::switched(&[("OVERLAY_JOIN_AGAIN", "1")]);
+    let (lines, _said) = Lines::start();
+    let mut node = Node::start();
+    let loud = || loud_ones(&lines.with("REFUSED our join"), tracing::Level::ERROR);
+    within(node.joins_after().await, (0, 0));
+    for _ in 0..10 {
+        node.refuses(NetworkUnavailable).await;
+        within(node.joins_after().await, SLOWEST);
+    }
+    assert_eq!(loud(), [1, 2, 3], "10 within the hour");
+    node.refuses(StoreUnavailable).await;
+    node.joins_after().await;
+    assert_eq!(loud(), [1, 2, 3, 1], "another reason");
+    // Less than an hour after its third one, for a new connection clears nothing.
+    node.has_a_new_connection().await;
+    node.joins_after().await;
+    node.refuses(NetworkUnavailable).await;
+    node.joins_after().await;
+    assert_eq!(loud(), [1, 2, 3, 1], "the 11th");
+    tokio::time::sleep(LOUD_AGAIN).await;
+    node.refuses(NetworkUnavailable).await;
+    node.refusal().await;
+    assert_eq!(loud(), [1, 2, 3, 1, 12], "an hour later");
+    node.takes().await;
+    node.status(|v| v.self_ip.is_some()).await;
+    node.refuses(NetworkUnavailable).await;
+    node.refusal().await;
+    assert_eq!(loud(), [1, 2, 3, 1, 12, 1], "after a netmap");
+    assert_eq!(
+        lines.with("REFUSED our join").len(),
+        14,
+        "the others are there"
+    );
+}
+
+/// The counts that the lines at `level` carry. Each other line is at DEBUG.
+fn loud_ones(lines: &[Said], level: tracing::Level) -> Vec<u32> {
+    let (loud, rest): (Vec<_>, Vec<_>) = lines.iter().partition(|s| s.level == level);
+    assert!(rest.iter().all(|s| s.level == tracing::Level::DEBUG));
+    let count = |s: &&Said| {
+        let (_, after) = s.text.split_once("times=").expect("no count");
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().expect("no count")
+    };
+    loud.iter().map(count).collect()
 }

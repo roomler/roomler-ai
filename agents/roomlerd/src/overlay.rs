@@ -1099,25 +1099,12 @@ pub fn intercept(
         ServerMsg::OverlayNetmapDelta {
             upserts, removes, ..
         } => OverlayEvent::NetmapDelta { upserts, removes },
-        // FR-47 — the server could not complete our join and said why.
-        //
-        // Logged at ERROR: before this frame existed the same situation
-        // produced NOTHING on this host — the daemon simply waited on a netmap
-        // forever, which is indistinguishable from a slow server.
-        //
-        // #5582 — and told to the runtime, which waits for that netmap and is
-        // the one that asks again. The signalling loop does not: it dials anew
-        // when the connection ends, and a refused join does not end it. Its new
-        // connection and this refusal reach the runtime through one channel, so
-        // the two cannot race.
+        // FR-47 — the server could not complete our join and said why. #5582 — told to the
+        // runtime, which waits for that netmap, writes it to the log, and is the one that
+        // asks again. The signalling loop does not: it dials anew when the connection
+        // ends, and a refused join does not end it. Its new connection and this refusal
+        // reach the runtime through one channel, so the two cannot race.
         ServerMsg::OverlayJoinRefused { reason, detail } => {
-            tracing::error!(
-                ?reason,
-                %detail,
-                retryable = reason.is_retryable(),
-                "overlay: the server REFUSED our join — until it takes one, this node \
-                 is not in the mesh for its peers"
-            );
             OverlayEvent::JoinRefused { reason, detail }
         }
         ServerMsg::OverlayRelayGrant {

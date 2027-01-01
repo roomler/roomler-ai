@@ -399,9 +399,9 @@ sequenceDiagram
   ([`overlay.rs:309-326`](../crates/modules/network/src/overlay.rs#L309-L326)), is then the only
   trace. The frame is a new top-level variant, which an old agent drops as an unknown
   frame, so it needed no forward-compatible pre-roll.
-- **The device.** The daemon logs `overlay: the server REFUSED our join` at ERROR and hands
-  it to the organisation's overlay runtime, which waits for a netmap or runs a mesh
-  already, and which asks again (below).
+- **The device.** The daemon hands it to the organisation's overlay runtime, which waits for
+  a netmap or runs a mesh already. The runtime logs `overlay: the server REFUSED our join`
+  at ERROR and asks again (below).
 - **`roomler status`** prints it
   ([`localclient.rs:2743-2760`](../agents/roomler-cli/src/localclient.rs#L2743-L2760)):
 
@@ -472,6 +472,13 @@ stateDiagram-v2
   addresses on the row, as every re-join on a new connection does. So a device that is in
   the mesh already sends them again right behind the join (`rejoin_plan`), and its peers see
   it with its LAN addresses alone in between. A pair that runs keeps its carrier.
+- **A silence can be for good**, and the device goes on asking: a server says nothing more to
+  an organisation that was archived. That costs the server one join and its reads every 150
+  to 300 s for each such device. The log has the first three lines of each reason, then one
+  an hour with the count (`times`), and the others at DEBUG, until a netmap comes.
+- **An answer that comes late can make one more join go out than it takes.** The device had
+  counted that join as not answered and sent another one, and the two cannot be told apart.
+  It does no harm, as the next join finds what the last one did.
 - **A device of the mesh asks again too.** When its join on a new connection is not taken its
   peers have it as gone, while its own pairs run on.
 - **The switch.** `ROOMLERD_OVERLAY_JOIN_AGAIN=0`, read when the runtime starts: no join goes
@@ -1388,7 +1395,7 @@ too ([fleet-rpc.md](fleet-rpc.md)). An SSH prompt shows no org line yet:
   module with it; each organization now gets its own adapter. The CI step
   that ran it ran no test from then until `tun_kernel_tests` came back with
   one about the overlay TUN's descriptor
-  (`agents/roomlerd/src/overlay.rs:1526`, root +
+  (`agents/roomlerd/src/overlay.rs:1513`, root +
   `ROOMLER_TUN_KERNEL_TEST=1`, a named skip everywhere else). The step,
   "Overlay TUN against real kernel networking", now fails unless the test
   ran.

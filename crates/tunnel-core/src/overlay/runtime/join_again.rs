@@ -18,6 +18,7 @@
 
 use roomler_ai_remote_control::signaling::OverlayJoinRefusal;
 use tokio::time::Instant as Clock;
+use tracing::error;
 
 use super::*;
 use crate::localapi::JoinRefusalStatus;
@@ -39,6 +40,11 @@ const AFTER_SILENCE: &[Wait] = &[(60, 90), (90, 180), SLOWEST];
 
 pub(super) const SLOWEST: Wait = (150, 300);
 
+/// A silence, and a refusal too, can be for good, and the join goes out again all the same.
+/// So the log has the first ones of each reason, and from then on one in this time.
+const LOUD_ONES: u32 = 3;
+pub(super) const LOUD_AGAIN: Duration = Duration::from_secs(3600);
+
 /// What [`JoinRefusalStatus::reason`] says for a join that got no answer.
 pub(super) const NO_ANSWER: &str = JoinRefusalStatus::NO_ANSWER;
 
@@ -53,6 +59,10 @@ pub(super) struct JoinAgain {
     at: Option<Clock>,
     /// What `roomler status` says, until a netmap comes.
     trouble: Option<JoinRefusalStatus>,
+    /// By reason, since the last netmap: how often, and when the log last had it. Each has
+    /// its own count, so two that take turns are not loud for ever. A new connection does
+    /// not clear it, or a connection that comes and goes would be.
+    times: HashMap<String, (u32, Clock)>,
 }
 
 impl JoinAgain {
@@ -63,7 +73,21 @@ impl JoinAgain {
             tries: 0,
             at: None,
             trouble: None,
+            times: HashMap::new(),
         }
+    }
+
+    /// Counts one more of `reason`: how many that makes, and whether the log has it at the
+    /// level that is read.
+    fn once_more(&mut self, reason: &str) -> (u32, bool) {
+        let now = Clock::now();
+        let (times, last) = self.times.entry(reason.to_string()).or_insert((0, now));
+        *times += 1;
+        let loud = *times <= LOUD_ONES || now.duration_since(*last) >= LOUD_AGAIN;
+        if loud {
+            *last = now;
+        }
+        (*times, loud)
     }
 
     /// A join was handed to the connection, or the connection was gone (`went_out` is
@@ -188,6 +212,7 @@ impl OverlayRuntime {
     pub(super) fn join_answered(&mut self) {
         let (tries, was) = (self.join_again.tries, self.join_again.trouble.take());
         self.join_again.connected_anew();
+        self.join_again.times.clear();
         if let Some(was) = was {
             info!(tries, reason = %was.reason, "overlay: the server took the join; it did not before");
             self.tell_join();
@@ -195,12 +220,24 @@ impl OverlayRuntime {
     }
 
     pub(super) fn join_refused(&mut self, reason: OverlayJoinRefusal, detail: String) {
-        self.join_again.refused(reason, detail);
-        if let Some(secs) = self.join_again.secs() {
-            info!(
+        let (times, loud) = self.join_again.once_more(&wire_word(reason));
+        let retryable = reason.is_retryable();
+        self.join_again.refused(reason, detail.clone());
+        let again_in_secs = self.join_again.secs();
+        if loud {
+            // ERROR: before the server said this at all, the same situation was a wait for
+            // a netmap without an end, which looks like a slow server (FR-47).
+            error!(
                 ?reason,
-                secs, "overlay: the join goes out again on this connection"
+                %detail,
+                retryable,
+                times,
+                again_in_secs,
+                "overlay: the server REFUSED our join — until it takes one, this node is not \
+                 in the mesh for its peers"
             );
+        } else {
+            debug!(?reason, %detail, times, again_in_secs, "overlay: the server REFUSED our join");
         }
         self.tell_join();
     }
@@ -209,14 +246,19 @@ impl OverlayRuntime {
     pub(super) fn join_due(&mut self) {
         let no_answer = self.join_again.open > 0;
         self.join_again.is_due();
-        let tries = self.join_again.tries;
-        if no_answer {
+        if !no_answer {
+            // The refusal said when.
+            debug!("overlay: the join goes out again");
+            return;
+        }
+        let (times, loud) = self.join_again.once_more(NO_ANSWER);
+        if loud {
             warn!(
-                tries,
+                times,
                 "overlay: the server has not answered our join; it goes out again"
             );
         } else {
-            info!(tries, "overlay: the join goes out again");
+            debug!(times, "overlay: the server has not answered our join");
         }
     }
 
