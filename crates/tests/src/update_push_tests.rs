@@ -1035,12 +1035,13 @@ async fn the_origin_pushes_itself_alone_and_reads_its_word() {
     let push_id = frame["push_id"].as_str().unwrap().to_string();
     assert_eq!(r["push_id"], push_id.as_str());
 
-    // Its word reaches its own row in the device list.
+    // Its word reaches its own row in the device list. Until then the row carries the
+    // older one of above, now that the origin is flagged.
     beat(&mut ws, caps(&["update-wait"], Some(waiting(&push_id)))).await;
     let mut seen = Value::Null;
     for _ in 0..25 {
         seen = devices(token.clone()).await;
-        if seen["update_wait"]["state"] == "waiting" {
+        if seen["update_wait"]["push_id"] == push_id.as_str() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;

@@ -242,7 +242,9 @@ Flakes fixed on 2026-10-30, and what each one teaches:
 > candidate both ways never connects. `privacy_dc` (10-30) and `control_dc_record` (10-28) hit
 > their 30 s `on_data_channel` timeout that way in CI. The pattern: `exchange` in
 > [`privacy_dc.rs:430`](../agents/roomlerd/tests/privacy_dc.rs#L430), as `dc_throughput.rs`'s
-> `connect` always did; `control_dc_record` and `file_dc` follow it too.
+> `connect` always did; `control_dc_record` and `file_dc` follow it too. tunnel-core's own
+> pairs keep each candidate until the description is there: `hand_over` in
+> [`webrtc_dc.rs:528`](../crates/tunnel-core/src/transport/webrtc_dc.rs#L528).
 >
 > All three run in `ci.yml`'s recorder job, "Recorder tests (FR-85)", on every push to master
 > and every PR that is not docs-only: `control_dc_record` in its "Test the recorder (FR-85)"
