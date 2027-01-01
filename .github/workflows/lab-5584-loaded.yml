@@ -7,10 +7,10 @@ permissions: { contents: read, actions: read }
 env: { GH_TOKEN: "${{ github.token }}", PUBV: 0.4.273 }
 jobs:
   old:
-    name: old ${{ matrix.n }}
+    name: old ${{ matrix.n }} ${{ matrix.what }}
     runs-on: windows-2025
     timeout-minutes: 60
-    strategy: { fail-fast: false, max-parallel: 1, matrix: { n: [1, 2] } }
+    strategy: { fail-fast: false, max-parallel: 2, matrix: { include: [{ n: 1, what: rows }, { n: 2, what: rows }, { n: 3, what: quiet }] } }
     steps: &rows
       - uses: actions/checkout@v4
         with: { sparse-checkout: lab5584 }
@@ -31,10 +31,10 @@ jobs:
           if (Test-Path exe/roomlerd.exe) { Copy-Item -Force exe/roomlerd.exe "$env:ProgramFiles\Roomler\roomlerd.exe"; Get-Content exe/from.txt }
       - name: the rows
         shell: pwsh
-        run: ./lab5584/loaded.ps1 -Who ${{ startsWith(github.job, 'new') && 'new' || 'old' }}
+        run: ./lab5584/loaded.ps1 -Who ${{ startsWith(github.job, 'new') && 'new' || 'old' }} -What ${{ matrix.what || 'rows' }}
   new:
-    name: new ${{ matrix.n }}
+    name: new ${{ matrix.n }} ${{ matrix.what }}
     runs-on: windows-2025
     timeout-minutes: 60
-    strategy: { fail-fast: false, max-parallel: 1, matrix: { n: [1, 2] } }
+    strategy: { fail-fast: false, max-parallel: 2, matrix: { include: [{ n: 1, what: rows }, { n: 2, what: rows }, { n: 3, what: quiet }, { n: 4, what: bound }] } }
     steps: *rows

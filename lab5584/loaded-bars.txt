@@ -21,4 +21,9 @@ G2 new, O: the same, and none for the old folder. One that does not: RED.
 G3 new: in no row does a netsh begin while another one of ours has not ended. One: RED.
 G4 new, M and C: no netsh with "delete" at all. One: RED.
 G5 new, L: the rule is back within 75 s. Otherwise RED. (old shown, not judged)
+Two jobs of their own, so that they hold nothing else up:
+G6 quiet, new: one loaded start as M that counts, and then 12 minutes with no load in which nobody touches the service. At their end exactly
+   one rule of ours stands. Otherwise RED. Every look in between is printed when it differs. (old shown, not judged)
+G7 bound, new: no load; the first netsh of a start is held still and never goes on. It is ended 595 to 660 s after its birth, the next one begins
+   within 60 s after that, and 695 s after the start exactly one rule of ours stands. Otherwise RED. VOID if no netsh could be held.
 Shown: when the service's process was born, how many netsh ran and when they ended, when the rule came.

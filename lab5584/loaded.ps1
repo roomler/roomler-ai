@@ -1,15 +1,15 @@
-# loaded.ps1 -Who old|new (#5584, throwaway): the installed service, its rule taken out, a start under load. Bars: loaded-bars.txt
-param([string]$Who, [int]$M = 5, [int]$O = 2)
+# loaded.ps1 -Who old|new -What rows|quiet|bound (#5584, throwaway): the installed service, its rule taken out, a start under load. Bars: loaded-bars.txt
+param([string]$Who, [string]$What = 'rows', [int]$M = 5, [int]$O = 2)
 $ErrorActionPreference = 'Stop'; $pf = "$env:ProgramFiles\Roomler"; $exe = "$pf\roomlerd.exe"; $name = 'Roomler UDP-In (roomlerd)'; $gone = 'D:\before\roomlerd.exe'
 Get-Content lab5584/loaded-bars.txt
 function Say($s) { "{0:HH:mm:ss.fff} {1}" -f [DateTime]::UtcNow, $s }
 Add-Type -TypeDefinition @'
 using System; using System.Collections.Generic; using System.Diagnostics; using System.Runtime.InteropServices; using System.Threading; using Microsoft.Win32;
 public class Eye { // above everything: raises our programs from their birth, and reads the store
-  public static List<string> Seen = new List<string>(); public static volatile bool Stop; public static DateTime Born; public static string Name, Mine, Gone; static Thread t;
+  public static List<string> Seen = new List<string>(); public static volatile bool Stop, HoldNext; public static volatile int Held; public static DateTime Born, HeldAt; [DllImport("ntdll.dll")] static extern int NtSuspendProcess(IntPtr p); public static string Name, Mine, Gone; static Thread t;
   public static string Store() { int mine = 0, old = 0, other = 0; using (var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules")) foreach (var n in k.GetValueNames()) { var v = k.GetValue(n, null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string; if (v == null || !v.Contains("|Name=" + Name + "|")) continue; var l = v.ToLowerInvariant(); if (l.Contains("|app=" + Mine.ToLowerInvariant() + "|")) mine++; else if (l.Contains("|app=" + Gone.ToLowerInvariant() + "|")) old++; else other++; } return "ours " + mine + " old " + old + " other " + other; }
   public static void Go() { Stop = false; Born = DateTime.MinValue; Seen.Clear(); var done = new HashSet<int>(); string last = ""; DateTime look = DateTime.MinValue;
-    t = new Thread(() => { while (!Stop) { foreach (var p in Process.GetProcessesByName("roomlerd")) { if (done.Add(p.Id)) { try { p.PriorityClass = ProcessPriorityClass.High; } catch {} if (Born == DateTime.MinValue) Born = DateTime.UtcNow; } p.Dispose(); }
+    t = new Thread(() => { while (!Stop) { if (HoldNext) foreach (var p in Process.GetProcessesByName("netsh")) { if (HoldNext) try { if (NtSuspendProcess(p.Handle) == 0) { HoldNext = false; HeldAt = DateTime.UtcNow; Held = p.Id; } } catch {} p.Dispose(); } foreach (var p in Process.GetProcessesByName("roomlerd")) { if (done.Add(p.Id)) { try { p.PriorityClass = ProcessPriorityClass.High; } catch {} if (Born == DateTime.MinValue) Born = DateTime.UtcNow; } p.Dispose(); }
         if ((DateTime.UtcNow - look).TotalMilliseconds >= 100) { look = DateTime.UtcNow; string s; try { s = Store(); } catch (Exception e) { s = "not read: " + e.Message; } if (s != last) { last = s; lock (Seen) Seen.Add(look.ToString("o") + "\t" + s); } } Thread.Sleep(10); } });
     t.Priority = ThreadPriority.Highest; t.Start(); }
   public static void End() { Stop = true; t.Join(); }
@@ -53,8 +53,22 @@ function Row($kind, $n) {
   $mine | ForEach-Object { "   netsh {0,7:n1} s  ended {1}, code {2}: {3}" -f ($_.At - $asked).TotalSeconds, $(if ($_.End) { '{0:n1} s' -f ($_.End - $asked).TotalSeconds } else { 'not' }), $_.Code, ($_.Line -replace '^.*advfirewall firewall ', '') }
   Get-ChildItem "$env:ProgramData\roomler\roomler\service-logs\roomlerd-service.log*" -EA SilentlyContinue | Get-Content | Select-String -Pattern 'firewall' | Where-Object { $m = [regex]::Match($_.Line, '\d{4}-\d\d-\d\dT[\d:.]+Z'); $m.Success -and [DateTime]::Parse($m.Value, $null, 'RoundtripKind') -ge $asked.AddSeconds(-1) } | ForEach-Object { "   log  $($_.Line.Substring(0, [Math]::Min(330, $_.Line.Length)))" }
   $script:rows += [pscustomobject]@{ Kind = $kind; Void = $void; End = $end; Calls = $mine.Count; Deletes = @($mine | Where-Object { $_.Line -match ' delete rule ' }).Count; Beside = $beside; Back = $back } }
+$good = 'ours 1 old 0 other 0'
+function Counted { @($script:rows | Where-Object { -not $_.Void }) }
+if ($What -eq 'quiet') { # one loaded start that counts, then 12 minutes in which nobody touches the service: no load, the store read every 100 ms, so past both of its later looks
+  foreach ($n in 1..3) { Row 'M' $n; if (@(Counted).Count) { break } }
+  $from = Get-Date; [Eye]::Go(); $t0 = [DateTime]::UtcNow; Start-Sleep 720; $z = [Eye]::Store(); [Eye]::End(); $zn = @(Calls $from); ''; Say "ROW $Who Z | 12 minutes after the end of that row | service $((Get-Service Roomler).Status) | $z | netsh in that time $($zn.Count)"
+  [Eye]::Seen | ForEach-Object { $a = $_ -split "`t"; "   store {0,7:n1} s  {1}" -f ([DateTime]::Parse($a[0], $null, 'RoundtripKind') - $t0).TotalSeconds, $a[1] }; $zn | ForEach-Object { "   netsh {0,7:n1} s, code {1}: {2}" -f ($_.At - $t0).TotalSeconds, $_.Code, ($_.Line -replace '^.*advfirewall firewall ', '') }
+  "==== $Who, quiet: G6 $(if (-not @(Counted).Count) { 'VOID' } elseif ($Who -eq 'old') { 'shown' } elseif ($z -eq $good) { 'GREEN' } else { 'RED' }): 12 minutes later $z ===="; Stop-It; exit 0 }
+if ($What -eq 'bound') { # no load: the first netsh of a start is held still and never goes on by itself
+  foreach ($n in 1..8) { Stop-It; $null = netsh.exe advfirewall firewall delete rule "name=$name"; Start-Sleep 1; $from = Get-Date; [Eye]::Held = 0; [Eye]::HoldNext = $true; [Eye]::Go(); $asked = [DateTime]::UtcNow; [Eye]::Ask(); Start-Sleep 5; if ([Eye]::Held -and (Get-Process -Id ([Eye]::Held) -EA SilentlyContinue) -and [Eye]::Store() -like 'ours 0 *') { break }; [Eye]::HoldNext = $false; [Eye]::End(); "try $n : the netsh was not met in time" ; [Eye]::Held = 0 }
+  if (-not [Eye]::Held) { "==== G7 VOID: no netsh was held ===="; exit 0 }
+  Say "netsh $([Eye]::Held) is held still, $([Math]::Round(([Eye]::HeldAt - $asked).TotalSeconds, 2)) s after the start was asked for"; Start-Sleep 690; $z = [Eye]::Store(); [Eye]::End(); Start-Sleep 2; $bn = @(Calls $from)
+  [Eye]::Seen | ForEach-Object { $a = $_ -split "`t"; "   store {0,7:n1} s  {1}" -f ([DateTime]::Parse($a[0], $null, 'RoundtripKind') - $asked).TotalSeconds, $a[1] }; $bn | ForEach-Object { "   netsh {0,7:n1} s  ended {1}, code {2}: {3}" -f ($_.At - $asked).TotalSeconds, $(if ($_.End) { '{0:n1} s' -f ($_.End - $asked).TotalSeconds } else { 'not' }), $_.Code, ($_.Line -replace '^.*advfirewall firewall ', '') }
+  $life = if ($bn.Count -and $bn[0].End) { ($bn[0].End - $bn[0].At).TotalSeconds } else { -1 }; $next = if ($bn.Count -gt 1) { ($bn[1].At - $bn[0].End).TotalSeconds } else { -1 }
+  "==== $Who, bound: G7 $(if ($life -ge 595 -and $life -le 660 -and $next -ge 0 -and $next -le 60 -and $z -eq $good) { 'GREEN' } else { 'RED' }): the held netsh lived $([Math]::Round($life, 1)) s, the next one began $([Math]::Round($next, 1)) s after its end, at the end $z ===="; Stop-It; exit 0 }
 foreach ($n in 1..$M) { Row 'M' $n }; if ($O) { foreach ($n in 1..$O) { Row 'O' $n } }; Row 'C' 1; Row 'L' 1; Stop-It
-$good = 'ours 1 old 0 other 0'; $c = @($rows | Where-Object { -not $_.Void }); $m_ = @($c | Where-Object Kind -eq 'M'); $has = @($m_ | Where-Object End -eq $good).Count; $none = @($m_ | Where-Object { $_.End -like 'ours 0 *' }).Count
+$c = @($rows | Where-Object { -not $_.Void }); $m_ = @($c | Where-Object Kind -eq 'M'); $has = @($m_ | Where-Object End -eq $good).Count; $none = @($m_ | Where-Object { $_.End -like 'ours 0 *' }).Count
 ''; "==== $Who ===="; $rows | Format-Table | Out-String
 if ($m_.Count -lt [Math]::Min(4, $M)) { "VOID: $($m_.Count) M rows count" } elseif ($Who -eq 'old') { "R1 $(if ($none -ge [Math]::Min(4, $M)) { 'the fault shows' } else { 'THE FAULT DOES NOT SHOW' }): no rule of ours at the end in $none of $($m_.Count)" } else {
   "G1 $(if ($has -eq $m_.Count) { 'GREEN' } else { 'RED' }): exactly one rule of ours at the end in $has of $($m_.Count)"
