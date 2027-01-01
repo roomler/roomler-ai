@@ -189,6 +189,11 @@ impl InVain {
         }
     }
 
+    /// For the log: for how long the database has taken this device's heartbeats.
+    fn answers_for(&self) -> Option<Duration> {
+        self.state().back.map(|back| back.elapsed())
+    }
+
     /// For the log: what was lost.
     pub(crate) fn lost(&self) -> Vec<Said> {
         self.state().lost.clone()
@@ -258,7 +263,7 @@ pub(crate) async fn ends_now(state: &FleetState, ctx: &AgentCtx, in_vain: &InVai
         in_vain.not_for(wait);
         return false;
     }
-    info!(agent_id = %agent, ?lost, "the agent WS is ended: the database was away as the device said this, and its next connection says it anew");
+    info!(agent_id = %agent, ?lost, answers_for = ?in_vain.answers_for(), "the agent WS is ended: the database was away as the device said this, and its next connection says it anew");
     true
 }
 

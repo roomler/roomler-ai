@@ -11,7 +11,8 @@
 
 use crate::fixtures::{mongo_stall::MongoStall, seed::SeededTenant, test_app::TestApp};
 use crate::rc_resume_claim_tests::{
-    RESUME, WINDOW, WITHIN, Ws, answer_for, enroll, hello, next_of, registered, scope_all,
+    RESUME, WINDOW, WITHIN, Ws, answer_for, enroll, hello, next_of, open, registered, scope_all,
+    wait_row,
 };
 use crate::rc_resume_rejoin_tests::{live_session, send};
 use crate::tunnel_resume_tests::open_live;
@@ -262,11 +263,14 @@ async fn a_session_that_is_kept_is_claimed_back_after_the_end() {
     let mut cell = Cell::joined("vain-kept", WINDOW).await;
     let person = cell.org.admin.access_token.clone();
     let (_viewer, sid, _) = live_session(&cell.app, &person, cell.agent, &mut cell.ws).await;
+    // A claim is decided on this row, and its write would be lost as well.
+    wait_row(&cell.app, sid, "the session goes live", open).await;
     cell.the_address_is_lost().await;
     assert!(cell.ends_within(SOON).await.is_some());
     cell.connects_again(&[sid]).await;
     let answer = answer_for(&mut cell.ws, sid, WITHIN).await;
-    assert_eq!(answer.expect("an answer")["t"], "rc:session.resumed");
+    let answer = answer.expect("an answer");
+    assert_eq!(answer["t"], "rc:session.resumed", "{answer}");
     assert_eq!(cell.joins().await, Ok(()));
 }
 
