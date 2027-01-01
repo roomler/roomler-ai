@@ -243,8 +243,12 @@ pub fn lan_interfaces_in(
                     // non-Windows) keeps the name-only checks as the deciders.
                     //
                     // A virtual machine's own card is told although its
-                    // driver's name holds one of the words (`is_a_guests_card`).
-                    if lan_card_denied(&a.name, desc, hardware) {
+                    // driver's name holds one of the words (`is_a_guests_card`),
+                    // and so is the host's own address on a switch that is bound
+                    // to its card (`is_on_an_external_switch`).
+                    if lan_card_denied(&a.name, desc, hardware)
+                        && !is_on_an_external_switch(desc, a.index)
+                    {
                         tracing::debug!(
                             iface = %a.name, %ip, desc = %desc, hardware = ?hardware,
                             "overlay: LAN gather — skipping virtual/host-only interface"
@@ -465,6 +469,65 @@ fn is_a_guests_card(desc: &str) -> bool {
     ["hyper-v", "virtual function"]
         .iter()
         .any(|w| d.contains(w))
+}
+
+/// #5550 — is this the host's own adapter on a Hyper-V switch that is bound to a network
+/// card ("external switch")? Windows moves the host's address from the card to it, so the
+/// host is on its LAN with that one. What the adapter is called says nothing: those of an
+/// internal switch, of the Default Switch, of WSL and of Docker have the same names, and
+/// only their own guests reach them.
+fn is_on_an_external_switch(desc: &str, index: Option<u32>) -> bool {
+    desc.to_ascii_lowercase().contains("hyper-v") && index.is_some_and(stands_on_a_card)
+}
+
+/// Windows knows what stands on what: an adapter on the switch, that one on the card, and
+/// filters in between. With an internal switch the switch is the end. The table is the
+/// kernel's own, and it is only read for an address on an adapter of Hyper-V.
+#[cfg(all(windows, feature = "overlay-l3"))]
+fn stands_on_a_card(ifindex: u32) -> bool {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfStackTable, MIB_IFSTACK_ROW, MIB_IFSTACK_TABLE,
+    };
+    let mut table: *mut MIB_IFSTACK_TABLE = std::ptr::null_mut();
+    // SAFETY: on NO_ERROR (0) `table` is a table of `NumEntries` rows that stays until it
+    // is freed here. `Table` is declared with one row and has them all, so its address is
+    // taken without a reference to that one.
+    let stack: Vec<(u32, u32)> = unsafe {
+        if GetIfStackTable(&mut table) != 0 {
+            return false;
+        }
+        let rows: *const MIB_IFSTACK_ROW = std::ptr::addr_of!((*table).Table).cast();
+        let rows = std::slice::from_raw_parts(rows, (*table).NumEntries as usize).iter();
+        let rows = rows.map(|r| (r.HigherLayerInterfaceIndex, r.LowerLayerInterfaceIndex));
+        let stack = rows.collect();
+        FreeMibTable(table.cast());
+        stack
+    };
+    is_above_a_card(ifindex, &stack, |i| iface_info(i).is_some_and(|(_, hw)| hw))
+}
+
+#[cfg(not(all(windows, feature = "overlay-l3")))]
+fn stands_on_a_card(_ifindex: u32) -> bool {
+    false
+}
+
+/// Is there a `card` anywhere below the interface `top`? `stack` has a row for each two
+/// that stand on one another, the higher one first. Pure.
+#[cfg(any(test, all(windows, feature = "overlay-l3")))]
+fn is_above_a_card(top: u32, stack: &[(u32, u32)], card: impl Fn(u32) -> bool) -> bool {
+    let (mut found, mut next) = (vec![top], 0);
+    while let Some(&above) = found.get(next) {
+        next += 1;
+        for &(_, below) in stack.iter().filter(|(higher, _)| *higher == above) {
+            if card(below) {
+                return true;
+            }
+            if !found.contains(&below) {
+                found.push(below);
+            }
+        }
+    }
+    false
 }
 
 /// Windows — the interface DESCRIPTION + hardware bit for an OS ifindex via
@@ -2153,6 +2216,92 @@ pub(super) mod tests {
         // Not known: the words decide, as before.
         assert!(lan_card_denied("Ethernet", HYPERV, None));
         assert!(!lan_card_denied("eth0", "", None));
+    }
+
+    /// #5550 — the interface stack of a Windows 2022 runner, as Windows gave it with each
+    /// kind of switch: what stands on the runner's card (14) is on its LAN.
+    #[test]
+    fn only_a_switch_on_a_card_reaches_the_lan() {
+        const CARD: u32 = 14;
+        // The card with its filters; Docker's switch, 4, with the host's adapter 10 on it;
+        // an internal switch, 18, with the adapter 20.
+        let before = [
+            (9, 4),
+            (10, 9),
+            (11, 10),
+            (12, 11),
+            (13, 12),
+            (15, 14),
+            (16, 15),
+            (17, 16),
+            (19, 18),
+            (20, 19),
+            (21, 20),
+            (22, 21),
+            (23, 22),
+        ];
+        // An external switch, 24, on the card, with the host's adapter 16 and a second, 29.
+        let external = [
+            (9, 4),
+            (10, 9),
+            (11, 10),
+            (12, 11),
+            (13, 12),
+            (15, 14),
+            (16, 25),
+            (17, 16),
+            (19, 18),
+            (20, 19),
+            (21, 20),
+            (22, 21),
+            (23, 22),
+            (24, 15),
+            (25, 24),
+            (26, 17),
+            (27, 26),
+            (29, 25),
+            (30, 29),
+            (31, 30),
+            (32, 31),
+        ];
+        // The same switch made internal: the host's adapter is 26, and 16 is a filter of
+        // the card's now.
+        let internal = [
+            (9, 4),
+            (10, 9),
+            (15, 14),
+            (16, 15),
+            (17, 16),
+            (19, 18),
+            (20, 19),
+            (25, 24),
+            (26, 25),
+            (27, 26),
+            (29, 27),
+            (30, 29),
+        ];
+        type Stack = [(u32, u32)];
+        let cells: [(&str, &Stack, u32, bool); 9] = [
+            ("Docker's switch", &before, 10, false),
+            ("an internal switch", &before, 20, false),
+            ("Docker's, beside an external one", &external, 10, false),
+            ("an internal one, beside it", &external, 20, false),
+            ("the external switch", &external, 16, true),
+            ("a second adapter on it", &external, 29, true),
+            ("the switch made internal", &internal, 26, false),
+            ("the card itself stands on none", &external, CARD, false),
+            ("a loop of two ends", &[(1, 2), (2, 1)], 1, false),
+        ];
+        for (what, stack, top, on_the_lan) in cells {
+            let got = is_above_a_card(top, stack, |i| i == CARD);
+            assert_eq!(got, on_the_lan, "{what}");
+        }
+        // Another maker's adapter is not asked about, whatever it stands on.
+        assert!(!is_on_an_external_switch("A VPN Adapter", Some(1)));
+        assert!(!is_on_an_external_switch(
+            "Hyper-V Virtual Ethernet Adapter",
+            None
+        ));
     }
 
     /// rc.275 hygiene — the filter is DEFAULT-ON with an explicit kill-switch,
