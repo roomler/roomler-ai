@@ -9823,7 +9823,7 @@ The pump over the model's link, light screen, ten seeds of four minutes, no rate
 
 - **The letters wait least with all four**, in each of the three. Against all four off the scrolls get a third more bytes
   on the first in the mean, a quarter fewer on the second, and as many on the third.
-- **On the first two a run goes one of two ways.** In 9 of the 20 the limit goes for half of the time and more, or climbs, and
+- **On the first two a run goes one of two ways.** In 9 of the 20 the limit is gone for about half of the time or more, or climbs, and
   the scrolls get 12 to 18 MB. In the other 11 it is on for 87 to 98 % of the time, for half of that at 0.5 to 0.9 Mbit/s,
   and they get 3 to 6. So a mean says little of one session.
 - **The cause, tried by itself**: 600 KB on another stream wherever a settle key frame was withheld. The limit was then
