@@ -170,7 +170,8 @@ pub fn direct_port() -> u16 {
 pub const MAX_DIRECT_PORT_BASE: u16 =
     u16::MAX - SECOND_BAND_OFFSET - PUBLIC_DIAL_PORT_OFFSET - DIRECT_PORT_BAND;
 
-/// Enumerate this node's usable LAN IPv4 addresses across **all** interfaces,
+/// This node's usable LAN IPv4 addresses across **all** interfaces, out of what
+/// the computer listed ([`super::adapters`] asks for it),
 /// so a multi-homed host advertises every LAN endpoint and a peer matches
 /// whichever is on its subnet.
 ///
@@ -184,25 +185,17 @@ pub const MAX_DIRECT_PORT_BASE: u16 =
 ///
 /// Excludes loopback / link-local / CGNAT (`100.64.0.0/10` — the overlay's own
 /// range + some cellular carriers). Order is `get_if_addrs`' (stable enough);
-/// dups removed. Empty if enumeration fails (→ relay only, as before).
-pub fn gather_lan_ips() -> Vec<Ipv4Addr> {
-    gather_lan_interfaces()
-        .into_iter()
-        .map(|(ip, _)| ip)
-        .collect()
-}
-
-/// Like [`gather_lan_ips`] but also returns each interface's OS index (for
-/// `IP_UNICAST_IF` egress pinning — rc.144). The index is `None` when
-/// `if-addrs` can't supply one (then egress can't be pinned — the socket falls
-/// back to rc.143 source-IP binding only). Deduped by IP.
-pub fn gather_lan_interfaces() -> Vec<(Ipv4Addr, Option<u32>)> {
-    read_lan_interfaces().unwrap_or_default()
-}
-
-/// [`gather_lan_interfaces`], but `None` where the interfaces could not be
-/// listed: not known, which is not "none" (#3471).
-pub fn read_lan_interfaces() -> Option<Vec<(Ipv4Addr, Option<u32>)>> {
+/// dups removed.
+///
+/// Each with its interface's OS index (for `IP_UNICAST_IF` egress pinning —
+/// rc.144). The index is `None` when `if-addrs` can't supply one (then egress
+/// can't be pinned — the socket falls back to rc.143 source-IP binding only).
+///
+/// `None` where the interfaces could not be listed: not known, which is not
+/// "none" (#3471).
+pub fn lan_interfaces_in(
+    all: &std::io::Result<Vec<if_addrs::Interface>>,
+) -> Option<Vec<(Ipv4Addr, Option<u32>)>> {
     let mut out: Vec<(Ipv4Addr, Option<u32>)> = Vec::new();
     let filter = lan_iface_filter_enabled();
     // A WSL2 guest under MIRRORED networking has NO LAN identity of its own:
@@ -222,7 +215,7 @@ pub fn read_lan_interfaces() -> Option<Vec<(Ipv4Addr, Option<u32>)>> {
     if wsl_mirrored_guard_enabled() && wsl2_mirrored_networking() {
         return Some(out);
     }
-    if let Ok(addrs) = if_addrs::get_if_addrs() {
+    if let Ok(addrs) = all {
         for a in addrs {
             if let std::net::IpAddr::V4(ip) = a.ip()
                 && is_usable_lan_ipv4(ip)
@@ -276,19 +269,6 @@ pub(crate) fn same_lan(a: &[Ipv4Addr], b: &[Ipv4Addr]) -> bool {
         ips
     };
     sorted(a) == sorted(b)
-}
-
-/// First `(ip, ifindex)` from the deny-listed LAN gather — the physical-uplink
-/// egress candidate for a TURN/STUN client socket on a corp-VPN-captured host.
-/// An UNSPECIFIED-bound socket source-selects the captured default route and
-/// its UDP dies inside the tunnel; binding this IP (+ the `IP_UNICAST_IF` pin
-/// when the index is known) escapes the capture exactly like the direct socks
-/// do. Field 2026-08-15 winhost-b: srflx `cone via 5.9.157.221:3478` from the
-/// bound direct sock while the unbound warm TURN allocate to the SAME host
-/// failed every candidate. `None` when the gather is empty (enumeration
-/// failure or a WSL-mirrored guest) — callers then keep the unbound behaviour.
-pub fn first_non_vpn_uplink() -> Option<(Ipv4Addr, Option<u32>)> {
-    gather_lan_interfaces().into_iter().next()
 }
 
 /// Net-change poke acceleration — gate for arming forced revalidation pokes on
@@ -699,17 +679,6 @@ pub async fn os_src_ip_for(dst: SocketAddr) -> Option<Ipv4Addr> {
         SocketAddr::V4(a) if !a.ip().is_unspecified() => Some(*a.ip()),
         _ => None,
     }
-}
-
-/// The CURRENT OS interface index for one of our LAN interface IPs, re-read
-/// from [`gather_lan_interfaces`] at call time so the egress pin reflects the
-/// live interface table (a VPN connect can add interfaces / renumber). `None`
-/// if the IP is no longer present or `if-addrs` supplies no index.
-pub fn ifindex_for(ip: Ipv4Addr) -> Option<u32> {
-    gather_lan_interfaces()
-        .into_iter()
-        .find(|(i, _)| *i == ip)
-        .and_then(|(_, ix)| ix)
 }
 
 /// True for an IPv4 that can serve as a same-LAN endpoint: not loopback, not
@@ -1126,7 +1095,7 @@ const WIDEST_LAN: u8 = 16;
 /// #5150 — those of `my_ips` whose interface has a prefix wider than `/24`, with
 /// that prefix, for [`pick_wide_lan_endpoint`]. An address whose prefix is unknown,
 /// narrower, or wider than [`WIDEST_LAN`] is not in it, and keeps the `/24` rule
-/// alone. `addrs`: [`interface_prefixes`], read once, where the sockets are bound.
+/// alone. `addrs`: this host's, from the reading the sockets were bound from.
 ///
 /// Empty with make-before-break off: there an upgrade takes the relay down before
 /// the LAN has answered, and a wider match is wrong more often.
@@ -1135,16 +1104,6 @@ pub fn wide_lans(my_ips: &[Ipv4Addr], addrs: &[(Ipv4Addr, u8)]) -> Vec<(Ipv4Addr
         return Vec::new();
     }
     wide_lans_among(my_ips, addrs.iter().copied())
-}
-
-/// Every IPv4 address of this host with the prefix of its interface.
-pub fn interface_prefixes() -> Vec<(Ipv4Addr, u8)> {
-    let v4 = |a: if_addrs::Interface| match a.addr {
-        if_addrs::IfAddr::V4(v4) => Some((v4.ip, v4.prefixlen)),
-        if_addrs::IfAddr::V6(_) => None,
-    };
-    let addrs = if_addrs::get_if_addrs().unwrap_or_default();
-    addrs.into_iter().filter_map(v4).collect()
 }
 
 /// The pure half of [`wide_lans`].
@@ -1636,9 +1595,9 @@ pub async fn resolve_stun_worker_ips(stun_urls: &[String]) -> Vec<std::net::IpAd
 /// observed mapping differs from the NIC-path mappings — and ANY pairwise
 /// mismatch classifies "symmetric". Field 2026-08-15: all three cluster
 /// nodes (public-IP, NO NAT) flipped cone→symmetric at the rc.379 boot from
-/// exactly this. The own-IP set comes from `if_addrs` at call time (typing
-/// runs only at boot/rebuild/regather). Pure core; the callers pass the
-/// live set via [`exclude_self_vantages`].
+/// exactly this. `own`: [`super::adapters::Adapters::own`]. Loopback stays OUT
+/// of it: the hairpin problem is the host's routable IPs (a co-hosted PoP), and
+/// loopback vantages only exist in tests' local responders. Pure.
 pub fn exclude_vantages_in(
     targets: &[SocketAddr],
     own: &std::collections::HashSet<std::net::IpAddr>,
@@ -1653,22 +1612,6 @@ pub fn exclude_vantages_in(
         );
     }
     kept
-}
-
-/// [`exclude_vantages_in`] against this host's live interface addresses.
-/// Loopback stays OUT of the own-set: the hairpin problem is the host's
-/// routable IPs (a co-hosted PoP), and loopback vantages only exist in
-/// tests' local responders.
-pub fn exclude_self_vantages(targets: &[SocketAddr]) -> Vec<SocketAddr> {
-    let own: std::collections::HashSet<std::net::IpAddr> = if_addrs::get_if_addrs()
-        .map(|v| {
-            v.into_iter()
-                .map(|i| i.ip())
-                .filter(|ip| !ip.is_loopback())
-                .collect()
-        })
-        .unwrap_or_default();
-    exclude_vantages_in(targets, &own)
 }
 
 /// A1 — classify a NAT from ≥2 observed mappings of ONE local socket toward
@@ -1690,7 +1633,8 @@ pub fn classify_nat_mappings(mappings: &[SocketAddr]) -> Option<&'static str> {
 }
 
 /// Phase C — classify this node's NAT mapping by STUNning `sock` against the
-/// (2-3, see [`resolve_stun_targets`]) distinct `targets` and comparing the
+/// (2-3, see [`resolve_stun_targets`]) distinct `targets`, none of them this
+/// host itself ([`exclude_vantages_in`]), and comparing the
 /// observed mappings via [`classify_nat_mappings`]: all equal ⇒ `"cone"`
 /// (hole-punchable); ANY difference ⇒ `"symmetric"` (not punchable at the
 /// advertised port). `None` when fewer than two vantages ANSWER — with three
@@ -1703,14 +1647,11 @@ pub async fn probe_nat_type(
     targets: &[SocketAddr],
     attempt_timeout: Duration,
 ) -> Option<&'static str> {
-    // W5(b) — self-hosted vantages produce hairpin mappings that fake
-    // "symmetric" on NAT-less hosts; typing must never consult them.
-    let targets = exclude_self_vantages(targets);
     if targets.len() < 2 {
         return None;
     }
     let mut mappings: Vec<SocketAddr> = Vec::with_capacity(targets.len());
-    for t in &targets {
+    for t in targets {
         if let Ok(m) = crate::transport::stun::srflx_query(sock, *t, attempt_timeout).await {
             mappings.push(m);
         }
@@ -2637,11 +2578,12 @@ mod tests {
     }
 
     #[test]
-    fn gather_lan_ips_returns_only_usable_uniques() {
+    fn the_lan_interfaces_are_only_usable_uniques() {
         // Exercises the real if-addrs enumeration on this host/CI runner. We
         // can't assert a specific set (host-dependent), only the invariants:
         // every gathered IP is usable, and there are no duplicates.
-        let ips = gather_lan_ips();
+        let lan = lan_interfaces_in(&if_addrs::get_if_addrs()).unwrap();
+        let ips: Vec<Ipv4Addr> = lan.into_iter().map(|(ip, _)| ip).collect();
         for ip in &ips {
             assert!(
                 is_usable_lan_ipv4(*ip),
@@ -2651,11 +2593,7 @@ mod tests {
         let mut deduped = ips.clone();
         deduped.sort();
         deduped.dedup();
-        assert_eq!(
-            deduped.len(),
-            ips.len(),
-            "gather_lan_ips returned duplicates"
-        );
+        assert_eq!(deduped.len(), ips.len(), "an address is there twice");
     }
 
     #[test]

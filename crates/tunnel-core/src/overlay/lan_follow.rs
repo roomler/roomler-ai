@@ -89,7 +89,7 @@ fn kind_in(net: &std::path::Path, name: &str) -> Kind {
 }
 
 /// The addresses of this host that a bind would read
-/// (`direct::gather_lan_ips`), each list sorted.
+/// (`direct::lan_interfaces_in`), each list sorted.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Lan {
     /// Those worth a direct socket ([`addresses`]).
@@ -102,7 +102,7 @@ pub struct Lan {
 
 /// Which addresses are worth a direct socket: those of `seen` (interface,
 /// index, address, prefix length) that a computer on the LAN can reach this
-/// host on. Always some of `direct::gather_lan_ips`'s, or a rebuild would not
+/// host on. Always some of `direct::lan_interfaces_in`'s, or a rebuild would not
 /// bring what it was made for.
 ///
 /// * The interface is no container's, VPN's or other virtual one by its name

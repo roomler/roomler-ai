@@ -1590,6 +1590,9 @@ mod backend {
             if caller_context.is_null() {
                 return;
             }
+            // #3471 — here and not behind the monitor: a sample that waits for
+            // Windows holds the monitor, and the next change with it.
+            super::super::super::adapters::HERE.changed();
             let ctx = unsafe { &*(caller_context as *const Ctx) };
             let _ = ctx
                 .tx
@@ -1604,6 +1607,7 @@ mod backend {
             if caller_context.is_null() {
                 return;
             }
+            super::super::super::adapters::HERE.changed();
             let ctx = unsafe { &*(caller_context as *const Ctx) };
             let _ = ctx
                 .tx
