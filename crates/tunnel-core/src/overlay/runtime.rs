@@ -1331,6 +1331,10 @@ impl ControlTx {
     ) -> Result<(), tokio::sync::mpsc::error::SendError<ClientMsg>> {
         self.current().send(msg).await
     }
+    /// Whether the session is over: a send would fail.
+    fn is_closed(&self) -> bool {
+        self.current().is_closed()
+    }
 }
 
 /// One node's overlay runtime. Construct with [`OverlayRuntime::new`] (or
@@ -2380,8 +2384,9 @@ impl OverlayRuntime {
                 biased;
                 event = events.recv() => event,
                 () = self.join_again.due() => {
-                    self.join_due();
-                    self.send_join(&advertised).await;
+                    if self.join_due() {
+                        self.send_join(&advertised).await;
+                    }
                     continue;
                 }
             };
@@ -3292,10 +3297,9 @@ impl OverlayRuntime {
                 // server wipes at it, as at a re-join on a new connection.
                 () = self.join_again.due() => {
                     // What waits in the channel may be the answer: that first.
-                    if !events.is_empty() {
+                    if !events.is_empty() || !self.join_due() {
                         continue;
                     }
-                    self.join_due();
                     let plan = rejoin_plan(
                         self.make_join(advertised.clone()),
                         srflx_keepalive.is_some(),
@@ -10208,6 +10212,8 @@ mod tests {
                 while let Some(msg) = joined.said.recv().await {
                     if let ClientMsg::OverlayJoin { endpoints, .. } = msg {
                         told.lock().unwrap()[org].push(endpoints);
+                        // As a server does. Without it the join goes out again (#5582).
+                        joined.gets_its_netmap(vec![]).await;
                     }
                 }
             })));

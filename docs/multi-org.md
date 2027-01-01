@@ -481,6 +481,13 @@ stateDiagram-v2
   It does no harm, as the next join finds what the last one did.
 - **A device of the mesh asks again too.** When its join on a new connection is not taken its
   peers have it as gone, while its own pairs run on.
+- **A silence is said after 15 s**, counted from the join and only while its connection
+  stands. The next join goes out no earlier for it, and nothing is logged then. An answer
+  that comes later takes the line away, or puts a refusal in its place. The timer is there
+  only while a join is out, so it wakes no device that has its netmap.
+- **A longer outage ends by itself.** While the server waits for its database it answers no
+  keepalive either, so a device ends its connection after about 95 s, and its next one
+  brings a join. What this section is about are the outages shorter than that.
 - **The switch.** `ROOMLERD_OVERLAY_JOIN_AGAIN=0`, read when the runtime starts: no join goes
   out again by itself, as before. The refusal is still shown, and there is no line about a
   join without an answer.
@@ -491,7 +498,7 @@ words where the address would be:
 ```
   overlay ip  —
   server      connected
-  join        NO ANSWER 12s ago (Roomler asks again in 104 s)
+  join        NO ANSWER 17s ago (Roomler asks again in 58 s)
               the server has not answered this device's request to join the network
 ```
 

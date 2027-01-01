@@ -40,6 +40,10 @@ const AFTER_SILENCE: &[Wait] = &[(60, 90), (90, 180), SLOWEST];
 
 pub(super) const SLOWEST: Wait = (150, 300);
 
+/// From a join on, the time after which a person is told that nobody has answered it. An
+/// answer takes well under a second, and the next join goes out no earlier for it.
+pub(super) const SAID_AFTER: Duration = Duration::from_secs(15);
+
 /// A silence, and a refusal too, can be for good, and the join goes out again all the same.
 /// So the log has the first ones of each reason, and from then on one in this time.
 const LOUD_ONES: u32 = 3;
@@ -57,6 +61,11 @@ pub(super) struct JoinAgain {
     tries: usize,
     /// When the next one goes out: after a refusal, or because nothing came.
     at: Option<Clock>,
+    /// When a join that is out is said to have no answer: only while one is out, so nothing
+    /// wakes the runtime of a device that has its netmap.
+    say_at: Option<Clock>,
+    /// When the last join went out, for a person's clock.
+    out_unix: i64,
     /// What `roomler status` says, until a netmap comes.
     trouble: Option<JoinRefusalStatus>,
     /// By reason, since the last netmap: how often, and when the log last had it. Each has
@@ -72,6 +81,8 @@ impl JoinAgain {
             open: 0,
             tries: 0,
             at: None,
+            say_at: None,
+            out_unix: 0,
             trouble: None,
             times: HashMap::new(),
         }
@@ -95,10 +106,13 @@ impl JoinAgain {
     pub(super) fn sent(&mut self, went_out: bool) {
         if went_out {
             self.open += 1;
+            self.out_unix = unix_now();
+            self.say_at = self.on.then(|| Clock::now() + SAID_AFTER);
             self.next(nth(AFTER_SILENCE, self.tries));
         } else {
             self.open = 0;
             self.at = None;
+            self.say_at = None;
         }
     }
 
@@ -108,6 +122,7 @@ impl JoinAgain {
         self.open = 0;
         self.tries = 0;
         self.at = None;
+        self.say_at = None;
     }
 
     pub(super) fn refused(&mut self, reason: OverlayJoinRefusal, detail: String) {
@@ -123,6 +138,7 @@ impl JoinAgain {
             // A later join is out, and its answer is still to come.
             return;
         }
+        self.say_at = None;
         let wait = match reason {
             _ if !reason.is_retryable() => None,
             // A server up to 0.4.273 says this for a plain fault of its database too; a
@@ -138,21 +154,33 @@ impl JoinAgain {
         }
     }
 
-    /// The time has come. A join that is still open got no answer.
+    /// The time of the next join has come. One that is still open got no answer.
     fn is_due(&mut self) {
         self.at = None;
+        self.say_at = None;
         if self.open > 0 {
             self.open = 0;
             self.tries += 1;
-            self.trouble = Some(JoinRefusalStatus {
-                reason: NO_ANSWER.to_string(),
-                detail: "the server has not answered this device's request to join the network"
-                    .to_string(),
-                at_unix: unix_now(),
-                retryable: true,
-                next_try_unix: None,
-            });
+            self.has_no_answer();
         }
+    }
+
+    /// The join that is out has no answer. It may still come, and then this is over.
+    pub(super) fn has_no_answer(&mut self) {
+        self.say_at = None;
+        self.trouble = Some(JoinRefusalStatus {
+            reason: NO_ANSWER.to_string(),
+            detail: "the server has not answered this device's request to join the network"
+                .to_string(),
+            at_unix: self.out_unix,
+            retryable: true,
+            next_try_unix: None,
+        });
+    }
+
+    /// Whether the next join is due, and not only the word that the last one has no answer.
+    fn is_time(&self) -> bool {
+        self.at.is_some_and(|at| at <= Clock::now())
     }
 
     fn next(&mut self, (from, to): Wait) {
@@ -163,10 +191,11 @@ impl JoinAgain {
         });
     }
 
-    /// Ends when the next join is due, and never while none is. It holds nothing of this,
-    /// so an arm of the loop's `select!` can have it.
+    /// Ends when there is something to do ([`OverlayRuntime::join_due`]), and never while
+    /// there is nothing. It holds nothing of this, so an arm of the loop's `select!` can
+    /// have it.
     pub(super) fn due(&self) -> impl Future<Output = ()> + Send + use<> {
-        let at = self.at;
+        let at = self.say_at.into_iter().chain(self.at).min();
         async move {
             match at {
                 Some(at) => tokio::time::sleep_until(at).await,
@@ -175,8 +204,7 @@ impl JoinAgain {
         }
     }
 
-    /// What a person is told. With it the time of the next try, which is also the time at
-    /// which a join that is out now counts as not answered.
+    /// What a person is told, with the time of the next try.
     pub(super) fn told(&self) -> Option<JoinRefusalStatus> {
         let mut told = self.trouble.clone()?;
         told.next_try_unix = self.at.map(|at| {
@@ -212,11 +240,13 @@ impl OverlayRuntime {
     pub(super) fn join_answered(&mut self) {
         let (tries, was) = (self.join_again.tries, self.join_again.trouble.take());
         self.join_again.connected_anew();
-        self.join_again.times.clear();
-        if let Some(was) = was {
+        let in_the_log = !std::mem::take(&mut self.join_again.times).is_empty();
+        let Some(was) = was else { return };
+        // Its end is in the log where its begin is: an answer that was only slow is not.
+        if in_the_log {
             info!(tries, reason = %was.reason, "overlay: the server took the join; it did not before");
-            self.tell_join();
         }
+        self.tell_join();
     }
 
     pub(super) fn join_refused(&mut self, reason: OverlayJoinRefusal, detail: String) {
@@ -242,14 +272,25 @@ impl OverlayRuntime {
         self.tell_join();
     }
 
-    /// The next join is due. The caller sends it.
-    pub(super) fn join_due(&mut self) {
+    /// Something is due. `true`: the next join, and the caller sends it.
+    pub(super) fn join_due(&mut self) -> bool {
+        if self.outbound.is_closed() {
+            // Nobody can answer on it. The next connection brings its own join.
+            self.join_again.sent(false);
+            self.tell_join();
+            return false;
+        }
+        if !self.join_again.is_time() {
+            self.join_again.has_no_answer();
+            self.tell_join();
+            return false;
+        }
         let no_answer = self.join_again.open > 0;
         self.join_again.is_due();
         if !no_answer {
             // The refusal said when.
             debug!("overlay: the join goes out again");
-            return;
+            return true;
         }
         let (times, loud) = self.join_again.once_more(NO_ANSWER);
         if loud {
@@ -260,6 +301,7 @@ impl OverlayRuntime {
         } else {
             debug!(times, "overlay: the server has not answered our join");
         }
+        true
     }
 
     /// `roomler status` reads the view, which has nothing in it before the first netmap.

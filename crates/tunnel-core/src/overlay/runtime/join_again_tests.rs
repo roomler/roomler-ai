@@ -5,7 +5,7 @@
 
 use tokio::time::Instant as Clock;
 
-use super::join_again::{LOUD_AGAIN, NO_ANSWER, SLOWEST};
+use super::join_again::{LOUD_AGAIN, NO_ANSWER, SAID_AFTER, SLOWEST};
 use super::tests::{IdleTun, net, peer, test_relay_bq};
 use super::*;
 use crate::env;
@@ -160,6 +160,7 @@ async fn a_refusal_that_is_for_good_is_not_asked_again() {
         let said = node.refusal().await.expect("nothing is said of it");
         assert!(!said.retryable && said.next_try_unix.is_none(), "{said:?}");
         assert_eq!(node.joins_after().await, None, "{reason:?}");
+        assert_eq!(node.refusal().await, Some(said), "a day later too");
         node.has_a_new_connection().await;
         within(node.joins_after().await, (0, 0));
     }
@@ -186,7 +187,16 @@ async fn a_join_that_nobody_answers_goes_out_again() {
     let mut node = Node::start();
     within(node.joins_after().await, (0, 0));
     assert_eq!(node.refusal().await, None, "it may still come");
-    for wait in [(60, 90), (90, 180)].into_iter().chain([SLOWEST; 20]) {
+    // Said after 15 s, with the time of the next one, which goes out no earlier for it.
+    tokio::time::sleep(SAID_AFTER - Duration::from_millis(10)).await;
+    assert_eq!(node.refusal().await, None, "it may still come");
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let said = node.refusal().await.expect("nothing is said of it");
+    assert_eq!(said.reason, NO_ANSWER);
+    let next = said.next_try_unix.expect("it does not say when") - said.at_unix;
+    assert!((60 - 15 - 1..=90).contains(&next), "{said:?}");
+    within(node.joins_after().await, (60 - 15, 90 - 15));
+    for wait in [(90, 180)].into_iter().chain([SLOWEST; 20]) {
         within(node.joins_after().await, wait);
         let said = node.refusal().await.expect("nothing is said of it");
         assert_eq!(said.reason, NO_ANSWER);
@@ -196,6 +206,92 @@ async fn a_join_that_nobody_answers_goes_out_again() {
     let up = node.status(|v| v.self_ip.is_some()).await;
     assert_eq!(up.join_refusal, None);
     assert_eq!(node.joins_after().await, None, "it is in the network");
+}
+
+/// An answer that comes after 14 s: nothing is ever said, in the status or in the log, and
+/// from then on nothing wakes the runtime.
+#[tokio::test(start_paused = true)]
+async fn a_join_that_is_answered_late_is_not_spoken_of() {
+    let _on = env::switched(&[("OVERLAY_JOIN_AGAIN", "1")]);
+    let (lines, _said) = Lines::start();
+    let mut node = Node::start();
+    let mut view = node.view.clone();
+    let ever = tokio::spawn(async move {
+        let refused = view.wait_for(|v| v.join_refusal.is_some());
+        refused.await.is_ok()
+    });
+    within(node.joins_after().await, (0, 0));
+    tokio::time::sleep(Duration::from_secs(14)).await;
+    node.takes().await;
+    node.status(|v| v.self_ip.is_some()).await;
+    assert_eq!(node.joins_after().await, None, "it is in the network");
+    assert!(!ever.is_finished(), "it was said");
+    for words in ["has not answered our join", "the server took the join"] {
+        assert!(lines.with(words).is_empty(), "{words}");
+    }
+    assert!(
+        !lines.with("rc:overlay.join sent").is_empty(),
+        "the log was read"
+    );
+
+    let mut join = JoinAgain::from_env();
+    assert_eq!(due_after(&join).await, None, "before the first join");
+    join.sent(true);
+    within(due_after(&join).await, (15, 15));
+    join.connected_anew();
+    assert_eq!(due_after(&join).await, None, "it has its netmap");
+}
+
+/// A refusal that comes later than the word that there is no answer takes its place, and a
+/// netmap takes it away at once.
+#[tokio::test(start_paused = true)]
+async fn what_the_server_says_late_takes_the_place_of_no_answer() {
+    let _on = env::switched(&[("OVERLAY_JOIN_AGAIN", "1")]);
+    let mut node = Node::start();
+    within(node.joins_after().await, (0, 0));
+    // As of a server whose database driver waits for 30 s.
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(node.refusal().await.expect("said").reason, NO_ANSWER);
+    node.refuses(StoreUnavailable).await;
+    assert_eq!(
+        node.refusal().await.expect("said").reason,
+        "store_unavailable"
+    );
+    within(node.joins_after().await, (5, 15));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(node.refusal().await.expect("said").reason, NO_ANSWER);
+    node.takes().await;
+    let up = node.status(|v| v.self_ip.is_some()).await;
+    assert_eq!(up.join_refusal, None);
+}
+
+/// A connection that ended has nobody who could answer, so nothing is said of its join. The
+/// time begins when the join goes out on the next one.
+#[tokio::test(start_paused = true)]
+async fn no_answer_is_said_of_a_connection_that_stands() {
+    let _on = env::switched(&[("OVERLAY_JOIN_AGAIN", "1")]);
+    let (lines, _said) = Lines::start();
+    let mut node = Node::start();
+    within(node.joins_after().await, (0, 0));
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    node.connection.close();
+    while node.connection.recv().await.is_some() {}
+    tokio::time::sleep(A_DAY).await;
+    assert_eq!(node.refusal().await, None, "the connection is away");
+    assert!(lines.with("has not answered our join").is_empty());
+    node.has_a_new_connection().await;
+    within(node.joins_after().await, (0, 0));
+    tokio::time::sleep(SAID_AFTER - Duration::from_millis(10)).await;
+    assert_eq!(node.refusal().await, None, "15 s from this join");
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(node.refusal().await.expect("said").reason, NO_ANSWER);
+    // An answer that was slow: the line goes, and the log has neither.
+    node.takes().await;
+    let up = node.status(|v| v.self_ip.is_some()).await;
+    assert_eq!(up.join_refusal, None);
+    for words in ["has not answered our join", "the server took the join"] {
+        assert!(lines.with(words).is_empty(), "{words}");
+    }
 }
 
 /// The connection ends between the refusal and the next join: nothing goes out on the next
@@ -270,6 +366,7 @@ async fn switched_off_no_join_goes_out_again() {
     let mut node = Node::start();
     within(node.joins_after().await, (0, 0));
     assert_eq!(node.joins_after().await, None, "no answer");
+    assert_eq!(node.refusal().await, None, "and nothing is said of it");
     node.refuses(StoreUnavailable).await;
     let said = node.refusal().await.expect("nothing is said of it");
     assert!(said.retryable && said.next_try_unix.is_none(), "{said:?}");
@@ -381,7 +478,10 @@ async fn a_refusal_while_a_later_join_is_out_sends_no_third() {
     join.sent(true);
     join.sent(true);
     join.refused(OverlayJoinRefusal::StoreUnavailable, String::new());
-    within(due_after(&join).await, (60, 90));
+    // The word that it has no answer, and then the next join.
+    within(due_after(&join).await, (15, 15));
+    join.has_no_answer();
+    within(due_after(&join).await, (60 - 15, 90 - 15));
 }
 
 /// Of a server that says nothing for good (an organisation that was archived, a key that

@@ -7525,7 +7525,7 @@ pub struct JoinRefusalStatus {
     /// The server's human-readable detail.
     #[serde(default)]
     pub detail: String,
-    /// Unix seconds when the refusal arrived.
+    /// Unix seconds when the refusal arrived, or when the join that has no answer went out.
     #[serde(default)]
     pub at_unix: i64,
     /// Whether another attempt could plausibly succeed. A full block does not
