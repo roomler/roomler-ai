@@ -5,6 +5,8 @@
 
 use super::*;
 
+mod pinned;
+
 const TURN: Option<RelayKind> = Some(RelayKind::Turn);
 const DERP: Option<RelayKind> = Some(RelayKind::Derp);
 

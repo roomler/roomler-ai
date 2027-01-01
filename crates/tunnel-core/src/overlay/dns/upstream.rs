@@ -131,6 +131,7 @@ mod tests {
             nameservers: nameservers.iter().map(|s| s.to_string()).collect(),
             self_name: None,
             stun_urls: vec![],
+            takes_derp_unanswered: false,
         }
     }
 
