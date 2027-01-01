@@ -2169,12 +2169,13 @@ peer's private key made it. It is either the peer, behind the mark, or an old
 initiation arriving again, and only the peer can tell the two apart. So the
 session answers it from a **shadow**: a second `Tunn` built from the same
 recipe, whose mark starts at zero (`HandshakeHeal`,
-`crates/tunnel-core/src/overlay/wg.rs:682`). It has the same keys and the same
+`crates/tunnel-core/src/overlay/wg.rs`). It has the same keys and the same
 session index, so the carrier plane's index route reaches it. The session's own
 `Tunn` stays as it is. The shadow takes its place only when a data packet or a
-keepalive decrypts under one of the shadow's sessions (`HandshakeHeal::promote`,
-`wg.rs:814`). That needs the ephemeral private key of the initiation the shadow
-answered, so only the peer completing its own handshake can do it.
+keepalive decrypts under one of the shadow's sessions
+(`HandshakeHeal::promote`). That needs the ephemeral private key of the
+initiation the shadow answered, so only the peer completing its own handshake
+can do it.
 
 ```mermaid
 sequenceDiagram
@@ -2192,14 +2193,14 @@ sequenceDiagram
     B->>A: data
 ```
 
-What each initiation gets (`process_inbound`, `wg.rs:2832-2895`):
+What each initiation gets (`process_inbound`, `wg.rs`):
 
 | Initiation | B's `Tunn` | The shadow | The working session |
 |---|---|---|---|
 | stamped above the mark: no step, a forward step, a rekey | accepts it | none | stock WireGuard |
 | an ephemeral key B's `Tunn` already accepted: a duplicate or a replay | dropped before boringtun | none | untouched |
-| refused within 5 s of an accept (`HEAL_REORDER_WINDOW`, `wg.rs:625`): a reordered burst | refuses it | none | untouched |
-| refused otherwise: a stepped-back peer, or a replay | refuses it | answers it, at most once a second (`SHADOW_MIN_INTERVAL`, `wg.rs:630`) | untouched, until the peer completes the shadow's handshake; then the shadow carries it |
+| refused within 5 s of an accept (`HEAL_REORDER_WINDOW`): a reordered burst | refuses it | none | untouched |
+| refused otherwise: a stepped-back peer, or a replay | refuses it | answers it, at most once a second (`SHADOW_MIN_INTERVAL`) | untouched, until the peer completes the shadow's handshake; then the shadow carries it |
 
 * **A replay costs nothing.** The shadow's answer to a replayed initiation is
   useless to anyone without that initiation's ephemeral private key, and the
@@ -2215,22 +2216,21 @@ What each initiation gets (`process_inbound`, `wg.rs:2832-2895`):
 * **The screen keeps the guard after a promotion.** A promoted shadow's mark is
   the stepped-back peer's stamp, below the initiations the session accepted
   before the step. The session remembers the ephemeral keys of the last 32
-  initiations its `Tunn` accepted (`HEAL_SEEN`, `wg.rs:644`: about an hour of
-  rekeys, 1 KiB a session) and drops a replay of any of them before boringtun
-  sees it (`already_accepted`, `wg.rs:754`). After a step larger than that, an
-  initiation the peer made more than an hour before the step can still be
-  accepted by the promoted `Tunn` until the peer's clock passes its old mark.
-  Such a replay opens a session nobody can use. Each one takes one of
-  boringtun's 8 session slots, so it takes a handful of them to push out the
-  session in use, and then a new handshake restores it within about 15 s of the
-  next traffic.
+  initiations its `Tunn` accepted (`HEAL_SEEN`: about an hour of rekeys, 1 KiB
+  a session) and drops a replay of any of them before boringtun sees it
+  (`already_accepted`). After a step larger than that, an initiation the peer
+  made more than an hour before the step can still be accepted by the promoted
+  `Tunn` until the peer's clock passes its old mark. Such a replay opens
+  a session nobody can use. Each one takes one of boringtun's 8 session slots,
+  so it takes a handful of them to push out the session in use, and then a new
+  handshake restores it within about 15 s of the next traffic.
 * **A shadow is bounded.** There is one per session. It is rebuilt when it
-  refuses an initiation too and is older than 5 s (`SHADOW_REBUILD_AFTER`,
-  `wg.rs:634`), so a shadow that a replay built cannot lock out a peer that
-  steps back later. It is dropped when nobody completes it within 180 s
-  (`SHADOW_TTL`, `wg.rs:638`). A carrier rebuild or a restart on this side
-  starts over with an empty screen, beside a `Tunn` whose mark is zero anyway,
-  as stock WireGuard does after an interface restart.
+  refuses an initiation too and is older than 5 s (`SHADOW_REBUILD_AFTER`), so
+  a shadow that a replay built cannot lock out a peer that steps back later. It
+  is dropped when nobody completes it within 180 s (`SHADOW_TTL`). A carrier
+  rebuild or a restart on this side starts over with an empty screen, beside a
+  `Tunn` whose mark is zero anyway, as stock WireGuard does after an interface
+  restart.
 
 **What the logs say.** A promotion is one INFO line on the refusing side,
 naming the peer: `overlay: this peer's handshake was refused as a replay: its
@@ -2240,8 +2240,8 @@ counters. When boringtun's own handshake expiry marks a carrier dead, the
 rebuild WARN now says so (`overlay: relay carrier's WireGuard handshake expired
 (its own initiation went unanswered for 90 s …)`), where it used to blame a
 `/derp` WS that never closed
-(`crates/tunnel-core/src/overlay/runtime/establish.rs:704`, `:820`, and the
-direct carrier's line at `:783`).
+(`sweep_carrier_health`, `crates/tunnel-core/src/overlay/runtime/establish.rs`, which
+has the same line for a direct carrier).
 
 ### Only the daemon holds the TUN device
 
