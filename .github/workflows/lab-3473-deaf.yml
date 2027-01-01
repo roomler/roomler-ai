@@ -1,0 +1,17 @@
+# Throwaway (#3473): a service with a start trigger on its own errors is stopped and does not answer in time. Made-up services. Not for master.
+name: lab-3473-deaf
+on:
+  push:
+    branches: [lab/3473-deaf]
+permissions: { contents: read }
+jobs:
+  deaf:
+    name: a stop that is not answered in time
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - shell: powershell
+        run: .lab/list.ps1
+      - shell: powershell
+        run: .lab/deaf.ps1
