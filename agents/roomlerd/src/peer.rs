@@ -9784,14 +9784,14 @@ async fn media_pump_ffmpeg_dc(
             let __open_t = std::time::Instant::now();
             // FR-118 P2-2 — a GPU frame names its capture device, and a QSV
             // encoder opened in its scope takes GPU frames from it.
-            let gpu_device = crate::encode::ffmpeg::gpu_hint::device_of(&frame);
+            let on = crate::encode::ffmpeg::gpu_hint::OpenOn::of(&frame, err_ladder.gpu_form());
             // FR-135 R2 — what this open tries before its answer, for the plan.
-            let capture_gpu = gpu_device.is_some();
+            let capture_gpu = on.device.is_some();
             let open_trail = crate::media_plan::OpenTrail::default();
             let trail = open_trail.clone();
             let __opened = match tokio::task::spawn_blocking(move || {
                 let _recording = trail.recording();
-                crate::encode::ffmpeg::opening(gpu_device, plan_knobs.high_refresh, || {
+                crate::encode::ffmpeg::opening(on, plan_knobs.high_refresh, || {
                     codec.open(
                         w,
                         h,

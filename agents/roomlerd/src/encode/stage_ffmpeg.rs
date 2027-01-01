@@ -62,6 +62,8 @@ pub(crate) struct FfmpegOpener {
     /// rc.445 — the backend that opened last: the next rebuild tries it first,
     /// skipping the cascade's dead prefix.
     last_encoder_name: Option<&'static str>,
+    /// FR-132 — the session's record of its GPU form, the stage's ladder's too.
+    gpu_form: super::gpu_form::GpuForm,
 }
 
 impl FfmpegOpener {
@@ -70,6 +72,7 @@ impl FfmpegOpener {
             open,
             high_refresh,
             last_encoder_name: None,
+            gpu_form: super::gpu_form::GpuForm::default(),
         }
     }
 }
@@ -81,14 +84,19 @@ impl StageOpener for FfmpegOpener {
         super::ffmpeg::gpu_hint::device_of(frame).is_some()
     }
 
+    fn gpu_form(&self) -> super::gpu_form::GpuForm {
+        self.gpu_form.clone()
+    }
+
     fn open(
         &mut self,
         at: &OpenAt,
         frame: &Frame,
     ) -> Result<(Ops<FfmpegEncoder>, OpenTrail), OpenFault> {
         // FR-118 P2-2 — a GPU frame names its capture device, and a QSV
-        // encoder opened in its scope takes GPU frames from it.
-        let device = super::ffmpeg::gpu_hint::device_of(frame);
+        // encoder opened in its scope takes GPU frames from it, until the
+        // session gives that form up (FR-132).
+        let on = super::ffmpeg::gpu_hint::OpenOn::of(frame, self.gpu_form.clone());
         let trail = OpenTrail::default();
         let chroma444 = matches!(
             at.chroma,
@@ -100,7 +108,7 @@ impl StageOpener for FfmpegOpener {
             // R2 — what this open tries before its answer: recorded on THIS
             // thread, the one that opens (a thread-local guard).
             let _recording = trail.recording();
-            super::ffmpeg::opening(device, self.high_refresh, || {
+            super::ffmpeg::opening(on, self.high_refresh, || {
                 open(
                     at.dims.0,
                     at.dims.1,

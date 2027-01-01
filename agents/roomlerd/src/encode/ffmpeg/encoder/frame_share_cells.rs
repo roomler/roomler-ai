@@ -187,6 +187,7 @@ fn without_a_driver() -> FfmpegEncoder {
         #[cfg(all(target_os = "macos", feature = "scrap-capture"))]
         vt: opened.vt,
         input: opened.input,
+        gpu_form: None,
         fps: 60,
         cq: 23,
         maxrate_bps: rung,

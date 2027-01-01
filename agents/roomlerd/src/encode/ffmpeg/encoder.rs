@@ -743,6 +743,12 @@ pub struct FfmpegEncoder {
     /// FR-118 P2-2 — the input form this encoder opened in, and for CPU frames
     /// why.
     input: super::gpu_hint::InputForm,
+    /// FR-132 — the session's record of its GPU form (`encode::gpu_form`), from
+    /// the open's scope and kept as `high_refresh` is: this encoder writes
+    /// whether it runs in that form, and every open it makes reads whether the
+    /// form gave way. `None` on a probe and a recording, which no ladder
+    /// rebuilds.
+    gpu_form: Option<crate::encode::gpu_form::GpuForm>,
 
     /// Target fps this session runs at — threaded from the DC pump's
     /// `target_fps` (Phase B). Reused on the QSV/AMF bitrate REBUILD so the
@@ -1604,6 +1610,7 @@ impl FfmpegEncoder {
             #[cfg(all(target_os = "macos", feature = "scrap-capture"))]
             vt: opened.vt,
             input: opened.input,
+            gpu_form: None,
             fps: 30,
             cq,
             maxrate_bps: 3_000_000,
@@ -1821,6 +1828,11 @@ impl FfmpegEncoder {
         // FR-135 R12 — the session's `high_refresh` path, from the pump's scope
         // around this open; never a recording's.
         let high_refresh = recording.is_none() && super::high_refresh::current();
+        // FR-132 — and its record of the GPU form.
+        let gpu_form = match recording {
+            None => crate::encode::gpu_form::current(),
+            Some(_) => None,
+        };
 
         let mut last_err: Option<anyhow::Error> = None;
         for name in names {
@@ -1854,6 +1866,9 @@ impl FfmpegEncoder {
                         input_reason = opened.input.reason,
                         "ffmpeg encoder opened (constant-quality + maxrate cap)"
                     );
+                    if let Some(form) = &gpu_form {
+                        form.runs(opened.input.gpu);
+                    }
                     let rate_mode =
                         resolve_rate_mode(name, crate::encode::encoder_inplace_rate_enabled());
                     return Ok(Self {
@@ -1884,6 +1899,7 @@ impl FfmpegEncoder {
                         #[cfg(all(target_os = "macos", feature = "scrap-capture"))]
                         vt: opened.vt,
                         input: opened.input,
+                        gpu_form,
                         fps,
                         cq,
                         maxrate_bps,
@@ -2648,6 +2664,9 @@ pub struct RebuildSpec {
     /// FR-135 R12 — the live encoder's `high_refresh`, so the replacement is
     /// opened as it was (VideoToolbox's low delay) and snaps on its ladder.
     high_refresh: bool,
+    /// FR-132 — the session's record of its GPU form, read again at the open:
+    /// it may have given way since the spec was taken.
+    gpu_form: Option<crate::encode::gpu_form::GpuForm>,
 }
 
 /// P3 — a background-opened replacement encoder plus the parameters it
@@ -2758,6 +2777,7 @@ impl FfmpegEncoder {
             constrained: self.constrained,
             gpu_device: self.gpu_device(),
             high_refresh: self.high_refresh,
+            gpu_form: self.gpu_form.clone(),
         })
     }
 
@@ -2783,6 +2803,7 @@ impl FfmpegEncoder {
             constrained: self.constrained,
             gpu_device: self.gpu_device(),
             high_refresh: self.high_refresh,
+            gpu_form: self.gpu_form.clone(),
         }
     }
 
@@ -2795,23 +2816,25 @@ impl FfmpegEncoder {
     pub(crate) fn open_rebuilt(spec: RebuildSpec) -> Result<RebuiltEncoder> {
         let (qsv_gop, qsv_low_power) = Self::vp9_qsv_runtime_config();
         // FR-118 P2-2 — on the device the live encoder takes GPU frames from.
-        let opened = super::gpu_hint::opening_on(spec.gpu_device.clone(), || {
-            Self::build_encoder(
-                spec.name,
-                spec.width,
-                spec.height,
-                spec.fps,
-                spec.maxrate_bps,
-                spec.cq,
-                qsv_low_power,
-                qsv_gop,
-                spec.chroma444,
-                spec.constrained,
-                // The background swap serves the live pump only; a recording
-                // encoder is never rebuilt this way.
-                None,
-                spec.high_refresh,
-            )
+        let opened = crate::encode::gpu_form::opening(spec.gpu_form.clone(), || {
+            super::gpu_hint::opening_on(spec.gpu_device.clone(), || {
+                Self::build_encoder(
+                    spec.name,
+                    spec.width,
+                    spec.height,
+                    spec.fps,
+                    spec.maxrate_bps,
+                    spec.cq,
+                    qsv_low_power,
+                    qsv_gop,
+                    spec.chroma444,
+                    spec.constrained,
+                    // The background swap serves the live pump only; a recording
+                    // encoder is never rebuilt this way.
+                    None,
+                    spec.high_refresh,
+                )
+            })
         })?;
         Ok(RebuiltEncoder {
             spec,
@@ -2839,21 +2862,23 @@ impl FfmpegEncoder {
         device: Option<super::gpu_hint::GpuDevice>,
     ) -> Result<Opened> {
         let (qsv_gop, qsv_low_power) = Self::vp9_qsv_runtime_config();
-        super::gpu_hint::opening_on(device, || {
-            Self::build_encoder(
-                self.encoder_name,
-                self.width,
-                self.height,
-                self.fps,
-                maxrate_bps,
-                self.cq,
-                qsv_low_power,
-                qsv_gop,
-                self.chroma444,
-                self.constrained,
-                self.gop_override,
-                self.high_refresh,
-            )
+        crate::encode::gpu_form::opening(self.gpu_form.clone(), || {
+            super::gpu_hint::opening_on(device, || {
+                Self::build_encoder(
+                    self.encoder_name,
+                    self.width,
+                    self.height,
+                    self.fps,
+                    maxrate_bps,
+                    self.cq,
+                    qsv_low_power,
+                    qsv_gop,
+                    self.chroma444,
+                    self.constrained,
+                    self.gop_override,
+                    self.high_refresh,
+                )
+            })
         })
     }
 
@@ -2895,6 +2920,14 @@ impl FfmpegEncoder {
         )))]
         let refused = false;
         self.input = super::gpu_hint::adopted_input(self.input, refused, opened);
+        self.note_gpu_form();
+    }
+
+    /// FR-132 — tell the session's record which form this encoder runs in.
+    fn note_gpu_form(&self) {
+        if let Some(form) = &self.gpu_form {
+            form.runs(self.input.gpu);
+        }
     }
 
     /// FR-118 P2-2 — the capture device this encoder takes GPU frames from.
@@ -2927,6 +2960,16 @@ impl FfmpegEncoder {
         // calling this. Backend and chroma still must match: the packets'
         // codec cannot change under a live decoder.
         if spec.name != self.encoder_name || spec.chroma444 != self.chroma444 {
+            return false;
+        }
+        // FR-132 — a replacement opened in the GPU form before the session gave
+        // that form up is stale too: adopted, it would bring the failure back.
+        if rebuilt.input.gpu
+            && self
+                .gpu_form
+                .as_ref()
+                .is_some_and(crate::encode::gpu_form::GpuForm::gave_way)
+        {
             return false;
         }
         self.encoder = rebuilt.inner;
@@ -3145,6 +3188,11 @@ impl FfmpegEncoder {
         if !(moved || late) || refused {
             return;
         }
+        // FR-132 — said before the reopen, which may hang in the driver: what
+        // the ladder rebuilds after that must not open in the GPU form again.
+        if let Some(form) = &self.gpu_form {
+            form.runs(true);
+        }
         match self.reopen(self.maxrate_bps, Some(device.clone())) {
             Ok(opened) => {
                 let takes_gpu = opened.gpu.is_some();
@@ -3179,6 +3227,7 @@ impl FfmpegEncoder {
                 self.refused_device = Some(device.clone());
             }
         }
+        self.note_gpu_form();
     }
 
     /// FR-118 P2-2 — `encode_sync` through the GPU input. A GPU frame of the
@@ -6043,5 +6092,159 @@ mod colour_tests {
             );
             assert_eq!(colour_goes_to_a_vendor_runtime(name), by_vendor, "{name}");
         }
+    }
+}
+
+/// FR-132 — a session whose encoder fails on GPU frames, on this host's own
+/// adapters.
+#[cfg(all(
+    test,
+    target_os = "windows",
+    any(feature = "mf-encoder", feature = "wgc-capture")
+))]
+mod gives_way_tests {
+    use super::*;
+    use crate::capture::gpu_frame::{TexturePool, device_on_vendor};
+    use crate::capture::{Damage, FrameData, PixelFormat};
+    use crate::encode::ffmpeg::gpu_hint::OpenOn;
+    use crate::encode::{EncodeErrorAction, EncodeErrorLadder};
+
+    const DIMS: (u32, u32) = (640, 480);
+
+    fn gpu_frame(pool: &TexturePool, dims: (u32, u32), index: u64) -> Frame {
+        let (w, h) = dims;
+        let bgra: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let v = ((i % w + i / w + index as u32 * 16) & 0xff) as u8;
+                [v, v.wrapping_mul(3), 255 - v, 0xff]
+            })
+            .collect();
+        let texture = pool.take(w, h).expect("a texture");
+        // SAFETY: `bgra` holds `h` rows of `w × 4` bytes, the texture's dims.
+        unsafe {
+            pool.device()
+                .GetImmediateContext()
+                .expect("a context")
+                .UpdateSubresource(&texture, 0, None, bgra.as_ptr().cast(), w * 4, 0);
+        }
+        Frame {
+            width: w,
+            height: h,
+            stride: w * 4,
+            pixel_format: PixelFormat::Bgra,
+            data: FrameData::Gpu(pool.frame(texture, w, h)),
+            monotonic_us: index * 16_667,
+            monitor: 0,
+            damage: Damage::Unknown,
+            source: None,
+        }
+    }
+
+    fn bytes(enc: &mut FfmpegEncoder, pool: &TexturePool, from: u64) -> usize {
+        (from..from + 6)
+            .map(|i| {
+                let packets = enc.encode_sync(&gpu_frame(pool, DIMS, i)).expect("a frame");
+                packets.iter().map(|p| p.data.len()).sum::<usize>()
+            })
+            .sum()
+    }
+
+    /// Opened on GPU frames, made to fail three times (a frame of another size,
+    /// an error like any other to the ladder), and opened again as the pump
+    /// opens it: it takes the same GPU frames as CPU frames, encodes them, and
+    /// stays there. A replacement for it opens on CPU frames too, and one opened
+    /// on GPU frames before the failure is refused. A new session tries the GPU
+    /// form again. Runs wherever this host has the cell; it names those it had.
+    #[test]
+    fn a_failing_gpu_form_goes_on_as_cpu_frames_on_a_real_adapter() {
+        use tunnel_core::env::test_env::{Saved, set};
+        let _guard = crate::encode::DENY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _switch = Saved::cleared("ZERO_COPY");
+        let _deny = Saved::cleared("ZERO_COPY_DENY");
+        let _child = Saved::cleared("CAPS_CHILD");
+        // SAFETY: serialised by DENY_ENV_LOCK; the guards restore all three. The
+        // test stands in for the probe child, whose open is the proof.
+        unsafe {
+            set("ZERO_COPY", "1");
+            set("CAPS_CHILD", "1");
+        }
+        let mut ran = Vec::new();
+        for (vendor, name) in [
+            (0x10de, "hevc_nvenc"),
+            (0x10de, "av1_nvenc"),
+            (0x8086, "hevc_qsv"),
+            (0x8086, "av1_qsv"),
+        ] {
+            let Some(device) = device_on_vendor(vendor) else {
+                continue;
+            };
+            let Ok(pool) = TexturePool::new(&device) else {
+                continue;
+            };
+            let open = |ladder: &EncodeErrorLadder, index: u64| {
+                let frame = gpu_frame(&pool, DIMS, index);
+                crate::encode::ffmpeg::opening(OpenOn::of(&frame, ladder.gpu_form()), false, || {
+                    FfmpegEncoder::new_named_probe(name, DIMS.0, DIMS.1, false)
+                })
+            };
+            let mut ladder = EncodeErrorLadder::default();
+            let Ok(mut enc) = open(&ladder, 0) else {
+                eprintln!("{name}: no such cell here");
+                continue;
+            };
+            if !enc.rate_stats().input.gpu {
+                eprintln!(
+                    "{name}: no GPU form here ({})",
+                    enc.rate_stats().input.reason
+                );
+                continue;
+            }
+            assert!(bytes(&mut enc, &pool, 1) > 0, "{name}: GPU frames");
+            let early =
+                FfmpegEncoder::open_rebuilt(enc.rebuild_spec_at(DIMS.0, DIMS.1, 30, 2_000_000))
+                    .expect("a replacement");
+            assert!(early.input.gpu, "{name}: opened as the live one is");
+            let late = enc.rebuild_spec_at(DIMS.0, DIMS.1, 30, 2_000_000);
+
+            let wrong = gpu_frame(&pool, (320, 240), 9);
+            for step in [
+                EncodeErrorAction::Retry,
+                EncodeErrorAction::Retry,
+                EncodeErrorAction::Rebuild,
+            ] {
+                let e = enc.encode_sync(&wrong).expect_err("another size");
+                assert_eq!(ladder.on_error(&e), step, "{name}: {e:#}");
+            }
+            drop(enc);
+
+            let mut enc = open(&ladder, 10).expect("the CPU form");
+            let form = enc.rate_stats().input;
+            assert_eq!((form.gpu, form.reason), (false, "encode_failed"), "{name}");
+            assert!(bytes(&mut enc, &pool, 11) > 0, "{name}: the same frames");
+            ladder.on_success();
+            assert!(
+                !enc.adopt_rebuilt(early),
+                "{name}: opened before the failure"
+            );
+            let late = FfmpegEncoder::open_rebuilt(late).expect("a replacement");
+            assert_eq!(
+                late.input.reason, "encode_failed",
+                "{name}: opened after it"
+            );
+            assert!(enc.adopt_rebuilt(late), "{name}");
+            assert!(bytes(&mut enc, &pool, 20) > 0, "{name}: after the swap");
+            let form = enc.rate_stats().input;
+            assert_eq!((form.gpu, form.reason), (false, "encode_failed"), "{name}");
+
+            let next = open(&EncodeErrorLadder::default(), 30).expect("the next session");
+            assert!(
+                next.rate_stats().input.gpu,
+                "{name}: tries the GPU form again"
+            );
+            ran.push(name);
+        }
+        eprintln!("FR-132 gives way, on real adapters: {ran:?}");
     }
 }
