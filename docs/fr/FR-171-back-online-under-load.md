@@ -150,7 +150,7 @@ sequenceDiagram
 - **The 2 s bound.** A signal that comes within 2 s of the exit code leads to exactly today's path. That was so in all 47
   rows without a load or with one at Normal priority: 0.07 s in the middle, 1.7 s at worst. So a computer that is not
   busy sees no change at all.
-- **A stop of the service keeps waiting for the signal** (`supervisor.rs:1961`, `:1987`), because an installer
+- **A stop of the service keeps waiting for the signal** (`supervisor.rs:1947`, `:1973`), because an installer
   replaces files right after it, and the old program file cannot be deleted before the signal.
 - **Only the service's SYSTEM worker is replaced early.** For a worker that runs as the signed-in person nothing changes:
   what it needs is free only with the signal.
