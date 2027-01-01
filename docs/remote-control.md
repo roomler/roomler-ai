@@ -853,8 +853,8 @@ capture of its own.
 | Who | How it is told | Where |
 |---|---|---|
 | the owner's own viewer | `spawn_capture_unavailable_notice`, as before | `agents/roomlerd/src/peer.rs:7192` |
-| the followers already on the pipeline | the owner calls `Pipeline::tell_unavailable`, which also keeps the reason | `agents/roomlerd/src/media_share.rs:1089` |
-| a viewer that joins later | `try_join` reads the kept reason under the same lock as the join, so a follower is told once either way | `agents/roomlerd/src/media_share.rs:2058` |
+| the followers already on the pipeline | the owner calls `Pipeline::tell_unavailable`, which also keeps the reason | `agents/roomlerd/src/media_share.rs:1097` |
+| a viewer that joins later | `try_join` reads the kept reason under the same lock as the join, so a follower is told once either way | `agents/roomlerd/src/media_share.rs:2066` |
 
 Each follower's notice goes through the owner's retrying sender, under the
 follower's own session. A follower joins while its peer is being built, before
@@ -874,15 +874,15 @@ dialog, a locked screen, a display switched off or another user's session
 A follower's viewer got no frame and no reason, so its watchdog re-created the
 session every 10 s for as long as the wait lasted, and each new session
 followed the same silent pipeline. The pipeline now keeps the owner's notice as
-one of two kinds (`OwnerNotice`, `agents/roomlerd/src/media_share.rs:199`). A
+one of two kinds (`OwnerNotice`, `agents/roomlerd/src/media_share.rs:202`). A
 wait differs from a reason twice: it ends, and it has a deadline.
 
 | | a reason (#3260) | a wait (#3423) |
 |---|---|---|
 | the owner tells the pipeline | when its open returns no capture (above) | when `CaptureWait::hold` tells the owner's own viewer, in the owner's loop (`agents/roomlerd/src/peer.rs:6421`), or from the wait hook of either pump's opens (`shared_media_waiting_hook`, `agents/roomlerd/src/peer.rs:6493`) |
-| the followers are told by | `Pipeline::tell_unavailable` | `Pipeline::tell_waiting` (`agents/roomlerd/src/media_share.rs:1152`), through the same retrying sender as the owner's own notice |
-| it is kept | until the owner's next frame, unless a wait replaces it | until the owner's next frame (`Pipeline::on_frame`, `agents/roomlerd/src/media_share.rs:1179`), unless a reason replaces it |
-| a later joiner hears | the reason | the time the wait has left, not the owner's whole wait, and nothing once that has run out (`try_join`, `agents/roomlerd/src/media_share.rs:2058`) |
+| the followers are told by | `Pipeline::tell_unavailable` | `Pipeline::tell_waiting` (`agents/roomlerd/src/media_share.rs:1160`), through the same retrying sender as the owner's own notice |
+| it is kept | until the owner's next frame, unless a wait replaces it | until the owner's next frame (`Pipeline::on_frame`, `agents/roomlerd/src/media_share.rs:1187`), unless a reason replaces it |
+| a later joiner hears | the reason | the time the wait has left, not the owner's whole wait, and nothing once that has run out (`try_join`, `agents/roomlerd/src/media_share.rs:2066`) |
 
 ⚠️ **A frame clears a kept reason too.** Only `NoopCapture` carries one, and it
 captures nothing, so a frame means a reopen found a capture after all: the
@@ -929,7 +929,7 @@ reconnects (§6.1c).
 pipeline whose capture read the dead server would hand its last picture to
 every new viewer of its profile. Where the device's plan is the virtual
 desktop, the supervisor retires every registered pipeline
-(`media_share::retire_all`, `agents/roomlerd/src/media_share.rs:2343`) after
+(`media_share::retire_all`, `agents/roomlerd/src/media_share.rs:2352`) after
 the stop grace, before the sessions are told, and again once the restarted
 desktop is up, which catches what registered while it was down (`retire_if`,
 `virtual_desktop.rs:545`). A retired pipeline takes no joiner and its key is
@@ -941,7 +941,7 @@ and only when it retired something. ⚠️ **The lock order is a pipeline's lock
 then the registry, never the other way round**: the spill gate counts the
 registry while it holds a pipeline, so `retire_all` takes the entries out
 under the registry's lock and closes each pipeline only after that lock is
-released (`media_share.rs:2334-2337`), and `try_join`'s refusal below lets the
+released (`media_share.rs:2343-2346`), and `try_join`'s refusal below lets the
 pipeline's lock go before it takes the registry.
 
 ⚠️ **A pipeline whose owner is marked takes a joiner only when its capture
@@ -951,9 +951,9 @@ desktop. A marked owner's capture may be reading the X server that went
 away, so `try_join` refuses a new viewer of its pipeline, after the stale
 owner's eviction (an owner silent for 10 s is evicted first, as before, but not
 one whose open waits for the desktop's own dialog, #5345), unless
-the capture is known not to read one (`media_share.rs:2132`). The pipeline
+the capture is known not to read one (`media_share.rs:2140`). The pipeline
 knows that from what its owner published: `publish_video_info` reads the arm
-that `rc:video-info` names (`names_a_capture_off_x`, `media_share.rs:2042`)
+that `rc:video-info` names (`names_a_capture_off_x`, `media_share.rs:2050`)
 before it takes the pipeline's lock and stores the payload and the fact under
 one hold. It fails closed: `x11`, an arm this build does not know, a payload
 without the field and one that is not JSON all read as an X client, and so
@@ -962,7 +962,7 @@ server is decided in one place with no wildcard
 (`CaptureArm::reads_an_x_server`, `agents/roomlerd/src/capture/mod.rs:875`), and
 the test `media_share::tests::every_capture_arm_is_decided_on_or_off_x_and_what_is_unknown_fails_closed`
 walks every arm: a new `CaptureArm` does not compile until it is decided
-there and beside the tests' list (`media_share.rs:5650-5659`). A refused
+there and beside the tests' list (`media_share.rs:5686-5695`). A refused
 viewer runs a capture and an encoder of its own: one more of each, and on a
 portal host without a restore token one more consent dialog. While the
 owner's portal request is still pending, that viewer's open takes the request
@@ -2366,8 +2366,8 @@ as the thread's name does:
 | `agents/roomlerd/src/peer.rs:8505`, `:8547` | the count of the capture's opens, read before the payload's arm, and the staged publish |
 | `agents/roomlerd/src/peer.rs:10863`, `:10869`, `:11131` | the rungs into the window, `rc:video-info` again after a reopen, the heartbeat's `capture_stage` |
 | `agents/roomlerd/src/media_plan.rs:813`, `:820` | the ladder step and `no_capture` |
-| `agents/roomlerd/src/media_share.rs:1258`, `:1431` | `CaptureOpens`: the pipeline's hook for an open that outlives the pump's borrow |
-| `agents/roomlerd/src/media_share.rs:1036`, `:1051`, `:1078` | `Pipeline::opens_epoch`, `publish_staged_video_info`, and `capture_opens_again`, which counts each open: a staged payload stores no capture off X once an open began after its arm was read |
+| `agents/roomlerd/src/media_share.rs:1266`, `:1439` | `CaptureOpens`: the pipeline's hook for an open that outlives the pump's borrow |
+| `agents/roomlerd/src/media_share.rs:1044`, `:1059`, `:1086` | `Pipeline::opens_epoch`, `publish_staged_video_info`, and `capture_opens_again`, which counts each open: a staged payload stores no capture off X once an open began after its arm was read |
 
 Pinned by `capture::stage::tests`, red at the branch's seam commit and green with
 the stage: the cadence (`a_frame_is_never_held_for_its_tick`,
@@ -6455,11 +6455,11 @@ counts its frame in its slot before its `continue`: the three that pause FR-119'
 | Slot | Way out | Where |
 |---|---|---|
 | `viewer` | rc.188's viewer-rate skip, the governor's `skip_divisor` (`should_skip_frame`); 0 on `viewer_pace`, which skips none | `agents/roomlerd/src/peer.rs:10148` |
-| `drain` | FR-59 P4's drain: the pass took the frame and slept instead, counted before the sleep | `peer.rs:10099` |
-| `stale` | `frame_step` gave the frame no target (FR-70 M3a.4) | `peer.rs:9604` |
-| `no_encoder` | no encoder open | `peer.rs:10110` |
-| `encode_error` | the encoder refused the frame (rc.443's ladder) | `peer.rs:10413` |
-| `replaced` | on a staged session (`capture_stage`), the frames the stage's slot replaced before the pump took the one that replaced them, counted at the take (`Took::replaced`, `agents/roomlerd/src/capture/stage.rs:657`) | `peer.rs:8951` |
+| `drain` | FR-59 P4's drain: the pass took the frame and slept instead, counted before the sleep | `peer.rs:10144` |
+| `stale` | `frame_step` gave the frame no target (FR-70 M3a.4) | `peer.rs:9648` |
+| `no_encoder` | no encoder open | `peer.rs:10154` |
+| `encode_error` | the encoder refused the frame (rc.443's ladder) | `peer.rs:10457` |
+| `replaced` | on a staged session (`capture_stage`), the frames the stage's slot replaced before the pump took the one that replaced them, counted at the take (`Took::replaced`, `agents/roomlerd/src/capture/stage.rs:657`) | `peer.rs:8996` |
 | `reopened` | on a staged session, the frames a reopen of the stage (a lost capture, or the transport flip's `reopen_at`) drained from its slot: the frame waiting there and each it replaced, counted at the drain (`stage.rs:1726`) and read into the window at the heartbeat (`Stage::take_drained`, `stage.rs:860`) | `peer.rs:10864` |
 
 The first five close each window on the line's own counters, where Δ is a cumulative count's
@@ -6914,7 +6914,7 @@ worker started after its page, the age and the age at arrival move by the skew, 
 counts the hops it used to drop: through the skew since #3566, and inside the skew's error, as 0, since #3596.
 FR-15's loop fires on the age less a floor it learns from the session's own window
 minimums, where a constant cancels, but also on an age far above half the RTT, and it refuses a floor sample below
-half the RTT (`AgeLoop::observe`, `agents/roomlerd/src/encode/viewer_rate.rs:1018`). Those two read the age itself,
+half the RTT (`AgeLoop::observe`, `agents/roomlerd/src/encode/viewer_rate.rs:800`). Those two read the age itself,
 a negative age never reaches the loop at all, and the split and the verdicts read absolute numbers too.
 
 **The proof here, and what it is not.** `ui/src/__tests__/workers/rcClockCal.spec.ts` pins the arithmetic with the
@@ -8025,7 +8025,7 @@ The counts ride the `path delivery` line ([rate-control.md](rate-control.md#the-
   in-flight budget where it acts (`ROOMLERD_INFLIGHT_BUDGET=on`), whose `out` is the association's.
   A `video-deadline` that closes is noticed by the lane, at the next discardable frame.
 - A shared pipeline's followers keep their own `frame_seq` and `video-bytes`
-  (`agents/roomlerd/src/media_share.rs:2483`): only the owner's send task has a lane.
+  (`agents/roomlerd/src/media_share.rs:2492`): only the owner's send task has a lane.
 - The RTP pump has no data channel, and no lane.
 
 **The cells** (`agents/roomlerd/src/media_deadline.rs`, natively on Windows):
