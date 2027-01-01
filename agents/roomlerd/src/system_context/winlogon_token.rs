@@ -409,6 +409,9 @@ pub fn open_winlogon_primary_token(pid: u32, target_session: u32) -> Result<Owne
 /// An error that [`no_wait::comes_from_held`]: another program has `exe` open
 /// and has not let go by `until`. Nothing was started, and nothing failed.
 ///
+/// `env`: the worker's environment, as a block for `CREATE_UNICODE_ENVIRONMENT`. With
+/// `None` it has a copy of this process's.
+///
 /// Returns a [`ChildHandle`] that closes both process and thread
 /// handles on drop. Caller waits via `WaitForSingleObject` on
 /// [`ChildHandle::process_handle`] then drops.
@@ -416,6 +419,7 @@ pub fn spawn_system_in_session(
     token: &OwnedToken,
     exe: &std::path::Path,
     args: &[impl AsRef<str>],
+    env: Option<&[u16]>,
     until: Deadline,
 ) -> Result<ChildHandle> {
     let cmdline = build_cmdline(exe, args);
@@ -432,9 +436,11 @@ pub fn spawn_system_in_session(
 
     let _kept = no_wait::keep(exe, no_wait::Use::Start, until)
         .with_context(|| format!("{} was not started", exe.display()))?;
+    let env = env.map_or(std::ptr::null(), <[u16]>::as_ptr);
     // SAFETY: `token.raw()` is a valid primary token; `wide` outlives
     // the call (until `pi` is populated, then we never touch it
-    // again); pointers we pass as null are documented-OK.
+    // again), as `env` does, a well-formed block by the caller's word;
+    // pointers we pass as null are documented-OK.
     let ok = unsafe {
         CreateProcessAsUserW(
             token.raw(),
@@ -444,7 +450,7 @@ pub fn spawn_system_in_session(
             std::ptr::null(),
             FALSE,
             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-            std::ptr::null(),
+            env.cast(),
             std::ptr::null(),
             &si,
             &mut pi,
@@ -553,7 +559,7 @@ pub fn spawn_worker_as_system(
     };
     let token = open_winlogon_primary_token(winlogon_pid, session_id)
         .context("opening winlogon's primary token")?;
-    let child = spawn_system_in_session(&token, exe, args, Deadline::for_a_start())
+    let child = spawn_system_in_session(&token, exe, args, None, Deadline::for_a_start())
         .context("spawning SYSTEM-in-session worker")?;
     Ok(Some(child))
 }
