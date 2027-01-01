@@ -263,11 +263,11 @@ shows on the admin row and in `roomler status`, where the probe's reason does.
 | A macOS exit | `true` only when an unscoped v6 default exists, the IPv6 forwarding sysctl took, the loaded anchor carries an `inet6` translation, and IPv4 came up | `served_v6` `pf.rs:167` |
 | Any node with `ROOMLERD_EXIT_V6_STATEMENT=0` | absent | |
 
-The field rides `rc:overlay.join` (`crates/remote_control/src/signaling.rs:1770`),
+The field rides `rc:overlay.join` (`crates/remote_control/src/signaling.rs:1809`),
 is stored on the node's row as sent (`crates/remote_control/src/models.rs:8034`;
 the rehydrate `$unset`s it for a join that states nothing,
 `crates/services/src/dao/overlay_node.rs:394`), and reaches every client in its
-netmap peer (`crates/remote_control/src/signaling.rs:4294`, `to_netmap_peer`
+netmap peer (`crates/remote_control/src/signaling.rs:4345`, `to_netmap_peer`
 `crates/modules/network/src/overlay.rs:3473`). Absent stays absent on every
 hop: never `null`, never read as `false`.
 
@@ -285,7 +285,7 @@ The exit's "no" wins over a missing pin: it is the stable reason, the one an
 operator can act on. A statement that changes under a live client is followed
 at the next reconcile, both ways. The reason reaches `roomler status` through
 `ExitNodeStatus.v6_withheld_reason` (`crates/localapi/src/lib.rs:104`), worded
-by `exit_node_state` (`agents/roomler-cli/src/localclient.rs:3226`); a netstack
+by `exit_node_state` (`agents/roomler-cli/src/localclient.rs:3235`); a netstack
 client states none, since it carries no global IPv6 at all.
 
 ### Deploy order

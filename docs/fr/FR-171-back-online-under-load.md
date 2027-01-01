@@ -151,8 +151,8 @@ sequenceDiagram
   what it needs is free only with the signal.
 - **At most two old workers may be leaving at once.** After that the service waits for the signal, as today.
 - **Never two control connections.** The old worker runs no code any more: in 133 rows of the server's own records none
-  opened a connection after its exit code stood. The server ends the old connection at the new hello (`hub.rs:1074`), and
-  an old connection's end can never take the new one off the list (`hub.rs:1353`).
+  opened a connection after its exit code stood. The server ends the old connection at the new hello (`hub.rs:1080`), and
+  an old connection's end can never take the new one off the list (`hub.rs:1359`).
 
 ### The start does not wait in a row
 
