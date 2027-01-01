@@ -1786,7 +1786,7 @@ differently so that it does:
 
 | Path | A copy is | Why the first copy's answer stands |
 |---|---|---|
-| the worker's own table | refused, `invalid` | One loop records and acknowledges each grant in order (`handle_server_msg`, [`signaling.rs:4201`](../agents/roomlerd/src/signaling.rs#L4201)), and its answers leave on one queue ([`signaling.rs:3627`](../agents/roomlerd/src/signaling.rs#L3627)). The server reads one socket's frames in order ([`socket.rs:715-742`](../crates/modules/fleet/src/socket.rs#L715)), and the first answer removes the caller's wait ([`ssh_grant_acks.rs:108-120`](../crates/modules/network/src/ssh_grant_acks.rs#L108)). The copy's refusal finds no wait, and the server logs `ssh: grant ack with no waiter` at debug ([`agent_socket.rs:224-238`](../crates/modules/network/src/agent_socket.rs#L224)) |
+| the worker's own table | refused, `invalid` | One loop records and acknowledges each grant in order (`handle_server_msg`, [`signaling.rs:4201`](../agents/roomlerd/src/signaling.rs#L4201)), and its answers leave on one queue ([`signaling.rs:3627`](../agents/roomlerd/src/signaling.rs#L3627)). The server reads one socket's frames in order ([`socket.rs:720-751`](../crates/modules/fleet/src/socket.rs#L720)), and the first answer removes the caller's wait ([`ssh_grant_acks.rs:108-120`](../crates/modules/network/src/ssh_grant_acks.rs#L108)). The copy's refusal finds no wait, and the server logs `ssh: grant ack with no waiter` at debug ([`agent_socket.rs:224-238`](../crates/modules/network/src/agent_socket.rs#L224)) |
 | the SYSTEM service (FR-105) | dropped by the worker: no second ring and no acknowledgement, only a warning, `rc:ssh.grant already handed to the SYSTEM service (or refused); this copy is dropped, no ack` ([`signaling.rs:7625-7634`](../agents/roomlerd/src/signaling.rs#L7625)) | Here a refusal could undo the first copy. The service's claim is single use ([`ssh_pending.rs:44-68`](../crates/services/src/dao/ssh_pending.rs#L44)), so a copy's ring ends in a 404 ([`agent_ssh.rs:1275-1302`](../crates/modules/network/src/routes/agent_ssh.rs#L1275)), which the worker would answer as a refusal. The first copy's claim can land on a server instance other than the one holding the caller's wait. That wait reads the claim from the shared row every 400 ms, and until then it still takes a worker's refusal ([`ssh_grant_acks.rs:115`](../crates/modules/network/src/ssh_grant_acks.rs#L115)): its refusal arm would deny the caller ([`agent_ssh.rs:545-566`](../crates/modules/network/src/routes/agent_ssh.rs#L545)) while the service holds the grant. So the worker remembers each via-service id at first sight, before any outcome (`first_sight_via_service`, [`ssh.rs:4244`](../agents/roomlerd/src/ssh.rs#L4244)), in a memory of its own with the same horizon and bound, never the table's. A grant the worker refused is as dead as one the service took, and its first refusal already answered |
 
 Left as they are:
@@ -1964,8 +1964,8 @@ sequenceDiagram
   `switch_on_in`, [`companion.rs:635`](../agents/roomlerd/src/companion.rs#L635)).
   While the switch is off, a frame that still arrives ends nothing. The server
   reads the verb from the live connection, at registration and at each caps
-  announcement ([`socket.rs:447`](../crates/modules/fleet/src/socket.rs#L447),
-  [`:1040`](../crates/modules/fleet/src/socket.rs#L1040)), and matches it by
+  announcement ([`socket.rs:449`](../crates/modules/fleet/src/socket.rs#L449),
+  [`:1046`](../crates/modules/fleet/src/socket.rs#L1046)), and matches it by
   equality: `ssh` is its prefix, as it is of `ssh-consent` and `ssh-grant-ack`.
 
 **Within what time.** The pod that took a change runs its pass 750 ms after it

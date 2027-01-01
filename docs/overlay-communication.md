@@ -195,7 +195,7 @@ together:
   node, and before it builds the netmap or fans the node, a join reads its
   owner's row (the agent's or the tunnel client's) and its org again, on the
   primary, and applies its start's two gates once more
-  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3858`,
+  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3855`,
   called at `:654`). A removed or missing owner row or an archived org
   releases the node through the one writer above, and the join sends nothing.
   An org that cannot be read admits, as at the start.
@@ -214,12 +214,12 @@ together:
   then releases the device's live node on that machine again, through the same
   writer (`crates/modules/network/src/hooks.rs:85`). It reads the node on the
   primary (`release_overlay_node_for`,
-  `crates/modules/network/src/overlay.rs:2066`) and normally finds none. A
+  `crates/modules/network/src/overlay.rs:2063`) and normally finds none. A
   failure there is logged at `warn` and the removal goes on; its answer stays
   the first release's lease. A tunnel client's removal tombstones its row
   before it releases (`end_tunnel_client`), and an archive sets the org's flag
   before it releases the org's nodes (`tenant_archived`,
-  `crates/modules/network/src/hooks.rs:359`). Both read the nodes they release
+  `crates/modules/network/src/hooks.rs:377`). Both read the nodes they release
   on the primary, so for those two the join's check and their one release are
   enough.
 - **The rehydrate updates a node only while that node is live**, and only while
@@ -972,7 +972,7 @@ to the server's Ping: one every 30 s, three in each deadline, so a late or a los
 never ends it. A node since rc.293 sends one every 25 s on its own as well, and gives a
 dead link up on its side after 80 s, before the server's 90 s. The integration tests
 run the keepalive at 1 s through `rc.derp_ping_every`, a `serde(skip)` field
-(`crates/config/src/settings.rs:1251`): no environment variable or file can set it, so
+(`crates/config/src/settings.rs:1258`): no environment variable or file can set it, so
 a deployment always runs 30 s and 90 s.
 
 **The regional relays.** `crates/derp-relay` runs the same keepalive and the same
@@ -1499,7 +1499,7 @@ them when the rule is compiled
 One reading of the network has the roles of all its owners (`NetworkReads::roles_held`,
 `crates/services/src/dao/network_reads.rs`), and the netmaps, the deltas and the DERP allow
 table are made from it. An org-relay decision and a relay request read the org's role ids for
-their two ends (`CompileRoles`, `crates/modules/network/src/overlay.rs:2507`). In both, a role
+their two ends (`CompileRoles`, `crates/modules/network/src/overlay.rs:2504`). In both, a role
 the org has deleted, or one of another org, never matches.
 
 When someone is given a role or loses one, or a role is deleted, the org's nodes are
