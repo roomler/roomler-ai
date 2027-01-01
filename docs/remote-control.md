@@ -5058,7 +5058,7 @@ thread drives the badge, the curtain and the consent panel, on one 120 ms
 as it was up, which a person at the machine reads as "this request does not
 expire". Approve still worked. The timer now runs while a session is up **or** the
 panel is (`pump_timer_wanted`, `agents/roomlerd/src/indicator/win.rs:719`, applied
-at `:1385`), and stops when neither is. The X11 panel needs no such rule, because
+at `:1388`), and stops when neither is. The X11 panel needs no such rule, because
 its loop ticks on its own.
 
 ⚠️ **The X11 panel is drawn at the desktop's scale** (FR-93 P6i). On a scaled
