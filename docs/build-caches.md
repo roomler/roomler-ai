@@ -171,7 +171,7 @@ days. So before every non-tag build, `seed-cache-restore` runs a GC step
 | The four daemon jobs (`.deb` ×2, MSI, `.pkg`) | 4,500 MB | `release-agent.yml:393`, `:1134`, `:1654`, `:2753` |
 | The wizard's macOS universal job (two triples) | 5,000 MB | `release-setup.yml:421` |
 | CI caches in the release-asset store (`ci-seed-restore`), default | 4,000 MB | `ci-seed-restore/action.yml:43` |
-| The integration shards and `ci.yml`'s macOS overlay check, each of its three parts (FR-166) | 6,000 MB | `integration-tests.yml:198`, `ci.yml:1629` |
+| The integration shards and `ci.yml`'s macOS overlay check, each of its three parts (FR-166) | 6,000 MB | `integration-tests.yml:212`, `ci.yml:1630` |
 | `ci.yml`'s Windows clippy lane (#3940), each of its three parts (FR-166) | 11,000 MB | `ci.yml:2078` |
 | `ci.yml`'s Linux lanes (wave 34): unit, lint, agent; recorder-audio, ffmpeg-encoder, recording-ffmpeg, profiles | 16,000, 10,000, 7,000; 5,000 each | `ci.yml:519`, `:249`, `:690`; `:1197`, `:2565`, `:2745`, `:3273` |
 | `ci.yml`'s `rust-agent-overlay` (FR-166), split off the agent lane, whose cache it restores until its own is published | 7,000 MB, the agent lane's | `ci.yml:3657` |
