@@ -25,14 +25,16 @@ const HEARD_WITHIN: Duration = Duration::from_secs(5);
 const WAIT: Duration = Duration::from_secs(20);
 
 /// Two servers, and in front of each one's database a forwarder that counts.
-async fn two_servers() -> ([TestApp; 2], [MongoStall; 2]) {
+async fn two_servers(announce: [bool; 2]) -> ([TestApp; 2], [MongoStall; 2]) {
     let stalls = Arc::new(Mutex::new(Vec::new()));
     let (first, second) = TestApp::spawn_pair({
         let stalls = stalls.clone();
         move |s| {
             let forwarder = MongoStall::start(&s.database.url);
             s.database.url = forwarder.url_for(&s.database.url);
-            stalls.lock().unwrap().push(forwarder);
+            let mut stalls = stalls.lock().unwrap();
+            s.overlay.announce = announce[stalls.len()];
+            stalls.push(forwarder);
         }
     })
     .await;
@@ -154,7 +156,7 @@ impl Device {
 /// A device that is new to the organisation, one that leaves, and one that comes back.
 #[tokio::test]
 async fn a_join_and_a_leave_are_heard_on_the_other_server() {
-    let ([one, two], _stalls) = two_servers().await;
+    let ([one, two], _stalls) = two_servers([true, true]).await;
     let org = one.seed_tenant("heard").await;
     let mut a = Device::enrolled(&one, &org, 0x41).await;
     let mut b = Device::enrolled(&one, &org, 0x42).await;
@@ -175,7 +177,7 @@ async fn a_join_and_a_leave_are_heard_on_the_other_server() {
 /// Its address comes after the join, and a peer cannot dial it without.
 #[tokio::test]
 async fn an_address_is_heard_on_the_other_server() {
-    let ([one, two], _stalls) = two_servers().await;
+    let ([one, two], _stalls) = two_servers([true, true]).await;
     let org = one.seed_tenant("heard-address").await;
     let mut a = Device::enrolled(&one, &org, 0x43).await;
     let mut b = Device::enrolled(&one, &org, 0x44).await;
@@ -194,7 +196,7 @@ async fn an_address_is_heard_on_the_other_server() {
 #[tokio::test]
 async fn many_that_join_at_once_are_a_few_readings_on_the_other_server() {
     const MANY: u8 = 40;
-    let ([one, two], [_first, stall]) = two_servers().await;
+    let ([one, two], [_first, stall]) = two_servers([true, true]).await;
     let org = one.seed_tenant("heard-many").await;
     let elsewhere = one.seed_tenant("heard-elsewhere").await;
     let mut b = Device::enrolled(&one, &org, 0xF0).await;
@@ -252,11 +254,26 @@ async fn many_that_join_at_once_are_a_few_readings_on_the_other_server() {
     assert!(reads <= 45, "{reads} reads for {MANY} joins");
 }
 
+/// The switch turns off what a server announces, and what it hears.
+#[tokio::test]
+async fn with_the_switch_off_a_server_announces_nothing_and_hears_nothing() {
+    for announce in [[false, true], [true, false]] {
+        let ([one, two], _stalls) = two_servers(announce).await;
+        let org = one.seed_tenant("heard-off").await;
+        let mut a = Device::enrolled(&one, &org, 0x45).await;
+        let mut b = Device::enrolled(&one, &org, 0x46).await;
+        b.joins(&two).await;
+        a.joins(&one).await;
+        let heard = b.hears_for(Duration::from_secs(3)).await;
+        assert_eq!(heard, 0, "announced, heard: {announce:?}");
+    }
+}
+
 /// A device that is connected to the other server by now has not left: its older
 /// connection ends late, as after a change of its network.
 #[tokio::test]
 async fn a_late_end_of_an_older_connection_leaves_the_device_there() {
-    let ([one, two], _stalls) = two_servers().await;
+    let ([one, two], _stalls) = two_servers([true, true]).await;
     let org = one.seed_tenant("heard-late").await;
     let mut a = Device::enrolled(&one, &org, 0x47).await;
     let mut b = Device::enrolled(&one, &org, 0x48).await;
