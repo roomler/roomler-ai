@@ -521,6 +521,19 @@ const _: () = {
 //   * crates/vendored/webrtc/Cargo.toml patch notes
 const _: () = assert!(SCTP_RECV_BUFFER_BYTES == 8 * 1024 * 1024);
 
+/// A candidate of the other peer's, for a test that has no signalling. A peer refuses
+/// one that comes before its remote description. In the daemon none does: each end's go
+/// after its offer or its answer (#5224). Here each waits for the description.
+#[cfg(test)]
+pub(crate) async fn hand_over(to: &RTCPeerConnection, candidate: RTCIceCandidateInit) {
+    while to.remote_description().await.is_none() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    if let Err(e) = to.add_ice_candidate(candidate).await {
+        eprintln!("a candidate was refused: {e}");
+    }
+}
+
 #[cfg(test)]
 mod opening_tests;
 #[cfg(test)]
@@ -553,7 +566,7 @@ mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    hand_over(&pc, init).await;
                 }
             })
         });
@@ -564,7 +577,7 @@ mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    hand_over(&pc, init).await;
                 }
             })
         });
@@ -615,7 +628,7 @@ mod tests {
                 let to = Arc::clone(&to);
                 Box::pin(async move {
                     if let Some(init) = c.and_then(|c| c.to_json().ok()) {
-                        let _ = to.add_ice_candidate(init).await;
+                        hand_over(&to, init).await;
                     }
                 })
             });
@@ -659,7 +672,7 @@ mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    hand_over(&pc, init).await;
                 }
             })
         });
@@ -670,7 +683,7 @@ mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    hand_over(&pc, init).await;
                 }
             })
         });

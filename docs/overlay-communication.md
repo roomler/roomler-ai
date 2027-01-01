@@ -1589,12 +1589,17 @@ match this node`), and an org-relay grant that needs them is refused.
     `relay_death_backoff`). It runs out now, and one request ends it. The fourth request
     inside 10 minutes lets the server pin the pair to `/derp` for 30 minutes, as ever. An
     end that cannot hold `/derp` reports so, and that report ends the pin
-    ([§6](#6-derp-in-detail)).
+    ([§6](#6-derp-in-detail)). Where both sockets are up and nobody answers over them, the
+    pin runs its time: no relay is dialled or asked for, so a TURN that is back sooner
+    waits for its end. It comes about 8 minutes after the pair went dark, and once: later
+    requests are too far apart for another.
   - **Several addresses.** The list of an anchor on an older release does not say whose
     address is whose. The dialler goes through them, 10 s each, and does not stop at one that
     is another device's.
   - **An older peer.** Each end acts for itself. A dialler with this change brings the pair up
-    with any anchor. An older dialler stays on its `/derp` link as long as its `/derp` socket is up, as before.
+    with any anchor, once that anchor asks for a relay. One on 0.4.271 or older that has given
+    up (three dead links in a row) does so only after its own update or restart. An older
+    dialler stays on its `/derp` link as long as its `/derp` socket is up, as before.
 
   The switch is `ROOMLERD_OVERLAY_DERP_MUTE_RELAY` (§9). It needs `…_RELAY_MBB`.
 * **Strategy recompute** — a peer's `srflx_endpoints` arrive on a *later* trickle

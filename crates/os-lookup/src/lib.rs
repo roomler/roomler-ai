@@ -138,15 +138,25 @@ mod own {
     }
 
     /// A lookup's place among those of its name, held by the thread that asks. It goes
-    /// with the thread's call, however that ends.
+    /// before the answer does ([`Asking::leave`]), and with a call that dies.
     struct Asking {
         name: String,
         turn: u64,
         says: watch::Sender<Option<Answer>>,
     }
 
-    impl Drop for Asking {
-        fn drop(&mut self) {
+    /// A name whose lookups are slow to leave their place (tests).
+    #[cfg(test)]
+    pub(super) const SLOW: &str = "t5385-slow.example:0";
+
+    impl Asking {
+        /// Gives the place up. Nobody joins a lookup that has said its answer: whoever has
+        /// that answer and asks again wants a new one.
+        fn leave(&self) {
+            #[cfg(test)]
+            if self.name == SLOW {
+                std::thread::sleep(Duration::from_millis(200));
+            }
             let mut names = names();
             if let Some(out) = names.out.get_mut(&self.name) {
                 out.retain(|o| o.turn != self.turn);
@@ -154,6 +164,12 @@ mod own {
                     names.out.remove(&self.name);
                 }
             }
+        }
+    }
+
+    impl Drop for Asking {
+        fn drop(&mut self) {
+            self.leave();
         }
     }
 
@@ -202,6 +218,7 @@ mod own {
         if let Some(asking) = asking {
             super::start(move || {
                 let found = ask(&asking.name).map_err(Arc::new);
+                asking.leave();
                 asking.says.send_replace(Some(found));
             })?;
         }
@@ -392,6 +409,10 @@ mod tests {
             old
         });
         assert_eq!(first.await, None, "nobody answers in time");
+        // On a busy host its thread starts later than that.
+        while asks.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         // Checks go on coming round, and none of them asks while the first is out.
         for _ in 0..3 {
             assert_eq!(by(name, SHORT, answers(2)).await, None);
@@ -505,14 +526,7 @@ mod tests {
         use super::own::{AT_ONCE, JOINED, by, out};
         const SHORT: Duration = Duration::from_millis(100);
         let name = "t5385-own.example:0";
-        let mut ends = Vec::new();
-        for n in 1..=AT_ONCE {
-            let (end, call) = silent_for_good();
-            ends.push(end);
-            let asked = tokio::time::timeout(SHORT, by(name, move |_: &str| call()));
-            assert!(asked.await.is_err(), "nobody answers in time");
-            assert_eq!(out(name), n, "each caller has asked");
-        }
+        let ends = all_at_once_never_end(name).await;
         let joins = |_: &str| panic!("asked beside a lookup that is to be joined");
         let joined = tokio::time::timeout(SHORT, by(name, joins));
         assert!(joined.await.is_err());
@@ -533,6 +547,37 @@ mod tests {
         while out(name) > 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// #5385 — a lookup that has said its answer is joined by nobody, however long its
+    /// thread takes to end: whoever has the answer and asks again is answered anew.
+    #[tokio::test]
+    async fn a_lookup_that_has_answered_is_joined_by_nobody() {
+        use super::own::{AT_ONCE, JOINED, SLOW, by, out};
+        let ends = all_at_once_never_end(SLOW).await;
+        go_on(JOINED).await;
+        for last in 1..=3 {
+            let found = by(SLOW, move |_: &str| Ok(vec![address(last)])).await;
+            assert_eq!(found.unwrap(), [address(last)], "an older answer");
+            assert_eq!(out(SLOW), AT_ONCE, "it has an answer and is still out");
+        }
+        drop(ends);
+    }
+
+    /// As many lookups of `name` as are asked at once, each for a caller that has given
+    /// up. They last until what comes back goes.
+    async fn all_at_once_never_end(name: &str) -> Vec<mpsc::Sender<()>> {
+        use super::own::{AT_ONCE, by, out};
+        let mut ends = Vec::new();
+        for n in 1..=AT_ONCE {
+            let (end, call) = silent_for_good();
+            ends.push(end);
+            let asked = by(name, move |_: &str| call());
+            let asked = tokio::time::timeout(Duration::from_millis(100), asked);
+            assert!(asked.await.is_err(), "nobody answers in time");
+            assert_eq!(out(name), n, "each caller has asked");
+        }
+        ends
     }
 
     /// A call that lasts until the returned sender goes.
