@@ -4558,6 +4558,10 @@ viewer was just told of. So the companion's verdict keeps "late" apart from "not
 | no companion installed, nobody at the screen, or its start failed; and no panel and no notification | sent |
 | a Mac in the first one or two seconds after a sign-in, before launchd takes a start for that person (#5375): it is asked again while they are at the screen ([desktop-companion.md](desktop-companion.md) §10.4) | none: the app comes up within the start's wait, or it counts as late, as below. Tested; not read on a device |
 | a Mac's daemon that runs as a person, with somebody else at the screen (#4054), and no panel | sent, though that person's app could show the question in a second session of theirs, such as Screen Sharing |
+| a Linux system daemon with the login screen in front, or with a text console there (#5431), whoever is signed in behind it | sent. No app is started in the login screen's account, and the app of somebody behind it does not count. Tested, and read with a real logind and a real LightDM on a build runner; not read on a device |
+| a Linux per-user daemon whose person has no session in front: the login screen or another person's session is there (#5431) | sent, their running app and a panel on their own X server included |
+| Windows with two people signed in (#5299): the app runs only in the session that is not at the screen | the app of the person at the screen is started, as where none runs. Where it cannot be: sent |
+| Windows, a per-user daemon whose person has switched away (#5299), and no panel | sent. The daemon's own panel does not read who is in front, so with it the question counts as shown, as before |
 | the companion's start ran out of its 2.5 s wait, or ended with no answer: it goes on, and the app may come up; or another program had the app's file open (`EnsureOutcome::InUse`) | none, and none from the verdict kept of it for 2 s |
 | the companion is up, and a Mac's road to it is closed: a worker or a per-user half that starts opens it | none |
 | the question was answered or withdrawn, or its socket closed, meanwhile | none |
@@ -4931,8 +4935,8 @@ it: there is no hub timer for SSH, and the Windows worker relay waits the window
 | `only_a_question_decided_while_its_surfaces_go_up_logs_that_they_were` ([`:12743`](../agents/roomlerd/src/signaling.rs#L12743)) | #4016: the line, once, for a question decided while its surfaces go up; none, and the verdict kept, when the verdict came first |
 | `a_question_that_ended_before_its_surfaces_says_so_in_their_line` ([`:12817`](../agents/roomlerd/src/signaling.rs#L12817)) | #4016: a verdict that comes after its question was answered says the question had ended; one that comes while it stands logs the plain line |
 | `a_question_nothing_showed_is_said_at_once_and_keeps_its_window` ([`signaling.rs:12639`](../agents/roomlerd/src/signaling.rs#L12639)) | #3962: the notice leaves at once; an answer 200 s on counts, and with none the question ends as `no_prompt_surface` at its window's end, not before |
-| `a_question_nothing_can_show_is_said_at_once` ([`companion.rs:3579`](../agents/roomlerd/src/companion.rs#L3579)), `a_tray_that_is_late_is_not_said_to_show_nothing` ([`:3607`](../agents/roomlerd/src/companion.rs#L3607)), `a_tray_that_is_up_is_not_said_to_show_nothing_whatever_its_road` ([`:3629`](../agents/roomlerd/src/companion.rs#L3629)) | #3962: the table of what the surfaces came to, above |
-| `a_question_as_a_person_signs_in_is_not_said_to_show_nowhere` ([`companion.rs:4820`](../agents/roomlerd/src/companion.rs#L4820)), `at_the_login_window_the_viewer_is_told_at_once_whatever_launchd_answers` ([`:4854`](../agents/roomlerd/src/companion.rs#L4854)) | #5375: a Mac's sign-in, where launchd takes no start yet, in that table |
+| `a_question_nothing_can_show_is_said_at_once` ([`companion.rs:3723`](../agents/roomlerd/src/companion.rs#L3723)), `a_tray_that_is_late_is_not_said_to_show_nothing` ([`:3752`](../agents/roomlerd/src/companion.rs#L3752)), `a_tray_that_is_up_is_not_said_to_show_nothing_whatever_its_road` ([`:3774`](../agents/roomlerd/src/companion.rs#L3774)) | #3962: the table of what the surfaces came to, above |
+| `a_question_as_a_person_signs_in_is_not_said_to_show_nowhere` ([`companion.rs:4965`](../agents/roomlerd/src/companion.rs#L4965)), `at_the_login_window_the_viewer_is_told_at_once_whatever_launchd_answers` ([`:4999`](../agents/roomlerd/src/companion.rs#L4999)) | #5375: a Mac's sign-in, where launchd takes no start yet, in that table |
 | `a_marker_is_rewritten_only_while_its_question_stands` ([`consent.rs:1253`](../agents/roomlerd/src/consent.rs#L1253)) | the notification's marker rewrite writes nothing for a question that ended |
 
 ⚠️ **A click on a notification's body is not an answer** (FR-93 P6f). GNOME 50
@@ -4973,7 +4977,7 @@ daemon had last started. Now the display is looked at when a question is asked
 
   | The X server runs as, by the kernel's word for the connection | The panel uses it |
   |---|---|
-  | the daemon's own account, a person's | yes, with or without logind |
+  | the daemon's own account, a person's | yes, with or without logind; but not for a question while logind says that every session of that account on that display is behind another one (#5431, below) |
   | root, for a person's daemon | where logind names an active X11 session of the daemon's account on exactly the display that `DISPLAY` names (`Logind`, `agents/roomlerd/src/indicator/x11_session.rs`) |
   | root, for a root daemon | where logind names an active X11 session on exactly that display, whoever's it is, a login screen's too: its question is for whoever is at the screen, as the companion it starts is |
   | any other account | no |
@@ -4987,6 +4991,7 @@ daemon had last started. Now the display is looked at when a question is asked
   | Per-user daemon, Wayland with none running | the companion |
   | Per-user daemon, X11, the X server started by the person's own login (GNOME) | the panel |
   | Per-user daemon, X11, a login screen that runs the X server as root | the panel, while that person's session on the display is the active one; else the next surface that is there |
+  | Per-user daemon, any of these, while the login screen or another person's session is in front | nothing on the screen: no panel, no companion and no notification count, and the viewer hears so at once (#5431). `roomlerd consent` still answers |
   | Per-user daemon, X11, a server that root runs and logind knows no X11 session on (`startx` in a text console's login, with an X server that keeps root's rights) | the next surface that is there |
   | One that names a host (`ssh -X`) | where that person is also signed in at this machine's own screen: the companion there, then the notification. Else `roomlerd consent` alone answers, because neither of the two comes up |
   | A container with a root daemon, on the host's X socket or on an X server of its own | `roomlerd consent` alone: a container has no login session, and without one there is no companion and no notification either |
@@ -5000,12 +5005,20 @@ daemon had last started. Now the display is looked at when a question is asked
   reads the connection's account (`Outside`,
   `agents/roomlerd/src/indicator/x11_server.rs`). That takes about 0.1 s.
 
-  logind is asked with `loginctl`, for root's server alone: a session counts by its
+  logind is asked with `loginctl` whose server root's is: a session counts by its
   account (a root daemon takes anyone's), its type `x11`, its state `active` and its
   display's number. The two reads
   have 1 s between them, inside the panel's 2 s. A logind that hangs holds one
   thread and no question. Without an answer there is no panel for that question, and
   the log says which read gave none, and why.
+
+  Since #5431 a per-user daemon also asks logind whether the panel would be seen,
+  for its own account's server and for no other: an X server keeps running while
+  another session is in front, and says "on the screen" of a window that nobody
+  sees. The panel stays away only when logind names a session of that account on
+  that display (on Wayland: any Wayland session of the account) and none of them is
+  active. With no such session, no logind or no answer within 0.5 s the panel is
+  shown, as before (`Server::is_in_front`, `Logind::is_behind`).
 
   A display that nothing serves is refused at once. Where there is no panel, the log
   says why. Where the companion is not up, the notification and `roomlerd consent`
@@ -5068,9 +5081,9 @@ scale. Drawn at 1×, the panel came out at about 9-px text on a 4K desktop at
 KDE's 2.7×, with its buttons a third of their size (measured on real hardware,
 Plasma 6.6). It now reads `Xft.dpi` from the resources the desktop publishes
 for X11 clients and shows the same drawing at `round(dpi / 96)`, between 1 and
-4 (`scale`, `agents/roomlerd/src/indicator/x11.rs:117`). The drawing is painted
+4 (`scale`, `agents/roomlerd/src/indicator/x11.rs:124`). The drawing is painted
 at 1× into a pixmap, scaled up nearest-neighbour, and written in requests the
-server takes (`blit`, `:840`); a click maps back to the 1× layout. Measured:
+server takes (`blit`, `:897`); a click maps back to the 1× layout. Measured:
 KDE at `Xft.dpi` 259 draws at 3× and GNOME at 192 at 2×, the size of the
 companion's own prompt, and **Approve** on the scaled panel granted the
 session. At 1× nothing changes. `ROOMLERD_CONSENT_PANEL_SCALE` overrides the
@@ -5087,6 +5100,8 @@ transient service unit: Connection timed out"*), so a per-user host whose
 native panel could not open had no prompt at all. "Already running" now means
 the session user's own companion (`pgrep -u`), not anyone's, and since #4054 on
 a Mac that of the person at the screen (`docs/desktop-companion.md` §10.4).
+Since #5431 and #5299 the same holds on Linux and Windows
+(`docs/desktop-companion.md` §10.2.1).
 
 ⚠️ The `.pending` marker is written in ALL cases, because it is also what
 `roomlerd consent --list` reads. `ConsentRequest.surface` is what stops the
@@ -5471,7 +5486,7 @@ before FR-100 P3; the record is what the fleet's audit week is counted over.
   While only the copy is there, the repair leaves the tree as it found it unless the copy, the machine folder and
   its keys were the machine's as found. The order is the SYSTEM worker's ladder: the machine config, then the
   SYSTEM profile's own config, then the copy. The host asks that function third
-  ([`config_opens_in`, `supervisor.rs:990`](../agents/roomlerd/src/win_service/supervisor.rs#L990)), and the
+  ([`config_opens_in`, `supervisor.rs:1026`](../agents/roomlerd/src/win_service/supervisor.rs#L1026)), and the
   worker's start asks it at the machine path its ladder names when neither config opens: there, the host starts
   the SYSTEM worker exactly when its start restores the file. For any other copy the host stays on the waiting arm
   and logs why once.
@@ -11814,7 +11829,7 @@ is the one table that decides, on every start:
 |---|---|---|---|
 | It marked itself clean (`mark_clean_shutdown`) or reached `CLEAN_RUN_THRESHOLD_SECS=300` (`record_clean_run_at`) | `last_run_unhealthy` is false | `Clean` | no |
 | It ended by its own choice: the server removed or refused the device (exit 7), it lost a duplicate-instance duel (exit 7), or macOS asked it to quit and AppKit exited 0 | the run itself, which marks itself clean before the exit ([`run_end`](../agents/roomlerd/src/run_end.rs), #4292) | `Clean` | no |
-| Its service host watched it end, and that was not the worker failing: exit 0, a requested restart, the agent deleted, a session teardown (`0x40010004`), or the host ended it itself | the SCM host, by `run --prior-end <word>` ([`worker_end_is_no_crash`](../agents/roomlerd/src/win_service/supervisor.rs#L1098)) | `EndedByItsHost` | no |
+| Its service host watched it end, and that was not the worker failing: exit 0, a requested restart, the agent deleted, a session teardown (`0x40010004`), or the host ended it itself | the SCM host, by `run --prior-end <word>` ([`worker_end_is_no_crash`](../agents/roomlerd/src/win_service/supervisor.rs#L1134)) | `EndedByItsHost` | no |
 | It did not mark itself clean, and the start finds the one-row lock held (a Mac's root daemon): a conversion to one row and its `--revert` restart the daemon while they hold it, and a root verb holds it for seconds | the start itself, which tries the lock (FR-155 P3b, [`start.rs:163-170`](../agents/roomlerd/src/one_row/write/start.rs#L163-L170)) | `EndedByItsHost` | no: a crash during the hold goes uncounted, and a crash loop counts again from the first start that finds the lock free |
 | The OS restarted during it: a restart, a power cut, a kernel fault | `last_run_boot` differs from [`boot_id::current`](../crates/agent-core/src/boot_id.rs#L17) | `EndedWithTheOs` | no |
 | Anything else: a kill, an access violation, a panic, a stall | nobody | `Crashed` | **yes** |
@@ -11849,7 +11864,7 @@ holds an enrollment (#4157), exits `NO_ENROLLMENT_EXIT_CODE`
 backs it off exactly as an exit 1. Since #4324 it does not count toward the
 host's crash-loop alarm and never raises it: the host names the way forward in
 one line instead
-([`ExitTally`](../agents/roomlerd/src/win_service/supervisor.rs#L1269)). It
+([`ExitTally`](../agents/roomlerd/src/win_service/supervisor.rs#L1305)). It
 ends before this bookkeeping, with no config to keep a count in, so it needs
 no `--prior-end` word. Since #4071 the
 GUI worker FR-43's macOS supervisor starts (`run --supervised` on a two-row
@@ -12473,8 +12488,8 @@ sequenceDiagram
   wall clock. On the vmtest guest whose clock had been corrected backwards by
   nine hours, the 0.4.132 orphan read as nine hours *younger* than the host that
   replaced it, so an "older than this host" rule would have left it running.
-- **When it runs.** Once before the first spawn (`supervisor.rs:1633`). Again in
-  the `Stop` arm (`supervisor.rs:1798`) before it gives up: if that pass ended an
+- **When it runs.** Once before the first spawn (`supervisor.rs:1669`). Again in
+  the `Stop` arm (`supervisor.rs:1834`) before it gives up: if that pass ended an
   orphan, the supervisor respawns instead of stopping.
 - **How the orphan ends.** `TerminateProcess` through the handle it was read
   with, waited on for up to 5 s (`terminate_and_wait`, `orphan.rs:353`).
