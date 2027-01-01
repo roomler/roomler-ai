@@ -137,9 +137,9 @@ const TOO_SMALL_HOLD: Duration = Duration::from_secs(1_800);
 /// today's immediate re-request (ordinary transients — coturn blip, worker
 /// roll — must stay snappy); from the 3rd the peer has been dark for ≥ two
 /// full relay-handshake deadlines and each further attempt is deferred,
-/// doubling from 60 s to the 5-min cap. Steady-state against a sleeping
-/// peer: ~12 allocations/h instead of ~60 — below the server's TURN-churn
-/// escalation, so no force-DERP pin forms to slow the peer's eventual wake.
+/// doubling from 60 s to the 5-min cap. Steady state: ~12 allocations/h instead of ~60, too
+/// few for the server's force-DERP pin (three cycles in 10 min). The first waits are shorter:
+/// where neither `/derp` nor TURN carries, the pin comes about 8 min in, for 30 min.
 pub(crate) fn relay_death_backoff(streak: u32) -> Option<Duration> {
     if streak < 3 {
         return None;

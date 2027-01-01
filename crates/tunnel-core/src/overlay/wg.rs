@@ -4566,15 +4566,15 @@ mod tests {
             Carrier::direct(sock_a.clone(), addr_b),
             true,
         );
+        // Freshly added, pre-handshake → Some(false). Read while B knows no peer: from
+        // then on the handshake can be through before the next line runs.
+        assert_eq!(dev_a.peer_handshake_done(&b.public.to_bytes()), Some(false));
         dev_b.add_peer(
             a.public.to_bytes(),
             IP_A,
             Carrier::direct(sock_b.clone(), addr_a),
             false,
         );
-
-        // Freshly added, pre-handshake → Some(false).
-        assert_eq!(dev_a.peer_handshake_done(&b.public.to_bytes()), Some(false));
 
         wait_connected(&dev_a, &b.public.to_bytes()).await;
         wait_connected(&dev_b, &a.public.to_bytes()).await;
