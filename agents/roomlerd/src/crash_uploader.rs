@@ -198,7 +198,7 @@ fn answered(
 /// system TLS roots, default timeouts, plus an explicit per-request
 /// timeout via [`POST_TIMEOUT`].
 fn build_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    Ok(crate::http_client::builder()
         .user_agent(concat!(
             "roomlerd-crash-uploader/",
             env!("CARGO_PKG_VERSION")

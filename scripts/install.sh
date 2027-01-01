@@ -431,9 +431,9 @@ fi
 # place the plist, so the two agree by construction.
 CONSOLE_USER=""
 CONSOLE_UID=""
-# An uninstall must also work on a Mac nobody is signed in to (a headless
-# Mac with only the root half): it reads the console user itself.
-if [ "$OS" = Darwin ] && [ "$UNINSTALL" != 1 ]; then
+# Only a daemon's install needs someone signed in: an uninstall reads the console user itself, and
+# also works on a headless Mac, and the tunnel role is a command-line client (#3834).
+if [ "$OS" = Darwin ] && [ "$UNINSTALL" != 1 ] && [ "$ROLE" = daemon ]; then
     CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || echo "")"
     if [ -z "$CONSOLE_USER" ] || [ "$CONSOLE_USER" = root ]; then
         echo "error: no GUI session is logged in (console user is '${CONSOLE_USER:-unknown}')." >&2
@@ -1352,6 +1352,10 @@ install_tunnel_linux() {
 }
 
 install_tunnel_macos() {
+    if [ -n "$TOKEN" ] && [ "$NO_ENROLL" != 1 ] && [ "$DOWNLOAD_ONLY" != 1 ]; then
+        person="$(tunnel_person)"
+        [ -z "$person" ] || person_can_enroll
+    fi
     tarball="$STAGE/roomler-cli.tar.gz"
     say "downloading the roomler CLI (universal tarball) via the proxy"
     download_tunnel macos "$tarball"
@@ -1364,20 +1368,124 @@ install_tunnel_macos() {
     enroll_tunnel
 }
 
-# Does the installed CLI run here? `command -v` alone is not enough: a binary
-# for another architecture, or one missing a library, is on PATH too.
+# The roomler CLI that runs here, as $cli: the one on PATH, else the one
+# install_tunnel_tarball puts in place, because a PATH need not name
+# /usr/local/bin (a single command over SSH, a device-management script). 1 when
+# neither runs: a binary for another architecture, or one missing a library, is
+# there too.
 tunnel_cli_runs() {
-    cli="$(command -v roomler || true)"
-    [ -n "$cli" ] && "$cli" --version </dev/null >/dev/null 2>&1
+    for cli in "$(command -v roomler || true)" /usr/local/bin/roomler; do
+        if [ -n "$cli" ] && "$cli" --version </dev/null >/dev/null 2>&1; then return 0; fi
+    done
+    return 1
 }
 
 # #2472 — never say "done" with nothing installed.
 require_tunnel_cli() {
     if ! tunnel_cli_runs; then
-        echo "error: the roomler CLI did not install: no working \`roomler\` on PATH" >&2
+        echo "error: the roomler CLI did not install: no working \`roomler\` on PATH or in /usr/local/bin" >&2
         exit 1
     fi
-    say "installed: $(printable_version "$(roomler --version </dev/null 2>/dev/null | head -n 1)" 'roomler ')"
+    say "installed: $(printable_version "$("$cli" --version </dev/null 2>/dev/null | head -n 1)" 'roomler ')"
+}
+
+# #3834 — whose tunnel client this is, on a Mac under sudo: the account that ran
+# sudo, by the name the account database gives SUDO_UID. The enrollment writes
+# into a home folder, and macOS's sudo leaves HOME on the person's: root wrote
+# the config there, in a file only root can read. Nothing where nobody is behind
+# sudo (a root shell, SSH as root), and root enrolls for itself, as ever.
+tunnel_person() {
+    [ "$OS" = Darwin ] && [ "$(id -u)" = 0 ] || return 0
+    case "${SUDO_UID:-}" in
+        ''|0*|*[!0-9]*) ;;
+        *) id -un "$SUDO_UID" 2>/dev/null || true ;;
+    esac
+}
+
+# The command that hands a folder of root's in a home back to its person, for
+# them to run: printed, never run here. It is the macOS package's own, under the
+# whole rule of its `sudo_line_fits` (agents/roomlerd/packaging/macos/postinstall)
+# and with its quoting; 1, and nothing printed, unless all of this holds:
+#   - the person (uid $1) is an administrator of this Mac. Only for the person who
+#     ran this script, so that they run it for themselves;
+#   - the home is an absolute path to a real folder, and every folder from its
+#     Library down to $2 is a real one of the person's own;
+#   - $2 is a real folder of root's.
+# `$3` = all, for a settings folder of ours: with everything in it, which then is
+# root's as well, 20 entries at most and each looked at.
+# Root only tests and reads. What does not fit the alphabet, or cannot be read, is a no.
+owner_command() {
+    owner_name="$(id -un "$1" 2>/dev/null)" || return 1
+    owner_home="$(home_of "$owner_name")" || return 1
+    case "$owner_name" in -*) return 1 ;; esac
+    fits_alphabet "$owner_name" && fits_alphabet "$(printf '%s' "$owner_home" | tr -d /)" || return 1
+    /usr/sbin/dseditgroup -o checkmember -m "$owner_name" admin </dev/null >/dev/null 2>&1 || return 1
+    case "$owner_home" in /*[!/]) ;; *) return 1 ;; esac
+    case "$2" in "$owner_home/Library/"?*) ;; *) return 1 ;; esac
+    { [ ! -L "$owner_home" ] && [ -d "$owner_home" ]; } || return 1
+    above="${2%/*}"
+    while [ "$above" != "$owner_home" ]; do
+        { [ ! -L "$above" ] && [ -d "$above" ] && [ "$(stat -f %u "$above" 2>/dev/null)" = "$1" ]; } || return 1
+        above="${above%/*}"
+    done
+    { [ ! -L "$2" ] && [ -d "$2" ] && [ "$(stat -f %u "$2" 2>/dev/null)" = 0 ]; } || return 1
+    if [ "${3:-}" != all ]; then
+        printf 'sudo chown %s "%s"\n' "$owner_name" "$2"
+        return 0
+    fi
+    # What find cannot read it says, and that counts as an entry that does not fit.
+    odd="$(as_root find "$2" \( ! -user root -o -perm +022 -o ! -type d ! -type f -o -type f ! -links 1 -o -acl \) -print 2>&1 | head -n 1)"
+    [ -z "$odd" ] || return 1
+    # shellcheck disable=SC2046 # a number
+    [ $(as_root find "$2" -print 2>&1 | head -n 21 | wc -l) -le 20 ] || return 1
+    printf 'sudo chown -RP %s "%s"\n' "$owner_name" "$2"
+}
+
+# #3834 — whether $person can write where the CLI keeps its config, asked before
+# anything is downloaded: the CLI would say so only after the server took the
+# token. The answer is the nearest folder that exists, when they cannot write
+# there. Runs of before made that folder as root, and the person can then not
+# empty it, nor (macOS 15; macOS 26 allows it) move it. Nothing is repaired
+# here: what is root's in a home is for an administrator.
+person_can_enroll() {
+    # RETIRED-NAME-ANCHOR(1): the folder the CLI keeps its config in on a Mac.
+    folder="Library/Application Support/ai.roomler.roomler-tunnel"
+    # shellcheck disable=SC2016 # expanded by the shell that runs as the person
+    in_the_way="$(sudo -H -u "#$SUDO_UID" /bin/sh -c '
+        [ -d "$HOME" ] || { echo "no home folder at $HOME" >&2; exit 1; }
+        d="$HOME/$1"
+        until [ -e "$d" ] || [ -L "$d" ]; do d="${d%/*}"; done
+        { [ -d "$d" ] && [ -w "$d" ] && [ -x "$d" ]; } || printf "%s\n" "$d"
+        ' sh "$folder" </dev/null)" || {
+        echo "error: not enrolled, and nothing was changed: the enrollment runs as $person, who ran sudo, and that did not work (see above)." >&2
+        exit 1
+    }
+    [ -n "$in_the_way" ] || return 0
+    owner="$(stat -f %Su "$in_the_way" 2>/dev/null || echo "another account")"
+    whole=""
+    case "$in_the_way" in *"/$folder") whole=all ;; esac
+    {
+        echo "error: not enrolled. Nothing was changed, and the token is not used."
+        echo "       The enrollment runs as $person, who ran sudo, and $person cannot write to"
+        echo "         $in_the_way"
+        if [ "$owner" = root ]; then
+            echo "       It belongs to root, probably from an earlier run with sudo."
+            if hand_back="$(owner_command "$SUDO_UID" "$in_the_way" "$whole")"; then
+                echo "       $person is an administrator of this Mac and can run this, then install again:"
+                echo "         $hand_back"
+            else
+                echo "       An administrator of this Mac has to make it $person's${whole:+, with everything in it}. Then run this again."
+            fi
+        else
+            echo "       It belongs to $owner. An administrator of this Mac has to let $person write to it."
+            echo "       Then run this again."
+        fi
+        if [ -n "$whole" ]; then
+            echo "       Do not delete it: this Mac's enrollment is in it, and without it this Mac comes back as a"
+            echo "       second tunnel client, beside the old one."
+        fi
+    } >&2
+    exit 1
 }
 
 install_tunnel_tarball() {
@@ -1397,22 +1505,42 @@ install_tunnel_tarball() {
     done
     [ -n "$bin" ] || { echo "error: no roomler/roomler-tunnel binary in the archive" >&2; exit 1; }
     say "installing $(basename "$bin") to /usr/local/bin/roomler (sudo required)"
+    # A Mac may have no /usr/local/bin yet. One that is there, a link too, stays as it is.
+    if [ ! -e /usr/local/bin ] && [ ! -L /usr/local/bin ]; then
+        sudo install -d -m 755 -o 0 -g 0 /usr/local/bin
+    fi
     sudo install -m 755 "$bin" /usr/local/bin/roomler
     # Legacy-name convenience symlink, matching the archives' compat alias.
     sudo ln -sf /usr/local/bin/roomler /usr/local/bin/roomler-tunnel
 }
-
-enroll_tunnel() {
-    cli="$(command -v roomler || command -v roomler-tunnel || true)"
 # RETIRED-NAME-ANCHOR-END
-    [ -n "$cli" ] || cli=/usr/local/bin/roomler
+
+# With $cli, the one require_tunnel_cli found.
+enroll_tunnel() {
+    person="$(tunnel_person)"
     if [ "$NO_ENROLL" = 1 ] || [ -z "$TOKEN" ]; then
         [ "$NO_ENROLL" = 1 ] || warn "no --token given — skipping enrollment"
-        say "enroll later with: $cli enroll --server $SERVER --token <tunnel-enrollment-jwt> --name \"$NAME\""
+        say "enroll later${person:+ as $person, without sudo,} with: $cli enroll --server $SERVER --token <tunnel-enrollment-jwt> --name \"$NAME\""
         return 0
     fi
     say "enrolling this tunnel client as '$NAME' against $SERVER (token is single-use, never echoed)"
-    "$cli" enroll --server "$SERVER" --token "$TOKEN" --name "$NAME" </dev/null
+    if [ -z "$person" ]; then
+        "$cli" enroll --server "$SERVER" --token "$TOKEN" --name "$NAME" </dev/null
+    else
+        say "it belongs to $person, who ran sudo: the enrollment runs as that account"
+        # In the home the account database names, never the one HOME names (-H).
+        # The token is handed over on stdin, a pipe of its own and never this
+        # script's, and after it the settings the enrollment reads, which sudo
+        # does not pass on. The CLI reads /dev/null, and its exit code is the
+        # script's.
+        # shellcheck disable=SC2016 # expanded by the shell that runs as the person
+        {
+            printf '%s\n' "$TOKEN"
+            env | grep -E '^((HTTPS?|ALL|NO)_PROXY|(https?|all|no)_proxy|ROOMLER_TUNNEL_INSTANCE_ID)=' || true
+        } | sudo -H -u "#$SUDO_UID" /bin/sh -c \
+            'IFS= read -r t; while IFS= read -r v; do export "$v"; done; exec "$@" --token "$t" </dev/null' \
+            sh "$cli" enroll --server "$SERVER" --name "$NAME"
+    fi
 }
 
 # FR-93 P6d — the tool that installs a local .rpm and resolves its
@@ -1562,6 +1690,7 @@ install_desktop_linux() {
 #   2. The packages, then what a tarball put down (only files no package
 #      owns), then the login registrations of EVERY account: a LaunchAgent
 #      left behind is respawned against a missing binary at every login.
+#      On a Mac a process of each person removes what is in that person's home.
 #   3. Unless --keep-config, the config. It holds the device's credential,
 #      and an uninstall that leaves a live token on disk is not one. Only the
 #      trees of the account running this (the one behind sudo; on a Mac also
@@ -1573,6 +1702,7 @@ install_desktop_linux() {
 # the server (only an ephemeral one may, in step 1), so the last line says how.
 
 UNINSTALL_FAILED=""
+SETTINGS_STAY=""
 
 # Recorded, never fatal: one part that will not go must not keep the rest on
 # disk. The summary names every one.
@@ -1607,17 +1737,41 @@ deb_install() {
 }
 
 # Relay a privileged helper's report: every line said, every FAILED line
-# recorded as a failure.
+# recorded as a failure, a HELD line (a settings folder that stays) kept for the
+# end, and an OWNED line answered with the command it asks for, if there is one.
 relay() {
     while IFS= read -r line; do
         case "$line" in
             '') ;;
             FAILED\ *) uninstall_failed "could not ${line#FAILED }" ;;
+            HELD\ *) SETTINGS_STAY="$SETTINGS_STAY
+${line#HELD }" ;;
+            OWNED\ *) say_owner_command "${line#OWNED }" </dev/null ;;
             *) say "$line" ;;
         esac
     done <<EOF
 $1
 EOF
+}
+
+# Below a failure: the command that hands a folder of root's back, for the person who
+# typed this and their own home alone. $1: "<name>/<folder>", or "<name>/<folder>/*"
+# for a settings folder, whose logs can be root's alone.
+say_owner_command() {
+    owned_name="${1%%/*}"; owned="/${1#*/}"
+    [ "$owned_name" = "$(typed_by)" ] || return 0
+    owned_uid="$(id -u "$owned_name" 2>/dev/null)" || return 0
+    case "$owned" in
+        */\*)
+            owned="${owned%/\*}"
+            hand_back="$(owner_command "$owned_uid" "$owned" all || owner_command "$owned_uid" "$owned/logs" all)" ;;
+        *) hand_back="$(owner_command "$owned_uid" "$owned")" ;;
+    esac || return 0
+    hand_back="    $owned_name is an administrator of this Mac and can run this first:
+      $hand_back"
+    printf '%s\n' "$hand_back" >&2
+    UNINSTALL_FAILED="$UNINSTALL_FAILED
+$hand_back"
 }
 
 # Run a small script as root, ONE privileged call for a whole list (a home
@@ -1631,15 +1785,123 @@ root_helper() {
 }
 
 # Remove each path given that exists: a file, a link or a whole directory.
-# Every caller passes a fixed Roomler name, absolute or under a home.
+# Every caller passes a fixed Roomler name, absolute or under a home. On a Mac
+# a person's home is not root's to change: remove_as_persons.
 remove_paths() {
     [ $# -gt 0 ] || return 0
     # shellcheck disable=SC2016 # the script expands as root, not here
     root_helper 'for p do
         if [ -L "$p" ] || [ -e "$p" ]; then
-            if rm -rf -- "$p"; then echo "removed $p"; else echo "FAILED remove $p"; fi
+            if rm -rf -- "$p"; then echo "removed $p"; else
+                echo "FAILED remove $p"
+                for f in "$p"/config.toml*; do
+                    if [ -e "$f" ]; then echo "HELD $p holds a credential of this device"; break; fi
+                done
+            fi
         fi
     done' "$@"
+}
+
+# What goes from a person's home on a Mac, a process of that person removes
+# (FR-147): the account's own uid and gid, no other group, `/` as its folder, and
+# nothing of the caller's environment, open files or terminal. Root starts it and
+# reads how it ended.
+# $1: the accounts, $2: the paths, each as "~/...", one a line (a name and a home
+# may have a space). An account has 30 s, so a step that waits for an answer nobody
+# gives, or for a home whose server is away, ends too. What stays is named with the
+# command its person can run, and the uninstall goes on.
+# perl, as for a session of its own below: macOS has no command that sets the group
+# list alone, and no timeout(1).
+remove_as_persons() {
+    # shellcheck disable=SC2016 # perl expands these
+    persons='use strict; use POSIX ();
+        $| = 1;
+        my ($names, $paths) = @ARGV;
+        my $roots = (getpwuid 0)[7];
+
+        # One process of the account, for one path. 0: removed, 1: nothing there, 2: no such
+        # home now, 3: refused, 4: the folder it is in belongs to another account, 5: something
+        # in it does, 6: it did not end in time. And where a settings folder stays, 8: its
+        # settings file does too, 16: that could not be read.
+        sub as_person {
+            my ($uid, $gid, $home, $path, $until) = @_;
+            my $stays = $path =~ /\.plist\z/ ? 0 : 16;
+            defined(my $pid = fork) or return 3 | $stays;
+            if (!$pid) {
+                POSIX::setsid(); chdir "/"; umask 077;
+                open STDIN, "<", "/dev/null";
+                open $_, ">", "/dev/null" for *STDOUT, *STDERR;
+                POSIX::close($_) for 3 .. 255;
+                $) = "$gid $gid"; POSIX::setgid($gid); POSIX::setuid($uid);
+                # That account alone and for good, or nothing. The groups are asked of the
+                # kernel (79, getgroups): the library gives the list of the account database.
+                my $kernels = "\0" x 64;
+                $< == $uid && $> == $uid && !POSIX::setuid(0) && $( == $gid && $) == $gid
+                    && syscall(79, 16, $kernels) == 1 && unpack("I", $kernels) == $gid
+                    or POSIX::_exit(3 | $stays);
+                my ($above) = $path =~ m{(.*)/};
+                my $whose = (stat $above)[4];
+                my $no = defined $whose && $whose != $uid ? 4 : 3;
+                if (!lstat $path) {
+                    POSIX::_exit($no | $stays) if $! != POSIX::ENOENT() && $! != POSIX::ENOTDIR();
+                    POSIX::_exit(-d $home ? 1 : 2);
+                }
+                system("/bin/rm", "-rf", "--", $path) or POSIX::_exit(0);
+                $stays = (grep /^config\.toml/, readdir DIR) ? 8 : 0 if $stays && opendir DIR, $path;
+                POSIX::_exit(4 | $stays) if $no == 4;
+                open my $find, "-|", "/usr/bin/find", $path, "!", "-user", $uid, "-print", "-quit";
+                POSIX::_exit((defined <$find> ? 5 : 3) | $stays);
+            }
+            while (!waitpid $pid, POSIX::WNOHANG()) {
+                if (time > $until) {
+                    kill "KILL", -$pid;
+                    select undef, undef, undef, 0.2;
+                    waitpid $pid, POSIX::WNOHANG();
+                    return 6 | $stays;
+                }
+                select undef, undef, undef, 0.005;
+            }
+            return $? & 127 ? 3 | $stays : $? >> 8;
+        }
+
+        for my $name (split /\n/, $names) {
+            my ($uid, $gid, $home) = (getpwnam $name)[2, 3, 7];
+            next unless $uid > 0 && $uid < 2**31 && $home =~ m{^/[^/]} && $home ne $roots;
+            my ($until, $end, $stays, @left, %why, %held, %owned) = (time + 30, 0, 0);
+            for my $path (split /\n/, $paths) {
+                $path =~ s/^~/$home/;
+                if ($end != 6) {
+                    $end = as_person($uid, $gid, $home, $path, $until);
+                    ($end, $stays) = ($end & 7, $end & 24);
+                } elsif ($path !~ /\.plist\z/) { $stays = 16 }
+                print "removed $path\n" if $end == 0;
+                if ($end == 2 && $uid >= 500) {
+                    print "NOTE: the home of $name ($home) is not there now. If Roomler was used in it, "
+                        . "run this again once it is.\n";
+                    last;
+                }
+                next if $end < 3;
+                my ($above) = $path =~ m{(.*)/};
+                $held{"$path " . ($stays == 8 ? "holds" : "may hold") . " a credential of this device"} = 1 if $stays;
+                $owned{"$name$above"} = 1 if $end == 4;
+                $owned{"$name$path/*"} = 1 if $end == 5;
+                $why{$end == 3 ? "macOS refused it to that account"
+                    : $end == 6 ? "it did not end within 30 seconds"
+                    : ($end == 4 ? $above : "something in $path") . " belongs to another account, probably to "
+                    . "root from an earlier install or run with sudo, and an administrator of this Mac has to "
+                    . "change that first"} = 1;
+                $path =~ s/\x27/\x27\\\x27\x27/g;
+                push @left, "\x27$path\x27";
+            }
+            print "FAILED remove what Roomler left in the home of $name: ", join("; ", sort keys %why),
+                ". As $name, run: rm -rf -- @left\n" if @left;
+            print "OWNED $_\n" for sort keys %owned;
+            print "HELD $_\n" for sort keys %held;
+        }'
+    rc=0
+    out="$(as_root env -i /usr/bin/perl -e "$persons" -- "$1" "$2" 2>&1)" || rc=$?
+    relay "$out"
+    [ "$rc" = 0 ] || uninstall_failed "remove what Roomler left in the homes (exit $rc)"
 }
 
 # Every local account as "name home", root included. A macOS service account
@@ -1661,16 +1923,21 @@ home_of() {
     fi
 }
 
+# Who typed this: the caller, or the account behind sudo.
+typed_by() {
+    if [ "$(id -u)" != 0 ]; then
+        id -un
+    elif [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+        echo "$SUDO_USER"
+    fi
+}
+
 # The accounts whose own install this removes, config included: the caller,
 # or the account behind sudo; on a Mac also the console user, who runs the
 # per-user half. Root's trees go with the system's.
 uninstall_accounts() {
     {
-        if [ "$(id -u)" != 0 ]; then
-            id -un
-        elif [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
-            echo "$SUDO_USER"
-        fi
+        typed_by
         if [ "$OS" = Darwin ]; then
             c="$(stat -f %Su /dev/console 2>/dev/null || true)"
             if [ -n "$c" ] && [ "$c" != root ]; then echo "$c"; fi
@@ -2077,15 +2344,8 @@ uninstall_macos() {
                 warn "could not reset the $svc grant (tccutil reset $svc com.roomler.agent)"
         done
     fi
-    agents=""
-    while read -r name home; do
-        case "$home" in ''|/) continue ;; esac
-        agents="$agents
-$home/Library/LaunchAgents/com.roomler.agent.plist
-$home/Library/LaunchAgents/com.roomler.desktop.plist"
-    done <<EOF
-$(local_accounts)
-EOF
+    roots="$(home_of root)"
+    roots="${roots:-/var/root}"
     # /Library/LaunchAgents too: no .pkg places them there, but a plist left
     # there by hand loads for EVERY login, against a missing binary.
     # RETIRED-NAME-ANCHOR(6): the pre-rc.457 /Applications bundle the .pkg
@@ -2097,8 +2357,14 @@ EOF
         /Library/LaunchAgents/com.roomler.desktop.plist /Library/Roomler \
         /Applications/Roomler.app /Applications/roomler-agent.app \
         /usr/local/bin/roomler /usr/local/bin/roomlerd /usr/local/bin/roomler-tunnel \
-        /private/var/tmp/roomler-update-check /var/run/roomler
-    remove_listed "$agents"
+        /private/var/tmp/roomler-update-check /var/run/roomler \
+        "$roots/Library/LaunchAgents/com.roomler.agent.plist" \
+        "$roots/Library/LaunchAgents/com.roomler.desktop.plist"
+    # Every account's login items: they name a program that is gone.
+    # shellcheck disable=SC2088 # perl puts each home in
+    remove_as_persons "$(dscl . -list /Users 2>/dev/null | grep -v '^_')" \
+        '~/Library/LaunchAgents/com.roomler.agent.plist
+~/Library/LaunchAgents/com.roomler.desktop.plist'
     for id in $(pkgutil --pkgs 2>/dev/null | grep '^com\.roomler\.' || true); do
         if as_root pkgutil --forget "$id" >/dev/null 2>&1; then
             say "forgot the package receipt $id"
@@ -2111,14 +2377,15 @@ EOF
         return 0
     fi
     accounts="$(uninstall_accounts)"
-    list="$(for a in $accounts root; do account_config_paths "$(home_of "$a")"; done)"
     # /etc/roomler holds the root half's credential; the logs follow it.
     # RETIRED-NAME-ANCHOR: the pre-rename system config and log dirs, which
     # the .pkg postinstall migrates but never deletes.
     remove_paths /etc/roomler /etc/roomler-agent /var/log/roomler /var/log/roomler-agent \
         /tmp/roomlerd.out.log /tmp/roomlerd.err.log \
         /tmp/roomler-desktop.out.log /tmp/roomler-desktop.err.log
-    remove_listed "$list"
+    remove_listed "$(account_config_paths "$roots")"
+    # shellcheck disable=SC2088 # perl puts each home in
+    remove_as_persons "$accounts" "$(account_config_paths '~')"
     report_other_config "$accounts"
 }
 
@@ -2251,9 +2518,10 @@ uninstall_from_outside() {
 uninstall_finish() {
     if [ -n "$UNINSTALL_FAILED" ]; then
         echo "error: the uninstall did not complete:$UNINSTALL_FAILED" >&2
-        exit 1
-    fi
-    if [ "$KEEP_CONFIG" = 1 ]; then
+        printf '%s' "$SETTINGS_STAY" | while IFS= read -r line || [ -n "$line" ]; do
+            [ -z "$line" ] || say "$line. It works until the device is removed in the dashboard."
+        done
+    elif [ "$KEEP_CONFIG" = 1 ]; then
         say "Roomler is removed from this machine; its config is kept."
     else
         say "Roomler is removed from this machine."
@@ -2263,6 +2531,7 @@ uninstall_finish() {
     if [ "$OS" = Darwin ]; then
         say "  A Mac that ran the root half is TWO devices there: remove both."
     fi
+    [ -z "$UNINSTALL_FAILED" ] || exit 1
     say "done."
     exit 0
 }

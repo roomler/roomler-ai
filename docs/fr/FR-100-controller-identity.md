@@ -105,8 +105,12 @@ defines the seam; the other plugs in.
   **Unverified**), so an attacker in the signalling path who strips the nonce or the signature downgrades
   the session instead of being refused. Refusing an unsigned answer from a pinned device belongs with
   `enforce`.
-- ⚠️ **Never self-wedge.** `roomler rc pins list | reset` works locally, and enforce is never a default. A
-  misfiring pin must cost a prompt, not the operator's access to their own machine.
+- ⚠️ **Never self-wedge.** `roomler rc browsers list | remove | reset` works locally (built in P3a), and enforce is
+  never a default. A misfiring pin must not cost the operator the access to their own machine: the reset ships,
+  and is proven on Windows, macOS and Linux, before anything refuses.
+- **Amended on 2026-12-30 (decision 5): a list and a reset in place of the question.** Under enforce an unknown
+  browser is refused on every device, attended or not. The approval prompt above and `unknown_controller` as a
+  setting are not built.
 
 ### 3f. The short authentication string
 
@@ -130,7 +134,7 @@ so by the time a device is flipped it must already know the browsers people use 
 | The controller key (P2b) | WebCrypto ECDSA P-256, `extractable: false`, kept in IndexedDB per (origin, user). Its public half travels in the offer in the device key's shape (standard base64 of the 65-byte point) | A non-extractable key can be used while the page runs, never read out afterwards |
 | The signed offer (P2b; read since P1c) | `peer_auth` on `rc:sdp.offer` carries `key` and `sig`, over the transcript with role `offer`, an **empty** answer fingerprint (none exists yet) and the same nonce. Both optional: an older device skips them, an older viewer never sends them | One transcript layout for both directions; the role keeps one side's signature from being replayed as the other's |
 | The device's verdict (P1c) | Taken in the daemon, where the offer is already noted, ahead of any delegation: no `key`/`sig` gives `absent`; a signature that does not verify over this session (or an offer naming no single certificate) gives `mismatch`; verified and remembered for this user, `verified`; verified and new, `unknown`. An outsider's session reports `verified`: FR-52 admitted it on a MAC the device checked, and refuses a bad one before it gets here | The daemon is the one process that holds the request's controller and sees every offer, delegated to a GUI worker or not |
-| Pins under `audit` (P1c) | An `unknown` key is **remembered** (trust on first use) and recorded, in `<config dir>/peer-auth/<tenant>.controllers.json` beside the device key, with its protections (on Windows, sealed to SYSTEM and Administrators wherever the daemon runs elevated or as SYSTEM, and a pin file another account can change is not read: [`docs/remote-control.md` §11.4a](../remote-control.md#114a-the-device-and-the-browser-prove-who-they-are-fr-100-p1p2b)). Bounded: 16 keys per user (the oldest goes first) and 256 users. A file this build cannot read is started over (it is only a cache of first sightings); a newer version is left alone, and nothing is remembered on top of it | A week of `audit` pins every browser people actually use. Flipping to `enforce` then asks only about browsers the device has never seen, and on an unattended device that answer is `deny` |
+| Pins under `audit` (P1c) | An `unknown` key is **remembered** (trust on first use) and recorded, in `<config dir>/peer-auth/<tenant>.controllers.json` beside the device key, with its protections (on Windows, sealed to SYSTEM and Administrators wherever the daemon runs elevated or as SYSTEM, and a pin file another account can change is not read: [`docs/remote-control.md` §11.4a](../remote-control.md#114a-the-device-and-the-browser-prove-who-they-are-fr-100-p1p2b)). Bounded: 16 keys per user (the one used longest ago goes first, since P3a) and 256 users. A file this build cannot read is started over (it is only a cache of first sightings); a newer version is left alone, and nothing is remembered on top of it | A week of `audit` pins every browser people actually use. Flipping to `enforce` then asks only about browsers the device has never seen, and on an unattended device that answer is `deny` |
 | The policy (P1c) | `peer_auth = off · audit`, device-owned, live, default `audit`, never in `DesiredConfig` (a test fails if one appears), and set over the LocalAPI by the person at the console only. ⚠️ `enforce` is **refused by name** at `config set` until P3: before the controller key and the prompts exist it would refuse every in-org session, which is a self-wedge. A word the file holds that this build does not know reads as `audit`. `off` neither checks nor remembers nor records. The device signs its answers under every policy (that protects the browser and costs nothing), and FR-52's MAC stays enforced whatever this says | A device's trust decisions are its owner's, never the server's |
 | The record (P1c) | The verdict goes up on the answer (`peer_auth_verdict`, beside `peer_auth`, so a session whose offer did not ask is recorded as `absent` too). It is a **string** on the wire, never an enum, so a newer device's word cannot fail an older server's frame. The hub records it as a **field** on the session's `session_started` audit row, never a new variant: with no verdict the row is byte-identical to an older pod's, and an older pod's unit variant skips the field. A word the server does not know is not recorded. ⚠️ It is the **device's word** on the server's row, the one exception to `remote_audit` holding only the server's own decisions: the hub checks the word, never the judgement, and a compromised device can misreport only its own trust decision | AC4's fleet week is counted over `remote_audit`, so every session's verdict must land there; AC4 counts false alarms, not attackers |
 | Plumbing (P1c, P2b) | The cross-pod relay forwards raw `rc:*` frames and parses them on the owner pod, and the agent's answer reaches its own pod directly, so new optional fields need no relay code. The hub's `forward_offer` / `forward_answer` carry them explicitly, as for `extauth_mac` | A field the hub dropped would read as `absent` for every session |
@@ -151,8 +155,9 @@ device code and rides the next agent release; P2b is viewer code and rides a pro
 | P1c | **The device judges the browser, and the hub records it** (§3g). The daemon judges every in-org offer as it notes it ([`judge_offer`, `peer_auth.rs:231`](../../agents/roomlerd/src/peer_auth.rs#L231)): `absent` · `unknown` · `verified` · `mismatch`, remembering each new browser key per user beside the device key (trust on first use, bounded). An outsider's session reports `verified` from FR-52's MAC. `peer_auth = off · audit`: device-owned, live, default `audit`, console-only over the LocalAPI, never pushable, and `enforce` refused by name until P3. The verdict rides the answer as a string and lands as a field on the session's `session_started` audit row ([`forward_answer`, `hub.rs:2322`](../../crates/modules/fleet/src/hub.rs#L2322)), readable by an older pod both ways. The server's own `peer-auth` flag moved to P3, the only phase that refuses. Until P2b every in-org session reads `absent` | `peer_auth = off`, per device | **built** |
 | P2a | **The browser checks the device.** Split from P2 on 2026-10-19: it protects the viewer on its own, with nothing new on the device. When the device advertises `peer-auth` and its row carries a key, an in-org session's offer carries a fresh 16-byte nonce, and the viewer verifies the answer's signature over this session's transcript **before** `setRemoteDescription` ([`judgePeerAuth`, `peerAuth.ts:267`](../../ui/src/utils/peerAuth.ts#L267)). The key is pinned on first use, per (user, device), in the browser's `localStorage`. A different key, or a signature that does not verify, ends the attempt before any media or input flows; a changed key is trusted only by the person's click, which pins that one key. An unsigned answer proceeds with an **Unverified** toolbar chip, because a pod from before the field existed drops it mid-roll. A page with no `crypto.subtle` (a non-secure origin) does not ask. Design and the verdict table: [`docs/remote-control.md` §11.4a](../remote-control.md#114a-the-device-and-the-browser-prove-who-they-are-fr-100-p1p2b) | `localStorage['roomler.peerAuth.ask'] = 'off'`, per browser | **merged** (#2539 `9c7dca6ed`); the field red is recorded (§9 row 5), the green follows a promote |
 | P2b | **The browser signs its offer** (§3g). Its own key: WebCrypto ECDSA P-256, the private half non-extractable, made on first use and kept in IndexedDB per user ([`controllerKeyFor`, `peerAuth.ts:416`](../../ui/src/utils/peerAuth.ts#L416)), loading from the moment the request goes out. The offer that asks (P2a) now also carries `key` and `sig` over the transcript with role `offer` and an empty answer fingerprint ([`offerAsk`, `peerAuth.ts:506`](../../ui/src/utils/peerAuth.ts#L506)); Rust and the viewer are held to one known answer for it (149 bytes, SHA-256 `3c3da018…`), computed outside both, and the device verifies such offers end to end (P1c's integration test). A browser that cannot keep a key (no IndexedDB, a store that hangs past 1.5 s) asks unsigned, which the device reads as `absent`: a key made per page would reach it as a new browser every visit. Needs P1c's hub, which relays the two fields | the viewer's kill switch (`roomler.peerAuth.ask`); `peer_auth = off` on the device | **built** |
-| P3 | `enforce`: the PromptSurface approval, `unknown_controller`, `roomler rc pins`; the server's own `peer-auth` flag on `rc:request` (moved from P1c); a browser's label, registration and revocation (moved from P2) | `peer_auth = audit` (the default) | — |
-| P4 | The short authentication string on the banner and in the viewer | the viewer toggle | — |
+| P3a | **The list, and its reset.** `roomler rc browsers [list] · remove <key> · reset` and the desktop app's Browsers card, over three LocalAPI verbs with one gate ([`browsers.rs`](../../crates/localapi/src/browsers.rs)): who may answer a consent prompt may read and change the list. Each entry gains its last use, the person's name and the browser's own label (`peer_auth.label` on the offer, unsigned, display only). Past 16 browsers the one used longest ago goes, no longer the one seen first. It refuses nothing. Details: [`docs/remote-control.md` §11.4a](../remote-control.md#114a-the-device-and-the-browser-prove-who-they-are-fr-100-p1p2b) | none needed: nothing changes until a person asks | **built** |
+| P3b | `enforce`: an unknown, unsigned or mismatching browser is refused, with its own word for each; the server's own `peer-auth` flag on `rc:request` (moved from P1c); the refused browsers and `trust <key>`. Goes out only after P3a's reset is proven in the field | `peer_auth = audit` (the default); the reset | — |
+| P4 | The short authentication string on the banner and in the viewer | the viewer toggle | not built (decision 5) |
 | P5 | Docs and the field table | — | — |
 
 ## 5. Acceptance criteria
@@ -162,14 +167,14 @@ device code and rides the next agent release; P2b is viewer code and rides a pro
   audit, with the reason in `remote_audit`.
 - [ ] **AC2:** an integration test in `crates/tests` drives a substituted-fingerprint offer through the real
   hub: refused under enforce, accepted and audited under audit, ignored under off.
-- [ ] **AC3:** a login used from a browser whose key the device has never seen gets the PromptSurface
-  approval under enforce. On an unattended device it gets `unknown_controller`'s answer, audited.
+- [ ] **AC3 (dropped, decision 5):** a login used from a browser whose key the device has never seen gets the
+  PromptSurface approval under enforce. On an unattended device it gets `unknown_controller`'s answer, audited.
 - [ ] **AC4 (no false alarms):** a week of the whole fleet in **audit** mode records zero mismatches on real
   sessions. It is counted over `remote_audit` for every session in the window, not over an exec sweep.
 - [ ] **AC5:** an old server (no `peer-auth`) under enforce yields `server_lacks_peer_auth`, never a
   mismatch.
-- [ ] **AC6:** the Rust and TypeScript implementations agree on the shared transcript and SAS vectors. On an
-  attended vmtest session, the code read at the host matches the viewer's.
+- [ ] **AC6 (dropped, decision 5):** the Rust and TypeScript implementations agree on the shared transcript and
+  SAS vectors. On an attended vmtest session, the code read at the host matches the viewer's.
 - [x] **AC7:** one device enrolled in two orgs presents two different device keys. Field-verified on 0.4.145
   (§9 row 4): two key files on the device, and two different fingerprints on its two rows.
 - [ ] **AC8:** **Docs:** `docs/remote-control.md` gains the binding: a mermaid sequence of the signed offer
@@ -178,8 +183,8 @@ device code and rides the next agent release; P2b is viewer code and rides a pro
 
 ## 6. Decisions
 
-**All four were decided by the operator on 2026-10-14, as recommended.** Each entry keeps what was
-weighed.
+**The first four were decided by the operator on 2026-10-14, as recommended,** the fifth on 2026-12-30. Each
+entry keeps what was weighed.
 
 1. **FR-52 first, or extract its primitive?** FR-52's P1–P4 sit on open PRs (#1197, #1563, #1628).
    Recommended: land FR-52, then generalise its check here. **Decided: land FR-52 first.**
@@ -189,6 +194,10 @@ weighed.
    device that cannot ask anyone should not let a new key in. **Decided: `deny`.**
 4. **Break-glass.** May an ADMINISTRATOR break-glass session pass an unknown key under enforce? Recommended:
    the owner's floor decides, as `strictest_of` does for consent. **Decided: as recommended.**
+5. **How much of P3 and P4 to build.** **Decided: refuse unknown browsers, with a list and a reset, the reset
+   first.** No approval prompt (AC3) and no short authentication string (P4, AC6). A device whose list cannot be
+   read keeps refusing under enforce. A device with no trusted browser at hand, and no remote commands or SSH,
+   needs a visit for its reset.
 
 ## 7. Threat model, in one table
 

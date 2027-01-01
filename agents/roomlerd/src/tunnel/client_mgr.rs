@@ -79,6 +79,7 @@ use tunnel_core::driver::{
 use tunnel_core::flow_listener::{FlowListener, HoldPolicy};
 use tunnel_core::forward::SessionThroughput;
 use tunnel_core::localapi::{FlowInfo, FlowKind, RouteDescriptor};
+use tunnel_core::open_limit;
 use tunnel_core::signaling_link::{TunnelSignalingSink, TunnelSignalingSource};
 use tunnel_core::transport::webrtc_dc::Gather;
 use tunnel_core::transport::{TRANSPORT_QUIC_DERP_V1, TRANSPORT_QUIC_V1, TRANSPORT_WEBRTC_DC_V1};
@@ -357,6 +358,14 @@ impl FlowLive {
     pub(crate) fn note_failure(&self, error: String) {
         self.failures.fetch_add(1, Ordering::Relaxed);
         *self.last_error.lock().unwrap() = Some(error);
+    }
+
+    /// #5459 — how long the next attempt's data channels may take once ICE is
+    /// connected: the short limit for the first attempt since the flow last
+    /// served. An attempt that failed for any other reason counts too, and the
+    /// next one then has the whole wait.
+    fn after_ice(&self) -> Duration {
+        open_limit::after_failures(self.failures.load(Ordering::Relaxed))
     }
 
     /// #1685 — the supervisor sleeps `backoff` before its next attempt.
@@ -1933,6 +1942,10 @@ async fn establish_candidate(
             t,
             &cand_live,
             this_derp,
+            // #5459 — the whole wait, on purpose: a carrier is serving, so
+            // nobody waits for a probe. The QUIC ways never read this; the
+            // `webrtc-dc-v1` a server answers with for an older exit does.
+            open_limit::LATER_AFTER_ICE,
         )
         .await
         {
@@ -2255,8 +2268,14 @@ async fn run_flow_cycle(
         .await
         {
             Ok(Establishment::Established(c)) => Arc::new(*c),
-            _ => {
+            forced => {
                 warn!(flow = %flow_id, "forced first-session transport did not establish; falling back to the ladder");
+                // #5459 — counted, so the ladder's own webrtc-dc-v1 attempt is
+                // not the flow's first.
+                live.note_failure(match forced {
+                    Err(e) => session_error_summary(&e),
+                    Ok(_) => "QUIC setup failed".into(),
+                });
                 match run_session_with_fallback(
                     hub, flow_id, attempt, &sink_tx, agent_id, target, pref, live, derp, lead_derp,
                 )
@@ -2680,8 +2699,9 @@ async fn drive_one(
 ) -> Result<Establishment> {
     *attempt += 1;
     let nonce = format!("{flow_id}.{attempt}");
+    let after_ice = live.after_ice();
     drive_attempt(
-        hub, flow_id, nonce, sink_tx, agent_id, target, supported, request, live, derp,
+        hub, flow_id, nonce, sink_tx, agent_id, target, supported, request, live, derp, after_ice,
     )
     .await
 }
@@ -2704,6 +2724,8 @@ async fn drive_attempt(
     request: &str,
     live: &Arc<FlowLive>,
     derp: Option<tunnel_core::transport::derp::DerpTunnelHandle>,
+    // #5459 — `SessionParams::after_ice`: the flow's, or the probe's.
+    after_ice: Duration,
 ) -> Result<Establishment> {
     let (src_tx, src_rx) = mpsc::channel::<ServerMsg>(SESSION_SOURCE_DEPTH);
 
@@ -2746,6 +2768,7 @@ async fn drive_attempt(
             // #4631 — the hub's (every interface in production), and loopback
             // in this crate's tests whatever it is.
             gather: crate::test_net::gather(hub.inner.gather),
+            after_ice,
         },
         supported,
         request,
@@ -2895,6 +2918,7 @@ mod tests {
     use super::*;
     use roomler_ai_remote_control::signaling::CloseReason;
     use serde_json::json;
+    use tunnel_core::transport::lossy_link::{Link, Lose};
     use tunnel_core::transport::webrtc_dc::TunnelPeer;
 
     fn oid(byte: u8) -> ObjectId {
@@ -4267,11 +4291,16 @@ mod tests {
     /// A supervised forward on a free loopback port, pinned to one transport so
     /// that each session is one open. Returns its flow id.
     async fn a_forward(hub: &TunnelClientHub) -> String {
+        a_forward_starting(hub, "").await
+    }
+
+    /// [`a_forward`], its first session forced onto `lever` when that is a word.
+    async fn a_forward_starting(hub: &TunnelClientHub, lever: &str) -> String {
         let port = {
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             l.local_addr().unwrap().port()
         };
-        hub.create_forward("0123456789abcdef01234567", port, "db:5432", "webrtc", "")
+        hub.create_forward("0123456789abcdef01234567", port, "db:5432", "webrtc", lever)
             .await
             .expect("create_forward")
     }
@@ -4334,6 +4363,17 @@ mod tests {
         )
     }
 
+    /// #5459 — how an [`EchoExit`] takes an open.
+    #[derive(Clone, Copy)]
+    enum Dial {
+        /// Over loopback as it is.
+        Direct,
+        /// Over a link that loses this.
+        Over(Lose),
+        /// Not at all, for a reason that heals.
+        Refused,
+    }
+
     /// #5211 — the server and the exit of a hub's webrtc-dc-v1 sessions, in one
     /// task: it answers each open with a loopback peer that echoes every frame,
     /// relays the handshake, accepts each forward on channel 0 once its own
@@ -4351,6 +4391,12 @@ mod tests {
 
     impl EchoExit {
         fn serve(hub: &TunnelClientHub, socket: Socket) -> Self {
+            Self::serve_dials(hub, socket, vec![])
+        }
+
+        /// #5459 — [`Self::serve`], taking the opens as `dials` says, one each,
+        /// and those after them directly.
+        fn serve_dials(hub: &TunnelClientHub, socket: Socket, dials: Vec<Dial>) -> Self {
             let opens = Arc::new(AtomicU64::new(0));
             let peers = Arc::new(Mutex::new(ExitPeers::new()));
             let steps = Steps::new();
@@ -4367,12 +4413,24 @@ mod tests {
                 let mut pools: HashMap<ObjectId, watch::Receiver<bool>> = HashMap::new();
                 // The client's candidates that overtook its offer.
                 let mut early: Vec<(ObjectId, serde_json::Value)> = vec![];
+                let mut links: HashMap<ObjectId, Arc<Link>> = HashMap::new();
                 while let Some(msg) = socket.rx.recv().await {
                     match msg {
                         ClientMsg::TunnelOpen { open_nonce, .. } => {
                             let n = opens2.fetch_add(1, Ordering::SeqCst) + 1;
                             let session_id = ObjectId::new();
                             said.say(format!("open {n}: session {session_id}"));
+                            match dials.get(n as usize - 1) {
+                                Some(Dial::Refused) => {
+                                    refuse(&hub, open_nonce.unwrap(), "agent_offline");
+                                    continue;
+                                }
+                                Some(Dial::Over(lose)) => {
+                                    let link = Link::new(Duration::ZERO, *lose).await.unwrap();
+                                    links.insert(session_id, Arc::new(link));
+                                }
+                                Some(Dial::Direct) | None => {}
+                            }
                             hub.intercept(ServerMsg::TunnelOpened {
                                 session_id,
                                 transport: TRANSPORT_WEBRTC_DC_V1.into(),
@@ -4445,8 +4503,15 @@ mod tests {
                             // After the answer: before it, the client has no
                             // description to add them to.
                             let hub = hub.clone();
+                            let link = links.get(&session_id).cloned();
                             tokio::spawn(async move {
-                                while let Some(candidate) = candidates.recv().await {
+                                while let Some(mut candidate) = candidates.recv().await {
+                                    if let Some(link) = &link {
+                                        let Some(ours) = link.for_client(&candidate) else {
+                                            continue;
+                                        };
+                                        candidate = ours;
+                                    }
                                     hub.intercept(ServerMsg::TunnelIce {
                                         session_id,
                                         candidate,
@@ -4456,8 +4521,14 @@ mod tests {
                         }
                         ClientMsg::TunnelIce {
                             session_id,
-                            candidate,
+                            mut candidate,
                         } => {
+                            if let Some(link) = links.get(&session_id) {
+                                let Some(ours) = link.for_exit(&candidate) else {
+                                    continue;
+                                };
+                                candidate = ours;
+                            }
                             let Some(peer) = held(session_id) else {
                                 early.push((session_id, candidate));
                                 continue;
@@ -4533,6 +4604,14 @@ mod tests {
 
         fn opens(&self) -> u64 {
             self.opens.load(Ordering::SeqCst)
+        }
+
+        /// #5459 — the steps that hold one of `words`, in their order, each as
+        /// that word.
+        fn order(&self, words: &[&'static str]) -> Vec<&'static str> {
+            let said = self.steps.said.lock().unwrap();
+            let word = |step: &String| words.iter().copied().find(|w| step.contains(w));
+            said.iter().filter_map(word).collect()
         }
 
         fn sessions(&self) -> Vec<ObjectId> {
@@ -4629,6 +4708,118 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(4)).await;
         assert_eq!(exit.opens(), 2, "a killed flow opens nothing more");
         assert!(exit.sessions().is_empty(), "and its session is ended");
+    }
+
+    /// #5459 — what the short first limit is for: a connection an application made
+    /// before the dial is answered, although the first attempt loses the last
+    /// packet of its handshake. That attempt ends at 12 s, the second is up at
+    /// once, and the connection is held for 30 s. The exit, which is one of any
+    /// age, sees one session leave and be closed, and then the next one begin.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_made_before_the_dial_is_answered_by_the_second_attempt() {
+        let hub = TunnelClientHub::new_with("t".into(), Gather::LoopbackOnly);
+        let dials = vec![Dial::Over(Lose::LastFlight), Dial::Direct];
+        let exit = EchoExit::serve_dials(&hub, a_socket(&hub), dials);
+        let id = a_forward(&hub).await;
+        let port = hub.flows_snapshot()[0].local_addr.clone();
+        let mut app = an_app(&port).await;
+        let began = std::time::Instant::now();
+        if let Err(why) = echoed(&mut app, Duration::from_secs(25)).await {
+            panic!(
+                "the held connection echoes: {why}\n{}",
+                exit.told(&hub, &id)
+            );
+        }
+        let took = began.elapsed();
+        assert!(took >= Duration::from_secs(12), "{took:?}");
+        assert_eq!(
+            exit.order(&["open 1", "told of its end", "peer is closed", "open 2"]),
+            ["open 1", "told of its end", "peer is closed", "open 2"],
+            "{}",
+            exit.told(&hub, &id)
+        );
+        assert_eq!(exit.opens(), 2);
+        assert_eq!(exit.sessions().len(), 1, "the first one's peer is gone");
+    }
+
+    /// #5459 — an attempt after a failed one has the whole wait, so a network
+    /// that is only slow connects: the first open is refused, and the second
+    /// needs 14 s for its handshake, which is past the first attempt's limit.
+    /// The same for an attempt of the ladder after the test lever's forced one,
+    /// with no wait between the two.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_attempt_after_a_failed_one_has_the_whole_wait() {
+        async fn cell(lever: &str) {
+            let hub = TunnelClientHub::new_with("t".into(), Gather::LoopbackOnly);
+            let slow = Lose::DtlsFor(Duration::from_secs(14));
+            let dials = vec![Dial::Refused, Dial::Over(slow)];
+            let exit = EchoExit::serve_dials(&hub, a_socket(&hub), dials);
+            let id = a_forward_starting(&hub, lever).await;
+            let began = std::time::Instant::now();
+            while !hub.flow_report(&id).is_some_and(|flow| flow.listening) {
+                assert!(
+                    exit.opens() <= 2 && began.elapsed() < Duration::from_secs(28),
+                    "lever {lever:?}: the second attempt comes up\n{}",
+                    exit.told(&hub, &id)
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let took = began.elapsed();
+            assert!(took >= Duration::from_secs(14), "{lever:?}: slow: {took:?}");
+            assert_eq!(exit.opens(), 2, "{lever:?}");
+        }
+        tokio::join!(cell(""), cell("webrtc"));
+    }
+
+    /// #5459 — a probe for a better carrier has the whole wait, although nothing
+    /// failed before it: the flow is served meanwhile. A probe asks for QUIC, and
+    /// a server whose exit is too old for that answers with `webrtc-dc-v1`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_probe_that_lands_on_webrtc_has_the_whole_wait() {
+        let hub = TunnelClientHub::new_with("t".into(), Gather::LoopbackOnly);
+        let socket = a_socket(&hub);
+        let sink = hub.sink_now().expect("the socket is up");
+        let exit = EchoExit::serve_dials(&hub, socket, vec![Dial::Over(Lose::LastFlight)]);
+        let target = Target::Static {
+            host: "db".into(),
+            port: 5432,
+        };
+        let probe = establish_candidate(
+            &hub,
+            "fl-1",
+            1,
+            &sink,
+            ObjectId::new(),
+            &target,
+            TRANSPORT_WEBRTC_DC_V1,
+            None,
+            false,
+        );
+        // Borrowed: dropped, the probe tells the exit, which lets go of its peer.
+        tokio::pin!(probe);
+        let ended = tokio::time::timeout(Duration::from_secs(16), &mut probe).await;
+        let told = exit.told(&hub, "");
+        assert!(ended.is_err(), "the probe ended before its 30 s\n{told}");
+        assert_eq!(exit.opens(), 1, "{told}");
+        assert!(told.contains("ice connected, dtls connecting"), "{told}");
+    }
+
+    /// #5459 — which of a flow's attempts has the short limit: the first one
+    /// since it last served, whatever failed before that.
+    #[test]
+    fn a_flows_first_attempt_since_it_served_has_the_short_limit() {
+        let live = FlowLive::default();
+        let mut limits = vec![live.after_ice().as_secs()];
+        live.note_failure("one".into());
+        limits.push(live.after_ice().as_secs());
+        live.note_failure("two".into());
+        limits.push(live.after_ice().as_secs());
+        live.mark_listening();
+        limits.push(live.after_ice().as_secs());
+        // Up, and over within SESSION_RAN_THRESHOLD: the supervisor counts it.
+        live.note_failure("session ended 5 ms after opening".into());
+        limits.push(live.after_ice().as_secs());
+        assert_eq!(limits, [12, 30, 30, 12, 30]);
     }
 
     /// Refuse the open `nonce` as the server does: an `Error` carrying `code`

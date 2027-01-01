@@ -236,12 +236,12 @@ What holds it (a macOS runner, as root, in CI's `macOS overlay against a real ut
 
 | Test | Asserts |
 |---|---|
-| `names_resolve_beside_macos_own_port_53_in_either_order` (`runtime.rs:10775`) | the whole runtime on a real utun: macOS resolves a peer's name through the key, is told port 953, and `dig @<self>` answers, with another program on `*:53` before or after it |
-| `the_exits_catch_all_names_the_resolvers_own_port` (`runtime.rs:10859`) | the exit's key carries 953 too |
-| `macos_and_the_resolver_have_port_53_in_either_order` (`tun.rs:12873`) | port 53 is answered from port 53, a second copy of the resolver is refused, `[<self v6>]:53` is still whoever's it was |
-| `a_peer_is_answered_on_port_53_and_on_neither_port_of_the_resolver` (`tun.rs:12964`) | a peer's query to 53 is answered with a good checksum, to 953 and 954 it is lost |
-| `an_answer_longer_than_the_utuns_mtu_arrives_from_port_53` (`tun.rs:13006`) | an answer of 1,400 bytes, which the utun carries in fragments, arrives from the port that was asked |
-| `the_switches_leave_the_resolver_on_port_53` (`tun.rs:13054`) | each switch of the table above, and the refusal macOS then gets |
+| `names_resolve_beside_macos_own_port_53_in_either_order` (`runtime.rs:10896`) | the whole runtime on a real utun: macOS resolves a peer's name through the key, is told port 953, and `dig @<self>` answers, with another program on `*:53` before or after it |
+| `the_exits_catch_all_names_the_resolvers_own_port` (`runtime.rs:10980`) | the exit's key carries 953 too |
+| `macos_and_the_resolver_have_port_53_in_either_order` (`tun.rs:12912`) | port 53 is answered from port 53, a second copy of the resolver is refused, `[<self v6>]:53` is still whoever's it was |
+| `a_peer_is_answered_on_port_53_and_on_neither_port_of_the_resolver` (`tun.rs:13003`) | a peer's query to 53 is answered with a good checksum, to 953 and 954 it is lost |
+| `an_answer_longer_than_the_utuns_mtu_arrives_from_port_53` (`tun.rs:13045`) | an answer of 1,400 bytes, which the utun carries in fragments, arrives from the port that was asked |
+| `the_switches_leave_the_resolver_on_port_53` (`tun.rs:13093`) | each switch of the table above, and the refusal macOS then gets |
 
 ⚠️ **A guests' network that is silent stays silent**, also after the daemon was
 updated or stopped. Stop every virtual machine once, all of them at a time: the
@@ -342,7 +342,7 @@ hosts rung is switched on it keeps the ladder's cadence: one lookup a minute.
 It never runs on the runtime loop, because a host whose DNS drops queries
 rather than refusing them holds `getaddrinfo` for the whole 5 s timeout, and
 longer: the timeout ends the wait, and nothing can end the call. So the lookup is
-on a thread of its own (`one_at_a_time`, `crates/tunnel-core/src/os_lookup.rs`)
+on a thread of its own (`one_at_a_time`, `crates/os-lookup/src/lib.rs`)
 and not on the runtime's blocking pool, for which a stop waits up to 3 s (#5364).
 One lookup is in flight for each organization's name at most, so a resolver that
 says nothing for hours holds one thread. A check that finds an older one still out
@@ -475,9 +475,9 @@ measured 2 s after it (kicks that come together cost one lookup):
 
 | Kick | Where |
 |---|---|
-| the steer is written late, once the resolver binds | `runtime.rs:3397` |
-| the resolver gets its socket back, or (Linux) the steer is gone or back (#5363) | `runtime.rs:3422` |
-| the network materially moves (a VPN connects, the default route changes). netstate publishes at most two such changes per 120 s, and one while a VPN's route war flaps the default route, so the war never drives it | `runtime.rs:3817` |
+| the steer is written late, once the resolver binds | `runtime.rs:3508` |
+| the resolver gets its socket back, or (Linux) the steer is gone or back (#5363) | `runtime.rs:3533` |
+| the network materially moves (a VPN connects, the default route changes). netstate publishes at most two such changes per 120 s, and one while a VPN's route war flaps the default route, so the war never drives it | `runtime.rs:3948` |
 | the host slept: the wall clock ran more than 30 s past the monotonic one, which stops in a suspend on Linux and macOS | `dns_probe.rs:104` |
 
 Each reading says when the next one comes (`next_at_ms`), so a client reads a

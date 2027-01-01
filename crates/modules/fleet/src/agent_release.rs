@@ -27,10 +27,9 @@
 
 use axum::{
     Json,
-    body::Body,
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 
@@ -284,8 +283,17 @@ pub async fn installer_proxy(
 
     // FR-129 C2b — a connect and an idle-read bound, never a total deadline:
     // the MSI streams at the person's pace (`crate::asset_stream` says why).
-    let upstream = crate::asset_stream::open(&asset.browser_download_url, "MSI").await?;
-    let content_length = upstream.content_length();
+    let upstream = match crate::asset_stream::open(
+        &asset.browser_download_url,
+        "the installer",
+        crate::asset_stream::Asker::AsksAgain,
+    )
+    .await
+    {
+        Ok(upstream) => upstream,
+        Err(failed) => return Ok(failed.into_response()),
+    };
+    let content_length = upstream.length();
 
     let mut builder = Response::builder()
         .status(StatusCode::OK)
@@ -302,9 +310,8 @@ pub async fn installer_proxy(
     if let Some(len) = content_length {
         builder = builder.header("Content-Length", len);
     }
-    let body = Body::from_stream(upstream.bytes_stream());
     builder
-        .body(body)
+        .body(upstream.into_body())
         .map_err(|e| ApiError::Internal(format!("response build failed: {e}")))
 }
 

@@ -1131,12 +1131,10 @@ pub(crate) mod windows {
 
     /// FR-150 P1a — `service stop --for-upgrade`, the per-user MSI's
     /// `StopOldDaemon`: [`stop`], unless there is nothing to stop
-    /// (`user_task::nothing_to_stop`). On a per-user update the old product's
-    /// `UnregisterAutostart` has ended and deleted the task before this step,
-    /// so [`stop`]'s hard stop finds no task to end and fails, and the
-    /// person's log, which records each step since P1a, would read every
-    /// healthy update as a failed one (#4128's C10). The MSI ignores this
-    /// step's exit code either way.
+    /// (`user_task::nothing_to_stop`): without a task to end, [`stop`]'s hard stop
+    /// fails, and the person's log, which records each step since P1a, would read a
+    /// healthy update as a failed one (#4128's C10). The MSI ignores this step's
+    /// exit code either way.
     ///
     /// #5330 — an update that fails after this step brings back the old version's
     /// files, and the MSI's rollback steps bring back its task and its daemon, but
@@ -3449,8 +3447,9 @@ mod launcher_ends_tests {
 
         // The per-user MSI's order: `StopOldDaemon` runs `service stop
         // --for-upgrade`, which touches the marker before it stops anything
-        // (`app.rs`'s `stop_for_upgrade_or_not`), right after `InstallFiles`;
-        // `RegisterAutostart` writes the task last, before the commit.
+        // (`app.rs`'s `stop_for_upgrade_or_not`), right after `InstallFiles` and
+        // the two short steps behind it (#5367, #5494); `RegisterAutostart` writes
+        // the task last, before the commit.
         let wxs: &'static str = include_str!("../wix/main.wxs");
         let scheduled = |action: &str| -> &'static str {
             let from = wxs
@@ -3459,13 +3458,15 @@ mod launcher_ends_tests {
             let rest = &wxs[from..];
             &rest[..rest.find('>').expect("closed")]
         };
-        let after_files = scheduled("CleanupLegacyPerMachine");
-        assert!(
-            after_files.contains("After='InstallFiles'"),
-            "{after_files}"
-        );
-        let stop = scheduled("StopOldDaemon");
-        assert!(stop.contains("After='CleanupLegacyPerMachine'"), "{stop}");
+        for (action, after) in [
+            ("SettleFilesAside", "InstallFiles"),
+            ("SpareInstalledFiles", "SettleFilesAside"),
+            ("CleanupLegacyPerMachine", "SpareInstalledFiles"),
+            ("StopOldDaemon", "CleanupLegacyPerMachine"),
+        ] {
+            let row = scheduled(action);
+            assert!(row.contains(&format!("After='{after}'")), "{row}");
+        }
         let register = scheduled("RegisterAutostart");
         assert!(register.contains("Before='InstallFinalize'"), "{register}");
         assert!(wxs.contains("ExeCommand='service stop --for-upgrade'"));

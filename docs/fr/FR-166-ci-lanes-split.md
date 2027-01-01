@@ -79,7 +79,7 @@ From run 48637958652, cargo's own `Finished … in` for the build and libtest's 
 
 ### A shard cannot be handed its test names on Windows
 
-The integration suite deals test names to shards and runs each with `--exact` (`integration-tests.yml:393-403`). The
+The integration suite deals test names to shards and runs each with `--exact` (`integration-tests.yml:404-414`). The
 agent suites' names average 70.3 characters, so a third of the Windows suite is about 120 KB of arguments, and a Windows
 command line holds 32,767 characters. A shard is therefore handed a few module filters. libtest matches a filter as a
 substring anywhere in a test's name, so a module's filter can take other modules' tests too: `tests::`, the filter of a

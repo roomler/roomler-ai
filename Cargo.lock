@@ -302,6 +302,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "array-const-fn-init"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8bcb85e548c05d407fa6faff46b750ba287714ef32afc0f5e15b4641ffd6affb"
+
+[[package]]
 name = "array-init-cursor"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1661,9 +1667,9 @@ dependencies = [
 
 [[package]]
 name = "cookie"
-version = "0.18.1"
+version = "0.18.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ddef33a339a91ea89fb53151bd0a4689cfce27055c291dfa69945475d22c747"
+checksum = "6d1051564d50bd034562c2205b1757823903e6bdf5f9cc4b0bb1d3d757889010"
 dependencies = [
  "percent-encoding",
  "time 0.3.47",
@@ -1889,9 +1895,9 @@ dependencies = [
 
 [[package]]
 name = "crypto-bigint"
-version = "0.7.5"
+version = "0.7.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a52aa3fcda4e6302a9f48734f234d35d4721b96f8fe07d073f07ce9df4f0271"
+checksum = "c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd"
 dependencies = [
  "cpubits",
  "ctutils",
@@ -1991,9 +1997,9 @@ dependencies = [
 
 [[package]]
 name = "ctutils"
-version = "0.4.2"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d5515a3834141de9eafb9717ad39eea8247b5674e6066c404e8c4b365d2a29e"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
 dependencies = [
  "cmov",
  "subtle",
@@ -2050,9 +2056,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if 1.0.4",
  "cpufeatures 0.3.0",
@@ -2419,7 +2425,7 @@ dependencies = [
 
 [[package]]
 name = "derp-relay"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2727,13 +2733,13 @@ dependencies = [
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der 0.8.1",
  "digest 0.11.3",
- "elliptic-curve 0.14.1",
+ "elliptic-curve 0.14.3",
  "rfc6979 0.6.0",
  "signature 3.0.0",
  "spki 0.8.0",
@@ -2808,7 +2814,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "ed25519 3.0.0",
  "rand_core 0.10.1",
  "serde",
@@ -2848,12 +2854,12 @@ dependencies = [
 
 [[package]]
 name = "elliptic-curve"
-version = "0.14.1"
+version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d65aa39b3a5c1c9c1b745c9a019234bb7a21b77abcb4f4d266d706e2d577d65"
+checksum = "900f37e7e18d74a2347389af6cd69e3a30d5cc9e697f40004865679aa75e9c7c"
 dependencies = [
  "base16ct 1.0.0",
- "crypto-bigint 0.7.5",
+ "crypto-bigint 0.7.12",
  "crypto-common 0.2.2",
  "digest 0.11.3",
  "ff 0.14.0",
@@ -3335,9 +3341,9 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -3917,9 +3923,9 @@ dependencies = [
 
 [[package]]
 name = "h2"
-version = "0.4.14"
+version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "171fefbc92fe4a4de27e0698d6a5b392d6a0e333506bc49133760b3bcf948733"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -4080,9 +4086,9 @@ checksum = "e712f64ec3850b98572bffac52e2c6f282b29fe6c5fa6d42334b30be438d95c1"
 
 [[package]]
 name = "hickory-net"
-version = "0.26.3"
+version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c480823ed7c2c5d0f09c41020cb6b7c28029ce60ec42dc942158dcf22f8e0a4d"
+checksum = "ea9b43710d47761c90da994eeec7e1bee50095f2b4bcdfd42acd67ca5f814e47"
 dependencies = [
  "async-trait",
  "cfg-if 1.0.4",
@@ -4104,9 +4110,9 @@ dependencies = [
 
 [[package]]
 name = "hickory-proto"
-version = "0.26.3"
+version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12b92608f679a6fa515dd1d15c1ff89443026e391200a2c840c7afcba482893d"
+checksum = "927c672dc4fd1e4b7cfcb7b751fe1d5766638080b8d243b78165ef660c2061e7"
 dependencies = [
  "data-encoding",
  "idna 1.1.0",
@@ -4124,9 +4130,9 @@ dependencies = [
 
 [[package]]
 name = "hickory-resolver"
-version = "0.26.3"
+version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f3da5255c95d5a716857d54b5b8f4e8d67c3484d3beaaaae2ce25063b3ba981"
+checksum = "e847eb9a1b4e6bd038c2ff9400aff8ba02b450baa7f691bc56359c9af0418145"
 dependencies = [
  "cfg-if 1.0.4",
  "futures-util",
@@ -4142,7 +4148,7 @@ dependencies = [
  "rand 0.10.1",
  "resolv-conf",
  "smallvec",
- "system-configuration",
+ "system-configuration 0.8.0",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
@@ -4396,7 +4402,7 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "socket2 0.6.3",
- "system-configuration",
+ "system-configuration 0.7.0",
  "tokio",
  "tower-service",
  "tracing",
@@ -6700,8 +6706,8 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2c9239b2dbc807adbbe147e8cf72ea7450c3a0aabe62cb8e75ff4ec22e1f72a"
 dependencies = [
- "ecdsa 0.17.0",
- "elliptic-curve 0.14.1",
+ "ecdsa 0.17.1",
+ "elliptic-curve 0.14.3",
  "primefield",
  "primeorder 0.14.0",
  "sha2 0.11.0",
@@ -6725,8 +6731,8 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d17b851e6b3e378ab4ecb07fa2ed23f4d15f075735f8fec9fa1e7bdce5f8301f"
 dependencies = [
- "ecdsa 0.17.0",
- "elliptic-curve 0.14.1",
+ "ecdsa 0.17.1",
+ "elliptic-curve 0.14.3",
  "fiat-crypto 0.3.0",
  "primefield",
  "primeorder 0.14.0",
@@ -6735,13 +6741,13 @@ dependencies = [
 
 [[package]]
 name = "p521"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ad64cc32c2dc466317c12ee5853e61f159f9eab1fe7efade0395dc2e7b43449"
+checksum = "8e6634cd83c1e13e476d1ffefb06c9c070ec60c3f556cd6f5191fe495759dc08"
 dependencies = [
  "base16ct 1.0.0",
- "ecdsa 0.17.0",
- "elliptic-curve 0.14.1",
+ "ecdsa 0.17.1",
+ "elliptic-curve 0.14.3",
  "primefield",
  "primeorder 0.14.0",
  "sha2 0.11.0",
@@ -7445,13 +7451,15 @@ checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 
 [[package]]
 name = "prefix-trie"
-version = "0.8.4"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cf6e3177f0684016a5c209b00882e15f8bdd3f3bb48f0491df10cd102d0c6e7"
+checksum = "77fe9ec8fb906114b52bc2e9aa142ac11817d0fcd33a32fb2feb94d823ad9a4d"
 dependencies = [
+ "array-const-fn-init",
  "either",
  "ipnet",
  "num-traits",
+ "smallvec",
 ]
 
 [[package]]
@@ -7470,7 +7478,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c555a6e4eb7d4e158fcb028c835c3b8642206ddc279b5c6b202ef9a8bdb592f4"
 dependencies = [
- "crypto-bigint 0.7.5",
+ "crypto-bigint 0.7.12",
  "crypto-common 0.2.2",
  "ff 0.14.0",
  "rand_core 0.10.1",
@@ -7493,7 +7501,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06"
 dependencies = [
- "elliptic-curve 0.14.1",
+ "elliptic-curve 0.14.3",
  "once_cell",
  "primefield",
  "serdect 0.4.3",
@@ -7662,9 +7670,9 @@ dependencies = [
 
 [[package]]
 name = "quinn"
-version = "0.11.9"
+version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9e20a958963c291dc322d98411f541009df2ced7b5a4f2bd52337638cfccf20"
+checksum = "4051e23e9185c255a7e33ef59cdbca87a22d359052eecd22fc6b901fb37d9d11"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -7682,9 +7690,9 @@ dependencies = [
 
 [[package]]
 name = "quinn-proto"
-version = "0.11.16"
+version = "0.11.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f4bfc015262b9df63c8845072ce59068853ff5872180c2ce2f13038b970e560"
+checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
  "bytes",
  "getrandom 0.4.2",
@@ -7704,9 +7712,9 @@ dependencies = [
 
 [[package]]
 name = "quinn-udp"
-version = "0.5.14"
+version = "0.5.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "addec6a0dcad8a8d96a771f815f0eaf55f9d1805756410b39f5fa81332574cbd"
+checksum = "af66907df18639dcf4db56ca65490cabc4b27a97dbadd96f2926cca73298f016"
 dependencies = [
  "cfg_aliases",
  "libc",
@@ -8170,7 +8178,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4a459cddafb3fe76b31fd8f1108007566c40301feb64dc7b54656eb7388172b"
 dependencies = [
- "crypto-bigint 0.7.5",
+ "crypto-bigint 0.7.12",
  "hmac 0.13.0",
 ]
 
@@ -8226,7 +8234,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-api"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8281,7 +8289,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-config"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "config",
  "serde",
@@ -8291,7 +8299,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-db"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "bson",
  "chrono",
@@ -8306,7 +8314,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-mod-chat"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8327,7 +8335,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-mod-conference"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8357,7 +8365,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-mod-fleet"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8378,6 +8386,7 @@ dependencies = [
  "roomler-ai-remote-control",
  "roomler-ai-services",
  "roomler-core",
+ "roomler-fetch",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -8389,7 +8398,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-mod-network"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8419,7 +8428,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-mod-remote"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8441,7 +8450,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-mod-saas"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "anyhow",
  "axum",
@@ -8464,7 +8473,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-remote-control"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.1",
@@ -8488,7 +8497,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-services"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "anyhow",
  "argon2 0.5.3",
@@ -8531,7 +8540,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-tests"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8580,7 +8589,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-tunnel-core"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8604,6 +8613,7 @@ dependencies = [
  "roomler-localapi",
  "roomler-log-capture",
  "roomler-no-wait",
+ "roomler-os-lookup",
  "rustls",
  "serde",
  "serde_json",
@@ -8612,7 +8622,7 @@ dependencies = [
  "smoltcp",
  "socket2 0.5.10",
  "subtle",
- "system-configuration",
+ "system-configuration 0.7.0",
  "system-configuration-sys",
  "tcp-turn-conn",
  "thiserror 2.0.18",
@@ -8629,14 +8639,14 @@ dependencies = [
 
 [[package]]
 name = "roomler-boot-ops"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "roomler-cli"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8654,6 +8664,7 @@ dependencies = [
  "reqwest 0.12.28",
  "roomler-ai-remote-control",
  "roomler-ai-tunnel-core",
+ "roomler-fetch",
  "roomler-log-capture",
  "roomler-node-core",
  "rpassword",
@@ -8677,7 +8688,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-cli-shim"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "embed-resource",
  "libc",
@@ -8686,7 +8697,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-core"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8717,7 +8728,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-desktop"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "anyhow",
  "gethostname 0.5.0",
@@ -8746,8 +8757,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "roomler-fetch"
+version = "0.4.274"
+dependencies = [
+ "anyhow",
+ "rand 0.9.4",
+ "reqwest 0.12.28",
+ "tokio",
+]
+
+[[package]]
 name = "roomler-localapi"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "async-trait",
  "libc",
@@ -8761,7 +8782,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-log-capture"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "tracing",
  "tracing-subscriber",
@@ -8769,7 +8790,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-msi-ca"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "embed-resource",
  "roomler-boot-ops",
@@ -8779,7 +8800,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-no-wait"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "anyhow",
  "tempfile",
@@ -8789,7 +8810,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-node-core"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "anyhow",
  "bson",
@@ -8803,6 +8824,7 @@ dependencies = [
  "roomler-localapi",
  "roomler-log-capture",
  "roomler-no-wait",
+ "roomler-os-lookup",
  "serde",
  "serde_ignored",
  "serde_json",
@@ -8819,8 +8841,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "roomler-os-lookup"
+version = "0.4.274"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "roomler-setup"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -8833,6 +8862,7 @@ dependencies = [
  "reqwest 0.12.28",
  "roomler-ai-remote-control",
  "roomler-cli",
+ "roomler-fetch",
  "roomler-localapi",
  "roomler-log-capture",
  "roomler-node-core",
@@ -8859,7 +8889,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-setup-core"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -8868,6 +8898,7 @@ dependencies = [
  "futures",
  "hex",
  "reqwest 0.12.28",
+ "roomler-fetch",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -8882,7 +8913,7 @@ dependencies = [
 
 [[package]]
 name = "roomlerd"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "anyhow",
  "arboard",
@@ -8936,8 +8967,10 @@ dependencies = [
  "roomler-ai-tunnel-core",
  "roomler-boot-ops",
  "roomler-cli",
+ "roomler-fetch",
  "roomler-log-capture",
  "roomler-node-core",
+ "roomler-os-lookup",
  "russh",
  "scrap",
  "serde",
@@ -8968,7 +9001,7 @@ dependencies = [
 
 [[package]]
 name = "roomlerdw"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "embed-resource",
  "roomler-no-wait",
@@ -9054,16 +9087,16 @@ dependencies = [
  "bytes",
  "cbc 0.2.1",
  "cipher 0.5.2",
- "crypto-bigint 0.7.5",
+ "crypto-bigint 0.7.12",
  "ctr 0.10.1",
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "data-encoding",
  "delegate",
  "der 0.8.1",
  "digest 0.11.3",
- "ecdsa 0.17.0",
+ "ecdsa 0.17.1",
  "ed25519-dalek 3.0.0",
- "elliptic-curve 0.14.1",
+ "elliptic-curve 0.14.3",
  "enum_dispatch",
  "futures",
  "generic-array 1.4.2",
@@ -9236,9 +9269,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.40"
+version = "0.23.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef86cd5876211988985292b91c96a8f2d298df24e75989a43a3c73f2d4d8168b"
+checksum = "4ac0e747c10d93d873fd4c50b26ef47ad92d1bfb48f6922003bb514070f6e88c"
 dependencies = [
  "log",
  "once_cell",
@@ -10018,9 +10051,9 @@ dependencies = [
 
 [[package]]
 name = "smallvec"
-version = "1.15.1"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "smol_str"
@@ -10653,6 +10686,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "system-configuration"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "501336eb7ba9e417300a6a0fa985721065467aa83a6dcf0422a8e43e4c0328fa"
+dependencies = [
+ "bitflags 2.13.1",
+ "core-foundation 0.10.1",
+ "system-configuration-sys",
+]
+
+[[package]]
 name = "system-configuration-sys"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11071,7 +11115,7 @@ dependencies = [
 
 [[package]]
 name = "tcp-turn-conn"
-version = "0.4.271"
+version = "0.4.274"
 dependencies = [
  "async-trait",
  "log",
@@ -12003,9 +12047,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna 1.1.0",

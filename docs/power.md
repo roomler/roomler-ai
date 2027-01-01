@@ -203,9 +203,9 @@ sequenceDiagram
 `PowerBrief { policy, on_ac?, held }`
 ([`models.rs:2438`](../crates/remote_control/src/models.rs#L2438)) rides the
 heartbeat as an optional `power`
-([`signaling.rs:727`](../crates/remote_control/src/signaling.rs#L727)). It is a
+([`signaling.rs:735`](../crates/remote_control/src/signaling.rs#L735)). It is a
 claim by the device, shown and never enforced on. The keeper publishes it before
-anything connects ([`app.rs:5654`](../agents/roomlerd/src/app.rs#L5654)) and
+anything connects ([`app.rs:5624`](../agents/roomlerd/src/app.rs#L5624)) and
 after every pass, with what it actually holds, not what it wanted
 ([`power.rs:371`](../agents/roomlerd/src/power.rs#L371)). A request the OS has
 not answered yet holds nothing (§1.1).
@@ -233,7 +233,7 @@ every live control connection its goodbye
 |---|---|---|---|
 | Linux | logind `PrepareForSleep(true)` ([`sleep_notice.rs:597`](../agents/roomlerd/src/sleep_notice.rs#L597)) | while we hold the delay inhibitor (`InhibitDelayMaxSec`, 5 s by default), else not at all | 3.2 s |
 | Windows | `PowerRegisterSuspendResumeNotification`, `PBT_APMSUSPEND` ([`sleep_notice.rs:736`](../agents/roomlerd/src/sleep_notice.rs#L736)) | for the callback, about 2 s | 1.5 s |
-| macOS | `IORegisterForSystemPower`, `kIOMessageSystemWillSleep` ([`sleep_notice.rs:811`](../agents/roomlerd/src/sleep_notice.rs#L811)) | until `IOAllowPowerChange`, 30 s at most | 1.5 s |
+| macOS | `IORegisterForSystemPower`, `kIOMessageSystemWillSleep` ([`sleep_notice.rs:836`](../agents/roomlerd/src/sleep_notice.rs#L836)) | until `IOAllowPowerChange`, 30 s at most | 1.5 s |
 
 The connection's own arm sends the frame, says it has gone out, closes every
 WebRTC peer and tunnel peer, and closes the socket
@@ -270,8 +270,8 @@ sleep would say hello again and erase the reason.
 
 | surface | field | reads |
 |---|---|---|
-| `roomler status` | `power` ([`lib.rs:227`](../crates/localapi/src/lib.rs#L227)) | `policy on-ac, on mains — held awake`, `policy never — held awake for a live session`, or `policy never — free to sleep (a sleep reads "asleep" in the device lists)`. On a Mac a held line adds `; a closed lid still sleeps a Mac with no external display` ([`localclient.rs:2490`](../agents/roomler-cli/src/localclient.rs#L2490)) |
-| `roomler devices` | `asleep_since` | `◌ … asleep` instead of `offline` ([`localclient.rs:3545`](../agents/roomler-cli/src/localclient.rs#L3545)) |
+| `roomler status` | `power` ([`lib.rs:232`](../crates/localapi/src/lib.rs#L232)) | `policy on-ac, on mains — held awake`, `policy never — held awake for a live session`, or `policy never — free to sleep (a sleep reads "asleep" in the device lists)`. On a Mac a held line adds `; a closed lid still sleeps a Mac with no external display` ([`localclient.rs:2490`](../agents/roomler-cli/src/localclient.rs#L2490)) |
+| `roomler devices` | `asleep_since` | `◌ … asleep` instead of `offline` ([`localclient.rs:3549`](../agents/roomler-cli/src/localclient.rs#L3549)) |
 | the dashboard's devices grid | `sleep { since, power }` ([`device.rs:123`](../crates/api/src/routes/device.rs#L123)) | an `asleep` chip with `mdi-sleep`; its title says since when, the posture, and how to keep the device reachable ([`devicePresence.ts:97`](../ui/src/utils/devicePresence.ts#L97) `sleepTitle`) |
 | the sidebar's device list | `presence` | a grey dot and a disabled row, the same as offline. It has no words, and nothing can connect to a sleeping device anyway; the grid says which it is |
 | the admin agent API | `power`, `sleep` ([`agent.rs:1383`](../crates/modules/fleet/src/agent.rs#L1383)) | the posture as last reported, and the notice on a device that is not online. ⚠️ The grid's route has `sleep` and no `power`, so a read of `power` belongs here |

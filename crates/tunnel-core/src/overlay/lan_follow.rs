@@ -89,7 +89,7 @@ fn kind_in(net: &std::path::Path, name: &str) -> Kind {
 }
 
 /// The addresses of this host that a bind would read
-/// (`direct::gather_lan_ips`), each list sorted.
+/// (`direct::lan_interfaces_in`), each list sorted.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Lan {
     /// Those worth a direct socket ([`addresses`]).
@@ -102,7 +102,7 @@ pub struct Lan {
 
 /// Which addresses are worth a direct socket: those of `seen` (interface,
 /// index, address, prefix length) that a computer on the LAN can reach this
-/// host on. Always some of `direct::gather_lan_ips`'s, or a rebuild would not
+/// host on. Always some of `direct::lan_interfaces_in`'s, or a rebuild would not
 /// bring what it was made for.
 ///
 /// * The interface is no container's, VPN's or other virtual one by its name
@@ -251,14 +251,14 @@ pub(crate) fn rest(since: Option<Instant>, spacing: Duration, now: Instant) -> D
 pub(crate) struct Pace {
     last: Option<Instant>,
     spacing: Duration,
+    /// The spacing after a quiet spell, and the longest.
+    from: Duration,
+    to: Duration,
 }
 
 impl Default for Pace {
     fn default() -> Self {
-        Self {
-            last: None,
-            spacing: REBUILD_COOLDOWN,
-        }
+        Self::between(REBUILD_COOLDOWN, Self::SLOWEST)
     }
 }
 
@@ -271,10 +271,32 @@ impl Pace {
     /// either goes by the pace. Also until the next look while a rebuild runs.
     pub(crate) const SOON: Duration = Duration::from_secs(5);
 
+    /// #5346 — where the system says that an address changed: Windows says it in two, the
+    /// old one gone and the new one there a moment later. The second is not to wait for
+    /// 30 s, and a host whose addresses never rest is back at that spacing soon. Where
+    /// every rebuild closes every socket (`ROOMLERD_OVERLAY_KEEP_SOCKETS=0`) it does wait
+    /// them: the two would cut each pair twice within seconds.
+    pub(crate) fn told_by_the_system() -> Self {
+        let from = match super::direct::keep_sockets_enabled() {
+            true => Self::SOON,
+            false => REBUILD_COOLDOWN,
+        };
+        Self::between(from, REBUILD_COOLDOWN)
+    }
+
+    fn between(from: Duration, to: Duration) -> Self {
+        Self {
+            last: None,
+            spacing: from,
+            from,
+            to,
+        }
+    }
+
     /// How long a rebuild for a changed address still has to wait at `now`.
     /// `any` is when the last rebuild for whatever reason ended.
     pub(crate) fn wait(&self, any: Option<Instant>, now: Instant) -> Duration {
-        rest(self.last, self.spacing, now).max(rest(any, REBUILD_COOLDOWN, now))
+        rest(self.last, self.spacing, now).max(rest(any, self.from, now))
     }
 
     /// A rebuild for a changed address starts at `now`.
@@ -283,9 +305,9 @@ impl Pace {
             .last
             .is_some_and(|t| now.saturating_duration_since(t) <= self.spacing * 2);
         self.spacing = if right_behind {
-            (self.spacing * 2).min(Self::SLOWEST)
+            (self.spacing * 2).min(self.to)
         } else {
-            REBUILD_COOLDOWN
+            self.from
         };
         self.last = Some(now);
     }
@@ -620,9 +642,8 @@ mod tests {
 
     /// The rebuilds of `hours` on a host that gets a new address every
     /// `every` seconds, each one looked at again when it is due.
-    fn rebuilds(every: u64, hours: u64) -> Vec<u64> {
+    fn rebuilds(mut pace: Pace, every: u64, hours: u64) -> Vec<u64> {
         let start = Instant::now();
-        let mut pace = Pace::default();
         let mut at = Vec::new();
         for s in 0..hours * 3600 {
             let now = start + Duration::from_secs(s);
@@ -639,7 +660,7 @@ mod tests {
     /// #5336 — the pace on hosts whose own address changes without end.
     #[test]
     fn a_host_whose_addresses_never_rest_is_bound_anew_every_five_minutes_at_most() {
-        let storm = rebuilds(4, 1);
+        let storm = rebuilds(Pace::default(), 4, 1);
         assert_eq!(storm[..6], [0, 30, 90, 210, 450, 750], "the first ones");
         assert!(storm.len() <= 15, "{} in an hour: {storm:?}", storm.len());
         assert!(
@@ -648,10 +669,27 @@ mod tests {
         );
 
         // Somebody who walks between two networks waits for nothing.
-        let walk = rebuilds(125, 1);
+        let walk = rebuilds(Pace::default(), 125, 1);
         assert!(
             walk.iter().all(|s| s % 125 == 0) && walk.len() == 29,
             "{walk:?}"
+        );
+    }
+
+    /// #5346 — where the system tells of an address, the next change waits 5 s, and a
+    /// host whose addresses never rest is bound anew every 30 s, as before.
+    #[test]
+    fn the_second_half_of_a_change_waits_five_seconds_and_a_storm_thirty() {
+        let storm = rebuilds(Pace::told_by_the_system(), 1, 1);
+        assert_eq!(storm[..6], [0, 5, 15, 35, 65, 95], "the first ones");
+        assert!(storm.len() <= 123, "{} in an hour", storm.len());
+        let pace = Pace::told_by_the_system();
+        let resumed = Instant::now();
+        let soon = pace.wait(Some(resumed), resumed + Duration::from_secs(1));
+        assert_eq!(
+            soon,
+            Duration::from_secs(4),
+            "behind another reason's rebuild"
         );
     }
 

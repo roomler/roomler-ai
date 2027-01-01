@@ -95,6 +95,7 @@ FR-91=5   # #1880 closed 2026-12-26 by the operator's ruling of that day: the bl
 FR-161=8   # #4573 closed 2026-12-26 by the operator's ruling of that day: the installed tools stay, the rest is not worth more work. AC12 missed its weekly bar at D+14; AC11 was accepted as not met on 2026-12-23.
 FR-166=1   # #4928 closed 2026-12-26 by the operator's ruling of that day: about 15 min for a warm run are accepted (median 14.8 on 2026-12-23), P5 is not built. AC4 missed its bar by a second.
 FR-68=3   # #1272 closed 2026-12-23: AC2, an old subnet router in an organization with two blocks, waits on the flag; AC13 and AC14, one subnet in two organizations, are not built.
+FR-108=4   # #2322 closed 2026-12-31 on the operator's word: AC9 to AC12 are P4's, several displays, which the operator dropped on 2026-12-23. Not built. No live device reported a second display.
 
 # ── nodocs: bound by the docs-before-close rule, and no docs criterion ───────
 #

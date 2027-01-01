@@ -29,7 +29,7 @@ Anchors are master `1e29eeae6` (2026-11-11). "Code" means read in the tree; "inf
   itself, anyone else refused (`agents/roomlerd/src/capture/portal/mod.rs:1407-1415`, `spawn_in_session` `:1417`).
 - **The shape exists on a Mac** (code and field): FR-43's root daemon starts a worker in the person's session,
   `run --supervised --unenrolled`, and serves sessions through it over `/var/run/roomler-delegate`, field-verified
-  on 0.4.200 (`docs/fr/FR-43-macos-single-enrollment.md:470-664`).
+  on 0.4.200 (`docs/fr/FR-43-macos-single-enrollment.md:480-674`).
 - **Not read by anyone yet**: what a Linux worker would need from the person's session on Wayland (portal or
   mutter, which need the session bus) against X11 (`DISPLAY`, `XAUTHORITY`); whether one worker per graphical
   session is enough under fast user switching; what the one-daemon rule (`docs/multi-org.md:35-51`) allows a

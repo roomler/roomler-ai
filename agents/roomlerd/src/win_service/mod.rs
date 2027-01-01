@@ -876,6 +876,15 @@ fn stop_pending_status() -> ServiceStatus {
     }
 }
 
+/// Whether the installed service runs or is starting. Asks the service manager
+/// and waits for its answer: never on a start's way to its first dial (#3473).
+pub fn is_up() -> bool {
+    matches!(
+        status(),
+        Ok(InstalledStatus::Running | InstalledStatus::StartPending)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -994,6 +1003,7 @@ mod tests {
         let rec = drive(firewall::FirewallPrep {
             skipped: false,
             rule_installed: true,
+            rule_already_current: false,
             blocks_removed: 2,
         });
         assert_eq!(rec.calls, ["firewall_prep", "spawn_supervisor"]);
@@ -1006,6 +1016,10 @@ mod tests {
     fn startup_sequence_spawns_the_supervisor_whatever_the_firewall_prep_reports() {
         for prep in [
             firewall::FirewallPrep::default(), // nothing installed, nothing removed
+            firewall::FirewallPrep {
+                rule_already_current: true,
+                ..firewall::FirewallPrep::default()
+            },
             firewall::FirewallPrep {
                 skipped: true,
                 ..firewall::FirewallPrep::default()

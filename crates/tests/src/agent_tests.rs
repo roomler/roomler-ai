@@ -1007,27 +1007,28 @@ async fn join_org_pushes_a_live_device_into_a_second_organization() {
     let primary = spawn_agent_signaling(cfg.clone(), stop_rx.clone());
 
     // Install the join runtime the way `run_cmd` does: a temp config file,
-    // a fresh write lock, and a spawner that supervises the appended org
-    // exactly like a boot-time one.
+    // a fresh write lock, and the owner of the additional orgs' loops, which
+    // starts the appended org's like one of the daemon's start.
     let dir = tempfile::tempdir().unwrap();
     let cfg_path = dir.path().join("config.toml");
     roomlerd::config::save(&cfg_path, &cfg).unwrap();
-    let spawn_rx = stop_rx.clone();
+    let loops = std::sync::Arc::new(roomlerd::org_loops::OrgLoops::new(
+        &cfg,
+        stop_rx.clone(),
+        Box::new(|org, org_cfg, stop| {
+            let ctx = signaling::OrgCtx::secondary(
+                &org.label,
+                roomlerd::token_slot::TokenSlot::new(org.agent_token.clone()),
+            );
+            spawn_agent_signaling_as(ctx, org_cfg, stop)
+        }),
+        Box::new(|_| Box::pin(async {})),
+    ));
     roomlerd::org_join::install(roomlerd::org_join::JoinRuntime {
         config_path: cfg_path.clone(),
         write_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         gate: roomlerd::one_row::write::Gate::off(),
-        spawn_org: Box::new(move |org, org_cfg| {
-            spawn_agent_signaling_as(
-                signaling::OrgCtx::secondary(
-                    &org.label,
-                    roomlerd::token_slot::TokenSlot::new(org.agent_token.clone()),
-                ),
-                org_cfg,
-                spawn_rx.clone(),
-            );
-            true
-        }),
+        loops: loops.clone(),
     });
 
     // Wait for the device to be online in the source org — the push needs a

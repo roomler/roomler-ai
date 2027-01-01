@@ -25,6 +25,8 @@
 //! key never leaves the node; the base64 public key is registered with
 //! the coordination server and distributed in the netmap.
 
+/// #3471 — this computer's own addresses: the one place that asks for them.
+pub mod adapters;
 pub mod bridge;
 /// Multi-org v2 — the process-wide shared direct-carrier plane: one stable
 /// socket set for EVERY org engine, inbound demultiplexed by WireGuard
@@ -82,6 +84,12 @@ pub(crate) mod path;
 /// FR-97 P1b — a Mac serves as an exit or subnet router through pf.
 pub(crate) mod pf;
 pub mod relay_link;
+/// #3471 — Windows' calls about routes and interfaces, each timed for the route
+/// guard's pass it is part of.
+#[cfg(all(feature = "overlay-l3", windows))]
+mod route_calls;
+#[cfg_attr(not(feature = "overlay-l3"), allow(dead_code))]
+pub(crate) mod route_pass;
 pub mod router;
 pub mod runtime;
 /// FR-110 — the buffers a carrier socket asks for. At the OS default the

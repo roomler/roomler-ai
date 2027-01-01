@@ -2867,12 +2867,15 @@ mod system {
     /// wintun adapter (looked up by LUID via `AsyncDevice::tun_luid`).
     #[cfg(windows)]
     mod winroute {
+        use crate::overlay::route_calls::{
+            CreateIpForwardEntry2, DeleteIpForwardEntry2, GetIpForwardEntry2, GetIpForwardTable2,
+            SetIpForwardEntry2,
+        };
         use std::net::{IpAddr, Ipv4Addr};
         use windows_sys::Win32::Foundation::{ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR};
         use windows_sys::Win32::NetworkManagement::IpHelper::{
-            ConvertInterfaceLuidToGuid, ConvertInterfaceLuidToIndex, CreateIpForwardEntry2,
-            DeleteIpForwardEntry2, FreeMibTable, GetIpForwardEntry2, GetIpForwardTable2,
-            InitializeIpForwardEntry, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, SetIpForwardEntry2,
+            ConvertInterfaceLuidToGuid, ConvertInterfaceLuidToIndex, FreeMibTable,
+            InitializeIpForwardEntry, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
         };
         use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
         use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET};
@@ -3151,6 +3154,10 @@ mod system {
             // SAFETY: GetIpForwardEntry2 matches on LUID + prefix + next-hop
             // and fills the row on success.
             let rc = unsafe { GetIpForwardEntry2(&mut probe) };
+            // #3471 — the overlay ended while Windows answered: this is no strike.
+            if !crate::overlay::route_pass::may_write() {
+                return Ok(());
+            }
             if rc != NO_ERROR {
                 // Absent. Normal on the FIRST install; a STRIKE afterwards —
                 // something outside this process deleted a row we wrote (CORPLAP
@@ -3636,7 +3643,7 @@ mod system {
         /// this process's own-LUID registry, but their alias carries our
         /// naming. `None` when the LUID has no alias (a gone adapter).
         pub fn alias_for_luid(luid: u64) -> Option<String> {
-            use windows_sys::Win32::NetworkManagement::IpHelper::ConvertInterfaceLuidToAlias;
+            use crate::overlay::route_calls::ConvertInterfaceLuidToAlias;
             use windows_sys::Win32::NetworkManagement::Ndis::IF_MAX_STRING_SIZE;
             let l = NET_LUID_LH { Value: luid };
             let mut buf = [0u16; IF_MAX_STRING_SIZE as usize + 1];
@@ -3691,7 +3698,7 @@ mod system {
         /// conversations, so it reports nothing for relay-carried peers
         /// (which is exactly the set that was captured on corplap).
         pub fn best_route_luid(dst: IpAddr) -> Option<u64> {
-            use windows_sys::Win32::NetworkManagement::IpHelper::GetBestRoute2;
+            use crate::overlay::route_calls::GetBestRoute2;
             // SAFETY: out-params are written on success; the destination is
             // a fully-initialised SOCKADDR_INET.
             unsafe {
@@ -3719,7 +3726,7 @@ mod system {
         /// next-hop): no usable gateway, same verdict the parser reached by
         /// skipping non-address gateway columns.
         pub fn best_route(dst: IpAddr) -> Option<(u32, IpAddr)> {
-            use windows_sys::Win32::NetworkManagement::IpHelper::GetBestRoute2;
+            use crate::overlay::route_calls::GetBestRoute2;
             // SAFETY: out-params are written on success; the destination is a
             // fully-initialised SOCKADDR_INET.
             unsafe {
@@ -3947,9 +3954,9 @@ mod system {
         }
 
         fn set_iface_metric_family(luid: u64, family: u16, metric: u32) -> std::io::Result<()> {
+            use crate::overlay::route_calls::{GetIpInterfaceEntry, SetIpInterfaceEntry};
             use windows_sys::Win32::NetworkManagement::IpHelper::{
-                GetIpInterfaceEntry, InitializeIpInterfaceEntry, MIB_IPINTERFACE_ROW,
-                SetIpInterfaceEntry,
+                InitializeIpInterfaceEntry, MIB_IPINTERFACE_ROW,
             };
             // SAFETY: Initialize fills valid defaults; Get fills the row for
             // (family, luid); Set writes the mutated copy back.
@@ -6492,13 +6499,15 @@ mod system {
     /// Change B — every IPv4 address on every interface EXCEPT the overlay
     /// adapter itself (matched by interface NAME, as are the sibling orgs' own
     /// adapters, #1237 below) and loopback. Deliberately
-    /// UNFILTERED otherwise — unlike `direct::gather_lan_ips`, which *skips*
+    /// UNFILTERED otherwise — unlike `direct::lan_interfaces_in`, which *skips*
     /// CGNAT addresses, because an ISP-CGNAT WAN address is exactly what the
     /// floor gate must detect. `None` when enumeration fails OR the overlay
     /// adapter can't be identified — the caller treats both as WITHHOLD.
     #[cfg(windows)]
     fn non_overlay_v4_addrs(overlay_if: &str) -> Option<Vec<Ipv4Addr>> {
-        let addrs = if_addrs::get_if_addrs().ok()?;
+        let addrs =
+            crate::overlay::route_pass::asks("GetAdaptersAddresses", if_addrs::get_if_addrs)
+                .ok()?;
         // #1237 — a per-org SIBLING adapter (`roomler-<org>`) carries an
         // overlay address on a DIFFERENT interface than `overlay_if`, so the
         // old single-name filter counted it as a foreign CGNAT address and
@@ -6977,14 +6986,15 @@ mod system {
             #[cfg(target_os = "macos")]
             {
                 let (subnet, if_name) = (cidr.to_string(), self.if_name.clone());
-                let outcome =
-                    tokio::task::spawn_blocking(move || bsd_subnet_restore(&subnet, &if_name))
-                        .await
-                        .map_err(|e| std::io::Error::other(e.to_string()))
-                        .and_then(|read| read)
-                        .and_then(|(held, complaint)| {
-                            super::bsd_subnet_outcome(&held, complaint.as_deref())
-                        });
+                let outcome = crate::overlay::route_pass::blocking(move || {
+                    bsd_subnet_restore(&subnet, &if_name)
+                })
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))
+                .and_then(|read| read)
+                .and_then(|(held, complaint)| {
+                    super::bsd_subnet_outcome(&held, complaint.as_deref())
+                });
                 self.subnet_restored(cidr, outcome)
             }
             #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
@@ -7025,6 +7035,11 @@ mod system {
                 let safe = non_overlay_v4_addrs(&self.if_name).is_some_and(|addrs| {
                     super::floor_safe(&addrs, self.uplink_v4().map(|r| r.gateway), (net, plen))
                 });
+                // #3471 — the overlay ended while Windows answered: nothing is
+                // written, and nothing is remembered as written.
+                if !crate::overlay::route_pass::may_write() {
+                    return;
+                }
                 // Log the DECISION only on a flip — the wave re-runs this
                 // every 2–30 s, per block (a shared multi-org device carries
                 // one independently-flipping decision per org's block).
@@ -7090,6 +7105,9 @@ mod system {
                         winroute::evict_foreign_in_block_v4(ours, net, plen);
                     } else {
                         let fp = winroute::foreign_in_block_fp(ours, net, plen);
+                        if !crate::overlay::route_pass::may_write() {
+                            return;
+                        }
                         let changed = {
                             let mut st = self.in_block_fp.lock().unwrap_or_else(|e| e.into_inner());
                             match st.iter_mut().find(|(b, _)| *b == (net, plen)) {
@@ -7106,6 +7124,13 @@ mod system {
                         };
                         if changed && fp != 0 {
                             winroute::evict_foreign_in_block_v4(ours, net, plen);
+                            // #3471 — cut short by the overlay's end: the next
+                            // one on this adapter evicts what is left.
+                            if !crate::overlay::route_pass::may_write() {
+                                let mut st =
+                                    self.in_block_fp.lock().unwrap_or_else(|e| e.into_inner());
+                                st.retain(|(b, _)| *b != (net, plen));
+                            }
                         }
                     }
                 }
@@ -7131,13 +7156,17 @@ mod system {
                         std::net::IpAddr::V4(gw) => Some(gw),
                         std::net::IpAddr::V6(_) => None,
                     });
-                let Ok(decision) = tokio::task::spawn_blocking(move || {
+                let Ok(decision) = crate::overlay::route_pass::blocking(move || {
                     decide_utun_block(&if_name, (net, plen), held_gateway)
                 })
                 .await
                 else {
                     return;
                 };
+                // #3471 — decided for an overlay that has ended: nothing was written.
+                if !crate::overlay::route_pass::may_write() {
+                    return;
+                }
                 let routed = decision.gate.is_ok();
                 let flipped = {
                     let mut st = self
@@ -7215,7 +7244,7 @@ mod system {
                             .is_some_and(|luid| luid != ours)
                     })
                     .collect();
-                if stolen.is_empty() {
+                if stolen.is_empty() || !crate::overlay::route_pass::may_write() {
                     return;
                 }
                 // Something outranks us for real destinations. The metric is
@@ -7255,6 +7284,9 @@ mod system {
                 } else {
                     let mut done = Vec::new();
                     for ip in &still {
+                        if !crate::overlay::route_pass::may_write() {
+                            return;
+                        }
                         {
                             let mut set = self.escalated.lock().unwrap_or_else(|e| e.into_inner());
                             if !set.insert(*ip) {
@@ -8030,7 +8062,7 @@ mod system {
     }
 
     /// FR-97 P0e — remove the exit-client pins a run recorded and did not
-    /// remove (see [`crate::overlay::host_ledger::purge`], the one caller).
+    /// remove (see [`crate::overlay::host_ledger::purge`] and `purge_at_start`).
     /// Synchronous and context-free like the purges above. Each arm removes a
     /// route only while it still matches the record: Linux and Windows delete
     /// the exact (address, next hop, interface) route, and macOS deletes only
@@ -8350,6 +8382,10 @@ mod system {
     /// `winroute`/`winaddr` IP Helper layers now.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn run_cmd(prog: &'static str, args: Vec<String>) -> std::io::Result<()> {
+        // #3471 — every one of them writes.
+        if !crate::overlay::route_pass::may_write() {
+            return Err(overlay_ended());
+        }
         tokio::task::spawn_blocking(move || {
             let out = std::process::Command::new(prog).args(&args).output()?;
             if out.status.success() {
@@ -8364,6 +8400,12 @@ mod system {
         })
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))?
+    }
+
+    /// #3471 — why the route guard's pass did not make a write.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn overlay_ended() -> std::io::Error {
+        std::io::Error::other("the overlay ended while the route guard was at work")
     }
 
     /// macOS — run one `route -n get …` and parse what it matched. `None` on
@@ -8808,7 +8850,11 @@ mod system {
             ),
             Err(_) => super::UtunBlockHeld::Unread,
         };
-        let step = super::utun_block_step(&gate, &held);
+        let step = if crate::overlay::route_pass::may_write() {
+            super::utun_block_step(&gate, &held)
+        } else {
+            super::UtunBlockStep::Nothing
+        };
         let complaint = match step {
             super::UtunBlockStep::Add => {
                 run_bringup("route", &super::bsd_block_add_args(net, plen, if_name)).1
@@ -8857,6 +8903,10 @@ mod system {
             ),
             Err(_) => super::UtunBlockHeld::Unread,
         };
+        // #3471 — the overlay ended while `route` answered.
+        if !crate::overlay::route_pass::may_write() {
+            return Err(overlay_ended());
+        }
         let mut complaint = None;
         for step in super::bsd_subnet_restore_writes(cidr, false, if_name, &held) {
             complaint = run_bringup("route", &step).1;
@@ -9233,6 +9283,21 @@ mod system {
     mod tests {
         use std::cell::Cell;
         use std::time::Duration;
+
+        /// #3471 — a program that writes is not started in a pass of the route guard
+        /// whose overlay has ended.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[test]
+        fn no_program_writes_in_a_pass_whose_overlay_has_ended() {
+            let runs = || {
+                let one = tokio::runtime::Builder::new_current_thread().build();
+                one.unwrap().block_on(super::run_cmd("true", vec![]))
+            };
+            runs().expect("outside of a pass it runs");
+            let refused = crate::overlay::route_pass::tests::in_an_ended_pass(runs);
+            let why = refused.expect_err("it ran").to_string();
+            assert!(why.starts_with("the overlay ended"), "{why}");
+        }
 
         /// corplap route war — the in-block eviction's targeting rule. The
         /// safety property under test: ONLY prefixes that fit entirely
