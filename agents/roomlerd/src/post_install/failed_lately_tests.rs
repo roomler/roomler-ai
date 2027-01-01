@@ -588,11 +588,12 @@ fn a_service_settle_is_shorter_than_the_cooldown() {
 /// by then, and an ephemeral device deletes itself (`updater::should_self_unenroll`).
 #[test]
 fn a_stop_during_a_long_install_is_not_taken_for_a_persons() {
-    let may = |outcome: &InstallOutcome, written: u64, now: u64| {
+    let may_beside = |one_runs: bool, outcome: &InstallOutcome, written: u64, now: u64| {
         let dir = tempfile::tempdir().unwrap();
         let paths = [on_disk(dir.path(), outcome, written)];
-        an_install_may_stop_by(&paths, now, COOLDOWN)
+        an_install_may_stop_by(&paths, now, COOLDOWN, || one_runs)
     };
+    let may = |outcome: &InstallOutcome, written, now| may_beside(false, outcome, written, now);
     let window = crate::updater::UPDATE_STOP_WINDOW.as_secs();
     let life = WATCHER_LIFETIME.as_secs();
     let lately = COOLDOWN.as_secs();
@@ -603,6 +604,11 @@ fn a_stop_during_a_long_install_is_not_taken_for_a_persons() {
         !may(&at_work, STARTED, STARTED + life),
         "nobody is at work on it"
     );
+    // A lid was closed in the middle of it, for hours: the watcher did not count them,
+    // and it is at work.
+    for now in [STARTED + life, STARTED + 9 * life] {
+        assert!(may_beside(true, &at_work, STARTED, now), "{now}");
+    }
     // A clock that was set back.
     assert!(may(&at_work, STARTED, STARTED - 60));
     for status in [
@@ -614,8 +620,13 @@ fn a_stop_during_a_long_install_is_not_taken_for_a_persons() {
         let over = record(status.clone(), STARTED, Some(NOW));
         assert!(may(&over, NOW + 60, NOW + 60 + lately - 1), "{status:?}");
         assert!(!may(&over, NOW + 60, NOW + 60 + lately), "{status:?}");
+        // An install that runs then is another program's.
+        let beside = may_beside(true, &over, NOW + 60, NOW + 60 + lately);
+        assert!(!beside, "{status:?}");
     }
     let settled = record(InstallStatus::WatcherStopped, STARTED, Some(NOW));
     assert!(!may(&settled, NOW, NOW + 1));
-    assert!(!an_install_may_stop_by(&[], NOW, COOLDOWN), "no record");
+    assert!(!may_beside(true, &settled, NOW, NOW + 1));
+    let none = an_install_may_stop_by(&[], NOW, COOLDOWN, || true);
+    assert!(!none, "no record");
 }

@@ -2357,7 +2357,7 @@ jobs:
 
       # #5379 — the recovery of a stuck update, on the real Windows Installer:
       # what it does once its step, its client or its own process is ended is
-      # measured here, with two small installers (agents/roomlerd/tests/
+      # measured here, with three small installers (agents/roomlerd/tests/
       # stuck_install/), not assumed. In this lane because it has the test
       # binary: the code is the daemon's own, which no release program offers.
       # `#[ignore]`, so that no suite run on a person's PC starts an installer,

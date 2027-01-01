@@ -40,6 +40,8 @@ pub(in super::super) struct Package {
     pub(in super::super) registered: Box<dyn Fn() -> bool>,
     /// Start it once more. The answer is the client's process number.
     pub(in super::super) start: Box<dyn Fn(Again) -> anyhow::Result<u32>>,
+    /// Whether a run of it can be asked for every step of a product that is registered.
+    pub(in super::super) repeats: bool,
 }
 
 /// An install of ours, by the client that runs it.
@@ -172,7 +174,7 @@ fn end_one(process: &Process) -> End {
     } else if ok == 0 {
         End::Not(format!("error {refused}"))
     } else {
-        End::Not(format!("still there {} later", minutes(ENDS_WITHIN)))
+        End::Told
     }
 }
 
@@ -403,10 +405,10 @@ impl InstallHost for Ours {
     }
 
     fn end(&mut self, process: &Process, with_its_own: bool) -> End {
-        let its_own = match snapshot() {
-            Some(all) if with_its_own => started_by(process, &all),
-            _ => Vec::new(),
-        };
+        // Read only where it is used: the service's own process is ended right after the
+        // last look at the lock, and a list of the processes takes a while.
+        let all = with_its_own.then(snapshot).flatten();
+        let its_own = all.map_or_else(Vec::new, |all| started_by(process, &all));
         let ended = end_one(process);
         tracing::warn!(pid = process.pid, name = %process.name, ?ended, "a stuck install: told to end");
         if !matches!(ended, End::Not(_)) {
@@ -422,10 +424,15 @@ impl InstallHost for Ours {
         (self.package.registered)()
     }
 
-    fn start_again(&mut self, how: Again) -> Result<(), String> {
+    fn start_again(&mut self, how: Again) -> Result<Again, String> {
+        let how = if self.package.repeats {
+            how
+        } else {
+            Again::AsBefore
+        };
         let pid = (self.package.start)(how).map_err(|e| format!("{e:#}"))?;
         self.run = open(pid, 0);
-        Ok(())
+        Ok(how)
     }
 
     fn did_nothing(&mut self) {
@@ -460,6 +467,8 @@ impl Ours {
                 let release = (how == Again::EveryStep).then_some(release.as_str());
                 crate::updater::spawn_installer_as_flavour(&installer, flavour, release)
             }),
+            // It asks for them with `REINSTALL`, which it passes for this flavour alone.
+            repeats: per_machine,
         };
         let service = per_machine.then_some(crate::win_service::NEW_SERVICE_NAME);
         Some(Self::by(

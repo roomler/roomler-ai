@@ -24,22 +24,39 @@
 //!
 //! ## The steps
 //!
-//! 1. **The wait.** Ten minutes, as ever. After them it goes on while our own service
-//!    runs, for the device is online then: [`Limits::in_all`]. Once the service is
-//!    away it is ten minutes from there.
+//! 1. **The wait.** Ten minutes, as ever. With our own service away at their end the
+//!    installer is given up, also where the service went away only a moment before:
+//!    what follows looks whether it is at work ("Slow is not stuck", below). While the
+//!    service runs the wait goes on, for the device is online then
+//!    ([`Limits::in_all`]), and a service that goes away later gives it ten minutes
+//!    from there.
 //! 2. **Our client**, and a look at the lock.
 //! 3. **The step that hangs**: a child of the service's process that began after our
-//!    client did, has lived through the whole look and did nothing in it ("Slow is not
-//!    stuck", below). Never the helper of an installer's window part
-//!    ([`helps_a_window`]): that is another program's, and an installer whose helper is
-//!    ended stays stuck.
+//!    client did, has lived through the whole look and did nothing in it. A program
+//!    goes first and alone: it is what Windows Installer waits for, and the helper of
+//!    the library steps stands beside it idle, with steps still to come that would go
+//!    with it. That helper is ended only where no program is among those that hang.
+//!    Never the helper of an installer's window part ([`helps_a_window`]): that is
+//!    another program's, and an installer whose helper is ended stays stuck.
 //! 4. **The process of Windows Installer's service itself**, and only while the lock
 //!    is there and not held. An installer of another program that is open then ends
-//!    with 1603, so this comes last.
+//!    with 1603, so this comes last, and never right after the end of a step: a look
+//!    is between the two.
 //! 5. **The second try**, which is never ended.
 //!
 //! Every end is of one process, by its number and its start time: Windows gives the
-//! number of a process that has ended to a new one.
+//! number of a process that has ended to a new one. An end that Windows has taken
+//! counts, also where the process is still there some seconds later
+//! ([`End::Told`]): it goes once the system lets go of it, and the next look decides.
+//!
+//! ## Without administrator rights
+//!
+//! The process of Windows Installer's service is the system's, and Windows gives an
+//! ordinary process no look into it (error 5). Without it nothing says which processes
+//! are steps of ours. So in a per-user install without those rights the watcher can end
+//! only its own client. Slow and stuck cannot be told apart there either: what is left is
+//! to wait for the lock, for [`Limits::others`]. Once it is gone the package runs again,
+//! and with the lock still there it does not.
 //!
 //! ## Slow is not stuck
 //!
@@ -88,8 +105,11 @@ use super::{
 use crate::held_files::ANOTHER_INSTALL_RUNS;
 use std::time::Duration;
 
-/// The switch: `ROOMLERD_WATCHER_ONLY_OURS=0` brings back the way from before, which
-/// waits ten minutes whatever runs and then ends every `msiexec.exe`. It counts in
+/// The switch: `ROOMLERD_WATCHER_ONLY_OURS=0` brings back the way a stuck install was
+/// ENDED before: ten minutes whatever runs, then every `msiexec.exe`. The rest stays as
+/// it is now: what an install of ours at work is answered with
+/// (`failed_lately::our_install`), the record's two hours, the longer window for a stop
+/// that an install makes, and the three hours the staged package is kept. It counts in
 /// the watcher's own environment and in the service's `Environment`, like
 /// [`super::WATCHER_RELAUNCH_ENV`] (`missing_service::ServiceBefore::every_installer`).
 pub const ONLY_OURS_ENV: &str = "ROOMLERD_WATCHER_ONLY_OURS";
@@ -103,15 +123,17 @@ pub(super) fn only_ours_wanted(value: Option<&str>) -> bool {
 /// All of it is time in which the computer was awake.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Limits {
-    /// How long the installer gets at first, and how long with our service away.
+    /// How long the installer gets at first, and how long from when our service goes
+    /// away after that.
     pub(super) away: Duration,
     /// How long it gets in all while our service runs.
     pub(super) in_all: Duration,
     /// How long Windows Installer gets to come to an end by itself after each end
     /// of something. A step that lives through all of it and does nothing hangs.
     pub(super) look: Duration,
-    /// After how many such looks a step can be ended, before Windows Installer's own
-    /// process is.
+    /// How many such looks there are. After each but the last a step can be ended, and
+    /// after the last only Windows Installer's own process. One that went by because
+    /// somebody held the lock at its end counts too.
     pub(super) looks: u32,
     /// How long an install that is at work gets beside those, all such looks together.
     pub(super) at_work: Duration,
@@ -129,7 +151,9 @@ impl Limits {
         away: INSTALLER_BUDGET,
         in_all: Duration::from_secs(45 * 60),
         look: Duration::from_secs(60),
-        looks: 5,
+        // Our package has four program steps in an upgrade, each ended in a look of its
+        // own where something stops every program of ours, and the helper after them.
+        looks: 6,
         at_work: Duration::from_secs(15 * 60),
         others: Duration::from_secs(10 * 60),
         again: Duration::from_secs(20 * 60),
@@ -152,13 +176,14 @@ impl Limits {
     /// what the starts themselves take.
     #[cfg(test)]
     pub(super) fn longest(&self) -> Duration {
-        // One look more after Windows Installer's process was ended, and a breath of
-        // the same length before the once more. The last look of an install at work
-        // begins while something of that time is left. A limit is found out a poll late.
+        // One look more for a client that is slow to go, one after Windows Installer's
+        // process was ended, and a breath of the same length before the once more. The
+        // last look of an install at work begins while something of that time is left. A
+        // limit is found out a poll late.
         let polls = self.poll * (self.looks + 9);
         self.in_all
             + self.away
-            + self.look * (self.looks + 3)
+            + self.look * (self.looks + 4)
             + self.at_work
             + self.others
             + self.again
@@ -167,7 +192,8 @@ impl Limits {
     }
 }
 
-/// How long a process that was told to end gets to be gone.
+/// How long a process that was told to end gets to be gone, before it is
+/// [`End::Told`].
 pub(super) const ENDS_WITHIN: Duration = Duration::from_secs(5);
 
 /// How many processes can be ended, each with that wait: our client, a step in each
@@ -228,6 +254,10 @@ pub(super) struct Did {
 pub(super) enum End {
     /// It runs no longer: it was ended.
     Ended,
+    /// Windows took the end, and it was still there [`ENDS_WITHIN`] later. It does
+    /// nothing of its own any more, and goes once the system is through with what it had
+    /// asked for.
+    Told,
     /// It had ended before, or its number is another process's by now.
     WasGone,
     /// It runs on, and why.
@@ -266,8 +296,9 @@ pub(super) trait InstallHost {
     fn end(&mut self, process: &Process, with_its_own: bool) -> End;
     /// Whether the version this update is for is registered.
     fn registered(&mut self) -> bool;
-    /// Start the package again. It is the run that is waited for from then on.
-    fn start_again(&mut self, how: Again) -> Result<(), String>;
+    /// Start the package again, and say how it runs: not every one can be asked for
+    /// every step. It is the run that is waited for from then on.
+    fn start_again(&mut self, how: Again) -> Result<Again, String>;
     /// The try that was started ended with 1618, and did nothing.
     fn did_nothing(&mut self);
 }
@@ -276,13 +307,18 @@ pub(super) trait InstallHost {
 /// helper that runs library steps.
 pub(super) const INSTALLERS_FILE: &str = "msiexec.exe";
 
+/// Whether the process called `name` is one of Windows Installer's own.
+fn is_installers(name: &str) -> bool {
+    name.eq_ignore_ascii_case(INSTALLERS_FILE)
+}
+
 /// Whether the process called `name`, with this command line, is the helper of an
 /// installer's window part: Windows Installer runs the library steps that come before
 /// and after the windows in one, as a child of its service, however long the window
 /// stands open. Ours has no window part, so such a helper is another program's. A
 /// program that a step of ours runs can end its own arguments the same way.
 fn helps_a_window(name: &str, line: &str) -> bool {
-    name.eq_ignore_ascii_case(INSTALLERS_FILE) && line.trim_end().ends_with(" C")
+    is_installers(name) && line.trim_end().ends_with(" C")
 }
 
 /// From when on a process can have been started by the one created at `created`. One
@@ -438,7 +474,7 @@ impl<S: FnMut(&str)> Story<'_, S> {
 /// How [`free`] left Windows Installer.
 struct Freed {
     /// Our first try is over: finished, or taken back. Not where the service itself
-    /// was ended, or where nothing could be.
+    /// was ended, or where nothing could be or was.
     over: bool,
     /// A step of it was ended, so Windows may have gone on without what it does.
     cut: bool,
@@ -464,7 +500,16 @@ pub(super) fn recover(
     if let over @ Run::Over(_) = host.run(Duration::ZERO) {
         return story.ends(Came::To(over), false);
     }
-    if let End::Not(why) = host.end_client() {
+    let stays = match host.end_client() {
+        End::Ended | End::WasGone => None,
+        // It goes, and until it has the lock says nothing of whose install runs.
+        End::Told => match host.run(limits.look) {
+            Run::Over(_) => None,
+            Run::AtWork => Some(format!("still there {} later", minutes(limits.look))),
+        },
+        End::Not(why) => Some(why),
+    };
+    if let Some(why) = stays {
         // Then none of the rest can be ended either, and a second try would end with
         // 1618 at once, on an attended computer after a prompt.
         story.add(format!(
@@ -514,9 +559,9 @@ pub(super) fn recover(
                 how = Again::AsBefore;
                 Came::NotAgain(why)
             }
-            Ok(()) => {
+            Ok(ran) => {
                 story.add(
-                    match how {
+                    match ran {
                         Again::AsBefore => "the package was run again",
                         Again::EveryStep => "the package was run again, with every step of it",
                     }
@@ -577,6 +622,8 @@ fn free(
     story: &mut Story<'_, impl FnMut(&str)>,
 ) -> Freed {
     let (mut cut, mut looks) = (false, 0);
+    // Those that were told to end, and were still there then.
+    let mut told: Vec<Process> = Vec::new();
     let (mut said_theirs, mut said_at_work, mut said_stuck) = (false, false, false);
     loop {
         let (first, own_first) = (host.steps().unwrap_or_default(), host.installers_own());
@@ -641,17 +688,44 @@ fn free(
             }
         }
         looks += 1;
+        // Windows Installer waits for the program. The helper of the library steps beside
+        // it is idle, and its end would take steps that are still to come.
+        let (helpers, programs): (Vec<&Process>, Vec<&Process>) = stayed
+            .iter()
+            .map(|(_, now)| *now)
+            .partition(|step| is_installers(&step.name));
+        let hang = if programs.is_empty() {
+            helpers
+        } else {
+            programs
+        };
         let mut ended = false;
-        for (_, step) in &stayed {
+        // The last look ends none: what one end came to is always looked at, before the
+        // service's own process is ended.
+        for step in hang.into_iter().filter(|_| looks < limits.looks) {
+            // Told in an earlier look, and still there: it does not go for being told again.
+            if told.iter().any(|before| same(before, step)) {
+                continue;
+            }
             match host.end(step, true) {
                 End::Ended => {
-                    cut = true;
-                    ended = true;
+                    (cut, ended) = (true, true);
                     story.add(format!(
                         "a step of it that hung was cut short ({}, after {})",
                         step.name,
                         minutes(step.age)
                     ));
+                }
+                End::Told => {
+                    (cut, ended) = (true, true);
+                    story.add(format!(
+                        "a step of it that hung was told to end ({}, after {}), and was still \
+                         there {} later",
+                        step.name,
+                        minutes(step.age),
+                        minutes(ENDS_WITHIN)
+                    ));
+                    told.push(step.clone());
                 }
                 End::WasGone => ended = true,
                 End::Not(why) => story.add(format!(
@@ -660,58 +734,84 @@ fn free(
                 )),
             }
         }
-        if ended && looks < limits.looks {
+        if ended {
             continue;
         }
-        return Freed {
-            over: end_the_installers_own(host, limits, own, left, story),
-            cut,
+        return match end_the_installers_own(host, limits, own, left, story) {
+            Own::Over => Freed { over: true, cut },
+            Own::NotOver => Freed { over: false, cut },
+            Own::Held if looks < limits.looks => continue,
+            Own::Held => {
+                story.add(
+                    "Windows Installer's process was not ended: another installer had just begun \
+                     each time"
+                        .to_string(),
+                );
+                Freed { over: false, cut }
+            }
         };
     }
 }
 
+/// What the last step came to.
+#[derive(Debug, PartialEq, Eq)]
+enum Own {
+    /// The lock went away by itself after all, and nothing was ended: ours is over.
+    Over,
+    /// Somebody held it, and nothing was ended. That says nothing of ours: it can be
+    /// theirs, which got in once ours was over, or the client of one that ends with 1618
+    /// in a moment because ours hangs on. Another look tells which.
+    Held,
+    /// The process was ended, or could not be.
+    NotOver,
+}
+
 /// The last step, for what hangs inside Windows Installer's own process, and for what
-/// hangs on after every step was ended. Whether the lock went away by itself after
-/// all, before anything was ended here.
+/// hangs on after every step was ended.
 fn end_the_installers_own(
     host: &mut impl InstallHost,
     limits: &Limits,
     own: Result<Process, String>,
     left: &mut Left,
     story: &mut Story<'_, impl FnMut(&str)>,
-) -> bool {
+) -> Own {
     let own = match own {
         Ok(own) => own,
         Err(why) => {
             story.add(format!("Windows Installer's process is not known ({why})"));
-            return false;
+            return Own::NotOver;
         }
     };
     let steps = host.steps().unwrap_or_default();
     // Asked last of all, right before the end.
     match host.lock() {
-        Lock::Gone => return true,
-        // Somebody's install got in: that one is theirs, and ours is over.
-        Lock::Held => return true,
+        Lock::Gone => return Own::Over,
+        Lock::Held => return Own::Held,
         Lock::Left => {}
     }
-    match host.end(&own, false) {
-        End::Ended => {
-            story.add(
-                "Windows Installer itself hung on it, and its process was ended: an installer of \
-                 another program that was open then has to be started again"
-                    .to_string(),
-            );
-            // What it had started for ours goes on without it otherwise.
-            for step in &steps {
-                let _ = host.end(step, true);
-            }
-        }
+    const THEIRS: &str =
+        "an installer of another program that was open then has to be started again";
+    let end = host.end(&own, false);
+    match &end {
+        End::Ended => story.add(format!(
+            "Windows Installer itself hung on it, and its process was ended: {THEIRS}"
+        )),
+        End::Told => story.add(format!(
+            "Windows Installer itself hung on it, and its process was told to end and was still \
+             there {} later: {THEIRS}",
+            minutes(ENDS_WITHIN)
+        )),
         End::WasGone => {}
         End::Not(why) => story.add(format!("Windows Installer's process was not ended ({why})")),
     }
+    if matches!(end, End::Ended | End::Told) {
+        // What it had started for ours goes on without it otherwise.
+        for step in &steps {
+            let _ = host.end(step, true);
+        }
+    }
     let _ = look(host, limits, &mut left.others);
-    false
+    Own::NotOver
 }
 
 /// Whether no install runs, now or within what is `left` for other programs' installs.

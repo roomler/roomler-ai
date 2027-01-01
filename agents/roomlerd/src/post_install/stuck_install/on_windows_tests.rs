@@ -46,6 +46,37 @@ fn a_process_is_ended_only_as_the_one_that_is_meant() {
     assert_eq!(end_one(&meant), End::WasGone);
 }
 
+/// An end that Windows has taken, of a process that is still there some seconds later:
+/// here one whose debugger has not let it go yet, as one is that waits for the system. It
+/// goes once it may.
+#[test]
+fn a_process_that_is_slow_to_go_was_told_to_end() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::DEBUG_ONLY_THIS_PROCESS;
+    // Windows ends what a thread debugs, and lets go of it, once that thread is over.
+    let (ended, meant, mut child) = std::thread::spawn(|| {
+        let child = Command::new(crate::appdirs::system32_tool("cmd.exe"))
+            .args(["/d", "/q", "/k"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(DEBUG_ONLY_THIS_PROCESS)
+            .spawn()
+            .expect("start cmd");
+        let meant = process(&child);
+        (end_one(&meant), meant, child)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(ended, End::Told);
+    let began = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        assert!(began.elapsed() < Duration::from_secs(60), "it stays");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(end_one(&meant), End::WasGone);
+}
+
 /// What a step has started is found by who started it.
 #[test]
 fn what_a_process_started_is_found() {
@@ -174,12 +205,34 @@ fn a_lock_tells_who_is_at_work() {
     assert_eq!(lock_called(&name), Lock::Gone);
 }
 
+/// A package that cannot be asked for every step is started as the first time, and the
+/// answer says so.
+#[test]
+fn a_run_says_how_it_was_started() {
+    for (repeats, ran) in [(true, Again::EveryStep), (false, Again::AsBefore)] {
+        let (asked, was_asked) = mpsc::channel();
+        let package = Package {
+            registered: Box::new(|| true),
+            start: Box::new(move |how| {
+                asked.send(how).unwrap();
+                Ok(std::process::id())
+            }),
+            repeats,
+        };
+        let mut ours = Ours::by(std::process::id(), None, package, Limits::OF_AN_UPDATE);
+        assert_eq!(ours.start_again(Again::EveryStep), Ok(ran));
+        assert_eq!(was_asked.recv().unwrap(), ran);
+        assert_eq!(ours.start_again(Again::AsBefore), Ok(Again::AsBefore));
+    }
+}
+
 /// The clock goes, and the service of a per-user install does not run.
 #[test]
 fn the_host_reads_the_clock_and_the_service() {
     let package = || Package {
         registered: Box::new(|| false),
         start: Box::new(|_| anyhow::bail!("no install in a test")),
+        repeats: false,
     };
     let mut child = a_program(&["/d", "/q", "/k"]);
     let of = |service| Ours::by(child.id(), service, package(), Limits::OF_AN_UPDATE);
@@ -204,16 +257,17 @@ fn an_installer_that_is_gone_is_gone() {
     let package = Package {
         registered: Box::new(|| false),
         start: Box::new(|_| anyhow::bail!("no install in a test")),
+        repeats: false,
     };
     let ours = Ours::by(0x7FFF_FFFC, None, package, Limits::OF_AN_UPDATE);
     assert_eq!(ours.run.as_ref().err(), Some(&ERROR_INVALID_PARAMETER));
 }
 
 mod real {
-    //! The recovery on Windows Installer itself, with two small installers
+    //! The recovery on Windows Installer itself, with three small installers
     //! (`agents/roomlerd/tests/stuck_install/`): "ours", whose library step waits or
-    //! works as long as a file says, and "the other", which stands open at its first
-    //! window.
+    //! works as long as a file says, "program", which has a program for a step between two
+    //! library steps, and "the other", which stands open at its first window.
 
     use super::*;
     use windows_sys::Win32::System::Threading::PROCESS_SUSPEND_RESUME;
@@ -232,6 +286,7 @@ mod real {
         poll: Duration::from_millis(500),
     };
     const OURS: &str = "{7B0C6A56-5D0F-4A7A-9C0C-2F5C0B7A5379}";
+    const PROGRAM: &str = "{5E2F8A31-6B4D-4C19-8D7A-3F4E0B7A5379}";
     const OTHER: &str = "{3C1D2B47-7A1E-4D55-9B8E-6A1C0B7A5379}";
     const ASKS: &str = "Stuck install test asks";
 
@@ -300,7 +355,11 @@ mod real {
     }
 
     fn ours(dir: &Path, log: &str, more: &[&str]) -> Child {
-        let (msi, log) = (dir.join("ours.msi"), dir.join(log));
+        silent(dir, "ours.msi", log, more)
+    }
+
+    fn silent(dir: &Path, msi: &str, log: &str, more: &[&str]) -> Child {
+        let (msi, log) = (dir.join(msi), dir.join(log));
         let (msi, log) = (msi.display().to_string(), log.display().to_string());
         let mut args = vec!["/i", &msi, "/qn", "/norestart", "/l*v", &log];
         args.extend(more);
@@ -359,15 +418,19 @@ mod real {
             registered: Box::new(|| is_registered(OURS)),
             start: Box::new(move |how| {
                 std::fs::write(file("ours.txt"), "0")?;
-                let every: &[&str] = match how {
-                    Again::AsBefore => &[],
-                    Again::EveryStep => &["REINSTALL=ALL"],
-                };
-                Ok(ours(&to, &log, every).id())
+                Ok(ours(&to, &log, steps_of(how)).id())
             }),
+            repeats: true,
         };
         let watched = Ours::by(client.id(), None, package, LIMITS);
         (client, watched)
+    }
+
+    fn steps_of(how: Again) -> &'static [&'static str] {
+        match how {
+            Again::AsBefore => &[],
+            Again::EveryStep => &["REINSTALL=ALL"],
+        }
     }
 
     fn recovered(row: &str, ours: &mut Ours) -> Recovered {
@@ -379,7 +442,7 @@ mod real {
 
     /// Nothing of a row is left for the next one.
     fn clean(dir: &Path) {
-        for msi in ["ours.msi", "other.msi"] {
+        for msi in ["ours.msi", "program.msi", "other.msi"] {
             let msi = dir.join(msi).display().to_string();
             let code = msiexec(&["/x", &msi, "/qn", "/norestart"])
                 .wait()
@@ -491,6 +554,7 @@ mod real {
         let package = Package {
             registered: Box::new(|| is_registered(OURS)),
             start: Box::new(move |_| Ok(super::real::ours(&to, "c-theirs-2.log", &[]).id())),
+            repeats: true,
         };
         let mut ours = Ours::by(client.id(), None, package, LIMITS);
         let it = recovered(row, &mut ours);
@@ -518,6 +582,63 @@ mod real {
             "{it:?}"
         );
         assert!(is_registered(OURS), "{row}");
+        let _ = client.wait();
+        clean(&dir);
+
+        // A program of ours hangs, with a library step before it and one after it. The
+        // program alone is ended. What Windows does with the helper of the library steps
+        // meanwhile, and with the install after it, is printed: no document says it.
+        let row = "e-program";
+        for (who, waits) in [("before", 0), ("program", 7200), ("after", 0)] {
+            step_waits(who, waits);
+        }
+        let mut client = silent(&dir, "program.msi", "e-program-1.log", &[]);
+        until("our program", 90, || !ran("program").is_empty());
+        let helper: u32 = ran("before")[0].parse().expect("a process number");
+        // Kept open, so that its end can be read and its number stays its own.
+        let helper = open(helper, 0);
+        let helper_stands = || helper.as_ref().map(|helper| !helper.is_over());
+        println!(
+            "{row}: the helper of the step before stands beside it: {:?}",
+            helper_stands()
+        );
+        let to = dir.clone();
+        let package = Package {
+            registered: Box::new(|| is_registered(PROGRAM)),
+            start: Box::new(move |how| {
+                println!(
+                    "e-program: the first try is over. Registered: {}. Before it ran in {:?}, the \
+                     program in {:?}, after it in {:?}; now {how:?}",
+                    is_registered(PROGRAM),
+                    ran("before"),
+                    ran("program"),
+                    ran("after"),
+                );
+                std::fs::write(file("program.txt"), "0")?;
+                Ok(silent(&to, "program.msi", "e-program-2.log", steps_of(how)).id())
+            }),
+            repeats: true,
+        };
+        let mut ours = Ours::by(client.id(), None, package, LIMITS);
+        let steps = ours.steps().expect("its steps");
+        println!("{row}: its steps: {steps:?}");
+        let it = recovered(row, &mut ours);
+        let ends = helper.as_ref().map(|helper| helper.run(Duration::ZERO));
+        println!("{row}: the helper of the step before: {ends:?}");
+        // What this ended, and nothing else: the record has every end.
+        let cut = it.story.iter().filter(|s| s.contains("that hung"));
+        let cut: Vec<&String> = cut.collect();
+        assert_eq!(cut.len(), 1, "{it:?}");
+        assert!(cut[0].contains("program.exe"), "{it:?}");
+        assert!(
+            !it.story.iter().any(|s| s.contains("itself hung")),
+            "{it:?}"
+        );
+        // And in the end the package is in, with all three steps.
+        assert_eq!(it.came, Came::To(Run::Over(Some(0))), "{row}");
+        assert!(is_registered(PROGRAM), "{row}");
+        assert_eq!(ran("program").len(), 2, "it ran again");
+        assert!(!ran("after").is_empty(), "{row}");
         let _ = client.wait();
         clean(&dir);
     }

@@ -73,7 +73,7 @@ pub(crate) fn first_check_held(recent_attempt: bool, cooldown: Duration) -> Opti
 }
 
 /// Whether Windows Installer runs an install now, anybody's.
-fn installer_runs() -> bool {
+pub(super) fn installer_runs() -> bool {
     #[cfg(target_os = "windows")]
     return crate::daemon_error::windows_installer_running();
     #[cfg(not(target_os = "windows"))]
@@ -177,6 +177,11 @@ impl OurInstall {
 /// of the first. The `update-attempt` marker says the same for ten minutes
 /// (`updater::update_in_flight`), which a slow install outlives while the daemon is
 /// online and can be asked for an update.
+///
+/// Who asks it: the timer, an operator's push, and a person (`self-update`, the desktop
+/// app). A daemon that goes back after a crash loop (`updater::start_a_rollback`) does
+/// not. On Windows that one starts no installer today
+/// (`updater::ROLLBACK_CAN_DOWNGRADE`): whoever lets it has this to ask first.
 ///
 /// No time limit: the watcher counts the time the computer was awake, the record does
 /// not. A record whose watcher died says this only while somebody's install runs, and
@@ -286,8 +291,10 @@ fn our_install_by(install_runs: impl FnOnce() -> bool, records: &[PathBuf]) -> O
 /// leaves the device to the server's reaper, as one inside the marker's window does.
 ///
 /// A record at `InProgress` counts for all of [`WATCHER_LIFETIME`], also where its
-/// watcher died, and nothing is asked of Windows Installer ([`holds`] does): the wrong
-/// yes leaves a row to the reaper, the wrong no deletes a device.
+/// watcher died: the wrong yes leaves a row to the reaper, the wrong no deletes a
+/// device. Past that it counts while Windows Installer runs an install, as in [`holds`]:
+/// the watcher counts the time the computer was awake, and a lid can have been closed
+/// for hours in the middle of a slow one.
 pub fn an_install_may_stop_us() -> bool {
     // Off Windows no installer stops the daemon.
     cfg!(target_os = "windows")
@@ -295,25 +302,33 @@ pub fn an_install_may_stop_us() -> bool {
             &outcome_paths(),
             unix_now(),
             crate::updater::STARTUP_UPDATE_COOLDOWN,
+            installer_runs,
         )
 }
 
 /// [`an_install_may_stop_us`] over given record files, at a given time. After the
 /// verdict the watcher can restart the service for `lately` from its last word on.
-fn an_install_may_stop_by(records: &[PathBuf], now_unix: u64, lately: Duration) -> bool {
+/// `install_runs` is asked only where the answer still depends on it.
+fn an_install_may_stop_by(
+    records: &[PathBuf],
+    now_unix: u64,
+    lately: Duration,
+    install_runs: impl FnOnce() -> bool,
+) -> bool {
     let Some(path) = newest_record_path(records) else {
         return false;
     };
-    let since = last_written(&path).and_then(|written| {
-        Ok(match read_outcome_at(&path)? {
-            o if o.status == InstallStatus::InProgress => (o.started_unix, WATCHER_LIFETIME),
-            o if o.status == InstallStatus::WatcherStopped => (0, Duration::ZERO),
-            _ => (written, lately),
-        })
-    });
-    match since {
-        // One from the future is from a clock that was set back since.
-        Ok((since, lasts)) => now_unix.saturating_sub(since) < lasts.as_secs(),
+    let read = last_written(&path).and_then(|written| Ok((read_outcome_at(&path)?, written)));
+    // One from the future is from a clock that was set back since.
+    let within = |since: u64, lasts: Duration| now_unix.saturating_sub(since) < lasts.as_secs();
+    match read {
+        Ok((outcome, written)) => match outcome.status {
+            InstallStatus::InProgress => {
+                within(outcome.started_unix, WATCHER_LIFETIME) || install_runs()
+            }
+            InstallStatus::WatcherStopped => false,
+            _ => within(written, lately),
+        },
         // Somebody writes it, and that is the watcher.
         Err(e) => is_in_use(&e),
     }

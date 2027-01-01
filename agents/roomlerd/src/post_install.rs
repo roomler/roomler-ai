@@ -2539,6 +2539,10 @@ fn verdict_with_no_exit_code(outcome: &mut InstallOutcome) {
     }
 }
 
+/// How long before a record that is older than its watcher can be is looked at again,
+/// while an install runs.
+const WHILE_ONE_RUNS: Duration = Duration::from_secs(5 * 60);
+
 /// What [`settle_unreported`] did with a record.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Settle {
@@ -2557,6 +2561,9 @@ pub(crate) enum Settle {
 ///
 /// The daemon being the expected version settles it at any age. Anything else waits
 /// out [`WATCHER_LIFETIME`], and then says plainly that nobody will ever say more.
+/// But not while an install runs (`install_runs`, asked only then): the watcher counts
+/// the time the computer was awake, this age does not, so a lid that was closed during a
+/// slow install makes the record older than its watcher (#5379).
 ///
 /// #4302 — a note the watcher wrote stays first, and the settle's words follow it:
 /// a wedge it was recovering from, or a console control event that stopped it.
@@ -2564,6 +2571,7 @@ pub(crate) fn settle_unreported(
     outcome: &mut InstallOutcome,
     running_version: &str,
     now_unix: u64,
+    install_runs: impl FnOnce() -> bool,
 ) -> Settle {
     if outcome.status != InstallStatus::InProgress {
         return Settle::HasVerdict;
@@ -2579,6 +2587,9 @@ pub(crate) fn settle_unreported(
         let life = WATCHER_LIFETIME.as_secs();
         if age < life {
             return Settle::TooSoon(Duration::from_secs(life - age));
+        }
+        if install_runs() {
+            return Settle::TooSoon(WHILE_ONE_RUNS);
         }
         outcome.status = InstallStatus::WatcherStopped;
         format!(
@@ -2616,13 +2627,18 @@ fn watcher_words(watcher: &InstallWatcher) -> String {
 /// #3302 — [`settle_unreported`] on the record on disk. Returns how long to wait
 /// before looking again, when a watcher could still be at work on it.
 pub fn settle_record(running_version: &str) -> Option<Again> {
-    settle_record_in(&outcome_paths(), running_version, unix_now())
+    settle_record_in(
+        &outcome_paths(),
+        running_version,
+        unix_now(),
+        failed_lately::installer_runs,
+    )
 }
 
 /// When a record that [`settle_record`] left as it was is looked at again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Again {
-    /// It is too young to be settled for this long.
+    /// It is too young to be settled for this long, or its install can be at work.
     After(Duration),
     /// Another program has it open.
     OnceFree,
@@ -2658,7 +2674,12 @@ pub async fn until_settled(first: Option<Again>, mut look: impl FnMut() -> Optio
 }
 
 /// [`settle_record`] over given files, at a given time.
-fn settle_record_in(paths: &[PathBuf], running_version: &str, now_unix: u64) -> Option<Again> {
+fn settle_record_in(
+    paths: &[PathBuf],
+    running_version: &str,
+    now_unix: u64,
+    install_runs: impl FnOnce() -> bool,
+) -> Option<Again> {
     let (path, mut outcome) = match read_newest_outcome(paths) {
         Ok(Some(found)) => found,
         Ok(None) => return None,
@@ -2668,7 +2689,7 @@ fn settle_record_in(paths: &[PathBuf], running_version: &str, now_unix: u64) -> 
             return None;
         }
     };
-    match settle_unreported(&mut outcome, running_version, now_unix) {
+    match settle_unreported(&mut outcome, running_version, now_unix, install_runs) {
         Settle::HasVerdict => None,
         Settle::TooSoon(wait) => Some(Again::After(wait)),
         Settle::Settled => {
@@ -3194,7 +3215,10 @@ mod tests {
     #[test]
     fn a_daemon_on_the_expected_version_settles_the_record_at_any_age() {
         let mut o = unreported("agent-v0.4.197", 1000);
-        assert_eq!(settle_unreported(&mut o, "0.4.197", 1010), Settle::Settled);
+        assert_eq!(
+            settle_unreported(&mut o, "0.4.197", 1010, || false),
+            Settle::Settled
+        );
         assert_eq!(o.status, InstallStatus::SucceededVerified);
         assert_eq!(o.finished_unix, Some(1010));
         assert_eq!(o.new_binary_version.as_deref(), Some("roomlerd 0.4.197"));
@@ -3207,14 +3231,14 @@ mod tests {
         let life = WATCHER_LIFETIME.as_secs();
         let mut o = unreported("agent-v0.4.198", 1000);
         assert_eq!(
-            settle_unreported(&mut o, "0.4.197", 1000 + life - 60),
+            settle_unreported(&mut o, "0.4.197", 1000 + life - 60, || false),
             Settle::TooSoon(Duration::from_secs(60))
         );
         assert_eq!(o.status, InstallStatus::InProgress);
         assert_eq!(o.finished_unix, None);
 
         assert_eq!(
-            settle_unreported(&mut o, "0.4.197", 1000 + life),
+            settle_unreported(&mut o, "0.4.197", 1000 + life, || false),
             Settle::Settled
         );
         assert_eq!(o.status, InstallStatus::WatcherStopped);
@@ -3223,12 +3247,52 @@ mod tests {
         assert!(o.note.contains("agent-v0.4.198"), "{}", o.note);
     }
 
+    /// #5379 — the watcher counts the time the computer was awake, and the record's age
+    /// does not: with a lid closed for hours in the middle of a slow install the record is
+    /// older than its watcher, which is at work. Given up then, it would say that no
+    /// install of ours runs, and the next check would start another one beside it.
+    #[test]
+    fn a_record_past_its_watchers_life_waits_while_an_install_runs() {
+        let life = WATCHER_LIFETIME.as_secs();
+        for now in [1000 + life, 1000 + 9 * life] {
+            let mut o = unreported("agent-v0.4.198", 1000);
+            assert_eq!(
+                settle_unreported(&mut o, "0.4.197", now, || true),
+                Settle::TooSoon(WHILE_ONE_RUNS)
+            );
+            assert_eq!(o, unreported("agent-v0.4.198", 1000));
+        }
+        // Nobody is asked where the answer does not depend on it.
+        let not_asked = || -> bool { panic!("asked") };
+        let mut o = unreported("agent-v0.4.198", 1000);
+        assert_eq!(
+            settle_unreported(&mut o, "0.4.197", 1000 + life - 1, not_asked),
+            Settle::TooSoon(Duration::from_secs(1))
+        );
+        assert_eq!(
+            settle_unreported(&mut o, "0.4.198", 1000 + life, not_asked),
+            Settle::Settled
+        );
+
+        // On the disk: it is looked at again some minutes later, and is as it was. With
+        // no install at work any more it gets its verdict.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = record_paths_in(Some(dir.path().to_path_buf()), None);
+        write_outcome_at(&paths[0], &unreported("agent-v0.4.198", 1000)).unwrap();
+        let settle = |runs: bool| settle_record_in(&paths, "0.4.197", 1000 + life, || runs);
+        assert_eq!(settle(true), Some(Again::After(WHILE_ONE_RUNS)));
+        let status = || read_outcome_at(&paths[0]).unwrap().status;
+        assert_eq!(status(), InstallStatus::InProgress);
+        assert_eq!(settle(false), None);
+        assert_eq!(status(), InstallStatus::WatcherStopped);
+    }
+
     /// A clock stepped back must not settle a live watcher's record, and must not panic.
     #[test]
     fn a_start_in_the_future_reads_as_just_started() {
         let mut o = unreported("agent-v0.4.198", 5000);
         assert_eq!(
-            settle_unreported(&mut o, "0.4.197", 1000),
+            settle_unreported(&mut o, "0.4.197", 1000, || false),
             Settle::TooSoon(WATCHER_LIFETIME)
         );
         assert_eq!(o.status, InstallStatus::InProgress);
@@ -3249,7 +3313,7 @@ mod tests {
             o.status = status.clone();
             o.note = "the watcher's word".into();
             assert_eq!(
-                settle_unreported(&mut o, "0.4.197", 99_999),
+                settle_unreported(&mut o, "0.4.197", 99_999, || false),
                 Settle::HasVerdict
             );
             assert_eq!(o.status, status);
@@ -3304,7 +3368,7 @@ mod tests {
         );
         write_outcome_at(&paths[1], &unreported("agent-v0.4.221", 1000)).unwrap();
 
-        assert_eq!(settle_record_in(&paths, "0.4.221", 1400), None);
+        assert_eq!(settle_record_in(&paths, "0.4.221", 1400, || false), None);
 
         assert!(!paths[0].exists(), "nothing new in the worker's own dir");
         let (path, o) = read_newest_outcome(&paths).unwrap().unwrap();
@@ -3346,7 +3410,7 @@ mod tests {
         written_at(&paths[0], 5_000);
         written_at(&paths[1], 6_000);
         assert!(read_newest_outcome(&paths).is_err());
-        assert_eq!(settle_record_in(&paths, "0.4.220", 9_000), None);
+        assert_eq!(settle_record_in(&paths, "0.4.220", 9_000, || false), None);
         assert_eq!(
             std::fs::read_to_string(&paths[1]).unwrap(),
             "{ \"status\": \"InProg",
@@ -3385,7 +3449,7 @@ mod tests {
         let a = tempfile::tempdir().unwrap();
         let paths = record_paths_in(Some(a.path().to_path_buf()), None);
         assert!(read_newest_outcome(&paths).unwrap().is_none());
-        assert_eq!(settle_record_in(&paths, "0.4.221", 1000), None);
+        assert_eq!(settle_record_in(&paths, "0.4.221", 1000, || false), None);
         assert!(!paths[0].exists());
     }
 
@@ -3402,12 +3466,12 @@ mod tests {
         // All of a stuck install's recovery, and two starts of `msiexec` in it. An
         // administrator's prompt, where there is one, has no limit of ours.
         let stuck = stuck_install::Limits::OF_AN_UPDATE.longest();
-        assert_eq!(stuck, Duration::from_secs(6_568));
+        assert_eq!(stuck, Duration::from_secs(6_690));
         let verdict = stuck + HELD_WAIT * 2 + LOG_ASKS * 3 + POST_INSTALL_SETTLE + version;
         // A stopped service waits for an install that runs (#5196).
         let quiet = missing_service::INSTALLER_QUIET_BUDGET;
         let budgets = verdict + quiet + SERVICE_SETTLE_BUDGET;
-        assert_eq!(budgets, Duration::from_millis(7_011_500));
+        assert_eq!(budgets, Duration::from_millis(7_133_500));
         assert!(budgets < WATCHER_LIFETIME, "{budgets:?}");
 
         // The way before (`ROOMLERD_WATCHER_ONLY_OURS=0`): between the two installs
@@ -5060,7 +5124,10 @@ mod tests {
         };
         let mut o = unreported("agent-v0.4.234", 1000);
         o.watcher = Some(held.clone());
-        assert_eq!(settle_unreported(&mut o, "0.4.234", 1010), Settle::Settled);
+        assert_eq!(
+            settle_unreported(&mut o, "0.4.234", 1010, || false),
+            Settle::Settled
+        );
         assert_eq!(o.status, InstallStatus::SucceededVerified);
         assert!(o.note.contains("no verdict"), "{}", o.note);
         assert!(
@@ -5079,7 +5146,7 @@ mod tests {
             held: Vec::new(),
         });
         assert_eq!(
-            settle_unreported(&mut o, "0.4.233", 1000 + life),
+            settle_unreported(&mut o, "0.4.233", 1000 + life, || false),
             Settle::Settled
         );
         assert_eq!(o.status, InstallStatus::WatcherStopped);
@@ -5096,13 +5163,16 @@ mod tests {
         let mut o = unreported("agent-v0.4.234", 1000);
         o.watcher = Some(held);
         assert!(matches!(
-            settle_unreported(&mut o, "0.4.233", 1010),
+            settle_unreported(&mut o, "0.4.233", 1010, || false),
             Settle::TooSoon(_)
         ));
         assert_eq!(o.note, "");
 
         let mut o = unreported("agent-v0.4.234", 1000);
-        assert_eq!(settle_unreported(&mut o, "0.4.234", 1010), Settle::Settled);
+        assert_eq!(
+            settle_unreported(&mut o, "0.4.234", 1010, || false),
+            Settle::Settled
+        );
         assert_eq!(
             o.note,
             "the watcher left no verdict; this daemon is 0.4.234, and has stayed up on it"
@@ -5419,7 +5489,10 @@ mod tests {
     fn a_settle_keeps_the_watchers_note() {
         let mut o = unreported("agent-v0.4.300", 1000);
         o.note = STOPPED_BEFORE_VERDICT.into();
-        assert_eq!(settle_unreported(&mut o, "0.4.300", 1300), Settle::Settled);
+        assert_eq!(
+            settle_unreported(&mut o, "0.4.300", 1300, || false),
+            Settle::Settled
+        );
         assert_eq!(o.status, InstallStatus::SucceededVerified);
         assert_eq!(
             o.note,
@@ -5436,7 +5509,10 @@ mod tests {
             held: vec![],
         });
         let late = 1000 + WATCHER_LIFETIME.as_secs();
-        assert_eq!(settle_unreported(&mut o, "0.4.299", late), Settle::Settled);
+        assert_eq!(
+            settle_unreported(&mut o, "0.4.299", late, || false),
+            Settle::Settled
+        );
         assert_eq!(o.status, InstallStatus::WatcherStopped);
         let life = WATCHER_LIFETIME.as_secs() / 60;
         let first = format!("{STOPPED_BEFORE_VERDICT}; no verdict after {life} min");
@@ -5597,7 +5673,7 @@ mod tests {
             let holder = Holder::of(&path, kind);
             let settle = {
                 let paths = [path.clone()];
-                move || settle_record_in(&paths, "0.4.221", 1400)
+                move || settle_record_in(&paths, "0.4.221", 1400, || false)
             };
             let said = done_beside(Some(&holder), AT_ONCE, settle.clone())
                 .unwrap_or_else(|| panic!("{kind:?}: waited for the other program"));

@@ -35,6 +35,12 @@ enum Works {
     GoesAtItsEnd,
     /// A program hangs. Ended, the install is taken back.
     HangsInAProgram,
+    /// A program hangs, and the helper of the library steps stands beside it, idle. The
+    /// program's end counts as done, and the helper has the step after it, which goes
+    /// through or hangs too.
+    HangsInAProgramByTheHelper { then_hangs: bool },
+    /// So many programs hang, one after the other. Each that is ended counts as done.
+    ProgramsInTurn(u32),
     /// Windows Installer's own process hangs, with no step.
     HangsItself,
     /// It hangs, with a step that hangs as well.
@@ -90,6 +96,17 @@ struct Pc {
     open: bool,
     /// An install of another program was ended at its work.
     broke_theirs: bool,
+    /// So many times somebody starts a `msiexec` right after the steps were read, and so
+    /// at the last look at the lock before the service's process is ended.
+    passers: u32,
+    /// The steps were read, and nothing was asked since.
+    steps_read: bool,
+    /// How long a process that is told to end takes to go. `None`: it goes at once.
+    slow: Option<Duration>,
+    /// The same for our client.
+    slow_client: Option<Duration>,
+    /// A run can be asked for every step.
+    repeats: bool,
     /// This process may end nothing.
     no_rights: bool,
     /// The idle helper of `ItselfWorksUntil` is there.
@@ -116,6 +133,11 @@ impl Pc {
             passes: Vec::new(),
             open: true,
             broke_theirs: false,
+            passers: 0,
+            steps_read: false,
+            slow: None,
+            slow_client: None,
+            repeats: true,
             no_rights: false,
             helper: true,
             tries: VecDeque::new(),
@@ -174,6 +196,15 @@ impl Pc {
         }
     }
 
+    /// A process is told to end: how long it is still there once this has waited for it.
+    fn told(&mut self, slow: Option<Duration>) -> (End, Duration) {
+        let Some(goes_after) = slow else {
+            return (End::Ended, Duration::ZERO);
+        };
+        self.now += ENDS_WITHIN;
+        (End::Told, goes_after.saturating_sub(ENDS_WITHIN))
+    }
+
     fn end_ours(&mut self, more: Duration, registered: bool) {
         self.done_at = Some(self.now + more);
         self.registered = registered;
@@ -210,6 +241,7 @@ impl Pc {
 
 impl InstallHost for Pc {
     fn awake(&mut self) -> Duration {
+        self.steps_read = false;
         self.now
     }
 
@@ -244,10 +276,13 @@ impl InstallHost for Pc {
     fn lock(&mut self) -> Lock {
         let now = self.now;
         let passes = |from: &Duration| (*from..*from + secs(3)).contains(&now);
-        if self.first_runs && self.run.is_none() {
+        let first_is_over = self.first_over.is_some_and(|(at, _)| at <= now);
+        if self.first_runs && !first_is_over && self.run.is_none() {
             Lock::Held
         } else if self.has_ours() {
-            if self.passes.iter().any(passes) {
+            let passes_now = std::mem::take(&mut self.steps_read) && self.passers > 0;
+            self.passers -= u32::from(passes_now);
+            if passes_now || self.passes.iter().any(passes) {
                 Lock::Held
             } else {
                 Lock::Left
@@ -268,7 +303,11 @@ impl InstallHost for Pc {
             return End::Not("error 5".to_string());
         }
         self.act("end our client");
-        self.first_runs = false;
+        let (end, still) = self.told(self.slow_client);
+        self.first_runs = end == End::Told;
+        if self.first_runs {
+            self.first_over = Some((self.now + still, 1));
+        }
         match self.works {
             Works::Until(at, registered)
             | Works::StepWorksUntil(at, registered)
@@ -278,10 +317,11 @@ impl InstallHost for Pc {
             Works::StepThenNone(_, at) => (self.done_at, self.registered) = (Some(at), true),
             _ => {}
         }
-        End::Ended
+        end
     }
 
     fn steps(&mut self) -> Result<Vec<Process>, String> {
+        self.steps_read = true;
         if !self.has_ours() {
             return Ok(Vec::new());
         }
@@ -298,6 +338,11 @@ impl InstallHost for Pc {
             Works::HangsInAProgram | Works::HangsItselfAndInAStep => {
                 vec![self.step(51, 30, "roomlerdw.exe")]
             }
+            Works::HangsInAProgramByTheHelper { .. } => vec![
+                self.step(50, 30, "MsiExec.exe"),
+                self.step(51, 40, "roomlerdw.exe"),
+            ],
+            Works::ProgramsInTurn(left) => vec![self.step(100 + left, 30, "roomlerdw.exe")],
             Works::HangsItself => Vec::new(),
             Works::StepWorksUntil(..) => vec![self.at_work(50, 30, "msiexec.exe")],
             Works::ItselfWorksUntil(..) if !self.helper => Vec::new(),
@@ -321,32 +366,41 @@ impl InstallHost for Pc {
             return End::WasGone;
         }
         self.act(format!("end {} {}", process.pid, process.name));
+        let (end, still) = self.told(self.slow);
         if process.pid == 7 {
             // Every installer that is open loses it.
             self.open = false;
-            self.end_ours(Duration::ZERO, self.registered);
+            self.end_ours(still, self.registered);
         } else {
             match self.works {
-                Works::HangsInALibrary | Works::StepWorksUntil(..) => self.end_ours(secs(4), true),
-                Works::HangsInAProgram => self.end_ours(secs(1), false),
+                Works::HangsInALibrary
+                | Works::StepWorksUntil(..)
+                | Works::HangsInAProgramByTheHelper { then_hangs: false }
+                | Works::ProgramsInTurn(1) => self.end_ours(still + secs(4), true),
+                Works::HangsInAProgram => self.end_ours(still + secs(1), false),
+                Works::HangsInAProgramByTheHelper { then_hangs: true } => {
+                    self.works = Works::HangsInALibrary;
+                }
+                Works::ProgramsInTurn(left) => self.works = Works::ProgramsInTurn(left - 1),
                 Works::HangsItselfAndInAStep => self.works = Works::HangsItself,
                 Works::ItselfWorksUntil(..) => self.helper = false,
                 _ => {}
             }
         }
-        End::Ended
+        end
     }
 
     fn registered(&mut self) -> bool {
         self.registered
     }
 
-    fn start_again(&mut self, how: Again) -> Result<(), String> {
+    fn start_again(&mut self, how: Again) -> Result<Again, String> {
+        let how = if self.repeats { how } else { Again::AsBefore };
         self.act(format!("run again {how:?}"));
         let next = self.tries.pop_front().unwrap_or_else(Try::goes_through);
         next.starts?;
         self.run = Some((self.now + next.takes, next.code));
-        Ok(())
+        Ok(how)
     }
 
     fn did_nothing(&mut self) {
@@ -800,6 +854,158 @@ fn a_step_that_went_before_its_end_was_not_cut_short() {
     assert!(!was_well);
 }
 
+/// A program hangs beside the idle helper of the library steps: the program is ended
+/// alone, and the helper has the steps after it. It is ended only where it hangs itself,
+/// with no program there.
+#[test]
+fn a_program_that_hangs_is_ended_before_the_helper_beside_it() {
+    let works = |then_hangs| Works::HangsInAProgramByTheHelper { then_hangs };
+    let (recovered, pc, was_well) = both(|| Pc::stuck(works(false)));
+    assert_eq!(
+        pc.acts(),
+        [
+            "end our client",
+            "end 51 roomlerdw.exe",
+            "run again EveryStep"
+        ]
+    );
+    assert!(pc.all_is_well(&recovered), "{recovered:?}");
+    assert!(!was_well);
+
+    let mut pc = Pc::stuck(works(true));
+    let recovered = watched(&mut pc).unwrap_err();
+    assert_eq!(
+        pc.acts(),
+        [
+            "end our client",
+            "end 51 roomlerdw.exe",
+            "end 50 msiexec.exe",
+            "run again EveryStep"
+        ]
+    );
+    let between = pc.at("end 50") - pc.at("end 51");
+    assert!(between >= LIMITS.look.as_secs(), "a look: {:?}", pc.did);
+    assert!(pc.all_is_well(&recovered), "{recovered:?}");
+}
+
+/// Every program of ours hangs, one after the other: each is ended in a look of its own,
+/// five of them. After the last look the service's process is ended, and never in the
+/// same look as a step.
+#[test]
+fn programs_that_hang_in_turn_are_ended_one_a_look() {
+    let ended = |n: u32| -> Vec<String> {
+        let steps = (0..5).map(|i| format!("end {} roomlerdw.exe", 100 + n - i));
+        [vec!["end our client".to_string()], steps.collect()].concat()
+    };
+    let mut pc = Pc::stuck(Works::ProgramsInTurn(5));
+    let recovered = watched(&mut pc).unwrap_err();
+    assert_eq!(
+        pc.acts(),
+        [ended(5), vec!["run again EveryStep".to_string()]].concat()
+    );
+    assert!(pc.all_is_well(&recovered), "{recovered:?}");
+
+    let mut pc = Pc::stuck(Works::ProgramsInTurn(600));
+    let _ = watched(&mut pc);
+    let acts = pc.acts();
+    assert_eq!(acts[..6], ended(600), "{acts:?}");
+    assert_eq!(acts[6], "end 7 the installer's own", "{acts:?}");
+    let between = pc.did[6].0 - pc.did[5].0;
+    assert!(between >= LIMITS.look.as_secs(), "a look: {:?}", pc.did);
+}
+
+/// A process that Windows was told to end, and that is there for some seconds more, was
+/// cut short. The next look decides, and the service's process is left alone.
+#[test]
+fn a_step_that_is_slow_to_go_was_cut_short_all_the_same() {
+    for (works, slow, again) in [
+        (Works::HangsInAProgram, 8, "run again AsBefore"),
+        // The version is registered a second after the wait for its end: not by itself.
+        (Works::HangsInALibrary, 6, "run again EveryStep"),
+    ] {
+        let mut pc = Pc {
+            slow: Some(secs(slow)),
+            ..Pc::stuck(works)
+        };
+        let recovered = watched(&mut pc).unwrap_err();
+        let acts = pc.acts();
+        assert_eq!(acts.len(), 3, "{acts:?}");
+        assert!(acts[1].starts_with("end 5"), "{acts:?}");
+        assert_eq!(acts[2], again);
+        assert!(pc.all_is_well(&recovered), "{recovered:?}");
+        let story = recovered.story.join("; ");
+        assert!(story.contains("was told to end"), "{story}");
+        assert!(story.contains("still there 5 s later"), "{story}");
+        assert!(!story.contains("could not be ended"), "{story}");
+    }
+}
+
+/// One that never goes is told once. After a whole look more the service's process is
+/// next, and what is said of that one is what became of it.
+#[test]
+fn a_step_that_never_goes_is_told_once_and_then_the_installers_process_is_ended() {
+    let mut pc = Pc {
+        slow: Some(NEVER),
+        ..Pc::stuck(Works::HangsInAProgram)
+    };
+    let recovered = watched(&mut pc).unwrap_err();
+    let acts = pc.acts();
+    assert_eq!(
+        acts[..3],
+        [
+            "end our client",
+            "end 51 roomlerdw.exe",
+            "end 7 the installer's own"
+        ],
+        "{acts:?}"
+    );
+    let between = pc.at("end 7") - pc.at("end 51");
+    assert!(between >= LIMITS.look.as_secs(), "a look: {:?}", pc.did);
+    let Came::NotAgain(why) = &recovered.came else {
+        panic!("{recovered:?}");
+    };
+    assert!(why.contains("on the first try"), "{why}");
+
+    // The service's process alone: the look after its end is the one there always is.
+    let mut pc = Pc {
+        slow: Some(secs(9)),
+        ..Pc::stuck(Works::HangsItself)
+    };
+    let recovered = watched(&mut pc).unwrap_err();
+    assert_eq!(
+        pc.acts(),
+        [
+            "end our client",
+            "end 7 the installer's own",
+            "run again AsBefore"
+        ]
+    );
+    let story = recovered.story.join("; ");
+    assert!(
+        story.contains("its process was told to end and was still there 5 s later"),
+        "{story}"
+    );
+    assert!(story.contains("has to be started again"), "{story}");
+}
+
+/// Only a per-Machine run can be asked for every step. What the record says is how the
+/// package ran, and not what was wanted.
+#[test]
+fn the_record_says_how_the_package_was_run_again() {
+    for (repeats, said) in [
+        (true, "the package was run again, with every step of it"),
+        (false, "the package was run again"),
+    ] {
+        let mut pc = Pc {
+            repeats,
+            ..Pc::stuck(Works::HangsInALibrary)
+        };
+        let recovered = watched(&mut pc).unwrap_err();
+        let last = recovered.story.last().map(String::as_str);
+        assert_eq!(last, Some(said), "{recovered:?}");
+    }
+}
+
 /// A program that was ended makes Windows take the install back.
 #[test]
 fn a_program_that_hangs_is_ended_alone_and_the_package_runs_as_before() {
@@ -928,7 +1134,7 @@ fn the_installers_process_is_not_ended_while_somebody_holds_the_lock() {
         fn registered(&mut self) -> bool {
             self.0.registered()
         }
-        fn start_again(&mut self, how: Again) -> Result<(), String> {
+        fn start_again(&mut self, how: Again) -> Result<Again, String> {
             self.0.start_again(how)
         }
         fn did_nothing(&mut self) {
@@ -940,6 +1146,56 @@ fn the_installers_process_is_not_ended_while_somebody_holds_the_lock() {
     let recovered = recover(&mut pc, &LIMITS, &mut |_| {});
     assert_eq!(pc.0.acts(), ["end our client", "run again AsBefore"]);
     assert!(pc.0.all_is_well(&recovered), "{recovered:?}");
+}
+
+/// A `msiexec` that somebody starts at the last look holds the lock for a moment, ends
+/// with 1618, and says nothing of ours, which hangs on. The look is made again. A version
+/// that is registered before its install is over changes nothing of that.
+#[test]
+fn an_installer_that_passes_by_at_the_last_look_does_not_end_the_recovery() {
+    for registered in [false, true] {
+        let mut pc = Pc {
+            passers: 1,
+            registered,
+            ..Pc::stuck(Works::HangsItself)
+        };
+        let recovered = watched(&mut pc).unwrap_err();
+        assert_eq!(
+            pc.acts(),
+            [
+                "end our client",
+                "end 7 the installer's own",
+                "run again AsBefore"
+            ],
+            "{registered}"
+        );
+        assert_eq!(recovered.came, Came::To(Run::Over(Some(0))), "{registered}");
+    }
+}
+
+/// One at every last look does not keep the watcher for ever. Nothing of the service was
+/// ended then, and the record does not say that our install came to an end.
+#[test]
+fn an_installer_that_passes_by_at_every_last_look_leaves_ours_unended() {
+    let mut pc = Pc {
+        passers: u32::MAX,
+        registered: true,
+        ..Pc::stuck(Works::HangsItself)
+    };
+    let recovered = watched(&mut pc).unwrap_err();
+    assert_eq!(pc.acts(), ["end our client"]);
+    assert_eq!(u32::MAX - pc.passers, LIMITS.looks, "the looks are counted");
+    assert!(pc.now <= LIMITS.longest(), "{:?}", pc.now);
+    let Came::NotAgain(why) = &recovered.came else {
+        panic!("{recovered:?}");
+    };
+    assert!(why.contains("on the first try"), "{why}");
+    let story = recovered.story.join("; ");
+    assert!(!story.contains("by itself"), "{story}");
+    assert!(
+        story.contains("was not ended: another installer had just begun"),
+        "{story}"
+    );
 }
 
 // ─── The second try ──────────────────────────────────────────────────────
@@ -1049,6 +1305,41 @@ fn a_watcher_that_may_end_nothing_says_so_and_waits_on() {
     assert!(!recovered.stuck_twice, "there was no second try");
 }
 
+/// Our client can be slow to go as well. Until it has gone the lock is its own, and so
+/// it is waited for, one look long. Only one that stays could not be ended.
+#[test]
+fn a_client_that_is_slow_to_go_was_ended() {
+    let mut pc = Pc {
+        slow_client: Some(secs(50)),
+        ..Pc::stuck(Works::HangsInALibrary)
+    };
+    let recovered = watched(&mut pc).unwrap_err();
+    assert_eq!(
+        pc.acts(),
+        [
+            "end our client",
+            "end 50 msiexec.exe",
+            "run again EveryStep"
+        ]
+    );
+    assert!(pc.all_is_well(&recovered), "{recovered:?}");
+    assert_eq!(
+        recovered.story[0], "the installer that was waited for was ended",
+        "{recovered:?}"
+    );
+
+    let mut pc = Pc {
+        slow_client: Some(NEVER),
+        ..Pc::stuck(Works::HangsInALibrary)
+    };
+    let recovered = watched(&mut pc).unwrap_err();
+    assert_eq!(recovered.came, Came::To(Run::AtWork));
+    assert_eq!(pc.acts(), ["end our client"]);
+    let said = "the installer could not be ended (still there 60 s later), so nothing was; it was \
+                waited for";
+    assert_eq!(recovered.story, [said]);
+}
+
 /// One that ends right at the limit is over, and nothing is ended.
 #[test]
 fn an_install_that_ends_at_the_limit_is_over() {
@@ -1079,11 +1370,24 @@ fn no_way_through_takes_longer_than_the_longest() {
         Works::HangsInAProgram,
         Works::HangsItself,
         Works::HangsItselfAndInAStep,
+        Works::HangsInAProgramByTheHelper { then_hangs: true },
+        Works::ProgramsInTurn(600),
         Works::StepWorksUntil(NEVER, true),
         Works::ItselfWorksUntil(NEVER, false),
     ];
+    // Who is slow to go: nobody, our client, and everything besides.
+    let slow = [
+        (None, None),
+        (None, Some(secs(59))),
+        (None, Some(NEVER)),
+        (Some(secs(59)), Some(secs(59))),
+        (Some(NEVER), None),
+    ];
     for works in works {
-        for no_rights in [false, true] {
+        for (no_rights, passers, (slow, slow_client)) in [(false, 0), (true, 0), (false, u32::MAX)]
+            .into_iter()
+            .flat_map(|(no, passers)| slow.map(|slow| (no, passers, slow)))
+        {
             for others in [
                 vec![],
                 vec![(mins(57), mins(66))],
@@ -1092,6 +1396,9 @@ fn no_way_through_takes_longer_than_the_longest() {
                 let mut pc = Pc {
                     service: late(),
                     no_rights,
+                    passers,
+                    slow,
+                    slow_client,
                     others: others.clone(),
                     tries: VecDeque::from([
                         Try {
@@ -1106,7 +1413,7 @@ fn no_way_through_takes_longer_than_the_longest() {
                 let _ = watched(&mut pc);
                 assert!(
                     pc.now <= LIMITS.longest(),
-                    "{works:?} {no_rights} {others:?}: {:?}",
+                    "{works:?} {no_rights} {passers} {slow:?} {slow_client:?} {others:?}: {:?}",
                     pc.now
                 );
             }
