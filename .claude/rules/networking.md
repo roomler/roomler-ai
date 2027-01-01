@@ -103,6 +103,7 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 
 - ⚠️ **A lookup can last for ever, so nobody may wait for another one's without an end** (#5385). On Linux nothing ends a `getaddrinfo` whose question a server took over TCP and never answered: "one at a time for a name" kept a device away from its server until a restart.
   - What is left behind has a bound (`fresh_after`), for each holds a thread and a socket. A dial of a connection to a server asks through `resolve_to_dial` and `ask_to_dial`, whose bound is the loosest: it is the way back.
+  - The bound puts the next question off for minutes after hours of that, so a sign that the resolver answers (another network, an answer to any name) has one asked at once: `due_by_sign` (#5522). Whoever adds a way to ask or a kind of sign keeps its doubling, or a flapping network asks without a bound.
   - An older lookup that ends late never replaces a newer one's answer, and its failure puts nothing off.
 - ⚠️ **A name is looked up on a thread of its own (`crates/os-lookup`), never by `lookup_host`, a connect by name or reqwest's own resolver**: those run on the runtime's blocking pool, and a stop waits 3 s for it. `lookup_gate` (`crates/agent-core`) fails on a new one.
   - A name of the daemon's own goes through `lookup_own`, one that somebody gave it through `lookup_given`, and an HTTP client comes from `crate::http_client::builder` or `roomler_node_core::http::builder`.

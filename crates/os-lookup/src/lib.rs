@@ -12,7 +12,9 @@
 //! it. What is asked is the same, and so is the answer, in the same order.
 //!
 //! Such a call still costs a thread and a socket while it lasts, so whoever asks again
-//! and again needs a bound on what is left behind:
+//! and again needs a bound on what is left behind. After hours of calls that never end
+//! such a bound puts the next question off for minutes, and the resolver can be well
+//! again by then: a sign of that makes one question due at once ([`due_by_sign`]).
 //!
 //! | Who asks | With | The bound |
 //! |---|---|---|
@@ -31,7 +33,67 @@ use tokio::sync::{Semaphore, oneshot};
 pub const GIVEN_AT_ONCE: usize = 512;
 
 fn ask(hostport: &str) -> io::Result<Vec<SocketAddr>> {
+    let found = look_up(hostport)?;
+    sign::heard(hostport, &found);
+    Ok(found)
+}
+
+fn look_up(hostport: &str) -> io::Result<Vec<SocketAddr>> {
     Ok(hostport.to_socket_addrs()?.collect())
+}
+
+pub use sign::{due_by_sign, last_sign, network_changed};
+
+/// #5522 — what says that the OS resolver may answer again.
+mod sign {
+    use std::net::SocketAddr;
+    use std::sync::{Mutex, PoisonError};
+    use std::time::Duration;
+
+    use tokio::time::Instant;
+
+    /// The youngest lookup beside which a sign has a new one asked.
+    pub(super) const AFTER: Duration = Duration::from_secs(5);
+
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+
+    /// When there was last a sign that the OS resolver answers: an answer to any name,
+    /// or another network.
+    pub fn last_sign() -> Option<Instant> {
+        *LAST.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn note() {
+        *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    }
+
+    /// The network changed, and the resolver with it, for all that is known here.
+    pub fn network_changed() {
+        note();
+    }
+
+    /// `found` for `hostport`. An address is its own answer, and `localhost` this
+    /// computer's, whatever the resolver does. Any other name of the hosts file counts
+    /// as a sign too: nothing here tells its answer from the resolver's.
+    pub(super) fn heard(hostport: &str, found: &[SocketAddr]) {
+        let asked = hostport.parse::<SocketAddr>().is_err();
+        if asked && found.iter().any(|a| !a.ip().is_loopback()) {
+            note();
+        }
+    }
+
+    /// Whether a sign makes a new lookup of a name due before its rule does. `newest`:
+    /// when its newest one was asked; `by_sign`: how many of those still out were asked
+    /// by a sign.
+    ///
+    /// One a sign, and each that does not end either doubles the wait for the next: 5,
+    /// 10, 20 s and so on. So a network that comes and goes all day, or a name that
+    /// alone gets no answer, leaves at most 14 more lookups of a name behind in a day,
+    /// and 22 in a year.
+    pub fn due_by_sign(newest: Instant, by_sign: usize, sign: Option<Instant>) -> bool {
+        let wait = AFTER.saturating_mul(1 << by_sign.min(30));
+        sign.is_some_and(|at| at > newest) && newest.elapsed() >= wait
+    }
 }
 
 /// `hostport` asked of the OS as `tokio::net::lookup_host` asks it, with the same
@@ -119,7 +181,13 @@ mod own {
     struct Out {
         turn: u64,
         since: Instant,
+        /// A sign had it asked, and not the rule, which does not count it.
+        by_sign: bool,
         outcome: Outcome,
+    }
+
+    fn by_the_rule(out: &[Out]) -> usize {
+        out.iter().filter(|o| !o.by_sign).count()
     }
 
     struct Names {
@@ -174,16 +242,21 @@ mod own {
     }
 
     /// The lookup of `name` to wait for, and the place of a new one where the rule wants
-    /// one asked.
-    fn join_or_ask(name: &str) -> (Outcome, Option<Asking>) {
+    /// one asked, or `sign`, the last sign that the resolver answers.
+    fn join_or_ask(name: &str, sign: Option<Instant>) -> (Outcome, Option<Asking>) {
         let mut names = names();
-        let all = names.out.values().map(Vec::len).sum();
+        let all = names.out.values().map(|out| by_the_rule(out)).sum();
+        let mut by_sign = false;
         if let Some(out) = names.out.get(name)
             && let (Some(oldest), Some(newest)) = (out.first(), out.last())
         {
             let span = newest.since.duration_since(oldest.since);
-            if newest.since.elapsed() < fresh_after(out.len(), all, span) {
-                return (newest.outcome.clone(), None);
+            let ruled = by_the_rule(out);
+            if newest.since.elapsed() < fresh_after(ruled, all, span) {
+                by_sign = super::due_by_sign(newest.since, out.len() - ruled, sign);
+                if !by_sign {
+                    return (newest.outcome.clone(), None);
+                }
             }
         }
         names.turns += 1;
@@ -192,6 +265,7 @@ mod own {
         let asked = Out {
             turn,
             since: Instant::now(),
+            by_sign,
             outcome: outcome.clone(),
         };
         names.out.entry(name.to_string()).or_default().push(asked);
@@ -201,20 +275,31 @@ mod own {
 
     /// [`super::lookup`] of a name of the daemon's own. A lookup that never ends keeps
     /// no later one from asking: it is joined for a while once [`AT_ONCE`] of its name
-    /// are out, and then the OS is asked anew ([`fresh_after`]).
+    /// are out, and then the OS is asked anew ([`fresh_after`]), or sooner by a sign that
+    /// the resolver answers ([`super::due_by_sign`]).
     pub async fn lookup_own(hostport: String) -> io::Result<Vec<SocketAddr>> {
         if let Ok(address) = hostport.parse() {
             return Ok(vec![address]);
         }
-        by(&hostport, super::ask).await
+        by_a_sign(&hostport, super::last_sign(), super::ask).await
     }
 
-    /// [`lookup_own`] with the OS's part injected (tests).
+    /// [`lookup_own`] with the OS's part injected, and no sign that the resolver answers.
+    #[cfg(test)]
     pub(super) async fn by(
         name: &str,
         ask: impl FnOnce(&str) -> io::Result<Vec<SocketAddr>> + Send + 'static,
     ) -> io::Result<Vec<SocketAddr>> {
-        let (mut outcome, asking) = join_or_ask(name);
+        by_a_sign(name, None, ask).await
+    }
+
+    /// [`lookup_own`] with the OS's part and the last sign injected (tests).
+    pub(super) async fn by_a_sign(
+        name: &str,
+        sign: Option<Instant>,
+        ask: impl FnOnce(&str) -> io::Result<Vec<SocketAddr>> + Send + 'static,
+    ) -> io::Result<Vec<SocketAddr>> {
+        let (mut outcome, asking) = join_or_ask(name, sign);
         if let Some(asking) = asking {
             super::start(move || {
                 let found = ask(&asking.name).map_err(Arc::new);
@@ -319,9 +404,10 @@ mod check {
     /// one thread and not one for each check. An older one that is still unanswered
     /// is waited for inside `limit`, and then the OS is asked anew: its answer would
     /// be about the resolver as it was. One that is out for [`KEPT`] is not waited
-    /// for any more: it may never end, and its thread is left to it.
+    /// for any more: it may never end, and its thread is left to it. Its answer is no
+    /// sign that the network's resolver is well: the daemon's own gives it.
     pub async fn one_at_a_time(hostport: String, limit: Duration) -> Option<Vec<SocketAddr>> {
-        by(&hostport, limit, super::ask).await
+        by(&hostport, limit, super::look_up).await
     }
 
     /// [`one_at_a_time`] with the OS's part injected (tests).
@@ -623,6 +709,73 @@ mod tests {
             assert!(caller.await.unwrap().is_err(), "its lookup died");
         }
         assert_eq!(out(name), 0);
+    }
+
+    /// #5522 — after hours of lookups that never end, the next one of a name is minutes
+    /// away. A sign that the resolver answers has one asked at the next request, and
+    /// once: the next sign counts after twice the time. The rule goes on beside it.
+    #[tokio::test]
+    async fn a_sign_that_the_resolver_answers_has_a_name_asked_at_once() {
+        use super::own::{AT_MOST, AT_ONCE, by_a_sign, out};
+        const SHORT: Duration = Duration::from_millis(100);
+        const SECOND: Duration = Duration::from_secs(1);
+        let name = "t5385-sign.example:0";
+        let mut ends = Vec::new();
+        // One more that never ends, wherever the rule or the sign wants one asked.
+        let mut asks = async |sign| {
+            let before = out(name);
+            let (end, call) = silent_for_good();
+            ends.push(end);
+            let asked = by_a_sign(name, sign, move |_: &str| call());
+            let _ = tokio::time::timeout(SHORT, asked).await;
+            out(name) > before
+        };
+        let began = tokio::time::Instant::now();
+        for _ in 0..AT_ONCE {
+            assert!(asks(None).await);
+        }
+        go_on(AT_MOST * 4).await;
+        assert!(asks(None).await, "the rule");
+        go_on(SECOND * 6).await;
+        assert!(!asks(None).await, "the rule waits for minutes");
+        assert!(!asks(Some(began)).await, "a sign from before the newest");
+        let sign = || Some(tokio::time::Instant::now());
+        assert!(asks(sign()).await, "a sign");
+        for wait in [10, 20, 40] {
+            go_on(SECOND * (wait - 2)).await;
+            assert!(!asks(sign()).await, "{wait} s are not over");
+            go_on(SECOND * 2).await;
+            assert!(asks(sign()).await, "the next sign after {wait} s");
+        }
+        go_on(AT_MOST).await;
+        assert!(asks(None).await, "the rule goes on");
+
+        // The resolver is well: who asks at a sign has the answer.
+        go_on(SECOND * 80).await;
+        let found = by_a_sign(name, sign(), |_: &str| Ok(vec![address(1)])).await;
+        assert_eq!(found.unwrap(), [address(1)]);
+        drop(ends);
+        while out(name) > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// #5522 — an answer is a sign for every other name, and so is another network. One
+    /// that this computer gives itself is none.
+    #[tokio::test]
+    async fn an_answer_and_another_network_are_signs() {
+        let signs = |before| last_sign() > before;
+        let before = last_sign();
+        ask("192.0.2.7:80").unwrap();
+        ask("localhost:80").unwrap();
+        sign::heard("t5522.example:80", &[]);
+        assert!(!signs(before), "no sign");
+        sign::heard("t5522.example:80", &[address(1)]);
+        assert!(signs(before), "an answer");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let before = last_sign();
+        network_changed();
+        assert!(signs(before), "another network");
     }
 
     /// #5385 — what is left behind has a bound: a request every 10 s for a year, of

@@ -1107,6 +1107,8 @@ async fn run_monitor_until(
                     let moves = &stamps.v4_route_moves;
                     moves.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                // #5522 — a resolver that did not answer may answer on this one.
+                roomler_os_lookup::network_changed();
                 let _ = snap_tx.send(next.clone());
                 let _ = delta_tx.send(delta); // no receivers = fine
             }
@@ -3628,6 +3630,46 @@ Deleted 3: br-test    inet 172.18.0.1/16 scope global br-test\       valid_lft f
             other => wrong.push(format!("next_major after a lag: {other:?}")),
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #5522 — each change of the network that the monitor publishes, a small one too,
+    /// is a sign that the OS resolver may answer again, for the daemon's own names.
+    #[tokio::test]
+    async fn a_change_of_the_network_is_a_sign_for_the_daemons_own_names() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static VETHS: AtomicUsize = AtomicUsize::new(0);
+        fn sampled() -> NetSnapshot {
+            let veths = [("veth1a2b", 9, &[][..], 1), ("veth3c4d", 10, &[], 1)];
+            let mut nics: Vec<Nic> = vec![("eth0", 2, &["192.0.2.10"], 1)];
+            nics.extend(&veths[..VETHS.load(Ordering::SeqCst)]);
+            host(&nics, ("eth0", 2))
+        }
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let (raw_tx, raw_rx) = mpsc::unbounded_channel();
+        let (snap_tx, _snap_rx) = watch::channel(Arc::new(sampled()));
+        let (delta_tx, mut deltas) = broadcast::channel(16);
+        let _monitor = crate::driver::AbortOnDrop::new(tokio::spawn(run_monitor_until(
+            raw_rx,
+            snap_tx,
+            delta_tx,
+            Arc::new(sampled()),
+            sampled,
+            ServerRoutes::new,
+            path_cooldown_on,
+            stop_rx,
+            own_stamps(),
+        )));
+        for veths in [1, 2, 0] {
+            let before = tokio::time::Instant::now();
+            VETHS.store(veths, Ordering::SeqCst);
+            raw_tx.send((RawSignal::Iface, String::new())).unwrap();
+            let d = tokio::time::timeout(Duration::from_secs(10), deltas.recv())
+                .await
+                .expect("published within 10 s")
+                .expect("a delta");
+            let sign = roomler_os_lookup::last_sign();
+            assert!(sign > Some(before), "no sign: {}", d.summary);
+        }
     }
 
     /// FR-156 D6 — the flap cooldown does not hide a move of the control path
