@@ -371,6 +371,9 @@ mod org_session_cap_tests;
 mod overlay_fan_log_tests;
 #[cfg(test)]
 mod overlay_growth_tests;
+/// One change in a network costs the same queries whatever its size.
+#[cfg(test)]
+mod overlay_reading_tests;
 /// #5309 — a peer is told the relay address that was allocated for it, and not
 /// another peer's.
 #[cfg(test)]

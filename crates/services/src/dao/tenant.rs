@@ -90,7 +90,10 @@ impl OrgRoleIds {
 
 /// `listed`, kept to the ids in `live`, in `listed`'s order: the filter both
 /// live-role reads apply, so they cannot drift apart.
-fn keep_listed(listed: Vec<ObjectId>, live: &std::collections::HashSet<ObjectId>) -> Vec<ObjectId> {
+pub(super) fn keep_listed(
+    listed: Vec<ObjectId>,
+    live: &std::collections::HashSet<ObjectId>,
+) -> Vec<ObjectId> {
     listed.into_iter().filter(|id| live.contains(id)).collect()
 }
 

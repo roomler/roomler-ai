@@ -44,11 +44,12 @@ use roomler_ai_db::indexes::{
 };
 use roomler_ai_mod_fleet::FleetState;
 use roomler_ai_services::dao::{
-    key_rotation_audit::KeyRotationAuditDao, overlay_network::OverlayNetworkDao,
-    overlay_node::OverlayNodeDao, overlay_policy::OverlayPolicyDao,
-    peer_relay_audit::PeerRelayAuditDao, ssh_activity::SshActivityDao, ssh_audit::SshAuditDao,
-    ssh_pending::SshPendingDao, tunnel_audit::TunnelAuditDao, tunnel_client::TunnelClientDao,
-    tunnel_policy::TunnelPolicyDao, tunnel_session::TunnelSessionDao,
+    key_rotation_audit::KeyRotationAuditDao, network_reads::NetworkReads,
+    overlay_network::OverlayNetworkDao, overlay_node::OverlayNodeDao,
+    overlay_policy::OverlayPolicyDao, peer_relay_audit::PeerRelayAuditDao,
+    ssh_activity::SshActivityDao, ssh_audit::SshAuditDao, ssh_pending::SshPendingDao,
+    tunnel_audit::TunnelAuditDao, tunnel_client::TunnelClientDao, tunnel_policy::TunnelPolicyDao,
+    tunnel_session::TunnelSessionDao,
 };
 use roomler_core::{
     Capabilities, Core, Hooks, Module, TenantCtx, WsRegistration, rate_limit::RateLimiter,
@@ -71,6 +72,7 @@ pub mod ephemeral;
 pub mod flows;
 pub mod hooks;
 pub mod membership;
+pub mod network_view;
 pub mod org_relay;
 pub mod overlay;
 pub mod relay_allowance;
@@ -120,6 +122,9 @@ pub struct NetworkState {
     /// Overlay L3 ACL. Read on every netmap event (join / leave / admin edit),
     /// not per flow — the overlay data plane never touches the server.
     pub overlay_policies: Arc<OverlayPolicyDao>,
+    /// The reads that a network's messages are made from, all on the primary
+    /// ([`network_view`]).
+    pub network_reads: Arc<NetworkReads>,
     /// Connection-lifetime WS outbound channels for **tunnel-client**
     /// overlay nodes, keyed by `tunnel_client_id` (agent nodes are reached
     /// via the Hub's `send_to_agent`). Used by the overlay broker to fan
@@ -339,6 +344,7 @@ impl Module for NetworkState {
             ),
             overlay_nodes: Arc::new(OverlayNodeDao::new(db)),
             overlay_policies: Arc::new(OverlayPolicyDao::new(db)),
+            network_reads: Arc::new(NetworkReads::new(db)),
             overlay_nodes_by_id: Arc::new(DashMap::new()),
             derp_registry: Arc::new(DashMap::new()),
             derp_acl: Arc::new(DashMap::new()),
