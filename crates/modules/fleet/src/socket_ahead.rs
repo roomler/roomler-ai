@@ -13,7 +13,9 @@
 //! of its own waits, so each goes on as it did before, one message at a time, and a few
 //! that fill their queues hold up nobody else's. A bound is looked at before a message is
 //! read and not after, so the last one may go over it, by the 8 MiB that a frame may have
-//! ([`roomler_core::ws::upgrade::MAX_WS_MESSAGE_BYTES`]).
+//! ([`roomler_core::ws::upgrade::MAX_WS_MESSAGE_BYTES`]). The bytes are counted as they
+//! came; a parsed message can take more memory than that, so the bounds are an order of
+//! size and no exact limit.
 //!
 //! Both ends are on one task, and nothing here is held across an await.
 

@@ -325,7 +325,7 @@ A message says of each other device whether it is there. One that has its socket
 and so is one that has just said something, unless its row says that it has left. Of every other
 one the last heartbeat on its row decides, and where that is too old, whether the pod that holds
 its socket has renewed the device's presence record in Redis (#5600, `heard_by_another_pod`,
-`crates/modules/network/src/network_view.rs:110`). So a time in which no heartbeat could be written
+`crates/modules/network/src/network_view.rs:74`). So a time in which no heartbeat could be written
 does not make a connected device look away, on whichever pod it is.
 
 Where events of the other pod may have been missed, every network with devices here is read and

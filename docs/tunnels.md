@@ -3733,7 +3733,7 @@ which reads the deletion before the status.
   for its primary org, and a secondary org's loop ends. A deleted or quarantined device
   that connects hears `rc:goodbye` at its connect
   (`crates/modules/fleet/src/socket.rs:2244-2251`), and one whose row is gone is refused
-  401 before the upgrade (`:2167-2175`). No server path quarantines a device's row
+  401 before the upgrade (`:2171-2179`). No server path quarantines a device's row
   while it is connected: the one writer of a device's `quarantined` is a re-enrolment
   that carries it over from a quarantined tombstone
   (`crates/services/src/dao/agent.rs:389-390`). A temporary device's removal deletes its

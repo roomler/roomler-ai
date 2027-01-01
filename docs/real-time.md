@@ -1652,6 +1652,12 @@ first Ping one period in, and say why in their own two lines
     end (the Hub's cancel, the writer's, the receive deadline) it is dropped at once. The
     message in hand always runs to its end: a write given up half way can still land
     after the teardown's `Offline`.
+  - A device that comes back on another pod within those 10 s has said its hello there, and
+    an older heartbeat that carries capabilities can be written after it here. The row then
+    shows the older ones until the device announces them again. The write does not ask whose
+    connection the row names, as the teardown's does: the hello's own write is best effort,
+    and a live connection whose hello did not reach the row would never have its
+    capabilities written.
   - What a person waits for stands in the same queue: a consent answer or the end of a
     session behind a heartbeat waits for that heartbeat's queries, as it did before.
 - Each pod ends the control socket of a device whose row reads removed or quarantined
