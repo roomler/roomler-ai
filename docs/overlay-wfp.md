@@ -154,7 +154,7 @@ sequenceDiagram
     Host->>SCM: Running
     Host->>FW: read the rule store
     opt it does not hold exactly our rule
-        Host->>FW: netsh delete + add "Roomler UDP-In (roomlerd)" (≤ 10 s per call)
+        Host->>FW: netsh add "Roomler UDP-In (roomlerd)", on a thread of its own (the start waits ≤ 10 s in all)
     end
     Host->>FW: read the rule store, Remove-NetFirewallRule for inbound Block rules whose program == roomlerd.exe (≤ 30 s, only if any)
     Host->>Worker: CreateProcessAsUserW
@@ -166,10 +166,11 @@ sequenceDiagram
 Since #1698 the **service host** writes the rule **before its first worker
 spawn** — `agents/roomlerd/src/win_service/firewall.rs`
 (`prepare_before_first_spawn`), driven by the `run_startup_sequence` seam in
-`win_service/mod.rs`, whose recorder test locks the order. Synchronous,
-bounded, best-effort: a refused or timed-out `netsh` is logged at WARN and the
-worker spawns anyway. The same run removes, once, the Block rules an earlier
-install's prompt left behind.
+`win_service/mod.rs`, whose recorder test holds the order. Best-effort, and the
+start waits at most 10 s for it: a `netsh` that refused or has not answered yet is
+logged at WARN, the worker spawns anyway, and the rule is made behind the start
+([below](#a-busy-computer-one-netsh-at-a-time-5584)). The same run removes, once,
+the Block rules an earlier install's prompt left behind.
 
 ⚠️ **A rule that stands is never taken out to be made again** (#3473,
 `winfw::ensure_udp_in_allow_where_missing`). Until then the host ran the delete
@@ -178,8 +179,58 @@ not ended, it goes on by itself. On a hosted runner with eight busy programs abo
 Normal priority that had two effects, each in 30 starts of 30: the worker started
 10 s late, and the delete took effect when the load ended, with its add left out.
 The computer had the right rule before the start and none after it, until the
-worker's own pass below made it again. A store that cannot be read counts as "no
-rule", so that start writes it as before.
+worker's own pass below made it again.
+
+### A busy computer: one `netsh` at a time (#5584)
+
+The same late delete could still take out the rule where a start had to MAKE it:
+after a first install, after a move to another folder, or where somebody had changed
+the rule. The delete came first. When it had not answered within 10 s, a repair began
+the next delete and add beside it, and three such calls land in any order. In a test
+whose stand-in for `netsh` takes effect only when the load ends, they landed as delete,
+add, delete in 3 rounds of 3, and the computer had no rule.
+
+Now the store says what is missing, and only that is done (`winfw::calls_due`):
+
+| What the store holds under our name | What runs |
+|---|---|
+| exactly our rule, once or more | nothing |
+| nothing | add |
+| a rule for another folder | add, then the delete of that folder's rule (by name and program) |
+| our rule, and one for another folder | that delete alone |
+| our rule with something changed, or one for every program | delete by name, then add |
+| it cannot be read | delete by name, then add, once |
+
+```mermaid
+flowchart TD
+    A[a start, or an adapter that came up] --> B{what does the store hold?}
+    B -- "exactly our rule" --> Z[nobody waits]
+    B -- "something is missing" --> C["one thread a process: the next netsh, and its real end"]
+    C -- "it did what it was asked" --> D{more to do?}
+    D -- yes --> C
+    D -- no --> E["the service reads the store again after about 1 and 10 minutes"]
+    C -- "refused, not started, or ended after 10 minutes" --> F["wait 5 s, then twice as long each time"]
+    F --> B
+    E -- "the rule is gone" --> C
+    E -- "it stands" --> Z
+```
+
+- **The start stops waiting, the work does not.** The service waits 10 s in all for the
+  rule, the worker's pass 60 s. The thread goes on until the rule stands.
+- **Never two at once in one process.** The next `netsh` begins when the one before has
+  ended. One that never ends is ended after 10 minutes.
+- **Two processes can still add the rule twice**, the service and its worker: each found
+  none. Two equal allow rules let in what one lets in. That follows from how Windows reads
+  its rules, it was not measured. Both stand for good, and nothing takes one out: that
+  delete would be the one that comes late.
+- **Two later looks**, by the service alone. A `netsh` of a service that has ended, or of
+  the version before an update, can still be on its way. A look reads the registry and
+  runs nothing where the rule stands.
+- **Who gives up.** The service never does, its pauses only grow. A worker ends at the
+  first refusal, because it may have no rights, and asks again at its next adapter.
+
+Read on a hosted runner with the real `netsh` and no load: a rule is in the store as soon
+as its add has ended and gone as soon as its delete has ended, 20 times of 20.
 
 | Flavour | Who writes the rule first | Prompt? |
 |---|---|---|
@@ -226,19 +277,19 @@ decision; its table test holds every neighbour it must not touch.
 
 The per-bring-up pass in `overlay/tun.rs` (`spawn_windows_net_hygiene`) stays:
 it is what refreshes a stale program path after a moved install. Like the service
-host, it heals only when the store does not already hold exactly our rule
-(`winfw::rule_is_current`: present once, Allow, In, UDP, our path, Active, all
-profiles, no clause netsh did not write). netsh's delete+add is not atomic, and
-in the gap between the two a session worker's next off-loopback bind has no
-rule for its path — the prompt again. Anything unexpected reads as "not
-current" and heals, so a wrong guess costs a netsh spawn, never a rule.
+host, it heals only what the store does not already hold
+(`winfw::calls_due`: Allow, In, UDP, our path, Active, all profiles, no clause
+netsh did not write). Between a delete and an add a session worker's next
+off-loopback bind has no rule for its path — the prompt again. So a delete comes
+first only where our own rule was changed, or where the store cannot be read.
 
 ### GPO-locked hosts
 
 Where `AllowLocalFirewallRules=False`, `netsh add` still returns success and
-the rule is inert; the host logs it as installed and moves on. Nothing on this
-path fails loudly, and nothing here replaces the WFP permit above for the
-adapter.
+the rule is inert; the host logs it as installed and moves on. Read on a hosted
+runner with that policy in force: exit 0, the rule is in the store, and Windows gives
+its state as `LocalFirewallRulesNotAllowed`. Nothing on this path fails loudly, and
+nothing here replaces the WFP permit above for the adapter.
 
 ### Field verification (attended Win11 guest)
 
