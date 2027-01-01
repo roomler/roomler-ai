@@ -1,0 +1,32 @@
+# Throwaway (#5584): the cells of a draft on Windows, twenty rounds. Not for master.
+name: lab-5584-with
+on:
+  push:
+    branches: [lab/5584-with]
+permissions: { contents: read }
+jobs:
+  cells:
+    name: ${{ matrix.c.n }}
+    runs-on: windows-2025
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        c:
+          - { n: tunnel-core, crate: roomler-ai-tunnel-core, dir: crates/tunnel-core, features: "overlay-l3,overlay-netstack", filters: "winfw:: start::" }
+          - { n: roomlerd, crate: roomlerd, dir: agents/roomlerd, features: "overlay-l3,ssh-server,system-context", filters: "win_service:: start_path_tests::" }
+    defaults: { run: { shell: bash } }
+    env: { CARGO_INCREMENTAL: 0 }
+    steps:
+      - run: git config --global core.autocrlf input
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with: { components: clippy }
+      - name: the cargo cache of the lane
+        continue-on-error: true
+        uses: ./.github/actions/ci-seed-restore
+        env: { GH_TOKEN: "${{ github.token }}" }
+        with: { family: windows-sessions, max-target-mb: "7000" }
+      - run: cat lab5584/bars.txt; bash lab5584/cells.sh ${{ matrix.c.crate }} ${{ matrix.c.dir }} ${{ matrix.c.features }} 20 ${{ matrix.c.filters }}
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p ${{ matrix.c.crate }} --features ${{ matrix.c.features }} --all-targets -- -D warnings 2>&1 | grep -v -E 'Compiling|Checking|Downloaded' | tail -80; exit ${PIPESTATUS[0]}

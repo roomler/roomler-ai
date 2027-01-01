@@ -1,0 +1,4 @@
+==== BARS, written before any reading of this run ==== (#5584)
+G1 every cell of winfw and of the service's start path is green in 20 of 20 rounds on a hosted Windows runner.
+G2 clippy of both crates with all targets, as CI has it, ends with 0.
+A build that fails is VOID.
