@@ -1,0 +1,225 @@
+name: Vendor libvpl (Windows x64 MSVC, C++ runtime linked in)
+
+# Builds Intel's oneVPL dispatcher (`vpl.lib`) once, so that roomlerd.exe can
+# carry the Visual C++ runtime inside it instead of beside it (#5311).
+#
+# Why this library and no other: vendor-ffmpeg-windows.yml's tree comes from the
+# vcpkg triplet x64-windows-static-md. FFmpeg's own libraries and libvpx in it
+# are plain C and link with either form of the runtime. The dispatcher is C++,
+# and each of its objects says which form it was built for
+# (`/FAILIFMISMATCH:RuntimeLibrary=MD_DynamicRelease`), so a roomlerd with the
+# runtime linked in stops at LNK2038 until this one file is the other form.
+#
+# What it is: the same source as in today's FFmpeg bundle, which vcpkg's port
+# `libvpl` 2.17.0 pins by the sha512 of the v2.17.0 archive. The tree is that
+# tag's commit, unpatched. vcpkg's two patches change only its pkg-config and
+# CMake package files, and this bundle has neither: it is one library that takes
+# the place of the FFmpeg tree's `lib\vpl.lib`. FFmpeg is not rebuilt; it calls
+# the dispatcher through C functions, and the steps below compare those, and the
+# headers FFmpeg was built with, with the bundle's.
+#
+# A run builds and checks. It publishes only when dispatched from master with
+# `publish` ticked, into a release of its own, and never over an asset that is
+# there: a changed recipe takes a new name. Who uses it pins the archive by its
+# sha256 and compares `ROOMLER-SOURCE.txt` with the recipe in its own checkout.
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "upload the bundle to the release vendored-libvpl-2.17.0 (master only)"
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - '.github/workflows/vendor-libvpl-windows.yml'
+
+permissions:
+  contents: read
+
+env:
+  VPL_VERSION: '2.17.0'
+  VPL_COMMIT: 'd77f9195cf495b937631607333288fd917ae8939'
+  # Of github.com/intel/libvpl/archive/<commit>.tar.gz.
+  VPL_ARCHIVE_SHA256: '0a73dcda7abd6cde00d11a58dceb25670a93df5e98c80ef9c96aa1fcdff8ce9a'
+  # What the library is compared with: the FFmpeg tree whose vpl.lib it replaces.
+  FFMPEG_RELEASE: 'vendored-ffmpeg-9.0.1'
+  FFMPEG_ZIP: 'ffmpeg-9.0.1-win64-msvc-static-md-lgpl-minimal-d3d12-vulkan-h264dec-aac.zip'
+  BUNDLE: 'libvpl-2.17.0-win64-msvc-static-crt'
+
+jobs:
+  build:
+    name: Build the dispatcher twice and check it
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch Intel's source by commit, and the FFmpeg bundle to compare with
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $w = "$env:RUNNER_TEMP\vpl"; New-Item -ItemType Directory -Path "$w\src", "$w\ffmpeg" -Force | Out-Null
+          $tar = "$w\src.tar.gz"
+          curl.exe -sSfL --retry 3 -o $tar "https://github.com/intel/libvpl/archive/$env:VPL_COMMIT.tar.gz"
+          if ($LASTEXITCODE -ne 0) { Write-Host '::error::the source archive did not download'; exit 1 }
+          $got = (Get-FileHash -Algorithm SHA256 $tar).Hash.ToLower()
+          if ($got -ne $env:VPL_ARCHIVE_SHA256) { Write-Host "::error::source archive sha256 is $got, want $env:VPL_ARCHIVE_SHA256"; exit 1 }
+          tar -xzf $tar -C "$w\src" --strip-components=1; if ($LASTEXITCODE -ne 0) { exit 1 }
+          $version = (Get-Content "$w\src\version.txt" -Raw).Trim()
+          if ($version -ne $env:VPL_VERSION) { Write-Host "::error::the source says it is version $version, want $env:VPL_VERSION"; exit 1 }
+
+          gh release download $env:FFMPEG_RELEASE --repo "${{ github.repository }}" --pattern "$env:FFMPEG_ZIP*" --dir $w
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $want = ((Get-Content "$w\$env:FFMPEG_ZIP.sha256" -Raw).Trim() -split '\s+')[0].ToLower()
+          if ((Get-FileHash -Algorithm SHA256 "$w\$env:FFMPEG_ZIP").Hash.ToLower() -ne $want) { Write-Host '::error::vendored FFmpeg sha256 mismatch'; exit 1 }
+          tar -xf "$w\$env:FFMPEG_ZIP" -C "$w\ffmpeg"; if ($LASTEXITCODE -ne 0) { exit 1 }
+
+          # FFmpeg was compiled against the headers in its own bundle. The same
+          # files here are what makes the two builds one version, byte for byte.
+          function Read-Tree([string]$Root) {
+            Get-ChildItem $Root -Recurse -File | ForEach-Object {
+              "$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash) $($_.FullName.Substring((Resolve-Path $Root).Path.Length).Replace('\', '/'))"
+            } | Sort-Object
+          }
+          $ours = @(Read-Tree "$w\src\api\vpl"); $theirs = @(Read-Tree "$w\ffmpeg\include\vpl")
+          if ($ours.Count -lt 10) { Write-Host "::error::found $($ours.Count) headers in the source; the comparison would say nothing"; exit 1 }
+          if (Compare-Object $ours $theirs) { Write-Host "::error::the dispatcher's headers are not the ones FFmpeg was built with"; Compare-Object $ours $theirs | Out-Host; exit 1 }
+          Write-Host "source: libvpl $version, commit $env:VPL_COMMIT; its $($ours.Count) headers equal the FFmpeg bundle's"
+
+      - name: Build it, twice
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $w = "$env:RUNNER_TEMP\vpl"
+          foreach ($n in 1, 2) {
+            # USE_MSVC_STATIC_RUNTIME is Intel's own switch. It sets
+            # CMAKE_MSVC_RUNTIME_LIBRARY, which CMake reads only under policy
+            # CMP0091. The project asks for the policy `if(MSVC)` before its
+            # project() line, where MSVC is not defined yet, so without the
+            # default below the switch does nothing and the objects say MD again.
+            cmake -S "$w\src" -B "$w\build$n" -A x64 `
+              -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DUSE_MSVC_STATIC_RUNTIME=ON `
+              -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTS=OFF -DBUILD_EXAMPLES=OFF -DINSTALL_EXAMPLES=OFF
+            if ($LASTEXITCODE -ne 0) { Write-Host '::error::cmake configure failed'; exit 1 }
+            cmake --build "$w\build$n" --config Release --target VPL
+            if ($LASTEXITCODE -ne 0) { Write-Host '::error::the build failed'; exit 1 }
+            $lib = @(Get-ChildItem "$w\build$n" -Recurse -Filter 'vpl.lib' -File)
+            if ($lib.Count -ne 1) { Write-Host "::error::build $n left $($lib.Count) files named vpl.lib"; exit 1 }
+            Copy-Item $lib[0].FullName "$w\vpl$n.lib"
+          }
+
+      - name: Check what was built
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $w = "$env:RUNNER_TEMP\vpl"
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Sort-Object FullName | Select-Object -Last 1).FullName
+          if (-not $dumpbin) { Write-Host '::error::no dumpbin'; exit 1 }
+
+          function Read-Lib([string]$Path) {
+            $members = & $dumpbin /nologo /LINKERMEMBER:1 $Path; if ($LASTEXITCODE -ne 0) { throw "dumpbin /LINKERMEMBER failed on $Path" }
+            $words = & $dumpbin /nologo /DIRECTIVES $Path; if ($LASTEXITCODE -ne 0) { throw "dumpbin /DIRECTIVES failed on $Path" }
+            $symbols = & $dumpbin /nologo /SYMBOLS $Path; if ($LASTEXITCODE -ne 0) { throw "dumpbin /SYMBOLS failed on $Path" }
+            # The list stands between its own count and the summary of sections.
+            $count = -1; $public = @()
+            foreach ($line in $members) {
+              if ($line -match '^\s+(\d+) public symbols') { $count = [int]$Matches[1] }
+              elseif ($line -match '^\s+Summary') { break }
+              elseif ($count -ge 0 -and $line -match '^\s+[0-9A-F]+ (\S+)$') { $public += $Matches[1] }
+            }
+            if ($public.Count -ne $count) { throw "read $($public.Count) public symbols of $Path, and dumpbin counts $count" }
+            [pscustomobject]@{
+              Public   = @($public | Sort-Object -CaseSensitive)
+              C        = @($public | Where-Object { $_ -cmatch '^(MFX|mfx)' })
+              Runtime  = @($words | ForEach-Object { if ($_ -match 'RuntimeLibrary=(\w+)') { $Matches[1] } })
+              Default  = @($words | ForEach-Object { if ($_ -match '/DEFAULTLIB:"?([\w.]+)') { $Matches[1].ToLower() -replace '\.lib$', '' } } | Sort-Object -Unique)
+              Imported = @($symbols | ForEach-Object { if ($_ -match 'UNDEF.*\| (__imp_\?\S+)') { $Matches[1] } } | Sort-Object -CaseSensitive -Unique)
+            }
+          }
+          # What keeps a program from carrying the runtime inside it.
+          function Find-Problem($Lib) {
+            if ($Lib.Runtime.Count -eq 0) { 'no object names the form of its runtime, so nothing was read' }
+            $Lib.Runtime | Group-Object | Where-Object { $_.Name -ne 'MT_StaticRelease' } | ForEach-Object { "$($_.Count) object(s) were built for $($_.Name)" }
+            $Lib.Default | Where-Object { $_ -match '^(msvcrt|msvcprt|vcruntime|msvcp)' } | ForEach-Object { "asks the linker for $_" }
+            if ($Lib.Imported.Count) { "takes $($Lib.Imported.Count) C++ functions from a DLL, such as $($Lib.Imported[0])" }
+          }
+
+          $one = Read-Lib "$w\vpl1.lib"; $two = Read-Lib "$w\vpl2.lib"; $today = Read-Lib "$w\ffmpeg\lib\vpl.lib"
+          Write-Host "built: $($one.Public.Count) public symbols, $($one.C.Count) C functions, objects by runtime: $(($one.Runtime | Group-Object | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', '), asks for: $($one.Default -join ' ')"
+          Write-Host "in the FFmpeg bundle: $($today.Public.Count) public symbols, $($today.C.Count) C functions, objects by runtime: $(($today.Runtime | Group-Object | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', '), asks for: $($today.Default -join ' ')"
+
+          $bad = $false
+          foreach ($p in @(Find-Problem $one)) { Write-Host "::error::the built vpl.lib $p"; $bad = $true }
+          if (Compare-Object $one.Public $two.Public -CaseSensitive) { Write-Host '::error::two builds of one source differ in their public symbols'; Compare-Object $one.Public $two.Public -CaseSensitive | Out-Host; $bad = $true }
+          if ($one.C.Count -lt 50) { Write-Host "::error::read only $($one.C.Count) C functions; the comparison with the bundle would say nothing"; $bad = $true }
+          if (Compare-Object $one.C $today.C -CaseSensitive) { Write-Host "::error::the C functions are not the ones in the FFmpeg bundle's vpl.lib"; Compare-Object $one.C $today.C -CaseSensitive | Out-Host; $bad = $true }
+          # The same reading of a library that is the other form has to object.
+          $control = @(Find-Problem $today)
+          if ($control.Count -eq 0) { Write-Host "::error::the check finds nothing wrong with the FFmpeg bundle's own vpl.lib, so it can find nothing"; $bad = $true }
+          if ($bad) { exit 1 }
+          Write-Host "OK: both builds have the same $($one.Public.Count) public symbols, and the same $($one.C.Count) C functions as the FFmpeg bundle's"
+          Write-Host "control: the bundle's own vpl.lib $($control -join '; ')"
+          [IO.File]::WriteAllText("$w\symbols.txt", ($one.Public -join "`n") + "`n")
+
+      # The recipe's hash is taken from the commit, not from the file on the
+      # disk: a Windows checkout may give the file other line ends.
+      - name: Pack it
+        shell: bash
+        run: |
+          set -euo pipefail
+          w="$(cygpath -u "$RUNNER_TEMP")/vpl"; root="$w/$BUNDLE"; recipe=.github/workflows/vendor-libvpl-windows.yml
+          mkdir -p "$root/lib" "$w/out"
+          cp "$w/vpl1.lib" "$root/lib/vpl.lib"
+          cp "$w/src/LICENSE" "$root/LICENSE.txt"
+          cp "$w/src/third-party-programs.txt" "$root/third-party-programs.txt"
+          cp "$w/symbols.txt" "$root/symbols.txt"
+          {
+            printf '%s %s\n' "$(git cat-file blob "HEAD:$recipe" | sha256sum | cut -d' ' -f1)" "recipe/vendor-libvpl-windows.yml"
+            printf '%s %s\n' "$VPL_COMMIT" libvpl-commit
+            printf '%s %s\n' "$VPL_ARCHIVE_SHA256" libvpl-archive
+            printf '%s %s\n' "$(sha256sum < "$root/lib/vpl.lib" | cut -d' ' -f1)" lib/vpl.lib
+          } > "$root/ROOMLER-SOURCE.txt"
+          cat "$root/ROOMLER-SOURCE.txt"
+          (cd "$root" && 7z a -tzip -bso0 "$(cygpath -w "$w/out/$BUNDLE.zip")" ./*)
+          printf '%s  %s\n' "$(sha256sum < "$w/out/$BUNDLE.zip" | cut -d' ' -f1)" "$BUNDLE.zip" | tee "$w/out/$BUNDLE.zip.sha256"
+          7z l "$(cygpath -w "$w/out/$BUNDLE.zip")"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libvpl-bundle
+          path: ${{ runner.temp }}/vpl/out/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish the bundle
+    needs: build
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/master' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: libvpl-bundle, path: out }
+      - name: Upload to a release of its own
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd out; sha256sum -c "$BUNDLE.zip.sha256"
+          tag="vendored-libvpl-$VPL_VERSION"
+          # --latest=false: agents in the field poll /releases/latest, and a
+          # build dependency must never stand there (vendor-libvpx-windows.yml).
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --target "$GITHUB_SHA" --latest=false \
+              --title "Vendored libvpl $VPL_VERSION (build dep)" \
+              --notes "Intel's oneVPL dispatcher for Windows x64, built by vendor-libvpl-windows.yml from intel/libvpl at $VPL_COMMIT with the C++ runtime linked in. MIT, licence in the archive. Not an agent release."
+          fi
+          # No --clobber: gh refuses a name that is there, and so does this recipe.
+          gh release upload "$tag" "$BUNDLE.zip" "$BUNDLE.zip.sha256"
+          cat "$BUNDLE.zip.sha256"
