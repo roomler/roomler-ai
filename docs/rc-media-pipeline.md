@@ -889,6 +889,7 @@ What one report does to the cap:
 | Behind, and the first one after the cap moved | stays | it covers time before the move, and its `struggling` two windows. The next one covers none of it, if it is less than a second under way |
 | Keeps up, and took three quarters of the cap | back to the rate | the backlog is gone |
 | Keeps up with less, twice in a row | back to the rate | the screen is still. It says nothing about the viewer |
+| Keeps up with less, 300 times in a row, under a limit | the full rate, on trial | the limit is old |
 | None came | stays | a silent viewer has not said that it keeps up |
 
 **What a viewer decodes while it drops frames is no measure of what it can take.** The web page drops
@@ -908,6 +909,13 @@ A try comes after as many reports that took the rest as the wait says. It goes u
 full rate over the wait, and by a sixteenth at least, so a limit that is sure is tried in small steps.
 A try that holds for three reports is the new rest, and the next step is twice as large. Seconds of
 a still screen count for none of this, so over short bursts of movement a wait lasts minutes.
+
+**A limit does not outlive five still minutes.** After 300 reports in a row that did not take the cap, it
+goes to the full rate at once. Three reports that take it end the limit. If it fails, the rest, the wait
+and what of it had passed stand as they were, and a try that was under way starts anew. So a limit that is
+still there costs one short spell after such a pause and sinks no further. It is a count and no clock: a
+still screen has its report each second too, since the last frame is sent again (`IDLE_KEEPALIVE`). While
+the capture waits, as with the display off, no report comes and the count stands.
 
 The old climb could not stay: it came back to the full rate about every six windows, which behind the
 skip cost 30 frames a second, and with each step in the picture puts a viewer good for 50 of 60 over its
@@ -932,6 +940,21 @@ parts 4 and 5 at 120; the lowest and the highest stand here.
 | The same with its reports 500 and 900 ms late | decoded; seconds that struggled | 9.7 to 9.9; 34 to 35 % | 17.5 to 17.8; 4 to 5 % |
 | One key frame of 120 ms, at 60 | decoded | 56.9 | 58.3 |
 
+**What the lab did not run.** It had one form: the FFmpeg data-channel pump in H.264, one viewer, a direct
+path, no capture stage and no encode stage. Every other form is held by cells alone. And five of its rows,
+the one stuck for 2 s and the four with short movements, would also be met by a path that never caps.
+They show that this cap does less harm than today's. That it is a good one is shown by the rows of a viewer
+with a limit. On the cells' page, decoded a second and the windows that struggled:
+
+| The viewer | Off | On | On, never a cap |
+|---|---|---|---|
+| Stuck for 2 s in every 20 | 43.8 | 53.0 | 54.8 |
+| Five seconds of motion a minute, at 60 and at 120 | 14.3 and 19.6 | 32.2 and 63.0 | 39.7 and 77.2 |
+| The same with a video in a corner | 13.2 and 17.2 | 32.5 and 63.4 | 39.7 and 77.3 |
+| Good for 50 of 60 | 26.4; 22 % | 45.8; 2 % | 39.7; 100 % |
+| Good for 96 of 120 | 56.2; 19 % | 84.2; 2 % | 73.9; 100 % |
+| Good for 20 of 60 | 10.8; 32 % | 17.6; 4 % | 11.3; 100 % |
+
 **Where it can be worse than off.** These come from a model of the page, over 1,148 viewers it was not
 shaped on. Its figures for the lab's own cases are within 3 frames a second of the means above. The lab
 did not read these.
@@ -943,7 +966,24 @@ did not read these.
   struggled than off, 33 points at the worst. 60 of them decoded as much as off or more: a limit is found by
   trying, and a movement of a few seconds can be the try.
 - **The half minute after a limit has ended.** Off is back at the full rate in 5 to 8 s; the path tries its
-  way up, 27 s in the middle and 61 s at most.
+  way up, 27 s in the middle and 61 s at most. These are seconds of motion.
+- **Work after a pause of less than five minutes.** The old limit is still there and its wait counts motion
+  only, so in movements of 2 s it can hold for minutes. After a longer pause it does not: a viewer good for 20
+  of 60 for a minute, then ten still minutes, then 2 s of scrolling in every 10 with nothing slow any more,
+  got 18.5, 19.0 and 36.5 frames a second in the first three minutes of it, and gets 60 now, as off
+  (`a_limit_from_before_a_long_pause_does_not_hold_the_work_after_it`).
+- **A limit that is still there after such a pause** costs one failed try, a spell of 2 to 3 s. Where a
+  single movement of seconds follows each pause, that is 11 of the frames a second it decoded in motion, 33
+  at the worst, and 20 points more windows that struggle, in the mean of seven viewers. With a minute of work
+  after each it is 2 and 4. Both stay better than off in the mean. The worst against off is a viewer good for
+  96 of 120 in single movements of 2 s: 2.6 frames under it.
+- **A deep limit that comes and goes by the half minute**, in motion without a pause. On the cells' page a
+  viewer good for 20 of 60 in 60 s of every 120 sees 25.2 a second against 32.7 off; good for 50 of 120, 54.9
+  against 66.8. Fewer of its windows struggle.
+- **A viewer of a shared stream that falls silent** holds the stream at its last cap, where off is back in 5
+  to 9 s. A dead path is let go after about 4 s, and a cap under a third of the rate spills that viewer
+  after 10 windows. At a third or more nothing ends it while its session lives. No ordinary way for a live
+  page to fall silent is known.
 - **A limit that wavers by a quarter of itself** struggles in 10 to 12 % of its windows, where a fixed one
   does in 3 to 5 %.
 - **A slow key frame** needs #5612's page on either arm. Without it the viewer stays at 2 frames a second.
@@ -951,7 +991,8 @@ did not read these.
   as it does off.
 
 So nobody turns it on, not as a canary either, before the same pairs are read on real hardware with a viewer
-whose own decoder is the limit.
+whose own decoder is the limit. At least one pair needs a capture stage, and #5612's page has to be on the
+server by then.
 
 - **The spill gate** reads each viewer's cap as the divisor that would send it.
 - **FR-119's trial takes no frame the cap spaced.** Its gaps are the viewer's, and the verdict is
@@ -972,7 +1013,8 @@ whose own decoder is the limit.
 The cells are `encode::viewer_pace_cells`, which takes each rule apart on short rows of reports and runs
 the pump's clock against model viewers; `encode::viewer_pace_page_cells`, which runs a whole session
 against the page's worker on a clock of its own, in the lab's scenes; and `capture::stage`'s
-`a_viewer_s_cap_paces_the_cadence_and_moves_nothing_else`. Its pair in the field, off and on, is owed: a
+`a_viewer_s_cap_paces_the_cadence_and_moves_nothing_else` and
+`a_cap_is_the_stage_s_clock_alone_and_its_end_is_heard_at_once`. Its pair in the field, off and on, is owed: a
 person's devices and a real decoder that is too slow, which the lab stands in for.
 
 ---
