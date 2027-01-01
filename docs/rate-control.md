@@ -372,7 +372,7 @@ moved in the true one's 60 s.
 
 ⚠️ **(b) reads two sources because `bytes_written` is not the whole offer.** It counts
 what left the pump's own channel, and both pumps stamp a frame before it (`peer.rs:5491`,
-`:10627`), so a queue growing INSIDE that channel reads sent ≈ rx. `Overproduced` is
+`:10625`), so a queue growing INSIDE that channel reads sent ≈ rx. `Overproduced` is
 that case. A window with no link report keeps the streak, and an unoffered congested
 window neither arms nor releases, because the queue did grow.
 
@@ -396,7 +396,7 @@ On a constrained (relayed) session the AIMD runs under a ceiling (which pairs
 count as relayed is the carrier rule's word, a relay learnt as peer-reflexive
 included since #5099, and one seen at its signalled port at another address since
 #5290: [remote-control.md §11.9](remote-control.md#119-the-carrier-a-session-rides-fr-102-p9c)),
-and that ceiling used to be a fleet constant: `relay_max_bps` = 3 Mbps (`mod.rs:961`,
+and that ceiling used to be a fleet constant: `relay_max_bps` = 3 Mbps (`mod.rs:962`,
 env `ROOMLERD_RELAY_MAX_KBPS`), the encoder opened at 85 % of it. One constant
 cannot be right for the fleet. The real `neo16 → CORPLAP-2` DERP path, measured
 2026-08-29, sustains ~6–9 Mbps and absorbs short bursts far above; other corp
@@ -411,7 +411,7 @@ the picture (FR-31) — within a session it may only ever **climb**.
 plan's nominal ceiling and the AIMD. `RateGovernor::effective_ceiling`
 (`governor.rs:821`) returns `plan.max(learned.min(hi))` on a constrained
 session, so the learned ceiling only ever RAISES the plan's, never past `hi`
-(`relay_max_hi_bps` = 8 Mbps, `mod.rs:1019`). Once per viewer window the governor
+(`relay_max_hi_bps` = 8 Mbps, `mod.rs:1020`). Once per viewer window the governor
 hands the learner that window's evidence (`governor.rs:2074` → `on_window`,
 `ceiling_learn.rs:220`), and it steps the ceiling up only when **all five** gates
 pass:
@@ -474,7 +474,7 @@ that seed — see the write-back rows below for what that did to the memory. Sin
 V5b's q3 a hold counts only if a valid window carried at least 70 % of it.
 Kill switches: `relay_ceiling_learn` (tribool, default on; off ⇒ `hi` = 0 ⇒ the
 plan ceiling verbatim and no memory) and `relay_max_hi_kbps`
-(`crates/agent-core/src/config_surface.rs:1178`, `:1290`; `mod.rs:1019`). Direct
+(`crates/agent-core/src/config_surface.rs:1178`, `:1290`; `mod.rs:1020`). Direct
 sessions never touch the learner (`governor.rs:821` gates on `constrained`).
 
 ⚠️ **Only the FFmpeg DC pump runs the learner.** `relay_max_hi_bps()` has one
@@ -2348,7 +2348,7 @@ serialises each direction at its rate, adds half the round trip to every packet,
 queues up to a second, deeper than anything the train can fill (`Cell::grid`,
 `agents/roomlerd/src/media_train.rs:1363`). The shaper records the longest any packet of
 the agent's waited for the wire (`peak_wait`, `agents/roomlerd/src/media_delivery.rs:6680`)
-and its tail drops (`:6514`). `broken` (`agents/roomlerd/src/media_train.rs:1700`) checks
+and its tail drops (`:6685`). `broken` (`agents/roomlerd/src/media_train.rs:1700`) checks
 every cell; it also checks that `floor_only` matches the stop, and that the slow start
 threshold at the first write is 0 on path C and not 0 on path I.
 
@@ -6807,7 +6807,7 @@ only once it reached the wire, after its last chunk (the VP9-444 send task,
 `agents/roomlerd/src/peer.rs:4576`; the FFmpeg one, `:7870`): a failed send, a stale frame
 or one dropped on a closed channel records nothing. Each reader drains its own window. A
 heartbeat takes it whole, and the FFmpeg pump's two readers between heartbeats, FR-74 P1b's
-direct gate (`:8694`) and FR-71 T1a's sender window (`:9991`), each read from where it last
+direct gate (`:8695`) and FR-71 T1a's sender window (`:9992`), each read from where it last
 read (`SendWaitSince`, `agents/roomlerd/src/media_inflight.rs:1577`), as their own cursors
 did. Both heartbeats print `send_wait_avg_ms`, the window's average in whole µs, as ms (0
 with no frame), and `send_wait_max_ms`, its longest: the FFmpeg heartbeat over its 2 s
@@ -7867,7 +7867,7 @@ application-limited sample on the 80 % cells was a P3 (a backlogged writer's lea
 held 0.40 of its whole grains or more), and the loaded cells ended 0 of 56 off.
 `Over::held` has one reader, `sample_read_of`
 (`agents/roomlerd/src/media_delivery.rs:518`), which `push_back_of` wraps and the sampler
-calls at a sample's close (`DeliverySampler::on_reading_with`, `:1356`): no admission
+calls at a sample's close (`DeliverySampler::on_reading_with`, `:1419`): no admission
 decision reads it.
 
 **The bar.** The `tcp_shape` harness folds every run through the product's rules
@@ -9804,7 +9804,7 @@ fours, and never more. The path lost 4.6 % over the whole run, its start include
 
 | Cell | It proves |
 |---|---|
-| `shaped_link::loss_recovery::limited::a_busy_screen_on_a_limited_path_loses_little` (`agents/roomlerd/src/media_delivery/shaped_link/loss_recovery/limited.rs:548`) | the red cell: over 10 % lost without it, under 5 % with it, and a letter behind a scroll waits less than half as long |
+| `shaped_link::loss_recovery::limited::a_busy_screen_on_a_limited_path_loses_little` (`agents/roomlerd/src/media_delivery/shaped_link/loss_recovery/limited.rs:550`) | the red cell: over 10 % lost without it, under 5 % with it, and a letter behind a scroll waits less than half as long |
 | `…::the_field_session_s_loss_and_its_cure` | the field's own numbers, and the same |
 | `…::it_finds_the_rate_of_any_limit`, `…::a_limit_that_lifts_gives_the_rate_back` | 1.5 and 3.2 Mbit/s, one that moves, an encoder that spends all it may on 2.5 and 4.5; twice the rate within 15 s of a limit that lifts |
 | `…::a_loss_that_is_the_path_s_own_costs_no_rate`, `…::the_rate_comes_back_over_the_path_s_own_loss` | 7 % lost whatever is sent, and 3 % with one bad minute: at least 85 % of the rate without it |
