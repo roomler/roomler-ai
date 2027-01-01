@@ -185,6 +185,10 @@ pub mod viewer_pace;
 /// time, on the governor, with the viewer's cap.
 #[cfg(test)]
 pub(crate) mod viewer_pace_cells;
+/// The same path against the web page on a clock of its own: whole sessions in
+/// virtual time.
+#[cfg(test)]
+mod viewer_pace_page_cells;
 
 // FR-119 P1 — the frame rate a viewer asks for (`rc:fps`) and the answer the
 // pump gives it in `rc:video-info`. Pure (unit-tested on the default build).

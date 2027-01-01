@@ -5327,6 +5327,29 @@ mod tests {
         assert_eq!(owner.pace_viewers(), Some(45), "of 50 and 45");
     }
 
+    /// FR-167 D35a — a follower's cap moves on that viewer's own reports. The owner's
+    /// windows close once a second whether one came or not, and a window without one
+    /// says nothing of the viewer.
+    #[tokio::test]
+    async fn a_follower_s_cap_moves_on_its_own_reports_alone() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-D35A-OWN");
+        let owner = Pipeline::register(key, ObjectId::new());
+        let s = sink(ObjectId::new());
+        let says = s.viewer_report.clone();
+        let _follower = try_join(key, s, 60).expect("join");
+        owner.step_viewer_windows(1, 60);
+        assert_eq!(owner.pace_viewers(), None, "nobody struggles");
+        says.store_report(crate::encode::viewer_rate::pack_report(33, true));
+        owner.step_viewer_windows(1, 60);
+        let cut = owner.pace_viewers();
+        assert!(cut.is_some(), "the viewer struggles");
+        for window in 0..10 {
+            owner.step_viewer_windows(1, 60);
+            assert_eq!(owner.pace_viewers(), cut, "window {window} with no word");
+        }
+    }
+
     #[tokio::test]
     async fn spill_evicts_the_deviant_follower_after_sustained_windows() {
         let _s = serial();
