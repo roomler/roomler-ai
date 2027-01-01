@@ -90,6 +90,8 @@ pub mod relay_link;
 mod route_calls;
 #[cfg_attr(not(feature = "overlay-l3"), allow(dead_code))]
 pub(crate) mod route_pass;
+#[cfg(feature = "test-fixtures")]
+pub use route_pass::in_an_ended_pass;
 pub mod router;
 pub mod runtime;
 /// FR-110 — the buffers a carrier socket asks for. At the OS default the

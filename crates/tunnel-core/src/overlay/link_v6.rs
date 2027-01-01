@@ -68,7 +68,7 @@ mod again {
 
     use tracing::{debug, info, warn};
 
-    use crate::overlay::{ROUTE_GUARD_LOG, tun};
+    use crate::overlay::{ROUTE_GUARD_LOG, route_pass, tun};
 
     /// `ip` takes some milliseconds. One that hangs is ended.
     const PROGRAM: Duration = Duration::from_secs(5);
@@ -203,9 +203,42 @@ mod again {
             self.beside.clone_from(&seen.beside);
             self.address.look(link, seen.ours)
         }
+
+        /// What comes of a look. Each of its two writes asks first whether the overlay
+        /// whose pass this is has ended (#3471). What is not written then counts as
+        /// nothing, and the next look writes both: so the address comes last, as at the
+        /// bring-up. A look that finds it is done.
+        fn come_of(
+            &mut self,
+            seen: &Seen,
+            keep: impl FnOnce(),
+            write: impl FnOnce() -> Result<(), String>,
+        ) -> Option<Outcome> {
+            let stamp = match self.look(seen) {
+                Step::Nothing => return None,
+                Step::SayOff => return Some(Outcome::WentOff(seen.link)),
+                Step::SayTakenAway => return Some(Outcome::TakenAway),
+                Step::Write(stamp) => stamp,
+            };
+            if !route_pass::may_write() {
+                return None;
+            }
+            keep();
+            if !route_pass::may_write() {
+                return None;
+            }
+            Some(match write() {
+                Ok(()) => {
+                    self.address = Address::There(stamp);
+                    Outcome::Again
+                }
+                Err(why) => Outcome::Refused(why, self.address.refused(stamp)),
+            })
+        }
     }
 
     /// What a look came to, where there is something to say.
+    #[derive(Debug, PartialEq, Eq)]
     enum Outcome {
         WentOff(Link),
         TakenAway,
@@ -279,7 +312,7 @@ mod again {
         /// the device itself, so no other link of our name is written to.
         pub(crate) async fn look(self: &Arc<Self>, tun: Arc<impl AsRawFd + Send + Sync + 'static>) {
             let kept = self.clone();
-            let looked = tokio::task::spawn_blocking(move || kept.look_now(tun.as_raw_fd())).await;
+            let looked = route_pass::blocking(move || kept.look_now(tun.as_raw_fd())).await;
             match looked {
                 Ok(Some((link, came_of_it))) => came_of_it.say(&link),
                 Ok(None) => {}
@@ -293,21 +326,10 @@ mod again {
             let (link, _) = tun::own_link(own).ok()?;
             let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
             let seen = read(&link, self.address)?;
-            let outcome = match now.look(&seen) {
-                Step::Nothing => return None,
-                Step::SayOff => Outcome::WentOff(seen.link),
-                Step::SayTakenAway => Outcome::TakenAway,
-                Step::Write(stamp) => match self.write(&link) {
-                    Ok(()) => {
-                        now.address = Address::There(stamp);
-                        // The MTU's fall takes this along with the address (#5318). The
-                        // bring-up has said where the kernel cannot be told.
-                        let _ = tun::ask_to_keep_v6(own);
-                        Outcome::Again
-                    }
-                    Err(why) => Outcome::Refused(why, now.address.refused(stamp)),
-                },
-            };
+            // The MTU's fall takes this along with the address (#5318). The bring-up has said
+            // where the kernel cannot be told.
+            let keep = || drop(tun::ask_to_keep_v6(own));
+            let outcome = now.come_of(&seen, keep, || self.write(&link))?;
             Some((link, outcome))
         }
 
@@ -508,6 +530,7 @@ mod again {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::sync::atomic::Ordering;
 
         fn link(up: bool, off: bool, stamp: u32) -> Link {
             Link {
@@ -641,6 +664,54 @@ mod again {
                 }
             }
             assert_eq!(tries, TRIES);
+        }
+
+        /// #3471: the overlay of the pass has ended before the first write, or between the
+        /// two. What is not written counts as nothing, a refusal from before stays one, and
+        /// the next overlay's first look writes both.
+        #[test]
+        fn a_pass_whose_overlay_has_ended_writes_nothing_and_counts_nothing() {
+            use crate::overlay::route_pass::tests::in_a_pass;
+            use std::cell::RefCell;
+
+            for refused_before in [false, true] {
+                for ends in ["before", "between"] {
+                    let case = format!("{ends}, refused before: {refused_before}");
+                    let made = RefCell::new(Vec::new());
+                    let keep = || made.borrow_mut().push("keep");
+                    let write = || {
+                        made.borrow_mut().push("address");
+                        Ok(())
+                    };
+                    let mut now = Known::nothing();
+                    now.look(&seen(10, true, &[(1, 10)]));
+                    let again = seen(20, false, &[(1, 20)]);
+                    if refused_before {
+                        let refused = now.come_of(&again, || (), || Err("no".into()));
+                        assert_eq!(refused, Some(Outcome::Refused("no".into(), true)));
+                    }
+                    let before = now.address;
+                    for _ in 0..5 {
+                        let came = in_a_pass(|over| {
+                            over.store(ends == "before", Ordering::Release);
+                            let keep = || {
+                                keep();
+                                over.store(true, Ordering::Release);
+                            };
+                            now.come_of(&again, keep, write)
+                        });
+                        assert_eq!(came, None, "{case}");
+                        assert_eq!(now.address, before, "{case}");
+                    }
+                    let kept = if ends == "before" { 0 } else { 5 };
+                    assert_eq!(made.take(), vec!["keep"; kept], "{case}");
+
+                    let came = in_a_pass(|_| now.come_of(&again, keep, write));
+                    assert_eq!(came, Some(Outcome::Again), "{case}");
+                    assert_eq!(made.take(), ["keep", "address"], "{case}");
+                    assert_eq!(now.address, Address::There(20), "{case}");
+                }
+            }
         }
 
         /// IPv6 goes and comes between the bring-up's write and the first reading.

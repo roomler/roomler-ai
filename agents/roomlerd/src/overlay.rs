@@ -2755,6 +2755,40 @@ mod down_up_tun_kernel_tests {
         );
     }
 
+    /// #3471: in a pass of the route guard whose overlay has ended nothing of #5371 is
+    /// written, neither the address nor what the MTU's fall took along, and no line says
+    /// that it was. The next overlay's first look writes both.
+    #[test]
+    fn a_pass_whose_overlay_has_ended_writes_no_address() {
+        alone(
+            "a_pass_whose_overlay_has_ended_writes_no_address",
+            async || {
+                let own = Ipv4Addr::new(100, 64, 68, 9);
+                let tun = bring_up(&org("t5371e11", true), own);
+                mtu(IF_NAME, 1000);
+                mtu(IF_NAME, 1280);
+                let (said, _scope) = listen();
+                for _ in 0..3 {
+                    tunnel_core::overlay::in_an_ended_pass(tun.defend_self_route(own)).await;
+                }
+                assert_eq!(addresses(IF_NAME), [format!("{own}/22")]);
+                assert_eq!(keep(IF_NAME), "0");
+                tracing::info!("the looks are over");
+                let text = said.saw("the looks are over");
+                assert!(!text.contains("IPv6"), "DEBUG lines too: {text}");
+
+                tun.defend_self_route(own).await;
+                assert_eq!(addresses(IF_NAME), both(own));
+                assert_eq!(keep(IF_NAME), "1");
+                let text = said.text();
+                assert_eq!(about_ipv6(&text).len(), 1, "{text}");
+                assert!(about_ipv6(&text)[0].contains(AGAIN), "{text}");
+                drop(tun);
+                release_org("t5371e11");
+            },
+        );
+    }
+
     /// #5371: a write that is refused is tried three times and said once, however often
     /// the stamp moves. IPv6 off and on starts anew.
     #[test]
