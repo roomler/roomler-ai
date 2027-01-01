@@ -72,7 +72,7 @@ Three properties of the wire are load-bearing:
 - 🔑 **Every path returns a well-formed `*.reply`**, including a panic in the
   handler (`peer.rs` catches the join error and answers `ok:false`). A request
   that got no answer is how the viewer detects an agent too old to speak
-  `rc:apps.*` at all (a 10 s timeout, `ui/src/composables/useRemoteControl.ts:7416`).
+  `rc:apps.*` at all (a 10 s timeout, `ui/src/composables/useRemoteControl.ts:7465`).
 
 ## 2. How the Linux backend finds a desktop — and as whom
 
@@ -305,7 +305,7 @@ The legacy `error` string on a focus/launch refusal keeps its shape and
 `caps.files` (the `with_config_lists` seam), and memoizes the whole
 `AgentCaps` behind a `OnceLock`, the process's `ProbeState::first`
 (`agents/roomlerd/src/encode/caps.rs:77`, filled at `:193`); both the hello
-and the FR-43 heartbeat re-announce (`agents/roomlerd/src/signaling.rs:2540`, `:3544`, through one builder, `:9386`)
+and the FR-43 heartbeat re-announce (`agents/roomlerd/src/signaling.rs:2540`, `:3544`, through one builder, `:9411`)
 hand out that same struct. So `list` missing from the hello can mean *nobody
 had logged in yet when the daemon started*, and nothing short of a daemon
 restart changes it. That is why P6 added a fourth value:
@@ -328,7 +328,7 @@ restart changes it. That is why P6 added a fourth value:
   without `list` its hint says what a click does and gives no reason: the word is the
   same for a device that could not and for one that was not asked. It lets
   the **dialog** carry the truth from the live reply: the list, the caveats,
-  or the reason (`useRemoteControl.ts:10985`, the `apps_list_reply` arm). A greyed button with no tooltip
+  or the reason (`useRemoteControl.ts:11038`, the `apps_list_reply` arm). A greyed button with no tooltip
   was the one place a reason could not reach.
 - 🔑 **One walk for both** (`linux.rs`, `discover_with`): the hello's `list`
   (`availability_for`, `mod.rs:411`) and the reply's `unavailable` differ by *time*
@@ -350,7 +350,7 @@ restart changes it. That is why P6 added a fourth value:
   unit test without spawning the probe child.
 - ⚠️ An agent older than P6 answers `supported: false` with nothing beside it.
   The viewer names that as such (*"this agent did not say why"*,
-  `useRemoteControl.ts:1727`) rather than papering over it — inventing a reason
+  `useRemoteControl.ts:1773`) rather than papering over it — inventing a reason
   would be the same lie in the other direction.
 
 ## 5. Launch, and the tmux session model
@@ -540,7 +540,7 @@ The prose beside an empty list says explicitly that empty is not unsupported
 and that native Wayland windows would not appear even if present. ⚠️ Before P6
 the probe ran on the built-in default config, so it could print
 `apps supported: true` on a device whose owner had disabled the feature. It
-reads the file with FR-66's `read_if_present` (`crates/agent-core/src/config.rs:3930`),
+reads the file with FR-66's `read_if_present` (`crates/agent-core/src/config.rs:3939`),
 not `load`, because `load` self-heals. When the live file is missing or unreadable and
 its `.prev` copy loads, `load` promotes that copy back over it, without the copy's run
 marks (#4157), and logs *RESTORED* or *RECOVERED from the previous good copy* at ERROR.

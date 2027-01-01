@@ -914,6 +914,46 @@ export function peerAuthKeyChangedMessage(was: string | null, now: string | null
     'may be impersonating it.'
   )
 }
+/**
+ * #2092 (FR-100) — the device lets in only the browsers on its list
+ * (`peer_auth = enforce`) and refused this one: why, and what helps. `null` for
+ * any other `limit`. Only the device names these four (the hub takes them from
+ * nobody else), and its `agent_hangup` is final, so the page does not ask
+ * again by itself.
+ */
+export function refusedBrowserMessage(limit: unknown, thisBrowser: string | null): string | null {
+  switch (limit) {
+    case 'unknown_controller':
+      return (
+        'This device lets in only the browsers on its list, and this browser is not on it. ' +
+        'A private window counts as another browser, and so does one whose site data was cleared. ' +
+        'Connect from a browser it knows. Or have someone at the device trust this one, in the ' +
+        'Roomler app under Settings, Browsers' +
+        (thisBrowser ? `: its fingerprint is ${thisBrowser}.` : '.')
+      )
+    case 'peer_auth_absent':
+      return (
+        'This device lets in only the browsers on its list, and this browser did not say which ' +
+        'one it is. Reload the page and connect again. If that does not help: blocked site data, some ' +
+        'private windows and a page without https cause it too. Then connect from a normal window ' +
+        'of a browser the device knows.'
+      )
+    case 'peer_auth_mismatch':
+      return (
+        "This browser's signature did not match the session that reached the device, so the " +
+        'device refused it. Nothing was shown or sent. If it happens again, someone between ' +
+        'you and the device may be changing the connection.'
+      )
+    case 'server_lacks_peer_auth':
+      return (
+        'This device lets in only the browsers on its list, and the server did not pass on which ' +
+        'browser this is. The server is older than the device needs: update the server, or have ' +
+        'someone at the device reset its list of browsers.'
+      )
+    default:
+      return null
+  }
+}
 /** FR-100 P2a — the device's signature does not verify over this session. */
 export const PEER_AUTH_BAD_SIGNATURE =
   "The device's answer carried a signature that does not verify for this session, so the session was not started. Nothing was shown or sent."
@@ -1006,13 +1046,19 @@ export function awaitingConsentLabel(asks: ConsentAsks | null): string {
  *
  * #2781 - `external` is a viewer from outside the organization (FR-52): no
  * advice about the device's settings or its mesh, which that person cannot use.
+ *
+ * #2092 - `thisBrowser` is this browser's own fingerprint, when it signed its
+ * offer: a person at the device compares it before they trust the browser.
  */
 export function friendlyEndReason(
   reason: unknown,
   limit?: unknown,
   asks?: ConsentAsks | null,
   external = false,
+  thisBrowser: string | null = null,
 ): string | null {
+  const refused = reason === 'agent_hangup' ? refusedBrowserMessage(limit, thisBrowser) : null
+  if (refused) return refused
   // FR-101 P4b — a limit the organization set ended it (`rc:terminate`'s
   // `limit`). Said as such: "idle" would be the wrong story for someone who
   // was working the whole time.
@@ -4693,6 +4739,9 @@ export function useRemoteControl(
     },
     { immediate: true },
   )
+  // #2092 — the fingerprint of the key the last offer was signed with, for the
+  // message of a device that does not let this browser in.
+  let thisBrowser: string | null = null
 
   /**
    * FR-100 P2a — ask the device this request names to sign its answer? Only
@@ -8901,6 +8950,7 @@ export function useRemoteControl(
         // the device could not sign against it either.
         peerAuthAsked = null
         peerAuth.value = null
+        thisBrowser = null
         const askedSid = typeof msg.session_id === 'string' ? msg.session_id : sessionId.value
         const offerFingerprint = peerAuthPlan ? singleFingerprint(offer.sdp ?? '') : null
         if (peerAuthPlan && askedSid && offerFingerprint !== null) {
@@ -8909,7 +8959,7 @@ export function useRemoteControl(
           // FR-100 P2b — and this browser signs the offer with its own key,
           // for the device to judge (P1c). A key store that does not answer
           // in time is not waited for: the offer then only asks.
-          offerFrame.peer_auth = await offerAsk({
+          const signed = await offerAsk({
             nonce,
             sessionId: askedSid,
             agentId: peerAuthPlan.agentId,
@@ -8918,8 +8968,11 @@ export function useRemoteControl(
             pair: await browserKey(peerAuthPlan.userId),
             label: browserLabel(navigator.userAgent, navigator.maxTouchPoints),
           })
+          const own = signed.key ? await peerAuthFingerprint(signed.key) : null
           // The wait for the key can outlast the attempt: its offer goes with it.
           if (pc !== livePc) return
+          offerFrame.peer_auth = signed
+          thisBrowser = own
         }
         ws.sendRaw(offerFrame)
         liveTrickle?.open()
@@ -9118,7 +9171,7 @@ export function useRemoteControl(
         // FR-27 - a non-nominal end gets a sentence, not the enum name. The
         // mapping returns null for every nominal reason, so the set of
         // reasons that surface is the set that has something to say.
-        const friendly = friendlyEndReason(msg.reason, msg.limit, consentAsks.value, externalMode)
+        const friendly = friendlyEndReason(msg.reason, msg.limit, consentAsks.value, externalMode, thisBrowser)
         if (friendly) error.value = friendly
       }
       teardown()

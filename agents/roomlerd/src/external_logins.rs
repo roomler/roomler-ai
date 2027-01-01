@@ -633,6 +633,13 @@ impl ExternalLogins {
         self.lock().retire(session_id);
     }
 
+    /// #2092 — is `session_id` bound to an external login? Only reads. Right
+    /// after [`Self::verify_offer`] admitted the session's offer, `true` means
+    /// that offer was checked.
+    pub fn is_bound(&self, session_id: &str) -> bool {
+        self.lock().sessions.contains_key(session_id)
+    }
+
     /// Consume a verified login outside a session — the P3 tests' view of it.
     /// Not callable elsewhere: outside the tests the key only ever moves into
     /// a binding.

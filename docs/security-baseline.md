@@ -787,7 +787,7 @@ At the machine-global location, an elevated save (Setup, `roomlerd enroll
 the config file it judged, read through the same open file. It opens the file
 once, never through a link: the as-found rule and the check read the file's
 owner and DACL through that handle, and the bytes it folds come through it too
-(`crates/agent-core/src/config.rs:4063`; `open_config` and `may_fold`,
+(`crates/agent-core/src/config.rs:4072`; `open_config` and `may_fold`,
 `crates/agent-core/src/machine_tree.rs:2151`, `:2202`). A file it could not
 judge as the machine's, a link, a folder, or a path in a folder below the
 machine folder is never folded into, whatever `ROOMLERD_MACHINE_TREE_CHECK`
@@ -818,7 +818,7 @@ owner and DACL, nothing is closed and nothing is kept aside.
 
 At the same location, `roomlerd re-enroll` and `roomlerd org` load only the
 config file they judged as the machine's, read through the same open file
-(`crates/agent-core/src/config.rs:5511`; `may_load`,
+(`crates/agent-core/src/config.rs:5520`; `may_load`,
 `crates/agent-core/src/machine_tree.rs:2476`). The as-found rule reads the
 file's owner and DACL through that handle, with no repair, and the bytes they
 load come through it too. A config that was not the machine's as found is
@@ -830,7 +830,7 @@ start would restore it from (#4176).
 
 On the same host, the desktop companion of a machine-wide service uses the
 machine config (`active_config_in`, `agents/roomler-desktop/src/commands.rs:461`;
-`read_machine_config`, `crates/agent-core/src/config.rs:5443`) only when it
+`read_machine_config`, `crates/agent-core/src/config.rs:5452`) only when it
 judged that file the machine's as found, by the same rule, read through the same
 open file, with the check always on, whatever `ROOMLERD_MACHINE_TREE_CHECK` reads
 (that switch is the service's). Choosing and reading the machine config repairs
@@ -926,7 +926,7 @@ The sites on it since P1:
 | The sweep of the vacated install folder | the folder above it walked from its base, then `remove_file` per product file and `remove_empty_dir` | `agents/roomlerd/src/install_cleanup.rs:351` |
 | #5131 — the service host's removal of a copy that a failed update left in the per-Machine install folder | `base` on the machine's `Program Files`, `open_dir` of the folder in it, the files read with `entries`; then `remove_file_if`, which deletes the file it has opened, and only where that is the one listed, by its file id, and nothing has come to need it since. A link, there or on the way, is never followed | `agents/roomlerd/src/win_service/boot_ops/left_copies.rs:224` |
 | #3737's readers (`PrivateFolder::open`, the earlier anchor files' deletes) | `HeldPath::below(ProgramData, dir)` | `crates/agent-core/src/machine_tree.rs:2667` |
-| The machine config's key files the daemon writes: a device key (`peer-auth\<tenant>.json`) and the browser keys (`<tenant>.controllers.json`), #3956 | `HeldPath::base(<machine folder>)`, then `open_or_make_dir("peer-auth", Seal::Private)`: opened as it is, or made sealed, with no leaf policy, since the keys folder is FR-94's to repair; then `write_file(.., Seal::Private)`, so each file comes out as that repair leaves it. A link at `peer-auth` leaves the key unwritten, and the hello offers none | `agents/roomlerd/src/peer_auth.rs:1470`, `crates/agent-core/src/machine_tree/held.rs:736` |
+| The machine config's key files the daemon writes: a device key (`peer-auth\<tenant>.json`) and the browser keys (`<tenant>.controllers.json`), #3956 | `HeldPath::base(<machine folder>)`, then `open_or_make_dir("peer-auth", Seal::Private)`: opened as it is, or made sealed, with no leaf policy, since the keys folder is FR-94's to repair; then `write_file(.., Seal::Private)`, so each file comes out as that repair leaves it. A link at `peer-auth` leaves the key unwritten, and the hello offers none | `agents/roomlerd/src/peer_auth.rs:1717`, `crates/agent-core/src/machine_tree/held.rs:736` |
 | #5125 — the releases an updater that runs as SYSTEM or an administrator leaves alone (`updates\held-release.json`) | `HeldPath::machine_owned(.., Seal::Readable)` to the machine folder, then `sealed_dir("updates", Seal::Private)` and `write_file(.., Seal::Private)`: SYSTEM and administrators alone read the record, and an older folder is sealed anew at the next write; read with `PrivateFolder::open_under` and `read`, so a record that anybody else can change holds nothing back; removed below the same walk | `agents/roomlerd/src/held_release.rs:531`, `agents/roomlerd/src/held_release.rs:652` |
 
 P2 put the service logs on it (next table), and P3 every other writer of the machine
@@ -981,15 +981,15 @@ takes the leaf policy.
 
 | Writer | By handle | Code |
 |---|---|---|
-| The machine config's saves: the config, its `.prev`, the copy of a config that does not load | the machine folder held once per save, before its close and the repair; the temp file, the `.prev` and the config written below that handle. A refusal stops the save with the config as it was | `crates/agent-core/src/config.rs:5281` |
+| The machine config's saves: the config, its `.prev`, the copy of a config that does not load | the machine folder held once per save, before its close and the repair; the temp file, the `.prev` and the config written below that handle. A refusal stops the save with the config as it was | `crates/agent-core/src/config.rs:5290` |
 | A save's close, keeping aside what was not the machine's | each entry opened as itself below its own folder, reached by a walk, and renamed through its handle relative to the machine folder's, never over an entry already there. The keep-aside's own walk alone holds a machine folder or parent another account owns, so what such a folder holds that was not the machine's is kept aside too, and the check refuses the tree. A copy kept as found is a plain file of one link (P3b-2) | `crates/agent-core/src/machine_tree.rs:5994`, `:5942`, `crates/agent-core/src/machine_tree/held.rs:616`, `:1112` |
 | The opens of the repair, the adoption, Setup's seal of the parent and a save's close | each entry they change opened below a walk from `%ProgramData%`: a link on the way is refused | `crates/agent-core/src/machine_tree.rs:579` |
-| Setup's probe, take, seal and look | the probe makes the save's temp file below the folder a save holds; the take takes the parent, then makes the machine folder below it, never in one another account owns; the seal makes the parent below `%ProgramData%` opened as itself; before the token, Setup takes an existing machine folder another account owns, then looks at `%ProgramData%`, the parent and the machine folder, whatever its takes and its seal answered, and makes nothing. Setup spends the enrollment token only on a machine tree its save will accept (FR-145 D12): a link, an entry that is not a folder, or one that ends elsewhere at any of the three, a parent or machine folder another account still owns, or that Setup may not open, once its take had its turn, and a parent or machine folder whose take wrote only its owner where a start's check would refuse it as it stands, or the look could not open it, each stop it before the token. A take from an owner that is not an administrator leaves that account no entry of the folder's own; a take opens a folder whose DACL keeps Administrators out with the right to restore files and directories in effect on its own thread, for that one open, never through a link. Any change made to the tree after the look still costs the token; the save's own hold, its repair or the service's check then refuses or seals it, and nothing is written through it | `crates/agent-core/src/config.rs:4360`, `:5800`, `:5826`, `:5881`, `:5941`, `:5987`; `crates/agent-core/src/machine_tree.rs:496`, `:626`, `:1818`; `crates/agent-core/src/machine_tree/held.rs:1705`, `:1817` |
+| Setup's probe, take, seal and look | the probe makes the save's temp file below the folder a save holds; the take takes the parent, then makes the machine folder below it, never in one another account owns; the seal makes the parent below `%ProgramData%` opened as itself; before the token, Setup takes an existing machine folder another account owns, then looks at `%ProgramData%`, the parent and the machine folder, whatever its takes and its seal answered, and makes nothing. Setup spends the enrollment token only on a machine tree its save will accept (FR-145 D12): a link, an entry that is not a folder, or one that ends elsewhere at any of the three, a parent or machine folder another account still owns, or that Setup may not open, once its take had its turn, and a parent or machine folder whose take wrote only its owner where a start's check would refuse it as it stands, or the look could not open it, each stop it before the token. A take from an owner that is not an administrator leaves that account no entry of the folder's own; a take opens a folder whose DACL keeps Administrators out with the right to restore files and directories in effect on its own thread, for that one open, never through a link. Any change made to the tree after the look still costs the token; the save's own hold, its repair or the service's check then refuses or seals it, and nothing is written through it | `crates/agent-core/src/config.rs:4369`, `:5809`, `:5835`, `:5890`, `:5950`, `:5996`; `crates/agent-core/src/machine_tree.rs:496`, `:626`, `:1818`; `crates/agent-core/src/machine_tree/held.rs:1705`, `:1817` |
 | The SystemContext attempt record, the machine attention file, the companion's launch marker | `write_file` (the marker `write_file_new`: the first one wins) and `remove_file` | `agents/roomlerd/src/win_service/system_context_attempt.rs:193`, `crates/agent-core/src/notify.rs:177`, `agents/roomlerd/src/companion/launch_once.rs:181` |
 | The peer-presence lock, in its folder directly below `%ProgramData%` | `sealed_dir` with the leaf policy, then `write_file` and `remove_file`; its reader reads through the same walk | `agents/roomlerd/src/system_context/peer_presence.rs:215` |
 | The service's restart record | `write_file(.., Seal::Private)` below the held machine folder | `agents/roomlerd/src/supervision.rs:668` |
 | The unattended `recordings` folder | made, or sealed in place, by the leaf policy. The recorder's own writes inside it are a design pass of their own (FR-145 D11) | `agents/roomlerd/src/recording/folder.rs:102` |
-| The key folder's seal, where the config's folder is the machine folder (P3b-2) | made sealed at the end of the walk; a refusal leaves the key unwritten, never written by path. A person's own config folder is made by path. With the switch at 0, so is the machine's, only when it is not there, with one WARN, once the seal holds the folder it made, that says so and names the variable; `peer-auth` and its files are still sealed and written by handle | `agents/roomlerd/src/peer_auth.rs:1712`, `:1841` |
+| The key folder's seal, where the config's folder is the machine folder (P3b-2) | made sealed at the end of the walk; a refusal leaves the key unwritten, never written by path. A person's own config folder is made by path. With the switch at 0, so is the machine's, only when it is not there, with one WARN, once the seal holds the folder it made, that says so and names the variable; `peer-auth` and its files are still sealed and written by handle | `agents/roomlerd/src/peer_auth.rs:1959`, `:2088` |
 
 A test keeps it so (FR-145 D8). `machine_folder_gate`
 (`crates/agent-core/src/machine_folder_gate.rs`) reads every file a Windows product build
@@ -1464,7 +1464,7 @@ the daemon shows, below), and a consent answer
 (`ConsentDecide`, an approval or a denial) and a Disconnect (`RcDisconnect`) require the
 person at the screen the daemon shows, `SYSTEM` or an elevated administrator
 (`peer_may_decide_for_the_screen`,
-[`lib.rs:2904`](../crates/localapi/src/lib.rs#L2904)). An approval lets someone see and
+[`lib.rs:2913`](../crates/localapi/src/lib.rs#L2913)). An approval lets someone see and
 control the screen, and the pipe admits every interactive user, so the ACL alone does not
 say whose screen a caller is at. The peer is what the OS read at accept: the client's
 session, and its account and elevation from its token. `SYSTEM` is named by its SID
@@ -1474,10 +1474,10 @@ session, and its account and elevation from its token. `SYSTEM` is named by its 
   signed in, over RDP too. The person at the console is then someone else and is refused.
   A daemon in session 0 takes the console session; with neither known, only `SYSTEM` and
   an elevated administrator are taken (`screen_session`,
-  [`lib.rs:2877`](../crates/localapi/src/lib.rs#L2877)).
+  [`lib.rs:2886`](../crates/localapi/src/lib.rs#L2886)).
 - **Fail closed**: a peer whose session and account the pipe could not read is refused,
   in words, with a warn line, and nothing reaches the daemon (`not_the_screens_person`,
-  [`lib.rs:4221`](../crates/localapi/src/lib.rs#L4221)).
+  [`lib.rs:4230`](../crates/localapi/src/lib.rs#L4230)).
 - **On Unix nothing changes**: the daemon's own account or root are taken, who its
   owner-only socket admits. The person socket keeps its own seat check (below).
 - The tray's Approve, Deny and Disconnect and `roomlerd consent` run as the person in their
@@ -1486,8 +1486,8 @@ session, and its account and elevation from its token. `SYSTEM` is named by its 
 - **The console person's gates follow the same screen.** A console person's `ConfigSet`
   key (`CONSOLE_PERSON_KEYS`), the recording verbs, keep busy on and the external-access
   password's set and clear take, on Windows, a peer in the screen's session
-  (`peer_is_console_user`, [`lib.rs:2802`](../crates/localapi/src/lib.rs#L2802);
-  `peer_may_start_keep_busy`, [`lib.rs:2746`](../crates/localapi/src/lib.rs#L2746)).
+  (`peer_is_console_user`, [`lib.rs:2811`](../crates/localapi/src/lib.rs#L2811);
+  `peer_may_start_keep_busy`, [`lib.rs:2755`](../crates/localapi/src/lib.rs#L2755)).
   Nothing else about them changed: keep busy on still takes only a person's account
   (never root, `SYSTEM`, LocalService, NetworkService or an unreadable account),
   elevation passes none of them, and the person socket keeps its own rules. A machine-wide
@@ -1497,35 +1497,35 @@ session, and its account and elevation from its token. `SYSTEM` is named by its 
 
 **A LocalAPI client keeps an endpoint only when its own account or the system serves
 it (#3736).** The CLI, the companion, the wizard and the daemon's own workers all go
-through `localapi::connect()` ([`lib.rs:5988`](../crates/localapi/src/lib.rs#L5988)), and
+through `localapi::connect()` ([`lib.rs:6000`](../crates/localapi/src/lib.rs#L6000)), and
 each check runs on the connected endpoint, before the client sends anything:
 
 | OS | The endpoint is kept when | Otherwise |
 |---|---|---|
-| Linux, macOS | the server's uid, read from the kernel (`SO_PEERCRED`, `getpeereid`), is the caller's own or root's ([`lib.rs:5270`](../crates/localapi/src/lib.rs#L5270) `server_uid_trusted`) | refused with `PermissionDenied`, naming the path and the uid, and the client goes on to the next candidate, the system socket ([`lib.rs:6014`](../crates/localapi/src/lib.rs#L6014) `connect_first_trusted`) |
-| Windows | the pipe's owner, read through the client's own handle, is SYSTEM, the Administrators group or the caller's own account ([`lib.rs:6263`](../crates/localapi/src/lib.rs#L6263) `pipe_owner_trusted`). Not the server process's token: a person may not open a SYSTEM process's token, so that check would refuse the real daemon | refused with `PermissionDenied`, naming the pipe and its owner, and what to run instead ([`lib.rs:6295`](../crates/localapi/src/lib.rs#L6295) `connect_windows_checked`) |
+| Linux, macOS | the server's uid, read from the kernel (`SO_PEERCRED`, `getpeereid`), is the caller's own or root's ([`lib.rs:5282`](../crates/localapi/src/lib.rs#L5282) `server_uid_trusted`) | refused with `PermissionDenied`, naming the path and the uid, and the client goes on to the next candidate, the system socket ([`lib.rs:6026`](../crates/localapi/src/lib.rs#L6026) `connect_first_trusted`) |
+| Windows | the pipe's owner, read through the client's own handle, is SYSTEM, the Administrators group or the caller's own account ([`lib.rs:6275`](../crates/localapi/src/lib.rs#L6275) `pipe_owner_trusted`). Not the server process's token: a person may not open a SYSTEM process's token, so that check would refuse the real daemon | refused with `PermissionDenied`, naming the pipe and its owner, and what to run instead ([`lib.rs:6307`](../crates/localapi/src/lib.rs#L6307) `connect_windows_checked`) |
 
 - **Where a per-user endpoint lives.** Only in a directory private to its account: a
   real directory, not a link, owned by that account and writable by neither its group nor
-  anyone else ([`lib.rs:5244`](../crates/localapi/src/lib.rs#L5244)
+  anyone else ([`lib.rs:5256`](../crates/localapi/src/lib.rs#L5256)
   `per_user_socket_path_for`). Off macOS that is `$XDG_RUNTIME_DIR` and nothing else; on
   macOS it is the per-user temp folder (`/var/folders/…/T`), and never for root. A caller
   with no such directory (root under `sudo`, a cron job, a system service) has no
   per-user candidate and goes straight to the system socket.
 - **What a daemon serves.** A system daemon serves `/var/run/roomler/roomler.sock`
   alone. A per-user daemon serves its own per-user socket, and with no private directory
-  it serves none and logs why ([`lib.rs:5284`](../crates/localapi/src/lib.rs#L5284)
+  it serves none and logs why ([`lib.rs:5296`](../crates/localapi/src/lib.rs#L5296)
   `unix_endpoints`); `roomler`'s "not running" line then says the same
-  ([`localclient.rs:2186`](../agents/roomler-cli/src/localclient.rs#L2186)).
+  ([`localclient.rs:2195`](../agents/roomler-cli/src/localclient.rs#L2195)).
 - **What root is told (#3937).** With no system socket, root's "not running" line names
   that socket and says that a per-user daemon answers only its own account
-  ([`lib.rs:5341`](../crates/localapi/src/lib.rs#L5341) `not_running_words_for`). It
+  ([`lib.rs:5353`](../crates/localapi/src/lib.rs#L5353) `not_running_words_for`). It
   names the account `sudo` ran for only when `SUDO_USER` is a POSIX portable user name,
   and only prints it: no path is built from it, and no other account's socket is tried.
 - **The pipe client's open.** `GENERIC_READ | FILE_WRITE_DATA`, at identification level
   (`SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`): read and write data, never the
   right to create an instance of the pipe, and the server may learn who the client is but
-  never act as it ([`lib.rs:6275`](../crates/localapi/src/lib.rs#L6275)). It works
+  never act as it ([`lib.rs:6287`](../crates/localapi/src/lib.rs#L6287)). It works
   against every daemon version.
 - ⚠️ **An attended Windows install whose person is a standard user.** There the worker,
   and so the pipe, runs as that person. A CLI run as another account, `SYSTEM` included
@@ -1559,11 +1559,11 @@ Disconnect, and on Wayland no consent prompt. The root daemon therefore also ser
   decision) `ConfigGet` — the listing, no secret being on that surface, with every key
   the socket will not set marked `read_only = "root_only"` — and `ConfigSet` of exactly
   the keys that are the console person's own call (`localapi::CONSOLE_PERSON_KEYS`,
-  `crates/localapi/src/lib.rs:3745`): the keys the daemon's own endpoint already
+  `crates/localapi/src/lib.rs:3754`): the keys the daemon's own endpoint already
   gated to that person because Windows' pipe admits every interactive user.
   Never the device-owned gates `exec_enabled`, `ssh_enabled` and
   `remote_config_enabled`, which a `ConfigSet` is refused for by name with the
-  administrator's command (`not_on_the_person_socket_for_key`, `:4131`).
+  administrator's command (`not_on_the_person_socket_for_key`, `:4140`).
   Since #3967 it also takes `ConsentRelaying`, from its own person only and never
   from root: a two-row Mac's per-user half saying it lists the root half's consent
   questions. It reads nothing and grants nothing. The root half keeps it in memory
@@ -1634,11 +1634,11 @@ records it only in the daemon behind their own socket
 (`live_work_and_the_ask_are_not_on_the_person_socket`). The dispatcher gates the peer again, three ways
 (#2871's review):
 - **who**: the connection's uid, which the kernel read, must be the person the socket was
-  made for, or root (`peer_may_set_console_key`, `crates/localapi/src/lib.rs:2845`, by
-  `person_peer_ok`, `:5554`). The listener makes that check before a byte is read, and a
+  made for, or root (`peer_may_set_console_key`, `crates/localapi/src/lib.rs:2854`, by
+  `person_peer_ok`, `:5566`). The listener makes that check before a byte is read, and a
   test drives the listener itself over a real socket: another account's connection is
   closed unanswered, although it sent nothing, and nothing it sends reaches the daemon
-  (`serve_person_listener`, `:5705`). The gate makes the check again where the decision
+  (`serve_person_listener`, `:5717`). The gate makes the check again where the decision
   is, so the rule does not rest on that one call site. An unknown peer is refused;
 - **still there**: the socket's person is seat0's on Linux and the console user on a Mac,
   and the listener follows the seat on a 5 s poll. Before a `ConfigSet` is applied the
@@ -1660,7 +1660,7 @@ records it only in the daemon behind their own socket
   `record_` and `external_` prefixes console-gate the daemon's own endpoint and never
   widen this one, so a new key reaches the person socket only by a decision.
 
-An accepted change is logged with the peer's uid (`crates/localapi/src/lib.rs:4636`),
+An accepted change is logged with the peer's uid (`crates/localapi/src/lib.rs:4647`),
 beside the daemon's own `config key updated` line, which carries the value. Its target,
 `roomler_localapi`, sits below the packaged units' `RUST_LOG=roomlerd=info,warn` and the
 default filter, so the daemon's filter keeps that crate at INFO under any spec that would
@@ -1672,9 +1672,9 @@ person at the device cannot turn the record off.
 The value in the daemon's line is never a secret, because no secret is on the config surface:
 `agent_token`, `ssh_host_key`, `overlay_wg_secret_key`, each `[[orgs]]` entry's own, and FR-52's
 password record have no row there, and `apply` refuses them like any unknown key
-(`crates/agent-core/src/config_surface.rs:2993`). Two tests lock it:
-`secrets_and_identity_are_not_exposed` (`:5217`) and
-`no_external_credential_key_is_editable_through_the_config_surface` (`:6039`).
+(`crates/agent-core/src/config_surface.rs:2995`). Two tests lock it:
+`secrets_and_identity_are_not_exposed` (`:5232`) and
+`no_external_credential_key_is_editable_through_the_config_surface` (`:6054`).
 
 #3831 widened the allowlist by one read: `EncoderCaps`, the companion's encoder matrix. The
 daemon answers it from the probe's cached summary alone (`caps::summarize_cached`,
@@ -1830,17 +1830,21 @@ its Redis, or a TLS-inspecting box on a signalling leg could otherwise stand in 
 
 - **The browser fails closed.** A different key, or a signature that does not verify, ends the attempt
   before any media or input flows, and only the person's click trusts a changed key.
-- **The device refuses nothing yet.** `peer_auth = audit` judges, remembers and records. `enforce` (P3) is
-  refused by name at `config set` until the controller prompts exist: before them it would refuse every
-  session to the device, which is a self-wedge. The policy is device-owned, console-only over the LocalAPI,
-  and never pushable (`no_peer_auth_key_is_server_pushable_via_desired_config`).
-- **The list of browsers is read and started over at the device only** (#2092, `roomler rc browsers`): by the
+- **The device refuses only where its owner said so.** `peer_auth = audit`, the default, judges, remembers and
+  records. Under `enforce` (P3b, #2092) a session from a browser that is not on the device's list, that did not
+  sign, or whose signature does not verify ends before a peer is built, with the reason in `remote_audit`. It is
+  taken only over a list with a browser on it, because over an empty one it would refuse everyone. A list that is
+  lost keeps refusing. The policy is device-owned, console-only over the LocalAPI, and never pushable
+  (`no_peer_auth_key_is_server_pushable_via_desired_config`).
+- ⚠️ **`enforce` covers remote desktop sessions only.** `roomler exec`, Roomler SSH and remote config ask for no
+  browser; the device names those that are on when `enforce` is set.
+- **The list of browsers is read, added to and started over at the device only** (#2092, `roomler rc browsers`): by the
   person at its screen, SYSTEM, an elevated administrator, or root, never by the server and never through
   `DesiredConfig`. The list names people, so reading it has the same gate as changing it. The names in it are
   what the server and the browser said: cut to 64 characters, with control, invisible and direction characters
   removed, because a terminal prints them.
 - ⚠️ **Not stopped yet.** An attacker in the signalling path who strips the nonce or the signatures gets an
-  **Unverified** session, not a refusal, until P3. And whoever serves the viewer's JavaScript can make the
+  **Unverified** session, not a refusal, from a device under `audit`. And whoever serves the viewer's JavaScript can make the
   browser's key sign anything (FR-100 §1).
 - ⚠️ **The verdict on `session_started` is the device's word**, kept on the server's row on purpose (§11.4a):
   the hub checks the word, never the judgement behind it.

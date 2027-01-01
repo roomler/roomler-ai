@@ -1752,7 +1752,8 @@ pub struct AgentConfig {
     /// FR-100 P1c — whether this device checks the browser that offers it a
     /// session: `audit` (the default) verifies the controller's signature over
     /// its offer, pins each browser key it sees per user, records the verdict
-    /// and refuses nothing; `off` does none of it. `enforce` arrives with P3.
+    /// and refuses nothing; `off` does none of it; `enforce` (#2092) checks the
+    /// same way and refuses a session from a browser it does not know.
     /// Read LIVE: every offer is judged by the value at that moment.
     ///
     /// ⚠️ Device-owned: absent from `DesiredConfig`, and set over the LocalAPI
@@ -3064,9 +3065,10 @@ impl DisplayMatchPolicy {
 /// session (see `AgentConfig::peer_auth`).
 ///
 /// ⚠️ A value this build does not know reads as [`Self::Audit`], never as an
-/// error: it must not fail the whole config file. A newer build's `enforce`,
-/// read by this one, keeps checking and recording without refusing anything
-/// this build cannot enforce.
+/// error: it must not fail the whole config file. A newer build's word, read
+/// by this one, keeps checking and recording without refusing anything this
+/// build cannot enforce. So does `enforce` read by a build older than #2092's:
+/// a rollback lets browsers in again, it never refuses without a word.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PeerAuthPolicy {
@@ -3076,6 +3078,12 @@ pub enum PeerAuthPolicy {
     /// verdict, refuse nothing (the default).
     #[default]
     Audit,
+    /// #2092 — check every offer as `audit` does, and refuse a member's
+    /// session from a browser that is not on this device's list
+    /// (`peer_auth::refusal`). Meets nobody new: only `audit`, and a person
+    /// at the device (`roomler rc browsers trust`), put a browser on the list.
+    /// ⚠️ Never a default, here or anywhere else.
+    Enforce,
 }
 
 impl<'de> Deserialize<'de> for PeerAuthPolicy {
@@ -3088,6 +3096,7 @@ impl<'de> Deserialize<'de> for PeerAuthPolicy {
         }
         Ok(match Raw::deserialize(d)? {
             Raw::Text(s) if s == "off" => Self::Off,
+            Raw::Text(s) if s == "enforce" => Self::Enforce,
             // "audit", a newer build's word, and anything that is not a string.
             _ => Self::Audit,
         })

@@ -39,7 +39,7 @@ use roomler_ai_remote_control::session::{ClientTx, LiveSession};
 use roomler_ai_remote_control::signaling::{
     AgentCloseReason, ClientMsg, IceServer, LIMIT_NO_COMMON_CODEC, LIMIT_NO_PATH,
     LIMIT_NO_PATH_MESH_OFF, LIMIT_REDIAL, LOCAL_RELAYS_MAX, LocalRelayDescriptor,
-    LocalRelayRefusal, RcOverlayAutoWire, Role, ServerMsg,
+    LocalRelayRefusal, PEER_AUTH_REFUSALS, RcOverlayAutoWire, Role, ServerMsg,
 };
 use roomler_ai_remote_control::turn_creds::{
     self, RelayLoadMap, TurnConfig, TurnMap, ice_servers_for_session, pick_region_with_load,
@@ -741,6 +741,9 @@ pub fn refusals_wire(refused: &FeatureRefusals) -> Option<BTreeMap<String, Strin
 /// viewer's retry.
 /// #2781 — likewise `no_path_mesh_off` and `no_path`: only the device knows
 /// what its network let through.
+/// #2092 — likewise each of `PEER_AUTH_REFUSALS`, only from the agent ending a
+/// session as `AgentHangup`: only the device has the list of browsers it
+/// judged by.
 /// A `&'static str` so the hub's own vocabulary is what reaches the viewer
 /// and the audit, never a string off the wire.
 pub fn device_end_limit(
@@ -754,6 +757,9 @@ pub fn device_end_limit(
             [LIMIT_NO_COMMON_CODEC, LIMIT_NO_PATH_MESH_OFF, LIMIT_NO_PATH]
                 .into_iter()
                 .find(|known| *known == word)
+        }
+        (Role::Agent, EndReason::AgentHangup, Some(word)) => {
+            PEER_AUTH_REFUSALS.into_iter().find(|known| *known == word)
         }
         _ => None,
     }
@@ -2358,6 +2364,10 @@ impl Hub {
             // this session to. Kept in `pending_request` below, so a re-push
             // after an agent-socket flap carries it too.
             external,
+            // #2092 — this server passes the browser's signature on
+            // (`forward_offer`), so a device that finds none under `enforce`
+            // names the browser and not the server.
+            peer_auth: true,
         };
         // Keep the Request while consent is pending so `register_agent` can
         // re-push it if the agent's control WS flaps before `rc:consent`
@@ -5138,6 +5148,38 @@ mod tests {
         for word in ["no_path 192.0.2.7", "no_path_corp", "NO_PATH", ""] {
             assert_eq!(
                 device_end_limit(Role::Agent, EndReason::Error, Some(word)),
+                None,
+                "{word:?}"
+            );
+        }
+    }
+
+    /// #2092 — that a device does not let a browser in is the device's to say,
+    /// and only with `AgentHangup`: each of its four words, spelled out here
+    /// because the spelling is the wire, and no other.
+    #[test]
+    fn only_the_device_names_a_refused_browser() {
+        use EndReason::{AgentHangup, ControllerHangup, IdleTimeout};
+        for word in [
+            "unknown_controller",
+            "peer_auth_absent",
+            "peer_auth_mismatch",
+            "server_lacks_peer_auth",
+        ] {
+            let said = |role, reason| device_end_limit(role, reason, Some(word));
+            assert_eq!(said(Role::Agent, AgentHangup), Some(word));
+            assert_eq!(
+                said(Role::Controller, AgentHangup),
+                None,
+                "a viewer cannot put the device's judgement in the audit"
+            );
+            assert_eq!(said(Role::Controller, ControllerHangup), None);
+            assert_eq!(said(Role::Agent, EndReason::Error), None);
+            assert_eq!(said(Role::Agent, IdleTimeout), None);
+        }
+        for word in ["UNKNOWN_CONTROLLER", "unknown_controller ", "peer_auth", ""] {
+            assert_eq!(
+                device_end_limit(Role::Agent, AgentHangup, Some(word)),
                 None,
                 "{word:?}"
             );

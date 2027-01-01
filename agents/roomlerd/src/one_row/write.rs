@@ -727,9 +727,10 @@ mod tests {
             ("app.rs startup_writes.save(", 8),
             // W17-W20 under a permit; the reads (W22); the stale per-user
             // copy's load (not root's file). The reset of the browsers (#2092)
-            // loads and saves under the permit it takes first; its list and
-            // its remove read without writing.
-            ("localapi_state.rs config::save(", 5),
+            // loads and saves under the permit it takes first, and saves again
+            // under it for the last good copy's sake; its list, its remove and
+            // its trust read without writing.
+            ("localapi_state.rs config::save(", 6),
             ("localapi_state.rs config::load(", 6),
             ("localapi_state.rs config::load_without_writing(", 5),
             // The conversion's own host: the lock's taker.

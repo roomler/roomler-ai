@@ -1967,7 +1967,7 @@ const KEYS: &[KeyMeta] = &[
         // LIVE: every offer is judged by the value at that moment.
         live: true,
         kind: "string",
-        description: "FR-100 - whether this device checks the browser that offers it a remote session: audit (default: verify the browser's signature over its offer, remember each browser key per user, record the result, refuse nothing) | off (none of it). enforce arrives later and cannot be set yet. Whatever this says, the device still signs its own answers, so the browser can check it. Only the person at this device's screen can change it. Device-only: never pushable through remote config.",
+        description: "FR-100 - whether this device checks the browser that offers it a remote session: audit (default: verify the browser's signature over its offer, remember each browser key per user, record the result, refuse nothing) | enforce (check the same way, and refuse a session from a browser that is not on this device's list: roomler rc browsers shows it) | off (none of it). enforce is taken only while there is a browser on the list, and covers remote desktop sessions only, not remote commands or SSH. roomler rc browsers reset empties the list and goes back to audit. Whatever this says, the device still signs its own answers, so the browser can check it. Only the person at this device's screen can change it. Device-only: never pushable through remote config.",
     },
     KeyMeta {
         key: "rc_clipboard",
@@ -2051,6 +2051,8 @@ fn to_entry(cfg: &AgentConfig, m: &KeyMeta) -> ConfigEntry {
         // #2871 — set only by the person socket's view (`localapi::person_view`),
         // never by the surface: a daemon's own endpoint sets every key.
         read_only: None,
+        // #2092 — the daemon's to add, in its answer to a change.
+        notes: Vec::new(),
     }
 }
 
@@ -3363,16 +3365,16 @@ fn fmt_peer_auth(p: crate::config::PeerAuthPolicy) -> String {
     match p {
         PeerAuthPolicy::Off => "off",
         PeerAuthPolicy::Audit => "audit",
+        PeerAuthPolicy::Enforce => "enforce",
     }
     .to_string()
 }
 
-/// FR-100 P1c — `peer_auth` as a person sets it: `off` or `audit`, in any case;
-/// cleared is `audit`, the default. `enforce` is refused by name until P3
-/// brings the controller keys and the prompts it needs: before them it would
-/// refuse every session to this device, which is a self-wedge, not a setting.
-/// Anything else is refused, where the file's reader would have read it as
-/// `audit` without a word.
+/// FR-100 P1c — `peer_auth` as a person sets it: `off`, `audit` or (#2092)
+/// `enforce`, in any case; cleared is `audit`, the default. Whether there is a
+/// browser on the list to let in is the daemon's to check before it saves
+/// `enforce`: this reads no list. Anything else is refused, where the file's
+/// reader would have read it as `audit` without a word.
 fn parse_peer_auth(v: Option<&str>) -> Result<crate::config::PeerAuthPolicy, String> {
     use crate::config::PeerAuthPolicy;
     match v
@@ -3383,12 +3385,8 @@ fn parse_peer_auth(v: Option<&str>) -> Result<crate::config::PeerAuthPolicy, Str
     {
         None | Some("audit") => Ok(PeerAuthPolicy::Audit),
         Some("off") => Ok(PeerAuthPolicy::Off),
-        Some("enforce") => Err(
-            "peer_auth = enforce arrives with FR-100 P3; until then this device can check and \
-             record the browsers that connect (audit) or not check them (off)"
-                .to_string(),
-        ),
-        Some(_) => Err("peer_auth must be off | audit".to_string()),
+        Some("enforce") => Ok(PeerAuthPolicy::Enforce),
+        Some(_) => Err("peer_auth must be off | audit | enforce".to_string()),
     }
 }
 
@@ -4166,13 +4164,11 @@ mod tests {
         }
     }
 
-    /// FR-100 P1c — `peer_auth` takes `off` and `audit` in any case, echoes
-    /// them and clears to `audit`. `enforce` is refused BY NAME until P3 (before
-    /// the controller keys and the prompts exist it would refuse every session
-    /// to this device), and anything else is refused too; a refusal changes
-    /// nothing.
+    /// FR-100 P1c — `peer_auth` takes `off`, `audit` and (#2092) `enforce` in
+    /// any case, echoes them and clears to `audit`, never to `enforce`.
+    /// Anything else is refused, and a refusal changes nothing.
     #[test]
-    fn peer_auth_set_echo_clear_and_no_enforce_yet() {
+    fn peer_auth_set_echo_and_clear() {
         use crate::config::PeerAuthPolicy;
         let mut cfg = crate::config::test_fixture();
         assert_eq!(cfg.peer_auth, PeerAuthPolicy::Audit);
@@ -4184,19 +4180,27 @@ mod tests {
         );
         apply(&mut cfg, "peer_auth", None).unwrap();
         assert_eq!(cfg.peer_auth, PeerAuthPolicy::Audit);
-        let refused = apply(&mut cfg, "peer_auth", Some("enforce")).unwrap_err();
-        assert!(refused.contains("P3"), "the refusal says when: {refused}");
-        assert!(apply(&mut cfg, "peer_auth", Some("strict")).is_err());
+        apply(&mut cfg, "peer_auth", Some("Enforce")).unwrap();
+        assert_eq!(cfg.peer_auth, PeerAuthPolicy::Enforce);
+        assert_eq!(
+            entry_for(&cfg, "peer_auth").unwrap().value.as_deref(),
+            Some("enforce")
+        );
+        let refused = apply(&mut cfg, "peer_auth", Some("strict")).unwrap_err();
+        assert!(refused.contains("enforce"), "names every word: {refused}");
         assert_eq!(
             cfg.peer_auth,
-            PeerAuthPolicy::Audit,
+            PeerAuthPolicy::Enforce,
             "a refused value changes nothing"
         );
+        apply(&mut cfg, "peer_auth", None).unwrap();
+        assert_eq!(cfg.peer_auth, PeerAuthPolicy::Audit);
     }
 
     /// FR-100 P1c — a value in the file that this build does not know (a newer
-    /// build's `enforce`) reads as `audit`: keep checking, refuse nothing this
-    /// build cannot enforce, and never fail the file.
+    /// build's word) reads as `audit`: keep checking, refuse nothing this build
+    /// cannot enforce, and never fail the file. `enforce` is read as it is
+    /// written, and only as it is written.
     #[test]
     fn peer_auth_reads_an_unknown_value_as_audit() {
         use crate::config::PeerAuthPolicy;
@@ -4207,13 +4211,24 @@ mod tests {
         for (text, want) in [
             ("peer_auth = \"off\"", PeerAuthPolicy::Off),
             ("peer_auth = \"audit\"", PeerAuthPolicy::Audit),
-            ("peer_auth = \"enforce\"", PeerAuthPolicy::Audit),
+            ("peer_auth = \"enforce\"", PeerAuthPolicy::Enforce),
+            ("peer_auth = \"ENFORCE\"", PeerAuthPolicy::Audit),
+            ("peer_auth = \"strict\"", PeerAuthPolicy::Audit),
             ("peer_auth = \"OFF\"", PeerAuthPolicy::Audit),
             ("peer_auth = 0", PeerAuthPolicy::Audit),
         ] {
             let got: One = toml::from_str(text).expect(text);
             assert_eq!(got.peer_auth, want, "{text}");
         }
+        #[derive(serde::Serialize)]
+        struct Out {
+            peer_auth: PeerAuthPolicy,
+        }
+        let written = toml::to_string(&Out {
+            peer_auth: PeerAuthPolicy::Enforce,
+        })
+        .unwrap();
+        assert_eq!(written.trim(), "peer_auth = \"enforce\"");
     }
 
     /// Multi-org v2 shared-carrier soak flag set/echo/clear (per the

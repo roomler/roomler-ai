@@ -70,6 +70,7 @@ beforeEach(async () => {
   answers = {
     cmd_browsers: { policy: 'audit', browsers: [ana, browser('bare-key')] },
     cmd_browser_remove: { policy: 'audit', browsers: [browser('bare-key')], removed: 1 },
+    cmd_browser_trust: { policy: 'enforce', browsers: [ana], added: 1 },
     cmd_browsers_reset: { policy: 'audit', removed: 2 },
   }
   await visit()
@@ -97,6 +98,38 @@ describe('the Browsers card', () => {
     expect(asked).toEqual([['cmd_browser_remove', { key: 'ana-key' }]])
     expect(rows().map((r) => r.dataset.key)).toEqual(['bare-key'])
     expect(at('br-result').textContent).toContain('Removed')
+  })
+
+  it('shows the refused browsers apart, and lets one in at the second click', async () => {
+    expect(at('br-refused').hidden).toBe(true)
+    const theirs = browser('new-key', { person: 'Ana', at: '2026-12-30T22:10:41Z' })
+    answers.cmd_browsers = {
+      policy: 'enforce',
+      browsers: [ana],
+      refused: [theirs, { ...ana, at: '' }],
+      notes: ['Only one browser is on the list.'],
+    }
+    document.dispatchEvent(new CustomEvent('roomler:browsers'))
+    await settled()
+    asked = []
+    expect(at('br-policy').textContent).toContain('Only the browsers on this list')
+    expect(at('br-notes').textContent).toBe('Only one browser is on the list.')
+    expect(at('br-refused').hidden).toBe(false)
+    const refused = () => [...at('br-refused-rows').querySelectorAll<HTMLElement>('.br-row')]
+    expect(refused().map((r) => r.dataset.key)).toEqual(['new-key', 'ana-key'])
+    expect(refused()[0]!.textContent).toContain('Refused ')
+
+    // The same key is on both lists (another person's): one button is armed.
+    await click(() => refused()[1]!.querySelector('button')!)
+    expect(refused()[1]!.textContent).toContain('Confirm trust')
+    expect(removeButton(rows()[0]!).textContent).toBe('Remove')
+    await click(() => refused()[0]!.querySelector('button')!)
+    expect(asked).toEqual([])
+    await click(() => refused()[0]!.querySelector('button')!)
+    expect(asked).toEqual([['cmd_browser_trust', { key: 'new-key' }]])
+    expect(at('br-refused').hidden).toBe(true)
+    expect(at('br-notes').hidden).toBe(true)
+    expect(at('br-result').textContent).toContain('Trusted')
   })
 
   it('a click on another button arms that one and does nothing', async () => {

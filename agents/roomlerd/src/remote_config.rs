@@ -272,6 +272,7 @@ fn policy_bits(p: crate::peer_auth::PeerAuthPolicy) -> u8 {
     match p {
         crate::peer_auth::PeerAuthPolicy::Off => 0,
         crate::peer_auth::PeerAuthPolicy::Audit => 1,
+        crate::peer_auth::PeerAuthPolicy::Enforce => 2,
     }
 }
 
@@ -555,6 +556,7 @@ impl RemoteConfigServices {
     pub fn peer_auth_policy(&self) -> crate::peer_auth::PeerAuthPolicy {
         match self.peer_auth_policy.load(Ordering::Relaxed) {
             0 => crate::peer_auth::PeerAuthPolicy::Off,
+            2 => crate::peer_auth::PeerAuthPolicy::Enforce,
             _ => crate::peer_auth::PeerAuthPolicy::Audit,
         }
     }

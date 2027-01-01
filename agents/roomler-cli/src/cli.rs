@@ -712,9 +712,9 @@ enum RcAction {
         #[command(subcommand)]
         action: RcPasswordAction,
     },
-    /// The browsers this device has met, and starting that list over. For the
-    /// person at its screen, an administrator, root or SYSTEM. With no
-    /// subcommand, the list.
+    /// The browsers this device has met, letting in one it refused, and
+    /// starting that list over. For the person at its screen, an
+    /// administrator, root or SYSTEM. With no subcommand, the list.
     Browsers {
         #[command(subcommand)]
         action: Option<RcBrowsersAction>,
@@ -737,8 +737,15 @@ enum RcBrowsersAction {
         /// not taken: another browser can be made to share it.
         key: String,
     },
-    /// Empty the list. The device then meets every browser anew. It is the
-    /// way back in when none of the browsers on the list is at hand.
+    /// Let in a browser this device refused: put it on the list. First compare
+    /// its fingerprint with the one its own page shows.
+    Trust {
+        /// The refused browser's whole key, as the list prints it.
+        key: String,
+    },
+    /// Empty the list, and let every browser in again (peer_auth goes from
+    /// enforce to audit). It is the way back in when none of the browsers on
+    /// the list is at hand.
     Reset,
 }
 
@@ -1054,6 +1061,7 @@ impl Command {
                             | Some(
                                 RcBrowsersAction::List { .. }
                                 | RcBrowsersAction::Remove { .. }
+                                | RcBrowsersAction::Trust { .. }
                                 | RcBrowsersAction::Reset,
                             ),
                     },
@@ -1449,6 +1457,7 @@ where
                 None => rc_browsers::list(false).await,
                 Some(RcBrowsersAction::List { fmt }) => rc_browsers::list(fmt.json).await,
                 Some(RcBrowsersAction::Remove { key }) => rc_browsers::remove(&key).await,
+                Some(RcBrowsersAction::Trust { key }) => rc_browsers::trust(&key).await,
                 Some(RcBrowsersAction::Reset) => rc_browsers::reset().await,
             },
         },
@@ -2402,6 +2411,7 @@ mod tests {
             (&["rc", "browsers"], EndQuietly),
             (&["rc", "browsers", "list"], EndQuietly),
             (&["rc", "browsers", "remove", "k"], EndQuietly),
+            (&["rc", "browsers", "trust", "k"], EndQuietly),
             (&["rc", "browsers", "reset"], EndQuietly),
             (&["ping", "p"], EndQuietly),
             (&["exec", "d", "--", "uptime"], EndQuietly),

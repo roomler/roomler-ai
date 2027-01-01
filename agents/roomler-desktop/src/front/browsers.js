@@ -2,7 +2,8 @@
 // Copyright (C) 2026 G ROX EOOD
 /*
  * #2092 (FR-100) — the "Browsers" card of the Settings view: the browsers
- * this device has met, taking one off the list, and starting the list over.
+ * this device has met, taking one off the list, letting in one it refused, and
+ * starting the list over.
  *
  * The device service keeps the list and decides who may read and change it;
  * its answer to a change is the list after it, and that is what is painted.
@@ -17,7 +18,7 @@
   const RESET = '__reset';
 
   let list = null; // the last answer
-  let armed = null; // the key (or RESET) whose button was clicked once
+  let armed = null; // the button (its label and key, or RESET) clicked once
   let armedTimer = null;
   let busy = false;
 
@@ -36,6 +37,7 @@
       return 'Every browser can open a session here. Each new one is noted in this list.';
     }
     if (policy === 'off') return 'This device does not check browsers (peer_auth is off).';
+    if (policy === 'enforce') return 'Only the browsers on this list can open a session here.';
     return policy ? 'peer_auth is ' + policy + '.' : '';
   }
 
@@ -46,7 +48,8 @@
     return el;
   }
 
-  function browserRow(b) {
+  /* One browser: its name and person, `when`, its fingerprint and one button. */
+  function row(b, when, label, act) {
     const row = document.createElement('div');
     row.className = 'cfg-row br-row';
     row.style.margin = '10px 0 0';
@@ -58,23 +61,42 @@
     head.appendChild(textEl('span', 'muted small', ' ' + who));
     row.appendChild(head);
 
-    const used = b.last_used
-      ? 'Last used ' + day(b.last_used) + ', first seen ' + day(b.first_seen)
-      : 'First seen ' + day(b.first_seen);
-    row.appendChild(textEl('p', 'muted small', used));
+    row.appendChild(textEl('p', 'muted small', when));
     if (b.fingerprint) row.appendChild(textEl('p', 'mono small', b.fingerprint));
 
     const actions = document.createElement('div');
     actions.className = 'actions';
-    const remove = document.createElement('button');
-    remove.type = 'button';
-    remove.className = 'danger';
-    remove.textContent = armed === b.key ? 'Confirm remove' : 'Remove';
-    remove.disabled = busy;
-    remove.addEventListener('click', () => void twoClicks(b.key, () => removeOne(b.key)));
-    actions.appendChild(remove);
+    const button = document.createElement('button');
+    const what = label + ' ' + b.key;
+    button.type = 'button';
+    if (label === 'Remove') button.className = 'danger';
+    button.textContent = armed === what ? 'Confirm ' + label.toLowerCase() : label;
+    button.disabled = busy;
+    button.addEventListener('click', () => void twoClicks(what, () => act(b.key)));
+    actions.appendChild(button);
     row.appendChild(actions);
     return row;
+  }
+
+  function browserRow(b) {
+    const used = b.last_used
+      ? 'Last used ' + day(b.last_used) + ', first seen ' + day(b.first_seen)
+      : 'First seen ' + day(b.first_seen);
+    return row(b, used, 'Remove', removeOne);
+  }
+
+  function refusedRow(b) {
+    const at = new Date(b.at);
+    const when = isNaN(at) ? 'Refused' : 'Refused ' + at.toLocaleString();
+    return row(b, when, 'Trust', trustOne);
+  }
+
+  /* `lines` in the element `id`, or nothing of it. */
+  function paintLines(id, lines) {
+    const el = $(id);
+    el.textContent = (lines || []).join('\n');
+    if (el.textContent) show(el);
+    else hide(el);
   }
 
   function paint() {
@@ -82,16 +104,18 @@
     const reset = $('btn-br-reset');
     if (!list) return;
     setText('br-policy', policyText(list.policy));
-    const problems = $('br-problems');
-    problems.textContent = (list.problems || []).join('\n');
     rows.replaceChildren(...(list.browsers || []).map(browserRow));
     if (!rows.childElementCount) {
       // A list that was not read is not an empty one.
-      const none = problems.textContent ? 'No browser to show.' : 'No browser is on the list.';
+      const none = (list.problems || []).length ? 'No browser to show.' : 'No browser is on the list.';
       rows.appendChild(textEl('p', 'muted small', none));
     }
-    if (problems.textContent) show(problems);
-    else hide(problems);
+    const refused = list.refused || [];
+    $('br-refused-rows').replaceChildren(...refused.map(refusedRow));
+    if (refused.length) show($('br-refused'));
+    else hide($('br-refused'));
+    paintLines('br-problems', list.problems);
+    paintLines('br-notes', list.notes);
     reset.textContent = armed === RESET ? 'Confirm: empty the list' : 'Reset the list';
     reset.disabled = busy;
     show($('br-actions'));
@@ -129,7 +153,15 @@
     list = await invoke('cmd_browser_remove', { key });
     if ((list.problems || []).length) say('Not every list was changed. See below.', true);
     else if (!list.removed) say('This browser was not on the list any more.', false);
+    else if (list.policy === 'enforce') say('Removed. A session it has open goes on. This device refuses its next one.', false);
     else say('Removed. A session it has open goes on. This device meets that browser anew at its next one.', false);
+  }
+
+  async function trustOne(key) {
+    list = await invoke('cmd_browser_trust', { key });
+    if ((list.problems || []).length) say('Not every list was changed. See below.', true);
+    else if (!list.added) say('This browser is not among the refused ones any more.', true);
+    else say('Trusted. That browser can open a session here now.', false);
   }
 
   async function resetAll() {
@@ -152,6 +184,8 @@
       setText('br-policy', '');
       hide($('br-actions'));
       hide($('br-problems'));
+      hide($('br-notes'));
+      hide($('br-refused'));
       $('br-rows').replaceChildren(textEl('p', 'muted small', String(e)));
     }
   }
@@ -162,6 +196,9 @@
       void load();
     }
   });
+
+  /* The settings above changed `peer_auth`: what the list means changed too. */
+  document.addEventListener('roomler:browsers', () => void load());
 
   document.addEventListener('DOMContentLoaded', () => {
     $('btn-br-reset').addEventListener('click', () => void twoClicks(RESET, resetAll));

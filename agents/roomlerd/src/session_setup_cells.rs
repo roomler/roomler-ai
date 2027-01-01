@@ -309,6 +309,8 @@ pub(crate) struct Device {
     pub(crate) stopping: watch::Sender<bool>,
     pub(crate) task: tokio::task::JoinHandle<anyhow::Result<()>>,
     sessions: RcSessionRegistry,
+    /// What the loop reads live: `peer_auth` among it (#2092).
+    remote_cfg: crate::remote_config::RemoteConfigServices,
     /// The config the loop started with.
     config: crate::config::AgentConfig,
     _view: watch::Receiver<tunnel_core::localapi::OverlayView>,
@@ -399,6 +401,7 @@ impl Device {
             remote_cfg.adopt_local(&cfg);
         }
         let config = cfg.clone();
+        let live = remote_cfg.clone();
         let sessions = RcSessionRegistry::new();
         let task = tokio::spawn(crate::signaling::run(
             with(crate::signaling::OrgCtx::secondary(
@@ -421,6 +424,7 @@ impl Device {
             stopping,
             task,
             sessions,
+            remote_cfg: live,
             config,
             _view: view,
             dir,
@@ -945,6 +949,63 @@ fn a_rekeys_exit_keeps_the_setup_of_a_session_waiting_for_its_offer() {
         assert_eq!(built.len(), 1, "{built:?}");
         next.send(terminate_line(session)).await;
         let _ = browser.close().await;
+        device.stop().await;
+    });
+}
+
+/// #2092 — under `peer_auth = enforce` the device's loop ends a session whose
+/// offer no browser signed, and says why: the server's own word on the request
+/// tells a browser that did not sign from a server too old to pass a signature
+/// on. The same offer under `audit` goes on to the session's setup, which is
+/// the control: `no_common_codec` comes from there, so the refusal came before
+/// it, and before any peer. A refused session's setup is gone: a second offer
+/// for it is refused too, as one whose request never came.
+#[test]
+fn a_device_under_enforce_ends_a_session_no_browser_signed() {
+    use crate::peer_auth::PeerAuthPolicy::{Audit, Enforce};
+    let probe = crate::encode::caps::loop_fixture();
+    probe.block_on(async {
+        let (device, mut plane) = Device::start().await;
+        let mut conn = plane.next().await;
+        for (policy, server_passes_it_on, reason, word) in [
+            (Audit, true, "error", NO_COMMON_CODEC),
+            (Enforce, true, "agent_hangup", "peer_auth_absent"),
+            (Enforce, false, "agent_hangup", "server_lacks_peer_auth"),
+            (Audit, false, "error", NO_COMMON_CODEC),
+        ] {
+            device.remote_cfg.adopt_peer_auth(policy);
+            let session = ObjectId::new();
+            let hex = session.to_hex();
+            let mut request: serde_json::Value =
+                serde_json::from_str(&request_line(session)).unwrap();
+            if server_passes_it_on {
+                request["peer_auth"] = true.into();
+            }
+            conn.send(request.to_string()).await;
+            conn.says(&["rc:consent", hex.as_str()], PATIENCE)
+                .await
+                .expect("the device answers the request");
+            conn.send(offer_line(session, NO_CODEC_OFFER)).await;
+            let end = conn
+                .says(&["rc:terminate", hex.as_str()], PATIENCE)
+                .await
+                .expect("the device ends the session");
+            assert!(
+                end.contains(&format!(r#""reason":"{reason}""#))
+                    && end.contains(&format!(r#""limit":"{word}""#)),
+                "{policy:?} {server_passes_it_on}: {end}"
+            );
+            if policy == Enforce {
+                conn.send(offer_line(session, NO_CODEC_OFFER)).await;
+                conn.says(
+                    &["rc:terminate", hex.as_str(), "server_lacks_peer_auth"],
+                    PATIENCE,
+                )
+                .await
+                .expect("a second offer has no request behind it");
+            }
+            assert_eq!(device.session(session), None, "no peer was built");
+        }
         device.stop().await;
     });
 }

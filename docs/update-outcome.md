@@ -117,7 +117,7 @@ sequenceDiagram
 > the daemon's `started_at_ms` is 1792967954; the watcher's `finished_unix` is
 > 1792967960. For those seconds the record honestly reads `InProgress`, which
 > is why the daemon reads the file **on every answer** rather than once at
-> startup (`DaemonState::status`, `agents/roomlerd/src/localapi_state.rs:1282`),
+> startup (`DaemonState::status`, `agents/roomlerd/src/localapi_state.rs:1301`),
 > and why a fresh `InProgress` is "still at work", not a failure (§4).
 
 ### On a per-Machine hop: what ended the watcher, and what #4302 changes
@@ -411,7 +411,7 @@ record's file. On a Mac the machine's record speaks before both (#3808, below). 
   worker's own token, and only the S-1-5-18 SID is `SystemContext`
   (`agents/roomlerd/src/system_context/worker_role.rs:208`); `roomler status`
   shows the same fact as `privileged` (`process_is_privileged`,
-  `agents/roomlerd/src/localapi_state.rs:527`), `service (per-user)` when it is
+  `agents/roomlerd/src/localapi_state.rs:528`), `service (per-user)` when it is
   false. The dev box is the attended case (`privileged: false`): the 0.4.172
   and 0.4.174 records sit under the signed-in user's profile, while the SYSTEM
   profile's copy is a July `InProgress` for `agent-v0.3.0-rc.183` — a watcher
@@ -468,8 +468,8 @@ $ roomler status
   status` (fleet RPC, `docs/fleet-rpc.md`), or `roomler status --json` and read
   `.last_install`. The line sits right under `version` — the record and the
   binary it produced, together — and is printed only when the daemon reports
-  the field (`print_status`, `agents/roomler-cli/src/localclient.rs:2575`;
-  the sentence per word, `last_install_line`, `:3001`).
+  the field (`print_status`, `agents/roomler-cli/src/localclient.rs:2584`;
+  the sentence per word, `last_install_line`, `:3010`).
 - **The startup log**: one line, always prefixed `last install:`, right after
   `agent starting` (`post_install::log_at_startup`, `post_install.rs:2618`,
   called from `run_cmd`, `agents/roomlerd/src/app.rs:4887`). `journalctl -u
@@ -608,23 +608,23 @@ can name a person.
   refresher is a thread of its own (`health_words::start`,
   `health_words.rs:95`, started by `run_cmd` once enrolled,
   `agents/roomlerd/src/app.rs:5829`), and the hello and the heartbeat read only
-  its cache (`Announcer::now`, `agents/roomlerd/src/signaling.rs:9333`).
+  its cache (`Announcer::now`, `agents/roomlerd/src/signaling.rs:9358`).
   `start` waits up to 2 s for the first read (`FIRST_READ_WAIT`,
   `health_words.rs:43`), before the loop connects; a hello sent before it
   landed carries neither word, and the first beat after it re-announces.
 - ⚠️ **Stamped in `stub_caps`, as P7's `update_mode` is**
-  (`signaling.rs:9571`, `:9572`). A heartbeat that re-announces replaces the
+  (`signaling.rs:9596`, `:9597`). A heartbeat that re-announces replaces the
   stored caps whole (`AgentDao::update_capabilities`,
   `crates/services/src/dao/agent.rs:662`), so a word stamped in the hello alone
   would be erased at the first re-announce. The same beat gives §3's Windows
   case its re-announce: it compares what it read with what it last announced,
-  `Announced` whole (`if now == last.0`, `signaling.rs:9530`), so the
+  `Announced` whole (`if now == last.0`, `signaling.rs:9555`), so the
   `InProgress` of the first hello after an update is replaced on the first beat
   after the verdict lands: within the refresher's 30 s, or at once, since the
   settle asks for a read (`refresh_soon`, `app.rs:6296`).
 - ⚠️ **`rolled_back` compares like for like.** `last_known_good_version` is
   written only by the clean-run promotion (`record_clean_run_at`,
-  `crates/agent-core/src/config.rs:2760`), from the running daemon's own
+  `crates/agent-core/src/config.rs:2761`), from the running daemon's own
   `CARGO_PKG_VERSION`, so the raw stored string, trimmed, is compared with the
   running version: never a parsed version, never the shown form. The mark
   alone says nothing, because it is saved before the rollback runs and a

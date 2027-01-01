@@ -102,13 +102,13 @@ roomler config set display_match auto     # auto (default) | always | never
 | `never` | never |
 
 - **Device-owned:** set over the LocalAPI only by the person at the console
-  ([`lib.rs:3835`](../crates/localapi/src/lib.rs#L3835), the `CONSOLE_PERSON_KEYS` entry since #2871), and absent from `DesiredConfig`, so a server cannot
+  ([`lib.rs:3844`](../crates/localapi/src/lib.rs#L3844), the `CONSOLE_PERSON_KEYS` entry since #2871), and absent from `DesiredConfig`, so a server cannot
   push it ([`models.rs:11097`](../crates/remote_control/src/models.rs#L11097)). A server that could set it could
   take every screen it reaches.
 - **Read live** at every request ([`display_match.rs:1281`](../agents/roomlerd/src/display_match.rs#L1281)
   `set_device_policy`).
 - ⚠️ A value this build does not know reads as `never`, the strictest, and never fails the config file
-  ([`config.rs:2979`](../crates/agent-core/src/config.rs#L2979) `DisplayMatchPolicy`).
+  ([`config.rs:2980`](../crates/agent-core/src/config.rs#L2980) `DisplayMatchPolicy`).
 
 ## Who is at the screen
 

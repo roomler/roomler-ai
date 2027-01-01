@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
 //! #2092 (FR-100) — the browsers this device remembers: the list, taking one
-//! off it, and its reset, as the LocalAPI carries them.
+//! off it, putting a refused one on it, and its reset, as the LocalAPI carries
+//! them.
 //!
 //! The device checks which browser opens a session (`peer_auth`) and keeps
-//! each browser's public key. A person at the device has to be able to read
-//! that list and to start it over, and the reset is the way back into a
-//! device whose list refuses everyone.
+//! each browser's public key. Under `enforce` it lets in no other. A person at
+//! the device has to be able to read that list, to let a refused browser in
+//! and to start the list over: the reset is the way back into a device whose
+//! list refuses everyone.
 //!
-//! **Who may.** The three verbs share one gate ([`serve`]), and it is not the
+//! **Who may.** The four verbs share one gate ([`serve`]), and it is not the
 //! one `ConfigSet` of `peer_auth` has. That one takes only the person at the
 //! screen on Windows, so a computer nobody sits at could not be brought back.
 //! Here it is who may answer a consent prompt
@@ -27,23 +29,27 @@ use crate::{
 };
 
 /// What is asked of the list: [`Request::TrustedBrowsers`],
-/// [`Request::TrustedBrowserRemove`] or [`Request::TrustedBrowsersReset`].
+/// [`Request::TrustedBrowserRemove`], [`Request::TrustedBrowserAdd`] or
+/// [`Request::TrustedBrowsersReset`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowsersAsk<'a> {
     /// Read it.
     List,
     /// Take the browser with this whole key off it.
     Remove { key: &'a str },
+    /// Put the refused browser with this whole key on it.
+    Trust { key: &'a str },
     /// Empty it, and let every browser in again.
     Reset,
 }
 
 impl<'a> BrowsersAsk<'a> {
-    /// The ask `req` is, if it is one of the three.
+    /// The ask `req` is, if it is one of the four.
     pub fn of(req: &'a Request) -> Option<Self> {
         match req {
             Request::TrustedBrowsers => Some(Self::List),
             Request::TrustedBrowserRemove { key } => Some(Self::Remove { key }),
+            Request::TrustedBrowserAdd { key } => Some(Self::Trust { key }),
             Request::TrustedBrowsersReset => Some(Self::Reset),
             _ => None,
         }
@@ -54,6 +60,7 @@ impl<'a> BrowsersAsk<'a> {
         match self {
             Self::List => Request::TrustedBrowsers,
             Self::Remove { key } => Request::TrustedBrowserRemove { key: key.into() },
+            Self::Trust { key } => Request::TrustedBrowserAdd { key: key.into() },
             Self::Reset => Request::TrustedBrowsersReset,
         }
     }
@@ -63,7 +70,7 @@ impl<'a> BrowsersAsk<'a> {
 /// Every field has a default, so a newer daemon's answer still reads.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 pub struct TrustedBrowsersInfo {
-    /// `peer_auth` as this device has it now: `off` or `audit`.
+    /// `peer_auth` as this device has it now: `off`, `audit` or `enforce`.
     #[serde(default)]
     pub policy: String,
     /// The browsers, after the change if there was one. Per organization, the
@@ -76,6 +83,17 @@ pub struct TrustedBrowsersInfo {
     /// `problems` before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removed: Option<u32>,
+    /// How many entries a trust put on. Absent for anything else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<u32>,
+    /// The browsers `enforce` refused since the daemon started, the last one
+    /// first: what [`Request::TrustedBrowserAdd`] takes one of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<RefusedBrowser>,
+    /// Under `enforce`, what the person at the device should know of it, in
+    /// words: too few browsers on the list, and the ways in it does not cover.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// What was not read or not changed, in words: an organization's file, or
     /// a Mac's other device service. Empty when all of it was.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -110,6 +128,32 @@ pub struct TrustedBrowser {
     /// device began to note it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used: Option<String>,
+}
+
+/// One browser the device did not let in, for one person of one organization.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct RefusedBrowser {
+    /// Its public key, whole: what [`Request::TrustedBrowserAdd`] takes.
+    #[serde(default)]
+    pub key: String,
+    /// The key as a person reads it. The refused browser's page shows the same.
+    #[serde(default)]
+    pub fingerprint: String,
+    /// As in [`TrustedBrowser`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+    /// The person's id at the server.
+    #[serde(default)]
+    pub user_id: String,
+    /// The person's name, as the server gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
+    /// What the browser says it is. Nothing proves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<String>,
+    /// When it was refused last, RFC 3339.
+    #[serde(default)]
+    pub at: String,
 }
 
 /// Is `peer`, on `scope`'s endpoint, someone who may read and change the
@@ -153,7 +197,7 @@ const NOT_THE_SCREENS_PERSON: &str = "Nothing was read or changed: only the pers
                                       knows, or SYSTEM, or an administrator from an elevated \
                                       prompt. This caller is none of those.";
 
-/// One of the three verbs, past its gate or refused.
+/// One of the four verbs, past its gate or refused.
 pub(crate) async fn serve(
     ask: BrowsersAsk<'_>,
     state: &dyn LocalApiState,
@@ -169,7 +213,7 @@ pub(crate) async fn serve(
 }
 
 impl Client {
-    /// #2092 — one of the three verbs. A daemon older than them answers an
+    /// #2092 — one of the four verbs. A daemon older than them answers an
     /// unknown verb ([`crate::is_unknown_verb`]).
     pub async fn trusted_browsers(
         &mut self,
@@ -193,9 +237,10 @@ mod tests {
     use super::*;
     use crate::{FlowInfo, NodeStatus, PeerInfo, SYSTEM_SID, person_may, serve_connection_scoped};
 
-    const LINES: [&str; 3] = [
+    const LINES: [&str; 4] = [
         r#"{"t":"trusted_browsers"}"#,
         r#"{"t":"trusted_browser_remove","d":{"key":"k"}}"#,
+        r#"{"t":"trusted_browser_add","d":{"key":"k"}}"#,
         r#"{"t":"trusted_browsers_reset"}"#,
     ];
 
@@ -241,7 +286,7 @@ mod tests {
                 policy: "audit".into(),
                 removed: match ask {
                     BrowsersAsk::List => None,
-                    BrowsersAsk::Remove { key } => {
+                    BrowsersAsk::Remove { key } | BrowsersAsk::Trust { key } => {
                         assert_eq!(key, "k");
                         Some(1)
                     }
@@ -277,7 +322,7 @@ mod tests {
         }
     }
 
-    /// The three verbs and their answer on the wire, an ask made back into
+    /// The four verbs and their answer on the wire, an ask made back into
     /// its request, and an answer from a newer daemon.
     #[test]
     fn the_verbs_on_the_wire() {
@@ -302,7 +347,16 @@ mod tests {
             ..Default::default()
         };
         let json = serde_json::to_string(&Response::TrustedBrowsers(info.clone())).unwrap();
-        for absent in ["org", "person", "last_used", "removed", "problems"] {
+        for absent in [
+            "org",
+            "person",
+            "last_used",
+            "removed",
+            "problems",
+            "added",
+            "refused",
+            "notes",
+        ] {
             assert!(!json.contains(&format!("\"{absent}\"")), "{absent}: {json}");
         }
         assert_eq!(
@@ -310,7 +364,7 @@ mod tests {
             Response::TrustedBrowsers(info)
         );
         let newer: TrustedBrowsersInfo =
-            serde_json::from_str(r#"{"policy":"p","refused":[],"browsers":[{"new":1}]}"#).unwrap();
+            serde_json::from_str(r#"{"policy":"p","later":[],"browsers":[{"new":1}]}"#).unwrap();
         assert_eq!(newer.browsers.len(), 1);
     }
 

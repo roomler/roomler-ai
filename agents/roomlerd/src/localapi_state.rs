@@ -21,10 +21,11 @@ use async_trait::async_trait;
 use tokio::sync::watch;
 use tunnel_core::localapi::{
     BrowsersAsk, ConnectionType, ConsentRequest, ControlDown, DaemonMode, ExternalPasswordState,
-    FlowInfo, LocalApiState, NodeStatus, OverlayView, PeerInfo, Response, Secret, TrustedBrowser,
-    TrustedBrowsersInfo,
+    FlowInfo, LocalApiState, NodeStatus, OverlayView, PeerInfo, RefusedBrowser, Request, Response,
+    Secret, TrustedBrowser, TrustedBrowsersInfo,
 };
 
+use crate::config::PeerAuthPolicy;
 use crate::consent_relay::RootReply;
 
 /// How often the RTT prober ICMP-pings each carrier-reachable peer (P3b-3).
@@ -929,10 +930,10 @@ impl DaemonState {
     /// #2092 — this daemon's own lists of browsers, one an enrollment, read
     /// or changed ([`own_browsers`]).
     ///
-    /// A reset saves the config first and empties the lists after it. The
-    /// order is for a `peer_auth` that refuses the browsers it does not know:
-    /// ended between the two, the device meets browsers anew with its old
-    /// list still there, and never refuses everyone over an empty one. The
+    /// A reset takes `peer_auth` from `enforce` back to `audit`, saves the
+    /// config first and empties the lists after it: ended between the two, the
+    /// device meets browsers anew with its old list still there, and never
+    /// refuses everyone over an empty one. The
     /// save is made even when this build changes nothing in the file: it puts
     /// this build's word in place of a newer build's, which this one reads as
     /// `audit` and the newer one would find again, over the empty list.
@@ -945,13 +946,15 @@ impl DaemonState {
         // FR-155 P3b — the one-row lock first, for a change.
         let _permit = match ask {
             BrowsersAsk::List => None,
-            BrowsersAsk::Remove { .. } | BrowsersAsk::Reset => match self
-                .take_for_change("the list of browsers was not changed")
-                .await
-            {
-                Ok(permit) => Some(permit),
-                Err(refused) => return refused,
-            },
+            BrowsersAsk::Remove { .. } | BrowsersAsk::Trust { .. } | BrowsersAsk::Reset => {
+                match self
+                    .take_for_change("the list of browsers was not changed")
+                    .await
+                {
+                    Ok(permit) => Some(permit),
+                    Err(refused) => return refused,
+                }
+            }
         };
         let _guard = lock.lock().await;
         let path = path.clone();
@@ -962,9 +965,24 @@ impl DaemonState {
                 return Err("not a question about browsers".to_string());
             };
             let cfg = if ask == BrowsersAsk::Reset {
-                let cfg =
+                let mut cfg =
                     crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))?;
+                // An empty list under `enforce` lets nobody in. `off` stays.
+                if cfg.peer_auth == PeerAuthPolicy::Enforce {
+                    cfg.peer_auth = PeerAuthPolicy::Audit;
+                }
                 crate::config::save(&path, &cfg).map_err(|e| format!("saving config: {e:#}"))?;
+                // The file this save replaced is now the config's last good
+                // copy, which a start takes when the config is lost or damaged
+                // (#4176): `enforce` over the empty list. Saved once more, the
+                // copy has the new word too.
+                if let Err(e) = crate::config::save(&path, &cfg) {
+                    tracing::warn!(
+                        error = %format!("{e:#}"),
+                        "peer-auth: the config's last good copy still has the peer_auth from \
+                         before the reset"
+                    );
+                }
                 if let Some(rc) = &remote_config {
                     rc.adopt_peer_auth(cfg.peer_auth);
                 }
@@ -988,6 +1006,7 @@ impl DaemonState {
                     tracing::info!(
                         reset = ask == BrowsersAsk::Reset,
                         removed = ?info.removed,
+                        added = ?info.added,
                         left = info.browsers.len(),
                         problems = ?info.problems,
                         "peer-auth: the list of browsers was changed at the device"
@@ -1776,7 +1795,21 @@ impl LocalApiState for DaemonState {
         .await
         .unwrap_or_else(|e| Err(format!("config load task join: {e}")));
         match loaded {
-            Ok(cfg) => Response::ConfigEntries(crate::config_surface::entries(&cfg)),
+            Ok(cfg) => {
+                let mut entries = crate::config_surface::entries(&cfg);
+                // #2092 — a one-row Mac's worker shows the root half's word on
+                // browsers, which is the one in force, and not its own file's.
+                if self.no_enrollment
+                    && let RootReply::Answer(answer) =
+                        self.root_half.browsers(&Request::ConfigGet).await
+                    && let Response::ConfigEntries(theirs) = *answer
+                    && let Some(theirs) = theirs.into_iter().find(|e| e.key == "peer_auth")
+                    && let Some(own) = entries.iter_mut().find(|e| e.key == "peer_auth")
+                {
+                    *own = theirs;
+                }
+                Response::ConfigEntries(entries)
+            }
             Err(message) => Response::Error { message },
         }
     }
@@ -1788,6 +1821,18 @@ impl LocalApiState for DaemonState {
     /// per-key in [`crate::config_surface::apply`]; a validation error
     /// leaves the file untouched.
     async fn config_set(&self, key: &str, value: Option<&str>) -> Response {
+        // #2092 — a one-row Mac's worker judges no browser: the root half
+        // does, so the word is its to take, and its answer is the answer.
+        if key == "peer_auth" && self.no_enrollment {
+            return match self.root_half.browsers(&peer_auth_set(value)).await {
+                RootReply::Answer(answer) => *answer,
+                RootReply::Gone | RootReply::NoAnswer(_) => Response::Error {
+                    message: "Nothing was changed: this Mac's root daemon, which checks the \
+                              browsers, did not answer. Try again."
+                        .into(),
+                },
+            };
+        }
         let Some((path, lock)) = self.config_persist.as_ref() else {
             return Response::Error {
                 message: "config editing is not available on this daemon".into(),
@@ -1838,10 +1883,23 @@ impl LocalApiState for DaemonState {
         let key = key.to_string();
         let value = value.map(str::to_string);
         let reseed_files = files.is_some();
+        // #2092 — the lists by the path the offers are judged with.
+        let judged_with = self
+            .remote_config
+            .as_ref()
+            .map_or_else(|| path.clone(), |rc| rc.config_path().to_path_buf());
         let saved = tokio::task::spawn_blocking(move || {
             let mut cfg =
                 crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))?;
             crate::config_surface::apply(&mut cfg, &key, value.as_deref())?;
+            // #2092 — `enforce` over a list with nobody on it would shut
+            // everyone out, so it is refused before the save.
+            let notes = if key == "peer_auth" && cfg.peer_auth == PeerAuthPolicy::Enforce {
+                enforce_notes(&judged_with, &cfg)
+                    .map_err(|why| format!("peer_auth was not changed: {why}."))?
+            } else {
+                Vec::new()
+            };
             crate::config::save(&path, &cfg).map_err(|e| format!("saving config: {e:#}"))?;
             // FR-84 D4 — `files_dir` is LIVE: every transfer reads the
             // process-global this re-seeds, so the next drop already uses
@@ -1855,14 +1913,15 @@ impl LocalApiState for DaemonState {
             if reseed_files {
                 crate::files::set_files_dir(cfg.files_dir.clone());
             }
-            let entry = crate::config_surface::entry_for(&cfg, &key)
+            let mut entry = crate::config_surface::entry_for(&cfg, &key)
                 .ok_or_else(|| format!("unknown config key {key:?}"))?;
+            entry.notes = notes;
             Ok((entry, cfg))
         })
         .await
         .unwrap_or_else(|e| Err(format!("config set task join: {e}")));
         match saved {
-            Ok((entry, cfg)) => {
+            Ok((mut entry, cfg)) => {
                 // #3769 — what `files_dir` was saved as, and its generation,
                 // read under the lock: the status answer is published for it
                 // only while it is still the configured value.
@@ -1931,6 +1990,35 @@ impl LocalApiState for DaemonState {
                 tracing::info!(key = %entry.key, value = ?entry.value,
                     applies = if entry.restart_required { "restart" } else { "live" },
                     "localapi: config key updated");
+                // #2092 — a two-row Mac's root half judges the browsers of a
+                // row of its own, by its own word: it is asked for the same.
+                // Past this daemon's own hold of the one-row lock, which the
+                // root half takes for its change.
+                if entry.key == "peer_auth" && self.relays_the_root_half() {
+                    drop(_permit);
+                    let set = peer_auth_set(entry.value.as_deref());
+                    match self.root_half.browsers(&set).await {
+                        RootReply::Gone => {}
+                        RootReply::Answer(answer) => match *answer {
+                            Response::ConfigUpdated { entry: theirs } => {
+                                for note in theirs.notes {
+                                    if !entry.notes.contains(&note) {
+                                        entry.notes.push(note);
+                                    }
+                                }
+                            }
+                            Response::Error { message } => entry
+                                .notes
+                                .push(format!("{THE_OTHER_HALF}, and it answered: {message}")),
+                            _ => entry.notes.push(format!(
+                                "{THE_OTHER_HALF}, and its answer was not one to this change"
+                            )),
+                        },
+                        RootReply::NoAnswer(why) => entry
+                            .notes
+                            .push(format!("{THE_OTHER_HALF}, and it did not answer ({why})")),
+                    }
+                }
                 Response::ConfigUpdated { entry }
             }
             Err(message) => Response::Error { message },
@@ -3133,9 +3221,10 @@ fn own_browsers(
         ..Default::default()
     };
     let mut removed = match ask {
-        BrowsersAsk::List => None,
+        BrowsersAsk::List | BrowsersAsk::Trust { .. } => None,
         BrowsersAsk::Remove { .. } | BrowsersAsk::Reset => Some(0),
     };
+    let mut added = matches!(ask, BrowsersAsk::Trust { .. }).then_some(0u32);
     for (tenant, label) in enrollments(cfg) {
         let problem = |what: &str, why: String| match &label {
             Some(label) => {
@@ -3146,6 +3235,11 @@ fn own_browsers(
         let gone = match ask {
             BrowsersAsk::List => Ok(Some(0)),
             BrowsersAsk::Remove { key } => peer_auth::remove(path, &tenant, key).map(Some),
+            BrowsersAsk::Trust { key } => peer_auth::trust(path, &tenant, key).map(|new| {
+                let new = u32::try_from(new).unwrap_or(u32::MAX);
+                added = added.map(|all| all.saturating_add(new));
+                None
+            }),
             BrowsersAsk::Reset => peer_auth::reset(path, &tenant),
         };
         match gone {
@@ -3158,12 +3252,9 @@ fn own_browsers(
         }
         match peer_auth::browsers(path, &tenant) {
             Ok(browsers) => {
-                info.browsers.extend(browsers.into_iter().map(|b| {
-                    TrustedBrowser {
-                        fingerprint: roomler_ai_remote_control::signaling::peer_auth_fingerprint(
-                            &b.key,
-                        )
-                        .unwrap_or_default(),
+                info.browsers
+                    .extend(browsers.into_iter().map(|b| TrustedBrowser {
+                        fingerprint: fingerprint(&b.key),
                         key: b.key,
                         org: label.clone(),
                         user_id: b.user_id,
@@ -3171,14 +3262,102 @@ fn own_browsers(
                         browser: b.browser,
                         first_seen: b.first_seen,
                         last_used: b.last_used,
-                    }
-                }));
+                    }));
             }
             Err(why) => info.problems.push(problem("could not be read", why)),
         }
+        let refused = peer_auth::refused(path, &tenant).into_iter();
+        info.refused.extend(refused.map(|r| RefusedBrowser {
+            fingerprint: fingerprint(&r.key),
+            key: r.key,
+            org: label.clone(),
+            user_id: r.user_id,
+            person: r.person,
+            browser: r.browser,
+            at: r.at,
+        }));
     }
     info.removed = removed;
+    info.added = added;
+    if cfg.peer_auth == PeerAuthPolicy::Enforce {
+        info.notes = if info.browsers.is_empty() {
+            vec![NOBODY_ON_THE_LIST.into()]
+        } else {
+            // A list that cannot be read is said above, in `problems`.
+            enforce_notes(path, cfg).unwrap_or_default()
+        };
+    }
     info
+}
+
+const NOBODY_ON_THE_LIST: &str = "This device refuses every session: it lets in only the browsers \
+                                  on its list, and there is none on it. Trust one it refused, or \
+                                  reset the list.";
+
+fn fingerprint(key: &str) -> String {
+    roomler_ai_remote_control::signaling::peer_auth_fingerprint(key).unwrap_or_default()
+}
+
+/// #2092 — may `cfg`'s device refuse the browsers it does not know, and what
+/// should the person who asks for that know? An error, in words, when it would
+/// refuse everyone: no list has a browser on it, or one cannot be read. A
+/// disabled organization is left out: nobody opens a session through it.
+/// Blocking.
+fn enforce_notes(
+    path: &std::path::Path,
+    cfg: &crate::config::AgentConfig,
+) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    let mut known = std::collections::HashSet::new();
+    for (tenant, label) in enrollments(cfg) {
+        let disabled = cfg.orgs.iter().any(|o| o.tenant_id == tenant && !o.enabled);
+        if disabled {
+            continue;
+        }
+        let list = crate::peer_auth::browsers(path, &tenant)
+            .map_err(|why| format!("the list of browsers could not be read ({why})"))?;
+        if let (true, Some(label)) = (list.is_empty(), &label) {
+            notes.push(format!(
+                "No browser of the organization {label} is on the list, so each of its sessions \
+                 is refused until you trust one."
+            ));
+        }
+        known.extend(list.into_iter().map(|b| b.key));
+    }
+    match known.len() {
+        0 => {
+            return Err(
+                "no browser is on this device's list, so it would refuse every session. Connect \
+                 once from each browser you want to keep, then turn it on"
+                    .into(),
+            );
+        }
+        1 => notes.push(
+            "Only one browser is on the list. If you lose it, or clear its site data, somebody \
+             has to be at this device, or run a command on it, to let another in."
+                .into(),
+        ),
+        _ => {}
+    }
+    let others: Vec<&str> = [
+        (cfg.exec_enabled, "remote commands (exec_enabled)"),
+        (cfg.ssh_enabled, "Roomler SSH (ssh_enabled)"),
+        (
+            cfg.remote_config_enabled,
+            "settings from the organization (remote_config_enabled)",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(on, what)| on.then_some(what))
+    .collect();
+    if !others.is_empty() {
+        notes.push(format!(
+            "Only remote desktop sessions ask for a browser on the list. Also on here, and not \
+             asking for one: {}.",
+            others.join(", ")
+        ));
+    }
+    Ok(notes)
 }
 
 /// #2092 — the answers of a two-row Mac's two halves as one. A browser both
@@ -3208,6 +3387,24 @@ fn both_halves(
             theirs.policy
         ));
     }
+    info.added = info
+        .added
+        .zip(theirs.added)
+        .map(|(a, b)| a.saturating_add(b));
+    for browser in theirs.refused {
+        if !info
+            .refused
+            .iter()
+            .any(|b| b.key == browser.key && b.user_id == browser.user_id)
+        {
+            info.refused.push(browser);
+        }
+    }
+    for note in theirs.notes {
+        if !info.notes.contains(&note) {
+            info.notes.push(note);
+        }
+    }
     info.removed = info
         .removed
         .zip(theirs.removed)
@@ -3225,12 +3422,23 @@ fn both_halves(
     Response::TrustedBrowsers(info)
 }
 
+/// How a sentence about a two-row Mac's root half starts.
+const THE_OTHER_HALF: &str = "This Mac also runs a system service with a list of its own";
+
+/// #2092 — the set of `peer_auth` asked of a Mac's root half.
+fn peer_auth_set(value: Option<&str>) -> Request {
+    Request::ConfigSet {
+        key: "peer_auth".into(),
+        value: value.map(str::to_string),
+    }
+}
+
 /// #2092 — `own`, with what came of the same ask at a two-row Mac's root half.
 /// No root half changes nothing. One that refused, or did not answer, is said
 /// in `problems`: it may be stopped, and still has its list
 /// ([`crate::consent_relay::Relay::browsers`]).
 fn with_the_root_halfs(own: Response, root: RootReply, ask: BrowsersAsk<'_>) -> Response {
-    const HALF: &str = "This Mac also runs a system service with a list of its own";
+    const HALF: &str = THE_OTHER_HALF;
     let problem = match root {
         RootReply::Gone => return own,
         RootReply::Answer(answer) => match *answer {
@@ -6692,12 +6900,19 @@ pub(crate) mod tests {
     }
 
     /// #2092 — the list, a remove and the reset through the daemon, over both
-    /// organizations it is in. The reset also takes a word this build does
-    /// not know out of the config: a newer build's `enforce`, which reads as
-    /// `audit` here, would otherwise be back with the newer build, over the
-    /// list this reset has just emptied.
+    /// organizations it is in. The reset takes `enforce` back to `audit`, in
+    /// the file and in force: over an empty list it would let nobody in. It
+    /// takes a word this build does not know out of the config too: one that
+    /// reads as `audit` here would otherwise be back with the newer build that
+    /// wrote it, over the list this reset has just emptied.
     #[tokio::test]
     async fn the_browsers_are_listed_removed_and_reset_through_the_daemon() {
+        for (word, reads_as) in [("enforce", "enforce"), ("later_word", "audit")] {
+            listed_removed_and_reset(word, reads_as).await;
+        }
+    }
+
+    async fn listed_removed_and_reset(word: &str, reads_as: &str) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let mut cfg = crate::config::test_fixture();
@@ -6708,7 +6923,7 @@ pub(crate) mod tests {
         assert!(text.contains("peer_auth = \"audit\""), "{text}");
         std::fs::write(
             &path,
-            text.replace("peer_auth = \"audit\"", "peer_auth = \"enforce\""),
+            text.replace("peer_auth = \"audit\"", &format!("peer_auth = \"{word}\"")),
         )
         .unwrap();
 
@@ -6719,8 +6934,10 @@ pub(crate) mod tests {
         assert!(!met(BROWSERS_ORG, "one"));
 
         let st = browsers_daemon(&path);
+        let live = st.remote_config.clone().unwrap();
+        live.adopt_local(&crate::config::load(&path).unwrap());
         let list = browsers_info(st.trusted_browsers(BrowsersAsk::List).await);
-        assert_eq!(list.policy, "audit");
+        assert_eq!(list.policy, reads_as);
         assert_eq!(list.removed, None);
         assert_eq!(list.problems, Vec::<String>::new());
         let mut rows: Vec<_> = list
@@ -6734,7 +6951,7 @@ pub(crate) mod tests {
             [("acme", "one"), ("primary", "one"), ("primary", "two")]
         );
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("enforce"), "a list writes nothing");
+        assert!(text.contains(word), "a list writes nothing");
 
         let ask = BrowsersAsk::Remove { key: "one" };
         let left = browsers_info(st.trusted_browsers(ask).await);
@@ -6749,8 +6966,225 @@ pub(crate) mod tests {
         assert_eq!(empty.problems, Vec::<String>::new());
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("peer_auth = \"audit\""), "{text}");
-        assert!(!text.contains("enforce"), "{text}");
+        assert!(!text.contains(word), "{text}");
+        let copy = std::fs::read_to_string(crate::config::prev_path(&path)).unwrap();
+        assert!(copy.contains("peer_auth = \"audit\""), "its last good copy");
+        assert!(!copy.contains(word), "{copy}");
+        assert_eq!(live.peer_auth_policy(), PeerAuthPolicy::Audit, "in force");
         assert!(!met(BROWSERS_TENANT, "two"), "met anew, in this process");
+    }
+
+    fn updated(answer: Response) -> tunnel_core::localapi::ConfigEntry {
+        match answer {
+            Response::ConfigUpdated { entry } => entry,
+            other => panic!("expected ConfigUpdated, got {other:?}"),
+        }
+    }
+
+    /// #2092 — `enforce` is taken only while it lets somebody in. Over an
+    /// empty list, or one that cannot be read, it is refused and nothing
+    /// changes, in the file or in force. Taken, it is in force at once, and the
+    /// answer says what the person should know: an organization with no browser
+    /// on the list, only one browser in all, and the ways in that ask for none.
+    #[tokio::test]
+    async fn enforce_is_taken_only_over_a_list_with_somebody_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.tenant_id = BROWSERS_TENANT.into();
+        cfg.orgs = vec![org_entry("acme", BROWSERS_ORG)];
+        cfg.exec_enabled = true;
+        cfg.ssh_enabled = false;
+        crate::config::save(&path, &cfg).unwrap();
+        let st = browsers_daemon(&path);
+        let live = st.remote_config.clone().unwrap();
+        let on = || st.config_set("peer_auth", Some("enforce"));
+        let stands = |policy| {
+            assert_eq!(crate::config::load(&path).unwrap().peer_auth, policy);
+            assert_eq!(live.peer_auth_policy(), policy);
+        };
+
+        let refused = |answer: Response, why: &str| match answer {
+            Response::Error { message } => {
+                assert!(message.contains(why), "{message}");
+                assert!(message.contains("was not changed"), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+
+        // Windows does not read a list another account can change, so a file
+        // this test writes there is no list, and not one it cannot read.
+        #[cfg(unix)]
+        {
+            let list = dir.path().join("peer-auth");
+            std::fs::create_dir_all(&list).unwrap();
+            let list = list.join(format!("{BROWSERS_ORG}.controllers.json"));
+            std::fs::write(&list, r#"{"version":2,"users":{}}"#).unwrap();
+            refused(on().await, "could not be read");
+            stands(PeerAuthPolicy::Audit);
+            assert_eq!(crate::peer_auth::reset(&path, BROWSERS_ORG), Ok(None));
+        }
+        refused(on().await, "no browser is on");
+        stands(PeerAuthPolicy::Audit);
+
+        let user = bson::oid::ObjectId::new();
+        crate::peer_auth::met(&path, BROWSERS_TENANT, user, "one");
+        let notes = updated(on().await).notes;
+        stands(PeerAuthPolicy::Enforce);
+        for said in ["organization acme", "Only one browser", "exec_enabled"] {
+            assert!(notes.iter().any(|n| n.contains(said)), "{said}: {notes:?}");
+        }
+        assert!(
+            !notes.iter().any(|n| n.contains("ssh_enabled")),
+            "{notes:?}"
+        );
+        let info = browsers_info(st.trusted_browsers(BrowsersAsk::List).await);
+        assert_eq!((info.policy.as_str(), info.notes), ("enforce", notes));
+
+        crate::peer_auth::met(&path, BROWSERS_ORG, user, "two");
+        let notes = updated(on().await).notes;
+        assert_eq!(notes.len(), 1, "two browsers, one each: {notes:?}");
+
+        for key in ["one", "two"] {
+            let ask = BrowsersAsk::Remove { key };
+            browsers_info(st.trusted_browsers(ask).await);
+        }
+        let info = browsers_info(st.trusted_browsers(BrowsersAsk::List).await);
+        assert_eq!(info.notes, [NOBODY_ON_THE_LIST]);
+        assert_eq!(
+            updated(st.config_set("peer_auth", None).await).notes.len(),
+            0
+        );
+        stands(PeerAuthPolicy::Audit);
+    }
+
+    /// #2092 — a refused browser is shown with its person and organization,
+    /// and goes on the list of that one by its whole key; a key nobody was
+    /// refused with puts nobody on it.
+    #[tokio::test]
+    async fn a_refused_browser_is_shown_and_let_in_through_the_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.tenant_id = BROWSERS_TENANT.into();
+        cfg.orgs = vec![org_entry("acme", BROWSERS_ORG)];
+        crate::config::save(&path, &cfg).unwrap();
+        let user = bson::oid::ObjectId::new();
+        crate::peer_auth::turned_away(&path, BROWSERS_ORG, user, "theirs");
+        let st = browsers_daemon(&path);
+
+        let info = browsers_info(st.trusted_browsers(BrowsersAsk::List).await);
+        assert_eq!((info.browsers.len(), info.added), (0, None));
+        assert_eq!(info.refused.len(), 1);
+        assert_eq!(info.refused[0].key, "theirs");
+        assert_eq!(info.refused[0].org.as_deref(), Some("acme"));
+        assert_eq!(info.refused[0].user_id, user.to_hex());
+
+        for (key, added, left) in [("their", 0, 1), ("theirs", 1, 0), ("theirs", 0, 0)] {
+            let ask = BrowsersAsk::Trust { key };
+            let info = browsers_info(st.trusted_browsers(ask).await);
+            assert_eq!((info.added, info.removed), (Some(added), None), "{key}");
+            assert_eq!(info.refused.len(), left, "{key}");
+        }
+        let info = browsers_info(st.trusted_browsers(BrowsersAsk::List).await);
+        assert_eq!(info.browsers.len(), 1);
+        assert_eq!(info.browsers[0].org.as_deref(), Some("acme"));
+    }
+
+    /// #2092 — on a Mac `peer_auth` goes to the root half too, which judges the
+    /// browsers of its own row: a two-row Mac's per-user half changes its own
+    /// first and names a root half that did not follow. A one-row Mac's worker
+    /// judges none: the root half's answer is the answer, its own file is not
+    /// written, and its listing shows the root half's word.
+    #[tokio::test]
+    async fn on_a_mac_the_root_half_takes_the_word_on_browsers_too() {
+        #[derive(Clone)]
+        struct Hears {
+            says: RootReply,
+            heard: Arc<Mutex<Vec<Request>>>,
+        }
+        #[async_trait]
+        impl crate::consent_relay::RootHalf for Hears {
+            async fn ask(&self, req: &Request) -> RootReply {
+                self.heard.lock().unwrap().push(req.clone());
+                self.says.clone()
+            }
+        }
+        let hears = |says: RootReply| Hears {
+            says,
+            heard: Arc::default(),
+        };
+        let answers = |answer: Response| RootReply::Answer(Box::new(answer));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.tenant_id = BROWSERS_TENANT.into();
+        crate::config::save(&path, &cfg).unwrap();
+        let mut theirs = cfg.clone();
+        theirs.peer_auth = PeerAuthPolicy::Enforce;
+        let entry = crate::config_surface::entry_for(&theirs, "peer_auth").unwrap();
+        let took = answers(Response::ConfigUpdated {
+            entry: entry.clone(),
+        });
+
+        let half = |root: &Hears| {
+            browsers_daemon(&path)
+                .with_macs_per_user_half(true)
+                .with_root_half(Arc::new(root.clone()))
+        };
+        let root = hears(took.clone());
+        let set = half(&root).config_set("peer_auth", Some("off")).await;
+        assert_eq!(updated(set).notes, Vec::<String>::new());
+        assert_eq!(*root.heard.lock().unwrap(), [peer_auth_set(Some("off"))]);
+        for (says, said) in [
+            (
+                answers(Response::Error {
+                    message: "peer_auth was not changed".into(),
+                }),
+                "it answered: peer_auth was not changed",
+            ),
+            (RootReply::NoAnswer("late".into()), "did not answer (late)"),
+        ] {
+            let set = half(&hears(says)).config_set("peer_auth", None).await;
+            let notes = updated(set).notes;
+            assert!(
+                matches!(&notes[..], [one] if one.contains(said)),
+                "{notes:?}"
+            );
+        }
+        // This half refuses first, and then nobody is asked.
+        let root = hears(took.clone());
+        let set = half(&root).config_set("peer_auth", Some("enforce")).await;
+        assert!(matches!(set, Response::Error { .. }), "{set:?}");
+        let other = half(&root).config_set("overlay_quic", Some("true")).await;
+        updated(other);
+        assert!(root.heard.lock().unwrap().is_empty());
+
+        let worker = |root: &Hears| {
+            browsers_daemon(&path)
+                .with_no_enrollment(true)
+                .with_root_half(Arc::new(root.clone()))
+        };
+        let set = worker(&hears(took))
+            .config_set("peer_auth", Some("enforce"))
+            .await;
+        assert_eq!(updated(set).value.as_deref(), Some("enforce"));
+        let own = crate::config::load(&path).unwrap().peer_auth;
+        assert_eq!(own, PeerAuthPolicy::Audit, "its own file is not written");
+        let gone = worker(&hears(RootReply::Gone))
+            .config_set("peer_auth", None)
+            .await;
+        assert!(matches!(gone, Response::Error { .. }), "{gone:?}");
+        let root = hears(answers(Response::ConfigEntries(vec![entry])));
+        match worker(&root).config_entries().await {
+            Response::ConfigEntries(rows) => {
+                let shown = rows.iter().find(|e| e.key == "peer_auth").unwrap();
+                assert_eq!(shown.value.as_deref(), Some("enforce"));
+                assert!(rows.len() > 1, "every other row is its own");
+            }
+            other => panic!("expected the listing, got {other:?}"),
+        }
     }
 
     /// #2092 — a device whose person switched the check off keeps it off
@@ -6761,20 +7195,17 @@ pub(crate) mod tests {
         let path = dir.path().join("config.toml");
         let mut cfg = crate::config::test_fixture();
         cfg.tenant_id = BROWSERS_TENANT.into();
-        cfg.peer_auth = crate::peer_auth::PeerAuthPolicy::Off;
+        cfg.peer_auth = PeerAuthPolicy::Off;
         cfg.exec_enabled = true;
         crate::config::save(&path, &cfg).unwrap();
         let st = browsers_daemon(&path);
         let info = browsers_info(st.trusted_browsers(BrowsersAsk::Reset).await);
         assert_eq!((info.policy.as_str(), info.removed), ("off", Some(0)));
         let after = crate::config::load(&path).unwrap();
-        assert_eq!(after.peer_auth, crate::peer_auth::PeerAuthPolicy::Off);
+        assert_eq!(after.peer_auth, PeerAuthPolicy::Off);
         assert!(after.exec_enabled);
         let live = st.remote_config.as_ref().unwrap();
-        assert_eq!(
-            live.peer_auth_policy(),
-            crate::peer_auth::PeerAuthPolicy::Off
-        );
+        assert_eq!(live.peer_auth_policy(), PeerAuthPolicy::Off);
         assert!(
             !live.exec_enabled(),
             "a hand edit of another key waits for the next start"
@@ -6831,6 +7262,12 @@ pub(crate) mod tests {
             browsers: vec![row("both", &hex), row("root's", &hex)],
             removed: Some(4),
             problems: vec!["its own".into()],
+            refused: vec![RefusedBrowser {
+                key: "knocked".into(),
+                ..Default::default()
+            }],
+            added: Some(1),
+            notes: vec!["one of its own".into()],
         }));
         let info = browsers_info(
             half(theirs.clone())
@@ -6842,6 +7279,9 @@ pub(crate) mod tests {
         assert_eq!(info.policy, "audit", "this half's");
         assert_eq!(info.problems.len(), 2, "{:?}", info.problems);
         assert!(info.problems[0].contains("`off`"), "{:?}", info.problems);
+        assert_eq!(info.refused.len(), 1, "one the root half refused");
+        assert_eq!(info.notes, ["one of its own"]);
+        assert_eq!(info.added, None, "a list adds none");
 
         for (root, said) in [
             (error("bad request: unknown variant `x`"), "older"),
@@ -6882,6 +7322,9 @@ pub(crate) mod tests {
             assert_eq!((info.browsers.len(), info.removed), (0, Some(1)));
             assert_eq!(info.problems.len(), said, "{:?}", info.problems);
         }
+        let ask = BrowsersAsk::Trust { key: "knocked" };
+        let info = browsers_info(half(theirs.clone()).trusted_browsers(ask).await);
+        assert_eq!(info.added, Some(1), "the root half let it in");
 
         let worker = |root: RootReply| {
             browsers_daemon(&path)

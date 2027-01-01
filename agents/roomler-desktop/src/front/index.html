@@ -818,8 +818,8 @@
         </div>
 
         <!-- #2092 (FR-100): the browsers this device has met, taking one off
-             the list, and starting the list over. Filled by browsers.js from
-             cmd_browsers. -->
+             the list, letting in one it refused, and starting the list over.
+             Filled by browsers.js from cmd_browsers. -->
         <div class="card" id="br-card">
           <h3>Browsers</h3>
           <p class="muted small" style="margin: 0 0 8px">
@@ -829,7 +829,16 @@
           <p id="br-policy" class="small"></p>
           <div id="br-result" class="banner" hidden></div>
           <p id="br-problems" class="banner banner-warn" style="white-space: pre-line" hidden></p>
+          <p id="br-notes" class="muted small" style="white-space: pre-line" hidden></p>
           <div id="br-rows"><p class="muted small">Loading…</p></div>
+          <div id="br-refused" hidden>
+            <h4 style="margin: 16px 0 4px">Refused</h4>
+            <p class="muted small" style="margin: 0">
+              Browsers this device did not let in. Before you trust one, compare
+              its fingerprint with the one its own page shows.
+            </p>
+            <div id="br-refused-rows"></div>
+          </div>
           <div id="br-actions" class="actions" style="margin-top: 10px" hidden>
             <button type="button" id="btn-br-reset" class="danger">Reset the list</button>
           </div>

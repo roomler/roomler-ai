@@ -305,6 +305,9 @@
       } else {
         status.textContent = 'Saved — in effect now, no restart needed.';
       }
+      // #2092: what the daemon says the person should know of this change.
+      if ((entry.notes || []).length) status.textContent += ' ' + entry.notes.join(' ');
+      if (key === 'peer_auth') document.dispatchEvent(new CustomEvent('roomler:browsers'));
       status.classList.remove('error');
       paintModified(row, entry);
       return entry;

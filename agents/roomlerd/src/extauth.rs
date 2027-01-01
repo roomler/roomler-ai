@@ -246,6 +246,23 @@ pub fn check_offer(
     }
 }
 
+/// #2092 — is `session_id` an external session, bound on this device to a
+/// login it verified? Asked after [`check_offer`] admitted the session's offer,
+/// `true` means FR-52 checked that offer's MAC, so it is not FR-100's to
+/// refuse. `false` in a build without `external-access`, where no binding can
+/// exist.
+pub fn is_external(remote_cfg: &RemoteConfigServices, session_id: ObjectId) -> bool {
+    #[cfg(feature = "external-access")]
+    {
+        remote_cfg.external_logins().is_bound(&session_id.to_hex())
+    }
+    #[cfg(not(feature = "external-access"))]
+    {
+        let _ = (remote_cfg, session_id);
+        false
+    }
+}
+
 /// What to do with an outgoing `rc:sdp.answer`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Seal {

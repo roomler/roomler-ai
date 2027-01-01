@@ -91,10 +91,10 @@ awaits.**
 
 **Only the target's answer resolves a command** (#4676). Each command's waiter
 holds the agent id of the device the command went to (`ExecWaiters`,
-[`hub.rs:4037`](../crates/modules/fleet/src/hub.rs#L4037)). Both places that
+[`hub.rs:4047`](../crates/modules/fleet/src/hub.rs#L4047)). Both places that
 park a command fill it: `exec_on_agent`
-([`hub.rs:3445`](../crates/modules/fleet/src/hub.rs#L3445)) and FR-94's
-`start_exec` ([`hub.rs:3495`](../crates/modules/fleet/src/hub.rs#L3495)). An
+([`hub.rs:3455`](../crates/modules/fleet/src/hub.rs#L3455)) and FR-94's
+`start_exec` ([`hub.rs:3505`](../crates/modules/fleet/src/hub.rs#L3505)). An
 answer reaches the hub from two places, and each passes the device that
 answered:
 
@@ -104,21 +104,21 @@ answered:
 | The device's SYSTEM service: `POST /api/agent/service/rpc/{request_id}/result` ([`exec_service.rs:416-447`](../crates/modules/fleet/src/exec_service.rs#L416)) | the service credential's device, once `complete` matched the shared row to it |
 
 `Hub::deliver_exec_result`
-([`hub.rs:3507`](../crates/modules/fleet/src/hub.rs#L3507)) resolves a waiter
+([`hub.rs:3517`](../crates/modules/fleet/src/hub.rs#L3517)) resolves a waiter
 only for its target. The check and the removal are one step (`remove_if` in
-`ExecWaiters::deliver`, [`hub.rs:4105`](../crates/modules/fleet/src/hub.rs#L4105)),
+`ExecWaiters::deliver`, [`hub.rs:4115`](../crates/modules/fleet/src/hub.rs#L4115)),
 and every other answer leaves the waiter where it is: the target's own answer,
 an end of the caller's access
 ([below](#a-call-in-flight-ends-with-its-callers-access-fr-163)), or the guard at
 the caller's deadline
-([`hub.rs:769`](../crates/modules/fleet/src/hub.rs#L769)), removes it, as for a
+([`hub.rs:775`](../crates/modules/fleet/src/hub.rs#L775)), removes it, as for a
 command nobody answers. A cancel resolves its caller the same way: the device
 answers `rc:rpc.cancel` with an `rc:rpc.result` carrying `error`
-([`hub.rs:3516`](../crates/modules/fleet/src/hub.rs#L3516)), at whatever point
+([`hub.rs:3526`](../crates/modules/fleet/src/hub.rs#L3526)), at whatever point
 the command has reached. On an agent from the release that carries this change
 (FR-163 P2), a question still waiting on the device's person is withdrawn and
 its panel taken down, and a command approved and not started does not start
-(`withdraw_exec`, [`signaling.rs:10424`](../agents/roomlerd/src/signaling.rs#L10424)).
+(`withdraw_exec`, [`signaling.rs:10449`](../agents/roomlerd/src/signaling.rs#L10449)).
 Its SYSTEM service keeps each cancel for as long as a request may run, the last
 256 of them, so a command it claims after its cancel does not start either, and
 its result says the caller cancelled it (`cancelled_first`,
@@ -205,7 +205,7 @@ its roles. `authorize` and the decision share the two rules, `the_right`
 Gate 1, the device's mode and shells, the device a command came from and
 `exec_require_system` are not decided again. Each parked call holds the device's
 org and the person who asked (`ExecCall`,
-[`hub.rs:4157`](../crates/modules/fleet/src/hub.rs#L4157)), so the pod that
+[`hub.rs:4167`](../crates/modules/fleet/src/hub.rs#L4167)), so the pod that
 holds it lists its calls without a read (`exec_holders`,
 [`hub/access.rs:111`](../crates/modules/fleet/src/hub/access.rs#L111)).
 
@@ -270,8 +270,8 @@ An end (`end_call`, [`access.rs:356`](../crates/modules/fleet/src/access.rs#L356
    runs the command to its own limit (at most 5 min, `exec_limits::MAX_TIMEOUT_MS`,
    [`models.rs:2009`](../crates/remote_control/src/models.rs#L2009)), and its
    late result is dropped. The waiter is parked just before the call is sent
-   (`exec_on_agent`, [`hub.rs:3510-3519`](../crates/modules/fleet/src/hub.rs#L3510);
-   `start_exec`, [`hub.rs:3560-3567`](../crates/modules/fleet/src/hub.rs#L3560)),
+   (`exec_on_agent`, [`hub.rs:3520-3529`](../crates/modules/fleet/src/hub.rs#L3520);
+   `start_exec`, [`hub.rs:3570-3577`](../crates/modules/fleet/src/hub.rs#L3570)),
    so an end that lands in that instant can send its cancel first. A worker that
    does not hold the request then runs the command to its own limit. On the
    SYSTEM service path the row's withdrawal comes first (item 2), so the claim
@@ -693,8 +693,8 @@ run the command as root:
 |---|---|---|
 | The policy `PUT` | `console_user` off Windows needs the agent's stored `console-user` word | [`agent_exec.rs:1108`](../crates/modules/fleet/src/agent_exec.rs#L1108) |
 | Every command (`authorize`) | the connection on this pod advertises `console-user`, else `run_as_unavailable` | [`agent_exec.rs:407`](../crates/modules/fleet/src/agent_exec.rs#L407) |
-| The push itself | the hub refuses a frame carrying `run_as` to a connection without the word, whoever the caller | [`hub.rs:3439`](../crates/modules/fleet/src/hub.rs#L3439) |
-| The device | `run_as` is honoured through `exec_service::run_as_of`; an unknown word is refused before the consent prompt | [`signaling.rs:7318`](../agents/roomlerd/src/signaling.rs#L7318) |
+| The push itself | the hub refuses a frame carrying `run_as` to a connection without the word, whoever the caller | [`hub.rs:3449`](../crates/modules/fleet/src/hub.rs#L3449) |
+| The device | `run_as` is honoured through `exec_service::run_as_of`; an unknown word is refused before the consent prompt | [`signaling.rs:7343`](../agents/roomlerd/src/signaling.rs#L7343) |
 
 The word is kept per connection, never read from the stored row, for the reason
 `ssh-grant-ack` is: after a rollback the row still promises what the running
@@ -907,12 +907,12 @@ sequenceDiagram
 
 | Tag | Direction | Purpose |
 |-----|-----------|---------|
-| `rc:update.request` | agent → server | the `roomler update push` leg (`ClientMsg::UpdateRequest`, `crates/remote_control/src/signaling.rs:889`) |
+| `rc:update.request` | agent → server | the `roomler update push` leg (`ClientMsg::UpdateRequest`, `crates/remote_control/src/signaling.rs:926`) |
 | `rc:update.response` | server → agent | its answer: a request's refusal, or one row a target (`ServerMsg::UpdateResponse`, `:3246`) |
 
 A server older than FR-168 drops the request it does not know, and the daemon's
 call ends after 60 s with "it may predate `roomler update push`"
-(`agents/roomlerd/src/localapi_state.rs:2459`). The leg needs no capability gate
+(`agents/roomlerd/src/localapi_state.rs:2547`). The leg needs no capability gate
 in the other direction: the origin asks, and only a daemon that knows the verb
 sends it.
 
@@ -924,7 +924,7 @@ spawned from the origin's read loop (`crates/modules/fleet/src/socket.rs:853`).
 
 | # | Gate | Refusal | Rows written | Anchor |
 |---|---|---|---|---|
-| 0 | The LocalAPI caller: `person_may` answers false, as for `ExecRemote`, so only the system socket (root, SYSTEM, the daemon's administrators) reaches the verb | an `Error` on the pipe | none (the server never hears it) | `crates/localapi/src/lib.rs:4104` |
+| 0 | The LocalAPI caller: `person_may` answers false, as for `ExecRemote`, so only the system socket (root, SYSTEM, the daemon's administrators) reaches the verb | an `Error` on the pipe | none (the server never hears it) | `crates/localapi/src/lib.rs:4113` |
 | 1 | `rc.update_request` (`ROOMLER__RC__UPDATE_REQUEST`), **off** by default | `disabled` | none | `update_push.rs:946` |
 | 2 | One request per origin per 60 s (`REQUEST_WINDOW`, `:98`), charged before anything in the request is read, keyed by the socket's own origin | `rate_limited` | one per origin per window, however many frames (`RequestLimiter`, `:117`) | `:964` |
 | 3a | At most 1,000 named targets as sent (`MAX_TARGETS`, `:101`), the bulk route's page | `too_many_targets` | one | `:980` |
@@ -1034,7 +1034,7 @@ only to a flagged origin (`crates/api/src/routes/agent_self.rs:235`): the word
 names a peer's live work, which only a push's origin needs. The rows are the
 ones the origin's netmap carries, and always its own. The daemon serves the
 words on its system socket only: the person socket's `person_view` drops them
-from every row (`crates/localapi/src/lib.rs:4160`), so `roomler devices` run
+from every row (`crates/localapi/src/lib.rs:4169`), so `roomler devices` run
 by the person at a flagged device lists no peer's live work.
 
 ### Using it

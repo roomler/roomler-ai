@@ -181,7 +181,7 @@ it could not keep one.
 ⚠️ **An ephemeral primary is never swapped out** (#4370). While the primary
 enrollment is ephemeral, `set-primary` refuses, whatever label it is given:
 `promote_org_to_primary` checks it before anything else
-(`crates/agent-core/src/config.rs:2453-2466`), and the file stays as it was,
+(`crates/agent-core/src/config.rs:2454-2467`), and the file stays as it was,
 since `org_cmd` saves only after its arm succeeds
 (`agents/roomlerd/src/app.rs:4060-4067`). The swap would put the ephemeral row
 beside another org, which #4352 rules out. An `[[orgs]]` entry has no
@@ -390,15 +390,15 @@ sequenceDiagram
 | `store_unavailable` | any other allocation failure: a store fault | transient — a retry may succeed |
 | `unknown` | a reason this build does not know, from a newer server | retrying will not help; an operator has to act |
 
-Only `store_unavailable` is retryable ([`signaling.rs:532`](../crates/remote_control/src/signaling.rs#L532)).
+Only `store_unavailable` is retryable ([`signaling.rs:569`](../crates/remote_control/src/signaling.rs#L569)).
 An unknown reason takes the conservative arm. The device does not retry on its own in
 either case: its signalling loop reconnects on its own ladder, and a retry at the
 refusal would race it.
 
 - **The wire.** `rc:overlay.join_refused { reason, detail }`
-  ([`signaling.rs:3613-3619`](../crates/remote_control/src/signaling.rs#L3613-L3619)) goes only to a
+  ([`signaling.rs:3664-3670`](../crates/remote_control/src/signaling.rs#L3664-L3670)) goes only to a
   node whose join set `supports_join_refusal`
-  ([`signaling.rs:1735`](../crates/remote_control/src/signaling.rs#L1735)). An older node keeps the
+  ([`signaling.rs:1774`](../crates/remote_control/src/signaling.rs#L1774)). An older node keeps the
   old silence, and the server's ERROR line, `alert = "overlay_join_refused"`
   ([`overlay.rs:309-326`](../crates/modules/network/src/overlay.rs#L309-L326)), is then the only
   trace. The frame is a new top-level variant, which an old agent drops as an unknown
@@ -408,7 +408,7 @@ refusal would race it.
   ([`overlay.rs:1117-1127`](../agents/roomlerd/src/overlay.rs#L1117-L1127)). No overlay runtime
   exists to hold it, because the runtime is exactly what never came up.
 - **`roomler status`** prints it
-  ([`localclient.rs:2720-2742`](../agents/roomler-cli/src/localclient.rs#L2720-L2742)):
+  ([`localclient.rs:2729-2751`](../agents/roomler-cli/src/localclient.rs#L2729-L2751)):
 
   ```
     overlay ip  —
@@ -1376,7 +1376,7 @@ too ([fleet-rpc.md](fleet-rpc.md)). An SSH prompt shows no org line yet:
   netstack`. FR-49 had made netstack the default for `enroll --overlay`, which
   made this the common case, and #2493 measured it on 0.4.143: no listener on
   the port, no peers, no log line. Now `for_org` turns a netstack secondary on
-  when it has its own port and key (`crates/agent-core/src/config.rs:2246-2248`),
+  when it has its own port and key (`crates/agent-core/src/config.rs:2247-2249`),
   and `derived_netstack` sends it to its stack rather than to the per-org TUN
   that the device-wide `overlay_multi_org` would pick
   (`agents/roomlerd/src/overlay.rs:330`). A port that is unset is **picked**:

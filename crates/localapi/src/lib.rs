@@ -34,7 +34,7 @@ pub use devices::{
 // #2092 (FR-100) — the browsers this device remembers: the list, taking one
 // off it, and its reset.
 mod browsers;
-pub use browsers::{BrowsersAsk, TrustedBrowser, TrustedBrowsersInfo};
+pub use browsers::{BrowsersAsk, RefusedBrowser, TrustedBrowser, TrustedBrowsersInfo};
 
 // FR-168 — `roomler update push`: the verb's answer, one row a target.
 mod update_push;
@@ -2069,12 +2069,15 @@ pub enum Request {
     /// socket ([`person_may`]).
     UpdateHolds,
     /// #2092 — the browsers this device remembers (`peer_auth`), of every
-    /// organization it is in. It changes nothing. It and the two below answer
-    /// [`Response::TrustedBrowsers`], and all three are for the person at the
+    /// organization it is in. It changes nothing. It and the three below answer
+    /// [`Response::TrustedBrowsers`], and all four are for the person at the
     /// screen, SYSTEM, an elevated administrator or root alone (`browsers.rs`).
     TrustedBrowsers,
     /// #2092 — take one browser off the list, by its whole key.
     TrustedBrowserRemove { key: String },
+    /// #2092 — put a browser this device refused (`peer_auth = enforce`) on the
+    /// list, by its whole key. Only one it refused: the refusal says whose it is.
+    TrustedBrowserAdd { key: String },
     /// #2092 — empty the list, so that this device meets every browser anew.
     /// The way back into a device whose list refuses everyone.
     TrustedBrowsersReset,
@@ -2299,6 +2302,12 @@ pub struct ConfigEntry {
     /// than this field, whose person socket served no listing at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only: Option<String>,
+    /// #2092 — what a person should know of the change they just made, in
+    /// words, in the answer to a `ConfigSet`: under `peer_auth = enforce` too
+    /// few browsers on the list, or a Mac's other service that did not take it.
+    /// Empty in a listing, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// #2871 — the one [`ConfigEntry::read_only`] code: the key is the root
@@ -4244,6 +4253,7 @@ pub fn person_may(req: &Request) -> bool {
         // below already. The seat is asked again before each (`browsers.rs`).
         | Request::TrustedBrowsers
         | Request::TrustedBrowserRemove { .. }
+        | Request::TrustedBrowserAdd { .. }
         | Request::TrustedBrowsersReset => true,
         // #2871 (design A) — and `ConfigSet` of exactly the keys that are the
         // console person's call (`CONSOLE_PERSON_KEYS`): where their incoming
@@ -4542,6 +4552,7 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
         | Request::UpdateHolds
         | Request::TrustedBrowsers
         | Request::TrustedBrowserRemove { .. }
+        | Request::TrustedBrowserAdd { .. }
         | Request::TrustedBrowsersReset
         | Request::RestartDaemon { .. } => Response::Error {
             message: "this verb must be served on the async path".into(),
@@ -4779,6 +4790,7 @@ where
                 Ok(
                     ref req @ (Request::TrustedBrowsers
                     | Request::TrustedBrowserRemove { .. }
+                    | Request::TrustedBrowserAdd { .. }
                     | Request::TrustedBrowsersReset),
                 ) => match BrowsersAsk::of(req) {
                     Some(ask) => browsers::serve(ask, state, &peer, scope).await,
@@ -8798,6 +8810,7 @@ mod tests {
             tier: String::new(),
             default: None,
             read_only: None,
+            notes: Vec::new(),
         };
         // The pre-D2 shape: the four FR-84 D2 fields are omitted while
         // empty, so an entry a D2 daemon has not classified is byte-for-byte
@@ -8859,6 +8872,7 @@ mod tests {
             tier: "essential".into(),
             default: Some("false".into()),
             read_only: None,
+            notes: Vec::new(),
         };
         let json = serde_json::to_string(&full).unwrap();
         assert_eq!(
@@ -8877,6 +8891,16 @@ mod tests {
         let json = serde_json::to_string(&marked).unwrap();
         assert!(json.ends_with(r#","read_only":"root_only"}"#), "{json}");
         assert_eq!(serde_json::from_str::<ConfigEntry>(&json).unwrap(), marked);
+
+        // #2092 — what the answer to a change adds, absent when it adds
+        // nothing (`full` above), and tolerated the same way.
+        let noted = ConfigEntry {
+            notes: vec!["Only one browser is on the list".into()],
+            ..full.clone()
+        };
+        let json = serde_json::to_string(&noted).unwrap();
+        assert!(json.contains(r#""notes":["Only one"#), "{json}");
+        assert_eq!(serde_json::from_str::<ConfigEntry>(&json).unwrap(), noted);
 
         // A classified key whose built-in default is UNSET (a tribool) omits
         // `default` rather than sending `null`, so "unset by default" and
@@ -11055,6 +11079,7 @@ mod tests {
             // starting that list over (the seat is asked again on top).
             r#"{"t":"trusted_browsers"}"#,
             r#"{"t":"trusted_browser_remove","d":{"key":"k"}}"#,
+            r#"{"t":"trusted_browser_add","d":{"key":"k"}}"#,
             r#"{"t":"trusted_browsers_reset"}"#,
         ];
         for j in allowed {
@@ -12760,6 +12785,7 @@ mod tests {
             tier: "standard".into(),
             default: None,
             read_only: None,
+            notes: Vec::new(),
         };
         let listing = vec![
             entry("exec_enabled"),

@@ -1776,6 +1776,15 @@ pub async fn config_set(key: &str, value: Option<&str>) -> Result<()> {
     } else {
         println!("in effect now — no restart needed");
     }
+    // #2092 — what the daemon says the person should know of this change.
+    for note in &entry.notes {
+        println!("⚠️ {note}");
+    }
+    if entry.key == "peer_auth"
+        && let Some(note) = crate::rc_browsers::other_half(&mut client).await
+    {
+        println!("{note}");
+    }
     // FR-55 AC6 — on a Mac, the one thing a person setting the power policy
     // must not miss: a closed lid sleeps it anyway. In the daemon's own words
     // (its description), so the warning has one source.
