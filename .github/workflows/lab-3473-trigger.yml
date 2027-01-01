@@ -1,0 +1,17 @@
+# Throwaway (#3473): can a service be started again by a trigger of its own on the event that Windows gave up on its start. Made-up services. Not for master.
+name: lab-3473-trigger
+on:
+  push:
+    branches: [lab/3473-trigger]
+permissions: { contents: read }
+env: { GH_TOKEN: "${{ github.token }}" }
+jobs:
+  probe:
+    name: probe ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy: { fail-fast: false, matrix: { os: [windows-2025] } }
+    steps:
+      - uses: actions/checkout@v4
+      - shell: powershell
+        run: .lab/trigger.ps1
