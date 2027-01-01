@@ -139,7 +139,8 @@ pub(super) struct Limits {
     pub(super) at_work: Duration,
     /// How long other programs' installs are waited for, all the waits together.
     pub(super) others: Duration,
-    /// How long the second try is watched, with the once more after a 1618.
+    /// How long the second try is watched, with the once more after a 1618. A client that
+    /// was told to end and is slow to go is waited for out of it.
     pub(super) again: Duration,
     /// Between two looks.
     pub(super) poll: Duration,
@@ -500,14 +501,17 @@ pub(super) fn recover(
     if let over @ Run::Over(_) = host.run(Duration::ZERO) {
         return story.ends(Came::To(over), false);
     }
-    let stays = match host.end_client() {
-        End::Ended | End::WasGone => None,
+    let (stays, told) = match host.end_client() {
+        End::Ended | End::WasGone => (None, false),
         // It goes, and until it has the lock says nothing of whose install runs.
         End::Told => match host.run(limits.look) {
-            Run::Over(_) => None,
-            Run::AtWork => Some(format!("still there {} later", minutes(limits.look))),
+            Run::Over(_) => (None, true),
+            Run::AtWork => (
+                Some(format!("still there {} later", minutes(limits.look))),
+                true,
+            ),
         },
-        End::Not(why) => Some(why),
+        End::Not(why) => (Some(why), false),
     };
     if let Some(why) = stays {
         // Then none of the rest can be ended either, and a second try would end with
@@ -515,10 +519,16 @@ pub(super) fn recover(
         story.add(format!(
             "the installer could not be ended ({why}), so nothing was; it was waited for"
         ));
-        let came = Came::To(run_to_its_end(host, limits, &mut left.again));
-        return story.ends(came, false);
+        let came = run_to_its_end(host, limits, &mut left.again);
+        // One that was told to end leaves with the code it was told to end with, and that
+        // says nothing of the install. What follows looks, as if it had gone at once.
+        if came == Run::AtWork || !told {
+            return story.ends(Came::To(came), false);
+        }
+        story.add("it went after all".to_string());
+    } else {
+        story.add("the installer that was waited for was ended".to_string());
     }
-    story.add("the installer that was waited for was ended".to_string());
 
     let freed = free(host, limits, &mut left, &mut story);
     if freed.over && !freed.cut && host.registered() {

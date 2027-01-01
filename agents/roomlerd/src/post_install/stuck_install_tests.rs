@@ -1340,6 +1340,32 @@ fn a_client_that_is_slow_to_go_was_ended() {
     assert_eq!(recovered.story, [said]);
 }
 
+/// One that goes later than that leaves with the code it was told to end with. That is no
+/// word of the installer's: what it left is looked at, as if it had gone at once.
+#[test]
+fn a_client_that_goes_late_says_nothing_of_the_install() {
+    let late = |works| {
+        let mut pc = Pc {
+            slow_client: Some(secs(70)),
+            ..Pc::stuck(works)
+        };
+        let recovered = watched(&mut pc).unwrap_err();
+        assert!(pc.all_is_well(&recovered), "{recovered:?}");
+        assert_eq!(recovered.story[1], "it went after all", "{recovered:?}");
+        (pc.acts().join(", "), recovered.came)
+    };
+    // The install came to its end meanwhile, and the new version is in.
+    assert_eq!(
+        late(Works::Until(secs(640), true)),
+        ("end our client".to_string(), Came::ThroughAlone)
+    );
+    // It hangs on.
+    assert_eq!(
+        late(Works::HangsInALibrary).0,
+        "end our client, end 50 msiexec.exe, run again EveryStep"
+    );
+}
+
 /// One that ends right at the limit is over, and nothing is ended.
 #[test]
 fn an_install_that_ends_at_the_limit_is_over() {
@@ -1379,8 +1405,10 @@ fn no_way_through_takes_longer_than_the_longest() {
     let slow = [
         (None, None),
         (None, Some(secs(59))),
+        (None, Some(mins(19))),
         (None, Some(NEVER)),
         (Some(secs(59)), Some(secs(59))),
+        (Some(secs(59)), Some(mins(19))),
         (Some(NEVER), None),
     ];
     for works in works {
