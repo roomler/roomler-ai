@@ -150,7 +150,9 @@ exec roomlerd run
   (`updater::should_self_unenroll`, platform-neutral): an installer spawned
   within the last `UPDATE_STOP_WINDOW` (10 min — the `update-attempt` marker that
   `spawn_installer_with_watch` touches, rollbacks included) keeps the device
-  enrolled and logs why. An operator stop inside that window leaves the row to
+  enrolled and logs why. On Windows the record of that install does the same past the
+  10 min, for an installer that is slow or runs a second time (#5196,
+  `post_install::an_install_may_stop_us`). An operator stop inside that window leaves the row to
   the reaper — which is what every Windows-service stop did before #1683.
 - **A perMachine MSI the updater did not launch still unenrolls**
   ([#4322](https://github.com/gjovanov/roomler-ai/issues/4322)). Run by hand

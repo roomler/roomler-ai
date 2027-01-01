@@ -1479,6 +1479,9 @@ flowchart TD
 - `ROOMLERD_WATCHER_RELAUNCH=0` in the daemon's environment, which the watcher inherits, keeps
   the old arm: a start only after a failure (`start_user_daemon_after_a_failure`,
   `post_install.rs:1303`; the switch, `:1355`).
+- `ROOMLERD_WATCHER_ONLY_OURS=0`, in the same place or in the service's `Environment`, is another
+  switch: it brings back how the watcher ended an installer that does not come to its end, every
+  `msiexec.exe` after 10 min ([below](#an-update-that-does-not-come-to-its-end-5379-5196)).
 
 **The first update onto the launcher looks a little different.** It runs the old
 product's table and the old daemon's own console: one terminal can flash when the old
@@ -2513,9 +2516,11 @@ one is out (#5125, [update-outcome.md §10](update-outcome.md#10-the-release-a-d
 
 - The first update INTO the first release that has this still runs the old package's
   removal, with Restart Manager.
-- The retry of an installer that the watcher ended after 10 min never passes `REINSTALL=ALL`: the
-  registry can still name a product whose install Windows Installer is about to undo, and with that
-  property it would install nothing. Where the product was in, the next check finishes it.
+- The watcher's second try passes `REINSTALL=ALL` in one case only: a step of the first try was cut
+  short, Windows Installer came to the end of it all the same, and the new version is registered (#5379).
+  Until the first try is over the registry can name a product whose install is about to be undone, and
+  with that property the second try would install nothing. With `ROOMLERD_WATCHER_ONLY_OURS=0` it never
+  passes it, and where the product was in, the next check finishes it.
 - The setup wizard run again over a held file replaces nothing either, and does not say so (read, not run).
 - A silent install that a management tool starts without `/norestart` used to restart the
   machine when it had to. It now ends 3010, and the tool decides.
@@ -2539,6 +2544,26 @@ one is out (#5125, [update-outcome.md §10](update-outcome.md#10-the-release-a-d
 installer-smoke runs a program of its own that has `roomlerd.exe` open through an upgrade,
 a reinstall, a repair and an uninstall, and through an update from a package without the
 change as the control (`.github/workflows/installer-smoke.yml:2806`).
+
+#### An update that does not come to its end (#5379, #5196)
+
+The daemon that installs an update ends, and its post-install watcher waits for the installer. What it
+does with one that takes too long:
+
+| The update | What the watcher does | What a person at the computer sees |
+|---|---|---|
+| is slow, and the `Roomler` service runs | waits, up to 45 min in all | nothing: the device is online |
+| takes 10 min with the service away | ends our installer. An install that is at work all the same gets up to 15 min more. Of one that hangs it ends the step that hangs, and last the process of Windows Installer's service, one after the other and only as far as it takes; then it runs the package once more | the device is offline until then. An installer of another program that is open stays open and of use, but for the last step: then that one has to be started again |
+| hangs in the second try too | leaves it at work, and starts our service | the device comes back on the version whose files are there |
+
+- Before this every `msiexec.exe` was ended after 10 min, also one of another program.
+- ⚠️ **It counts from the first update FROM a release that has it**: the watcher is the outgoing
+  release's.
+- `ROOMLERD_WATCHER_ONLY_OURS=0` brings the old way back: in the daemon's environment, or set for
+  the service with `roomlerd set-service-env-var`.
+
+How it tells our install from another's, and what the record says, are in
+[update-outcome.md](update-outcome.md#on-windows-an-install-that-does-not-come-to-its-end-5379-5196).
 
 #### The service stops before Windows Installer looks (#5196)
 
@@ -5904,7 +5929,7 @@ flowchart TD
 |---|---|---|
 | nothing | checks, and installs a newer release | `periodic_gate_with`, `agents/roomlerd/src/updater.rs:4394` |
 | a remote-control session, an SSH connection, a tunnel flow, a Fleet RPC run, a transfer or a recording | defers, and checks again in 1 h | `TRANSFER_DEFER_RECHECK`, `agents/roomlerd/src/updater.rs:77` |
-| only a move of the control path in the last 10 min ([what counts](#what-counts-as-a-network-move-fr-156-d6)), or an install of the daemon's own in flight (FR-156 P2b) | defers, and checks again in 2 min (R5b) | `NET_DEFER_RECHECK`, `agents/roomlerd/src/updater.rs:98` |
+| only a move of the control path in the last 10 min ([what counts](#what-counts-as-a-network-move-fr-156-d6)), or an install of the daemon's own in flight (FR-156 P2b; on Windows also past its marker's 10 min, while [it is at work](update-outcome.md#no-second-install-beside-one-that-runs-5379)) | defers, and checks again in 2 min (R5b) | `NET_DEFER_RECHECK`, `agents/roomlerd/src/updater.rs:98` |
 | live work alone, after 7 defers in a row | installs anyway, and warns what it cuts: a device that is never idle still takes a release about 7 h after it was due. Where that install is put off, because another program has one of its files open, the count stays at 7, so the next look installs too ([update-outcome.md](update-outcome.md#on-windows-a-file-that-another-program-has-open)) | `MAX_CONSECUTIVE_DEFERS`, `agents/roomlerd/src/updater.rs:84` |
 | a move of the control path or an install in flight, after 7 defers in a row | defers again, and checks again in 2 min, live work counted or not; after a day of them, installs at the first look whose control path has been still for 2 min, with the warning (FR-156 P2b, D6's backstop, [below](#the-devices-half-a-push-waits-for-live-work-fr-156-p2b)) | `decide_defer`, `agents/roomlerd/src/updater.rs:254`; `WedgeClock::due`, `:4855` |
 | live work beside a move of the control path, at the recheck after a long outage, under the cap | holds once, counts no defer, and reads again in 10 min (#4407, below) | `OUTAGE_RECHECK_HOLD`, `agents/roomlerd/src/updater.rs:5538` |
@@ -6415,8 +6440,9 @@ what `Busy` reads at that look:
   deadline, or a move sends the push back to waiting, and the download is
   discarded.
 - **The cooldown** (W8). A push in the 5 min after an install attempt is no
-  longer dropped. That install is in flight for 10 min after its marker, a
-  wedge, so the push waits it out and then runs.
+  longer dropped. That install is in flight for 10 min after its marker, and on
+  Windows for as long as it is at work (#5379), a wedge, so the push waits it out
+  and then runs.
 - **The cap never forces over a wedge** (W7). At the cap a move, or an install
   in flight, defers again, rechecked in 2 min, live work counted or not.
   Live work alone is still forced over at the cap, with the warning. Since an

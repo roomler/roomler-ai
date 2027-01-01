@@ -11647,8 +11647,8 @@ reports and which process reads it where, see
 | `SucceededVerified` | The new binary answers the expected version: by the watcher's probe, or, when the watcher left no verdict, by the next daemon being that version | 0 or 3010, or none when nobody read it |
 | `SucceededUnverified` | The installer went through and the probe did not confirm the version. The note says what it saw | 0 or 3010 |
 | `InstallerFailed` | The installer exited with anything else, or it was gone before its exit could be read and the expected version is not on disk | the code, or none |
-| `Timeout` | The installer did not exit within the budget, on Windows after a kill and a retry | none |
-| `WatcherStopped` | Nothing wrote a verdict in the watcher's whole life, 25 min, and this daemon is not the expected version | none |
+| `Timeout` | The installer did not exit within the budget; on Windows the second try did not either, or there could be none | none |
+| `WatcherStopped` | Nothing wrote a verdict in the watcher's whole life, 25 min and on Windows 2 h, and this daemon is not the expected version | none |
 
 ⚠️ **A process gone before the wait has no exit code.** A refused MSI is
 over in under a second and the watcher starts after it, so `OpenProcess`
@@ -11719,17 +11719,27 @@ wrote its verdict and ran its service check ([update-outcome.md](update-outcome.
 
 **Each attempt keeps its own MSI log (#2107).** The verbose `/l*v` log
 exists to name the action a wedged run stopped in, and the watcher's
-wedge recovery retries the same staged installer. `/l*v` truncates, so
+second try runs the same staged installer. `/l*v` truncates, so
 the retry used to erase the one record of where the first attempt
 wedged.
 
 | Log | Written by | Lives |
 |---|---|---|
-| `<msi>.log` | the first attempt (`next_msi_log`, `agents/roomlerd/src/updater.rs:2251`) | next to the MSI, until the startup sweep removes the staging dir, 1 h or more later |
+| `<msi>.log` | the first attempt (`next_msi_log`, `agents/roomlerd/src/updater.rs:2251`) | next to the MSI, until the startup sweep removes the staging dir, 3 h or more later |
 | `<msi>.2.log`, `<msi>.3.log` | each later attempt on the same path | the same |
-| `<log_dir>/msi-wedged.log` | the watcher, copied before its retry (`keep_wedged_log`, `agents/roomlerd/src/post_install.rs:1138`) | until the next wedge moves it to `msi-wedged.prev.log` |
+| `<log_dir>/msi-wedged.log` | the watcher, a copy of the first attempt's (`keep_wedged_log`, `agents/roomlerd/src/post_install.rs:1138`) | until the next wedge moves it to `msi-wedged.prev.log` |
 
 The record's `note` in `last-install.json` names the kept copy.
+
+**An installer that does not come to its end (#5379, #5196, Windows).** The
+watcher used to end every `msiexec.exe` on the computer after 10 min, also
+another program's. Now it waits up to 45 min while the `Roomler` service
+runs, and then ends only what belongs to our install, one process after the
+other: our client, the step that hangs, and last the process of Windows
+Installer's service. What is at work is not ended, for up to 15 min more. Then it
+runs the package once more, and never ends that second try. The steps, what the record says and the way back
+(`ROOMLERD_WATCHER_ONLY_OURS=0`) are in
+[update-outcome.md](update-outcome.md#on-windows-an-install-that-does-not-come-to-its-end-5379-5196).
 
 **It must inherit no socket (#2836, Windows).** std's `Command` spawns
 with `bInheritHandles = TRUE`, so the watcher gets a copy of every
@@ -11754,7 +11764,8 @@ settles the `Roomler` SCM service (`post_install.rs`,
 QUERY_STATUS, waits out a STOP_PENDING / START_PENDING it did not
 cause, starts the service whenever it reads STOPPED (at most 3 starts),
 and believes RUNNING only once it has held for 15 s, all inside a 2 min
-budget. On a per-Machine hop the installer's Restart Manager session
+budget. While an install runs on the computer it starts nothing, for 3 min
+at most beside that budget (#5196). On a per-Machine hop the installer's Restart Manager session
 could end the watcher before it got here, until #4302
 ([update-outcome.md](update-outcome.md) §3).
 
@@ -12306,7 +12317,9 @@ The fix is a per-worker **named stop event**
   — true only for `(true, true, false)` — where `update_in_flight()` reads the
   `update-attempt` marker `spawn_installer_with_watch` touches (rollbacks
   included) against `UPDATE_STOP_WINDOW` (10 min; the MSI's stop can lag the
-  spawn by minutes under EDR). A suppressed unenroll is logged by name. The gate
+  spawn by minutes under EDR). Past those 10 min the record of that install says it
+  (#5196, `post_install::an_install_may_stop_us`), for an installer that is slow or runs a
+  second time. A suppressed unenroll is logged by name. The gate
   is platform-neutral; Linux never needed it only because `dpkg -i` does not
   restart `roomlerd`.
 - **A per-user install has no host to signal it.** Since FR-97 P4d, the
