@@ -45,7 +45,7 @@ const ASKS: [&str; 17] = [
     "set_service_status(",
     "PowerRegister",
     "register(runtime)",
-    "ensure_udp_in_allow(",
+    "ensure_udp_in_allow_where_missing(",
     "remove_prompt_block_rules_for(",
     "WTSQuery",
     "WTSEnumerate",
@@ -57,9 +57,15 @@ const ASKS: [&str; 17] = [
 ];
 
 /// What stays on the path, and why.
-const STAYS: [(&str, &str); 2] = [
+const STAYS: [(&str, &str); 3] = [
     // The service manager has to hear that the service runs, and that it stopped.
     ("fn service_main_inner(", "set_service_status("),
+    // A read of the registry; `netsh` runs only where the rule is missing, and the
+    // worker's first bind wants it there (#1698). The wait for it has a bound.
+    (
+        "fn prepare_before_first_spawn(",
+        "ensure_udp_in_allow_where_missing(",
+    ),
     // A read of the registry; a program runs only where Windows' prompt left a
     // Block rule behind, and that has to go before the worker binds (#1698).
     (
