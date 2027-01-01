@@ -1,0 +1,5 @@
+// shape.js: which fields the rows of each collection have, with their types, and which indexes there are. No contents.
+const d = db.getSiblingDB('roomler'), out = {}
+const walk = (o, p, s) => { for (const [k, v] of Object.entries(o)) { const q = p + (/^[0-9a-f]{24}$/.test(k) ? '<id>' : k), t = v === null ? 'null' : Array.isArray(v) ? 'array' : v._bsontype || (v instanceof Date ? 'date' : typeof v); s.add(q + ':' + t); if (t === 'object') walk(v, q + '.', s); if (t === 'array') for (const x of v.slice(0, 5)) if (x && typeof x === 'object' && !x._bsontype) walk(x, q + '[].', s) } }
+for (const c of d.getCollectionNames().sort()) { const s = new Set(); d.getCollection(c).find().sort({ $natural: -1 }).limit(200).forEach((x) => walk(x, '', s)); out[c] = { rows: d.getCollection(c).estimatedDocumentCount(), fields: [...s].sort(), indexes: d.getCollection(c).getIndexes().map((i) => i.name + ' ' + JSON.stringify(i.key) + (i.unique ? ' unique' : '') + (i.partialFilterExpression ? ' where ' + JSON.stringify(i.partialFilterExpression) : '')).sort() } }
+print(JSON.stringify(out))

@@ -1,0 +1,23 @@
+==== BARS, printed before any reading ====
+Two servers (pod1, pod2), one database, one Redis, fourteen devices with the published daemon. All of network one (a, b) are on pod1, all of network two (c, d) on pod2: a front that sends
+each network to one server has it so. Network three (e, f) is spread over both, as an exception. Sessions are kept for 60 s. Two remote sessions are held open, and three TCP connections.
+FAULT service, stop, pause: the database is away for AWAY seconds. In that time joins are under way, daemons are restarted, the others are left alone. Then it comes back.
+FAULT roll: first pod1, then pod2 is stopped and comes back with the other image; in between the two differ for MIX seconds, and one device joins for the first time through each. Round 2 is the way back.
+FAULT mix: pod1 has the other image and pod2 keeps the first. The rules of network three are switched on and off, and a device is removed, once through each server; 12 s later each device says whom it sees. Read, not judged.
+A round is VOID when
+  V1 not every pair of a network was there, with a carrier, before it;
+  V2 the database, asked directly, was not away for AWAY seconds (less than 3 under it, or more than 15 over it); in a roll: the two servers do not end on one program, or it did not change as the names say;
+  V3 a join that should be under way was not held before the database went;
+  V4 a server's image or program is not the one that is named.
+RED in a roll: a device has another address or node afterwards; two devices of one server say of each other that they are away 180 s after the roll.
+RED in a fault, new server only: a device whose socket is open is told as away by its own server.
+Read, not judged, per device and with times from the moment the database goes or the first server is told to stop (+0):
+  1 what the devices of its own server say of it, and those of the other one: from when to when away, and what brings it back: its own next connection, that of those who see it so, or a restart
+  2 how long it has no control connection
+  3 each join in that time: its answer, whether the node, address and row are the same afterwards, and when the device is in again
+  4 the servers' logs: how often everything was told, `failing open` lines, the longest waited_ms, join_owner_unread, each warning by kind
+  5 what runs through it: a ping each second between all pairs, one TCP connection in each network, and a remote session held open to one device of each server
+  6 which fields the rows of each collection have, which indexes there are, and which kinds of messages the servers send each other, before, between and after
+A reading that cannot be made is VOID, never green.
+==== END OF BARS ====
+
