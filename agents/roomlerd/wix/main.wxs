@@ -355,40 +355,40 @@
                                 DiskId='1'
                                 Source='target\release\wintun.dll' />
                         </Component>
-                        <!-- App-local Microsoft VC++ 2015-2022 x64 runtime
-                             (only the DLLs our binaries actually import; the
-                             full Microsoft.VC14x.CRT folder shipped through
-                             rc.363 and carried 1.12 MiB of dead weight). The
-                             import tables say msvcp140 + vcruntime140 +
-                             vcruntime140_1 and nothing else: roomlerd.exe
-                             imports all three, roomler.exe imports
-                             vcruntime140, roomler-desktop.exe imports no CRT
-                             at all, and msvcp140.dll itself pulls only the two
-                             vcruntime DLLs. concrt140, vccorlib140,
-                             msvcp140_1, msvcp140_2, msvcp140_atomic_wait and
-                             msvcp140_codecvt_ids are satellite DLLs that a
-                             consuming binary imports DIRECTLY when it uses the
-                             matching STL feature (std::atomic wait, codecvt
-                             facet ids, ...); none of ours does. Re-verify
-                             after adding a C++ dependency with:
-                               dumpbin -dependents <exe> | findstr /i 140
-                             and extend this component plus the workflow's
-                             staging list together if a new name appears.
-                             installer-smoke asserts the three by name. The
-                             release
-                             roomlerd.exe links the CRT dynamically (its C++
-                             encoder objects; the vcpkg static-md policy keeps
-                             /MD), so a fresh Windows box without any VC++
-                             redistributable popped "vcruntime140_1.dll was
-                             not found" on the first daemon run (field report
-                             2026-07-28). The EXE dir is first in the DLL
-                             search path, so shipping the DLLs here makes the
-                             install self-contained for roomlerd.exe,
-                             roomler.exe AND the roomler-desktop companion
-                             placed beside them. Staged into target\release by
-                             the workflow's VC++ runtime step. One component
-                             for the whole set (the DLLs ship and upgrade as a
-                             unit); HKCU KeyPath like siblings (ICE38,
+                        <!-- Microsoft's VC++ 2015-2022 x64
+                             runtime, three DLLs. NO PROGRAM
+                             OF THIS PACKAGE ASKS FOR THEM
+                             since #5311: roomlerd.exe,
+                             roomler.exe and roomlerdw.exe
+                             carry the runtime inside
+                             (agents/roomlerd/build/own_runtime.rs),
+                             as roomler-desktop.exe always
+                             did, and
+                             scripts/windows-import-audit.ps1
+                             refuses a build that does not.
+                             They are here for the
+                             roomlerd.exe of an OLDER version.
+                             An update that finds that file in
+                             use leaves it in place and
+                             running, and it needs all three
+                             beside it to start again on a
+                             Windows without Microsoft's own
+                             package: "vcruntime140_1.dll was
+                             not found" (field report
+                             2026-07-28). So they leave in a
+                             later release than the one that
+                             brought #5311. ⚠️ A new C++
+                             library in roomlerd.exe is no
+                             reason to add a DLL here: build
+                             it with the runtime inside (/MT),
+                             as vendor-libvpl-windows.yml
+                             does. installer-smoke asserts the
+                             three by name. Staged into
+                             target\release by the workflow's
+                             VC++ runtime step. One component
+                             for the whole set (the DLLs ship
+                             and upgrade as a unit); HKCU
+                             KeyPath like siblings (ICE38,
                              user-profile dir). -->
                         <Component Id='VcRedistCrt' Guid='F120B201-E45A-422D-80FE-A5C0B77AF8EC'>
                             <RegistryValue

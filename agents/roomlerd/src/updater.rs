@@ -4092,9 +4092,9 @@ fn watcher_creation_flags() -> u32 {
 }
 
 /// #4302 — the runtime libraries both MSIs place beside `roomlerd.exe`
-/// (`VcRedistCrt`), which are what its import table names besides Windows'
-/// own. A staged copy of the EXE gets them beside it too
-/// ([`stage_runtime_libs`]), so everything the copy loads sits beside it.
+/// (`VcRedistCrt`). A staged copy of the EXE gets them beside it too
+/// ([`stage_runtime_libs`]). It asks for none of them since #5311, and the
+/// copy of them goes when the packages drop them.
 #[cfg(target_os = "windows")]
 const WATCHER_RUNTIME_LIBS: [&str; 3] = crate::held_files::LOADED_AT_ITS_START;
 

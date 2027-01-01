@@ -31,10 +31,14 @@
 //!
 //! No-op on every non-Windows host.
 
+#[path = "build/own_runtime.rs"]
+mod own_runtime;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
     windows_main_stack();
+    own_runtime::link_in("roomlerd");
 
     #[cfg(windows)]
     windows_version_info::embed();

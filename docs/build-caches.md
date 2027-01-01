@@ -462,7 +462,7 @@ grep -oE 'target is [0-9]+ MB.*' job.log                          # GC line, non
 | `::warning title=Seed publish did not land::` | the save's own check failed; the next run may build cold |
 | `tag run — skipping accretion GC` | expected on every tag run |
 
-A failed rehearsal opens a GitHub issue (`release-agent.yml:3874`), and the next green one
+A failed rehearsal opens a GitHub issue (`release-agent.yml:3820`), and the next green one
 closes it (`:3938`).
 
 ## 7. The waves that built this

@@ -993,7 +993,7 @@ draws on too.
 | `by: flavour` | `repo`, `flavour` (product assets only) | `downloads` |
 
 A **helper** release is one our own CI downloads from: vendored builds and caches
-(`vendored-ffmpeg-*`, `vendored-libvpx-*`, `seed-cache-*`). The product's are the tags in
+(`vendored-ffmpeg-*`, `vendored-libvpx-*`, `vendored-libvpl-*`, `seed-cache-*`). The product's are the tags in
 `PRODUCT_TAG_PREFIXES` — `agent-v`, `setup-v`, `tunnel-v`, `tunnel-wizard-v`. Read live on
 2026-10-17, the helpers held **8,032 of the repository's 16,740 downloads**, so a single total would
 have been half CI; they are counted apart, never dropped.

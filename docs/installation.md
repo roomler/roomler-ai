@@ -2344,7 +2344,7 @@ management tool can, now that the entry is there. It would run the old file or
 none: Windows Installer moves a running file aside, and the SystemContext action
 restarts the service on the new one.
 
-installer-smoke runs it on a hosted runner (`.github/workflows/installer-smoke.yml:1382`,
+installer-smoke runs it on a hosted runner (`.github/workflows/installer-smoke.yml:1301`,
 `:2265`): an upgrade and a self-update while a
 process holds the service open, an upgrade with Restart Manager off by policy,
 three that fail with nobody watching, and the uninstall that still deletes the
@@ -2538,7 +2538,7 @@ one is out (#5125, [update-outcome.md §10](update-outcome.md#10-the-release-a-d
 
 installer-smoke runs a program of its own that has `roomlerd.exe` open through an upgrade,
 a reinstall, a repair and an uninstall, and through an update from a package without the
-change as the control (`.github/workflows/installer-smoke.yml:2806`).
+change as the control (`.github/workflows/installer-smoke.yml:2725`).
 
 #### The service stops before Windows Installer looks (#5196)
 
@@ -2681,7 +2681,7 @@ four libraries, the licence and the readme in the install folder.
 | a `roomlerd` of ours that the service did not start, or whose parent is gone: an orphan, `roomlerd run` in a terminal | yes, as somebody else's. The service's own step does not end it either |
 | the command line program in an open console, a session of `roomler ssh` for one | yes, for as long as it runs |
 | the updater that started the install | waited for, by its pid. So is a `roomlerd self-update` a person ran |
-| the watcher of the install | no: it is a copy in the update's own folder, with its libraries beside it. Two exceptions are named: a copy that could not be made, so that it runs from the install folder, and one from an updater that does not run as SYSTEM. That one has no libraries beside it and, on a PC without Microsoft's own runtime, finds ours through `PATH` |
+| the watcher of the install | no: it is a copy in the update's own folder, with its libraries beside it. Two exceptions are named: a copy that could not be made, so that it runs from the install folder, and one from an updater that does not run as SYSTEM. That one has no libraries beside it: one from before #5311 finds ours through `PATH` on a PC without Microsoft's own runtime, a later one needs none |
 
 Whoever is named leaves the update as slow as before #5196, and nothing worse.
 
@@ -2875,10 +2875,10 @@ its entry point). What the DLL's build buys is the carry itself: it links its
 CRT (`+crt-static`) and imports only what Windows ships, so it loads on a
 machine with no VC++ runtime. The release lane reads it out of the built MSI,
 checks its imports with a negative control, and checks that it carries the
-payload's signature (`.github/workflows/release-agent.yml:2203`). `ROOMLER_TEST_CA_FAIL=capture` or
+payload's signature (`.github/workflows/release-agent.yml:2149`). `ROOMLER_TEST_CA_FAIL=capture` or
 `=restore` (`main.wxs:752`) fails one of the two on purpose; installer-smoke uses
 it to show an upgrade from an older release completing through either failure
-(`.github/workflows/installer-smoke.yml:1382`). Its only effect is that nothing is
+(`.github/workflows/installer-smoke.yml:1301`). Its only effect is that nothing is
 carried.
 
 ```mermaid
@@ -3074,12 +3074,12 @@ The MSI log says what it did, by path, in lines that start
 **How it is tested.** installer-smoke upgrades pm-6 to pm-7 (one binary, one
 version apart) while a test process holds `roomlerd.exe` open the way the lab's
 did, and fails on any boot-time delete of a file in the install folder
-(`.github/workflows/installer-smoke.yml:2101`). A runner cannot boot again, so the
+(`.github/workflows/installer-smoke.yml:2020`). A runner cannot boot again, so the
 cell reads what the next boot would run. Its positive control is the log's own
 1903 line for the file: without it the hold did nothing, and the cell fails. The
 built-MSI step checks the two actions' order, their `Return="ignore"`, the
 spare's deferred LocalSystem type and the DLL's exports
-(`installer-smoke.yml:1233`). The parsing and the plan are unit-tested on every
+(`installer-smoke.yml:1152`). The parsing and the plan are unit-tested on every
 platform (`pending_ops.rs:655`), on the value as Windows 11 writes it.
 
 ### A restart is asked for only where a file waits for it (#5216)
@@ -3316,7 +3316,7 @@ The limits:
    before the spare.
 
 **How it is tested.** installer-smoke runs six upgrades in a row
-(`.github/workflows/installer-smoke.yml:2667`): a rollback held to its end, an upgrade
+(`.github/workflows/installer-smoke.yml:2586`): a rollback held to its end, an upgrade
 that works after it, one that works held to its end, two that fail after that, and one
 more that works. After each it replays the pending entries as `MoveFileEx` documents
 them, and asks what is at `roomlerd.exe` then. That a boot does the same was measured on a
@@ -3798,9 +3798,10 @@ the launcher beside stand-in files, its installer steps in small MSIs of their o
 
 The last column is Windows' loader, which reports to the daemon that has already started, in the
 daemon's own mode. The launcher turns the dialogs off for its own thread only, so it does not
-change that mode, for the daemon or for what the daemon starts. The DLLs it can be about are the
-three of the C++ runtime both MSIs install beside `roomlerd.exe` (`msvcp140.dll`,
-`vcruntime140.dll`, `vcruntime140_1.dll`).
+change that mode, for the daemon or for what the daemon starts. The DLLs it can be about are
+`msvcp140.dll`, `vcruntime140.dll` and `vcruntime140_1.dll`, and only for a `roomlerd.exe` from
+before #5311. A later one carries that runtime inside ([why](encoders.md#the-c-runtime-is-inside-the-programs-5311)).
+Both MSIs still install the three, for an older `roomlerd.exe` that an update could not replace.
 
 | Hop | Windows on the person's screen | Why |
 |---|---|---|
@@ -3829,10 +3830,10 @@ What holds it:
 | Check | Where |
 |---|---|
 | every per-Machine EXE custom action names `roomlerdw_exe`, the per-user ones too except their two rollback actions, and both MSIs ship the launcher's component | `every_msi_step_runs_the_windowless_launcher`, `agents/roomlerd/src/app.rs:8626` |
-| the BUILT per-Machine MSI's `CustomAction` table: nine EXE actions, all from `roomlerdw_exe`, `EnableSystemContext` without `msidbCustomActionTypeContinue`; the built launcher hands back `--version`'s 0, an unknown verb's 2, its own 127000002 with no `roomlerd.exe` beside it, and 127000216 within 20 s beside one that is a text file | installer-smoke, `.github/workflows/installer-smoke.yml:1131` |
-| over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 3 `service uninstall`, 2 `service stop --for-upgrade`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1982` |
+| the BUILT per-Machine MSI's `CustomAction` table: nine EXE actions, all from `roomlerdw_exe`, `EnableSystemContext` without `msidbCustomActionTypeContinue`; the built launcher hands back `--version`'s 0, an unknown verb's 2, its own 127000002 with no `roomlerd.exe` beside it, and 127000216 within 20 s beside one that is a text file | installer-smoke, `.github/workflows/installer-smoke.yml:1050` |
+| over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 3 `service uninstall`, 2 `service stop --for-upgrade`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1901` |
 | a step started as the launcher starts it says `console_window=no` and leaves its whole record | `a_step_the_launcher_starts_says_its_console_has_no_window`, `crates/agent-core/src/logging.rs:2283` |
-| the launcher is in both shipping MSIs' payloads | release-agent's import audit, `.github/workflows/release-agent.yml:2108`, `:2156` |
+| the launcher is in both shipping MSIs' payloads | release-agent's import audit, `.github/workflows/release-agent.yml:2136`, `:2133` |
 
 The console programs the daemon itself starts on these paths (`sc`, `taskkill`, `powershell`, the
 watcher's `roomlerd --version`) each get `CREATE_NO_WINDOW` of their own too, so a caller with no
@@ -5323,7 +5324,7 @@ console user are skipped and every root row runs as on any install
   it, the screen worker's config write fails with an error that names the folder,
   its owner and its mode (`agents/roomlerd/src/app.rs:4391`, `:4592`). The
   macOS release build (`viewer-indicator-macos`,
-  `.github/workflows/release-agent.yml:2924`) runs the AppKit `main`
+  `.github/workflows/release-agent.yml:2870`) runs the AppKit `main`
   (`agents/roomlerd/src/app.rs:1593`), which cannot return the error for std
   to print: its daemon thread exits 1 itself (`:1625-1627`). That thread
   writes the error on stderr as std prints it for the other `main`, `Error:`
@@ -6763,7 +6764,7 @@ daemon stops by itself: it marks the run as ended well (`terminate_signal`) and 
 exit routes and its DNS steer out of the Mac (`purge_after_daemon`, both in `app.rs`). One
 that still runs 5 s later (`exit timeout` in `launchctl print`) is killed. CI's macOS 15
 runner reads that whenever the package changes, and also that launchd starts a program
-with other bytes in the job it holds (`.github/workflows/installer-smoke.yml:4324-4376`).
+with other bytes in the job it holds (`.github/workflows/installer-smoke.yml:4243-4295`).
 
 The plist is written beside the one in place and moved over it, so a copy that fails
 leaves the old one whole.

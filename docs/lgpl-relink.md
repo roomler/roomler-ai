@@ -132,6 +132,19 @@ cargo build -p roomlerd --release \
   --features "full,vp9-444,vp9-444-bindgen,overlay-l3,overlay-netstack,ffmpeg-encoder,ssh-server"
 ```
 
+⚠️ On Windows one library of a static tree has to be the other form. `roomlerd.exe` has
+Microsoft's C++ runtime linked in, and Intel's dispatcher `lib\vpl.lib`, the only C++ library in
+a tree built by our recipe, is built for the runtime's DLLs there. The link then stops at
+`LNK2038: mismatch detected for 'RuntimeLibrary'`. Put ours in its place, which is the same
+source built with the runtime inside:
+
+```powershell
+pwsh scripts/fetch-vendored-libvpl.ps1 -Tree "<your-prefix>"
+```
+
+To keep your own, build it with libvpl's switch `USE_MSVC_STATIC_RUNTIME`, as
+[`vendor-libvpl-windows.yml`](../.github/workflows/vendor-libvpl-windows.yml) does.
+
 The result is `target/release/roomlerd(.exe)`, linked against **your** FFmpeg.
 
 ⚠️ Use the feature list for the platform you are reproducing — they differ. macOS

@@ -37,8 +37,7 @@ paths:
 - Backend proxies under `/api/setup/*` and `/api/agent/installer/*` stream installer bytes through `roomler.ai`, not `github.com`, so corporate ESET/Defender allow-lists trust the download.
 
 ⚠️ **UAC lib-naming rule**: wizard lib targets must dodge the substrings "install"/"setup"/"update"/"patch" (`wizard_app`, `wizard_shared`).
-- Windows UAC's "installer detection" heuristic auto-elevates any EXE whose filename contains one, and cargo names test binaries after the lib crate.
-- The user-facing bin keeps the marketing name; `[[bin]] test = false` keeps `cargo test -p roomler-setup` off the UAC prompt.
+- The user-facing bin keeps its name; `[[bin]] test = false` keeps `cargo test` off the UAC prompt. Why: `CLAUDE.md`.
 
 ⚠️ **The wizard EXE loads DLLs from System32 alone.**
 - It sits in the person's Downloads and the same image later runs elevated, so a DLL left beside it would load behind a UAC prompt naming our publisher.
@@ -97,6 +96,8 @@ paths:
 - Otherwise the window stays white and goes away after about a minute (FR-129, C3).
 
 ⚠️ **The tunnel CLI's `self-update` is kept.** It is the sole updater for tunnel-only hosts ("one updater" is per-role; daemon hosts get `roomler.exe` refreshed by the MSI).
+
+⚠️ **No DLL joins a package for a new C++ library: build the library `/MT`** (#5311, `docs/encoders.md`). Our folder is on the PATH, so other programs load what lies there.
 
 ⚠️ **The per-user task, BOTH MSIs' custom actions and the Start menu entry run `roomlerdw.exe`, never `roomlerd.exe`** (#3292, FR-169).
 - Windows opens a terminal for a console program started from any of those, on the person's desktop, and closing it stopped the device.

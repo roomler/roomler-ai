@@ -1721,7 +1721,7 @@ match this node`), and an org-relay grant that needs them is refused.
     policy, not the guard's.
   - **Both INFO lines reach the log on every packaged host** (#4380). They
     are said on a target of their own, `tunnel_core::overlay::route_guard`
-    (`ROUTE_GUARD_LOG`, `crates/tunnel-core/src/overlay/mod.rs:137`), which
+    (`ROUTE_GUARD_LOG`, `crates/tunnel-core/src/overlay/mod.rs:139`), which
     the daemon's log filter keeps at INFO whatever `RUST_LOG` says
     (`crates/agent-core/src/logging.rs:533`), as FR-110 does for `sockbuf`
     ([fleet-rpc.md](fleet-rpc.md)). The Linux package's units and the macOS
@@ -2143,7 +2143,7 @@ an installer the old daemon started is still running.
 |---|---|---|
 | Linux | the daemon opens `/dev/net/tun` itself, close-on-exec in the `open`, attaches it with `TUNSETIFF`, and hands the descriptor to the `tun` crate, then applies the address, netmask, MTU and up as tun's own create would (`create_device`, `crates/tunnel-core/src/overlay/tun.rs:4361`) | none |
 | macOS | a utun is a socket, and macOS takes no close-on-exec flag at `socket()`, so the descriptor is marked on the line after the create | create → mark. The long-lived children and every child that runs a caller's code sweep everything above stderr ([`roomler-ssh.md`](roomler-ssh.md#interactive-sessions-p4a-unix-p4b-windows)) |
-| Windows | Wintun has no descriptor to inherit | — |
+| Windows | Wintun has no descriptor to inherit. Its library `wintun.dll` is loaded by its full path, from the folder `lib` below the program's or else from beside the program (#5311, `crates/tunnel-core/src/overlay/wintun_file.rs`) | — |
 
 `tun_kernel_tests` (`agents/roomlerd/src/overlay.rs`) checks it against a real
 kernel in CI, as root, and the next section too.

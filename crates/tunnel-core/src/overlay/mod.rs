@@ -117,6 +117,8 @@ pub mod wg;
 /// `roomler` adapter so the overlay survives a GPO-locked Defender Firewall.
 #[cfg(all(feature = "overlay-l3", windows))]
 pub mod wfp;
+#[cfg(all(windows, feature = "overlay-l3"))]
+mod wintun_file;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;

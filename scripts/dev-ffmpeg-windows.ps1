@@ -14,7 +14,9 @@
     1. downloads the vendored FFmpeg zip (+ .sha256, verified) and the
        vendored libvpx zip from the repo's GitHub releases,
     2. extracts them under $Root (default C:\ffmpeg-pin, the same path CI
-       uses, so a workflow snippet pasted from the YAML works unchanged),
+       uses, so a workflow snippet pasted from the YAML works unchanged), and
+       puts the Intel dispatcher with the C++ runtime inside into the FFmpeg
+       tree (#5311, scripts/fetch-vendored-libvpl.ps1),
     3. rewrites the `prefix=` line of every .pc file to the real location
        (the vendor machine's prefix is baked in),
     4. provides a pkg-config: vcpkg's `pkgconf` renamed to pkg-config.exe,
@@ -62,7 +64,8 @@ $dlDir   = Join-Path $Root 'downloads'
 function Write-Step($msg) { if (-not $Env) { Write-Host "==> $msg" -ForegroundColor Cyan } }
 
 # ── 0. Fast path: everything already staged ───────────────────────────────
-$stamp = Join-Path $Root "staged-$FfmpegAsset.txt"
+# The name says what is staged: a tree from before #5311 is staged again.
+$stamp = Join-Path $Root "staged-$FfmpegAsset-libvpl.txt"
 $ready = (Test-Path $stamp) -and (Test-Path (Join-Path $ffRoot 'lib\pkgconfig\libavcodec.pc')) -and -not $Force
 
 if (-not $ready) {
@@ -105,6 +108,9 @@ if (-not $ready) {
     }
   }
   if (-not (Test-Path (Join-Path $ffRoot 'lib\pkgconfig\libavcodec.pc'))) { throw "no lib\pkgconfig\libavcodec.pc under $ffRoot after extraction" }
+
+  Write-Step 'the Intel dispatcher that links with the C++ runtime inside'
+  & (Join-Path $PSScriptRoot 'fetch-vendored-libvpl.ps1') -Tree $ffRoot -Repo $Repo
 
   Write-Step "extracting libvpx into $vpxRoot"
   if (Test-Path $vpxRoot) { Remove-Item -Recurse -Force $vpxRoot }
