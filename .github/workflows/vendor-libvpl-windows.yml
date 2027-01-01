@@ -18,6 +18,11 @@ name: Vendor libvpl (Windows x64 MSVC, C++ runtime linked in)
 # the dispatcher through C functions, and the steps below compare those, and the
 # headers FFmpeg was built with, with the bundle's.
 #
+# It is built with the options that today's library names in its own debug
+# records, which are vcpkg's, and only the form of the runtime differs: the same
+# optimisation, /GS and /guard:cf, and the same places where the dispatcher looks
+# for Intel's runtime. A step below reads that from both libraries.
+#
 # A run builds and checks. It publishes only when dispatched from master with
 # `publish` ticked, into a release of its own, and never over an asset that is
 # there: a changed recipe takes a new name. Who uses it pins the archive by its
@@ -94,17 +99,32 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $w = "$env:RUNNER_TEMP\vpl"
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vs) { Write-Host '::error::no Visual Studio with the C++ tools'; exit 1 }
+          cmd /d /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { Set-Item "env:$($Matches[1])" $Matches[2] } }
+          if ($LASTEXITCODE -ne 0) { Write-Host '::error::vcvars64.bat failed'; exit 1 }
+          # For who links the library: a linker older than this may not know it.
+          $compiler = if ((cl.exe 2>&1 | Out-String) -match '\d+\.\d+\.\d+') { $Matches[0] }
+          if (-not ($compiler -and $env:VCToolsVersion -and $env:ImageOS -and $env:ImageVersion)) { Write-Host "::error::not read: compiler '$compiler', toolset '$env:VCToolsVersion', image '$env:ImageOS' '$env:ImageVersion'"; exit 1 }
+          [IO.File]::WriteAllText("$w\built-with.txt", "$env:VCToolsVersion msvc-toolset`n$compiler msvc-compiler`n$env:ImageOS-$env:ImageVersion runner-image`n")
+          Get-Content "$w\built-with.txt"
+
           foreach ($n in 1, 2) {
+            # The flags, the generator and the build type are vcpkg's
+            # (scripts/toolchains/windows.cmake and ports/libvpl at the baseline
+            # that vendor-ffmpeg-windows.yml pins), without its /MD.
+            #
             # USE_MSVC_STATIC_RUNTIME is Intel's own switch. It sets
             # CMAKE_MSVC_RUNTIME_LIBRARY, which CMake reads only under policy
             # CMP0091. The project asks for the policy `if(MSVC)` before its
             # project() line, where MSVC is not defined yet, so without the
             # default below the switch does nothing and the objects say MD again.
-            cmake -S "$w\src" -B "$w\build$n" -A x64 `
+            cmake -S "$w\src" -B "$w\build$n" -G Ninja -DCMAKE_BUILD_TYPE=Release `
+              '-DCMAKE_CXX_FLAGS=/nologo /DWIN32 /D_WINDOWS /utf-8 /GR /EHsc /MP' '-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Oi /Gy /DNDEBUG /Z7' `
               -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DUSE_MSVC_STATIC_RUNTIME=ON `
               -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTS=OFF -DBUILD_EXAMPLES=OFF -DINSTALL_EXAMPLES=OFF
             if ($LASTEXITCODE -ne 0) { Write-Host '::error::cmake configure failed'; exit 1 }
-            cmake --build "$w\build$n" --config Release --target VPL
+            cmake --build "$w\build$n" --target VPL
             if ($LASTEXITCODE -ne 0) { Write-Host '::error::the build failed'; exit 1 }
             $lib = @(Get-ChildItem "$w\build$n" -Recurse -Filter 'vpl.lib' -File)
             if ($lib.Count -ne 1) { Write-Host "::error::build $n left $($lib.Count) files named vpl.lib"; exit 1 }
@@ -116,7 +136,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $w = "$env:RUNNER_TEMP\vpl"
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Sort-Object FullName | Select-Object -Last 1).FullName
           if (-not $dumpbin) { Write-Host '::error::no dumpbin'; exit 1 }
 
@@ -165,6 +185,89 @@ jobs:
           Write-Host "control: the bundle's own vpl.lib $($control -join '; ')"
           [IO.File]::WriteAllText("$w\symbols.txt", ($one.Public -join "`n") + "`n")
 
+      # Symbols and headers say nothing about the options. Each object's debug record
+      # (/Z7) names the compiler's whole command line, so both libraries tell theirs.
+      - name: Compare how it was built, and where it looks, with today's library
+        shell: python -I {0}
+        run: |
+          import collections, os, re, struct
+          w = os.environ['RUNNER_TEMP'] + r'\vpl'
+
+          def objects(path):
+              data = open(path, 'rb').read(); at = 8; names = b''
+              while at < len(data):
+                  head = data[at:at + 60]; size = int(head[48:58]); name = head[:16].rstrip(); body = data[at + 60:at + 60 + size]
+                  at += 60 + size + size % 2
+                  if name == b'//': names = body
+                  elif name != b'/':
+                      if name[:1] == b'/': name = names[int(name[1:]):].split(b'\0')[0]
+                      yield re.split(r'[\\/]', name.decode())[-1], body
+
+          # Of all objects: the options in their debug records, without the include
+          # folders; the compiler's build and its hardening marks (@feat.00 has /GS,
+          # /guard:cf and /sdl); the wide strings in their data, which are the names of
+          # registry keys, variables, folders and files; and the DLL functions they call.
+          def read(path):
+              r = dict(options=collections.Counter(), build=set(), marks=collections.Counter(), wide=set(), calls=set(), count=0)
+              for name, b in objects(path):
+                  machine, sections, _, symbols, number, extra, _ = struct.unpack_from('<HHIIIHH', b)
+                  if machine != 0x8664: raise SystemExit(f'::error::{name} in {path} is no x64 object')
+                  r['count'] += 1
+                  for i in range(sections):
+                      title, _, _, size, start = struct.unpack_from('<8sIIII', b, 20 + extra + i * 40)
+                      title = title.rstrip(b'\0'); raw = b[start:start + size]
+                      if title.split(b'$')[0] in (b'.rdata', b'.data'):
+                          r['wide'] |= {t.decode('utf-16le') for t in re.findall(rb'(?:[\x20-\x7e]\0){4,}', raw)}
+                      elif title == b'.debug$T':
+                          records = {}; at = 4
+                          while at < len(raw):
+                              length, kind = struct.unpack_from('<HH', raw, at)
+                              records[0x1000 + len(records)] = (kind, raw[at + 4:at + 2 + length]); at += 2 + length
+                          def text(i):  # LF_SUBSTR_LIST is a list of texts, LF_STRING_ID a text after a list
+                              kind, d = records.get(i, (0, b''))
+                              if kind == 0x1604: return ''.join(text(x) for x in struct.unpack_from(f'<{len(d) // 4 - 1}I', d, 4))
+                              return text(struct.unpack_from('<I', d)[0]) + d[4:].split(b'\0')[0].decode() if kind == 0x1605 else ''
+                          for kind, d in records.values():
+                              if kind == 0x1603:  # LF_BUILDINFO: folder, compiler, source, database, options
+                                  line = text(struct.unpack_from('<5I', d, 2)[4])
+                                  r['options'][' '.join(sorted(re.sub(r'-I("[^"]*"|\S+)', '', line).split()))] += 1
+                  i = 0
+                  while i < number:
+                      short, value, section, _, _, more = struct.unpack_from('<8sIhHBB', b, symbols + i * 18); i += 1 + more
+                      long = short[:4] == b'\0\0\0\0'
+                      name = (b[symbols + number * 18 + struct.unpack('<I', short[4:])[0]:] if long else short).split(b'\0')[0]
+                      if name == b'@feat.00': r['marks'][hex(value)] += 1
+                      elif name == b'@comp.id': r['build'].add(value & 0xffff)
+                      elif section == 0 and name[:6] == b'__imp_' and name[6:7] != b'?': r['calls'].add(name[6:].decode())
+              return r
+
+          today, ours = read(w + r'\ffmpeg\lib\vpl.lib'), read(w + r'\vpl1.lib')
+          for who, r in ('the FFmpeg bundle', today), ('this build', ours):
+              print(f"{who}: {r['count']} objects, compiler build {r['build']}, hardening {dict(r['marks'])}\n  options of how many: {dict(r['options'])}")
+          bad = 0
+          def want(ok, what):
+              global bad; bad += not ok
+              print(('OK: ' if ok else '::error::not so: ') + what)
+
+          named = open(w + r'\built-with.txt').read()
+          want(len(ours['build']) == 1 and re.search(rf"\.{min(ours['build'])} msvc-compiler", named), 'the compiler that built-with.txt names built every object')
+          # Not "equal but for the runtime": one side says -MD and the other says -MT in the
+          # same place, so a reading that found nothing cannot pass.
+          a, b = (list(r['options'].items()) for r in (today, ours))
+          want(len(a) == len(b) == 1 and a[0][1] == today['count'] == b[0][1] == ours['count'], 'each library has one line of options, for all of its objects')
+          want(sorted(' '.join(k for k, _ in a).split() + ['-MT']) == sorted(' '.join(k for k, _ in b).split() + ['-MD']), 'the options are equal, -MD there and -MT here apart')
+          want(today['marks'] and today['marks'] == ours['marks'], "the compiler's hardening marks are equal")
+          # The one string that only the other form of the runtime brings into the objects.
+          found = today['wide'] - {':AM:am:PM:pm'}
+          want({'ONEVPL_SEARCH_PATH', r'Software\Intel\MediaSDK\Dispatch'} <= found and found == ours['wide'], f'the same {len(found)} names of registry keys, variables, folders and files')
+          # A function of Windows has a capital first letter, one of the C runtime has none.
+          theirs, mine = ({c for c in r['calls'] if c[0].isupper()} for r in (today, ours))
+          want('LoadLibraryExW' in theirs and theirs == mine, f"the same {len(theirs)} functions of Windows")
+          if bad:
+              for k in 'wide', 'calls': print(f"{k}, only there: {sorted(today[k] - ours[k])}, only here: {sorted(ours[k] - today[k])}")
+              raise SystemExit(1)
+          print('  names:', *sorted(found)); print('  functions:', *sorted(theirs))
+
       # The recipe's hash is taken from the commit, not from the file on the
       # disk: a Windows checkout may give the file other line ends.
       - name: Pack it
@@ -182,6 +285,7 @@ jobs:
             printf '%s %s\n' "$VPL_COMMIT" libvpl-commit
             printf '%s %s\n' "$VPL_ARCHIVE_SHA256" libvpl-archive
             printf '%s %s\n' "$(sha256sum < "$root/lib/vpl.lib" | cut -d' ' -f1)" lib/vpl.lib
+            tr -d '\r' < "$w/built-with.txt"
           } > "$root/ROOMLER-SOURCE.txt"
           cat "$root/ROOMLER-SOURCE.txt"
           (cd "$root" && 7z a -tzip -bso0 "$(cygpath -w "$w/out/$BUNDLE.zip")" ./*)
