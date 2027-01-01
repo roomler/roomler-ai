@@ -199,7 +199,7 @@ What happens after exit 7 depends on how the daemon is installed. The device sta
 | Linux, the system unit `roomlerd` | stays stopped: `RestartPreventExitStatus=7 8`, because restarting only hammers a server that already said no (`agents/roomlerd/packaging/linux/roomlerd.service:72`) | `sudo systemctl start roomlerd` |
 | Linux, the per-user unit `roomler` | stays stopped, by the same rule | `roomlerd service start` |
 
-A secondary organization's goodbye ends only that organization's loop, and nothing starts the loop again: after re-enrolling it, restart the daemon (`roomler restart`, or `sudo systemctl restart roomlerd` for the Linux system unit).
+A secondary organization's goodbye ends only that organization's loop. It starts again when an administrator adds the device to that organization from the web app (#5343). Where that join is what turns `overlay_multi_org` on, it starts only when the daemon restarts, and the web app's notice names the restart. After re-enrolling it on the device itself, restart the daemon (`roomler restart`, or `sudo systemctl restart roomlerd` for the Linux system unit).
 
 > ⚠️ Never answer a removal with `roomlerd run` on a host whose daemon a service manager owns. By hand it starts an unmanaged orphan beside the unit, the task or launchd. `re-enroll` suggested exactly that until #2293.
 
