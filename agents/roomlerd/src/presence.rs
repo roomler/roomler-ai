@@ -1068,10 +1068,20 @@ pub fn start() {
         }
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
+            // #3473 — Windows: the idle clock alone, which answers at once.
+            // Every later move is judged against it, so it is read before a
+            // controller can send anything. The first look at the lock is the
+            // sampler's: with no processor to spare it takes 5 s, and the
+            // daemon's start waited for it.
+            #[cfg(target_os = "windows")]
+            person_idle();
+            #[cfg(not(target_os = "windows"))]
             sample_as(crate::lock_state::Caller::Presence);
             let spawned = std::thread::Builder::new()
                 .name("presence".into())
                 .spawn(|| {
+                    #[cfg(target_os = "windows")]
+                    sample_as(crate::lock_state::Caller::Presence);
                     #[cfg(target_os = "linux")]
                     let mut tried = None;
                     loop {
@@ -1087,6 +1097,11 @@ pub fn start() {
         });
     }
 }
+
+/// #3473 — the sampler's start, and the order of the first readings.
+#[cfg(test)]
+#[path = "presence_start_tests.rs"]
+mod start_tests;
 
 /// FR-164 — one reading, for a decision and its line: who is at the screen,
 /// the lock as read (with its words), and how long ago a person last touched

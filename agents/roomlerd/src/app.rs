@@ -4981,15 +4981,15 @@ async fn run_cmd(
     // watcher's module doc claimed for months and nothing did.
     post_install::log_at_startup();
 
-    // Phase 8: pre-flight diagnostics (DNS / TCP / clock-skew). Non-
-    // blocking — the signaling loop runs unconditionally afterward —
-    // but logs an actionable hint up front so the operator doesn't
-    // chase the wrong rabbit hole when the WS reconnect ladder kicks
-    // in. 15 s overall budget, 5 s per probe in parallel.
+    // Phase 8: pre-flight diagnostics (DNS / TCP / clock-skew), so the
+    // operator doesn't chase the wrong rabbit hole when the WS reconnect
+    // ladder kicks in. 5 s per probe, in parallel.
+    // Log lines are all they give, so the start goes on beside them (#3473).
+    // It used to wait, and a computer with no processor to spare was offline
+    // for those 5 s too.
     // FR-43 P3a — not a worker with no enrollment: it has no server to check.
     if !unenrolled {
-        let preflight_report = preflight::run_checks(&cfg.server_url).await;
-        preflight_report.log();
+        preflight::beside_the_start(&cfg.server_url);
     }
 
     // Crash-loop bookkeeping: if the previous run was marked `last_run_unhealthy=true` (started,

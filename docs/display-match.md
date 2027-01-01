@@ -133,6 +133,11 @@ A move within 250 ms of a machine input is that input
 every 500 ms from the worker's start ([`presence.rs:1059`](../agents/roomlerd/src/presence.rs#L1059) `start`),
 so a request mid-session still tells the controller's input from a person's.
 
+- **The start waits for no look at the lock** (#3473). On Windows the worker's start reads the idle
+  clock alone, which answers at once, and the first look at the lock is the sampler's: on a
+  computer with no processor to spare that look takes its whole 5 s. A request that comes before
+  it takes a look of its own, and gets the same answer in either order
+  (`presence_start_tests.rs`). A computer nobody has read yet is never an empty chair.
 - ⚠️ **The note comes before the input, and a reading takes the clock before the notes** (#3701,
   `input/mod.rs` `noted`, `presence.rs` `clock_then_notes`). So whatever the clock shows, its note is
   there to read. Either one the other way round leaves a moment in which the controller's own pointer
@@ -156,7 +161,7 @@ so a request mid-session still tells the controller's input from a person's.
 - **The decision** ([`presence.rs:120`](../agents/roomlerd/src/presence.rs#L120) `decide`): locked wins over
   everything; a lock after the person's last input means away (P1b, below); otherwise a person's input
   inside the window is `attended`.
-- **The source scan** ([`presence.rs:1542`](../agents/roomlerd/src/presence.rs#L1542)) fails the build on a
+- **The source scan** ([`presence.rs:1557`](../agents/roomlerd/src/presence.rs#L1557)) fails the build on a
   hook, raw input or a keyboard poll in `presence.rs` or `display_match.rs`, FR-92's rule.
 
 Who does that when nobody connects for a month:

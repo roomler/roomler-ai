@@ -2429,6 +2429,24 @@ pub(crate) mod stand_in {
         locked_or_secure(lock, || true)
     }
 
+    /// #3473 — presence's look at the lock gets no answer in this process: a
+    /// read of its kind is in flight that never comes back, and every other
+    /// one joins it. Only in a child of the test binary that runs nothing else.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn presence_never_answers() {
+        let never = || {
+            loop {
+                std::thread::park();
+            }
+        };
+        let slot = &LOCKED_OR_SECURE[Caller::Presence.kind()];
+        assert!(
+            slot.join_or_start(SHARING, Caller::Presence, READ_BOUND, never)
+                .is_some(),
+            "the read is in flight"
+        );
+    }
+
     /// How long a stand-in probe waits at a [`Gate`].
     pub(crate) const WITHIN: Duration = Duration::from_secs(5);
 
