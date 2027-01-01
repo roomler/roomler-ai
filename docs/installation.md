@@ -2441,7 +2441,7 @@ Both the 3010 and the question stay only where a file waits for the restart
 
 **The worker, netd and the tray.** Our own stop ends all of the service: the host asks its worker to
 leave, waits up to 8 s and then ends it, ends netd, and exits, and the step waits for that exit
-before any file is touched (`agents/roomlerd/src/win_service/supervisor.rs:1674`,
+before any file is touched (`agents/roomlerd/src/win_service/supervisor.rs:1925`,
 `lifecycle.rs:281`). Measured with SystemContext on, a worker as SYSTEM in the console session,
 netd and the companion's tray, all running: two upgrades, a reinstall and an uninstall ended 0, the
 worker left by itself in about 0.4 s, the whole stop took under a second, and the tray lived. Ten
