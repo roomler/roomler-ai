@@ -268,7 +268,7 @@ A start dials the address at which its server answered last, when the lookup of 
 | a VPN, a middlebox or split DNS gives the name another address here | that lookup answers, and its address is dialled. A lookup slower than 2 s meets the address of the network before: it stands only if the server is really there |
 | a person changes `server_url` | what is kept is by host and port, so the new server has nothing kept until it was reached once |
 | the file is lost, damaged, too large or from a later version | the start has the lookup alone, as today |
-| the old worker never leaves | control works, the mesh stays down and `roomler status` says why; a restart of Windows helps. Today the whole device is offline |
+| the old worker never leaves | control works. After five minutes the mesh tries as it does today: it comes up beside the old worker if that one has closed its adapter; if not, `roomler status` says why and that a restart of Windows helps, and the mesh is back by itself once the old worker goes. Today the whole device is offline |
 | no exit code comes | nobody told the worker to end. That is the watchdog's case, and it is unchanged |
 | the early start itself makes trouble | `early_start_after_secs = 0` in the machine's config is today's behaviour. The service reads it at each decision, as it reads `overlay_netd` (`supervisor.rs:1615-1640`) |
 

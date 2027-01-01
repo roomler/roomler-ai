@@ -54,7 +54,7 @@ So: **one daemon, many orgs**. Everything below follows from that.
 
 A `roomlerd run` takes a guard that belongs to the machine, not to its config, before anything
 above: before the start's purge of the overlay's routes, the LocalAPI pipe and the first connect
-(`start_gate`, `agents/roomlerd/src/app.rs:4422`; the guard is
+(`start_gate`, `agents/roomlerd/src/app.rs:4425`; the guard is
 `agents/roomlerd/src/machine_guard.rs`). A run that finds it held leaves there, whatever config it
 loaded and elevated or not, and marks, saves and counts nothing.
 
@@ -86,7 +86,7 @@ loaded and elevated or not, and marks, saves and counts nothing.
   machine's guard, which already makes it the only privileged daemon on the machine, so the
   config's single-instance lock no longer decides whether that worker runs, and the worker still
   takes the lock, so every other start finds it as before (`config_lock`,
-  `agents/roomlerd/src/app.rs:4486`; the rule is `machine_guard::relaxes_config_lock`).
+  `agents/roomlerd/src/app.rs:4489`; the rule is `machine_guard::relaxes_config_lock`).
 - A start that can neither take nor read the guard runs without it and logs
   `machine guard unavailable; running without it` at WARN: a machine left with no daemon is the one
   answer the guard must never give.
@@ -183,7 +183,7 @@ enrollment is ephemeral, `set-primary` refuses, whatever label it is given:
 `promote_org_to_primary` checks it before anything else
 (`crates/agent-core/src/config.rs:2453-2466`), and the file stays as it was,
 since `org_cmd` saves only after its arm succeeds
-(`agents/roomlerd/src/app.rs:4060-4067`). The swap would put the ephemeral row
+(`agents/roomlerd/src/app.rs:4063-4070`). The swap would put the ephemeral row
 beside another org, which #4352 rules out. An `[[orgs]]` entry has no
 `ephemeral`, so the swap would leave:
 - **the moved row** in `[[orgs]]`, where the device no longer knows it is
@@ -408,7 +408,7 @@ refusal would race it.
   ([`overlay.rs:1121-1131`](../agents/roomlerd/src/overlay.rs#L1121-L1131)). No overlay runtime
   exists to hold it, because the runtime is exactly what never came up.
 - **`roomler status`** prints it
-  ([`localclient.rs:2720-2742`](../agents/roomler-cli/src/localclient.rs#L2720-L2742)):
+  ([`localclient.rs:2724-2753`](../agents/roomler-cli/src/localclient.rs#L2724-L2753)):
 
   ```
     overlay ip  —
@@ -951,9 +951,9 @@ side now lets go of the other within seconds:
   up to 4 s more for its own spill (the second row).
 - That follower is the watch's to spill, not the owner's gate's. The gate reads
   no follower on a pass that the owner's own full queue shuts (the send
-  channel's term comes first in both DC pumps, `agents/roomlerd/src/peer.rs:4736`, `:8785`).
+  channel's term comes first in both DC pumps, `agents/roomlerd/src/peer.rs:4740`, `:8789`).
   On the `dc_sink` path the FFmpeg pump waits on its own sink before the gate
-  (`agents/roomlerd/src/peer.rs:8619`), and a wedged owner reads nothing. Before
+  (`agents/roomlerd/src/peer.rs:8623`), and a wedged owner reads nothing. Before
   #5081 a full follower held the release, so the owner's viewer and a
   follower's viewer gone together starved a third, healthy viewer until the
   owner's session ended. The R8 stage path reads its followers on every pass
@@ -962,7 +962,7 @@ side now lets go of the other within seconds:
   closed, re-dispatches (joins a pipeline, or runs a pump of its own) only
   while its own viewer may be served (#5081). Both DC session dispatchers
   await `FollowerGuard::detached_for` (`agents/roomlerd/src/media_share.rs:1638`;
-  `agents/roomlerd/src/peer.rs:3916`, `:4034`), which after the detach reads
+  `agents/roomlerd/src/peer.rs:3920`, `:4038`), which after the detach reads
   the session's peer every 250 ms (`until_a_pump_may_start`,
   `agents/roomlerd/src/media_share.rs:1908`). So the spill no longer opens a
   capture and an encoder (and on a portal host without a restore token a

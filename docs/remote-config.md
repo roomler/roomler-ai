@@ -653,7 +653,7 @@ is a tribool carried as a word, which the server reads with `pushed_tribool` and
 keeps in one spelling (`crates/modules/fleet/src/remote_config.rs:458`).
 It needs `MANAGE_AGENTS` alone. It reports `needs_restart`, because that read
 reaches it through the config fallbacks, registered once per process
-(`agents/roomlerd/src/app.rs:4662`).
+(`agents/roomlerd/src/app.rs:4665`).
 
 | pushed `ice_host_ipv6` | what the device's key becomes | what its sessions and tunnels offer after the restart |
 |---|---|---|
@@ -770,9 +770,9 @@ restart` under exec's own gates.
 
 **After the restart, a pushed value reaches what a local edit reaches.** A push
 writes the file that the daemon holding the control socket loaded at its start
-(`RemoteConfigServices::new`, `agents/roomlerd/src/app.rs:5459`, in the `run_cmd`
-that registered that file's fallbacks at `:4662`). `roomler config set` writes the
-same file (`config_set`, `agents/roomlerd/src/localapi_state.rs:1745`), so the
+(`RemoteConfigServices::new`, `agents/roomlerd/src/app.rs:5468`, in the `run_cmd`
+that registered that file's fallbacks at `:4665`). `roomler config set` writes the
+same file (`config_set`, `agents/roomlerd/src/localapi_state.rs:1782`), so the
 next start reads either the same way:
 
 - that daemon's own sessions and tunnels read the value as `ICE_HOST_IPV6`'s
@@ -785,7 +785,7 @@ next start reads either the same way:
   file: the machine's for a SYSTEM worker, the person's for the person's
   (`pick_config_path`, `agents/roomlerd/src/app.rs:1191`). The service hands on
   only a value its own environment sets
-  (`agents/roomlerd/src/win_service/supervisor.rs:2110`);
+  (`agents/roomlerd/src/win_service/supervisor.rs:2113`);
 - on a two-row Mac, the default, each half is its own enrollment with its own
   control socket and its own file, so a push writes the file of the half whose
   row it goes to: the root half's for its `-daemon` row, the per-user half's for
@@ -1026,25 +1026,25 @@ which the daemon still refuses on the same terms as a local request.
    install does not have). Design A (the operator, 2026-10-25) admits two: the
    listing, and `ConfigSet` of exactly the keys that are the console person's
    own call — the table `localapi::CONSOLE_PERSON_KEYS`
-   (`crates/localapi/src/lib.rs:3745`): where incoming files land, whether a
+   (`crates/localapi/src/lib.rs:3749`): where incoming files land, whether a
    controller may record, keep busy, privacy mode, lock on end, display match,
    the browser check, what a session may use, external access. Where
    recordings are saved stays root's on a root-mode install, pending a check
    of the folder each time a recording starts. **Gate 4 is not among them.**
    `exec_enabled`, `ssh_enabled` and `remote_config_enabled` are served
    read-only there (`ConfigEntry::read_only = "root_only"`, `person_view`,
-   `:4087`), and a `ConfigSet` of them is refused by name with the
-   administrator's command (`not_on_the_person_socket_for_key`, `:4131`): on a
+   `:4091`), and a `ConfigSet` of them is refused by name with the
+   administrator's command (`not_on_the_person_socket_for_key`, `:4135`): on a
    root-mode install gate 4 stays `sudo roomler config set exec_enabled true`,
    on both OSes. The pane shows the root daemon's value of the switch, marked,
    instead of another daemon's — on a two-half Mac the machine-side rows come
    from the root half and the session rows from the worker
    (`config_surface::Owner`, `crates/agent-core/src/config_surface.rs:212`;
-   `merge_two_halves`, `agents/roomler-desktop/src/commands.rs:1015`; the table
+   `merge_two_halves`, `agents/roomler-desktop/src/commands.rs:1020`; the table
    in [desktop-companion.md](desktop-companion.md) §5) — and a daemon older
    than design A, which still refuses the listing, gets the administrator's
    path in place of rows (`root_daemon_only`,
-   `agents/roomler-desktop/src/commands.rs:1436`). Whether the person at the
+   `agents/roomler-desktop/src/commands.rs:1441`). Whether the person at the
    seat may switch gate 4 on a root-mode install — Windows' pipe lets every
    interactive user — is the policy call still open on #2871.
 

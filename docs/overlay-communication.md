@@ -110,7 +110,7 @@ numbers. On `rc:overlay.join` the server looks the machine up by
   capability vector, the warm relay. So a node that joins again mid-session
   (a control-WS Reattach, or an exit whose setup changed its offer, #3562)
   follows the join with what it wiped (`rejoin_plan`,
-  `crates/tunnel-core/src/overlay/runtime.rs:4865`), and an exit's re-offer
+  `crates/tunnel-core/src/overlay/runtime.rs:4875`), and an exit's re-offer
   reaches the admin row and every peer at once
   ([`overlay-exit-nodes.md`](./overlay-exit-nodes.md#the-offer-follows-the-setup-3562)).
   The rehydrate updates a node only while that node is live: both of its
@@ -254,7 +254,7 @@ WireGuard device, the TUN and every carrier running, one runtime per tenant
 re-attaches it (`OverlayEvent::Reattach`, `:277`) instead of starting another,
 the runtime joins again, and the full netmap the server answers that join with
 is the reconcile: whatever the runtime still holds that the netmap no longer
-lists is pruned (`crates/tunnel-core/src/overlay/runtime.rs:4428`). What the
+lists is pruned (`crates/tunnel-core/src/overlay/runtime.rs:4438`). What the
 device's own peer list says in between is in
 [§8](#the-peer-list-while-the-control-socket-is-down-4367).
 
@@ -742,7 +742,7 @@ does instead:
 
 - The overlay runtime asks firewalld, then ufw, what governs its adapter,
   once the adapter is up and every ten minutes
-  ([`runtime.rs:2385`](../crates/tunnel-core/src/overlay/runtime.rs#L2385),
+  ([`runtime.rs:2395`](../crates/tunnel-core/src/overlay/runtime.rs#L2395),
   [`hostfw.rs:220`](../crates/tunnel-core/src/overlay/hostfw.rs#L220)), off
   the run loop.
 - The answer is `HostFirewallStatus`
@@ -750,7 +750,7 @@ does instead:
   `firewall-cmd --info-zone` ([`hostfw.rs:45`](../crates/tunnel-core/src/overlay/hostfw.rs#L45))
   or `ufw status verbose` ([`hostfw.rs:130`](../crates/tunnel-core/src/overlay/hostfw.rs#L130)).
 - `roomler status` prints it only when the firewall limits what a mesh peer
-  reaches ([`localclient.rs:3258`](../agents/roomler-cli/src/localclient.rs#L3258)):
+  reaches ([`localclient.rs:3272`](../agents/roomler-cli/src/localclient.rs#L3272)):
 
   ```text
     host fw     firewalld has roomler0 in no zone, so the default zone public applies: mesh peers reach only dhcpv6-client, ssh here
@@ -1159,7 +1159,7 @@ network and the node that sent the frame. Its overlay-ACL line,
 
 ⚠️ **Since rc.400 the always-on floor opens `/derp` on every node at startup**
 (`ROOMLERD_OVERLAY_DERP_FLOOR`, default on;
-`crates/tunnel-core/src/overlay/runtime.rs:2871`), so that DERP can carry every
+`crates/tunnel-core/src/overlay/runtime.rs:2881`), so that DERP can carry every
 fresh pair from birth while better tiers upgrade over it. A DERP verdict from the
 server opens it mid-run too (below). The lazy rule below is what a node does with
 the floor switched off.
@@ -1669,8 +1669,8 @@ match this node`), and an org-relay grant that needs them is refused.
   while the router read online. A wave now also restores them:
   - **What is defended.** Per installed peer, the subnets its crypto-router
     entry holds (what install routed, `WgDevice::peer_subnets`, read on the
-    select loop at `crates/tunnel-core/src/overlay/runtime.rs:3770` and
-    `crates/tunnel-core/src/overlay/runtime.rs:4005`) that the network map
+    select loop at `crates/tunnel-core/src/overlay/runtime.rs:3780` and
+    `crates/tunnel-core/src/overlay/runtime.rs:4015`) that the network map
     still approves (`defended_subnets_of`,
     `crates/tunnel-core/src/overlay/runtime/route_guard.rs:139`). An approved
     subnet that no install has routed yet is not defended: an OS route with
@@ -1786,7 +1786,7 @@ match this node`), and an org-relay grant that needs them is refused.
     in such a moment is back that much later. A waiting thread of a higher priority was
     no better.
   - **A wave that comes back late writes nothing.** The end of the overlay is told to it
-    at once (`crates/tunnel-core/src/overlay/runtime.rs:4893`, and when the run is given up), and
+    at once (`crates/tunnel-core/src/overlay/runtime.rs:4903`, and when the run is given up), and
     every step (`goes_on`, `route_pass.rs:125`) and every write (`may_write`,
     `route_pass.rs:138`) asks. On Windows the ask stands in one place, in front of the
     calls that change something (`changes`, `crates/tunnel-core/src/overlay/route_calls.rs:20`).
@@ -1794,7 +1794,7 @@ match this node`), and an org-relay grant that needs them is refused.
     Windows already has cannot be taken back: the daemon's stop leaves it 3 s before the
     routes are taken out, and the next start's purge takes out what came later still.
   - **What is owed** (`owed`, `route_pass.rs:278`; the loop's arm,
-    `crates/tunnel-core/src/overlay/runtime.rs:3928`) is of the routes as they are when it begins. On Linux
+    `crates/tunnel-core/src/overlay/runtime.rs:3938`) is of the routes as they are when it begins. On Linux
     and macOS a change that finds a wave out is dropped, as before.
   - **Logs.** A step that took a second or more is one WARN, `overlay: the route guard's
     pass waited on this step`, with `step`, `step_ms`, the slowest `call` in it and
@@ -1932,8 +1932,8 @@ match this node`), and an org-relay grant that needs them is refused.
   So the child usually exits before the daemon's run loop has heard the stop,
   and #1867's WARN used to go out on every restart. The daemon now marks its
   stop as the first thing each arm of `run`'s shutdown `select!` does
-  (`roomlerd::note_stopping`, `agents/roomlerd/src/app.rs:6363`, `:6401`,
-  `:6413`). After the child exits, the supervisor waits out the first part of
+  (`roomlerd::note_stopping`, `agents/roomlerd/src/app.rs:6372`, `:6410`,
+  `:6422`). After the child exits, the supervisor waits out the first part of
   the backoff, at most 1 s (`STOP_GRACE`,
   `crates/tunnel-core/src/overlay/netstate.rs:1780`), before it says anything:
 
@@ -2416,8 +2416,8 @@ daemon reads it. No peer holds that address, so on #4117's code `ping <self>`
 on the Mac got no answer, and neither did the Mac's own lookups of overlay
 names: MagicDNS listened on `<self>:53`, and since #5308 a query to that port is
 handed to it ([magicdns.md](magicdns.md#macos-port-53-is-the-virtual-machines-5308))
-(`crates/tunnel-core/src/overlay/runtime.rs:2695`), and macOS sends the overlay
-zone there (`runtime.rs:2730`, then
+(`crates/tunnel-core/src/overlay/runtime.rs:2705`), and macOS sends the overlay
+zone there (`runtime.rs:2740`, then
 `crates/tunnel-core/src/overlay/dns.rs:712`). Linux and Windows deliver such a
 packet through their kernel's local route for the address, and the daemon
 never sees it.
@@ -2454,7 +2454,7 @@ flowchart TD
 * **The utun's own address** is the one it was brought up with, read once, at
   the bring-up (`SelfDelivery`, `tun.rs:8288`, from `up_with` at
   `tun.rs:6169`). It does not change while the utun lives: a runtime whose
-  netmap names another address exits for a rebuild (`runtime.rs:4392`), and
+  netmap names another address exits for a rebuild (`runtime.rs:4402`), and
   the daemon reuses a utun only for the same address. Each utun hands back only
   its own address; a sibling org's utun hands back its own.
 * **IPv6.** macOS routes the derived IPv6 as a local address, and still, on
@@ -2522,7 +2522,7 @@ to a third, with a live SSH session on it, while `roomler peers` on each printed
 control socket was down, under a rule written before the runtime outlived it.
 
 Each org's list is now decided by that org's own control socket and runtime (`fn peers`,
-`agents/roomlerd/src/localapi_state.rs:1353`, through `Listing`, `:2871`):
+`agents/roomlerd/src/localapi_state.rs:1390`, through `Listing`, `:2908`):
 
 | That org's control socket | Its overlay runtime | Listed |
 |---|---|---|
@@ -2536,9 +2536,9 @@ Each org's list is now decided by that org's own control socket and runtime (`fn
   `overlay::runtime_alive` (`agents/roomlerd/src/overlay.rs:124`): the tenant's
   runtime slot exists and its event channel is open. The daemon builds its
   LocalAPI state only with that probe (`DaemonState::for_daemon`,
-  `localapi_state.rs:615`, from `agents/roomlerd/src/app.rs:5720`); the
+  `localapi_state.rs:615`, from `agents/roomlerd/src/app.rs:5729`); the
   constructor without one is test-only.
-- **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1109`) is
+- **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1113`) is
   additive. Its `since_ms` is when this device lost that socket, stamped by the
   connection's guard before its flag drops
   (`agents/roomlerd/src/signaling.rs:1152`); the server's last frame came at most
@@ -2558,7 +2558,7 @@ Each org's list is now decided by that org's own control socket and runtime (`fn
   so by its label the next org to take it was shown the left org's peers.
 - **What reads it.** `roomler peers` prints the rows as it always did, then one
   line per org whose socket is down and which columns are live
-  (`control_down_lines`, `agents/roomler-cli/src/localclient.rs:3432`):
+  (`control_down_lines`, `agents/roomler-cli/src/localclient.rs:3446`):
 
   ```
     control plane unreachable (lost 12m ago): peers listed from what this device's mesh still holds.
@@ -2568,7 +2568,7 @@ Each org's list is now decided by that org's own control socket and runtime (`fn
   `--json` carries the mark on each kept peer, and the desktop app draws a kept
   peer's dot amber ([desktop-companion.md](desktop-companion.md#the-companions-side)).
   A remote-control session's relay-tier cap (`overlay_remote_is_relay_tier`,
-  `agents/roomlerd/src/peer.rs:2334`) and the carrier readers of FR-128 and
+  `agents/roomlerd/src/peer.rs:2338`) and the carrier readers of FR-128 and
   FR-148 read the live carrier instead of an unknown peer: a session on a relay
   stays capped through the outage rather than going uncapped at its next 5 s
   recheck.
@@ -2577,6 +2577,64 @@ Each org's list is now decided by that org's own control socket and runtime (`fn
   an outage, so a newer CLI prints `(no peers)` as before.
 
 ---
+
+### A daemon that starts beside the one before it (#3473)
+
+On a busy Windows computer a daemon that was told to end can stay for a minute and
+longer. Until it is gone it has the network adapter, the UDP port and the overlay
+address. A daemon that starts meanwhile and asks for them is refused the adapter and
+given the next port. So its mesh waits, for five minutes at most, and nothing else of it
+does.
+
+```mermaid
+sequenceDiagram
+    participant S as the service
+    participant O as the old worker
+    participant N as the new worker
+    participant C as the server
+    S->>O: stop
+    Note over O: told to stop, not gone yet
+    S->>N: start, with the word "4711:born" in its environment
+    N->>C: online: remote desktop, terminal, commands
+    N->>C: rc:overlay.leave
+    Note over C: the peers see the device offline in the mesh
+    Note over N: one thread waits for process 4711
+    O-->>N: gone
+    N->>C: rc:overlay.join, with the usual port and address
+    C->>N: the netmap, and the adapter is made
+```
+
+| What | Where |
+|---|---|
+| The service keeps each worker it has ended until that one is gone, and names the two oldest to the SYSTEM worker it starts, by process id and time of birth. A signed-in person's worker is started as always. If Windows refuses the start with that word, the worker is started without it at once (`start_told`) | `Ended`, `agents/roomlerd/src/win_service/supervisor/ended.rs:23` |
+| The worker takes the word, `ROOMLERD_LEAVING`, out of its environment before it starts any thread, so no program of its own has it. Only the worker that the service starts as SYSTEM takes it: any other one throws it away | `take_word`, `crates/tunnel-core/src/leaving.rs:104` |
+| One thread waits for the processes, in one call to Windows. A process with another birth than the one named is somebody else's and is not waited for | `see_out`, `leaving.rs:367` |
+| Each organization's runtime says that the device left the mesh and joins once the old worker is gone. Both go over one control connection in that order, and a new connection hears the leave first | `after_the_last_daemon`, `crates/tunnel-core/src/overlay/runtime/begin.rs:29` |
+| The device's own relay and the port that a browser on this computer asks wait too, for as long at most | `bind_after`, `agents/roomlerd/src/relay_server.rs:146`; `serve`, `rc_local_turn.rs:232` |
+| A remote desktop session offers no address of the old worker's adapter meanwhile. Its setup waits 3 s at most to be told them | `StillTheirs`, `agents/roomlerd/src/rc_overlay.rs:915` |
+
+`roomler status`, `roomler peers` and the app say what the mesh waits for and since
+when. After five minutes they add that a restart of Windows ends it. The log says it as
+the wait begins, after one minute, after five, after ten, then once an hour, and as the
+old worker is gone. While the old worker still has the local pipe, the status cannot be
+asked and the log is the place to look.
+
+**An old worker that never goes.** After five minutes (`AT_MOST`, `leaving.rs:53`) the
+mesh waits no longer and tries, as it does without the word:
+
+| What | When it is free | When the old worker still has it |
+|---|---|---|
+| the network adapter | the mesh comes up, beside the old worker | the try fails, and the control connection starts the next one with its keepalive, every 25 s. The status keeps the reason. The mesh is back by itself once the old worker is gone |
+| the mesh's UDP port | the usual one | the next one, until the daemon starts again |
+| the relay's port | the relay serves | this device is no relay until the old worker is gone, and one from then on |
+| the port that a browser on this computer asks | the usual one | the next one, which the browser asks too, and the usual one once the old worker is gone |
+
+With nobody leaving there is no word, and a start is what it always was. Linux and macOS
+have no such wait: there a process is gone when it has ended.
+
+The adapter is made on a thread of its own in every case (`make_tun`,
+`runtime/begin.rs:70`). Windows takes a second or two for one, and up to 23 s to refuse
+one that is not free, and no other work of the daemon waits for that.
 
 ## 9. Configuration reference
 
