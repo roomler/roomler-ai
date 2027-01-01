@@ -439,6 +439,43 @@ impl Drop for LocalDescriptor {
     }
 }
 
+/// #3473 — is SYSTEM or Administrators the owner of the file at `path`? Only an
+/// elevated process can give a file either of them, so a file with another owner is
+/// what some account made for itself.
+pub fn owned_by_the_system(path: &std::path::Path) -> Result<bool, String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{IsWellKnownSid, OWNER_SECURITY_INFORMATION};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let (mut owner, mut sd): (PSID, _) = (std::ptr::null_mut(), std::ptr::null_mut());
+    // SAFETY: a NUL-terminated path and out-params; `owner` points into the
+    // descriptor, which the guard below frees.
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != 0 {
+        return Err(format!(
+            "reading the owner of {} failed (win32 error {rc})",
+            path.display()
+        ));
+    }
+    let _sd = LocalDescriptor(sd);
+    // SAFETY: `owner` is null or a SID in the live descriptor.
+    Ok(!owner.is_null()
+        && [WinLocalSystemSid, WinBuiltinAdministratorsSid]
+            .iter()
+            .any(|&kind| unsafe { IsWellKnownSid(owner, kind) } != 0))
+}
+
 /// FR-150 P1a — may a medium copy of this process's token
 /// ([`restricted_medium_copy`]) write and delete the file at `path`, by the
 /// file's own security descriptor? A per-user process asks it of its task's
