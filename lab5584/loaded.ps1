@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'; $pf = "$env:ProgramFiles\Roomler"; $exe = "$pf\
 Get-Content lab5584/loaded-bars.txt
 function Say($s) { "{0:HH:mm:ss.fff} {1}" -f [DateTime]::UtcNow, $s }
 Add-Type -TypeDefinition @'
-using System; using System.Collections.Generic; using System.Diagnostics; using System.Threading; using Microsoft.Win32;
+using System; using System.Collections.Generic; using System.Diagnostics; using System.Runtime.InteropServices; using System.Threading; using Microsoft.Win32;
 public class Eye { // above everything: raises our programs from their birth, and reads the store
   public static List<string> Seen = new List<string>(); public static volatile bool Stop; public static DateTime Born; public static string Name, Mine, Gone; static Thread t;
   public static string Store() { int mine = 0, old = 0, other = 0; using (var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules")) foreach (var n in k.GetValueNames()) { var v = k.GetValue(n, null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string; if (v == null || !v.Contains("|Name=" + Name + "|")) continue; var l = v.ToLowerInvariant(); if (l.Contains("|app=" + Mine.ToLowerInvariant() + "|")) mine++; else if (l.Contains("|app=" + Gone.ToLowerInvariant() + "|")) old++; else other++; } return "ours " + mine + " old " + old + " other " + other; }
@@ -12,7 +12,16 @@ public class Eye { // above everything: raises our programs from their birth, an
     t = new Thread(() => { while (!Stop) { foreach (var p in Process.GetProcessesByName("roomlerd")) { if (done.Add(p.Id)) { try { p.PriorityClass = ProcessPriorityClass.High; } catch {} if (Born == DateTime.MinValue) Born = DateTime.UtcNow; } p.Dispose(); }
         if ((DateTime.UtcNow - look).TotalMilliseconds >= 100) { look = DateTime.UtcNow; string s; try { s = Store(); } catch (Exception e) { s = "not read: " + e.Message; } if (s != last) { last = s; lock (Seen) Seen.Add(look.ToString("o") + "\t" + s); } } Thread.Sleep(10); } });
     t.Priority = ThreadPriority.Highest; t.Start(); }
-  public static void End() { Stop = true; t.Join(); } }
+  public static void End() { Stop = true; t.Join(); }
+  // the start is asked for by this process itself: sc.exe is a console program, and its console would wait for the load's end
+  [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr OpenSCManagerW(string m, string d, uint access);
+  [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr OpenServiceW(IntPtr m, string n, uint access);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool StartServiceW(IntPtr s, uint n, IntPtr a);
+  [DllImport("kernel32.dll")] static extern bool GetSystemTimes(out long i, out long k, out long u);
+  public static volatile string Said; static readonly IntPtr svc = OpenServiceW(OpenSCManagerW(null, null, 1), "Roomler", 0x14);
+  public static void Ask() { Said = "no answer yet"; var q = new Thread(() => { var w = Stopwatch.StartNew(); bool ok = StartServiceW(svc, 0, IntPtr.Zero); int e = LastError(); Said = (ok ? "started" : "error " + e) + " after " + Math.Round(w.Elapsed.TotalSeconds, 1) + " s"; }); q.Priority = ThreadPriority.Highest; q.Start(); }
+  static int LastError() { return new System.ComponentModel.Win32Exception().NativeErrorCode; }
+  public static long[] Times() { long i, k, u; GetSystemTimes(out i, out k, out u); return new long[] { i, k + u }; } }
 '@
 [Eye]::Name = $name; [Eye]::Mine = $exe; [Eye]::Gone = $gone
 [Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'RealTime'
@@ -25,19 +34,21 @@ function Calls($from) { # every netsh since then: its line, its birth and its en
   $b = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4688; StartTime = $from } -EA SilentlyContinue | ForEach-Object { $x = ([xml]$_.ToXml()).Event.EventData.Data; [pscustomobject]@{ At = $_.TimeCreated.ToUniversalTime(); Id = ($x | Where-Object Name -eq 'NewProcessId').'#text'; File = ($x | Where-Object Name -eq 'NewProcessName').'#text'; Line = ($x | Where-Object Name -eq 'CommandLine').'#text'; End = $null; Code = $null } } | Where-Object { $_.File -like '*\netsh.exe' } | Sort-Object At)
   $e = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4689; StartTime = $from } -EA SilentlyContinue | ForEach-Object { $x = ([xml]$_.ToXml()).Event.EventData.Data; [pscustomobject]@{ At = $_.TimeCreated.ToUniversalTime(); Id = ($x | Where-Object Name -eq 'ProcessId').'#text'; File = ($x | Where-Object Name -eq 'ProcessName').'#text'; Code = ($x | Where-Object Name -eq 'Status').'#text' } } | Where-Object { $_.File -like '*\netsh.exe' } | Sort-Object At)
   foreach ($c in $b) { $z = $e | Where-Object { $_.Id -eq $c.Id -and $_.At -ge $c.At } | Select-Object -First 1; if ($z) { $c.End = $z.At; $c.Code = $z.Code } }; $b }
+# eight programs that only count, with no console of their own
+Set-Content spin.cs 'class S { static void Main() { var w = System.Diagnostics.Stopwatch.StartNew(); while (w.Elapsed.TotalSeconds < 600) { } } }'; & "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe "/out:$PWD\spin.exe" spin.cs; if (-not (Test-Path spin.exe)) { 'VOID: no load'; exit 0 }
 $rows = @()
 function Row($kind, $n) {
   Stop-It; $null = netsh.exe advfirewall firewall delete rule "name=$name"; if ($kind -eq 'O') { $null = netsh.exe advfirewall firewall add rule "name=$name" dir=in action=allow protocol=udp "program=$gone" }; Start-Sleep 1
   $before = [Eye]::Store(); $want = if ($kind -eq 'O') { 'ours 0 old 1 other 0' } else { 'ours 0 old 0 other 0' }; $load = $kind -in 'M', 'O'; $sp = @()
-  $from = Get-Date; [Eye]::Go(); if ($load) { $sp = foreach ($i in 1..8) { $p = Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile', '-Command', "`$w=[Diagnostics.Stopwatch]::StartNew();while(`$w.Elapsed.TotalSeconds -lt 600){}"; $p.PriorityClass = 'AboveNormal'; $p }; Start-Sleep 4 }
-  $asked = [DateTime]::UtcNow; $q = Start-Process sc.exe -ArgumentList 'start', 'Roomler' -WindowStyle Hidden -PassThru; $null = $q.Handle; try { $q.PriorityClass = 'High' } catch {}
-  $left = 8; if ($load) { while (([DateTime]::UtcNow - $asked).TotalSeconds -lt 90) { Start-Sleep -Milliseconds 100 }; $left = @($sp | Where-Object { -not $_.HasExited }).Count; $sp | Stop-Process -Force; $off = [DateTime]::UtcNow; Start-Sleep 60 } else { $off = $asked; Start-Sleep 20 }
+  $from = Get-Date; [Eye]::Go(); if ($load) { $sp = foreach ($i in 1..8) { $p = Start-Process "$PWD\spin.exe" -PassThru; $p.PriorityClass = 'AboveNormal'; $p }; Start-Sleep 4 }
+  $asked = [DateTime]::UtcNow; $b0 = [Eye]::Times(); [Eye]::Ask()
+  $left = 8; if ($load) { while (([DateTime]::UtcNow - $asked).TotalSeconds -lt 90) { Start-Sleep -Milliseconds 100 }; $left = @($sp | Where-Object { -not $_.HasExited }).Count; $b1 = [Eye]::Times(); $sp | Stop-Process -Force; $off = [DateTime]::UtcNow; Start-Sleep 60 } else { $off = $asked; Start-Sleep 20 }
   $back = $null; if ($kind -eq 'L') { $null = netsh.exe advfirewall firewall delete rule "name=$name"; $out = [DateTime]::UtcNow; $w = [Diagnostics.Stopwatch]::StartNew(); while ($w.Elapsed.TotalSeconds -lt 90) { Start-Sleep -Milliseconds 200; if (-not $back -and [Eye]::Store() -like 'ours 1 *') { $back = [Math]::Round($w.Elapsed.TotalSeconds, 1) } } }
   $end = [Eye]::Store(); [Eye]::End(); $born = if ([Eye]::Born -gt [DateTime]::MinValue) { [Math]::Round(([Eye]::Born - $asked).TotalSeconds, 1) } else { $null }; Start-Sleep 2
   $calls = @(Calls $from); $mine = @($calls | Where-Object { $kind -ne 'L' -or $_.At -lt $out.AddSeconds(-1) -or $_.At -gt $out.AddSeconds(1) })
   $beside = 0; for ($i = 1; $i -lt $mine.Count; $i++) { for ($j = 0; $j -lt $i; $j++) { if (-not $mine[$j].End -or $mine[$j].End -gt $mine[$i].At) { $beside++; break } } }
-  $void = if ($before -ne $want) { "the store before: $before" } elseif ($left -ne 8) { "$left of 8 busy to the end" } elseif ($null -eq $born) { 'no process of the service' } else { '' }
-  ''; Say "ROW $Who $kind$n $(if ($void) { "VOID $void" }) | before: $before | service born $born s after it was asked for | load off at $([Math]::Round(($off - $asked).TotalSeconds, 1)) s | AT THE END: $end | netsh $($mine.Count), beside another $beside$(if ($kind -eq 'L') { " | back after $back s" })"
+  $void = if ($before -ne $want) { "the store before: $before" } elseif ($left -ne 8) { "$left of 8 busy to the end" } elseif ($null -eq $born) { 'no process of the service' } elseif ($load -and $born -gt 30) { 'the service was born too late for the load' } else { '' }
+  ''; Say "ROW $Who $kind$n $(if ($void) { "VOID $void" }) | before: $before | service born $born s after it was asked for ($([Eye]::Said)) | $(if ($load) { "idle $([Math]::Round(100 * ($b1[0] - $b0[0]) / [Math]::Max(1, $b1[1] - $b0[1]), 1)) %, " })load off at $([Math]::Round(($off - $asked).TotalSeconds, 1)) s | AT THE END: $end | netsh $($mine.Count), beside another $beside$(if ($kind -eq 'L') { " | back after $back s" })"
   [Eye]::Seen | ForEach-Object { $a = $_ -split "`t"; "   store {0,7:n1} s  {1}" -f ([DateTime]::Parse($a[0], $null, 'RoundtripKind') - $asked).TotalSeconds, $a[1] }
   $mine | ForEach-Object { "   netsh {0,7:n1} s  ended {1}, code {2}: {3}" -f ($_.At - $asked).TotalSeconds, $(if ($_.End) { '{0:n1} s' -f ($_.End - $asked).TotalSeconds } else { 'not' }), $_.Code, ($_.Line -replace '^.*advfirewall firewall ', '') }
   Get-ChildItem "$env:ProgramData\roomler\roomler\service-logs\roomlerd-service.log*" -EA SilentlyContinue | Get-Content | Select-String -Pattern 'firewall' | Where-Object { $m = [regex]::Match($_.Line, '\d{4}-\d\d-\d\dT[\d:.]+Z'); $m.Success -and [DateTime]::Parse($m.Value, $null, 'RoundtripKind') -ge $asked.AddSeconds(-1) } | ForEach-Object { "   log  $($_.Line.Substring(0, [Math]::Min(330, $_.Line.Length)))" }

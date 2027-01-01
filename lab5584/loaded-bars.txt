@@ -10,8 +10,10 @@ M  (5 a runner) no rule of ours stands before the start.
 O  (2 a runner) one of our name stands for a folder that is no more.
 C  (1 a runner) as M, without load.
 L  (1 a runner) without load; 20 s after the rule stood the lab takes it out. Read for 90 s more, nothing is started again.
-V1 a row counts if the store was as said when the service was asked to start, all eight programs were busy to the load's end and the
-   service's process was born. Otherwise VOID. Fewer than 4 M rows that count on a runner: that runner is VOID.
+V1 a row counts if the store was as said when the service was asked to start, all eight programs were busy to the load's end, and the
+   service's process was born within 30 s of that, so that it met the load. Otherwise VOID. Fewer than 4 M rows that count on a runner: VOID.
+   (Run 53130722125 had no such bar. There sc.exe itself waited for the load's end, the service was born after it, and the fault did not
+   show in 10 M rows of 10. That run says nothing of a busy start. Here the lab asks Windows itself, without sc.exe.)
 R1 old, M: no rule of ours stands at the end in at least 4 of 5 rows on each runner. Otherwise the fault does not show here, and the
    green of "new" proves nothing.
 G1 new, M: in EVERY row that counts exactly one rule of ours, for our program, stands at the end. One that does not: RED.

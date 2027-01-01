@@ -3,22 +3,20 @@ name: lab-5584-loaded
 on:
   push:
     branches: [lab/5584-loaded]
-permissions: { contents: read }
+permissions: { contents: read, actions: read }
 env: { GH_TOKEN: "${{ github.token }}", PUBV: 0.4.273 }
 jobs:
   old:
-    needs: build
-    if: ${{ !cancelled() }}
     name: old ${{ matrix.n }}
     runs-on: windows-2025
     timeout-minutes: 60
-    strategy: { fail-fast: false, matrix: { n: [1, 2] } }
+    strategy: { fail-fast: false, max-parallel: 1, matrix: { n: [1, 2] } }
     steps: &rows
       - uses: actions/checkout@v4
         with: { sparse-checkout: lab5584 }
       - if: ${{ startsWith(github.job, 'new') }}
         uses: actions/download-artifact@v4
-        with: { name: exe, path: exe }
+        with: { name: exe, path: exe, run-id: 53130722125, github-token: "${{ github.token }}" }
       - name: the package
         shell: bash
         run: |
@@ -34,27 +32,9 @@ jobs:
       - name: the rows
         shell: pwsh
         run: ./lab5584/loaded.ps1 -Who ${{ startsWith(github.job, 'new') && 'new' || 'old' }}
-  build:
-    name: the change, built
-    runs-on: windows-2025
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-      - name: the daemon, without its two vendored video libraries
-        shell: pwsh
-        env: { CMAKE_POLICY_VERSION_MINIMUM: "3.5", LIBCLANG_PATH: 'C:\Program Files\LLVM\bin' }
-        run: |
-          cargo build -p roomlerd --release --features "full-hw,system-context,overlay-l3,overlay-netstack,ssh-server"
-          if ($LASTEXITCODE) { exit 1 }
-          New-Item -ItemType Directory exe | Out-Null; Copy-Item target\release\roomlerd.exe exe
-          "built from $(git rev-parse HEAD), winfw.rs $(git rev-parse HEAD:crates/tunnel-core/src/winfw.rs), sha256 $((Get-FileHash exe\roomlerd.exe).Hash)" | Tee-Object exe\from.txt
-      - uses: actions/upload-artifact@v4
-        with: { name: exe, path: exe, retention-days: 3 }
   new:
-    needs: [build, old]
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
     name: new ${{ matrix.n }}
     runs-on: windows-2025
     timeout-minutes: 60
-    strategy: { fail-fast: false, matrix: { n: [1, 2] } }
+    strategy: { fail-fast: false, max-parallel: 1, matrix: { n: [1, 2] } }
     steps: *rows
