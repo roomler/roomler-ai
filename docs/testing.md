@@ -857,7 +857,7 @@ that are no administrators. A program of the test's own holds `roomlerd.exe` and
 update has to end with 1602, with the old version whole and registered, and to go through once that program is
 gone. It holds a file that stays the same: the update goes through. It has `roomlerd.exe` open and shares
 everything: it has to outlive the update and the uninstall. An update that fails at its last step has to put every
-file back. What the steps do is in
+file back. The entry that starts the desktop app at the sign-in is watched through an update and has to stay (#5445); the control is an update that moves no file aside, which takes it and writes it again. What the steps do is in
 [installation.md](installation.md#a-per-user-update-and-a-file-in-use-5367).
 
 **A standard user's per-user install (#3331).** One step of the main Windows job runs
