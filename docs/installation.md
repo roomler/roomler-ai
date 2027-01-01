@@ -1756,8 +1756,9 @@ sequenceDiagram
 - **All of the files or none** (`hide`, `aside.rs`). Where another program keeps one of them and does not let go within 5 s,
   none is hidden. Windows then asks as before, and names that program and ours.
 - **A run that ends while the files are hidden puts them back:** `ShowFilesOnCancel` and `ShowFilesOnError`. Where
-  `msiexec` itself is ended in that moment nobody does: the daemon that runs goes on, and no new one can start until the
-  next run of a package. One with windows puts them back first (`mend`); an update or a silent repair brings every file anew.
+  `msiexec` itself is ended in that moment nobody does: the daemon that runs goes on, and Roomler does not start
+  at a sign-in until the next run of the installer. An uninstall and a repair put them back first (`mend`), a silent one
+  too; an update brings every file anew.
 - **A repair stops the daemon,** and the account's task starts it again within about a minute, as after an update.
 - **A program of somebody else's that holds a file the repair replaces** ends it with 1602 before anything is changed,
   as it ends an update.

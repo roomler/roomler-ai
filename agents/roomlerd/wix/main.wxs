@@ -836,11 +836,12 @@
             <Custom Action='StopOverAHeldFile' Before='HideFilesFromLook'>
                 RoomlerHeldFiles AND (NOT Installed OR REINSTALL)
             </Custom>
-            <!-- #5633: right around Windows Installer's look, and nothing in between. Only
-                 with windows: a silent run is asked nothing. The two at the end of a run that
-                 failed or was cancelled do nothing where nothing is hidden. -->
+            <!-- #5633: right around Windows Installer's look, and nothing in between. A silent
+                 run is asked nothing: there the first one only puts back what a run that was
+                 cut off left aside. The two at the end of a run that failed or was cancelled
+                 do nothing where nothing is hidden. -->
             <Custom Action='HideFilesFromLook' Before='InstallValidate'>
-                (REMOVE="ALL" OR REINSTALL) AND NOT UPGRADINGPRODUCTCODE AND UILevel &gt; 2
+                (REMOVE="ALL" OR REINSTALL) AND NOT UPGRADINGPRODUCTCODE
             </Custom>
             <Custom Action='ShowFilesAfterLook' After='InstallValidate'>
                 RoomlerFilesHidden

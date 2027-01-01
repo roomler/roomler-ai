@@ -9006,11 +9006,7 @@ mod tests {
                 "no",
                 "InstallValidate",
             ),
-            (
-                include_str!("../wix/main.wxs"),
-                "yes",
-                "ListInstalledFiles",
-            ),
+            (include_str!("../wix/main.wxs"), "yes", "ListInstalledFiles"),
         ] {
             let words = wxs.split_whitespace().collect::<Vec<_>>().join(" ");
             let plan = format!(
@@ -9109,7 +9105,8 @@ mod tests {
     /// #5633 — our files are out of Windows Installer's own look and of nothing else: the
     /// step before it and the one behind it name `InstallValidate` itself, no other step
     /// does, and a run that ends in between puts them back. Never in an upgrade's removal
-    /// of the old product, and not where nobody can be asked.
+    /// of the old product. In a silent run too, which hides nothing and puts back what a run
+    /// that was cut off left aside.
     #[test]
     fn the_per_user_msi_hides_its_files_from_one_look_alone() {
         let wxs = include_str!("../wix/main.wxs");
@@ -9128,7 +9125,7 @@ mod tests {
         }
         for want in [
             "<Custom Action='HideFilesFromLook' Before='InstallValidate'> (REMOVE=\"ALL\" OR REINSTALL) \
-             AND NOT UPGRADINGPRODUCTCODE AND UILevel &gt; 2 </Custom>",
+             AND NOT UPGRADINGPRODUCTCODE </Custom>",
             "<Custom Action='ShowFilesAfterLook' After='InstallValidate'> RoomlerFilesHidden </Custom>",
             "<Custom Action='ShowFilesOnCancel' OnExit='cancel'> RoomlerFilesHidden </Custom>",
             "<Custom Action='ShowFilesOnError' OnExit='error'> RoomlerFilesHidden </Custom>",

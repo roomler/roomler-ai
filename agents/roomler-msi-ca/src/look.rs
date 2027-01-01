@@ -380,7 +380,10 @@ mod tests {
         }
         // One of another version, and a damaged text.
         let newer = |mode| replaces(mode, Some("0.4.276.0"), Some("0.4.275.0"), false);
-        assert_eq!(["omus", "emus", "dmus", "amus"].map(newer), [false, false, true, true]);
+        assert_eq!(
+            ["omus", "emus", "dmus", "amus"].map(newer),
+            [false, false, true, true]
+        );
         assert!(replaces("omus", None, None, false));
     }
 

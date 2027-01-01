@@ -579,10 +579,10 @@ jobs:
           }
           # #5367: our files out of the way of the copy. Rollback is 0x500, commit 0x600; one
           # step alone can end a run (no 0x40). #5631: in a repair as in an update.
-          # #5633: and out of Windows Installer's own look, in an uninstall and a repair that
-          # somebody sees. What a run that ends in between runs is at -2 (cancel) and -3 (error).
+          # #5633: and out of Windows Installer's own look, in an uninstall and a repair. What
+          # a run that ends in between runs is at -2 (cancel) and -3 (error).
           $update = 'WIX_UPGRADE_DETECTED OR RoomlerUnlisted OR REINSTALL'
-          $seen = '(REMOVE="ALL" OR REINSTALL) AND NOT UPGRADINGPRODUCTCODE AND UILevel > 2'
+          $seen = '(REMOVE="ALL" OR REINSTALL) AND NOT UPGRADINGPRODUCTCODE'
           foreach ($want in @('LookFirst', 0x41, 'NOT Installed OR REINSTALL'), @('StopOverAHeldFile', 0x1, 'RoomlerHeldFiles AND (NOT Installed OR REINSTALL)'), @('PutFilesBackOnRollback', 0x541, $update), @('MoveFilesAside', 0x441, $update), @('SettleFilesAside', 0x441, $update), @('ClearFilesAside', 0x641, 'NOT Installed OR REINSTALL'),
               @('HideFilesFromLook', 0x41, $seen), @('ShowFilesAfterLook', 0x41, 'RoomlerFilesHidden'), @('ShowFilesOnCancel', 0x41, 'RoomlerFilesHidden', 'ShowFilesAfterLook'), @('ShowFilesOnError', 0x41, 'RoomlerFilesHidden', 'ShowFilesAfterLook')) {
             $name, $type, $on, $entry = $want

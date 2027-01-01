@@ -315,6 +315,10 @@ fn hide_files(install: MSIHANDLE) -> u32 {
         until: no_wait::Deadline::after(HIDE_BOUND),
     };
     aside::mend(&disk, &run);
+    // A silent run is asked nothing, so nothing has to be hidden in it.
+    if property(install, "UILevel") == "2" {
+        return ERROR_SUCCESS;
+    }
     let began = Instant::now();
     while let Some(held) = files.iter().find(|file| is_held(&file.path)) {
         if began.elapsed() >= LET_GO_BOUND {
@@ -368,10 +372,11 @@ fn show_files(install: MSIHANDLE) -> u32 {
     ERROR_SUCCESS
 }
 
-/// #5633 — immediate, right before `InstallValidate`, on an uninstall and a repair with
-/// windows: Windows Installer finds no file of ours in use, so it asks nobody to close our
-/// own programs, and none of them is stopped for it. msiexec calls it with the install
-/// session's handle.
+/// #5633 — immediate, right before `InstallValidate`, on an uninstall and a repair: what a
+/// run that was cut off left aside goes back, for the steps behind it run our program.
+/// Then, with windows: Windows Installer finds no file of ours in use, so it asks nobody to
+/// close our own programs, and none of them is stopped for it. msiexec calls it with the
+/// install session's handle.
 #[unsafe(no_mangle)]
 pub extern "system" fn HideFilesFromLook(install: MSIHANDLE) -> u32 {
     guarded(install, "hide", "files may still be aside", || {
