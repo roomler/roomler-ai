@@ -4848,7 +4848,7 @@ the stricter of the person's and its own.
 Each org's row says what the worker has told the daemon from the connection's first
 message on (#3992). The hello and the heartbeat announce one snapshot: the worker's
 permissions, what it can record, its Remote Apps words and its audio, and the stricter
-`rc_*` floor ([`signaling.rs:9316`](../agents/roomlerd/src/signaling.rs#L9316)), built
+`rc_*` floor ([`signaling.rs:9344`](../agents/roomlerd/src/signaling.rs#L9344)), built
 into the caps by one function ([`:9386`](../agents/roomlerd/src/signaling.rs#L9386)).
 So a worker that has spoken before the hello, as it had 0.1 to 0.4 s before it on both
 restarts of the daemon measured in #3992, is on the row at once, rather than the root's
@@ -6351,9 +6351,9 @@ what `Busy` reads at that look:
 | one look, the download, the gate again, the install | `look_at_push`, `:4004`; `push_ends`, `:4144`; `keep_waiting`, `:4168` |
 | the periodic gate and its cap | `periodic_gate_with`, `:4258`; `decide_defer`, `:187` |
 | D6's backstop | `WedgeClock::due`, `:4724`; the quiet control path, `moved_within`, `:6347` |
-| the report | `report`, `:4753`; `update_wait_word`, `:4760`; on the caps, `agents/roomlerd/src/signaling.rs:9540` |
+| the report | `report`, `:4753`; `update_wait_word`, `:4760`; on the caps, `agents/roomlerd/src/signaling.rs:9568` |
 | the record behind `done` | `record_push`, `agents/roomlerd/src/updater.rs:4987`; `done_word`, `:5043` |
-| the verb | `update_wait_verb`, `:4952`; `advertises_update_wait`, `:4975`; on the caps, `agents/roomlerd/src/signaling.rs:9526` |
+| the verb | `update_wait_verb`, `:4952`; `advertises_update_wait`, `:4975`; on the caps, `agents/roomlerd/src/signaling.rs:9554` |
 | the switch | `UPDATE_DEADLINE`, `crates/tunnel-core/src/env.rs:305`; handed on with `LIVE_WORK_SWITCHES`, `:341` |
 
 - **The push.** A frame with no number reads as 900 s (Decision 12:
