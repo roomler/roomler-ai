@@ -95,6 +95,7 @@ pub(crate) mod controller;
 /// evidence about the PIPE? (pure; no clock, no I/O, and no kill switch —
 /// it replaced three).
 pub mod evidence;
+pub mod frame_share;
 /// FR-148 P1 — the pair memory's path model: the key that names the path, its
 /// own file (`path_memory.json`), the write at a close and the opening the
 /// model would take (pure).

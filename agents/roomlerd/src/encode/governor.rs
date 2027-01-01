@@ -4664,7 +4664,7 @@ mod tests {
         let used = EncoderHandle::new(
             Counting {
                 frames: 1,
-                ladder: None,
+                ..Default::default()
             },
             false,
             "gate",
@@ -4722,7 +4722,7 @@ mod tests {
             let mut g = at_divisor_3(Instant::now());
             let long_open = Counting {
                 frames: 90,
-                ladder: None,
+                ..Default::default()
             };
             let mut encoder = Some(EncoderHandle::new(long_open, threaded, "done"));
             let (mut encoded, mut keys) = (Vec::new(), Vec::new());

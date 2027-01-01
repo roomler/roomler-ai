@@ -18,9 +18,9 @@ fleet, and what the watch itself costs (measured, FR-65 AC1).
 | | |
 |---|---|
 | Verdict + bookkeeping | `encode::stall` (`agents/roomlerd/src/encode/stall.rs`) — a pure module on the **default** feature set, so `cargo test -p roomlerd --lib` covers it although the pump is behind `ffmpeg-encoder` |
-| The pump's sites | `peer.rs:7402` (the watch), `:7414` (the one phase list), `:8062` (the pass boundary), `:11160` (the heartbeat's rebase) |
-| Kill switch | `pump_stall_watch` / `ROOMLERD_PUMP_STALL_WATCH=0` (`encode/mod.rs:594`), restart required |
-| The bar | `pump_stall_warn_ms` / `ROOMLERD_PUMP_STALL_WARN_MS`, default 100 (`encode/mod.rs:682`) |
+| The pump's sites | `peer.rs:7402` (the watch), `:7414` (the one phase list), `:8063` (the pass boundary), `:11160` (the heartbeat's rebase) |
+| Kill switch | `pump_stall_watch` / `ROOMLERD_PUMP_STALL_WATCH=0` (`encode/mod.rs:595`), restart required |
+| The bar | `pump_stall_warn_ms` / `ROOMLERD_PUMP_STALL_WARN_MS`, default 100 (`encode/mod.rs:683`) |
 | Its own cost | `roomlerd stall-watch-cost` (`stall.rs:608`, §8) |
 | The census | `scripts/fr65-stall-census.sh`, a fleet-wide server read of `agent_logs` (§7) |
 
@@ -63,23 +63,23 @@ eleven exist only for the watch and cost nothing when it is off.
 
 | Phase | What it times | Work? | Timed when the watch is off? | Since |
 |---|---|---|---|---|
-| `capture` | `capturer.next_frame().await` (`peer.rs:8899`) — mostly **waiting for the screen to change**. With `capture_stage` on (FR-135 R4b) it is the take from the capture stage's slot, at most 16 ms, and the capture's own wait runs on the stage's thread ([remote-control.md §5.1g](remote-control.md#the-ffmpeg-datachannel-pump-captures-on-a-stage-behind-capture_stage-fr-135-r4b)) | no | yes (heartbeat average) | rc.88 |
-| `scale` | the downscale to the plan's box (`peer.rs:9601`) | yes | yes | P7 |
-| `encode` | the encode round trip (`peer.rs:10363`) | yes | yes | rc.88 |
-| `send` | framing and the hand-off to the send task (`peer.rs:10617`) | yes | yes | rc.88 |
+| `capture` | `capturer.next_frame().await` (`peer.rs:8900`) — mostly **waiting for the screen to change**. With `capture_stage` on (FR-135 R4b) it is the take from the capture stage's slot, at most 16 ms, and the capture's own wait runs on the stage's thread ([remote-control.md §5.1g](remote-control.md#the-ffmpeg-datachannel-pump-captures-on-a-stage-behind-capture_stage-fr-135-r4b)) | no | yes (heartbeat average) | rc.88 |
+| `scale` | the downscale to the plan's box (`peer.rs:9602`) | yes | yes | P7 |
+| `encode` | the encode round trip (`peer.rs:10365`) | yes | yes | rc.88 |
+| `send` | framing and the hand-off to the send task (`peer.rs:10615`) | yes | yes | rc.88 |
 | `apply` | a rate/dims change to an encoder that already exists (`timed_apply!`) | yes | yes | FR-65 P0 |
-| `open` | opening an encoder, first or rebuilt (`peer.rs:9739`) | yes | yes | #1279 |
-| `pace` | the cadence sleep when the encoder cannot hold the rate (`peer.rs:8883`) | **no** | no | #1327 |
+| `open` | opening an encoder, first or rebuilt (`peer.rs:9740`) | yes | yes | #1279 |
+| `pace` | the cadence sleep when the encoder cannot hold the rate (`peer.rs:8884`) | **no** | no | #1327 |
 | `stats` | the ICE pair and LAN-reason stats reads | yes | no | #1327 |
 | `ctrl` | the control DC's lock and `rc:video-info` send | yes | no | #1327 |
-| `swap` | adopting a finished background rebuild (`peer.rs:8222`) | yes | no | #1327 |
-| `gate` | the backpressure gate, including its skip-and-sleep (`peer.rs:8759`) | yes | no | #1327 |
-| `dc_lock` | waiting for the video DataChannel's mutex after an encode (`peer.rs:10563`) | yes | no | 2026-10-30 |
-| `enc_cmd` | encoder commands other than encode/apply/open: keyframe requests, the dims spec (`peer.rs:9484`, `:9896`, `:9914`, `:9933`) | yes | no | 2026-10-30 |
-| `close` | dropping an encoder — which **joins its thread** (`peer.rs:8104`, `:8412`, `:9833`, `:9966`) | yes | no | 2026-10-30 |
-| `recapture` | rebuilding the capturer: a flip's reopen, the error arm's backoff + reopen (`peer.rs:8370`, `:9188`). With `capture_stage` on, only the flip's ask to the stage: the stage reopens on its own thread, after an error too | yes | no | 2026-10-30 |
-| `poll` | an empty poll's 2 ms sleep, or the yield while the display is held (`peer.rs:9008`, `:9153`) | yes | no | 2026-10-30 |
-| `heartbeat` | the heartbeat block itself (`peer.rs:10747`) | yes | no | 2026-10-30 |
+| `swap` | adopting a finished background rebuild (`peer.rs:8223`) | yes | no | #1327 |
+| `gate` | the backpressure gate, including its skip-and-sleep (`peer.rs:8760`) | yes | no | #1327 |
+| `dc_lock` | waiting for the video DataChannel's mutex after an encode (`peer.rs:10561`) | yes | no | 2026-10-30 |
+| `enc_cmd` | encoder commands other than encode/apply/open: keyframe requests, the dims spec (`peer.rs:9485`, `:9897`, `:9915`, `:9934`) | yes | no | 2026-10-30 |
+| `close` | dropping an encoder — which **joins its thread** (`peer.rs:8105`, `:8413`, `:9834`, `:9967`) | yes | no | 2026-10-30 |
+| `recapture` | rebuilding the capturer: a flip's reopen, the error arm's backoff + reopen (`peer.rs:8371`, `:9189`). With `capture_stage` on, only the flip's ask to the stage: the stage reopens on its own thread, after an error too | yes | no | 2026-10-30 |
+| `poll` | an empty poll's 2 ms sleep, or the yield while the display is held (`peer.rs:9009`, `:9154`) | yes | no | 2026-10-30 |
+| `heartbeat` | the heartbeat block itself (`peer.rs:10745`) | yes | no | 2026-10-30 |
 
 ⚠️ **`apply` is timed inside `swap`, `gate` and `send` on three paths** (a
 background adoption, a backpressure decrease, an overflow decrease), so on those
@@ -157,7 +157,7 @@ FR-79's gate asks whether the agent's own loop was free in a window
 the mark: after a window that held a stall, the next verdict read `1 − N`,
 which saturates to 0. The first verdict after a reset is the heartbeat pass's
 own — the long one. It now reads `PassWatch::stalls_total` (`stall.rs:572`,
-`peer.rs:10005`), which only grows.
+`peer.rs:10006`), which only grows.
 
 **What the two fixes change for the controller**, since a stall verdict gates
 every rate estimator: a heartbeat pass whose overrun was only a capture wait is

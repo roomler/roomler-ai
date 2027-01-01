@@ -25,7 +25,7 @@
 //! entry whose requirement is on the old path is refused. The session's
 //! `rc:media-plan` names both, so a reader sees what the keys did.
 //!
-//! ⚠️ The vocabulary is the spec's, all twenty names, though only the paths
+//! ⚠️ The vocabulary is the spec's, all twenty-one names, though only the paths
 //! [`MediaPath::built`] says exist have new code to choose. A name stays on the
 //! list until its phase's delete gate retires the old code (§7.1), and is never
 //! reused.
@@ -111,6 +111,12 @@ pub enum MediaPath {
     /// the path's own deliveries say it carries one in a time nobody notices
     /// (`crate::media_settle`). Old code: it always goes there.
     SettleFit,
+    /// FR-148 (#5484) — a frame of an encoder that is short of bits is given
+    /// the target over the time since the last frame, where the encoder moves
+    /// its rate in place at no key frame (NVENC, `encode::frame_share`). Old
+    /// code: every frame at the encoder's own share, its maxrate over the frame
+    /// rate it was opened at.
+    FrameShare,
 }
 
 use MediaPath::*;
@@ -119,7 +125,7 @@ impl MediaPath {
     /// Every path, in §7.1's order. A path comes after every path it stands
     /// on, which [`resolve`] relies on: it decides each one after its
     /// requirements.
-    pub const ALL: [MediaPath; 20] = [
+    pub const ALL: [MediaPath; 21] = [
         Stats,
         MediaPlan,
         CaptureWait,
@@ -140,6 +146,7 @@ impl MediaPath {
         SctpRecovery,
         SctpPace,
         SettleFit,
+        FrameShare,
     ];
 
     /// The entry the two keys take, and the name `rc:media-plan` reports.
@@ -165,6 +172,7 @@ impl MediaPath {
             SctpRecovery => "sctp_recovery",
             SctpPace => "sctp_pace",
             SettleFit => "settle_fit",
+            FrameShare => "frame_share",
         }
     }
 
@@ -216,7 +224,7 @@ impl MediaPath {
 
     /// Sixteen names filled a `u16` (FR-167 D36); the seventeenth, D37's
     /// `fresh_park`, widened this, [`Rules`] and [`MediaPaths`]' `old` to `u32`,
-    /// which has room for twelve more after `settle_fit`.
+    /// which has room for eleven more after `frame_share`.
     const fn bit(self) -> u32 {
         1 << self as u32
     }
@@ -342,6 +350,13 @@ impl Rules {
     /// nothing stands on it. `rc_media_legacy=settle_fit` sends every settle
     /// key frame on a direct path again, and is pushable: it only takes the new
     /// code away.
+    ///
+    /// FR-148 (#5484) — `frame_share` is built and ON by default: an NVENC
+    /// frame that follows a short one is given its share of the target by the
+    /// time since the last frame (`encode::frame_share`), on the FFmpeg pump and
+    /// on its encode stage, on every path. It stands on nothing and nothing
+    /// stands on it. `rc_media_legacy=frame_share` sends a session back to
+    /// the encoder's own share, and is pushable: it only takes bits away.
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
@@ -359,13 +374,15 @@ impl Rules {
             | FreshPark.bit()
             | SctpRecovery.bit()
             | SctpPace.bit()
-            | SettleFit.bit(),
+            | SettleFit.bit()
+            | FrameShare.bit(),
         new_by_default: Stats.bit()
             | MediaPlan.bit()
             | DcPacket.bit()
             | SctpRecovery.bit()
             | SctpPace.bit()
-            | SettleFit.bit(),
+            | SettleFit.bit()
+            | FrameShare.bit(),
     };
 }
 
@@ -831,7 +848,7 @@ mod tests {
     const EVERY: u32 = (1 << MediaPath::ALL.len()) - 1;
 
     /// The lists the walk without `one_clock` takes: those with an even number
-    /// of names. Any nineteen of the twenty are in them in every combination,
+    /// of names. Any twenty of the twenty-one are in them in every combination,
     /// for half the lists. Not on more threads: the tests beside it pace links
     /// in real time.
     fn even_lists() -> impl Iterator<Item = u32> {
@@ -845,7 +862,7 @@ mod tests {
             .collect()
     }
 
-    /// The vocabulary is twenty whole names, each one way round, and none is a
+    /// The vocabulary is twenty-one whole names, each one way round, and none is a
     /// prefix of another: the match is equality, so a prefix would still not
     /// match, but a reader of a list must not have to know that.
     #[test]
@@ -969,7 +986,8 @@ mod tests {
                 "dc_packet",
                 "sctp_recovery",
                 "sctp_pace",
-                "settle_fit"
+                "settle_fit",
+                "frame_share"
             ]
         );
     }
@@ -1097,6 +1115,28 @@ mod tests {
         assert_eq!(s.canary, vec![DcSink]);
         assert_eq!(s.refused_wire(), vec!["fresh_park:legacy"]);
         assert!(s.implied.is_empty(), "nothing stands on fresh_park");
+    }
+
+    /// FR-148 (#5484) — `frame_share` is built and ON by default, stands on
+    /// nothing, and a pushed `rc_media_legacy=frame_share` sends a session back
+    /// to the encoder's own share and takes nothing else with it. Its name is
+    /// whole: no prefix of it, and no longer one, reads as it.
+    #[test]
+    fn frame_share_is_on_and_a_push_sends_it_back_alone() {
+        assert!(FrameShare.built() && FrameShare.new_by_default());
+        assert!(MediaPaths::default().is_new(FrameShare));
+        assert_eq!(MediaPath::from_wire("frame_share"), Some(FrameShare));
+        for not_it in ["frame", "share", "frame_share_v2", "FRAME_SHARE"] {
+            assert_eq!(MediaPath::from_wire(not_it), None, "{not_it}");
+        }
+        assert_eq!(FrameShare.requires().count(), 0);
+        assert!(FrameShare.needed_by().is_empty());
+
+        let s = resolve(&entries(&[FrameShare]), &Entries::default());
+        assert!(!s.is_new(FrameShare));
+        assert_eq!(s.legacy_wire(), vec!["frame_share"]);
+        assert!(s.implied.is_empty(), "nothing stands on it");
+        assert!(s.is_new(DcPacket) && s.is_new(MediaPlan) && s.is_new(Stats));
     }
 
     /// FR-167 R5 PR 2 (#4987, the hub's condition 5) — `zero_copy_shared` is
@@ -1463,6 +1503,7 @@ mod tests {
                 "sctp_recovery",
                 "sctp_pace",
                 "settle_fit",
+                "frame_share",
             ]
         );
 
@@ -1553,7 +1594,7 @@ mod tests {
     }
 
     /// FR-167 D34 (n3), the proof: under this build, every pair of lists that
-    /// names no `one_clock` (every even subset of the other nineteen as the canary
+    /// names no `one_clock` (every even subset of the other twenty as the canary
     /// against no legacy, and as the legacy against no canary and against
     /// R12's canary) resolves every other path as it did before D34, with the
     /// same refusals, the same canary entries taken and the same implied paths

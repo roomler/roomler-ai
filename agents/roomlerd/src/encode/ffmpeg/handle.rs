@@ -12,6 +12,7 @@ use anyhow::Result;
 use super::encoder::{FfmpegEncoder, RateStats, RebuildSpec, RebuiltEncoder};
 use crate::capture::Frame;
 use crate::encode::EncodedPacket;
+use crate::encode::charge::Gate;
 use crate::encode::thread::{EncoderCaps, EncoderOps};
 
 /// The FFmpeg encoder as the pump sees it.
@@ -31,6 +32,12 @@ impl EncoderOps for FfmpegEncoder {
 
     fn encode_sync(&mut self, frame: &Frame) -> Result<Vec<EncodedPacket>> {
         FfmpegEncoder::encode_sync(self, frame)
+    }
+    fn encode_charged(&mut self, frame: &Frame, gate: Option<Gate>) -> Result<Vec<EncodedPacket>> {
+        FfmpegEncoder::encode_charged(self, frame, gate, std::time::Instant::now())
+    }
+    fn note_target(&mut self, bps: u32) {
+        FfmpegEncoder::note_target(self, bps)
     }
     fn set_bitrate(&mut self, bps: u32) {
         crate::encode::VideoEncoder::set_bitrate(self, bps)

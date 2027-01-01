@@ -32,6 +32,7 @@ use ffmpeg_next::{codec, format, frame, util};
 use super::{hevc_window, hwframes, padding};
 
 use crate::capture::{DirtyRect, Frame, PixelFormat};
+use crate::encode::frame_share::FrameShare;
 use crate::encode::{EncodedPacket, EncoderSpent, VideoEncoder};
 use tunnel_core::env::node_env;
 
@@ -770,6 +771,8 @@ pub struct FfmpegEncoder {
     /// corrected `hrd_pct` sizing so a flag-OFF session is byte-for-byte the
     /// pre-A1 behaviour (NVENC wrote a 1× buffer; that is preserved when off).
     inplace_rate: bool,
+    /// #5484 — what the encoder is given, beside the rung it stands on.
+    given: Given,
     /// This session's transport verdict at open time, stored so the QSV/AMF
     /// `set_bitrate` rebuild reuses the same HRD sizing the session opened
     /// with (constrained ⇒ the trimmed `constrained_hrd_pct` window).
@@ -813,6 +816,44 @@ pub struct FfmpegEncoder {
     /// screen (constant frame rate), and a repeated frame must not repeat a
     /// timestamp. `false` for every live encoder.
     counter_pts: bool,
+}
+
+/// #5484 — what the encoder is given, beside the rung it stands on.
+///
+/// ⚠️ For the encoder and the heartbeat alone. Every reader of the rate (the
+/// controller, its evidence, the queue budgets) reads `maxrate_bps`.
+struct Given {
+    /// What each frame is given of the target, by the time since the last one.
+    /// Read only where a pump hands the encode its gate (`encode_charged`).
+    share: FrameShare,
+    /// The rate controller's target as `set_bitrate` last heard it, before the
+    /// ladder: what a frame's share is a share OF.
+    target_bps: u32,
+    /// What the encoder's own field says now: `maxrate_bps`, or a frame's more.
+    bps: usize,
+    /// Its reservoir, bits, where a frame has one of its own.
+    reservoir: Option<u32>,
+    /// The rate moves in place and costs no key frame. Read once at the open:
+    /// the escape hatch behind it is an environment read (FR-167 D28).
+    moves_freely: bool,
+}
+
+impl Given {
+    fn at(maxrate_bps: usize, mode: RateReconfig) -> Self {
+        Self {
+            share: FrameShare::default(),
+            target_bps: maxrate_bps.min(u32::MAX as usize) as u32,
+            bps: maxrate_bps,
+            reservoir: None,
+            moves_freely: mode == RateReconfig::InPlaceVbr
+                && !reconfig_forces_idr_for(mode, crate::encode::nvenc_assume_reconfig_idr()),
+        }
+    }
+
+    /// The encoder's fields were written for a rate move, or it is a new one.
+    fn at_the_rung(&mut self, maxrate_bps: usize) {
+        (self.bps, self.reservoir) = (maxrate_bps, None);
+    }
 }
 
 /// What `build_encoder` opened: the codec, the frame pool of a VAAPI / D3D12 /
@@ -989,6 +1030,8 @@ pub struct StageTimes {
     pub upload_us: u64,
     pub submit_us: u64,
     pub drain_us: u64,
+    /// #5484 — the rate each of `frames` was encoded at, summed, kbit/s.
+    pub given_kbps: u64,
 }
 
 impl StageTimes {
@@ -998,6 +1041,21 @@ impl StageTimes {
             encoder_id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             ..Self::default()
         }
+    }
+
+    /// #5484 — the rate the encoder was given for the frames since `prev`, on
+    /// average: `maxrate_bps` where no frame was given more. Its window is
+    /// [`Self::window_ms_since`]'s.
+    pub fn given_bps_since(&self, prev: &StageTimes) -> Option<u64> {
+        let base = if prev.encoder_id == self.encoder_id {
+            *prev
+        } else {
+            StageTimes::default()
+        };
+        self.given_kbps
+            .saturating_sub(base.given_kbps)
+            .checked_div(self.frames.saturating_sub(base.frames))
+            .map(|kbps| kbps * 1000)
     }
 
     /// Per-frame milliseconds `[convert, upload, submit, drain]` over the
@@ -1552,6 +1610,7 @@ impl FfmpegEncoder {
             rate_mode: resolve_rate_mode("vp9_qsv", crate::encode::encoder_inplace_rate_enabled()),
             hrd_pct: open_hrd_pct("vp9_qsv", false),
             inplace_rate: crate::encode::encoder_inplace_rate_enabled(),
+            given: Given::at(3_000_000, RateReconfig::Rebuild),
             constrained: false,
             high_refresh: false,
             rate_moves: 0,
@@ -1795,6 +1854,8 @@ impl FfmpegEncoder {
                         input_reason = opened.input.reason,
                         "ffmpeg encoder opened (constant-quality + maxrate cap)"
                     );
+                    let rate_mode =
+                        resolve_rate_mode(name, crate::encode::encoder_inplace_rate_enabled());
                     return Ok(Self {
                         encoder_name: name,
                         width,
@@ -1826,12 +1887,10 @@ impl FfmpegEncoder {
                         fps,
                         cq,
                         maxrate_bps,
-                        rate_mode: resolve_rate_mode(
-                            name,
-                            crate::encode::encoder_inplace_rate_enabled(),
-                        ),
+                        rate_mode,
                         hrd_pct: open_hrd_pct(name, constrained),
                         inplace_rate: crate::encode::encoder_inplace_rate_enabled(),
+                        given: Given::at(maxrate_bps, rate_mode),
                         constrained,
                         high_refresh,
                         rate_moves: 0,
@@ -2815,6 +2874,7 @@ impl FfmpegEncoder {
             self.vt = opened.vt;
         }
         self.adopt_input(opened.input);
+        self.given.at_the_rung(self.maxrate_bps);
         self.frame_count = 0;
         self.spent = false;
         self.force_keyframe = true;
@@ -2889,6 +2949,7 @@ impl FfmpegEncoder {
         // spec copies (a rate swap, the synchronous rebuild).
         self.fps = spec.fps;
         self.maxrate_bps = spec.maxrate_bps;
+        self.given.at_the_rung(spec.maxrate_bps);
         self.frame_count = 0;
         self.spent = false;
         self.force_keyframe = true;
@@ -2899,6 +2960,73 @@ impl FfmpegEncoder {
         // rebuilding repeatedly.
         self.swaps = self.swaps.saturating_add(1);
         true
+    }
+
+    /// #5484 — an encode a pump hands with the time its gate held the frame
+    /// back: the encoder is given the frame's share of the target
+    /// ([`FrameShare`]) before it takes it. `None` (the path's old code, and a
+    /// recording) and a backend that pays for a rate move with a key frame or
+    /// a rebuild encode at the rung, as before.
+    pub(crate) fn encode_charged(
+        &mut self,
+        frame: &Frame,
+        gate: Option<crate::encode::charge::Gate>,
+        now: std::time::Instant,
+    ) -> Result<Vec<EncodedPacket>> {
+        let Some(gate) = gate.filter(|_| self.given.moves_freely && !self.spent) else {
+            return self.encode_sync(frame);
+        };
+        let told = self.given.share.give(crate::encode::frame_share::Ask {
+            pts: live_pts(frame.monotonic_us),
+            now,
+            gate,
+            interval: std::time::Duration::from_secs(1) / self.fps.max(1) as u32,
+            target_bps: self.given.target_bps,
+            maxrate_bps: self.current_maxrate_bps(),
+            key: self.force_keyframe || self.is_fresh(),
+            changed: frame.damage.union_permille(frame.width, frame.height),
+            manner: crate::encode::frame_share::Manner::of(self.encoder_name),
+        });
+        self.tell(told);
+        let packets = self.encode_sync(frame)?;
+        let bytes: usize = packets.iter().map(|p| p.data.len()).sum();
+        let share = self.maxrate_bps / self.fps.max(1) as usize / 8;
+        let qp = packets.iter().filter_map(|p| p.qp).max();
+        let sharp = crate::encode::frame_share::sharp_qp(self.encoder_name);
+        self.given.share.spent(
+            bytes,
+            crate::encode::frame_share::short(bytes, share, qp, sharp),
+        );
+        Ok(packets)
+    }
+
+    /// #5484 — the target moved to the rate this encoder runs at.
+    pub(crate) fn note_target(&mut self, bps: u32) {
+        self.given.target_bps = bps;
+    }
+
+    /// Write the rate the next frame is encoded at, and its reservoir: its own,
+    /// or a second of the rung, as at a rate move.
+    fn tell(&mut self, told: crate::encode::frame_share::Told) {
+        let bps = told.bps as usize;
+        if (bps, told.reservoir) == (self.given.bps, self.given.reservoir) {
+            return;
+        }
+        let bufsize = told.reservoir.map_or_else(
+            || {
+                let (rung, pct) = (self.maxrate_bps, self.hrd_pct);
+                crate::encode::inplace_rate_bufsize(rung, pct, self.inplace_rate)
+            },
+            |bits| bits.max(1) as usize,
+        );
+        // SAFETY: as `set_bitrate`'s in-place arm: `&mut self` is exclusive, and
+        // FFmpeg's nvenc reads both fields at the next `send_frame`.
+        unsafe {
+            let ctx = self.encoder.as_mut_ptr();
+            (*ctx).rc_max_rate = bps as i64;
+            (*ctx).rc_buffer_size = bufsize as std::os::raw::c_int;
+        }
+        (self.given.bps, self.given.reservoir) = (bps, told.reservoir);
     }
 
     /// P4 — the synchronous encode body (the async trait fn below never
@@ -2981,6 +3109,7 @@ impl FfmpegEncoder {
         let t4 = std::time::Instant::now();
         let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
         self.stage.frames += 1;
+        self.stage.given_kbps += self.given.bps as u64 / 1000;
         self.stage.convert_us += us(t0, t1);
         self.stage.upload_us += us(t1, t2);
         self.stage.submit_us += us(t2, t3);
@@ -3103,6 +3232,7 @@ impl FfmpegEncoder {
         let t4 = std::time::Instant::now();
         let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
         self.stage.frames += 1;
+        self.stage.given_kbps += self.given.bps as u64 / 1000;
         self.stage.convert_us += us(t0, t1);
         self.stage.upload_us += us(t1, t2);
         self.stage.submit_us += us(t2, t3);
@@ -3139,6 +3269,7 @@ impl FfmpegEncoder {
         let t3 = std::time::Instant::now();
         let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
         self.stage.frames += 1;
+        self.stage.given_kbps += self.given.bps as u64 / 1000;
         self.stage.convert_us += us(t0, t1);
         self.stage.submit_us += us(t1, t2);
         self.stage.drain_us += us(t2, t3);
@@ -3171,6 +3302,7 @@ impl VideoEncoder for FfmpegEncoder {
         // step (each change is heavy — see the two branches below). Only ACT
         // when the coarsened target differs from the coarsened current ceiling.
         // FR-135 R12 — on the session's ladder: above 25 M only on `high_refresh`.
+        self.given.target_bps = bps;
         let ladder = self.ladder();
         let target = ladder.coarsen(bps) as usize;
         if ladder.coarsen(self.maxrate_bps as u32) as usize == target {
@@ -3208,6 +3340,7 @@ impl VideoEncoder for FfmpegEncoder {
                     (*ctx).rc_buffer_size = bufsize as std::os::raw::c_int;
                 }
                 self.maxrate_bps = target;
+                self.given.at_the_rung(target);
                 self.rate_moves += 1;
                 tracing::debug!(
                     encoder = self.encoder_name,
@@ -3259,6 +3392,7 @@ impl VideoEncoder for FfmpegEncoder {
                     (*ctx).rc_buffer_size = bufsize as std::os::raw::c_int;
                 }
                 self.maxrate_bps = target;
+                self.given.at_the_rung(target);
                 self.rate_moves += 1;
                 tracing::debug!(
                     encoder = self.encoder_name,
@@ -3278,6 +3412,7 @@ impl VideoEncoder for FfmpegEncoder {
                     Ok(opened) => {
                         self.adopt_opened(opened);
                         self.maxrate_bps = target;
+                        self.given.at_the_rung(target);
                         self.rebuilds += 1;
                         tracing::info!(
                             encoder = self.encoder_name,
@@ -3828,6 +3963,46 @@ mod tests {
             upload_us: us[1],
             submit_us: us[2],
             drain_us: us[3],
+            given_kbps: 3_000 * frames,
+        }
+    }
+
+    /// #5484 — the heartbeat's `given_bps` is what the window's frames were
+    /// given, on average: the rung where none was given more. Another encoder's
+    /// counts are no base, and a window with no frame says nothing.
+    #[test]
+    fn a_window_says_what_its_frames_were_given_on_average() {
+        let base = stage(7, 100, [0; 4]);
+        let same = stage(7, 160, [0; 4]);
+        assert_eq!(same.given_bps_since(&base), Some(3_000_000));
+        // Forty of the sixty at three times the rung.
+        let mut more = same;
+        more.given_kbps += 40 * 6_000;
+        assert_eq!(more.given_bps_since(&base), Some(7_000_000));
+        assert_eq!(base.given_bps_since(&base), None);
+        assert_eq!(stage(8, 10, [0; 4]).given_bps_since(&base), Some(3_000_000));
+    }
+
+    /// #5484 — a frame is given more only where a rate move is free: in place
+    /// and at no key frame, which is NVENC. Every encoder that opens again for
+    /// a rate, and QSV's in-place form, keeps its own share.
+    #[test]
+    fn only_a_free_rate_move_gives_a_frame_more() {
+        for (mode, free) in [
+            (RateReconfig::InPlaceVbr, true),
+            (RateReconfig::InPlaceCbr, false),
+            (RateReconfig::Rebuild, false),
+        ] {
+            let given = Given::at(2_000_000, mode);
+            assert_eq!(given.moves_freely, free, "{mode:?}");
+            assert_eq!((given.bps, given.target_bps), (2_000_000, 2_000_000));
+        }
+        for name in ["av1_nvenc", "hevc_nvenc", "h264_nvenc"] {
+            assert_eq!(
+                resolve_rate_mode(name, false),
+                RateReconfig::InPlaceVbr,
+                "{name}"
+            );
         }
     }
 
@@ -5589,6 +5764,9 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+mod frame_share_cells;
 
 /// FR-130 P1 — what each FFmpeg encoder on this host writes about colour, read
 /// from its own output.

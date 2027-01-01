@@ -41,6 +41,7 @@ impl Rebuilds for FfmpegEncoder {
             input_reason: now.input.reason,
             input_path: now.input.path(),
             stage_ms: now.stage.window_ms_since(&base.stage).unwrap_or([0.0; 4]),
+            given_bps: now.stage.given_bps_since(&base.stage),
         }
     }
 }

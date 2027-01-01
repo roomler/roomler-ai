@@ -572,6 +572,42 @@ mod tests {
         );
     }
 
+    /// P8a, and #5484's rule reads it at the encoder: what a frame says changed
+    /// is as much of it after the resample.
+    #[test]
+    fn a_resampled_frame_says_what_changed_as_before() {
+        let (w, h) = (64u32, 40u32);
+        let mut frame = Arc::new(Frame {
+            width: w,
+            height: h,
+            stride: w * 4,
+            pixel_format: PixelFormat::Bgra,
+            data: vec![0u8; (w * h * 4) as usize].into(),
+            monotonic_us: 0,
+            monitor: 0,
+            damage: Damage::Unknown,
+            source: None,
+        });
+        let to = TargetResolution::Fixed {
+            width: 32,
+            height: 20,
+        };
+        let said = |frame: &Arc<Frame>| {
+            let f = apply_target_resolution(&mut Resampler::new(), frame.clone(), to);
+            assert_eq!((f.width, f.height), (32, 20));
+            f.damage.union_permille(f.width, f.height)
+        };
+        assert_eq!(said(&frame), None);
+        let half = crate::capture::DirtyRect {
+            x: 0,
+            y: 0,
+            w,
+            h: h / 2,
+        };
+        Arc::make_mut(&mut frame).damage = Damage::Tracked(vec![half]);
+        assert_eq!(said(&frame), Some(500));
+    }
+
     /// The two functions must agree, or the replacement opens at dims no
     /// frame will ever have. Uses the real resampler on a small BGRA frame.
     #[test]

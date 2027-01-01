@@ -222,6 +222,7 @@ impl Harness {
             kf_gate: KeyframeGate::new(false),
             stall_watch: (false, Duration::from_millis(250)),
             capture_backend: "cells",
+            frame_share: false,
         });
         Harness {
             cell,
@@ -330,7 +331,12 @@ impl StageBackend for FakeBackend {
     type Spec = ();
     const HARDWARE: bool = false;
 
-    fn encode(&mut self, _: &Frame, force_idr: bool) -> anyhow::Result<Vec<EncodedPacket>> {
+    fn encode(
+        &mut self,
+        _: &Frame,
+        force_idr: bool,
+        _: Option<super::charge::Gate>,
+    ) -> anyhow::Result<Vec<EncodedPacket>> {
         let key = force_idr || self.coded == 0;
         self.coded += 1;
         Ok(vec![EncodedPacket {

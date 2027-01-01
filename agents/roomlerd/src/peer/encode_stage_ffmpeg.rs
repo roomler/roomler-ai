@@ -809,6 +809,7 @@ impl ShellHooks for FfmpegHooks {
             dc_lock_ms = ?media.as_ref().map(|m| m.dc_lock.counts()),
             sink_wait_ms = ?media.as_ref().map(|m| m.sink_wait.counts()),
             maxrate_bps = ?media.as_ref().and(live.map(|l| l.maxrate_bps)),
+            given_bps = ?media.as_ref().and(backend.given_bps),
             viewer_windows = ?viewer.map(|v| v.windows),
             viewer_dec_ms = ?viewer.and_then(|v| v.report.dec),
             viewer_paint_ms = ?viewer.and_then(|v| v.report.paint),

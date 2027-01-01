@@ -1792,9 +1792,10 @@ mod tests {
                 "dc_packet",
                 "sctp_recovery",
                 "sctp_pace",
-                "settle_fit"
+                "settle_fit",
+                "frame_share"
             ]),
-            "FR-167 #4995 and D36 (#5043): what runs on new code, the defaults here"
+            "FR-167 #4995 and D36 (#5043), #5484: what runs on new code, the defaults here"
         );
 
         let id = ObjectId::new();
@@ -1846,7 +1847,8 @@ mod tests {
                 "dc_packet",
                 "sctp_recovery",
                 "sctp_pace",
-                "settle_fit"
+                "settle_fit",
+                "frame_share"
             ])
         );
         end.cancel();
@@ -1907,7 +1909,8 @@ mod tests {
                 "dc_packet",
                 "sctp_recovery",
                 "sctp_pace",
-                "settle_fit"
+                "settle_fit",
+                "frame_share"
             ]),
             "the paths it ran stay"
         );

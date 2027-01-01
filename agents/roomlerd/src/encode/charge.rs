@@ -144,6 +144,15 @@ impl GateClock {
         }
     }
 
+    /// #5484 — a wait for the network outside the gate: the DataChannel's lock
+    /// after an encode, the sink's park before the gate. Inside an open span it
+    /// is that span's already.
+    pub fn held(&mut self, waited: Duration) {
+        if self.since.is_none() {
+            self.gated += waited;
+        }
+    }
+
     /// The time gated since the last encode, which this encode takes: the
     /// next one's starts from nothing.
     pub fn take(&mut self) -> Duration {

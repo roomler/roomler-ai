@@ -75,6 +75,7 @@ use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::sctp::association::delivery::{Delivery, DeliveryClock};
 use webrtc::sctp::association::gauges::{GaugeReader, Gauges, LetGo};
 
+use crate::encode::charge::{Gate, GateClock};
 use crate::encode::governor::{GateSkip, RateGovernor};
 use crate::encode::pipe::{
     Fall, MeasuredBy, PathNumber, PathRate, PathView, ProbeReading, ProbeRow, PushedBy, Ruled,
@@ -729,6 +730,11 @@ impl Fold {
 #[derive(Debug)]
 pub struct DeliverySampler {
     on: bool,
+    /// #5484 — the time this pump's gate held frames back, for the encode's
+    /// share of the target (`encode::frame_share`). `None`: the session's
+    /// `frame_share` is on its old code, or the pump does not hand it over.
+    /// Nothing of the path model: it runs whatever `ROOMLERD_PATH_MODEL` says.
+    gate_clock: Option<GateClock>,
     /// FR-148 P1 — the switch as this pump read it, for the pair memory.
     mode: Mode,
     clock: Option<DeliveryClock>,
@@ -888,6 +894,42 @@ impl DeliverySampler {
         }
     }
 
+    /// #5484 — the pump hands its encodes their share of the target
+    /// ([`Self::share`]), unless the session's `frame_share` is on its old code.
+    pub fn sharing(mut self, paths: &crate::media_paths::MediaPaths) -> Self {
+        self.gate_clock = paths
+            .is_new(crate::media_paths::MediaPath::FrameShare)
+            .then(GateClock::default);
+        self
+    }
+
+    /// #5484 — FR-59 P4's drain pause held this pass after the gate let it
+    /// through: held time too, as the VP9-444 pump counts it (D51 B4g).
+    pub fn note_pause(&mut self) {
+        if let Some(c) = self.gate_clock.as_mut() {
+            c.paused();
+        }
+    }
+
+    /// #5484 — the pass waited for the network, at the DataChannel's lock or
+    /// parked on the sink: held time too ([`GateClock::held`]). Hands it back.
+    pub fn note_wait(&mut self, waited: Duration) -> Duration {
+        if let Some(c) = self.gate_clock.as_mut() {
+            c.held(waited);
+        }
+        waited
+    }
+
+    /// #5484 — what the next encode is told of its time, and the held time
+    /// starts over. `None`: the encoder keeps its own share.
+    pub fn share(&mut self, fps: u32) -> Option<Gate> {
+        let gated = self.gate_clock.as_mut()?.take();
+        Some(Gate {
+            gated,
+            interval: Duration::from_secs(1) / fps.max(1),
+        })
+    }
+
     /// FR-148 P3-3 — a sampler whose pump probes in the session keeps the
     /// probe task's facts between heartbeats.
     fn watch_session(&mut self) {
@@ -945,6 +987,7 @@ impl DeliverySampler {
     pub fn new(on: bool) -> Self {
         Self {
             on,
+            gate_clock: None,
             mode: if on { Mode::Shadow } else { Mode::Off },
             clock: None,
             gauges: None,
@@ -1562,6 +1605,9 @@ impl DeliverySampler {
         governor: &mut RateGovernor,
         encoder: Option<&crate::encode::thread::EncoderHandle<E>>,
     ) {
+        if let Some(c) = self.gate_clock.as_mut() {
+            c.passed(Instant::now()); // #5484
+        }
         let target = encoder.map(|e| e.current_maxrate_bps());
         self.deadline.note_rate(self.measured_rate_bps(), target);
         if let Some(encoder) = encoder {
@@ -1728,6 +1774,9 @@ impl DeliverySampler {
     /// FR-148 D46 B3: while the budget acts, [`Self::gate`] counted the byte
     /// gate's firing at every pass, whatever shut it.
     pub fn note_gate(&mut self, full: bool, ledger: bool) {
+        if let Some(c) = self.gate_clock.as_mut() {
+            c.skipped(Instant::now()); // #5484
+        }
         if let Some(b) = self.budget.as_mut() {
             if full {
                 b.note_bound(Bound::ChannelFull);
@@ -4086,6 +4135,128 @@ mod tests {
             1,
             "set once, at its let"
         );
+    }
+
+    /// #5484 — the FFmpeg pump hands every encode the time its gate and its
+    /// drain pause held frames back since the last one, read from `peer.rs` as
+    /// compiled: the skip in the gate's arm, the pass the gate lets through at
+    /// the step after it, the pause in its own arm, and the one encode.
+    #[test]
+    fn the_ffmpeg_pump_hands_the_encode_its_time() {
+        const PEER_RS: &str = include_str!("peer.rs");
+        const RESAMPLED: &str = "let frame =
+            crate::encode::resample::apply_target_resolution(&mut resampler, frame, frame_target);";
+        let src = PEER_RS.replace("\r\n", "\n");
+        let rest = &src[src
+            .find("async fn media_pump_ffmpeg_dc(")
+            .expect("the pump")..];
+        let pump = &rest[..rest.find("\n}\n").expect("the pump's end")];
+        for (call, n) in [
+            ("DeliverySampler::for_paths(&media_paths)", 1),
+            (".sharing(&media_paths)", 1),
+            (".encode_charged(&frame, delivery.share(target_fps))", 1),
+            ("enc.encode(", 0),
+            ("delivery.note_gate(", 1),
+            ("delivery.note_pause()", 1),
+            ("park = delivery.note_wait(from.elapsed());", 1),
+            (
+                "let waited = delivery.note_wait(dc_lock_from.elapsed());",
+                1,
+            ),
+            ("delivery.on_frame(", 1),
+            ("given_bps_since(&stage_base)", 1),
+            (
+                "frame_share: media_paths.is_new(crate::media_paths::MediaPath::FrameShare)",
+                1,
+            ),
+            // The frame encoded is the one captured, or its resample, and says
+            // what changed of it as the capture said it.
+            ("let frame: ", 1),
+            (
+                "let frame: std::sync::Arc<crate::capture::Frame> = match next {",
+                1,
+            ),
+            ("let frame =", 1),
+            (RESAMPLED, 1),
+            ("Damage::Unknown", 0),
+            (".damage =", 0),
+        ] {
+            assert_eq!(pump.matches(call).count(), n, "{call}");
+        }
+        let pause = &pump[pump.find("if governor.draining(").expect("the drain pause")..];
+        let pause = &pause[..pause.find("continue;").expect("its continue")];
+        assert!(pause.contains("delivery.note_pause()"), "{pause}");
+        let at = |call: &str| pump.find(call).unwrap();
+        assert!(at("delivery.note_gate(") < at("delivery.on_frame("));
+        assert!(at("delivery.on_frame(") < at("if governor.draining("));
+        assert!(at("given_bps_since(") < at("stage_base = rate_stats.stage;"));
+    }
+
+    /// #5484 — with `frame_share` on, whatever the path model's switch says,
+    /// an encode is told what was held since the last one, and that once. On
+    /// the session's old code it is told nothing, and the encoder keeps its
+    /// own share.
+    #[test]
+    fn a_share_carries_what_the_gate_held_since_the_last_encode() {
+        let paths = |legacy: &str| {
+            let legacy = crate::media_paths::parse(Some(legacy));
+            crate::media_paths::resolve(&legacy, &Default::default())
+        };
+        for on in [false, true] {
+            let mut s = DeliverySampler::new(on).sharing(&paths("none"));
+            let share = s.share(60).expect("on");
+            assert_eq!(share.gated, Duration::ZERO);
+            assert_eq!(share.interval, Duration::from_nanos(16_666_666));
+            s.note_gate(true, false);
+            std::thread::sleep(Duration::from_millis(20));
+            s.gate_clock.as_mut().unwrap().passed(Instant::now());
+            let held = s.share(60).expect("on").gated;
+            assert!(held >= Duration::from_millis(20), "{held:?}");
+            assert_eq!(s.share(60).expect("on").gated, Duration::ZERO, "once");
+            // The drain pause is held time from the pass the gate let through.
+            s.note_pause();
+            std::thread::sleep(Duration::from_millis(5));
+            s.gate_clock.as_mut().unwrap().passed(Instant::now());
+            assert!(s.share(60).expect("on").gated >= Duration::from_millis(5));
+            // A wait for the network is; inside a span it is the span's.
+            let wait = Duration::from_secs(1);
+            assert_eq!(s.note_wait(wait), wait);
+            assert_eq!(s.share(60).expect("on").gated, wait);
+            s.note_gate(true, false);
+            s.note_wait(wait);
+            s.gate_clock.as_mut().unwrap().passed(Instant::now());
+            assert!(s.share(60).expect("on").gated < wait, "counted twice");
+        }
+        let mut s = DeliverySampler::new(true).sharing(&paths("frame_share"));
+        s.note_gate(true, false);
+        s.note_pause();
+        s.note_wait(Duration::from_secs(1));
+        assert_eq!(s.share(60), None);
+        assert_eq!(
+            DeliverySampler::new(true).share(60),
+            None,
+            "the VP9-444 pump's"
+        );
+    }
+
+    /// #5484 — the pass the gate lets through ends at the pump's own step what
+    /// the gate held: without that no hold is ever counted.
+    #[tokio::test]
+    async fn the_pumps_step_ends_what_the_gate_held() {
+        let pc = crate::test_net::api()
+            .new_peer_connection(Default::default())
+            .await
+            .expect("a peer connection");
+        let flags = crate::encode::governor::GovernorFlags::default();
+        let mut governor = RateGovernor::new(30, 2, flags, 8_000_000, None, Instant::now());
+        let paths = crate::media_paths::resolve(&Default::default(), &Default::default());
+        let mut s = DeliverySampler::new(false).sharing(&paths);
+        s.note_gate(true, false);
+        std::thread::sleep(Duration::from_millis(20));
+        s.on_frame::<crate::encode::thread::stand_in::Counting>(&pc, &mut governor, None);
+        let held = s.share(60).expect("on by default").gated;
+        assert!(held >= Duration::from_millis(20), "{held:?}");
+        pc.close().await.expect("closes");
     }
 
     /// FR-148 D51 B4g — the VP9-444 pump times its capacity gate and hands
