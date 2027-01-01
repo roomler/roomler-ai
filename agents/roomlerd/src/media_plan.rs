@@ -1786,7 +1786,13 @@ mod tests {
         assert_eq!(v["refused"], serde_json::json!(["encode_stage:legacy"]));
         assert_eq!(
             v["new"],
-            serde_json::json!(["stats", "media_plan", "dc_packet", "sctp_recovery"]),
+            serde_json::json!([
+                "stats",
+                "media_plan",
+                "dc_packet",
+                "sctp_recovery",
+                "sctp_pace"
+            ]),
             "FR-167 #4995 and D36 (#5043): what runs on new code, the defaults here"
         );
 
@@ -1837,7 +1843,8 @@ mod tests {
                 "one_clock",
                 "high_refresh",
                 "dc_packet",
-                "sctp_recovery"
+                "sctp_recovery",
+                "sctp_pace"
             ])
         );
         end.cancel();
@@ -1896,7 +1903,8 @@ mod tests {
                 "capture_stage",
                 "dc_sink",
                 "dc_packet",
-                "sctp_recovery"
+                "sctp_recovery",
+                "sctp_pace"
             ]),
             "the paths it ran stay"
         );

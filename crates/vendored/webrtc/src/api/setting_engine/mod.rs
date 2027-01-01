@@ -107,6 +107,10 @@ pub struct SettingEngine {
     /// Loss recovery by time in the association. Roomler patch (#5424) on a
     /// patch of the vendored webrtc-sctp (`Config::loss_recovery`).
     pub(crate) sctp_loss_recovery: bool,
+    /// A rate that follows the loss, once the path loses much. Roomler patch
+    /// (#5485) on a patch of the vendored webrtc-sctp
+    /// (`Association::limit_by_loss`).
+    pub(crate) sctp_loss_limit: bool,
 }
 
 impl SettingEngine {
@@ -165,6 +169,20 @@ impl SettingEngine {
     /// — consumed by `RTCSctpTransport::start`.
     pub(crate) fn get_sctp_loss_recovery(&self) -> bool {
         self.sctp_loss_recovery
+    }
+
+    /// set_sctp_loss_limit lets the data channels' association space what it
+    /// sends to a rate that follows the loss, once the path loses much. False
+    /// (the default) never does. It needs set_sctp_loss_recovery. Roomler patch
+    /// (#5485) — not in upstream webrtc-rs 0.12.
+    pub fn set_sctp_loss_limit(&mut self, on: bool) {
+        self.sctp_loss_limit = on;
+    }
+
+    /// get_sctp_loss_limit returns whether it does. Roomler patch (#5485)
+    /// — consumed by `RTCSctpTransport::start`.
+    pub(crate) fn get_sctp_loss_limit(&self) -> bool {
+        self.sctp_loss_limit
     }
 
     /// detach_data_channels enables detaching data channels. When enabled

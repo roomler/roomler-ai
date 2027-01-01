@@ -183,6 +183,10 @@ impl RTCSctpTransport {
                     name: String::new(),
                 }) => Arc::new(association?),
             };
+            // roomler (#5485)
+            if self.setting_engine.get_sctp_loss_limit() {
+                sctp_association.limit_by_loss().await;
+            }
 
             {
                 let mut sa = self.sctp_association.lock().await;

@@ -527,11 +527,12 @@ const FIELDS = {
   // queued sample `queue` (FR-148 P0's standing queue, as `emit` names it; its `cwnd` is a
   // pair there, a number on the open line), one with an SCTP loss or a one-packet window
   // `loss` (FR-148 AC4: fast retransmissions and T3-rtx expiries over the line's samples),
-  // with what the loss recovery did, `recovery` (#5424), on a line that carries it,
+  // with what the loss recovery did, `recovery` (#5424), and the rate that loss
+  // limits it to, `limit` (#5485), on a line that carries them,
   // and one beside the open-time train's span `budget`, its `held` (FR-148 D86, trainSession)
   stall: ['span_ms', 'delivery_samples', 'backlogged_bps', 'app_limited_bps', 'stalled_ms'],
   queue: ['queued', 'standing_ms', 'inflight', 'cwnd', 'rwnd_low', 'ack_ms'],
-  loss: ['span_ms', 'stalled_ms', 'acked_bytes', 'loss', 'recovery', 'cwnd', 'pending_high'],
+  loss: ['span_ms', 'stalled_ms', 'acked_bytes', 'loss', 'recovery', 'limit', 'cwnd', 'pending_high'],
   held: ['train_held', 'budget_held', 'budget_rate_bps', 'budget_still'],
   // the model line (`emit_model`), with the floor's push-back (FR-148 D46 B2),
   // the rule that last kept a reading out (D48), the last fall (D50) and the
@@ -1183,7 +1184,7 @@ function finishSession(s, windowEnd, nodes) {
           else t3.stalledUnread++;
         }
         if (rtx !== null || (loss !== null && loss[0] > 0)) {
-          const e = push(r.t, 'loss', kvAll(f, FIELDS.loss.filter((k) => k !== 'recovery' || text(f.recovery) !== null)) + (isT3 ? '; T3' : rtx === 'window' ? '; one packet, no T3' : ''));
+          const e = push(r.t, 'loss', kvAll(f, FIELDS.loss.filter((k) => !['recovery', 'limit'].includes(k) || text(f[k]) !== null)) + (isT3 ? '; T3' : rtx === 'window' ? '; one packet, no T3' : ''));
           if (isT3) {
             t3.lines++;
             if (loss !== null) t3.expiries += loss[1];
@@ -1939,6 +1940,7 @@ const WHY_WORDS = [
   'decrease(transit-stall)',
   'hard-decrease',
   'ceiling(plan)',
+  'ceiling(limit)',
   'ceiling(pipe)',
   'ceiling(learned)',
   'ceiling(arrival)',
@@ -2814,7 +2816,7 @@ function selfTest() {
     mq(52.5, { model_rule: 'stall/11200ms', model_fell: '2131000->1162000/61300ms' }),
     dq(62, sm, {}),
     raw(95, SHED, { relay: 'central', dropped_stale: 46, since_last: 5 }),
-    dq(102, sm, { stalled_ms: 2500, delivery_samples: '(3, 0, 2)', cwnd: '(1228, 20000)', loss: '(1, 1)', recovery: 'Some((5, 2, 3, 1, 1))' }),
+    dq(102, sm, { stalled_ms: 2500, delivery_samples: '(3, 0, 2)', cwnd: '(1228, 20000)', loss: '(1, 1)', recovery: 'Some((5, 2, 3, 1, 1))', limit: 'Some((2300000, 1, 181, None))' }),
     raw(110, said('closed'), { relay: REGIONAL }),
     raw(110.5, said('connect-failed'), { relay: '203.0.113.7:443', e: 'IO error: connection refused (os error 111) at 198.51.100.9:443 for wss://derp-eu.example.net/derp' }),
     raw(111, said('lb-no-pod'), { relay: '[2001:db8::7]:443', wait_ms: 2000, left: 3 }),
@@ -2857,7 +2859,7 @@ function selfTest() {
     `${at3(22, 'loss')}span_ms=10000 stalled_ms=0 acked_bytes=1250000 loss=(0, 1) cwnd=(1228, 64000) pending_high=2400; T3; agent: before -2.0 s (inside the span): stale 41`,
     `${at3(42, 'loss')}span_ms=10000 stalled_ms=0 acked_bytes=1250000 loss=(2, 0) cwnd=(4912, 40000) pending_high=2400`,
     `${at3(52, 'loss')}span_ms=10000 stalled_ms=4100 acked_bytes=0 loss=(0, 3) cwnd=(1228, 9000) pending_high=2400; T3; agent: none moved (the span's start to +25.0 s)`,
-    `${at3(102, 'loss')}span_ms=10000 stalled_ms=2500 acked_bytes=1250000 loss=(1, 1) recovery=(5, 2, 3, 1, 1) cwnd=(1228, 20000) pending_high=2400; T3; agent: after +18.0 s: stale 9, a /derp lifecycle line between`,
+    `${at3(102, 'loss')}span_ms=10000 stalled_ms=2500 acked_bytes=1250000 loss=(1, 1) recovery=(5, 2, 3, 1, 1) limit=(2300000, 1, 181, None) cwnd=(1228, 20000) pending_high=2400; T3; agent: after +18.0 s: stale 9, a /derp lifecycle line between`,
     `${at3(142, 'loss')}span_ms=10000 stalled_ms=0 acked_bytes=1250000 loss=(0, 1) cwnd=(1228, 30000) pending_high=2400; T3; agent: none moved (the span's start to +25.0 s), a /derp lifecycle line between`,
     `${at3(310, 'loss')}span_ms=10000 stalled_ms=1800 acked_bytes=1250000 loss=(0, 1) cwnd=(1228, 40000) pending_high=2400; T3`,
     `${at3(410, 'loss')}span_ms=10000 stalled_ms=2000 acked_bytes=- loss=- cwnd=(1228, 50000) pending_high=-; T3; agent: none moved (the span's start to +25.0 s)`,

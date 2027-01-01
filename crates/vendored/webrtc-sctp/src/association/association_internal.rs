@@ -2,6 +2,7 @@
 mod association_internal_test;
 #[cfg(test)]
 mod deadline_test; // roomler (FR-148 P4b-1)
+pub(crate) mod limit; // roomler (#5485)
 mod recovery; // roomler (#5424)
 
 use async_trait::async_trait;
@@ -62,6 +63,9 @@ pub struct AssociationInternal {
     // roomler (#5424): loss recovery by time, inert unless the caller set
     // `Config::loss_recovery`.
     recovery: recovery::LossRecovery,
+    // roomler (#5485): the rate limit that loss turns on, inert unless
+    // the caller asked for it (`Association::limit_by_loss`).
+    pub(crate) limit: limit::RateLimit,
     // roomler (FR-148 P4b-1, D55): a stream is marked deadline-limited
     // (`mark_deadline_stream`); never cleared. Unset, every path is today's.
     deadline_marked: bool,
@@ -197,6 +201,7 @@ impl AssociationInternal {
             advanced_peer_tsn_ack_point: tsn - 1,
             use_forward_tsn: false,
             recovery: recovery::LossRecovery::new(config.loss_recovery), // roomler (#5424)
+            limit: limit::RateLimit::new(mtu),                           // roomler (#5485)
             deadline_marked: false,    // roomler (FR-148 P4b-1)
             last_forward_tsn: None,    // roomler (FR-148 P4b-1)
             pacer: Default::default(), // roomler (FR-148 P0, D43)
@@ -402,6 +407,11 @@ impl AssociationInternal {
     /// pacer may leave; `None` when it held none, and always while it is off.
     pub(crate) fn take_pace_wake(&mut self) -> Option<tokio::time::Instant> {
         self.pacer.take_wake()
+    }
+
+    /// roomler (#5485): when the chunk the rate limit held may leave.
+    pub(crate) fn limit_wake(&self) -> Option<tokio::time::Instant> {
+        self.limit.wake()
     }
 
     /// roomler (FR-148 P0): the windows and the bytes in flight into the
@@ -684,6 +694,7 @@ impl AssociationInternal {
     pub(crate) async fn gather_outbound(&mut self) -> (Vec<Packet>, bool) {
         let mut raw_packets = Vec::with_capacity(16);
         self.recovery_due(); // roomler (#5424)
+        self.limit.begin(Instant::now()); // roomler (#5485)
 
         if !self.control_queue.is_empty() {
             for p in self.control_queue.drain(..) {
@@ -1694,6 +1705,9 @@ impl AssociationInternal {
         // association (`Association::delivery_clock`): the bytes the peer
         // received, which `process_selective_ack` counts beside the sum above.
         self.pending_queue.delivery().on_acked(delivered);
+        // roomler (#5485): what arrives while data waits.
+        let waits = self.pending_queue.len() > 0;
+        self.limit.note_sack(Instant::now(), delivered, waits);
 
         let mut cum_tsn_ack_point_advanced = false;
         if sna32lt(self.cumulative_tsn_ack_point, d.cumulative_tsn_ack) {
@@ -2203,11 +2217,21 @@ impl AssociationInternal {
         }
     }
 
+    /// roomler (#5485): the next chunk to send. While the rate is limited,
+    /// a small message of another stream does not wait behind a large one.
+    fn next_pending(&self) -> Option<ChunkPayloadData> {
+        if self.limit.rate().is_some() {
+            self.pending_queue.small_one_first();
+        }
+        self.pending_queue.peek()
+    }
+
     /// pop_pending_data_chunks_to_send pops chunks from the pending queues as many as
     /// the cwnd and rwnd allows to send.
     async fn pop_pending_data_chunks_to_send(&mut self) -> (Vec<ChunkPayloadData>, Vec<u16>) {
         let mut chunks = vec![];
         let mut sis_to_reset = vec![]; // stream identifiers to reset
+        let mut held = false; // roomler (#5485): by the rate limit
 
         // roomler (FR-148 P0, D43): whether the pacer gates this send's new
         // data. Off, false, and nothing below changes.
@@ -2226,7 +2250,7 @@ impl AssociationInternal {
         //      6.2.1).  However, regardless of the value of rwnd (including if it
         //      is 0), the data sender can always have one DATA chunk in flight to
         //      the receiver if allowed by cwnd (see rule B, below).
-        while let Some(c) = self.pending_queue.peek() {
+        while let Some(c) = self.next_pending() {
             let (beginning_fragment, unordered, data_len, stream_identifier) = (
                 c.beginning_fragment,
                 c.unordered,
@@ -2246,15 +2270,22 @@ impl AssociationInternal {
                 continue;
             }
 
-            // roomler (#5424): a probe's one new chunk may pass the window.
-            if self.inflight_queue.get_num_bytes() + data_len > self.cwnd as usize
-                && !self.passes_the_window()
-            {
+            // roomler (#5424): a probe's one new chunk may pass the window. It
+            // is spent as the chunk leaves: the rate may hold it yet (#5485).
+            let over = self.inflight_queue.get_num_bytes() + data_len > self.cwnd as usize;
+            if over && !self.may_pass_the_window() {
                 break; // would exceed cwnd
             }
 
             if data_len > self.rwnd as usize {
                 break; // no more rwnd
+            }
+
+            // roomler (#5485): what is over the rate waits; the write loop
+            // wakes when it may leave.
+            if !self.limit.lets() {
+                held = true;
+                break;
             }
 
             // roomler (FR-148 P0, D43): new data waits for the pacer's tokens
@@ -2269,7 +2300,11 @@ impl AssociationInternal {
                 break;
             }
 
+            if over {
+                self.passed_the_window();
+            }
             self.rwnd -= data_len as u32;
+            self.limit.pay(data_len); // roomler (#5485)
 
             if let Some(chunk) = self
                 .move_pending_data_chunk_to_inflight_queue(beginning_fragment, unordered)
@@ -2280,7 +2315,8 @@ impl AssociationInternal {
         }
 
         // the data sender can always have one DATA chunk in flight to the receiver
-        if chunks.is_empty() && self.inflight_queue.is_empty() {
+        // roomler (#5485): but one the rate limit holds has its own wake.
+        if chunks.is_empty() && self.inflight_queue.is_empty() && !held {
             // Send zero window probe
             if let Some(c) = self.pending_queue.peek() {
                 let (beginning_fragment, unordered) = (c.beginning_fragment, c.unordered);
@@ -2294,6 +2330,7 @@ impl AssociationInternal {
                     if paced {
                         self.pacer.spend(chunk.user_data.len());
                     }
+                    self.limit.pay(chunk.user_data.len()); // roomler (#5485)
                     chunks.push(chunk);
                 }
             }
@@ -2406,6 +2443,12 @@ impl AssociationInternal {
     /// get_data_packets_to_retransmit is called when T3-rtx is timed out and retransmit outstanding data chunks
     /// that are not acked or abandoned yet.
     fn get_data_packets_to_retransmit(&mut self) -> Vec<Packet> {
+        // roomler (#5485): a repair waits for the rate limit too, ahead of
+        // new data; T3-rtx's own never does.
+        let waits = !self.recovery.t3_sends && self.inflight_queue.n_marked_bytes() > 0;
+        if waits && !self.limit.lets() {
+            return vec![];
+        }
         let awnd = self.room_to_send_again(); // roomler (#5424): min(cwnd, rwnd) when off
         let mut chunks = vec![];
         let mut bytes_to_send = 0;
@@ -2425,6 +2468,11 @@ impl AssociationInternal {
                 } else if bytes_to_send + c.user_data.len() > awnd as usize {
                     break;
                 }
+                // roomler (#5485)
+                if waits && !self.limit.lets() {
+                    break;
+                }
+                self.limit.pay(c.user_data.len());
 
                 // reset the retransmit flag not to retransmit again before the next
                 // t3-rtx timer fires

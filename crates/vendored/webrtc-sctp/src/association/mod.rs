@@ -560,6 +560,7 @@ impl Association {
                 let (packets, continue_loop) = ai.gather_outbound().await;
                 // roomler (#5424): or when loss recovery looks again.
                 let wake = ai.take_pace_wake().into_iter().chain(ai.recovery_wake());
+                let wake = wake.chain(ai.limit_wake()); // roomler (#5485)
                 (packets, continue_loop, wake.min())
             };
             //log::debug!("[{}] gather_outbound done with {}", name, packets.len());
@@ -689,6 +690,14 @@ impl Association {
     /// association stores them and never reads them back.
     pub fn gauges(&self) -> gauges::GaugeReader {
         self.gauges.clone()
+    }
+
+    /// roomler (#5485): from now on, once the path loses much, what leaves
+    /// is spaced to a rate that follows the loss (`association_internal::limit`).
+    /// Until then every byte and every timer is as it was. It needs
+    /// `Config::loss_recovery`, and does nothing without it.
+    pub async fn limit_by_loss(&self) {
+        self.association_internal.lock().await.limit_by_loss();
     }
 
     /// roomler (FR-148 P0, D43): the switch of this association's pacer,

@@ -908,6 +908,12 @@ impl SessionController {
         gate_hold: bool,
         now: Instant,
     ) -> Plan {
+        let live = self.live();
+        let rungs = matches!(s.law, RateLaw::Ffmpeg).then(|| super::send_limit::Rungs {
+            ladder: self.knobs.ladder(),
+            key_frame: !live.dynamic || live.forces_idr,
+        });
+        self.governor.note_rungs(rungs); // #5485
         self.rate
             .schedule(now, self.live.map(|l| l.maxrate_bps), self.knobs.ladder());
         let draining = self.governor.draining(now);
@@ -1267,6 +1273,43 @@ mod tests {
             target: TargetResolution::Native,
             encoder_seq,
             open_ask,
+        }
+    }
+
+    /// #5485 — the governor hears how this session's encoder takes a rate: its
+    /// ceiling under the limit is a rung, and a higher one waits where a move
+    /// is a key frame. VP9 takes any rate.
+    #[test]
+    fn the_ceiling_under_the_limit_is_as_the_encoder_takes_a_rate() {
+        use RateMoveCost::{InPlace, Rebuild};
+        let vp9 = RateLaw::Vp9 {
+            quality: 0,
+            sw_tier: false,
+            chroma444: true,
+        };
+        for (law, rate_move, is) in [
+            (
+                RateLaw::Ffmpeg,
+                InPlace { idr: false },
+                [2_000_000, 6_000_000],
+            ),
+            (RateLaw::Ffmpeg, InPlace { idr: true }, [2_000_000; 2]),
+            (RateLaw::Ffmpeg, Rebuild, [2_000_000; 2]),
+            (vp9, InPlace { idr: false }, [2_499_000, 6_800_000]),
+        ] {
+            let (mut c, at, live) = running(1);
+            let moves = BackendFacts {
+                rate_move,
+                ..facts(FHD, live)
+            };
+            c.on_built(&built(at, moves, 2, 2));
+            let s = SessionFacts { law, ..session() };
+            c.produce(&s, dims(TargetResolution::Native), false, at);
+            let ceilings = [2_940_000, 8_000_000].map(|limit| {
+                c.governor.note_send_limit(limit, at);
+                c.governor.ceiling_for(20_000_000, false)
+            });
+            assert_eq!(ceilings, is, "{law:?} {rate_move:?}");
         }
     }
 

@@ -679,7 +679,7 @@ _(every entry must carry a before/after from the stall watch.)_
     region such a pass can sit in.
   - **Six phases named** from those shapes: `dc_lock`; `enc_cmd`; `close` — a
     dropped encoder JOINS its thread on the runtime worker
-    (`encode/thread.rs:277`), blocking work on a shared runtime that nothing
+    (`encode/thread.rs:279`), blocking work on a shared runtime that nothing
     timed; `recapture`; `poll` — a 2 ms sleep that comes back late is runtime
     starvation, so it doubles as P2's canary; `heartbeat`. Naming never changes
     a verdict.

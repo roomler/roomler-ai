@@ -86,7 +86,13 @@ pub(crate) struct PendingQueue {
     // unordered messages in the order they were written, where today it
     // serves the unordered queue first.
     arrival_order: AtomicBool,
+    // roomler (#5485): small messages sent ahead of what waited since the
+    // last large one (`small_one_first`).
+    ahead: AtomicUsize,
 }
+
+/// roomler (#5485): as many small messages go ahead of a large one.
+const MOST_AHEAD: usize = 8;
 
 impl Default for PendingQueue {
     fn default() -> Self {
@@ -118,6 +124,7 @@ impl PendingQueue {
             // roomler (FR-148 P4b-1)
             next_order: Default::default(),
             arrival_order: Default::default(),
+            ahead: Default::default(), // roomler (#5485)
         }
     }
 
@@ -480,6 +487,36 @@ impl PendingQueue {
         self.queue_len.fetch_add(chunks_len, Ordering::SeqCst);
     }
 
+    /// roomler (#5485): between two ordered messages, brings the first
+    /// message of one chunk to the front, if it is of another stream than the
+    /// one there and no message of its own stream waits before it. At most
+    /// [`MOST_AHEAD`] in a row, so that a large message always comes. Only the
+    /// write loop calls it, as only it pops.
+    pub(crate) fn small_one_first(&self) {
+        if self.selected.load(Ordering::SeqCst) || self.ahead.load(Ordering::SeqCst) >= MOST_AHEAD {
+            return;
+        }
+        let whole = |c: &ChunkPayloadData| {
+            c.beginning_fragment && c.ending_fragment && !c.user_data.is_empty()
+        };
+        let mut queue = self.ordered_queue.write();
+        if queue.front().is_none_or(whole) {
+            return;
+        }
+        let mut waiting: Vec<u16> = vec![];
+        let found = queue.iter().position(|c| {
+            let first = !waiting.contains(&c.stream_identifier);
+            if first {
+                waiting.push(c.stream_identifier);
+            }
+            first && whole(c)
+        });
+        if let Some(c) = found.and_then(|i| queue.remove(i)) {
+            queue.push_front(c);
+            self.ahead.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     pub(crate) fn peek(&self) -> Option<ChunkPayloadData> {
         if self.selected.load(Ordering::SeqCst) {
             if self.unordered_is_selected.load(Ordering::SeqCst) {
@@ -566,6 +603,7 @@ impl PendingQueue {
                 };
                 if let Some(p) = &popped {
                     if !p.ending_fragment {
+                        self.ahead.store(0, Ordering::SeqCst); // roomler (#5485)
                         self.selected.store(true, Ordering::SeqCst);
                         self.unordered_is_selected.store(false, Ordering::SeqCst);
                     }

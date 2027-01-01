@@ -55,6 +55,7 @@ impl EncoderOps for FfmpegEncoder {
             supports_dynamic_bitrate: self.supports_dynamic_bitrate(),
             reconfig_forces_idr: self.reconfig_forces_idr(),
             chroma444: self.chroma444(),
+            ladder: Some(self.ladder()),
         }
     }
     fn current_maxrate_bps(&self) -> u32 {

@@ -146,7 +146,7 @@ pub(crate) struct LossRecovery {
     one_again: bool,
 
     /// T3-rtx expired, and what it marked has not been sent yet.
-    t3_sends: bool,
+    pub(crate) t3_sends: bool,
     /// This gather sent DATA; it sent the first chunk out again.
     pub(crate) sent: bool,
     first_again: bool,
@@ -354,6 +354,9 @@ impl AssociationInternal {
         let r = &mut self.recovery;
         let mut acked = std::mem::take(&mut r.acked);
         r.on_acked(now, &acked);
+        for a in &acked {
+            self.limit.note(a.sent_at, false); // roomler (#5485)
+        }
         acked.clear();
         r.acked = acked;
         r.on_duplicates(!twice.is_empty(), cumulative, self.my_next_tsn);
@@ -364,6 +367,7 @@ impl AssociationInternal {
         self.pending_queue
             .gauges()
             .on_reported_twice(twice.len() as u64);
+        self.limit.note_twice(twice.len() as u32); // roomler (#5485)
 
         // RFC 8985 §7.4.2: a probe's copy that no SACK reports twice repaired
         // a loss, which counts and cuts the window as any other does.
@@ -381,6 +385,7 @@ impl AssociationInternal {
         }
         self.take_back_the_cut();
         self.find_losses(now);
+        self.judge_the_rate(now); // roomler (#5485)
         self.arm_probe(now);
         // The write loop's wait was for the timers as they were.
         self.awake_write_loop();
@@ -454,6 +459,7 @@ impl AssociationInternal {
             cut |= cut_at.is_none_or(|at| c.sent_at >= at);
             again += u64::from(c.nsent > 1);
             lost += 1;
+            self.limit.note(c.sent_at, true); // roomler (#5485)
             self.inflight_queue.mark_to_retransmit(tsn);
             self.stats.inc_fast_retrans();
         }
@@ -603,8 +609,13 @@ impl AssociationInternal {
     }
 
     /// Whether a new chunk may pass the window: a probe's one.
-    pub(crate) fn passes_the_window(&mut self) -> bool {
-        std::mem::take(&mut self.recovery.one_new)
+    pub(crate) fn may_pass_the_window(&self) -> bool {
+        self.recovery.one_new
+    }
+
+    /// It passed: the next waits.
+    pub(crate) fn passed_the_window(&mut self) {
+        self.recovery.one_new = false;
     }
 
     /// Asks the peer to acknowledge these new chunks at once, where no packet
@@ -671,7 +682,8 @@ impl AssociationInternal {
         if !r.on {
             return;
         }
-        r.one_new = false;
+        // The next send's, where the rate held it (#5485).
+        r.one_new &= self.limit.wake().is_some();
         r.t3_sends = false;
         // RFC 9260 §7.2.4, rule 4: T3-rtx starts again with the first chunk
         // out, or it would expire before that copy's answer. Not at its own
@@ -711,4 +723,4 @@ impl AssociationInternal {
 
 #[cfg(test)]
 #[path = "recovery_test.rs"]
-mod recovery_test;
+pub(crate) mod recovery_test;

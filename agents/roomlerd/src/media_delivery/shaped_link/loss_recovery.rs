@@ -20,6 +20,7 @@ use super::*;
 use webrtc::sctp::stream::Stream;
 
 mod closed_loop;
+mod limited;
 
 /// The path: wide beside the load, as the Wi-Fi link was.
 const BPS: u64 = 20_000_000;
@@ -248,7 +249,11 @@ impl Conn for Air {
             });
             return Ok(b.len());
         }
+        let policed = self.link.policed();
         self.link.send(b).await?;
+        if self.link.policed() > policed {
+            self.log.lock().unwrap()[n as usize - 1].lost = true;
+        }
         let due = {
             let mut held = self.held.lock().unwrap();
             if let Some(h) = held.as_mut() {

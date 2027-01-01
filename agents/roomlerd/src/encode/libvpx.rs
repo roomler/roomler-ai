@@ -996,6 +996,7 @@ impl crate::encode::thread::EncoderOps for Vp9Encoder {
             supports_dynamic_bitrate: true,
             reconfig_forces_idr: false,
             chroma444: matches!(self.chroma, Vp9Chroma::Yuv444),
+            ladder: None,
         }
     }
     fn current_maxrate_bps(&self) -> u32 {

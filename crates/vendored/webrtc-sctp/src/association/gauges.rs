@@ -35,6 +35,8 @@ use std::time::Duration;
 
 use portable_atomic::{AtomicBool, AtomicU32, AtomicU64};
 
+pub use super::association_internal::limit::LetGo;
+
 /// An acknowledgement delay not taken yet, or none since the last take.
 const NONE: u64 = u64::MAX;
 
@@ -59,6 +61,15 @@ pub(crate) struct GaugeCounters {
     probes: AtomicU64,
     reported_twice: AtomicU64,
     cuts_taken_back: AtomicU64,
+    /// roomler (#5485): whether loss may limit the rate; the rate, bytes a
+    /// second, 0 for none; how often it started, at what loss last, in
+    /// thousandths, and why it last let go ([`LetGo`]; 0 for never).
+    loss_limit: AtomicBool,
+    limit_let: AtomicBool,
+    limit: AtomicU64,
+    limit_starts: AtomicU64,
+    limit_start_loss: AtomicU32,
+    limit_let_go: AtomicU32,
     /// Microseconds; [`NONE`] before the first.
     ack_delay_us: AtomicU64,
     /// Microseconds; [`NONE`] when none came since the reader's last take.
@@ -94,6 +105,12 @@ impl Default for GaugeCounters {
             probes: AtomicU64::new(0),
             reported_twice: AtomicU64::new(0),
             cuts_taken_back: AtomicU64::new(0),
+            loss_limit: AtomicBool::new(false), // roomler (#5485)
+            limit_let: AtomicBool::new(false),
+            limit: AtomicU64::new(0),
+            limit_starts: AtomicU64::new(0),
+            limit_start_loss: AtomicU32::new(0),
+            limit_let_go: AtomicU32::new(0),
             ack_delay_us: AtomicU64::new(NONE),
             ack_delay_min_us: AtomicU64::new(NONE),
             ack_sample_min: AtomicU64::new(NONE), // roomler (FR-148 P3-3)
@@ -175,6 +192,34 @@ impl GaugeCounters {
         self.cuts_taken_back.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// roomler (#5485): loss may limit this association's rate.
+    pub(crate) fn set_loss_limit(&self) {
+        self.loss_limit.store(true, Ordering::Relaxed);
+    }
+
+    /// roomler (#5485): whether the caller lets loss limit the rate
+    /// ([`GaugeReader::let_limit`]).
+    pub(crate) fn limit_let(&self) -> bool {
+        self.limit_let.load(Ordering::Relaxed)
+    }
+
+    /// roomler (#5485): the rate now, bytes a second; 0 for none.
+    pub(crate) fn store_limit(&self, rate: u64) {
+        self.limit.store(rate, Ordering::Relaxed);
+    }
+
+    /// roomler (#5485): the limit started at this share lost.
+    pub(crate) fn on_limit_started(&self, loss: f64) {
+        self.limit_starts.fetch_add(1, Ordering::Relaxed);
+        self.limit_start_loss
+            .store((loss * 1e3) as u32, Ordering::Relaxed);
+    }
+
+    /// roomler (#5485): it let go.
+    pub(crate) fn on_limit_let_go(&self, why: LetGo) {
+        self.limit_let_go.store(why as u32, Ordering::Relaxed);
+    }
+
     /// How long the newest chunk one SACK newly acknowledged, of those sent
     /// once, took from its send to that SACK.
     pub(crate) fn on_ack_delay(&self, delay: Duration) {
@@ -199,6 +244,16 @@ impl GaugeCounters {
     /// taken: the span's word alone ([`GaugeReader::take_span`]).
     pub(crate) fn take_span(&self) -> Option<AckSample> {
         unpack(self.span_sample_min.swap(NONE, Ordering::Relaxed))
+    }
+
+    /// roomler (#5485)
+    fn read_limit(&self) -> LossLimit {
+        LossLimit {
+            bps: self.limit.load(Ordering::Relaxed).saturating_mul(8),
+            starts: self.limit_starts.load(Ordering::Relaxed),
+            start_loss: self.limit_start_loss.load(Ordering::Relaxed),
+            let_go: LetGo::of(self.limit_let_go.load(Ordering::Relaxed)),
+        }
     }
 
     /// The gauges now; `take` resets the least acknowledgement delay, and
@@ -232,6 +287,10 @@ impl GaugeCounters {
             probes: self.probes.load(Ordering::Relaxed),
             reported_twice: self.reported_twice.load(Ordering::Relaxed),
             cuts_taken_back: self.cuts_taken_back.load(Ordering::Relaxed),
+            limit: self
+                .loss_limit
+                .load(Ordering::Relaxed)
+                .then(|| self.read_limit()),
             ack_delay: us(self.ack_delay_us.load(Ordering::Relaxed)),
             ack_delay_min: us(min),
             ack_sample_min: unpack(sample), // roomler (FR-148 P3-3)
@@ -273,6 +332,20 @@ pub struct AckSample {
     /// the cumulative point are among them, as the inflight queue counts
     /// them. Saturates at `u32::MAX`.
     pub inflight: u64,
+}
+
+/// roomler (#5485): what the rate limit that loss turns on does
+/// (`association_internal::limit`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LossLimit {
+    /// The rate now, bits a second; 0 while nothing is limited.
+    pub bps: u64,
+    /// How often it started, and the share lost when it last did, in
+    /// thousandths.
+    pub starts: u64,
+    pub start_loss: u32,
+    /// Why it last let go; `None` while it never did.
+    pub let_go: Option<LetGo>,
 }
 
 /// One reading of an association's gauges. Each field is what the association
@@ -317,6 +390,9 @@ pub struct Gauges {
     /// roomler (#5424): cuts of the window taken back, because every chunk
     /// behind them was only late.
     pub cuts_taken_back: u64,
+    /// roomler (#5485): the rate limit that loss turns on; `None` where
+    /// the caller did not ask for it.
+    pub limit: Option<LossLimit>,
     /// The latest acknowledgement delay: from the send of the newest chunk a
     /// SACK newly acknowledged, among the chunks it acknowledged that were
     /// sent once (Karn), to that SACK. A browser's delayed acknowledgement is
@@ -371,6 +447,18 @@ impl GaugeReader {
     /// SACK gave one since.
     pub fn take_span(&self) -> Option<AckSample> {
         self.0.take_span()
+    }
+
+    /// roomler (#5485): whether loss may limit the rate now; until the first
+    /// call it may not. The caller lets it where what it sends follows the
+    /// limit. Elsewhere, what waits for the rate would only wait here.
+    pub fn let_limit(&self, may: bool) {
+        self.0.limit_let.store(may, Ordering::Relaxed);
+    }
+
+    /// roomler (#5485): what [`GaugeReader::let_limit`] last said.
+    pub fn limit_let(&self) -> bool {
+        self.0.limit_let()
     }
 
     /// Whether `self` and `other` read the same association.
