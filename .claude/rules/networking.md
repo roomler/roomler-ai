@@ -67,6 +67,7 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
   - `SystemTun::is_alive` says no for such a device, or the process-lifetime cache gives it to the next runtime.
 - ⚠️ **The kernel puts the IPv6 address back after a down, not the daemon** (#5318): the bring-up sets `keep_addr_on_down` for our own interface.
   - Never for `all` or `default`, and not on a TUN another program made: that one outlives the daemon, with the value and the address.
+- ⚠️ **An IPv6 address that went with IPv6 is written again; one that somebody took away is not** (#5371, `overlay/link_v6.rs`). The kernel's stamp of the link's IPv6 tells the two apart, never the address alone, and the stamp counts only where no other address of the link stands from before: other things move it too. Without that, IPv6 off and on faster than a look reads as a removal, or a removal by hand is fought.
 - A refused WRITE is one lost packet, never the device's end: a Linux TUN refuses every one while its link is down.
 
 #### A changed LAN address on Linux (`docs/overlay-nat-traversal.md`, #5336)

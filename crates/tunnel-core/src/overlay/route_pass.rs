@@ -157,7 +157,7 @@ pub(crate) fn asks<R>(name: &'static str, call: impl FnOnce() -> R) -> R {
 
 /// `tokio::task::spawn_blocking` for a step that reads and then writes: [`may_write`]
 /// answers there for the pass it is part of.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn blocking<R: Send + 'static>(
     work: impl FnOnce() -> R + Send + 'static,
 ) -> tokio::task::JoinHandle<R> {
@@ -396,6 +396,18 @@ fn it_is_back(said: &mut Said, out: &Out) -> Option<impl FnOnce() + use<>> {
             ),
         }
     })
+}
+
+/// `work` in a pass whose overlay has ended, for the cells with a real interface. They
+/// stand in the daemon's crate.
+#[cfg(feature = "test-fixtures")]
+pub async fn in_an_ended_pass<R>(work: impl Future<Output = R>) -> R {
+    let pass = Out {
+        began: Instant::now(),
+        over: Arc::new(true.into()),
+        at: Mutex::default(),
+    };
+    HERE.scope(Arc::new(pass), work).await
 }
 
 #[cfg(test)]

@@ -6,14 +6,23 @@ use std::sync::mpsc;
 use super::*;
 use crate::overlay::said::Lines;
 
-/// `work` in a pass whose overlay has ended.
-pub(crate) fn in_an_ended_pass<R>(work: impl FnOnce() -> R) -> R {
+/// `work` in a pass, with what says that its overlay has ended.
+pub(crate) fn in_a_pass<R>(work: impl FnOnce(&AtomicBool) -> R) -> R {
+    let over = Arc::new(AtomicBool::new(false));
     let pass = Out {
         began: Instant::now(),
-        over: Arc::new(true.into()),
+        over: over.clone(),
         at: Mutex::default(),
     };
-    HERE.sync_scope(Arc::new(pass), work)
+    HERE.sync_scope(Arc::new(pass), || work(&over))
+}
+
+/// `work` in a pass whose overlay has ended.
+pub(crate) fn in_an_ended_pass<R>(work: impl FnOnce() -> R) -> R {
+    in_a_pass(|over| {
+        over.store(true, Ordering::Release);
+        work()
+    })
 }
 
 fn one_thread() -> tokio::runtime::Runtime {
