@@ -522,6 +522,8 @@ const _: () = {
 const _: () = assert!(SCTP_RECV_BUFFER_BYTES == 8 * 1024 * 1024);
 
 #[cfg(test)]
+mod opening_tests;
+#[cfg(test)]
 mod packet_tests;
 
 #[cfg(test)]
