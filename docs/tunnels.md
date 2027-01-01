@@ -1924,7 +1924,7 @@ exit's QUIC peers (#4721). A terminate the other half sends does not (FR-158 kee
 sessions).
 
 The server says which it is on the frame. `rc:tunnel.terminate` carries an additive
-flag (`crates/remote_control/src/signaling.rs:3370`):
+flag (`crates/remote_control/src/signaling.rs:3375`):
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -3123,8 +3123,8 @@ The device ends the flow when the frame arrives.
 `crates/modules/fleet/src/hub/access.rs:296`):
 
 1. `rc:tunnel.tcp.end` or `rc:tunnel.udp.end` `{session_id, flow_id}`
-   (`ServerMsg::TcpFlowEnd`, `UdpFlowEnd`, `crates/remote_control/src/signaling.rs:3829`,
-   `:3838`) is sent to the flow's exit, and to its origin when the origin is another
+   (`ServerMsg::TcpFlowEnd`, `UdpFlowEnd`, `crates/remote_control/src/signaling.rs:3834`,
+   `:3843`) is sent to the flow's exit, and to its origin when the origin is another
    device, each through its connection, to this pod or to another (below).
 2. It goes only to a device of the org whose policies decide the flow, on a connection
    that advertises `tunnel-flow-end` (`RpcCap::TunnelFlowEnd`,
@@ -3249,7 +3249,7 @@ verb answers a claim it settles, and a repeated answer, with `rc:tunnel.flows
 {session_id, flows}`: the flows of that session it carries as its exit and that are
 not ended, each with its flow id, protocol and destination, at most 4096
 (`report_tunnel_flows`, `agents/roomlerd/src/signaling.rs:8520`; `ClientMsg::TunnelFlows`,
-`crates/remote_control/src/signaling.rs:2090`). The server takes the report only to end
+`crates/remote_control/src/signaling.rs:2095`). The server takes the report only to end
 flows (`take_report`, `crates/modules/network/src/flows.rs:1113`, from the device
 socket's arm, `crates/modules/network/src/agent_socket.rs:171`):
 
@@ -3303,7 +3303,7 @@ know. Dropped from the wire, such an open would parse as the device's own and
 reach whatever the device may reach. So:
 
 - `net_grant` stays on `ClientMsg::TunnelOpen`, parse-only
-  (`crates/remote_control/src/signaling.rs:1417`), and no build sends it;
+  (`crates/remote_control/src/signaling.rs:1422`), and no build sends it;
 - the server refuses any open that carries one, at step 3c
   (`crates/modules/network/src/tunnel.rs:1121`), before a tunnel session exists
   (step 4, `:1229`), with `rc:error {code: net_grant_refused}`
@@ -4198,7 +4198,7 @@ to a running `roomlerd` without any token:
 | `RestartDaemon` | "Apply now" — restart only under a proven supervisor (FR-84 D3) |
 | `EncoderCaps` · `Devices` · `Mesh` | What the companion's Overview and Devices pages show (FR-84 D4, D5) |
 | `UpdateHolds` | The releases this daemon does not install now, each with its reason: one that is installed while its `roomlerd.exe` waits, and one held back because it failed here (#5132, #5125). `closed` says that the daemon cannot read the machine's record of the second kind. Asked by the companion and `self-update` on Windows before an install. Not on the person socket ([update-outcome.md §11](update-outcome.md#11-a-release-that-is-installed-and-waits-for-its-file-5132)) |
-| `LiveWork` · `AskForUpdate` | A Mac's update gate (FR-151). `{"t":"live_work"}` answers `{"t":"live_work","d":{…}}`: what an install that restarts this daemon would cut (`rc_sessions`, `ssh_connections`, `exec_runs`, `work` for transfers and recordings, `tunnel_flows` since FR-156 P1, absent from an older daemon's answer and read as none, `net_transition`) and `ask_age_secs`, the age of the newest update ask it recorded. The root update helper reads it from both halves before it installs. `{"t":"ask_for_update"}` records the person's own ask ("Apply update", a `roomlerd self-update` run as the person) and answers `{"t":"update_ask_recorded"}`; a daemon that runs as root refuses it. Neither is served on the person socket (`crates/localapi/src/lib.rs:1963`, `:1971`; `person_may`, `:3958`; [installation.md](installation.md#macos-the-root-update-helpers-gate-fr-151)) |
+| `LiveWork` · `AskForUpdate` | A Mac's update gate (FR-151). `{"t":"live_work"}` answers `{"t":"live_work","d":{…}}`: what an install that restarts this daemon would cut (`rc_sessions`, `ssh_connections`, `exec_runs`, `work` for transfers and recordings, `tunnel_flows` since FR-156 P1, absent from an older daemon's answer and read as none, `net_transition`) and `ask_age_secs`, the age of the newest update ask it recorded. The root update helper reads it from both halves before it installs. `{"t":"ask_for_update"}` records the person's own ask ("Apply update", a `roomlerd self-update` run as the person) and answers `{"t":"update_ask_recorded"}`; a daemon that runs as root refuses it. Neither is served on the person socket (`crates/localapi/src/lib.rs:1967`, `:1975`; `person_may`, `:3966`; [installation.md](installation.md#macos-the-root-update-helpers-gate-fr-151)) |
 
 ⚠️ **On Windows the pipe keeps a pool of listening instances** (`localapi_pipe_pool`,
 default 4; `1` is the pre-FR-84 single instance). With one instance, a client that

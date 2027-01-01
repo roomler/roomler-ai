@@ -117,7 +117,7 @@ sequenceDiagram
 > the daemon's `started_at_ms` is 1792967954; the watcher's `finished_unix` is
 > 1792967960. For those seconds the record honestly reads `InProgress`, which
 > is why the daemon reads the file **on every answer** rather than once at
-> startup (`DaemonState::status`, `agents/roomlerd/src/localapi_state.rs:1282`),
+> startup (`DaemonState::status`, `agents/roomlerd/src/localapi_state.rs:1294`),
 > and why a fresh `InProgress` is "still at work", not a failure (§4).
 
 ### On a per-Machine hop: what ended the watcher, and what #4302 changes
@@ -469,7 +469,7 @@ $ roomler status
   `.last_install`. The line sits right under `version` — the record and the
   binary it produced, together — and is printed only when the daemon reports
   the field (`print_status`, `agents/roomler-cli/src/localclient.rs:2575`;
-  the sentence per word, `last_install_line`, `:3001`).
+  the sentence per word, `last_install_line`, `:3006`).
 - **The startup log**: one line, always prefixed `last install:`, right after
   `agent starting` (`post_install::log_at_startup`, `post_install.rs:2618`,
   called from `run_cmd`, `agents/roomlerd/src/app.rs:4887`). `journalctl -u

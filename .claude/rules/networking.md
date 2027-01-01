@@ -53,6 +53,9 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 - ⚠️ Rows are tombstoned, not deleted, and lookups are live-scoped ⇒ **removal is final**: a re-enrolled machine gets a fresh lease, never the revived tombstone.
   - Its agent row comes back as a new device (#3627). Before the row is live, `agent_revived` releases a lease the removal left, through `release_overlay_node` (the same order), and takes the device out of the tunnel policies. Evict = "force a new lease", not a ban.
 - ⚠️ Client-side teardown is keyed by pubkey, never by IP.
+- **A join that brought no netmap is sent again by the overlay runtime, never by the signalling loop** (#5582, `runtime/join_again.rs`, `docs/multi-org.md` §4.2): the connection is well, so nobody dials anew.
+  - ⚠️ Every join goes out through `send_join` or `run_rejoin_plan`. One sent past them is not counted, and where the server says nothing the device stays out.
+  - ⚠️ Silence counts as well as a refusal: a server up to 0.4.273 whose database is away says nothing.
 
 #### The route guard's pass (`docs/overlay-communication.md` §8, "On Windows nothing waits for a wave")
 

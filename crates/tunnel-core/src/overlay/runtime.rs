@@ -53,7 +53,9 @@ use crate::localapi::{
     PeerWhy, TierWhy,
 };
 use crate::transport::derp::DerpMux;
-use roomler_ai_remote_control::signaling::{ClientMsg, IceServer, NetmapPeer, OverlayNetworkInfo};
+use roomler_ai_remote_control::signaling::{
+    ClientMsg, IceServer, NetmapPeer, OverlayJoinRefusal, OverlayNetworkInfo,
+};
 
 // rc.284 — the god-file split. The establishment half, the inbound-adopt
 // handler, and the route-ownership/exit-routing half live in CHILD modules of
@@ -63,6 +65,9 @@ use roomler_ai_remote_control::signaling::{ClientMsg, IceServer, NetmapPeer, Ove
 mod establish;
 mod follow;
 mod inbound;
+mod join_again;
+#[cfg(test)]
+mod join_again_tests;
 #[cfg(test)]
 mod kept_sockets_tests;
 mod own_addresses;
@@ -74,6 +79,7 @@ mod route_guard;
 mod route_guard_beat_tests;
 
 use establish::*;
+use join_again::JoinAgain;
 use own_addresses::OwnAddresses;
 use relay_try::*;
 // Path-compat re-export: `tun.rs` purge names these as
@@ -890,6 +896,13 @@ pub enum OverlayEvent {
     /// deploy / pod roll no longer tears the data plane down (the corp-VPN
     /// relay-lock trigger, 2026-08-05).
     Reattach { outbound: mpsc::Sender<ClientMsg> },
+    /// #5582 — the server could not complete our join, and says why. The join goes out
+    /// again where that can help ([`join_again`]); without it nothing would send one
+    /// before the next connection.
+    JoinRefused {
+        reason: OverlayJoinRefusal,
+        detail: String,
+    },
     /// Coturn creds for a relay leg to `peer_node_id` (relay mode only).
     /// `pair_key` is the server's symmetric `sorted(a,b)` key — both ends
     /// receive an identical value and use it to pick the same coturn worker.
@@ -1318,6 +1331,10 @@ impl ControlTx {
     ) -> Result<(), tokio::sync::mpsc::error::SendError<ClientMsg>> {
         self.current().send(msg).await
     }
+    /// Whether the session is over: a send would fail.
+    fn is_closed(&self) -> bool {
+        self.current().is_closed()
+    }
 }
 
 /// One node's overlay runtime. Construct with [`OverlayRuntime::new`] (or
@@ -1443,6 +1460,8 @@ pub struct OverlayRuntime {
     follow_mbb: bool,
     /// #5312 — how a relay link is tried beside a `/derp` link that carries.
     relay_try: RelayTry,
+    /// #5582 — the join that is out, and when the next one goes.
+    join_again: JoinAgain,
     /// #3618 — the sweep asks before it gives a carrier up that never brought data
     /// ([`data_proof_enabled`](crate::overlay::direct::data_proof_enabled), read once
     /// at construction).
@@ -1619,6 +1638,7 @@ fn build_overlay_view(
         dns: None,
         srflx: None,
         warm_relay: None,
+        join_refusal: None,
         direct_socks: Vec::new(),
         // Set by `publish_view` from the process-global evidence counters.
         derp_inbound_drops: None,
@@ -1685,6 +1705,7 @@ impl OverlayRuntime {
             tick_late_ms: std::sync::atomic::AtomicU64::new(0),
             follow_mbb: crate::overlay::direct::follow_mbb_enabled(),
             relay_try: RelayTry::from_env(),
+            join_again: JoinAgain::from_env(),
             data_proof: crate::overlay::direct::data_proof_enabled(),
             adapters: &adapters::HERE,
             #[cfg(test)]
@@ -1734,6 +1755,7 @@ impl OverlayRuntime {
             tick_late_ms: std::sync::atomic::AtomicU64::new(0),
             follow_mbb: crate::overlay::direct::follow_mbb_enabled(),
             relay_try: RelayTry::from_env(),
+            join_again: JoinAgain::from_env(),
             data_proof: crate::overlay::direct::data_proof_enabled(),
             adapters: &adapters::HERE,
             #[cfg(test)]
@@ -2124,6 +2146,8 @@ impl OverlayRuntime {
             view.srflx = self.srflx_status.clone();
             // C4 stage 1 — ditto for the warm allocation state.
             view.warm_relay = self.warm_relay_status.clone();
+            // #5582 — and for a join that the server did not take.
+            view.join_refusal = self.join_again.told();
             // PR-B1 — per-socket receive liveness: a bound socket whose
             // rx_pkts is frozen while its endpoint is advertised is the
             // 2026-08-10 wedge signature (reader-less, Recv-Q pegged).
@@ -2241,7 +2265,7 @@ impl OverlayRuntime {
     /// as the Reattach arm always did, and the next session's Reattach
     /// re-joins.
     async fn run_rejoin_plan(
-        &self,
+        &mut self,
         plan: Vec<RejoinStep>,
         srflx_reattach_tx: &tokio::sync::watch::Sender<u64>,
         netcheck_next: &mut Instant,
@@ -2253,6 +2277,7 @@ impl OverlayRuntime {
                     let sent = self.outbound.send(*m).await.is_ok();
                     if i == 0 {
                         joined = sent;
+                        self.join_went_out(sent);
                     }
                 }
                 RejoinStep::SignalSrflxKeepalive => srflx_reattach_tx.send_modify(|n| *n += 1),
@@ -2342,12 +2367,7 @@ impl OverlayRuntime {
             advertised.extend(ctx.endpoints.iter().cloned());
         }
 
-        if self
-            .outbound
-            .send(self.make_join(advertised.clone()))
-            .await
-            .is_err()
-        {
+        if !self.send_join(&advertised).await {
             // rc.307 (B): the spawning session died within ms. Don't die with
             // it — the runtime is persistent now; the next session's Reattach
             // re-joins. (If the process is exiting, the event channel closes
@@ -2359,22 +2379,35 @@ impl OverlayRuntime {
 
         // Phase 1 — wait for the first full netmap (it carries self_ip).
         let (self_ip, network, first_peers) = loop {
-            match events.recv().await {
+            // #5582 — an answer that is there goes before a join that is due.
+            let event = tokio::select! {
+                biased;
+                event = events.recv() => event,
+                () = self.join_again.due() => {
+                    if self.join_due() {
+                        self.send_join(&advertised).await;
+                    }
+                    continue;
+                }
+            };
+            match event {
                 Some(OverlayEvent::Netmap {
                     self_ip,
                     network,
                     peers,
-                }) => break (self_ip, network, peers),
+                }) => {
+                    self.join_answered();
+                    break (self_ip, network, peers);
+                }
+                Some(OverlayEvent::JoinRefused { reason, detail }) => {
+                    self.join_refused(reason, detail);
+                }
                 // rc.307 (B) — the session died before the first netmap:
                 // re-bind + re-join on the fresh one, keep waiting.
                 Some(OverlayEvent::Reattach { outbound }) => {
                     self.outbound.swap(outbound);
-                    if self
-                        .outbound
-                        .send(self.make_join(advertised.clone()))
-                        .await
-                        .is_err()
-                    {
+                    self.join_anew();
+                    if !self.send_join(&advertised).await {
                         warn!("overlay: reattach join failed (session died immediately)");
                     } else {
                         info!("overlay: rc:overlay.join re-sent (reattach before first netmap)");
@@ -2488,12 +2521,7 @@ impl OverlayRuntime {
             // Nothing but the first join has been advertised yet (srflx,
             // relays and the netcheck come later), so the re-join alone brings
             // the server, the admin row and every peer up to date.
-            if self
-                .outbound
-                .send(self.make_join(advertised.clone()))
-                .await
-                .is_err()
-            {
+            if !self.send_join(&advertised).await {
                 warn!(
                     "overlay: the re-offer after setup could not be sent; the next join carries it"
                 );
@@ -3265,6 +3293,25 @@ impl OverlayRuntime {
                         }
                     }
                 }
+                // #5582 — the last join brought no netmap: once more, with what the
+                // server wipes at it, as at a re-join on a new connection.
+                () = self.join_again.due() => {
+                    // What waits in the channel may be the answer: that first.
+                    if !events.is_empty() || !self.join_due() {
+                        continue;
+                    }
+                    let plan = rejoin_plan(
+                        self.make_join(advertised.clone()),
+                        srflx_keepalive.is_some(),
+                        &srflx_advertised,
+                        srflx_my_nat.clone(),
+                        super::dialer::advertised_dialer_ok(),
+                        relay.as_mut().map(|r| r.rejoin_endpoints()),
+                        false,
+                    );
+                    self.run_rejoin_plan(plan, &srflx_reattach_tx, &mut netcheck_next)
+                        .await;
+                }
                 // P1 (S6) — the pump ending is the session-fatal signal the
                 // TUN-reader `None` used to be.
                 _ = &mut *outbound_pump => {
@@ -3667,12 +3714,7 @@ impl OverlayRuntime {
                             if let Some(ctx) = direct_ctx.as_ref() {
                                 advertised.extend(ctx.endpoints.iter().cloned());
                             }
-                            if self
-                                .outbound
-                                .send(self.make_join(advertised.clone()))
-                                .await
-                                .is_err()
-                            {
+                            if !self.send_join(&advertised).await {
                                 warn!("overlay: rebuild join failed (detached); reattach will re-join");
                             }
                             let gathered = self
@@ -4423,6 +4465,7 @@ impl OverlayRuntime {
                     Some(OverlayEvent::Reattach { outbound }) => {
                         let t_arm = Instant::now();
                         self.outbound.swap(outbound);
+                        self.join_anew();
                         if let Some(r) = relay.as_mut() {
                             // A grant lost in flight (WS died between request
                             // and grant) would park its pair FOREVER now that
@@ -4469,11 +4512,17 @@ impl OverlayRuntime {
                         // (`direct_endpoints_changed`) — harmless, converges.
                         warn_if_slow("arm:reattach", t_arm);
                     }
+                    // #5582 — the mesh runs on, but the server has this node as gone,
+                    // and so have its peers, until a join of it is taken.
+                    Some(OverlayEvent::JoinRefused { reason, detail }) => {
+                        self.join_refused(reason, detail);
+                    }
                     // Re-sync: a full netmap is the reconcile point — today it
                     // arrives on every rc.307 re-join (reattach), and the arm
                     // below applies it AUTHORITATIVELY against live state.
                     Some(OverlayEvent::Netmap { self_ip: new_self_ip, network: new_network, peers }) => {
                         let t_arm = Instant::now();
+                        self.join_answered();
                         // A re-join can only reconcile onto the SAME identity.
                         // A different self_ip (re-enroll / tenant renumber) or
                         // network shape (cidr → netmask/NAT guard, magic
@@ -10163,6 +10212,8 @@ mod tests {
                 while let Some(msg) = joined.said.recv().await {
                     if let ClientMsg::OverlayJoin { endpoints, .. } = msg {
                         told.lock().unwrap()[org].push(endpoints);
+                        // As a server does. Without it the join goes out again (#5582).
+                        joined.gets_its_netmap(vec![]).await;
                     }
                 }
             })));
