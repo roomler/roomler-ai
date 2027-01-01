@@ -94,7 +94,7 @@ impl Door {
             return if wheel { vec![msg] } else { Vec::new() };
         }
         if let Some(n) = n {
-            self.counted.first_time(n);
+            self.counted.first_time(n, KNOWN);
         }
         let mut out = Vec::new();
         if edge > self.edge {
@@ -122,8 +122,9 @@ impl Door {
     ) -> Vec<InputMsg> {
         let mut out = Vec::new();
         let (mut dx, mut dy) = (0i32, 0i32);
+        let known = if edge > self.edge { KNOWN } else { KNOWN_LATE };
         for &(n, x, y) in counts {
-            if self.counted.first_time(n) {
+            if self.counted.first_time(n, known) {
                 dx = dx.saturating_add(x);
                 dy = dy.saturating_add(y);
             }
@@ -236,28 +237,46 @@ impl Door {
     }
 }
 
-/// Which numbers came: the newest, and a bit for it and each of the 127 below.
+/// How many numbers back the door knows whether a count came. A press it still
+/// waits for names the counts of the 100 ms before it (`COUNTS_NAMED_MS`, the
+/// viewer's), and up to [`WAIT_MOST`] of motion came since: 250 numbers at a
+/// move every 2 ms, 500 at one every ms.
+const KNOWN: u64 = 512;
+
+/// The same for a press that motion went on without. It may come any time
+/// later, and what was lost long before then the person has made up for: this
+/// is a second at a move every 8 ms.
+const KNOWN_LATE: u64 = 128;
+
+/// Which numbers came: the newest, and a bit for each of the [`KNOWN`] up to
+/// it, number `n` in word `n / 64`, round and round. The one word more is the
+/// newest's, while it fills.
 #[derive(Default)]
 struct Numbers {
     newest: u64,
-    bits: u128,
+    came: [u64; KNOWN as usize / 64 + 1],
 }
 
 impl Numbers {
-    /// `n` comes: whether for the first time. A number too old to know is
-    /// taken for one that came: counts that stay missing are better than
-    /// counts that move the pointer twice.
-    fn first_time(&mut self, n: u64) -> bool {
-        let shift = |by: u64| u32::try_from(by).unwrap_or(u32::MAX);
+    /// `n` comes: whether for the first time. A number `known` or more behind
+    /// the newest is taken for one that came: counts that stay missing are
+    /// better than counts that move the pointer twice.
+    fn first_time(&mut self, n: u64, known: u64) -> bool {
+        let words = self.came.len() as u64;
         if n > self.newest {
-            let older = self.bits.checked_shl(shift(n - self.newest));
-            self.bits = older.unwrap_or(0) | 1;
+            // Each word the newest enters still holds those of a round ago.
+            let (from, to) = (self.newest / 64, n / 64);
+            for word in from + 1..=to.min(from + words) {
+                self.came[(word % words) as usize] = 0;
+            }
             self.newest = n;
-            return true;
+        } else if self.newest - n >= known {
+            return false;
         }
-        let bit = 1u128.checked_shl(shift(self.newest - n)).unwrap_or(0);
-        let first = bit & !self.bits != 0;
-        self.bits |= bit;
+        let word = &mut self.came[(n / 64 % words) as usize];
+        let bit = 1u64 << (n % 64);
+        let first = *word & bit == 0;
+        *word |= bit;
         first
     }
 }
