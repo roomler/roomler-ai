@@ -482,6 +482,162 @@ fn counts_a_relative_press_overtook_go_ahead_of_it_once() {
     assert_eq!(worker.run(), [PRESS]);
 }
 
+/// A drag in relative mode, a move of one count every `gap` ms. Its press is
+/// sent in the middle and comes `late` ms behind that. The moves of the `lost`
+/// stretch, in ms before the press (behind it below 0), never come. How far
+/// off the pointer is at the press, and at the end.
+fn off_by(gap: u64, late: u64, lost: std::ops::Range<i64>) -> (i32, i32) {
+    const PRESSED: u64 = 1200;
+    let (arbiter, mut worker) = WorkerHere::new();
+    let session = joins(&arbiter, true);
+    let two = two(&worker, &arbiter, session);
+    let start = Instant::now();
+    let (mut n, mut lost_behind, mut at, mut at_the_press) = (0, 0, 0, None);
+    let mut named: Vec<(u64, i32, i32)> = Vec::new();
+    for t in 0..PRESSED + late + 100 {
+        let now = start + ms(t);
+        if t == PRESSED + late {
+            let counts = serde_json::to_string(&named).unwrap();
+            let text = format!(r#"{{"t":"mouse_press","btn":"left","edge":1,"counts":{counts}}}"#);
+            hears(&two.keys, &text, now);
+        }
+        if t % gap == 0 {
+            n += 1;
+            let (edge, ahead) = (u64::from(t >= PRESSED), PRESSED as i64 - t as i64);
+            if (1..100).contains(&ahead) {
+                named.push((n, 1, 0));
+            }
+            if !lost.contains(&ahead) {
+                let text = format!(r#"{{"t":"mouse_rel","dx":1,"dy":0,"edge":{edge},"n":{n}}}"#);
+                hears(&two.motion, &text, now);
+            } else if ahead <= 0 {
+                lost_behind += 1;
+            }
+        }
+        for msg in worker.run() {
+            match msg {
+                InputMsg::MouseRel { dx, .. } => at += dx,
+                _ => at_the_press = Some(at),
+            }
+        }
+    }
+    let before = (PRESSED / gap) as i32;
+    let sent = n as i32 - lost_behind;
+    (at_the_press.expect("a press") - before, at - sent)
+}
+
+/// A press that comes while the motion behind it still waits lands where it was
+/// made, whatever of the counts it names was lost, and however short the gap
+/// of the moves: each one that waits puts those counts one number further back.
+#[test]
+fn a_late_press_lands_in_its_place_at_every_gap() {
+    let mut off = Vec::new();
+    for gap in [2, 3, 4, 8] {
+        for (late, lost) in [
+            (0, 60..91),
+            (300, 0..0),
+            (300, 60..91),
+            (350, 60..91),
+            (399, 0..100),
+            // The motion behind it was lost too at first, so the wait began later.
+            (499, -100..100),
+        ] {
+            let by = off_by(gap, late, lost.clone());
+            if by != (0, 0) {
+                off.push(format!("gap {gap}, late {late}, lost {lost:?}: {by:?}"));
+            }
+        }
+    }
+    assert!(off.is_empty(), "off at the press and at the end: {off:#?}");
+}
+
+/// Motion went on without the press: its place is gone, and the person moves
+/// on from what they see. Only the last moments are still made good then, about
+/// a second at a move every 8 ms.
+#[test]
+fn a_press_that_motion_went_on_without_makes_good_the_last_moments_alone() {
+    let at_the_end = |gap, late| off_by(gap, late, 60..91).1;
+    assert_eq!(at_the_end(8, 900), 0);
+    assert_eq!(at_the_end(8, 1000), -4);
+    assert_eq!(at_the_end(3, 450), -11);
+}
+
+/// Numbers in any order through one door, by motion and by presses that name
+/// them: on by one, over a jump of any length, and back again and again. Each
+/// press's answer goes to `each`: the number, the newest before it, whether
+/// the number moved the pointer before, and whether it did now.
+fn numbers_walk(mut each: impl FnMut(u64, u64, bool, bool)) {
+    let jumps = [
+        1, 1, 1, 2, 63, 64, 65, 127, 128, 447, 448, 511, 512, 513, 576, 577, 640, 5000,
+    ];
+    for start in [0, 1, u64::MAX - 20_000] {
+        for seed in 1..=20u64 {
+            let mut dice = Dice(seed * 0x9e37_79b9);
+            let (mut door, mut newest, mut edge) = (door::Door::default(), 0u64, 0u64);
+            let mut moved = std::collections::HashSet::new();
+            for step in 0..2000 {
+                let n = match dice.below(3) {
+                    _ if step == 0 => start,
+                    0 => newest.saturating_add(jumps[dice.below(jumps.len())]),
+                    _ => newest.saturating_sub(dice.below(1300) as u64),
+                };
+                let before = moved.contains(&n);
+                let by_motion = !before && dice.below(2) == 0;
+                let frame = if by_motion {
+                    Frame {
+                        edge: Some(edge),
+                        n: Some(n),
+                        ..rel(1, 0).into()
+                    }
+                } else {
+                    edge += 1;
+                    Frame {
+                        edge: Some(edge),
+                        counts: vec![(n, 1, 0)],
+                        ..PRESS.into()
+                    }
+                };
+                let moves = door.in_order(frame, Instant::now()).contains(&rel(1, 0));
+                if !by_motion {
+                    each(n, newest, before, moves);
+                }
+                if moves {
+                    moved.insert(n);
+                }
+                newest = newest.max(n);
+            }
+        }
+    }
+}
+
+/// The door's first rule.
+#[test]
+fn no_number_moves_the_pointer_twice() {
+    let mut again = 0;
+    numbers_walk(|n, newest, before, moves| {
+        assert!(!(before && moves), "{n} twice, {newest} the newest");
+        again += usize::from(before);
+    });
+    assert!(again > 10_000, "hardly one was named again: {again}");
+}
+
+/// A number the door did not hear of is put in when a press names it, up to
+/// 511 behind the newest. Further back it may have come: it stays out.
+#[test]
+fn a_press_makes_good_what_is_up_to_511_numbers_back() {
+    let (mut made_good, mut too_old) = (0, 0);
+    numbers_walk(|n, newest, before, moves| {
+        let known = newest.saturating_sub(n) < 512;
+        assert_eq!(moves, known && !before, "{n}, {newest} the newest");
+        made_good += usize::from(moves);
+        too_old += usize::from(!known);
+    });
+    assert!(
+        made_good > 10_000 && too_old > 10_000,
+        "{made_good} {too_old}"
+    );
+}
+
 /// Each wait is a new one. One that ended, with its edge or with the 400 ms,
 /// takes nothing from the next.
 #[test]
