@@ -41,7 +41,7 @@ function Find-Problem([switch]$Quiet) {
         if ($imports.Count -eq 0) { "$name : dumpbin listed no imports, so nothing was read"; continue }
         if (-not $Quiet) { Write-Host "  $name asks for $($imports.Count) DLLs: $($imports -join ' ')" }
         foreach ($dll in $imports) {
-            if ($dll -match '^(msvcp|vcruntime|concrt|vcomp|mfc|msvcr)\d') { "$name asks for $dll, Microsoft's C++ runtime, which it has to carry inside (#5311)"; continue }
+            if ($dll -match '^(msvcp|vcruntime|vccorlib|concrt|vcomp|mfc|msvcr)\d') { "$name asks for $dll, Microsoft's C++ runtime, which it has to carry inside (#5311)"; continue }
             if ($dll -match '^(api-ms-win-|ext-ms-win-)') { continue }
             if (Test-Path -LiteralPath (Join-Path $Dir $dll)) { continue }
             if (Test-Path -LiteralPath (Join-Path $env:SystemRoot "System32\$dll")) { continue }

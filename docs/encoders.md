@@ -3090,7 +3090,15 @@ folder is on the PATH, and programs of others loaded them from there.
 **A new native library.** A C library needs nothing. A C++ one has to be built with the
 runtime inside (`/MT`). One that is not stops the link with `LNK2038: mismatch detected for
 'RuntimeLibrary': value 'MD_DynamicRelease' doesn't match value 'MT_StaticRelease'`. The
-answer is a rebuilt library, never a DLL in the package.
+answer is a rebuilt library, never a DLL in the package. The daemon's tests are linked without
+the runtime inside, and need nothing: they link and pass with the rebuilt library too.
+
+**A change of the dispatcher's recipe** takes two changes, because the recipe publishes from
+master only. The first edits it and gives `BUNDLE` a new name. The release goes on with the
+pinned bundle and says in one line that a newer recipe waits. Then the bundle is published, and
+the second change moves the name and the sha256 in the fetch script. An edit that keeps the
+pinned name is refused, be it one comment, on the pull request already
+([`vendored-libvpl-pin.yml`](../.github/workflows/vendored-libvpl-pin.yml)).
 
 ⚠️ A dev tree that was staged before #5311 has the FFmpeg bundle's own `vpl.lib` and stops at
 that error. Run `scripts/dev-ffmpeg-windows.ps1` once more.

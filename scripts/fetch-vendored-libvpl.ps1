@@ -8,13 +8,20 @@
 # it stops at LNK2038. vendor-libvpl-windows.yml builds the one that fits, from the
 # same source. The rest of the tree is C and stays as it is.
 #
-# The bundle is taken by the sha256 of its archive, and it has to come from the
-# recipe in this checkout: change the recipe, and its bundle gets a new name here.
+# The bundle is taken by the sha256 of its archive, the pin below. Who changes the
+# recipe builds another bundle, and gives it another name there (`BUNDLE`). The
+# pinned one is taken until the new one is published and pinned here, so a release
+# can be built all the time. A recipe that changed and kept the pinned name stops it:
+# nobody could say any more what that name holds.
+#
+# -Check puts nothing anywhere and only asks all of this, as
+# vendored-libvpl-pin.yml does on a pull request that changes the recipe or the pin.
 #
 # Used by release-agent.yml and by scripts/dev-ffmpeg-windows.ps1. `gh` has to be
 # logged in, or GH_TOKEN set.
 param(
-    [Parameter(Mandatory)][string]$Tree,
+    [Parameter(Mandatory, ParameterSetName = 'Tree')][string]$Tree,
+    [Parameter(Mandatory, ParameterSetName = 'Check')][switch]$Check,
     [string]$Repo = 'roomler/roomler-ai'
 )
 $ErrorActionPreference = 'Stop'
@@ -23,8 +30,10 @@ $release = 'vendored-libvpl-2.17.0'
 $asset = 'libvpl-2.17.0-win64-msvc-static-crt.zip'
 $sha256 = 'NOT-PUBLISHED-YET'
 
-$target = Join-Path $Tree 'lib\vpl.lib'
-if (-not (Test-Path -LiteralPath $target)) { throw "$Tree has no lib\vpl.lib: it is not the vendored FFmpeg tree" }
+if (-not $Check) {
+    $target = Join-Path $Tree 'lib\vpl.lib'
+    if (-not (Test-Path -LiteralPath $target)) { throw "$Tree has no lib\vpl.lib: it is not the vendored FFmpeg tree" }
+}
 
 $work = Join-Path ([IO.Path]::GetTempPath()) "libvpl-$PID"
 New-Item -ItemType Directory -Path "$work\bundle" -Force | Out-Null
@@ -45,7 +54,12 @@ try {
     $name = 'vendor-libvpl-windows.yml'
     $text = [IO.File]::ReadAllText((Join-Path $PSScriptRoot "..\.github\workflows\$name")).Replace("`r`n", "`n")
     $recipe = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.UTF8Encoding]::new($false).GetBytes($text))).ToLower()
-    if ($said["recipe/$name"] -ne $recipe) { throw "the bundle was built by another $name (it says $($said["recipe/$name"]), this checkout has $recipe): publish a bundle of this recipe under a new name, and take that" }
+    if ($text -notmatch "(?m)^  BUNDLE: '([^']+)'$") { throw "$name does not say which bundle it builds (BUNDLE)" }
+    $builds = "$($Matches[1]).zip"
+    if ($said["recipe/$name"] -ne $recipe) {
+        if ($builds -eq $asset) { throw "$name changed and still builds $asset, which another recipe built (it says $($said["recipe/$name"]), this checkout has $recipe): give BUNDLE a new name there" }
+        Write-Host "::notice::$name now builds $builds, which waits to be published from master and pinned here. Until then $asset is taken, as before."
+    }
     $lib = (Get-FileHash -Algorithm SHA256 -LiteralPath "$work\bundle\lib\vpl.lib").Hash.ToLower()
     if ($said['lib/vpl.lib'] -ne $lib) { throw "the bundle's vpl.lib is not the one its ROOMLER-SOURCE.txt names" }
 
@@ -61,6 +75,7 @@ try {
         Write-Host "::warning::vpl.lib was built with MSVC toolset $compiler, and this machine links with the older $linker. If the link of roomlerd.exe fails on a symbol it does not know, this is why: link with $compiler or later, or publish a bundle built with $linker."
     }
 
+    if ($Check) { Write-Host "$asset of $release is good: its sha256 is the pinned one, and its vpl.lib is the one it names"; return }
     Copy-Item -LiteralPath "$work\bundle\lib\vpl.lib" $target -Force
     Write-Host "vpl.lib of $release is in place: $lib, built from libvpl commit $($said['libvpl-commit']) with MSVC toolset $compiler (this machine links with $linker)"
 } finally { Remove-Item -Recurse -Force -LiteralPath $work }
