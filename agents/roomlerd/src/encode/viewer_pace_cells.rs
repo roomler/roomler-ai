@@ -1165,17 +1165,16 @@ fn a_cap_follows_the_capture_s_rate() {
     assert_eq!(rest.at(120, FLOOR), 30, "a rest");
     rest.report(30, false);
     assert_eq!(rest.at(120, FLOOR), 30, "which a clean report does not end");
-    assert_eq!(rest.at(24, FLOOR), 24, "over the new rate");
-    assert_eq!(rest.at(60, FLOOR), 60, "it is forgotten");
-    let as_the_first = [&[(60, false); 3][..], &A_LIMIT].concat();
-    for (decoded, struggling) in as_the_first {
-        rest.report(decoded, struggling);
+    // A rest over the new rate is no limit there, however sure it was: the next one is
+    // tried as soon as a first.
+    let mut sure = after(&[&A_LIMIT[..], &TRIES].concat());
+    assert_eq!(sure.at(60, FLOOR), 42, "a rest that waits for four reports");
+    assert_eq!(sure.at(24, FLOOR), 24, "over the new rate");
+    assert_eq!(sure.at(60, FLOOR), 60, "it is forgotten");
+    for (decoded, struggling) in [&[(60, false); 3][..], &A_LIMIT].concat() {
+        sure.report(decoded, struggling);
     }
-    assert_eq!(
-        rest.at(60, FLOOR),
-        60,
-        "and the next is tried as soon as the first"
-    );
+    assert_eq!(sure.at(60, FLOOR), 60);
 }
 
 /// The pump's line for a window, and the record the heartbeat reads, say the cap the
