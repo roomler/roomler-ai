@@ -4679,9 +4679,8 @@ mod system {
             //    delete and an add an attended worker's next bind has no rule
             //    for its path.
             if let Some(rule) = crate::winfw::UdpInAllowRule::for_current_exe() {
-                use crate::winfw::{EnsureOutcome, Refused, ensure_udp_in_allow_where_missing};
-                // Without the rights the next answer is the same one.
-                match ensure_udp_in_allow_where_missing(&rule, WAITS_FOR_THE_RULE, Refused::IsFinal)
+                use crate::winfw::{AskedBy, EnsureOutcome, ensure_udp_in_allow_where_missing};
+                match ensure_udp_in_allow_where_missing(&rule, WAITS_FOR_THE_RULE, AskedBy::Overlay)
                 {
                     None => tracing::debug!(
                         rule = %rule.name,
@@ -4691,7 +4690,7 @@ mod system {
                         rule = %rule.name,
                         "overlay: firewall inbound-UDP allow installed for this binary"
                     ),
-                    Some(EnsureOutcome::AddFailed { status, stderr }) => tracing::debug!(
+                    Some(EnsureOutcome::Refused { status, stderr }) => tracing::debug!(
                         rule = %rule.name, ?status, %stderr,
                         "overlay: firewall rule add failed (unelevated?)"
                     ),

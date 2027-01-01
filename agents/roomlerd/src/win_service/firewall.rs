@@ -39,7 +39,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use tunnel_core::winfw::{self, CleanupOutcome, EnsureOutcome, Refused, UdpInAllowRule};
+use tunnel_core::winfw::{self, AskedBy, CleanupOutcome, EnsureOutcome, UdpInAllowRule};
 
 /// What a start waits for its rule in all. netsh answers in well under a second;
 /// the bound is for a busy computer and a wedged firewall service.
@@ -68,7 +68,8 @@ pub(crate) struct FirewallPrep {
 /// any inbound Block rule whose program is exactly that path. Synchronous
 /// and bounded (≤ [`WAITS_FOR_THE_RULE`] + [`REMOVE_TIMEOUT`] in the
 /// worst case). Where the rule stands and there is nothing to remove, which is
-/// every start but the first, it is two reads of the registry and no program.
+/// every start but the first, it is two reads of the registry and no program, and
+/// a thread reads it twice more, 1 and 10 minutes later.
 /// Call it once per service start, BEFORE the supervisor spawns anything — the
 /// ordering is the fix.
 pub(crate) fn prepare_before_first_spawn(worker_exe: &Path) -> FirewallPrep {
@@ -84,9 +85,8 @@ pub(crate) fn prepare_before_first_spawn(worker_exe: &Path) -> FirewallPrep {
 
     let rule = UdpInAllowRule::for_exe(worker_exe);
     let started = Instant::now();
-    // SYSTEM has every right, so a refusal is a firewall service that is not there yet.
     let ensured =
-        winfw::ensure_udp_in_allow_where_missing(&rule, WAITS_FOR_THE_RULE, Refused::IsTriedAgain);
+        winfw::ensure_udp_in_allow_where_missing(&rule, WAITS_FOR_THE_RULE, AskedBy::Service);
     let rule_already_current = ensured.is_none();
     let rule_installed = match ensured {
         None => {
@@ -108,7 +108,7 @@ pub(crate) fn prepare_before_first_spawn(worker_exe: &Path) -> FirewallPrep {
             );
             true
         }
-        Some(EnsureOutcome::AddFailed { status, stderr }) => {
+        Some(EnsureOutcome::Refused { status, stderr }) => {
             tracing::warn!(
                 rule = %rule.name,
                 ?status,

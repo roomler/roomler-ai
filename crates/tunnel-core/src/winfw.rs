@@ -598,9 +598,9 @@ mod win {
     pub enum EnsureOutcome {
         /// `netsh add` returned success — the rule exists with our path.
         Installed,
-        /// `netsh add` ran and refused (unelevated, or a firewall service
+        /// `netsh` ran and refused (unelevated, or a firewall service
         /// that will not take local rules).
-        AddFailed { status: Option<i32>, stderr: String },
+        Refused { status: Option<i32>, stderr: String },
         /// `netsh` could not be run, or has not answered yet. The rule is made as soon
         /// as it can be.
         Failed(RunError),
@@ -608,15 +608,27 @@ mod win {
         UnderWay,
     }
 
-    /// Whether a refused `netsh add` is tried again. Each way [`until_it_stands`] goes on
-    /// where no `netsh` ran.
+    /// Who asks for the rule, and so how far [`until_it_stands`] goes for it.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Refused {
-        /// For a caller with every right: the firewall service was not there yet.
-        IsTriedAgain,
-        /// For one that may have none: the next answer is the same.
-        IsFinal,
+    pub enum AskedBy {
+        /// The service, once a start. It is SYSTEM and has every right, so a refusal is a
+        /// firewall service that is not there yet, and it is tried again. It also looks
+        /// [twice more](LOOKS_AGAIN) whether the rule still stands.
+        Service,
+        /// A worker or a client, for each adapter that comes up. It may have no rights,
+        /// and then the next answer is the same one.
+        Overlay,
     }
+
+    /// How long a `netsh` may take before it is ended. Far above any load that was
+    /// measured: a late one is progress, and this is for one that never comes back and
+    /// would be the last for the life of this process.
+    const NETSH_ENDS: Duration = Duration::from_secs(10 * 60);
+
+    /// The waits before the later looks, so about 1 and 10 minutes after the rule stood.
+    /// A delete that nobody waits for can still take it out: of a service that ended
+    /// between its delete and its add, or of a version before #5584 at the update.
+    const LOOKS_AGAIN: [Duration; 2] = [Duration::from_secs(60), Duration::from_secs(9 * 60)];
 
     /// Whether the one thread of [`ensure_udp_in_allow_where_missing`] is there.
     static AT_WORK: AtomicBool = AtomicBool::new(false);
@@ -632,24 +644,25 @@ mod win {
     pub fn ensure_udp_in_allow_where_missing(
         rule: &UdpInAllowRule,
         waits: Duration,
-        refused: Refused,
+        by: AskedBy,
     ) -> Option<EnsureOutcome> {
         let due = calls_due(read_local_store().ok().as_deref(), rule);
-        if due.is_empty() {
-            return None;
-        }
         // A rule of ours that stands beside an old one is as good as alone.
         let missing = due.contains(&Call::Add);
+        if due.is_empty() && by == AskedBy::Overlay {
+            return None;
+        }
         if AT_WORK.swap(true, Ordering::SeqCst) {
             return missing.then_some(EnsureOutcome::UnderWay);
         }
         let (says, heard) = std::sync::mpsc::channel();
         let (ours, asks) = (rule.clone(), waits.saturating_sub(NOT_STARTED_IS_HEARD));
         let begun = crate::start::later("roomler-winfw", move |waits| {
-            until_it_stands(&ours, asks, refused, waits, |made| {
-                // Nobody is there any more to say it in the log.
-                if let Err(late) = says.send(made) {
-                    tracing::info!(rule = %ours.name, made = ?late.0, "firewall: the inbound-UDP rule, later");
+            until_it_stands(&ours, asks, by, waits, |made| {
+                // Where nobody waits any more, this is who says it.
+                if let Err(unheard) = says.send(made) {
+                    let (rule, made) = (&ours.name, unheard.0);
+                    tracing::info!(%rule, ?made, "firewall: the inbound-UDP rule, behind the start");
                 }
             });
             AT_WORK.store(false, Ordering::SeqCst);
@@ -666,53 +679,91 @@ mod win {
         Some(made.unwrap_or(EnsureOutcome::Failed(RunError::TimedOut)))
     }
 
-    /// Make what [`calls_due`] says, from a new look at the store each time, until it is
-    /// made. The next try comes after twice as long each time ([`Again`]), with no end to
-    /// that: soon where a busy computer only had its `netsh` in use, and once in some days
-    /// where it never runs. `says` hears of each try.
+    /// [`make`] until exactly our rule stands. The next try comes after twice as long each
+    /// time ([`Again`]), with no end to that: soon where a busy computer had its `netsh`
+    /// in use, and once in some days where it never runs. `says` hears of each add that
+    /// worked and of each try that did not.
     fn until_it_stands(
         rule: &UdpInAllowRule,
         asks: Duration,
-        refused: Refused,
+        by: AskedBy,
         waits: impl Fn(Duration),
         says: impl Fn(EnsureOutcome),
     ) {
         let mut again = Again::default();
+        let mut looks = match by {
+            AskedBy::Service => LOOKS_AGAIN.iter(),
+            AskedBy::Overlay => [].iter(),
+        };
         loop {
-            let due = calls_due(read_local_store().ok().as_deref(), rule);
-            let Err(not_made) = make(rule, &due, asks) else {
-                return says(EnsureOutcome::Installed);
+            let wait = match make(rule, asks, &says) {
+                // No reset of either wait: where something takes the rule out each time,
+                // it is made three times a start and not for ever.
+                Ok(Stands::AsRead) => looks.next().copied(),
+                Ok(Stands::Unread) => None,
+                Err(EnsureOutcome::Refused { status, stderr }) if by == AskedBy::Overlay => {
+                    return says(EnsureOutcome::Refused { status, stderr });
+                }
+                Err(not_made) => {
+                    says(not_made);
+                    Some(again.not_started(std::time::Instant::now(), Duration::MAX))
+                }
             };
-            let is_final =
-                refused == Refused::IsFinal && matches!(not_made, EnsureOutcome::AddFailed { .. });
-            says(not_made);
-            if is_final {
+            let Some(wait) = wait else {
                 return;
-            }
-            waits(again.not_started(std::time::Instant::now(), Duration::MAX));
+            };
+            waits(wait);
         }
     }
 
-    /// Each of `due`, the next one when the one before has ended. A delete that finds
-    /// nothing, or is refused, is no reason to leave the add out.
-    fn make(rule: &UdpInAllowRule, due: &[Call], asks: Duration) -> Result<(), EnsureOutcome> {
-        for call in due {
+    /// How [`make`] knows that the rule stands.
+    enum Stands {
+        /// The store was read, and what was due in it is done.
+        AsRead,
+        /// The store cannot be read: `netsh` said so, and a later look would say nothing.
+        Unread,
+    }
+
+    /// One look at the store, and each call that it asks for ([`calls_due`]), the next one
+    /// when the one before has ended. What was not done is an error and the end of this
+    /// try: the next one reads what is still due, so a delete that was refused is tried
+    /// again alone, and never with a second add.
+    fn make(
+        rule: &UdpInAllowRule,
+        asks: Duration,
+        says: &impl Fn(EnsureOutcome),
+    ) -> Result<Stands, EnsureOutcome> {
+        let store = read_local_store().ok();
+        for call in calls_due(store.as_deref(), rule) {
             let mut netsh = crate::start::system_command("netsh");
-            netsh.args(match call {
+            netsh.args(match &call {
                 Call::Add => rule.netsh_add_args(),
                 Call::DeleteOther(program) => rule.netsh_delete_other_args(program),
                 Call::DeleteAll => rule.netsh_delete_args(),
             });
-            let ended = crate::start::output_kept_within(&mut netsh, asks)
-                .map_err(|e| EnsureOutcome::Failed(RunError::Spawn(e)))?;
-            if *call == Call::Add && !ended.status.success() {
-                return Err(EnsureOutcome::AddFailed {
+            let ended = crate::start::output_ended_within(&mut netsh, asks, NETSH_ENDS).map_err(
+                |e| match e.kind() {
+                    std::io::ErrorKind::TimedOut => EnsureOutcome::Failed(RunError::TimedOut),
+                    _ => EnsureOutcome::Failed(RunError::Spawn(e)),
+                },
+            )?;
+            // `netsh` also refuses a delete that finds nothing. Nobody knows whether there
+            // was something where the store cannot be read.
+            let finds_nothing = store.is_none() && call == Call::DeleteAll;
+            if !ended.status.success() && !finds_nothing {
+                return Err(EnsureOutcome::Refused {
                     status: ended.status.code(),
                     stderr: output_text(&ended),
                 });
             }
+            if call == Call::Add {
+                says(EnsureOutcome::Installed);
+            }
         }
-        Ok(())
+        Ok(match store {
+            Some(_) => Stands::AsRead,
+            None => Stands::Unread,
+        })
     }
 
     /// What a stand-in for the firewall is asked for its rules by, instead of `netsh`.
@@ -749,12 +800,24 @@ mod win {
         static ONE: Mutex<()> = Mutex::new(());
 
         fn one() -> MutexGuard<'static, ()> {
-            ONE.lock().unwrap_or_else(|e| e.into_inner())
+            let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            at_rest();
+            one
+        }
+
+        fn at_rest() {
+            let from = std::time::Instant::now();
+            while AT_WORK.load(Ordering::SeqCst) {
+                assert!(from.elapsed() < Duration::from_secs(10), "still at work");
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
 
         /// What comes of a `netsh`. One that nothing is said of runs.
         #[derive(Clone, Copy, PartialEq)]
         enum Goes {
+            /// It never ends, and was ended at the bound.
+            NeverEnds,
             /// Another program has its file.
             NotStarted,
             /// It takes effect only when the load has ended.
@@ -823,11 +886,7 @@ mod win {
             fn load_ends(&self) {
                 self.now().load_is_over = true;
                 self.0.1.notify_all();
-                let from = std::time::Instant::now();
-                while AT_WORK.load(Ordering::SeqCst) {
-                    assert!(from.elapsed() < Duration::from_secs(10), "still at work");
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                at_rest();
             }
 
             fn netsh(&self) -> StandIn {
@@ -844,6 +903,7 @@ mod win {
                     now.begun += 1;
                     firewall.0.1.notify_all();
                     match now.goes.pop_front().unwrap_or(Goes::Runs) {
+                        Goes::NeverEnds => return Err(std::io::ErrorKind::TimedOut.into()),
                         Goes::NotStarted => return Err(roomler_no_wait::Held.into()),
                         Goes::Refused => return Ok(output(1, "no rights".into())),
                         Goes::Late => {
@@ -878,26 +938,31 @@ mod win {
                 let from = std::time::Instant::now();
                 let made = WAITS.sync_scope(Duration::from_millis(1), || {
                     STAND_IN.sync_scope(self.netsh(), || {
-                        ensure_udp_in_allow_where_missing(&rule(), BOUND, Refused::IsTriedAgain)
+                        ensure_udp_in_allow_where_missing(&rule(), BOUND, AskedBy::Service)
                     })
                 });
                 (made, from.elapsed())
             }
 
-            /// The thread's own work on this thread: how long it waited between its
-            /// tries, in seconds, and what it said of each. `meanwhile` happens in each wait.
-            fn tries(&self, refused: Refused, meanwhile: impl Fn(&Self)) -> (Vec<u64>, Vec<bool>) {
+            /// The thread's own work on this thread: how long it waited each time, in
+            /// seconds, and whether what it said was that the rule is made. `meanwhile`
+            /// happens in each wait, which it is given.
+            fn tries(
+                &self,
+                by: AskedBy,
+                meanwhile: impl Fn(&mut Rules, u64),
+            ) -> (Vec<u64>, Vec<bool>) {
                 let (waits, said) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
                 let waited = |wait: Duration| {
                     waits.borrow_mut().push(wait.as_secs());
-                    meanwhile(self);
+                    meanwhile(&mut self.now(), wait.as_secs());
                 };
                 let says = |made| {
                     let installed = matches!(made, EnsureOutcome::Installed);
                     said.borrow_mut().push(installed);
                 };
                 STAND_IN.sync_scope(self.netsh(), || {
-                    until_it_stands(&rule(), BOUND, refused, waited, says)
+                    until_it_stands(&rule(), BOUND, by, waited, says)
                 });
                 (waits.into_inner(), said.into_inner())
             }
@@ -983,55 +1048,122 @@ mod win {
             assert_eq!(firewall.now().stored, [stored(OURS, "")]);
         }
 
-        /// What was not made is tried again, and never at a fixed beat.
+        /// The waits of `tries` that failed: never a fixed beat.
+        fn pace(tries: u32) -> Vec<u64> {
+            (0..tries).map(|n| 5 << n).collect()
+        }
+
+        /// The later looks of the service.
+        const LATER: [u64; 2] = [60, 540];
+
+        /// What was not made is tried again, less often each time. That is so behind a
+        /// `netsh` that never ends too.
         #[test]
         fn a_rule_that_was_not_made_is_tried_again_less_often_each_time() {
-            use Goes::{NotStarted, Refused as No, Runs};
-            let pace = |tries: u32| (0..tries).map(|n| 5 << n).collect::<Vec<u64>>();
-            let (narrowed, again) = (stored(OURS, "LPort=7|"), Refused::IsTriedAgain);
-            for (before, goes, refused, waits, ran) in [
-                (vec![], vec![Runs], again, 0, vec!["add"]),
-                (vec![], vec![NotStarted; 3], again, 3, vec!["add"]),
-                (vec![], vec![No; 12], again, 12, vec!["add"]),
-                (vec![], vec![NotStarted, No], Refused::IsFinal, 1, vec![]),
+            use Goes::{NeverEnds, NotStarted, Refused, Runs};
+            let (add, both) = (vec!["add"], vec!["delete", "add"]);
+            let narrowed = || vec![stored(OURS, "LPort=7|")];
+            for (before, goes, failed, ran) in [
+                (vec![], vec![Runs], 0, &add),
+                (vec![], vec![NotStarted; 3], 3, &add),
+                (vec![], vec![Refused; 12], 12, &add),
+                (vec![], vec![NeverEnds; 4], 4, &add),
                 // The delete ran, and the add behind it did not: it alone is made then.
-                (
-                    vec![narrowed.clone()],
-                    vec![Runs, NotStarted],
-                    again,
-                    1,
-                    vec!["delete", "add"],
-                ),
-                // Nothing of the rule that is there goes before its delete has run.
-                (
-                    vec![narrowed],
-                    vec![NotStarted],
-                    again,
-                    1,
-                    vec!["delete", "add"],
-                ),
+                (narrowed(), vec![Runs, NotStarted], 1, &both),
+                // No second rule beside one whose delete was not made.
+                (narrowed(), vec![NotStarted], 1, &both),
+                (narrowed(), vec![Refused; 3], 3, &both),
             ] {
                 let firewall = Firewall::with(&before, &goes);
-                let (waited, said) = firewall.tries(refused, |_| {});
-                assert_eq!(waited, pace(waits), "{before:?}");
-                assert_eq!(firewall.now().ran, ran, "{before:?}");
-                let mut each = vec![false; waits as usize];
-                each.push(refused == again);
-                assert_eq!(said, each, "{before:?}");
+                let (waited, said) = firewall.tries(AskedBy::Service, |_, _| {});
+                assert_eq!(
+                    waited,
+                    [pace(failed), LATER.to_vec()].concat(),
+                    "{before:?}"
+                );
+                assert_eq!(said, [vec![false; failed as usize], vec![true]].concat());
+                assert_eq!(firewall.now().ran, *ran, "{before:?}");
+                assert_eq!(firewall.now().stored, [stored(OURS, "")], "{before:?}");
             }
             // Somebody else made it meanwhile.
             let firewall = Firewall::with(&[], &[NotStarted]);
-            firewall.tries(again, |it| it.now().stored.push(stored(OURS, "")));
+            firewall.tries(AskedBy::Service, |now, wait| {
+                if wait == 5 {
+                    now.stored.push(stored(OURS, ""));
+                }
+            });
             assert!(firewall.now().ran.is_empty());
         }
 
-        /// A store that cannot be read says nothing of the rule, so it is written anew.
+        /// A worker may have no rights, and it asks again at its next adapter.
         #[test]
-        fn a_store_that_cannot_be_read_is_written() {
+        fn a_refusal_ends_it_where_the_rights_may_be_missing() {
+            let goes = [Goes::NotStarted, Goes::Refused];
+            let firewall = Firewall::with(&[], &goes);
+            let (waited, said) = firewall.tries(AskedBy::Overlay, |_, _| {});
+            assert_eq!((waited, said), (pace(1), vec![false, false]));
+            assert_eq!(firewall.now().begun, 2);
+        }
+
+        /// That ours stands and that the old one is gone are two questions: while the old
+        /// one stays, its delete is tried again, and there is no second add.
+        #[test]
+        fn an_old_rule_that_stays_brings_no_second_add() {
+            let goes = [vec![Goes::Runs], vec![Goes::Refused; 10]].concat();
+            let firewall = Firewall::with(&[stored(OLD, "")], &goes);
+            let (waited, said) = firewall.tries(AskedBy::Service, |now, _| {
+                let ours = now.stored.iter().filter(|r| **r == stored(OURS, ""));
+                assert_eq!(ours.count(), 1);
+            });
+            assert_eq!(waited, [pace(10), LATER.to_vec()].concat());
+            assert_eq!(said, [vec![true], vec![false; 10]].concat());
+            assert_eq!(firewall.now().ran, ["add", "delete"]);
+            assert_eq!(firewall.now().stored, [stored(OURS, "")]);
+        }
+
+        /// A delete that nobody waits for takes the rule out after it stood: of a service
+        /// that ended between its two calls, or of the version before an update.
+        #[test]
+        fn a_rule_that_goes_after_it_stood_is_made_again() {
+            let took_out = |at: &'static [u64]| {
+                move |now: &mut Rules, wait: u64| {
+                    if at.contains(&wait) {
+                        now.stored.clear();
+                    }
+                }
+            };
+            let right = [stored(OURS, "")];
+            for (at, ran) in [
+                // Right at each look: nothing runs and nothing is written.
+                (&[][..], 0),
+                (&[60][..], 1),
+                (&[540][..], 1),
+                // Something takes it out each time: that is not fought for ever.
+                (&[60, 540][..], 2),
+            ] {
+                let firewall = Firewall::with(&right, &[]);
+                let (waited, _) = firewall.tries(AskedBy::Service, took_out(at));
+                assert_eq!(waited, LATER, "{at:?}");
+                assert_eq!(firewall.now().ran, vec!["add"; ran], "{at:?}");
+                assert_eq!(firewall.now().begun, ran, "{at:?}");
+                assert_eq!(firewall.now().stored, right, "{at:?}");
+            }
+        }
+
+        /// A store that cannot be read says nothing of the rule, so it is written anew,
+        /// once: a later look would only take it out again.
+        #[test]
+        fn a_store_that_cannot_be_read_is_written_once() {
             let firewall = Firewall::with(&[stored(OURS, "")], &[]);
             firewall.now().unreadable = true;
-            assert_eq!(firewall.tries(Refused::IsFinal, |_| {}).1, [true]);
+            let (waited, said) = firewall.tries(AskedBy::Service, |_, _| {});
+            assert_eq!((waited, said), (vec![], vec![true]));
             assert_eq!(firewall.now().ran, ["delete", "add"]);
+            assert_eq!(firewall.now().stored, [stored(OURS, "")]);
+            // Nor does a delete that found nothing keep the add back.
+            let firewall = Firewall::with(&[], &[]);
+            firewall.now().unreadable = true;
+            firewall.tries(AskedBy::Service, |_, _| {});
             assert_eq!(firewall.now().stored, [stored(OURS, "")]);
         }
     }
