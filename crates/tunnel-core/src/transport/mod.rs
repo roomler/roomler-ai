@@ -17,6 +17,7 @@ pub mod derp;
 pub mod host_v6;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod lossy_link;
+pub mod one_reader;
 pub mod quic;
 pub mod relay;
 pub mod stun;

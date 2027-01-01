@@ -627,7 +627,7 @@ with nothing reading it. Linux and macOS never report the ICMP on an unconnected
 
 | Loop | Its socket in the daemon | Upstream, on a receive error | Since #4964 |
 |---|---|---|---|
-| the client's, `listen` (`crates/vendored/turn/src/client/mod.rs:245`) | a relay candidate's own UDP socket (`crates/vendored/webrtc-ice/src/agent/agent_gather.rs:972`); the underlay of tunnel-core's `TurnRelayConn` (`crates/tunnel-core/src/transport/relay.rs:476`); over TURNS/TCP, the adapter (`crates/vendored/webrtc-ice/src/agent/agent_gather.rs:1006`, `crates/tunnel-core/src/transport/relay.rs:969`) | ended, with the allocation still refreshed, so its relay went silent | on a UDP socket, reads on past the set; over TURNS/TCP, ends as upstream's did |
+| the client's, `listen` (`crates/vendored/turn/src/client/mod.rs:245`) | a relay candidate's own UDP socket (`crates/vendored/webrtc-ice/src/agent/agent_gather.rs:972`); the underlay of tunnel-core's `TurnRelayConn` (`crates/tunnel-core/src/transport/relay.rs:486`); over TURNS/TCP, the adapter (`crates/vendored/webrtc-ice/src/agent/agent_gather.rs:1006`, `crates/tunnel-core/src/transport/relay.rs:979`) | ended, with the allocation still refreshed, so its relay went silent | on a UDP socket, reads on past the set; over TURNS/TCP, ends as upstream's did |
 | the server's, `read_loop` (`crates/vendored/turn/src/server/mod.rs:144`) | the loopback TURN host's socket (`crates/tunnel-core/src/transport/turn_host.rs:98`), which every agent hosts (`agents/roomlerd/src/rc_local_turn.rs`) | ended, closed every allocation (`crates/vendored/turn/src/server/mod.rs:230`) and answered no one again | reads on past the set |
 | an allocation's, `packet_handler` (`crates/vendored/turn/src/allocation/mod.rs:344`) | the relay socket of each allocation on that host | ended and removed the allocation (`crates/vendored/turn/src/allocation/mod.rs:377`) | reads on past the set |
 
@@ -681,7 +681,7 @@ TURNS/TCP adapter is one: each of its receive errors reports the connection
 spin. The vnet conns of upstream's own tests are the other. The test is the conn's concrete
 type, so a wrapper around the socket turns the read-past off for that path: each of the three
 places that hand turn its socket says so in a comment
-(`crates/tunnel-core/src/transport/relay.rs:522`,
+(`crates/tunnel-core/src/transport/relay.rs:532`,
 `crates/tunnel-core/src/transport/turn_host.rs:99`,
 `crates/vendored/webrtc-ice/src/agent/agent_gather.rs:970`). Over TURNS/TCP nothing above the loop hears
 its end, as [below](#%EF%B8%8F-the-same-trap-a-fourth-time-a-close-that-never-reaches-the-ice-agent-3716)

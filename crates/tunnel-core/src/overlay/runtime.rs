@@ -674,15 +674,39 @@ enum Built {
 ///   forget→re-request ABA a plain "is in flight" set would have.
 /// * Call sites that would start duplicate work consult `in_flight` first
 ///   (see the per-alias docs below for each pipeline's specifics).
+/// * What supersedes a relay build also ENDS it ([`runs`](Self::runs)). One that only
+///   lost its epoch went on for the rest of its 90 s: it waited or dialled at the address
+///   that the pair's next build has too, and the peer that shook hands with it was on a
+///   carrier that nobody had at this end.
 struct EpochQueue<T> {
     in_flight: HashMap<ObjectId, u64>,
+    /// The task of the epoch in `in_flight`, for a pipeline that hands it over.
+    tasks: HashMap<ObjectId, tokio::task::AbortHandle>,
     epoch: u64,
     tx: mpsc::Sender<T>,
 }
 
 impl<T> EpochQueue<T> {
+    fn new(tx: mpsc::Sender<T>) -> Self {
+        Self {
+            in_flight: HashMap::new(),
+            tasks: HashMap::new(),
+            epoch: 0,
+            tx,
+        }
+    }
+    /// `task` does the work that was stamped last for `node`.
+    fn runs(&mut self, node: ObjectId, task: tokio::task::AbortHandle) {
+        self.tasks.insert(node, task);
+    }
+    fn end(&mut self, node: &ObjectId) {
+        if let Some(task) = self.tasks.remove(node) {
+            task.abort();
+        }
+    }
     /// Stamp new in-flight work for `node` (supersedes any prior stamp).
     fn stamp(&mut self, node: ObjectId) -> u64 {
+        self.end(&node);
         self.epoch += 1;
         self.in_flight.insert(node, self.epoch);
         self.epoch
@@ -690,13 +714,14 @@ impl<T> EpochQueue<T> {
     /// Invalidate any in-flight work for `node` — its completion will be
     /// dropped on arrival.
     fn invalidate(&mut self, node: &ObjectId) {
+        self.end(node);
         self.in_flight.remove(node);
     }
     /// `true` iff `(node, epoch)` is still the CURRENT work for its peer;
     /// clears the entry either way (the completion consumes the slot).
     fn take_if_current(&mut self, node: &ObjectId, epoch: u64) -> bool {
         if self.in_flight.get(node) == Some(&epoch) {
-            self.in_flight.remove(node);
+            self.invalidate(node);
             true
         } else {
             false
@@ -2943,26 +2968,14 @@ impl OverlayRuntime {
         // rc.211 — off-loop relay carrier builds (see `RelayBuildQueue`).
         // Created before the FIRST install so the startup batch can spawn too.
         let (built_tx, mut built_rx) = mpsc::channel::<BuiltRelay>(16);
-        let mut relay_bq = RelayBuildQueue {
-            in_flight: HashMap::new(),
-            epoch: 0,
-            tx: built_tx,
-        };
+        let mut relay_bq = RelayBuildQueue::new(built_tx);
         // rc.218 — off-loop relay ALLOCATES (see `RelayAllocQueue`).
         // FR-19 P4b — off-loop org-relay binds, the same shape as the TURN
         // allocate queue right below.
         let (org_tx, mut org_rx) = mpsc::channel::<OrgBindDone>(16);
-        let mut org_q = OrgBindQueue {
-            in_flight: HashMap::new(),
-            epoch: 0,
-            tx: org_tx,
-        };
+        let mut org_q = OrgBindQueue::new(org_tx);
         let (alloc_tx, mut alloc_rx) = mpsc::channel::<AllocDone>(16);
-        let mut alloc_q = RelayAllocQueue {
-            in_flight: HashMap::new(),
-            epoch: 0,
-            tx: alloc_tx,
-        };
+        let mut alloc_q = RelayAllocQueue::new(alloc_tx);
         self.install_peers(
             &mut wg,
             &mut by_node,
@@ -5093,11 +5106,7 @@ mod tests {
     /// QUIC build, and a send into a closed channel is simply ignored.
     pub(super) fn test_relay_bq() -> RelayBuildQueue {
         let (tx, _rx) = mpsc::channel(4);
-        RelayBuildQueue {
-            in_flight: HashMap::new(),
-            epoch: 0,
-            tx,
-        }
+        RelayBuildQueue::new(tx)
     }
 
     /// rc.211 (P2: generic `EpochQueue`) — the off-loop queue's staleness
@@ -5143,11 +5152,7 @@ mod tests {
     #[tokio::test]
     async fn relay_alloc_queue_epoch_guards() {
         let (tx, _rx) = mpsc::channel::<AllocDone>(4);
-        let mut q = RelayAllocQueue {
-            in_flight: HashMap::new(),
-            epoch: 0,
-            tx,
-        };
+        let mut q = RelayAllocQueue::new(tx);
         let n = ObjectId::from_bytes([7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
         // (a) current epoch commits, and the slot is consumed.
@@ -7186,11 +7191,7 @@ mod tests {
             dst: "127.0.0.1:9".parse().unwrap(),
         }));
         let (tx, _rx) = mpsc::channel(4);
-        let mut allocs = RelayAllocQueue {
-            in_flight: HashMap::new(),
-            epoch: 0,
-            tx,
-        };
+        let mut allocs = RelayAllocQueue::new(tx);
         g.rt.rebuild_direct_plane_sockets(
             &mut g.wg,
             &mut g.by_node,
@@ -7738,11 +7739,7 @@ mod tests {
     /// The off-loop ALLOCATE queue's test twin (see `test_relay_bq`).
     fn test_alloc_q() -> RelayAllocQueue {
         let (tx, _rx) = mpsc::channel(4);
-        RelayAllocQueue {
-            in_flight: HashMap::new(),
-            epoch: 0,
-            tx,
-        }
+        RelayAllocQueue::new(tx)
     }
 
     /// Build an `Installed` for a peer whose carrier details don't matter.

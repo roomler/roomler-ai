@@ -3176,7 +3176,8 @@ impl OverlayRuntime {
             } else if raw_first {
                 self.install_built(wg, by_node, tun, link, None).await;
             }
-            tokio::spawn(async move {
+            let node_id = bg_link.node_id;
+            let build = tokio::spawn(async move {
                 let link = bg_link;
                 // W6 phase-2 — the ANCHOR permits EVERY distinct public srflx
                 // IP the dialer advertises (permissions are IP-scoped): a
@@ -3292,6 +3293,7 @@ impl OverlayRuntime {
                     })
                     .await;
             });
+            relay_bq.runs(node_id, build.abort_handle());
             return;
         }
         if beside {
