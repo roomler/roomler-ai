@@ -1696,11 +1696,14 @@ pub fn main() -> Result<()> {
             std::process::exit(code);
         }
     }
-    // #3702 — on the service account, the process's folder variables are the
-    // machine's and the service account's own, before this process has a
-    // second thread: the runtime below starts its workers.
+    // #3702 — on the service account, the process's folder variables are the machine's and that
+    // account's own, before this process has a second thread: the runtime below starts its workers.
     #[cfg(target_os = "windows")]
-    roomlerd::appdirs::pin_system_folders(roomlerd::win_token::own_user_sid().as_deref());
+    let on_the_service_account =
+        roomlerd::appdirs::pin_system_folders(roomlerd::win_token::own_user_sid().as_deref());
+    // #3473 — and who is still leaving: only the worker that the service starts as SYSTEM takes it.
+    #[cfg(target_os = "windows")]
+    tunnel_core::leaving::take_word(on_the_service_account);
     if let Some(code) = answer_stall_watch_cost() {
         std::process::exit(code);
     }
@@ -4835,6 +4838,12 @@ async fn run_cmd(
     if virtual_desktop_requested() {
         tracing::warn!("virtual-desktop mode is Linux-only — ignoring on this platform");
     }
+
+    // #3473 — the mesh waits for a daemon before this one that is not gone yet, and
+    // the log says so. Nothing else of this start does. Asked for on a device with no
+    // mesh too: the ports are there without one.
+    let last_daemon = tunnel_core::leaving::gate();
+    tokio::spawn(last_daemon.tell());
 
     // FR-19 P1d — the org-relay reachability responder. Process-wide and
     // started once (one UDP socket), so deliberately NOT inside the per-org

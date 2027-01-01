@@ -60,6 +60,9 @@ use roomler_ai_remote_control::signaling::{ClientMsg, IceServer, NetmapPeer, Ove
 // `runtime` (not siblings), so the moved code keeps private-field access to
 // [`OverlayRuntime`]/[`Installed`] and its `use super::*` inherits this import
 // block unchanged — a pure move, no behavior change.
+mod begin;
+#[cfg(test)]
+mod begin_tests;
 mod establish;
 #[cfg(test)]
 mod exit_servers_tests;
@@ -1329,7 +1332,7 @@ pub struct OverlayRuntime {
     keypair: WgKeypair,
     outbound: ControlTx,
     mode: CarrierMode,
-    tun_factory: TunFactory,
+    tun_factory: Arc<TunFactory>,
     mtu: u16,
     /// FR-40 — the key epoch this node presents on its join (bumped by the
     /// agent on every rotation, persisted next to the key). `0` = never
@@ -1455,6 +1458,8 @@ pub struct OverlayRuntime {
     data_proof: bool,
     /// #3471 — where this runtime asks for the computer's addresses: with the plane.
     adapters: &'static crate::look::Look<Arc<Adapters>>,
+    /// #3473 — open once the daemon before this one is gone: [`Self::after_the_last_daemon`].
+    leaving: crate::leaving::Gate,
     /// P1 (S6) test hook — when non-zero, the Netmap arm sleeps this long at its
     /// top (async — the arm is genuinely busy on the loop for the duration).
     /// Lets `control_stall_does_not_delay_outbound` prove a fat control arm can
@@ -1665,7 +1670,7 @@ impl OverlayRuntime {
             keypair,
             outbound: ControlTx::new(outbound),
             mode: CarrierMode::Direct(links),
-            tun_factory,
+            tun_factory: Arc::new(tun_factory),
             mtu,
             key_epoch: 0,
             advertised_routes: Vec::new(),
@@ -1694,6 +1699,7 @@ impl OverlayRuntime {
             relay_try: RelayTry::from_env(),
             data_proof: crate::overlay::direct::data_proof_enabled(),
             adapters: &adapters::HERE,
+            leaving: crate::leaving::gate(),
             #[cfg(test)]
             test_netmap_stall_ms: Arc::default(),
             #[cfg(test)]
@@ -1715,7 +1721,7 @@ impl OverlayRuntime {
             keypair,
             outbound: ControlTx::new(outbound),
             mode: CarrierMode::Relay,
-            tun_factory,
+            tun_factory: Arc::new(tun_factory),
             mtu,
             key_epoch: 0,
             advertised_routes: Vec::new(),
@@ -1744,6 +1750,7 @@ impl OverlayRuntime {
             relay_try: RelayTry::from_env(),
             data_proof: crate::overlay::direct::data_proof_enabled(),
             adapters: &adapters::HERE,
+            leaving: crate::leaving::gate(),
             #[cfg(test)]
             test_netmap_stall_ms: Arc::default(),
             #[cfg(test)]
@@ -2283,6 +2290,9 @@ impl OverlayRuntime {
     /// node's overlay IP), brings up the TUN + inbound writer, then
     /// steady-state pumps TUN traffic and applies netmap deltas.
     pub async fn run(mut self, mut events: mpsc::Receiver<OverlayEvent>, endpoints: Vec<String>) {
+        if !self.after_the_last_daemon(&mut events).await {
+            return;
+        }
         // #3471 — what a look at the LAN found before the loop can bind anew.
         let mut found_lan: Option<Vec<Ipv4Addr>> = None;
 
@@ -2438,7 +2448,7 @@ impl OverlayRuntime {
             let mine = direct_ctx.as_ref().map_or(&[][..], |c| &c.socks);
             !plane.holds(mine)
         });
-        let tun: Arc<dyn TunIo> = match (self.tun_factory)(self_v4, netmask, self.mtu) {
+        let tun: Arc<dyn TunIo> = match self.make_tun(self_v4, netmask).await {
             Ok(t) => t,
             Err(e) => {
                 warn!(%e, %self_v4, "overlay: TUN bring-up failed; aborting runtime");

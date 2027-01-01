@@ -266,7 +266,7 @@ socket or a clock:
 ⚠️ **`roomler status` shows the relay's address and its PROBE counters only.** The
 forwarding and drop counters (`forwarded`, `bound`, and one per refusal reason, such as
 `drop_unbound_source` or `drop_bad_cookie`) are summarised into the daemon log every
-300 s ([`relay_server.rs:143`](../agents/roomlerd/src/relay_server.rs#L143)). A relay
+300 s ([`relay_server.rs:168`](../agents/roomlerd/src/relay_server.rs#L168)). A relay
 forwarding perfectly well reads `probes_answered=0`, and the first field run
 misread that. A nonzero `drop_unbound_source` means someone is *trying*.
 

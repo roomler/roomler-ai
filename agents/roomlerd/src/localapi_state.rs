@@ -1014,6 +1014,41 @@ impl DaemonState {
         self
     }
 
+    /// #3473 — what this device's mesh waits for at `gate`, and why it is still not there
+    /// when the wait was long enough: for as long as that process is there and an
+    /// enrollment's mesh is not up. One that is up beside it has nothing to say, nor has
+    /// a device whose enrollments all have the mesh off.
+    fn mesh_wait(
+        &self,
+        gate: &tunnel_core::leaving::Gate,
+    ) -> Option<tunnel_core::localapi::MeshWaitStatus> {
+        let waits = gate.waiting()?;
+        // Copied out before a view is read, and one view at a time, as in `peers` (#2551).
+        let meshes: Option<Vec<(bool, String)>> = self.orgs.as_ref().map(|orgs| {
+            let orgs = orgs.lock().unwrap_or_else(|e| e.into_inner());
+            let with_a_mesh = orgs.iter().filter(|o| o.enabled && o.overlay_mode != "off");
+            with_a_mesh
+                .map(|o| (o.primary, o.tenant_id.clone()))
+                .collect()
+        });
+        let primary_is_up = self.overlay.borrow().self_ip.is_some();
+        let is_up = |(primary, tenant): &(bool, String)| {
+            if *primary {
+                return primary_is_up;
+            }
+            self.org_views.as_ref().is_some_and(|views| {
+                let views = views.lock().unwrap_or_else(|e| e.into_inner());
+                let mut own = views.iter().filter(|(t, _)| t == tenant);
+                own.any(|(_, view)| view.borrow().self_ip.is_some())
+            })
+        };
+        let one_is_down = meshes.map_or(!primary_is_up, |all| !all.iter().all(is_up));
+        one_is_down.then_some(tunnel_core::localapi::MeshWaitStatus {
+            pids: waits.pids,
+            secs: waits.so_far.as_secs(),
+        })
+    }
+
     /// Resolve a `ping` target — a literal overlay IP (either family) or a peer
     /// **name** — against the live mesh view. Mirrors the netstack SOCKS
     /// front's resolver (bare label / first DNS label), but reads the view
@@ -1182,6 +1217,8 @@ impl LocalApiState for DaemonState {
             join_refusal: crate::overlay::last_join_refusal(),
             #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
             join_refusal: None,
+            // #3473 — the mesh waits for the daemon before this one.
+            mesh_wait: self.mesh_wait(&tunnel_core::leaving::gate()),
             // C4 stage 1 — the warm TURN/UDP allocation's state.
             warm_relay,
             // B4 — the measured capability vector, read straight from the
@@ -5642,6 +5679,63 @@ pub(crate) mod tests {
 
     fn lost_at(ms: u64) -> Option<ControlDown> {
         Some(ControlDown { since_ms: Some(ms) })
+    }
+
+    /// #3473 — the status says what the mesh waits for, for as long as it does. A device
+    /// with no mesh waits for nothing, and says nothing.
+    #[tokio::test]
+    async fn the_status_says_what_the_mesh_waits_for() {
+        let connected = Arc::new(AtomicBool::new(true));
+        let state = |mode: &'static str| {
+            let mut row = org_row("primary", "t0", true, &connected, 0);
+            row.overlay_mode = mode;
+            let none = OverlayView::default();
+            probed_state("mesh-wait", &connected, none, Arc::new(|_: &str| true))
+                .with_orgs(Arc::new(Mutex::new(vec![row])))
+        };
+        let (holder, gate) = tunnel_core::leaving::Gate::held(vec![4711]);
+        let says = |st: &DaemonState| st.mesh_wait(&gate).map(|w| w.pids);
+        assert_eq!(says(&state("tun")), Some(vec![4711]));
+        assert_eq!(says(&state("netstack")), Some(vec![4711]));
+        assert_eq!(says(&state("off")), None);
+        holder.still_there(Vec::new());
+        assert_eq!(says(&state("tun")), None);
+        // This process was told of nobody.
+        assert_eq!(state("tun").status().mesh_wait, None);
+    }
+
+    /// #3473 — the mesh waits for five minutes at most. While the old process is there it
+    /// is still the reason that the mesh is down, and then a person is told what they can
+    /// do. A mesh that came up beside that process has no such line: each organization's
+    /// own counts.
+    #[tokio::test]
+    async fn the_status_names_the_last_daemon_until_the_mesh_is_up() {
+        use tunnel_core::leaving::Gate;
+        let connected = Arc::new(AtomicBool::new(true));
+        let says = |primary_up: bool, second_up: Option<bool>, gate: &Gate| {
+            let view = |up| if up { view() } else { OverlayView::default() };
+            let mut rows = vec![org_row("primary", "t0", true, &connected, 0)];
+            rows.extend(second_up.map(|_| org_row("second", "t1", false, &connected, 0)));
+            let views = second_up.map(|up| ("t1".to_string(), watch::channel(view(up)).0));
+            probed_state(
+                "mesh-up",
+                &connected,
+                view(primary_up),
+                Arc::new(|_: &str| true),
+            )
+            .with_orgs(Arc::new(Mutex::new(rows)))
+            .with_org_views(Arc::new(Mutex::new(views.into_iter().collect())))
+            .mesh_wait(gate)
+        };
+        let (holder, gate) = Gate::held_for(vec![4711], std::time::Duration::ZERO);
+        assert!(gate.is_open(), "it was long enough");
+        assert_eq!(says(false, None, &gate).unwrap().pids, [4711]);
+        assert_eq!(says(true, None, &gate), None);
+        assert!(says(true, Some(false), &gate).is_some());
+        assert!(says(false, Some(true), &gate).is_some());
+        assert_eq!(says(true, Some(true), &gate), None);
+        holder.still_there(Vec::new());
+        assert_eq!(says(false, None, &gate), None);
     }
 
     /// #4367 — a kept peer carries the time this device lost its control

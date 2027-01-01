@@ -86,6 +86,23 @@ pub(crate) fn read() -> Option<Arc<Adapters>> {
     }))
 }
 
+/// #3473 — every address on a network adapter of Roomler's, whichever process has made
+/// it.
+pub static OURS: Look<HashSet<IpAddr>> =
+    Look::new("Roomler's own network adapters", read_ours).on_a_thread(cfg!(windows));
+
+fn read_ours() -> Option<HashSet<IpAddr>> {
+    let all = if_addrs::get_if_addrs().ok()?;
+    let ours = all.iter().filter(|a| is_ours(&a.name));
+    Some(ours.map(|a| a.ip()).collect())
+}
+
+/// `roomler`, or `roomler-<organisation>` for one of several.
+fn is_ours(name: &str) -> bool {
+    let rest = name.trim().strip_prefix(super::tun::IF_NAME);
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+}
+
 /// The CURRENT index of the interface that holds `ip`, one of our LAN addresses, for a
 /// caller that cannot wait: a VPN's connect can renumber the interfaces. `None` if the
 /// address is gone, if it has no index, and while Windows has not answered: the socket
@@ -128,6 +145,23 @@ mod tests {
         for ip in here.lan_ips() {
             assert!(here.own.contains(&IpAddr::V4(ip)));
             assert!(here.prefixes.iter().any(|(own, _)| *own == ip));
+        }
+    }
+
+    #[test]
+    fn only_roomlers_own_adapters_are_ours() {
+        let own = super::super::tun::IF_NAME;
+        for name in [own.to_string(), format!("{own}-6a712a5")] {
+            assert!(is_ours(&name), "{name:?}");
+        }
+        for name in [
+            "",
+            "Ethernet",
+            "-1",
+            &format!("{own}x"),
+            &format!("my {own}"),
+        ] {
+            assert!(!is_ours(name), "{name:?}");
         }
     }
 

@@ -908,6 +908,80 @@ impl RcOverlay {
     }
 }
 
+/// #3473 — the addresses of the network adapters that the daemon before this one still
+/// has. This device's own mesh address is among them, and nobody answers there: a session
+/// that offered it would send its viewer to a dead end. So for as long as that daemon is
+/// not gone they are no host candidate of any session, whatever its rules are.
+pub struct StillTheirs {
+    at: std::collections::HashSet<IpAddr>,
+    last_daemon: tunnel_core::leaving::Gate,
+}
+
+impl StillTheirs {
+    /// For so long a session's setup waits for the look at the adapters at most. The rest
+    /// of the control connection waits with it, and on a computer that is busy enough
+    /// Windows takes a minute.
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    const AT_MOST: std::time::Duration = std::time::Duration::from_secs(3);
+
+    /// As it is now. With no such daemon nothing is read, and nothing is kept out.
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    pub async fn now() -> Self {
+        let last_daemon = tunnel_core::leaving::gate();
+        Self::by(last_daemon, &tunnel_core::overlay::adapters::OURS).await
+    }
+
+    /// A build without the overlay has no such adapter.
+    #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
+    pub async fn now() -> Self {
+        Self {
+            at: Default::default(),
+            last_daemon: tunnel_core::leaving::gate(),
+        }
+    }
+
+    /// By what `look` says in time, or said last. Without an answer nothing is kept out:
+    /// a candidate too many leads nowhere, and a session that does not begin is none.
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    async fn by(
+        last_daemon: tunnel_core::leaving::Gate,
+        look: &'static tunnel_core::look::Look<std::collections::HashSet<IpAddr>>,
+    ) -> Self {
+        let mut at = Default::default();
+        if !last_daemon.is_open() {
+            match look.within(Self::AT_MOST).await {
+                Some(theirs) => {
+                    tracing::info!(
+                        addresses = theirs.len(),
+                        "rc ICE: the previous Roomler process still has its network adapter; no \
+                         host candidate on it"
+                    );
+                    at = theirs;
+                }
+                None => tracing::warn!(
+                    "rc ICE: the previous Roomler process still has its network adapter, and \
+                     its addresses are not known yet; the session begins without that rule"
+                ),
+            }
+        }
+        Self { at, last_daemon }
+    }
+
+    /// `filter`, with these addresses out of it too.
+    pub fn out_of(
+        self,
+        filter: Option<webrtc::ice::agent::agent_config::IpFilterFn>,
+    ) -> Option<webrtc::ice::agent::agent_config::IpFilterFn> {
+        if self.at.is_empty() {
+            return filter;
+        }
+        Some(Box::new(move |ip| {
+            let free = self.last_daemon.is_open() || !self.at.contains(&ip);
+            free && filter.as_ref().is_none_or(|keeps| keeps(ip))
+        }))
+    }
+}
+
 /// #3359 — what each of a session's four filters does with `addr`, in order:
 /// a host candidate on it ([`RcOverlay::keeps_local`]), a trickled remote
 /// candidate ([`RcOverlay::keeps_remote_candidate`]), a candidate in the offer
@@ -958,6 +1032,76 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    /// #3473 — the adapter of the daemon before this one is no candidate of any session
+    /// while that daemon is not gone, one that may ride the mesh included. Afterwards the
+    /// session's own rules are all there is, as they are where nobody is leaving.
+    #[test]
+    fn an_address_of_the_last_daemon_is_no_candidate_until_it_is_gone() {
+        use tunnel_core::leaving::Gate;
+        use tunnel_core::transport::host_v6::HostV6;
+        let theirs = ip("198.51.100.9");
+        for allow in [true, false] {
+            let session = RcOverlay {
+                allow,
+                v4_nets: vec![(Ipv4Addr::new(198, 51, 100, 0), 24)],
+                ..Default::default()
+            };
+            let (holder, last_daemon) = Gate::held(vec![4711]);
+            let still = StillTheirs {
+                at: [theirs].into(),
+                last_daemon,
+            };
+            let keeps = still.out_of(session.local_ip_filter(&HostV6::Unread));
+            let keeps = keeps.expect("a filter");
+            assert!(!keeps(theirs), "{session:?}");
+            assert!(keeps(ip("192.0.2.7")), "{session:?}");
+            holder.still_there(Vec::new());
+            assert_eq!(keeps(theirs), allow, "{session:?}");
+        }
+        let nobody = StillTheirs {
+            at: Default::default(),
+            last_daemon: Gate::open(),
+        };
+        let as_before = nobody.out_of(on().local_ip_filter(&HostV6::Unread));
+        assert!(as_before.is_none(), "a filter where there was none");
+    }
+
+    /// #3473 — on a computer that is busy enough Windows takes a minute to say its
+    /// adapters. The session is set up all the same, by its own rules alone, and the next
+    /// one has the answer that came in between.
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    #[tokio::test]
+    async fn a_session_does_not_wait_for_the_last_daemons_addresses_for_long() {
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+        use std::sync::mpsc::{Receiver, channel};
+        use std::time::Duration;
+        use tunnel_core::{leaving::Gate, look::Look};
+        static ANSWERS: Mutex<Option<Receiver<HashSet<IpAddr>>>> = Mutex::new(None);
+        static LOOK: Look<HashSet<IpAddr>> = Look::new("a-look", || {
+            let answers = ANSWERS.lock().unwrap();
+            answers.as_ref().unwrap().recv().ok()
+        });
+        let (says, answers) = channel();
+        *ANSWERS.lock().unwrap() = Some(answers);
+        let (_holder, last_daemon) = Gate::held(vec![4711]);
+        let set_up = || {
+            let still = StillTheirs::by(last_daemon.clone(), &LOOK);
+            tokio::time::timeout(Duration::from_secs(20), still)
+        };
+        let still = set_up().await.expect("the session waits for the look");
+        assert!(still.out_of(None).is_none(), "a rule without an answer");
+
+        let theirs = ip("198.51.100.9");
+        for _ in 0..2 {
+            says.send([theirs].into()).unwrap();
+        }
+        let still = set_up().await.expect("there is an answer");
+        let keeps = still.out_of(None).expect("a rule");
+        assert!(!keeps(theirs));
+        assert!(keeps(ip("192.0.2.7")));
     }
 
     /// The macOS case #1882 was filed for: the `utunN` carries the overlay v4
