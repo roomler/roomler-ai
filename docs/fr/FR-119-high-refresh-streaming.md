@@ -571,8 +571,8 @@ delivered, with the session's IDR counter jumping 2–3 at each dip and nowhere 
     within ten seconds at 12, 30, 60 and 120 a second. A viewer behind on every picture sheds at most one key frame's
     own time later than before at 60 and 120, and up to two pictures more at 30 and 12, where the shed looks only
     when a picture comes. Its pictures get older, by the key frame and what came in behind it, and no older with time.
-  - **Where it ends.** A key frame slower than 500 ms. The agent grants the next one before the last is out, so they
-    pile up as before. The next step there is not this limit but the ask.
+  - **Where it ends.** A key frame of more than about 450 ms, on a model. In the loop one comes each 500 ms, so the
+    decoder has no time left to catch up, and sticks as before. The next step there is not this limit but the ask.
   - **Unchanged:** the 67 ms and its knob, `backlogMs` and `backlogMaxMs` (still the age of the oldest frame), the
     33 ms of a bad window, the ask and its 250 ms repeat, and the wire. Fewer sheds are fewer bad windows, so the
     agent's viewer-rate cap hears `struggling` less often: on a model, one key frame alone says it from about 250 ms
