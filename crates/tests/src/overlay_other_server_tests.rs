@@ -38,6 +38,9 @@ async fn two_servers() -> ([TestApp; 2], [MongoStall; 2]) {
     .await;
     let mut stalls = std::mem::take(&mut *stalls.lock().unwrap()).into_iter();
     let stalls = [stalls.next().unwrap(), stalls.next().unwrap()];
+    // A server reads the networks of its devices once as its subscription starts
+    // (`teller::spawn_catch_up`). Whoever joins before that is heard of by it.
+    sleep(Duration::from_secs(2)).await;
     ([first, second], stalls)
 }
 
@@ -191,7 +194,7 @@ async fn an_address_is_heard_on_the_other_server() {
 #[tokio::test]
 async fn many_that_join_at_once_are_a_few_readings_on_the_other_server() {
     const MANY: u8 = 40;
-    let ([one, two], [_, stall]) = two_servers().await;
+    let ([one, two], [_first, stall]) = two_servers().await;
     let org = one.seed_tenant("heard-many").await;
     let elsewhere = one.seed_tenant("heard-elsewhere").await;
     let mut b = Device::enrolled(&one, &org, 0xF0).await;
