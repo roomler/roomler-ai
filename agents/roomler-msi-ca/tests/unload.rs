@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::{mem, ptr};
 
 use roomler_msi_ca::aside::{self, Aside};
+use roomler_msi_ca::sweep::{self, Plan};
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationThread, ThreadQuerySetWin32StartAddress,
 };
@@ -243,6 +244,20 @@ fn a_step_leaves_no_thread_behind_and_the_dll_goes() {
     is(aside::MOVE_ACTION, false, true);
     std::fs::write(&file, "new").expect("the new one");
     is(aside::CLEAR_ACTION, true, false);
+
+    // #5356: the uninstall's sweep, over a folder with nothing but the desktop app.
+    let own = dir.join("own");
+    std::fs::create_dir(&own).expect("a folder");
+    std::fs::write(own.join(sweep::APP), "app").expect("the app");
+    let plan = Plan {
+        whole: false,
+        folder: own.to_str().expect("a plain path").to_string(),
+        shortcut: None,
+        files: Vec::new(),
+    };
+    session.hand_on(&plan.encode());
+    session.run(sweep::SWEEP_ACTION);
+    assert!(!own.exists(), "the sweep took nothing");
     drop(session);
     std::fs::remove_dir_all(&dir).expect("the folder goes");
 }

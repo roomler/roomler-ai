@@ -20,6 +20,8 @@ $published = @{
   '0.4.189' = '838ee2c922cec4e48b23c6385273c5549081132e3d6cfa4037f6d1c8af578bf6'
   '0.4.261' = 'fa3466107632027da1b4b9c7c280b446a06a96e7292322876ae92f56b39fd19f'
   '0.4.262' = '8ca0683a657baac21f8b47c99c4bb57239bac009e82580430ecff13ef01113f3'
+  '0.4.270' = '96c881866d8997e0012f1a70af30d3d9104c4f33c15fd114c3c850c20f59fc91'
+  '0.4.271' = 'f0fd39b4e0c08e3589f9f21a78fb553290652260c92d447f7a9e71feaecd2d2d'
 }
 function Save-Published([string]$version) {
   $path = Join-Path $share "$version.msi"
