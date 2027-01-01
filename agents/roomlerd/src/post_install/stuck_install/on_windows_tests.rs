@@ -405,9 +405,18 @@ mod real {
     /// The answers that no scripted computer can prove: what Windows Installer does when
     /// that is ended which the recovery ends, and how a step of it at work looks.
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "plain: read in the log of a CI step (root clippy.toml, #3938)"
+    )]
     #[ignore = "ends the real Windows Installer's processes: GitHub's Windows runner alone"]
     fn on_the_real_installer() {
         let dir = packages();
+        // What each look saw is in the log alone, and the limits are judged by it.
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .try_init();
         clean(&dir);
 
         // A library step hangs while another program's installer is open.
