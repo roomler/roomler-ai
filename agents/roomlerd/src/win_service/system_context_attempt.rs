@@ -45,8 +45,10 @@
 //! }
 //! ```
 
+use roomler_node_core::machine_tree::{HeldPath, Seal, Why, held::Refusal, held_switch_on};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The `command` of a record `enable-system-context` wrote.
 pub const ENABLE_COMMAND: &str = "enable-system-context";
@@ -172,12 +174,33 @@ pub fn path() -> PathBuf {
 /// The record's file name, in `%PROGRAMDATA%\roomler`.
 const RECORD_FILE: &str = "last-system-context-attempt.json";
 
-/// Persist the attempt atomically — write to `<path>.tmp` then rename
-/// into place. Best-effort: failure here doesn't fail the caller (we
-/// don't want a telemetry-write failure to mask the actual return
-/// status of the composite subcommand).
-pub fn record(attempt: &Attempt) -> std::io::Result<()> {
-    record_in(&crate::appdirs::machine_program_data(), attempt)
+/// How long the record is tried for while another program has it open: as long as
+/// `keep-system-context` asks for one that is in use. The post-install watcher gives
+/// the whole command 30 s more than its service's stop and start may take.
+const RECORD_HAS: Duration = Duration::from_secs(5);
+
+/// Between two tries.
+const TRY_AGAIN: Duration = Duration::from_millis(100);
+
+/// Persist the attempt ([`record_in`]). The switch has been made by now, or has failed,
+/// so a record that is not written does not change what the command answers. It is said,
+/// with its reason: the next install that names no mode goes by the record
+/// ([`switch_to_keep`]), and so by the switch before this one.
+pub fn record(attempt: &Attempt) {
+    let program_data = crate::appdirs::machine_program_data();
+    record_or_say(&program_data, attempt, RECORD_HAS);
+}
+
+fn record_or_say(program_data: &Path, attempt: &Attempt, limit: Duration) {
+    if let Err(e) = record_within(program_data, attempt, limit) {
+        tracing::warn!(
+            command = %attempt.command,
+            stage = ?attempt.stage,
+            error = %e,
+            "the record of this SystemContext switch was not written: the next install that \
+             names no mode goes by the switch recorded before it"
+        );
+    }
 }
 
 /// FR-145 P3a — [`record`] under `program_data`, the machine's
@@ -190,20 +213,53 @@ pub fn record(attempt: &Attempt) -> std::io::Result<()> {
 /// Administrators alone may change it and Users read it, flushed, and renamed
 /// onto its name relative to the folder's handle. With
 /// `ROOMLERD_MACHINE_TREE_HELD=0`, by path ([`record_at`]), with one WARN.
-pub fn record_in(program_data: &std::path::Path, attempt: &Attempt) -> std::io::Result<()> {
-    use roomler_node_core::machine_tree::{HeldPath, Seal, held_switch_on};
+///
+/// ⚠️ Tried again for [`RECORD_HAS`] while another program has the record open
+/// ([`in_use`]). The service that a switch has just restarted is one: its host opens the
+/// record at each of its checks (`machine_tree::repair`), the first one milliseconds
+/// after it runs.
+pub fn record_in(program_data: &Path, attempt: &Attempt) -> std::io::Result<()> {
+    record_within(program_data, attempt, RECORD_HAS)
+}
+
+fn record_within(program_data: &Path, attempt: &Attempt, limit: Duration) -> std::io::Result<()> {
     let folder = program_data.join("roomler");
     if !held_switch_on("attempt record") {
         return record_at(&folder.join(RECORD_FILE), attempt);
     }
     let json = serde_json::to_vec_pretty(attempt)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    HeldPath::machine_owned(program_data, &folder, Seal::Readable)?.write_file(
-        RECORD_FILE,
-        &json,
-        Seal::Readable,
-    )?;
-    Ok(())
+    let write = || {
+        HeldPath::machine_owned(program_data, &folder, Seal::Readable)?.write_file(
+            RECORD_FILE,
+            &json,
+            Seal::Readable,
+        )
+    };
+    let began = Instant::now();
+    loop {
+        match write() {
+            Err(refusal) if in_use(&refusal) && began.elapsed() < limit => {
+                std::thread::sleep(TRY_AGAIN);
+            }
+            done => return Ok(done?),
+        }
+    }
+}
+
+/// Whether another program has the record open. Windows denies access to a rename onto a
+/// file that anybody has open, at once and however they share it. A writer that could make
+/// its new file in this folder is hardly ever denied the record's name for another reason,
+/// and one that is waits [`RECORD_HAS`] for nothing, no more.
+fn in_use(refusal: &Refusal) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    match &refusal.why {
+        Why::Held => true,
+        Why::Io(e) => {
+            e.raw_os_error() == Some(ERROR_ACCESS_DENIED) && refusal.at.ends_with(RECORD_FILE)
+        }
+        _ => false,
+    }
 }
 
 /// Explicit-path variant of [`record`] used by unit tests so they
@@ -695,6 +751,79 @@ mod tests {
             .unwrap_or_default();
         names.sort();
         names
+    }
+
+    /// The record as the service's host opens it at each of its checks, sharing it with
+    /// everybody (`machine_tree::repair`).
+    fn open_as_the_host_does(record: &Path) -> std::fs::File {
+        use roomler_node_core::no_wait::{Deadline, open_itself};
+        /// `READ_CONTROL`, `WRITE_DAC` and `WRITE_OWNER`.
+        const ITS_SECURITY: u32 = 0xE_0000;
+        open_itself(record, ITS_SECURITY, Deadline::for_a_start()).expect("the record opens")
+    }
+
+    /// A switch is recorded also where somebody looks at the record as it is written.
+    #[test]
+    fn a_record_that_is_open_meanwhile_is_written_all_the_same() {
+        use roomler_node_core::machine_tree::test_support::*;
+        if !elevated_or_skip("the record, open meanwhile") {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let tree = waiting_tree(root.path());
+        let pd = tree.program_data();
+        record_in(pd, &Attempt::ok(DISABLE_COMMAND)).expect("nobody has it open");
+        let theirs = open_as_the_host_does(&tree.record());
+        let lets_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            drop(theirs);
+        });
+        let written = record_in(pd, &Attempt::ok(ENABLE_COMMAND));
+        let last = read_last_at(&tree.record()).unwrap();
+        lets_go.join().unwrap();
+        written.expect("written once it is let go of");
+        assert!(last_switched_on(last.as_ref()), "{last:?}");
+    }
+
+    /// One that nobody lets go of stays as it was, and the log says so, with the reason.
+    /// Anything else in the way is said at once.
+    #[test]
+    fn a_record_that_is_not_written_is_said() {
+        use roomler_node_core::machine_tree::test_support::*;
+        if !elevated_or_skip("the record that is not written") {
+            return;
+        }
+        let said = |pd: &Path, limit| {
+            let log = roomler_log_capture::Captured::default();
+            let subscriber = roomler_log_capture::fmt(log.clone()).finish();
+            roomler_log_capture::with_default(subscriber, || {
+                record_or_say(pd, &Attempt::ok(ENABLE_COMMAND), limit);
+            });
+            log.text()
+        };
+        let root = tempfile::tempdir().unwrap();
+        let tree = waiting_tree(root.path());
+        let pd = tree.program_data();
+        record_in(pd, &Attempt::ok(DISABLE_COMMAND)).expect("nobody has it open");
+        let theirs = open_as_the_host_does(&tree.record());
+        let text = said(pd, Duration::from_millis(300));
+        drop(theirs);
+        for part in ["WARN", "was not written", ENABLE_COMMAND, RECORD_FILE] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let last = read_last_at(&tree.record()).unwrap().expect("it stays");
+        assert_eq!(last.command, DISABLE_COMMAND);
+        assert_eq!(entries_of(tree.parent()), [RECORD_FILE, "roomler"]);
+
+        // A file where the folder goes: no wait makes that better.
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("roomler"), b"a file").unwrap();
+        let began = Instant::now();
+        let text = said(&elsewhere, Duration::from_secs(60));
+        let took = began.elapsed();
+        assert!(text.contains("was not written"), "{text}");
+        assert!(took < Duration::from_secs(30), "tried for {took:?}");
     }
 
     /// FR-145 P3a — the record is written below the `roomler` folder its
