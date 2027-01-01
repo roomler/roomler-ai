@@ -4646,10 +4646,9 @@ mod system {
     ///   before this detached thread had added the rule, got the prompt, and
     ///   the prompt's Block rules beat this Allow on every Public network. So
     ///   the host now installs the rule BEFORE the first worker spawn, and this
-    ///   pass is the self-heal — which heals only when the store does not
-    ///   already hold exactly our rule, and with no delete before the add where
-    ///   it can (#5584), because a bind landing in that gap is the same prompt
-    ///   again.
+    ///   pass is the self-heal — of what is missing, and with no delete before
+    ///   the add where it can (#5584): a bind landing in that gap is the same
+    ///   prompt again.
     /// * **`NetworkCategory=Private` for the roomler adapter**: belt and
     ///   braces for hosts where the WFP hard-permit could not install
     ///   (GPO-locked) — an Unidentified-network TUN otherwise lands in the
@@ -4698,10 +4697,7 @@ mod system {
                         rule = %rule.name, %e,
                         "overlay: netsh has not made the firewall rule yet; it is made as soon as it can be"
                     ),
-                    Some(EnsureOutcome::UnderWay) => tracing::debug!(
-                        rule = %rule.name,
-                        "overlay: the firewall rule is being made for another adapter"
-                    ),
+                    Some(EnsureOutcome::UnderWay) => {} // Another adapter's thread says it.
                 }
             }
             // 2) THIS overlay adapter → Private profile.
