@@ -25,6 +25,7 @@ use roomler_ai_remote_control::{
     signaling::{AgentSysStats, ClientMsg, Owner, RelayRegionRtt, Role, ServerMsg},
     turn_creds::relay_regions_wire,
 };
+use roomler_ai_services::dao::away;
 use roomler_ai_services::dao::base::{DaoError, DaoResult};
 use std::num::NonZeroU32;
 use tokio::sync::mpsc;
@@ -32,6 +33,7 @@ use tracing::{debug, info, warn};
 
 use crate::FleetState;
 use crate::hub::{DispatchCtx, ExecDelivery};
+use crate::said_in_vain::{self, InVain, Said};
 use crate::socket_ahead::Ahead;
 use crate::socket_end::SocketEnd;
 use axum::{extract::WebSocketUpgrade, response::Response};
@@ -708,14 +710,21 @@ pub async fn handle_agent_socket(
     // that long has no answer to them, and leaves. Ends with the queue ([`Ahead`]), or
     // with the one message that ends the socket, a goodbye before a sleep.
     let ahead = Ahead::default();
+    // #5600 — what is lost of it, and when this connection is ended for that.
+    let in_vain = InVain::new(state.settings.rc.said_in_vain_secs);
     let handling = async {
         // #4676 — what this connection writes for the `rc:rpc.result`s the Hub
         // did not resolve ([`ResultLines`]).
         let mut results = ResultLines::default();
+        let (mut said, mut heartbeat) = (Some(Said::Hello), false);
         loop {
+            // Of the message before this one, and first of the hello.
+            in_vain.handled(said, heartbeat, away::take());
             let Some(parsed) = ahead.next().await else {
                 break None;
             };
+            said = Said::of(&parsed);
+            heartbeat = matches!(parsed, ClientMsg::AgentHeartbeat { .. });
             // FR-69 P5c — every message has ONE owner
             // (`ClientMsg::namespace()`). Fleet's own arms run
             // below; `remote`'s and `network`'s run through the
@@ -848,21 +857,18 @@ pub async fn handle_agent_socket(
                     held,
                     detail,
                 } => {
-                    let state = state.clone();
-                    tokio::spawn(async move {
-                        record_config_report(
-                            &state,
-                            tenant_id,
-                            agent_id,
-                            revision,
-                            outcome,
-                            live,
-                            needs_restart,
-                            held,
-                            detail,
-                        )
-                        .await;
-                    });
+                    record_config_report(
+                        &state,
+                        tenant_id,
+                        agent_id,
+                        revision,
+                        outcome,
+                        live,
+                        needs_restart,
+                        held,
+                        detail,
+                    )
+                    .await;
                     continue;
                 }
                 // FR-55 P4 — the device is going to sleep. It is
@@ -1199,6 +1205,12 @@ pub async fn handle_agent_socket(
                     break SocketEnd::LivenessDeadline { elapsed_s };
                 }
                 continue;
+            }
+            // #5600 — the database answers again, and did not take what this device said.
+            () = in_vain.due() => {
+                if said_in_vain::ends_now(&state, &actx, &in_vain).await {
+                    break SocketEnd::SaidInVain;
+                }
             }
             // Ahead of the reading: what has come is handled before more is taken in.
             said = &mut handling => {
@@ -2285,7 +2297,7 @@ pub async fn ws_upgrade_agent(
             stamp_unless_budget_ended(&state, agent_id, token_exp, permit.as_ref()).await;
             // FR-69 P5c — the socket is the fleet module's; the host keeps
             // the upgrade and the role gate (D7), the module runs the loop.
-            handle_agent_socket(
+            away::noticing(handle_agent_socket(
                 state.clone(),
                 socket,
                 agent_id,
@@ -2294,7 +2306,7 @@ pub async fn ws_upgrade_agent(
                 tid,
                 generation,
                 permit,
-            )
+            ))
             .await;
         })
 }

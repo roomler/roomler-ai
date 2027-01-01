@@ -664,17 +664,14 @@ async fn handle_overlay_join(
             key_epoch: self_node.key_epoch,
             joined_at: bson::DateTime::now(),
         };
-        let st = state.clone();
-        tokio::spawn(async move {
-            if let Err(e) = st
-                .fleet
-                .agents
-                .record_overlay_identity(tenant_id, agent_id, &identity)
-                .await
-            {
-                warn!(%tenant_id, %agent_id, %e, "overlay.join: overlay_identity write failed");
-            }
-        });
+        // #5600 — awaited: if it is lost, the join is not whole, and the device joins again.
+        let agents = &state.fleet.agents;
+        if let Err(e) = agents
+            .record_overlay_identity(tenant_id, agent_id, &identity)
+            .await
+        {
+            warn!(%tenant_id, %agent_id, %e, "overlay.join: overlay_identity write failed");
+        }
     }
 
     true

@@ -178,6 +178,17 @@ pub trait FleetLifecycle: Send + Sync {
         None
     }
 
+    /// #5600 — what would end with the agent's connection, as [`Self::agent_busy`], but
+    /// without what its next connection claims back where `kept` says that it may.
+    async fn ends_with_the_connection(
+        &self,
+        agent_id: ObjectId,
+        kept: bool,
+    ) -> Option<&'static str> {
+        let _ = (agent_id, kept);
+        None
+    }
+
     /// FR-128 — can both ends reach the far TURN over UDP, by their last
     /// measurement? Asked by `remote`'s authz gate for a session whose device
     /// is set to `rc_overlay = auto`: the device a session targets, and every
@@ -560,6 +571,20 @@ impl HookRegistry {
         for (_, hook) in self.fleet_lifecycles() {
             if let Some(reason) = hook.agent_busy(agent_id).await {
                 return Some(reason);
+            }
+        }
+        None
+    }
+
+    /// The first holder's answer to [`FleetLifecycle::ends_with_the_connection`].
+    pub async fn ends_with_the_connection(
+        &self,
+        agent_id: ObjectId,
+        kept: bool,
+    ) -> Option<&'static str> {
+        for (_, hook) in self.fleet_lifecycles() {
+            if let Some(what) = hook.ends_with_the_connection(agent_id, kept).await {
+                return Some(what);
             }
         }
         None
