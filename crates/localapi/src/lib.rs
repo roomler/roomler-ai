@@ -212,6 +212,12 @@ pub struct NodeStatus {
     /// the overlay runtime alongside the v4. Absent on a v4-only daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_ip6: Option<String>,
+    /// #5363 — whether the overlay's interface holds `overlay_ip6`, read as `Status` is
+    /// asked: that address is worked out from `overlay_ip`, and a host can have lost it
+    /// (IPv6 switched off, taken away) or never got it. Linux only. Absent = nobody
+    /// looked: another OS, no interface of its own (netstack), an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_ip6_held: Option<bool>,
     /// #2892 — the daemon whose NETWORK these fields describe, when it is not
     /// this one. A Mac's per-user half runs no overlay node, so it answers
     /// `overlay_ip`, `overlay_ip6`, `exit_node` and `dns` with the ROOT half's
@@ -933,6 +939,11 @@ pub struct DnsStatus {
     /// nothing is claimed that was never measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os_steer_bypassed: Option<String>,
+    /// #5363 — why the steer that was written is not in effect now, as the daemon last
+    /// looked at it: another program took it away, or what holds it does not run. Linux
+    /// only. `None` elsewhere and from an older daemon, where nothing looks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_steer_lost: Option<String>,
     /// #1363 — the measured outcome: what the OS made of
     /// `_roomler-probe.<magic domain>` and when. `None` from a daemon that
     /// predates the measurement; its clients then print today's words and
@@ -7770,6 +7781,7 @@ mod tests {
                 tenant_id: Some("t1".into()),
                 overlay_ip: Some("100.64.0.2".into()),
                 overlay_ip6: None,
+                overlay_ip6_held: None,
                 network_from: None,
                 connected: true,
                 power: None,

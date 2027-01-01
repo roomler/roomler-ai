@@ -354,8 +354,30 @@ impl Device {
         routes: &[&str],
         with: impl FnOnce(crate::signaling::OrgCtx) -> crate::signaling::OrgCtx,
     ) -> (Self, Plane) {
-        let dir = tempfile::tempdir().unwrap();
         let (server, ws, plane) = plane().await;
+        (Self::launch(server, ws, handover, routes, with), plane)
+    }
+
+    /// The device, whose server is at a name (`host` or `host:port`). It asks for no
+    /// renewal of its token, so its loop's dial is all it does there (#5385).
+    #[cfg(all(feature = "overlay-l3", target_os = "linux"))]
+    pub(crate) fn toward(host: &str) -> Self {
+        let off = crate::token_renewal::Settings {
+            enabled: false,
+            ..Default::default()
+        };
+        let (server, ws) = (format!("http://{host}"), format!("ws://{host}/ws"));
+        Self::launch(server, ws, None, &[], |ctx| ctx.with_renewal(off))
+    }
+
+    fn launch(
+        server: String,
+        ws: String,
+        handover: Option<&str>,
+        routes: &[&str],
+        with: impl FnOnce(crate::signaling::OrgCtx) -> crate::signaling::OrgCtx,
+    ) -> Self {
+        let dir = tempfile::tempdir().unwrap();
         let mut cfg = crate::config::test_fixture();
         cfg.server_url = server;
         cfg.ws_url = Some(ws);
@@ -398,7 +420,7 @@ impl Device {
             remote_cfg,
             sessions.clone(),
         ));
-        let device = Self {
+        Self {
             stopping,
             task,
             sessions,
@@ -406,8 +428,7 @@ impl Device {
             config,
             _view: view,
             dir,
-        };
-        (device, plane)
+        }
     }
 
     /// A newer token for this enrollment in the device's config file, as a

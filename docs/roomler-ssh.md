@@ -92,7 +92,7 @@ the DERP floor with its org over the Free allowance (a 1 Mbit/s bucket):
 Typing stayed fine throughout: keystroke echo p50 3–4 ms and p95 about 45 ms,
 while a bulk transfer held the bucket full. The netstack now runs **Reno** on
 every socket (`crates/tunnel-core/src/overlay/netstack.rs:646-665`,
-`crates/tunnel-core/Cargo.toml:159-166`).
+`crates/tunnel-core/Cargo.toml:161-168`).
 
 ⚠️ Not smoltcp 0.13's Cubic. It evaluates RFC 8312's curve in bytes rather
 than segments, so after each update the window sits at its 2 KiB floor for
@@ -118,7 +118,7 @@ flowchart LR
   F -->|"0.14: one segment, RTO unchanged"| R["recovered in a round trip"]
 ```
 
-The netstack is on smoltcp 0.14 (`crates/tunnel-core/Cargo.toml:150`). It
+The netstack is on smoltcp 0.14 (`crates/tunnel-core/Cargo.toml:152`). It
 resends one segment, enters Reno fast recovery, and backs off only when the
 timer expires. Measured on the same pair as above, held on the DERP floor with
 its org over the Free allowance, each run a 1 MiB `scp` over roomler SSH:
@@ -1672,7 +1672,7 @@ a grant longer: the caller's `expires_at_ms`, the row's `claim_by`
 (`agent_ssh.rs:496`) and the row's TTL stay on the server's clock. The device's
 daemon also measures its skew against the server's HTTP `Date` at start and
 warns past 60 s (`preflight: clock skew vs server`,
-`agents/roomlerd/src/preflight.rs:117`).
+`agents/roomlerd/src/preflight.rs:118`).
 
 **What bounds a grant that arrives late.** The absolute timestamp was the guard
 against a late grant, and only on a device whose clock was not behind the
@@ -1776,7 +1776,7 @@ as `grant_refused`. The wire gets no new value, so every server release reads
 it. It is not `other`, a reason this build would not know, and not `expired`,
 which #3511 retired. The worker logs it as it logs any refusal of
 `record_grant`, `rc:ssh.grant rejected` with the grant id
-([`signaling.rs:7723`](../agents/roomlerd/src/signaling.rs#L7723)), and the
+([`signaling.rs:7725`](../agents/roomlerd/src/signaling.rs#L7725)), and the
 error names the case: "a grant id is honoured at most once, and its first copy
 was redeemed" (or is still pending, expired unredeemed, or was dropped from a
 full table).
@@ -1787,7 +1787,7 @@ differently so that it does:
 | Path | A copy is | Why the first copy's answer stands |
 |---|---|---|
 | the worker's own table | refused, `invalid` | One loop records and acknowledges each grant in order (`handle_server_msg`, [`signaling.rs:4201`](../agents/roomlerd/src/signaling.rs#L4201)), and its answers leave on one queue ([`signaling.rs:3627`](../agents/roomlerd/src/signaling.rs#L3627)). The server reads one socket's frames in order ([`socket.rs:753-776`](../crates/modules/fleet/src/socket.rs#L753)), and the first answer removes the caller's wait ([`ssh_grant_acks.rs:108-120`](../crates/modules/network/src/ssh_grant_acks.rs#L108)). The copy's refusal finds no wait, and the server logs `ssh: grant ack with no waiter` at debug ([`agent_socket.rs:224-238`](../crates/modules/network/src/agent_socket.rs#L224)) |
-| the SYSTEM service (FR-105) | dropped by the worker: no second ring and no acknowledgement, only a warning, `rc:ssh.grant already handed to the SYSTEM service (or refused); this copy is dropped, no ack` ([`signaling.rs:7623-7632`](../agents/roomlerd/src/signaling.rs#L7623)) | Here a refusal could undo the first copy. The service's claim is single use ([`ssh_pending.rs:44-68`](../crates/services/src/dao/ssh_pending.rs#L44)), so a copy's ring ends in a 404 ([`agent_ssh.rs:1275-1302`](../crates/modules/network/src/routes/agent_ssh.rs#L1275)), which the worker would answer as a refusal. The first copy's claim can land on a server instance other than the one holding the caller's wait. That wait reads the claim from the shared row every 400 ms, and until then it still takes a worker's refusal ([`ssh_grant_acks.rs:115`](../crates/modules/network/src/ssh_grant_acks.rs#L115)): its refusal arm would deny the caller ([`agent_ssh.rs:545-566`](../crates/modules/network/src/routes/agent_ssh.rs#L545)) while the service holds the grant. So the worker remembers each via-service id at first sight, before any outcome (`first_sight_via_service`, [`ssh.rs:4244`](../agents/roomlerd/src/ssh.rs#L4244)), in a memory of its own with the same horizon and bound, never the table's. A grant the worker refused is as dead as one the service took, and its first refusal already answered |
+| the SYSTEM service (FR-105) | dropped by the worker: no second ring and no acknowledgement, only a warning, `rc:ssh.grant already handed to the SYSTEM service (or refused); this copy is dropped, no ack` ([`signaling.rs:7625-7634`](../agents/roomlerd/src/signaling.rs#L7625)) | Here a refusal could undo the first copy. The service's claim is single use ([`ssh_pending.rs:44-68`](../crates/services/src/dao/ssh_pending.rs#L44)), so a copy's ring ends in a 404 ([`agent_ssh.rs:1275-1302`](../crates/modules/network/src/routes/agent_ssh.rs#L1275)), which the worker would answer as a refusal. The first copy's claim can land on a server instance other than the one holding the caller's wait. That wait reads the claim from the shared row every 400 ms, and until then it still takes a worker's refusal ([`ssh_grant_acks.rs:115`](../crates/modules/network/src/ssh_grant_acks.rs#L115)): its refusal arm would deny the caller ([`agent_ssh.rs:545-566`](../crates/modules/network/src/routes/agent_ssh.rs#L545)) while the service holds the grant. So the worker remembers each via-service id at first sight, before any outcome (`first_sight_via_service`, [`ssh.rs:4244`](../agents/roomlerd/src/ssh.rs#L4244)), in a memory of its own with the same horizon and bound, never the table's. A grant the worker refused is as dead as one the service took, and its first refusal already answered |
 
 Left as they are:
 
@@ -1913,7 +1913,7 @@ sequenceDiagram
     S->>S: the same, over the service's own tables
 ```
 
-**On the device** (the arm, [`signaling.rs:7752`](../agents/roomlerd/src/signaling.rs#L7752);
+**On the device** (the arm, [`signaling.rs:7754`](../agents/roomlerd/src/signaling.rs#L7754);
 `revoke_grants`, [`ssh.rs:4420`](../agents/roomlerd/src/ssh.rs#L4420)):
 
 | A named grant | What the device does |
@@ -1937,11 +1937,11 @@ sequenceDiagram
 - **A grant named again.** The server names a grant the SYSTEM service holds
   at every pass that refuses it. The worker writes its `rc:ssh.revoke` line at
   INFO when it dropped a grant or ended a session, and at debug otherwise
-  ([`signaling.rs:7764`](../agents/roomlerd/src/signaling.rs#L7764)). It
+  ([`signaling.rs:7766`](../agents/roomlerd/src/signaling.rs#L7766)). It
   writes the doorbell's answer at INFO when the service ended something, at
   debug when it ended nothing, and at WARN when a service that serves SSH for
   the device did not take the request
-  ([`:7794`](../agents/roomlerd/src/signaling.rs#L7794)). The service writes
+  ([`:7796`](../agents/roomlerd/src/signaling.rs#L7796)). The service writes
   its own line as the worker does, and answers whether it ended something
   (`answer_ssh_revoke`,
   [`exec_service.rs:653`](../agents/roomlerd/src/exec_service.rs#L653)).
@@ -1952,15 +1952,15 @@ sequenceDiagram
 - **The verb.** A build with the `ssh-server` feature advertises `ssh-revoke`
   ([`caps.rs:5161`](../agents/roomlerd/src/encode/caps.rs#L5161)), and
   `ROOMLERD_ACCESS_ENDS=0` withdraws it (`access_ends`,
-  [`signaling.rs:9108`](../agents/roomlerd/src/signaling.rs#L9108);
-  `apply_revoke_word`, [`:9155`](../agents/roomlerd/src/signaling.rs#L9155)).
+  [`signaling.rs:9110`](../agents/roomlerd/src/signaling.rs#L9110);
+  `apply_revoke_word`, [`:9157`](../agents/roomlerd/src/signaling.rs#L9157)).
   The device reads its switch at each announcement, and the switch changes
   only with the daemon's environment or config, so at a restart. On a Windows
   service install it is set in the service's `Environment` value, where the
   daemon's other settings go: a worker the service host starts as the person
   runs from the person's own environment, so it reads that value as well, and
   off in either is off (`service_allows_access_ends`,
-  [`signaling.rs:9119`](../agents/roomlerd/src/signaling.rs#L9119); the reader,
+  [`signaling.rs:9121`](../agents/roomlerd/src/signaling.rs#L9121); the reader,
   `switch_on_in`, [`companion.rs:635`](../agents/roomlerd/src/companion.rs#L635)).
   While the switch is off, a frame that still arrives ends nothing. The server
   reads the verb from the live connection, at registration and at each caps
@@ -2087,7 +2087,7 @@ so an answer given while the surfaces went up was refused ("no active prompt"),
 and the native panel went down with it, leaving the question asking with
 nothing on the screen. The window still runs from the show: the prompt starts
 its clock at its first look. A screen-control request and `rc:rpc.exec` arm
-first the same way ([`signaling.rs:5668`](../agents/roomlerd/src/signaling.rs#L5668), [`:7397`](../agents/roomlerd/src/signaling.rs#L7397)), as the recording question does
+first the same way ([`signaling.rs:5670`](../agents/roomlerd/src/signaling.rs#L5670), [`:7399`](../agents/roomlerd/src/signaling.rs#L7399)), as the recording question does
 (`docs/recording.md` §10).
 
 **One question per grant and activity, each under an id of its own (#3442,
@@ -2759,7 +2759,7 @@ stay, each for a reason that outlives it:
 
 | What stays | Why | Where | It may go when |
 |---|---|---|---|
-| `ssh_ticket` on `ClientMsg::SshRequest`, parse-only, sent by no build | a 0.4.199 agent still sends it, and `ClientMsg` ignores a field it does not know: dropped from the wire, a ticketed request would parse as the device owner's own | `crates/remote_control/src/signaling.rs:899` | no agent at 0.4.199 or older is left (FR-137 D8) |
+| `ssh_ticket` on `ClientMsg::SshRequest`, parse-only, sent by no build | a 0.4.199 agent still sends it, and `ClientMsg` ignores a field it does not know: dropped from the wire, a ticketed request would parse as the device owner's own | `crates/remote_control/src/signaling.rs:907` | no agent at 0.4.199 or older is left (FR-137 D8) |
 | a request that carries one is refused `TicketRefused` and audited, never served as the owner's | the same | bound to a refused caller at `crates/modules/network/src/agent_arms.rs:193`, refused at `crates/modules/network/src/routes/agent_ssh.rs:348`, and recorded by `dispatch` like any refusal | with the field |
 | `SshDenyReason::{TicketRefused, SessionNotAllowed, TargetTooOld}` (`ticket_refused`, `session_not_allowed`, `target_too_old`) | `ssh_audit` keeps its rows for 90 days and the enum is strict, with no `#[serde(other)]`: one unknown word fails a whole listing. No build writes the last two now | `crates/remote_control/src/models.rs:5941-5951` | 90 days after P1's roll of 2026-11-04, so 2027-02-02 at the earliest (FR-137 D7); `ticket_refused` goes with the field |
 

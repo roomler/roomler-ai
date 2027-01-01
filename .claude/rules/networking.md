@@ -10,6 +10,7 @@ paths:
   - "crates/localapi/**"
   - "crates/agent-core/**"
   - "crates/no-wait/**"
+  - "crates/os-lookup/**"
   - "crates/modules/network/**"
   - "crates/modules/fleet/**"
   - "crates/remote_control/src/models.rs"
@@ -85,6 +86,15 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 - ⚠️ An exit reroutes the host's own inbound-reply traffic, so it breaks un-exempted SSH. Never run the exit field-test on a prod cluster node.
 
 - ⚠️ **A step whose program was not started has not happened** (`start::Step::is_due`, or an error of `output_kept`): its record stays, no log line says it was done, and somebody in this process tries it again (`start::Again`, `start::later`, `nat::try_again_later`). A new caller that throws that answer away drops the only record of what is still on the host.
+
+#### The daemon's own names (`docs/overlay-exit-nodes.md`, `crates/tunnel-core/src/ctl_dns.rs`)
+
+- ⚠️ **A lookup can last for ever, so nobody may wait for another one's without an end** (#5385). On Linux nothing ends a `getaddrinfo` whose question a server took over TCP and never answered: "one at a time for a name" kept a device away from its server until a restart.
+  - What is left behind has a bound (`fresh_after`), for each holds a thread and a socket. A dial of a connection to a server asks through `resolve_to_dial` and `ask_to_dial`, whose bound is the loosest: it is the way back.
+  - An older lookup that ends late never replaces a newer one's answer, and its failure puts nothing off.
+- ⚠️ **A name is looked up on a thread of its own (`crates/os-lookup`), never by `lookup_host`, a connect by name or reqwest's own resolver**: those run on the runtime's blocking pool, and a stop waits 3 s for it. `lookup_gate` (`crates/agent-core`) fails on a new one.
+  - A name of the daemon's own goes through `lookup_own`, one that somebody gave it through `lookup_given`, and an HTTP client comes from `crate::http_client::builder` or `roomler_node_core::http::builder`.
+  - Left out, with its numbers in the doc: WebRTC's own lookups of its STUN and TURN names.
 
 #### MagicDNS on a Mac (`docs/magicdns.md`, "macOS: port 53 is the virtual machines'")
 

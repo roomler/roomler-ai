@@ -1102,6 +1102,16 @@ impl LocalApiState for DaemonState {
             rows.iter().find_map(|o| o.credentials.reader())
         });
         let rekey = crate::credential_rotation::Snapshot::read(rekey_reader.as_ref());
+        // #5363 — whether the DNS steers stand, and what the interface holds beside the
+        // address worked out for it: read now, for the runtime publishes in its own time.
+        #[cfg(feature = "overlay-l3")]
+        let (exit_node, dns) = tunnel_core::overlay::dns::as_they_stand(exit_node, dns);
+        #[cfg(all(target_os = "linux", feature = "overlay-l3"))]
+        let overlay_ip6_held = overlay_ip6
+            .as_deref()
+            .and_then(|ip| tunnel_core::overlay::link_v6::holds(ip.parse().ok()?));
+        #[cfg(not(all(target_os = "linux", feature = "overlay-l3")))]
+        let overlay_ip6_held = None;
         NodeStatus {
             node_id: self.node_id.clone(),
             name: self.name.lock().map(|n| n.clone()).unwrap_or_default(),
@@ -1113,6 +1123,7 @@ impl LocalApiState for DaemonState {
             // so it's kept even across a brief disconnect.
             overlay_ip,
             overlay_ip6,
+            overlay_ip6_held,
             overlay_v4_blocks: tunnel_core::overlay_footprint::v4_cidrs(), // #4591, never lent
             ice_host_ipv6: Some(tunnel_core::transport::host_v6::switch_on()), // #4947 R2
             // #2892 — its own, until `person_socket::with_machine_network`

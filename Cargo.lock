@@ -8378,6 +8378,7 @@ dependencies = [
  "roomler-ai-remote-control",
  "roomler-ai-services",
  "roomler-core",
+ "roomler-fetch",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -8604,6 +8605,7 @@ dependencies = [
  "roomler-localapi",
  "roomler-log-capture",
  "roomler-no-wait",
+ "roomler-os-lookup",
  "rustls",
  "serde",
  "serde_json",
@@ -8654,6 +8656,7 @@ dependencies = [
  "reqwest 0.12.28",
  "roomler-ai-remote-control",
  "roomler-ai-tunnel-core",
+ "roomler-fetch",
  "roomler-log-capture",
  "roomler-node-core",
  "rpassword",
@@ -8746,6 +8749,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "roomler-fetch"
+version = "0.4.271"
+dependencies = [
+ "anyhow",
+ "rand 0.9.4",
+ "reqwest 0.12.28",
+ "tokio",
+]
+
+[[package]]
 name = "roomler-localapi"
 version = "0.4.271"
 dependencies = [
@@ -8803,6 +8816,7 @@ dependencies = [
  "roomler-localapi",
  "roomler-log-capture",
  "roomler-no-wait",
+ "roomler-os-lookup",
  "serde",
  "serde_ignored",
  "serde_json",
@@ -8816,6 +8830,13 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "roomler-os-lookup"
+version = "0.4.271"
+dependencies = [
+ "tokio",
 ]
 
 [[package]]
@@ -8833,6 +8854,7 @@ dependencies = [
  "reqwest 0.12.28",
  "roomler-ai-remote-control",
  "roomler-cli",
+ "roomler-fetch",
  "roomler-localapi",
  "roomler-log-capture",
  "roomler-node-core",
@@ -8868,6 +8890,7 @@ dependencies = [
  "futures",
  "hex",
  "reqwest 0.12.28",
+ "roomler-fetch",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -8936,8 +8959,10 @@ dependencies = [
  "roomler-ai-tunnel-core",
  "roomler-boot-ops",
  "roomler-cli",
+ "roomler-fetch",
  "roomler-log-capture",
  "roomler-node-core",
+ "roomler-os-lookup",
  "russh",
  "scrap",
  "serde",

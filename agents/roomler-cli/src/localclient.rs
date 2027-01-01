@@ -2617,6 +2617,15 @@ fn lent_mark(from: Option<&tunnel_core::localapi::NetworkOrigin>) -> &'static st
     }
 }
 
+/// #5363 — behind the IPv6 address: only where the daemon looked and did not find it
+/// (Linux), so every other output stays as it was.
+fn not_held_mark(held: Option<bool>) -> &'static str {
+    match held {
+        Some(false) => "  (not on the interface: this device is not reached over IPv6)",
+        _ => "",
+    }
+}
+
 /// #2892 — the `network` line under the lent addresses: which daemon serves
 /// the machine's network, which lines of this status are its, and how to ask
 /// it directly.
@@ -2784,8 +2793,9 @@ fn print_status(s: &NodeStatus, half: SystemHalf) {
         lent_mark(lent)
     );
     println!(
-        "  overlay ip6 {}{}",
+        "  overlay ip6 {}{}{}",
         opt(s.overlay_ip6.as_deref()),
+        not_held_mark(s.overlay_ip6_held),
         lent_mark(lent)
     );
     if let Some(from) = lent {
@@ -4168,6 +4178,9 @@ mod tests {
             name: "mac-d".into(),
         };
         assert_eq!(lent_mark(None), "");
+        assert_eq!(not_held_mark(None), "", "nobody looked: nothing is said");
+        assert_eq!(not_held_mark(Some(true)), "");
+        assert!(not_held_mark(Some(false)).contains("not on the interface"));
         assert!(lent_mark(Some(&from)).contains("the root daemon's"));
         let line = network_from_line(&from);
         for must in [

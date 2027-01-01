@@ -92,7 +92,7 @@ loaded and elevated or not, and marks, saves and counts nothing.
   answer the guard must never give.
 - A daemon that runs unprivileged holds no guard, so a privileged start beside it still runs. That
   is a per-user install's daemon on Linux, and two daemons on Windows: every per-user install's,
-  because its scheduled task runs at `LeastPrivilege` (`agents/roomlerd/src/service.rs:1572`), and
+  because its scheduled task runs at `LeastPrivilege` (`agents/roomlerd/src/service.rs:1570`), and
   the service's user-context worker whenever the service starts it with the person's standard
   rights: a standard user, `ROOMLERD_ELEVATE_WORKER=0`, or SystemContext waiting for a machine
   enrollment (`user_arm_elevates`, `agents/roomlerd/src/win_service/supervisor.rs:1053`). None of
@@ -351,15 +351,15 @@ sequenceDiagram
 | `store_unavailable` | any other allocation failure: a store fault | transient — a retry may succeed |
 | `unknown` | a reason this build does not know, from a newer server | retrying will not help; an operator has to act |
 
-Only `store_unavailable` is retryable ([`signaling.rs:524`](../crates/remote_control/src/signaling.rs#L524)).
+Only `store_unavailable` is retryable ([`signaling.rs:532`](../crates/remote_control/src/signaling.rs#L532)).
 An unknown reason takes the conservative arm. The device does not retry on its own in
 either case: its signalling loop reconnects on its own ladder, and a retry at the
 refusal would race it.
 
 - **The wire.** `rc:overlay.join_refused { reason, detail }`
-  ([`signaling.rs:3605-3611`](../crates/remote_control/src/signaling.rs#L3605-L3611)) goes only to a
+  ([`signaling.rs:3613-3619`](../crates/remote_control/src/signaling.rs#L3613-L3619)) goes only to a
   node whose join set `supports_join_refusal`
-  ([`signaling.rs:1727`](../crates/remote_control/src/signaling.rs#L1727)). An older node keeps the
+  ([`signaling.rs:1735`](../crates/remote_control/src/signaling.rs#L1735)). An older node keeps the
   old silence, and the server's ERROR line, `alert = "overlay_join_refused"`
   ([`overlay.rs:309-326`](../crates/modules/network/src/overlay.rs#L309-L326)), is then the only
   trace. The frame is a new top-level variant, which an old agent drops as an unknown
@@ -369,7 +369,7 @@ refusal would race it.
   ([`overlay.rs:1036-1046`](../agents/roomlerd/src/overlay.rs#L1036-L1046)). No overlay runtime
   exists to hold it, because the runtime is exactly what never came up.
 - **`roomler status`** prints it
-  ([`localclient.rs:2711-2733`](../agents/roomler-cli/src/localclient.rs#L2711-L2733)):
+  ([`localclient.rs:2720-2742`](../agents/roomler-cli/src/localclient.rs#L2720-L2742)):
 
   ```
     overlay ip  —
@@ -382,7 +382,7 @@ refusal would race it.
   The line stays for the daemon's lifetime, even after a later join succeeds: "refused
   twenty minutes ago" is the only trace left once the log rotates, and `server` already
   says what is true now. A daemon that predates the field sends no `join_refusal`
-  ([`lib.rs:303`](../crates/localapi/src/lib.rs#L303)), and then nothing is printed, never a
+  ([`lib.rs:314`](../crates/localapi/src/lib.rs#L314)), and then nothing is printed, never a
   false "clear". `roomler status --json` carries it as
   `join_refusal { reason, detail, at_unix, retryable }`.
 

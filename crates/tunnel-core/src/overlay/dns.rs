@@ -518,15 +518,18 @@ const DNS_IF_NAME: &str = "roomler0";
 /// OS on that host (the resolver still runs).
 pub struct DnsOsGuard {
     magic_domain: String,
-    /// The Linux link (or, FR-97 P1c, the macOS utun) this guard configured
-    /// (owned so Drop reverts exactly what setup touched — never a sibling
-    /// org's link). Unused on Windows.
-    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    /// FR-97 P1c — the macOS utun this guard configured (owned so Drop reverts
+    /// exactly what setup touched — never a sibling org's link). Linux has it in
+    /// `zone`; unused on Windows.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     link: String,
     active: bool,
     /// FR-97 P3h — the steer took, but the host's own resolver never asks it
     /// ([`resolver_bypass`]); where it asks instead. Linux only.
     bypassed: Option<String>,
+    /// #5363 — what is wanted on that link, and looked after, while it is active.
+    #[cfg(target_os = "linux")]
+    zone: Option<link::Zone>,
 }
 
 impl DnsOsGuard {
@@ -540,6 +543,14 @@ impl DnsOsGuard {
     /// it (rendered beside [`Self::active`]).
     pub fn bypassed(&self) -> Option<&str> {
         self.bypassed.as_deref()
+    }
+
+    /// #5363 — whether that changed since the last call.
+    fn moved(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.zone.as_ref().is_some_and(link::Zone::moved);
+        #[cfg(not(target_os = "linux"))]
+        false
     }
 }
 
@@ -555,19 +566,21 @@ impl DnsOsGuard {
 /// change of the start before is still running ([`changes_wait`]), or on Windows the
 /// program was not started. The caller makes it later.
 ///
-/// `exit_steered`: the exit's catch-all stands ([`steer_default_dns`]). Only Linux is
-/// told, for there both are the settings of one link.
+/// On Linux an exit's catch-all ([`steer_default_dns`]) is a setting of the same link,
+/// and stays beside the zone (`link`).
 pub(crate) async fn configure_os(
     resolver: SocketAddrV4,
     magic_domain: &str,
     link: Option<&str>,
-    exit_steered: bool,
 ) -> Result<DnsOsGuard, Step> {
     #[cfg(target_os = "linux")]
     let link_owned = link.unwrap_or(DNS_IF_NAME).to_string();
     #[cfg(not(target_os = "linux"))]
     let link_owned = link.unwrap_or_default().to_string();
-    let set = setup_os(resolver, magic_domain, &link_owned, exit_steered).await;
+    #[cfg(target_os = "linux")]
+    let (set, zone) = link::steer_zone(&link_owned, *resolver.ip(), magic_domain).await;
+    #[cfg(not(target_os = "linux"))]
+    let set = setup_os(resolver, magic_domain, &link_owned).await;
     if set.is_due() {
         return Err(set);
     }
@@ -589,6 +602,8 @@ pub(crate) async fn configure_os(
         link: link_owned,
         active,
         bypassed,
+        #[cfg(target_os = "linux")]
+        zone,
     })
 }
 
@@ -609,9 +624,8 @@ impl ZoneSteer {
         resolver: SocketAddrV4,
         magic_domain: &str,
         link: Option<&str>,
-        exit_steered: bool,
     ) -> bool {
-        match configure_os(resolver, magic_domain, link, exit_steered).await {
+        match configure_os(resolver, magic_domain, link).await {
             Ok(guard) => {
                 self.guard = Some(guard);
                 self.again.over();
@@ -648,6 +662,12 @@ impl ZoneSteer {
 
     pub(crate) fn bypassed(&self) -> Option<&str> {
         self.guard.as_ref()?.bypassed()
+    }
+
+    /// #5363 — whether another program took the steer away, or it is back, since the last
+    /// call: what the OS does with our names is another thing now.
+    pub(crate) fn moved(&self) -> bool {
+        self.guard.as_ref().is_some_and(DnsOsGuard::moved)
     }
 }
 
@@ -723,7 +743,7 @@ fn catch_all_out() -> String {
 }
 
 #[cfg(target_os = "windows")]
-async fn setup_os(resolver: SocketAddrV4, magic_domain: &str, _link: &str, _exit: bool) -> Step {
+async fn setup_os(resolver: SocketAddrV4, magic_domain: &str, _link: &str) -> Step {
     let resolver_ip = resolver.ip();
     // NRPT split-DNS: only `*.<domain>` queries go to our resolver; everything
     // else stays on the system resolvers. Idempotent-ish — clear a stale rule
@@ -750,40 +770,21 @@ async fn setup_os(resolver: SocketAddrV4, magic_domain: &str, _link: &str, _exit
     .await
 }
 
+/// systemd-resolved: THIS ORG'S overlay link is pointed at our resolver, with
+/// `<domain>` a routing-only domain (`~`), so only it resolves here. Per link on
+/// purpose: sibling orgs steer their own links, so N zones coexist (resolvectl
+/// REPLACES a link's settings — the shared-link variant made the second org clobber
+/// the first). For the same reason the zone's steer and the exit's each write all of
+/// what is wanted on the link: whichever comes last, nothing of the other is lost.
+///
+/// #5363 — what another program takes off it is written again.
 #[cfg(target_os = "linux")]
-async fn setup_os(resolver: SocketAddrV4, magic_domain: &str, link: &str, exit: bool) -> Step {
-    // systemd-resolved: point THIS ORG'S overlay link at our resolver and
-    // mark `<domain>` a routing-only domain (`~`) so only it resolves here.
-    // Per-link on purpose: sibling orgs steer their own links, so N zones
-    // coexist (resolvectl REPLACES a link's settings — the shared-link
-    // variant made the second org clobber the first).
-    let exit = exit && link == DNS_IF_NAME;
-    set_link(link, resolver.ip(), Some(magic_domain), exit).await
-}
-
-/// The whole of a link's DNS: its server, the zone that is ours and, with `exit`, every
-/// other name (`~.`). A write replaces what the link had, so the zone's steer and the
-/// exit's each say all of it: whichever comes last, nothing of the other is lost.
-#[cfg(target_os = "linux")]
-async fn set_link(link: &str, server: &Ipv4Addr, zone: Option<&str>, exit: bool) -> Step {
-    let resolvectl = |what: &str| vec!["resolvectl".to_string(), what.into(), link.into()];
-    let mut dns = resolvectl("dns");
-    dns.push(server.to_string());
-    // Names are sent to a link only with a server that is ours.
-    match run_cmd(dns).await {
-        Step::Done => {}
-        not => return not,
-    }
-    let mut domain = resolvectl("domain");
-    domain.extend(zone.map(|zone| format!("~{zone}")));
-    domain.extend(exit.then(|| "~.".to_string()));
-    run_cmd(domain).await
-}
+mod link;
 
 /// FR-97 P1c — a supplemental resolver for `<domain>` at our resolver, on the
 /// SCDynamicStore (see [`scdns`]). Per utun, so sibling orgs' zones coexist.
 #[cfg(target_os = "macos")]
-async fn setup_os(resolver: SocketAddrV4, magic_domain: &str, link: &str, _exit: bool) -> Step {
+async fn setup_os(resolver: SocketAddrV4, magic_domain: &str, link: &str) -> Step {
     if !scdns::enabled() {
         return Step::Refused;
     }
@@ -802,7 +803,7 @@ fn done(done: bool) -> Step {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-async fn setup_os(_resolver: SocketAddrV4, _domain: &str, _link: &str, _exit: bool) -> Step {
+async fn setup_os(_resolver: SocketAddrV4, _domain: &str, _link: &str) -> Step {
     Step::Refused
 }
 
@@ -837,8 +838,7 @@ impl Drop for DnsOsGuard {
             // Revert exactly the link WE configured — a sibling org's guard
             // must never be able to strip this org's steering (the shared
             // hard-coded link made either teardown revert both zones).
-            let mut revert = crate::start::system_command("resolvectl");
-            let _ = crate::start::output_kept(revert.args(["revert", &self.link]));
+            drop(self.zone.take());
         }
         #[cfg(target_os = "macos")]
         scdns::remove(&scdns::split_key(&self.link));
@@ -943,49 +943,54 @@ pub(crate) async fn changes_go_on() {
 /// #5223 — on Windows none starts once the process ends ([`note_stopping`]).
 ///
 /// #5236 — and one that runs then is on the next start's record ([`run_change`]).
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(target_os = "windows")]
 async fn run_cmd(args: Vec<String>) -> Step {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    /// The last of these programs did not start. Said once, and once that it is over.
-    static DO_NOT_START: AtomicBool = AtomicBool::new(false);
     let purges = purges();
     if purges.busy() {
         return Step::NotStarted;
     }
-    crate::start::blocking(move || {
-        // Asked here again: one may have begun since.
-        if purges.busy() {
-            return Step::NotStarted;
+    crate::start::blocking(move || run_blocking(args, purges))
+        .await
+        .unwrap_or(Step::Refused)
+}
+
+/// `run_cmd` in the caller's own thread: `link` makes its changes one after another
+/// under a lock.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn run_blocking(args: Vec<String>, purges: &'static PurgeGate) -> Step {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// The last of these programs did not start. Said once, and once that it is over.
+    static DO_NOT_START: AtomicBool = AtomicBool::new(false);
+    // Asked here again: one may have begun since.
+    if purges.busy() {
+        return Step::NotStarted;
+    }
+    let prog = args[0].clone();
+    let mut cmd = crate::start::system_command(&prog);
+    cmd.args(&args[1..]);
+    #[cfg(target_os = "windows")]
+    let Some(ran) = run_change(&mut cmd) else {
+        return Step::Refused;
+    };
+    #[cfg(not(target_os = "windows"))]
+    let ran = crate::start::output_kept(&mut cmd);
+    if ran.is_ok() && DO_NOT_START.swap(false, Ordering::SeqCst) {
+        info!(%prog, "magicdns: the OS-config command starts again");
+    }
+    match ran {
+        Ok(o) if o.status.success() => Step::Done,
+        Ok(o) => {
+            warn!(%prog, stderr = %String::from_utf8_lossy(&o.stderr).trim(),
+                "magicdns: OS-config command failed");
+            Step::Refused
         }
-        let prog = args[0].clone();
-        let mut cmd = crate::start::system_command(&prog);
-        cmd.args(&args[1..]);
-        #[cfg(target_os = "windows")]
-        let Some(ran) = run_change(&mut cmd) else {
-            return Step::Refused;
-        };
-        #[cfg(not(target_os = "windows"))]
-        let ran = crate::start::output_kept(&mut cmd);
-        if ran.is_ok() && DO_NOT_START.swap(false, Ordering::SeqCst) {
-            info!(%prog, "magicdns: the OS-config command starts again");
-        }
-        match ran {
-            Ok(o) if o.status.success() => Step::Done,
-            Ok(o) => {
-                warn!(%prog, stderr = %String::from_utf8_lossy(&o.stderr).trim(),
-                    "magicdns: OS-config command failed");
-                Step::Refused
+        Err(e) => {
+            if !DO_NOT_START.swap(true, Ordering::SeqCst) {
+                warn!(%prog, %e, "magicdns: OS-config command spawn failed");
             }
-            Err(e) => {
-                if !DO_NOT_START.swap(true, Ordering::SeqCst) {
-                    warn!(%prog, %e, "magicdns: OS-config command spawn failed");
-                }
-                not_started(&e)
-            }
+            not_started(&e)
         }
-    })
-    .await
-    .unwrap_or(Step::Refused)
+    }
 }
 
 /// What a DNS change is whose program did not start with `e`.
@@ -1098,13 +1103,19 @@ use ours::{EXIT_DNS_NRPT_TAG, ZONE_NRPT_TAG};
 /// [`Step::Done`] shows as `dns_steered=false`. Reverted
 /// by [`unsteer_default_dns`] / [`purge_exit_dns`]. #5308 — as in
 /// [`configure_os`], only macOS is told `target`'s port.
+///
+/// `_runtime`: on Linux the steer is looked after for as long as the caller has it.
 #[cfg(target_os = "windows")]
-pub(crate) async fn steer_default_dns(target: SocketAddrV4, _magic_domain: Option<&str>) -> Step {
+pub(crate) async fn steer_default_dns(
+    target: SocketAddrV4,
+    _magic_domain: Option<&str>,
+    _runtime: &Arc<()>,
+) -> Step {
     let target = target.ip();
     // Idempotent: drop any stale roomler catch-all (tag-scoped) then add ours.
     // The `.`-root namespace is NRPT's catch-all; the P2 `.<domain>` rule is more
     // specific and still wins for overlay names.
-    let cleared = unsteer_default_dns(None).await;
+    let cleared = unsteer_default_dns().await;
     if cleared.is_due() {
         return cleared;
     }
@@ -1120,7 +1131,11 @@ pub(crate) async fn steer_default_dns(target: SocketAddrV4, _magic_domain: Optio
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) async fn steer_default_dns(target: SocketAddrV4, magic_domain: Option<&str>) -> Step {
+pub(crate) async fn steer_default_dns(
+    target: SocketAddrV4,
+    magic_domain: Option<&str>,
+    runtime: &Arc<()>,
+) -> Step {
     // MagicDNS on: `target` is the local resolver. `~.` routes ALL names to it (an
     // explicit `~.` is the best-match routing domain, beating the physical link's
     // DefaultRoute), while `~<domain>` keeps winning for overlay names. The zone's own
@@ -1129,7 +1144,32 @@ pub(crate) async fn steer_default_dns(target: SocketAddrV4, magic_domain: Option
     // MagicDNS off: no local resolver. roomler0's own DNS is the public upstream and
     // the default route; the query to `target` is captured by the split-default and
     // egresses via the exit.
-    set_link(DNS_IF_NAME, target.ip(), magic_domain, true).await
+    link::steer_all(DNS_IF_NAME, *target.ip(), magic_domain, runtime).await
+}
+
+/// #5363 — the two lines of the status that name the steers, corrected as it is asked
+/// for: on Linux another program can take them off the link. Elsewhere nothing looks,
+/// and what was written counts.
+pub fn as_they_stand(
+    exit: Option<crate::localapi::ExitNodeStatus>,
+    zone: Option<crate::localapi::DnsStatus>,
+) -> (
+    Option<crate::localapi::ExitNodeStatus>,
+    Option<crate::localapi::DnsStatus>,
+) {
+    #[cfg(target_os = "linux")]
+    if let Some(why) = link::lost(DNS_IF_NAME) {
+        let exit = exit.map(|exit| crate::localapi::ExitNodeStatus {
+            dns_steered: false,
+            ..exit
+        });
+        let zone = zone.map(|zone| crate::localapi::DnsStatus {
+            os_steer_lost: zone.os_steer_active.then(|| why.to_string()),
+            ..zone
+        });
+        return (exit, zone);
+    }
+    (exit, zone)
 }
 
 /// FR-97 P1c — the catch-all: `SupplementalMatchDomains = [""]` makes our
@@ -1141,7 +1181,11 @@ pub(crate) async fn steer_default_dns(target: SocketAddrV4, magic_domain: Option
 /// `/etc/resolv.conf`. So port 53 of our address has to answer beside
 /// [`RESOLVER_PORT`] ([`super::dns_hand_over`]).
 #[cfg(target_os = "macos")]
-pub(crate) async fn steer_default_dns(target: SocketAddrV4, _magic_domain: Option<&str>) -> Step {
+pub(crate) async fn steer_default_dns(
+    target: SocketAddrV4,
+    _magic_domain: Option<&str>,
+    _runtime: &Arc<()>,
+) -> Step {
     if !scdns::enabled() {
         return Step::Refused;
     }
@@ -1150,17 +1194,21 @@ pub(crate) async fn steer_default_dns(target: SocketAddrV4, _magic_domain: Optio
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-pub(crate) async fn steer_default_dns(_target: SocketAddrV4, _magic_domain: Option<&str>) -> Step {
+pub(crate) async fn steer_default_dns(
+    _target: SocketAddrV4,
+    _magic_domain: Option<&str>,
+    _runtime: &Arc<()>,
+) -> Step {
     Step::Refused
 }
 
-/// Revert [`steer_default_dns`]. `magic_domain` `Some` restores the P2 suffix-only
-/// routing domain (drops `~.`); `None` reverts the link entirely (no P2 config to
-/// preserve: MagicDNS is off, or the zone's own steer does not stand). Windows removes
-/// the tagged catch-all rule. Best-effort; after a step that [`Step::is_due`] the steer
-/// is still there.
+/// Revert [`steer_default_dns`]. On Linux what is left is the P2 suffix-only routing
+/// domain where the zone's own steer is there (drops `~.`), else the link is reverted
+/// entirely (MagicDNS is off, or that steer was never made). Windows removes the tagged
+/// catch-all rule. Best-effort; after a step that [`Step::is_due`] the steer is still
+/// there.
 #[cfg(target_os = "windows")]
-pub(crate) async fn unsteer_default_dns(_magic_domain: Option<&str>) -> Step {
+pub(crate) async fn unsteer_default_dns() -> Step {
     run_cmd(vec![
         "powershell".into(),
         "-NoProfile".into(),
@@ -1171,37 +1219,19 @@ pub(crate) async fn unsteer_default_dns(_magic_domain: Option<&str>) -> Step {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) async fn unsteer_default_dns(magic_domain: Option<&str>) -> Step {
-    match magic_domain {
-        Some(domain) => {
-            run_cmd(vec![
-                "resolvectl".into(),
-                "domain".into(),
-                DNS_IF_NAME.into(),
-                format!("~{domain}"),
-            ])
-            .await
-        }
-        None => {
-            run_cmd(vec![
-                "resolvectl".into(),
-                "revert".into(),
-                DNS_IF_NAME.into(),
-            ])
-            .await
-        }
-    }
+pub(crate) async fn unsteer_default_dns() -> Step {
+    link::unsteer_all(DNS_IF_NAME).await
 }
 
 /// FR-97 P1c — withdraw the catch-all; the MagicDNS zone stays.
 #[cfg(target_os = "macos")]
-pub(crate) async fn unsteer_default_dns(_magic_domain: Option<&str>) -> Step {
+pub(crate) async fn unsteer_default_dns() -> Step {
     let removed = tokio::task::spawn_blocking(|| scdns::remove(scdns::EXIT_KEY));
     done(removed.await.unwrap_or(false))
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-pub(crate) async fn unsteer_default_dns(_magic_domain: Option<&str>) -> Step {
+pub(crate) async fn unsteer_default_dns() -> Step {
     Step::Refused
 }
 
@@ -1223,6 +1253,9 @@ pub(crate) async fn unsteer_default_dns(_magic_domain: Option<&str>) -> Step {
 /// #5223 — on Windows it removes the MagicDNS zones' rules too, and nothing is
 /// started where Windows' own store shows no rule of ours.
 pub fn purge_exit_dns() {
+    // #5363 — a write that is under way ends first: it would come behind the purge.
+    #[cfg(target_os = "linux")]
+    link::stop(Duration::from_secs(1));
     #[cfg(target_os = "windows")]
     if say_left(exit_dns_left()) == ours::Left::Nothing {
         return;
@@ -1243,7 +1276,8 @@ pub fn purge_exit_dns() {
 /// of its own that waits for it (`purge_behind_running_changes`). Returns the pids of
 /// those programs, for the caller to log where it may.
 ///
-/// Windows only: elsewhere a change is quick, and its link ends with the process.
+/// Windows only: elsewhere a change is quick, and its link ends with the process. On
+/// Linux nothing is written to it from here on (#5363).
 ///
 /// ⚠️ Never undone, as `netstate::note_stopping`: every caller ends the process,
 /// and runs [`purge_exit_dns`] or [`purge_exit_dns_before_exit`] first.
@@ -1256,6 +1290,8 @@ pub fn note_stopping() -> Vec<u32> {
             return purge_behind_running_changes();
         }
     }
+    #[cfg(target_os = "linux")]
+    link::stop(Duration::ZERO);
     Vec::new()
 }
 
@@ -2993,11 +3029,14 @@ mod tests {
         let (runs, asked) = crate::start::stand_ins::each_runs();
         let at = AT;
         let changes = async {
-            let zone = async { configure_os(at, "a.invalid", None, false).await.err() };
+            let zone = async { configure_os(at, "a.invalid", None).await.err() };
             let zone = tokio::time::timeout(Duration::from_secs(5), zone);
             assert_eq!(zone.await, Ok(Some(Step::NotStarted)), "still to be made");
-            assert_eq!(steer_default_dns(at, None).await, Step::NotStarted);
-            assert_eq!(unsteer_default_dns(None).await, Step::NotStarted);
+            assert_eq!(
+                steer_default_dns(at, None, &Arc::default()).await,
+                Step::NotStarted
+            );
+            assert_eq!(unsteer_default_dns().await, Step::NotStarted);
             assert!(changes_wait() && asked.lock().unwrap().is_empty());
 
             let go_on = tokio::time::timeout(Duration::from_millis(200), changes_go_on());
@@ -3006,7 +3045,10 @@ mod tests {
             let (go_on, ()) = tokio::join!(go_on, async { release.send(()).unwrap() });
             assert!(go_on.is_ok(), "its end is heard");
             assert!(!changes_wait());
-            assert_eq!(steer_default_dns(at, None).await, Step::Done);
+            assert_eq!(
+                steer_default_dns(at, None, &Arc::default()).await,
+                Step::Done
+            );
         };
         let changes = crate::start::STAND_IN.scope(runs, changes);
         PURGES.scope(&GATE, changes).await;
@@ -3025,7 +3067,7 @@ mod tests {
         let (runs, asked) = crate::start::stand_ins::each_runs();
         let steer = async {
             let mut zone = ZoneSteer::default();
-            assert!(!zone.make(AT, "a.invalid", None, false).await);
+            assert!(!zone.make(AT, "a.invalid", None).await);
             assert!(zone.is_put_off() && !zone.active());
             assert!(!zone.is_due(), "not beside the purge");
             assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
@@ -3033,7 +3075,7 @@ mod tests {
             let go_on = tokio::time::timeout(Duration::from_secs(5), changes_go_on());
             assert!(go_on.await.is_ok());
             assert!(zone.is_due(), "at once");
-            assert!(zone.make(AT, "a.invalid", None, false).await);
+            assert!(zone.make(AT, "a.invalid", None).await);
             assert!(zone.active() && !zone.is_put_off() && !zone.is_due());
             assert_eq!(asked.lock().unwrap().len(), 2, "{asked:?}");
         };
@@ -3055,7 +3097,7 @@ mod tests {
             (none_starts().0, false, true),
             (each_runs().0, true, false),
         ] {
-            let make = zone.make(AT, "a.invalid", None, false);
+            let make = zone.make(AT, "a.invalid", None);
             let make = PURGES.scope(&GATE, crate::start::STAND_IN.scope(stand_in, make));
             assert_eq!(make.await, made);
             assert_eq!((zone.is_put_off(), zone.active()), (put_off, made));
@@ -3079,12 +3121,9 @@ mod tests {
             (none_is_there(), Step::CannotStart),
         ] {
             let changes = async {
-                assert_eq!(
-                    configure_os(at, "a.invalid", None, false).await.err(),
-                    Some(want)
-                );
-                assert_eq!(steer_default_dns(at, None).await, want);
-                assert_eq!(unsteer_default_dns(None).await, want);
+                assert_eq!(configure_os(at, "a.invalid", None).await.err(), Some(want));
+                assert_eq!(steer_default_dns(at, None, &Arc::default()).await, want);
+                assert_eq!(unsteer_default_dns().await, want);
             };
             let changes = crate::start::STAND_IN.scope(none, changes);
             PURGES.scope(&GATE, changes).await;

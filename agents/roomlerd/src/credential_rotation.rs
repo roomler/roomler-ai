@@ -947,7 +947,7 @@ impl Server for Http {
     async fn rotate(&self, server_url: &str, token: &str, rotation_key: &str) -> Answer {
         let base = server_url.trim().trim_end_matches('/');
         let url = format!("{base}/api/agent/self/rotate");
-        let client = match reqwest::Client::builder()
+        let client = match crate::http_client::builder()
             .user_agent(concat!(
                 "roomlerd-credential-rotation/",
                 env!("CARGO_PKG_VERSION")

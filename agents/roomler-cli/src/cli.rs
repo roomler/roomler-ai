@@ -3179,7 +3179,8 @@ done"#;
         /// #4707 — `roomler self-update --check | head -0`: a check whose
         /// stdout reader has gone reads the release feed and says by its
         /// status whether it did, with no panic. Its lines are dropped. A feed
-        /// that offers a newer release: 0. A feed that fails: 1.
+        /// that offers a newer release: 0. A feed that fails each of the three times
+        /// it is asked (#3509): 1.
         #[test]
         fn self_update_check_whose_stdout_reader_goes_exits_0_and_1_when_the_feed_fails() {
             const CELL: &str =
@@ -3232,7 +3233,8 @@ done"#;
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(!stderr.contains("panicked"), "{seen}");
             assert!(stderr.contains("latest-release HTTP status"), "{seen}");
-            assert_eq!(requests.load(Ordering::SeqCst), 1, "{seen}");
+            assert!(stderr.contains("asked 3 times"), "{seen}");
+            assert_eq!(requests.load(Ordering::SeqCst), 3, "{seen}");
         }
 
         /// #4707 — `roomler self-update 2>&1 | head -0` where dpkg owns the

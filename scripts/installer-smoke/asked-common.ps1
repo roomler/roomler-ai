@@ -5,10 +5,11 @@
 
 # Somebody else's program, and the person at the screen. A program with no window and no
 # console, or Windows Installer would ask about it as a program that has to be closed.
-#   hold <file> <flag> <msi log> <our steps' logs> moment|end|now   opens the file to read
-#          it, sharing read only: as our own look at who has it open is over, right before
-#          the old product's removal deletes it (now: at once). Until that delete is left to
-#          the boot, or to the end. Two more words say what else comes about in that moment:
+#   hold <file> <flag> <msi log> <our steps' logs> moment|end|before|now   opens the file to
+#          read it, sharing read only: as our own look at who has it open is over, right before
+#          the old product's removal deletes it (before, now: at once). Until that delete is
+#          left to the boot (moment, before), or to the end (end, now). Two more words say what
+#          else comes about in that moment:
 #          came <file>  another program leaves its file to the boot, and one more, <file>.2,
 #                       in the second list
 #          unread       the second list is no list any more
@@ -78,7 +79,8 @@ static class P {
     foreach (var path in Steps(steps)) News(path, read);
     int before = Deletes(file);
     File.WriteAllText(flag, Now() + "waits, " + before + " deletes pending\r\n");
-    var clock = Stopwatch.StartNew(); string why = how == "now" ? "at once" : null;
+    var clock = Stopwatch.StartNew(); string why = how == "now" || how == "before" ? "at once" : null;
+    bool toTheEnd = how == "end" || how == "now";
     while (why == null) {
       if (File.Exists(flag + ".stop") || clock.Elapsed.TotalSeconds > 280) { File.AppendAllText(flag, Now() + "never opened\r\n"); return 3; }
       foreach (var path in Steps(steps)) if (News(path, read).Contains("the wait is over")) why = "our own look is over";
@@ -96,7 +98,7 @@ static class P {
     }
     using (open) {
       File.AppendAllText(flag, Now() + "open: " + why + ", refused " + refused + " times before\r\n");
-      while (!File.Exists(flag + ".stop") && (how != "moment" || Deletes(file) <= before)) Thread.Sleep(1);
+      while (!File.Exists(flag + ".stop") && (toTheEnd || Deletes(file) <= before)) Thread.Sleep(1);
       if (also != "") File.AppendAllText(flag, Now() + Also(also, theirs) + "\r\n");
     }
     File.AppendAllText(flag, Now() + "let go, " + Deletes(file) + " deletes pending\r\n");
@@ -169,7 +171,7 @@ function Get-AllPending {
     for ($i = 0; $i -lt $ops.Count; $i += 2) { "$($ops[$i]) -> $(if ($ops[$i + 1]) { $ops[$i + 1] } else { '(delete)' })" }
   }
 }
-# One run to its end. $hold: '', 'moment', 'end', 'now' or 'image'; $also: see the helper.
+# One run to its end. $hold: '', 'moment', 'end', 'before', 'now' or 'image'; $also: see the helper.
 function Invoke-Asked([string]$label, [string]$arguments, [string]$hold = '', [string]$also = '') {
   $log = Join-Path $logDir "$label.log"
   $said = Join-Path $logDir "$label.asked.txt"

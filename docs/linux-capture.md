@@ -593,7 +593,7 @@ the portal every minute would start it on every host that does not run it.
 ⚠️ **logind never runs on the signalling path.** `loginctl` is a subprocess, and
 a wedged logind must not stall the hello. A `desktop-brief` thread
 (`desktop_brief.rs:130`) reads it every 60 s into a cache. The hello and the
-heartbeat only read that cache (`agents/roomlerd/src/signaling.rs:9340`). A changed brief (a login, a
+heartbeat only read that cache (`agents/roomlerd/src/signaling.rs:9342`). A changed brief (a login, a
 logout, the greeter) re-announces the caps on the next heartbeat (`:3607`).
 Until the first read lands, which is milliseconds after start, the hello
 carries none.
@@ -3071,12 +3071,12 @@ Measured on the released 0.4.142 with S3 in the lab: 48 s that named no reason,
 the last 19 of them after the wake.
 
 Now the viewer keeps a `host_sleep` notice through the redial
-(`waitKeptAcrossReconnect`, `ui/src/composables/useRemoteControl.ts:1186`). Its
+(`waitKeptAcrossReconnect`, `ui/src/composables/useRemoteControl.ts:1254`). Its
 deadline is spent, so the stall watchdog is not held: a new session that stays
 silent is still re-created on the usual clock. The stage shows the notice in
 every redial phase, with that phase's own words beneath it
 (`RemoteControl.vue:1115`). A session that connects ends it
-(`isKeptSleepNotice`, `useRemoteControl.ts:1201`), and the new session's own report or first frame
+(`isKeptSleepNotice`, `useRemoteControl.ts:1269`), and the new session's own report or first frame
 replaces it.
 
 | the same released 0.4.142 agent, per-user, S3 | the suspend | the wake |

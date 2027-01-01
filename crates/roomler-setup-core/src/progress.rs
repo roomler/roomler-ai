@@ -73,6 +73,12 @@ pub enum ProgressEvent {
         digest: Option<String>,
     },
 
+    /// #3509 — a request failed in a way that can pass, and is asked again: try `next` of
+    /// `of`, in `wait_secs` seconds, or now where that is 0. It is said twice for each try:
+    /// when the wait begins and when the try does.
+    #[serde(rename_all = "camelCase")]
+    AskingAgain { next: u32, of: u32, wait_secs: u64 },
+
     /// Download stream opened. `total_bytes` mirrors `size_bytes`
     /// from `AssetResolved` for SPA convenience.
     #[serde(rename_all = "camelCase")]

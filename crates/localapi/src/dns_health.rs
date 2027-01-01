@@ -145,6 +145,9 @@ pub enum DnsHealth {
     /// The resolver is up, and the OS steer is still to be written: that is tried
     /// again.
     SteerDue,
+    /// #5363 — what was written is not in effect now, by the daemon's own look, which
+    /// is fresher than any reading.
+    SteerLost { why: String },
     /// The probe was not answered: the OS does not reach the resolver.
     NotReached { why: Option<String> },
     /// The first measurement has not been taken.
@@ -206,9 +209,15 @@ impl DnsStatus {
     /// reader's own clock; the daemon is on the same host).
     ///
     /// Precedence, most useful first: a hosts-file rung that serves the names,
-    /// then a resolver without a socket (fresher than any reading), then what
-    /// the probe measured.
+    /// then a resolver without a socket (fresher than any reading), then a steer that
+    /// is gone (as fresh, #5363), then what the probe measured.
     pub fn health(&self, now_ms: u64) -> DnsHealth {
+        if self.resolver_bound
+            && !self.hosts_fallback
+            && let Some(why) = &self.os_steer_lost
+        {
+            return DnsHealth::SteerLost { why: why.clone() };
+        }
         let Some(probe) = &self.probe else {
             return DnsHealth::Unmeasured(self.attempted());
         };
@@ -237,6 +246,8 @@ impl DnsStatus {
                 // The NRPT's words describe a rule this daemon WROTE; with no
                 // steer written they would say something that is not so.
                 Some("the OS steer could not be written".to_string())
+            } else if let Some(why) = &self.os_steer_lost {
+                Some(format!("the OS steer is not in effect: {why}"))
             } else {
                 let why = not_reached_why();
                 Some(match why {
@@ -298,6 +309,7 @@ impl DnsHealth {
             Self::ResolverBinding => "resolver binding (retrying)".into(),
             Self::SteerFailed => "resolver up, OS steer FAILED".into(),
             Self::SteerDue => STEER_DUE.into(),
+            Self::SteerLost { .. } => "resolver up, OS steer not in effect".into(),
             Self::NotReached { .. } => "the OS does not reach the resolver".into(),
             Self::NotMeasured => "not measured yet".into(),
             Self::Stale { age_s } => format!("not measured for {} min", age_s / 60),
@@ -320,6 +332,7 @@ impl DnsHealth {
             }
             Self::HostsFile { cause } => cause.clone(),
             Self::NotReached { why } => why.clone(),
+            Self::SteerLost { why } => Some(why.clone()),
             Self::Unmeasured(LegacyDns::Bypassed(why))
             | Self::ProbeOff(LegacyDns::Bypassed(why)) => Some(format!(
                 "{why}: this host's own lookups never reach the steer"
@@ -352,6 +365,7 @@ mod tests {
             upstream: "1.1.1.1:53".into(),
             answer_aaaa: true,
             os_steer_bypassed: None,
+            os_steer_lost: None,
             probe,
             hosts_fallback: false,
         }
@@ -462,6 +476,42 @@ mod tests {
         s.resolver_bound = false;
         assert_eq!(s.health(NOW), DnsHealth::ResolverBinding);
         assert_eq!(s.health(NOW).headline(), "resolver binding (retrying)");
+    }
+
+    /// #5363 — the daemon saw that another program took the steer away. The last
+    /// reading was taken before that, so it is never `active`, probe or no probe.
+    #[test]
+    fn a_steer_that_is_gone_is_said_over_an_earlier_answer() {
+        for outcome in [
+            DnsProbeOutcome::Answered,
+            DnsProbeOutcome::Unanswered,
+            DnsProbeOutcome::Pending,
+            DnsProbeOutcome::Off,
+        ] {
+            let mut s = status(Some(reading(outcome)));
+            s.os_steer_lost = Some("another program took it".into());
+            let h = s.health(NOW);
+            assert_eq!(h.headline(), "resolver up, OS steer not in effect");
+            assert_eq!(h.detail().as_deref(), Some("another program took it"));
+            // What is fresher, and what serves the names all the same, comes first.
+            s.resolver_bound = false;
+            assert_ne!(s.health(NOW).headline(), h.headline());
+            if outcome == DnsProbeOutcome::Unanswered {
+                s.resolver_bound = true;
+                s.hosts_fallback = true;
+                let h = s.health(NOW);
+                assert_eq!(h.headline(), "names served from the hosts file");
+                let cause = "the OS steer is not in effect: another program took it";
+                assert_eq!(h.detail().as_deref(), Some(cause));
+            }
+        }
+        // It is absent where nothing is lost, and from an older daemon.
+        let json = serde_json::to_string(&status(None)).unwrap();
+        assert!(!json.contains("os_steer_lost"), "{json}");
+        assert_eq!(
+            serde_json::from_str::<DnsStatus>(&json).unwrap(),
+            status(None)
+        );
     }
 
     #[test]

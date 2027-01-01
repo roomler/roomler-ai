@@ -237,6 +237,23 @@ tunnel-nodigest rc: 0
 tunnel-other curl: curl [-fsSL] [--connect-timeout] [20] [--speed-limit] [1] [--speed-time] [300] [-w] [%{http_code}] [-o] [/tmp/roomler-install.000001/tunnel.json] [https://roomler.example/api/tunnel/installer/linux-deb/health?version=latest]
 tunnel-other curl: curl [-fsSL] [--connect-timeout] [20] [--speed-limit] [1] [--speed-time] [300] [-w] [%{http_code}] [-o] [/tmp/roomler-install.000001/roomler-cli.deb] [https://roomler.example/api/tunnel/installer/linux-deb?version=tunnel-v0.4.215]
 tunnel-other rc: 1
+tunnel-tar-new calls: sudo [install] [-d] [-m] [755] [-o] [0] [-g] [0] [/usr/local/bin]
+tunnel-tar-new calls: sudo [install] [-m] [755] [/tmp/roomler-install.000001/tunnel/roomler] [/usr/local/bin/roomler]
+tunnel-tar-new calls: sudo [ln] [-sf] [/usr/local/bin/roomler] [/usr/local/bin/<its second name>]
+tunnel-tar-new curl: curl [-fsSL] [--connect-timeout] [20] [--speed-limit] [1] [--speed-time] [300] [-w] [%{http_code}] [-o] [/tmp/roomler-install.000001/tunnel.json] [https://roomler.example/api/tunnel/installer/linux-x86_64/health?version=latest]
+tunnel-tar-new curl: curl [-fsSL] [--connect-timeout] [20] [--speed-limit] [1] [--speed-time] [300] [-w] [%{http_code}] [-o] [/tmp/roomler-install.000001/roomler-cli.tar.gz] [https://roomler.example/api/tunnel/installer/linux-x86_64?version=tunnel-v0.4.215]
+tunnel-tar-new roomler: roomler [--version]
+tunnel-tar-new roomler: roomler [--version]
+tunnel-tar-new roomler: roomler [enroll] [--server] [https://roomler.example] [--token] [check-token] [--name] [check-host]
+tunnel-tar-new rc: 0
+tunnel-tar calls: sudo [install] [-m] [755] [/tmp/roomler-install.000001/tunnel/roomler] [/usr/local/bin/roomler]
+tunnel-tar calls: sudo [ln] [-sf] [/usr/local/bin/roomler] [/usr/local/bin/<its second name>]
+tunnel-tar curl: curl [-fsSL] [--connect-timeout] [20] [--speed-limit] [1] [--speed-time] [300] [-w] [%{http_code}] [-o] [/tmp/roomler-install.000001/tunnel.json] [https://roomler.example/api/tunnel/installer/linux-x86_64/health?version=latest]
+tunnel-tar curl: curl [-fsSL] [--connect-timeout] [20] [--speed-limit] [1] [--speed-time] [300] [-w] [%{http_code}] [-o] [/tmp/roomler-install.000001/roomler-cli.tar.gz] [https://roomler.example/api/tunnel/installer/linux-x86_64?version=tunnel-v0.4.215]
+tunnel-tar roomler: roomler [--version]
+tunnel-tar roomler: roomler [--version]
+tunnel-tar roomler: roomler [enroll] [--server] [https://roomler.example] [--token] [check-token] [--name] [check-host]
+tunnel-tar rc: 0
 tunnel calls: sudo [dpkg] [--force-confold] [-i] [/tmp/roomler-install.000001/roomler-cli.deb]
 tunnel curl: curl [-fsSL] [--connect-timeout] [20] [--speed-limit] [1] [--speed-time] [300] [-w] [%{http_code}] [-o] [/tmp/roomler-install.000001/tunnel.json] [https://roomler.example/api/tunnel/installer/linux-deb/health?version=latest]
 tunnel curl: curl [-fsSL] [--connect-timeout] [20] [--speed-limit] [1] [--speed-time] [300] [-w] [%{http_code}] [-o] [/tmp/roomler-install.000001/roomler-cli.deb] [https://roomler.example/api/tunnel/installer/linux-deb?version=tunnel-v0.4.215]

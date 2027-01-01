@@ -175,7 +175,7 @@ struct RenewBody {
 pub async fn request(server_url: &str, token: &str) -> anyhow::Result<Reply> {
     let base = server_url.trim().trim_end_matches('/');
     let url = format!("{base}/api/agent/self/renew");
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .user_agent(concat!(
             "roomlerd-token-renewal/",
             env!("CARGO_PKG_VERSION")

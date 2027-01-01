@@ -1615,10 +1615,11 @@ mod sshd {
 
     /// The addresses of a forward's destination. An address is its own.
     ///
-    /// ⚠️ A name's lookup runs on one of the daemon's blocking threads, and
-    /// nothing stops it there: neither the dial's bound nor the end of its
-    /// connection. So it holds the forward's `place` under the ceiling until
-    /// the resolver has answered: no more lookups run at one time than
+    /// ⚠️ A name's lookup runs on a thread of its own, for which no stop of
+    /// the daemon waits (#5385). Nothing ends it there: neither the dial's
+    /// bound nor the end of its connection. So it holds the forward's `place`
+    /// under the ceiling until the resolver has answered, and a name that is
+    /// never answered holds it for good: no more lookups run at one time than
     /// forwards are allowed.
     async fn resolve(
         host: &str,
@@ -1629,12 +1630,11 @@ mod sshd {
             return Ok(vec![std::net::SocketAddr::new(ip, port)]);
         }
         let host = host.to_string();
-        tokio::task::spawn_blocking(move || {
+        roomler_os_lookup::on_its_own_thread(move || {
             let _place = place;
             look_up(&host, port)
         })
-        .await
-        .map_err(std::io::Error::other)?
+        .await?
     }
 
     /// Test-only: what looks a destination's name up in place of the system's
@@ -10999,23 +10999,64 @@ mod tests {
                 LOOKUPS.lock().unwrap().0
             }
 
+            /// A name whose lookup takes longer than a stop may, and whether it runs.
+            const SLOW: &str = "slow.invalid";
+            static SLOW_RUNS: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+
+            /// The system's resolver, for both names.
+            fn stands_in(host: &str) -> Option<super::super::super::sshd::LookedUp> {
+                if host == SLOW {
+                    SLOW_RUNS.store(true, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(crate::runtime_exit::SHUTDOWN_BUDGET * 2);
+                } else if host == HANGS {
+                    let mut lookups = LOOKUPS.lock().unwrap();
+                    lookups.0 += 1;
+                    let mut lookups = MAY_END.wait_while(lookups, |(_, end)| !*end).unwrap();
+                    lookups.0 -= 1;
+                } else {
+                    return None;
+                }
+                Some(Err(std::io::Error::other("no such name")))
+            }
+
+            /// #5385 — a stop of the daemon does not wait for the lookup of a forward's
+            /// name.
+            #[test]
+            fn a_stop_does_not_wait_for_a_forwards_lookup() {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                *super::super::super::sshd::LOOK_UP.lock().unwrap() = Some(stands_in);
+                rt.block_on(async {
+                    let (key, line) = client_key(98);
+                    let mut cfg = cfg_with_mode(vec![line], Some("daemon"));
+                    cfg.forward_acl = acl_allowing(SLOW, 81, 81);
+                    let addr = serve_every(&cfg).await;
+                    let session = connect(addr, key).await;
+                    tokio::spawn(async move {
+                        let _ = session
+                            .channel_open_direct_tcpip(SLOW, 81, "::1", 5555)
+                            .await;
+                    });
+                    let runs = || SLOW_RUNS.load(std::sync::atomic::Ordering::SeqCst);
+                    assert!(within(SOON, runs).await, "it is looked up");
+                });
+                let began = std::time::Instant::now();
+                rt.shutdown_timeout(crate::runtime_exit::SHUTDOWN_BUDGET);
+                let took = began.elapsed();
+                assert!(took < Duration::from_secs(1), "the stop took {took:?}");
+            }
+
             /// Makes every lookup of [`HANGS`] hang for the life of the
-            /// value, and lets them end as it goes: a runtime waits for its
-            /// blocking threads.
+            /// value, and lets them end as it goes.
             struct Hangs;
 
             impl Hangs {
                 fn new() -> Self {
-                    *super::super::super::sshd::LOOK_UP.lock().unwrap() = Some(|host| {
-                        (host == HANGS).then(|| {
-                            let mut lookups = LOOKUPS.lock().unwrap();
-                            lookups.0 += 1;
-                            let mut lookups =
-                                MAY_END.wait_while(lookups, |(_, end)| !*end).unwrap();
-                            lookups.0 -= 1;
-                            Err(std::io::Error::other("no such name"))
-                        })
-                    });
+                    *super::super::super::sshd::LOOK_UP.lock().unwrap() = Some(stands_in);
                     Self
                 }
             }

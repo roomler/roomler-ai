@@ -239,7 +239,7 @@ That is the heading of a section of its own there, below "macOS"; P1 adds one-ro
 An ephemeral row ([FR-51](../ephemeral-nodes.md)) is refused before anything changes (#4312, ruled 2026-11-23).
 One-row stops the half that holds it, the root half at its restart and a person's at the bootout, and on such a
 stop an ephemeral row deletes itself (`agents/roomlerd/src/app.rs:6578-6606`, by
-`updater::should_self_unenroll`, `agents/roomlerd/src/updater.rs:481-487`). One-row does not mark its own stops,
+`updater::should_self_unenroll`, `agents/roomlerd/src/updater.rs:604-610`). One-row does not mark its own stops,
 as the updater's `update-attempt` marker does (#1683): a retired row stays offline for as long as the Mac stays
 one row, and the server's reaper deletes an offline ephemeral row however it stopped.
 
@@ -399,7 +399,7 @@ root's kept copy was written in place, at its final name.
   `--revert`: each uid's folder, then `root.json`, then root's kept copy last, so a stop part-way leaves what the
   next `--revert` needs.
 - The records hold tokens and WireGuard keys, the same class as root's own file beside them. The uninstall's
-  `remove_paths /etc/roomler` (`scripts/install.sh:2099`) takes them along (D4).
+  `remove_paths /etc/roomler` (`scripts/install.sh:2383`) takes them along (D4).
 
 ### Root and the person's child
 
@@ -645,9 +645,9 @@ or removal is its own issue and pull request, designed there; P1 does not touch 
 |---|---|---|
 | `crates/agent-core/src/logging.rs:239-258`, through appdirs | a root command made `<F>/logs` under its caller's `HOME` (#3802) | write; fixed by #3825 (`appdirs.rs:327-361`) |
 | `agents/roomlerd/src/instance_lock.rs:393-409` | the lock's path from `BaseDirs`, which reads `$HOME` (`:402-403`); reached by `run`. Typed by hand as `sudo roomlerd run`, the daemon takes its lock under the CALLER's `~/Library/Caches`. That is not the file the launchd daemon holds for the same config (`/var/root/Library/Caches`; the name is a hash of the config path, `lock_id`, `:108-112`, held by `flock`, `unix_acquire`, `:317-385`), so the second daemon is not refused as a second instance | write |
-| `agents/roomlerd/src/service.rs:2908-2940` | `plist_path()` from `BaseDirs`, then `create_dir_all` and `write` (`:2938-2940`): typed as `sudo roomlerd service install` (or `uninstall`), a root-owned `<L>` and plist in the caller's home, the #3763 state | write |
-| `scripts/install.sh:2061-2082` | the uninstall removes every account's `<L>/com.roomler.agent.plist` and `com.roomler.desktop.plist` as root (`remove_paths`, `:1616-1624`) | remove |
-| `scripts/install.sh:2095-2102` | the uninstall removes every account's roomler folders (`account_config_paths`, `:1664`) as root | remove |
+| `agents/roomlerd/src/service.rs:2906-2938` | `plist_path()` from `BaseDirs`, then `create_dir_all` and `write` (`:2936-2938`): typed as `sudo roomlerd service install` (or `uninstall`), a root-owned `<L>` and plist in the caller's home, the #3763 state | write |
+| `scripts/install.sh:2363-2367` | the uninstall removes every account's `<L>/com.roomler.agent.plist` and `com.roomler.desktop.plist`, as root up to 0.4.271 | remove; since #5556 by a process of that person (`remove_as_persons`, `:1815`), and only `/var/root`'s two by root |
+| `scripts/install.sh:2386-2388` | the uninstall removes the roomler folders of the account that ran it and of the person at the console (`account_config_paths`, `:1950`), as root up to 0.4.271; another account's are listed | remove; since #5556 by a process of that person, and only `/var/root`'s by root. What root made in a home stays there and is named ([installation.md](../installation.md#on-a-mac-a-persons-files-go-through-that-person-5556)) |
 | `scripts/install.sh:1115` | `as_root grep` of the console person's `config.toml` | read |
 | `postinstall:145-163`, `:445`, `:530` | root's `launchctl bootstrap gui/<uid> <P>`: launchd opens a path in the home | read by launchd (D6) |
 | `postinstall:287-290`, `:326` | root's tests and `stat` of the console home, its `Library` and `<L>` (the writes are the person's) | read |
@@ -655,7 +655,7 @@ or removal is its own issue and pull request, designed there; P1 does not touch 
 | `agents/roomlerd/src/files.rs:220-235` (`process_home`) | `BaseDirs`, from `$HOME`: typed as `sudo roomlerd run`, the daemon's active home is the caller's, not root's `/var/root` | read |
 | `agents/roomlerd/src/files.rs:5492-5502` (`default_download_dir`) | `UserDirs`, from `$HOME`: typed as `sudo roomlerd run`, it names the caller's `~/Downloads` as the folder a received file goes to | write |
 | `agents/roomlerd/src/recording/folder.rs:215-234` (`default_choice`) | `BaseDirs` and `UserDirs`, from `$HOME`: typed as `sudo roomlerd record` (a hidden command, `app.rs:572-573`), it names the caller's Movies folder and makes it when missing (`create_dir_all`, `:267`) | write |
-| `agents/roomler-cli/src/config.rs:102-116` (`default_config_path`, its `ProjectDirs` from `tunnel_dirs`, `:120-125`) | `ProjectDirs`, from `$HOME`: `sudo roomler enroll`, `forward` and `socks5` without `--config` (and without `--daemon`) run as root and read AND SAVE the caller's tunnel config, `config.toml` in the tunnel CLI's own config folder in the caller's home (the roomler CLI's `default_config_path` defines that path, `agents/roomler-cli/src/config.rs:102-116`; `enroll`: `cli.rs:1480`; `forward` and `socks5` renew a token that is due, `cli.rs:1148-1150`, `:1166-1168`, through `save_renewed_token`, `credential.rs:166`, `config.rs:609`). Not established: whether that save leaves the person's file owned by root | write |
+| `agents/roomler-cli/src/config.rs:102-116` (`default_config_path`, its `ProjectDirs` from `tunnel_dirs`, `:120-125`) | `ProjectDirs`, from `$HOME`: `sudo roomler enroll`, `forward` and `socks5` without `--config` (and without `--daemon`) run as root and read AND SAVE the caller's tunnel config, `config.toml` in the tunnel CLI's own config folder in the caller's home (the roomler CLI's `default_config_path` defines that path, `agents/roomler-cli/src/config.rs:102-116`; `enroll`: `cli.rs:1523`; `forward` and `socks5` renew a token that is due, `cli.rs:1185-1187`, `:1203-1205`, through `save_renewed_token`, `credential.rs:166`, `config.rs:609`). Not established: whether that save leaves the person's file owned by root | write |
 
 The source gate (`crates/agent-core/src/folder_gate.rs:279-345`) holds six of these reads as tracked by this FR on
 macOS builds: `process_home`, `default_download_dir`, `unix_lock_path`, `plist_path`, the `roomler` CLI's
@@ -801,7 +801,7 @@ recommends below; D8 stays open, with no recommendation. P1's root side (#4050) 
 - **D3. A folder whose owner has no account.** Recommended: left alone, and said; the child has no home to find.
   Fallback: migrate it as root, which breaks the rule.
 - **D4. Where root's records live.** Recommended: `/etc/roomler/one-row/`, beside root's kept copy; the uninstall
-  removes it with `/etc/roomler` (`scripts/install.sh:2099`). Fallback: `/var/db/roomler/one-row/`, which would keep
+  removes it with `/etc/roomler` (`scripts/install.sh:2383`). Fallback: `/var/db/roomler/one-row/`, which would keep
   tokens after an uninstall.
 - **D5. A revert with one failing person.** Recommended: go on, restart, exit 1, and resume on the next run.
   Fallback: stop at the first failure, as today.
@@ -839,7 +839,7 @@ recommends below; D8 stays open, with no recommendation. P1's root side (#4050) 
 - Linux and Windows: their root steps take their folders from the system already (#3702). On Linux that holds for
   the daemons systemd starts; a root command typed through a `sudo` that keeps the caller's `HOME` is #3866's (the
   source gate's Linux rows). The uninstall's Linux arm
-  (`scripts/install.sh:1982-1991`) removes people's folders as root the same way, and is not in this FR.
+  (`scripts/install.sh:2269-2278`) removes people's folders as root the same way, and is not in this FR.
 
 ## Field log
 
