@@ -173,7 +173,7 @@ sequenceDiagram
 
 | Rule | Where | Why |
 |---|---|---|
-| One answer for every address: unknown, waiting, active, inside the cooldown, malformed | `accept_resend`, `crates/api/src/routes/auth.rs:417` | a difference is an oracle for `users.email`, the key account-linking resolves against |
+| One answer for every address: unknown, waiting, active, inside the cooldown, malformed | `accept_resend`, `crates/api/src/routes/auth.rs:424` | a difference is an oracle for `users.email`, the key account-linking resolves against |
 | The answer does not wait for the lookup | the same function, deliberately not `async` | a known address costs more Mongo round trips than an unknown one, which is the same oracle in the latency |
 | Per client address: 5, then one every 3 minutes, a 429 with `Retry-After` | `ip_rate_limit`, `crates/api/src/middleware/auth_rate_limit.rs:157` | the route mails whoever its body names, so the budget must not reset per address |
 | Per account: one new link every 15 minutes, silently | `ACTIVATION_RESEND_COOLDOWN_SECS`, `crates/services/src/dao/user.rs:28` | a 429 here would only ever fire for an address that has an account |
@@ -203,7 +203,7 @@ capability URLs, webhook signatures).
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/api/auth/register` | Create account (+ optionally a tenant, or accept `invite_code`). A taken address or username answers 409, in words (#3199). A taken `tenant_slug` answers 409 before anything is created, a deleted organization's slug included, so no account or activation mail is left behind (#3247) |
+| POST | `/api/auth/register` | Create account (+ optionally a tenant, or accept `invite_code`). A taken address or username answers 409, in words (#3199). A taken `tenant_slug` answers 409 before anything is created, a deleted organization's slug included, so no account or activation mail is left behind (#3247). An `invite_code` is redeemed as `…/accept` redeems it. One that is refused (the organization is full, the invite has ended) leaves the account standing, and the answer carries `invite_refused: true` |
 | POST | `/api/auth/login` | Password login (`email` or `username`). A `username` that matches no account and holds an `@` is looked up as an address, since the sign-in page sends its one box as `username` (#3247) |
 | POST | `/api/auth/logout` | Invalidate session |
 | POST | `/api/auth/refresh` | Rotate the access token |
@@ -213,7 +213,7 @@ capability URLs, webhook signatures).
 | GET | `/api/oauth/{provider}` | OAuth redirect (google, facebook, github, linkedin, microsoft) |
 | GET | `/api/oauth/callback/{provider}` | OAuth callback |
 | GET | `/api/invite/{code}` | Public invite info. For a signed-in person who is not a member it also says whether only a new invitation can let them in: `ask_again` is `expired`, `revoked`, `exhausted` or `role` (the role it gives is gone, or its sender can no longer give it) and is absent while the invite works, and `asked` says whether they asked within the last 24 hours (#5442). An invite past its day keeps `status: "active"`: `is_valid` and `ask_again` are what tell |
-| POST | `/api/invite/{code}/accept` | Accept an invite (authed) |
+| POST | `/api/invite/{code}/accept` | Accept an invite (authed). 403 when the organization is at its plan's `max_members`; a refusal spends nothing. An invite lets in at most `max_uses` people, however many redeem it at once |
 | POST | `/api/invite/{code}/ask` | Ask for a new invitation in place of one that can let nobody in any more (authed, no body, #5442). It gives no access. The invite's sender is told while they are a member who holds `INVITE_MEMBERS`, otherwise every holder of it, in the app and by web push when away. The title carries the account's proven address, whole when it is a plain one (or that it has none) before the name it chose, and the organization's name. 200 `{asked: true}`, also for a second request within 24 hours, which tells nobody; 404 for an unknown code; 409 while the invite works and for a member; 403 for an invite sent to another address; 429 `rate_limited` once 20 people asked with that invite within 24 hours, or this person asked about 5 other invites of the organization |
 | GET | `/api/stripe/plans` | Plan catalogue |
 | POST | `/api/stripe/checkout` · `/portal` | Stripe checkout / customer portal (MANAGE_TENANT). A checkout answers **409** `conflict` while the org has a live subscription (a plan change goes through `change-plan`), and **409** `plan_managed` for a plan that ranks below one set outside billing (above Free with no live subscription, e.g. Enterprise granted by hand; #4433), each before anything reaches Stripe or the org's billing. The org's own plan or a higher one checks out ([plans-and-limits.md](plans-and-limits.md#5-seats-and-billing)) |

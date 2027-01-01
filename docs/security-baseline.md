@@ -322,6 +322,10 @@ are in [permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where
   member and creating an invite resolve each role in the org (404 otherwise); a
   policy write that adds a role id the org does not have is a 400
   `Unknown role id`; an invite gives at redemption only the roles its org still has.
+- **One way from an invite to a membership**: `redeem` (`crates/api/src/routes/invite.rs:354`),
+  for the accept route and for a sign-up with a code. It asks everything that can refuse
+  before it writes, and claims the use before it writes the membership, so `max_uses`
+  holds when many redeem at once. ⚠️ A new way in calls it, never `add_member`.
 - **Deleting a role takes it from its holders**: the role row goes, then its id is
   pulled from the org's membership rows (`RoleDao::delete`,
   `crates/services/src/dao/role.rs:143`).

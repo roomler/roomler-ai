@@ -149,6 +149,10 @@ pub struct RegisterResponse {
     pub expires_in: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<UserResponse>,
+    /// The account exists, but the `invite_code` it came with let it into no
+    /// organization. Absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub invite_refused: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -256,14 +260,15 @@ pub async fn register(
     )
     .await;
 
-    // Auto-accept invite if invite_code provided
-    if let Some(ref invite_code) = body.invite_code {
-        match auto_accept_invite(&state, user_id, &user.email, invite_code).await {
-            Ok(_) => {}
-            Err(e) => {
-                warn!("Failed to auto-accept invite during registration: {:?}", e);
-            }
-        }
+    // Redeem the invite the person signed up with. The account stands either
+    // way; a refusal is said in the answer, so that the page can lead them
+    // back to the invite, which tells them why.
+    let mut invite_refused = false;
+    if let Some(ref invite_code) = body.invite_code
+        && let Err(e) = super::invite::redeem(&state, invite_code, user_id, &user.email).await
+    {
+        warn!("Failed to redeem an invite during registration: {:?}", e);
+        invite_refused = true;
     }
 
     // E2E auto-verify path: skip the email-link round-trip by
@@ -306,6 +311,7 @@ pub async fn register(
                 refresh_token: Some(tokens.refresh_token),
                 expires_in: Some(tokens.expires_in),
                 user: Some(UserResponse::of(user, is_platform_admin)),
+                invite_refused,
             }),
         ));
     }
@@ -322,6 +328,7 @@ pub async fn register(
             refresh_token: None,
             expires_in: None,
             user: None,
+            invite_refused,
         }),
     ))
 }
@@ -725,56 +732,6 @@ pub async fn activate(
     Ok(Json(MessageResponse {
         message: "Account activated successfully. You can now sign in.".to_string(),
     }))
-}
-
-/// Auto-accept an invite for a newly registered user.
-async fn auto_accept_invite(
-    state: &Core,
-    user_id: bson::oid::ObjectId,
-    email: &str,
-    invite_code: &str,
-) -> Result<InviteTenantResponse, ApiError> {
-    let invite = state.invites.find_by_code(invite_code).await?;
-
-    state
-        .invites
-        .validate(&invite)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-
-    // Check target_email constraint
-    if let Some(ref target_email) = invite.target_email
-        && target_email != email
-    {
-        return Err(ApiError::Forbidden(
-            "This invite is for a different email address".to_string(),
-        ));
-    }
-
-    // The invite's roles that its org still has (the same rule as the accept
-    // route, through the same helper).
-    let role_ids = super::invite::redeemed_role_ids(state, &invite).await?;
-
-    // Add the user to the tenant
-    state
-        .tenants
-        .add_member(invite.tenant_id, user_id, role_ids, Some(invite.inviter_id))
-        .await?;
-    state.hooks.org_roles_changed(invite.tenant_id).await;
-
-    // Increment use count
-    state
-        .invites
-        .increment_use_count(invite.id.unwrap())
-        .await
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-
-    let tenant = state.tenants.base.find_by_id(invite.tenant_id).await?;
-
-    Ok(InviteTenantResponse {
-        tenant_id: tenant.id.unwrap().to_hex(),
-        tenant_name: tenant.name,
-        tenant_slug: tenant.slug,
-    })
 }
 
 #[cfg(test)]

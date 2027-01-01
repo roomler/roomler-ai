@@ -15,7 +15,9 @@ use crate::{
     error::ApiError,
     extractors::auth::{AuthUser, OptionalAuthUser},
 };
-use roomler_ai_db::models::{Invite, NotificationSource, NotificationType, role::permissions};
+use roomler_ai_db::models::{
+    Invite, NotificationSource, NotificationType, Tenant, role::permissions,
+};
 use roomler_ai_services::dao::{
     base::{DaoError, PaginationParams},
     invite::{AskOutcome, CreateInviteParams, InviteDao, InviteEnd},
@@ -219,8 +221,7 @@ pub async fn get_invite_info(
 /// The roles an invite gives at redemption: those it names that are still
 /// roles of its org, in its order. An invite that names none gives the org's
 /// default role, `member` (`TenantDao::default_role`, by what it was seeded as
-/// and never by its name). Both redemption paths read it (this route and
-/// registration with an invite code, `auth::auto_accept_invite`).
+/// and never by its name). [`redeem`] reads it, for both redemption paths.
 ///
 /// The default role's added bits are the inviter's to give, and are asked
 /// again here (`role::check_grant_default`): the invite names nothing, so the
@@ -340,13 +341,26 @@ fn wrong_address() -> ApiError {
     ApiError::Forbidden("This invite is for a different email address".to_string())
 }
 
-/// POST /api/invite/{code}/accept — accept invite (requires auth)
-pub async fn accept_invite(
-    State(state): State<Core>,
-    auth: AuthUser,
-    Path(code): Path<String>,
-) -> Result<Json<AcceptInviteResponse>, ApiError> {
-    let invite = state.invites.find_by_code(&code).await?;
+/// Let `user_id`, signed in or signing up as `email`, into the org the invite
+/// `code` is for, and answer the org. The ONE way an invite becomes a
+/// membership: the accept route and a sign-up with a code
+/// (`auth::register`) both end here, so a check added to one binds the other.
+///
+/// ⚠️ The order is the point. Everything that can refuse is asked before
+/// anything is written, and the use is claimed BEFORE the membership is: the
+/// claim is the one atomic step, so an invite for one person lets in one
+/// person however many redeem it at once. A claim whose membership then cannot
+/// be written is given back.
+pub(crate) async fn redeem(
+    state: &Core,
+    code: &str,
+    user_id: ObjectId,
+    email: &str,
+) -> Result<Tenant, ApiError> {
+    let invite = state.invites.find_by_code(code).await?;
+    let invite_id = invite
+        .id
+        .ok_or_else(|| ApiError::Internal("the invite has no _id".to_string()))?;
 
     // Validate the invite is still usable
     state
@@ -355,57 +369,58 @@ pub async fn accept_invite(
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
     // Check target_email constraint
-    if for_another_address(&invite, &auth.email) {
+    if for_another_address(&invite, email) {
         return Err(wrong_address());
     }
 
     // Check not already a member
-    if state
-        .tenants
-        .is_member(invite.tenant_id, auth.user_id)
-        .await?
-    {
+    if state.tenants.is_member(invite.tenant_id, user_id).await? {
         return Err(ApiError::Conflict(
             "Already a member of this tenant".to_string(),
         ));
     }
 
-    // FR-32 P1b — plan `max_members` cap on the redemption path too. ⚠ Both
-    // paths must gate or neither does: `add_member` is the admin route, this is
-    // the one an invitee walks, and leaving this open would make the cap a
-    // formality any tenant could route around by sending invite links.
-    {
-        let tenant = state.tenants.base.find_by_id(invite.tenant_id).await?;
-        let used = state.tenants.count_members(invite.tenant_id).await?;
-        // FR-102 P4 — through core, which also counts the collision per org.
-        if let Err(d) = roomler_core::quota::check(&state, &tenant, quota::Limit::MaxMembers, used)
-        {
-            return Err(ApiError::Forbidden(d.message()));
-        }
+    // FR-32 P1b — plan `max_members` cap on the redemption path too.
+    // `add_member` is the admin route, this is the one an invitee walks, and
+    // leaving this open would make the cap a formality any tenant could route
+    // around by sending invite links.
+    let tenant = state.tenants.base.find_by_id(invite.tenant_id).await?;
+    let used = state.tenants.count_members(invite.tenant_id).await?;
+    // FR-102 P4 — through core, which also counts the collision per org.
+    if let Err(d) = roomler_core::quota::check(state, &tenant, quota::Limit::MaxMembers, used) {
+        return Err(ApiError::Forbidden(d.message()));
     }
 
-    let role_ids = redeemed_role_ids(&state, &invite).await?;
+    let role_ids = redeemed_role_ids(state, &invite).await?;
 
-    // Add the user to the tenant
-    state
-        .tenants
-        .add_member(
-            invite.tenant_id,
-            auth.user_id,
-            role_ids,
-            Some(invite.inviter_id),
-        )
-        .await?;
-    state.hooks.org_roles_changed(invite.tenant_id).await;
-
-    // Atomically increment the use count
     state
         .invites
-        .increment_use_count(invite.id.unwrap())
+        .increment_use_count(invite_id)
         .await
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
-    let tenant = state.tenants.base.find_by_id(invite.tenant_id).await?;
+    if let Err(e) = state
+        .tenants
+        .add_member(invite.tenant_id, user_id, role_ids, Some(invite.inviter_id))
+        .await
+    {
+        if let Err(e) = state.invites.release_use(invite_id).await {
+            tracing::warn!(invite = %invite_id, %e, "invite: a use that let nobody in stays spent");
+        }
+        return Err(e.into());
+    }
+    state.hooks.org_roles_changed(invite.tenant_id).await;
+
+    Ok(tenant)
+}
+
+/// POST /api/invite/{code}/accept — accept invite (requires auth)
+pub async fn accept_invite(
+    State(state): State<Core>,
+    auth: AuthUser,
+    Path(code): Path<String>,
+) -> Result<Json<AcceptInviteResponse>, ApiError> {
+    let tenant = redeem(&state, &code, auth.user_id, &auth.email).await?;
 
     Ok(Json(AcceptInviteResponse {
         tenant_id: tenant.id.unwrap().to_hex(),

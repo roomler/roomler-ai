@@ -269,3 +269,27 @@ describe('RegisterView — on a phone keyboard (FR-116)', () => {
     expect(w.find('input[autocomplete="new-password"]').exists()).toBe(true)
   })
 })
+
+describe('a sign-up with an invite', () => {
+  const KEY = 'pending_invite_code'
+  afterEach(() => sessionStorage.removeItem(KEY))
+
+  it('keeps a refused invite, so that the sign-in leads to its page', async () => {
+    mockApi.post.mockResolvedValue({ message: 'Check your email', invite_refused: true })
+    const { w } = await mountAt('/register?invite=abc123')
+    await fillAndSubmit(w)
+    expect(registerBody().invite_code).toBe('abc123')
+    expect(sessionStorage.getItem(KEY)).toBe('abc123')
+    w.unmount()
+  })
+
+  it('forgets an invite that let the person in', async () => {
+    sessionStorage.setItem(KEY, 'abc123')
+    mockApi.post.mockResolvedValue({ message: 'Check your email' })
+    const { w } = await mountAt('/register')
+    await fillAndSubmit(w)
+    expect(registerBody().invite_code).toBe('abc123')
+    expect(sessionStorage.getItem(KEY)).toBeNull()
+    w.unmount()
+  })
+})

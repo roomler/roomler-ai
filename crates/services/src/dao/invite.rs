@@ -193,13 +193,42 @@ impl InviteDao {
         if let Some(max) = invite.max_uses
             && invite.use_count >= max
         {
+            // Only while it still is: a use given back meanwhile
+            // ([`Self::release_use`]) must not leave it exhausted for good.
             let _ = self
                 .base
-                .update_by_id(invite_id, doc! { "$set": { "status": "exhausted" } })
+                .update_one(
+                    doc! {
+                        "_id": invite_id,
+                        "status": "active",
+                        "$expr": { "$gte": ["$use_count", "$max_uses"] },
+                    },
+                    doc! { "$set": { "status": "exhausted" } },
+                )
                 .await;
         }
 
         Ok(invite)
+    }
+
+    /// Give back a use [`Self::increment_use_count`] claimed, when the
+    /// membership it was for could not be written. One atomic update: the
+    /// invite it exhausted is active again, a revoked one stays revoked.
+    pub async fn release_use(&self, invite_id: ObjectId) -> DaoResult<()> {
+        self.base
+            .collection()
+            .update_one(
+                doc! { "_id": invite_id, "use_count": { "$gt": 0 } },
+                vec![doc! { "$set": {
+                    "use_count": { "$subtract": ["$use_count", 1_i32] },
+                    "status": { "$cond": [
+                        { "$eq": ["$status", "exhausted"] }, "active", "$status",
+                    ] },
+                    "updated_at": DateTime::now(),
+                } }],
+            )
+            .await?;
+        Ok(())
     }
 
     pub async fn revoke(&self, invite_id: ObjectId, tenant_id: ObjectId) -> DaoResult<bool> {
