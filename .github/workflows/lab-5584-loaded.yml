@@ -1,0 +1,60 @@
+# Throwaway (#5584): the service with its rule taken out, a start under load, the published 0.4.273 beside the change. Not for master.
+name: lab-5584-loaded
+on:
+  push:
+    branches: [lab/5584-loaded]
+permissions: { contents: read }
+env: { GH_TOKEN: "${{ github.token }}", PUBV: 0.4.273 }
+jobs:
+  old:
+    needs: build
+    if: ${{ !cancelled() }}
+    name: old ${{ matrix.n }}
+    runs-on: windows-2025
+    timeout-minutes: 60
+    strategy: { fail-fast: false, matrix: { n: [1, 2] } }
+    steps: &rows
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: lab5584 }
+      - if: ${{ startsWith(github.job, 'new') }}
+        uses: actions/download-artifact@v4
+        with: { name: exe, path: exe }
+      - name: the package
+        shell: bash
+        run: |
+          gh release download "agent-v$PUBV" -R roomler/roomler-ai -p "roomlerd-$PUBV-perMachine-x86_64-pc-windows-msvc.msi*" -D pk
+          cd pk; [ "$(sha256sum *.msi | cut -c1-64)" = "$(grep -oiE '[0-9a-f]{64}' *.sha256 | head -1 | tr A-F a-f)" ] && echo "the sum is the release's: $(sha256sum *.msi)"
+      - name: installed, and the program of the change in its place
+        shell: pwsh
+        run: |
+          [Environment]::SetEnvironmentVariable('ROOMLERD_UPDATE_URL', 'http://localhost:9099/none', 'Machine')
+          $msi = (Get-ChildItem pk/*.msi).FullName; $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$msi`"", '/qn', '/norestart', 'ENABLE_SYSTEM_CONTEXT=1' -Wait -PassThru; "msiexec $($p.ExitCode)"; if ($p.ExitCode -notin 0, 3010) { exit 1 }
+          Stop-Service Roomler -Force -EA SilentlyContinue; Start-Sleep 3; Get-Process roomlerd -EA SilentlyContinue | Stop-Process -Force
+          if (Test-Path exe/roomlerd.exe) { Copy-Item -Force exe/roomlerd.exe "$env:ProgramFiles\Roomler\roomlerd.exe"; Get-Content exe/from.txt }
+      - name: the rows
+        shell: pwsh
+        run: ./lab5584/loaded.ps1 -Who ${{ startsWith(github.job, 'new') && 'new' || 'old' }}
+  build:
+    name: the change, built
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: the daemon, without its two vendored video libraries
+        shell: pwsh
+        env: { CMAKE_POLICY_VERSION_MINIMUM: "3.5", LIBCLANG_PATH: 'C:\Program Files\LLVM\bin' }
+        run: |
+          cargo build -p roomlerd --release --features "full-hw,system-context,overlay-l3,overlay-netstack,ssh-server"
+          if ($LASTEXITCODE) { exit 1 }
+          New-Item -ItemType Directory exe | Out-Null; Copy-Item target\release\roomlerd.exe exe
+          "built from $(git rev-parse HEAD), winfw.rs $(git rev-parse HEAD:crates/tunnel-core/src/winfw.rs), sha256 $((Get-FileHash exe\roomlerd.exe).Hash)" | Tee-Object exe\from.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: exe, path: exe, retention-days: 3 }
+  new:
+    needs: [build, old]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    name: new ${{ matrix.n }}
+    runs-on: windows-2025
+    timeout-minutes: 60
+    strategy: { fail-fast: false, matrix: { n: [1, 2] } }
+    steps: *rows

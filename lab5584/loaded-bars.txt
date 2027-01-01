@@ -1,0 +1,22 @@
+==== BARS, written before any reading of this run ==== (#5584, the real service with its real netsh, under load)
+A hosted windows-2025 runner. The published 0.4.273 is installed from its own .msi as the service. "old" runs it as it is, "new" has
+roomlerd.exe of the change in its place (without the video encoders; the program's hash is printed). The device is not enrolled, so
+there is no mesh and the worker's own pass over the rule does not come into it: what is read is the service alone.
+A start under load: the service is stopped, the rule store is set up, eight busy programs at AboveNormal come up, 4 s later sc start.
+Our own processes are raised to High from their birth, as in the labs before: at Normal Windows gives up the start itself. netsh is not
+raised. The load ends 90 s after sc start. The store is read every 100 ms until 60 s after the load's end.
+Every start of netsh is taken from Windows' own audit of processes, with its command line and the time of its end.
+M  (5 a runner) no rule of ours stands before the start.
+O  (2 a runner) one of our name stands for a folder that is no more.
+C  (1 a runner) as M, without load.
+L  (1 a runner) without load; 20 s after the rule stood the lab takes it out. Read for 90 s more, nothing is started again.
+V1 a row counts if the store was as said when the service was asked to start, all eight programs were busy to the load's end and the
+   service's process was born. Otherwise VOID. Fewer than 4 M rows that count on a runner: that runner is VOID.
+R1 old, M: no rule of ours stands at the end in at least 4 of 5 rows on each runner. Otherwise the fault does not show here, and the
+   green of "new" proves nothing.
+G1 new, M: in EVERY row that counts exactly one rule of ours, for our program, stands at the end. One that does not: RED.
+G2 new, O: the same, and none for the old folder. One that does not: RED.
+G3 new: in no row does a netsh begin while another one of ours has not ended. One: RED.
+G4 new, M and C: no netsh with "delete" at all. One: RED.
+G5 new, L: the rule is back within 75 s. Otherwise RED. (old shown, not judged)
+Shown: when the service's process was born, how many netsh ran and when they ended, when the rule came.
