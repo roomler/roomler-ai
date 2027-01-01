@@ -32,6 +32,9 @@ async fn two_servers(announce: [bool; 2]) -> ([TestApp; 2], [MongoStall; 2]) {
         move |s| {
             let forwarder = MongoStall::start(&s.database.url);
             s.database.url = forwarder.url_for(&s.database.url);
+            // Many devices enrol from one address.
+            s.app.rate_limit_per_sec = 1_000;
+            s.app.rate_limit_burst = 10_000;
             let mut stalls = stalls.lock().unwrap();
             s.overlay.announce = announce[stalls.len()];
             stalls.push(forwarder);
