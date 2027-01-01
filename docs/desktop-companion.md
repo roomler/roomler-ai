@@ -4211,19 +4211,20 @@ sequenceDiagram
 | the ring | `flashUpdates`, `src/front/overview.js:251`; `.card.flash` in `styles.css` | draws the eye to the card. A static outline instead when the OS asks for reduced motion |
 | off the main thread | `cmd_check_update`, `agents/roomler-desktop/src/commands.rs:2564` | a synchronous Tauri command runs on the app's main thread, and this one waits for a spawned `roomlerd` and a network round-trip |
 
-**A release the service does not install now (#5132).** There are two, and the app has no right to
-find out about either by itself: it runs as the signed-in person. So on Windows the check and the
+**A release the service does not install now (#5132).** There are three, and the app has no right to
+find out about any by itself: it runs as the signed-in person. So on Windows the check and the
 click each ask the service (`update_holds()` in `commands.rs`), and the card says what it answers:
 
 | The service says | The card | Its button |
 |---|---|---|
 | the release is installed and its `roomlerd.exe` waits, held by another program or perhaps held ([update-outcome.md §11](update-outcome.md#11-a-release-that-is-installed-and-waits-for-its-file-5132)) | why, and that a restart of Windows finishes it | **Restart Windows to finish**, disabled |
 | the release is held back, because it failed on this device ([update-outcome.md §10](update-outcome.md#10-the-release-a-device-leaves-alone-5125-3346)) | why, and the command that installs it all the same, `roomlerd self-update --retry-held` | none |
+| an install of ours is at work on this device ([update-outcome.md §3](update-outcome.md#no-second-install-beside-one-that-runs-5379)) | which release is being installed, and since when | none |
 | neither, or a release after those is out | what the check printed | **Install update** |
 | that it cannot read the machine's record of releases that failed | what the check printed, and that sentence once | as before |
 | nothing: a service from before the question, or a stopped one | what the check printed, as before | as before |
 
-A click that was still on "Install update" while one of the first two became true starts nothing and
+A click that was still on "Install update" while one of the first three became true starts nothing and
 draws that row instead.
 
 ⚠️ **Installing stays a separate click.** The menu item says "Check for Updates", and on macOS

@@ -2355,6 +2355,23 @@ jobs:
           cargo test -p roomlerd --lib --features overlay-l3,ssh-server,system-context -- system_context::desktop_rebind::tests::a_desktop_thread_leaves_no_handle_behind system_context::desktop_rebind::tests::winsta0_is_opened_once_a_process system_context::capture_pump::tests::a_capture_thread_closes_its_desktop_handle_as_it_ends system_context::cursor_follow::tests::a_following_thread_closes_its_desktop_handle_as_it_ends --exact --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/handle-cells.log"
           bash scripts/handle-cells-measured.sh "$RUNNER_TEMP/handle-cells.log" 'desktop threads' 'WinSta0 attaches' 'capture threads' 'cursor threads'
 
+      # #5379 — the recovery of a stuck update, on the real Windows Installer:
+      # what it does once its step, its client or its own process is ended is
+      # measured here, with three small installers (agents/roomlerd/tests/
+      # stuck_install/), not assumed. In this lane because it has the test
+      # binary: the code is the daemon's own, which no release program offers.
+      # `#[ignore]`, so that no suite run on a person's PC starts an installer,
+      # and it refuses to run anywhere but on GitHub's runner. The last line
+      # fails the step when the filter matched nothing. On shard 3 alone.
+      - name: A stuck update on the real Windows Installer (#5379)
+        if: ${{ !cancelled() && matrix.shard == 3 }}
+        env:
+          ROOMLERD_TEST_REAL_MSI: ${{ runner.temp }}\stuck-install
+        run: |
+          pwsh -NoProfile -File agents/roomlerd/tests/stuck_install/build.ps1 -Out "$ROOMLERD_TEST_REAL_MSI"
+          cargo test -p roomlerd --lib --features overlay-l3,ssh-server,system-context -- post_install::stuck_install::on_windows::tests::real::on_the_real_installer --exact --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/stuck-install.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/stuck-install.log"
+
       # FR-6 wave 22 (#773): the job's LAST step. Only a master push
       # publishes, and an unchanged cache is not re-uploaded; see the action.
       # FR-166: shard 1 publishes the family for the three, which build the same.

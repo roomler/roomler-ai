@@ -3,7 +3,7 @@
 //! #5098 — which record of the last install keeps a worker that has just started
 //! from installing again at once, and for how long.
 
-use super::super::{SERVICE_SETTLE_BUDGET, write_outcome_at};
+use super::super::{RECORD_FILE, SERVICE_SETTLE_BUDGET, write_outcome_at};
 use super::*;
 use crate::daemon_error::leaves_for_an_install;
 use crate::supervision::Supervision;
@@ -69,8 +69,10 @@ fn only_a_failed_install_holds_the_first_check() {
     ] {
         let outcome = record(status, NOW - 400, Some(NOW - 30));
         let status = &outcome.status;
-        assert_eq!(holds(&outcome, NOW - 10, NOW, COOLDOWN), held, "{status:?}");
-        assert!(!holds(&outcome, NOW - 300, NOW, COOLDOWN), "{status:?}");
+        // Whoever's install runs now says nothing of one that is over.
+        let holds = |written| holds(&outcome, written, NOW, COOLDOWN, || true);
+        assert_eq!(holds(NOW - 10), held, "{status:?}");
+        assert!(!holds(NOW - 300), "{status:?}");
     }
 }
 
@@ -89,31 +91,147 @@ fn a_failed_install_holds_for_the_cooldown_and_no_longer() {
         (0, false),
         (u64::MAX, false),
     ] {
-        assert_eq!(holds(&outcome, written, NOW, COOLDOWN), held, "{written}");
+        let held_now = holds(&outcome, written, NOW, COOLDOWN, || true);
+        assert_eq!(held_now, held, "{written}");
     }
 }
 
 /// The rollback can start the old service while the installer still runs, past
 /// the marker's 300 s: an install that is still watched holds as well, from its
-/// start, for as long as a watcher can be at work on it.
+/// start, for 25 min whatever runs. Past them, where a watcher can still be at work on
+/// a slow one (#5196), it holds only while an install runs: a record whose watcher died
+/// does not keep a worker from its first check for hours.
 #[test]
-fn an_install_still_at_work_holds_for_the_watchers_lifetime() {
-    let life = WATCHER_LIFETIME.as_secs();
-    for (started, held) in [
-        (NOW - 360, true),
-        (NOW - (life - 1), true),
-        (NOW - life, false),
-        (NOW + 299, true),
-        (NOW + 300, false),
-        (0, false),
-        (u64::MAX, false),
+fn an_install_still_at_work_holds_by_its_age_and_then_while_one_runs() {
+    let by_age = 25 * 60;
+    for (started, held, held_while_one_runs) in [
+        (NOW - 360, true, true),
+        (NOW - (by_age - 1), true, true),
+        (NOW - by_age, false, true),
+        (NOW - WATCHER_LIFETIME.as_secs(), false, true),
+        (NOW + 299, true, true),
+        (NOW + 300, false, false),
+        (0, false, true),
+        (u64::MAX, false, false),
     ] {
         let outcome = record(InstallStatus::InProgress, started, None);
-        assert_eq!(holds(&outcome, started, NOW, COOLDOWN), held, "{started}");
+        let holds = |one_runs| holds(&outcome, started, NOW, COOLDOWN, || one_runs);
+        assert_eq!(holds(false), held, "{started}");
+        assert_eq!(holds(true), held_while_one_runs, "{started}");
     }
     // Its last write, such as a wedge's retry, does not make it start later.
-    let outcome = record(InstallStatus::InProgress, NOW - life, None);
-    assert!(!holds(&outcome, NOW - 1, NOW, COOLDOWN));
+    let outcome = record(InstallStatus::InProgress, NOW - by_age, None);
+    assert!(!holds(&outcome, NOW - 1, NOW, COOLDOWN, || false));
+    // By its age alone: nothing else is asked.
+    let outcome = record(InstallStatus::InProgress, NOW - 360, None);
+    let not_asked = || panic!("asked");
+    assert!(holds(&outcome, NOW, NOW, COOLDOWN, not_asked));
+}
+
+/// The first check of a worker goes by both, over the record on disk.
+#[test]
+fn the_first_check_asks_whether_an_install_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = record(InstallStatus::InProgress, NOW - 3_600, None);
+    let records = [on_disk(dir.path(), &old, NOW - 3_600)];
+    let held = |one_runs| first_check_held_by(false, &records, NOW, COOLDOWN, || one_runs);
+    assert!(held(true).is_some());
+    assert_eq!(held(false), None, "its watcher died");
+}
+
+/// #5379 — an install of ours is at work while its record has no verdict and Windows
+/// Installer runs one, however long ago it began: a lid can have been closed meanwhile.
+#[test]
+fn an_administrator_finds_the_record_of_the_services_install() {
+    let local = Path::new("/a person/AppData/Local");
+    let logs = local.join("x").join("logs");
+    let profile = Path::new("/the service");
+    let found = services_record(Some(logs.clone()), Some(local.into()), profile);
+    let expected = profile.join("AppData/Local/x/logs").join(RECORD_FILE);
+    assert_eq!(found, Some(expected.clone()));
+    let own = logs.join(RECORD_FILE);
+    let both = with_another(vec![own.clone()], found.clone());
+    assert_eq!(both, [own, expected.clone()]);
+    // The service's own process has it already.
+    assert_eq!(with_another(vec![expected.clone()], found), [expected]);
+    // Logs that lie elsewhere name no folder of another account.
+    let elsewhere = services_record(Some("/elsewhere".into()), Some(local.into()), profile);
+    assert_eq!(elsewhere, None);
+    assert_eq!(services_record(None, Some(local.into()), profile), None);
+}
+
+#[test]
+fn an_install_of_ours_is_at_work_while_it_has_no_verdict_and_one_runs() {
+    use InstallStatus::*;
+    let at = |outcome: &InstallOutcome, one_runs: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let records = [on_disk(dir.path(), outcome, NOW - 60)];
+        our_install_by(|| one_runs, &records)
+    };
+    for began_unix in [NOW - 60, NOW - 700, NOW - 30_000] {
+        let outcome = record(InProgress, began_unix, None);
+        let ours = OurInstall {
+            version: "0.4.300".to_string(),
+            began_unix,
+        };
+        assert_eq!(at(&outcome, true), Some(ours), "{began_unix}");
+        assert_eq!(at(&outcome, false), None, "its watcher died");
+    }
+    for status in [
+        SucceededVerified,
+        SucceededUnverified,
+        InstallerFailed,
+        Timeout,
+        WatcherStopped,
+    ] {
+        let outcome = record(status, NOW - 700, Some(NOW - 60));
+        assert_eq!(at(&outcome, true), None, "another's: {:?}", outcome.status);
+    }
+    assert_eq!(our_install_by(|| true, &[]), None, "no record");
+}
+
+/// Somebody writes the record, and that is the watcher.
+#[cfg(windows)]
+#[test]
+fn a_record_in_use_says_that_an_install_is_at_work() {
+    use roomler_node_core::no_wait::test_support::{Holder, Kind, done_beside};
+    for kind in Kind::STOP_A_READ {
+        let dir = tempfile::tempdir().unwrap();
+        let outcome = record(InstallStatus::InProgress, NOW - 700, None);
+        let path = on_disk(dir.path(), &outcome, NOW - 60);
+        let holder = Holder::of(&path, kind);
+        let said = done_beside(Some(&holder), Duration::from_secs(3), move || {
+            our_install_by(|| true, &[path])
+        });
+        let ours = said.unwrap_or_else(|| panic!("{kind:?}: waited for the other program"));
+        assert_eq!(ours, Some(OurInstall::default()), "{kind:?}");
+    }
+}
+
+/// What a person is told: of which release, since when, and why nothing else starts.
+#[test]
+fn a_person_is_told_what_is_being_installed() {
+    let ours = OurInstall {
+        version: "0.4.300".to_string(),
+        began_unix: STARTED,
+    };
+    let said = ours.sentence();
+    assert!(
+        said.starts_with("0.4.300 is being installed on this device, since 2027-01-15T08:00:00Z."),
+        "{said}"
+    );
+    assert!(said.contains("nothing else is started"), "{said}");
+    assert!(!said.ends_with('.'), "who shows it ends it: {said}");
+    for not_known in [
+        OurInstall::default(),
+        OurInstall {
+            version: "0.4.300".to_string(),
+            began_unix: u64::MAX,
+        },
+    ] {
+        let said = not_known.sentence();
+        assert!(said.starts_with("an update is being installed"), "{said}");
+    }
 }
 
 /// The record on disk: the one written last speaks, wherever it is. A
@@ -127,7 +245,7 @@ fn the_record_written_last_decides() {
         on_disk(own.path(), &went_through, NOW - 900),
         on_disk(profile.path(), &failed(NOW - 300), NOW - 60),
     ];
-    let held = || first_check_held_by(false, &records, NOW, COOLDOWN);
+    let held = || first_check_held_by(false, &records, NOW, COOLDOWN, || false);
     assert!(held().is_some());
 
     written_at(&records[0], NOW - 10);
@@ -140,8 +258,10 @@ fn the_record_written_last_decides() {
 fn without_a_record_that_reads_the_check_goes_on() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("last-install.json");
-    let held = |recent| first_check_held_by(recent, std::slice::from_ref(&path), NOW, COOLDOWN);
-    assert_eq!(first_check_held_by(false, &[], NOW, COOLDOWN), None);
+    let over =
+        |recent, records: &[PathBuf]| first_check_held_by(recent, records, NOW, COOLDOWN, || false);
+    let held = |recent| over(recent, std::slice::from_ref(&path));
+    assert_eq!(over(false, &[]), None);
     assert_eq!(held(false), None, "missing");
 
     std::fs::write(&path, "{ \"status\": \"Installer").unwrap();
@@ -167,7 +287,7 @@ fn a_record_in_use_holds_the_first_check() {
         let path = on_disk(dir.path(), &went_through, NOW - 900);
         let holder = Holder::of(&path, kind);
         let said = done_beside(Some(&holder), Duration::from_secs(3), move || {
-            first_check_held_by(false, &[path], NOW, COOLDOWN)
+            first_check_held_by(false, &[path], NOW, COOLDOWN, || false)
         });
         let why = said.unwrap_or_else(|| panic!("{kind:?}: waited for the other program"));
         assert!(
@@ -188,7 +308,7 @@ fn a_record_written_now_reads_as_now() {
         .as_secs();
     write_outcome_at(&path, &failed(now - 5_000)).unwrap();
     assert!(last_written(&path).unwrap().abs_diff(now) < 60);
-    assert!(first_check_held_by(false, &[path], unix_now(), COOLDOWN).is_some());
+    assert!(first_check_held_by(false, &[path], unix_now(), COOLDOWN, || false).is_some());
 }
 
 /// #5362 — a record of an update whose watcher began at `started_unix`, with the
@@ -448,7 +568,7 @@ fn the_daemon_that_stays_leaves_its_first_check_to_the_timer() {
     assert!(NOW - marked > COOLDOWN.as_secs());
     let records = [on_disk(dir.path(), &over, NOW - 1)];
     for later in [0, 30, 90, 150, 298] {
-        let held = first_check_held_by(false, &records, NOW + later, COOLDOWN);
+        let held = first_check_held_by(false, &records, NOW + later, COOLDOWN, || false);
         assert!(held.is_some(), "{later} s later");
     }
 }
@@ -460,4 +580,53 @@ fn the_daemon_that_stays_leaves_its_first_check_to_the_timer() {
 #[test]
 fn a_service_settle_is_shorter_than_the_cooldown() {
     assert!(SERVICE_SETTLE_BUDGET < COOLDOWN);
+}
+
+/// #5196 — a stop that an install makes long after the update's marker: the record of
+/// that install says it can be one, for as long as its watcher can be at work, and for
+/// a while after its verdict, when it can restart the service. The marker alone says no
+/// by then, and an ephemeral device deletes itself (`updater::should_self_unenroll`).
+#[test]
+fn a_stop_during_a_long_install_is_not_taken_for_a_persons() {
+    let may_beside = |one_runs: bool, outcome: &InstallOutcome, written: u64, now: u64| {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [on_disk(dir.path(), outcome, written)];
+        an_install_may_stop_by(&paths, now, COOLDOWN, || one_runs)
+    };
+    let may = |outcome: &InstallOutcome, written, now| may_beside(false, outcome, written, now);
+    let window = crate::updater::UPDATE_STOP_WINDOW.as_secs();
+    let life = WATCHER_LIFETIME.as_secs();
+    let lately = COOLDOWN.as_secs();
+    let at_work = record(InstallStatus::InProgress, STARTED, None);
+    assert!(may(&at_work, STARTED, STARTED + window + 1));
+    assert!(may(&at_work, STARTED, STARTED + life - 1));
+    assert!(
+        !may(&at_work, STARTED, STARTED + life),
+        "nobody is at work on it"
+    );
+    // A lid was closed in the middle of it, for hours: the watcher did not count them,
+    // and it is at work.
+    for now in [STARTED + life, STARTED + 9 * life] {
+        assert!(may_beside(true, &at_work, STARTED, now), "{now}");
+    }
+    // A clock that was set back.
+    assert!(may(&at_work, STARTED, STARTED - 60));
+    for status in [
+        InstallStatus::SucceededVerified,
+        InstallStatus::SucceededUnverified,
+        InstallStatus::InstallerFailed,
+        InstallStatus::Timeout,
+    ] {
+        let over = record(status.clone(), STARTED, Some(NOW));
+        assert!(may(&over, NOW + 60, NOW + 60 + lately - 1), "{status:?}");
+        assert!(!may(&over, NOW + 60, NOW + 60 + lately), "{status:?}");
+        // An install that runs then is another program's.
+        let beside = may_beside(true, &over, NOW + 60, NOW + 60 + lately);
+        assert!(!beside, "{status:?}");
+    }
+    let settled = record(InstallStatus::WatcherStopped, STARTED, Some(NOW));
+    assert!(!may(&settled, NOW, NOW + 1));
+    assert!(!may_beside(true, &settled, NOW, NOW + 1));
+    let none = an_install_may_stop_by(&[], NOW, COOLDOWN, || true);
+    assert!(!none, "no record");
 }

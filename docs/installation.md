@@ -1027,7 +1027,7 @@ serving its zip. One wizard, four roles:
 |---|---|---|
 | **Daemon — system** | perMachine MSI + SystemContext enabled | SCM service `Roomler` (LocalSystem) — controls lock screen, UAC, pre-logon |
 | **Daemon — per user** | perUser MSI | the account's own Scheduled Task, `Roomler-<SID>` ([one per account](#two-accounts-on-one-machine-a-task-each-3801)), at logon (limited), with no window: [what the task runs](#what-the-per-user-scheduled-task-runs-3292) |
-| **Daemon — machine (attended)** | perMachine MSI | SCM service, no SystemContext. Its worker runs only as the person signed in at the **console**: an RDP session never gets one, and while nobody is signed in there the service runs with no worker and the device shows offline (`agents/roomlerd/src/win_service/supervisor.rs:826` spawns in the console session, `:2184` idles without a user token). A server reached only over RDP wants **Daemon — system** |
+| **Daemon — machine (attended)** | perMachine MSI | SCM service, no SystemContext. Its worker runs only as the person signed in at the **console**: an RDP session never gets one, and while nobody is signed in there the service runs with no worker and the device shows offline (`agents/roomlerd/src/win_service/supervisor.rs:826` spawns in the console session, `:2168` idles without a user token). A server reached only over RDP wants **Daemon — system** |
 | **Tunnel client** | CLI archive + PATH entry | on demand |
 
 Details worth knowing:
@@ -1479,6 +1479,9 @@ flowchart TD
 - `ROOMLERD_WATCHER_RELAUNCH=0` in the daemon's environment, which the watcher inherits, keeps
   the old arm: a start only after a failure (`start_user_daemon_after_a_failure`,
   `post_install.rs:1303`; the switch, `:1355`).
+- `ROOMLERD_WATCHER_ONLY_OURS=0`, in the same place or in the service's `Environment`, is another
+  switch: it brings back how the watcher ENDED an installer that does not come to its end, every
+  `msiexec.exe` after 10 min ([below](#an-update-that-does-not-come-to-its-end-5379-5196)).
 
 **The first update onto the launcher looks a little different.** It runs the old
 product's table and the old daemon's own console: one terminal can flash when the old
@@ -2441,7 +2444,7 @@ Both the 3010 and the question stay only where a file waits for the restart
 
 **The worker, netd and the tray.** Our own stop ends all of the service: the host asks its worker to
 leave, waits up to 8 s and then ends it, ends netd, and exits, and the step waits for that exit
-before any file is touched (`agents/roomlerd/src/win_service/supervisor.rs:1674`,
+before any file is touched (`agents/roomlerd/src/win_service/supervisor.rs:1925`,
 `lifecycle.rs:281`). Measured with SystemContext on, a worker as SYSTEM in the console session,
 netd and the companion's tray, all running: two upgrades, a reinstall and an uninstall ended 0, the
 worker left by itself in about 0.4 s, the whole stop took under a second, and the tray lived. Ten
@@ -2513,9 +2516,11 @@ one is out (#5125, [update-outcome.md §10](update-outcome.md#10-the-release-a-d
 
 - The first update INTO the first release that has this still runs the old package's
   removal, with Restart Manager.
-- The retry of an installer that the watcher ended after 10 min never passes `REINSTALL=ALL`: the
-  registry can still name a product whose install Windows Installer is about to undo, and with that
-  property it would install nothing. Where the product was in, the next check finishes it.
+- The watcher's second try passes `REINSTALL=ALL` in one case only: a step of the first try was cut
+  short, Windows Installer came to the end of it all the same, and the new version is registered (#5379).
+  Until the first try is over the registry can name a product whose install is about to be undone, and
+  with that property the second try would install nothing. With `ROOMLERD_WATCHER_ONLY_OURS=0` it never
+  passes it, and where the product was in, the next check finishes it. A per-user install is never run with it.
 - The setup wizard run again over a held file replaces nothing either, and does not say so (read, not run).
 - A silent install that a management tool starts without `/norestart` used to restart the
   machine when it had to. It now ends 3010, and the tool decides.
@@ -2539,6 +2544,28 @@ one is out (#5125, [update-outcome.md §10](update-outcome.md#10-the-release-a-d
 installer-smoke runs a program of its own that has `roomlerd.exe` open through an upgrade,
 a reinstall, a repair and an uninstall, and through an update from a package without the
 change as the control (`.github/workflows/installer-smoke.yml:2806`).
+
+#### An update that does not come to its end (#5379, #5196)
+
+The daemon that installs an update ends, and its post-install watcher waits for the installer. What it
+does with one that takes too long:
+
+| The update | What the watcher does | What a person at the computer sees |
+|---|---|---|
+| is slow, and the `Roomler` service runs | waits, up to 45 min in all | nothing: the device is online |
+| takes 10 min with the service away | ends our installer. An install that is at work all the same gets up to 15 min more. Of one that hangs it ends the program or the library step that hangs, and last the process of Windows Installer's service, one after the other and only as far as it takes; then it runs the package once more | the device is offline until then. An installer of another program that is open stays open and of use, but for the last step: then that one has to be started again |
+| is per-user, and the watcher has no administrator rights | ends our installer and nothing else, waits up to 10 min for Windows Installer, and runs the package once more only if that is over by then | as above, and an installer of another program is never touched |
+| hangs in the second try too | leaves it at work, and starts our service | the device comes back on the version whose files are there |
+
+- Before this every `msiexec.exe` was ended after 10 min, also one of another program.
+- ⚠️ **It counts from the first update FROM a release that has it**: the watcher is the outgoing
+  release's.
+- `ROOMLERD_WATCHER_ONLY_OURS=0` brings the old way of ending back: in the daemon's environment, or set
+  for the service with `roomlerd set-service-env-var`. That an update is being installed is still said
+  to whoever asks for one meanwhile.
+
+How it tells our install from another's, and what the record says, are in
+[update-outcome.md](update-outcome.md#on-windows-an-install-that-does-not-come-to-its-end-5379-5196).
 
 #### The service stops before Windows Installer looks (#5196)
 
@@ -2973,8 +3000,8 @@ actions in the custom-action DLL of [#3375](#what-the-services-environment-keeps
 
 | Action | Runs | Does |
 |---|---|---|
-| `ListInstalledFiles` (`agents/roomler-msi-ca/src/msi.rs:855`) | immediate, after `InstallValidate` (1401 in the built MSI), where the component states are final; every run but an uninstall | lists the full path of every file whose component is installed when the run ends (`crates/boot-ops/src/pending_ops.rs:60`, `stays_local`) and hands the list on as the spare's `CustomActionData` |
-| `SpareInstalledFiles` (`msi.rs:865`) | deferred, as LocalSystem, after `InstallFiles` and after every action scheduled after it (4009, after `EnableSystemContext`'s 4008); every run but an uninstall | takes every delete of a listed file out of `PendingFileRenameOperations` and `PendingFileRenameOperations2` (`pending_ops.rs:221`, `plan`) and writes each value back with every other operation byte for byte as it was |
+| `ListInstalledFiles` (`agents/roomler-msi-ca/src/msi.rs:912`) | immediate, after `InstallValidate` (1401 in the built MSI), where the component states are final; every run but an uninstall | lists the full path of every file whose component is installed when the run ends (`crates/boot-ops/src/pending_ops.rs:60`, `stays_local`) and hands the list on as the spare's `CustomActionData` |
+| `SpareInstalledFiles` (`msi.rs:923`) | deferred, as LocalSystem, after `InstallFiles` and after every action scheduled after it (4009, after `EnableSystemContext`'s 4008); every run but an uninstall | takes every delete of a listed file out of `PendingFileRenameOperations` and `PendingFileRenameOperations2` (`pending_ops.rs:221`, `plan`) and writes each value back with every other operation byte for byte as it was |
 
 ```mermaid
 sequenceDiagram
@@ -3252,8 +3279,8 @@ device, the first is not even scheduled:
 
 | Action | Runs | Does |
 |---|---|---|
-| `DropOlderReplacements` (`agents/roomler-msi-ca/src/msi.rs:893`) | commit, as LocalSystem, after the spare (4010); a first install or an upgrade, never a maintenance run | takes the older renames out, then every delete of the same file that no rename still completes (`pending_ops.rs:563`, `drop_older`), and has the boot delete the older copies |
-| `SpareInstalledFilesOnRollback` (`msi.rs:881`) | only in a rollback, right after `RemoveExistingProducts` in the sequence (1502), so right before the old product's removal is undone; every run but an uninstall | puts this install's own deletes, the ones nothing completes, in front of the older pair (`pending_ops.rs:249`, `plan_rollback`). With no pair there it drops them, as the spare does ([#5128](#the-next-boot-leaves-roomlerdexe-in-place-after-every-run-5128-5133)) |
+| `DropOlderReplacements` (`agents/roomler-msi-ca/src/msi.rs:951`) | commit, as LocalSystem, after the spare (4010); a first install or an upgrade, never a maintenance run | takes the older renames out, then every delete of the same file that no rename still completes (`pending_ops.rs:563`, `drop_older`), and has the boot delete the older copies |
+| `SpareInstalledFilesOnRollback` (`msi.rs:939`) | only in a rollback, right after `RemoveExistingProducts` in the sequence (1502), so right before the old product's removal is undone; every run but an uninstall | puts this install's own deletes, the ones nothing completes, in front of the older pair (`pending_ops.rs:249`, `plan_rollback`). With no pair there it drops them, as the spare does ([#5128](#the-next-boot-leaves-roomlerdexe-in-place-after-every-run-5128-5133)) |
 
 ```mermaid
 sequenceDiagram
@@ -3366,7 +3393,7 @@ delete and the old file's rename behind it, so the boot has a file to put there 
 [run 51338235213](https://github.com/roomler/roomler-ai/actions/runs/51338235213)).
 
 **After a run over the installed product (#5133).** `DropFinishedReplacements` is a commit action
-(4011, `agents/roomler-msi-ca/src/msi.rs:904`) for `REINSTALL`, a repair and the same MSI again,
+(4011, `agents/roomler-msi-ca/src/msi.rs:962`) for `REINSTALL`, a repair and the same MSI again,
 where `DropOlderReplacements` does not run. It does not ask how the run went but what the file at the
 path is (`pending_ops.rs:462`, `finished`): only where that is the waiting copy, byte for byte, or the
 copy is gone, does the pair go, and the boot deletes the copy. After the same MSI again, which
@@ -5904,7 +5931,7 @@ flowchart TD
 |---|---|---|
 | nothing | checks, and installs a newer release | `periodic_gate_with`, `agents/roomlerd/src/updater.rs:4394` |
 | a remote-control session, an SSH connection, a tunnel flow, a Fleet RPC run, a transfer or a recording | defers, and checks again in 1 h | `TRANSFER_DEFER_RECHECK`, `agents/roomlerd/src/updater.rs:77` |
-| only a move of the control path in the last 10 min ([what counts](#what-counts-as-a-network-move-fr-156-d6)), or an install of the daemon's own in flight (FR-156 P2b) | defers, and checks again in 2 min (R5b) | `NET_DEFER_RECHECK`, `agents/roomlerd/src/updater.rs:98` |
+| only a move of the control path in the last 10 min ([what counts](#what-counts-as-a-network-move-fr-156-d6)), or an install of the daemon's own in flight (FR-156 P2b; on Windows also past its marker's 10 min, while [it is at work](update-outcome.md#no-second-install-beside-one-that-runs-5379)) | defers, and checks again in 2 min (R5b) | `NET_DEFER_RECHECK`, `agents/roomlerd/src/updater.rs:98` |
 | live work alone, after 7 defers in a row | installs anyway, and warns what it cuts: a device that is never idle still takes a release about 7 h after it was due. Where that install is put off, because another program has one of its files open, the count stays at 7, so the next look installs too ([update-outcome.md](update-outcome.md#on-windows-a-file-that-another-program-has-open)) | `MAX_CONSECUTIVE_DEFERS`, `agents/roomlerd/src/updater.rs:84` |
 | a move of the control path or an install in flight, after 7 defers in a row | defers again, and checks again in 2 min, live work counted or not; after a day of them, installs at the first look whose control path has been still for 2 min, with the warning (FR-156 P2b, D6's backstop, [below](#the-devices-half-a-push-waits-for-live-work-fr-156-p2b)) | `decide_defer`, `agents/roomlerd/src/updater.rs:254`; `WedgeClock::due`, `:4855` |
 | live work beside a move of the control path, at the recheck after a long outage, under the cap | holds once, counts no defer, and reads again in 10 min (#4407, below) | `OUTAGE_RECHECK_HOLD`, `agents/roomlerd/src/updater.rs:5538` |
@@ -6415,8 +6442,9 @@ what `Busy` reads at that look:
   deadline, or a move sends the push back to waiting, and the download is
   discarded.
 - **The cooldown** (W8). A push in the 5 min after an install attempt is no
-  longer dropped. That install is in flight for 10 min after its marker, a
-  wedge, so the push waits it out and then runs.
+  longer dropped. That install is in flight for 10 min after its marker, and on
+  Windows for as long as it is at work (#5379), a wedge, so the push waits it out
+  and then runs.
 - **The cap never forces over a wedge** (W7). At the cap a move, or an install
   in flight, defers again, rechecked in 2 min, live work counted or not.
   Live work alone is still forced over at the cap, with the warning. Since an

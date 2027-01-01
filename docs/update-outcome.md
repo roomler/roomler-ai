@@ -241,7 +241,7 @@ sequenceDiagram
 | Which program registers it? | `roomlerd.exe` in the machine's own `Program Files\Roomler`, as Windows names that folder. Never the path the watcher was handed, its staged copy, or a name found on `PATH` |
 | Is the service that is there now the watcher's own? | When a try says that it created it, also one that then ended in an error or at its budget: the answer of `service install` tells that apart from an entry it found (`Registered::answer`, `agents/roomlerd/src/win_service/lifecycle.rs`). A try that says neither counts by its exit code. A service somebody else registered, before a try or during one, is settled and nothing more, and the record says that its `Environment` and its SystemContext mode were left as they are |
 | What comes back? | The whole `Environment`, an operator's kill switches with it, then SystemContext through the MSI's own verb. That also sets the product's record of the last switch right: one tried on a service that was gone reads as off, and the next hand-run MSI would have followed it |
-| How long can it take? | About 24 min at the very most (`longest_after_the_verdict`). Each `service install` has 134 s, with the 52 s it waits for a 1072 inside, and there are 10 s between two; `enable-system-context` has 270 s, and each settle 2 min. The waits for Windows Installer have 3 min in all, and those for the installed binary 5. A child past its time is ended, and the record says so. The verdict itself is on disk before any of it |
+| How long can it take? | About 30 min at the very most (`longest_after_the_verdict`). Each `service install` has 134 s, with the 52 s it waits for a 1072 inside, and there are 10 s between two; `enable-system-context` has 270 s. There are two settles at most, each of 2 min, and of 3 more where an install runs then. The waits for Windows Installer before a registration have 3 min in all, and those for the installed binary 5. A child past its time is ended, and the record says so. The verdict itself is on disk before any of it |
 | Who can do it? | A watcher that may create a service. A SystemContext host's runs as LocalSystem. An attended worker's has that worker's rights: a signed-in administrator's may (the worker is elevated by default), a standard user's may not, and writes so, with the command to run |
 
 **From a release that has #5110 the service is never deleted** in an update
@@ -291,7 +291,7 @@ The `note` says what was found and what the verb answered, or why the mode was l
 turned SystemContext off WHILE an install ran that then ended with 1603 cannot be told from the
 rollback: the record holds one entry, to the second, and 1603 is also the end of some installs that
 failed before they changed anything. After a wedge and its retry that stretch is the watcher's whole
-time, up to 20 min.
+time, up to 112 min ([below](#on-windows-an-install-that-does-not-come-to-its-end-5379-5196)).
 
 The retry itself reads the live switch again and passes `ENABLE_SYSTEM_CONTEXT=1` only when it is on.
 It is not told what the updater read before the first try: since #5113 a rollback leaves the switch on
@@ -309,13 +309,14 @@ leaves its first check to the 4 h timer also when the newest record says so (`fi
 | The record | Holds the first check |
 |---|---|
 | `InstallerFailed` or `Timeout` | for 5 min after it was last WRITTEN. Not after `finished_unix`, the installer's end: the watcher can restart the service many minutes later. It writes the record right before each step that restarts it, and no step has 5 min |
-| `InProgress` | for 25 min after its start (`WATCHER_LIFETIME`): the rollback can start the service before there is a verdict |
+| `InProgress` | for 25 min after its start, and past them while Windows Installer runs an install (#5196): the rollback can start the service before there is a verdict. One whose watcher died holds no longer than that |
 | any other, none, or one that does not read (a log line says so) | not at all |
 | from the future, because the clock was set back | only while it is ahead by less than 5 min |
 
 It is one check that is skipped, never the timer, and the log says `at-startup check suppressed by the
-last install, which failed moments ago or is still at work`. An operator's push and `self-update` do not
-ask the record and go as before. A device whose update fails every time therefore tries at each timer
+last install, which failed moments ago or is still at work`. An operator's push and `self-update` are
+not held by it; while an install of ours is at work they start none either
+([below](#no-second-install-beside-one-that-runs-5379)). A device whose update fails every time therefore tries at each timer
 cycle and at a later start, not in a loop. The record is the one §5 describes, so a worker that comes
 up in the other mode, under another account, does not find it and checks as before; its update no
 longer passes `ENABLE_SYSTEM_CONTEXT`, so it does not run the step that failed. Since #5113 a failed
@@ -331,6 +332,112 @@ a handle held on the service, and once with it off, both from a product with the
 turned off as well, so that the watcher has something to put back. One more `self-update`, with the same handle
 held and nothing made to fail, ends with the same service and nothing for the watcher to register (#5110).
 
+### On Windows: an install that does not come to its end (#5379, #5196)
+
+Up to this the watcher gave every installer 10 min, then ended every `msiexec.exe` on the computer
+and ran the package again. That also ended an installer of another program that stood open just then,
+and an install of ours that was slow and not stuck. Now it ends only what belongs to OUR install, in
+steps of growing force, and nothing that is at work (`recover`,
+`agents/roomlerd/src/post_install/stuck_install.rs`).
+
+Windows Installer runs one install at a time. Its service does the work, and the `msiexec` that asked
+for it, the client, only waits. The lock `Global\_MSIExecute` is there as long as the service has an
+install, and the client holds it while it lives. So with our client gone the lock says whose install
+it is:
+
+```mermaid
+flowchart TD
+    W["wait 10 min; with our service running then, go on, 45 min in all;<br/>once it goes away after minute 10, 10 min from there"] -->|over| V["the verdict, as ever"]
+    W -->|"its time is up"| C["end our client, by its process number"]
+    C --> L{"the lock, for up to 60 s"}
+    L -->|gone| R{"is the new version registered?"}
+    L -->|"there, held: another program's install"| O["end nothing, wait for it: up to 10 min,<br/>and then there is no second try"]
+    O --> L
+    L -->|"there, not held: ours is not over"| B{"did it work meanwhile?"}
+    B -->|"yes, and less than 15 min of that so far"| L
+    B -->|"no: it hangs"| S["end the program that hangs; where none does,<br/>the helper of the library steps"]
+    S --> L
+    B -->|"no, and no step is left to end"| H{"the lock, once more"}
+    H -->|"there, held: a passer-by, or another's install"| L
+    H -->|"there, not held"| M["end the process of Windows Installer's service"]
+    M --> T
+    R -->|"yes, and no step was cut short"| V
+    R -->|"yes, but a step was cut short"| E["the second try, with every step"]
+    R -->|no| T["the second try, as the first"]
+    E --> V
+    T --> V
+```
+
+| Question | Answer |
+|---|---|
+| Which step hangs? | A child of the service's process that began after our client did and was there for the whole look, in an install that did nothing in that look. Where a PROGRAM is among them it is ended alone: it is what Windows Installer waits for. The helper that runs the library steps stands beside it, idle, and its end would take the library steps with it that are still to come. So that helper is ended only where no program hangs |
+| What when the service is away at minute 10? | The installer is given up then, as before, also where the service went away a moment earlier. What follows is the look, and an install that is at work in it is not ended |
+| How many looks are there? | Six, beside those in which the install was at work. After each but the last a step can be ended; after the last only the process of Windows Installer's service. So that process is never ended right after a step |
+| Somebody starts an `msiexec` meanwhile? | It holds the lock for a moment and ends with 1618, because ours hangs on. So a lock that is held right before the service's process would be ended says nothing of ours, and there is another look. Where that happens at every look nothing of the service is ended, there is no second try unless the lock goes, and the record says so |
+| A process that does not go at once? | An end that Windows has taken counts, also where the process is still there 5 s later: `a step of it that hung was told to end (…), and was still there 5 s later`. The next look decides, and it is not told twice. Our client is waited for one look long, and then for up to the 20 min of the second try, out of whose time that comes. However late it goes, its exit code is the one it was told to end with and says nothing of the install, so the lock is looked at all the same. Where it never goes, nothing else is ended |
+| When is an install at work? | When a step of it, what a step has started, or the service's own process took 1 s of processor time or moved 1 MB in that look of 60 s. Also when a step, or a program that one started, came or went. The service's process counts because it copies the files, puts them back and looks for files in use itself, with no step that works: the helper of the library steps is idle then, and is not ended for it |
+| And one that goes round in a circle? | It works too. So that time has an end, 15 min in all, and after it the install counts as stuck. ⚠️ The numbers of a real hang have not been read on a device. One that is taken for work costs those 15 min, and the record says so |
+| What is never ended? | An `msiexec.exe` whose command line ends in ` C`: the helper of an installer's window part, which our package does not have. An installer whose helper is ended stays stuck. Nor a process whose command line cannot be read, nor anything while the lock is held. Where the start of our client cannot be read, no step counts as ours |
+| What does the last step cost? | An installer of another program that is open then ends with an error and has to be started again. So it comes last, and the record says it |
+| A per-user install without administrator rights? | There the watcher can end its own client and nothing else. The service's process is the system's, and Windows gives an ordinary process no look into it (error 5), and without that nothing says which processes are steps of ours. Slow and stuck cannot be told apart either, so it waits for the lock, up to 10 min. Once that is gone the package runs again; if it stays there is no second try, and the record says `Windows Installer was still at work on the first try, which could not be ended` |
+| What is a process here? | Its number AND its start time: Windows gives a number to a new process again. The service's own comes from the service control manager. Nothing asks WMI, whose every question takes two minutes while that service hangs |
+| Why does the second try need every step? | A library step that is ended counts as done for Windows Installer, one that has to succeed (`Return='check'`) as well (8 of 8 measured): it goes on and registers the new version. Only a program step that has to succeed makes it take the install back. A plain second run of a registered product does nothing. `REINSTALL=ALL` repeats the steps, all but `DropOlderReplacements`, which an upgrade alone runs. It is passed for a per-Machine install alone, so only there does the record say `with every step of it` |
+| And when 1618 ends the second try? | Another install got in first. The watcher waits until the lock is gone and makes it once more; the same after a try that did not start |
+| Is the second try ended? | Never. It is watched for 20 min, and then the record is `Timeout` and says that it was left at work |
+| A watcher without the right to end anything? | It says so in the record, ends nothing, makes no second try, and waits for the first for 20 min more |
+| What does the record say? | Each step as it is made, in plain words: `the installer that was waited for was ended; a step of it that hung was cut short (msiexec.exe, after 11 min); …`. Where it was at work: `our install was still at work, so it was given more time, up to 15 min`, and at that limit `it was at work for 15 min more and came to no end, which counts as stuck`. While a slow one is waited for: `the installer is still at work after 10 min; the service runs meanwhile, …` |
+
+- **All of it is time the computer was awake.** A lid that was closed for an hour is no hour the
+  installer had. The longest it can take is 112 min. The record's age counts the closed lid, so past its
+  2 h it is not given up while Windows Installer runs an install: the daemon looks again every 5 min
+  (`settle_unreported`, `agents/roomlerd/src/post_install.rs`).
+- **A stopped service is not started while an installer runs.** After the verdict the watcher starts
+  our service when it finds it stopped. Now it waits up to 3 min for an install that is at work, which
+  can be replacing the service's files, and then starts it all the same. That is for each settle, and
+  there are two where the watcher registers the service or puts its mode back.
+- **An ephemeral device does not take the second try's stop for a person's.** The `update-attempt`
+  marker says for 10 min that a stop can be the installer's. Past that the install's own record does
+  (`an_install_may_stop_us`, `agents/roomlerd/src/post_install/failed_lately.rs`): while it is
+  `InProgress`, for 2 h, and past them while Windows Installer runs an install, and for 5 min after
+  its last word.
+- **The way back.** `ROOMLERD_WATCHER_ONLY_OURS=0`, in the daemon's environment or in the service's
+  `Environment` (`roomlerd set-service-env-var`), brings back the old way of ENDING: 10 min whatever
+  runs, every `msiexec.exe`, a second try that is ended after 10 min too, and a service that is started
+  whatever installs. The rest stays: the answer that an update is being installed
+  ([below](#no-second-install-beside-one-that-runs-5379)), the record's 2 h, the longer time in which a stop
+  can be the installer's, and the 3 h the staged package is kept.
+- ⚠️ **It acts one release later.** The watcher is the outgoing release's, so an update INTO the first
+  release that has this is still watched by the old one.
+- **Not read on a real installer:** a step that runs with the rights of the person who installs, as in
+  the per-user package; a rollback or a commit step that hangs; a process that is told to end and stays.
+
+The pure half runs in the tests on every OS. What Windows Installer does when something of it is ended
+is measured on the real one: `on_the_real_installer`
+(`agents/roomlerd/src/post_install/stuck_install/on_windows_tests.rs`), with three small installers, in the
+Windows unit lane. One of them has a program for a step, as the long steps of our own package are, between two
+library steps. It never runs on a person's PC.
+
+#### No second install beside one that runs (#5379)
+
+A slow install runs while the device is online, so somebody can ask for an update meanwhile. Another
+`msiexec` would end with 1618 at once, and its watcher would write over the first one's record. The
+`update-attempt` marker keeps the timer and a push from it for 10 min, and nobody else. So now an install
+of ours counts as at work, without a limit in time, while the newest record is `InProgress` AND Windows Installer runs an install (`our_install`,
+`agents/roomlerd/src/post_install/failed_lately.rs`):
+
+| Who asks | What happens |
+|---|---|
+| the timer, and the check after a long outage | they wait, and look again in 2 min |
+| an operator's push | it waits, and the device answers `waiting`, for `an install of this daemon's own is in flight`. It goes on when that is over |
+| a person: `self-update`, or the desktop app | nothing is started, and they read which release is being installed and since when. A process without administrator rights asks the service, whose answer has a hold in the state `installing` (§11). One with them reads the service's record itself |
+| a daemon that goes back to the release before, after a crash loop | it does not ask. On Windows that starts no installer today, because neither MSI installs an older release over a newer one (`ROLLBACK_CAN_DOWNGRADE`, #3289) |
+
+- Off Windows nothing changes: an install there is over before the daemon is asked again.
+- With `ROOMLERD_UPDATE_DEADLINE=0` a push and the timer install over it, as they do over every other
+  reason to wait.
+- ⚠️ An install by a `self-update` in another account's session has its record in that account's folder,
+  where the service does not look. Then the second one ends with 1618, as before.
+
 ## 4. The eight words
 
 The daemon reports the record as `NodeStatus.last_install`
@@ -344,12 +451,12 @@ say:
 | Word | Meaning | `roomler status` says | Startup log |
 |---|---|---|---|
 | `Absent` | no record: this daemon's updater has installed nothing yet, or the record sits in another process role's log dir (`path` says where this one looked, §5) | `none recorded — no update has left a record here yet` | INFO |
-| `InProgress`, younger than 25 min | the watcher is still at work (Windows: waiting on msiexec, settling the service) | `in progress — agent-v0.4.172 started 17s ago; the post-install watcher has not reported yet` | INFO |
+| `InProgress`, younger than 25 min (Windows: 2 h) | the watcher is still at work (Windows: waiting on msiexec, which it does for up to 55 min while the service runs, or settling the service) | `in progress — agent-v0.4.172 started 17s ago; the post-install watcher has not reported yet` | INFO |
 | `InProgress`, older | an install that **never reported**: the watcher was killed before it could write a verdict. The bug FR-67 was opened on | `NEVER REPORTED — agent-v0.4.16 started 3d ago and no verdict followed: the watcher was killed before it could write one (<path>)` | **WARN** |
 | `SucceededVerified` | the new binary answers the expected tag: by the watcher's probe after an installer that went through (0, 3010, 1641) or was gone before its exit could be read, or, when the watcher left nothing, by the next daemon being that version (`docs/remote-control.md` §19.2) | `ok — agent-v0.4.172 installed 2h ago, verified: roomlerd 0.4.172` — and `— but this daemon runs 0.4.171` when the record is for a newer release than the one running: this daemon never restarted onto it, or somebody put an older one in by hand since | INFO |
 | `SucceededUnverified` | the installer went through, the version probe did not confirm it. After `sudo roomlerd self-update` on macOS the 0 is a stand-in: that watcher does not read the installer's exit. The update helper does | `UNVERIFIED — … the installer exited 0 but the version probe did not confirm it (<note>)` | WARN |
 | `InstallerFailed` | the installer exited with anything else, or it was gone before its exit could be read and the expected version is not on disk: `installer_exit_code` is then null, never a stand-in 0 | `FAILED — … the installer exited 1603 (<note>)`, or `exited with no code`; and `; this daemon runs 0.4.172 all the same` where the release it names is the one running, as after a Mac's package whose script failed with the new program in place | WARN |
-| `Timeout` | the installer did not exit within the watcher's budget (Windows: nor after the kill-and-retry) | `TIMED OUT — … (<note>)` | WARN |
+| `Timeout` | the installer did not exit within the watcher's budget (Windows: nor did the second try, or there could be none; the note says which, §3) | `TIMED OUT — … (<note>)` | WARN |
 | `WatcherStopped` | nothing wrote a verdict in the watcher's whole life, and the daemon that settled the record is not the version it was for (#3302) | `WATCHER STOPPED — agent-v0.4.172 started 3d ago: <note>` | WARN |
 | `Unreadable` | a file is there and does not parse; `note` carries the error chain | `record UNREADABLE — <error> (<path>)` | WARN |
 
@@ -372,9 +479,9 @@ the devices page shows what it showed and `roomler status` on the device gives t
 checks do is in
 [installation.md](installation.md#a-program-that-holds-our-file-through-the-update-5122).
 
-The 25 min line is `LastInstallStatus::STALE_AFTER_SECS` (`crates/localapi/src/lib.rs:722`): the
-watcher has 10 min on the installer and 10 more on a Windows wedge retry, and
-writes its verdict then. What follows is bounded too, 2 min settling the
+That line is `LastInstallStatus::STALE_AFTER_SECS` (`crates/localapi/src/lib.rs:722`), 25 min and on
+Windows 2 h: the watcher has 10 min on the installer, and on Windows up to 112 min with all of §3's steps,
+and writes its verdict then. What follows is bounded too, 2 min settling the
 service and about 16 more when the install left none, or 10 when it left the
 wrong mode (§3), but the verdict is on disk before it, so no watcher writes one for an `InProgress` older than
 that (`never_reported`, `:732`).
@@ -572,7 +679,7 @@ the field, `:483`):
 | Field | What it says | From |
 |---|---|---|
 | `status` | one of §4's eight words, spelled as there (`LastInstallWord::STATUSES`). A word the reader does not know goes out as `Unreadable` | `LastInstallStatus.status` |
-| `never_reported` | `true` for an `InProgress` older than 25 min (§4), absent otherwise | `LastInstallStatus::never_reported` |
+| `never_reported` | `true` for an `InProgress` older than 25 min, 2 h on Windows (§4), absent otherwise | `LastInstallStatus::never_reported` |
 | `expected_version` | the release the install was for (`agent-v0.4.240`) | the record |
 | `new_binary_version` | what the new binary answered, its last word (`0.4.240`) | the record's version probe |
 | `started_unix`, `finished_unix` | unix seconds | the record |
@@ -710,7 +817,7 @@ flowchart TD
 
 | Platform | Counts | Does not count |
 |---|---|---|
-| Windows | exit 1603, in the first run or the one retry; the run and its retry both ended after 10 min each (20 min of outage) | 1618 (another install runs), 1602 and a declined prompt, every other code, no exit code read, a wait that failed, `WatcherStopped`; 3010 and a held file, which are installs; a download, digest or signature error, which starts no installer |
+| Windows | exit 1603, in the first run or the second try; neither the run nor its second try over in its time (§3) | 1618 (another install runs), 1602 and a declined prompt, every other code, no exit code read, a wait that failed, `WatcherStopped`; 3010 and a held file, which are installs; a download, digest or signature error, which starts no installer |
 | Linux, root | `dpkg -i` that ran as root and exited 1 | dpkg's 2 (its lock or database), an `apt-get`, `pkexec` or `sudo` code, which does not say which it was; a tarball install's error |
 | macOS, the root update helper | `installer(8)` that ended with a code other than 0 | an end by a signal; `sudo roomlerd self-update`, whose watcher reads no exit code there |
 
@@ -882,7 +989,8 @@ same, is over with it: while one waits, the health words and the daemon's answer
 **One question for both reasons.** `self-update` without administrator rights and the desktop app ask
 the running daemon over the LocalAPI why it does not install a release (`update_holds`,
 `agents/roomlerd/src/update_holds.rs`). The answer lists each such release with a state, `waits_for_restart` or
-`held_back` (§10), and the sentence for a person. On a SystemContext install the daemon is the
+`held_back` (§10), and the sentence for a person. An install of ours that is at work is in it too,
+`installing`, and holds every release ([§3](#no-second-install-beside-one-that-runs-5379)). On a SystemContext install the daemon is the
 service, which may look at the file and read its own record. A person may not look at the file, and
 Windows refuses them that record (§10).
 

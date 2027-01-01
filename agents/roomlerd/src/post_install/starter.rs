@@ -57,6 +57,8 @@ pub struct Starter {
 pub(super) use on_windows::Held;
 #[cfg(target_os = "windows")]
 pub(crate) use on_windows::hand_over;
+#[cfg(target_os = "windows")]
+pub(super) use on_windows::times;
 
 #[cfg(target_os = "windows")]
 mod on_windows {
@@ -120,6 +122,12 @@ mod on_windows {
 
     /// When the process behind `handle` was created.
     fn created(handle: HANDLE) -> Option<u64> {
+        times(handle).map(|(created, _)| created)
+    }
+
+    /// That, and the processor time it has had since, with the kernel's for it: both in
+    /// 100 ns units.
+    pub(in super::super) fn times(handle: HANDLE) -> Option<(u64, u64)> {
         let zero = FILETIME {
             dwLowDateTime: 0,
             dwHighDateTime: 0,
@@ -128,8 +136,9 @@ mod on_windows {
         // SAFETY: a live handle with query rights; four valid out-params.
         let ok =
             unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) };
-        (ok != 0)
-            .then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+        let of =
+            |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+        (ok != 0).then(|| (of(created), of(kernel) + of(user)))
     }
 
     #[cfg(test)]
