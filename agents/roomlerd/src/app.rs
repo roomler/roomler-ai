@@ -8967,6 +8967,33 @@ mod tests {
         }
     }
 
+    /// #5368, #5356 — both MSIs clear what is Roomler's after an uninstall, and only then:
+    /// not in an upgrade, whose removal of the old product has `REMOVE="ALL"` too, and as
+    /// a commit action, so that an uninstall that fails has taken nothing. The per-user
+    /// one does it as the person, never as the system.
+    #[test]
+    fn both_msis_clear_what_is_left_after_an_uninstall_alone() {
+        for (wxs, impersonate) in [
+            (include_str!("../wix-perMachine/main.wxs"), "no"),
+            (include_str!("../wix/main.wxs"), "yes"),
+        ] {
+            let words = wxs.split_whitespace().collect::<Vec<_>>().join(" ");
+            let sweep = format!(
+                "<CustomAction Id='SweepLeftovers' BinaryKey='RoomlerMsiCa' DllEntry='SweepLeftovers' \
+                 Execute='commit' Impersonate='{impersonate}' Return='ignore' />"
+            );
+            for want in [
+                "<CustomAction Id='PlanSweep' BinaryKey='RoomlerMsiCa' DllEntry='PlanSweep' \
+                 Execute='immediate' Return='ignore' />",
+                &sweep,
+                "<Custom Action='PlanSweep' After='InstallValidate'> REMOVE=\"ALL\" AND NOT UPGRADINGPRODUCTCODE </Custom>",
+                "<Custom Action='SweepLeftovers' After='RemoveFiles'> REMOVE=\"ALL\" AND NOT UPGRADINGPRODUCTCODE </Custom>",
+            ] {
+                assert_eq!(words.matches(want).count(), 1, "{want}");
+            }
+        }
+    }
+
     /// #5367 — in the per-user MSI our own files are out of the way of the copy, a
     /// rollback puts them back before the old product's own undo, and a file that another
     /// program holds ends the run before anything is removed. One step alone can end a
