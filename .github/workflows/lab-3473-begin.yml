@@ -1,0 +1,16 @@
+# Throwaway (#3473): when does a task that Windows starts on an event begin its command under load, by the priority in its XML. Made-up service, no product. Not for master.
+name: lab-3473-begin
+on:
+  push:
+    branches: [lab/3473-begin]
+permissions: { contents: read }
+jobs:
+  begin:
+    name: priority ${{ matrix.p }}
+    runs-on: windows-2025
+    timeout-minutes: 45
+    strategy: { fail-fast: false, max-parallel: 2, matrix: { p: [7, 4, 1] } }
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: .lab/begin.ps1 -Priority ${{ matrix.p }}
