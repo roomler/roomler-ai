@@ -101,6 +101,11 @@ pub(crate) fn calculate_next_timeout(rto: u64, n_rtos: usize) -> u64 {
 pub(crate) trait RtxTimerObserver {
     async fn on_retransmission_timeout(&mut self, timer_id: RtxTimerId, n: usize);
     async fn on_retransmission_failure(&mut self, timer_id: RtxTimerId);
+    /// roomler (#5424): whether an expiry of `timer_id` that was stopped while
+    /// it waited for the observer's lock is dropped. Upstream runs it.
+    fn drops_late_expiry(&self, _timer_id: RtxTimerId) -> bool {
+        false
+    }
 }
 
 /// rtxTimer provides the retnransmission timer conforms with RFC 4960 Sec 6.3.1
@@ -168,6 +173,13 @@ impl<T: 'static + RtxTimerObserver + Send> RtxTimer<T> {
                         let failure = {
                             if let Some(observer) = timeout_observer.upgrade(){
                                 let mut observer = observer.lock().await;
+                                // roomler (#5424): `stop` dropped the sender.
+                                if observer.drops_late_expiry(id)
+                                    && close_rx.try_recv()
+                                        == Err(mpsc::error::TryRecvError::Disconnected)
+                                {
+                                    break;
+                                }
                                 if max_retrans == 0 || n_rtos <= max_retrans {
                                     observer.on_retransmission_timeout(id, n_rtos).await;
                                     false

@@ -25,7 +25,7 @@
 //! entry whose requirement is on the old path is refused. The session's
 //! `rc:media-plan` names both, so a reader sees what the keys did.
 //!
-//! ⚠️ The vocabulary is the spec's, all seventeen names, though only the paths
+//! ⚠️ The vocabulary is the spec's, all eighteen names, though only the paths
 //! [`MediaPath::built`] says exist have new code to choose. A name stays on the
 //! list until its phase's delete gate retires the old code (§7.1), and is never
 //! reused.
@@ -92,6 +92,14 @@ pub enum MediaPath {
     /// code: `dc_sink`'s park, which ends once nothing is queued, one frame
     /// still on the wire.
     FreshPark,
+    /// #5424 (FR-148) — the data channels' association finds a lost packet by
+    /// time, copies included, and probes for one that nothing sent later can
+    /// show, so a lossy path is repaired within a few round trips
+    /// (webrtc-sctp's `Config::loss_recovery`). Old code: webrtc-sctp's own
+    /// recovery, byte for byte, where a copy that is lost as well waits for
+    /// T3-rtx's second. `sctp_rto` was another idea, a lower floor for that
+    /// timer, and was dropped; here the floor stays.
+    SctpRecovery,
 }
 
 use MediaPath::*;
@@ -100,7 +108,7 @@ impl MediaPath {
     /// Every path, in §7.1's order. A path comes after every path it stands
     /// on, which [`resolve`] relies on: it decides each one after its
     /// requirements.
-    pub const ALL: [MediaPath; 17] = [
+    pub const ALL: [MediaPath; 18] = [
         Stats,
         MediaPlan,
         CaptureWait,
@@ -118,6 +126,7 @@ impl MediaPath {
         CopyReadback,
         DcPacket,
         FreshPark,
+        SctpRecovery,
     ];
 
     /// The entry the two keys take, and the name `rc:media-plan` reports.
@@ -140,6 +149,7 @@ impl MediaPath {
             CopyReadback => "copy_readback",
             DcPacket => "dc_packet",
             FreshPark => "fresh_park",
+            SctpRecovery => "sctp_recovery",
         }
     }
 
@@ -189,7 +199,7 @@ impl MediaPath {
 
     /// Sixteen names filled a `u16` (FR-167 D36); the seventeenth, D37's
     /// `fresh_park`, widened this, [`Rules`] and [`MediaPaths`]' `old` to `u32`,
-    /// which has room for fifteen more.
+    /// which has room for fourteen more after `sctp_recovery`.
     const fn bit(self) -> u32 {
         1 << self as u32
     }
@@ -295,6 +305,14 @@ impl Rules {
     /// sink is unsent (`crate::media_sink::DcSink::wire_empty`). It stands on
     /// `dc_sink`, so its canary is `rc_media_canary=dc_sink,fresh_park`, and
     /// `rc_media_legacy=dc_sink` sends it back too. Nothing stands on it.
+    ///
+    /// #5424 (FR-148) — `sctp_recovery` is built and ON by default: it repairs
+    /// a fault that freezes a session for seconds on a path that loses
+    /// packets, and does what the old code does on one that loses none
+    /// (`crate::rc_transport::Policy::for_paths`). It stands on nothing and
+    /// nothing stands on it. `rc_media_legacy=sctp_recovery` sends a session
+    /// back to webrtc-sctp's own recovery, byte for byte, and is pushable: it
+    /// only takes the new code away.
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
@@ -309,8 +327,9 @@ impl Rules {
             | CrossAdapter.bit()
             | CopyReadback.bit()
             | DcPacket.bit()
-            | FreshPark.bit(),
-        new_by_default: Stats.bit() | MediaPlan.bit() | DcPacket.bit(),
+            | FreshPark.bit()
+            | SctpRecovery.bit(),
+        new_by_default: Stats.bit() | MediaPlan.bit() | DcPacket.bit() | SctpRecovery.bit(),
     };
 }
 
@@ -782,7 +801,7 @@ mod tests {
             .collect()
     }
 
-    /// The vocabulary is seventeen whole names, each one way round, and none is a
+    /// The vocabulary is eighteen whole names, each one way round, and none is a
     /// prefix of another: the match is equality, so a prefix would still not
     /// match, but a reader of a list must not have to know that.
     #[test]
@@ -899,7 +918,13 @@ mod tests {
         );
         assert_eq!(
             s.new_wire(),
-            vec!["stats", "capture_wait", "copy_readback", "dc_packet"]
+            vec![
+                "stats",
+                "capture_wait",
+                "copy_readback",
+                "dc_packet",
+                "sctp_recovery"
+            ]
         );
     }
 
@@ -1389,6 +1414,7 @@ mod tests {
                 "one_clock",
                 "high_refresh",
                 "dc_packet",
+                "sctp_recovery",
             ]
         );
 
@@ -1479,7 +1505,7 @@ mod tests {
     }
 
     /// FR-167 D34 (n3), the proof: under this build, every pair of lists that
-    /// names no `one_clock` (every subset of the other sixteen as the canary
+    /// names no `one_clock` (every subset of the other seventeen as the canary
     /// against no legacy, and as the legacy against no canary and against
     /// R12's canary) resolves every other path as it did before D34, with the
     /// same refusals, the same canary entries taken and the same implied paths

@@ -52,6 +52,20 @@ fn test_sctp_max_packet_size_roundtrip() -> Result<()> {
     Ok(())
 }
 
+// Roomler patch (#5424) — locks the loss-recovery setter/getter as the packet
+// size's above are locked. Off keeps webrtc-sctp's own recovery for every peer
+// that never calls it (the tunnel's and the overlay's).
+#[test]
+fn test_sctp_loss_recovery_roundtrip() -> Result<()> {
+    let mut s = SettingEngine::default();
+    assert!(!s.get_sctp_loss_recovery(), "off by default");
+    s.set_sctp_loss_recovery(true);
+    assert!(s.get_sctp_loss_recovery());
+    s.set_sctp_loss_recovery(false);
+    assert!(!s.get_sctp_loss_recovery());
+    Ok(())
+}
+
 // Roomler patch (#4549) — an engine left at its defaults, as a deployed
 // agent's is, has the ICE agent bind its server-reflexive and relay sockets
 // where upstream does (`ServerSocketBind::Unspecified`: 0.0.0.0 or [::]),

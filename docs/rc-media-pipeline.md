@@ -90,6 +90,7 @@ a viewer part reaches a browser with the server image named, or at the promote a
 | D34 (FR-167) | One clock wherever a stage paces the capture, at every rate: R12's handover moves to a path of its own, which `high_refresh` stands on and brings; a capture opened for a stage's pace that reaches a pump's own loop is let go there (§12) | #5040 | the agent release after its merge | `one_clock`, which stands on `capture_wait` and `capture_stage` | off |
 | D36 (FR-167) | A data channel's SCTP packet sized for the smallest relayed path: at most 1,188 B, counted as it marshals, so a full DATA packet crosses a 1,280 B IPv6 path through TURN (#5043; `docs/remote-control.md` §11.25) | #5043's fix PR | the agent release after its merge | `dc_packet`, which stands on nothing | on, after its lab canary on the PR's build |
 | D37 (FR-167) | On a relayed path, R7's park also waits out the frame on the wire, so no frame waits encoded behind a slow send; nothing dropped, no key frame asked (§9) | this decision's PR (#4958's lead) | the agent release after its merge | `fresh_park`, which stands on `dc_sink` | off |
+| #5424 (FR-148 D100) | A packet that a session's data channels lost is found by time, its copy too, and repaired within a few round trips ([rate-control.md](rate-control.md#loss-recovery-by-time-5424--a-direct-path-that-loses-packets)) | #5424's fix PR | the agent release after its merge | `sctp_recovery`, which stands on nothing | on |
 
 FR-148's P4b-6 (#4626, #4644) is not FR-135's, and it moved R1's rule (§4).
 
@@ -120,7 +121,7 @@ default. Two keys of the device's config move a session between the two, as list
   by its entry or its flipped default, brings `one_clock` when it takes only with it (FR-167 D34,
   §12), listed `brought`, not `canary`.
 - **What this build has and turns on** is one table (`THIS_BUILD`, `media_paths.rs:190-198`):
-  fourteen paths built, and `stats`, `media_plan` and D36's `dc_packet` new by default. R7's `dc_sink` and
+  fifteen paths built, and `stats`, `media_plan`, D36's `dc_packet` and #5424's `sctp_recovery` new by default. R7's `dc_sink` and
   D37's `fresh_park` (§9), R12's
   `high_refresh` and D34's `one_clock` (§12), R5's `zero_copy_shared` (§13), R8's `encode_stage`
   (§14) and R10's `cell_table` (§15) are seven of the eleven built and off.
@@ -144,9 +145,10 @@ default. Two keys of the device's config move a session between the two, as list
 | `encode_stage` | R8, first part (FR-167) | the FFmpeg data-channel session's frame path on a stage thread, its rate law on the session controller (§14) | off; a canary takes it only with `capture_wait`, `capture_stage` and `dc_sink`, and a session with no capture stage or with a `bg_rebuild` knob at `0` keeps the old loop (§14) | `media_pump_ffmpeg_dc`'s own loop |
 | `cell_table` | R10, first part (FR-167 D33) | the hello, the pick, the RTP bind and the RTP open read the cell table's rows, with no Media Foundation row (§15) | off; it stands on `encode_stage`, so a canary takes it only with the stage and the three under it; and a session runs it only when the last hello was rendered from the rows too, else `refused` names `cell_table:hello` | the request's pick, `rtp_track_codec`'s patch and `open_for_codec`'s cascades, Media Foundation included |
 | `dc_packet` | FR-167 D36 (#5043) | the data channels' SCTP packet at 1,188 B, every DATA packet counted with its headers and padding (`rc_transport::Policy::for_paths`; `docs/remote-control.md` §11.25) | **on**; pushable back, since it only takes the new size away. The session's `rc ICE: overlay` line names it, `sctp_packet=1188` (0 on the old code) | webrtc-sctp's own 1,228 B packet and its upstream count, byte for byte, whose full packet no 1,280 B IPv6 path through TURN carries |
+| `sctp_recovery` | #5424 (FR-148 D100) | the data channels' association finds a lost packet by time, copies included, and probes for one that nothing sent later can show ([rate-control.md](rate-control.md#loss-recovery-by-time-5424--a-direct-path-that-loses-packets)) | **on**; pushable back, since it only takes the new code away. The session's `rc ICE: overlay` line names it, `sctp_recovery=true`, and its `path delivery` line carries `recovery=` | webrtc-sctp's own recovery, byte for byte: a copy that is lost as well waits for T3-rtx's 1 s |
 
 The enum names three more (`sctp_rto`, `rtp_sink`, `recording_door`,
-`media_paths.rs:37-76`): R14's, which is dropped (FR-167 §8), and R11's and R11b's, which are
+`media_paths.rs:37-76`): R14's, which is dropped (FR-167 §8; `sctp_recovery` does that row's job another way), and R11's and R11b's, which are
 FR-170's. A canary entry for one of them is refused as `not_built`.
 
 **How a device gets them.**

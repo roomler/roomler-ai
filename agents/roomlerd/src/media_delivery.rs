@@ -205,6 +205,11 @@ pub struct Sample {
     pub queue: Option<QueueReading>,
 }
 
+/// #5424 — what SCTP's loss recovery did: chunks found lost by time, those of
+/// them that were a copy already, probes sent, chunks the viewer reported it
+/// received twice, and cuts taken back, whose losses are in no `loss` count.
+pub type Recovered = (u64, u64, u64, u64, u64);
+
 /// What SCTP's gauges said over one sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueReading {
@@ -218,6 +223,8 @@ pub struct QueueReading {
     pub gauges: Gauges,
     /// Fast retransmissions and T3-rtx expiries in the sample.
     pub loss: (u64, u64),
+    /// #5424 — what the loss recovery did in it; `None` where it is off.
+    pub recovery: Option<Recovered>,
 }
 
 impl QueueReading {
@@ -609,6 +616,9 @@ pub struct QueueLine {
     pub pending_high: u64,
     /// Fast retransmissions and T3-rtx expiries over the line's samples.
     pub loss: (u64, u64),
+    /// #5424 — what the association's loss recovery did over them
+    /// ([`Recovered`]); `None` where it is off (`rc_media_legacy=sctp_recovery`).
+    pub recovery: Option<Recovered>,
 }
 
 /// The samples of the line being built.
@@ -645,6 +655,17 @@ impl Fold {
             line.loss.0.saturating_add(q.loss.0),
             line.loss.1.saturating_add(q.loss.1),
         );
+        line.recovery = q.recovery.map(|r| {
+            let was = line.recovery.unwrap_or_default();
+            let sum = |a: u64, b: u64| a.saturating_add(b);
+            (
+                sum(was.0, r.0),
+                sum(was.1, r.1),
+                sum(was.2, r.2),
+                sum(was.3, r.3),
+                sum(was.4, r.4),
+            )
+        });
         if let (Some(least), Some(standing)) = (q.least_ms, q.standing_ms) {
             // The session's least as of the line's latest sample that counts:
             // it only falls, until a new association starts it over.
@@ -1344,6 +1365,15 @@ impl DeliverySampler {
                 to.fast_retransmits.saturating_sub(from.fast_retransmits),
                 to.t3_expiries.saturating_sub(from.t3_expiries),
             ),
+            recovery: to.loss_recovery.then(|| {
+                (
+                    to.lost_by_time.saturating_sub(from.lost_by_time),
+                    to.lost_again.saturating_sub(from.lost_again),
+                    to.probes.saturating_sub(from.probes),
+                    to.reported_twice.saturating_sub(from.reported_twice),
+                    to.cuts_taken_back.saturating_sub(from.cuts_taken_back),
+                )
+            }),
         })
     }
 
@@ -1953,6 +1983,7 @@ pub fn emit(session_id: ObjectId, line: &LineReport) {
                 rwnd_low = $q.rwnd_low,
                 pending_high = $q.pending_high,
                 loss = ?$q.loss,
+                recovery = ?$q.recovery,
             ] $($rest)*)
         };
         ([$($fields:tt)*] budget($b:ident) $($rest:tt)*) => {
@@ -2526,6 +2557,7 @@ mod tests {
                 rwnd_low: 0,
                 pending_high: 131_072,
                 loss: (0, 1),
+                recovery: Some((5, 2, 3, 1, 1)),
             }),
             budget: None,
             deadline: None,
@@ -2556,6 +2588,8 @@ mod tests {
             "rwnd_low=0",
             "pending_high=131072",
             "loss=(0, 1)",
+            // #5424 — the loss recovery's counts, where it is on.
+            "recovery=Some((5, 2, 3, 1, 1))",
         ] {
             let at = rest
                 .find(want)
@@ -2734,6 +2768,7 @@ mod tests {
                 rwnd_low = q.rwnd_low,
                 pending_high = q.pending_high,
                 loss = ?q.loss,
+                recovery = ?q.recovery,
                 "{LINE}"
             ),
             (None, None) => tracing::info!(
@@ -2763,6 +2798,7 @@ mod tests {
                 rwnd_low = q.rwnd_low,
                 pending_high = q.pending_high,
                 loss = ?q.loss,
+                recovery = ?q.recovery,
                 budget_held = ?b.held,
                 budget_max = b.budget_max,
                 budget_out_max = b.out_max,
@@ -4161,6 +4197,7 @@ mod tests {
                 standing_ms,
                 gauges: Gauges::default(),
                 loss: (0, 0),
+                recovery: None,
             }),
         }
     }
@@ -4887,6 +4924,7 @@ mod tests {
                 rwnd_low: 700_000,
                 pending_high: 131_072,
                 loss: (3, 2),
+                recovery: None,
             })
         );
     }
@@ -5998,7 +6036,7 @@ pub(crate) mod shaped_link {
             Self {
                 bps,
                 depth,
-                bucket: StdMutex::new((Instant::now(), depth)),
+                bucket: StdMutex::new((link_now(), depth)),
                 drops: AtomicU64::new(0),
             }
         }
@@ -6280,7 +6318,7 @@ pub(crate) mod shaped_link {
 
     impl Shaper {
         fn send(&self, b: &[u8]) {
-            let now = Instant::now();
+            let now = link_now();
             // FR-148 P3-3 (R7): a packet the link drops is in the tap too.
             let dropped = || self.watch.tapped(|t| t.put(now, None, b));
             if self.drop_every > 0
@@ -6536,7 +6574,7 @@ pub(crate) mod shaped_link {
             bps,
             one_way,
             queue,
-            next_free: StdMutex::new(Instant::now()),
+            next_free: StdMutex::new(link_now()),
             due: due_tx,
             drop_every,
             full_packets: AtomicU64::new(0),
@@ -6574,7 +6612,7 @@ pub(crate) mod shaped_link {
             bps,
             one_way,
             queue,
-            next_free: StdMutex::new(Instant::now()),
+            next_free: StdMutex::new(link_now()),
             due: due_tx,
             drop_every: 0,
             full_packets: AtomicU64::new(0),
@@ -6799,7 +6837,7 @@ pub(crate) mod shaped_link {
             bps,
             one_way,
             queue,
-            next_free: StdMutex::new(Instant::now()),
+            next_free: StdMutex::new(link_now()),
             due: due_tx,
             drop_every: 0,
             full_packets: AtomicU64::new(0),
@@ -6857,17 +6895,17 @@ pub(crate) mod shaped_link {
         async fn recv(&self, buf: &mut [u8]) -> UResult<usize> {
             // FR-148 4b-4 — the reader waits from here until a packet is
             // handed to it.
-            *self.out.watch.parked.lock().unwrap() = Some(Instant::now());
+            *self.out.watch.parked.lock().unwrap() = Some(link_now());
             let got = self.inbox.lock().await.recv().await;
             *self.out.watch.parked.lock().unwrap() = None;
             match got {
                 Some(p) => {
                     self.out.watch.note(|m| {
-                        m.first_in.get_or_insert_with(Instant::now);
+                        m.first_in.get_or_insert_with(link_now);
                     });
                     // FR-148 P3-3 (R7): what the association is handed, and
                     // when.
-                    self.out.watch.tapped(|t| t.hand(Instant::now(), &p));
+                    self.out.watch.tapped(|t| t.hand(link_now(), &p));
                     let n = p.len().min(buf.len());
                     buf[..n].copy_from_slice(&p[..n]);
                     Ok(n)
@@ -6883,12 +6921,12 @@ pub(crate) mod shaped_link {
             // mark on.
             self.out
                 .watch
-                .note(|m| m.sent.push((Instant::now(), b.len() as u64)));
+                .note(|m| m.sent.push((link_now(), b.len() as u64)));
             // FR-148 D51 — a full first hop holds the write until the
             // bottleneck has taken enough of what waits.
             if let Some(hop) = self.out.hop {
                 loop {
-                    let want = self.out.backlog(Instant::now()) + b.len() as u64;
+                    let want = self.out.backlog(link_now()) + b.len() as u64;
                     if want <= hop {
                         break;
                     }
@@ -6967,6 +7005,7 @@ pub(crate) mod shaped_link {
             max_receive_buffer_size: rwnd,
             max_message_size: 0,
             max_packet_size: 0,
+            loss_recovery: false,
             name: name.to_owned(),
         };
         let (agent, viewer) = match path {
@@ -9369,6 +9408,7 @@ pub(crate) mod shaped_link {
                 max_receive_buffer_size: rwnd,
                 max_message_size: 0,
                 max_packet_size: 0,
+                loss_recovery: false,
                 name: name.to_owned(),
             };
             let (agent, viewer) = match path {
@@ -13661,7 +13701,7 @@ pub(crate) mod shaped_link {
                 let counts = Arc::clone(&counts);
                 async move {
                     while let Some(f) = queued.recv().await {
-                        if bound.is_some_and(|bound| f.queued_at.elapsed() > bound) {
+                        if bound.is_some_and(|bound| link_now() - f.queued_at > bound) {
                             counts.dropped_stale.fetch_add(1, Ordering::Relaxed);
                             counts.dropped(f.packet);
                             continue;
@@ -13678,7 +13718,7 @@ pub(crate) mod shaped_link {
                 mux,
                 fragments,
                 counts,
-                start: Instant::now(),
+                start: link_now(),
             }
         }
 
@@ -13719,12 +13759,12 @@ pub(crate) mod shaped_link {
                 let frames = frames_of(b, packet, self.fragments);
                 packets.push(RelayPacket {
                     frames: u8::try_from(frames.len()).unwrap(),
-                    at_ms: u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    at_ms: u64::try_from((link_now() - self.start).as_millis()).unwrap_or(u64::MAX),
                     ..read_packet(b)
                 });
                 (packet, frames)
             };
-            let queued_at = Instant::now();
+            let queued_at = link_now();
             for bytes in frames {
                 self.counts.frames.fetch_add(1, Ordering::Relaxed);
                 let frame = RelayFrame {
@@ -13841,6 +13881,15 @@ pub(crate) mod shaped_link {
             self
         }
     }
+
+    /// #5424 — the link's clock: tokio's, which is std's in a running test and
+    /// stands still between events in one started paused, so a cell on it is
+    /// the same on every run and on every host, whatever its timer's tick.
+    fn link_now() -> Instant {
+        tokio::time::Instant::now().into_std()
+    }
+
+    mod loss_recovery;
 }
 
 /// FR-148 P0 step 4b-6 — the fences, as the delivery sampler holds them. With
@@ -13909,6 +13958,7 @@ mod fences {
                     rwnd_low = $q.rwnd_low,
                     pending_high = $q.pending_high,
                     loss = ?$q.loss,
+                    recovery = ?$q.recovery,
                 ] $($rest)*)
             };
             ([$($fields:tt)*] budget($b:ident) $($rest:tt)*) => {

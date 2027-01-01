@@ -75,6 +75,11 @@ pub struct Policy {
     /// is what the default and the environment give: only the session's paths
     /// set it ([`Policy::for_paths`]), so the switch is the one road to it.
     pub sctp_packet: u32,
+    /// #5424 — the session's data channels recover a lost packet by time
+    /// (webrtc-sctp's `Config::loss_recovery`). False, what the default and
+    /// the environment give, is webrtc-sctp's own recovery, byte for byte:
+    /// only the session's paths set it ([`Policy::for_paths`]).
+    pub sctp_recovery: bool,
 }
 
 impl Default for Policy {
@@ -83,6 +88,7 @@ impl Default for Policy {
             replay_window: DEFAULT_REPLAY_WINDOW,
             gcm_only: true,
             sctp_packet: 0,
+            sctp_recovery: false,
         }
     }
 }
@@ -107,6 +113,7 @@ impl Policy {
             replay_window,
             gcm_only: !legacy_suites.is_some_and(truthy),
             sctp_packet: 0,
+            sctp_recovery: false,
         }
     }
 
@@ -125,14 +132,16 @@ impl Policy {
 
     /// FR-167 D36 (#5043) — the SCTP packet the session's paths give:
     /// [`SCTP_PACKET`] on `dc_packet`'s new code, none (webrtc-sctp's own) on
-    /// its old (`rc_media_legacy=dc_packet`). Applied after [`Self::from_env`]
-    /// and after a test's forced policy: the packet is the switch's alone.
+    /// its old (`rc_media_legacy=dc_packet`); #5424, and the loss recovery on
+    /// `sctp_recovery`'s, webrtc-sctp's own on its old. Applied after [`Self::from_env`]
+    /// and after a test's forced policy: both are their switches' alone.
     pub fn for_paths(mut self, paths: &MediaPaths) -> Self {
         self.sctp_packet = if paths.is_new(MediaPath::DcPacket) {
             SCTP_PACKET
         } else {
             0
         };
+        self.sctp_recovery = paths.is_new(MediaPath::SctpRecovery);
         self
     }
 
@@ -147,6 +156,9 @@ impl Policy {
         }
         if self.sctp_packet > 0 {
             setting.set_sctp_max_packet_size(self.sctp_packet);
+        }
+        if self.sctp_recovery {
+            setting.set_sctp_loss_recovery(true);
         }
     }
 }
@@ -230,6 +242,22 @@ mod tests {
         // It moves nothing else.
         let p = Policy::parse(Some("128"), Some("1")).for_paths(&legacy);
         assert_eq!((p.replay_window, p.gcm_only), (128, false));
+    }
+
+    /// #5424 — `sctp_recovery` is on by default and `rc_media_legacy` takes it
+    /// away, each without touching the packet; the environment gives neither.
+    #[test]
+    fn the_paths_give_the_loss_recovery_and_legacy_takes_it_away() {
+        use crate::media_paths::{Entries, parse, resolve};
+        assert!(!Policy::default().sctp_recovery, "only the paths set it");
+        let on = Policy::default().for_paths(&MediaPaths::default());
+        assert!(on.sctp_recovery, "on by default");
+        let legacy = resolve(&parse(Some("sctp_recovery")), &Entries::default());
+        let off = on.for_paths(&legacy);
+        assert!(!off.sctp_recovery);
+        assert_eq!(off.sctp_packet, SCTP_PACKET);
+        let old_packet = resolve(&parse(Some("dc_packet")), &Entries::default());
+        assert!(on.for_paths(&old_packet).sctp_recovery);
     }
 
     #[test]
@@ -592,6 +620,9 @@ mod tests {
             largest_dropped: usize,
             /// The agent association's fast retransmits (FR-148 P0's gauges).
             fast_retransmits: u64,
+            /// #5424 — whether it recovers by time, and the losses it found so
+            /// and the probes it sent.
+            recovery: Option<(bool, u64, u64)>,
             seen: String,
         }
 
@@ -671,6 +702,7 @@ mod tests {
                 largest_passed: path.largest_passed.load(Ordering::SeqCst),
                 largest_dropped: path.largest_dropped.load(Ordering::SeqCst),
                 fast_retransmits,
+                recovery: gauges.map(|g| (g.loss_recovery, g.lost_by_time, g.probes)),
                 seen: format!(
                     "the viewer held {} of {sent} B in {held:?}; the path passed {} of the \
                      agent's datagrams (largest {} B), dropped {} over its size (largest {} B) \
@@ -773,6 +805,38 @@ mod tests {
             );
             assert_eq!(run.dropped, 0, "{}", run.seen);
             assert!(run.largest_passed <= PATH_BUDGET, "{}", run.seen);
+        }
+
+        /// #5424 — the switch, on a session's own association under loss: by
+        /// default it finds what the path lost by time; with
+        /// `rc_media_legacy=sctp_recovery` it is webrtc-sctp's own, which
+        /// counts misses, as on master. What that one sends, byte for byte, is
+        /// webrtc-sctp's to hold: the two digests in its `deadline_test.rs`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn legacy_sctp_recovery_leaves_the_association_its_own_recovery() {
+            use crate::media_paths::{Entries, parse, resolve};
+            let lossy = |paths| Cell {
+                budget: Some(PATH_BUDGET),
+                paths,
+                lose_every: Some(20),
+                frames: 5,
+                message: 16 * 1_024,
+                chatter: false,
+                bound: Duration::from_secs(30),
+            };
+            let new = run(lossy(MediaPaths::default())).await;
+            assert!(new.held.is_some() && new.lost > 0, "{}", new.seen);
+            assert!(
+                new.recovery
+                    .is_some_and(|(on, by_time, _)| on && by_time > 0),
+                "{:?}: {}",
+                new.recovery,
+                new.seen
+            );
+            let legacy = resolve(&parse(Some("sctp_recovery")), &Entries::default());
+            let old = run(lossy(legacy)).await;
+            assert!(old.held.is_some() && old.lost > 0, "{}", old.seen);
+            assert_eq!(old.recovery, Some((false, 0, 0)), "{}", old.seen);
         }
 
         /// The rig delivers: the same session over a path that passes every

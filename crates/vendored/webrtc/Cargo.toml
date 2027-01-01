@@ -157,6 +157,15 @@
 #     AES-GCM DTLS, as libwebrtc's `kSctpMtu` (1,191) does. src/sctp_transport/sctp_transport_test.rs's two
 #     `Config`s name the field (0), and setting_engine_test.rs's
 #     `test_sctp_max_packet_size_roundtrip` locks the setter and the default.
+#   - src/api/setting_engine/mod.rs and src/sctp_transport/mod.rs (#5424):
+#     SettingEngine gains `sctp_loss_recovery: bool` with its setter and
+#     getter, and `RTCSctpTransport::start` hands it to the association as
+#     `Config::loss_recovery` (a patch of the vendored webrtc-sctp): a loss is
+#     found by time and repaired within a few round trips. false, the default,
+#     is upstream's recovery, byte for byte; the agent's remote-desktop
+#     sessions set it, tunnel-core's `TunnelPeer` does not.
+#     setting_engine_test.rs's `test_sctp_loss_recovery_roundtrip` locks the
+#     setter and the default.
 #   - src/ice_transport/mod.rs (#5458): `RTCIceTransport::start` moves its
 #     state from `New` to `Checking` itself once `dial` or `accept` has
 #     returned, when the agent's own task has not stored one yet. Upstream
