@@ -520,7 +520,7 @@ mod win {
         std::thread::Builder::new()
             .name("roomler-winfw".into())
             .spawn(move || {
-                let run = move || crate::start::output_kept_within(&mut cmd, asks);
+                let mut run = move || crate::start::output_kept_within(&mut cmd, asks);
                 #[cfg(test)]
                 if let Some(stand_in) = stand_in {
                     let _ = tx.send(crate::start::STAND_IN.sync_scope(stand_in, run));
