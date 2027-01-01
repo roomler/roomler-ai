@@ -359,6 +359,7 @@ pub(crate) async fn maybe_start(
     // uplink is still clean (before any split-default is installed), so exit
     // routing can exempt them. Only when this node opts into an exit node.
     let exit_server_ips = exit_server_ips(cfg).await;
+    let exit_server_names = exit_server_names(cfg);
 
     // Phase D (DERP) — when enabled, provide a factory that opens the persistent
     // `/derp` WS. The runtime calls it lazily when THIS node is UDP-blocked
@@ -423,6 +424,8 @@ pub(crate) async fn maybe_start(
         // P5 — route THIS node's default egress through a chosen exit peer (with
         // carrier-endpoint exemptions), when `overlay_exit_node` is set.
         .with_exit_node(cfg.overlay_exit_node.clone(), exit_server_ips)
+        // FR-171 — and the exemptions follow the server's names from there.
+        .with_exit_server_names(exit_server_names)
         // FR-97 P0c-3 — the netstack front, when that is the device chosen
         // above (under multi-org, only for a netstack secondary, #2493): an
         // exit then carries only what the front dials, and the host's DNS is
@@ -477,18 +480,12 @@ pub(crate) async fn maybe_start(
 ///
 /// FR-171 — asked for by the host and port that the control connection is dialled by
 /// (`ws_url`, and `server_url` where that is another one), so the list has the address
-/// the connection stands on, also where no lookup has answered yet.
+/// the connection stands on, also where no lookup has answered yet. That can be one of
+/// several, so the runtime follows the names from there ([`exit_server_names`]).
 pub(crate) async fn exit_server_ips(cfg: &AgentConfig) -> Vec<std::net::IpAddr> {
     use std::collections::HashSet;
 
-    if cfg.overlay_exit_node.is_none() {
-        return Vec::new();
-    }
-    let mut hosts: Vec<String> = [cfg.ws_url(), cfg.server_url.clone()]
-        .iter()
-        .filter_map(|url| crate::ws_connect::front_of_url(url))
-        .collect();
-    hosts.dedup();
+    let hosts = exit_server_names(cfg);
     if hosts.is_empty() {
         return Vec::new();
     }
@@ -513,6 +510,20 @@ pub(crate) async fn exit_server_ips(cfg: &AgentConfig) -> Vec<std::net::IpAddr> 
         "overlay exit-node: resolved coordination-server IPs for carrier exemption"
     );
     ips
+}
+
+/// FR-171 — the names that [`exit_server_ips`] asks for, each a `host:port`. None
+/// without an exit node.
+fn exit_server_names(cfg: &AgentConfig) -> Vec<String> {
+    if cfg.overlay_exit_node.is_none() {
+        return Vec::new();
+    }
+    let mut hosts: Vec<String> = [cfg.ws_url(), cfg.server_url.clone()]
+        .iter()
+        .filter_map(|url| crate::ws_connect::front_of_url(url))
+        .collect();
+    hosts.dedup();
+    hosts
 }
 
 /// This org's loopback SOCKS5 port for **netstack mode**. `None` (the
@@ -1213,7 +1224,7 @@ pub fn intercept(
 /// re-collides.
 #[cfg(test)]
 mod exit_server_ips_tests {
-    use super::exit_server_ips;
+    use super::{exit_server_ips, exit_server_names};
     use tunnel_core::ctl_dns;
 
     /// FR-171 — the exemption list has the address that the control connection stands
@@ -1228,8 +1239,11 @@ mod exit_server_ips_tests {
         cfg.server_url = format!("https://{HOST}");
         cfg.ws_url = None;
         assert!(exit_server_ips(&cfg).await.is_empty(), "no exit node");
+        assert!(exit_server_names(&cfg).is_empty(), "no exit node");
         cfg.overlay_exit_node = Some("exit".into());
         assert_eq!(exit_server_ips(&cfg).await, [stands_on.ip()]);
+        // And from there it follows the name, by the same host and port.
+        assert_eq!(exit_server_names(&cfg), [HOST]);
 
         // A connection that goes to another host than the rest: both are on the list.
         let other = "192.0.2.18:443".parse().unwrap();
@@ -1238,6 +1252,7 @@ mod exit_server_ips_tests {
         let mut both = exit_server_ips(&cfg).await;
         both.sort();
         assert_eq!(both, [stands_on.ip(), other.ip()]);
+        assert_eq!(exit_server_names(&cfg), ["ws.t171exit.invalid:443", HOST]);
     }
 }
 

@@ -587,6 +587,40 @@ pub(super) fn exemption_recheck_due(last: Option<Instant>, now: Instant) -> bool
     last.is_none_or(|t| now.saturating_duration_since(t) >= EXEMPTION_RECHECK_EVERY)
 }
 
+/// FR-171 — how long an address of the coordination server stays exempt after it was last
+/// named by a lookup, and a connection last stood on it. Six times the life of an answer
+/// (`ctl_dns::TTL`): a name server can give another part of a longer list each time, and
+/// routes do not come and go with that. A dial, which goes to what was known when it
+/// began, is over in a minute.
+pub(super) const SERVER_ADDRESS_KEPT: Duration = Duration::from_secs(30 * 60);
+/// FR-171 — no more of its addresses than this are exempt, whatever a name server says;
+/// which ones, [`ExitRoutingState::servers_by_rank`] says. Only what a connection stands
+/// on is exempt in every case.
+pub(super) const SERVER_ADDRESSES: usize = 16;
+
+/// FR-171 — what is known of one of the coordination server's addresses.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ServerAddress {
+    /// When a lookup named it, or a connection stood on it, for the last time.
+    last: tokio::time::Instant,
+    /// That is [`SERVER_ADDRESS_KEPT`] ago or longer.
+    old: bool,
+    /// Its place in the answer that names it. `None`: no answer names it any more.
+    place: Option<usize>,
+    /// A connection stands on it.
+    in_use: bool,
+}
+
+/// FR-171 — is `ip` the same machine wherever it is asked for? An address of a private
+/// network, or of the mesh, is not: from a lookup that went through the exit it means one
+/// on the exit's side, and a pin would send this host's traffic for it to the uplink.
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => direct::is_public_v4(v4),
+        IpAddr::V6(v6) => v6.segments()[0] & 0xe000 == 0x2000,
+    }
+}
+
 /// FR-97 P1a — record that pinning `ip` failed with `err`. `true` when that
 /// is news worth a WARN: the first failure for `ip`, or a different cause.
 /// The gate retries on every reconcile, which is every few seconds, and the
@@ -638,6 +672,14 @@ pub(super) struct ExitRoutingState {
     /// FR-97 P1a — when the pins were last re-checked against the uplink; see
     /// [`EXEMPTION_RECHECK_EVERY`].
     pub(super) exemptions_checked_at: Option<Instant>,
+    /// FR-171 — the coordination server's addresses, those that were named or in use in
+    /// the last while and those that are still pinned.
+    pub(super) servers: HashMap<IpAddr, ServerAddress>,
+    /// FR-171 — how many of them the log has said that [`SERVER_ADDRESSES`] leaves out.
+    pub(super) servers_left_out: usize,
+    /// FR-171 — held while the default route is the exit's, and so are the answers to
+    /// this host's lookups.
+    pub(super) through_exit: Option<crate::ctl_dns::ThroughExit>,
     /// Whether the v4 split-default (`0.0.0.0/1`+`128.0.0.0/1`) is installed.
     pub(super) split_default_installed: bool,
     /// S4 — why default routing is currently WITHHELD (the split-tunnel signal),
@@ -715,6 +757,68 @@ impl ExitRoutingState {
     /// The exit's DNS steer, or a part of one, is to be taken out as the exit goes.
     fn dns_is_to_go(&self) -> bool {
         self.dns_steered || self.dns_part
+    }
+
+    /// FR-171 — brings [`servers`](Self::servers) up to date with what is known of
+    /// `names`. `first` is what it starts with.
+    fn follow_servers(&mut self, first: &[IpAddr], names: &[String]) {
+        let now = tokio::time::Instant::now();
+        let new = |place| ServerAddress {
+            last: now,
+            old: false,
+            place,
+            in_use: false,
+        };
+        if self.servers.is_empty() {
+            for (place, ip) in first.iter().enumerate() {
+                let server = self.servers.entry(ip.to_canonical());
+                server.or_insert(new(Some(place)));
+            }
+        }
+        let mut named = Vec::new();
+        for name in names {
+            let known = crate::ctl_dns::addresses(name);
+            named.extend(
+                known
+                    .ips
+                    .into_iter()
+                    .filter(|ip| !ip.is_unspecified() && (is_public(*ip) || !known.through_exit)),
+            );
+        }
+        // Nothing is known that could take the place of what is here.
+        let all_stay = named.is_empty();
+        if !all_stay {
+            self.servers.values_mut().for_each(|s| s.place = None);
+        }
+        for (place, ip) in named.into_iter().enumerate() {
+            let server = self.servers.entry(ip).or_insert(new(None));
+            server.last = now;
+            server.place.get_or_insert(place);
+        }
+        for (ip, server) in &mut self.servers {
+            server.in_use = crate::ctl_dns::in_use(*ip);
+            if all_stay || server.in_use {
+                server.last = now;
+            }
+            server.old = now.duration_since(server.last) >= SERVER_ADDRESS_KEPT;
+        }
+        let pinned = &self.exemptions;
+        self.servers.retain(|ip, s| !s.old || pinned.contains(ip));
+    }
+
+    /// FR-171 — the server's addresses, and those come first that are to be exempt before
+    /// others: what a connection stands on; what is pinned and still named; new ones, in
+    /// the order of the answer; what is not named any more, the youngest first. So a long
+    /// answer that comes in another order each time moves no route.
+    fn servers_by_rank(&self) -> Vec<(IpAddr, ServerAddress)> {
+        let mut ranked: Vec<_> = self.servers.iter().map(|(ip, s)| (*ip, *s)).collect();
+        ranked.sort_by_key(|(ip, s)| {
+            let pinned = self.exemptions.contains(ip);
+            let youngest = std::cmp::Reverse(s.last);
+            let not_named = s.place.is_none();
+            (!s.in_use, not_named, youngest, !pinned, s.place, *ip)
+        });
+        ranked
     }
 }
 
@@ -847,9 +951,10 @@ impl OverlayRuntime {
     /// FIRST, and only once EVERY required endpoint is exempted does it install
     /// the split-default — so a missing exemption can never sever the very tunnel
     /// that carries the mesh + coordination path (the load-bearing bootstrap
-    /// safety, R1/D3). Withdraws the capture (egress reverts to the never-deleted
-    /// OS default) if the chosen peer leaves, loses its carrier/approval, or an
-    /// exemption can't be pinned.
+    /// safety, R1/D3). An address of the server's that only a lookup has named is
+    /// not a required one (FR-171). Withdraws the capture (egress reverts to the
+    /// never-deleted OS default) if the chosen peer leaves, loses its
+    /// carrier/approval, or a required exemption can't be pinned.
     pub(super) async fn reconcile_exit_routing(
         &self,
         wg: &mut WgDevice,
@@ -861,6 +966,9 @@ impl OverlayRuntime {
         let Some(selector) = self.exit_node.as_deref() else {
             return; // not an exit-node client — inert
         };
+        // FR-171 — also while the exit is not ready: its list then has the server's
+        // addresses as the uplink's own lookups name them.
+        state.follow_servers(&self.exit_server_ips, &self.exit_server_names);
 
         // The chosen exit must be present, reachable-with-a-live-carrier, AND an
         // admin-approved exit node. Any miss → withdraw the capture, record the
@@ -916,7 +1024,7 @@ impl OverlayRuntime {
                         state.exemptions.remove(&ip);
                         let err = e.to_string();
                         if note_exemption_failure(state, ip, &err) {
-                            warn!(%ip, %err, "overlay exit-node: a carrier exemption stopped holding and cannot be re-pinned — removed it; that family's exit egress is withheld (v6: fail-closed) until it pins again");
+                            warn!(%ip, %err, "overlay exit-node: a carrier exemption stopped holding and cannot be re-pinned — removed it and will try again; where the exit needs it, that family's egress is withheld (v6: fail-closed) until it pins");
                         }
                     }
                 }
@@ -924,8 +1032,36 @@ impl OverlayRuntime {
         }
 
         // Pin any exemptions we don't yet hold, BEFORE (re)installing the /1s —
-        // the coturn set grows as relay carriers appear, so re-run on churn.
-        let want = exit_exemption_set(&self.exit_server_ips, by_node);
+        // the coturn set grows as relay carriers appear, so re-run on churn. So does
+        // the server's own: a start can stand on one address of it before any lookup
+        // has named the others (FR-171).
+        let ranked = state.servers_by_rank();
+        let mut servers = Vec::new();
+        let mut left_out = 0;
+        for (n, (ip, server)) in ranked.iter().enumerate() {
+            if server.in_use || (n < SERVER_ADDRESSES && !server.old) {
+                servers.push(*ip);
+            } else if server.place.is_some() {
+                left_out += 1;
+            }
+        }
+        if left_out > state.servers_left_out {
+            state.servers_left_out = left_out;
+            info!(
+                left_out,
+                exempt = servers.len(),
+                "overlay exit-node: the coordination server's name has more addresses than are exempted — the others go through the exit"
+            );
+        }
+        let want = exit_exemption_set(&servers, by_node);
+        // FR-171 — and what the exit cannot do without: of the server's, those that the
+        // overlay started with and those that a connection stands on. One that only a
+        // lookup has named is no reason to hold the exit back, or to take it down in the
+        // middle of its use.
+        servers.retain(|ip| {
+            state.servers[ip].in_use || self.exit_server_ips.iter().any(|f| f.to_canonical() == *ip)
+        });
+        let must = exit_exemption_set(&servers, by_node);
         state.exemption_failures.retain(|ip, _| want.contains(ip));
         for ip in &want {
             if state.exemptions.contains(ip) {
@@ -940,10 +1076,38 @@ impl OverlayRuntime {
                 Err(e) => {
                     // FR-97 P1a — once per cause, not once per reconcile.
                     let err = e.to_string();
-                    if note_exemption_failure(state, *ip, &err) {
+                    let news = note_exemption_failure(state, *ip, &err);
+                    if news && ip.is_ipv4() && !must.contains(ip) {
+                        warn!(%ip, %err, "overlay exit-node: could not pin an address that a lookup named for the coordination server — the exit goes on without it, and it is tried again");
+                    } else if news {
                         warn!(%ip, %err, "overlay exit-node: FAILED to pin a carrier exemption — withholding default routing to avoid a self-wedge");
                     }
                 }
+            }
+        }
+
+        // FR-171 — what the server has left goes last, once everything wanted is in, and
+        // before that only as far as there are too many. A relay on the same address
+        // keeps its pin.
+        let v4_in = |of: &HashSet<IpAddr>| {
+            let mut v4 = of.iter().filter(|ip| ip.is_ipv4());
+            v4.all(|ip| state.exemptions.contains(ip))
+        };
+        let (all_in, v4_ok) = (v4_in(&want), v4_in(&must));
+        let mut pinned = 0;
+        for (ip, server) in ranked {
+            if !state.exemptions.contains(&ip) {
+                continue;
+            }
+            pinned += 1;
+            let goes = pinned > SERVER_ADDRESSES || (server.old && all_in);
+            if server.in_use || !goes {
+                continue;
+            }
+            state.servers.remove(&ip);
+            if !want.contains(&ip) && state.exemptions.remove(&ip) {
+                tun.del_host_exemption(ip).await;
+                info!(%ip, "overlay exit-node: removed the exemption of an address that the coordination server has left");
             }
         }
 
@@ -954,15 +1118,12 @@ impl OverlayRuntime {
         // separately below and simply stays fail-closed. Without this split, a
         // pure-v6 feature would regress shipped v4 the moment roomler.ai gained
         // an AAAA.
-        let v4_ok = want
-            .iter()
-            .filter(|ip| ip.is_ipv4())
-            .all(|ip| state.exemptions.contains(ip));
         if !v4_ok {
+            // FR-97 P1a — the device's own cause, not a guess at one. Asked before the
+            // withdrawal, which takes out the pins that are in.
+            let reason = exemption_withheld_reason(&must, state);
             self.withdraw_exit_routing(wg, tun, by_node, current_peers, state)
                 .await;
-            // FR-97 P1a — the device's own cause, not a guess at one.
-            let reason = exemption_withheld_reason(&want, state);
             note_withheld(state, selector, &reason);
             return;
         }
@@ -975,6 +1136,9 @@ impl OverlayRuntime {
         if !(state.split_default_installed && state.active_peer == Some(exit_id)) {
             let allowed = exit_peer_allowed_ips(&exit_np);
             warn_subnet_conflicts(exit_id, &wg.set_peer_subnets(exit_pubkey, &allowed));
+            state
+                .through_exit
+                .get_or_insert_with(crate::ctl_dns::ThroughExit::begin);
             for cidr in SPLIT_DEFAULT_V4.iter().chain(SPLIT_DEFAULT_V6.iter()) {
                 if let Err(e) = tun.add_cidr_route(cidr).await {
                     warn!(%cidr, %e, "overlay exit-node: split-default route not installed");
@@ -1085,6 +1249,9 @@ impl OverlayRuntime {
                 .await;
         } else if state.dns_is_to_go() && state.dns_again.due(Instant::now()) {
             unsteer_dns(state).await;
+        }
+        if !state.split_default_installed && !state.dns_is_to_go() {
+            state.through_exit = None;
         }
     }
 

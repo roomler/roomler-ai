@@ -126,7 +126,7 @@ have hit the default route reroutes through the exit.
 flowchart TB
     OPT["client opts in:<br/>overlay_exit_node = name|hex"] --> RES["resolve BEFORE any routing change:<br/>server IPs · coturn IPs · exit's WG endpoint"]
     RES --> PIN["pin /32 (/128) HOST EXEMPTIONS<br/>via the original gateway"]
-    PIN --> OK{"every exemption<br/>installed?"}
+    PIN --> OK{"every required<br/>exemption installed?"}
     OK -->|no| WITHHOLD["WITHHOLD default routing<br/>ExitNodeStatus.withheld_reason set<br/>normal mesh keeps working"]
     OK -->|yes| SPLIT["install split-default via the TUN:<br/>0.0.0.0/1 + 128.0.0.0/1<br/>(v6: ::/1 + 8000::/1)"]
     SPLIT --> DNS["steer DNS to the exit's vantage<br/>(NRPT / resolvectl — no leak)"]
@@ -142,11 +142,14 @@ Four layers, each defending against a different way to cut yourself off:
 - **Exemptions first.** Before *any* default route is installed, the client
   pins host-route exemptions (`/32` v4, `/128` v6) via the **original default
   gateway** for every endpoint the tunnel itself needs: the coordination
-  server IP(s) and every relay carrier's coturn IPs. A direct (same-subnet)
+  server IP(s) ([they follow its name](#the-servers-addresses-follow-its-name-fr-171))
+  and every relay carrier's coturn IPs. A direct (same-subnet)
   carrier is on-link and needs no exemption. This keeps the control WebSocket
   and the WG carrier off the exit path so they can't loop.
 - **The withhold gate.** The split-default is installed **only if every
-  exemption pinned successfully.** If discovery failed or a pin errored, the
+  required exemption pinned successfully.** Not required is an address of the
+  server's that only a lookup has named
+  ([below](#the-servers-addresses-follow-its-name-fr-171)). If discovery failed or a pin errored, the
   client *withholds* — egress stays on the local uplink — and surfaces a
   reason (`roomler status` → `exit node <sel> (withheld — <why>)`), logged once
   per reason-change. It never installs a half-configured reroute.
@@ -244,12 +247,12 @@ shows on the admin row and in `roomler status`, where the probe's reason does.
 
 | Rule | Where | Why |
 |---|---|---|
-| The failed setup is reverted first, off the select loop, and its retry starts only once the revert has finished | `runtime.rs:3206` (the retry arm), `pending_revert` | WinNAT skips an identical prefix and pf reuses the anchor's name: a retry over a half-reverted setup would stack rules that one revert cannot undo |
+| The failed setup is reverted first, off the select loop, and its retry starts only once the revert has finished | `runtime.rs:3223` (the retry arm), `pending_revert` | WinNAT skips an identical prefix and pf reuses the anchor's name: a retry over a half-reverted setup would stack rules that one revert cannot undo |
 | A retry waits 30 s · 2ⁿ, at most 30 min, minus up to 20 % jitter, and runs only while the offer is withdrawn | `nat_retry_delay` `nat.rs:527` | A host that keeps failing costs one setup per half hour, and a fleet does not retry in step |
 | (Windows) What an earlier router left is still to be undone: the host is not asked, nothing is offered, and the reason says so. As soon as that is done the retry is due, with no backoff. A setup that such an undo comes between says the same (`SetupStep::EarlierRouter`), and `ROOMLERD_ROUTE_OFFER_UNPROBED=1` does not override it | `Unproven::EarlierRouter`, `nat::way_is_clear`, `OfferTracker::way_cleared` | A late removal would take the new WinNAT instance out: [below](#a-start-undoes-an-earlier-router-beside-itself-5310) |
 | (Windows) A probe whose program another program has open was not asked. Nothing is offered then, and the reason says that the device checks again. The first join does not wait for it: the probe is asked again right after the first netmap, and then ever less often until it answers. Its yes runs the setup, and the re-join carries the routes; its no withholds them, as at the start | `Unproven::NotAsked`, `try_again`, `OfferTracker::on_retry` in `nat.rs`, `start::Again` | A question that was not put says nothing about the host |
 | A re-join goes out only when the routes, the failing step or the IPv6 statement change; a new reason text alone never sends one | `OfferTracker::on_setup` `nat.rs:701` | A command's stderr can differ from run to run, and every join rehydrates the node's row |
-| Every re-join is followed by what the server's rehydrate wipes: srflx (the keepalive task's own advert, else the startup snapshot), the relayed endpoint union, and a fresh netcheck | `rejoin_plan` `runtime.rs:4984`, shared with the control-WS Reattach (which sends no netcheck) | A join is an update on the server, and its rehydrate clears srflx, the NAT type, the dialer bit, the relayed endpoints and the measured capability vector |
+| Every re-join is followed by what the server's rehydrate wipes: srflx (the keepalive task's own advert, else the startup snapshot), the relayed endpoint union, and a fresh netcheck | `rejoin_plan` `runtime.rs:5001`, shared with the control-WS Reattach (which sends no netcheck) | A join is an update on the server, and its rehydrate clears srflx, the NAT type, the dialer bit, the relayed endpoints and the measured capability vector |
 | `ROOMLERD_ROUTE_OFFER_UNPROBED=1` keeps the offer whatever the setup did: no withdrawal, no retry, the partial setup kept | `OfferTracker::new` | The probe's own kill switch now covers the setup too |
 
 ### The exit states whether it serves IPv6
@@ -879,6 +882,37 @@ PowerShells hold the router alone, not the device. At a start, `ip route del` on
 `route`, `netstat`, `pfctl` and `sysctl` on macOS are still waited for in line; #5310
 has no read of a slow one.
 
+### The server's addresses follow its name (FR-171)
+
+The server's addresses are taken before the first default route goes in. That list can
+be one address of several: a start whose lookup takes long stands on the address its
+server answered at before, and the lookup answers later. So the gate takes the list again
+at every pass (`reconcile_exit_routing`: every 5 s, and at each change of a carrier),
+from the one memory of names that the control connection and `/derp` are dialled by.
+
+```mermaid
+flowchart LR
+    LOOK["a lookup answers<br/>(ctl_dns)"] --> LIST["the server's addresses<br/>ExitRoutingState::servers"]
+    CONN["a connection stands<br/>(control, /derp)"] --> LIST
+    LIST -->|"1. a new one, 16 in all"| PIN["add_host_exemption"]
+    PIN --> IN{"all of them in?"}
+    IN -->|"2. yes"| OUT["one that has left:<br/>del_host_exemption"]
+    IN -->|no| GATE{"is it one that the exit<br/>cannot do without?"}
+    GATE -->|no| AGAIN["the exit goes on without it,<br/>tried again at the next pass"]
+    GATE -->|yes| HOLD["the exit is held back"]
+```
+
+| Rule | Where | Why |
+|---|---|---|
+| A new address goes in first, and one that has left comes out last. While a new one cannot go in, the old ones stay as far as there is room | `reconcile_exit_routing` | A dial can go to any of them at any moment |
+| The exit is held back, or taken down, only for an address of the start's list that is still wanted, for one that a connection stands on, and for a relay's. Any other that cannot be pinned is left out, said once for each cause, and tried again at the next pass | `must` in `reconcile_exit_routing` | One more address in a later answer is no reason to send a person's traffic by the uplink in the middle of the exit's use |
+| An address that a connection stands on never leaves | `ctl_dns::stands_on`, held by the control loop and the `/derp` loop | Its packets would move into the exit in the middle of the connection, and the exit can be carried by that very connection |
+| Any other leaves 30 min after a lookup last named it or a connection last stood on it | `SERVER_ADDRESS_KEPT` | A name server can give another part of a longer list each time, and routes do not come and go with that. A dial to what was known a moment ago is over by then |
+| At most 16, also of one answer. In this order: what a connection stands on; what is pinned and still named; new ones, in the order of the answer; what is not named any more, the youngest first. More than 16 only where connections stand on more | `SERVER_ADDRESSES`, `ExitRoutingState::servers_by_rank` | However many addresses a name has, they do not fill the routing table, and a long answer that comes in another order each time moves no route. How many are left out is in the log once |
+| ⚠️ An address of a private network, or of the mesh, is not taken from a lookup that was asked while the exit had the default route | `ctl_dns::ThroughExit`, `is_public` in `route_guard.rs` | An organisation's own name server on the exit's side can answer that lookup, and means a machine there. A pin would send this host's traffic for that address to the uplink, where it is not, and the control connection could not come back |
+| While no lookup has answered at all, the pass has one asked, behind itself | `ctl_dns::addresses` | Nobody else asks for the name while the connection stands |
+| Nothing leaves while nothing is known that could take its place | `follow_servers` | An answer that names nobody is no reason to give up what works |
+
 ### Exit-client pins (FR-97 P0e)
 
 A client's carrier-endpoint exemptions (the coordination server, coturn, the
@@ -1010,9 +1044,9 @@ sequenceDiagram
 | Capture the uplink per family, re-read before every pin | `tun.rs:6257`, `current_uplink` `tun.rs:8873`, `bsd_default_uplink` `tun.rs:369` | A Mac changes networks under a running daemon. A default on our own utun, a route narrower than `/0`, or one with no next-hop address (another VPN's interface route) is never an uplink |
 | Read pins from the table, never a lookup | `BsdTableRow` `tun.rs:415`, `bsd_pin_row` `tun.rs:451`, `bsd_pin_holds` `tun.rs:464`, `bsd_table` `tun.rs:8296` | The pin is the **unscoped static** host route for the address (`H`+`S`, never `W` or `I`), flagged `G` through the uplink's next hop. A lookup answers with the scoped clone a connection left instead (below) |
 | Look first, then add; replace with delete + add | `add_host_exemption` `tun.rs:7306` | BSD `route` has no idempotent write, and a re-write is a route-monitor event (#1856). `route change` resolves its target the way the lookup does, so it cannot repoint a pin |
-| Re-check the pins | `stale_host_exemptions` `tun.rs:7394`, the gate `route_guard.rs:908` | Wi-Fi ↔ Ethernet, a new network: a `/32` left on the old next hop black-holes the endpoint it was pinned for, the coordination server included |
-| A pin that cannot follow is deleted before it is forgotten | `route_guard.rs:900` | An untracked host route outlives every teardown, and turns into a black hole at the next network change |
-| One WARN per cause, and the cause in `roomler status` | `note_exemption_failure` `route_guard.rs:595`, `exemption_withheld_reason` `route_guard.rs:607` | The gate retries every few seconds; 0.4.132 logged the same failure every ~5 s and reported a guess (`no original default route?`) |
+| Re-check the pins | `stale_host_exemptions` `tun.rs:7394`, the gate `route_guard.rs:1016` | Wi-Fi ↔ Ethernet, a new network: a `/32` left on the old next hop black-holes the endpoint it was pinned for, the coordination server included |
+| A pin that cannot follow is deleted before it is forgotten | `route_guard.rs:1008` | An untracked host route outlives every teardown, and turns into a black hole at the next network change |
+| One WARN per cause, and the cause in `roomler status` | `note_exemption_failure` `route_guard.rs:629`, `exemption_withheld_reason` `route_guard.rs:641` | The gate retries every few seconds; 0.4.132 logged the same failure every ~5 s and reported a guess (`no original default route?`) |
 
 > ⚠️ **A lookup does not show a pin.** A destination a connection has used
 > keeps an interface-scoped clone of the default route (`WASCLONED,IFSCOPE`).
@@ -1135,7 +1169,7 @@ A node in netstack mode (`ROOMLERD_OVERLAY_NETSTACK_SOCKS`, or
 mesh lives in a userspace stack inside the daemon, reached through a SOCKS5
 front on `127.0.0.1`. Selecting an exit there installs the split-default in
 that userspace router only
-([`route_guard.rs:975`](../crates/tunnel-core/src/overlay/runtime/route_guard.rs#L975)),
+([`route_guard.rs:1136`](../crates/tunnel-core/src/overlay/runtime/route_guard.rs#L1136)),
 so the exit carries exactly what the front dials and nothing else.
 
 ```mermaid
