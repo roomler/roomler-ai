@@ -1823,7 +1823,7 @@ mod tests {
                 .filter(|r| r.display_name.as_deref() == Some(rule.name.as_str()))
                 .collect();
             println!(
-                "{}: {} rule(s) named {:?}; current={}; prompt-written inbound Block rules for this path: {:?}",
+                "{}: {} rule(s) named {:?}; due={:?}; prompt-written inbound Block rules for this path: {:?}",
                 exe,
                 named.len(),
                 rule.name,
