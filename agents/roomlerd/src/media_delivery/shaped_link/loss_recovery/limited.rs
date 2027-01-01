@@ -22,6 +22,8 @@ use crate::encode::rate_profile::{
 use crate::encode::send_limit::{Rungs, SendLimit};
 use webrtc::sctp::association::gauges::{LetGo, LossLimit};
 
+mod together;
+
 /// The limit, and how much it takes at once: five packets.
 const LIMIT: u64 = 2_500_000;
 const DEPTH: u64 = 6_000;
