@@ -57,21 +57,27 @@ paths:
    - ⚠️ Enforced by the same `scripts/fr-verification-debt.sh`. A spec bound by this rule (its issue opened, or it closed, after the rule reached master: #1401, 2026-09-05T20:49Z) must carry the docs criterion, recognised by its `docs/README.md` index-row commitment.
      - Without it the ticked-box check cannot see the docs: FR-81 had every box ticked and nothing public documenting it.
 
-## Closing a bug (operator, 2026-12-23)
+## Closing a bug (operator, 2026-12-23 and 2027-01-01)
 
 A bug has no criteria to tick, so the area of the fix says what closes its issue:
 
 | The fix is in | It closes on |
 |---|---|
 | the server, the UI, the docs or the tooling | its merged PR, when that PR shows the test failing on master first |
-| capture, encode, input, transport, the overlay, tunnels or an installer | a field read on a release that carries it |
+| capture, encode, input, transport, the overlay, tunnels or an installer | the day the release that carries it is out, when its PR shows the real program failing without the fix and passing with it |
+| the same, and the PR has no such pair of reads | a field read on a release that carries it |
 
 - **A review finding is fixed in the same PR, or dropped with one line in the PR's body.**
 
-Three things follow from the rule. They are not the operator's words:
+- **A fault that shows again reopens its issue,** with the new reading.
 
-- **The field read is shown failing first,** on the release before the fix, as an FR's criterion is.
-- **A fix that touches both rows takes the second.** Its cause may sit in the server while its symptom is on a device.
+What follows from the rule. These are not the operator's words:
+
+- **The real program** is a build that is installed and runs as the released one does: on a device, a lab guest or a hosted runner. A unit or integration test is not one, however close it comes.
+- **Both reads are in the PR,** with the number of rounds on each side and the run they are in. What was not read is in it too (a real busy computer, another Windows, a real line).
+- **The close says which release carries the fix** and links the two reads. Where the issue has boxes of its own, each is ticked with its proof, or the issue stays open for the one that is left.
+- **A field read is shown failing first,** on the release before the fix, as an FR's criterion is.
+- **A fix that touches both areas takes the device's rows.** Its cause may sit in the server while its symptom is on a device.
 - **No failing test, no close with the PR.** A fix no test can reach says so in the PR, and closes on a read.
 
 An FR is untouched by this: its criteria are field-verified.
