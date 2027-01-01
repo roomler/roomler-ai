@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
-//! #5367, #5355 — the per-user package's own steps on this machine: the look before
-//! anything changes ([`look`]), and our files out of the way of the copy ([`aside`]).
+//! #5367, #5355, #5631, #5633 — the per-user package's own steps on this machine: the look
+//! before anything changes ([`look`]), and our files out of the way of the copy and of
+//! Windows Installer's own look ([`aside`]).
 //! All of them run as the person who started the run, with that person's rights.
 
 use std::path::Path;
@@ -14,7 +15,7 @@ use windows_sys::Win32::System::ApplicationInstallationAndServicing::{
 };
 
 use super::*;
-use crate::aside::{self, Aside, Files};
+use crate::aside::{self, Aside, Files, HIDDEN_PROPERTY};
 use crate::look::{self, Answer, Held, Place};
 use crate::stop_first::Machine as _;
 
@@ -22,6 +23,10 @@ use crate::stop_first::Machine as _;
 const MOVE_BOUND: Duration = Duration::from_secs(20);
 const SETTLE_BOUND: Duration = Duration::from_secs(5);
 const CLEAR_BOUND: Duration = Duration::from_secs(3);
+/// How long another program has to let go of a file before Windows Installer looks, and how
+/// long the files may then take to be out of its sight.
+const LET_GO_BOUND: Duration = Duration::from_secs(5);
+const HIDE_BOUND: Duration = Duration::from_secs(1);
 /// How long the version or the content of a file that is there may take to read.
 const READ_BOUND: Duration = Duration::from_secs(5);
 
@@ -63,8 +68,8 @@ fn step(install: MSIHANDLE, bound: Duration, act: impl FnOnce(&Disk, &Aside)) ->
     ERROR_SUCCESS
 }
 
-/// The files of this run for the steps behind it. The mark is new on this disk.
-fn hand_on(install: MSIHANDLE, files: &[PackageFile]) {
+/// The files of one run, with a mark that is new on this disk.
+fn marked(install: MSIHANDLE, files: &[PackageFile]) -> Aside {
     let disk = Disk {
         install,
         until: no_wait::Deadline::one_ask(),
@@ -81,7 +86,12 @@ fn hand_on(install: MSIHANDLE, files: &[PackageFile]) {
     while taken(&run) {
         run.mark = run.mark.wrapping_add(2);
     }
-    let value = run.encode();
+    run
+}
+
+/// The files of this run for the steps behind it.
+fn hand_on(install: MSIHANDLE, files: &[PackageFile]) {
+    let value = marked(install, files).encode();
     for action in aside::ACTIONS {
         let rc = set_property(install, action, &value);
         if rc != ERROR_SUCCESS {
@@ -126,6 +136,13 @@ impl Place for Here<'_> {
             })
             .collect()
     }
+    fn what(&self) -> &'static str {
+        if property(self.install, "REINSTALL").is_empty() {
+            look::UPDATED
+        } else {
+            look::REPAIRED
+        }
+    }
     fn ask(&self, question: &str) -> Answer {
         const MB_RETRYCANCEL: i32 = 0x5;
         const MB_ICONWARNING: i32 = 0x30;
@@ -168,6 +185,7 @@ fn replaced(install: MSIHANDLE, file: &PackageFile) -> bool {
     } else {
         None
     };
+    let mode = property(install, "REINSTALLMODE");
     // On a thread of its own: these two open the file as any program does, and wait for
     // one that has it.
     let read = service::within(
@@ -175,7 +193,12 @@ fn replaced(install: MSIHANDLE, file: &PackageFile) -> bool {
         move || {
             let there = version_of(&path);
             let same = there.is_none() && packed.is_some() && hash_of(&path) == packed;
-            Ok(look::replaces(there.as_deref(), new.as_deref(), same))
+            Ok(look::replaces(
+                &mode,
+                there.as_deref(),
+                new.as_deref(),
+                same,
+            ))
         },
         || (),
     );
@@ -273,10 +296,103 @@ fn look_first(install: MSIHANDLE) -> u32 {
 
 const DAEMON: &str = "\\roomlerd.exe";
 
-/// #5367 — immediate, right before `InstallValidate`, on every run but an uninstall:
-/// whether another program is in the way of the copy ([`look::look`]), and the files for
-/// the steps behind it. It fails nothing: a run that it ends, [`StopOverAHeldFile`]
-/// ends. msiexec calls it with the install session's handle.
+/// The files out of Windows Installer's sight, all of them or none ([`aside::hide`]).
+fn hide_files(install: MSIHANDLE) -> u32 {
+    let stay = |why: &str| {
+        log(
+            install,
+            &format!("hide: Windows Installer looks at our files where they are: {why}"),
+        );
+        ERROR_SUCCESS
+    };
+    let files = match files_of(install, |_, _| true) {
+        Ok((files, _)) => files,
+        Err(why) => return stay(&why),
+    };
+    let run = marked(install, &files);
+    let disk = Disk {
+        install,
+        until: no_wait::Deadline::after(HIDE_BOUND),
+    };
+    aside::mend(&disk, &run);
+    let began = Instant::now();
+    while let Some(held) = files.iter().find(|file| is_held(&file.path)) {
+        if began.elapsed() >= LET_GO_BOUND {
+            let say = |line: &str| log(install, line);
+            let remember = |_| Ok(());
+            let live = service::Live::new(run.files.clone(), None, &say, &remember);
+            let name = pending_ops::long_name(&held.name).to_string();
+            let by = live.others_at(&held.path);
+            return stay(&look::words(&[Held { file: name, by }]));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    // Before the first file moves: what runs as the install ends goes by it.
+    let rc = set_property(install, HIDDEN_PROPERTY, &run.encode());
+    if rc != ERROR_SUCCESS {
+        return stay(&format!("handing them on failed (error {rc})"));
+    }
+    let disk = Disk {
+        install,
+        until: no_wait::Deadline::after(HIDE_BOUND),
+    };
+    match aside::hide(&disk, &run) {
+        Ok(hidden) => log(
+            install,
+            &format!(
+                "hide: {hidden} files are out of Windows Installer's look, and our programs run on"
+            ),
+        ),
+        Err(why) => {
+            show_files(install);
+            return stay(&why);
+        }
+    }
+    ERROR_SUCCESS
+}
+
+/// What [`hide_files`] has hidden is back under its own names.
+fn show_files(install: MSIHANDLE) -> u32 {
+    let Some(run) = Aside::decode(&property(install, HIDDEN_PROPERTY)) else {
+        return ERROR_SUCCESS;
+    };
+    let disk = Disk {
+        install,
+        until: no_wait::Deadline::after(MOVE_BOUND),
+    };
+    aside::put_back(&disk, &run);
+    // Otherwise the property stays, and a run that ends here tries it once more.
+    if aside::all_back(&disk, &run) {
+        set_property(install, HIDDEN_PROPERTY, "");
+    }
+    ERROR_SUCCESS
+}
+
+/// #5633 — immediate, right before `InstallValidate`, on an uninstall and a repair with
+/// windows: Windows Installer finds no file of ours in use, so it asks nobody to close our
+/// own programs, and none of them is stopped for it. msiexec calls it with the install
+/// session's handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn HideFilesFromLook(install: MSIHANDLE) -> u32 {
+    guarded(install, "hide", "files may still be aside", || {
+        hide_files(install)
+    })
+}
+
+/// #5633 — immediate, right behind `InstallValidate`, and as an install ends in an error or
+/// is cancelled while the files are hidden. msiexec calls it with the install session's
+/// handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn ShowFilesAfterLook(install: MSIHANDLE) -> u32 {
+    guarded(install, "hide", "files may still be aside", || {
+        show_files(install)
+    })
+}
+
+/// #5367 — immediate, before `InstallValidate`, on every run but an uninstall (a repair
+/// since #5631): whether another program is in the way of the copy ([`look::look`]), and the
+/// files for the steps behind it. It fails nothing: a run that it ends,
+/// [`StopOverAHeldFile`] ends. msiexec calls it with the install session's handle.
 #[unsafe(no_mangle)]
 pub extern "system" fn LookFirst(install: MSIHANDLE) -> u32 {
     guarded(install, "look", "the run goes on as before", || {

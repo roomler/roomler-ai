@@ -1690,7 +1690,7 @@ flowchart TD
   counts no 1602 (`agents/roomlerd/src/post_install.rs`). By itself it does not get that far: it asks for the
   same files before it starts an update, and puts the update off.
 - **A run with administrator rights is not ended.** It leaves the file to the next start of Windows, as before: exit 3010.
-- **Only an update moves files aside,** and an install over files without a record. A first install has none there.
+- **An update and a repair move files aside,** and an install over files without a record. A first install has none there.
 - **The names aside** are `<file>.<eight hex digits>.old`. A program that still runs from one keeps it, and the
   next run of the package deletes it. One whose own file is missing is never deleted: it may be the only copy.
 - **Restart Manager closes no program any more,** as in the per-Machine package (#5122): it closed whatever program
@@ -1714,6 +1714,53 @@ flowchart TD
   is stopped as in any update. The same after an update whose `msiexec` was killed. Its files are aside then, and
   Windows Installer puts them back as the next installation begins, only after the look. So the look takes a file
   aside for one that is here (`is_here`, `aside.rs`).
+
+<a id="an-uninstall-and-a-repair-while-roomler-runs-5633"></a>
+
+**An uninstall and a repair while Roomler runs (#5633, #5631).** Two runs of the same package met the daemon's own
+files and had none of the above. An uninstall from Windows' list of apps has basic windows, where the UI sequence
+does not run and Restart Manager is not off: Windows had the person close Roomler for Roomler's uninstall, with Cancel
+chosen beforehand. And a silent repair (`msiexec /f`) replaces every file with one of the same version: it met the
+first one in use and ended with 1603.
+
+```mermaid
+sequenceDiagram
+    participant W as Windows Installer
+    participant F as our files
+    participant D as the daemon
+    Note over W,D: an uninstall or a repair with windows
+    W->>F: HideFilesFromLook: every file has its name aside, or none has
+    W->>F: InstallValidate: who has a file of the package open? There is none
+    W->>F: ShowFilesAfterLook: the names are back
+    Note over D: runs on, and so does a connection through it
+    alt an uninstall
+        W->>D: StopDaemon
+        W->>F: the files are deleted
+    else a repair
+        W->>F: MoveFilesAside, then the package's files
+        W->>D: StopOldDaemon, and the task starts the new one
+    end
+```
+
+| | silent (`/qn`) | basic windows (`/qb`, the list of apps) | full windows |
+|---|---|---|---|
+| A first install | nothing of ours runs | the same | the same |
+| An update | `LookFirst`, then our files go aside; the daemon is stopped behind the copy | the same, and `LookFirst` asks; Windows' own look comes before the files go aside, and can ask about our daemon | as with basic windows, and Windows' look asks nothing about ours (`Disable`) |
+| A repair | as an update | hidden from Windows' look, then as an update | the same |
+| An uninstall | nobody is asked; `StopDaemon` ends the daemon | hidden from Windows' look, then the same | the same |
+
+- **Nothing is stopped for the look.** A daemon that is stopped early costs the connection of whoever answers from afar,
+  takes an ephemeral device out of its organization, and would have to be started again after a Cancel. The daemon runs until
+  `StopDaemon` or `StopOldDaemon`, as before. From there on the connection is gone, also where a later step fails: then
+  `DaemonBackOnRollback` starts the daemon again.
+- **All of the files or none** (`hide`, `aside.rs`). Where another program keeps one of them and does not let go within 5 s,
+  none is hidden. Windows then asks as before, and names that program and ours.
+- **A run that ends while the files are hidden puts them back:** `ShowFilesOnCancel` and `ShowFilesOnError`. Where
+  `msiexec` itself is ended in that moment nobody does: the daemon that runs goes on, and no new one can start until the
+  next run of a package. One with windows puts them back first (`mend`); an update or a silent repair brings every file anew.
+- **A repair stops the daemon,** and the account's task starts it again within about a minute, as after an update.
+- **A program of somebody else's that holds a file the repair replaces** ends it with 1602 before anything is changed,
+  as it ends an update.
 
 <a id="a-failed-update-over-a-version-in-another-folder-5330"></a>
 

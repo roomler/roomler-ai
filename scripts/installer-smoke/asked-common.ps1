@@ -14,7 +14,8 @@
 #                       in the second list
 #          unread       the second list is no list any more
 #   image <file> <flag>     the file as a running program: suspended, so it never runs a line
-#   person <out> <flag>     writes down every question of Windows Installer's, and says No
+#   person <out> <flag> [<program>]   writes down every question of Windows Installer's, and
+#          says No. They come from msiexec, or from the program that runs it in itself
 $helper = Join-Path $env:RUNNER_TEMP 'smoke-asked.exe'
 @'
 using System; using System.Collections.Generic; using System.Diagnostics; using System.IO; using System.Runtime.InteropServices; using System.Text; using System.Threading;
@@ -114,7 +115,7 @@ static class P {
     return 0;
   }
   static string Text(IntPtr window) { var text = new StringBuilder(2000); GetWindowTextW(window, text, 2000); return text.ToString(); }
-  static int Person(string said, string flag) {
+  static int Person(string said, string flag, string program) {
     File.WriteAllText(said, "");
     var known = new Dictionary<IntPtr, int>();
     File.WriteAllText(flag, "looks");
@@ -123,7 +124,7 @@ static class P {
         var kind = new StringBuilder(200); GetClassNameW(window, kind, 200);
         if (!IsWindowVisible(window) || kind.ToString() != "#32770") return true;
         int pid; GetWindowThreadProcessId(window, out pid);
-        try { using (var p = Process.GetProcessById(pid)) if (!p.ProcessName.Equals("msiexec", StringComparison.OrdinalIgnoreCase)) return true; } catch (ArgumentException) { return true; }
+        try { using (var p = Process.GetProcessById(pid)) if (!p.ProcessName.Equals(program, StringComparison.OrdinalIgnoreCase)) return true; } catch (ArgumentException) { return true; }
         var words = new List<string>(); var buttons = new Dictionary<string, IntPtr>();
         EnumChildWindows(window, (child, c) => {
           var type = new StringBuilder(200); GetClassNameW(child, type, 200); string text = Text(child);
@@ -149,7 +150,7 @@ static class P {
     if (a[0] == "hold") Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.High;
     if (a[0] == "hold") return Hold(a[1], a[2], a[3], a[4], a[5], a.Length > 6 ? a[6] : "", a.Length > 7 ? a[7] : "");
     if (a[0] == "image") return Image(a[1], a[2]);
-    return Person(a[1], a[2]);
+    return Person(a[1], a[2], a.Length > 3 ? a[3] : "msiexec");
   }
 }
 '@ | Set-Content -LiteralPath "$helper.cs" -Encoding ascii

@@ -8960,16 +8960,23 @@ mod tests {
     /// `ListInstalledFiles`, under the same condition and before anything is scheduled.
     #[test]
     fn the_msis_ask_for_a_restart_only_where_a_file_waits() {
-        for wxs in [
-            include_str!("../wix-perMachine/main.wxs"),
-            include_str!("../wix/main.wxs"),
+        for (wxs, behind) in [
+            (
+                include_str!("../wix-perMachine/main.wxs"),
+                "InstallValidate",
+            ),
+            // #5633: where that look is through and the files are back.
+            (include_str!("../wix/main.wxs"), "ShowFilesAfterLook"),
         ] {
             let words = wxs.split_whitespace().collect::<Vec<_>>().join(" ");
+            let list = format!(
+                "<Custom Action='ListInstalledFiles' After='{behind}'> NOT (REMOVE=\"ALL\") </Custom>"
+            );
             for want in [
                 "<Custom Action='DropNeedlessRestart' After='InstallFinalize'> NOT (REMOVE=\"ALL\") </Custom>",
                 "<CustomAction Id='DropNeedlessRestart' BinaryKey='RoomlerMsiCa' DllEntry='DropNeedlessRestart' \
                  Execute='immediate' Return='ignore' />",
-                "<Custom Action='ListInstalledFiles' After='InstallValidate'> NOT (REMOVE=\"ALL\") </Custom>",
+                &list,
                 "<Property Id='RoomlerBootListBefore' Hidden='yes' />",
             ] {
                 assert_eq!(words.matches(want).count(), 1, "{want}");
@@ -8993,11 +9000,22 @@ mod tests {
     /// one does it as the person, never as the system.
     #[test]
     fn both_msis_clear_what_is_left_after_an_uninstall_alone() {
-        for (wxs, impersonate) in [
-            (include_str!("../wix-perMachine/main.wxs"), "no"),
-            (include_str!("../wix/main.wxs"), "yes"),
+        for (wxs, impersonate, behind) in [
+            (
+                include_str!("../wix-perMachine/main.wxs"),
+                "no",
+                "InstallValidate",
+            ),
+            (
+                include_str!("../wix/main.wxs"),
+                "yes",
+                "ListInstalledFiles",
+            ),
         ] {
             let words = wxs.split_whitespace().collect::<Vec<_>>().join(" ");
+            let plan = format!(
+                "<Custom Action='PlanSweep' After='{behind}'> REMOVE=\"ALL\" AND NOT UPGRADINGPRODUCTCODE </Custom>"
+            );
             let sweep = format!(
                 "<CustomAction Id='SweepLeftovers' BinaryKey='RoomlerMsiCa' DllEntry='SweepLeftovers' \
                  Execute='commit' Impersonate='{impersonate}' Return='ignore' />"
@@ -9006,7 +9024,7 @@ mod tests {
                 "<CustomAction Id='PlanSweep' BinaryKey='RoomlerMsiCa' DllEntry='PlanSweep' \
                  Execute='immediate' Return='ignore' />",
                 &sweep,
-                "<Custom Action='PlanSweep' After='InstallValidate'> REMOVE=\"ALL\" AND NOT UPGRADINGPRODUCTCODE </Custom>",
+                &plan,
                 "<Custom Action='SweepLeftovers' After='RemoveFiles'> REMOVE=\"ALL\" AND NOT UPGRADINGPRODUCTCODE </Custom>",
             ] {
                 assert_eq!(words.matches(want).count(), 1, "{want}");
@@ -9017,7 +9035,8 @@ mod tests {
     /// #5367 — in the per-user MSI our own files are out of the way of the copy, a
     /// rollback puts them back before the old product's own undo, and a file that another
     /// program holds ends the run before anything is removed. One step alone can end a
-    /// run, and only over what the look found.
+    /// run, and only over what the look found. #5631: a repair has the same steps. Each
+    /// condition of a step ahead of `InstallExecute` is that one's, word for word.
     #[test]
     fn the_per_user_msi_has_its_files_out_of_the_way_of_the_copy() {
         let wxs = include_str!("../wix/main.wxs");
@@ -9064,22 +9083,60 @@ mod tests {
         }
         assert_eq!(words.matches("MSIRESTARTMANAGERCONTROL").count(), 2);
         for want in [
-            "<Custom Action='LookFirst' Before='StopOverAHeldFile'> NOT Installed </Custom>",
-            "<Custom Action='StopOverAHeldFile' Before='InstallValidate'> RoomlerHeldFiles AND NOT Installed </Custom>",
-            "<Custom Action='PutFilesBackOnRollback' After='AutostartBackOnRollback'> WIX_UPGRADE_DETECTED OR RoomlerUnlisted </Custom>",
-            "<Custom Action='MoveFilesAside' After='PutFilesBackOnRollback'> WIX_UPGRADE_DETECTED OR RoomlerUnlisted </Custom>",
-            "<Custom Action='SettleFilesAside' After='InstallFiles'> WIX_UPGRADE_DETECTED OR RoomlerUnlisted </Custom>",
+            "<Custom Action='LookFirst' Before='StopOverAHeldFile'> NOT Installed OR REINSTALL </Custom>",
+            "<Custom Action='StopOverAHeldFile' Before='HideFilesFromLook'> RoomlerHeldFiles AND (NOT Installed OR REINSTALL) </Custom>",
+            "<Custom Action='DaemonBackOnRollback' After='InstallInitialize'> WIX_UPGRADE_DETECTED OR RoomlerUnlisted OR REINSTALL \
+             OR (REMOVE=\"ALL\" AND NOT UPGRADINGPRODUCTCODE) </Custom>",
+            "<Custom Action='AutostartBackOnRollback' After='DaemonBackOnRollback'> WIX_UPGRADE_DETECTED OR RoomlerUnlisted OR REINSTALL \
+             OR (REMOVE=\"ALL\" AND NOT UPGRADINGPRODUCTCODE) </Custom>",
+            "<Custom Action='PutFilesBackOnRollback' After='AutostartBackOnRollback'> WIX_UPGRADE_DETECTED OR RoomlerUnlisted OR REINSTALL </Custom>",
+            "<Custom Action='MoveFilesAside' After='PutFilesBackOnRollback'> WIX_UPGRADE_DETECTED OR RoomlerUnlisted OR REINSTALL </Custom>",
+            "<Custom Action='SettleFilesAside' After='InstallFiles'> WIX_UPGRADE_DETECTED OR RoomlerUnlisted OR REINSTALL </Custom>",
+            "<Custom Action='StopOldDaemon' After='CleanupLegacyPerMachine'> WIX_UPGRADE_DETECTED OR RoomlerUnlisted OR REINSTALL </Custom>",
             // Before the old version's removal, which then meets no file in use. On the
             // condition of the steps it flushes: with one of them left in the script, that
             // removal ends every first install with Error 2613 (measured).
-            "<InstallExecute After='MoveFilesAside'>WIX_UPGRADE_DETECTED OR RoomlerUnlisted</InstallExecute>",
+            "<InstallExecute After='MoveFilesAside'>WIX_UPGRADE_DETECTED OR RoomlerUnlisted OR REINSTALL</InstallExecute>",
             // Whatever runs the launcher comes once every file is at its path again.
             "<Custom Action='SpareInstalledFiles' After='SettleFilesAside'>",
             "<Custom Action='CleanupLegacyPerMachine' After='SpareInstalledFiles'>",
-            "<Custom Action='ClearFilesAside' After='StopOldDaemon'> NOT Installed </Custom>",
+            "<Custom Action='ClearFilesAside' After='StopOldDaemon'> NOT Installed OR REINSTALL </Custom>",
         ] {
             assert_eq!(words.matches(want).count(), 1, "{want}");
         }
+    }
+
+    /// #5633 — our files are out of Windows Installer's own look and of nothing else: the
+    /// step before it and the one behind it name `InstallValidate` itself, no other step
+    /// does, and a run that ends in between puts them back. Never in an upgrade's removal
+    /// of the old product, and not where nobody can be asked.
+    #[test]
+    fn the_per_user_msi_hides_its_files_from_one_look_alone() {
+        let wxs = include_str!("../wix/main.wxs");
+        let words = wxs.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (id, entry) in [
+            ("HideFilesFromLook", "HideFilesFromLook"),
+            ("ShowFilesAfterLook", "ShowFilesAfterLook"),
+            ("ShowFilesOnCancel", "ShowFilesAfterLook"),
+            ("ShowFilesOnError", "ShowFilesAfterLook"),
+        ] {
+            let want = format!(
+                "<CustomAction Id='{id}' BinaryKey='RoomlerMsiCa' DllEntry='{entry}' \
+                 Execute='immediate' Return='ignore' />"
+            );
+            assert_eq!(words.matches(&want).count(), 1, "{want}");
+        }
+        for want in [
+            "<Custom Action='HideFilesFromLook' Before='InstallValidate'> (REMOVE=\"ALL\" OR REINSTALL) \
+             AND NOT UPGRADINGPRODUCTCODE AND UILevel &gt; 2 </Custom>",
+            "<Custom Action='ShowFilesAfterLook' After='InstallValidate'> RoomlerFilesHidden </Custom>",
+            "<Custom Action='ShowFilesOnCancel' OnExit='cancel'> RoomlerFilesHidden </Custom>",
+            "<Custom Action='ShowFilesOnError' OnExit='error'> RoomlerFilesHidden </Custom>",
+        ] {
+            assert_eq!(words.matches(want).count(), 1, "{want}");
+        }
+        assert_eq!(words.matches("Before='InstallValidate'").count(), 1);
+        assert_eq!(words.matches("After='InstallValidate'").count(), 1);
     }
 
     /// #3230 — the log role of the commands around those the MSIs run: the same
@@ -9195,7 +9252,7 @@ mod tests {
         // upgrade with Error 2613. Measured on signed candidates; ICE63 only warns.
         // #5348: only in an update.
         assert!(wxs.contains(
-            "<InstallExecute After='MoveFilesAside'>WIX_UPGRADE_DETECTED OR RoomlerUnlisted</InstallExecute>"
+            "<InstallExecute After='MoveFilesAside'>WIX_UPGRADE_DETECTED OR RoomlerUnlisted OR REINSTALL</InstallExecute>"
         ));
         assert!(wxs.contains("Schedule='afterInstallExecute'"));
     }

@@ -14,6 +14,8 @@
 //!   1603 twice would have the updater leave the release alone.
 //! - A run WITH administrator rights is not stopped: Windows Installer leaves the new file
 //!   to the next start of Windows there, and the run ends 3010.
+//! - A repair has the same look since #5631: it replaces files too, and one that another
+//!   program holds ended it half way.
 //! - Where the updater started the run, its daemon leaves a moment later. With Restart
 //!   Manager off for the package (#5355) Windows Installer goes through every module of
 //!   every process where a file of ours is open, for minutes on a busy PC (#5196). So the
@@ -65,7 +67,14 @@ pub trait Place {
     /// The files that the copy replaces and somebody holds, just now.
     fn held(&self) -> Vec<Held>;
     fn ask(&self, question: &str) -> Answer;
+    /// What the run is for, in the question's words.
+    fn what(&self) -> &'static str {
+        UPDATED
+    }
 }
+
+pub const UPDATED: &str = "updated";
+pub const REPAIRED: &str = "repaired";
 
 /// The files that end this run, or none where it goes on.
 pub fn look(m: &impl Place) -> Vec<Held> {
@@ -94,7 +103,7 @@ pub fn look(m: &impl Place) -> Vec<Held> {
             m.sleep(LOOK_EVERY);
         };
         m.log(&format!("look: {}", words(&held)));
-        if m.ask(&question(&held)) == Answer::GiveUp {
+        if m.ask(&question(&held, m.what())) == Answer::GiveUp {
             m.log("look: nothing was changed, and the installed version stays as it is");
             return held;
         }
@@ -102,7 +111,7 @@ pub fn look(m: &impl Place) -> Vec<Held> {
 }
 
 /// `roomlerd.exe is open in backup.exe`, for the log and the question.
-fn words(held: &[Held]) -> String {
+pub(crate) fn words(held: &[Held]) -> String {
     let one = |held: &Held| {
         let by = match &held.by[..] {
             [] => "another program".to_string(),
@@ -113,9 +122,9 @@ fn words(held: &[Held]) -> String {
     held.iter().map(one).collect::<Vec<_>>().join("; ")
 }
 
-fn question(held: &[Held]) -> String {
+fn question(held: &[Held], what: &str) -> String {
     format!(
-        "Roomler cannot be updated yet: {}. Close that program and choose Retry. \
+        "Roomler cannot be {what} yet: {}. Close that program and choose Retry. \
          With Cancel nothing changes, and the installed version stays.",
         words(held)
     )
@@ -130,14 +139,26 @@ pub fn names(held: &[Held]) -> String {
 /// Whether the copy replaces a file that is there, by Windows Installer's rule for a
 /// package whose files are not newer than their versions say: `there` and `new` are the
 /// versions of the two (`None` for a file that has none), `same` is whether two files
-/// without a version have one content.
-pub fn replaces(there: Option<&str>, new: Option<&str>, same: bool) -> bool {
+/// without a version have one content. `mode` is the run's `REINSTALLMODE`: a repair says
+/// there which files it replaces, and an update says nothing, which is the letter `o`.
+pub fn replaces(mode: &str, there: Option<&str>, new: Option<&str>, same: bool) -> bool {
+    let says = |letter: char| mode.to_ascii_lowercase().contains(letter);
+    // Only the letters `p` (a file that is missing) and `c` (one with a checksum, which
+    // no file of ours has), or none for files at all.
+    if !mode.is_empty() && !['o', 'e', 'd', 'a'].into_iter().any(says) {
+        return false;
+    }
     match (there, new) {
-        (Some(there), Some(new)) => numbers(there) < numbers(new),
+        _ if says('a') => true,
+        (Some(there), Some(new)) => {
+            let (there, new) = (numbers(there), numbers(new));
+            there < new || (says('e') && there == new) || (says('d') && there != new)
+        }
         (None, Some(_)) => true,
         // A file with a version stays where the new one has none.
         (Some(_), None) => false,
-        (None, None) => !same,
+        // For two without a version the letter `e` is not written down: as one that does.
+        (None, None) => !same || says('e'),
     }
 }
 
@@ -332,8 +353,77 @@ mod tests {
             (None, None, true, false),
             (None, None, false, true),
         ] {
-            assert_eq!(replaces(there, new, same), want, "{there:?} {new:?} {same}");
+            for update in ["", "omus"] {
+                let does = replaces(update, there, new, same);
+                assert_eq!(does, want, "{update} {there:?} {new:?} {same}");
+            }
         }
+    }
+
+    /// #5631 — `msiexec /f` and its letters, over the release that is installed: the same
+    /// versions and the same content.
+    #[test]
+    fn a_repair_replaces_what_its_mode_says() {
+        let program = |mode| replaces(mode, Some("0.4.275.0"), Some("0.4.275.0"), false);
+        let text = |mode| replaces(mode, None, None, true);
+        for (mode, want) in [
+            ("omus", (false, false)),
+            ("pecms", (true, true)),
+            ("PECMS", (true, true)),
+            ("amus", (true, true)),
+            ("dmus", (false, false)),
+            ("pus", (false, false)),
+            ("cus", (false, false)),
+            ("us", (false, false)),
+        ] {
+            assert_eq!((program(mode), text(mode)), want, "{mode}");
+        }
+        // One of another version, and a damaged text.
+        let newer = |mode| replaces(mode, Some("0.4.276.0"), Some("0.4.275.0"), false);
+        assert_eq!(["omus", "emus", "dmus", "amus"].map(newer), [false, false, true, true]);
+        assert!(replaces("omus", None, None, false));
+    }
+
+    /// The person is told what the run is for.
+    #[test]
+    fn the_question_names_an_update_and_a_repair() {
+        struct Repair(Run);
+        impl Place for Repair {
+            fn now(&self) -> Duration {
+                self.0.now()
+            }
+            fn sleep(&self, how_long: Duration) {
+                self.0.sleep(how_long);
+            }
+            fn log(&self, line: &str) {
+                self.0.log(line);
+            }
+            fn launcher(&self) -> bool {
+                self.0.launcher()
+            }
+            fn can_leave_it(&self) -> bool {
+                self.0.can_leave_it()
+            }
+            fn held(&self) -> Vec<Held> {
+                self.0.held()
+            }
+            fn ask(&self, question: &str) -> Answer {
+                self.0.ask(question)
+            }
+            fn what(&self) -> &'static str {
+                REPAIRED
+            }
+        }
+        let held = || Run {
+            held: Some((Duration::ZERO, secs(9999))),
+            ..a_run()
+        };
+        let update = held();
+        assert_eq!(names(&look(&update)), "roomlerd.exe");
+        assert!(update.asked.borrow()[0].starts_with("Roomler cannot be updated yet: "));
+        let repair = Repair(held());
+        assert_eq!(names(&look(&repair)), "roomlerd.exe");
+        assert!(repair.0.asked.borrow()[0].starts_with("Roomler cannot be repaired yet: "));
     }
 
     #[test]

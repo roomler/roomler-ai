@@ -123,7 +123,11 @@ impl Session {
     }
 
     fn hand_on(&self, value: &str) {
-        let (name, value) = (wide("CustomActionData"), wide(value));
+        self.set("CustomActionData", value);
+    }
+
+    fn set(&self, name: &str, value: &str) {
+        let (name, value) = (wide(name), wide(value));
         // SAFETY: null-terminated strings that outlive the call, and an open session.
         let rc = unsafe { MsiSetPropertyW(self.0, name.as_ptr(), value.as_ptr()) };
         assert_eq!(rc, 0, "handing it on");
@@ -244,6 +248,14 @@ fn a_step_leaves_no_thread_behind_and_the_dll_goes() {
     is(aside::MOVE_ACTION, false, true);
     std::fs::write(&file, "new").expect("the new one");
     is(aside::CLEAR_ACTION, true, false);
+
+    // #5633: what was hidden from Windows Installer's look is back, and only once.
+    std::fs::rename(&file, &away).expect("it is hidden");
+    session.set(aside::HIDDEN_PROPERTY, &run.encode());
+    is("ShowFilesAfterLook", true, false);
+    std::fs::rename(&file, &away).expect("not hidden by the installer");
+    is("ShowFilesAfterLook", false, true);
+    std::fs::rename(&away, &file).expect("as it was");
 
     // #5356: the uninstall's sweep, over a folder with nothing but the desktop app.
     let own = dir.join("own");
