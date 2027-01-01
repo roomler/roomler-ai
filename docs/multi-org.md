@@ -405,7 +405,7 @@ refusal would race it.
   frame, so it needed no forward-compatible pre-roll.
 - **The device.** The daemon logs `overlay: the server REFUSED our join` at ERROR and
   keeps the refusal in a process-global slot
-  ([`overlay.rs:1110-1120`](../agents/roomlerd/src/overlay.rs#L1110-L1120)). No overlay runtime
+  ([`overlay.rs:1121-1131`](../agents/roomlerd/src/overlay.rs#L1121-L1131)). No overlay runtime
   exists to hold it, because the runtime is exactly what never came up.
 - **`roomler status`** prints it
   ([`localclient.rs:2720-2742`](../agents/roomler-cli/src/localclient.rs#L2720-L2742)):
@@ -1272,7 +1272,7 @@ too ([fleet-rpc.md](fleet-rpc.md)). An SSH prompt shows no org line yet:
 | An org removes the device and adds it again while the daemon runs | Its loop ended with the removal, and the join starts it again. Where that join is what turns `overlay_multi_org` on, no loop starts, neither control connection nor mesh, until the daemon restarts; the web app's notice names the restart. Before, it stayed offline there until the daemon restarted | #5343 |
 | Pod roll | Every org's WS reconnects independently and re-lands on the current LB hash; rc/tunnel/media/derp rehome per the S6 cluster layer | P1 + S6 |
 | Half-open WS (middlebox ACKs pings after the upstream leg dies) | Per-connection receive-liveness deadline (rc.293): no inbound frames for 80–90 s ⇒ reconnect | pre-existing, per-org since P1 |
-| A netstack org's loopback SOCKS port is still held when its front starts | The front waits it out with a bind retry that doubles from 1 s to 30 s. It WARNs on the first failure and every 10th, and the stack logs `socks_front="not bound yet"` until the bind succeeds (`agents/roomlerd/src/overlay.rs:959-1018`). Before the fix it tried ONCE, and the org had no front until the next daemon restart while its log said the stack was up. The holder, measured on Windows: across a self-update, the post-install watcher held an inherited copy of the old front's socket, now impossible (`docs/remote-control.md`, the watcher) | #2836 |
+| A netstack org's loopback SOCKS port is still held when its front starts | The front waits it out with a bind retry that doubles from 1 s to 30 s. It WARNs on the first failure and every 10th, and the stack logs `socks_front="not bound yet"` until the bind succeeds (`agents/roomlerd/src/overlay.rs:970-1029`). Before the fix it tried ONCE, and the org had no front until the next daemon restart while its log said the stack was up. The holder, measured on Windows: across a self-update, the post-install watcher held an inherited copy of the old front's socket, now impossible (`docs/remote-control.md`, the watcher) | #2836 |
 | Redis down | Presence sweeper aborts rather than mass-emitting from a partial view; per-pod fan-out degrades to pod-local; the UI's slow poll is the belt | P4 |
 | Agent crash mid-renumber | Node rows are written before the network row, so the worst case is nodes already on new addresses with the network still describing the old range — re-running the renumber is idempotent from there | P2b |
 | Renumber loses the block-allocation race | The old block is already quarantined and the network keeps its old CIDR — safe, and the retry allocates above | P2b |
@@ -1328,7 +1328,7 @@ too ([fleet-rpc.md](fleet-rpc.md)). An SSH prompt shows no org line yet:
   module with it; each organization now gets its own adapter. The CI step
   that ran it ran no test from then until `tun_kernel_tests` came back with
   one about the overlay TUN's descriptor
-  (`agents/roomlerd/src/overlay.rs:1553`, root +
+  (`agents/roomlerd/src/overlay.rs:1568`, root +
   `ROOMLER_TUN_KERNEL_TEST=1`, a named skip everywhere else). The step,
   "Overlay TUN against real kernel networking", now fails unless the test
   ran.

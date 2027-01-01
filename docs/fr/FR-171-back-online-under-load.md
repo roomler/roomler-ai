@@ -237,7 +237,8 @@ A start dials the address at which its server answered last, when the lookup of 
 - **The name is checked as ever.** Whatever address is dialled, TLS asks for the server's name. A server without TLS, or
   one named by an address, gets none of this.
 - **One source.** The daemon's memory of names learns the address the connection stands on, as old as can be: `/derp`
-  goes there too, what an exit node's default route leaves out has it, and any lookup's answer replaces it.
+  goes there too, and any lookup's answer replaces it. What an exit node's default route leaves out begins with it and
+  [follows the name from there](../overlay-exit-nodes.md#the-servers-addresses-follow-its-name-fr-171).
 - **The 2 s.** In 1200 lookups of public names on four hosted systems, each after the cache was emptied, none took 2 s
   and four took over 1 s. Windows and macOS ask again 1 s after a question that was lost, and had their answer after
   1.0 s, 40 of 40. Linux' systemd-resolved asks again after 5 s, so there one lost question is enough to dial the address
@@ -261,6 +262,8 @@ A start dials the address at which its server answered last, when the lookup of 
 |---|---|
 | the server has moved since (step 8) | the dial to the old address fails or hangs, and the lookup's address is dialled as soon as it is known, as today |
 | the server is there and restarts at that moment | that dial fails, the loop pauses as after any other, and the next dial goes there again |
+| the lookup fails, and an address of before takes the connection without a word | that dial lasts to its end at 30 s, and the next lookup is asked only then: the device can be back up to about 15 s later than without this step. It is so for each such dial, and never for good |
+| the server has moved, and the old one still answers with its name proven | the device connects there and stays until that connection ends. What is kept has no age. A server that is given up has to be stopped, as for every device that was connected to it at the move |
 | another machine is at the old address now, or the laptop is in a network with the same private address | it cannot prove the server's name, so it is told nothing; an answer of its own is not taken for the server's |
 | a VPN, a middlebox or split DNS gives the name another address here | that lookup answers, and its address is dialled. A lookup slower than 2 s meets the address of the network before: it stands only if the server is really there |
 | a person changes `server_url` | what is kept is by host and port, so the new server has nothing kept until it was reached once |

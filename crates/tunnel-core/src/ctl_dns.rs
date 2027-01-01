@@ -22,7 +22,9 @@
 //! FR-171 — a control WS can stand before the first lookup of its server's name has
 //! answered, on an address kept from the last run. That address is known here from
 //! then on ([`reached`]): it is old from the start, and any lookup's answer
-//! replaces it.
+//! replaces it. What an exit's default route leaves out follows the names here
+//! ([`addresses`]), and an address that a connection stands on is known too
+//! ([`stands_on`]).
 //!
 //! FR-48 still holds: within [`TTL`] nothing is looked up at all. Each lookup is
 //! a blocking `getaddrinfo` on a thread of its own (#5364), which no stop waits for
@@ -39,8 +41,9 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -108,6 +111,10 @@ struct Entry {
     addrs: Vec<SocketAddr>,
     /// Answered from memory, without a lookup, until then.
     until: Instant,
+    /// Whether a lookup has said so. Otherwise a connection stands there ([`reached`]).
+    looked_up: bool,
+    /// Asked for while an exit had the default route ([`ThroughExit`]).
+    through_exit: bool,
 }
 
 /// A lookup that has not ended.
@@ -117,6 +124,7 @@ struct Asked {
     since: Instant,
     /// A sign had it asked, and not the rule, which does not count it.
     by_sign: bool,
+    through_exit: bool,
     outcome: watch::Sender<Option<Answer>>,
 }
 
@@ -139,7 +147,7 @@ impl Name {
 
     /// Keeps the answer of the lookup `turn`, and gives it to everybody who waits for
     /// one that is still out: nothing newer has answered them.
-    fn learn(&mut self, turn: u64, addrs: Vec<SocketAddr>) {
+    fn learn(&mut self, turn: u64, addrs: Vec<SocketAddr>, through_exit: bool) {
         for asked in &self.out {
             tell(asked, Ok(addrs.clone()));
         }
@@ -147,6 +155,8 @@ impl Name {
         self.known = Some(Entry {
             addrs,
             until: Instant::now() + TTL,
+            looked_up: true,
+            through_exit,
         });
     }
 }
@@ -250,7 +260,25 @@ impl CtlDns {
         name.known = Some(Entry {
             addrs: vec![addr],
             until: Instant::now(),
+            looked_up: false,
+            through_exit: false,
         });
+    }
+
+    /// What [`addresses`] does.
+    fn addresses(self: &Arc<Self>, hostport: &str) -> Addresses {
+        let mut names = self.lock();
+        let Some(known) = names.get(hostport).and_then(|n| n.known.as_ref()) else {
+            return Addresses::default();
+        };
+        let now = Addresses {
+            ips: known.addrs.iter().map(|a| a.ip().to_canonical()).collect(),
+            through_exit: known.through_exit,
+        };
+        if !known.looked_up && Instant::now() >= known.until {
+            let _ = self.ask(&mut names, hostport, Who::Other);
+        }
+        now
     }
 
     /// Joins the newest lookup of `hostport` that is out, or starts one beside it
@@ -282,6 +310,7 @@ impl CtlDns {
             turn,
             since: Instant::now(),
             by_sign,
+            through_exit: ThroughExit::now(),
             outcome,
         });
         let this = Arc::clone(self);
@@ -314,7 +343,7 @@ impl CtlDns {
             Ok(addrs) if turn > name.known_from => {
                 debug!(%hostport, count = addrs.len(), "ctl_dns: resolved");
                 tell(&ended, Ok(addrs.clone()));
-                name.learn(turn, addrs);
+                name.learn(turn, addrs, ended.through_exit);
             }
             Ok(_) => debug!(%hostport, "ctl_dns: an old lookup's answer came after a newer one's"),
             Err(e) => {
@@ -404,6 +433,85 @@ pub fn reached(hostport: &str, addr: SocketAddr) {
     global().reached(hostport, addr)
 }
 
+/// What is known of a name's addresses ([`addresses`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Addresses {
+    pub ips: Vec<IpAddr>,
+    /// The lookup was asked while an exit had the default route, so what answered it
+    /// may be on the exit's side, and mean an address that is on that side too.
+    pub through_exit: bool,
+}
+
+/// FR-171 — the addresses of `hostport` as they are known now, for what has to follow
+/// them (an exit's default route leaves them out). Nobody waits here. As long as no
+/// lookup has answered yet, one is asked for behind the caller: nobody else asks while
+/// the connection stands.
+pub fn addresses(hostport: &str) -> Addresses {
+    global().addresses(hostport)
+}
+
+/// How many connections of this process to its servers stand on each address.
+fn standing() -> std::sync::MutexGuard<'static, HashMap<IpAddr, usize>> {
+    static STANDING: OnceLock<Mutex<HashMap<IpAddr, usize>>> = OnceLock::new();
+    let standing = STANDING.get_or_init(Default::default);
+    standing.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A connection stands on an address for as long as this lives ([`stands_on`]).
+#[must_use = "the address is in use for as long as this lives"]
+#[derive(Debug)]
+pub struct StandsOn(IpAddr);
+
+impl Drop for StandsOn {
+    fn drop(&mut self) {
+        let mut standing = standing();
+        if let Some(count) = standing.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 {
+                standing.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// FR-171 — a connection to a server of ours stands on `address`: whatever its name's
+/// lookups say from now on, the way there stays as it is ([`in_use`]).
+pub fn stands_on(address: IpAddr) -> StandsOn {
+    let address = address.to_canonical();
+    *standing().entry(address).or_default() += 1;
+    StandsOn(address)
+}
+
+/// Whether a connection of ours stands on `address` ([`stands_on`]).
+pub fn in_use(address: IpAddr) -> bool {
+    standing().contains_key(&address.to_canonical())
+}
+
+/// How many exits have the default route.
+static THROUGH_EXIT: AtomicUsize = AtomicUsize::new(0);
+
+/// An exit has this host's default route for as long as this lives, and lookups go
+/// through it.
+#[derive(Debug)]
+pub struct ThroughExit(());
+
+impl ThroughExit {
+    pub fn begin() -> Self {
+        THROUGH_EXIT.fetch_add(1, Ordering::SeqCst);
+        Self(())
+    }
+
+    fn now() -> bool {
+        THROUGH_EXIT.load(Ordering::SeqCst) > 0
+    }
+}
+
+impl Drop for ThroughExit {
+    fn drop(&mut self) {
+        THROUGH_EXIT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Record an answer learned some other way, trusted for [`TTL`]. Its test use
 /// is a name no resolver will ever answer, served from memory.
 pub fn remember(hostport: &str, addrs: &[SocketAddr]) {
@@ -412,7 +520,7 @@ pub fn remember(hostport: &str, addrs: &[SocketAddr]) {
     }
     let mut names = global().lock();
     let name = names.entry(hostport.to_string()).or_default();
-    name.learn(name.last, addrs.to_vec());
+    name.learn(name.last, addrs.to_vec(), ThroughExit::now());
 }
 
 /// `host:port` for `host`, bracketing a v6 literal.
@@ -430,7 +538,6 @@ mod os_resolver_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::oneshot;
 
     fn addr(s: &str) -> SocketAddr {
@@ -466,6 +573,8 @@ mod tests {
         name.known = Some(Entry {
             addrs: addrs.to_vec(),
             until,
+            looked_up: true,
+            through_exit: false,
         });
     }
 
@@ -759,6 +868,88 @@ mod tests {
         dns.reached(SERVER, stands_on);
         assert_eq!(dns.resolve(SERVER, Who::Dial).await, [answer]);
         assert_eq!(hand.asked(), 1, "the answer keeps its time");
+    }
+
+    /// FR-171 — what follows a name's addresses asks for them and waits for nobody. As
+    /// long as only a connection has said where the server is, that keeps a lookup going:
+    /// one at a time, and after one that failed the next in a minute. Once a lookup has
+    /// answered, nothing more is asked here, however old the answer.
+    #[tokio::test(start_paused = true)]
+    async fn whoever_follows_a_name_has_it_looked_up_until_there_is_an_answer() {
+        let (dns, hand) = ByHand::dns();
+        assert_eq!(dns.addresses(SERVER), Addresses::default());
+        assert_eq!(hand.asked(), 0, "a name nobody has dialled");
+        dns.reached(SERVER, server_at(1));
+        let ips = |dns: &Arc<CtlDns>| dns.addresses(SERVER).ips;
+        for _ in 0..3 {
+            assert_eq!(ips(&dns), [server_at(1).ip()]);
+        }
+        assert_eq!(hand.asked(), 1);
+        hand.end(1, Err(io::ErrorKind::TimedOut.into())).await;
+        for _ in 0..11 {
+            assert_eq!(ips(&dns), [server_at(1).ip()]);
+            later(5).await;
+        }
+        assert_eq!(hand.asked(), 1, "it has just failed");
+        later(5).await;
+        ips(&dns);
+        assert_eq!(hand.asked(), 2);
+
+        hand.end(2, Ok(vec![server_at(2), server_at(3)])).await;
+        for _ in 0..3 {
+            assert_eq!(ips(&dns), [server_at(2).ip(), server_at(3).ip()]);
+            later(TTL.as_secs()).await;
+        }
+        assert_eq!(hand.asked(), 2);
+    }
+
+    /// FR-171 — an answer is of the side that it was asked from, whenever it comes: a
+    /// lookup asked while an exit had the default route, answered after that. One asked
+    /// while none had it says that.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_says_whether_it_was_asked_through_an_exit() {
+        let (dns, hand) = ByHand::dns();
+        dns.reached(SERVER, server_at(1));
+        dns.distrust(SERVER);
+        later(JOINED.as_secs()).await;
+        let exit = ThroughExit::begin();
+        dns.distrust(SERVER);
+        drop(exit);
+        let asked = |a: &Asked| a.through_exit;
+        let asked: Vec<bool> = dns.lock()[SERVER].out.iter().map(asked).collect();
+        // Another test of this process can have an exit of its own for a moment.
+        assert!(asked.len() == 2 && asked[1], "{asked:?}");
+        for (n, through_exit) in asked.into_iter().enumerate() {
+            hand.end(n + 1, Ok(vec![server_at(9)])).await;
+            assert_eq!(dns.addresses(SERVER).through_exit, through_exit, "{n}");
+        }
+
+        let since = std::time::Instant::now();
+        loop {
+            let (dns, _hand) = ByHand::dns();
+            dns.reached(SERVER, server_at(1));
+            dns.distrust(SERVER);
+            if !dns.lock()[SERVER].out[0].through_exit {
+                break;
+            }
+            assert!(since.elapsed() < Duration::from_secs(10), "never without");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// FR-171 — an address is in use for as long as a connection stands on it, whichever
+    /// of several, and in whichever form it was written.
+    #[test]
+    fn an_address_is_in_use_until_the_last_connection_there_ends() {
+        let (address, mapped) = ("198.51.100.77", "::ffff:198.51.100.77");
+        let (address, mapped): (IpAddr, IpAddr) =
+            (address.parse().unwrap(), mapped.parse().unwrap());
+        assert!(!in_use(address));
+        let (control, derp) = (stands_on(address), stands_on(mapped));
+        drop(control);
+        assert!(in_use(address) && in_use(mapped));
+        drop(derp);
+        assert!(!in_use(address) && !in_use(mapped));
     }
 
     /// #5385 — a dial by a name that nothing has resolved: it waits as long as before

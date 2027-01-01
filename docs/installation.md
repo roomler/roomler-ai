@@ -6102,7 +6102,7 @@ restart onto a replaced binary, and a Mac's update helper, through
   built in P2b1b); one that routes only other addresses holds none.
 - **The route to the server** (FR-156 P2b1b). Its address is the TCP peer of
   each control socket, noted at the connect (`note_control_peer`,
-  `agents/roomlerd/src/ws_connect.rs:590`): the last one per server (a redial
+  `agents/roomlerd/src/ws_connect.rs:604`): the last one per server (a redial
   goes where the last connect went), each address once, for at most 8 servers
   (`CONTROL_PEERS_CAP`, `netstate.rs:611`), and never a loopback peer.
   The control socket dials no HTTP proxy, so the peer is the server's own

@@ -747,7 +747,11 @@ mod tun_kernel_tests {
                 let kept = LastAddresses::beside(&config).of(&first);
                 kept.first().map(|(at, _)| *at) == Some(at(8445))
             });
+            // An exit node leaves that address out for as long as the connection stands.
+            let stands = || ctl_dns::in_use(at(8445).ip());
+            within("the connection counts", 5, &stands);
             rt.block_on(device.stop());
+            within("it has ended", 5, &|| !stands());
 
             // The next start. Its server is where the first one was, at another port, and
             // the resolver says nothing any more: its questions go to a silent one.
@@ -760,6 +764,39 @@ mod tun_kernel_tests {
             let took = within("the next start", 20, &|| asked.load(Ordering::SeqCst) > 0);
             eprintln!("{NAME}: the server heard from it after {took:?}");
             rt.block_on(device.stop());
+            rt.shutdown_background();
+        });
+    }
+
+    /// FR-171 — the relay's connection stands on an address of the server too, and an exit
+    /// can be carried by it: that address is in use for as long as it is open.
+    #[test]
+    fn the_relays_connection_counts_as_one_that_stands() {
+        const NAME: &str = "the_relays_connection_counts_as_one_that_stands";
+        const HOST: &str = "server.t5576derp.test";
+        alone(NAME, |rt, _silent| {
+            let at = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 7), 8447));
+            let (certificate, _) = tls_server(&rt, at, HOST, true);
+            trusts(&[&certificate]);
+            let server = format!("{HOST}:8447");
+            ctl_dns::remember(&server, &[at]);
+            let in_use_is = |wanted: bool| {
+                let since = Instant::now();
+                while ctl_dns::in_use(at.ip()) != wanted {
+                    assert!(since.elapsed() < SOON * 10, "in use: not {wanted} in time");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+            in_use_is(false);
+            let (mux, frames) = tunnel_core::transport::derp::DerpMux::new([9u8; 32]);
+            let (ws_url, token) = (
+                format!("wss://{server}/ws"),
+                crate::token_slot::TokenSlot::new("tok"),
+            );
+            rt.block_on(async { crate::derp::spawn(&ws_url, token, "t1", &mux, frames) });
+            in_use_is(true);
+            drop(mux);
+            in_use_is(false);
             rt.shutdown_background();
         });
     }

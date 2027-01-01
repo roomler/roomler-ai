@@ -514,12 +514,18 @@ fn proven_by_name(uri: &Uri) -> Option<String> {
     (!literal).then(|| tunnel_core::ctl_dns::hostport(&host, port))
 }
 
-/// FR-171 — keeps the address that the control connection `ws` to `url` stands on.
-pub(crate) fn keep_address(last: &LastAddresses, url: &str, ws: &Ws) {
+/// FR-171 — keeps the address that the control connection `ws` to `url` stands on, for
+/// the next start, and has it count as in use meanwhile ([`stands`]).
+pub(crate) fn keep_address(
+    last: &LastAddresses,
+    url: &str,
+    ws: &Ws,
+) -> Option<tunnel_core::ctl_dns::StandsOn> {
     let server = url.parse::<Uri>().ok().and_then(|uri| proven_by_name(&uri));
     if let (Some(server), Some(address)) = (server, tcp_peer(ws)) {
         last.reached(&server, address);
     }
+    stands(ws)
 }
 
 /// FR-22 P6 — the switch for the control loops' path wake: `ws_path_wake` in
@@ -579,6 +585,14 @@ fn upgraded(front: &str) {
 /// the OS no longer knows it (the connection has already ended).
 pub fn tcp_peer(ws: &Ws) -> Option<std::net::SocketAddr> {
     ws.get_ref().get_ref().peer_addr().ok()
+}
+
+/// FR-171 — the address that `ws` stands on is in use for as long as what this returns
+/// lives, so an exit's default route goes on leaving it out. For a connection that stays:
+/// the control connection and `/derp`. A dial needs none, for an address is left out for
+/// a while after its last use.
+pub(crate) fn stands(ws: &Ws) -> Option<tunnel_core::ctl_dns::StandsOn> {
+    tcp_peer(ws).map(|address| tunnel_core::ctl_dns::stands_on(address.ip()))
 }
 
 /// FR-156 P2b1b — a control socket to `url` is connected: netstate keeps the

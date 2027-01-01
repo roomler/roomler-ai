@@ -111,6 +111,10 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 - ⚠️ **The address of before (`last_address.rs`, FR-171) is dialled only where TLS proves the server's name**, and only an open websocket makes it count: whoever is at that address now may say anything.
   - `ctl_dns` learns it (`reached`), so the control connection, `/derp` and the list of what an exit's default route leaves out have ONE source. A second store of the server's address would let them differ.
   - That list is asked for by the host and port that is dialled, never by `:443`.
+- ⚠️ **That list follows the names at every pass of the exit's gate** (`ExitRoutingState::servers`): new addresses in first, those that left out last, 30 min after their last use (`SERVER_ADDRESS_KEPT`), and at most 16, of one answer too.
+  - ⚠️ An address that only a lookup named never holds the exit back and never takes it down. The gate asks for the start's list, for what a connection stands on, and for the relays' addresses (`must`).
+  - A new connection to a server that lasts holds `ws_connect::stands` for as long as it is open. Without it an exit's route takes over its address under it.
+  - ⚠️ A private address from a lookup asked through the exit is left out on purpose: it means a machine on the exit's side, and a pin to the uplink would keep the control connection away for good.
 
 #### MagicDNS on a Mac (`docs/magicdns.md`, "macOS: port 53 is the virtual machines'")
 
