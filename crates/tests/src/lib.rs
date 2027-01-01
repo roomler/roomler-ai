@@ -195,6 +195,9 @@ mod billing_tests;
 mod cluster_tests;
 #[cfg(test)]
 mod cors_tests;
+/// #5600 — a server whose database does not answer still answers its devices.
+#[cfg(test)]
+mod database_away_tests;
 /// #4600 — the DERP socket's receive deadline on real servers: a node gone
 /// silent is ended and its registration let go, a healthy idle node stays, a
 /// socket that never registers is ended, and the end of an old socket leaves a
@@ -375,9 +378,6 @@ mod overlay_fan_log_tests;
 mod overlay_first_join_tests;
 #[cfg(test)]
 mod overlay_growth_tests;
-/// #5600 — a server whose database does not answer still answers its devices.
-#[cfg(test)]
-mod database_away_tests;
 /// #5564 — a device that joins beside another ends with it, whichever of the
 /// server's messages was made first.
 #[cfg(test)]
