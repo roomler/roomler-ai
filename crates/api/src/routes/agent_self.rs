@@ -105,8 +105,9 @@ fn presence_str(p: AgentPresence) -> &'static str {
 /// insist on.
 #[cfg(feature = "network")]
 async fn visibility(state: &AppState, agent: &HostAuthAgent) -> Result<Visibility, ApiError> {
-    use roomler_ai_mod_network::overlay::{
-        NodeIdentity, current_node, reachability, shape_full_netmap,
+    use roomler_ai_mod_network::{
+        network_view::NetworkView,
+        overlay::{NodeIdentity, current_node, shape_full_netmap},
     };
 
     let Some(network) = state.modules.network.as_ref() else {
@@ -135,27 +136,22 @@ async fn visibility(state: &AppState, agent: &HostAuthAgent) -> Result<Visibilit
         return Ok(Visibility::self_only("no_node", stored_mode));
     };
 
-    let all = network
-        .overlay_nodes
-        .list_active_in_network(agent.tenant_id, network_id)
-        .await?;
-    let reach = reachability(network, &all).await;
-    let shaped = shape_full_netmap(network, &self_node, &all, &reach).await;
+    let view = NetworkView::read(network, agent.tenant_id, network_id, false).await?;
     // Only the id and the presence verdict leave the shaped peers.
-    let visible: HashMap<bson::oid::ObjectId, bool> = shaped
-        .peers
+    let visible: HashMap<bson::oid::ObjectId, bool> = shape_full_netmap(&view, &self_node)
         .iter()
         .map(|p| (p.node_id, p.reachable))
         .collect();
-    let self_reachable = reach.get(&self_id).copied().unwrap_or(true);
-    let mut nodes: Vec<(OverlayNode, bool)> = all
-        .into_iter()
+    let self_reachable = view.is_there(&self_node);
+    let mut nodes: Vec<(OverlayNode, bool)> = view
+        .nodes()
+        .iter()
         .filter_map(|n| {
             let id = n.id?;
             if id == self_id {
-                Some((n, self_reachable))
+                Some((n.clone(), self_reachable))
             } else {
-                visible.get(&id).map(|up| (n, *up))
+                visible.get(&id).map(|up| (n.clone(), *up))
             }
         })
         .collect();
@@ -164,7 +160,7 @@ async fn visibility(state: &AppState, agent: &HostAuthAgent) -> Result<Visibilit
     }
     Ok(Visibility {
         overlay: "ok",
-        acl_mode: acl_mode_str(shaped.acl.mode),
+        acl_mode: acl_mode_str(view.acl().mode),
         self_node_id: Some(self_id.to_hex()),
         nodes: Some(nodes),
     })

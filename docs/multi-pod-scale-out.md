@@ -367,7 +367,7 @@ connection that one lost packet only delays. No number refuses boot (a value tha
 fails the settings load, as it does for every number setting): a pod that will not start holds a
 roll. Both at 0 is the crate's default `ConnectionManager` with no outer timeout and no
 replacement, restored by a setting on the deployment and a restart, with no new image
-(`crates/config/src/settings.rs:1545-1557`). The boot line `Redis Pub/Sub publisher connected`
+(`crates/config/src/settings.rs:1557-1569`). The boot line `Redis Pub/Sub publisher connected`
 names the bounds in use, `response_timeout_ms` and `connection_timeout_ms` (0 is no bound), and
 `addr`, Redis's host and port (`crates/core/src/ws/redis_pubsub.rs:576-603`).
 
@@ -455,7 +455,7 @@ whatever its cause, and what heals a write applied behind a lost reply, or one t
 | Fan-out on `roomler:ws` (`crates/core/src/ws/dispatcher.rs:55`, `:110`, `:164`) | PUBLISH | logged; users on other pods miss that one event (at-most-once, never retried); the request that sent it still answers (a chat post: 200 in 3.0 s). `typing:*` comes from a socket's read loop, so it goes through a queue and holds no frame behind it (`publish_behind`, #4062): in order, 256 events at most, and none older than 5 s is sent | delivered: nothing to heal |
 | Online registry (`crates/core/src/ws/redis_pubsub.rs:150`, `:169`) | SADD + EXPIRE, SREM | logged; the 30 s heartbeat (`crates/api/src/state.rs:476`) writes it again | the 90 s TTL |
 | Push gate (`crates/core/src/notify.rs:39`) | EXISTS | read as offline: the web push (and a mention's email) is sent | — |
-| Agent presence (`crates/modules/fleet/src/socket.rs:634`, `:1184`, `:1365`, `:1369`; `presence.rs:281`) | SET EX 90, compare-DEL, EXISTS, MGET | logged; a heartbeat's refresh runs beside the socket's read loop, one at a time, so the device's next frame never waits for it (#4062); a teardown announces the device offline and the next sweep (≤ 30 s) corrects it; the sweep skips a cycle | the next heartbeat, or the 90 s TTL |
+| Agent presence (`crates/modules/fleet/src/socket.rs:637`, `:1261`, `:1488`, `:1492`; `presence.rs:281`) | SET EX 90, compare-DEL, EXISTS, MGET | logged; a heartbeat's refresh starts as the heartbeat is read (#5600) and runs beside the socket's read loop, one at a time, so the device's next frame never waits for it (#4062); a teardown announces the device offline and the next sweep (≤ 30 s) corrects it; the sweep skips a cycle | the next heartbeat, or the 90 s TTL |
 | Cycle claims (`try_claim`, `redis_pubsub.rs:287`: alerts, org daily, stats rollup, presence sweep, ephemeral reaper, relay allowance, RC resume sweep, SaaS pulls) | SET NX EX | that pod skips the cycle | the claim is held and run by nobody until its TTL ends: one cycle (the org daily: that day's run, recomputed the next day) |
 | TURN usage dedupe (`crates/core/src/turn_bytes.rs:101`) | SET NX EX 7 d | warn, the total is not booked | **lasting**: that total is never booked |
 | Relay load baseline (`crates/core/src/relay_load.rs:521`) | advance_baseline (Lua) | logged, the poll goes on | **lasting**: that delta is never booked |

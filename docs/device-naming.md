@@ -43,7 +43,7 @@ equal.
 `display_name` still never enters the netmap, so `PeerInfo.name` — the NAME
 `roomler peers` prints — is the MagicDNS label, and neither resolver a typed
 selector reaches knows a display name: the server's exec/SSH target resolver
-(`crates/modules/fleet/src/socket.rs:1565` `resolve_exec_target`: hex id → exact
+(`crates/modules/fleet/src/socket.rs:1662` `resolve_exec_target`: hex id → exact
 `agents.name` → case-insensitive `agents.name`) or the daemon's ping resolver
 (`agents/roomlerd/src/localapi_state.rs:917` `resolve_overlay`: literal address
 → mesh label, whole or first label). The CLI closes the gap **on the client**,
@@ -107,6 +107,18 @@ flowchart TD
 > visible device's id where the server alone would have resolved the name to
 > the hidden one. Whichever device is addressed, the server still applies every
 > exec/SSH gate; the CLI only ever chooses which selector string to send.
+
+## Devices of one machine name
+
+Copies of one image have one hostname, and each has a label of its own. The first one that
+joins is `pc`, and the next ones take the lowest free number: `pc-2`, `pc-3`. Where several
+join at the same moment, the ones that lose a name take their own ordinal in the network
+instead, the number their address is made from: `pc-37`. So the numbers can have gaps. Seldom
+that one is taken as well, and the label is `pc-n37`, or has the time behind it. Each is one
+DNS label of at most 63 characters, for which a long hostname gives way at its end. A label
+stays with its device when it joins again
+([`overlay-communication.md`](overlay-communication.md#address-leases--allocation-and-release),
+#5580).
 
 ## Renaming a device
 

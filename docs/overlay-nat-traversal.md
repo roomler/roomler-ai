@@ -1194,7 +1194,7 @@ coordinator reads it when it **builds** a link. A healthy link never asked again
 so a pair on TURN kept TURN after the server re-stamped it DERP, until it happened
 to churn. Two stamps make that wrong: FR-115 P4c-1's, when an org crosses its relay
 allowance (TURN is not throttled, DERP is), and P7's churn pin, which rides the
-same verdict (`fan_pair_verdicts`). `RelayCoordinator::stamp_to_derp`
+same verdict (`teller::pair`). `RelayCoordinator::stamp_to_derp`
 (`crates/tunnel-core/src/overlay/relay_link.rs`), asked from the keep-the-relay
 paths of `install_peers` (`maybe_probe_stamp_to_derp`,
 `crates/tunnel-core/src/overlay/runtime/establish.rs`), builds the DERP carrier

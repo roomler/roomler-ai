@@ -416,7 +416,7 @@ async fn a_refresh_under_way_does_not_hold_the_devices_teardown() {
     while agents.find_one(beaten.clone()).await.unwrap().is_none() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // The refresh is the handler's last step.
+    // The refresh starts as the beat is read, ahead of the row's write (#5600).
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(redis.timeouts(), 0, "too slow a machine for this cell");
 

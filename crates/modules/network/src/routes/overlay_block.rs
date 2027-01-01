@@ -1421,7 +1421,7 @@ pub async fn orphans(
         let mut released = Vec::new();
         if !body.dry_run {
             for n in &nodes {
-                if crate::overlay::release_overlay_node(
+                if crate::overlay::release_and_go_on(
                     &state,
                     n,
                     "orphaned network: the tenant row no longer exists (FR-54)",
@@ -1432,6 +1432,7 @@ pub async fn orphans(
                     released.push(n.name.clone());
                 }
             }
+            crate::teller::settled(&state, net.tenant_id, network_id).await;
             warn!(
                 admin = %auth.user_id, tenant = %net.tenant_id, cidr = %net.cidr,
                 released = released.len(),

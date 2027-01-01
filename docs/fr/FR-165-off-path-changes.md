@@ -116,7 +116,7 @@ Three comments rest on "at most one Major per 120 s" and move with the phase tha
   - `MAJOR network change — probing the control WS now` (`signaling.rs:3293`);
   - the race's record (`handover.rs:70-71`);
   - on the pods, `agent WS closed before its hello: an unused hand-over probe`
-    (`crates/modules/fleet/src/socket_end.rs:208`).
+    (`crates/modules/fleet/src/socket_end.rs:212`).
 
   It reads them on the racing device and on three other kinds of host: a cluster node, a Docker host and a WSL host.
   The reader is `scripts/netchange-read.cjs` (`docs/production-mongo-reads.md` §12); the pods' line is in their logs.

@@ -16,6 +16,7 @@
 
 use crate::agent_presence_tests::enroll;
 use crate::fixtures::{seed::SeededTenant, test_app::TestApp};
+use crate::overlay_reading_tests::on_a_counted_database;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bson::{doc, oid::ObjectId};
 use futures::{SinkExt, StreamExt};
@@ -234,7 +235,10 @@ impl Rig {
     /// `relay_rpc` = whether the relay's hello advertises `relay-server`;
     /// `a_primary` = what `a`'s join says about its org.
     pub(crate) async fn up(slug: &str, relay_rpc: bool, a_primary: Option<bool>) -> Self {
-        let app = TestApp::spawn().await;
+        Self::on(TestApp::spawn().await, slug, relay_rpc, a_primary).await
+    }
+
+    async fn on(app: TestApp, slug: &str, relay_rpc: bool, a_primary: Option<bool>) -> Self {
         let seeded = app.seed_tenant(slug).await;
         let (a_agent, a_tok) = enroll(&app, &seeded, &format!("{slug}-a")).await;
         let (b_agent, b_tok) = enroll(&app, &seeded, &format!("{slug}-b")).await;
@@ -661,30 +665,41 @@ async fn every_refusal_is_audited_with_its_reason() {
         );
         rig.assert_nothing_pushed_to_a().await;
     }
-    // Unreadable policies: fail CLOSED, with the reason that says so.
+    // Policies that the database does not give: fail CLOSED, with the reason
+    // that says so. The driver asks a second time before it gives up.
     {
-        let mut rig = Rig::up("mint-unread", true, Some(true)).await;
+        let (app, stall) = on_a_counted_database().await;
+        let mut rig = Rig::on(app, "mint-unread", true, Some(true)).await;
         rig.arm().await;
         let tid = ObjectId::parse_str(&rig.seeded.tenant_id).unwrap();
-        rig.app
-            .db
-            .collection::<bson::Document>("overlay_policies")
-            .insert_one(doc! {
-                "tenant_id": tid,
-                "name": "broken",
-                "enabled": true,
-                "sources": "not-an-array",
-                "via": [],
-                "destinations": [],
-                "created_at": bson::DateTime::now(),
-                "updated_at": bson::DateTime::now(),
-                "deleted_at": null,
-            })
-            .await
-            .unwrap();
+        for _ in 0..2 {
+            stall.lose_request_where("find", "overlay_policies", doc! { "tenant_id": tid });
+        }
         rig.request().await;
         let row = wait_mint_row(&rig.app, &rig.seeded).await;
+        assert!(stall.lost_all());
         assert_eq!(row["denied"], json!("policy_unreadable"), "{row}");
         rig.assert_nothing_pushed_to_a().await;
     }
+}
+
+/// One rule that is not in a form this server knows grants nothing, and the
+/// rule that grants the relay stands beside it.
+#[tokio::test]
+async fn a_rule_that_cannot_be_read_leaves_the_grant_beside_it() {
+    let mut rig = Rig::up("mint-odd-rule", true, Some(true)).await;
+    rig.arm().await;
+    let now = bson::DateTime::now();
+    let odd = doc! {
+        "tenant_id": ObjectId::parse_str(&rig.seeded.tenant_id).unwrap(),
+        "name": "of a newer form", "enabled": true,
+        "sources": [{ "kind": "of_a_newer_form" }], "via": [], "destinations": [],
+        "created_at": now, "updated_at": now, "deleted_at": null,
+    };
+    let rules = rig.app.db.collection::<bson::Document>("overlay_policies");
+    rules.insert_one(odd).await.unwrap();
+    rig.request().await;
+    let (serve, sa, sb) = rig.expect_minted().await;
+    assert_eq!(serve["vni"], sa["vni"]);
+    assert_eq!(serve["vni"], sb["vni"]);
 }

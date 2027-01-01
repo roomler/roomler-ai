@@ -14,12 +14,14 @@ use std::time::{Duration, Instant};
 use bson::{doc, oid::ObjectId};
 use futures::{SinkExt, StreamExt};
 use roomler_ai_mod_network::overlay::{
-    PairChurn, arm_grant, churn_note_request, pair_key, release_overlay_node,
+    PairChurn, arm_grant, churn_note_request, pair_key, release_overlay_node, server_relay_verdict,
 };
+use roomler_ai_remote_control::models::NodeRef;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::agent_presence_tests::{connect_agent, enroll};
 use crate::fixtures::{mongo_stall::MongoStall, seed::SeededTenant, test_app::TestApp};
+use crate::overlay_join_order_tests::heartbeats_were_three_minutes_ago;
 use crate::peer_relay_mint_tests::Rig;
 use crate::relay_allowance_tests::{
     Ws, join_derp, join_derp_saying, live_node, net, oid, recv_t, relay_request_reporting,
@@ -242,6 +244,35 @@ async fn a_pin_ends_on_both_ends_when_one_cannot_hold_derp() {
     relay_request_reporting(&mut ws[0], b_id, false).await;
     assert!(pin(&mut ws[0], FIVE_S).await.is_some());
     assert!(pin(&mut ws[1], FIVE_S).await.is_some());
+}
+
+/// The end that asks for a relay has just spoken, so its peer is not told that it is away,
+/// however old its last heartbeat is: that peer is to meet it on the relay.
+#[tokio::test]
+async fn an_end_that_asks_for_a_relay_is_told_as_there() {
+    let app = TestApp::spawn().await;
+    let (mut ws, a_id, b_id) = a_pair(&app, "i5585asks").await;
+    let mut agents = Vec::new();
+    for id in [a_id, b_id] {
+        let node = net(&app).overlay_nodes.base.find_by_id(id).await.unwrap();
+        let NodeRef::Agent { agent_id } = node.node_ref else {
+            panic!("a device")
+        };
+        agents.push(agent_id);
+    }
+    heartbeats_were_three_minutes_ago(&app, &agents).await;
+
+    after_dead_links(&app, a_id, b_id, 2);
+    relay_request_reporting(&mut ws[0], b_id, false).await;
+    for (at, peer) in [(1, a_id), (0, b_id)] {
+        let delta = recv_t(&mut ws[at], "rc:overlay.netmap_delta", FIVE_S).await;
+        let delta = delta.expect("the pair's new verdict");
+        let rows = delta["upserts"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{delta}");
+        assert_eq!(rows[0]["node_id"], peer.to_hex(), "{delta}");
+        assert_eq!(rows[0]["relay_strategy"], "derp", "{delta}");
+        assert_eq!(rows[0]["reachable"], true, "{delta}");
+    }
 }
 
 /// A report ends when the node's `/derp` is back, without a word from the node: one that
@@ -746,14 +777,15 @@ async fn has_come_to_it(stall: &MongoStall) {
     panic!("nobody reads what is held");
 }
 
-/// The last verdict on each of `peers` that reaches this end within `wait`, in a netmap or a
-/// delta: an agent goes by the one that came last. Empty for a peer of which none came.
-async fn last_verdicts<const N: usize>(
+/// The verdict on each of `peers` in every netmap and delta that reaches this end within
+/// `wait` and has a row for one of them: an agent goes by the one that came last. Empty for a
+/// peer that has no row in it.
+async fn verdicts<const N: usize>(
     ws: &mut Ws,
     peers: [ObjectId; N],
     wait: Duration,
-) -> [String; N] {
-    let mut last = std::array::from_fn(|_| String::new());
+) -> Vec<[String; N]> {
+    let mut all = Vec::new();
     let deadline = tokio::time::Instant::now() + wait;
     while let Ok(Some(Ok(m))) = tokio::time::timeout_at(deadline, ws.next()).await {
         let Message::Text(txt) = m else { continue };
@@ -763,13 +795,18 @@ async fn last_verdicts<const N: usize>(
             "rc:overlay.netmap_delta" => &v["upserts"],
             _ => continue,
         };
-        for row in rows.as_array().into_iter().flatten() {
-            if let Some(i) = peers.iter().position(|p| row["node_id"] == p.to_hex()) {
-                last[i] = row["relay_strategy"].as_str().unwrap_or("none").into();
-            }
+        let on = |peer: ObjectId| {
+            let mut rows = rows.as_array().into_iter().flatten();
+            let row = rows.find(|row| row["node_id"] == peer.to_hex());
+            row.map(|row| row["relay_strategy"].as_str().unwrap_or("none").into())
+                .unwrap_or_default()
+        };
+        let here = peers.map(on);
+        if here.iter().any(|verdict: &String| !verdict.is_empty()) {
+            all.push(here);
         }
     }
-    last
+    all
 }
 
 /// Four nodes of one org, A to D in the order they joined. A's report has ended the pin of A
@@ -780,8 +817,7 @@ struct TwoPins {
     ws: Vec<Ws>,
     ids: Vec<ObjectId>,
     tokens: Vec<String>,
-    /// D's device.
-    last_device: ObjectId,
+    org: ObjectId,
 }
 
 impl TwoPins {
@@ -790,10 +826,9 @@ impl TwoPins {
         let seeded = app.seed_tenant(name).await;
         let (mut ws, a, b, mut tokens) = a_pair_in(&app, &seeded, name, true).await;
         let mut ids = vec![a, b];
-        let mut devices = Vec::new();
         for (node, seed) in [("c", 6), ("d", 7)] {
             let machine = format!("{name}-{node}");
-            let (device, token) = enroll(&app, &seeded, &machine).await;
+            let (_, token) = enroll(&app, &seeded, &machine).await;
             let mut socket = connect_agent(&app, &token).await;
             tokio::time::sleep(Duration::from_millis(300)).await;
             join_derp(&mut socket, seed, true).await;
@@ -801,7 +836,6 @@ impl TwoPins {
             ids.push(row.id.unwrap());
             ws.push(socket);
             tokens.push(token);
-            devices.push(oid(&device));
         }
         a_pin_that_a_ended(&app, &mut ws, a, b).await;
         after_dead_links(&app, b, ids[2], 2);
@@ -814,34 +848,52 @@ impl TwoPins {
             ws,
             ids,
             tokens,
-            last_device: devices[1],
+            org: oid(&seeded.tenant_id),
         }
     }
 
-    /// The server puts rows for B together, and waits for a read that the cell holds. Now the
-    /// pin of A and B comes back, the one of B and C ends, and B hears of both. Then the rows
-    /// go out, behind those two words, and must not take them back.
+    /// The server reads the network for B, and waits at a read that the cell holds. Now the
+    /// pin of A and B comes back and the one of B and C ends, on the server alone: what it has
+    /// to say of them comes behind this reading. The rows that are made from the reading say
+    /// what stands when they go out, and the ones behind them do not take it back.
     async fn the_rows_for_b_say_what_stands(mut self) {
         let [a, b, c] = [self.ids[0], self.ids[1], self.ids[2]];
         has_come_to_it(&self.stall).await;
         let _derp_a = derp_answers(&self.app, &self.tokens[0], a, 4).await;
-        let back = verdict_for(&mut self.ws[1], a, FIVE_S).await;
-        assert_eq!(back.as_deref(), Some("derp"), "the pin of A and B is back");
         relay_request_reporting(&mut self.ws[2], b, true).await;
-        let over = verdict_for(&mut self.ws[1], c, FIVE_S).await;
-        assert!(
-            over.as_deref()
-                .is_some_and(|v| v.starts_with("single-relay")),
-            "the pin of B and C has ended: {over:?}"
-        );
+        self.the_server_has(b, a, "derp").await;
+        self.the_server_has(b, c, "single-relay").await;
+        assert!(self.stall.waiting() > 0, "the reading still waits");
 
         self.stall.release();
         let three_s = Duration::from_secs(3);
-        let [on_a, on_c] = last_verdicts(&mut self.ws[1], [a, c], three_s).await;
-        assert!(
-            on_a == "derp" && on_c.starts_with("single-relay"),
-            "B's last word on A is {on_a:?}, and on C {on_c:?}"
-        );
+        let told = verdicts(&mut self.ws[1], [a, c], three_s).await;
+        assert!(!told.is_empty(), "B got no row of either");
+        for [on_a, on_c] in &told {
+            assert!(
+                (on_a.is_empty() || on_a == "derp")
+                    && (on_c.is_empty() || on_c.starts_with("single-relay")),
+                "B's words on A and C, in their order: {told:?}"
+            );
+        }
+        let first = &told[0];
+        assert!(first.iter().all(|v| !v.is_empty()), "{told:?}");
+    }
+
+    /// The verdict of a pair, as the server would stamp it now, begins with `verdict`.
+    async fn the_server_has(&self, to: ObjectId, about: ObjectId, verdict: &str) {
+        let nodes = &net(&self.app).overlay_nodes;
+        let to = nodes.base.find_by_id(to).await.unwrap();
+        let about = nodes.base.find_by_id(about).await.unwrap();
+        for _ in 0..60 {
+            let now = server_relay_verdict(net(&self.app), &to, &about);
+            let now = serde_json::to_value(now).unwrap();
+            if now.as_str().is_some_and(|now| now.starts_with(verdict)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the server's verdict is not {verdict}");
     }
 }
 
@@ -856,13 +908,19 @@ async fn a_netmap_goes_out_with_the_verdicts_that_stand() {
     pins.the_rows_for_b_say_what_stands().await;
 }
 
-/// A node whose own row changed gets its peers' rows back in one message, put together one
-/// after the other, with reads for each. The read for D waits here, behind A's row and C's.
+/// A node whose own row changed gets its peers' rows back in one message, made from one
+/// reading of the network. The part of it that says who is there waits here.
 #[tokio::test]
 async fn the_rows_of_a_change_go_back_with_the_verdicts_that_stand() {
     let mut pins = TwoPins::up("i5321change").await;
-    let d = doc! { "_id": pins.last_device };
-    pins.stall.hold_where("find", "agents", d);
+    let network = network_of(&pins.app, pins.ids[1]).await;
+    let nodes = net(&pins.app).network_reads.nodes(pins.org, network).await;
+    let devices = nodes.unwrap().into_iter().map(|n| match n.node_ref {
+        NodeRef::Agent { agent_id } => agent_id,
+        other => panic!("{other:?}"),
+    });
+    let all = doc! { "_id": { "$in": devices.collect::<Vec<_>>() } };
+    pins.stall.hold_where("find", "agents", all);
     send_srflx(&mut pins.ws[1], 5).await;
     pins.the_rows_for_b_say_what_stands().await;
 }

@@ -386,14 +386,18 @@ sequenceDiagram
 | `reason` | the server sends it when | `roomler status` says |
 |---|---|---|
 | `address_space_exhausted` | every ordinal of the block is leased and the pool is empty: `allocate_host` answers `Validation` ([`overlay.rs:574-577`](../crates/modules/network/src/overlay.rs#L574-L577)) | retrying will not help; an operator has to act |
-| `network_unavailable` | the tenant's network row cannot be read or created, or an allocated ordinal falls outside the network's address space | retrying will not help; an operator has to act |
-| `store_unavailable` | any other allocation failure: a store fault | transient — a retry may succeed |
+| `network_unavailable` | the tenant's network row is there and does not decode, or an allocated ordinal falls outside the network's address space | retrying will not help; an operator has to act |
+| `store_unavailable` | the database failed at one of the join's steps, or six writes of a fresh node were refused because others had its address or its name (#5580). The words name the step; what the database said is in the server's log only | transient — a retry may succeed |
 | `unknown` | a reason this build does not know, from a newer server | retrying will not help; an operator has to act |
 
 Only `store_unavailable` is retryable ([`signaling.rs:532`](../crates/remote_control/src/signaling.rs#L532)).
 An unknown reason takes the conservative arm. The device does not retry on its own in
 either case: its signalling loop reconnects on its own ladder, and a retry at the
-refusal would race it.
+refusal would race it. So a refused device joins again with its next control connection.
+
+Three ends send nothing, and are a WARN line in the server's log: a removed device (its
+goodbye says why), an archived org, and a WireGuard key that another live node has, which
+no reason above names.
 
 - **The wire.** `rc:overlay.join_refused { reason, detail }`
   ([`signaling.rs:3613-3619`](../crates/remote_control/src/signaling.rs#L3613-L3619)) goes only to a

@@ -44,18 +44,18 @@ use roomler_ai_db::indexes::{
 };
 use roomler_ai_mod_fleet::FleetState;
 use roomler_ai_services::dao::{
-    key_rotation_audit::KeyRotationAuditDao, overlay_network::OverlayNetworkDao,
-    overlay_node::OverlayNodeDao, overlay_policy::OverlayPolicyDao,
-    peer_relay_audit::PeerRelayAuditDao, ssh_activity::SshActivityDao, ssh_audit::SshAuditDao,
-    ssh_pending::SshPendingDao, tunnel_audit::TunnelAuditDao, tunnel_client::TunnelClientDao,
-    tunnel_policy::TunnelPolicyDao, tunnel_session::TunnelSessionDao,
+    key_rotation_audit::KeyRotationAuditDao, network_reads::NetworkReads,
+    overlay_network::OverlayNetworkDao, overlay_node::OverlayNodeDao,
+    overlay_policy::OverlayPolicyDao, peer_relay_audit::PeerRelayAuditDao,
+    ssh_activity::SshActivityDao, ssh_audit::SshAuditDao, ssh_pending::SshPendingDao,
+    tunnel_audit::TunnelAuditDao, tunnel_client::TunnelClientDao, tunnel_policy::TunnelPolicyDao,
+    tunnel_session::TunnelSessionDao,
 };
 use roomler_core::{
     Capabilities, Core, Hooks, Module, TenantCtx, WsRegistration, rate_limit::RateLimiter,
     ws::UpgradeSpec,
 };
 use std::collections::HashSet;
-use tokio::sync::mpsc;
 
 pub mod access;
 pub mod agent_arms;
@@ -71,12 +71,14 @@ pub mod ephemeral;
 pub mod flows;
 pub mod hooks;
 pub mod membership;
+pub mod network_view;
 pub mod org_relay;
 pub mod overlay;
 pub mod relay_allowance;
 mod relay_marks;
 mod socket_wait;
 pub mod ssh_grant_acks;
+pub mod teller;
 pub mod tunnel;
 pub mod tunnel_admission;
 pub mod tunnel_enrollment;
@@ -120,6 +122,11 @@ pub struct NetworkState {
     /// Overlay L3 ACL. Read on every netmap event (join / leave / admin edit),
     /// not per flow — the overlay data plane never touches the server.
     pub overlay_policies: Arc<OverlayPolicyDao>,
+    /// The reads that a network's messages are made from, all on the primary
+    /// ([`network_view`]).
+    pub network_reads: Arc<NetworkReads>,
+    /// What the devices of each network are told about each other, in one order.
+    pub teller: teller::Teller,
     /// Connection-lifetime WS outbound channels for **tunnel-client**
     /// overlay nodes, keyed by `tunnel_client_id` (agent nodes are reached
     /// via the Hub's `send_to_agent`). Used by the overlay broker to fan
@@ -163,12 +170,6 @@ pub struct NetworkState {
     /// table is the truth a restart falls back on (sessions then run out
     /// their `max_lifetime`).
     pub org_relay: Arc<org_relay::OrgRelayState>,
-    /// #1186 — the sender the host's Redis ctrl subscriber feeds cross-pod
-    /// `overlay_removes` envelopes into; the applier draining it is spawned
-    /// by [`Module::init`]. Bounded + `try_send` on the feeding side: losing
-    /// one under pressure costs a push the peer's rejoin heals.
-    pub overlay_ctrl_tx: mpsc::Sender<serde_json::Value>,
-
     // Decision logs
     /// Roomler-SSH grant log — every session request, granted or refused.
     pub ssh_audit: Arc<SshAuditDao>,
@@ -282,8 +283,6 @@ impl Module for NetworkState {
 
     async fn init(core: Core, settings: &Settings, fleet: FleetState) -> anyhow::Result<Self> {
         let db = &core.db;
-        // #1186 — see `overlay_ctrl_tx`.
-        let (overlay_ctrl_tx, overlay_ctrl_rx) = mpsc::channel::<serde_json::Value>(256);
         // Multi-region DERP tickets: load the signer when a key is configured;
         // log the derived public key so the operator can copy it to PoPs.
         // Regions carrying derp_urls without a key = loud warn, never fatal.
@@ -339,6 +338,8 @@ impl Module for NetworkState {
             ),
             overlay_nodes: Arc::new(OverlayNodeDao::new(db)),
             overlay_policies: Arc::new(OverlayPolicyDao::new(db)),
+            network_reads: Arc::new(NetworkReads::new(db)),
+            teller: teller::Teller::new(settings.database.max_pool_size),
             overlay_nodes_by_id: Arc::new(DashMap::new()),
             derp_registry: Arc::new(DashMap::new()),
             derp_acl: Arc::new(DashMap::new()),
@@ -347,7 +348,6 @@ impl Module for NetworkState {
             relay_pair_churn: Arc::new(DashMap::new()),
             derp_unservable: Arc::new(DashMap::new()),
             org_relay: Arc::new(org_relay::OrgRelayState::new()),
-            overlay_ctrl_tx,
             ssh_audit: Arc::new(SshAuditDao::new(db)),
             ssh_activity: Arc::new(SshActivityDao::new(db)),
             key_rotation_audit: Arc::new(KeyRotationAuditDao::new(db)),
@@ -362,10 +362,10 @@ impl Module for NetworkState {
             fleet,
             core,
         };
-        // #1186 — apply cross-pod `overlay_removes` envelopes (the channel is
-        // fed by the host's redis ctrl subscriber; with no Redis the sender
-        // side never fires and this task just parks).
-        overlay::spawn_removes_applier(state.clone(), overlay_ctrl_rx);
+        // #1186 — the other pods' events come through the host's Redis
+        // subscriber (`teller::apply_ctrl`); what they said while it was away is
+        // read when it is back.
+        teller::spawn_catch_up(state.clone());
 
         // P7b — the sockets' machinery, from the host's `AppState::new`.
         // The agent socket is fleet's; this module's half (the tunnel and
