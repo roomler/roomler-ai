@@ -5340,6 +5340,59 @@ mod tests {
         assert_eq!(owner.step_viewer_windows(1, 60), 4);
     }
 
+    /// FR-167 D35a — `ROOMLERD_VIEWER_RATE=0` switches the cap off on the path too: the
+    /// session's own viewer's and a follower's. In a copy of this binary, since the key
+    /// is the whole process's. The control is the same with the key at 1.
+    #[test]
+    fn with_the_viewer_rate_off_viewer_pace_caps_nobody() {
+        let name = "media_share::tests::two_viewers_behind_on_viewer_pace";
+        for (key, caps) in [("0", "None None"), ("1", "Some(30) Some(30)")] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name, "--exact", "--ignored", "--nocapture"])
+                .env("ROOMLERD_VIEWER_RATE", key)
+                .output()
+                .expect("a copy of this test binary");
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            let caps = format!("D35A caps: {caps}");
+            assert!(said.contains(&caps), "{key}: {said}");
+        }
+    }
+
+    /// What the cell above reads: the owner's cap, and a follower's.
+    #[tokio::test]
+    #[ignore = "the copy that `with_the_viewer_rate_off_viewer_pace_caps_nobody` starts"]
+    async fn two_viewers_behind_on_viewer_pace() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-D35A-RATE");
+        let owner = Pipeline::register(key, ObjectId::new());
+        let behind = crate::encode::viewer_rate::pack_report(33, true);
+        let paths = crate::encode::viewer_pace_cells::paths("viewer_pace");
+        let now = std::time::Instant::now();
+        let mut gov =
+            crate::encode::governor::RateGovernor::new(60, 6, Default::default(), 0, None, now)
+                .with_viewer_pace(&paths, ObjectId::new());
+        let mut rate = |own: &crate::encode::viewer_rate::ViewerFeedback| {
+            gov.follow_viewers(own, |fps| owner.pace_viewers(fps), 60, None);
+            let rate = crate::encode::viewer_pace_cells::rate_now(&gov, 60);
+            (rate < 60).then_some(rate)
+        };
+        // The session's own viewer falls behind, and then, with a fresh one, a follower.
+        let own = crate::encode::viewer_rate::ViewerFeedback::new();
+        rate(&own);
+        own.store_report(behind);
+        let owner_s = rate(&own);
+        let (fresh, s) = (
+            crate::encode::viewer_rate::ViewerFeedback::new(),
+            sink(ObjectId::new()),
+        );
+        let says = s.viewer_report.clone();
+        let _follower = try_join(key, s, 60).expect("join");
+        owner.step_viewer_windows(1, 60);
+        rate(&fresh);
+        says.store_report(behind);
+        println!("D35A caps: {owner_s:?} {:?}", rate(&fresh));
+    }
+
     /// FR-167 D35a — a follower's cap moves on that viewer's own reports. The owner's
     /// windows close once a second whether one came or not, and a window without one
     /// says nothing of the viewer.

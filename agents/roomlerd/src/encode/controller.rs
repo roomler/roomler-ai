@@ -1332,6 +1332,40 @@ mod tests {
         assert_eq!(planned("viewer_pace"), (1, Duration::from_secs(2) / 12));
     }
 
+    /// FR-167 D35a (#5551) — one clock for the encode stage: its plan tells it to
+    /// keep a slow encoder's own pace, here 40 of 60, while the viewers' cap is not
+    /// lower, and to leave the clock to the capture while it is.
+    #[test]
+    fn under_viewer_pace_the_plan_s_pace_gives_way_to_a_lower_cap() {
+        let paced = |canary: &str, cap: Option<u32>| {
+            let t0 = Instant::now();
+            let paths = crate::encode::viewer_pace_cells::paths(canary);
+            let gov = RateGovernor::new(60, 6, Default::default(), 0, None, t0)
+                .with_viewer_pace(&paths, bson::oid::ObjectId::new());
+            let mut c = SessionController::new(gov, knobs(), false, true, None);
+            assert_eq!(c.governor.pace_software(25.0, 60), Some(40));
+            let viewer = crate::encode::viewer_rate::ViewerFeedback::new();
+            c.governor.follow_viewers(&viewer, |_| cap, 60, None);
+            let s = SessionFacts {
+                target_fps: 60,
+                want_fps: 60,
+                law: RateLaw::Vp9 {
+                    quality: 2,
+                    sw_tier: true,
+                    chroma444: false,
+                },
+                ..session()
+            };
+            let at = t0 + Duration::from_secs(1);
+            let plan = c.produce(&s, dims(TargetResolution::Native), false, at);
+            plan.stage.paced
+        };
+        assert!(paced("none", Some(20)), "off the path the pace stands");
+        assert!(paced("viewer_pace", None));
+        assert!(paced("viewer_pace", Some(50)), "the encoder's 40 is lower");
+        assert!(!paced("viewer_pace", Some(20)), "the viewers' 20 is lower");
+    }
+
     /// Design §4 (FR-70 M3a.2's half left to M3b): a dims replacement the plan
     /// asks for opens at the rate under the NEW dims' ceiling, and once it is
     /// adopted no tick re-rates it to the old dims' rate.

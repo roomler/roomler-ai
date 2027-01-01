@@ -19,6 +19,7 @@ use super::governor::RateGovernor;
 use super::viewer_pace::Pace;
 use super::viewer_rate::{ViewerFeedback, ViewerRateController, pack_link, pack_report};
 use crate::capture::gate::{SlotFirst, legacy_period, pull_gate};
+use crate::capture::pace::PaceGrid;
 use crate::media_paths::{self, MediaPaths};
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -179,6 +180,9 @@ struct Rig {
     /// it, line for line.
     wired: bool,
     encode: Duration,
+    /// A slow encoder's own pace (`FpsPace`, FR-112's), and its grid.
+    encoder: Option<u32>,
+    slots: PaceGrid,
     says: Says,
     start: Instant,
     now: Instant,
@@ -209,6 +213,8 @@ impl Rig {
             own,
             wired: true,
             encode: Duration::from_millis(3),
+            encoder: None,
+            slots: PaceGrid::default(),
             says,
             start,
             now: start,
@@ -251,11 +257,12 @@ impl Rig {
     }
 
     fn pass(&mut self) {
-        // The pace, before the capture.
-        if self.wired
-            && let Some(due) = self.gov.ask_at(None, self.now)
-        {
-            self.now = due;
+        // The pace, before the capture: the encoder's slot and the cap's tick.
+        if self.wired {
+            let paced = self.gov.grid(self.encoder);
+            let slot = self.slots.ahead(paced, self.now);
+            self.now = self.gov.ask_at(slot, self.now).unwrap_or(self.now);
+            self.slots.took(paced, self.now);
         }
         if !self.next_frame() {
             self.now += crate::capture::pace::EMPTY_FLOOR;
@@ -974,6 +981,38 @@ fn the_lower_of_the_encoder_s_pace_and_the_viewer_s_cap_holds_the_clock() {
     assert_eq!(rig.gov.grid(None), None);
 }
 
+/// And the pump runs at the lower of the two, whichever it is: a slot and a tick at
+/// once are neither added up nor lost.
+#[test]
+fn a_pump_with_a_slow_encoder_and_a_slow_viewer_runs_at_the_slower_of_them() {
+    for (encoder, cap, want) in [(25, 50, 25), (40, 20, 20)] {
+        let says = Says::Follower(vec![cap]);
+        let mut rig = Rig::new(60, Own::None, says, &paths("viewer_pace"));
+        (rig.encoder, rig.source) = (Some(encoder), 240);
+        rig.run(2);
+        let from = rig.now;
+        rig.run(10);
+        let sent = Rig::count(&rig.sent, from, rig.now);
+        assert!(sent.abs_diff(want * 10) <= 3, "{encoder}, {cap}: {sent}");
+    }
+}
+
+/// A cap that starts runs on from the frame before it: the next one comes a whole
+/// interval later, and not at once.
+#[test]
+fn a_cap_that_starts_makes_no_early_frame() {
+    let says = Says::Follower(vec![60, 20]);
+    let mut rig = Rig::new(60, Own::None, says, &paths("viewer_pace"));
+    rig.source = 240;
+    rig.run(20);
+    let starts = rig.windows.iter().filter(|w| w.cap == 20);
+    let gaps = starts.filter_map(|w| Some(*rig.captured.iter().find(|t| **t > w.at)? - w.at));
+    let gaps: Vec<_> = gaps.collect();
+    assert!(gaps.len() >= 8, "{gaps:?}");
+    let whole = |gap: &Duration| *gap + Duration::from_millis(1) >= SECOND / 20;
+    assert!(gaps.iter().all(whole), "{gaps:?}");
+}
+
 /// The cap after each of these reports, `(decoded, struggling)`, of a capture at 60.
 fn caps_after(says: &[(u32, bool)]) -> Vec<u32> {
     let mut pace = Pace::new(60, FLOOR);
@@ -1243,6 +1282,35 @@ fn many_long_pauses_do_not_wear_the_rest_down() {
     }
     assert!(spells <= 44, "{spells} spells");
     assert!(rests.iter().all(|&rest| rest >= 40), "{rests:?}");
+}
+
+/// At the lowest cap there is nothing left to cut, and a viewer behind there makes its
+/// limit no surer: the next try comes as soon as without those reports.
+#[test]
+fn a_viewer_behind_at_the_lowest_cap_makes_its_limit_no_surer() {
+    let lowest = [&A_LIMIT[..4], &times(4, &[(5, true)])].concat();
+    let then = |behind| {
+        let says = [&times(behind, &[(5, true)])[..], &times(9, &[(12, false)])].concat();
+        caps_after(&[&lowest[..], &says].concat())[lowest.len() + behind..].to_vec()
+    };
+    assert_eq!((then(0)[0], then(0)[8]), (12, 24), "{:?}", then(0));
+    assert_eq!(then(10), then(0));
+}
+
+/// A limit that the tries have left behind leaves no trace, however sure it was: the
+/// next one is judged as a first.
+#[test]
+fn a_limit_that_was_tried_away_leaves_no_trace() {
+    let fails = [&times(2, &[(42, false)])[..], &times(2, &[(40, true)])].concat();
+    let sure = [&A_LIMIT[..], &TRIES, &fails, &[(21, false)]].concat();
+    let back = |pace: &mut Pace| in_motion(pace, 60, 60).last().copied();
+    let mut pace = paced(&sure);
+    assert_eq!(back(&mut pace), Some(60), "no limit any more");
+    let again = A_LIMIT.map(|(decoded, struggling)| {
+        pace.report(decoded, struggling);
+        pace.at(60, FLOOR)
+    });
+    assert_eq!(again, [30, 60, 60, 30, 30, 30, 60]);
 }
 
 /// The capture's rate moves under the cap: no cap stays no cap, a cut and a rest stand

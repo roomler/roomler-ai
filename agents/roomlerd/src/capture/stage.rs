@@ -901,7 +901,7 @@ impl Stage {
     /// no more (`None`: every one): the cadence asks at the lowest of it, the
     /// pump's pace and the capture's own rate. It moves the cadence alone. The
     /// capture's rate stays, so its gate starts no new bucket, and a hold
-    /// stands. Called once a viewer window; the stage hears a change only.
+    /// stands. Called on each pass that took a frame; the stage hears a change only.
     pub fn viewer_cap(&self, cap: Option<u32>) {
         let cap = cap.map_or(0, |c| c.max(1));
         if self.shared.viewer.swap(cap, Ordering::AcqRel) != cap {
@@ -3604,6 +3604,39 @@ mod tests {
         // The control: on the path, a follower's cap reaches it.
         governor("viewer_pace").follow_viewers(&viewer, |_| Some(50), 60, Some(&stage));
         assert_eq!(stage.shared.viewer.load(Ordering::Acquire), 50);
+        drop((capture, stage));
+    }
+
+    /// FR-167 D35a (#5551) — with a stage the cap is the stage's clock, and the pump
+    /// has none beside it. A cap that ends is taken off the stage, which asks at the
+    /// capture's rate at once and not at the old cap's next tick.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cap_is_the_stage_s_clock_alone_and_its_end_is_heard_at_once() {
+        let seen = Arc::new(Seen::default());
+        let (capture, stage) = start(
+            Fake::new("fake", &[], Ask::Frame, &seen),
+            60,
+            "d35a-end",
+            opener(&seen, |s| Fake::new("fake", &[], Ask::Frame, s)),
+            ladder(&seen),
+        );
+        let stage = stage.expect("a stage");
+        let paths = crate::encode::viewer_pace_cells::paths("viewer_pace");
+        let now = Instant::now();
+        let mut gov =
+            crate::encode::governor::RateGovernor::new(60, 6, Default::default(), 0, None, now)
+                .with_viewer_pace(&paths, bson::oid::ObjectId::new());
+        let viewer = crate::encode::viewer_rate::ViewerFeedback::new();
+        gov.took_frame(now);
+        gov.follow_viewers(&viewer, |_| Some(1), 60, None);
+        assert!(gov.ask_at(None, now).is_some(), "with no stage the pump's");
+        gov.follow_viewers(&viewer, |_| Some(1), 60, Some(&stage));
+        assert_eq!(gov.ask_at(None, now), None, "with one the stage's");
+        // Two asks of one a second: the next tick is a second away.
+        assert!(asks_past(&seen, 1).await && asks_past(&seen, 1).await);
+        gov.follow_viewers(&viewer, |_| None, 60, Some(&stage));
+        let asked = asks_in(&seen, ms(400)).await;
+        assert!(asked >= 5, "{asked} asks in 400 ms after the cap");
         drop((capture, stage));
     }
 

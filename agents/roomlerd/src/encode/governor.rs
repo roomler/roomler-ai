@@ -8573,6 +8573,21 @@ mod tests {
         );
     }
 
+    /// FR-167 D35a (#5551) — on `viewer_pace` the capture's interval is the viewers'
+    /// cap's while that is lower, and the charge is bounded by it.
+    #[test]
+    fn on_viewer_pace_the_charge_is_bounded_by_the_capped_interval() {
+        let paths = crate::encode::viewer_pace_cells::paths("viewer_pace");
+        let mut g = gov(Instant::now()).with_viewer_pace(&paths, bson::oid::ObjectId::new());
+        g.note_path_rate(acting(1_500_000, true, 200));
+        let viewer = ViewerFeedback::new();
+        for (cap, us) in [(None, 33_333), (Some(20), 50_000), (None, 33_333)] {
+            g.follow_viewers(&viewer, |_| cap, 30, None);
+            let interval = Some(Duration::from_micros(us));
+            assert_eq!(g.charge_interval(30), interval, "{cap:?}");
+        }
+    }
+
     /// FR-148 D51 — the kill switch. `off` and `shadow` are today's paths byte
     /// for byte: with the budget not acting, nothing B4 adds is read. Two
     /// governors through the same 100,000 random events (frames at any send
