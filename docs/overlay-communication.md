@@ -334,6 +334,23 @@ nodes got a message (`sent`, of them `lists` full lists), how many have no socke
 made again. The alerts `overlay_not_told`, `overlay_told_again` and `overlay_told_late` belong to
 it: [deployment.md](deployment.md#reading-the-servers-alerts).
 
+**A row of the database that this server cannot read** (a newer server may have written it) costs
+no more than it has to:
+
+| The row | What happens |
+|---|---|
+| the network's own, or a node's | nobody is told anything until it can be read again. A list without the node would say that the device has gone |
+| an access rule's | it grants nothing. The other rules stand, joins and messages go on, and `overlay_rule_skipped` names the row |
+| the one behind a node (its agent, its owner's membership) | that one device matches only the rules for every device |
+
+An access rule only ever grants, so one rule less never opens anything. Whether the rules bind is
+the network's `acl_mode`, never how many there are: where they bind and the only rule cannot be
+read, nobody sees anybody. Both places that read the rules treat such a row the same way, the
+reading of the network and the one for a relay (`AccessRules`,
+`crates/services/src/dao/overlay_policy.rs`). Nobody tells the server that the row was repaired.
+It is seen with the next reading, which comes after 10 minutes at the latest, and then every device
+is told what it may see.
+
 ---
 
 ## 2. What a "carrier" is

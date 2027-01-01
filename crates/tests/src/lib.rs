@@ -379,6 +379,9 @@ mod overlay_growth_tests;
 /// server's messages was made first.
 #[cfg(test)]
 mod overlay_join_order_tests;
+/// An access rule that cannot be read grants nothing, and takes nothing else with it.
+#[cfg(test)]
+mod overlay_odd_rule_tests;
 /// One change in a network costs the same queries whatever its size.
 #[cfg(test)]
 mod overlay_reading_tests;

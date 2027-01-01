@@ -15,7 +15,10 @@
 //! the same state.
 //!
 //! A reading is whole or it is none. What could not be read is not guessed:
-//! the caller tells nobody anything and reads again.
+//! the caller tells nobody anything and reads again. The one row that is no
+//! reason for that is an access rule's: a rule only ever grants, so one that is
+//! not in a form this server knows grants nothing, and the rest is as it is
+//! ([`roomler_ai_services::dao::overlay_policy::AccessRules`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -25,7 +28,7 @@ use roomler_ai_remote_control::{
     models::{NodeRef, OverlayAclMode, OverlayNetwork, OverlayNode},
     signaling::NetmapPeer,
 };
-use roomler_ai_services::dao::network_reads::Unread;
+use roomler_ai_services::dao::{base::OddRow, network_reads::Unread, overlay_policy::AccessRules};
 use tracing::warn;
 use tunnel_core::policy::OverlaySource;
 
@@ -49,6 +52,9 @@ pub struct NetworkView {
     nodes: Vec<OverlayNode>,
     for_lists: ForLists,
     acl: AclCtx,
+    /// The rules that grant nothing, since they cannot be read. None while the
+    /// ACL is off: no rule is read then.
+    odd_rules: Vec<OddRow>,
     /// Who is there now, by node id.
     reach: HashMap<ObjectId, bool>,
     /// What a rule matches each node by. Empty while the ACL is off: nothing
@@ -99,10 +105,10 @@ impl NetworkView {
         }
         let the_rest = async {
             let owners = reads.tunnel_client_owners(&tunnel_clients).await?;
-            let policies = if gating {
+            let rules = if gating {
                 reads.policies(tenant_id).await?
             } else {
-                Vec::new()
+                AccessRules::default()
             };
             let mut for_lists = ForLists::default();
             if lists {
@@ -110,11 +116,14 @@ impl NetworkView {
                 (for_lists.magic_domain, for_lists.nameservers) =
                     reads.magic_dns(tenant_id).await?;
             }
-            Ok::<_, Unread>((owners, policies, for_lists))
+            Ok::<_, Unread>((owners, rules, for_lists))
         };
         let agents = async { Ok(reads.agents(&agents).await?) };
-        let (agents, (tunnel_clients, policies, for_lists)) = try_join(agents, the_rest).await?;
-        let acl = AclCtx { mode, policies };
+        let (agents, (tunnel_clients, rules, for_lists)) = try_join(agents, the_rest).await?;
+        let acl = AclCtx {
+            mode,
+            policies: rules.known,
+        };
 
         let cutoff =
             DateTime::from_millis(DateTime::now().timestamp_millis() - NODE_STALE_AFTER_MS);
@@ -163,6 +172,7 @@ impl NetworkView {
             nodes,
             for_lists,
             acl,
+            odd_rules: rules.odd,
             reach,
             sources,
         })
@@ -189,6 +199,7 @@ impl NetworkView {
                 mode: network.acl_mode,
                 policies,
             },
+            odd_rules: Vec::new(),
             reach: ids().map(|(id, n)| (id, is_up(n, heard))).collect(),
             sources: ids().map(|(id, _)| (id, source(id))).collect(),
             live: LiveNodes::of(&nodes),
@@ -219,6 +230,17 @@ impl NetworkView {
 
     pub fn acl(&self) -> &AclCtx {
         &self.acl
+    }
+
+    /// The access rules that this reading found and could not read.
+    pub(crate) fn odd_rules(&self) -> &[OddRow] {
+        &self.odd_rules
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_odd_rules(mut self, odd_rules: Vec<OddRow>) -> Self {
+        self.odd_rules = odd_rules;
+        self
     }
 
     /// Whether the node is there now. A node that is not in the reading counts

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-use bson::{Document, doc, oid::ObjectId};
+use bson::{Document, RawDocumentBuf, doc, oid::ObjectId};
 use mongodb::{Collection, Database};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -52,6 +52,15 @@ impl DaoError {
             _ => false,
         }
     }
+}
+
+/// A row that is not in a form this server knows (a newer server wrote it, say):
+/// which one it is, and what the decoder says of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OddRow {
+    /// `None`: its id is not one either.
+    pub row: Option<ObjectId>,
+    pub why: String,
 }
 
 /// A write's error, with a unique index's refusal as [`DaoError::DuplicateKey`] and
@@ -304,6 +313,26 @@ where
             results.push(doc);
         }
         Ok(results)
+    }
+
+    /// As [`Self::find_many`], each row for itself: one that is not in a form this
+    /// server knows is in the answer as that, and takes none of the others with it.
+    pub async fn find_each(
+        &self,
+        filter: Document,
+        sort: Document,
+    ) -> DaoResult<Vec<Result<T, OddRow>>> {
+        use futures::TryStreamExt;
+        let rows = self.collection.clone_with_type::<RawDocumentBuf>();
+        let mut found = rows.find(filter).sort(sort).await?;
+        let mut all = Vec::new();
+        while let Some(row) = found.try_next().await? {
+            all.push(bson::from_slice(row.as_bytes()).map_err(|e| OddRow {
+                row: row.get_object_id("_id").ok(),
+                why: e.to_string(),
+            }));
+        }
+        Ok(all)
     }
 
     pub async fn find_paginated(

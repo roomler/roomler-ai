@@ -68,6 +68,10 @@ struct Change<'a> {
     gone: HashMap<ObjectId, Option<NodeRef>>,
     /// The nodes whose device has its socket on this pod.
     connected: HashSet<ObjectId>,
+    /// The access rules that cannot be read are others than at the last reading,
+    /// so what any device may see can have changed. Nobody hands that in: such a
+    /// row comes with another version of the server or is repaired by hand.
+    rules_turned: bool,
 }
 
 impl<'a> Change<'a> {
@@ -92,12 +96,14 @@ impl<'a> Change<'a> {
                 .get_or_insert_with(|| node_ref.clone());
         }
         let changed = news.changed.iter().filter_map(|id| here.get(id).copied());
+        let odd_rules: HashSet<_> = view.odd_rules().iter().map(|rule| rule.row).collect();
         Self {
             view,
             news,
             changed: changed.collect(),
             gone,
             connected,
+            rules_turned: odd_rules != job.odd_rules,
         }
     }
 
@@ -170,7 +176,7 @@ impl<'a> Change<'a> {
         let mut removes: Vec<ObjectId> = self.gone.keys().chain(missed).copied().collect();
         let mut upserts = Vec::new();
 
-        let all = self.news.everything || behind.is_some();
+        let all = self.news.everything || self.rules_turned || behind.is_some();
         // D0 (overlay v3): the device changed itself. The verdict of each of its
         // edges may have changed with it, on its own side as well, and an end
         // that keeps an older verdict can wedge the pair without either end
@@ -271,6 +277,7 @@ impl Work for NetworkState {
                 .iter()
                 .filter_map(|node| Some((node.id?, node.node_ref.clone())))
                 .collect(),
+            odd_rules: view.odd_rules().to_vec(),
             ..Told::default()
         };
 
@@ -281,7 +288,7 @@ impl Work for NetworkState {
         // carries a pair for longer than its ends are told of each other. The
         // other order would do the one late and the other too long.
         let has_table = self.derp_acl.contains_key(&job.net.network_id);
-        if job.news.rules || !change.gone.is_empty() || !has_table {
+        if job.news.rules || change.rules_turned || !change.gone.is_empty() || !has_table {
             let publish = || derp_acl::publish(self, job.net.tenant_id, job.net.network_id, &view);
             job.turn.push(publish);
         }

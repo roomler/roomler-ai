@@ -91,7 +91,9 @@ through `try_load_acl`
 ([`overlay.rs:2814`](../crates/modules/network/src/overlay.rs#L2814)), which returns
 `Result`. The older `load_acl` fails open, byte-identical to "no ACL configured", and a
 gate written against it would have granted on a Mongo blip. `PolicyUnreadable` is its
-own deny reason, so a blip is never mistaken for a policy decision.
+own deny reason, so a blip is never mistaken for a policy decision. One rule that is not in
+a form the server knows is neither: it grants nothing, and the others stand
+([overlay-communication.md](overlay-communication.md#how-a-change-reaches-the-other-nodes)).
 
 ⚠️ **Approval needs `EXEC_DEVICE` because there is no permission bit left.** The UI
 checks masks with JavaScript's signed 32-bit operators, and bit 30 is the ceiling

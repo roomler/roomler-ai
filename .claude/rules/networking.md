@@ -202,6 +202,7 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 
 - **[LOW]** [2026-08-03] Overlay ACL is feature-complete but not field-proven under `enforce`.
   - ⚠️ **`ingress_rules` is `Option`; never collapse `None` and `Some([])`.** `None` = no ACL compiled (fall back to the coarse scope). `Some([])` = deny.
+  - ⚠️ **A rule that cannot be read grants nothing, and takes nothing else with it** (`AccessRules`, #5564). It is never an error for the network, and an org left with no readable rule is never one without rules: `acl_mode` decides that, not their number. Both places that read the rules go through it.
   - Rules ship ONLY under `enforce`, so `warn` can never cause a node to drop. Flip a tenant to `warn` first and read `rx_denied` before cutting over.
 
 #### Tunnel CLI `self-update`

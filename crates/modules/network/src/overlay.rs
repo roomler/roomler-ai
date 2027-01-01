@@ -2390,6 +2390,11 @@ pub enum PolicyLoad {
 /// while its author believed it refused (FR-19 §4). The relay mint uses this
 /// and answers `PolicyUnreadable`; a relay request keeps its open posture via
 /// the wrapper below.
+///
+/// One rule that is not in a form this server knows is no such failure. Both
+/// places that read the rules, this one and a reading of the network
+/// ([`NetworkView::read`]), treat it the same way: it grants nothing, and the
+/// others stand. The teller's alert names it where the rules bind.
 pub async fn try_load_acl(
     state: &NetworkState,
     tenant_id: ObjectId,
@@ -2403,11 +2408,19 @@ pub async fn try_load_acl(
     if load == PolicyLoad::WhenGating && matches!(mode, OverlayAclMode::Off) {
         return Ok(AclCtx::off());
     }
-    let policies = state
+    let rules = state
         .overlay_policies
         .list_active_for_tenant(tenant_id)
         .await?;
-    Ok(AclCtx { mode, policies })
+    if let Some(odd) = rules.odd.first() {
+        let (row, count) = (odd.row.map(tracing::field::display), rules.odd.len());
+        warn!(%tenant_id, row, count, why = %odd.why,
+            "overlay acl: an access rule is not in a form this server knows; it grants nothing");
+    }
+    Ok(AclCtx {
+        mode,
+        policies: rules.known,
+    })
 }
 
 /// Load the tenant's ACL posture and rules for a relay request.

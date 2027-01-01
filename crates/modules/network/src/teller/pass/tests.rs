@@ -9,6 +9,7 @@ use roomler_ai_remote_control::models::{
     OverlayAclMode, OverlayNetwork, OverlayPolicy, OverlayRule, OverlaySelector, OverlayTarget,
     PortRange, ProtocolKind,
 };
+use roomler_ai_services::dao::base::OddRow;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -131,6 +132,7 @@ fn job(news: News, last: &[usize]) -> Job {
         news,
         behind: HashMap::new(),
         devices: Arc::new(last.iter().map(device).collect()),
+        odd_rules: HashSet::new(),
         failing: false,
         turn: Default::default(),
     }
@@ -233,6 +235,34 @@ fn everything_names_every_node() {
     let view = mesh.view();
     assert_eq!(gets(&view, &job, 1), (vec![2, 3], vec![]));
     assert_eq!(gets(&view, &job, 2), (vec![], vec![1, 3]));
+}
+
+/// When another access rule cannot be read than at the last reading, or one can
+/// again, each device gets all it may see now and drops the rest: nobody hands
+/// that in. While the same one cannot be read, a change is told as ever.
+#[test]
+fn a_rule_that_cannot_be_read_any_more_or_again_concerns_everybody() {
+    let mesh = mesh(3).enforces(&[1]);
+    let view = |odd: &[usize]| {
+        let row = |n: &usize| OddRow {
+            row: Some(id(*n)),
+            why: "as the test has it".into(),
+        };
+        mesh.view().with_odd_rules(odd.iter().map(row).collect())
+    };
+    let job = |odd: &[usize]| Job {
+        odd_rules: odd.iter().map(|n| Some(id(*n))).collect(),
+        ..job(News::default(), &[])
+    };
+    let cases: [(&[usize], &[usize]); 3] = [(&[50], &[]), (&[], &[50]), (&[51], &[50])];
+    for (now, before) in cases {
+        let (view, job) = (view(now), job(before));
+        assert_eq!(gets(&view, &job, 1), (vec![2, 3], vec![]), "{now:?}");
+        assert_eq!(gets(&view, &job, 2), (vec![], vec![1, 3]), "{now:?}");
+    }
+    let (view, job) = (view(&[50]), job(&[50]));
+    assert_eq!(gets(&view, &job, 1), (vec![], vec![]));
+    assert_eq!(gets(&view, &job, 2), (vec![], vec![]));
 }
 
 /// A device that is behind gets everything, and drops what it was not told of.

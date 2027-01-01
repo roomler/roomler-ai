@@ -1268,7 +1268,7 @@ async fn a_removed_overlay_acl_policy_is_a_404_on_every_per_policy_route() {
         .await
         .unwrap();
     assert!(
-        active.is_empty(),
+        active.known.is_empty() && active.odd.is_empty(),
         "a deleted policy must not reach the netmap compiler"
     );
 
@@ -1353,7 +1353,7 @@ async fn a_live_overlay_acl_policy_whose_deleted_at_field_is_absent_is_still_liv
         .await
         .unwrap();
     assert!(
-        active.iter().any(|p| p.id == Some(pid)),
+        active.known.iter().any(|p| p.id == Some(pid)),
         "the compiler still ships it"
     );
 }
@@ -3843,6 +3843,7 @@ mod overlay_policy_ids_on_the_wire {
             .await
             .unwrap();
         rules
+            .known
             .iter()
             .map(|p| {
                 let mut d = bson::to_document(p).unwrap();

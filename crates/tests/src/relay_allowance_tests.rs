@@ -636,7 +636,7 @@ pub(crate) async fn send_srflx(ws: &mut Ws, seed: u8) {
         .expect("send srflx");
 }
 
-async fn relay_request(ws: &mut Ws, peer: ObjectId) {
+pub(crate) async fn relay_request(ws: &mut Ws, peer: ObjectId) {
     use futures::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
     let req = serde_json::json!({ "t": "rc:overlay.relay_request", "peer_node_id": peer.to_hex() });
