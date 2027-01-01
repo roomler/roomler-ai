@@ -281,7 +281,7 @@ async fn the_port_is_the_one_the_old_daemon_had() {
         Some(Arc::new(Adapters {
             lan: vec![(HERE, None)],
             prefixes: vec![(HERE, 24)],
-            own: Default::default(),
+            ..Default::default()
         }))
     });
     let _switches = own_addresses_tests::on_loopback();

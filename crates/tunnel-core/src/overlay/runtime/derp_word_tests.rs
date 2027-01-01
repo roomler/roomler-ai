@@ -18,7 +18,7 @@ static NO_CARD: Look<Arc<Adapters>> = Look::new("the network adapters", || {
     Some(Arc::new(Adapters {
         lan: vec![],
         prefixes: vec![],
-        own: Default::default(),
+        ..Default::default()
     }))
 });
 
