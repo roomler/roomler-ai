@@ -168,9 +168,9 @@ fn asks_for(args: &[std::ffi::OsString]) -> std::time::Duration {
     }
 }
 
-/// The runtime libraries both packages put beside `roomlerd.exe`, which its
-/// import table names. `wintun.dll` is not one of them: the daemon opens that
-/// one itself, before it loads it.
+/// The runtime libraries both packages put beside `roomlerd.exe`: what one from
+/// before #5311 asks for, and the one started here can be that old. Not
+/// `wintun.dll`: the daemon opens that one itself, before it loads it.
 #[cfg(windows)]
 const LIBRARIES: [&str; 3] = ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
 

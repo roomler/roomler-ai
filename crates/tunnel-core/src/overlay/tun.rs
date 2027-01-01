@@ -4456,12 +4456,12 @@ mod system {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            // Its first call loads the library, so that is kept open for it.
+            // Its first call loads the library, by its full path (#5311), so
+            // that is kept open for it.
             #[cfg(windows)]
-            let _kept = roomler_no_wait::keep_beside_the_program(
-                "wintun.dll",
-                roomler_no_wait::Deadline::for_a_start(),
-            )?;
+            let (with_library, _kept) = crate::overlay::wintun_file::named_in(config)?;
+            #[cfg(windows)]
+            let config = &with_library;
             tun::create_as_async(config).map_err(tun_err)
         }
     }

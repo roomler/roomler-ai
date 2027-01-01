@@ -3056,7 +3056,8 @@ cargo build -p roomlerd --release --features "full-hw,vp9-444,system-context,ffm
 
 It stages FFmpeg under `C:\ffmpeg-pin\installed\x64-windows-static-md` and libvpx
 next to it, rewrites the `.pc` prefixes, and provides `pkg-config.exe` (vcpkg's
-`pkgconf` **with its `pkgconf-N.dll`**, renamed — what CI does). Three things the
+`pkgconf` **with its `pkgconf-N.dll`**, renamed — what CI does). It also replaces the
+tree's `lib\vpl.lib` ([why](#the-c-runtime-is-inside-the-programs-5311)). Three things the
 first run on the dev box taught, all encoded in the script: the env must carry
 `CMAKE_POLICY_VERSION_MINIMUM=3.5` (audiopus_sys' bundled libopus under CMake ≥ 3.31)
 and `LIBCLANG_PATH` (bindgen); and **`FFMPEG_DIR` must stay unset** — with it,
@@ -3071,6 +3072,36 @@ published vendored build, which is also the rollback recipe. The FFmpeg **comman
 line** for experiments is a different thing: `winget install Gyan.FFmpeg` (a GPL full
 build, never shipped) gives `ffmpeg -encoders` for a quick look at what a box's
 drivers expose.
+
+### The C++ runtime is inside the programs (#5311)
+
+`roomlerd.exe`, `roomlerdw.exe` and `roomler.exe` have Microsoft's C++ runtime linked
+in. Only the universal C runtime stays outside (`ucrtbase.dll`), which is a part of
+Windows 10 and later. Before, all three asked for `vcruntime140.dll`, and the daemon for
+`msvcp140.dll` and `vcruntime140_1.dll` too. Those DLLs had to lie in our folder, the
+folder is on the PATH, and programs of others loaded them from there.
+
+| piece | where |
+|---|---|
+| how it is linked, for all three programs | [`own_runtime.rs`](../agents/roomlerd/build/own_runtime.rs), called by their build scripts |
+| the check on the finished programs | [`windows-import-audit.ps1`](../scripts/windows-import-audit.ps1): the release lane runs it on the built programs and on both MSIs, `installer-smoke` on an install |
+| the one library that had to be built again | Intel's dispatcher `vpl.lib`: [`vendor-libvpl-windows.yml`](../.github/workflows/vendor-libvpl-windows.yml) builds it, [`fetch-vendored-libvpl.ps1`](../scripts/fetch-vendored-libvpl.ps1) puts it into the FFmpeg tree and holds its sha256 |
+
+**A new native library.** A C library needs nothing. A C++ one has to be built with the
+runtime inside (`/MT`). One that is not stops the link with `LNK2038: mismatch detected for
+'RuntimeLibrary': value 'MD_DynamicRelease' doesn't match value 'MT_StaticRelease'`. The
+answer is a rebuilt library, never a DLL in the package. The daemon's tests are linked without
+the runtime inside, and need nothing: they link and pass with the rebuilt library too.
+
+**A change of the dispatcher's recipe** takes two changes, because the recipe publishes from
+master only. The first edits it and gives `BUNDLE` a new name. The release goes on with the
+pinned bundle and says in one line that a newer recipe waits. Then the bundle is published, and
+the second change moves the name and the sha256 in the fetch script. An edit that keeps the
+pinned name is refused, be it one comment, on the pull request already
+([`vendored-libvpl-pin.yml`](../.github/workflows/vendored-libvpl-pin.yml)).
+
+⚠️ A dev tree that was staged before #5311 has the FFmpeg bundle's own `vpl.lib` and stops at
+that error. Run `scripts/dev-ffmpeg-windows.ps1` once more.
 
 On Linux the same recipe is the release lane's: extract the `-minimal-vaapi-vulkan-h264dec-aac`
 asset, rewrite the `.pc` prefixes, set `FFMPEG_DIR` / `PKG_CONFIG_PATH` /

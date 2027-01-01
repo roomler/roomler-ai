@@ -10,8 +10,12 @@
 //!
 //! No-op on every non-Windows host.
 
+#[path = "../roomlerd/build/own_runtime.rs"]
+mod own_runtime;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    own_runtime::link_in("roomler-shim");
 
     #[cfg(windows)]
     windows_version_info::embed();

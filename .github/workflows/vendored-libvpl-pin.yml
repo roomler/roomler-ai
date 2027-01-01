@@ -1,0 +1,28 @@
+name: Vendored libvpl pin
+
+# What the Windows release asks of Intel's dispatcher, asked where it can still be
+# changed (#5311): is the pinned bundle there and the one the pin names, and did the
+# recipe change under its name? It runs the release's own script, which says the rule.
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/vendor-libvpl-windows.yml'
+      - '.github/workflows/vendored-libvpl-pin.yml'
+      - 'scripts/fetch-vendored-libvpl.ps1'
+
+permissions:
+  contents: read
+
+jobs:
+  pin:
+    name: The pinned dispatcher is good, and its recipe kept its word
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the bundle as the release does
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: pwsh scripts/fetch-vendored-libvpl.ps1 -Check -Repo '${{ github.repository }}'

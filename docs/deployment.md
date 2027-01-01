@@ -735,9 +735,9 @@ the notes above the list was refused with HTTP 422. Past the limit,
 `softprops/action-gh-release` cuts the body at 124,999 characters: the list loses
 its tail, its compare link with it, and no notes fit above it. So the `release`
 job's step "Release notes since the previous agent release"
-(`.github/workflows/release-agent.yml:3838`)
+(`.github/workflows/release-agent.yml:3784`)
 runs `scripts/release-notes-prev.sh`, and "Create release" publishes what it wrote
-(`body_path`, `release-agent.yml:3858`):
+(`body_path`, `release-agent.yml:3804`):
 
 | Case | The body | Where |
 |---|---|---|

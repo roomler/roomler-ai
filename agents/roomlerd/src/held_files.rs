@@ -71,8 +71,8 @@ pub const PROGRAM_FILES: [&str; 7] = [
     "vcruntime140_1.dll",
 ];
 
-/// The libraries among them that Windows loads as `roomlerd.exe` starts: what
-/// its import table names besides Windows' own (#4302).
+/// The libraries among them that Windows loads as a `roomlerd.exe` from before
+/// #5311 starts (#4302). A newer one asks for none; the older may still be there.
 pub const LOADED_AT_ITS_START: [&str; 3] =
     ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
 

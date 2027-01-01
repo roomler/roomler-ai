@@ -1611,6 +1611,16 @@ jobs:
             Write-Host "FR-62 A2 gate OK: vendored FFmpeg built from $($committed.Count) committed patch(es)"
           }
 
+      # #5311: of that tree only the C++ library is built for the runtime's DLLs,
+      # and roomlerd.exe carries the runtime inside. The script holds the pin.
+      - name: Put the Intel dispatcher with the C++ runtime inside into the FFmpeg tree
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pwsh scripts/fetch-vendored-libvpl.ps1 -Tree C:\ffmpeg-pin\installed\x64-windows-static-md -Repo '${{ github.repository }}'
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
       - name: Append FFmpeg to PKG_CONFIG_PATH + DLL PATH
         shell: pwsh
         run: |
@@ -1770,6 +1780,15 @@ jobs:
           Copy-Item target\msi-ca\release\roomler_msi_ca.dll target\release\roomler_msi_ca.dll -Force
           $kb = [math]::Round((Get-Item target\release\roomler_msi_ca.dll).Length/1KB, 0)
           Write-Host "Staged roomler_msi_ca.dll ($kb KB) for the per-Machine MSI's Binary table"
+
+      # #5311: the three programs carry Microsoft's C++ runtime inside. A C++
+      # library that comes with the DLL form of it stops the link; one that is
+      # linked in some other way, or a seed's older build, shows here.
+      - name: The built programs ask for no C++ runtime (#5311)
+        shell: pwsh
+        run: |
+          pwsh scripts/windows-import-audit.ps1 -Dir target\release -Names 'roomlerd.exe,roomler-shim.exe,roomlerdw.exe' -Control
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
       # FR-6 wave 29, as in build-linux. A reused roomlerd.exe/roomler-shim.exe/
       # roomlerdw.exe may still carry the rehearsal's signature (signing below is in place).
@@ -1938,9 +1957,10 @@ jobs:
           $crtDir = Get-ChildItem -Directory "$vsRoot\VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT" -ErrorAction SilentlyContinue |
                     Sort-Object FullName | Select-Object -Last 1
           if (-not $crtDir) { Write-Host "::error::no Microsoft.VC14x.CRT redist folder under $vsRoot"; exit 1 }
-          # Only what the import tables ask for: roomlerd.exe needs all three,
-          # roomler.exe needs vcruntime140, roomler-desktop.exe needs none, and
-          # msvcp140.dll itself imports only the two vcruntime DLLs. The other
+          # No program of ours asks for them any more: each carries the runtime
+          # inside (#5311). They stay in both packages for the roomlerd.exe of an
+          # older version, which an update leaves running when it cannot replace
+          # the file, and which needs all three to start again. The other
           # six redist DLLs (concrt140, vccorlib140, msvcp140_1, msvcp140_2,
           # msvcp140_atomic_wait, msvcp140_codecvt_ids) are satellites a
           # consuming binary imports DIRECTLY when it uses the matching STL
@@ -2088,56 +2108,13 @@ jobs:
           # find out about at the worst moment.
           $ErrorActionPreference = 'Stop'
 
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsRoot  = & $vswhere -latest -products * -property installationPath; if ($LASTEXITCODE -ne 0) { throw "vswhere exited $LASTEXITCODE" }
-          $dumpbin = Get-ChildItem -Path "$vsRoot\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" |
-                     Sort-Object FullName | Select-Object -Last 1
-          if (-not $dumpbin) { throw "dumpbin.exe not found under $vsRoot" }
-
-          # Redistributables — shipped by us, never by Windows. These MUST be
-          # app-local; finding them in System32 proves nothing about a fresh
-          # machine, so they are excluded from the System32 allowance below.
-          $mustBeAppLocal = '^(msvcp|vcruntime|concrt|mfc|vcomp|msvcr)'
-
-          function Audit-Dir {
-            param([string]$Dir, [switch]$Quiet)
-            $found    = @()
-            $appLocal = @()
-            foreach ($exe in @('roomlerd.exe', 'roomler.exe', 'roomlerdw.exe')) {
-              $path = Join-Path $Dir $exe
-              # #3292, FR-169: both MSIs ship the launcher, and every custom action runs it.
-              if (-not (Test-Path $path)) { $found += "$exe missing from the MSI payload"; continue }
-              $imports = & $dumpbin /dependents $path |
-                Select-String -Pattern '^\s{4}(\S+\.dll)$' |
-                ForEach-Object { $_.Matches[0].Groups[1].Value }; if ($LASTEXITCODE -ne 0) { throw "dumpbin /dependents $path exited $LASTEXITCODE" }
-              if (-not $imports) { $found += "$exe : dumpbin listed no imports (parse broke?)"; continue }
-              if (-not $Quiet) { Write-Host "  $exe imports $($imports.Count) DLLs" }
-              foreach ($dll in $imports) {
-                if (Test-Path (Join-Path $Dir $dll)) { $appLocal += $dll; continue }
-                if ($dll -match $mustBeAppLocal) {
-                  $found += "$exe -> $dll is a REDISTRIBUTABLE and the MSI does not ship it"
-                  continue
-                }
-                if ($dll -match '^(api-ms-win-|ext-ms-win-)') { continue }
-                if (Test-Path (Join-Path $env:SystemRoot 'System32' $dll)) { continue }
-                $found += "$exe -> $dll is neither in the MSI nor an OS DLL"
-              }
-            }
-            [pscustomobject]@{
-              Problems = @($found)
-              AppLocal = @($appLocal | Sort-Object -Unique)
-            }
-          }
-
           $flavours = @(
             @{ Name = 'per-User';    Msi = '${{ steps.locate.outputs.artifact }}' },
             @{ Name = 'per-Machine'; Msi = '${{ steps.locate_pm.outputs.artifact }}' }
           )
 
-          $lastDir      = $null
-          $lastAppLocal = @()
           foreach ($f in $flavours) {
-            Write-Host "--- 1/2: $($f.Name) MSI payload must be self-contained ---"
+            Write-Host "--- the $($f.Name) MSI payload must be self-contained ---"
             $out = Join-Path $env:RUNNER_TEMP "msi-audit\$($f.Name)"
             Remove-Item $out -Recurse -Force -ErrorAction SilentlyContinue
             New-Item -ItemType Directory -Path $out -Force | Out-Null
@@ -2156,39 +2133,8 @@ jobs:
               throw "roomlerdw.exe not found in the $($f.Name) payload: its custom actions would open terminal windows (#3292, FR-169)"
             }
 
-            $r = Audit-Dir -Dir $installDir
-            if ($r.Problems.Count -gt 0) {
-              $r.Problems | ForEach-Object { Write-Host "::error::[$($f.Name)] $_" }
-              throw "$($f.Name) MSI is not self-contained"
-            }
-            Write-Host "  OK: every import is shipped in the MSI or by Windows"
-            Write-Host "  MSI-shipped imports: $($r.AppLocal -join ', ')"
-            $lastDir = $installDir
-            $lastAppLocal = $r.AppLocal
-          }
-
-          # ⚠️ A gate proven only on the passing case is the failure mode this
-          # step exists to fix — "it printed OK" is not evidence it can say
-          # anything else. Hide a shipped DLL and require a complaint. The
-          # victim is chosen from what the binaries ACTUALLY import rather
-          # than named up front: hard-coding msvcp140 is precisely how the
-          # first version of the installer-smoke control passed vacuously.
-          Write-Host '--- 2/2: negative control — removing a shipped import must FAIL the audit ---'
-          if ($lastAppLocal.Count -eq 0) {
-            throw "NEGATIVE CONTROL IMPOSSIBLE: no imported DLL is shipped in the MSI, so this audit has nothing to detect. Either the CRT bundle is unnecessary in this build, or the dumpbin parse is wrong — both need a human."
-          }
-          $victim = Join-Path $lastDir $lastAppLocal[0]
-          $stash  = "$victim.hidden"
-          Write-Host "  hiding $($lastAppLocal[0])"
-          Move-Item $victim $stash
-          try {
-            $neg = Audit-Dir -Dir $lastDir -Quiet
-            if ($neg.Problems.Count -eq 0) {
-              throw "NEGATIVE CONTROL FAILED: $($lastAppLocal[0]) was removed and the audit still passed — this check cannot detect what it claims to."
-            }
-            Write-Host "  OK: audit reported $($neg.Problems.Count) problem(s): $($neg.Problems[0])"
-          } finally {
-            Move-Item $stash $victim
+            pwsh scripts/windows-import-audit.ps1 -Dir $installDir -Control
+            if ($LASTEXITCODE -ne 0) { throw "$($f.Name) MSI is not self-contained" }
           }
 
       # #3375: the per-Machine MSI's custom-action DLL is not in the payload the
@@ -2244,13 +2190,13 @@ jobs:
           }
           Write-Host 'OK: the DLL imports only what Windows ships, and exports both entry points'
 
-          # Negative control, as in the step above: roomlerd.exe imports the VC++
-          # runtime (the MSI ships it app-local), so this audit must refuse it.
-          $neg = @(Get-Problems 'target\release\roomlerd.exe' | Where-Object { $_ -match 'redistributable' })
-          if ($neg.Count -eq 0) {
-            throw 'NEGATIVE CONTROL IMPOSSIBLE: roomlerd.exe imports no VC++ runtime DLL, so this audit was never shown to refuse one. Either the daemon now links the CRT statically or the dumpbin parse is wrong; both need a human.'
-          }
-          Write-Host "OK: the same audit refuses roomlerd.exe: $($neg[0])"
+          # Negative control: what rustc links by itself leaves the VC++ runtime
+          # outside, so this audit must refuse it. None of our own programs does
+          # since #5311.
+          'fn main() {}' | rustc --crate-name plain -o "$out\plain.exe" -; if ($LASTEXITCODE -ne 0) { throw "rustc exited $LASTEXITCODE" }
+          $neg = @(Get-Problems "$out\plain.exe" | Where-Object { $_ -match 'redistributable' })
+          if ($neg.Count -eq 0) { throw 'NEGATIVE CONTROL FAILED: the audit passed a program that imports the VC++ runtime' }
+          Write-Host "OK: the same audit refuses a plain program: $($neg[0])"
 
           # #5494: the per-User MSI has the same DLL, byte for byte, so all of this
           # holds for it too.

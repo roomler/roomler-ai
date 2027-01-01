@@ -959,7 +959,7 @@ write (`held_logs::not_by_path`,
 Every handle a writer keeps open there appends and reads attributes, nothing more: the
 one `append_file` gives holds `DELETE`, for what it finds at the name and deletes, so it
 is opened again by its own handle without it (`ReOpenFile`,
-`Twice::for_appending`, `crates/no-wait/src/lib.rs:444`). While a handle with `DELETE` is open,
+`Twice::for_appending`, `crates/no-wait/src/lib.rs:437`). While a handle with `DELETE` is open,
 a reader that does not share deletion (PowerShell's `Get-Content`, `type`) cannot open
 the file, and a day's log is open all day. A hold that is refused (a link above
 `service-logs`) takes #3073's per-profile fallback, the reason the first line logged; what

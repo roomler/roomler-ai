@@ -195,7 +195,7 @@ installing it, and is also bound to the release it claims to be: the Windows
 | Artifact | Workflow | Mechanism |
 |---|---|---|
 | `roomlerd.exe`, `roomler.exe` **inside** both MSIs | release-agent | sign-windows, *before* `cargo wix` harvests |
-| `roomler_msi_ca.dll` in the Binary table of both MSIs (#3375, the perUser one since #5494: msiexec extracts and loads it on every upgrade) | release-agent | sign-windows with the payload; the lane then reads it out of the built MSI and asserts the payload's signer and its imports (`.github/workflows/release-agent.yml:2203`) |
+| `roomler_msi_ca.dll` in the Binary table of both MSIs (#3375, the perUser one since #5494: msiexec extracts and loads it on every upgrade) | release-agent | sign-windows with the payload; the lane then reads it out of the built MSI and asserts the payload's signer and its imports (`.github/workflows/release-agent.yml:2149`) |
 | perUser + perMachine `.msi` | release-agent | sign-windows, before the size-budget/sha256 steps |
 | `roomler-desktop-<v>….exe` | release-agent | sign-windows |
 | `roomlerd-<v>-aarch64-apple-darwin.pkg` | release-agent | inline codesign → productbuild → notarytool → staple → **verify** |
@@ -317,7 +317,7 @@ signs.
 Both halves check every file's **build provenance**, the `.sha256` and `.asc` sidecars and the
 release key included, and a file with no attestation fails the gate (#4914). The release workflows
 attest exactly the folder they publish (`subject-path: 'release/*'`, after the GPG step,
-`.github/workflows/release-agent.yml:3827`), so a file without one is not what the build
+`.github/workflows/release-agent.yml:3773`), so a file without one is not what the build
 published: a hand upload or a swap. Provenance has two eras. GitHub keeps an attestation with the
 owner it was made under, and the repository's move from the user `gjovanov` to the `roomler`
 organisation on 2026-12-08 at 20:45Z left the older ones with the user:

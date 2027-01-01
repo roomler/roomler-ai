@@ -239,41 +239,41 @@
                             Source='target\release\wintun.dll' />
                     </Component>
 
-                    <!-- App-local Microsoft VC++ 2015-2022 x64 runtime (only
-                         the DLLs our binaries actually import; the full
-                         Microsoft.VC14x.CRT folder shipped through rc.363 and
-                         carried 1.12 MiB of dead weight). Import tables:
-                         roomlerd.exe needs msvcp140 + vcruntime140 +
-                         vcruntime140_1, roomler.exe needs vcruntime140,
-                         roomler-desktop.exe needs no CRT, and msvcp140.dll
-                         itself pulls only the two vcruntime DLLs. The dropped
-                         six (concrt140, vccorlib140, msvcp140_1, msvcp140_2,
-                         msvcp140_atomic_wait, msvcp140_codecvt_ids) are
-                         satellites a consuming binary imports DIRECTLY when it
-                         uses the matching STL feature; none of ours does.
-                         Re-verify after adding a C++ dependency with
-                         `dumpbin -dependents <exe> | findstr /i 140` and
-                         extend this component plus the workflow staging list
-                         together. The release
-                         roomlerd.exe links the CRT dynamically (its C++
-                         encoder objects; the vcpkg static-md policy keeps
-                         /MD), so a fresh Windows box without any VC++
-                         redistributable popped "vcruntime140_1.dll was not
-                         found" on the first daemon run (field report
-                         2026-07-28, install.ps1 daemon-machine enroll). The
-                         EXE dir is first in the DLL search path (service
-                         mode included), so shipping the DLLs here makes the
-                         install self-contained for roomlerd.exe, roomler.exe
-                         AND the roomler-desktop companion placed beside
-                         them. Staged into target\release by the workflow's
-                         VC++ runtime step. One component for the whole set,
-                         keyed off msvcp140.dll. NB the GUID must be EXPLICIT:
-                         Guid='*' is only legal on multi-file components when
-                         every non-keypath file is unversioned, and every CRT
-                         DLL carries a version (light fails with LGHT0368
-                         otherwise; burned the first rc.266 tag run). That is
-                         unchanged by the trim: still multi-file, still
-                         versioned. -->
+                    <!-- Microsoft's VC++ 2015-2022 x64
+                         runtime, three DLLs. NO PROGRAM OF
+                         THIS PACKAGE ASKS FOR THEM since
+                         #5311: roomlerd.exe, roomler.exe and
+                         roomlerdw.exe carry the runtime
+                         inside
+                         (agents/roomlerd/build/own_runtime.rs),
+                         as roomler-desktop.exe always did,
+                         and scripts/windows-import-audit.ps1
+                         refuses a build that does not. They
+                         are here for the roomlerd.exe of an
+                         OLDER version. An update that finds
+                         that file in use leaves it in place
+                         and running, and it needs all three
+                         beside it to start again on a
+                         Windows without Microsoft's own
+                         package: "vcruntime140_1.dll was not
+                         found" (field report 2026-07-28). So
+                         they leave in a later release than
+                         the one that brought #5311. ⚠️ A new
+                         C++ library in roomlerd.exe is no
+                         reason to add a DLL here: build it
+                         with the runtime inside (/MT), as
+                         vendor-libvpl-windows.yml does.
+                         Staged into target\release by the
+                         workflow's VC++ runtime step. One
+                         component for the whole set, keyed
+                         off msvcp140.dll. NB the GUID must
+                         be EXPLICIT: Guid='*' is only legal
+                         on multi-file components when every
+                         non-keypath file is unversioned, and
+                         every CRT DLL carries a version
+                         (light fails with LGHT0368
+                         otherwise; burned the first rc.266
+                         tag run). -->
                     <Component Id='VcRedistCrt' Guid='6CB601C1-A505-49D9-97D9-C3015DDCF990' Win64='yes'>
                         <File Id='crt_msvcp140' Name='msvcp140.dll' DiskId='1' KeyPath='yes' Source='target\release\msvcp140.dll' />
                         <File Id='crt_vcruntime140' Name='vcruntime140.dll' DiskId='1' Source='target\release\vcruntime140.dll' />
@@ -926,6 +926,31 @@
             Execute='immediate'
             Return='ignore' />
 
+        <!--
+          #5368, #5356: an uninstall takes what is Roomler's and nothing else (sweep.rs tells
+          more). PlanSweep decides, while the product is still registered, whether the folder
+          is this product's to clear: not where a version as new can still be uninstalled
+          itself. SweepLeftovers is a commit action, so an uninstall that fails has taken
+          nothing. It ends the desktop app that runs from this folder and deletes its files,
+          the entries for the sign-in that name it in this folder, the machine's and those of
+          who is signed in, and the daemon's own firewall rule, by its name and its program.
+          The package's own files are Windows Installer's to delete.
+          Every step has a limit, says in the log what stays, and Return="ignore".
+        -->
+        <CustomAction
+            Id='PlanSweep'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='PlanSweep'
+            Execute='immediate'
+            Return='ignore' />
+        <CustomAction
+            Id='SweepLeftovers'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='SweepLeftovers'
+            Execute='commit'
+            Impersonate='no'
+            Return='ignore' />
+
         <InstallExecuteSequence>
             <!-- #5122: before anything can decide that a restart is needed. -->
             <Custom Action='SilentRunNeverRestarts' Before='FindRelatedProducts'>
@@ -1040,6 +1065,14 @@
             <!-- #5216: once nothing more can come that waits for the next boot. -->
             <Custom Action='DropNeedlessRestart' After='InstallFinalize'>
                 NOT (REMOVE="ALL")
+            </Custom>
+            <!-- #5368, #5356: never in an upgrade, whose removal of the old product has
+                 REMOVE="ALL" too. -->
+            <Custom Action='PlanSweep' After='InstallValidate'>
+                REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE
+            </Custom>
+            <Custom Action='SweepLeftovers' After='RemoveFiles'>
+                REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE
             </Custom>
         </InstallExecuteSequence>
 

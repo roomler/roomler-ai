@@ -12,7 +12,7 @@
 //! | [`beside`], [`Twice::of`] | the second open of a file that is open already, from its handle: for what is read from it or written to it |
 //! | [`keep`], [`keep_program_of`] | the same open, made twice, of a file that Windows opens for us next: a program to start, a file to copy or to map. Both stay open across that call |
 //! | [`spawn_kept`], [`output_kept`], [`keep_program`] | the start of a program that is not ours, by its full path ([`windows_tool`], [`on_the_path`]), with its file kept |
-//! | [`keep_open`], [`keep_beside_the_program`] | the same, of files that a program loads by itself after its start, or that this one loads: open for as long as the caller likes |
+//! | [`keep_open`] | the same, of files that a program loads by itself after its start, or that this one loads: open for as long as the caller likes |
 //! | [`change`], [`change_onto`], [`change_while`] | a delete, a rename and a DACL set of a file that is open already, by its handle: ended at the [`Deadline`], with the file as it was. A rename goes through the open that [`change_onto`] hands out |
 //! | [`read`], [`write`], [`write_aside`], [`open_in_place`], [`to_rename`], [`rename`], [`remove`], [`rename_by_path`], [`remove_by_path`] | what `std::fs` does by path, for a file outside the machine folder |
 //! | the opens of `machine_tree` in `crates/agent-core` | the same way of asking, for an entry opened as itself or below a held folder ([`open_itself`], [`ask`], [`again`]) |
@@ -325,13 +325,6 @@ pub fn keep_open(dir: &Path, names: &[&str], until: Deadline) -> std::io::Result
         }
     }
     Ok(KeptOpen { files })
-}
-
-/// [`keep_open`] of the file `name` in the folder of this program, across its
-/// load. Where none is there, Windows looks for it elsewhere, and none is kept.
-pub fn keep_beside_the_program(name: &str, until: Deadline) -> std::io::Result<KeptOpen> {
-    let program = std::env::current_exe()?;
-    keep_open(program.parent().unwrap_or(&program), &[name], until)
 }
 
 /// Whether [`keep`] has not said `code` of `path` yet. A process keeps a few
