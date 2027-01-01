@@ -2691,7 +2691,7 @@ installer-smoke measures both looks in the verbose log
 stopped, a run without the right, and somebody else's program that has the file open before the
 question, comes during the stop or comes after it, comes and goes, or runs `roomlerd` every 10 s as the app
 up to 0.4.259 does, 45 ms long, started by the script and as a child of the service's host, and once more, twice
-in a row, as the service stops: the looks begin a second behind the later run. An app that says it asks for itself is waited for no longer than nobody.
+in a row, as the service stops: the looks begin a second behind the later run. An app that says it asks for itself is waited for no longer than nobody. Where another program opens a file of ours for a moment in that last run, the run is made again, three at most.
 The same package without each of the actions is the
 control. `next-update.ps1` reads the same from an update by the newest published release's own updater.
 
