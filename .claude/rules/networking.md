@@ -108,6 +108,9 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 - ⚠️ **A name is looked up on a thread of its own (`crates/os-lookup`), never by `lookup_host`, a connect by name or reqwest's own resolver**: those run on the runtime's blocking pool, and a stop waits 3 s for it. `lookup_gate` (`crates/agent-core`) fails on a new one.
   - A name of the daemon's own goes through `lookup_own`, one that somebody gave it through `lookup_given`, and an HTTP client comes from `crate::http_client::builder` or `roomler_node_core::http::builder`.
   - Left out, with its numbers in the doc: WebRTC's own lookups of its STUN and TURN names.
+- ⚠️ **The address of before (`last_address.rs`, FR-171) is dialled only where TLS proves the server's name**, and only an open websocket makes it count: whoever is at that address now may say anything.
+  - `ctl_dns` learns it (`reached`), so the control connection, `/derp` and the list of what an exit's default route leaves out have ONE source. A second store of the server's address would let them differ.
+  - That list is asked for by the host and port that is dialled, never by `:443`.
 
 #### MagicDNS on a Mac (`docs/magicdns.md`, "macOS: port 53 is the virtual machines'")
 

@@ -18,6 +18,10 @@
 //! `ctl_dns`'s: on a thread that no stop waits for, and remembered. No dial here
 //! reads a proxy setting, and none ever did.
 //!
+//! FR-171 — and at a start, where the lookup takes longer than
+//! [`LAST_ADDRESS_AFTER`], the control connection dials the address the server
+//! answered at before ([`crate::last_address`]) beside it ([`dial_control`]).
+//!
 //! #3656 — and [`dial`] is how the daemon's long-lived credentials travel: the
 //! agent JWT on `/ws` and the control plane's `/derp`, and a regional relay's
 //! admission ticket. Each rides `Authorization: Bearer`, and the URL names the
@@ -42,10 +46,17 @@ use tokio_tungstenite::{
 };
 use tracing::{debug, info};
 
+use crate::last_address::LastAddresses;
+
 pub type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// One address's TCP connect; the caller's own timeout bounds the whole dial.
 const PER_ADDR_CONNECT: Duration = Duration::from_secs(10);
+
+/// FR-171 — how long a start's lookup of its server's name has before the address the
+/// server answered at before is dialled beside it. A lookup whose question is lost once
+/// is still in time: Windows and macOS ask again after 1 s.
+pub(crate) const LAST_ADDRESS_AFTER: Duration = Duration::from_secs(2);
 
 /// FR-28 — the flat redials one outage may spend on one socket before the ladder
 /// takes over. This spends 15 to 30 s of waiting, and the slowest of the 14 rolls
@@ -230,10 +241,20 @@ pub async fn dial(
     dial: &Dial,
     per_dial: Duration,
 ) -> Result<Result<(Ws, Response), tungstenite::Error>, Elapsed> {
+    dial_control(dial, per_dial, &LastAddresses::default()).await
+}
+
+/// [`dial`] for the control connection, which can go by the address that `last` has
+/// kept for its server, while nothing has answered for the server's name yet.
+pub(crate) async fn dial_control(
+    dial: &Dial,
+    per_dial: Duration,
+    last: &LastAddresses,
+) -> Result<Result<(Ws, Response), tungstenite::Error>, Elapsed> {
     let notes = upgrade_auth::query_form_notes();
     let endpoint = upgrade_auth::endpoint_of(&dial.url);
     let first = notes.carrier_for(endpoint);
-    let answer = dial_with(dial, first, per_dial).await;
+    let answer = dial_with(dial, first, per_dial, last).await;
     if first == Carrier::Query || !asks_for_query_form(&answer) {
         return answer;
     }
@@ -242,7 +263,7 @@ pub async fn dial(
         "upgrade refused with no verdict on the credential (a server or relay older than \
          the header, or a header dropped on the way); dialling once more with it in the query"
     );
-    let again = dial_with(dial, Carrier::Query, per_dial).await;
+    let again = dial_with(dial, Carrier::Query, per_dial, last).await;
     if matches!(again, Ok(Ok(_))) {
         notes.note_query_form(endpoint);
         info!(
@@ -265,20 +286,21 @@ pub async fn dial_as_noted(
 ) -> Result<Result<(Ws, Response), tungstenite::Error>, Elapsed> {
     let endpoint = upgrade_auth::endpoint_of(&dial.url);
     let carrier = upgrade_auth::query_form_notes().carrier_for(endpoint);
-    dial_with(dial, carrier, per_dial).await
+    dial_with(dial, carrier, per_dial, &LastAddresses::default()).await
 }
 
 async fn dial_with(
     dial: &Dial,
     carrier: Carrier,
     per_dial: Duration,
+    last: &LastAddresses,
 ) -> Result<Result<(Ws, Response), tungstenite::Error>, Elapsed> {
     let request = match request(dial, carrier) {
         Ok(request) => request,
         Err(e) => return Ok(Err(e)),
     };
     let front = front_of(request.uri());
-    let done = tokio::time::timeout(per_dial, connect(request)).await;
+    let done = tokio::time::timeout(per_dial, connect_or_last(request, last)).await;
     // Ended by its limit: as after a dial that failed, the next one gets a fresh look.
     if let (Err(_), Some(front)) = (&done, front) {
         tunnel_core::ctl_dns::distrust(&front);
@@ -299,6 +321,94 @@ fn asks_for_query_form(
         refused.status().as_u16(),
         challenges.iter().filter_map(|v| v.to_str().ok()),
     )
+}
+
+/// FR-171 — a connection by its server's name, and past [`LAST_ADDRESS_AFTER`] one at
+/// the address that `last` has kept for it, beside the lookup. What stands first is the
+/// connection.
+async fn connect_by_name_or_last(
+    request: Request,
+    last: &LastAddresses,
+) -> Result<(Ws, Response), tungstenite::Error> {
+    let Some(server) = proven_by_name(request.uri()) else {
+        return connect_by_address(request).await;
+    };
+    // On the heap: held by value, the two take more of the stack than a debug build's
+    // worker thread has, under the loop's own future.
+    let by_last = Box::pin(connect_by_last(request.clone(), &server, last));
+    let by_name = Box::pin(connect_by_address(request));
+    first_to_stand(by_name, || tunnel_core::ctl_dns::knows(&server), by_last).await
+}
+
+/// `by_name`, and once [`LAST_ADDRESS_AFTER`] has passed with the name not `known`,
+/// `by_last` beside it. The first that stands wins.
+///
+/// Only an open connection counts for `by_last`: what a machine at the old address
+/// answers is not the server's word. And as soon as the name is known, `by_name` ends
+/// this as it ends a dial without `by_last`.
+async fn first_to_stand<T, E>(
+    by_name: impl Future<Output = Result<T, E>>,
+    known: impl Fn() -> bool,
+    by_last: impl Future<Output = Option<T>>,
+) -> Result<T, E> {
+    let mut by_name = std::pin::pin!(by_name);
+    if known() {
+        return by_name.await;
+    }
+    if let Ok(done) = tokio::time::timeout(LAST_ADDRESS_AFTER, &mut by_name).await {
+        return done;
+    }
+    if known() {
+        return by_name.await;
+    }
+    let mut by_last = std::pin::pin!(by_last);
+    tokio::select! {
+        done = &mut by_name => match done {
+            Err(e) if !known() => by_last.await.ok_or(e),
+            done => done,
+        },
+        stood = &mut by_last => match stood {
+            Some(stood) => Ok(stood),
+            None => by_name.await,
+        },
+    }
+}
+
+/// Dials what `last` has kept for `server`, one address after the other and each one once,
+/// while its name is not known. The connection that stands says where the server is to
+/// everybody who asks for the name ([`tunnel_core::ctl_dns::reached`]).
+async fn connect_by_last(
+    request: Request,
+    server: &str,
+    last: &LastAddresses,
+) -> Option<(Ws, Response)> {
+    for (address, ago) in last.of(server) {
+        if tunnel_core::ctl_dns::knows(server) {
+            break;
+        }
+        info!(
+            %server,
+            %address,
+            reached_hours_ago = ago.as_secs() / 3600,
+            "the server's name has not been answered for yet; dialling the address it \
+             was reached at before"
+        );
+        // As with an address from a lookup: the dial's own limit is for what comes after
+        // the TCP connection, a server that is slow for once.
+        let stood = match first_to_connect(&[address], Some(PER_ADDR_CONNECT)).await {
+            Ok(stream) => client_async_tls_with_config(request.clone(), stream, None, None).await,
+            Err(e) => Err(tungstenite::Error::Io(e)),
+        };
+        match stood {
+            Ok(stood) => {
+                tunnel_core::ctl_dns::reached(server, address);
+                info!(%server, %address, "connected at the address of before");
+                return Some(stood);
+            }
+            Err(e) => info!(%server, %address, %e, "no connection at the address of before"),
+        }
+    }
+    None
 }
 
 /// `connect_async`, with the host's address from `ctl_dns`. An address literal
@@ -357,7 +467,7 @@ async fn first_to_connect(
     Err(last)
 }
 
-/// [`connect_by_address`], the one way every WebSocket of this daemon dials.
+/// The one way every WebSocket of this daemon dials.
 ///
 /// FR-22 P6 — an upgrade it completes, on any of its paths (the remembered
 /// address, an address literal, or a name nothing knows), tells the loops that
@@ -365,8 +475,16 @@ async fn first_to_connect(
 /// ([`upgrades_to`]). Only an opened socket counts: a refusal, an I/O failure
 /// and a timeout tell nobody.
 pub async fn connect(request: Request) -> Result<(Ws, Response), tungstenite::Error> {
+    connect_or_last(request, &LastAddresses::default()).await
+}
+
+/// [`connect`], with what `last` has kept for the server ([`dial_control`]).
+async fn connect_or_last(
+    request: Request,
+    last: &LastAddresses,
+) -> Result<(Ws, Response), tungstenite::Error> {
     let front = front_of(request.uri());
-    let done = connect_by_address(request).await;
+    let done = connect_by_name_or_last(request, last).await;
     if let (Ok(_), Some(front)) = (&done, &front) {
         upgraded(front);
     }
@@ -381,6 +499,27 @@ fn host_port(uri: &Uri) -> Option<(String, u16)> {
         _ => 80,
     });
     Some((host, port))
+}
+
+/// FR-171 — the `host:port` of a server that proves its name: reached over TLS, and
+/// named by a name. Only such a server's address is kept, and dialled without a lookup.
+/// Without TLS anybody at that address would be taken for the server, and be told the
+/// device's credential.
+fn proven_by_name(uri: &Uri) -> Option<String> {
+    if !matches!(uri.scheme_str(), Some("wss" | "https")) {
+        return None;
+    }
+    let (host, port) = host_port(uri)?;
+    let literal = host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok();
+    (!literal).then(|| tunnel_core::ctl_dns::hostport(&host, port))
+}
+
+/// FR-171 — keeps the address that the control connection `ws` to `url` stands on.
+pub(crate) fn keep_address(last: &LastAddresses, url: &str, ws: &Ws) {
+    let server = url.parse::<Uri>().ok().and_then(|uri| proven_by_name(&uri));
+    if let (Some(server), Some(address)) = (server, tcp_peer(ws)) {
+        last.reached(&server, address);
+    }
 }
 
 /// FR-22 P6 — the switch for the control loops' path wake: `ws_path_wake` in
@@ -406,6 +545,12 @@ fn upgrade_counters() -> &'static UpgradeCounters {
 /// The `host:port` a URL's server is counted under.
 fn front_of(uri: &Uri) -> Option<String> {
     host_port(uri).map(|(host, port)| tunnel_core::ctl_dns::hostport(&host, port))
+}
+
+/// [`front_of`] for `url`: what `ctl_dns` has the server's addresses under.
+#[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+pub(crate) fn front_of_url(url: &str) -> Option<String> {
+    front_of(&url.parse::<Uri>().ok()?)
 }
 
 /// FR-22 P6 — a loop's ear for the upgrades this process completes to `url`'s
@@ -610,6 +755,134 @@ mod tests {
         flat.restart();
         flat.connection_ended(Duration::from_secs(3600));
         assert_eq!(flat.step(true), None);
+    }
+
+    /// FR-171 — how a dial went whose name's side ends as `by_name` says and whose
+    /// other side ends as `by_last` says, each after its seconds (`None`: never). The
+    /// name is known from the second `known` on. Its end, after how long, and whether
+    /// the address of before was dialled at all.
+    async fn stands(
+        by_name: Option<(u64, Result<&'static str, &'static str>)>,
+        known: Option<u64>,
+        by_last: Option<(u64, Option<&'static str>)>,
+    ) -> (Result<&'static str, &'static str>, u64, bool) {
+        async fn after<T>(end: Option<(u64, T)>) -> T {
+            match end {
+                Some((seconds, end)) => {
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
+                    end
+                }
+                None => std::future::pending().await,
+            }
+        }
+        let began = tokio::time::Instant::now();
+        let since = || began.elapsed().as_secs();
+        let dialled = std::cell::Cell::new(false);
+        let done = first_to_stand(
+            after(by_name),
+            || known.is_some_and(|at| since() >= at),
+            async {
+                dialled.set(true);
+                after(by_last).await
+            },
+        )
+        .await;
+        (done, since(), dialled.get())
+    }
+
+    /// FR-171 — a computer whose lookups answer never dials the address of before,
+    /// however long its server then takes.
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_in_time_leaves_the_address_of_before_alone() {
+        let last = Some((0, Some("last")));
+        let quick = Some((0, Ok("name")));
+        assert_eq!(stands(quick, Some(0), last).await, (Ok("name"), 0, false));
+        // The lookup answers after 1 s, and the server after 8 s.
+        let slow = Some((8, Ok("name")));
+        assert_eq!(stands(slow, Some(1), last).await, (Ok("name"), 8, false));
+        assert_eq!(stands(slow, Some(0), last).await, (Ok("name"), 8, false));
+        // One that says at once that there is no such name has answered too.
+        let none = Some((1, Err("no such name")));
+        let (done, after, dialled) = stands(none, None, last).await;
+        assert_eq!((done, after, dialled), (Err("no such name"), 1, false));
+    }
+
+    /// FR-171 — past [`LAST_ADDRESS_AFTER`] the address of before is dialled beside the
+    /// lookup, and what stands first is the connection.
+    #[tokio::test(start_paused = true)]
+    async fn past_that_what_stands_first_wins() {
+        let bound = LAST_ADDRESS_AFTER.as_secs();
+        let last = Some((1, Some("last")));
+        assert_eq!(
+            stands(None, None, last).await,
+            (Ok("last"), bound + 1, true)
+        );
+        // The lookup answers meanwhile: whichever is first.
+        let name = Some((bound + 3, Ok("name")));
+        let known = Some(bound + 2);
+        assert_eq!(
+            stands(name, known, last).await,
+            (Ok("last"), bound + 1, true)
+        );
+        for hangs in [None, Some((9, Some("last"))), Some((0, None))] {
+            let went = stands(name, known, hangs).await;
+            assert_eq!(went, (Ok("name"), bound + 3, true));
+        }
+    }
+
+    /// FR-171 — a server that has moved costs what it cost: once the name is known, its
+    /// dial ends the matter, well or not. A lookup that fails leaves the address of
+    /// before its time.
+    #[tokio::test(start_paused = true)]
+    async fn the_known_name_ends_the_dial_and_a_failed_lookup_does_not() {
+        let bound = LAST_ADDRESS_AFTER.as_secs();
+        let refused = Some((bound + 2, Err("refused")));
+        let last = Some((5, Some("last")));
+        assert_eq!(
+            stands(refused, Some(bound + 1), last).await,
+            (Err("refused"), bound + 2, true)
+        );
+        assert_eq!(
+            stands(refused, None, last).await,
+            (Ok("last"), bound + 5, true)
+        );
+        let dead = Some((5, None));
+        assert_eq!(
+            stands(refused, None, dead).await,
+            (Err("refused"), bound + 5, true)
+        );
+    }
+
+    /// FR-171 — only a server that proves its name is dialled at an address of before.
+    #[test]
+    fn only_a_server_with_tls_and_a_name_is_proven_by_name() {
+        let of = |url: &str| proven_by_name(&url.parse().unwrap());
+        let is = |server: &str| Some(server.to_string());
+        assert_eq!(of("wss://server.example/ws"), is("server.example:443"));
+        assert_eq!(
+            of("wss://server.example:8443/ws"),
+            is("server.example:8443")
+        );
+        assert_eq!(of("ws://server.example/ws"), None);
+        assert_eq!(of("ws://server.example:443/ws"), None);
+        assert_eq!(of("wss://192.0.2.1/ws"), None);
+        assert_eq!(of("wss://[2001:db8::1]:8443/ws"), None);
+    }
+
+    /// FR-171 — nothing is kept of a connection without TLS.
+    #[tokio::test]
+    async fn a_connection_without_tls_is_not_kept() {
+        let (base, _log) = test_front::start(|_| test_front::Verdict::Accept).await;
+        let port = base.rsplit_once(':').unwrap().1;
+        let (ws, _) = connect_async(format!("{base}/ws")).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let last = LastAddresses::beside(&dir.path().join("config.toml"));
+        let server = format!("server.t171plain.invalid:{port}");
+        keep_address(&last, &format!("ws://{server}/ws"), &ws);
+        assert!(last.of(&server).is_empty());
+        // The same connection, had it been one by TLS.
+        keep_address(&last, &format!("wss://{server}/ws"), &ws);
+        assert_eq!(last.of(&server).first().map(|(at, _)| *at), tcp_peer(&ws));
     }
 
     fn http_answer(status: u16) -> tungstenite::Error {

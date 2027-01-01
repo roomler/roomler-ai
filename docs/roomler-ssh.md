@@ -1017,7 +1017,7 @@ person's account mode, and a lost network path outside the system unit.
 | Typed at the prompt of `ssh node` | The install | The session | The device on the new version |
 |---|---|---|---|
 | `sudo apt install ./<deb>` | finishes, exit code 0, about 3 s | lives: a command typed a minute later answered | not by itself: three minutes after the session it still ran the old program. `roomler restart` had the new one up in 6 s |
-| `roomlerd self-update` | finishes before the restart, about 4 s | ends at the restart the command asks for. It says so first: "That ends the sessions it serves" (`agents/roomlerd/src/app.rs:7321-7324`) | 5 s after that line |
+| `roomlerd self-update` | finishes before the restart, about 4 s | ends at the restart the command asks for. It says so first: "That ends the sessions it serves" (`agents/roomlerd/src/app.rs:7332-7335`) | 5 s after that line |
 
 The package's scripts never stop or restart the daemon
 (`agents/roomlerd/packaging/linux/debian/postinst:18-22`), so an `apt install` leaves the
@@ -1691,7 +1691,7 @@ server's. These bounds hold whatever the device's clock says:
 4. **A queued grant dies with its connection.** It waits on the connection's
    own queue (`crates/modules/fleet/src/hub.rs:3528`), so a reconnect drops it,
    and a connection that hears nothing for 80 s (`WS_RX_DEADLINE`,
-   `agents/roomlerd/src/signaling.rs:70`, checked at `:3010`) reconnects. On a
+   `agents/roomlerd/src/signaling.rs:70`, checked at `:3027`) reconnects. On a
    live connection a grant cannot be recorded much later than that.
 5. **The table.** Single use, 16 pending at most
    (`agents/roomlerd/src/ssh.rs:3888`), and no window longer than 60 s from
@@ -1776,7 +1776,7 @@ as `grant_refused`. The wire gets no new value, so every server release reads
 it. It is not `other`, a reason this build would not know, and not `expired`,
 which #3511 retired. The worker logs it as it logs any refusal of
 `record_grant`, `rc:ssh.grant rejected` with the grant id
-([`signaling.rs:7725`](../agents/roomlerd/src/signaling.rs#L7725)), and the
+([`signaling.rs:7742`](../agents/roomlerd/src/signaling.rs#L7742)), and the
 error names the case: "a grant id is honoured at most once, and its first copy
 was redeemed" (or is still pending, expired unredeemed, or was dropped from a
 full table).
@@ -1786,8 +1786,8 @@ differently so that it does:
 
 | Path | A copy is | Why the first copy's answer stands |
 |---|---|---|
-| the worker's own table | refused, `invalid` | One loop records and acknowledges each grant in order (`handle_server_msg`, [`signaling.rs:4201`](../agents/roomlerd/src/signaling.rs#L4201)), and its answers leave on one queue ([`signaling.rs:3627`](../agents/roomlerd/src/signaling.rs#L3627)). The server reads one socket's frames in order ([`socket.rs:753-776`](../crates/modules/fleet/src/socket.rs#L753)), and the first answer removes the caller's wait ([`ssh_grant_acks.rs:108-120`](../crates/modules/network/src/ssh_grant_acks.rs#L108)). The copy's refusal finds no wait, and the server logs `ssh: grant ack with no waiter` at debug ([`agent_socket.rs:224-238`](../crates/modules/network/src/agent_socket.rs#L224)) |
-| the SYSTEM service (FR-105) | dropped by the worker: no second ring and no acknowledgement, only a warning, `rc:ssh.grant already handed to the SYSTEM service (or refused); this copy is dropped, no ack` ([`signaling.rs:7625-7634`](../agents/roomlerd/src/signaling.rs#L7625)) | Here a refusal could undo the first copy. The service's claim is single use ([`ssh_pending.rs:44-68`](../crates/services/src/dao/ssh_pending.rs#L44)), so a copy's ring ends in a 404 ([`agent_ssh.rs:1275-1302`](../crates/modules/network/src/routes/agent_ssh.rs#L1275)), which the worker would answer as a refusal. The first copy's claim can land on a server instance other than the one holding the caller's wait. That wait reads the claim from the shared row every 400 ms, and until then it still takes a worker's refusal ([`ssh_grant_acks.rs:115`](../crates/modules/network/src/ssh_grant_acks.rs#L115)): its refusal arm would deny the caller ([`agent_ssh.rs:545-566`](../crates/modules/network/src/routes/agent_ssh.rs#L545)) while the service holds the grant. So the worker remembers each via-service id at first sight, before any outcome (`first_sight_via_service`, [`ssh.rs:4244`](../agents/roomlerd/src/ssh.rs#L4244)), in a memory of its own with the same horizon and bound, never the table's. A grant the worker refused is as dead as one the service took, and its first refusal already answered |
+| the worker's own table | refused, `invalid` | One loop records and acknowledges each grant in order (`handle_server_msg`, [`signaling.rs:4218`](../agents/roomlerd/src/signaling.rs#L4218)), and its answers leave on one queue ([`signaling.rs:3644`](../agents/roomlerd/src/signaling.rs#L3644)). The server reads one socket's frames in order ([`socket.rs:753-776`](../crates/modules/fleet/src/socket.rs#L753)), and the first answer removes the caller's wait ([`ssh_grant_acks.rs:108-120`](../crates/modules/network/src/ssh_grant_acks.rs#L108)). The copy's refusal finds no wait, and the server logs `ssh: grant ack with no waiter` at debug ([`agent_socket.rs:224-238`](../crates/modules/network/src/agent_socket.rs#L224)) |
+| the SYSTEM service (FR-105) | dropped by the worker: no second ring and no acknowledgement, only a warning, `rc:ssh.grant already handed to the SYSTEM service (or refused); this copy is dropped, no ack` ([`signaling.rs:7642-7651`](../agents/roomlerd/src/signaling.rs#L7642)) | Here a refusal could undo the first copy. The service's claim is single use ([`ssh_pending.rs:44-68`](../crates/services/src/dao/ssh_pending.rs#L44)), so a copy's ring ends in a 404 ([`agent_ssh.rs:1275-1302`](../crates/modules/network/src/routes/agent_ssh.rs#L1275)), which the worker would answer as a refusal. The first copy's claim can land on a server instance other than the one holding the caller's wait. That wait reads the claim from the shared row every 400 ms, and until then it still takes a worker's refusal ([`ssh_grant_acks.rs:115`](../crates/modules/network/src/ssh_grant_acks.rs#L115)): its refusal arm would deny the caller ([`agent_ssh.rs:545-566`](../crates/modules/network/src/routes/agent_ssh.rs#L545)) while the service holds the grant. So the worker remembers each via-service id at first sight, before any outcome (`first_sight_via_service`, [`ssh.rs:4244`](../agents/roomlerd/src/ssh.rs#L4244)), in a memory of its own with the same horizon and bound, never the table's. A grant the worker refused is as dead as one the service took, and its first refusal already answered |
 
 Left as they are:
 
@@ -1913,7 +1913,7 @@ sequenceDiagram
     S->>S: the same, over the service's own tables
 ```
 
-**On the device** (the arm, [`signaling.rs:7754`](../agents/roomlerd/src/signaling.rs#L7754);
+**On the device** (the arm, [`signaling.rs:7771`](../agents/roomlerd/src/signaling.rs#L7771);
 `revoke_grants`, [`ssh.rs:4420`](../agents/roomlerd/src/ssh.rs#L4420)):
 
 | A named grant | What the device does |
@@ -1937,11 +1937,11 @@ sequenceDiagram
 - **A grant named again.** The server names a grant the SYSTEM service holds
   at every pass that refuses it. The worker writes its `rc:ssh.revoke` line at
   INFO when it dropped a grant or ended a session, and at debug otherwise
-  ([`signaling.rs:7766`](../agents/roomlerd/src/signaling.rs#L7766)). It
+  ([`signaling.rs:7783`](../agents/roomlerd/src/signaling.rs#L7783)). It
   writes the doorbell's answer at INFO when the service ended something, at
   debug when it ended nothing, and at WARN when a service that serves SSH for
   the device did not take the request
-  ([`:7796`](../agents/roomlerd/src/signaling.rs#L7796)). The service writes
+  ([`:7813`](../agents/roomlerd/src/signaling.rs#L7813)). The service writes
   its own line as the worker does, and answers whether it ended something
   (`answer_ssh_revoke`,
   [`exec_service.rs:653`](../agents/roomlerd/src/exec_service.rs#L653)).
@@ -1952,15 +1952,15 @@ sequenceDiagram
 - **The verb.** A build with the `ssh-server` feature advertises `ssh-revoke`
   ([`caps.rs:5161`](../agents/roomlerd/src/encode/caps.rs#L5161)), and
   `ROOMLERD_ACCESS_ENDS=0` withdraws it (`access_ends`,
-  [`signaling.rs:9110`](../agents/roomlerd/src/signaling.rs#L9110);
-  `apply_revoke_word`, [`:9157`](../agents/roomlerd/src/signaling.rs#L9157)).
+  [`signaling.rs:9127`](../agents/roomlerd/src/signaling.rs#L9127);
+  `apply_revoke_word`, [`:9174`](../agents/roomlerd/src/signaling.rs#L9174)).
   The device reads its switch at each announcement, and the switch changes
   only with the daemon's environment or config, so at a restart. On a Windows
   service install it is set in the service's `Environment` value, where the
   daemon's other settings go: a worker the service host starts as the person
   runs from the person's own environment, so it reads that value as well, and
   off in either is off (`service_allows_access_ends`,
-  [`signaling.rs:9121`](../agents/roomlerd/src/signaling.rs#L9121); the reader,
+  [`signaling.rs:9138`](../agents/roomlerd/src/signaling.rs#L9138); the reader,
   `switch_on_in`, [`companion.rs:635`](../agents/roomlerd/src/companion.rs#L635)).
   While the switch is off, a frame that still arrives ends nothing. The server
   reads the verb from the live connection, at registration and at each caps
@@ -2087,7 +2087,7 @@ so an answer given while the surfaces went up was refused ("no active prompt"),
 and the native panel went down with it, leaving the question asking with
 nothing on the screen. The window still runs from the show: the prompt starts
 its clock at its first look. A screen-control request and `rc:rpc.exec` arm
-first the same way ([`signaling.rs:5670`](../agents/roomlerd/src/signaling.rs#L5670), [`:7399`](../agents/roomlerd/src/signaling.rs#L7399)), as the recording question does
+first the same way ([`signaling.rs:5687`](../agents/roomlerd/src/signaling.rs#L5687), [`:7416`](../agents/roomlerd/src/signaling.rs#L7416)), as the recording question does
 (`docs/recording.md` §10).
 
 **One question per grant and activity, each under an id of its own (#3442,

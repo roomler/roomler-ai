@@ -169,10 +169,10 @@ exec roomlerd run
   ([`wix-perMachine/main.wxs:985-998`](../agents/roomlerd/wix-perMachine/main.wxs#L985-L998),
   [`win_service/lifecycle.rs:299`](../agents/roomlerd/src/win_service/lifecycle.rs#L299)).
   The worker takes either stop as an OS-initiated stop
-  ([`app.rs:6401-6409`](../agents/roomlerd/src/app.rs#L6401-L6409)), finds no
+  ([`app.rs:6412-6420`](../agents/roomlerd/src/app.rs#L6412-L6420)), finds no
   update in flight, and an ephemeral device deletes its own row, the one its
   run started as
-  ([`app.rs:6413-6422`](../agents/roomlerd/src/app.rs#L6413-L6422)).
+  ([`app.rs:6424-6433`](../agents/roomlerd/src/app.rs#L6424-L6433)).
 - `roomler status` on an ephemeral device says so
   (`ephemeral   yes — removes itself after inactivity, or on clean stop`).
 
@@ -328,11 +328,11 @@ that swap would put an ephemeral row beside another org.
 
 The daemon keeps the row it started as: its primary's server, org, `agent_id`
 and `ephemeral` (`updater::RunRow`, taken at
-`agents/roomlerd/src/app.rs:5237`). On an OS stop the gate
+`agents/roomlerd/src/app.rs:5244`). On an OS stop the gate
 (`updater::should_self_unenroll`, `agents/roomlerd/src/updater.rs:604-610`,
 unchanged) reads the run's own `ephemeral`, and the removal targets the run's
 own row (`updater::stop_removal`, `:7827-7856`, at
-`agents/roomlerd/src/app.rs:6413-6441`):
+`agents/roomlerd/src/app.rs:6424-6452`):
 
 | The file at the stop | The stop removes |
 |---|---|

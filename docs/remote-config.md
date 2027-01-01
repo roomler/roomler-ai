@@ -175,7 +175,7 @@ and the UI must show "device too old" rather than a spinner.
 is satisfied because the daemon is SYSTEM/root.
 
 On a one-row Mac, root's daemon takes the one-row lock before this save (FR-155
-P3b, `agents/roomlerd/src/signaling.rs:4544-4662`). While a conversion or a
+P3b, `agents/roomlerd/src/signaling.rs:4561-4679`). While a conversion or a
 `--revert` holds it, a push that needs no write to the file is answered at once;
 one that needs a write writes nothing and is not answered yet: the newest such
 push is kept, then written and answered on its connection once the lock is free,
@@ -723,8 +723,8 @@ part:
   offers, never whether a session, a tunnel or a person is let in. Consent, the
   tunnel policies and SSH's gates read nothing of it.
 - **It cannot cut the device off.** The control socket is TCP and TLS, with no ICE
-  in it (`agents/roomlerd/src/ws_connect.rs:306`), and DERP dials the same way.
-  Fleet RPC rides that socket (`agents/roomlerd/src/signaling.rs:7273`), and a
+  in it (`agents/roomlerd/src/ws_connect.rs:416`), and DERP dials the same way.
+  Fleet RPC rides that socket (`agents/roomlerd/src/signaling.rs:7290`), and a
   SYSTEM exec claims its command over HTTPS
   (`agents/roomlerd/src/exec_service.rs:2118`). Roomler SSH rides the overlay,
   whose WireGuard carriers gather LAN endpoints on IPv4 only
@@ -770,7 +770,7 @@ restart` under exec's own gates.
 
 **After the restart, a pushed value reaches what a local edit reaches.** A push
 writes the file that the daemon holding the control socket loaded at its start
-(`RemoteConfigServices::new`, `agents/roomlerd/src/app.rs:5450`, in the `run_cmd`
+(`RemoteConfigServices::new`, `agents/roomlerd/src/app.rs:5459`, in the `run_cmd`
 that registered that file's fallbacks at `:4662`). `roomler config set` writes the
 same file (`config_set`, `agents/roomlerd/src/localapi_state.rs:1745`), so the
 next start reads either the same way:
