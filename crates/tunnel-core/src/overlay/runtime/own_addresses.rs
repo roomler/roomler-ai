@@ -14,7 +14,7 @@ use std::pin::Pin;
 use super::*;
 use crate::look::{Answer, Look};
 
-type Listed = Answer<Arc<Adapters>>;
+pub(super) type Listed = Answer<Arc<Adapters>>;
 
 /// The loop's question. One at a time.
 pub(super) struct OwnAddresses {
