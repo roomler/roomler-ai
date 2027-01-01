@@ -25,11 +25,11 @@ use std::collections::{HashMap, HashSet};
 use bson::{DateTime, oid::ObjectId};
 use futures::future::try_join;
 use roomler_ai_remote_control::{
-    models::{NodeRef, OverlayAclMode, OverlayNetwork, OverlayNode},
+    models::{AgentStatus, NodeRef, OverlayAclMode, OverlayNetwork, OverlayNode},
     signaling::NetmapPeer,
 };
 use roomler_ai_services::dao::{base::OddRow, network_reads::Unread, overlay_policy::AccessRules};
-use tracing::warn;
+use tracing::{debug, warn};
 use tunnel_core::policy::OverlaySource;
 
 use crate::{
@@ -61,6 +61,42 @@ pub struct NetworkView {
     /// is matched then, and nothing was read for it.
     sources: HashMap<ObjectId, OverlaySource>,
     live: LiveNodes,
+}
+
+/// #5600 — a device whose last heartbeat on its row is old, and which has its record in
+/// Redis, is there: it is connected to a pod, which renews the record as it reads the
+/// heartbeat and writes the row once the database takes the write. Right after an outage
+/// of the database every row is old. Whoever is told then that a device is away goes by
+/// that until the next news of it, and a heartbeat is no news.
+///
+/// Asked only about nodes that did not leave, so in a quiet network about none. Without
+/// an answer the rows decide.
+async fn heard_by_another_pod(
+    state: &NetworkState,
+    nodes: &[OverlayNode],
+    fresh: &mut HashMap<ObjectId, bool>,
+) {
+    let Some(redis) = &state.redis_pubsub else {
+        return;
+    };
+    let silent = nodes.iter().filter_map(|node| match &node.node_ref {
+        NodeRef::Agent { agent_id } if matches!(node.status, AgentStatus::Online) => {
+            (fresh.get(agent_id) == Some(&false)).then_some(*agent_id)
+        }
+        _ => None,
+    });
+    let silent: Vec<ObjectId> = silent.collect();
+    if silent.is_empty() {
+        return;
+    }
+    let hexes: Vec<String> = silent.iter().map(|id| id.to_hex()).collect();
+    match redis.agent_presence_get_many(&hexes).await {
+        Ok(records) => {
+            let heard = silent.into_iter().zip(records);
+            fresh.extend(heard.map(|(id, record)| (id, record.is_some())));
+        }
+        Err(e) => debug!(%e, "overlay: the presence records could not be read; the rows decide"),
+    }
 }
 
 impl NetworkView {
@@ -127,10 +163,11 @@ impl NetworkView {
 
         let cutoff =
             DateTime::from_millis(DateTime::now().timestamp_millis() - NODE_STALE_AFTER_MS);
-        let fresh: HashMap<ObjectId, bool> = agents
+        let mut fresh: HashMap<ObjectId, bool> = agents
             .iter()
             .map(|(id, a)| (*id, a.last_seen_at.is_some_and(|at| at > cutoff)))
             .collect();
+        heard_by_another_pod(state, &nodes, &mut fresh).await;
         let reach = nodes
             .iter()
             .filter_map(|n| Some((n.id?, is_up(n, Some(&fresh)))))

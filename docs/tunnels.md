@@ -2045,7 +2045,7 @@ one still in setup, and one whose exit holds no window take today's path.
 **The window.** Fleet reads the scope once per hello for both windows (`resume_hello`,
 `crates/modules/fleet/src/resume_scope.rs:380`; `windows_for`, `:447`) and sends
 `rc:agent.tunnel_resume_window {secs}` right after FR-138's `rc:agent.resume_window`
-(`crates/modules/fleet/src/socket.rs:401`), only to a connection that advertises the verb. Each connection holds its
+(`crates/modules/fleet/src/socket.rs:402`), only to a connection that advertises the verb. Each connection holds its
 window in a cell (`TunnelWindow`, `crates/core/src/agent_socket.rs:142`), shared by its context and the hub's entry. A
 scope change sets the cell and tells the device again (`reannounce_tunnel`, `resume_scope.rs:478`;
 `Hub::announce_tunnel_window`, `crates/modules/fleet/src/hub/resume.rs:400`), and a teardown reads its own
@@ -3129,7 +3129,7 @@ The device ends the flow when the frame arrives.
 2. It goes only to a device of the org whose policies decide the flow, on a connection
    that advertises `tunnel-flow-end` (`RpcCap::TunnelFlowEnd`,
    `crates/remote_control/src/models.rs:1360`), read at registration and at each caps
-   announcement (`crates/modules/fleet/src/socket.rs:452`, `:1092`) and matched by
+   announcement (`crates/modules/fleet/src/socket.rs:453`, `:1045`) and matched by
    equality. A connection without the verb is sent nothing, with a DEBUG line, and the
    flow goes on there.
 3. Once per connection: the send and the connection's memory of it are one step under
@@ -3264,7 +3264,7 @@ socket's arm, `crates/modules/network/src/agent_socket.rs:171`):
 - with `rc.device_access_ends` off, nothing is read.
 
 A server that does not know the tag ignores the frame and keeps the connection
-(`crates/modules/fleet/src/socket.rs:1229`).
+(`crates/modules/fleet/src/socket.rs:1257`).
 
 **The lines and the switch.** Each pod writes one INFO line per recorded flow, the
 first time it has that flow's end sent, through its own hub or another pod's,
@@ -3732,8 +3732,8 @@ which reads the deletion before the status.
   archive does for each of its devices, and the daemon stops on the goodbye: it exits 7
   for its primary org, and a secondary org's loop ends. A deleted or quarantined device
   that connects hears `rc:goodbye` at its connect
-  (`crates/modules/fleet/src/socket.rs:2159-2166`), and one whose row is gone is refused
-  401 before the upgrade (`:2082-2090`). No server path quarantines a device's row
+  (`crates/modules/fleet/src/socket.rs:2244-2251`), and one whose row is gone is refused
+  401 before the upgrade (`:2167-2175`). No server path quarantines a device's row
   while it is connected: the one writer of a device's `quarantined` is a re-enrolment
   that carries it over from a quarantined tombstone
   (`crates/services/src/dao/agent.rs:389-390`). A temporary device's removal deletes its
@@ -3861,7 +3861,7 @@ it opens once more at the next control socket the daemon is given (`Stop`,
 between its row's write and the daemon's stop on the goodbye
 ([step 3b](#a-devices-own-open-is-answered-from-its-own-row-4639)), and a deleted or
 quarantined device that connects hears `rc:goodbye` at its connect
-(`crates/modules/fleet/src/socket.rs:2159-2166`), on which the daemon exits 7 for its
+(`crates/modules/fleet/src/socket.rs:2244-2251`), on which the daemon exits 7 for its
 primary org, and a secondary org's loop ends. So a re-armed flow serves again only on
 a control socket whose row the server admits. The supervisor's `Err` arm reads the
 classifier (`client_mgr.rs:2123`):

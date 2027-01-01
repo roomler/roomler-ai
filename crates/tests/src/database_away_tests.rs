@@ -109,7 +109,7 @@ impl Cell {
     }
 
     fn agents(&self) -> mongodb::Collection<Document> {
-        // Straight to the database, past the forwarder.
+        // Through the forwarder, as the server's own: what it holds, it holds here too.
         self.app.db.collection::<Document>("agents")
     }
 
@@ -351,10 +351,11 @@ async fn a_connected_device_is_not_called_away_after_an_outage() {
     // The row is as old as the outage, and the other server looks first.
     let old = bson::DateTime::from_millis(bson::DateTime::now().timestamp_millis() - 130_000);
     let aged = doc! { "$set": { "last_seen_at": old } };
+    let agents = other.db.collection::<Document>("agents");
     let row = doc! { "_id": agent };
-    cell.agents().update_one(row, aged).await.unwrap();
+    agents.update_one(row.clone(), aged).await.unwrap();
     roomler_ai_mod_fleet::presence::run_presence_sweep(other.state.fleet()).await;
-    let row = cell.row().await;
+    let row = agents.find_one(row).await.unwrap().expect("its row");
     assert_eq!(row.get_str("last_presence"), Ok("online"));
     assert_eq!(row.get_str("status"), Ok("online"));
     cell.goes_on().await;

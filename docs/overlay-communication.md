@@ -323,8 +323,10 @@ What comes in within 100 ms goes out together.
 
 A message says of each other device whether it is there. One that has its socket on this pod is,
 and so is one that has just said something, unless its row says that it has left. Of every other
-one the last heartbeat decides. So a time in which no heartbeat could be written does not make a
-connected device look away.
+one the last heartbeat on its row decides, and where that is too old, whether the pod that holds
+its socket has renewed the device's presence record in Redis (#5600, `heard_by_another_pod`,
+`crates/modules/network/src/network_view.rs:110`). So a time in which no heartbeat could be written
+does not make a connected device look away, on whichever pod it is.
 
 Where events of the other pod may have been missed, every network with devices here is read and
 told. That is done once in ten seconds at most, for all networks together, and what is missed in

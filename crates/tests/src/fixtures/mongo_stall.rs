@@ -17,6 +17,8 @@
 //!   [`MongoStall::hold_where`] names the read's filter too, for a collection that
 //!   others read meanwhile. [`MongoStall::hold_next_where`] holds the first such
 //!   command alone, for a read that two connections send word for word alike.
+//!   [`MongoStall::hold_all`] holds every command on a collection, the reads that a test
+//!   makes through the same server among them.
 //! - **release**: every held message goes on to the server, late, and the
 //!   connection passes again. What the server answers reaches the client if
 //!   the client is still there.
