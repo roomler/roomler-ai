@@ -73,13 +73,15 @@ mod kept_sockets_tests;
 mod own_addresses;
 #[cfg(test)]
 mod own_addresses_tests;
+mod own_lan;
 mod relay_try;
 mod route_guard;
 #[cfg(test)]
 mod route_guard_beat_tests;
 
 use establish::*;
-use own_addresses::OwnAddresses;
+use own_addresses::{Listed, OwnAddresses};
+use own_lan::{Outside, OwnLan};
 use relay_try::*;
 // Path-compat re-export: `tun.rs` purge names these as
 // `crate::overlay::runtime::SPLIT_DEFAULT_V4`/`_V6`.
@@ -1405,6 +1407,8 @@ pub struct OverlayRuntime {
     /// cannot cross an await). Uncontended: the overlay loop is the only
     /// caller.
     path_shadow: std::sync::Mutex<PathShadow>,
+    /// Which of the routers' subnets are networks that this computer is in itself.
+    outside: std::sync::Mutex<Outside>,
     /// S2 — the MagicDNS bring-up outcome, set once by [`run`](Self::run)
     /// after the resolver/OS-steer attempt and grafted onto every
     /// published [`OverlayView`]. `None` when MagicDNS is off.
@@ -1686,6 +1690,7 @@ impl OverlayRuntime {
             derp_mux_factory: None,
             regional_derp_factory: None,
             path_shadow: std::sync::Mutex::new(PathShadow::new()),
+            outside: Outside::new(OwnLan::from_env()).into(),
             dns_status: None,
             srflx_status: None,
             host_firewall: Default::default(),
@@ -1737,6 +1742,7 @@ impl OverlayRuntime {
             derp_mux_factory: None,
             regional_derp_factory: None,
             path_shadow: std::sync::Mutex::new(PathShadow::new()),
+            outside: Outside::new(OwnLan::from_env()).into(),
             dns_status: None,
             srflx_status: None,
             host_firewall: Default::default(),
@@ -2580,6 +2586,7 @@ impl OverlayRuntime {
         let mut srflx_stun_server: Option<SocketAddr> = gathered.stun_server;
         let mut srflx_advertised: Vec<String> = gathered.advertised;
         let mut srflx_my_nat: Option<String> = gathered.my_nat;
+        self.outside().seen_as(&srflx_advertised);
 
         // Phase A/B — receiver for AUTHENTICATED inbound direct handshakes (a
         // NAT'd client dialing our public endpoint, or a known peer that roamed
@@ -3042,6 +3049,10 @@ impl OverlayRuntime {
         let mut org_q = OrgBindQueue::new(org_tx);
         let (alloc_tx, mut alloc_rx) = mpsc::channel::<AllocDone>(16);
         let mut alloc_q = RelayAllocQueue::new(alloc_tx);
+        // The networks that this computer is in, where the loop asked for them.
+        let mut networks = OwnAddresses::new(self.adapters);
+        let here = self.networks_at_hand(&mut networks, &current_peers);
+        self.look_at_own_networks(&tun, &current_peers, here);
         self.install_peers(
             &mut wg,
             &mut by_node,
@@ -3087,6 +3098,8 @@ impl OverlayRuntime {
         // passes, off this runtime's threads on Windows, and mute from the end of
         // this function on, however it ends (`route_pass`).
         let passes = super::route_pass::Passes::on(tun.os_name());
+        // The one that is out, for a route that is taken away behind it.
+        let route_waves = Waves::default();
 
         // P8 — resume-from-suspend detector state (see `resumed_from_suspend`):
         // one (monotonic, wall) sample per sweep tick.
@@ -3708,6 +3721,11 @@ impl OverlayRuntime {
                             srflx_stun_server = gathered.stun_server;
                             srflx_advertised = gathered.advertised;
                             srflx_my_nat = gathered.my_nat;
+                            if !seen_through_exit(&exit_state, srflx_stun_server) {
+                                self.outside().seen_as(&srflx_advertised);
+                            }
+                            let here = self.networks_at_hand(&mut networks, &current_peers);
+                            self.follow_own_networks(&mut wg, &tun, &by_node, &current_peers, here, &route_waves).await;
                             if let Some(r) = relay.as_mut() {
                                 r.set_lan_endpoints(
                                     direct_ctx
@@ -3879,6 +3897,9 @@ impl OverlayRuntime {
                     // one wave clock).
                     last_route_wave = Some(Instant::now());
                     let pulled = std::mem::take(&mut tick_pulled);
+                    // Before the wave, whose set is made of what is routed then.
+                    let here = self.networks_at_hand(&mut networks, &current_peers);
+                    self.follow_own_networks(&mut wg, &tun, &by_node, &current_peers, here, &route_waves).await;
                     // rc.206 — DETACH the per-peer /32 re-assert (the head-of-line
                     // bulk on Windows: N peers × `route`/`netsh` delete-then-add,
                     // ~0.3–2 s each) off the select! loop. Awaiting it INLINE
@@ -3909,7 +3930,7 @@ impl OverlayRuntime {
                             crate::evidence::ROUTE_WAVES_PULLED
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        pass.run(run_defense_wave(tun2, set));
+                        pass.run(route_waves.holds(run_defense_wave(tun2, set)));
                     }
                     // P5 — the exit split-default /1 re-assert stays INLINE (NOT
                     // detached): a background task with a stale `split` snapshot
@@ -3943,7 +3964,7 @@ impl OverlayRuntime {
                         });
                         crate::evidence::ROUTE_WAVES_EVENT
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        pass.run(run_defense_wave(tun.clone(), set));
+                        pass.run(route_waves.holds(run_defense_wave(tun.clone(), set)));
                     }
                 },
                 // P4 — OS route-table change → re-assert NOW (same body as the
@@ -4105,6 +4126,8 @@ impl OverlayRuntime {
                                     material = delta.material, first = %summary_short,
                                     "overlay: network change — re-asserting peer routes now (netstate event-driven; heartbeat tick is the backstop)"
                                 );
+                                let here = self.networks_at_hand(&mut networks, &current_peers);
+                                self.follow_own_networks(&mut wg, &tun, &by_node, &current_peers, here, &route_waves).await;
                                 if let Some(pass) = passes.begin(true) {
                                     let tun2 = tun.clone();
                                     // rc.285 — the same declarative set as the
@@ -4118,7 +4141,7 @@ impl OverlayRuntime {
                                     // #1282 — attribute the wave to the EVENT arm.
                                     crate::evidence::ROUTE_WAVES_EVENT
                                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    pass.run(run_defense_wave(tun2, set));
+                                    pass.run(route_waves.holds(run_defense_wave(tun2, set)));
                                 }
                                 // P5 exit /1 — INLINE for the same teardown-
                                 // mutual-exclusion reason as the tick arm.
@@ -4187,6 +4210,13 @@ impl OverlayRuntime {
                         fallback.reset_immediately();
                     }
                 },
+                // And its networks, for the routers' subnets (`own_lan.rs`).
+                here = networks.answer() => {
+                    if here.as_ref().is_some_and(|here| self.adapters.outdated(here)) {
+                        networks.ask();
+                    }
+                    self.follow_own_networks(&mut wg, &tun, &by_node, &current_peers, here, &route_waves).await;
+                },
                 // W5 — the plane's shared srflx state changed (mapping moved,
                 // keepalive outage flagged, or a SEEKING re-gather RECOVERED
                 // a candidate after NONE). Refresh the four runtime-local
@@ -4211,6 +4241,13 @@ impl OverlayRuntime {
                         }
                         srflx_advertised = s.candidates.clone();
                         srflx_my_nat = s.my_nat.clone();
+                        // Not one that is only said again because nobody answers.
+                        let asked = s.error.is_none() || s.candidates.is_empty();
+                        if asked && !seen_through_exit(&exit_state, s.stun_server) {
+                            self.outside().seen_as(&srflx_advertised);
+                        }
+                        let here = self.networks_at_hand(&mut networks, &current_peers);
+                        self.follow_own_networks(&mut wg, &tun, &by_node, &current_peers, here, &route_waves).await;
                         // (srflx_stun_server deliberately NOT refreshed: in
                         // plane mode that local only ever feeds the LEGACY
                         // keepalive spawn, which never runs here; the rebuild
@@ -4528,6 +4565,8 @@ impl OverlayRuntime {
                         }
                         let old_peers = std::mem::take(&mut current_peers);
                         current_peers = peers.iter().map(|p| (p.node_id, p.clone())).collect();
+                        let had = old_peers.iter().map(|(id, p)| (*id, p.routes.clone()));
+                        let had: Vec<_> = had.collect();
                         // P4 — refresh per-source ingress rules from the netmap
                         // the server just shaped for us.
                         wg.sync_peer_ingress(&current_peers);
@@ -4586,9 +4625,12 @@ impl OverlayRuntime {
                             ).await;
                         }
                         if let Some(names) = &dns_names { sync_name_map(names, &current_peers, network.self_name.as_deref(), self_v4).await; }
+                        let here = self.networks_at_hand(&mut networks, &current_peers);
+                        self.follow_own_networks(&mut wg, &tun, &by_node, &current_peers, here, &route_waves).await;
                         let t0 = Instant::now();
                         self.install_peers(&mut wg, &mut by_node, &mut relay, &tun, &peers, direct_ctx.as_ref(), &mut upgrade_probes, &mut relay_bq, "netmap").await;
                         warn_if_slow("install_peers(netmap)", t0);
+                        self.follow_subnets(&mut wg, &tun, &by_node, &current_peers, &had, &route_waves).await;
                         self.reconcile_exit_routing(&mut wg, &tun, &by_node, &current_peers, &mut exit_state).await;
                         self.publish_view(&self_ip, &by_node, &current_peers, &upgrade_probes, exit_node_status(self.exit_node.as_deref(), &exit_state), &wg);
                         warn_if_slow("arm:netmap", t_arm);
@@ -4603,7 +4645,11 @@ impl OverlayRuntime {
                         // netted to "peer gone". Removes-first makes the pair
                         // a genuine re-IP primitive (evict old → clean
                         // install new); disjoint-id deltas are order-blind.
+                        let mut had: Vec<(ObjectId, Vec<String>)> = Vec::new();
                         for node_id in removes {
+                            if let Some(old) = current_peers.get(&node_id) {
+                                had.push((node_id, old.routes.clone()));
+                            }
                             self.evict_peer(
                                 node_id, &mut wg, &mut by_node, &tun, &mut relay, &mut relay_bq,
                                 &mut alloc_q, &mut upgrade_probes, &mut current_peers,
@@ -4615,14 +4661,18 @@ impl OverlayRuntime {
                             // (see the Netmap arm / `direct_endpoints_changed`).
                             if let Some(old) = current_peers.insert(p.node_id, p.clone()) {
                                 self.peer_moved(&mut wg, &mut upgrade_probes, &old, p).await;
+                                had.push((p.node_id, old.routes));
                             }
                         }
                         // P4 — a delta can change a peer's grant without any
                         // install/removal, so the table is resynced here too.
                         wg.sync_peer_ingress(&current_peers);
+                        let here = self.networks_at_hand(&mut networks, &current_peers);
+                        self.follow_own_networks(&mut wg, &tun, &by_node, &current_peers, here, &route_waves).await;
                         let t0 = Instant::now();
                         self.install_peers(&mut wg, &mut by_node, &mut relay, &tun, &upserts, direct_ctx.as_ref(), &mut upgrade_probes, &mut relay_bq, "delta").await;
                         warn_if_slow("install_peers(delta)", t0);
+                        self.follow_subnets(&mut wg, &tun, &by_node, &current_peers, &had, &route_waves).await;
                         if let Some(names) = &dns_names { sync_name_map(names, &current_peers, network.self_name.as_deref(), self_v4).await; }
                         self.reconcile_exit_routing(&mut wg, &tun, &by_node, &current_peers, &mut exit_state).await;
                         self.publish_view(&self_ip, &by_node, &current_peers, &upgrade_probes, exit_node_status(self.exit_node.as_deref(), &exit_state), &wg);
@@ -7604,10 +7654,9 @@ mod tests {
     }
 
     /// #4279 — a subnet is defended only while it is BOTH routed to the peer
-    /// (its crypto-router entry) AND still approved (its netmap entry). A
-    /// route approval reaches an installed peer's crypto-router only at its
-    /// next carrier install, so the two disagree for as long as a carrier
-    /// lives: a newly approved CIDR has no crypto-router entry yet (an OS
+    /// (its crypto-router entry) AND still approved (its netmap entry). The entry
+    /// follows the netmap in a step of its own, so a set made between the two
+    /// sees them disagree: a newly approved CIDR has no crypto-router entry yet (an OS
     /// route for it would pull the range into the TUN and drop it there), and
     /// a revoked one must not be kept alive by the guard. An approval is
     /// matched as the router parses it, host bits masked; an entry that does
@@ -12378,6 +12427,8 @@ mod tests {
         pub(super) refused: std::sync::Mutex<Vec<IpAddr>>,
         stale: std::sync::Mutex<Vec<IpAddr>>,
         calls: std::sync::Mutex<Vec<String>>,
+        /// The networks this computer is in itself.
+        own: std::sync::Mutex<Vec<crate::overlay::router::Cidr>>,
     }
     impl ExemptionTun {
         pub(super) fn new() -> Arc<Self> {
@@ -12386,7 +12437,14 @@ mod tests {
                 refused: std::sync::Mutex::new(Vec::new()),
                 stale: std::sync::Mutex::new(Vec::new()),
                 calls: std::sync::Mutex::new(Vec::new()),
+                own: Default::default(),
             })
+        }
+        fn is_in(&self, networks: &[&str]) {
+            let networks = networks
+                .iter()
+                .map(|c| crate::overlay::router::Cidr::parse(c).unwrap());
+            *self.own.lock().unwrap() = networks.collect();
         }
         fn log(&self, call: String) {
             self.calls.lock().unwrap().push(call);
@@ -12410,6 +12468,9 @@ mod tests {
         async fn del_cidr_route(&self, cidr: &str) {
             self.log(format!("del {cidr}"));
         }
+        fn own_networks(&self, _here: &Adapters) -> Vec<crate::overlay::router::Cidr> {
+            self.own.lock().unwrap().clone()
+        }
         async fn add_host_exemption(&self, ip: IpAddr) -> io::Result<()> {
             self.log(format!("pin {ip}"));
             let refused = self.refused.lock().unwrap().contains(&ip);
@@ -12428,6 +12489,711 @@ mod tests {
             self.log(format!("recheck {}", pinned.len()));
             std::mem::take(&mut *self.stale.lock().unwrap())
         }
+    }
+
+    /// A connected router's subnets follow the netmap: what is offered now goes in, what
+    /// is taken away leaves the crypto-router and the OS together, and what another
+    /// connected router has as well keeps its OS route. Never a default route, and the
+    /// split-default of our exit stays. Where nothing changed nothing is written.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connected_routers_subnets_follow_the_netmap() {
+        const A: &str = "10.9.0.0/16";
+        const B: &str = "10.8.0.0/16";
+        let kp = WgKeypair::generate();
+        let (out_tx, _out_rx) = mpsc::channel::<ClientMsg>(16);
+        let tun = ExemptionTun::new();
+        let tf: TunFactory = {
+            let m = tun.clone();
+            Box::new(move |_, _, _| Ok(m.clone() as Arc<dyn TunIo>))
+        };
+        let [one, two, away, exit] = [0x41, 0x42, 0x43, 0x44].map(exit_oid);
+        let server: IpAddr = "203.0.113.7".parse().unwrap();
+        let rt = OverlayRuntime::new_relay(kp.clone(), out_tx, tf, 1280)
+            .with_exit_node(Some(exit.to_hex()), vec![server]);
+        let (mut wg, _tun_rx) = WgDevice::new(kp.secret.clone());
+        let dev: Arc<dyn TunIo> = tun.clone();
+        let waves = Waves::default();
+        let mut peers: HashMap<ObjectId, NetmapPeer> = HashMap::new();
+        let mut by_node = HashMap::new();
+        for (n, id) in [one, two, exit].into_iter().enumerate() {
+            let ip = Ipv4Addr::new(100, 64, 0, 1 + n as u8);
+            let at = Installed::base([n as u8 + 1; 32], ip, DirectTier::Lan, Instant::now());
+            by_node.insert(id, at);
+        }
+        let key = |id: ObjectId| by_node[&id].pubkey;
+        let held = |wg: &WgDevice, id: ObjectId| -> Vec<String> {
+            let held = wg.peer_subnets(&key(id));
+            held.iter().map(|c| c.to_string()).collect()
+        };
+        // One netmap with these routes for these peers, and what the OS was asked.
+        macro_rules! netmap {
+            ($($id:expr => $routes:expr),+) => {{
+                let mut had = Vec::new();
+                $(
+                    let routes: Vec<String> = $routes.iter().map(|r: &&str| r.to_string()).collect();
+                    let old = peers.insert($id, exit_np($id, "router", routes));
+                    had.extend(old.map(|old| (old.node_id, old.routes)));
+                )+
+                rt.follow_subnets(&mut wg, &dev, &by_node, &peers, &had, &waves).await;
+                tun.take_calls()
+            }};
+        }
+        let none: [&str; 0] = [];
+
+        assert_eq!(netmap!(one => none, two => none, away => none), none);
+        assert_eq!(netmap!(one => [A]), ["add 10.9.0.0/16"], "offered now");
+        assert_eq!(held(&wg, one), [A]);
+        assert_eq!(netmap!(one => [A], two => none), none, "nothing changed");
+        assert_eq!(
+            netmap!(one => [A, "0.0.0.0/0", "no-cidr"]),
+            none,
+            "never a default route"
+        );
+        assert_eq!(held(&wg, one), [A]);
+
+        let calls = netmap!(one => none, two => [A]);
+        assert_eq!(
+            calls,
+            ["add 10.9.0.0/16"],
+            "handed over: the OS route stays"
+        );
+        assert_eq!((held(&wg, one), held(&wg, two)), (vec![], vec![A.into()]));
+        assert_eq!(
+            netmap!(one => [A, B]),
+            ["add 10.9.0.0/16", "add 10.8.0.0/16"]
+        );
+        assert_eq!(netmap!(two => none), none, "the other router has it still");
+        assert_eq!(netmap!(one => [B]), ["del 10.9.0.0/16"], "nobody has it");
+        assert_eq!(
+            (held(&wg, one), held(&wg, two)),
+            (vec![B.to_string()], vec![])
+        );
+        assert_eq!(netmap!(one => none), ["del 10.8.0.0/16"]);
+        assert!(held(&wg, one).is_empty());
+
+        // A router with no connection now: nothing goes in, and what its last one had
+        // put into the OS goes.
+        assert_eq!(netmap!(away => [A]), none);
+        assert_eq!(netmap!(away => none), ["del 10.9.0.0/16"]);
+
+        // Our exit's half routes stay in its entry, whatever its subnets do.
+        assert_eq!(netmap!(exit => ["0.0.0.0/0"]), none);
+        let mut st = ExitRoutingState::default();
+        rt.reconcile_exit_routing(&mut wg, &dev, &by_node, &peers, &mut st)
+            .await;
+        assert!(st.split_default_installed);
+        tun.take_calls();
+        for (routes, asked) in [
+            (vec!["0.0.0.0/0", A], "add 10.9.0.0/16"),
+            (vec!["0.0.0.0/0"], "del 10.9.0.0/16"),
+        ] {
+            assert_eq!(netmap!(exit => routes), [asked]);
+            assert!(!split_default_missing(&wg.peer_subnets(&key(exit))));
+            assert_eq!(held(&wg, exit).contains(&A.to_string()), routes.len() == 2);
+        }
+    }
+
+    /// The loop waits for the route guard's wave, which would put a route that was taken
+    /// away back, and for the route's removal. Everything else that the loop does stands
+    /// still meanwhile, so it waits for neither without an end, and not twice for the same
+    /// wave.
+    #[test]
+    fn a_route_taken_away_never_holds_the_loop() {
+        const A: &str = "10.8.0.0/16";
+        const B: &str = "10.9.0.0/16";
+        /// How long a program of this device runs, `None` for one that never ends: the
+        /// wave's for each subnet, and the removals' of `A` and of `B`.
+        #[derive(Clone, Copy)]
+        struct Takes {
+            wave: Option<u64>,
+            out: [Option<u64>; 2],
+        }
+        struct SlowTun(Arc<ExemptionTun>, Takes);
+        async fn runs_for(secs: Option<u64>) {
+            match secs {
+                Some(secs) => tokio::time::sleep(Duration::from_secs(secs)).await,
+                None => std::future::pending().await,
+            }
+        }
+        #[async_trait]
+        impl TunIo for SlowTun {
+            async fn read_packet(&self) -> io::Result<Vec<u8>> {
+                std::future::pending().await
+            }
+            async fn write_packet(&self, _packet: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+            async fn add_cidr_route(&self, cidr: &str) -> io::Result<()> {
+                self.0.add_cidr_route(cidr).await
+            }
+            async fn defend_subnet_route(&self, cidr: &str) -> io::Result<()> {
+                runs_for(self.1.wave).await;
+                self.0.log(format!("wave {cidr}"));
+                Ok(())
+            }
+            async fn del_cidr_route(&self, cidr: &str) {
+                runs_for(self.1.out[usize::from(cidr == B)]).await;
+                self.0.log(format!("del {cidr}"));
+            }
+        }
+        // Both routes go in, a wave starts, they are taken away one map after the other:
+        // how long the loop waited each time, and what the OS was asked in the end.
+        let cell = |takes: Takes, first: Vec<String>, second: Vec<String>| async move {
+            let kp = WgKeypair::generate();
+            let (out_tx, _out_rx) = mpsc::channel::<ClientMsg>(16);
+            let tun = ExemptionTun::new();
+            let tf: TunFactory = {
+                let m = tun.clone();
+                Box::new(move |_, _, _| Ok(m.clone() as Arc<dyn TunIo>))
+            };
+            let rt = OverlayRuntime::new_relay(kp.clone(), out_tx, tf, 1280);
+            let (mut wg, _tun_rx) = WgDevice::new(kp.secret.clone());
+            let router = exit_oid(0x41);
+            let ip = Ipv4Addr::new(100, 64, 0, 1);
+            let at = Installed::base([1; 32], ip, DirectTier::Lan, Instant::now());
+            let by_node = HashMap::from([(router, at)]);
+            let dev: Arc<dyn TunIo> = Arc::new(SlowTun(tun.clone(), takes));
+            let waves = Waves::default();
+            let mut peers = HashMap::new();
+            let mut had: Vec<String> = Vec::new();
+            let mut waited = Vec::new();
+            for (n, routes) in [vec![A.into(), B.into()], first, second]
+                .into_iter()
+                .enumerate()
+            {
+                peers.insert(router, exit_np(router, "router", routes.clone()));
+                let before = [(router, std::mem::replace(&mut had, routes))];
+                let t0 = tokio::time::Instant::now();
+                rt.follow_subnets(&mut wg, &dev, &by_node, &peers, &before, &waves)
+                    .await;
+                waited.push(t0.elapsed().as_secs());
+                if n == 0 {
+                    // As the loop starts it: made while both are defended.
+                    let own = Ipv4Addr::new(100, 64, 0, 9);
+                    let set = defended_routes(&by_node, &peers, own, |k| wg.peer_subnets(k));
+                    let guard = waves.try_start().expect("no wave yet");
+                    assert!(waves.try_start().is_none(), "one at a time");
+                    let tun = dev.clone();
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        run_defense_wave(tun, set).await;
+                    });
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            (waited, tun.take_calls())
+        };
+        let bound = LOOP_WAITS.as_secs();
+        let b = vec![B.to_string()];
+        let quick = Takes {
+            wave: Some(0),
+            out: [Some(0); 2],
+        };
+        for (what, takes, first, second, waited, asked, warned) in [
+            // Two subnets at a second each. The removal comes behind both.
+            (
+                "a wave that ends",
+                Takes {
+                    wave: Some(1),
+                    ..quick
+                },
+                b.clone(),
+                vec![],
+                vec![0, 2, 0],
+                vec!["wave", "wave", "del 10.8.0.0/16", "del 10.9.0.0/16"],
+                [0, 0],
+            ),
+            (
+                "a wave that never ends: waited for once",
+                Takes {
+                    wave: None,
+                    ..quick
+                },
+                b.clone(),
+                vec![],
+                vec![0, bound, 0],
+                vec!["del 10.8.0.0/16", "del 10.9.0.0/16"],
+                [1, 0],
+            ),
+            (
+                "a removal that never ends: the other one goes behind the loop",
+                Takes {
+                    out: [None, Some(0)],
+                    ..quick
+                },
+                vec![],
+                vec![],
+                vec![0, bound, 0],
+                vec!["wave", "wave", "del 10.9.0.0/16"],
+                [0, 1],
+            ),
+            (
+                "slow removals end behind the loop, and nothing is said",
+                Takes {
+                    out: [Some(bound - 1); 2],
+                    ..quick
+                },
+                vec![],
+                vec![],
+                vec![0, bound, 0],
+                vec!["wave", "wave", "del 10.8.0.0/16", "del 10.9.0.0/16"],
+                [0, 0],
+            ),
+        ] {
+            let log = roomler_log_capture::Captured::default();
+            let subscriber = roomler_log_capture::fmt(log.clone()).finish();
+            let mut paused = tokio::runtime::Builder::new_current_thread();
+            let paused = paused.enable_all().start_paused(true).build().unwrap();
+            // An hour of the paused clock: a wait with no end is red here.
+            let hour = Duration::from_secs(3600);
+            let cell = async { tokio::time::timeout(hour, cell(takes, first, second)).await };
+            let done = roomler_log_capture::with_default(subscriber, || paused.block_on(cell));
+            let (stood, mut calls) =
+                done.unwrap_or_else(|_| panic!("{what}: the loop stands still"));
+            assert_eq!(
+                calls.drain(..2).collect::<Vec<_>>(),
+                [format!("add {A}"), format!("add {B}")]
+            );
+            for call in &mut calls {
+                if call.starts_with("wave") {
+                    call.truncate(4);
+                }
+            }
+            assert_eq!(
+                (stood, calls),
+                (waited, asked.into_iter().map(String::from).collect()),
+                "{what}"
+            );
+            let text = log.saw("overlay: no route of ours for this subnet now");
+            let said = [
+                "wave does not end",
+                "removal of a subnet route does not end",
+            ];
+            assert_eq!(
+                said.map(|line| text.matches(line).count()),
+                warned,
+                "{what}: {text}"
+            );
+        }
+    }
+
+    /// A subnet that is a network of this computer's own is not routed, on whatever road
+    /// it comes: an install, a netmap, the exit's entry, the wave. A larger one and a part
+    /// of it are. It follows the computer from one network to the next and the view from
+    /// outside, and each time that it is left out is said once.
+    #[test]
+    fn a_network_of_this_computers_own_is_not_routed() {
+        use crate::overlay::router::Cidr;
+        const LAN: &str = "10.77.0.0/24";
+        const LARGER: &str = "10.76.0.0/15";
+        const PART: &str = "10.77.0.0/27";
+        let cell = async {
+            let kp = WgKeypair::generate();
+            let (out_tx, _out_rx) = mpsc::channel::<ClientMsg>(16);
+            let tun = ExemptionTun::new();
+            let tf: TunFactory = {
+                let m = tun.clone();
+                Box::new(move |_, _, _| Ok(m.clone() as Arc<dyn TunIo>))
+            };
+            let (router, exit) = (exit_oid(0x41), exit_oid(0x42));
+            let mut rt = OverlayRuntime::new_relay(kp.clone(), out_tx, tf, 1280)
+                .with_exit_node(Some(exit.to_hex()), vec!["203.0.113.7".parse().unwrap()]);
+            rt.adapters = &adapters::IN_PLACE;
+            let mut networks = OwnAddresses::new(rt.adapters);
+            let (mut wg, _tun_rx) = WgDevice::new(kp.secret.clone());
+            let dev: Arc<dyn TunIo> = tun.clone();
+            let waves = Waves::default();
+            let mut by_node = HashMap::new();
+            for (n, id) in [router, exit].into_iter().enumerate() {
+                let ip = Ipv4Addr::new(100, 64, 0, 1 + n as u8);
+                let at = Installed::base([n as u8 + 1; 32], ip, DirectTier::Lan, Instant::now());
+                by_node.insert(id, at);
+            }
+            let key = |n: u8| [n; 32];
+            let held = |wg: &WgDevice, n: u8| -> Vec<String> {
+                wg.peer_subnets(&key(n))
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect()
+            };
+            let routes =
+                |routes: &[&str]| -> Vec<String> { routes.iter().map(|r| r.to_string()).collect() };
+            let parsed = |routes: &[&str]| -> Vec<Cidr> {
+                routes.iter().filter_map(|r| Cidr::parse(r)).collect()
+            };
+            tun.is_in(&["192.168.7.0/24", LAN]);
+            let none: [&str; 0] = [];
+            let mut peers = HashMap::from([
+                (router, exit_np(router, "router", routes(&[LAN, LARGER]))),
+                (exit, exit_np(exit, "exit", routes(&["0.0.0.0/0"]))),
+            ]);
+            rt.look_at_own_networks(&dev, &peers, rt.networks_at_hand(&mut networks, &peers));
+
+            let subnets = parsed(&[LAN, LARGER]);
+            rt.install_subnets(&mut wg, &dev, router, key(1), &subnets)
+                .await;
+            assert_eq!(tun.take_calls(), ["add 10.76.0.0/15"], "an install");
+            assert_eq!(held(&wg, 1), [LARGER]);
+
+            for (id, offers) in [
+                (router, &[LAN, LARGER, PART][..]),
+                (exit, &["0.0.0.0/0", LAN][..]),
+            ] {
+                peers.get_mut(&id).unwrap().routes = routes(offers);
+            }
+            rt.look_at_own_networks(&dev, &peers, rt.networks_at_hand(&mut networks, &peers));
+            let had = [
+                (router, routes(&[LAN, LARGER])),
+                (exit, routes(&["0.0.0.0/0"])),
+            ];
+            rt.follow_subnets(&mut wg, &dev, &by_node, &peers, &had, &waves)
+                .await;
+            assert_eq!(tun.take_calls(), ["add 10.77.0.0/27"], "a netmap");
+            assert_eq!(held(&wg, 1), [LARGER, PART]);
+            assert_eq!(held(&wg, 2), none);
+
+            let mut st = ExitRoutingState::default();
+            rt.reconcile_exit_routing(&mut wg, &dev, &by_node, &peers, &mut st)
+                .await;
+            assert!(st.split_default_installed);
+            assert_eq!(held(&wg, 2), SPLIT_DEFAULT_V4, "the exit's entry");
+            tun.take_calls();
+            let me = Ipv4Addr::new(100, 64, 0, 9);
+            let lan = Cidr::parse(LAN).unwrap();
+            let wave = defended_routes(&by_node, &peers, me, |k| wg.peer_subnets(k));
+            assert!(!wave.contains(&Defend::AssertSubnet(lan)), "{wave:?}");
+
+            macro_rules! look {
+                () => {{
+                    let here = rt.networks_at_hand(&mut networks, &peers);
+                    rt.follow_own_networks(&mut wg, &dev, &by_node, &peers, here, &waves)
+                        .await;
+                    tun.take_calls()
+                }};
+            }
+            assert_eq!(look!(), none, "nothing changed");
+            tun.is_in(&["192.168.7.0/24"]);
+            assert_eq!(
+                look!(),
+                ["add 10.77.0.0/24"; 2],
+                "it left: both routers have it"
+            );
+            assert_eq!(held(&wg, 1), [LAN, LARGER, PART]);
+            assert!(!split_default_missing(&wg.peer_subnets(&key(2))));
+            assert_eq!(look!(), none, "and nothing more");
+            tun.is_in(&[LAN]);
+            assert_eq!(look!(), ["del 10.77.0.0/24"], "it is back");
+            assert_eq!(held(&wg, 1), [LARGER, PART]);
+            assert_eq!(held(&wg, 2), SPLIT_DEFAULT_V4);
+
+            // At home, in a network with the same number, and then in the office.
+            let seen = |ip: &str| vec![format!("{ip}:4711")];
+            for id in [router, exit] {
+                peers.get_mut(&id).unwrap().srflx_endpoints = seen("203.0.113.20");
+            }
+            rt.outside().seen_as(&seen("203.0.113.30"));
+            assert_eq!(look!(), none, "it may be another network");
+            tokio::time::advance(own_lan::UNSURE_FOR).await;
+            assert_eq!(look!(), ["add 10.77.0.0/24"; 2], "another network");
+            assert_eq!(held(&wg, 1), [LAN, LARGER, PART]);
+
+            // It moves while the exit is in use. What STUN says through it is the exit's,
+            // but for a server that is pinned around it.
+            tun.is_in(&[]);
+            assert_eq!(look!(), none);
+            tun.is_in(&[LAN]);
+            assert_eq!(look!(), ["del 10.77.0.0/24"], "on an exit");
+            tokio::time::advance(own_lan::UNSURE_FOR * 10).await;
+            assert_eq!(look!(), none, "on an exit, for long");
+            let server = |ip: &str| Some(SocketAddr::new(ip.parse().unwrap(), 3478));
+            assert!(!seen_through_exit(&st, server("203.0.113.7")), "pinned");
+            for other in [server("203.0.113.40"), None] {
+                assert!(seen_through_exit(&st, other), "{other:?}");
+            }
+            rt.teardown_exit_routing(&mut wg, &dev, &by_node, &peers, &mut st)
+                .await;
+            assert!(!seen_through_exit(&st, server("203.0.113.40")), "off");
+            tun.take_calls();
+            assert_eq!(look!(), none, "the exit is off");
+            tokio::time::advance(own_lan::UNSURE_FOR).await;
+            assert_eq!(look!(), ["add 10.77.0.0/24"; 2], "and nothing is learnt");
+            rt.outside().seen_as(&seen("203.0.113.20"));
+            assert_eq!(look!(), ["del 10.77.0.0/24"], "the same one");
+            assert_eq!(held(&wg, 1), [LARGER, PART]);
+
+            // A router with no connection now: what its last one had put into the OS goes.
+            tun.is_in(&[]);
+            assert_eq!(look!(), ["add 10.77.0.0/24"; 2]);
+            peers.remove(&exit);
+            by_node.clear();
+            tun.is_in(&[LAN]);
+            assert_eq!(look!(), ["del 10.77.0.0/24"], "no connection");
+        };
+        let log = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(log.clone()).finish();
+        let mut rt = tokio::runtime::Builder::new_current_thread();
+        let rt = rt.enable_all().start_paused(true).build().unwrap();
+        roomler_log_capture::with_default(subscriber, || rt.block_on(cell));
+        let text = log.saw("overlay: subnet route left out");
+        let said: Vec<_> = text.lines().filter(|l| l.contains("left out")).collect();
+        assert_eq!(said.len(), 4, "once each time: {text}");
+        assert!(said.iter().all(|l| l.contains(LAN)), "{text}");
+    }
+
+    /// The loop looks where the computer is on its own: it comes into a router's subnet
+    /// and leaves it again, with no word from the server. Then it is in a network with the
+    /// same number, and the router is seen from outside and this computer is not: the
+    /// route waits for an address, and goes in as none comes.
+    #[tokio::test(start_paused = true)]
+    async fn the_loop_sees_that_the_computer_is_in_a_routers_subnet() {
+        let (a, b) = (WgKeypair::generate(), WgKeypair::generate());
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let dst = sock.local_addr().unwrap();
+        let (out, _out_rx) = mpsc::channel::<ClientMsg>(64);
+        let (evt, evt_rx) = mpsc::channel::<OverlayEvent>(16);
+        let tun = ExemptionTun::new();
+        let tf: TunFactory = {
+            let m = tun.clone();
+            Box::new(move |_, _, _| Ok(m.clone() as Arc<dyn TunIo>))
+        };
+        let links = Arc::new(LoopbackLinks { sock, dst });
+        let mut rt = OverlayRuntime::new(a, out, links, tf, 1280);
+        rt.adapters = &adapters::IN_PLACE;
+        let run = tokio::spawn(rt.run(evt_rx, vec![]));
+        let router = NetmapPeer {
+            routes: vec!["10.9.0.0/16".into()],
+            ..peer(&b, &IP_B.to_string())
+        };
+        let seen = NetmapPeer {
+            srflx_endpoints: vec!["203.0.113.20:4711".into()],
+            ..router.clone()
+        };
+        let netmap = OverlayEvent::Netmap {
+            self_ip: IP_A.to_string(),
+            network: net(),
+            peers: vec![router],
+        };
+        let seen = OverlayEvent::NetmapDelta {
+            upserts: vec![seen],
+            removes: vec![],
+        };
+        for (what, event, networks, asked) in [
+            ("the first netmap", Some(netmap), &[][..], "add 10.9.0.0/16"),
+            (
+                "it comes into that network",
+                None,
+                &["10.9.0.0/16"][..],
+                "del 10.9.0.0/16",
+            ),
+            ("it leaves it", Some(seen), &[][..], "add 10.9.0.0/16"),
+            (
+                "the same number",
+                None,
+                &["10.9.0.0/16"][..],
+                "del 10.9.0.0/16",
+            ),
+            (
+                "another network",
+                None,
+                &["10.9.0.0/16"][..],
+                "add 10.9.0.0/16",
+            ),
+        ] {
+            tun.is_in(networks);
+            if let Some(event) = event {
+                evt.send(event).await.unwrap();
+            }
+            // And two of the guard's slowest ticks, on the paused clock.
+            let within = own_lan::UNSURE_FOR + Duration::from_secs(60);
+            let last = tokio::time::timeout(within, async {
+                loop {
+                    let calls = tun.take_calls();
+                    let last = calls.iter().rfind(|c| c.ends_with("10.9.0.0/16"));
+                    if last.is_some_and(|c| c == asked) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            });
+            assert!(last.await.is_ok(), "{what}: no {asked}");
+        }
+        drop(evt);
+        let ends = tokio::time::timeout(Duration::from_secs(10), run);
+        assert!(ends.await.is_ok_and(|ran| ran.is_ok()), "it does not end");
+    }
+
+    /// #3471 — a computer that does not say which networks it is in: the loop takes one
+    /// netmap after the other, and no subnet goes in before the first answer. After it
+    /// what was said last counts, also for a new subnet, until the next answer is there.
+    #[test]
+    fn a_list_of_networks_that_does_not_come_never_holds_the_loop() {
+        use crate::look::Look;
+        use std::sync::{Condvar, Mutex};
+        static SAYS: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+        static HERE: Look<Arc<Adapters>> = Look::new("the network adapters", || {
+            let says = SAYS.0.lock().unwrap();
+            drop(SAYS.1.wait_while(says, |says| !*says).unwrap());
+            Some(Arc::default())
+        });
+        fn says(now: bool) {
+            *SAYS.0.lock().unwrap() = now;
+            SAYS.1.notify_all();
+        }
+        const FAR: &str = "10.9.0.0/16";
+        const NEW: &str = "10.8.0.0/16";
+        let cell = async {
+            let (a, b) = (WgKeypair::generate(), WgKeypair::generate());
+            let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let dst = sock.local_addr().unwrap();
+            let (out, _out_rx) = mpsc::channel::<ClientMsg>(64);
+            // One message at a time: a third one is sent once the loop has the first.
+            let (evt, evt_rx) = mpsc::channel::<OverlayEvent>(1);
+            let tun = ExemptionTun::new();
+            let tf: TunFactory = {
+                let m = tun.clone();
+                Box::new(move |_, _, _| Ok(m.clone() as Arc<dyn TunIo>))
+            };
+            let links = Arc::new(LoopbackLinks { sock, dst });
+            let mut rt = OverlayRuntime::new(a, out, links, tf, 1280);
+            rt.adapters = &HERE;
+            let run = tokio::spawn(rt.run(evt_rx, vec![]));
+            let maps = async |routes: &[&str]| {
+                for _ in 0..4 {
+                    let router = NetmapPeer {
+                        routes: routes.iter().map(|r| r.to_string()).collect(),
+                        ..peer(&b, &IP_B.to_string())
+                    };
+                    let map = OverlayEvent::Netmap {
+                        self_ip: IP_A.to_string(),
+                        network: net(),
+                        peers: vec![router],
+                    };
+                    evt.send(map).await.unwrap();
+                }
+            };
+            let asked = async |call: &str| {
+                let mut before = Vec::new();
+                while !before.iter().any(|c| c == call) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    before.extend(tun.take_calls());
+                }
+                before
+            };
+            maps(&[FAR]).await;
+            assert!(!tun.take_calls().contains(&format!("add {FAR}")), "not yet");
+            says(true);
+            asked(&format!("add {FAR}")).await;
+
+            // It comes into that network, and does not say so.
+            says(false);
+            tun.is_in(&[FAR]);
+            HERE.changed();
+            maps(&[FAR, NEW]).await;
+            let calls = asked(&format!("add {NEW}")).await;
+            assert!(!calls.contains(&format!("del {FAR}")), "{calls:?}");
+            says(true);
+            asked(&format!("del {FAR}")).await;
+            drop(evt);
+            run.await.unwrap();
+        };
+        let (done, ends) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut rt = tokio::runtime::Builder::new_multi_thread();
+            rt.enable_all().build().unwrap().block_on(cell);
+            done.send(()).unwrap();
+        });
+        let ends = ends.recv_timeout(Duration::from_secs(60));
+        assert!(
+            ends.is_ok(),
+            "the loop stands still, or the cell is red above"
+        );
+    }
+
+    /// The same in the runtime, for each message that brings it: a route approved while
+    /// the router is connected goes in with the delta, a full netmap without it takes it
+    /// out, and so does the router's removal.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_route_goes_in_and_out_on_a_standing_connection() {
+        let (a, b) = (WgKeypair::generate(), WgKeypair::generate());
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let dst = sock.local_addr().unwrap();
+        let (out, _out_rx) = mpsc::channel::<ClientMsg>(64);
+        let (evt, evt_rx) = mpsc::channel::<OverlayEvent>(16);
+        let tun = ExemptionTun::new();
+        let tf: TunFactory = {
+            let m = tun.clone();
+            Box::new(move |_, _, _| Ok(m.clone() as Arc<dyn TunIo>))
+        };
+        let links = Arc::new(LoopbackLinks { sock, dst });
+        let mut rt = OverlayRuntime::new(a, out, links, tf, 1280);
+        rt.adapters = &adapters::IN_PLACE;
+        let run = tokio::spawn(rt.run(evt_rx, vec![]));
+        let router = peer(&b, &IP_B.to_string());
+        let with = |routes: &[&str]| NetmapPeer {
+            routes: routes.iter().map(|r| r.to_string()).collect(),
+            ..router.clone()
+        };
+        let netmap = |peers: Vec<NetmapPeer>| OverlayEvent::Netmap {
+            self_ip: IP_A.to_string(),
+            network: net(),
+            peers,
+        };
+        let delta = |upserts: Vec<NetmapPeer>, removes: Vec<ObjectId>| OverlayEvent::NetmapDelta {
+            upserts,
+            removes,
+        };
+        for (what, event, asked) in [
+            ("the first netmap", netmap(vec![with(&[])]), None),
+            (
+                "approved",
+                delta(vec![with(&["10.9.0.0/16"])], vec![]),
+                Some("add 10.9.0.0/16"),
+            ),
+            (
+                "the same again",
+                delta(vec![with(&["10.9.0.0/16"])], vec![]),
+                None,
+            ),
+            (
+                "a netmap without it",
+                netmap(vec![with(&[])]),
+                Some("del 10.9.0.0/16"),
+            ),
+            (
+                "a netmap with it",
+                netmap(vec![with(&["10.9.0.0/16"])]),
+                Some("add 10.9.0.0/16"),
+            ),
+            (
+                "the router is removed",
+                delta(vec![], vec![router.node_id]),
+                Some("del 10.9.0.0/16"),
+            ),
+        ] {
+            evt.send(event).await.unwrap();
+            let t0 = Instant::now();
+            let mut calls: Vec<String> = Vec::new();
+            // For nothing it waits as well: a late one is one of the next step then.
+            while t0.elapsed() < Duration::from_millis(if asked.is_some() { 10_000 } else { 300 }) {
+                calls.extend(
+                    tun.take_calls()
+                        .into_iter()
+                        .filter(|c| c.contains("10.9.0.0/16")),
+                );
+                if asked.is_some() && !calls.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                calls,
+                asked.map(String::from).into_iter().collect::<Vec<_>>(),
+                "{what}"
+            );
+        }
+        drop(evt);
+        let ends = tokio::time::timeout(Duration::from_secs(10), run);
+        assert!(ends.await.is_ok_and(|ran| ran.is_ok()), "it does not end");
     }
 
     /// FR-97 — the field black-hole, end to end. The reconcile installs the
@@ -12692,8 +13458,8 @@ mod tests {
     /// carries this node's egress, never the split-default `/1`s the exit
     /// reconcile adds to its entry (those are re-asserted inline on the loop,
     /// mutually exclusive with the teardown). A route the admin revokes stops
-    /// being defended at the netmap delta, although the crypto-router keeps
-    /// it until the peer's next carrier install.
+    /// being defended at the netmap delta, even before the crypto-router's entry
+    /// has followed it.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_defended_subnets_are_what_install_subnets_routed() {
         use crate::overlay::router::Cidr;
@@ -12758,7 +13524,7 @@ mod tests {
         assert!(
             wg.peer_subnets(&pk)
                 .contains(&Cidr::parse("10.9.0.0/16").unwrap()),
-            "the crypto-router keeps it until the next carrier install"
+            "nothing has followed the netmap yet"
         );
         let set = defended_routes(&by_node, &peers, self_v4, |k| wg.peer_subnets(k));
         assert!(

@@ -81,7 +81,7 @@ impl Computer {
         Some(Arc::new(Adapters {
             lan: vec![(ip, None)],
             prefixes: vec![(ip, 24)],
-            own: Default::default(),
+            ..Default::default()
         }))
     }
 
