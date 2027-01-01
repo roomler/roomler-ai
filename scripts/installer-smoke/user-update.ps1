@@ -22,11 +22,26 @@ $issue = '#5367, a per-user update and a file in use'
 . "$PSScriptRoot\per-user.ps1"
 
 # Somebody else's program: it has a file open to read it, and lets others read it alone, or
-# everything ("all"). It ends when it is told to.
+# everything ("all"). It ends when it is told to. Or it writes down every change of the
+# account's entry that starts the desktop app at the sign-in ("entry").
 $otherExe = Join-Path $share 'smoke-other.exe'
 @'
 static class P {
+  static int Entry(string file) {
+    string was = null;
+    for (;;) {
+      bool last = System.IO.File.Exists(file + ".stop");
+      string now = null;
+      using (var run = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run")) if (run != null) now = run.GetValue("Roomler Desktop") as string;
+      now = now ?? "none";
+      if (now != was) System.IO.File.AppendAllText(file, System.DateTime.Now.ToString("HH:mm:ss.fff") + " " + now + System.Environment.NewLine);
+      was = now;
+      if (last) { System.IO.File.WriteAllText(file + ".left", "left"); return 0; }
+      System.Threading.Thread.Sleep(5);
+    }
+  }
   static int Main(string[] a) {
+    if (a[0] == "entry") return Entry(a[1]);
     var share = a[2] == "all" ? System.IO.FileShare.ReadWrite | System.IO.FileShare.Delete : System.IO.FileShare.Read;
     using (var f = new System.IO.FileStream(a[0], System.IO.FileMode.Open, System.IO.FileAccess.Read, share)) {
       f.ReadByte();
@@ -53,6 +68,32 @@ function Stop-Other([string]$label, [int]$other) {
   Wait-Process -Id $other -Timeout 15 -ErrorAction SilentlyContinue
   if (Get-Process -Id $other -ErrorAction SilentlyContinue) { throw "${label}: the other program does not end" }
 }
+# The desktop app's entry for the sign-in of $who, as our own steps write it, with a stand-in
+# for the app, which no package brings; and who watches the entry from then on.
+function Start-Entry($who, [string]$label) {
+  $file = "$theirLogs\$label.entry"
+  $null = Invoke-Person $who $label (@'
+$app = "$env:LOCALAPPDATA\Programs\Roomler\roomler-desktop.exe"
+Copy-Item -LiteralPath 'OTHER' -Destination $app
+$run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+if (-not (Test-Path $run)) { New-Item $run -Force | Out-Null }
+Set-ItemProperty $run -Name 'Roomler Desktop' -Value "`"$app`" --autostart"
+Start-Process -WindowStyle Hidden -FilePath 'OTHER' -ArgumentList 'entry "FILE"'
+'@).Replace('OTHER', $otherExe).Replace('FILE', $file)
+  foreach ($i in 1..100) { if ((Test-Path -LiteralPath $file) -and (Get-Content -LiteralPath $file)) { break }; Start-Sleep -Milliseconds 100 }
+  $seen = @(Get-Seen $label)
+  if ($seen.Count -ne 1 -or $seen[0] -notlike '"*\Programs\Roomler\roomler-desktop.exe" --autostart') { throw "${label}: the entry is '$($seen -join "', '")': this cell proves nothing" }
+  $seen[0]
+}
+# What the entry was, one after the other, without the times.
+function Get-Seen([string]$label) { @(Get-Content -LiteralPath "$theirLogs\$label.entry" -ErrorAction SilentlyContinue | ForEach-Object { $_ -replace '^\S+ ', '' }) }
+function Stop-Entry([string]$label) {
+  $file = "$theirLogs\$label.entry"
+  Set-Content -LiteralPath "$file.stop" -Value 'stop'
+  foreach ($i in 1..100) { if (Test-Path -LiteralPath "$file.left") { break }; Start-Sleep -Milliseconds 100 }
+  Get-Content -LiteralPath $file | ForEach-Object { Write-Host "  $label | $_" }
+  if (-not (Test-Path -LiteralPath "$file.left")) { throw "${label}: nobody watched the entry to the end: this cell proves nothing" }
+}
 function Test-Registered([string]$label, $state, [string]$version) {
   if ("$($state.Records.Versions)" -ne $version) { Add-Wrong "${label}: registered '$($state.Records.Versions -join ', ')', want $version" }
 }
@@ -67,6 +108,8 @@ $new = New-Build '0.4.9602' 'new.msi' @()
 $before = New-Build '0.4.9600' 'before.msi' @("DELETE FROM ``Property`` WHERE ``Property``='MSIRESTARTMANAGERCONTROL'")
 $fails = New-FailingBuild '0.4.9603' 'fails.msi'
 $newer = New-Build '0.4.9604' 'newer.msi' @()
+# An update as before #5367: the old version's files are at their paths as it is removed.
+$notAside = New-Build '0.4.9605' 'not-aside.msi' @("DELETE FROM ``InstallExecuteSequence`` WHERE ``Action``='MoveFilesAside'")
 try {
   $one = New-One 'smoke-5367'
   $sum = (Invoke-TheirMsi $one 'sums' '/i' $new '').Sum
@@ -121,6 +164,29 @@ try {
       if ($state.Exit -ne 0) { Add-Wrong "${tag}-4-out: exited $($state.Exit)" }
       if (-not (Get-Process -Id $other -ErrorAction SilentlyContinue)) { Add-Wrong "${tag}-4-out: the other program was closed" }
       Stop-Other "$tag-2" $other
+    }
+  }
+
+  # #5445 - before #5367 an update ran the old version's own UnregisterAutostart, which takes
+  # the account's entry for the sign-in, and the new version wrote it again a few seconds
+  # later: a sign-in in between started no desktop app. Before and after an update the entry
+  # is the same either way, so it is watched, and the control is such an update.
+  foreach ($to in @('stays', 'an update', $new), @('goes', 'the control, an update that moves no file aside', $notAside)) {
+    $tag, $what, $msi = $to
+    Invoke-Cell "the entry that starts the desktop app at the sign-in, in $what" {
+      $one = New-One "smoke-5367-$script:cell"
+      Install-First $one "$tag-1" $old $sum
+      $entry = Start-Entry $one "$tag-2"
+      if ($tag -eq 'stays') { $null = Update $one "$tag-3-update" $msi $sum } else { Install-First $one "$tag-3-update" $msi $sum }
+      $seen = @(Get-Seen "$tag-2")
+      # A real uninstall takes the entry. The stand-in goes before it: no package knows it.
+      $null = Invoke-Person $one "$tag-4-app" 'Remove-Item -LiteralPath "$env:LOCALAPPDATA\Programs\Roomler\roomler-desktop.exe"'
+      Uninstall $one "$tag-5-out" $msi
+      Stop-Entry "$tag-2"
+      if ($tag -eq 'goes') {
+        if ("$seen" -ne "$entry none $entry") { throw "$tag-3-update: the entry was '$($seen -join "', '")', want it gone and back: the cell before proves nothing" }
+      } elseif ("$seen" -ne $entry) { Add-Wrong "$tag-3-update: the entry was '$($seen -join "', '")', want it there all the time" }
+      if (@(Get-Seen "$tag-2")[-1] -ne 'none') { Add-Wrong "$tag-5-out: the entry is still there after an uninstall" }
     }
   }
 
