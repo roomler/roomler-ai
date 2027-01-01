@@ -3625,7 +3625,7 @@ jobs:
       - name: "The per-User package: an uninstall asks nobody to close Roomler, and a repair goes through while it runs (#5633, #5631)"
         timeout-minutes: 30
         shell: pwsh
-        run: ./scripts/installer-smoke/user-uninstall.ps1 -Build $env:PER_USER_MSI
+        run: ./scripts/installer-smoke/watched.ps1 ./scripts/installer-smoke/user-uninstall.ps1 -Seconds 1620 -Build $env:PER_USER_MSI
       - name: "Windows Installer lost no helper process of its own (#5367)"
         if: ${{ !cancelled() }}
         timeout-minutes: 3

@@ -1,12 +1,13 @@
 # One script of cells as a program of its own, with a limit. A step that stood for its whole
 # limit ended with the runner's "timed out" and told nobody why (#5494): this one saves what
 # was on the screen and who ran, twice, 20 s apart, then ends the script and fails.
+# What comes behind its own two parameters goes to the script as it is.
 # In msi-logs\stands-<script>, which the job uploads when it fails: every window with its
 # text, every process with its parent and session, a picture, and our own logs. The
 # installer's logs are beside it.
-param([Parameter(Mandatory)][string]$Cells, [int]$Seconds = 420)
+param([Parameter(Mandatory)][string]$Cells, [int]$Seconds = 420, [Parameter(ValueFromRemainingArguments)][string[]]$With)
 $ErrorActionPreference = 'Stop'
-$p = Start-Process pwsh -ArgumentList '-NoProfile', '-NonInteractive', '-File', "`"$Cells`"" -NoNewWindow -PassThru
+$p = Start-Process pwsh -ArgumentList (@('-NoProfile', '-NonInteractive', '-File', $Cells) + @($With | Where-Object { $_ }) | ForEach-Object { if ($_ -match '\s') { "`"$_`"" } else { $_ } }) -NoNewWindow -PassThru
 $null = $p.Handle
 if ($p.WaitForExit($Seconds * 1000)) { exit $p.ExitCode }
 
@@ -60,6 +61,8 @@ try {
 foreach ($root in "$env:LOCALAPPDATA\roomler", "$env:ProgramData\roomler", 'C:\Users\*\AppData\Local\roomler') {
   Get-ChildItem $root -Recurse -File -Filter '*.log*' -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $to ($_.FullName -replace '[:\\]', '_')) -ErrorAction SilentlyContinue }
 }
+# What the accounts of a script's own wrote, installer logs among it.
+foreach ($theirs in Get-Item "$env:SystemDrive\smoke-*\logs" -ErrorAction SilentlyContinue) { Copy-Item -LiteralPath $theirs.FullName -Destination (Join-Path $to $theirs.Parent.Name) -Recurse -ErrorAction SilentlyContinue }
 Write-Host '--- windows:'
 Get-Content (Join-Path $to 'windows-2.txt') | Select-Object -First 40 | ForEach-Object { Write-Host "    $_" }
 Write-Host '--- the installer and our programs:'

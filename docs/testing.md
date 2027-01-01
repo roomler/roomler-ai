@@ -877,10 +877,11 @@ has to leave every file and the same daemon, and one that fails at its last step
 end 0, with every file the package's own and a new daemon. The controls are the same package without the step that hides the
 files, where the question has to come, and without the one that moves them aside, where the repair has to end 1603.
 
-**A step that stands still.** `scripts/installer-smoke/watched.ps1 <script> -Seconds <n>` runs a script of cells with a
-limit of its own, below the step's. At the limit it saves every window with its text, every process with its parent and
-session, a picture and our logs under `msi-logs\stands-<script>`, ends the script and fails. `restart-question-user.ps1`
-runs in it, because it once stood still for its whole limit and nothing told why (#5494).
+**A step that stands still.** `scripts/installer-smoke/watched.ps1 <script> -Seconds <n>` runs a script of cells, with
+any further arguments of its own, and with a limit below the step's. At the limit it saves every window with its text,
+every process with its parent and session, a picture and our logs under `msi-logs\stands-<script>`, ends the script and
+fails. `restart-question-user.ps1` runs in it, because it once stood still for its whole limit and nothing told why
+(#5494), and so do the scripts above.
 
 **A standard user's per-user install (#3331).** One step of the main Windows job runs
 `scripts/installer-smoke/standard-user.ps1`, as two accounts of its own that are no administrators. The first

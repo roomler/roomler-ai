@@ -235,6 +235,7 @@ try {
         Test-Whole $label $state $sum
         Test-NothingAside $label $state
         if ((Get-Sums $who "$label-sums") -ne $want) { Add-Wrong "${label}: a file is not the package's own" }
+        if ($state.Exit -ne 0) { throw "${label}: the repair did not go through: what comes behind it proves nothing" }
         Test-Daemon $label $was
         $was = Wait-Theirs $label
       }
