@@ -245,6 +245,12 @@ function Assert-Said([string]$label, $r, [string]$pattern) { if (-not ($r.Said -
 # A program among those that a line of ours names, in whatever order they came: the
 # System process can have a file of ours open too, and be there first.
 function Get-Among([string]$name, [string]$id = '\d+') { "[^:\r\n]*: (?:(?:(?!visits:)[^\r\n])+\), )?$name\.exe \($id, parent " }
+# Whether somebody was at our files in this run, and only somebody from outside this test:
+# no program of ours, none that a program of ours started, and none of this script's.
+function Test-Visited($r) {
+  $who = @([regex]::Matches("$($r.Said -match 'roomler_msi_ca: stop:')", '(?<=[:,] )[^:;,()]+ \(\d+, parent [^()]+\)') | ForEach-Object { $_.Value })
+  $who.Count -gt 0 -and -not ($who -match 'roomler|smoke-')
+}
 function Assert-Runs([string]$label, $r, [string]$version) {
   if (-not $r.Runs) { Add-Wrong "${label}: the service does not run" } else { Assert-Mode $label (Get-Swap) $version }
 }
@@ -477,21 +483,35 @@ $null = Wait-Process -Name 'roomler-desktop' -Timeout 10 -ErrorAction SilentlyCo
 
 #     The app since #5204 asks the service manager itself and says so: nothing is waited for
 #     but the short watch. One that says nothing and shows no run is watched for 22 s.
-$label = 'first-16-app-asks-itself'
-$m = New-Next $label
-$flag = Join-Path $env:RUNNER_TEMP "$label.other"
-$null = (Start-Process -FilePath $app -ArgumentList "quiet `"$flag`"" -PassThru -WindowStyle Hidden).Handle
-foreach ($i in 1..200) { if (Test-Path -LiteralPath $flag) { break }; Start-Sleep -Milliseconds 50 }
-$r = Measure-Run $label { Invoke-Run $label "/i `"$m`" /qn /norestart" }
-if (-not (Get-Process -Name 'roomler-desktop' -ErrorAction SilentlyContinue)) { Add-Wrong "${label}: the app did not run through the install, so this cell proves nothing" }
-Stop-Other $label $flag
-if ($r.Exit -ne 0) { Add-Wrong "${label}: exit $($r.Exit), want 0" }
-Assert-Looks $label $r 2 $false
-Assert-Said $label $r 'the service is stopped.*at our files meanwhile: nobody else\)'
-$all = [regex]::Match("$($r.Said)", '([\d.]+) s in all').Groups[1].Value
-if (-not $all -or [double]$all -ge 6) { Add-Wrong "${label}: the action watched for '$all' s, want about 3" }
-Assert-Runs $label $r "0.4.94$('{0:d2}' -f $n)"
-$null = Wait-Process -Name 'roomler-desktop' -Timeout 10 -ErrorAction SilentlyContinue
+#     Another program can open a file of ours for a moment while the action watches. Then the
+#     action watches 11 s more, as it should, and the run does not show what an app alone
+#     does. So it is made again, three runs at most. Any program can be that visitor, so there
+#     is no list of names; one that comes every time is no chance, and red.
+foreach ($try in 1..3) {
+  $label = "first-16-app-asks-itself$(if ($try -gt 1) { "-$try" })"
+  $m = New-Next $label
+  $flag = Join-Path $env:RUNNER_TEMP "$label.other"
+  $null = (Start-Process -FilePath $app -ArgumentList "quiet `"$flag`"" -PassThru -WindowStyle Hidden).Handle
+  foreach ($i in 1..200) { if (Test-Path -LiteralPath $flag) { break }; Start-Sleep -Milliseconds 50 }
+  $r = Measure-Run $label { Invoke-Run $label "/i `"$m`" /qn /norestart" }
+  if (-not (Get-Process -Name 'roomler-desktop' -ErrorAction SilentlyContinue)) { Add-Wrong "${label}: the app did not run through the install, so this cell proves nothing" }
+  Stop-Other $label $flag
+  $visited = Test-Visited $r
+  # One who stays is there at the look too, and the service runs through it (cell 6).
+  $stayed = $visited -and -not ($r.Said -match 'stop: the service is stopped')
+  if ($r.Exit -notin $(if ($stayed) { 0, 3010 } else { 0 })) { Add-Wrong "${label}: exit $($r.Exit), want 0" }
+  Assert-Looks $label $r 2 $stayed
+  Assert-Runs $label $r "0.4.94$('{0:d2}' -f $n)"
+  $null = Wait-Process -Name 'roomler-desktop' -Timeout 10 -ErrorAction SilentlyContinue
+  if (-not $visited) {
+    Assert-Said $label $r 'the service is stopped.*at our files meanwhile: nobody else\)'
+    $all = [regex]::Match("$($r.Said)", '([\d.]+) s in all').Groups[1].Value
+    if (-not $all -or [double]$all -ge 6) { Add-Wrong "${label}: the action watched for '$all' s, want about 3" }
+    break
+  }
+  if ($try -lt 3) { Write-Host "::notice title=#5196 a run made again::${label}: another program opened a file of ours as the action watched, as its line above says" }
+  else { Add-Wrong "${label}: another program was at our files in each of the three runs, as their lines say, so this cell proves nothing" }
+}
 
 # 11. An install started without an administrator's rights, which policy lets through: our
 #    action runs with the rights of whoever started it, and those do not stop a service.
