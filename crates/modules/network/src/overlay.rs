@@ -178,6 +178,7 @@ pub(crate) async fn relay_overlay_msg_from_node_judged(
             current_kind,
             reason,
             derp_mux_failed,
+            derp_unanswered: _,
         } => {
             handle_overlay_relay_request(
                 state,
@@ -789,6 +790,8 @@ async fn handle_overlay_join(
                 // coturn workers (a `turn:host:port` UDP listener also answers
                 // STUN Binding). Empty when TURN is unconfigured → srflx inert.
                 stun_urls: stun_urls_from_turn(state),
+                // #5321 — this server does not act on that word yet, so no agent sends it.
+                takes_derp_unanswered: false,
             },
             peers,
             epoch,

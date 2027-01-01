@@ -110,7 +110,7 @@ numbers. On `rc:overlay.join` the server looks the machine up by
   capability vector, the warm relay. So a node that joins again mid-session
   (a control-WS Reattach, or an exit whose setup changed its offer, #3562)
   follows the join with what it wiped (`rejoin_plan`,
-  `crates/tunnel-core/src/overlay/runtime.rs:4925`), and an exit's re-offer
+  `crates/tunnel-core/src/overlay/runtime.rs:4940`), and an exit's re-offer
   reaches the admin row and every peer at once
   ([`overlay-exit-nodes.md`](./overlay-exit-nodes.md#the-offer-follows-the-setup-3562)).
   The rehydrate updates a node only while that node is live: both of its
@@ -175,8 +175,8 @@ together:
   node, and before it builds the netmap or fans the node, a join reads its
   owner's row (the agent's or the tunnel client's) and its org again, on the
   primary, and applies its start's two gates once more
-  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3858`,
-  called at `:654`). A removed or missing owner row, one that cannot be read,
+  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3861`,
+  called at `:655`). A removed or missing owner row, one that cannot be read,
   or an archived org releases the node through the one writer above, and the
   join sends nothing else. An org that cannot be read admits, as at the start.
 - **A device's removal releases the machine's node again after its row.**
@@ -186,7 +186,7 @@ together:
   then releases the device's live node on that machine again, through the same
   writer (`crates/modules/network/src/hooks.rs:85`). It reads the node on the
   primary (`release_overlay_node_for`,
-  `crates/modules/network/src/overlay.rs:2066`) and normally finds none. A
+  `crates/modules/network/src/overlay.rs:2069`) and normally finds none. A
   failure there is logged at `warn` and the removal goes on; its answer stays
   the first release's lease. A tunnel client's removal tombstones its row
   before it releases (`end_tunnel_client`), and an archive sets the org's flag
@@ -254,7 +254,7 @@ WireGuard device, the TUN and every carrier running, one runtime per tenant
 re-attaches it (`OverlayEvent::Reattach`, `:277`) instead of starting another,
 the runtime joins again, and the full netmap the server answers that join with
 is the reconcile: whatever the runtime still holds that the netmap no longer
-lists is pruned (`crates/tunnel-core/src/overlay/runtime.rs:4475`). What the
+lists is pruned (`crates/tunnel-core/src/overlay/runtime.rs:4485`). What the
 device's own peer list says in between is in
 [§8](#the-peer-list-while-the-control-socket-is-down-4367).
 
@@ -742,7 +742,7 @@ does instead:
 
 - The overlay runtime asks firewalld, then ufw, what governs its adapter,
   once the adapter is up and every ten minutes
-  ([`runtime.rs:2401`](../crates/tunnel-core/src/overlay/runtime.rs#L2401),
+  ([`runtime.rs:2403`](../crates/tunnel-core/src/overlay/runtime.rs#L2403),
   [`hostfw.rs:220`](../crates/tunnel-core/src/overlay/hostfw.rs#L220)), off
   the run loop.
 - The answer is `HostFirewallStatus`
@@ -1159,7 +1159,7 @@ network and the node that sent the frame. Its overlay-ACL line,
 
 ⚠️ **Since rc.400 the always-on floor opens `/derp` on every node at startup**
 (`ROOMLERD_OVERLAY_DERP_FLOOR`, default on;
-`crates/tunnel-core/src/overlay/runtime.rs:2888`), so that DERP can carry every
+`crates/tunnel-core/src/overlay/runtime.rs:2890`), so that DERP can carry every
 fresh pair from birth while better tiers upgrade over it. A DERP verdict from the
 server opens it mid-run too (below). The lazy rule below is what a node does with
 the floor switched off.
@@ -1195,7 +1195,7 @@ with the floor off the other two did nothing: the stamp's probe never started, a
 establishing pair waited in `derping` with no carrier and no deadline. The relay
 coordinator now holds the opener, and the first DERP verdict that finds no mux opens
 it, once (`RelayCoordinator::open_derp_mux_for_verdict`,
-`crates/tunnel-core/src/overlay/relay_link.rs:992`).
+`crates/tunnel-core/src/overlay/relay_link.rs:1029`).
 
 ```mermaid
 flowchart TD
@@ -1227,12 +1227,17 @@ flowchart TD
   within the minute, and after it no more than the same outage costs a daemon that was
   running. Regional muxes have no such bound (below). The switch is
   `ROOMLERD_OVERLAY_DERP_START_BOUND` (§9).
+- **The node's network check says so too** (#5321, `DerpLook`,
+  `crates/tunnel-core/src/overlay/netcheck.rs`). Its first measurement comes 45 s after the
+  start, when the startup mux still counts as up, and the next one 20 minutes later. So
+  `roomler netcheck` and the server read a working `/derp` for as long. Once the minute is
+  over and the answer is another one, the node measures once more.
 - **A WS that never registers reads down from the moment it was opened.** After
   `DERP_WS_DOWN_EVIDENCE` (60 s, `relay_link.rs:124`) the verdict is one this node
-  cannot serve (`derp_servable`, `:1027`): the pair takes the tier it would have had
+  cannot serve (`derp_servable`, `:1067`): the pair takes the tier it would have had
   without the verdict, and its relay requests report `derp_mux_failed`
-  (`derp_evidence_failed`, `:1087`). A single-relay dialer asks the server for nothing
-  (its anchor does), so it sends one request only to report (`request`, `:2047`). The
+  (`derp_evidence_failed`, `:1137`). A single-relay dialer asks the server for nothing
+  (its anchor does), so it sends one request only to report (`request`, `:2117`). The
   grant that answers it is dropped, as PR-B2's warm leg drops its own; the re-stamp is
   what moves the anchor back to TURN, and the dialer dials the anchor's relayed address
   as before.
@@ -1429,7 +1434,7 @@ them when the rule is compiled
 ([permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used)).
 Each compile (a node's netmap, a delta fan, the DERP allow table, an org-relay
 decision) reads the org's role ids once and reuses them for every node it resolves
-(`CompileRoles`, `crates/modules/network/src/overlay.rs:2910`), so a role the org
+(`CompileRoles`, `crates/modules/network/src/overlay.rs:2913`), so a role the org
 has deleted, or one of another org, never matches.
 
 When someone is given a role or loses one, or a role is deleted, the org's nodes are
@@ -1563,7 +1568,11 @@ match this node`), and an org-relay grant that needs them is refused.
   flowchart TD
       F["the pair is on a /derp link"] --> A{"was it ever answered?"}
       A -->|"yes"| N["nothing of this applies"]
-      A -->|"no: 15 s old, or the one before it went silent"| P{"is /derp the pair's place?<br/>a pin, a DERP verdict, a path<br/>too small for TURN"}
+      A -->|"no: 15 s old, or the one before it went silent"| H{"does the server hold<br/>the pair there by a pin?"}
+      H -->|"yes, and it takes the word"| T["ask it for a relay and say<br/>that nobody answers:<br/>that ends the pin"]
+      H -->|"yes, an older server"| N
+      H -->|"no"| P{"is /derp the pair's place?<br/>a DERP verdict, a path<br/>too small for TURN"}
+      T --> P
       P -->|"yes"| N
       P -->|"no"| R{"which end is this?"}
       R -->|"the dialler"| D["dial an address of the anchor's:<br/>a new one at once, the same one<br/>again after 60 s to 5 min"]
@@ -1589,10 +1598,30 @@ match this node`), and an org-relay grant that needs them is refused.
     `relay_death_backoff`). It runs out now, and one request ends it. The fourth request
     inside 10 minutes lets the server pin the pair to `/derp` for 30 minutes, as ever. An
     end that cannot hold `/derp` reports so, and that report ends the pin
-    ([§6](#6-derp-in-detail)). Where both sockets are up and nobody answers over them, the
-    pin runs its time: no relay is dialled or asked for, so a TURN that is back sooner
-    waits for its end. It comes about 8 minutes after the pair went dark, and once: later
-    requests are too far apart for another.
+    ([§6](#6-derp-in-detail)). Where both sockets are up and nobody answers over them, and
+    the server does not take the word of the next point, the pin runs its time: no relay is
+    dialled or asked for, so a TURN that is back sooner waits for its end. It comes about
+    8 minutes after the pair went dark, and once: later requests are too far apart for
+    another.
+  - **A pin is no reason to stay.** The server holds a pair on `/derp` for half an hour after
+    its third dead relay link, and an end that holds such a pin asks for no relay. So where
+    `/derp` then went silent, nobody told the server, and the pair had nothing until one end
+    read its own `/derp` as down, or until the pin ran out. Now the end that gets no answer
+    asks for a relay after 15 s and says why (`derp_unanswered` on `rc:overlay.relay_request`,
+    `tell_unanswered`, `relay_link.rs`). Its copy of the pin goes with that request. For the
+    30 s that the server's answer may take, no DERP verdict binds it to that peer.
+    - Either end can say it, and both notice: the one whose own `/derp` died without a word
+      hears nobody there either. An end that hears from the server that the pin is over knows
+      it from that, and goes to the relay at its next look, without 15 s of its own. Nothing
+      else ends a pin that way: one whose time is over runs out at each end by itself. An end
+      that was away hears of it at its next join, and by then it may be out of date. That
+      costs no request more than before, and one of the 8 words that the server takes.
+    - Only a server that says that it takes the word gets it: `takes_derp_unanswered` in the
+      `network` block of every whole netmap. An older one would push the pin once more on
+      each such request. Toward that one nothing has changed, and a node in two
+      organisations goes by each one's server.
+    - Where the server holds the pair all the same, it is told again after 60, 120, 240 and
+      then 300 s.
   - **Several addresses.** The list of an anchor on an older release does not say whose
     address is whose. The dialler goes through them, 10 s each, and does not stop at one that
     is another device's.
@@ -1669,8 +1698,8 @@ match this node`), and an org-relay grant that needs them is refused.
   while the router read online. A wave now also restores them:
   - **What is defended.** Per installed peer, the subnets its crypto-router
     entry holds (what install routed, `WgDevice::peer_subnets`, read on the
-    select loop at `crates/tunnel-core/src/overlay/runtime.rs:3798` and
-    `crates/tunnel-core/src/overlay/runtime.rs:4036`) that the network map
+    select loop at `crates/tunnel-core/src/overlay/runtime.rs:3803` and
+    `crates/tunnel-core/src/overlay/runtime.rs:4041`) that the network map
     still approves (`defended_subnets_of`,
     `crates/tunnel-core/src/overlay/runtime/route_guard.rs:138`). An approved
     subnet with no crypto-router entry yet is not defended: an OS route with
@@ -1863,7 +1892,7 @@ match this node`), and an org-relay grant that needs them is refused.
     in such a moment is back that much later. A waiting thread of a higher priority was
     no better.
   - **A wave that comes back late writes nothing.** The end of the overlay is told to it
-    at once (`crates/tunnel-core/src/overlay/runtime.rs:4953`, and when the run is given up), and
+    at once (`crates/tunnel-core/src/overlay/runtime.rs:4968`, and when the run is given up), and
     every step (`goes_on`, `route_pass.rs:125`) and every write (`may_write`,
     `route_pass.rs:138`) asks. On Windows the ask stands in one place, in front of the
     calls that change something (`changes`, `crates/tunnel-core/src/overlay/route_calls.rs:20`).
@@ -1871,7 +1900,7 @@ match this node`), and an org-relay grant that needs them is refused.
     Windows already has cannot be taken back: the daemon's stop leaves it 3 s before the
     routes are taken out, and the next start's purge takes out what came later still.
   - **What is owed** (`owed`, `route_pass.rs:278`; the loop's arm,
-    `crates/tunnel-core/src/overlay/runtime.rs:3959`) is of the routes as they are when it begins. On Linux
+    `crates/tunnel-core/src/overlay/runtime.rs:3964`) is of the routes as they are when it begins. On Linux
     and macOS a change that finds a wave out is dropped, as before.
   - **Logs.** A step that took a second or more is one WARN, `overlay: the route guard's
     pass waited on this step`, with `step`, `step_ms`, the slowest `call` in it and
@@ -2493,8 +2522,8 @@ daemon reads it. No peer holds that address, so on #4117's code `ping <self>`
 on the Mac got no answer, and neither did the Mac's own lookups of overlay
 names: MagicDNS listened on `<self>:53`, and since #5308 a query to that port is
 handed to it ([magicdns.md](magicdns.md#macos-port-53-is-the-virtual-machines-5308))
-(`crates/tunnel-core/src/overlay/runtime.rs:2712`), and macOS sends the overlay
-zone there (`runtime.rs:2747`, then
+(`crates/tunnel-core/src/overlay/runtime.rs:2714`), and macOS sends the overlay
+zone there (`runtime.rs:2749`, then
 `crates/tunnel-core/src/overlay/dns.rs:712`). Linux and Windows deliver such a
 packet through their kernel's local route for the address, and the daemon
 never sees it.
@@ -2531,7 +2560,7 @@ flowchart TD
 * **The utun's own address** is the one it was brought up with, read once, at
   the bring-up (`SelfDelivery`, `tun.rs:8409`, from `up_with` at
   `tun.rs:6247`). It does not change while the utun lives: a runtime whose
-  netmap names another address exits for a rebuild (`runtime.rs:4439`), and
+  netmap names another address exits for a rebuild (`runtime.rs:4449`), and
   the daemon reuses a utun only for the same address. Each utun hands back only
   its own address; a sibling org's utun hands back its own.
 * **IPv6.** macOS routes the derived IPv6 as a local address, and still, on
@@ -2734,7 +2763,7 @@ prefix is still honoured.
 | `…_DATA_PROOF` | **on** (#3618) | a direct carrier that never brought a data packet is asked before the one-way count gives it up, and the address of one that answers is passed by for 15 minutes: from its tier's second loss in an hour on, and in place of a direct path that works from the first ([a path that passes handshakes and loses data](overlay-nat-traversal.md#a-path-that-passes-handshakes-and-loses-data)); off = 60 s each time. It acts on its own node only |
 | `…_DERP_QUIET` | **on** (FR-139) | the `/derp` writer drops a carrier frame that was queued before its socket registered, for a carrier a direct one has replaced since: a restart's stray frame, which an older peer follows ([verify, then follow](overlay-nat-traversal.md#verify-then-follow-the-demote-follow-is-make-before-break-fr-139)); off = it goes out |
 | `…_DERP_START_BOUND` | **on** (#5321) | the `/derp` socket of the start reads down when it has not registered within 60 s, so its floors give way to a relay and the server is told (§6); off = it reads up until a socket it had closes. It acts on its own node only |
-| `…_DERP_MUTE_RELAY` | **on** (#5321) | a pair on a `/derp` link that nobody answers on gets its relay link tried beside it, dialled or allocated, and the wait before a relay is asked for again runs out (§8); off = the end that dials stays on `/derp` until somebody answers there, and after three dead links in a row no relay is asked for, as before. It needs `…_RELAY_MBB`, and acts on its own node only |
+| `…_DERP_MUTE_RELAY` | **on** (#5321) | a pair on a `/derp` link that nobody answers on gets its relay link tried beside it, dialled or allocated, the wait before a relay is asked for again runs out, and a server that holds the pair there by a pin is told (§8); off = the end that dials stays on `/derp` until somebody answers there, and after three dead links in a row no relay is asked for, as before. It needs `…_RELAY_MBB`, and acts on its own node only |
 | `…_ORG_RELAY` | off | ride a tenant-owned org relay when the server mints a session for a pair (FR-19 P4b); serving is `RELAY_SERVER_ENABLED` |
 | `…_PATHMON` | **on** | path-monitor telemetry (`on`/`shadow`/`off`). Selection is always monitor-driven since rc.282 — non-`on` values only silence the 10-min decision summaries |
 | `…_ROUTE_EVENTS` | **on** | event-driven route guard: OS route-change subscription driving immediate re-asserts; off = 2 s blind tick only |
