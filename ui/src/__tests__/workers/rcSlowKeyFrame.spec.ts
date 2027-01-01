@@ -13,10 +13,12 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import {
+  DecodeBacklog,
   DEFAULT_MAX_BACKLOG_MS,
   DEFAULT_STRUGGLE_BACKLOG_MS,
   DEFAULT_STRUGGLE_WINDOWS,
   isBadDecodeWindow,
+  MAX_KEY_DECODE_MS,
   StruggleWindow,
 } from '@/workers/rc-hop-stats'
 
@@ -363,5 +365,77 @@ describe('#5608 — what the change must leave as it was', () => {
     expect(r.thrown.length).toBeLessThanOrEqual(713)
     expect(r.asks.length).toBeLessThanOrEqual(167)
     expect(Math.max(...r.age)).toBeLessThanOrEqual(483)
+  })
+})
+
+describe('#5608 — the limit the shed compares the backlog with (`DecodeBacklog.limitMs`)', () => {
+  const MAX = 67
+
+  it('is the knob alone while no key frame is slow', () => {
+    const b = new DecodeBacklog()
+    expect(b.limitMs(0, MAX)).toBe(MAX)
+    b.submitted(1, 0)
+    expect(b.limitMs(300, MAX), 'a delta lends nothing while it is in the decoder').toBe(MAX)
+    b.output(1, 300)
+    b.submitted(2, 300)
+    expect(b.limitMs(301, MAX), 'nor once it is out').toBe(MAX)
+  })
+
+  it('leaves the key frame’s own time out while it is in the decoder, up to the agent’s gap between two', () => {
+    const b = new DecodeBacklog()
+    b.submitted(1, 1_000, true)
+    b.submitted(2, 1_010)
+    expect(b.limitMs(1_000, MAX)).toBe(MAX)
+    expect(b.limitMs(1_120, MAX)).toBe(MAX + 120)
+    expect(b.limitMs(1_000 + MAX_KEY_DECODE_MS, MAX)).toBe(MAX + MAX_KEY_DECODE_MS)
+    expect(b.limitMs(9_000, MAX), 'a decoder that stopped is shed').toBe(MAX + MAX_KEY_DECODE_MS)
+  })
+
+  it('counts what the key frame waited before the decoder came to it', () => {
+    const b = new DecodeBacklog()
+    b.submitted(1, 0)
+    b.submitted(2, 10, true)
+    b.submitted(3, 20)
+    // A delta is at the front: the key frame behind it lends nothing yet.
+    expect(b.limitMs(150, MAX)).toBe(MAX)
+    b.output(1, 150)
+    // The key frame has waited 140 of its 200 ms, and been decoded for 60.
+    expect(b.ageMs(210)).toBe(200)
+    expect(b.limitMs(210, MAX)).toBe(MAX + 60)
+    b.output(2, 250)
+    // 100 ms of decode, and not the 240 from its submission.
+    expect(b.limitMs(250, MAX)).toBe(100 + MAX / 2)
+  })
+
+  it('starts at the key frame’s own time once it is out, and comes down by half a ms each ms', () => {
+    const b = new DecodeBacklog()
+    b.submitted(1, 0, true)
+    b.submitted(2, 17)
+    b.output(1, 400)
+    expect(b.limitMs(400, MAX)).toBe(400 + MAX / 2)
+    expect(b.limitMs(600, MAX)).toBe(300 + MAX / 2)
+    expect(b.limitMs(1_133, MAX)).toBe(MAX)
+    expect(b.limitMs(5_000, MAX)).toBe(MAX)
+  })
+
+  it('keeps the larger of two key frames’ loans, and forgets both with the decoder', () => {
+    const b = new DecodeBacklog()
+    b.submitted(1, 0, true)
+    b.submitted(2, 300, true)
+    b.output(1, 400)
+    b.output(2, 410)
+    expect(b.limitMs(410, MAX), 'the 10 ms one does not end the 400 ms one’s').toBe(395 + MAX / 2)
+    b.clear()
+    expect(b.limitMs(410, MAX)).toBe(MAX)
+  })
+
+  it('does not change what the page reports: the backlog is still the age of the oldest frame', () => {
+    const b = new DecodeBacklog()
+    b.submitted(1, 0, true)
+    expect(b.sample(120)).toBe(120)
+    b.output(1, 120)
+    b.submitted(2, 120)
+    expect(b.sample(130)).toBe(10)
+    expect(b.takeWindow()).toEqual({ meanMs: 65, maxMs: 120 })
   })
 })

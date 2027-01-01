@@ -286,6 +286,12 @@ export const LEGACY_KNOB_FRAME_MS = 1000 / 60
  *  agent. 1 = the legacy instantaneous rule. */
 export const DEFAULT_STRUGGLE_WINDOWS = 2
 
+/** #5608 — the most of a key frame's own decode time the shed leaves out, ms:
+ *  the agent's least gap between two forced key frames (`MIN_KF_GAP`). Key
+ *  frames slower than that pile up in the decoder when the page asks for one
+ *  after another, and no limit on the backlog ends that. */
+export const MAX_KEY_DECODE_MS = 500
+
 /** FR-119 P2b-7 — one decode worker's backlog: when each frame went to
  *  `decode()`, until its output arrives. Pure over the instants it is given,
  *  so the tests drive it with a synthetic timeline. */
@@ -293,17 +299,24 @@ export class DecodeBacklog {
   /** Bounds the map if outputs ever stop arriving (a wedged decoder): the
    *  stall detector reports that case, and this only keeps memory flat. */
   static readonly MAX_PENDING = 240
-  /** Wire timestamp → submit time (ms), in submission order. */
-  private readonly pending = new Map<number, number>()
+  /** Wire timestamp → submit time (ms) and kind, in submission order. */
+  private readonly pending = new Map<number, { at: number; key: boolean }>()
+  /** #5608 — since when the decoder has been at the oldest pending frame: its
+   *  submission, or the output before it. */
+  private oldestSinceMs = 0
+  /** #5608 — when the last slow key frame's decode time is paid back: twice
+   *  that time after its output (`limitMs`). */
+  private paidBackAtMs = 0
   private sumMs = 0
   private samples = 0
   private maxMs = 0
 
   /** A frame went to `decode()` at `now`. */
-  submitted(timestamp: number, now: number): void {
+  submitted(timestamp: number, now: number, key = false): void {
     if (this.pending.size >= DecodeBacklog.MAX_PENDING) this.pending.clear()
     this.pending.delete(timestamp)
-    this.pending.set(timestamp, now)
+    if (this.pending.size === 0) this.oldestSinceMs = now
+    this.pending.set(timestamp, { at: now, key })
   }
 
   /** A frame came out at `now`: its submit→output time, or `undefined` for a
@@ -312,19 +325,46 @@ export class DecodeBacklog {
    *  and still pending were skipped by the decoder: they are forgotten here,
    *  not left to age for ever and fake a backlog. */
   output(timestamp: number, now: number): number | undefined {
-    const at = this.pending.get(timestamp)
-    if (at === undefined) return undefined
+    const frame = this.pending.get(timestamp)
+    if (frame === undefined) return undefined
     for (const ts of this.pending.keys()) {
       this.pending.delete(ts)
       if (ts === timestamp) break
     }
-    return Math.max(0, now - at)
+    if (frame.key) this.paidBackAtMs = Math.max(this.paidBackAtMs, now + 2 * this.oldestOwnMs(now))
+    this.oldestSinceMs = now
+    return Math.max(0, now - frame.at)
   }
 
   /** How long the oldest frame still waiting for its output has waited. */
   ageMs(now: number): number {
-    for (const at of this.pending.values()) return Math.max(0, now - at)
+    for (const frame of this.pending.values()) return Math.max(0, now - frame.at)
     return 0
+  }
+
+  /** #5608 — how long the decoder has been at the oldest pending frame. */
+  private oldestOwnMs(now: number): number {
+    return Math.min(MAX_KEY_DECODE_MS, Math.max(0, now - this.oldestSinceMs))
+  }
+
+  /** #5608 — the backlog the shed allows at `now`: `maxBacklogMs`, and more for
+   *  a slow key frame, which is one picture's cost and no sign of a decoder that
+   *  falls behind. Without it, a viewer whose key frame takes longer than both
+   *  `maxBacklogMs` and the gap to the next frame sheds that frame, asks for a
+   *  key frame, sheds the frame behind that one too, and so on for good.
+   *  - While the key frame is in the decoder, its own time so far is left out:
+   *    what it waited before that counts.
+   *  - The frames behind it have waited about as long as it took. So once it is
+   *    out the limit starts at its own time and half of `maxBacklogMs`, and
+   *    comes down by half a ms each ms. A decoder that catches up stays under
+   *    it; one that does not is over it within about `maxBacklogMs`. */
+  limitMs(now: number, maxBacklogMs: number): number {
+    let limit = maxBacklogMs
+    for (const frame of this.pending.values()) {
+      if (frame.key) limit += this.oldestOwnMs(now)
+      break
+    }
+    return Math.max(limit, (this.paidBackAtMs - now + maxBacklogMs) / 2)
   }
 
   /** The backlog at `now`, also folded into the current stats window. */
@@ -347,6 +387,7 @@ export class DecodeBacklog {
 
   clear(): void {
     this.pending.clear()
+    this.paidBackAtMs = 0
     this.takeWindow()
   }
 }
