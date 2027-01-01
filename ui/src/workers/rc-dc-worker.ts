@@ -1291,14 +1291,14 @@ function decodeFrame(f: WholeFrame, refused = false): void {
     })
   }
   // rc.130 — backlog shed. If the decoder has fallen behind, drop this delta
-  // and re-arm the keyframe gate so we keep dropping deltas (which would
-  // otherwise decode-error against the missing reference and tear the path
-  // down) until the resync IDR lands. FR-119 P2b-7 — "behind" is the backlog
-  // in ms, sampled here once per arriving frame (the struggling rule reads the
-  // window's mean of these samples).
+  // and re-arm the keyframe gate, so the deltas behind it (which would fail the
+  // decoder without it) wait there for the resync IDR. FR-119 P2b-7 — "behind"
+  // is the backlog in ms, sampled here once per arriving frame (the struggling
+  // rule reads the window's mean of these samples). #5608 — over a limit that a
+  // slow key frame lifts for a while (`DecodeBacklog.limitMs`).
   const backlogMs = backlog.sample(performance.now())
   mediaWindow.onBacklog(backlogMs)
-  if (!isKey && backlogShouldDrop(backlogMs, maxBacklogMs)) {
+  if (!isKey && backlogShouldDrop(backlogMs, backlog.limitMs(performance.now(), maxBacklogMs))) {
     framesDroppedBacklog++
     sawKeyframe = false
     mediaWindow.onGateArmed(performance.now())
@@ -1325,7 +1325,7 @@ function decodeFrame(f: WholeFrame, refused = false): void {
     })
     // P1 — record the submission time for the submit→output hop; FR-119
     // P2b-7 — and for the decode backlog (bounded inside `DecodeBacklog`).
-    backlog.submitted(ts, performance.now())
+    backlog.submitted(ts, performance.now(), isKey)
     // FR-70 M0 — and the frame's arrival (when its last chunk was in hand).
     if (pendingArrivalUs.size > 240) pendingArrivalUs.clear()
     pendingArrivalUs.set(ts, f.arrivedUs)

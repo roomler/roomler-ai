@@ -554,6 +554,31 @@ delivered, with the session's IDR counter jumping 2–3 at each dip and nowhere 
   and 120. Skipped frames do not fake a backlog. Plus the window mean and max, and the knobs with the legacy
   conversion. Negative controls, each run alone, fail exactly their test: the threshold halved (what P6's count
   meant at 120), and skipped frames kept.
+- **Added for #5608 (2027-01-01): a slow key frame lifts the shed's limit for a while.** A time has a loop of its
+  own. Where one key frame takes longer to decode than both 67 ms and the gap to the next delta, a delta finds the key
+  frame still in the decoder, is shed, and asks for a key frame, and the delta behind that one meets the same. The
+  agent grants one key frame each 500 ms (`MIN_KF_GAP`), so the viewer stays at two pictures a second. At the agent's
+  lowest rate, 12 a second, a key frame of about 83 ms is enough. Any key frame is a way in, the session's first too.
+  - **The rule** (`DecodeBacklog.limitMs`, `ui/src/workers/rc-hop-stats.ts:361`, read at
+    `ui/src/workers/rc-dc-worker.ts:1301`). While the oldest frame in the decoder is a key frame, its own decode time
+    so far is left out, at most 500 ms of it (`:293`); what it waited before the decoder came to it counts. Once it is
+    out, the limit is its decode time plus half of 67 ms, and comes down by half a ms each ms, to 67 again.
+  - **Why it comes down.** The deltas behind the key frame have waited about as long as it took, so leaving it out only
+    while it is in the decoder sheds them all the same: 200 and 400 ms still stick, at 30 and at 60. Leaving it out
+    until the decoder has caught up sheds a decoder that never catches up far too late, or never. Coming down by half
+    tells the two apart: who catches up stays under it, who does not is over it soon after the key frame is out.
+  - **What it holds.** With 10 ms a delta (5 at 120 a second), key frames of 90 to 400 ms are back to every picture
+    within ten seconds at 12, 30, 60 and 120 a second. A viewer behind on every picture sheds at most one key frame's
+    own time later than before at 60 and 120, and up to two pictures more at 30 and 12, where the shed looks only
+    when a picture comes. Its pictures get older, by the key frame and what came in behind it, and no older with time.
+  - **Where it ends.** A key frame of more than about 450 ms, on a model. In the loop one comes each 500 ms, so the
+    decoder has no time left to catch up, and sticks as before. The next step there is not this limit but the ask.
+  - **Unchanged:** the 67 ms and its knob, `backlogMs` and `backlogMaxMs` (still the age of the oldest frame), the
+    33 ms of a bad window, the ask and its 250 ms repeat, and the wire. Fewer sheds are fewer bad windows, so the
+    agent's viewer-rate cap hears `struggling` less often: on a model, one key frame alone says it from about 250 ms
+    on, before from about 85.
+  - **Tests** (`ui/src/__tests__/workers/rcSlowKeyFrame.spec.ts`): the real worker in whole sessions on a made clock,
+    and the limit's own cells. Fourteen mutations, each red in the cells of its rule.
 
 ### 4.10 P2b-8 — the evidence gate runs on every window, rejects the transport's opening, and reads whole windows, as built (2026-10-23)
 
