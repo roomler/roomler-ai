@@ -1935,7 +1935,7 @@ match this node`), and an org-relay grant that needs them is refused.
   (`roomlerd::note_stopping`, `agents/roomlerd/src/app.rs:6352`, `:6390`,
   `:6402`). After the child exits, the supervisor waits out the first part of
   the backoff, at most 1 s (`STOP_GRACE`,
-  `crates/tunnel-core/src/overlay/netstate.rs:1778`), before it says anything:
+  `crates/tunnel-core/src/overlay/netstate.rs:1780`), before it says anything:
 
   | The child exits | Logged | Respawned |
   |---|---|---|
@@ -2321,7 +2321,7 @@ interface holds would be refused, and a refused add still reaches every
 routing-socket listener (measured on the runner: `RTM_ADD: Add Route: …
 errno 17`). The daemon's route monitor counts an `RTM_ADD` whatever its errno
 (`classify_bsd_monitor_line`,
-`crates/tunnel-core/src/overlay/netstate.rs:1499`), so a wave that retried the
+`crates/tunnel-core/src/overlay/netstate.rs:1501`), so a wave that retried the
 add would start the next wave every time.
 
 * **Every wave decides again.** The route guard's wave runs
@@ -2348,7 +2348,7 @@ add would start the next wave every time.
   what the lookup found and what `route` complained about.
 * **A wave that finds the table as decided writes nothing.** Its reads are the
   interface list and two `route -n get` lookups, and the monitor does not count
-  a lookup (`RTM_GET`, `netstate.rs:1507`), so a steady state does not start
+  a lookup (`RTM_GET`, `netstate.rs:1509`), so a steady state does not start
   the next wave. On a Mac, `roomler status`'s `pulled=` does not climb with
   `tick=` (the ⚠️ note above).
 * **What a withhold leaves.** The address stays its own peer with its own host
