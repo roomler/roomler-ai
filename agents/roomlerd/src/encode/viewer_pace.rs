@@ -43,6 +43,9 @@ const OPENINGS: u32 = 4;
 /// The longest wait before a try above the rest, in reports that took it: with the
 /// try and its verdict, about a minute of motion.
 const LONGEST_WAIT: u32 = 48;
+/// So many clean reports in a row that did not take the cap, and a limit from before
+/// them is old: about five minutes, since a still screen has its reports too.
+const OLD: u32 = 300;
 
 /// A sixteenth of a rate, and at least one frame.
 fn sixteenth(fps: u32) -> u32 {
@@ -65,7 +68,8 @@ fn lowest(full: u32, floor: u32) -> u32 {
 /// cap moved speaks of the time before, in part or whole, and its `struggling` of the
 /// window before that one too, so the first after a move counts for nothing bad. The
 /// one after it covers only time at the new cap, however old it is on arrival, if
-/// that is under a second.
+/// that is under a second. Older, it may be of the time before too, and then it can
+/// raise a cut: 45 decoded before it puts a cap of 30 at 43. The next one cuts again.
 ///
 /// What a viewer decoded while it dropped frames is no measure of what it can take:
 /// the web's sheds at 67 ms of backlog and then waits for a key frame, and reads half
@@ -88,6 +92,10 @@ fn lowest(full: u32, floor: u32) -> u32 {
 ///   limit once [`OPENINGS`] movements in a row opened with one, with no report
 ///   between them that the viewer got every frame; and never by one in which it
 ///   decoded nothing at all.
+/// - A wait counts seconds of motion, so a limit would outlive any still screen. After
+///   [`OLD`] reports of one the cap tries the full rate, once. If that holds, there is
+///   no limit. If it fails, all that was known of the limit stands as it was, and a try
+///   that was under way starts anew.
 #[derive(Debug)]
 pub struct Pace {
     /// The capture's rate, which is no cap.
@@ -113,6 +121,9 @@ pub struct Pace {
     openings: u32,
     /// The cap has moved since the last report.
     settling: bool,
+    /// Reports that are still to take the full rate before an old limit is forgotten; 0
+    /// while none is on trial.
+    trial: u32,
 }
 
 impl Pace {
@@ -129,6 +140,7 @@ impl Pace {
             opens: false,
             openings: 0,
             settling: false,
+            trial: 0,
         }
     }
 
@@ -168,12 +180,15 @@ impl Pace {
             return;
         }
         if self.cap < self.rest {
-            // The cut was not deep enough.
+            // The cut was not deep enough. (A report over a second old may say what was
+            // decoded before the cut, and this is then a step up.)
             return self.go_to(under(decoded));
         }
         let half = (self.rest / 2).max(self.min);
         let opens = std::mem::take(&mut self.opens);
-        if self.cap > self.rest {
+        if std::mem::take(&mut self.trial) > 0 {
+            // The old limit is still there.
+        } else if self.cap > self.rest {
             // The try failed. The way back to the rest is no news of the rest.
             self.wait = (self.wait * 2).min(LONGEST_WAIT);
             self.rest = under(self.rest).max(self.min);
@@ -211,7 +226,22 @@ impl Pace {
             return;
         }
         if !took {
+            if self.still == OLD && self.rest < self.full {
+                if self.cap > self.rest {
+                    // A try was under way: it starts anew if the trial fails.
+                    self.held = self.wait;
+                }
+                self.trial = JUDGED;
+                self.go_to(self.full);
+            }
             return;
+        }
+        if self.trial > 0 {
+            self.trial -= 1;
+            if self.trial > 0 {
+                return;
+            }
+            self.held = JUDGED;
         }
         self.held += 1;
         if decoded >= under(self.cap) {
