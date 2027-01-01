@@ -217,7 +217,7 @@ flowchart TD
     C -- "it did what it was asked" --> D{more to do?}
     D -- yes --> C
     D -- no --> E["the service reads the store again after about 1 and 10 minutes"]
-    C -- "refused, not started, or ended after 10 minutes" --> F["wait 5 s, then twice as long each time"]
+    C -- "refused, not started, or ended after 10 minutes" --> F["wait 5 s, then twice as long each time, in a worker 5 minutes at most"]
     F --> B
     E -- "the rule is gone" --> C
     E -- "it stands" --> Z
@@ -227,6 +227,10 @@ flowchart TD
   rule, the worker's pass 60 s. The thread goes on until the rule stands.
 - **Never two at once in one process.** The next `netsh` begins when the one before has
   ended. One that never ends is ended after 10 minutes.
+- **An adapter that comes up while the thread waits has it try at once**, still with one
+  `netsh` at a time.
+- **Every answer is told.** What comes when nobody waits for it any more, such as a
+  refused delete behind the add, the thread writes into the log itself.
 - **Two processes can still add the rule twice**, the service and its worker: each found
   none. Two equal allow rules let in what one lets in. That follows from how Windows reads
   its rules, it was not measured. Both stand for good, and nothing takes one out: that
