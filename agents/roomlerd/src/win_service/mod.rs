@@ -64,6 +64,8 @@ pub mod sas_relay;
 /// FR-97 P4d — a per-user daemon's clean stop at sign-out and shutdown: a
 /// hidden window hears `WM_ENDSESSION`, which no console handler does here.
 pub mod session_end;
+/// #3473 — the task that starts the service again after Windows gave up on it.
+pub mod start_again;
 /// #1683 — the graceful-stop event the SCM host signals so a worker (an
 /// ephemeral device especially) self-unenrolls before it is TerminateProcess'd.
 pub mod stop_event;

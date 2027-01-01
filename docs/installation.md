@@ -2340,7 +2340,8 @@ a hosted run: the last operation on `roomlerd.exe` first, then the start).
 SCM's recovery actions, which follow a failure and not a requested stop; Restart
 Manager, where it is on, starts services at the very end; the MSI's `ServiceControl` starts it
 after the new files; the watcher waits for `msiexec` to end. A person or a
-management tool can, now that the entry is there. It would run the old file or
+management tool can, now that the entry is there, and so can [the task](#a-start-that-windows-gave-up-on-is-tried-again-3473)
+if Windows gave up on a start shortly before the run: a minute, longer on a busy computer. It would run the old file or
 none: Windows Installer moves a running file aside, and the SystemContext action
 restarts the service on the new one.
 
@@ -2350,6 +2351,66 @@ process holds the service open, an upgrade with Restart Manager off by policy,
 three that fail with nobody watching, and the uninstall that still deletes the
 service. The updater there is not a child of the service it stops, which only a
 real device's is.
+
+### A start that Windows gave up on is tried again (#3473)
+
+On a very busy computer the service's process may not report in within the time Windows gives it, 30 s as a rule.
+Windows then ends it with error 1053, and its recovery actions do not count that as a failure. Without more, the
+device stays offline until somebody starts the service or the computer. So a task of Task Scheduler,
+`Roomler service retry`, tries again a minute later, and after the next failed start again, until a start goes
+through (`agents/roomlerd/src/win_service/start_again.rs`).
+
+```mermaid
+flowchart LR
+    S["a start of the service"] --> Q{"reports in<br/>in time?"}
+    Q -- yes --> R["it runs"]
+    Q -- "no: event 7000, error 1053" --> W["the task waits 1 minute"]
+    W --> T["sc start Roomler"]
+    T --> Q
+    Q -- "switched off, program missing:<br/>another error, or no event" --> N["nobody tries again"]
+```
+
+| What | How |
+|---|---|
+| Who makes it | `service install --as-service`, so `RegisterService` in every install, update and repair, and the same command by hand |
+| Who removes it | `service uninstall --as-service`, so `UnregisterService` in an uninstall, before the service goes |
+| What it hears | in the System log, event 7000 of the Service Control Manager with our display name and error 1053. Nothing else |
+| What it runs | `C:\Windows\System32\sc.exe start Roomler`, as SYSTEM, on battery too. No program or script of ours |
+| How often | once a minute after each such event, without a limit. One try costs a failed start |
+
+**To end it**, disable the task in Task Scheduler. An update reads the old task first and leaves a disabled one
+disabled. A deleted one comes back with the next update. A service that is switched off needs nothing more: its start
+ends with another error.
+
+**What does not start the service**: a stop by hand, also one that the service did not answer in time; a service
+that is switched off; a program that is missing.
+
+**What was read**, on hosted Windows Server runners with the real package, and with the published 0.4.274 beside it
+([run 53151961060](https://github.com/roomler/roomler-ai/actions/runs/53151961060), 0.4.274 under load in
+[run 53142805083](https://github.com/roomler/roomler-ai/actions/runs/53142805083)):
+
+| A start that ended with error 1053 | 0.4.274 | With the task |
+|---|---|---|
+| No load; the service's program is for a moment one that ends at once | still stopped after 2 minutes, 3 of 3 | runs 61 to 62 s after the event, 3 of 3 |
+| Eight busy programs at High priority, for 90 s and more after the event | still stopped 5 minutes after the load, 3 of 3 | runs 61 s after the load, 2 of 2 |
+
+Under that load other starts went through late: 3 of 6 with 0.4.274 and 4 of 6 with the task. A stop that the
+service did not answer in time was still a stop 4 minutes later, and a service that was switched off or whose
+program was missing got no second start in 100 s, each read once.
+
+**What an install does when the task cannot be made.** It goes on, and the step's log has the reason (`the task
+that tries a start again was not made`). The next update tries again. Each `schtasks` may take 20 s and is then ended.
+
+**Good to know**
+
+- **An update that fails and goes back to a release without the task leaves it in place.** It works for that release
+  too, but the uninstall of that release does not remove it. A task without the service never runs.
+- **A stop asked for after Windows gave up finds nothing to stop**, and the task still starts the service. To keep it
+  off, switch the service off or disable the task.
+- **A per-user install has no such task**, because it has no service.
+- **A start of the computer under such a load** is not read yet.
+- Security software sees an installer make a task that runs as SYSTEM. Its name, its one command and its description
+  say what it is for.
 
 ### Only our own service is stopped (#5122)
 
