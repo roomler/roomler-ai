@@ -602,7 +602,7 @@ fn tried_lately(marker: &Path, release: &str, now: DateTime<Utc>) -> bool {
 
 /// What `msiexec` ends with, having done nothing, while another install runs
 /// (`ERROR_INSTALL_ALREADY_RUNNING`).
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 pub(crate) const ANOTHER_INSTALL_RUNS: i32 = 1618;
 
 /// The try [`finishes`] marked never began: the prompt was declined, or

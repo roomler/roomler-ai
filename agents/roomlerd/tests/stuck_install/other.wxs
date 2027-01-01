@@ -1,0 +1,39 @@
+<?xml version='1.0' encoding='utf-8'?>
+<!-- #5379: stands for the installer of another program. It stops at a window of its
+     own, with a library step before and after it, as many installers have them. -->
+<Wix xmlns='http://schemas.microsoft.com/wix/2006/wi'>
+  <Product Id='3C1D2B47-7A1E-4D55-9B8E-6A1C0B7A5379' Name='Stuck install test, other' Language='1033'
+           Version='1.0.0' Manufacturer='Roomler test' UpgradeCode='5A9E4C0D-1C7F-4E0B-8F7A-7D2E0B7A5379'>
+    <Package InstallerVersion='500' Compressed='yes' InstallScope='perMachine' />
+    <Media Id='1' Cabinet='a.cab' EmbedCab='yes' />
+    <Binary Id='Step' SourceFile='step.dll' />
+    <Directory Id='TARGETDIR' Name='SourceDir'>
+      <Directory Id='ProgramFiles64Folder'><Directory Id='DIR' Name='RoomlerTestOther'>
+        <Component Id='C' Guid='9D3B5C0E-44F0-4E53-9A55-0B6C0B7A5379' Win64='yes'>
+          <File Id='T' Name='other.txt' Source='file.txt' KeyPath='yes' />
+        </Component>
+      </Directory></Directory>
+    </Directory>
+    <Feature Id='F' Level='1'><ComponentRef Id='C' /></Feature>
+    <CustomAction Id='ItsStep' BinaryKey='Step' DllEntry='ItsWait' Execute='deferred' Impersonate='no' Return='check' />
+    <CustomAction Id='LookBefore' BinaryKey='Step' DllEntry='ItsLook' Execute='immediate' Return='check' />
+    <CustomAction Id='LookAfter' BinaryKey='Step' DllEntry='ItsLook' Execute='immediate' Return='check' />
+    <InstallExecuteSequence>
+      <Custom Action='ItsStep' After='InstallFiles'>NOT Installed</Custom>
+    </InstallExecuteSequence>
+    <UI>
+      <TextStyle Id='N' FaceName='Tahoma' Size='8' />
+      <Property Id='DefaultUIFont' Value='N' />
+      <Dialog Id='AskDlg' Width='300' Height='120' Title='Stuck install test asks'>
+        <Control Id='Go' Type='PushButton' X='200' Y='90' Width='66' Height='17' Default='yes' Text='Go on'>
+          <Publish Event='EndDialog' Value='Return'>1</Publish>
+        </Control>
+      </Dialog>
+      <InstallUISequence>
+        <Custom Action='LookBefore' After='CostFinalize'>NOT Installed</Custom>
+        <Show Dialog='AskDlg' After='LookBefore'>NOT Installed</Show>
+        <Custom Action='LookAfter' After='AskDlg'>NOT Installed</Custom>
+      </InstallUISequence>
+    </UI>
+  </Product>
+</Wix>

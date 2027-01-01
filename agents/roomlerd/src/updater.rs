@@ -744,7 +744,9 @@ pub enum CheckOutcome {
     },
     /// `latest` is to be installed, and another program has a file open that it
     /// replaces, or what installs it (Windows). Nothing of it was downloaded or
-    /// begun, and the loop looks again soon ([`PutOffs`]).
+    /// begun, and the loop looks again soon ([`PutOffs`]). For a person's own check
+    /// also: an install of ours is at work, and `latest` is its release
+    /// ([`check_for_a_person`]).
     PutOff {
         current: String,
         latest: String,
@@ -1584,7 +1586,7 @@ fn discard_aside(
             dir = %dir.display(),
             "update: the private staging dir is not removed yet, and the updater goes on. What \
              is left of it when this process ends stays until a later start finds it in its temp \
-             dir, more than an hour old"
+             dir, more than three hours old"
         );
     }
 }
@@ -1639,9 +1641,11 @@ fn remove_aside(
 /// msiexec resolves via RestartManager well under a minute in every field
 /// case logged here; the FR-93 lab's own forced-exit watchdog fires around
 /// 90s) specifically so the sweep at the NEXT startup can never be unsure
-/// whether THIS update's watcher might still be using its directory.
+/// whether THIS update's watcher might still be using its directory. Three hours
+/// since a watcher waits for a slow installer and can run the package again from
+/// there (#5196); `the_watchers_life_covers_its_budgets` compares the two.
 #[cfg(target_os = "windows")]
-pub(crate) const STALE_STAGING_DIR_AGE: Duration = Duration::from_secs(3600);
+pub(crate) const STALE_STAGING_DIR_AGE: Duration = Duration::from_secs(3 * 3600);
 
 /// Pure half of the sweep's age gate, so the threshold is unit-testable
 /// without fabricating directory timestamps.
@@ -2478,8 +2482,25 @@ pub fn check_says(outcome: &CheckOutcome, check_only: bool, machines_closed: boo
 /// Who asked for the held release (`--retry-held`) needs no word on what is held (#5125).
 /// Anybody else is told where the machine's record is closed: to the service, where that
 /// answered, and else to this process.
+///
+/// #5379 — while an install of ours is at work nothing is looked for, and the answer
+/// says so: the service's word, or what this process sees itself. Another install would
+/// end at once (1618), and nobody would be told.
 pub async fn check_for_a_person(rule: HeldRule, check_only: bool) -> (CheckOutcome, String) {
     let told = crate::update_holds::ask_the_service().await;
+    let at_work = told
+        .as_ref()
+        .and_then(|told| told.installing().cloned())
+        .or_else(crate::update_holds::installing);
+    if let Some(hold) = at_work {
+        let outcome = CheckOutcome::PutOff {
+            current: env!("CARGO_PKG_VERSION").to_string(),
+            latest: hold.version,
+            why: hold.why,
+        };
+        let says = check_says(&outcome, check_only, false);
+        return (outcome, says);
+    }
     let machines_closed = rule == HeldRule::LeaveAlone
         && told.as_ref().map_or_else(
             || crate::held_release::Store::here().machines_is_closed(),
@@ -9175,11 +9196,11 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn staging_dir_is_stale_uses_the_one_hour_gate() {
+    fn staging_dir_is_stale_uses_the_three_hour_gate() {
         assert!(!is_stale(Duration::from_secs(0)));
-        assert!(!is_stale(Duration::from_secs(3599)));
-        assert!(is_stale(Duration::from_secs(3600)));
-        assert!(is_stale(Duration::from_secs(7200)));
+        assert!(!is_stale(Duration::from_secs(3 * 3600 - 1)));
+        assert!(is_stale(Duration::from_secs(3 * 3600)));
+        assert!(is_stale(Duration::from_secs(6 * 3600)));
     }
 
     /// A freshly-made staging dir is, by definition, younger than the gate —
@@ -10086,6 +10107,48 @@ mod tests {
             assert_eq!(said.contains(CLOSED), not_known, "{service:?}: {said}");
             let (_, said) = check_for_a_person(HeldRule::TryAgain, true).await;
             assert!(!said.contains(CLOSED), "asked for it: {said}");
+        }
+    }
+
+    /// #5379 — a person who asks for an update while one of ours is at work is told so, by
+    /// what this process sees itself or by the service, and nothing is looked for or
+    /// started. Asked for a release that is held back they are told the same.
+    #[tokio::test]
+    async fn a_person_who_asks_during_an_install_is_told_of_it() {
+        use crate::post_install::{AtWorkHere, OurInstall};
+        use crate::update_holds::tests::Asks;
+        use tunnel_core::localapi::{UpdateHold, UpdateHoldsInfo};
+        // A newer one is out by now.
+        let _feed = Feed::of(Feed::release("agent-v99.0.2")).await;
+        let ours = OurInstall {
+            version: "99.0.1".into(),
+            began_unix: 1_800_000_000,
+        };
+        let told = UpdateHoldsInfo {
+            running: env!("CARGO_PKG_VERSION").into(),
+            holds: vec![UpdateHold {
+                version: "99.0.1".into(),
+                state: UpdateHold::INSTALLING.into(),
+                why: ours.sentence(),
+                ..Default::default()
+            }],
+            closed: true,
+        };
+        for by_the_service in [false, true] {
+            let _asks = Asks::a_service_that_says(by_the_service.then(|| told.clone()));
+            let _at_work = AtWorkHere::on((!by_the_service).then(|| ours.clone()));
+            for rule in [HeldRule::LeaveAlone, HeldRule::TryAgain] {
+                for check_only in [false, true] {
+                    let (outcome, said) = check_for_a_person(rule, check_only).await;
+                    let CheckOutcome::PutOff { latest, .. } = outcome else {
+                        panic!("{by_the_service}: {outcome:?}");
+                    };
+                    assert_eq!(latest, "99.0.1");
+                    let current = env!("CARGO_PKG_VERSION");
+                    let why = ours.sentence();
+                    assert_eq!(said, format!("Staying on {current}: {why}."));
+                }
+            }
         }
     }
 

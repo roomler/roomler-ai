@@ -6545,6 +6545,9 @@ async fn run_cmd(
         // (rollbacks included); the policy itself is one pure table
         // (`updater::should_self_unenroll`). Platform-neutral on purpose.
         //
+        // #5196 — past that marker's ten minutes the install's own record
+        // says whether its watcher is still at work on it.
+        //
         // #4352 — the row removed is the one this RUN started as
         // (`run_row`), gated by its own `ephemeral`: a re-enrollment the
         // file took while this daemon ran is the next run's row, and this
@@ -6552,7 +6555,8 @@ async fn run_cmd(
         // still names the run's row, else the run's live one
         // (`updater::stop_removal`). FR-43 P3a — a worker with no
         // enrollment is no row at all.
-        let update_in_flight = updater::update_in_flight();
+        let update_in_flight =
+            updater::update_in_flight() || roomlerd::post_install::an_install_may_stop_us();
         if let Some(file) = &current
             && file.agent_id != run_row.agent_id
             && !unenrolled
@@ -6587,9 +6591,11 @@ async fn run_cmd(
                 // The one way the gate says no to an ephemeral OS stop. Named,
                 // so "why is this row still here?" has an answer in the log.
                 tracing::info!(
+                    marked = updater::update_in_flight(),
                     window_secs = updater::UPDATE_STOP_WINDOW.as_secs(),
-                    "ephemeral device NOT unenrolling: an update is in flight — the installer \
-                     stopped the service; this device stays enrolled"
+                    "ephemeral device NOT unenrolling: an update is in flight, by its marker or \
+                     by the record of its install — the installer stopped the service; this \
+                     device stays enrolled"
                 );
             }
             None => {}

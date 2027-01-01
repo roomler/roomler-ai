@@ -81,11 +81,12 @@
 //! 4. Updater exits the parent agent so the OS releases its EXE
 //!    file lock.
 //! 5. Watcher polls the installer PID until it exits or 10 min
-//!    elapses. **Windows wedge recovery**: on timeout the watcher
-//!    kills the wedged msiexec (plus any leftover msiexec worker
-//!    holding the machine-wide `_MSIExecute` mutex) and re-runs the
-//!    staged installer ONCE — the exact manual recovery that worked
-//!    3/3 in the field (rc.226/rc.228/rc.232 self-update wedges).
+//!    elapses. On Windows it waits longer while the service runs, and
+//!    then ends what hangs of this install, and only that, and runs the
+//!    staged installer once more ([`stuck_install`], #5379). With
+//!    `ROOMLERD_WATCHER_ONLY_OURS=0` it does what it did before: ends
+//!    every msiexec after 10 min and re-runs the installer ONCE
+//!    ([`recover_wedged_install`]).
 //! 6. Watcher waits 2 s for the FS to settle, runs `<own-path>
 //!    --version`, compares against the expected tag. Windows: when
 //!    the own-path probe can't verify (P4b renamed the install
@@ -140,13 +141,21 @@ mod rolled_back_mode;
 /// #5098 — a worker that starts soon after a failed update leaves its first
 /// check to the timer.
 mod failed_lately;
-pub(crate) use failed_lately::first_check_held;
+pub use failed_lately::an_install_may_stop_us;
 #[cfg(target_os = "windows")]
 pub(crate) use failed_lately::last_update;
+#[cfg(test)]
+pub(crate) use failed_lately::{AtWorkHere, OurInstall};
+pub(crate) use failed_lately::{first_check_held, our_install};
 
 /// #5362 — the process that started this watcher, which a per-user relaunch waits
 /// for.
 pub mod starter;
+
+/// #5379, #5196 — an update that does not come to its end: only what belongs to it
+/// is ended, and no end leaves the device without its service.
+#[cfg(any(target_os = "windows", test))]
+mod stuck_install;
 
 /// #3808 — the record of an install root makes on a Mac.
 pub(crate) mod mac_record;
@@ -163,9 +172,9 @@ pub const INSTALLER_BUDGET: Duration = Duration::from_secs(600);
 pub const POST_INSTALL_SETTLE: Duration = Duration::from_secs(2);
 
 /// #3302 — how long a record can sit at `InProgress` with a watcher still at work
-/// on it: [`INSTALLER_BUDGET`], twice on a Windows wedge retry, and the service
-/// settle. Past this nothing is going to write a verdict.
-pub const WATCHER_LIFETIME: Duration = Duration::from_secs(25 * 60);
+/// on it: [`INSTALLER_BUDGET`], and on Windows all that [`stuck_install`] can take,
+/// with the service settle. Past this nothing is going to write a verdict.
+pub const WATCHER_LIFETIME: Duration = Duration::from_secs(LastInstallStatus::STALE_AFTER_SECS);
 
 /// How long an update asks for files that another program has open: the updater for
 /// all that it replaces, and the watcher before each start of the installed binary
@@ -585,7 +594,21 @@ pub fn watch(
     #[cfg(not(target_os = "windows"))]
     let _ = first;
 
+    // #5379 — `None`: switched off, and then everything is as it was before.
+    #[cfg(target_os = "windows")]
+    let mut ours = stuck_install::Ours::of_this_update(
+        installer_pid,
+        &installer_path,
+        &expected_version,
+        origin_exe.as_deref(),
+    );
     let exit = if should_wait_for_installer(installer_pid, already_exited) {
+        #[cfg(target_os = "windows")]
+        match ours.as_mut() {
+            Some(ours) => ours.wait(&mut outcome),
+            None => wait_for_pid(installer_pid, INSTALLER_BUDGET),
+        }
+        #[cfg(not(target_os = "windows"))]
         wait_for_pid(installer_pid, INSTALLER_BUDGET)
     } else {
         // Nothing to observe: the install finished before this process
@@ -633,18 +656,24 @@ pub fn watch(
         }
         WaitOutcome::Timeout => {
             // Windows: this is the field-reproduced msiexec wedge
-            // (client alive forever, service left stopped). Kill it
-            // and retry the staged installer once — see the module
-            // docs, step 5.
+            // (client alive forever, service left stopped). End what
+            // hangs of it and run the staged installer once more — see
+            // the module docs, step 5.
             #[cfg(target_os = "windows")]
             {
-                wedged_twice = recover_wedged_install(
-                    installer_pid,
-                    &installer_path,
-                    &expected_version,
-                    origin_exe.as_deref(),
-                    &mut outcome,
-                );
+                let origin = origin_exe.as_deref();
+                wedged_twice = match ours.as_mut() {
+                    Some(ours) => {
+                        ours.recover(&installer_path, &expected_version, origin, &mut outcome)
+                    }
+                    None => recover_wedged_install(
+                        installer_pid,
+                        &installer_path,
+                        &expected_version,
+                        origin,
+                        &mut outcome,
+                    ),
+                };
             }
             #[cfg(not(target_os = "windows"))]
             {
@@ -1129,6 +1158,9 @@ fn retry_killed_installer(
     spawn(installer_path, install_flavour(origin), None)
 }
 
+/// The way from before #5379, with `ROOMLERD_WATCHER_ONLY_OURS=0` alone
+/// ([`stuck_install`] otherwise).
+///
 /// Windows wedge recovery: the initial msiexec sat past
 /// [`INSTALLER_BUDGET`] without exiting. Field pattern (3/3 on the
 /// dev host, rc.226→rc.232): the client msiexec is alive but inert,
@@ -1264,7 +1296,7 @@ fn recover_wedged_install(
 }
 
 /// #2107 — a wedged attempt's log, copied out of the staging dir: the startup sweep
-/// removes that dir an hour later. Two slots, so a host that wedges on every update
+/// removes that dir hours later. Two slots, so a host that wedges on every update
 /// keeps the last two and nothing piles up. Best effort, and returns where it landed.
 #[cfg(any(target_os = "windows", test))]
 fn keep_wedged_log(log: &std::path::Path, dir: &std::path::Path) -> Option<PathBuf> {
@@ -1365,10 +1397,8 @@ fn ensure_service_running(
     let began = std::time::Instant::now();
     // #5098 — and a service the install left unregistered is registered again,
     // when the updater read it registered before the install.
-    let mut host = missing_service::Registrar {
-        scm: ScmService { name },
-    };
     let before = missing_service::handed_over();
+    let mut host = missing_service::Registrar::of(ScmService { name }, before.as_ref());
     let wanted = watcher_relaunch_wanted(std::env::var(WATCHER_RELAUNCH_ENV).ok().as_deref());
     let (settle, missing) = missing_service::settle_or_register(
         name,
@@ -2170,6 +2200,15 @@ trait ServiceHandle {
     fn look(&mut self) -> ServiceLook;
     /// `Err` carries the raw win32 code.
     fn start(&mut self) -> Result<(), u32>;
+    /// #5196 — how long a start waits for an install that runs, all of them together:
+    /// a second try that is still at work can be replacing the service's own files.
+    fn start_waits(&self) -> Duration {
+        Duration::ZERO
+    }
+    /// Whether Windows Installer runs an install on this machine.
+    fn install_runs(&mut self) -> bool {
+        false
+    }
 }
 
 /// What the settle saw and did.
@@ -2224,6 +2263,9 @@ impl ServiceSettle {
 /// Watch the service until it is settled: RUNNING for
 /// [`SERVICE_STABLE_FOR`], or a verdict the watcher cannot act past.
 /// `elapsed` is the time since the watch began; `pause` sleeps.
+///
+/// #5196 — a stopped service is not started while an install runs, for at most
+/// [`ServiceHandle::start_waits`]. That time is none of the budget's.
 #[cfg(any(target_os = "windows", test))]
 fn settle_service(
     name: &str,
@@ -2235,8 +2277,10 @@ fn settle_service(
     let mut seen: Vec<ServiceLook> = Vec::new();
     let mut refused = None;
     let mut running_since: Option<Duration> = None;
+    let mut waited = Duration::ZERO;
     loop {
-        let now = elapsed();
+        let from = elapsed();
+        let now = from.saturating_sub(waited);
         let look = svc.look();
         if seen.last() != Some(&look) {
             seen.push(look);
@@ -2257,6 +2301,17 @@ fn settle_service(
                 };
             }
             ServiceStep::Wait => {}
+            ServiceStep::Start if waited < svc.start_waits() && svc.install_runs() => {
+                if waited.is_zero() {
+                    tracing::info!(
+                        service = name,
+                        "post-install: the service is STOPPED and an install runs; it is started once that is over"
+                    );
+                }
+                pause(SERVICE_POLL);
+                waited += elapsed().saturating_sub(from);
+                continue;
+            }
             ServiceStep::Start => {
                 starts += 1;
                 tracing::warn!(
@@ -3344,16 +3399,26 @@ mod tests {
     fn the_watchers_life_covers_its_budgets() {
         // The version is asked for in one place, or in two (the renamed folder).
         let version = (HELD_WAIT + VERSION_BUDGET) * 2;
-        // Between the two installs `taskkill` twice, each with its pause, and
-        // the start of `msiexec`; and `taskkill` for one that wedges again.
-        let retry = (HELD_WAIT + RECOVERY_PAUSE) * 2 + LOG_ASKS * 3 + HELD_WAIT * 2;
-        let verdict = INSTALLER_BUDGET * 2 + retry + POST_INSTALL_SETTLE + version;
-        let budgets = verdict + SERVICE_SETTLE_BUDGET;
-        assert_eq!(budgets, Duration::from_millis(1_483_500));
+        // All of a stuck install's recovery, and two starts of `msiexec` in it. An
+        // administrator's prompt, where there is one, has no limit of ours.
+        let stuck = stuck_install::Limits::OF_AN_UPDATE.longest();
+        assert_eq!(stuck, Duration::from_secs(6_568));
+        let verdict = stuck + HELD_WAIT * 2 + LOG_ASKS * 3 + POST_INSTALL_SETTLE + version;
+        // A stopped service waits for an install that runs (#5196).
+        let quiet = missing_service::INSTALLER_QUIET_BUDGET;
+        let budgets = verdict + quiet + SERVICE_SETTLE_BUDGET;
+        assert_eq!(budgets, Duration::from_millis(7_011_500));
         assert!(budgets < WATCHER_LIFETIME, "{budgets:?}");
 
+        // The way before (`ROOMLERD_WATCHER_ONLY_OURS=0`): between the two installs
+        // `taskkill` twice, each with its pause, and the start of `msiexec`; and
+        // `taskkill` for one that wedges again.
+        let retry = (HELD_WAIT + RECOVERY_PAUSE) * 2 + LOG_ASKS * 3 + HELD_WAIT * 2;
+        let before = INSTALLER_BUDGET * 2 + retry + POST_INSTALL_SETTLE + version;
+        assert!(before < verdict, "{before:?}");
+
         let after = missing_service::longest_after_the_verdict();
-        assert_eq!(after, Duration::from_secs(1452));
+        assert_eq!(after, Duration::from_secs(1812));
         assert!(after < WATCHER_LIFETIME, "{after:?}");
         let whole = verdict + after;
         assert!(whole < crate::updater::STALE_STAGING_DIR_AGE, "{whole:?}");
@@ -5373,7 +5438,8 @@ mod tests {
         let late = 1000 + WATCHER_LIFETIME.as_secs();
         assert_eq!(settle_unreported(&mut o, "0.4.299", late), Settle::Settled);
         assert_eq!(o.status, InstallStatus::WatcherStopped);
-        let first = format!("{STOPPED_BEFORE_VERDICT}; no verdict after 25 min");
+        let life = WATCHER_LIFETIME.as_secs() / 60;
+        let first = format!("{STOPPED_BEFORE_VERDICT}; no verdict after {life} min");
         assert!(o.note.starts_with(&first), "{}", o.note);
         assert!(
             o.note.ends_with(

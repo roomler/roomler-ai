@@ -1013,3 +1013,22 @@ fn the_record_says_the_service_was_missing_and_what_came_of_it() {
     let back: MissingService = serde_json::from_str(&json).unwrap();
     assert_eq!(Some(back), ended.missing);
 }
+
+/// #5379 — the switch that brings the way before back counts in the service's own
+/// `Environment`, and is handed on like the other one. A value of an older updater,
+/// which has no word for it, reads as not switched.
+#[test]
+fn the_switch_of_a_stuck_install_is_handed_over() {
+    use super::super::stuck_install::ONLY_OURS_ENV;
+    for (value, switched) in [("0", true), (" 0 ", true), ("1", false)] {
+        let entries = vec![pair(&ONLY_OURS_ENV.to_lowercase(), value)];
+        let before = ServiceBefore::new(Before::Registered, Some(entries));
+        assert_eq!(before.every_installer, switched, "{value:?}");
+        assert!(!before.turned_off, "the other switch is another");
+        let back = ServiceBefore::decode(&before.encode().unwrap()).unwrap();
+        assert_eq!(back, before);
+    }
+    let older = r#"{"state":"registered","environment":[["ROOMLERD_WATCHER_RELAUNCH","0"]],"turned_off":true}"#;
+    let older = ServiceBefore::decode(older).unwrap();
+    assert!(older.turned_off && !older.every_installer);
+}

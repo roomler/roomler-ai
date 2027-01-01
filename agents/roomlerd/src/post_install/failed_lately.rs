@@ -21,16 +21,19 @@
 //! last write is never further back than one step is long, and no step is as long
 //! as the cooldown.
 //!
-//! An install still at `InProgress` counts from its start, for as long as a watcher
-//! can be at work on it ([`WATCHER_LIFETIME`]): a rollback can start the old service
-//! before the installer has ended and there is a verdict.
+//! An install still at `InProgress` counts from its start, for [`HOLDS_BY_ITS_AGE`]: a
+//! rollback can start the old service before the installer has ended and there is a
+//! verdict. A watcher can be at work for longer (#5196), and past that age the record
+//! holds only while Windows Installer runs an install: one whose watcher died would
+//! hold for hours otherwise, with nothing at work.
 //!
 //! ## Never for good
 //!
 //! What is skipped is one check, and the timer goes on. A record holds for the
-//! cooldown (or the watcher's lifetime) and no longer, one from the future only
+//! cooldown (or an install's time, above) and no longer, one from the future only
 //! while it is ahead by less than the cooldown, and one that is missing or does
-//! not read not at all. An operator's push and `self-update` do not ask here.
+//! not read not at all. An operator's push and `self-update` do not ask here; what
+//! they ask is [`our_install`].
 //!
 //! Windows only. On Linux a failed install is an error inside the daemon, which
 //! goes on running, and on a Mac the daemon installs nothing: neither starts a
@@ -60,7 +63,21 @@ pub(crate) fn first_check_held(recent_attempt: bool, cooldown: Duration) -> Opti
     } else {
         Vec::new()
     };
-    first_check_held_by(recent_attempt, &records, unix_now(), cooldown)
+    first_check_held_by(
+        recent_attempt,
+        &records,
+        unix_now(),
+        cooldown,
+        installer_runs,
+    )
+}
+
+/// Whether Windows Installer runs an install now, anybody's.
+fn installer_runs() -> bool {
+    #[cfg(target_os = "windows")]
+    return crate::daemon_error::windows_installer_running();
+    #[cfg(not(target_os = "windows"))]
+    false
 }
 
 /// [`first_check_held`] over given record files, at a given time.
@@ -69,13 +86,16 @@ fn first_check_held_by(
     records: &[PathBuf],
     now_unix: u64,
     cooldown: Duration,
+    install_runs: impl FnOnce() -> bool,
 ) -> Option<&'static str> {
     if recent_attempt {
         return Some("recent-install cooldown");
     }
     let path = newest_record_path(records)?;
-    let held = last_written(&path)
-        .and_then(|written| Ok(holds(&read_outcome_at(&path)?, written, now_unix, cooldown)));
+    let held = last_written(&path).and_then(|written| {
+        let outcome = read_outcome_at(&path)?;
+        Ok(holds(&outcome, written, now_unix, cooldown, install_runs))
+    });
     match held {
         Ok(true) => Some("the last install, which failed moments ago or is still at work"),
         Ok(false) => None,
@@ -92,25 +112,210 @@ fn first_check_held_by(
     }
 }
 
+/// How long an install still at `InProgress` holds by its age alone: all that a
+/// watcher needed before it waited for slow ones (#5196).
+const HOLDS_BY_ITS_AGE: Duration = Duration::from_secs(25 * 60);
+
 /// Whether a record last written at `written_unix` keeps a worker that starts now
-/// from trying again at once.
+/// from trying again at once. `install_runs`: whether Windows Installer is at work
+/// now, asked only where the answer still depends on it.
 pub(super) fn holds(
     outcome: &InstallOutcome,
     written_unix: u64,
     now_unix: u64,
     cooldown: Duration,
+    install_runs: impl FnOnce() -> bool,
 ) -> bool {
     let (since, lasts) = match outcome.status {
         InstallStatus::InstallerFailed | InstallStatus::Timeout => (written_unix, cooldown),
-        InstallStatus::InProgress => (outcome.started_unix, WATCHER_LIFETIME),
+        InstallStatus::InProgress => (outcome.started_unix, HOLDS_BY_ITS_AGE),
         InstallStatus::SucceededVerified
         | InstallStatus::SucceededUnverified
         | InstallStatus::WatcherStopped => return false,
     };
     match now_unix.checked_sub(since) {
-        Some(age) => age < lasts.as_secs(),
+        Some(age) if age < lasts.as_secs() => true,
+        Some(_) => outcome.status == InstallStatus::InProgress && install_runs(),
         // Ahead of this clock, which was set back since, a little or a lot.
         None => since - now_unix < cooldown.as_secs(),
+    }
+}
+
+/// #5379 — an install of ours that is at work now ([`our_install`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct OurInstall {
+    /// Its release, as a plain version. Empty where another program has the record open
+    /// that names it: the watcher writes it, so an install is at work.
+    pub(crate) version: String,
+    /// When its watcher began, in unix seconds.
+    pub(crate) began_unix: u64,
+}
+
+impl OurInstall {
+    /// What a person is told who asks for an update meanwhile. Without its full stop.
+    pub(crate) fn sentence(&self) -> String {
+        let began = i64::try_from(self.began_unix)
+            .ok()
+            .and_then(|unix| chrono::DateTime::from_timestamp(unix, 0))
+            .map(crate::daemon_error::log_time);
+        let what = match (self.version.as_str(), began) {
+            ("", _) | (_, None) => "an update is being installed on this device".to_string(),
+            (version, Some(began)) => {
+                format!("{version} is being installed on this device, since {began}")
+            }
+        };
+        format!(
+            "{what}. Windows runs one install at a time, so nothing else is started until that one \
+             is over; `roomler status` says how it ends"
+        )
+    }
+}
+
+/// #5379 — the install of ours that is at work now, if one is: the last install's
+/// record has no verdict yet, and Windows Installer runs an install. Another one begun
+/// beside it would end with 1618 at once, and ITS watcher would write over the record
+/// of the first. The `update-attempt` marker says the same for ten minutes
+/// (`updater::update_in_flight`), which a slow install outlives while the daemon is
+/// online and can be asked for an update.
+///
+/// No time limit: the watcher counts the time the computer was awake, the record does
+/// not. A record whose watcher died says this only while somebody's install runs, and
+/// one of ours cannot begin then either.
+pub(crate) fn our_install() -> Option<OurInstall> {
+    #[cfg(test)]
+    if let Some(here) = AtWorkHere::seen() {
+        return Some(here);
+    }
+    // Off Windows an update is over before the daemon is asked again.
+    if !cfg!(target_os = "windows") {
+        return None;
+    }
+    our_install_by(installer_runs, &records_of_ours())
+}
+
+/// Where the record of an install that is at work can be: where this process looks for
+/// the last one, and for an elevated one in the service's folder too. An administrator
+/// who runs `self-update` beside the service's own update finds it nowhere else, and
+/// asks nobody (`update_holds::ask_the_service`).
+fn records_of_ours() -> Vec<PathBuf> {
+    #[cfg(target_os = "windows")]
+    if crate::win_identity::process_is_elevated() {
+        let services = services_record(
+            crate::logging::profile_log_dir(),
+            crate::appdirs::local_app_data(),
+            &crate::appdirs::system_profile(),
+        );
+        return with_another(outcome_paths(), services);
+    }
+    outcome_paths()
+}
+
+/// The record in the service account's `profile`, which lies there as this account's own
+/// does below its `local` folder.
+#[cfg(any(target_os = "windows", test))]
+fn services_record(
+    logs: Option<PathBuf>,
+    local: Option<PathBuf>,
+    profile: &Path,
+) -> Option<PathBuf> {
+    let (logs, local) = (logs?, local?);
+    let below = logs.strip_prefix(local).ok()?;
+    let services = profile.join("AppData").join("Local").join(below);
+    Some(services.join(super::RECORD_FILE))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn with_another(mut records: Vec<PathBuf>, another: Option<PathBuf>) -> Vec<PathBuf> {
+    records.extend(another.filter(|another| !records.contains(another)));
+    records
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The install that is at work on this thread's device, for the tests of those who
+    /// ask.
+    static AT_WORK_HERE: std::cell::RefCell<Option<OurInstall>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// An install is at work on this thread's device, until the guard drops.
+#[cfg(test)]
+pub(crate) struct AtWorkHere;
+
+#[cfg(test)]
+impl AtWorkHere {
+    pub(crate) fn on(install: Option<OurInstall>) -> Self {
+        AT_WORK_HERE.with(|here| *here.borrow_mut() = install);
+        Self
+    }
+
+    pub(crate) fn seen() -> Option<OurInstall> {
+        AT_WORK_HERE.with(|here| here.borrow().clone())
+    }
+}
+
+#[cfg(test)]
+impl Drop for AtWorkHere {
+    fn drop(&mut self) {
+        AT_WORK_HERE.with(|here| *here.borrow_mut() = None);
+    }
+}
+
+/// [`our_install`] over given record files. The lock is asked first: it is the cheap
+/// one, and mostly it is not there.
+fn our_install_by(install_runs: impl FnOnce() -> bool, records: &[PathBuf]) -> Option<OurInstall> {
+    if !install_runs() {
+        return None;
+    }
+    match read_outcome_at(&newest_record_path(records)?) {
+        Ok(record) => (record.status == InstallStatus::InProgress).then(|| OurInstall {
+            version: crate::updater::bare_version(&record.expected_version),
+            began_unix: record.started_unix,
+        }),
+        Err(e) => is_in_use(&e).then(OurInstall::default),
+    }
+}
+
+/// #5196 — whether a stop that reaches this daemon now can be an install's, by the last
+/// install's record. An ephemeral device that takes one for a person's deletes itself.
+///
+/// The `update-attempt` marker says it for ten minutes
+/// (`updater::UPDATE_STOP_WINDOW`), which an installer that is waited for outlives,
+/// and so does the second try after a stuck one. Everything else that reads the marker
+/// wants those ten minutes, so this is a window of its own. An operator's stop inside it
+/// leaves the device to the server's reaper, as one inside the marker's window does.
+///
+/// A record at `InProgress` counts for all of [`WATCHER_LIFETIME`], also where its
+/// watcher died, and nothing is asked of Windows Installer ([`holds`] does): the wrong
+/// yes leaves a row to the reaper, the wrong no deletes a device.
+pub fn an_install_may_stop_us() -> bool {
+    // Off Windows no installer stops the daemon.
+    cfg!(target_os = "windows")
+        && an_install_may_stop_by(
+            &outcome_paths(),
+            unix_now(),
+            crate::updater::STARTUP_UPDATE_COOLDOWN,
+        )
+}
+
+/// [`an_install_may_stop_us`] over given record files, at a given time. After the
+/// verdict the watcher can restart the service for `lately` from its last word on.
+fn an_install_may_stop_by(records: &[PathBuf], now_unix: u64, lately: Duration) -> bool {
+    let Some(path) = newest_record_path(records) else {
+        return false;
+    };
+    let since = last_written(&path).and_then(|written| {
+        Ok(match read_outcome_at(&path)? {
+            o if o.status == InstallStatus::InProgress => (o.started_unix, WATCHER_LIFETIME),
+            o if o.status == InstallStatus::WatcherStopped => (0, Duration::ZERO),
+            _ => (written, lately),
+        })
+    });
+    match since {
+        // One from the future is from a clock that was set back since.
+        Ok((since, lasts)) => now_unix.saturating_sub(since) < lasts.as_secs(),
+        // Somebody writes it, and that is the watcher.
+        Err(e) => is_in_use(&e),
     }
 }
 

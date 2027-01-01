@@ -50,7 +50,7 @@
 
 use super::{
     MissingService, NotDone, ServiceHandle, ServiceLook, ServiceSettle, ServiceVerdict,
-    WATCHER_RELAUNCH_ENV, settle_service, watcher_relaunch_wanted,
+    WATCHER_RELAUNCH_ENV, settle_service, stuck_install, watcher_relaunch_wanted,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -113,6 +113,10 @@ pub(crate) struct ServiceBefore {
     /// worker does not get the block, so neither does the watcher it starts.
     #[serde(default)]
     pub(crate) turned_off: bool,
+    /// #5379 — and so was [`stuck_install::ONLY_OURS_ENV`] `=0`: a stuck install is
+    /// ended as before, by ending every installer.
+    #[serde(default)]
+    pub(crate) every_installer: bool,
 }
 
 /// The names of the entries, never a value: an operator's entry may hold a
@@ -124,6 +128,7 @@ impl std::fmt::Debug for ServiceBefore {
             .field("system_context", &self.system_context)
             .field("environment", &self.environment.as_deref().map(names_of))
             .field("turned_off", &self.turned_off)
+            .field("every_installer", &self.every_installer)
             .finish()
     }
 }
@@ -143,14 +148,22 @@ impl ServiceBefore {
                 .iter()
                 .any(|(n, v)| n.eq_ignore_ascii_case(SYSTEM_CONTEXT_SWITCH) && v == "1")
         });
-        let turned_off = environment.iter().flatten().any(|(n, v)| {
+        let has = |is_it: &dyn Fn(&str, &str) -> bool| {
+            environment.iter().flatten().any(|(n, v)| is_it(n, v))
+        };
+        let turned_off = has(&|n, v| {
             n.eq_ignore_ascii_case(WATCHER_RELAUNCH_ENV) && !watcher_relaunch_wanted(Some(v))
+        });
+        let every_installer = has(&|n, v| {
+            n.eq_ignore_ascii_case(stuck_install::ONLY_OURS_ENV)
+                && !stuck_install::only_ours_wanted(Some(v))
         });
         Self {
             state,
             system_context,
             environment,
             turned_off,
+            every_installer,
         }
     }
 
@@ -628,7 +641,9 @@ mod on_windows {
         // The last ask begins while something is left, and one more ends it.
         let in_use = IN_USE_BUDGET + REGISTER_PAUSE + HELD_WAIT * 2;
         let enable = HELD_WAIT + ENABLE_BUDGET;
-        let both = SERVICE_SETTLE_BUDGET * 2 + INSTALLER_QUIET_BUDGET + in_use + enable;
+        // Each settle can wait for an install that runs (#5196).
+        let settle = SERVICE_SETTLE_BUDGET + INSTALLER_QUIET_BUDGET;
+        let both = settle * 2 + INSTALLER_QUIET_BUDGET + in_use + enable;
         let registers = (HELD_WAIT + REGISTER_BUDGET) * MAX_REGISTERS;
         let missing = both + registers + REGISTER_PAUSE * (MAX_REGISTERS - 1);
         // The record of the last switch, when the verdict is known and at the end.
@@ -697,7 +712,25 @@ mod on_windows {
 
     /// The machine's SCM, and the binary the install laid down.
     pub(in super::super) struct Registrar {
-        pub(in super::super) scm: ScmService,
+        scm: ScmService,
+        /// Zero with [`stuck_install::ONLY_OURS_ENV`] `=0`.
+        start_waits: Duration,
+    }
+
+    impl Registrar {
+        pub(in super::super) fn of(scm: ScmService, before: Option<&ServiceBefore>) -> Self {
+            let here = std::env::var(stuck_install::ONLY_OURS_ENV).ok();
+            let as_before = !stuck_install::only_ours_wanted(here.as_deref())
+                || before.is_some_and(|b| b.every_installer);
+            Self {
+                scm,
+                start_waits: if as_before {
+                    Duration::ZERO
+                } else {
+                    INSTALLER_QUIET_BUDGET
+                },
+            }
+        }
     }
 
     impl ServiceHandle for Registrar {
@@ -707,6 +740,14 @@ mod on_windows {
 
         fn start(&mut self) -> Result<(), u32> {
             self.scm.start()
+        }
+
+        fn start_waits(&self) -> Duration {
+            self.start_waits
+        }
+
+        fn install_runs(&mut self) -> bool {
+            self.installer_running()
         }
     }
 

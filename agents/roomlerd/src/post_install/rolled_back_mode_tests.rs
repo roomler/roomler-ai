@@ -323,7 +323,13 @@ fn the_worker_the_verb_starts_finds_the_record_just_written() {
     let cooldown = STARTUP_UPDATE_COOLDOWN;
     assert!(up - STARTED >= cooldown.as_secs(), "the marker's age");
     assert!(up - ended >= cooldown.as_secs(), "the installer's end");
-    assert!(failed_lately::holds(&record, before_the_verb, up, cooldown));
+    assert!(failed_lately::holds(
+        &record,
+        before_the_verb,
+        up,
+        cooldown,
+        || false
+    ));
 }
 
 /// What was not on before the install, or was not read, is not turned on, and
