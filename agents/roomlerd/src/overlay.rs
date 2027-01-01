@@ -2671,47 +2671,6 @@ mod down_up_tun_kernel_tests {
         );
     }
 
-    /// #5371: IPv6 goes off and on over and over while one look follows the other, so
-    /// that many of them are in the middle of it. None takes what went with IPv6 for a
-    /// removal by hand, which would leave the address away for good.
-    #[test]
-    fn a_switch_in_the_middle_of_a_look_is_no_removal_by_hand() {
-        alone(
-            "a_switch_in_the_middle_of_a_look_is_no_removal_by_hand",
-            async || {
-                let own = Ipv4Addr::new(100, 64, 56, 9);
-                let tun = bring_up(&org("t5371b88", true), own);
-                let (said, _scope) = listen();
-                // A thread that this one starts is in the same namespaces.
-                let switches = std::thread::spawn(|| {
-                    for _ in 0..60 {
-                        ipv6(IF_NAME, false);
-                        ipv6(IF_NAME, true);
-                    }
-                });
-                let mut looks = 0;
-                while !switches.is_finished() {
-                    tun.defend_self_route(own).await;
-                    looks += 1;
-                }
-                switches.join().expect("the switches");
-                tun.defend_self_route(own).await;
-                let text = said.text();
-                let of = |words: &str| text.lines().filter(|l| l.contains(words)).count();
-                eprintln!(
-                    "{looks} looks, {} times off, {} again",
-                    of(WENT_OFF),
-                    of(AGAIN)
-                );
-                assert_eq!(of(TAKEN), 0, "{text}");
-                assert!(of(AGAIN) >= 30, "the looks were too slow: {text}");
-                assert_eq!(addresses(IF_NAME), both(own));
-                drop(tun);
-                release_org("t5371b88");
-            },
-        );
-    }
-
     /// #5371: a look whose questions the kernel does not answer writes nothing and says
     /// nothing, with IPv6 off and with it on again. The next one that is answered writes
     /// the address.

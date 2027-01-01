@@ -345,15 +345,23 @@ mod again {
         }
     }
 
+    fn read(link: &str, address: Ipv6Addr) -> Option<Seen> {
+        let index = super::index_of(link)?;
+        of_one_moment(address, || link_of(index), || addresses_of(index))
+    }
+
     /// The link and the addresses on it, all of one moment: IPv6 going off between two
     /// questions would read as an address that somebody took away. `None`: it did not
     /// stand still, or it cannot be read. The next look tells.
-    fn read(link: &str, address: Ipv6Addr) -> Option<Seen> {
-        let index = super::index_of(link)?;
-        let mut before = link_of(index).ok()?;
+    fn of_one_moment(
+        address: Ipv6Addr,
+        link_of: impl Fn() -> io::Result<Link>,
+        addresses_of: impl Fn() -> io::Result<Vec<Made>>,
+    ) -> Option<Seen> {
+        let mut before = link_of().ok()?;
         for _ in 0..3 {
-            let on_it = addresses_of(index);
-            let after = link_of(index).ok()?;
+            let on_it = addresses_of();
+            let after = link_of().ok()?;
             if let (Ok(mut beside), true) = (on_it, before == after) {
                 let all = beside.len();
                 beside.retain(|(other, _)| *other != address);
@@ -530,6 +538,7 @@ mod again {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::cell::Cell;
         use std::sync::atomic::Ordering;
 
         fn link(up: bool, off: bool, stamp: u32) -> Link {
@@ -712,6 +721,47 @@ mod again {
                     assert_eq!(now.address, Address::There(20), "{case}");
                 }
             }
+        }
+
+        /// IPv6 is switched exactly between two questions of one look: behind the link, or
+        /// behind its addresses. What went with IPv6 then is no removal by hand.
+        #[test]
+        fn a_switch_in_the_middle_of_a_look_is_no_removal_by_hand() {
+            let [ours, local] = [0xfd72, 0xfe80].map(|net| Ipv6Addr::new(net, 0, 0, 0, 0, 0, 0, 1));
+            let on = (link(true, false, 10), vec![(ours, 10), (local, 10)]);
+            let off = (link(true, true, 20), Vec::new());
+            let on_again = (link(true, false, 30), vec![(local, 30)]);
+            for (then, step) in [(&off, Step::SayOff), (&on_again, Step::Write(30))] {
+                for switched_behind in [1, 2] {
+                    let asked = Cell::new(0);
+                    let kernel = || {
+                        asked.set(asked.get() + 1);
+                        if asked.get() > switched_behind {
+                            then
+                        } else {
+                            &on
+                        }
+                    };
+                    let seen = of_one_moment(ours, || Ok(kernel().0), || Ok(kernel().1.clone()));
+                    let mut now = Known::nothing();
+                    now.look(&Seen {
+                        link: on.0,
+                        ours: true,
+                        beside: vec![(local, 10)],
+                    });
+                    let came = now.look(&seen.expect("it stands still behind the switch"));
+                    assert_eq!(came, step, "behind question {switched_behind}");
+                }
+            }
+
+            // It never stands still: nothing is told, and the kernel is not asked without end.
+            let asked = Cell::new(0);
+            let moves = || {
+                asked.set(asked.get() + 1);
+                Ok(link(true, false, asked.get()))
+            };
+            assert!(of_one_moment(ours, moves, || Ok(Vec::new())).is_none());
+            assert_eq!(asked.get(), 4);
         }
 
         /// IPv6 goes and comes between the bring-up's write and the first reading.
