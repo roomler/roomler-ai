@@ -682,6 +682,11 @@ impl AgentDao {
     /// `conn_id` included, and answers `false`, as it does for a row that is
     /// gone. So a registration writes nothing on a row that its own read of
     /// the row, after the admit, then refuses.
+    ///
+    /// #4467 — with `generation`, written only while the row's `token_gen` is
+    /// that one: a hello whose connection a token rotation has ended writes
+    /// nothing, whatever the time between the registration's read and this
+    /// write. `None` (the token rotation is off) asks nothing of it.
     #[allow(clippy::too_many_arguments)]
     pub async fn update_hello(
         &self,
@@ -695,6 +700,7 @@ impl AgentDao {
         arch: &str,
         arch_emulated: bool,
         conn_id: &str,
+        generation: Option<u32>,
     ) -> DaoResult<bool> {
         let displays_bson = bson::to_bson(displays).unwrap_or(bson::Bson::Array(vec![]));
         let caps_bson = bson::to_bson(capabilities).unwrap_or(bson::Bson::Null);
@@ -734,7 +740,10 @@ impl AgentDao {
         // presence write that sets a `status` takes the same filter, so none
         // of them changes the `status` of a removed or a quarantined row,
         // and a hello's write is one of them.
-        let admitted = Self::admitted(doc! { "_id": agent_id });
+        let mut admitted = Self::admitted(doc! { "_id": agent_id });
+        if let Some(generation) = generation {
+            admitted.insert("token_gen", Self::at_generation(generation));
+        }
         // FR-55 P4 — a hello is the device awake again: whatever it last
         // said about going to sleep is over ([`Self::record_sleep`]).
         self.base
@@ -1555,9 +1564,8 @@ impl AgentDao {
     ///
     /// `deleted_at: null` is the live predicate, null or absent, as in every
     /// live reader of this collection (`BaseDao::find_by_id_in_tenant`); a
-    /// tombstone carries a date. A row from before FR-103 has no `token_gen`
-    /// field, which the model reads as 0, so generation 0 also matches the
-    /// absent field, and `$inc` then writes 1.
+    /// tombstone carries a date. On a row from before FR-103, which has no
+    /// `token_gen` ([`Self::at_generation`]), `$inc` writes 1.
     pub async fn rotate_token(
         &self,
         tenant_id: ObjectId,
@@ -1567,15 +1575,10 @@ impl AgentDao {
         last_rotation_before: DateTime,
         token_exp_unix: i64,
     ) -> DaoResult<bool> {
-        let generation = if from_gen == 0 {
-            bson::Bson::Document(doc! { "$in": [0_i64, bson::Bson::Null] })
-        } else {
-            bson::Bson::Int64(i64::from(from_gen))
-        };
         let filter = doc! {
             "_id": agent_id,
             "tenant_id": tenant_id,
-            "token_gen": generation,
+            "token_gen": Self::at_generation(from_gen),
             "deleted_at": null,
             "status": { "$ne": "quarantined" },
             "$or": [
@@ -1818,6 +1821,17 @@ impl AgentDao {
             doc! { "$ne": bson::to_bson(&AgentStatus::Quarantined).unwrap() },
         );
         filter
+    }
+
+    /// What a filter asks of `token_gen` for a row at `generation`. A row from
+    /// before FR-103 has no such field, which the model reads as 0, so
+    /// generation 0 also matches the absent field.
+    fn at_generation(generation: u32) -> bson::Bson {
+        if generation == 0 {
+            bson::Bson::Document(doc! { "$in": [0_i64, bson::Bson::Null] })
+        } else {
+            bson::Bson::Int64(i64::from(generation))
+        }
     }
 
     /// #4704 — one write of a heartbeat on the row `filter` matches, handing

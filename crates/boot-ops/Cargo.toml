@@ -4,7 +4,7 @@ license = "MPL-2.0"
 publish = false
 version.workspace = true
 edition.workspace = true
-description = "The file operations Windows runs at the next boot, and which of them would cost an installed file: for the per-Machine MSI's custom actions and the daemon's service host (#4196, #5113, #5128, #5133)."
+description = "The file operations Windows runs at the next boot, and which of them would cost an installed file: for the MSIs' custom actions and the daemon's service host (#4196, #5113, #5128, #5133)."
 
 # A plain rlib and nothing but bindings. roomler-msi-ca links it into the DLL that
 # msiexec loads, built with `+crt-static` in a target dir of its own, and roomlerd

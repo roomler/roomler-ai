@@ -4165,18 +4165,6 @@ fn org_cmd(config_path: &PathBuf, action: OrgAction) -> Result<()> {
     Ok(())
 }
 
-/// Multi-org P1 — one runnable secondary enrollment's spawn bundle: the
-/// config entry, its pre-minted [`signaling::OrgCtx`], the connected flag
-/// its `ConnectedGuard` flips, and the terminal-error slot its supervisor
-/// writes (the latter two are the SAME instances seeded into the LocalAPI
-/// org-status registry).
-type OrgSpawn = (
-    config::OrgEntry,
-    signaling::OrgCtx,
-    std::sync::Arc<std::sync::atomic::AtomicBool>,
-    std::sync::Arc<std::sync::Mutex<Option<String>>>,
-);
-
 /// Flip a secondary org's soft-enable flag (see [`org_cmd`]).
 fn set_org_enabled(cfg: &mut config::AgentConfig, label: &str, enable: bool) -> Result<()> {
     if label == config::PRIMARY_ORG_LABEL {
@@ -4292,7 +4280,7 @@ fn maybe_start_virtual_desktop() -> Result<Option<virtual_desktop::VirtualDeskto
 /// the session, which a hidden window hears (FR-97 P4d). Before P4d it never
 /// resolved there: `schtasks /End` and the session's end killed such a daemon
 /// without a word.
-async fn terminate_signal(stop_event: Option<&str>, config_path: &Path) {
+pub(crate) async fn terminate_signal(stop_event: Option<&str>, config_path: &Path) {
     #[cfg(unix)]
     {
         let _ = (stop_event, config_path);
@@ -4318,9 +4306,10 @@ async fn terminate_signal(stop_event: Option<&str>, config_path: &Path) {
     {
         match stop_event {
             Some(name) => {
-                // Polls the event on the runtime — never a blocking task. The
-                // other arms of this `select!` win by dropping this future, and
-                // `main()` then drops the runtime, which waits for every
+                // Polls the event on the runtime — never a blocking task.
+                // `run_cmd` keeps this future past its `select!`, where the inside
+                // arm goes on with it (#5369), and drops it as it returns. `main()`
+                // then drops the runtime, which waits for every
                 // `spawn_blocking` task to RETURN: a blocking wait here would
                 // have held process exit hostage on every non-SCM exit (an
                 // auto-update, a requested restart). Dropping the poll closes
@@ -4992,15 +4981,15 @@ async fn run_cmd(
     // watcher's module doc claimed for months and nothing did.
     post_install::log_at_startup();
 
-    // Phase 8: pre-flight diagnostics (DNS / TCP / clock-skew). Non-
-    // blocking — the signaling loop runs unconditionally afterward —
-    // but logs an actionable hint up front so the operator doesn't
-    // chase the wrong rabbit hole when the WS reconnect ladder kicks
-    // in. 15 s overall budget, 5 s per probe in parallel.
+    // Phase 8: pre-flight diagnostics (DNS / TCP / clock-skew), so the
+    // operator doesn't chase the wrong rabbit hole when the WS reconnect
+    // ladder kicks in. 5 s per probe, in parallel.
+    // Log lines are all they give, so the start goes on beside them (#3473).
+    // It used to wait, and a computer with no processor to spare was offline
+    // for those 5 s too.
     // FR-43 P3a — not a worker with no enrollment: it has no server to check.
     if !unenrolled {
-        let preflight_report = preflight::run_checks(&cfg.server_url).await;
-        preflight_report.log();
+        preflight::beside_the_start(&cfg.server_url);
     }
 
     // Crash-loop bookkeeping: if the previous run was marked `last_run_unhealthy=true` (started,
@@ -5251,22 +5240,16 @@ async fn run_cmd(
         // RUNNING, not merely registered: a stopped leftover registration
         // (a per-user install over a half-removed per-machine one) has no
         // host to do it, and this worker must.
-        #[cfg(target_os = "windows")]
-        let scm_owns_companion = matches!(
-            roomlerd::win_service::status(),
-            Ok(roomlerd::win_service::InstalledStatus::Running
-                | roomlerd::win_service::InstalledStatus::StartPending)
-        );
-        #[cfg(not(target_os = "windows"))]
-        let scm_owns_companion = false;
+        // #3473 — asked in the task below, not here: the service manager is
+        // another process, and on a loaded computer its answer took 9 s, which
+        // the first dial waited for.
         let companion_autostart = cfg.companion_autostart;
-        let launch_owner =
-            (!scm_owns_companion).then(|| roomlerd::companion::LaunchOwner::Worker {
-                config_path: config_path.clone(),
-                companion_autostart,
-                // Read NOW, before this run can promote it five minutes in.
-                lkgv_unset: cfg.last_known_good_version.is_none(),
-            });
+        let worker_launches = roomlerd::companion::LaunchOwner::Worker {
+            config_path: config_path.clone(),
+            companion_autostart,
+            // Read NOW, before this run can promote it five minutes in.
+            lkgv_unset: cfg.last_known_good_version.is_none(),
+        };
         // #1686 — ONE refresher per install. A worker the SCM host spawned
         // (`run --supervisor scm`) leaves the refresh to that host, which does
         // it at its own start for the install they share; this worker —
@@ -5279,6 +5262,12 @@ async fn run_cmd(
         let host_refreshes_companion =
             matches!(supervision, roomlerd::supervision::Supervision::WindowsScm);
         tokio::spawn(async move {
+            #[cfg(target_os = "windows")]
+            let scm_owns_companion = tokio::task::spawn_blocking(roomlerd::win_service::is_up)
+                .await
+                .unwrap_or(false);
+            #[cfg(not(target_os = "windows"))]
+            let scm_owns_companion = false;
             if !host_refreshes_companion {
                 roomlerd::companion::refresh_if_stale(respawn_ctx).await;
             }
@@ -5289,8 +5278,8 @@ async fn run_cmd(
                 })
                 .await;
             }
-            if let Some(owner) = launch_owner {
-                roomlerd::companion::launch_once_after_install(owner).await;
+            if !scm_owns_companion {
+                roomlerd::companion::launch_once_after_install(worker_launches).await;
             }
             // FR-117 P2 — the refresh again on every tick, so one that failed
             // (a download a middlebox dropped, a companion that would not stop)
@@ -5324,13 +5313,13 @@ async fn run_cmd(
     // in `connect_once`); the next successful connect re-enables it
     // and `gate(true)` resets `last_tick` so each connection gets a
     // clean 90 s budget against the 25 s keepalive cadence.
-    // Multi-org P1 — partition `[[orgs]]` into runnable + rejected entries
-    // and pre-mint each entry's `OrgCtx` EXACTLY ONCE (its watchdog pump
-    // name is interned; the registry rows and the spawned supervisor must
-    // share the same instance). Rejects are logged + surfaced via the
-    // LocalAPI OrgStatus; they never stop the daemon or the healthy orgs.
+    // Multi-org P1 — partition `[[orgs]]` into runnable + rejected entries.
+    // Each gets a row from its config here, which the start of its loop
+    // replaces (`org_loops`, below) and which stays for an entry that runs
+    // none. Rejects are logged + surfaced via the LocalAPI OrgStatus; they
+    // never stop the daemon or the healthy orgs.
     let org_partition = cfg.partition_runnable_orgs();
-    // FR-103 — each enrollment's LIVE agent token, minted ONCE like its
+    // FR-103 — each enrollment's LIVE agent token, minted ONCE a loop with its
     // `OrgCtx`: the loop, its status row, its HTTP identity and (for the
     // primary) the uploaders all share the one slot, so a renewal reaches
     // every one of them. The renewal knobs are read from the environment once.
@@ -5358,28 +5347,25 @@ async fn run_cmd(
     // #4352 — the row this run starts as, kept for its stop: an ephemeral run
     // removes this row and no other, whatever the file names by then.
     let run_row = updater::RunRow::of(&cfg);
+    let org_ctx_for = move |org: &config::OrgEntry| {
+        signaling::OrgCtx::secondary(
+            &org.label,
+            roomlerd::token_slot::TokenSlot::new(org.agent_token.clone()),
+        )
+        .with_renewal(token_renewal)
+        .with_rekey(rekey_for())
+        .with_key_orders(key_orders_for())
+    };
     let org_ctxs: Vec<signaling::OrgCtx> = org_partition
         .iter()
-        .map(|(org, _)| {
-            signaling::OrgCtx::secondary(
-                &org.label,
-                roomlerd::token_slot::TokenSlot::new(org.agent_token.clone()),
-            )
-            .with_renewal(token_renewal)
-            .with_rekey(rekey_for())
-            .with_key_orders(key_orders_for())
-        })
+        .map(|(org, _)| org_ctx_for(org))
         .collect();
 
     let wd = watchdog::Watchdog::new();
     wd.register("signaling", std::time::Duration::from_secs(90), false);
     // Multi-org P1: one pump per secondary org loop, so one org's healthy
-    // ticks can't mask another org's stalled loop.
-    for ((org, problem), org_ctx) in org_partition.iter().zip(org_ctxs.iter()) {
-        if org.enabled && problem.is_none() {
-            wd.register(org_ctx.pump, std::time::Duration::from_secs(90), false);
-        }
-    }
+    // ticks can't mask another org's stalled loop. Registered where the loop
+    // starts (`org_loops`, below).
     wd.register("encoder", std::time::Duration::from_secs(30), false);
     wd.register("capture", std::time::Duration::from_secs(30), false);
     let _ = watchdog::install(wd.clone());
@@ -5599,16 +5585,16 @@ async fn run_cmd(
     .with_write_gate(write_gate.clone());
     route_reconciler.spawn(shutdown_rx.clone());
     // Multi-org P1 — the primary loop's context + the per-enrollment status
-    // registry `NodeStatus.orgs` reads. Secondary handles (connected flag /
-    // terminal-error slot / OrgCtx) are minted here so the registry rows and
-    // the spawned supervisors share the SAME instances.
+    // registry `NodeStatus.orgs` reads. A secondary's row holds the handles of
+    // its loop (connected flag / terminal-error slot / OrgCtx), so the start of
+    // a loop puts a row of its own in the place of the one from here.
     let primary_ctx = signaling::OrgCtx::primary(primary_token.clone()).with_renewal(token_renewal);
     let primary_ctx = if unenrolled {
         primary_ctx.unenrolled()
     } else {
         primary_ctx
     };
-    let mut org_spawns: Vec<OrgSpawn> = Vec::new();
+    let mut org_starts: Vec<config::OrgEntry> = Vec::new();
     // Multi-org — every secondary org.s live overlay view, so `peers` can
     // report all orgs (the receivers used to be dropped on the floor).
     let org_views: localapi_state::OrgViewRegistry = Default::default();
@@ -5629,33 +5615,18 @@ async fn run_cmd(
             credentials: primary_ctx.rekey.status(),
         }];
         for ((org, problem), org_ctx) in org_partition.iter().zip(org_ctxs.iter()) {
-            let org_ctx = org_ctx.clone();
-            let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let terminal = std::sync::Arc::new(std::sync::Mutex::new(problem.clone()));
-            rows.push(localapi_state::OrgRuntime {
-                label: org.label.clone(),
-                server_url: org.server_url.clone(),
-                tenant_id: org.tenant_id.clone(),
-                agent_id: org.agent_id.clone(),
-                primary: false,
-                enabled: org.enabled,
-                connected: connected.clone(),
-                terminal_error: terminal.clone(),
-                updates_ignored: org_ctx.updates_ignored.clone(),
-                overlay_mode: org.overlay_mode.wire(),
-                token: org_ctx.token.clone(),
-                control_lost_at_ms: org_ctx.control_lost_at_ms.clone(),
-                credentials: org_ctx.rekey.status(),
-            });
+            let mut row = localapi_state::OrgRuntime::secondary(org, org_ctx);
+            row.terminal_error = std::sync::Arc::new(std::sync::Mutex::new(problem.clone()));
+            rows.push(row);
             if org.enabled && problem.is_none() {
-                org_spawns.push((org.clone(), org_ctx, connected, terminal));
+                org_starts.push(org.clone());
             } else if let Some(p) = problem {
                 tracing::warn!(org = %org.label, problem = %p, "skipping invalid [[orgs]] entry");
             }
         }
-        if !org_spawns.is_empty() {
+        if !org_starts.is_empty() {
             tracing::info!(
-                secondary_orgs = org_spawns.len(),
+                secondary_orgs = org_starts.len(),
                 "multi-org: spawning one signaling loop per enabled secondary enrollment"
             );
         }
@@ -5971,8 +5942,8 @@ async fn run_cmd(
     if !unenrolled {
         roomlerd::health_words::start(config_path.clone());
     }
-    // FR-93 P5h — tell each viewer before this computer sleeps (Linux;
-    // nothing elsewhere). A thread of its own; the runtime sends the notices.
+    // FR-93 P5h, FR-55 P4 — tell each viewer and the server before this computer
+    // sleeps. A thread of its own on every OS; the runtime sends the notices.
     roomlerd::sleep_notice::start(tokio::runtime::Handle::current());
     // FR-94 — ask this machine's SYSTEM service whether it is anchored, and
     // for which device, so the connection for that device offers
@@ -6125,270 +6096,132 @@ async fn run_cmd(
         shutdown_rx.clone(),
     );
 
-    // Multi-org P1 — one supervised signaling loop per enabled secondary
-    // org, spawned BEFORE the primary task consumes `cfg` and the broker.
-    // Each gets: a synthesized per-org config (overlay forced OFF in P1),
-    // its own connected flag + watchdog pump, an inert overlay-view channel
-    // + RTT slot, and an ISOLATED tunnel-client hub (daemon-originated
-    // flows stay primary-only in P1 — see the route reconciler's org gate).
-    // A terminal stop (server goodbye / duplicate duel) ends only that
-    // org's task and is recorded for `NodeStatus.orgs`.
-    let mut org_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-    for (org, org_ctx, org_connected, org_terminal) in org_spawns {
-        // One clone per org task: each spawn MOVES its capture, so a shared
-        // binding would be consumed by the first iteration.
-        let remote_cfg_org = remote_cfg.clone();
-        let rc_sessions_org = rc_sessions.clone();
-        let org_cfg = cfg.for_org(&org);
-        // Registered: this is what lets `peers` show this org.
-        let org_view_tx = localapi_state::org_view(&org_views, &org);
-        let org_slot: signaling::RttSampleSlot = Default::default();
-        let org_hub = roomlerd::tunnel::client_mgr::TunnelClientHub::new(
-            env!("CARGO_PKG_VERSION").to_string(),
-        );
-        let rx = shutdown_rx.clone();
-        let broker = consent_broker.clone();
-        // FR-43 P2b — a secondary org never drives the host-global GUI worker
-        // (`handle_server_msg`'s gate), except on a one-row Mac's daemon,
-        // where it has no other way to the screen (FR-43 P3b).
-        let org_delegation = roomlerd::delegate::Delegation::for_secondary(secondary_host.as_ref());
-        let span = tracing::info_span!("org", label = %org.label);
-        org_tasks.push(tokio::spawn(tracing::Instrument::instrument(
-            async move {
-                match signaling::run(
-                    org_ctx,
-                    org_delegation,
-                    org_cfg,
-                    encoder_preference,
-                    rx,
-                    org_connected,
-                    org_view_tx,
-                    org_slot,
-                    broker,
-                    org_hub,
-                    remote_cfg_org,
-                    rc_sessions_org,
-                )
-                .await
-                {
-                    Ok(()) => tracing::info!("org signaling loop ended (shutdown)"),
-                    Err(e) => {
-                        let chain = format!("{e:#}");
-                        // #1750 — the org refuses us: the loop already said
-                        // so, once, as a WARN naming the ways out.
-                        if signaling::is_secondary_goodbye(&e) {
-                            tracing::debug!(error = %chain, "org signaling loop ended: the org refuses this machine");
-                        } else {
-                            tracing::error!(error = %chain, "org signaling loop terminated");
-                        }
-                        if let Ok(mut t) = org_terminal.lock() {
-                            *t = Some(chain);
-                        }
-                    }
-                }
-            },
-            span,
-        )));
-    }
-
-    // Multi-org — the same supervisor recipe as the boot loop above, but
-    // callable LATER: `rc:agent.join_org` appends an org at runtime and needs
-    // its loop up without a daemon restart. Everything captured here is a
-    // process-wide singleton (config path, write lock, shutdown signal,
-    // consent broker), so a join arriving hours from now produces a
-    // supervisor indistinguishable from one started at boot.
-    {
-        let shutdown = shutdown_rx.clone();
+    // Multi-org — one supervised signaling loop per enabled+valid secondary
+    // org, started BEFORE the primary task consumes `cfg` and the broker.
+    // Each gets: a synthesized per-org config, its own connected flag +
+    // watchdog pump, the org's overlay-view channel, an RTT slot of its own,
+    // and an ISOLATED tunnel-client hub (daemon-originated flows stay
+    // primary-only — see the route reconciler's org gate). A terminal stop
+    // (server goodbye / duplicate duel) ends only that org's loop and is
+    // recorded for `NodeStatus.orgs`.
+    //
+    // #5343 — `org_loops` is the one owner of these loops: those of the
+    // daemon's start and those a pushed join or a change of an org's mode
+    // starts later (`org_join`) begin through the same closure, with a stop
+    // of their own, never two for one org. Everything captured here is a
+    // process-wide singleton.
+    let org_loops = {
         let broker = consent_broker.clone();
         let registry = org_registry.clone();
-        let org_http_for_join = org_http.clone();
-        let org_views_for_join = org_views.clone();
-        let enc = encoder_preference;
-        // label -> that org loop's own shutdown sender, so a config change can
-        // cycle ONE enrollment without disturbing the others.
-        let org_stops: std::sync::Arc<
-            std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>>,
-        > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-        // Cloned for the org-join closure: it is an `Fn` (called per join), so
-        // it must not consume the captured services.
-        let remote_cfg2 = remote_cfg.clone();
-        let rc_sessions2 = rc_sessions.clone();
-        let secondary_host2 = secondary_host.clone();
-        roomlerd::org_join::install(roomlerd::org_join::JoinRuntime {
-            config_path: config_path.clone(),
-            write_lock: cfg_write_lock.clone(),
-            gate: write_gate.clone(),
-            // `org_cfg` is the org's config from the file as the join has just saved
-            // it, so operator knobs (including `overlay_multi_org`) apply to the
-            // newcomer exactly as they do to boot-time orgs. Nothing is read here:
-            // another program can have the file open again by now, and the loop that
-            // runs would be stopped for one that then does not start.
-            spawn_org: Box::new(move |org: config::OrgEntry, org_cfg: config::AgentConfig| {
-                // A re-spawn for a label that is already running must STOP the
-                // old loop first: two loops on one enrollment would open two
-                // WS with the same agent token, and the server's displacement
-                // would evict one of them non-deterministically. Each loop gets
-                // its own shutdown channel (fed by the global one) so exactly
-                // this org can be cycled without touching the others.
-                let (org_sd_tx, org_sd_rx) = tokio::sync::watch::channel(false);
-                let my_stop = org_sd_tx.clone();
-                let Ok(prev) = org_stops
-                    .lock()
-                    .map(|mut m| m.insert(org.label.clone(), org_sd_tx))
-                else {
-                    tracing::error!(org = %org.label, "org supervisor: the loops' stop handles are lost; not spawning");
-                    return false;
-                };
-                if let Some(prev) = prev {
-                    let _ = prev.send(true);
-                    tracing::info!(org = %org.label, "org supervisor: stopping the previous loop before re-spawn");
-                }
-                // Global shutdown must still reach this loop.
-                {
-                    let mut global = shutdown.clone();
-                    let stops = org_stops.clone();
-                    let label = org.label.clone();
-                    tokio::spawn(async move {
-                        while global.changed().await.is_ok() {
-                            if *global.borrow() {
-                                if let Ok(m) = stops.lock()
-                                    && let Some(tx) = m.get(&label)
-                                {
-                                    let _ = tx.send(true);
-                                }
-                                break;
+        let org_http = org_http.clone();
+        let org_views = org_views.clone();
+        let remote_cfg = remote_cfg.clone();
+        let rc_sessions = rc_sessions.clone();
+        let secondary_host = secondary_host.clone();
+        let wd = wd.clone();
+        // The config is the one it is handed: the file as the daemon read it, or
+        // as a join has just saved it. Nothing is read here: another program can
+        // have the file open by now, and the loop that runs would be stopped for
+        // one that then does not start.
+        let start_org = move |org: config::OrgEntry,
+                              org_cfg: config::AgentConfig,
+                              stop: tokio::sync::watch::Receiver<bool>| {
+            let org_ctx = org_ctx_for(&org);
+            wd.register(org_ctx.pump, std::time::Duration::from_secs(90), false);
+            // Surface it in `roomler status` / the LocalAPI immediately, in the
+            // place of the row of the org's loop before this one.
+            let row = localapi_state::OrgRuntime::secondary(&org, &org_ctx);
+            let connected = row.connected.clone();
+            let terminal = row.terminal_error.clone();
+            localapi_state::replace_org(&registry, row);
+            // FR-84 D5b — and its HTTP identity (a new loop must not keep the
+            // old token).
+            roomlerd::self_view::upsert(
+                &org_http,
+                roomlerd::self_view::OrgHttp::secondary(&org, true, org_ctx.token.clone()),
+            );
+            // Registered: this is what lets `peers` show this org. #4461 — the
+            // org's own channel, whichever of its loops this is.
+            let org_view_tx = localapi_state::org_view(&org_views, &org);
+            let org_slot: signaling::RttSampleSlot = Default::default();
+            let org_hub = roomlerd::tunnel::client_mgr::TunnelClientHub::new(
+                env!("CARGO_PKG_VERSION").to_string(),
+            );
+            // FR-43 P2b — a secondary org never drives the host-global GUI worker
+            // (`handle_server_msg`'s gate), except on a one-row Mac's daemon,
+            // where it has no other way to the screen (FR-43 P3b).
+            let org_delegation =
+                roomlerd::delegate::Delegation::for_secondary(secondary_host.as_ref());
+            // One clone a loop: each MOVES its capture, and this closure runs
+            // once a start.
+            let broker = broker.clone();
+            let remote_cfg = remote_cfg.clone();
+            let rc_sessions = rc_sessions.clone();
+            let span = tracing::info_span!("org", label = %org.label);
+            tokio::spawn(tracing::Instrument::instrument(
+                async move {
+                    match signaling::run(
+                        org_ctx,
+                        org_delegation,
+                        org_cfg,
+                        encoder_preference,
+                        stop,
+                        connected,
+                        org_view_tx,
+                        org_slot,
+                        broker,
+                        org_hub,
+                        remote_cfg,
+                        rc_sessions,
+                    )
+                    .await
+                    {
+                        Ok(()) => tracing::info!("org signaling loop ended (told to stop)"),
+                        Err(e) => {
+                            let chain = format!("{e:#}");
+                            // #1750 — the org refuses us: the loop already said
+                            // so, once, as a WARN naming the ways out.
+                            if signaling::is_secondary_goodbye(&e) {
+                                tracing::debug!(error = %chain, "org signaling loop ended: the org refuses this machine");
+                            } else {
+                                tracing::error!(error = %chain, "org signaling loop terminated");
+                            }
+                            if let Ok(mut t) = terminal.lock() {
+                                *t = Some(chain);
                             }
                         }
-                    });
-                }
-                // FR-103 — a fresh slot for the joined (or re-spawned) org,
-                // shared by the rows below and its loop.
-                let org_ctx = signaling::OrgCtx::secondary(
-                    &org.label,
-                    roomlerd::token_slot::TokenSlot::new(org.agent_token.clone()),
-                )
-                .with_renewal(token_renewal)
-                .with_rekey(rekey_for())
-                .with_key_orders(key_orders_for());
-                let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let terminal = std::sync::Arc::new(std::sync::Mutex::new(None));
-                // Surface it in `roomler status` / the LocalAPI immediately,
-                // replacing any stale row for the same label.
-                if let Ok(mut rows) = registry.lock() {
-                    rows.retain(|r| r.label != org.label);
-                    rows.push(localapi_state::OrgRuntime {
-                        label: org.label.clone(),
-                        server_url: org.server_url.clone(),
-                        tenant_id: org.tenant_id.clone(),
-                        agent_id: org.agent_id.clone(),
-                        primary: false,
-                        enabled: org.enabled,
-                        connected: connected.clone(),
-                        terminal_error: terminal.clone(),
-                        updates_ignored: org_ctx.updates_ignored.clone(),
-                        overlay_mode: org.overlay_mode.wire(),
-                        token: org_ctx.token.clone(),
-                        control_lost_at_ms: org_ctx.control_lost_at_ms.clone(),
-                        credentials: org_ctx.rekey.status(),
-                    });
-                }
-                // FR-84 D5b — and its HTTP identity, replacing any row for
-                // the same label (a re-spawn must not keep the old token).
-                roomlerd::self_view::upsert(
-                    &org_http_for_join,
-                    roomlerd::self_view::OrgHttp::secondary(&org, true, org_ctx.token.clone()),
-                );
-                // #4461 — the org's own channel, when its loop is re-spawned.
-                let org_view_tx = localapi_state::org_view(&org_views_for_join, &org);
-                let org_slot: signaling::RttSampleSlot = Default::default();
-                let org_hub = roomlerd::tunnel::client_mgr::TunnelClientHub::new(
-                    env!("CARGO_PKG_VERSION").to_string(),
-                );
-                // The PER-ORG shutdown, not the global one — that is what
-                // makes a single org cyclable.
-                let rx = org_sd_rx;
-                // Cleanup handles: release this org's adapter and SOCKS claims
-                // when its loop ends, unless a re-spawn replaced us (see below).
-                let cleanup_stops = org_stops.clone();
-                let cleanup_label = org.label.clone();
-                let cleanup_tenant = org.tenant_id.clone();
-                let broker = broker.clone();
-                // Per-spawn clone: the async block below MOVES its capture,
-                // and this closure runs once per join.
-                let remote_cfg_join = remote_cfg2.clone();
-                let rc_sessions_join = rc_sessions2.clone();
-                // Secondary org — see above.
-                let org_delegation =
-                    roomlerd::delegate::Delegation::for_secondary(secondary_host2.as_ref());
-                let span = tracing::info_span!("org", label = %org.label);
-                tokio::spawn(tracing::Instrument::instrument(
-                    async move {
-                        match signaling::run(
-                            org_ctx,
-                            org_delegation,
-                            org_cfg,
-                            enc,
-                            rx,
-                            connected,
-                            org_view_tx,
-                            org_slot,
-                            broker,
-                            org_hub,
-                            remote_cfg_join,
-                            rc_sessions_join,
-                        )
-                        .await
-                        {
-                            Ok(()) => tracing::info!("joined-org signaling loop ended (shutdown)"),
-                            Err(e) => {
-                                let chain = format!("{e:#}");
-                                // #1750 — see the boot supervisor above.
-                                if signaling::is_secondary_goodbye(&e) {
-                                    tracing::debug!(error = %chain, "joined-org signaling loop ended: the org refuses this machine");
-                                } else {
-                                    tracing::error!(error = %chain, "joined-org signaling loop terminated");
-                                }
-                                if let Ok(mut t) = terminal.lock() {
-                                    *t = Some(chain);
-                                }
-                            }
-                        }
-                        // This org is done — hand its adapter and SOCKS port back
-                        // (docs/multi-org.md §12: they used to linger until the
-                        // daemon restarted).
-                        //
-                        // ONLY when no replacement took our slot: a RE-spawn
-                        // stops this loop and immediately registers a fresh
-                        // port under the same key, and releasing then would
-                        // strip the address the NEW loop just claimed —
-                        // leaving that org live with nothing to receive on.
-                        // Channel identity is the test; a replacement always
-                        // installs its own.
-                        let mine = match cleanup_stops.lock() {
-                            Ok(m) => m
-                                .get(&cleanup_label)
-                                .is_some_and(|cur| cur.same_channel(&my_stop)),
-                            Err(_) => false,
-                        };
-                        if mine {
-                            if let Ok(mut m) = cleanup_stops.lock() {
-                                m.remove(&cleanup_label);
-                            }
-                            // The overlay module only exists in a build with
-                            // an overlay surface; without one there is no
-                            // adapter or SOCKS port to release.
-                            #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-                            roomlerd::overlay::release_org(&cleanup_tenant);
-                            #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
-                            let _ = &cleanup_tenant;
-                        }
-                    },
-                    span,
-                ));
-                true
-            }),
-        });
+                    }
+                },
+                span,
+            ))
+        };
+        let end_network = |_tenant: String| -> futures::future::BoxFuture<'static, ()> {
+            Box::pin(async move {
+                // The overlay module only exists in a build with an overlay surface;
+                // without one an org holds nothing of the network.
+                #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+                roomlerd::overlay::end_org(&_tenant).await;
+            })
+        };
+        std::sync::Arc::new(roomlerd::org_loops::OrgLoops::new(
+            &cfg,
+            shutdown_rx.clone(),
+            Box::new(start_org),
+            Box::new(end_network),
+        ))
+    };
+    for org in org_starts {
+        let org_cfg = cfg.for_org(&org);
+        org_loops.run(org, org_cfg);
     }
+    // `rc:agent.join_org` appends an org at runtime, or changes one, and needs
+    // its loop up without a daemon restart.
+    roomlerd::org_join::install(roomlerd::org_join::JoinRuntime {
+        config_path: config_path.clone(),
+        write_lock: cfg_write_lock.clone(),
+        gate: write_gate.clone(),
+        loops: org_loops.clone(),
+    });
 
     let sig_task = tokio::spawn({
         let rx = shutdown_rx.clone();
@@ -6521,6 +6354,13 @@ async fn run_cmd(
     // arm is the auto-updater restarting the daemon, and de-enrolling there
     // would delete the device on every update.
     let mut os_initiated_stop = false;
+    // #5343 — every org's loop, however it began, once a stop has taken them.
+    let mut org_tasks = Vec::new();
+    // #5369 — made once and kept past the `select!`, because the internal arm
+    // listens on: a listener made there would miss a SIGTERM or a Ctrl-C that
+    // came before it.
+    let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
+    let mut system_stop = std::pin::pin!(terminate_signal(stop_event, config_path));
     tokio::select! {
         res = sig_task => {
             roomlerd::note_stopping(); // #4382: first, in every arm
@@ -6556,9 +6396,21 @@ async fn run_cmd(
             if *shutdown_rx.borrow() {
                 tracing::info!("signaling task exited via internal shutdown signal; marking graceful");
                 graceful_shutdown = true;
+                // #5369 — the primary may end first; not at an OS stop (there, why),
+                // and one that comes now ends the wait. It ends nothing else: this
+                // stays our own stop, with its exit code, and an ephemeral device
+                // stays enrolled (an installer's stop during an update is this one).
+                org_tasks = org_loops.close();
+                let stop = async {
+                    tokio::select! {
+                        _ = &mut ctrl_c => {}
+                        _ = &mut system_stop => {}
+                    }
+                };
+                roomlerd::runtime_exit::other_loops_end(&mut org_tasks, stop).await;
             }
         }
-        _ = tokio::signal::ctrl_c() => {
+        _ = &mut ctrl_c => {
             roomlerd::note_stopping(); // #4382
             tracing::info!("shutdown requested");
             graceful_shutdown = true;
@@ -6570,7 +6422,7 @@ async fn run_cmd(
         // Being asked to stop is not failing to run. See `terminate_signal`
         // for what this cost before it existed (#1040 on Unix; #1683 on the
         // Windows SCM service, where the stop arrived only as a hard kill).
-        _ = terminate_signal(stop_event, config_path) => {
+        _ = &mut system_stop => {
             roomlerd::note_stopping(); // #4382
             tracing::info!("OS/service-manager stop received; shutting down gracefully");
             graceful_shutdown = true;
@@ -6590,6 +6442,7 @@ async fn run_cmd(
     localapi_task.abort();
     // Multi-org P1 — the secondary org loops observe the same shutdown
     // watch; the abort is belt-and-suspenders for loops mid-backoff.
+    org_tasks.extend(org_loops.close());
     for t in org_tasks {
         t.abort();
     }
@@ -8788,7 +8641,10 @@ mod tests {
             "{plain}"
         );
         let upgrade = scheduled("StopOldDaemon");
-        assert!(upgrade.contains("WIX_UPGRADE_DETECTED"), "{upgrade}");
+        assert!(
+            upgrade.contains("WIX_UPGRADE_DETECTED OR RoomlerUnlisted"),
+            "{upgrade}"
+        );
         assert_eq!(wxs.matches("ExeCommand='service stop'").count(), 1);
         assert_eq!(
             wxs.matches("ExeCommand='service stop --for-upgrade'")
@@ -9078,26 +8934,28 @@ mod tests {
         assert_eq!(wxs.matches("Id='MSIRESTARTMANAGERCONTROL'").count(), 1);
     }
 
-    /// #5216 — the per-Machine MSI asks for a restart only where a file waits for one:
+    /// #5216, #5494 — both MSIs ask for a restart only where a file waits for one:
     /// the step comes after `InstallFinalize`, because until its end another file can be
     /// left to the boot, and it fails no install. The lists it compares with are kept by
     /// `ListInstalledFiles`, under the same condition and before anything is scheduled.
     #[test]
-    fn the_per_machine_msi_asks_for_a_restart_only_where_a_file_waits() {
-        let wxs = include_str!("../wix-perMachine/main.wxs");
-        let words = wxs.split_whitespace().collect::<Vec<_>>().join(" ");
-        for want in [
-            "<Custom Action='DropNeedlessRestart' After='InstallFinalize'> NOT (REMOVE=\"ALL\") </Custom>",
-            "<CustomAction Id='DropNeedlessRestart' BinaryKey='RoomlerMsiCa' DllEntry='DropNeedlessRestart' \
-             Execute='immediate' Return='ignore' />",
-            "<Custom Action='ListInstalledFiles' After='InstallValidate'> NOT (REMOVE=\"ALL\") </Custom>",
-            "<Property Id='RoomlerBootListBefore' Hidden='yes' />",
+    fn the_msis_ask_for_a_restart_only_where_a_file_waits() {
+        for wxs in [
+            include_str!("../wix-perMachine/main.wxs"),
+            include_str!("../wix/main.wxs"),
         ] {
-            assert_eq!(words.matches(want).count(), 1, "{want}");
-        }
-        assert_eq!(words.matches("Action='DropNeedlessRestart'").count(), 1);
-        // Another reason for a restart than a file would be taken back with it.
-        for wxs in [wxs, include_str!("../wix/main.wxs")] {
+            let words = wxs.split_whitespace().collect::<Vec<_>>().join(" ");
+            for want in [
+                "<Custom Action='DropNeedlessRestart' After='InstallFinalize'> NOT (REMOVE=\"ALL\") </Custom>",
+                "<CustomAction Id='DropNeedlessRestart' BinaryKey='RoomlerMsiCa' DllEntry='DropNeedlessRestart' \
+                 Execute='immediate' Return='ignore' />",
+                "<Custom Action='ListInstalledFiles' After='InstallValidate'> NOT (REMOVE=\"ALL\") </Custom>",
+                "<Property Id='RoomlerBootListBefore' Hidden='yes' />",
+            ] {
+                assert_eq!(words.matches(want).count(), 1, "{want}");
+            }
+            assert_eq!(words.matches("Action='DropNeedlessRestart'").count(), 1);
+            // Another reason for a restart than a file would be taken back with it.
             for reason in [
                 "<ForceReboot",
                 "<ScheduleReboot",
@@ -9106,6 +8964,74 @@ mod tests {
             ] {
                 assert!(!wxs.contains(reason), "{reason}");
             }
+        }
+    }
+
+    /// #5367 — in the per-user MSI our own files are out of the way of the copy, a
+    /// rollback puts them back before the old product's own undo, and a file that another
+    /// program holds ends the run before anything is removed. One step alone can end a
+    /// run, and only over what the look found.
+    #[test]
+    fn the_per_user_msi_has_its_files_out_of_the_way_of_the_copy() {
+        let wxs = include_str!("../wix/main.wxs");
+        let words = wxs.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (id, execute, fails) in [
+            ("LookFirst", "Execute='immediate'", "ignore"),
+            ("StopOverAHeldFile", "Execute='immediate'", "check"),
+            (
+                "PutFilesBackOnRollback",
+                "Execute='rollback' Impersonate='yes'",
+                "ignore",
+            ),
+            (
+                "MoveFilesAside",
+                "Execute='deferred' Impersonate='yes'",
+                "ignore",
+            ),
+            (
+                "SettleFilesAside",
+                "Execute='deferred' Impersonate='yes'",
+                "ignore",
+            ),
+            (
+                "ClearFilesAside",
+                "Execute='commit' Impersonate='yes'",
+                "ignore",
+            ),
+        ] {
+            let want = format!(
+                "<CustomAction Id='{id}' BinaryKey='RoomlerMsiCa' DllEntry='{id}' {execute} Return='{fails}' />"
+            );
+            assert_eq!(words.matches(&want).count(), 1, "{want}");
+        }
+        assert_eq!(words.matches("Return='check'").count(), 1);
+        // #5355: Restart Manager would close whoever has a file of ours open.
+        // It only says who has it, and in a run with windows it is off. The value has to
+        // be there as the installer's session begins, so not from the execute sequence.
+        for want in [
+            "<Property Id='MSIRESTARTMANAGERCONTROL' Value='DisableShutdown' Secure='yes' />",
+            "<CustomAction Id='WindowsAskOnlyOurQuestion' Property='MSIRESTARTMANAGERCONTROL' Value='Disable' />",
+            "<Custom Action='WindowsAskOnlyOurQuestion' Before='FindRelatedProducts' /> </InstallUISequence>",
+        ] {
+            assert_eq!(words.matches(want).count(), 1, "{want}");
+        }
+        assert_eq!(words.matches("MSIRESTARTMANAGERCONTROL").count(), 2);
+        for want in [
+            "<Custom Action='LookFirst' Before='StopOverAHeldFile'> NOT Installed </Custom>",
+            "<Custom Action='StopOverAHeldFile' Before='InstallValidate'> RoomlerHeldFiles AND NOT Installed </Custom>",
+            "<Custom Action='PutFilesBackOnRollback' After='AutostartBackOnRollback'> WIX_UPGRADE_DETECTED OR RoomlerUnlisted </Custom>",
+            "<Custom Action='MoveFilesAside' After='PutFilesBackOnRollback'> WIX_UPGRADE_DETECTED OR RoomlerUnlisted </Custom>",
+            "<Custom Action='SettleFilesAside' After='InstallFiles'> WIX_UPGRADE_DETECTED OR RoomlerUnlisted </Custom>",
+            // Before the old version's removal, which then meets no file in use. On the
+            // condition of the steps it flushes: with one of them left in the script, that
+            // removal ends every first install with Error 2613 (measured).
+            "<InstallExecute After='MoveFilesAside'>WIX_UPGRADE_DETECTED OR RoomlerUnlisted</InstallExecute>",
+            // Whatever runs the launcher comes once every file is at its path again.
+            "<Custom Action='SpareInstalledFiles' After='SettleFilesAside'>",
+            "<Custom Action='CleanupLegacyPerMachine' After='SpareInstalledFiles'>",
+            "<Custom Action='ClearFilesAside' After='StopOldDaemon'> NOT Installed </Custom>",
+        ] {
+            assert_eq!(words.matches(want).count(), 1, "{want}");
         }
     }
 
@@ -9222,7 +9148,7 @@ mod tests {
         // upgrade with Error 2613. Measured on signed candidates; ICE63 only warns.
         // #5348: only in an update.
         assert!(wxs.contains(
-            "<InstallExecute After='AutostartBackOnRollback'>WIX_UPGRADE_DETECTED</InstallExecute>"
+            "<InstallExecute After='MoveFilesAside'>WIX_UPGRADE_DETECTED OR RoomlerUnlisted</InstallExecute>"
         ));
         assert!(wxs.contains("Schedule='afterInstallExecute'"));
     }

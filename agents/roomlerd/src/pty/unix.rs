@@ -29,6 +29,7 @@ use tokio::io::unix::AsyncFd;
 use tracing::{debug, warn};
 
 use super::WinSize;
+use crate::session_stop::{self, Open};
 
 /// How long a session's processes have to end by themselves once they are hung
 /// up ([`PtyProcess::end`]): time for a shell to write its history.
@@ -45,6 +46,9 @@ pub struct PtyProcess {
     /// which is exactly the two-pump shape an interactive session needs.
     master: Arc<AsyncFd<OwnedFd>>,
     child: tokio::process::Child,
+    /// #5457 — the session among those a stop of the daemon ends, until the shell is
+    /// about to be collected.
+    open: Option<Open>,
 }
 
 /// Open a pty pair. Returns `(master, slave)` as owned fds, both
@@ -296,7 +300,13 @@ impl PtyProcess {
         );
 
         debug!(%shell, pgid = child.id(), cols = size.cols, rows = size.rows, "ssh: pty session started");
-        Ok(Self { master, child })
+        let leader = child.id().and_then(|pid| pid.try_into().ok());
+        let open = leader.map(session_stop::open_session);
+        Ok(Self {
+            master,
+            child,
+            open,
+        })
     }
 
     /// A handle for writing client keystrokes into the terminal and resizing
@@ -328,7 +338,16 @@ impl PtyProcess {
     /// SSH carries (unsigned). A signal death maps to the shell convention
     /// 128+n rather than to 0, which is what `exit_status` would otherwise
     /// report for a killed process.
+    ///
+    /// #5457 — the shell is collected only once its session is out of what a stop of the
+    /// daemon ends, which signals by its pid. While one runs, that is after it.
     pub async fn wait(&mut self) -> u32 {
+        if let (Some(open), Some(leader)) = (&self.open, self.leader()) {
+            if session_stop::exited(leader).await.is_ok() {
+                open.leave().await;
+            }
+            self.open = None;
+        }
         match self.child.wait().await {
             Ok(status) => {
                 if let Some(code) = status.code() {
@@ -364,9 +383,15 @@ impl PtyProcess {
     ///   left this one, and a service started through the system's service
     ///   manager never was in it.
     ///
+    /// #5457 — a stop of the daemon ends the session itself, with a longer grace, and the
+    /// client that leaves in the middle of it takes none of that away.
+    ///
     /// [`wait`]: Self::wait
     /// [`leader`]: Self::leader
     pub async fn end(&mut self, all: bool) {
+        if session_stop::settled().await {
+            return;
+        }
         self.signal(all, libc::SIGHUP);
         tokio::time::sleep(HANGUP_GRACE).await;
         self.signal(all, libc::SIGKILL);
@@ -416,7 +441,7 @@ impl PtyProcess {
 /// the last look runs, and a killed one starts nothing more. A hangup looks once:
 /// the kill comes after it. `false` when it found none at all, not even the
 /// leader: the list could not be read.
-fn signal_session(sid: libc::pid_t, signal: libc::c_int) -> bool {
+pub(crate) fn signal_session(sid: libc::pid_t, signal: libc::c_int) -> bool {
     let looks = if signal == libc::SIGKILL { 64 } else { 1 };
     let mut told = std::collections::HashSet::new();
     for look in 1..=looks {
@@ -442,29 +467,8 @@ fn in_session(pid: libc::pid_t, sid: libc::pid_t) -> bool {
 }
 
 /// The processes of session `sid`.
-#[cfg(target_os = "linux")]
 fn session_members(sid: libc::pid_t) -> Vec<libc::pid_t> {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
-        .filter(|pid| in_session(*pid, sid))
-        .collect()
-}
-
-/// The processes of session `sid`.
-#[cfg(target_os = "macos")]
-fn session_members(sid: libc::pid_t) -> Vec<libc::pid_t> {
-    // SAFETY: with no buffer it only answers how many there are.
-    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    // Room for those that start before the second call.
-    let mut pids: Vec<libc::pid_t> = vec![0; count.max(0) as usize + 256];
-    let bytes = std::mem::size_of_val(&pids[..]) as libc::c_int;
-    // SAFETY: `pids` is valid for `bytes` bytes of writes.
-    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-    pids.truncate(count.max(0) as usize);
+    let mut pids = session_stop::pids();
     pids.retain(|pid| in_session(*pid, sid));
     pids
 }
@@ -509,9 +513,11 @@ impl Drop for PtyProcess {
     fn drop(&mut self) {
         // A dropped session must not leave a shell running against a master
         // nobody reads — that is a process leak reachable from the network.
-        // What ends a session on purpose is `end`; this is for the daemon's
-        // own stop, which drops the task that would.
+        // What ends a session on purpose is `end`, and a stop of the daemon has
+        // ended it before it drops the task that would (`session_stop`).
         self.kill_group();
+        // Ahead of `child`, whose drop leaves the shell to be collected.
+        self.open = None;
     }
 }
 

@@ -95,6 +95,12 @@ pub struct SessionCounters {
     /// "did it move" by the idle limit (`session_idle`), so a transfer that
     /// runs for longer than the limit is never ended as idle.
     pub transfer_activity: AtomicU64,
+    /// #5345 — something of this computer was given to the session
+    /// ([`crate::session_given`]).
+    given: AtomicBool,
+    /// #5345 — a pointer move of an X client's moves the pointer on the screen
+    /// here ([`crate::session_given::starts_with_nothing`]).
+    x_moves_count: AtomicBool,
     /// FR-132 P1d — what the session's video ran on, the pump's newest
     /// reading ([`Self::note_video`]). `None` before its first heartbeat, and
     /// on a pump with no input form to name.
@@ -534,6 +540,26 @@ impl SessionCounters {
     pub fn note_transfer(&self) {
         self.transfer_activity.fetch_add(1, Ordering::Relaxed);
     }
+    /// #5345 — see [`crate::session_given::note`], which calls it. Whether it was
+    /// the first.
+    pub fn note_given(&self) -> bool {
+        !self.given.swap(true, Ordering::AcqRel)
+    }
+    /// #5345 — see [`Self::x_moves_count`], the field. Read as the session starts.
+    pub fn set_x_moves_count(&self, they_do: bool) {
+        self.x_moves_count.store(they_do, Ordering::Release);
+    }
+    pub fn x_moves_count(&self) -> bool {
+        self.x_moves_count.load(Ordering::Acquire)
+    }
+    /// #5345 — whether the session was given anything of this computer: noted, or
+    /// counted here for something else already, its files and what left the
+    /// clipboard. Read through [`crate::session_given::anything`].
+    pub fn given_anything(&self) -> bool {
+        self.given.load(Ordering::Acquire)
+            || self.transfer_activity.load(Ordering::Relaxed) > 0
+            || self.clipboard_from_host.read().count > 0
+    }
     /// FR-101 P4b-2 — what the controller has done in this session, as one
     /// comparable value: input sent, clipboard both ways, file transfer.
     /// The idle limit only asks whether it CHANGED since its last look; the
@@ -594,6 +620,17 @@ pub fn forget(session_id: ObjectId) {
 /// after the peer's drop forgot it would leak one per session.
 pub fn peek(session_id: ObjectId) -> Option<Arc<SessionCounters>> {
     registry().get(&session_id).map(|e| e.value().clone())
+}
+
+/// #4958 — `viewer_freezes` on the VP9 4:4:4 pump's heartbeats, its loop's and
+/// its encode stage's: the viewer's count so far, read as the FFmpeg pump's
+/// two read it (the viewer's window taken once a line). `None` with `stats`
+/// on its old path, and until a viewer that counts has reported.
+pub fn heartbeat_freezes(session_id: ObjectId, stats_new: bool) -> Option<u32> {
+    stats_new
+        .then(|| counters(session_id).take_viewer_window())
+        .flatten()
+        .and_then(|v| v.report.freezes)
 }
 
 #[cfg(test)]
@@ -1044,6 +1081,34 @@ mod tests {
         assert_eq!(w.windows, 0, "nothing came since");
         assert_eq!(w.report.dec, None);
         assert_eq!(w.report.painted, Some(120), "the counts carry on");
+        forget(s);
+    }
+
+    /// #4958 — the VP9 heartbeats' count: none before a viewer that counts, a
+    /// measured zero as zero, the count so far at every line whether or not a
+    /// report came since, and nothing with `stats` old.
+    #[test]
+    fn a_vp9_heartbeat_reads_the_viewers_freezes_so_far() {
+        use crate::media_window::ViewerReport;
+        let s = ObjectId::new();
+        let report = |freezes| ViewerReport {
+            freezes: Some(freezes),
+            ..Default::default()
+        };
+        assert_eq!(heartbeat_freezes(s, true), None, "no viewer that counts");
+        counters(s).note_viewer_report(report(0));
+        assert_eq!(heartbeat_freezes(s, true), Some(0), "measured, and none");
+        counters(s).note_viewer_report(report(1));
+        counters(s).note_viewer_report(report(3));
+        assert_eq!(heartbeat_freezes(s, false), None, "stats on its old path");
+        assert_eq!(heartbeat_freezes(s, true), Some(3), "the last report's");
+        assert_eq!(heartbeat_freezes(s, true), Some(3), "the count carries on");
+        let taken = counters(s).take_viewer_window().expect("a viewer");
+        assert_eq!(
+            taken.windows, 0,
+            "a line takes the window, as FFmpeg's does"
+        );
+        assert_eq!(taken.report.freezes, Some(3), "the FFmpeg line's reading");
         forget(s);
     }
 

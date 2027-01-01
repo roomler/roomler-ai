@@ -60,7 +60,7 @@ header whose value is marked sensitive: the daemon's control socket
 (`agents/roomlerd/src/signaling.rs:2449`), its central and regional DERP sockets
 (`agents/roomlerd/src/derp.rs:427`) and the CLI's tunnel-client socket. The URL
 names the role and the tenant only. The rule is one function in each client
-(`agents/roomlerd/src/ws_connect.rs:224`, `agents/roomler-cli/src/forward.rs:526`):
+(`agents/roomlerd/src/ws_connect.rs:229`, `agents/roomler-cli/src/forward.rs:546`):
 
 | The header-only dial hears | The client |
 |---|---|
@@ -78,14 +78,17 @@ meanwhile hears the header again the same day. The note is in memory, per
 process. A redial refused too notes nothing, so a refused credential is offered in
 the header first again next time. Each dial has its own 30 s limit
 (`WS_CONNECT_TIMEOUT`, `DERP_CONNECT_TIMEOUT`, and the CLI's `WS_DIAL_TIMEOUT`,
-new: the CLI's dial had none), so a dial that falls back can take two.
+new: the CLI's dial had none), so a dial that falls back can take two. The
+daemon's control connection also ends its attempt at the order to stop (#5369):
+the attempt has then failed and notes nothing, no outage, no carrier and no word
+on the token (`unless_stopped`, `agents/roomlerd/src/signaling.rs`).
 
 tungstenite writes a client's whole upgrade request at TRACE, the `Authorization`
 line included, and marking the value sensitive does not reach that line. The
 daemon's and the CLI's subscribers drop those lines whatever `RUST_LOG` asks
 (`upgrade_auth::may_log`, `crates/remote_control/src/upgrade_auth.rs:243`), with a
 global `filter_fn` beside the `EnvFilter` (`crates/agent-core/src/logging.rs:464`,
-`agents/roomler-cli/src/cli.rs:889`). Not a directive, on purpose: a fixed
+`agents/roomler-cli/src/cli.rs:917`). Not a directive, on purpose: a fixed
 `tungstenite=debug` would raise those crates above the default `warn`, and any
 target directive loses to a span-scoped one such as `[org]=trace`, which
 `EnvFilter` lets win.
@@ -173,7 +176,7 @@ sequenceDiagram
 | Moment | Where | What happens |
 |---|---|---|
 | Join | `ConferenceView.vue:701`, `stores/rooms.ts:274` `callConnectionId`, `:280` `joinCall`; server `call.rs:171`, `dao/room.rs:749` `join_participant` | The page waits up to `CALL_SOCKET_WAIT_MS` (`rooms.ts:264`, 10 s) for its socket's id (`stores/ws.ts:993` `waitForConnectionId`; the id comes with the `connected` frame, `ws.ts:410`), then starts the call and joins naming it. Past the bound it starts and joins nothing, and says why: "Failed to join call: Not connected to the server…" (`ConferenceView.vue:771`). A join on a connection that already holds a session closes that one first |
-| A join that fails | `ConferenceView.vue:796` `leaveFailedJoin` | The page goes back to "Ready to join?" and leaves nothing behind (#5274): the store's `leaveRoom` stops the camera and the microphone and leaves the media room, the page says why, and then `leaveCall` tells the server, once more after 2 s if that fails. The Join button waits for that leave, 5 s at most ([below](#a-media-worker-that-does-not-answer-5302)). Not when the session ended (the store has left by itself), and not without a socket (a leave with no id would close the person's sessions on other devices). The list of participants is not part of the join: the call opens, and a failed read of it is asked again after 2, 5 and 15 s (`:654` `readParticipants`). A refused camera, or none, is told by the first click, and the next click joins without it, to listen (`:717`) |
+| A join that fails | `ConferenceView.vue:796` `leaveFailedJoin` | The page goes back to "Ready to join?" and leaves nothing behind (#5274): the store's `leaveRoom` stops the camera and the microphone and leaves the media room, the page says why, and then `leaveCall` tells the server, once more after 2 s if that fails. The Join button waits for that leave, 5 s at most ([below](#a-media-worker-that-does-not-answer-5302)). Not when the session ended (the store has left by itself), and not without a socket (a leave with no id would close the person's sessions on other devices). The list of participants is not part of the join: the call opens, and a failed read of it is asked again after 2, 5 and 15 s (`:654` `readParticipants`). A refused camera, or none, is told by the first click, and the next click joins without it, to listen (`:717`). A join that the person's own leave ended is no failure, and the page says nothing (#5423): they hung up, or switched to another call, while the browser still asked for the camera (`leaveRoom('person')`, `stores/conference.ts:950`). When the server ended the call in that time, the page still says that the join failed |
 | One join at a time | `stores/conference.ts` `beginJoin`, `holdsRoom`; `ConferenceView.vue` `doJoin` | The newest join of the page is the only one. An earlier one that still runs has what it opened closed, stops at its next step and says nothing. Its own place in the call ends too, unless the newer join, or the call it opened, is in the same room. A camera could stay on after leaving a call that was joined twice |
 | A join right after a hang-up | `joinRoom`, `joinAsked` | The media room's answer does not name its join, and a connection gets the answers in the order of its joins. So a join first waits until the last one on the same connection has its answer or has waited its 10 s. Without that it could take that one's answer, and the call had no sound and no picture. A leave frees the place of a rejoin that still runs (`leaveRoom`), so the next call never waits for a request of it that hangs |
 | A shared screen | `stores/conference.ts:888` `startScreenShare` | Its picker and the server's answer both take their time, and what ends the share meanwhile wins (#5274): a hang-up, a rejoin (it brings another transport, which is what the share compares), or "Stop sharing" in the browser's own bar. The screen's track stops then, and nothing is said. A share that fails by itself stops the track too, and the page says why. One picker at a time |
@@ -369,7 +372,7 @@ sequenceDiagram
 | Whose connection a join may end | `media_gate::seat` (`crates/modules/conference/src/media_gate.rs:151`) | Only the caller's own seat in the room joined: the seat is resolved as this user's. Another person's connection, the caller's seat in another room, an id that names no one, and the joining connection itself are left as they are. The page names only a connection its own media rode, so a second device or tab of the same person is never named. The old seat ends after the new one exists, so a person at the plan's participant limit still counts as present |
 | The person's choices | `sendCamera`, `stores/conference.ts:652` and `:675` | A microphone or camera the person turned off is off before its track is produced, so not one frame of it goes out. Its producer is then paused and announced, as the person's own toggle does. The person's own preview starts with the camera off as well. A first join starts unmuted with the camera on, because every leave resets both, so there this changes nothing |
 | One at a time | `rejoin` | A trigger while a rejoin runs makes it run once more when it ends, if the socket changed under it or the room moved pods again, up to 3 passes (`REJOIN_PASSES_MAX`, `stores/conference.ts:31`). A folded room overrides a pending socket change: its pass runs even on the socket the call already rides. At the cap, with the socket changed again or the room moved again, the page leaves the call with the snackbar below (`:1120`), rather than rest on a connection that is gone |
-| A leave wins | `callEpoch` (`stores/conference.ts:184`), moved by every leave (`:950`); `undo` (`:1241`) | The person's Leave, or the server's `room:call_ended`, stops a rejoin in flight. The rejoin undoes only its own steps: the media it brought up, the camera it opened and the session it opened, never a call the person joined since, or is joining |
+| A leave wins | `callEpoch` (`stores/conference.ts:184`), moved by every leave (`:949`); `undo` (`:1241`) | The person's Leave, or the server's `room:call_ended`, stops a rejoin in flight. The rejoin undoes only its own steps: the media it brought up, the camera it opened and the session it opened, never a call the person joined since, or is joining |
 | Who brings the camera (#5280) | `rejoin` (`stores/conference.ts:1095`), `produceLocalMedia` (`:589`) | The browser's camera question can stay open for minutes, and the socket can come back meanwhile. The rejoin runs at once then, or the server would hold no part of the call for this page. It brings back only what the page had when it began: with no camera stream it asks for none. The page's first join, which asked, waits for the rejoin and sends on the transport that one brought up. A rejoin that starts while the first join already sends takes the camera over, and its outcome is that join's. A person who joined to listen has no stream either, so they stay in the call and are not asked. One whose camera is switched off has a stream. A rejoin that had a camera opens it again, and some browsers ask the person again then |
 | A failed rejoin | `stores/conference.ts:1295` | The page leaves the call as a leave does, and tells the person why: "The call dropped with the connection, and joining it again failed: …" Not when the socket came back once more, or the room moved once more, while that pass ran: the next pass follows it, within the three |
 | A folded media room | `handleRoomClosed`, taken from the start of the join (`joinRoom`) to the leave (`leaveRoom`) | `media:room_closed` with `rehomed` goes through the same store rejoin, from the call page and the mini view alike: the store takes the message itself while in a call. A roll can fold the room and end the socket together, and that runs one rejoin, not two joins. On the socket the call already rides, it asks for the media alone ([#5325](#a-pod-that-stops-gives-its-calls-away-5325)) |
@@ -1416,7 +1419,7 @@ tag is a deliberate wire break.
 | Relay / DERP | `rc:relay.regions` · `.probe_report` · `.derp_ticket_request`/`.derp_ticket` | Multi-region PoP selection + ticket auth for standalone DERP relays |
 | Fleet RPC | `rc:rpc.exec` · `.cancel` · `.result` · `.request` · `.response` | Remote command execution over the control WS (see [fleet-rpc.md](fleet-rpc.md)) — capability-gated via `AgentCaps.rpc` |
 | Overlay key rotation | `rc:agent.key_rotate` → `rc:agent.key_rotated` | An **order** to re-mint the device's overlay key, never a delivery: the order carries no key material (test-locked), the report carries public keys only and is sent on every outcome, refusals included, then re-sent on the next session. One order waits with no report: on an `[[orgs]]` entry of root's daemon on a Mac whose overlay is off, while the host holds live work (FR-155 P3-3; see [overlay-key-rotation.md](overlay-key-rotation.md)) — capability-gated via `AgentCaps.rpc` (`key-rotate`), never sent blind |
-| Retired with FR-90 (FR-137) | `rc:hive.*` · `rc:vault.*` · `rc:knowhow.*`, and the user socket's `hive:*` | **Reserved, never reused.** A 0.4.199 agent, or a tab opened before FR-90 was parked, still sends and expects frames under them, so a new tag named into one would feed a build that means something else by it. The same holds for FR-90's 21 `RpcCap` spellings, which such an agent keeps advertising and which match by equality, and for the module ids `hive`, `vault`, `knowhow`. The lists are `RETIRED_RPC_VERBS` (`crates/remote_control/src/models.rs:1418`), `RETIRED_RC_TAG_FAMILIES` (`:1447`), `RETIRED_USER_WS_NAMESPACES` (`:1452`) and `RETIRED_MODULE_IDS` (`:1456`), locked by `retired_rpc_verbs_are_never_reused` (`:9494`), `retired_wire_families_and_module_ids_are_never_reused` (`:9563`) and a frozen 0.4.199 hello (`a_0_4_199_hello_with_the_retired_words_still_parses`, `crates/remote_control/src/signaling.rs:5525`). The checklist: [retired-names.md](retired-names.md#reserved-after-fr-90-was-parked-fr-137) |
+| Retired with FR-90 (FR-137) | `rc:hive.*` · `rc:vault.*` · `rc:knowhow.*`, and the user socket's `hive:*` | **Reserved, never reused.** A 0.4.199 agent, or a tab opened before FR-90 was parked, still sends and expects frames under them, so a new tag named into one would feed a build that means something else by it. The same holds for FR-90's 21 `RpcCap` spellings, which such an agent keeps advertising and which match by equality, and for the module ids `hive`, `vault`, `knowhow`. The lists are `RETIRED_RPC_VERBS` (`crates/remote_control/src/models.rs:1418`), `RETIRED_RC_TAG_FAMILIES` (`:1447`), `RETIRED_USER_WS_NAMESPACES` (`:1452`) and `RETIRED_MODULE_IDS` (`:1456`), locked by `retired_rpc_verbs_are_never_reused` (`:9494`), `retired_wire_families_and_module_ids_are_never_reused` (`:9563`) and a frozen 0.4.199 hello (`a_0_4_199_hello_with_the_retired_words_still_parses`, `crates/remote_control/src/signaling.rs:5545`). The checklist: [retired-names.md](retired-names.md#reserved-after-fr-90-was-parked-fr-137) |
 
 ### Remote-desktop session setup
 
@@ -1514,12 +1517,12 @@ UDP-blocked:
     `rc:relay.regions` list on a connection that names a regional relay asks for
     an admission ticket, whatever ticket the org loop's slot already holds, and no
     later list on that connection asks again (`DerpTicketConn::on_regions`,
-    `agents/roomlerd/src/relay_probe.rs:176`, from the arm at
-    `agents/roomlerd/src/signaling.rs:6664`). The arm that takes the reply fills the
+    `agents/roomlerd/src/relay_probe.rs:183`, from the arm at
+    `agents/roomlerd/src/signaling.rs:6666`). The arm that takes the reply fills the
     slot, which the regional dialer reads at each connect attempt
     (`agents/roomlerd/src/derp.rs:367`), and schedules the ticket's renewal on the same
     connection, at about 90 % of its remaining validity
-    (`agents/roomlerd/src/signaling.rs:6706`, `relay_probe.rs:193`).
+    (`agents/roomlerd/src/signaling.rs:6708`, `relay_probe.rs:200`).
     The renewal ends with its connection, so a later connection's ask never waits on
     it. So while a daemon is connected it holds a regional relay ticket that has not
     ended, after any number of reconnects, and the tickets minted stay about one per
@@ -1636,7 +1639,7 @@ first Ping one period in, and say why in their own two lines
   within one period of `rc.presence_sweep_secs` (30 s by default, never under 5 s) and
   5 s more, whatever the token rotation says (#4704). Once a period the pod reads the
   rows of the device sockets it holds, on the primary in one query
-  (`AgentDao::row_liveness_on_the_primary`, `crates/services/src/dao/agent.rs:1742`),
+  (`AgentDao::row_liveness_on_the_primary`, `crates/services/src/dao/agent.rs:1745`),
   and each entry takes its verdict (`verdict`,
   `crates/modules/fleet/src/generation_check.rs:232`). A removed row's connection is told
   the removal's `rc:goodbye AgentDeleted` and ends `by=removed` 5 s on, through the step
@@ -1649,7 +1652,7 @@ first Ping one period in, and say why in their own two lines
   fails ends nothing, a row of another tenant is left as it is with a warning, and an end
   takes the entry only while it holds the connection the round read. The presence
   writes match only a row a registration admits, live and not quarantined
-  (`AgentDao::admitted`, `crates/services/src/dao/agent.rs:1790`): the hello's, the
+  (`AgentDao::admitted`, `crates/services/src/dao/agent.rs:1793`): the hello's, the
   teardown's `Offline`, `mark_status`, a pod's shutdown and the heartbeat's `Online`. So
   none of them changes the `status` of a removed or a quarantined row; the heartbeat
   writes its other fields on such a row as on any other. `rc.row_liveness_check`
@@ -1716,7 +1719,7 @@ receive deadline:
 | The answer | Any frame from the server, whatever it holds, a `pong` or a push (`:397`). The `pong` goes to every socket of the person on the pod (`crates/core/src/ws/dispatcher.rs:34`, a local broadcast), so another tab's `pong` can answer this tab's ping. It is still a frame on this socket, which is all the rule asks: the broadcast needs no change on the rule's account. |
 | The deadline | 60 s, two ping periods, for the page's own periodic ping (`WS_DOWNWARD_DEADLINE_MS`, `:75`); 30 s for a ping someone waits on (`WS_DOWNWARD_ASKED_DEADLINE_MS`, `:84`). It is a round trip, not the downward leg alone. The server makes the `pong` in its read loop, behind any upward frame it is still handling. Its 30 s send deadline (`USER_SOCKET_SEND_DEADLINE`, `crates/core/src/ws/writer.rs:65`) ends when the pod's socket takes the frame, and the pod's and the ingress's buffers and the link come after it. So a healthy socket can take past 30 s: a large frame ahead of the `pong` on a slow link, or TCP's backoff after a mobile outage. The check nobody waits on gets two periods, near the agent's own 80 s, because a redial costs the page a resync and a call a rejoin. |
 | Past it | The page ends the socket, its handlers off first, and dials again after a random wait of up to 2 s (`:522` `downwardDead`; `WS_DOWNWARD_REDIAL_JITTER_MS`, `:163`), so the pages of a pod that stalled do not all dial again in one wave. The new socket's `connected` frame is a re-connect (`ws:reconnected`). The shell fetches what no push could bring, every feature sees its socket go and come back as at any redial, and a call on the page joins again on the new connection ([above](#a-call-follows-its-pages-socket-5041), with its switch `roomler-call-rejoin`). The close goes up the leg that still works, so the server lets go of what the dead socket held (a remote-control session it made and could not answer into ends at the close). |
-| A feature that waited in vain | `checkDownward()` (`:678`) asks at once instead of at the next ping, held to 30 s. It tightens a periodic ping's question that is due later, and never asks twice. The remote-control viewer calls it when its 4 s request bound fires (`ui/src/composables/useRemoteControl.ts:5958`), so a dead socket is ended within 34 s of the first unanswered request. |
+| A feature that waited in vain | `checkDownward()` (`:678`) asks at once instead of at the next ping, held to 30 s. It tightens a periodic ping's question that is due later, and never asks twice. The remote-control viewer calls it when its 4 s request bound fires (`ui/src/composables/useRemoteControl.ts:5248`), so a dead socket is ended within 34 s of the first unanswered request. |
 | How soon | Within 90 s of the leg going dead with no feature asking (a ping just answered: the next goes 30 s later, with its 60 s); within 30 s of a `checkDownward` or of the page coming into view; within 30 s of the open for a socket that never brings its `connected` frame, or 60 s or 120 s after sockets in a row that missed theirs (#5049); within 30 s of the dial for a socket that never opens, by the same count (#5052). Then the redial, within 2 s. |
 | Before the `connected` frame (#5049) | The page pings only once it has the server's `connected` frame (`markConnected`, `ws.ts:452`), so until then no ping's deadline runs. The socket's open arms a deadline of its own for that frame (`onopen`, `:392`; `awaitConnected`, `:623`): 30 s (`WS_CONNECTED_DEADLINE_MS`, `:116`), twice the last for each socket in a row that missed its frame, up to 120 s (`connectedDeadlineMs`, `:153`), cleared by the `connected` frame and by nothing else the server says. Past it the page ends the socket and dials again as above, after the same jitter (`connectedLate`, `:655`; `redialDead`, `:534`). The socket that connects next is a re-connect for the shell only if the page was connected before. `checkDownward` asks nothing of such a socket (`:679`): the open's wait came first, one period as an ask's would be, and longer only while sockets in a row miss their frame, when a new socket would meet the same held server. |
 | Before the open (#5052) | A dial whose upgrade is never answered stays `CONNECTING`, with no open and no close, so neither of the deadlines above runs on it. The dial arms a deadline for its open (`awaitOpen`, `ws.ts:384`, `:565`): the wait #5049 gives the frame, by the same count (`connectedDeadlineMs`, `:153`). The open clears it and arms #5049's in its place (`opened`, `:590`). Past it the page ends the dial, its handlers off first, and dials again after the same jitter (`openLate`, `:606`; `redialDead`, `:534`), and the dial counts as a socket that missed its frame ([below](#before-the-open-5052)). |
@@ -1865,7 +1868,7 @@ sequenceDiagram
 | Switch | #5041's `roomler-ws-downward-liveness` = `'0'` (`WS_DOWNWARD_LIVENESS_KEY`, `:176`), read at the dial: no wait, as before. |
 | Hidden page | A page hidden at the dial arms none, going hidden drops it, and back in view a dial still connecting gets its whole wait from then, with the count kept (`onVisibility`, `:694`). |
 | No redial storm | The Chromium pages of a pod that answers no dial dial after 30 s, 60 s, then every 120 s, each plus the jitter: 7 dials in ten minutes, never two within one period. The cap, 120 s, is under Chromium's 240 s, so the page and not the browser ends each held dial. A browser whose own handshake timeout is shorter than the page's wait ends each held dial first (Firefox: 20 s, [above](#before-the-open-5052)), and the page dials again after the close's 3 s, as before #5052. Since the server half, a pod whose tenant read cannot answer refuses each dial that names an org at 20 s, inside the page's wait, so every browser's page dials again after the close's 3 s, uncounted: about 26 dials in ten minutes for each page, Chromium's as Firefox's, against 7 from the page's wait alone, until #5069 counts such a close as a miss. In return no upgrade the server holds outlives 20 s, where an upgrade the page had given up on could hold its read for as long as the stall lasted. |
-| The remote-control viewer | Its pre-flight waits 5 s for a connected socket (`RC_PREFLIGHT_WS_WAIT_MS`, `ui/src/composables/useRemoteControl.ts:357`, `:10828-10829`), then sends into the dial, which drops the request. Its ladder finds no connected socket and waits for one (`ws_down`, `:10474`), until the status watcher fires the retry (`:10599-10600`). The store ends the dial 30 s after it went out, and the request rides the next socket the moment it connects. |
+| The remote-control viewer | Its pre-flight waits 5 s for a connected socket (`RC_PREFLIGHT_WS_WAIT_MS`, `ui/src/composables/useRemoteControl.ts:356`, `:9816-9817`), then sends into the dial, which drops the request. Its ladder finds no connected socket and waits for one (`ws_down`, `:9445`), until the status watcher fires the retry (`:9581-9582`). The store ends the dial 30 s after it went out, and the request rides the next socket the moment it connects. |
 | What it leaves | The page cannot tell the server's 503 from any other failed handshake, so a refusal of the bound is not counted as a miss and a held read costs each page a dial every 23 s, until #5069. Past the read, the path to the 101 (the budget, the upgrade) waits on no database call. |
 
 The cells are `ui/src/__tests__/stores/wsDownwardLiveness.spec.ts` (`#5052:`) and, for
@@ -1991,7 +1994,7 @@ it what it sees and goes on: the probe, each first frame, the connection's end, 
 | Step | Code |
 |---|---|
 | The hello says `ws-handover`, unless the device's key says `off` | `Handover::began` (`agents/roomlerd/src/handover.rs:907`), read once per connection (`agents/roomlerd/src/signaling.rs:2507`) |
-| The server's word arrives, silence is `off`, and a word the hello did not ask for is not stored | the `rc:agent.handover` arm (`agents/roomlerd/src/signaling.rs:6647`), `Handover::server_said` (`agents/roomlerd/src/handover.rs:917`) |
+| The server's word arrives, silence is `off`, and a word the hello did not ask for is not stored | the `rc:agent.handover` arm (`agents/roomlerd/src/signaling.rs:6649`), `Handover::server_said` (`agents/roomlerd/src/handover.rs:917`) |
 | The probe starts a race where both say `shadow` or more | the MAJOR arm (`agents/roomlerd/src/signaling.rs:3261`), `Handover::probe` (`agents/roomlerd/src/handover.rs:1078`) |
 | The old socket's first frame, and its first pong that answers the probe's own ping | `Handover::frame` (`agents/roomlerd/src/handover.rs:952`), at the loop's four receive arms |
 | The connection's end, stamped when its exit is named | `SessionTable::end_connection` (`agents/roomlerd/src/session_table.rs:1651`), taken by `run` (`agents/roomlerd/src/signaling.rs:1734`) |
@@ -2007,7 +2010,7 @@ at that moment. It marks no token refused or accepted: a refusal there is a fact
 record, and only the loop's own dial decides what the other loops do with the token.
 
 It also carries the token only the way this endpoint's dials carry it at that moment
-(`dial_as_noted`, `agents/roomlerd/src/ws_connect.rs:257`). Where a path
+(`dial_as_noted`, `agents/roomlerd/src/ws_connect.rs:262`). Where a path
 drops the `Authorization` header, the loop's own dial tries once more with the token in the
 URL and notes the endpoint for 6 h. A replacement nothing depends on does neither: it is
 refused, and no token went into a URL for a socket that was thrown away. A failed
@@ -2081,7 +2084,7 @@ only where both say `act` ([what a device is told](#how-an-agent-socket-ended-35
 
 | Whose | Switch | Values | Takes effect |
 |---|---|---|---|
-| the device's | `control_ws_handover` in its config (`roomler config set control_ws_handover off`; `crates/agent-core/src/config_surface.rs:758`). The device's own: the server can never write it (`agents/roomlerd/src/remote_config.rs:229`) | `shadow` (unset, the default) · `act` · `off` | `off`, and `act` after `shadow`: at the next network change, with no restart (`RemoteConfigServices::control_ws_handover`, `agents/roomlerd/src/remote_config.rs:564`). Anything after `off`: at the device's next connection, when its hello says the verb |
+| the device's | `control_ws_handover` in its config (`roomler config set control_ws_handover off`; `crates/agent-core/src/config_surface.rs:758`). The device's own: the server can never write it (`agents/roomlerd/src/remote_config.rs:229`) | `shadow` (unset, the default) · `act` · `off` | `off`, and `act` after `shadow`: at the next network change, with no restart (`RemoteConfigServices::control_ws_handover`, `agents/roomlerd/src/remote_config.rs:572`). Anything after `off`: at the device's next connection, when its hello says the verb |
 | the server's | `rc.control_ws_handover` (`ROOMLER__RC__CONTROL_WS_HANDOVER`) | `shadow` (the default) · `off` · `act` | at each device's next connection, after a server restart |
 
 A device told `act` by its server does `act` only where its own key says `act` too, and
@@ -2186,7 +2189,7 @@ sequenceDiagram
 - Beside sockets that keep opening and dropping, the loop dials through the wake at most
   once every 10 s (`PATH_WAKE_SPACING`). The limit is the loop's own. The relay redials
   1 s only after a session that lived 10 s, and after a shorter one it waits its ladder's
-  next step, up to 10 s (#4802, `agents/roomlerd/src/derp.rs:661`, `:632`).
+  next step, up to 10 s (#4802, `agents/roomlerd/src/derp.rs:664`, `:635`).
 - A MAJOR network change still ends the wait at once, as before.
 
 **What it can add.** A dial that ran out its 30 s is one with no HTTP answer, whether it
@@ -2197,8 +2200,8 @@ socket that stays up counts once, so this takes a second socket that keeps dropp
 
 | Step | Code |
 |---|---|
-| Each upgrade the dial completes counts once for its `host:port`, on every path of the dial. A refusal, an I/O failure and a timeout count nothing | `connect` (`agents/roomlerd/src/ws_connect.rs:343`), `upgraded` (`:400`) |
-| A loop listens to its server's count where the switch is on | `upgrades_to` (`agents/roomlerd/src/ws_connect.rs:390`), at the top of `run` (`agents/roomlerd/src/signaling.rs:1554`) |
+| Each upgrade the dial completes counts once for its `host:port`, on every path of the dial. A refusal, an I/O failure and a timeout count nothing | `connect` (`agents/roomlerd/src/ws_connect.rs:367`), `upgraded` (`:424`) |
+| A loop listens to its server's count where the switch is on | `upgrades_to` (`agents/roomlerd/src/ws_connect.rs:414`), at the top of `run` (`agents/roomlerd/src/signaling.rs:1554`) |
 | The count is read as seen when an attempt starts | `agents/roomlerd/src/signaling.rs:1694` |
 | A dial that ends with no HTTP answer is marked, by the last answer where #3656's one redial in the query form followed a refusal, and its log text stays today's | `got_no_http_answer` (`agents/roomlerd/src/signaling.rs:755`), `dial_failed` (`:766`), `NoHttpAnswer` (`:728`), at the dial (`:2430`) and its timeout (`:2433`) |
 | The wait's arm, and the moment it moves the dial to | the arm (`agents/roomlerd/src/signaling.rs:2103`), `path_wake_after` (`:711`), `PATH_WAKE_SPACING` (`:703`) |
@@ -2213,7 +2216,7 @@ signaling: a socket of this daemon reached the server, so the reconnect wait is 
 **The switch.** `ws_path_wake` in the device's config, on unless set off
 (`roomler config set ws_path_wake off`, or `ROOMLERD_WS_PATH_WAKE=0`;
 `crates/agent-core/src/config_surface.rs:734`). Each loop reads it once, when it starts
-(`path_wake_from_config`, `agents/roomlerd/src/ws_connect.rs:366`), so a change takes
+(`path_wake_from_config`, `agents/roomlerd/src/ws_connect.rs:390`), so a change takes
 effect at the next restart. It is the device's own, as `ws_flat_redial` is: the server's
 remote config has no such field.
 
@@ -2266,7 +2269,7 @@ flowchart LR
 | `cause` | its fields | what ended the socket |
 |---|---|---|
 | `close` | `code`, `reason` (quoted) | the device sent a close frame with a status code |
-| `close_no_frame` | — | a close frame with no status code: the daemon's own clean stop, on a service stop, a restart or an update (`agents/roomlerd/src/signaling.rs:2895`), and since #4774 its end on the server's `rc:goodbye`, once its peers have ended (`end_on_goodbye`, `:10346`). So a told device whose row was removed or quarantined ends its socket this way before the 5 s of `removed` or `quarantined` (below) pass; before #4774 that line read `cause=error kind=eof`. A replaced connection's line still reads `by=replaced`: the Hub cancels its loop at once, before the daemon's close can arrive. Since #4780 a key rotation's end reads this way too, after the device's report and the end of its peers (`end_on_key_rotation`, `:10364`); before #4780 that line read `cause=error kind=eof`. Every such close goes through `close_control_socket` (`:10399`): after the frame the daemon reads on, and drops what it reads, until the pod answers, which it does by ending the socket once this line is written; for 2 s at most (`CLOSE_ANSWER_WITHIN`, `:10378`), within `WS_SEND_TIMEOUT` with the send. A socket dropped with input it has not read is reset on Linux and on Windows, and the reset discards a close that still waits in the device's kernel behind bytes the far end has not acknowledged; read to the answer, the drop leaves nothing unread and ends the socket after the close. The rotation's side: [overlay-key-rotation.md](overlay-key-rotation.md#how-a-rotations-end-reads-on-the-pod-4780) |
+| `close_no_frame` | — | a close frame with no status code: the daemon's own clean stop, on a service stop, a restart or an update (`agents/roomlerd/src/signaling.rs:2895`), and since #4774 its end on the server's `rc:goodbye`, once its peers have ended (`end_on_goodbye`, `:10348`). So a told device whose row was removed or quarantined ends its socket this way before the 5 s of `removed` or `quarantined` (below) pass; before #4774 that line read `cause=error kind=eof`. A replaced connection's line still reads `by=replaced`: the Hub cancels its loop at once, before the daemon's close can arrive. Since #4780 a key rotation's end reads this way too, after the device's report and the end of its peers (`end_on_key_rotation`, `:10366`); before #4780 that line read `cause=error kind=eof`. Every such close goes through `close_control_socket` (`:10401`): after the frame the daemon reads on, and drops what it reads, until the pod answers, which it does by ending the socket once this line is written; for 2 s at most (`CLOSE_ANSWER_WITHIN`, `:10380`), within `WS_SEND_TIMEOUT` with the send. A socket dropped with input it has not read is reset on Linux and on Windows, and the reset discards a close that still waits in the device's kernel behind bytes the far end has not acknowledged; read to the answer, the drop leaves nothing unread and ends the socket after the close. The rotation's side: [overlay-key-rotation.md](overlay-key-rotation.md#how-a-rotations-end-reads-on-the-pod-4780) |
 | `error` | `kind`, `error` (quoted) | the read failed; `kind` below |
 | `liveness_deadline` | `elapsed_s` | no frame for longer than `rc.ws_rx_deadline_secs` (90 s by default): a half-open socket, reaped (`socket.rs:749`). The check runs on a tick, so `elapsed_s` reads past the deadline |
 | `send_deadline` | — | a write to the device did not complete within its send deadline, 30 s plus the write's size at 32 KiB/s ([above](#connection-hygiene), #4675): a lost link. The loop sees the writer's end in the arm right after the cancel's (`socket.rs:734`), and the device dials again |
@@ -2365,7 +2368,7 @@ socket only on a connection whose server said it accepts one. A device that can 
 says the `ws-handover` verb in its hello (`RpcCap::WsHandover`,
 `crates/remote_control/src/models.rs:1269`), and the server answers after the
 registration with `rc:agent.handover {level}` (`ServerMsg::AgentHandover`,
-`crates/remote_control/src/signaling.rs:2776`; the send, `socket.rs:411`). The level is
+`crates/remote_control/src/signaling.rs:2784`; the send, `socket.rs:411`). The level is
 the server's `rc.control_ws_handover` setting (`crates/config/src/settings.rs:1174`), one
 word of `Level` (`crates/remote_control/src/handover.rs:21`):
 
@@ -2407,7 +2410,7 @@ device?)`. A row that is gone is answered there as the upgrade answers a removed
 
 Then, whatever the rotation says, every registration runs in one order (#4685):
 
-1. **The admit.** The Hub takes the connection (`register_agent_resuming`, `socket.rs:260`),
+1. **The admit.** The Hub takes the connection (`register_agent_resuming`, `socket.rs:262`),
    and the connection's writer starts (`:292-295`).
 2. **The row, on the primary.** The registration reads the device's row
    (`registration_row`, `socket.rs:1698`) and judges it as the upgrade does
@@ -2431,7 +2434,7 @@ writes the row before its kick, on every pod
 ([`device-credentials.md`](device-credentials.md#a-registration-reads-the-row-after-its-admit-4685)),
 so in any order of a removal and a registration the device's connection ends the same way.
 
-The hello's write of the row comes before step 1 (`socket.rs:189-206`). It matches only a row
+The hello's write of the row comes before step 1 (`socket.rs:190-208`). It matches only a row
 that is live and not quarantined (`AgentDao::update_hello`,
 `crates/services/src/dao/agent.rs:683`), so on a removed or quarantined row it writes nothing,
 and step 2 reads such a row as it was.

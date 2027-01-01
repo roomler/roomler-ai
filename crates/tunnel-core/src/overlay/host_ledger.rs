@@ -97,6 +97,12 @@ pub(crate) fn parse_forwarding_report(out: &str) -> Vec<FwdTarget> {
 #[cfg(any(windows, test))]
 const MOST_OWED: usize = 16;
 
+/// #5310 — how often Windows is asked to switch an owed interface off where it does not
+/// say what came of it. Behind that it is let go: asked for ever, it would switch off
+/// what another program has turned on since.
+#[cfg(any(windows, test))]
+const MOST_ASKED: u32 = 3;
+
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Hold {
@@ -114,6 +120,11 @@ pub(crate) struct ForwardingHolds {
     /// oldest first: a revert's program was not started, or (#5050) a purge found
     /// no adapter for that GUID, so it waits until the adapter is back.
     owed: Vec<String>,
+    /// #5310 — how often Windows was asked to switch one off and did not say whether it
+    /// is ([`MOST_ASKED`]). Whoever owes or settles it within this run leaves the count
+    /// as it is. It ends with an answer, or with a router that turns it on again. It is
+    /// not in the ledger, so a new start begins at one again.
+    asked: BTreeMap<String, u32>,
 }
 
 #[cfg(any(windows, test))]
@@ -124,6 +135,7 @@ impl ForwardingHolds {
         Self {
             by_identity: BTreeMap::new(),
             owed: Vec::new(),
+            asked: BTreeMap::new(),
         }
     }
 
@@ -142,6 +154,26 @@ impl ForwardingHolds {
         self.owed.retain(|id| !identities.contains(id));
     }
 
+    /// #5310 — Windows has answered for these: nothing of them is owed.
+    pub(crate) fn answered(&mut self, identities: &[String]) {
+        self.settle(identities);
+        self.asked.retain(|id, _| !identities.contains(id));
+    }
+
+    /// #5310 — Windows was asked to switch these off and did not say whether they are.
+    /// They stay owed, but for those that it was asked for [`MOST_ASKED`] times by now:
+    /// these are let go, and returned.
+    pub(crate) fn unanswered(&mut self, identities: &[String]) -> Vec<String> {
+        let mut enough = identities.to_vec();
+        enough.retain(|id| {
+            let asked = self.asked.entry(id.clone()).or_default();
+            *asked += 1;
+            *asked >= MOST_ASKED
+        });
+        self.settle(&enough);
+        enough
+    }
+
     #[cfg(windows)]
     pub(crate) fn owed(&self) -> Vec<String> {
         self.owed.clone()
@@ -151,7 +183,7 @@ impl ForwardingHolds {
     /// be switched off forwards because we turned it on.
     pub(crate) fn hold(&mut self, t: &FwdTarget) {
         let owed = self.owed.len();
-        self.settle(std::slice::from_ref(&t.identity));
+        self.answered(std::slice::from_ref(&t.identity));
         let ours = self.owed.len() < owed;
         self.by_identity
             .entry(t.identity.clone())
@@ -482,6 +514,9 @@ pub(crate) fn pin_record(ip: std::net::IpAddr) -> Option<PinRecord> {
 ///
 /// #5050 — a stop's own revert of a Windows router comes first, within a bound,
 /// and clears what it undid. What it did not undo is left alone and recorded.
+///
+/// #5310 — an exit's. A start undoes a Windows router beside itself:
+/// [`purge_at_start`].
 pub fn purge() {
     let router_undone = super::nat::wait_for_stop_revert();
     let on_disk = HostLedger::load().due(router_undone);
@@ -498,6 +533,34 @@ pub fn purge() {
     let mut ledger = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
     ledger.purged(router_undone, left);
     ledger.store();
+}
+
+/// #5310 — [`purge`] for a start, which waits for no PowerShell. A Windows router's
+/// half is undone on a thread of its own: on a busy PC that took 89 s, and the device
+/// was offline for as long. Until Windows has answered for it no router is set up
+/// (`nat::way_is_clear`), for a late removal would take the new instance out.
+///
+/// It is this run's record from here on, and stays until it is undone, so an end of
+/// this run at any point leaves it to the next start. The rest is undone here and now:
+/// a leftover pin can keep the control connection from its server.
+pub fn purge_at_start() {
+    purge_beside_the_start(&HostLedger::load());
+}
+
+pub(super) fn purge_beside_the_start(on_disk: &HostLedger) {
+    if on_disk.is_empty() {
+        return;
+    }
+    super::pf::purge(&on_disk.pf);
+    #[cfg(feature = "overlay-l3")]
+    super::tun::purge_pins(&on_disk.pins);
+    let (nat, forwarding) = super::nat::owe_an_earlier_runs(&on_disk.nat, &on_disk.forwarding);
+    {
+        let mut ledger = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+        ledger.purged(true, RouterLeft { nat, forwarding });
+        ledger.store();
+    }
+    super::nat::undo_an_earlier_runs();
 }
 
 impl HostLedger {
@@ -926,6 +989,38 @@ mod tests {
         holds.settle(&[id(GUID_A)]);
         assert!(holds.forwarding_guids().is_empty());
         assert_eq!(holds.release_all(), ["if:9"], "the stop has the index too");
+    }
+
+    /// #5310 — Windows does not say whether an interface is off: it is asked three times
+    /// in all, whoever owes it in between. A new debt has three again: one behind an
+    /// answer, or behind a router that turned it on again.
+    #[test]
+    fn an_interface_that_windows_does_not_answer_for_is_asked_for_three_times() {
+        let (a, b) = ([format!("guid:{GUID_A}")], [format!("guid:{GUID_B}")]);
+        let none: [String; 0] = [];
+        let mut holds = ForwardingHolds::default();
+        let three = |holds: &mut ForwardingHolds| {
+            for _ in 0..2 {
+                holds.owe(&a);
+                assert_eq!(holds.unanswered(&a), none);
+                assert_eq!(holds.forwarding_guids(), [GUID_A], "still owed");
+                holds.settle(&a);
+                holds.owe(&a);
+            }
+            assert_eq!(holds.unanswered(&a), a, "the third");
+            assert!(holds.forwarding_guids().is_empty());
+        };
+        three(&mut holds);
+        holds.owe(&a);
+        assert_eq!(holds.unanswered(&a), a, "not from the first again");
+        holds.hold(&target(GUID_A, "Disabled"));
+        assert!(holds.release(&a[0]));
+        three(&mut holds);
+        holds.answered(&a);
+        three(&mut holds);
+
+        holds.owe(&b);
+        assert_eq!(holds.unanswered(&b), none, "each has its own count");
     }
 
     /// An adapter that never comes back keeps its entry, so there is a bound:

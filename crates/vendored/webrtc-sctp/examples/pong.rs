@@ -67,6 +67,7 @@ async fn main() -> Result<(), Error> {
         max_receive_buffer_size: 0,
         max_message_size: 0,
         max_packet_size: 0,
+        loss_recovery: false,
         name: "server".to_owned(),
     };
     let a = Association::server(config).await?;

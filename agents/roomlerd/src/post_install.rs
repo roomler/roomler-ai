@@ -142,7 +142,7 @@ mod rolled_back_mode;
 mod failed_lately;
 pub(crate) use failed_lately::first_check_held;
 #[cfg(target_os = "windows")]
-pub(crate) use failed_lately::last_update_failed;
+pub(crate) use failed_lately::last_update;
 
 /// #5362 — the process that started this watcher, which a per-user relaunch waits
 /// for.
@@ -1511,6 +1511,13 @@ const USER_DAEMON_FIRST_WAIT: Duration = Duration::from_secs(120);
 #[cfg(any(target_os = "windows", test))]
 const USER_DAEMON_RUNG_WAIT: Duration = Duration::from_secs(30);
 
+/// #5378 — when the first rung asks the task a second time, within its
+/// [`USER_DAEMON_RUNG_WAIT`]. The daemon a rollback started has ended by then: it
+/// leaves before it does anything, and was gone about a second after the first
+/// request where that was read.
+#[cfg(any(target_os = "windows", test))]
+const USER_DAEMON_ASK_AGAIN: Duration = Duration::from_secs(3);
+
 /// How often the ladder looks.
 #[cfg(any(target_os = "windows", test))]
 const USER_DAEMON_LOOK_EVERY: Duration = Duration::from_secs(1);
@@ -1588,6 +1595,13 @@ fn rung_answer(rung: &str, answer: Result<(), String>) -> String {
 /// `so_far` gets that for the record after [`starter::ENDS_WITHIN`], and once more
 /// right before a daemon is started (`failed_lately`'s rule). Past the whole wait
 /// the task is registered again, for its own starts, which come later.
+///
+/// #5378 — the task answers "started" to a start it drops, and it drops every one
+/// while a daemon of its own is still ending: the one a rollback started, which
+/// leaves again (`daemon_error::InstallInFlight`). So where the task took the first
+/// rung's start and no daemon is up after [`USER_DAEMON_ASK_AGAIN`], it is asked once
+/// more, within the same wait. A daemon that is only slow to come up is the task's one
+/// instance (`IgnoreNew`), and the task drops that second start.
 #[cfg(any(target_os = "windows", test))]
 fn relaunch_user_daemon(
     went_through: bool,
@@ -1615,7 +1629,7 @@ fn relaunch_user_daemon(
         so_far(&down(&rungs));
         #[allow(
             clippy::unchecked_time_subtraction,
-            reason = "two constants, 240 s and 30 s"
+            reason = "two constants, 240 s and 32 s"
         )]
         if !host.starter_ended(starter::WAITED_FOR - starter::ENDS_WITHIN) {
             rungs.push(format!(
@@ -1653,8 +1667,20 @@ fn relaunch_user_daemon(
     }
     let not_up = || format!("not up {} s later", USER_DAEMON_RUNG_WAIT.as_secs());
 
-    rungs.push(rung_answer("service start", host.start()));
-    if came_up(host, USER_DAEMON_RUNG_WAIT, &elapsed, &sleep) {
+    let asked = host.start();
+    let taken = asked.is_ok();
+    rungs.push(rung_answer("service start", asked));
+    let until = elapsed() + USER_DAEMON_RUNG_WAIT;
+    if taken && !came_up(host, USER_DAEMON_ASK_AGAIN, &elapsed, &sleep) {
+        rungs.push(rung_answer(
+            &format!(
+                "service start again after {} s",
+                USER_DAEMON_ASK_AGAIN.as_secs()
+            ),
+            host.start(),
+        ));
+    }
+    if came_up(host, until.saturating_sub(elapsed()), &elapsed, &sleep) {
         return running(InstallDaemon::STARTED_THROUGH_THE_TASK, rungs);
     }
     rungs.push(not_up());
@@ -4353,6 +4379,10 @@ mod tests {
     ///
     /// #5362 — the process that started the watcher ends at `starter_ends`. Where
     /// that is the daemon (`leaves`), its task drops every start until then.
+    ///
+    /// #5378 — the task runs one instance: it drops a start, and says it took it,
+    /// while a rollback's daemon is still ending (until `rollbacks_ends`) and once it
+    /// has started one. The launcher is outside the task and starts one each time.
     struct ScriptedUser {
         clock: Rc<Cell<Duration>>,
         by: Option<&'static str>,
@@ -4364,6 +4394,11 @@ mod tests {
         starter_ends: Duration,
         leaves: Leaves,
         starter_waits: Vec<Duration>,
+        rollbacks_ends: Duration,
+        /// How long the task takes to answer a start.
+        answers_after: Duration,
+        /// How many daemons the ladder's own starts began.
+        begun: u32,
     }
 
     /// #5362 — whether the process that started the watcher is the daemon.
@@ -4392,6 +4427,9 @@ mod tests {
                 starter_ends: Duration::ZERO,
                 leaves: Leaves::No,
                 starter_waits: Vec::new(),
+                rollbacks_ends: Duration::ZERO,
+                answers_after: Duration::ZERO,
+                begun: 0,
             }
         }
 
@@ -4427,7 +4465,9 @@ mod tests {
                 || self.up_at.is_some_and(|t| self.clock.get() >= t)
         }
         fn start(&mut self) -> Result<(), String> {
-            if self.is_leaving() {
+            let now = self.clock.get();
+            self.clock.set(now + self.answers_after);
+            if self.is_leaving() || now < self.rollbacks_ends || self.up_at.is_some() {
                 self.asked.push("start");
                 return Ok(());
             }
@@ -4435,6 +4475,7 @@ mod tests {
                 self.asked.push("start");
                 return Err("no auto-start task is registered".into());
             }
+            self.begun += 1;
             self.step("start");
             Ok(())
         }
@@ -4448,6 +4489,7 @@ mod tests {
             Ok(())
         }
         fn launch(&mut self) -> Result<(), String> {
+            self.begun += 1;
             self.step("launch");
             Ok(())
         }
@@ -4508,9 +4550,13 @@ mod tests {
         assert!(found.running);
         assert_eq!(
             found.rungs,
-            ["not up 120 s after the install", "service start: asked"]
+            [
+                "not up 120 s after the install",
+                "service start: asked",
+                "service start again after 3 s: asked",
+            ]
         );
-        assert_eq!(host.asked, ["start"]);
+        assert_eq!(host.asked, ["start", "start"]);
         assert_eq!(took, Duration::from_secs(125));
 
         // `service install`: the task was gone (C12), registered again.
@@ -4570,6 +4616,7 @@ mod tests {
             [
                 "not up 120 s after the install",
                 "service start: asked",
+                "service start again after 3 s: asked",
                 "not up 30 s later",
                 "service install: asked",
                 "service start: asked",
@@ -4578,8 +4625,87 @@ mod tests {
                 "not up 30 s later",
             ]
         );
-        assert_eq!(host.asked, ["start", "register", "start", "launch"]);
+        assert_eq!(
+            host.asked,
+            ["start", "start", "register", "start", "launch"]
+        );
         assert_eq!(took, Duration::from_secs(120 + 3 * 30));
+    }
+
+    /// #5378 — the first start meets the daemon a rollback started, which is still
+    /// ending, and the task drops it. The second one, 3 s later, starts the new daemon:
+    /// not the next rung, 30 s later. One that ends later than that has the next rung,
+    /// as before.
+    #[test]
+    fn a_start_that_met_a_daemon_still_ending_is_asked_for_again() {
+        for ends in [1, 3] {
+            let mut host = ScriptedUser::new(Some("start"), 2);
+            host.rollbacks_ends = Duration::from_secs(ends);
+            let (found, took) = run_ladder(false, &mut host);
+            assert_eq!(
+                found,
+                InstallDaemon {
+                    running: true,
+                    how: Some(InstallDaemon::STARTED_THROUGH_THE_TASK.into()),
+                    rungs: vec![
+                        "service start: asked".into(),
+                        "service start again after 3 s: asked".into(),
+                    ],
+                },
+                "{ends}"
+            );
+            assert_eq!(host.asked, ["start", "start"], "{ends}");
+            assert_eq!(host.begun, 1, "{ends}");
+            assert_eq!(took, Duration::from_secs(3 + 2), "{ends}");
+        }
+
+        let mut host = ScriptedUser::new(Some("start"), 2);
+        host.rollbacks_ends = Duration::from_secs(4);
+        let (found, took) = run_ladder(false, &mut host);
+        assert!(found.running, "{found:?}");
+        assert_eq!(host.asked, ["start", "start", "register", "start"]);
+        assert_eq!(host.begun, 1);
+        assert_eq!(took, Duration::from_secs(30 + 2));
+    }
+
+    /// #5378 — the first start began a daemon that is only slow to come up: it is
+    /// asked for again, and one daemon runs. One that is up by then is not asked for
+    /// again.
+    #[test]
+    fn a_daemon_that_is_slow_to_come_up_is_not_started_twice() {
+        for (slow, asked) in [
+            (0, &["start"][..]),
+            (3, &["start"]),
+            (4, &["start", "start"]),
+            (30, &["start", "start"]),
+        ] {
+            let mut host = ScriptedUser::new(Some("start"), slow);
+            let (found, took) = run_ladder(false, &mut host);
+            assert_eq!(host.begun, 1, "{slow}: {:?}", host.asked);
+            assert_eq!(host.asked, asked, "{slow}");
+            assert!(found.running, "{slow}: {found:?}");
+            assert_eq!(
+                found.how.as_deref(),
+                Some(InstallDaemon::STARTED_THROUGH_THE_TASK),
+                "{slow}"
+            );
+            assert_eq!(took, Duration::from_secs(slow), "{slow}");
+        }
+    }
+
+    /// #5378 — the second start is within the first one's wait, its own time too: no
+    /// rung is over later than before.
+    #[test]
+    fn the_second_start_takes_no_time_of_its_own() {
+        for answers in [0, 2, 26] {
+            let mut host = ScriptedUser::new(None, 0);
+            host.answers_after = Duration::from_secs(answers);
+            let (found, took) = run_ladder(false, &mut host);
+            assert!(!found.running, "{found:?}");
+            let starts = host.asked.iter().filter(|s| **s == "start").count();
+            assert_eq!(starts, 3);
+            assert_eq!(took, Duration::from_secs(2 * answers + 3 * 30), "{answers}");
+        }
     }
 
     /// FR-150 P1b — an install that did not go through waits for no one-shot:
@@ -4644,7 +4770,7 @@ mod tests {
     fn a_daemon_that_leaves_late_is_followed_by_another() {
         let mut host = ScriptedUser::new(Some("start"), 2).started_by(Leaves::Up, 45);
         let (found, took, so_far) = run_ladder_and_its_record(false, &mut host);
-        let slow = "the program that began the update has not ended after 30 s";
+        let slow = "the program that began the update has not ended after 32 s";
         assert_eq!(
             found,
             InstallDaemon {
@@ -4675,7 +4801,7 @@ mod tests {
             assert!(!found.running && found.how.is_none(), "{found:?}");
             assert!(so_far.iter().all(|d| !d.running), "{so_far:?}");
             let mut rungs = vec![
-                "the program that began the update has not ended after 30 s",
+                "the program that began the update has not ended after 32 s",
                 "nor after 240 s, so no daemon can be started yet",
             ];
             if refused {
@@ -4715,7 +4841,10 @@ mod tests {
         let mut host = ScriptedUser::new(Some("register"), 180).started_by(Leaves::Up, 3);
         let (found, took) = run_ladder(false, &mut host);
         assert!(!found.running, "{found:?}");
-        assert_eq!(host.asked, ["start", "register", "start", "launch"]);
+        assert_eq!(
+            host.asked,
+            ["start", "start", "register", "start", "launch"]
+        );
         assert_eq!(took, Duration::from_secs(3 + 3 * 30));
         host.clock.set(Duration::from_secs(3 + 30 + 180));
         assert!(host.up());
@@ -4727,6 +4856,7 @@ mod tests {
     fn the_first_wait_covers_the_steps_of_a_daemon_that_leaves() {
         let steps = crate::signaling::PEER_CLOSE_BUDGET
             + Duration::from_secs(15)
+            + crate::runtime_exit::OTHER_LOOPS_BUDGET
             + crate::run_end::MARK_BUDGET
             + crate::runtime_exit::SHUTDOWN_BUDGET
             + crate::EXIT_DNS_PURGE_WAIT;

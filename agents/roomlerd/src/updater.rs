@@ -101,22 +101,90 @@ pub const NET_TRANSITION_WINDOW: Duration = Duration::from_secs(600);
 /// ~14 min before the update forces through.
 pub const NET_DEFER_RECHECK: Duration = Duration::from_secs(120);
 
-/// #1755 — how soon a check that failed on the TRANSPORT runs again, by
-/// consecutive failure; past the end of the table, the periodic interval.
+/// #1755 — how soon a check that failed in passing runs again, by consecutive
+/// failure, each wait longer by a random part of itself ([`EarlyLooks`]); past the
+/// end of the table, the periodic interval.
 /// Field: a machine used a few hours a day checks at boot, before its network
 /// is up (a DNS failure one day, an asset download timing out the next). Each
 /// failure cost the full interval, and it fell three releases behind while
 /// online every day. A VERDICT (up to date, a draft, no installer for this
-/// platform, a digest/signature/version refusal, an HTTP status such as
-/// GitHub's 403 rate limit) keeps the full interval, so a bad release or a
-/// spent quota is never hammered.
+/// platform, a digest/signature/version refusal, a 4xx such as GitHub's 403 rate
+/// limit) keeps the full interval, so a bad release or a spent quota is never
+/// hammered. A 5xx was a verdict too until #3509: right after a release GitHub's
+/// edge answered one for minutes, and each device that met it waited for hours.
 pub const TRANSPORT_RETRY: [Duration; 3] = [
     Duration::from_secs(5 * 60),
     Duration::from_secs(15 * 60),
     Duration::from_secs(60 * 60),
 ];
 
-/// The wait after `consecutive` transport failures in a row (1-based), never
+/// #3509 — how long the early looks go on, beside [`TRANSPORT_RETRY`]'s count of them:
+/// the waits that were ordered and the time the checks took. A look that would end past
+/// it is not taken, and the next check comes at the interval.
+///
+/// ⚠️ Hours in which the computer slept do not count, nor hours in which live work held a
+/// look back. #1755's laptop is used a few hours a day: its check fails at boot, before the
+/// network is up, and the lid is closed a little later. By the clock on the wall its
+/// looks would be over when it is opened again, and the update would wait for the
+/// interval as it did before #1755. So a wait counts as it was ordered, and a check for
+/// [`CHECK_AT_MOST`] at most.
+pub const RETRY_WITHIN: Duration = Duration::from_secs(150 * 60);
+
+/// What one check counts for at most in [`RETRY_WITHIN`]: about as long as its requests can
+/// take, each to its own bound. In a check that took longer the computer slept.
+const CHECK_AT_MOST: Duration = Duration::from_secs(20 * 60);
+
+/// How much longer than its step an early look's wait can be: by half.
+const RETRY_SPREAD: f64 = 0.5;
+
+/// #1755, #3509 — the early looks after checks that failed in passing
+/// ([`roomler_fetch::is_passing`]), kept by the loop: at most three
+/// ([`TRANSPORT_RETRY`]), within [`RETRY_WITHIN`], and then the interval until a check
+/// works again.
+///
+/// Each wait is longer than its step by a random part, up to half: devices that met one
+/// fault in the same minute do not all come back in the same minute. Random, and not drawn
+/// from something of the device: that would put the same device last each time, and copies
+/// of one machine would share it. Never shorter than the step, so no device asks more often
+/// than before.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct EarlyLooks {
+    /// How many checks in a row failed in passing.
+    failures: u32,
+    /// What is used of [`RETRY_WITHIN`].
+    spent: Duration,
+    /// When the check that runs now began.
+    began: Option<tokio::time::Instant>,
+    /// #3509 — the release the looks are for, where they follow an operator's push that
+    /// named a newer one: they are for that release, and not for the newest.
+    pin: Option<String>,
+}
+
+impl EarlyLooks {
+    /// A check begins: from here its time counts.
+    fn check_begins(&mut self) {
+        self.began = Some(tokio::time::Instant::now());
+    }
+
+    /// One more check failed in passing, after `took`: how long until the early look, or
+    /// `None` where there is none and the interval stands. `spread` is drawn from 0 to 1.
+    /// Pure — tested directly.
+    fn one_more(&mut self, took: Duration, spread: f64, interval: Duration) -> Option<Duration> {
+        self.failures = self.failures.saturating_add(1);
+        self.spent += took.min(CHECK_AT_MOST);
+        let wait = TRANSPORT_RETRY
+            .get(self.failures as usize - 1)
+            .map(|step| step.mul_f64(1.0 + spread * RETRY_SPREAD).min(interval))
+            .filter(|wait| self.spent + *wait <= RETRY_WITHIN);
+        match wait {
+            Some(wait) => self.spent += wait,
+            None => self.pin = None,
+        }
+        wait
+    }
+}
+
+/// The wait after `consecutive` updates in a row were put off (1-based), never
 /// longer than the periodic `interval`. Pure — tested directly.
 pub fn transport_retry_after(consecutive: u32, interval: Duration) -> Duration {
     let step = TRANSPORT_RETRY
@@ -140,9 +208,8 @@ impl PutOffs {
     const TOLD_AFTER: u32 = 3;
     const TOLD_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
 
-    /// One more, at `now_ms`: how long until the next look, as after a check that
-    /// failed on the transport ([`transport_retry_after`]), and whether the person
-    /// is told.
+    /// One more, at `now_ms`: how long until the next look, on the steps of a check that
+    /// failed in passing ([`transport_retry_after`]), and whether the person is told.
     fn one_more(&mut self, now_ms: u64, interval: Duration) -> (Duration, bool) {
         self.in_a_row = self.in_a_row.saturating_add(1);
         let since = *self.since_ms.get_or_insert(now_ms);
@@ -194,45 +261,101 @@ fn look_again_after_a_put_off(
     after
 }
 
-/// #1755 — whether a fetch/download error is the transport failing (DNS,
-/// connect, a timeout, a body cut off mid-download) rather than a verdict.
-/// Typed: every HTTP call here fails with a `reqwest::Error` under `anyhow`
-/// context, so this walks the chain for one — never the message text. An HTTP
-/// STATUS is a verdict (`bail!`ed, not a `reqwest::Error`).
-pub fn is_transport_failure(e: &anyhow::Error) -> bool {
-    e.chain().any(|cause| {
-        cause
-            .downcast_ref::<reqwest::Error>()
-            .is_some_and(|r| r.is_connect() || r.is_timeout() || r.is_request() || r.is_body())
-    })
+/// #3509 — how long a check waits before its second request: 2 to 6 s, at random. A
+/// push reaches the whole fleet at once, and a release host in trouble is not to be asked
+/// again by all of it in one second.
+fn before_the_second_request() -> Duration {
+    Duration::from_millis(rand::random_range(2_000..=6_000))
 }
 
-/// A failed fetch/download as its outcome: [`CheckOutcome::Unreachable`] when
-/// the transport failed, else [`CheckOutcome::Skipped`].
+/// #3509 — GET `url`, a file of a release, and hand back its answer, a success, with the
+/// body unread. `what` names the file in the error.
+///
+/// Where the host ANSWERS with an error that passes, a 5xx, it is asked once more, under
+/// an address that no request had before ([`roomler_fetch::another_address`]): right after
+/// a release GitHub's edge kept a 504 for minutes under a file's exact address, and
+/// answered the same address with any query. The early looks cannot help a push or the root
+/// helpers there, which have none.
+///
+/// Where no answer came there is no second request here, nor where a body broke off: that
+/// would be the whole download again. Those are for [`EarlyLooks`].
+///
+/// The redirects are followed and the bytes are checked as for the first address.
+async fn get_release_file(
+    client: &reqwest::Client,
+    url: &str,
+    what: &'static str,
+) -> Result<reqwest::Response> {
+    let e = match get_release_file_once(client, url, what).await {
+        Err(e) if roomler_fetch::status_of(&e).is_some_and(roomler_fetch::passes) => e,
+        answered => return answered,
+    };
+    let after = before_the_second_request();
+    tracing::info!(
+        error = %format!("{e:#}"),
+        after_ms = after.as_millis() as u64,
+        "auto-updater: the release host failed; asking it once more, at another address"
+    );
+    tokio::time::sleep(after).await;
+    get_release_file_once(client, &roomler_fetch::another_address(url), what).await
+}
+
+/// One request of [`get_release_file`].
+async fn get_release_file_once(
+    client: &reqwest::Client,
+    url: &str,
+    what: &'static str,
+) -> Result<reqwest::Response> {
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("GET {what}"))?;
+    if !resp.status().is_success() {
+        return Err(roomler_fetch::Answered::new(
+            format!("{what} download returned"),
+            resp.status(),
+        )
+        .into());
+    }
+    Ok(resp)
+}
+
+/// A failed fetch/download as its outcome: [`CheckOutcome::Unreachable`] where
+/// asking again can get past it (#1755, and a 5xx since #3509:
+/// [`roomler_fetch::is_passing`], by the error's type and never by its text), else
+/// [`CheckOutcome::Skipped`].
 fn failed(what: &str, e: anyhow::Error) -> CheckOutcome {
     let reason = format!("{what}: {e:#}");
-    if is_transport_failure(&e) {
+    if roomler_fetch::is_passing(&e) {
         CheckOutcome::Unreachable(reason)
     } else {
         CheckOutcome::Skipped(reason)
     }
 }
 
-/// #1755 — the periodic loop's bookkeeping after a check: a transport failure
-/// extends the streak and returns the early recheck; any other outcome ends
-/// the streak and leaves the normal cadence. Pure — tested directly.
+/// #1755 — the periodic loop's bookkeeping after a check: one that failed in passing
+/// has an early look, while there is one left ([`EarlyLooks`]); any other outcome ends
+/// the row and leaves the normal cadence.
 pub fn recheck_after(
     outcome: &CheckOutcome,
-    transport_failures: &mut u32,
+    early: &mut EarlyLooks,
     interval: Duration,
 ) -> Option<Duration> {
-    if matches!(outcome, CheckOutcome::Unreachable(_)) {
-        *transport_failures = transport_failures.saturating_add(1);
-        Some(transport_retry_after(*transport_failures, interval))
-    } else {
-        *transport_failures = 0;
-        None
+    if !matches!(outcome, CheckOutcome::Unreachable(_)) {
+        *early = EarlyLooks::default();
+        return None;
     }
+    let took = early.began.take().map_or(Duration::ZERO, |b| b.elapsed());
+    let after = early.one_more(took, rand::random(), interval);
+    if after.is_none() {
+        tracing::info!(
+            in_a_row = early.failures,
+            next_check_secs = interval.as_secs(),
+            "auto-updater: no early look any more — the next check comes at its interval"
+        );
+    }
+    after
 }
 
 /// rc.19: gating decision for the periodic loop given the count of live
@@ -632,8 +755,9 @@ pub enum CheckOutcome {
     /// digest/signature/version refusal). Logged but non-fatal.
     Skipped(String),
     /// #1755 — the check could not reach the release server or finish the
-    /// download (DNS, connect, timeout). Transient: the periodic loop
-    /// rechecks on [`TRANSPORT_RETRY`] instead of the full interval.
+    /// download (DNS, connect, timeout), or the server answered a 5xx (#3509).
+    /// Transient: the periodic loop looks again on [`EarlyLooks`] instead of the full
+    /// interval.
     Unreachable(String),
 }
 
@@ -1056,7 +1180,7 @@ fn update_feed_url_from(over: Option<String>) -> String {
 }
 
 async fn fetch_releases_from(url: &str) -> Result<GithubRelease> {
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .user_agent(concat!("roomlerd/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
         .build()
@@ -1106,7 +1230,7 @@ async fn fetch_releases_from(url: &str) -> Result<GithubRelease> {
                 "GitHub API returned 403 Forbidden — rate-limited (limit={limit}, remaining={remaining}, resets in {resets_in_secs}s). Multiple devices on one IP share the unauthenticated 60/hr quota; the check reads GitHub only when the update feed fails, and runs every 4 h by default."
             );
         }
-        bail!("GitHub API returned {}", status);
+        return Err(roomler_fetch::Answered::new("GitHub API returned", status).into());
     }
     let releases: Vec<GithubRelease> = resp.json().await.context("parsing GitHub releases JSON")?;
     pick_latest_release(releases).context("no published agent-v* release found")
@@ -1643,19 +1767,12 @@ fn discard_download(path: &std::path::Path) {
 /// is refused before anything is downloaded or written.
 pub(crate) async fn download_asset(asset: &GithubAsset, claimed_release: &str) -> Result<PathBuf> {
     let file_name = plain_file_name(&asset.name)?;
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .user_agent(concat!("roomlerd/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(600))
         .build()
         .context("building download client")?;
-    let resp = client
-        .get(&asset.browser_download_url)
-        .send()
-        .await
-        .context("GET asset")?;
-    if !resp.status().is_success() {
-        bail!("asset download returned {}", resp.status());
-    }
+    let resp = get_release_file(&client, &asset.browser_download_url, "asset").await?;
     let bytes = resp.bytes().await.context("reading asset body")?;
     if bytes.len() < MIN_INSTALLER_BYTES {
         bail!(
@@ -1730,24 +1847,26 @@ pub(crate) async fn download_asset(asset: &GithubAsset, claimed_release: &str) -
     // assets verbatim) and fetched over the SAME channel as the artifact.
     // That is fine: the point of the pin is that the channel cannot mint a
     // signature, only withhold one — and withholding is a refusal, not an
-    // install.
+    // install. #3509 — where the sidecar could not be FETCHED just now, a 5xx or no
+    // answer, nothing is installed either, and the next look comes sooner. One that is
+    // not there (a 404) stays a refusal.
     #[cfg(not(windows))]
     {
         let asc_url = format!("{}.asc", asset.browser_download_url);
         let asc = async {
-            let resp = client
-                .get(&asc_url)
-                .send()
-                .await
-                .context("GET .asc sidecar")?;
-            if !resp.status().is_success() {
-                bail!("sidecar download returned {}", resp.status());
-            }
+            let resp = get_release_file(&client, &asc_url, "sidecar").await?;
             resp.text().await.context("reading .asc body")
         }
         .await;
         let verdict = match asc {
             Ok(asc) => crate::pgp_verify::verify_release_artifact(&bytes, &asc),
+            Err(e) if roomler_fetch::is_passing(&e) => {
+                discard_download(&path);
+                return Err(e.context(format!(
+                    "fetching {asc_url}; without it {} is not installed",
+                    asset.name
+                )));
+            }
             Err(e) => Err(e.context(format!("fetching {asc_url}"))),
         };
         match verdict {
@@ -1979,11 +2098,10 @@ async fn fetch_release_in_feed(url: &str, tag: &str) -> Result<GithubRelease> {
         .ok_or_else(|| anyhow::anyhow!("release {tag} is not in the update feed {url}"))
 }
 
-/// #3818 — every release the update feed at `url` lists. Its errors keep the
-/// updater's split: a transport failure stays a `reqwest::Error` in the chain
-/// ([`is_transport_failure`]), and an HTTP status is a verdict.
+/// #3818 — every release the update feed at `url` lists. Its errors keep their types
+/// in the chain, so [`failed`] tells what passes from what is final.
 async fn fetch_feed(url: &str) -> Result<Vec<GithubRelease>> {
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .user_agent(concat!("roomlerd/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
         .build()
@@ -1996,7 +2114,8 @@ async fn fetch_feed(url: &str) -> Result<Vec<GithubRelease>> {
         .with_context(|| format!("GET the update feed {url}"))?;
     let status = resp.status();
     if !status.is_success() {
-        bail!("the update feed {url} answered {status}");
+        let what = format!("the update feed {url} answered");
+        return Err(roomler_fetch::Answered::new(what, status).into());
     }
     resp.json()
         .await
@@ -2015,7 +2134,7 @@ pub(crate) fn pick_release_by_tag(
 
 /// One release from GitHub's by-tag endpoint at `url`.
 async fn fetch_github_release(url: &str, tag: &str) -> Result<GithubRelease> {
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .user_agent(concat!("roomlerd/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
         .build()
@@ -2027,7 +2146,8 @@ async fn fetch_github_release(url: &str, tag: &str) -> Result<GithubRelease> {
         .await
         .context("GET release by tag")?;
     if !resp.status().is_success() {
-        bail!("GitHub returned {} for tag {tag}", resp.status());
+        let what = format!("asked for tag {tag}, GitHub returned");
+        return Err(roomler_fetch::Answered::new(what, resp.status()).into());
     }
     let release: GithubRelease = resp.json().await.context("parsing release JSON")?;
     Ok(release)
@@ -2345,7 +2465,7 @@ pub fn check_says(outcome: &CheckOutcome, check_only: bool, machines_closed: boo
         }
         CheckOutcome::Skipped(reason) => format!("Update check skipped: {reason}"),
         CheckOutcome::Unreachable(reason) => {
-            format!("Update check could not reach the release server: {reason}")
+            format!("Update check could not fetch the release this time: {reason}")
         }
     }
 }
@@ -3488,9 +3608,9 @@ fn spawn_installer_for_flavour_inner(installer_path: &std::path::Path) -> Result
         // path and the install path finally agree.
         let mut cmd = std::process::Command::new("installer");
         cmd.args(["-pkg", &path_str, "-target", "/"]);
-        // The installer outlives this daemon: it keeps its stdio and nothing
-        // else of ours.
-        tunnel_core::child::inherit_only_stdio(&mut cmd);
+        // The installer outlives this daemon, and a session of its that asked for the
+        // update (#5457): it keeps its stdio and nothing else of ours.
+        crate::session_stop::in_its_own_session(tunnel_core::child::inherit_only_stdio(&mut cmd));
         let child = cmd.spawn().context("spawning installer(8)")?;
         Ok(child.id())
     }
@@ -3925,9 +4045,9 @@ fn spawn_watcher(
     if staged {
         crate::post_install::starter::hand_over(&mut cmd);
     }
-    // ...and it keeps nothing else of ours either.
+    // ...and it keeps nothing else of ours either, nor a place in the session it began in (#5457).
     #[cfg(unix)]
-    tunnel_core::child::inherit_only_stdio(&mut cmd);
+    crate::session_stop::in_its_own_session(tunnel_core::child::inherit_only_stdio(&mut cmd));
     // #4302 — nor our console: it gets one of its own ([`watcher_creation_flags`]).
     #[cfg(target_os = "windows")]
     {
@@ -4481,7 +4601,7 @@ fn act_on_outcome_with(
         CheckOutcome::Unreachable(reason) => {
             tracing::info!(
                 reason = %reason,
-                "update check could not reach the release server"
+                "update check could not fetch the release this time"
             );
             Acted::Nothing
         }
@@ -4594,8 +4714,8 @@ pub async fn run_periodic(
     }
     let mut first = true;
     let mut consecutive_defers: u32 = 0;
-    // #1755 — checks in a row that failed on the transport.
-    let mut transport_failures: u32 = 0;
+    // #1755 — the early looks after checks that failed in passing.
+    let mut early = EarlyLooks::default();
     let mut put_offs = PutOffs::default();
     // The recheck the LAST defer chose (fast for a net transition, the
     // hour for transfers), a held outage recheck's look (#4407), or a
@@ -4716,17 +4836,12 @@ pub async fn run_periodic(
                 &mut wedge,
                 &rc_sessions,
                 &shutdown_tx,
-                &mut transport_failures,
+                &mut early,
                 &mut put_offs,
                 interval,
             )
             .await;
-            if after_push_look(
-                looked,
-                &mut timer_due,
-                &mut defer_recheck,
-                transport_failures,
-            ) {
+            if after_push_look(looked, &mut timer_due, &mut defer_recheck, early.failures) {
                 return;
             }
             continue;
@@ -4752,7 +4867,7 @@ pub async fn run_periodic(
             // FR-156 P2b — the push waits for live work until its deadline, and
             // waits out a wedge: it is the pending push now, looked at at once.
             CycleArm::Push(push) => {
-                if let Some(replaced) = take_push(&mut pending, push) {
+                if let Some(replaced) = take_push(&mut pending, &mut early, push) {
                     tracing::info!(
                         replaced = replaced.push_id.as_deref().unwrap_or("-"),
                         "auto-updater: a later operator's push replaces the one waiting"
@@ -4764,17 +4879,12 @@ pub async fn run_periodic(
                     &mut wedge,
                     &rc_sessions,
                     &shutdown_tx,
-                    &mut transport_failures,
+                    &mut early,
                     &mut put_offs,
                     interval,
                 )
                 .await;
-                if after_push_look(
-                    looked,
-                    &mut timer_due,
-                    &mut defer_recheck,
-                    transport_failures,
-                ) {
+                if after_push_look(looked, &mut timer_due, &mut defer_recheck, early.failures) {
                     return;
                 }
                 continue;
@@ -4801,6 +4911,7 @@ pub async fn run_periodic(
                 if let Some(warning) = warning {
                     tracing::warn!("{warning}");
                 }
+                early.check_begins();
                 let outcome = forced_check(pin.as_deref()).await;
                 // FR-117 P1 — an operator's update moves the companion too: on a
                 // device whose daemon is already current, the companion lagging
@@ -4812,7 +4923,7 @@ pub async fn run_periodic(
                 if act_and_look_again(
                     outcome,
                     &shutdown_tx,
-                    &mut transport_failures,
+                    &mut early,
                     &mut put_offs,
                     interval,
                     &mut defer_recheck,
@@ -4890,7 +5001,7 @@ pub async fn run_periodic(
             } => {}
         }
 
-        let outcome = check_once().await;
+        let outcome = timers_check(&mut early).await;
         // FR-117 P1 — the companion package follows this daemon. Here, in the
         // loop that runs the daemon's own install and never beside it, so two
         // package-manager runs of ours can never contend for dpkg's lock. Not
@@ -4907,7 +5018,7 @@ pub async fn run_periodic(
         if act_and_look_again(
             outcome,
             &shutdown_tx,
-            &mut transport_failures,
+            &mut early,
             &mut put_offs,
             interval,
             &mut defer_recheck,
@@ -4921,8 +5032,8 @@ pub async fn run_periodic(
 }
 
 /// [`act_on_outcome`] on a check of [`run_periodic`]'s own, and when the next one
-/// comes, where that is sooner than its interval: after a check that failed on the
-/// transport, and after an update that was put off. `true` when the loop ends.
+/// comes, where that is sooner than its interval: after a check that failed in
+/// passing, and after an update that was put off. `true` when the loop ends.
 ///
 /// `defers`: the consecutive-defer count, and what it was before this cycle. A check
 /// starts it again ([`CycleArm::defers_after`]), but an update that was put off
@@ -4931,13 +5042,13 @@ pub async fn run_periodic(
 async fn act_and_look_again(
     outcome: CheckOutcome,
     shutdown_tx: &tokio::sync::watch::Sender<bool>,
-    transport_failures: &mut u32,
+    early: &mut EarlyLooks,
     put_offs: &mut PutOffs,
     interval: Duration,
     defer_recheck: &mut Option<Duration>,
     (defers, defers_before): (&mut u32, u32),
 ) -> bool {
-    let retry = recheck_after(&outcome, transport_failures, interval);
+    let retry = recheck_after(&outcome, early, interval);
     put_offs.checked(&outcome);
     match act_on_outcome(outcome, shutdown_tx).await {
         Acted::Installs => return true,
@@ -4945,9 +5056,20 @@ async fn act_and_look_again(
             *defers = defers_before;
             *defer_recheck = Some(look_again_after_a_put_off(put_offs, &latest, interval));
         }
-        Acted::Nothing => schedule_transport_retry(defer_recheck, retry, *transport_failures),
+        Acted::Nothing => schedule_transport_retry(defer_recheck, retry, early.failures),
     }
     false
+}
+
+/// The check of the timer's cycle: for the newest release, or for the newer one that an
+/// operator's push named where this is the early look after that push failed in passing
+/// (#3509). The person chose that release, and the newest can be another.
+async fn timers_check(early: &mut EarlyLooks) -> CheckOutcome {
+    early.check_begins();
+    match early.pin.clone() {
+        Some(pin) => forced_check(Some(&pin)).await,
+        None => check_once().await,
+    }
 }
 
 /// What the forced arm of [`run_periodic`] installs for a push that names `pin`, or no
@@ -4977,15 +5099,15 @@ async fn sleep_until_some(at: Option<tokio::time::Instant>) {
 enum PushLook {
     /// It waits, or it ended: nothing more this cycle.
     Settled,
-    /// It ended on a check that failed on the transport: the timer's cycle
-    /// comes early, after this, as after the forced arm's check (#1755).
+    /// It ended on a check that failed in passing: the timer's cycle comes early, after
+    /// this, as after the forced arm's check (#1755).
     RetryAfter(Duration),
     /// The installer runs: the loop ends.
     Exit,
 }
 
 /// [`run_periodic`]'s bookkeeping after a push's look: `true` when the loop
-/// ends. Only a transport failure's early retry moves the timer's cycle.
+/// ends. Only the early look after a failure that passes moves the timer's cycle.
 fn after_push_look(
     looked: PushLook,
     timer_due: &mut Option<tokio::time::Instant>,
@@ -5023,7 +5145,7 @@ async fn look_at_push(
     wedge: &mut WedgeClock,
     rc_sessions: &crate::rc_sessions::RcSessionRegistry,
     shutdown_tx: &tokio::sync::watch::Sender<bool>,
-    transport_failures: &mut u32,
+    early: &mut EarlyLooks,
     put_offs: &mut PutOffs,
     interval: Duration,
 ) -> PushLook {
@@ -5031,6 +5153,7 @@ async fn look_at_push(
     let Some(mut p) = pending.take() else {
         return PushLook::Settled;
     };
+    early.check_begins();
     let release = match p.release.clone() {
         Some(release) => release,
         None => {
@@ -5046,7 +5169,7 @@ async fn look_at_push(
                             version,
                             outcome,
                             shutdown_tx,
-                            transport_failures,
+                            early,
                             interval,
                         )
                         .await;
@@ -5066,7 +5189,7 @@ async fn look_at_push(
             version,
             outcome,
             shutdown_tx,
-            transport_failures,
+            early,
             interval,
         )
         .await;
@@ -5111,7 +5234,7 @@ async fn look_at_push(
                 version,
                 outcome,
                 shutdown_tx,
-                transport_failures,
+                early,
                 interval,
             )
             .await;
@@ -5197,16 +5320,17 @@ fn push_answer(outcome: &CheckOutcome, sought: Option<String>) -> (&'static str,
     }
 }
 
-/// FR-156 P2b — a push that ends on `outcome`, which installs nothing:
-/// answered `state`, logged as the forced arm logged its check, with the
-/// companion moved (FR-117 P1) and #1755's bookkeeping kept.
+/// FR-156 P2b — a push that ends on `outcome`, which installs nothing: answered `state`,
+/// logged as the forced arm logged its check, with the companion moved (FR-117 P1) and #1755's
+/// bookkeeping kept. An early look that follows is for the release the push named only where
+/// that is newer (#3509): the push has been answered as over, and nobody expects an older one.
 async fn push_ends(
     push: &Push,
     state: &str,
     version: Option<String>,
     outcome: CheckOutcome,
     shutdown_tx: &tokio::sync::watch::Sender<bool>,
-    transport_failures: &mut u32,
+    early: &mut EarlyLooks,
     interval: Duration,
 ) -> PushLook {
     if let Some(word) = word_for(push, state, version) {
@@ -5214,7 +5338,10 @@ async fn push_ends(
     }
     #[cfg(target_os = "linux")]
     crate::companion::sync_package().await;
-    let retry = recheck_after(&outcome, transport_failures, interval);
+    let retry = recheck_after(&outcome, early, interval);
+    // Asked here, because the look for a named release does not ask it ([`pin_version`]).
+    let newer = |tag: &String| is_newer(tag, env!("CARGO_PKG_VERSION"));
+    early.pin = push.pin.clone().filter(|tag| retry.is_some() && newer(tag));
     if act_on_outcome(outcome, shutdown_tx).await == Acted::Installs {
         return PushLook::Exit;
     }
@@ -5315,17 +5442,18 @@ fn record_the_waiting_push(pending: Option<&Pending>, latest: &str) {
     }
 }
 
-/// #1755 — arm the loop's next sleep for a transport failure's early retry.
+/// #1755 — arm the loop's next sleep for the early look after a check that failed in
+/// passing.
 fn schedule_transport_retry(
     defer_recheck: &mut Option<Duration>,
     retry: Option<Duration>,
-    transport_failures: u32,
+    in_a_row: u32,
 ) {
     if let Some(after) = retry {
         tracing::info!(
-            consecutive = transport_failures,
+            consecutive = in_a_row,
             next_check_secs = after.as_secs(),
-            "auto-updater: rechecking early — the last check failed on the network"
+            "auto-updater: rechecking early — the last check could not fetch the release"
         );
         *defer_recheck = Some(after);
     }
@@ -5801,7 +5929,16 @@ pub(crate) struct Pending {
 /// FR-156 P2b — keep `push` as the pending one, to look at now: a later push
 /// replaces the one pending, its deadline and its pin with it, and its first
 /// look reads the feed again (W5). Returns the push it replaced.
-pub(crate) fn take_push(pending: &mut Option<Pending>, push: Push) -> Option<Push> {
+///
+/// #3509 — it ends the claim of an earlier push that failed in passing too: the early look
+/// for that push's release can come due while this one waits for live work, and it would
+/// install a release that is no longer the last word.
+pub(crate) fn take_push(
+    pending: &mut Option<Pending>,
+    early: &mut EarlyLooks,
+    push: Push,
+) -> Option<Push> {
+    early.pin = None;
     pending
         .replace(Pending {
             push,
@@ -9733,9 +9870,10 @@ mod tests {
         let word = roomler_ai_remote_control::models::UpdateWaitWord::WAITS_FOR_RESTART;
         assert_eq!(push_answer(&outcome, None), (word, Some("0.4.9990".into())));
         assert!(ends_the_push(word));
-        let mut failures = 1;
-        let next = recheck_after(&outcome, &mut failures, CHECK_INTERVAL);
-        assert_eq!((next, failures), (None, 0));
+        let mut early = EarlyLooks::default();
+        early.one_more(Duration::ZERO, 0.0, CHECK_INTERVAL);
+        let next = recheck_after(&outcome, &mut early, CHECK_INTERVAL);
+        assert_eq!((next, early), (None, EarlyLooks::default()));
         let log = crate::peer::files_log_tests::Logged::start(tracing::Level::INFO);
         let (tx, rx) = tokio::sync::watch::channel(false);
         let acted = act_on_outcome_with(outcome, &tx, |_, _| panic!("an installer ran"));
@@ -9993,10 +10131,10 @@ mod tests {
         );
         push.until_unix = now_unix() + 900;
         let mut pending = None;
-        take_push(&mut pending, push);
+        let mut early = EarlyLooks::default();
+        take_push(&mut pending, &mut early, push);
         let busy = busy_in_a_session();
         let mut wedge = WedgeClock::default();
-        let mut failures = 0;
         for (installed, waits) in [("0.0.1", true), ("99.0.1", false)] {
             let _device = OnADevice::with(installed, Hold::Held);
             let looked = look_at_push(
@@ -10005,7 +10143,7 @@ mod tests {
                 &mut wedge,
                 &registry,
                 &shutdown_tx,
-                &mut failures,
+                &mut early,
                 &mut PutOffs::default(),
                 CHECK_INTERVAL,
             )
@@ -10081,7 +10219,8 @@ mod tests {
     #[tokio::test]
     async fn the_loop_looks_again_soon_after_a_put_off() {
         let (tx, rx) = tokio::sync::watch::channel(false);
-        let (mut failures, mut put_offs) = (2, PutOffs::default());
+        let (mut early, mut put_offs) = (EarlyLooks::default(), PutOffs::default());
+        early.one_more(Duration::ZERO, 0.0, CHECK_INTERVAL);
         for minutes in [5, 15, 60] {
             let mut next = None;
             // What the cap's forced check left ([`CycleArm::defers_after`]).
@@ -10089,7 +10228,7 @@ mod tests {
             let ends = act_and_look_again(
                 put_off(),
                 &tx,
-                &mut failures,
+                &mut early,
                 &mut put_offs,
                 CHECK_INTERVAL,
                 &mut next,
@@ -10101,7 +10240,7 @@ mod tests {
                 defers, MAX_CONSECUTIVE_DEFERS,
                 "the next look is at the cap"
             );
-            assert_eq!(failures, 0, "the server was reached");
+            assert_eq!(early, EarlyLooks::default(), "the server was reached");
         }
         let up_to_date = CheckOutcome::UpToDate {
             current: "0.4.1".into(),
@@ -10112,7 +10251,7 @@ mod tests {
         let ends = act_and_look_again(
             up_to_date,
             &tx,
-            &mut failures,
+            &mut early,
             &mut put_offs,
             CHECK_INTERVAL,
             &mut next,
@@ -10528,7 +10667,7 @@ mod tests {
         let _reader = a_reader(&files[3]);
         let log = crate::peer::files_log_tests::Logged::start(tracing::Level::WARN);
         let (tx, rx) = tokio::sync::watch::channel(false);
-        let (mut failures, mut put_offs, mut defers) = (0, PutOffs::default(), 0);
+        let (mut early, mut put_offs, mut defers) = (EarlyLooks::default(), PutOffs::default(), 0);
         let named = files[3].display().to_string();
         let first = unless_in_use("agent-v0.4.999", files.clone(), no_download()).await;
         let acted = act_on_outcome_with(first, &tx, |_, _| bail!("no installer in a test"));
@@ -10545,7 +10684,7 @@ mod tests {
             let ends = act_and_look_again(
                 outcome,
                 &tx,
-                &mut failures,
+                &mut early,
                 &mut put_offs,
                 CHECK_INTERVAL,
                 &mut next,
@@ -10588,8 +10727,8 @@ mod tests {
             PUSH_CLOCK.now_ms(),
             now_unix(),
         );
-        take_push(&mut pending, push);
-        let (mut wedge, mut failures) = (WedgeClock::default(), 0);
+        let (mut wedge, mut early) = (WedgeClock::default(), EarlyLooks::default());
+        take_push(&mut pending, &mut early, push);
         let mut put_offs = PutOffs::default();
         for minutes in [5, 15, 60] {
             if minutes == 60 {
@@ -10604,7 +10743,7 @@ mod tests {
                 &mut wedge,
                 &registry,
                 &shutdown_tx,
-                &mut failures,
+                &mut early,
                 &mut put_offs,
                 CHECK_INTERVAL,
             )
@@ -10724,9 +10863,10 @@ mod tests {
             latest: "agent-v0.4.9990".into(),
             why: "0.4.9990 is held back".into(),
         };
-        let mut failures = 1;
-        let next = recheck_after(&outcome, &mut failures, CHECK_INTERVAL);
-        assert_eq!((next, failures), (None, 0));
+        let mut early = EarlyLooks::default();
+        early.one_more(Duration::ZERO, 0.0, CHECK_INTERVAL);
+        let next = recheck_after(&outcome, &mut early, CHECK_INTERVAL);
+        assert_eq!((next, early), (None, EarlyLooks::default()));
         let log = crate::peer::files_log_tests::Logged::start(tracing::Level::INFO);
         let (tx, rx) = tokio::sync::watch::channel(false);
         let acted = act_on_outcome_with(outcome, &tx, |_, _| panic!("an installer ran"));
@@ -13958,9 +14098,10 @@ mod tests {
             0,
         );
         let later = Push::from_frame_at(None, Some(60), Some("later".into()), 5_000, 5);
-        assert_eq!(take_push(&mut pending, first.clone()), None);
+        let mut early = EarlyLooks::default();
+        assert_eq!(take_push(&mut pending, &mut early, first.clone()), None);
         assert_eq!(
-            take_push(&mut pending, later.clone()),
+            take_push(&mut pending, &mut early, later.clone()),
             Some(first),
             "the first push is not the one replaced"
         );
@@ -14323,10 +14464,10 @@ mod tests {
         assert_eq!(read_push_record_at(&path), None, "an oversized record");
     }
 
-    // ---- #1755 — a check that failed on the transport retries early ----
+    // ---- #1755, #3509 — a check that failed in passing looks again early ----
 
-    /// The schedule climbs 5 → 15 → 60 min and then falls back to the
-    /// periodic interval, and is never longer than the interval.
+    /// The steps of an update that is put off climb 5 → 15 → 60 min and then fall back
+    /// to the periodic interval, and are never longer than the interval.
     #[test]
     fn transport_retry_climbs_then_falls_back_to_the_interval() {
         let four_h = Duration::from_secs(4 * 3600);
@@ -14343,38 +14484,364 @@ mod tests {
         );
     }
 
-    /// The field bug: a failure at boot cost the full interval. Only a
-    /// transport failure rechecks early; a verdict or a success keeps the
-    /// cadence and ends the streak, so a bad release is never hammered.
+    /// `minutes`, which may be a part of one.
+    fn mins(minutes: f64) -> Duration {
+        Duration::from_secs_f64(minutes * 60.0)
+    }
+
+    /// The field bug: a failure at boot cost the full interval. Only a failure that
+    /// passes looks again early; a verdict or a success keeps the cadence and ends the
+    /// row, so a bad release is never hammered.
     #[test]
-    fn only_a_transport_failure_rechecks_early() {
-        let four_h = Duration::from_secs(4 * 3600);
-        let mut streak = 0;
+    fn only_a_failure_that_passes_looks_again_early() {
+        let mut early = EarlyLooks::default();
         let unreachable = CheckOutcome::Unreachable("download: operation timed out".into());
-        assert_eq!(
-            recheck_after(&unreachable, &mut streak, four_h),
-            Some(Duration::from_secs(300))
-        );
-        assert_eq!(
-            recheck_after(&unreachable, &mut streak, four_h),
-            Some(Duration::from_secs(900))
-        );
-        assert_eq!(streak, 2);
+        let look = |early: &mut EarlyLooks, step: f64| {
+            let after = recheck_after(&unreachable, early, CHECK_INTERVAL).expect("a look");
+            assert!(
+                (mins(step)..=mins(step * 1.5)).contains(&after),
+                "{step}: {after:?}"
+            );
+        };
+        look(&mut early, 5.0);
+        look(&mut early, 15.0);
+        assert_eq!(early.failures, 2);
 
         let verdict = CheckOutcome::Skipped("no installer asset for this platform".into());
-        assert_eq!(recheck_after(&verdict, &mut streak, four_h), None);
-        assert_eq!(streak, 0, "a verdict ends the streak");
-        assert_eq!(
-            recheck_after(&unreachable, &mut streak, four_h),
-            Some(Duration::from_secs(300)),
-            "a new streak starts over"
-        );
+        assert_eq!(recheck_after(&verdict, &mut early, CHECK_INTERVAL), None);
+        assert_eq!(early, EarlyLooks::default(), "a verdict ends the row");
+        look(&mut early, 5.0);
         let up = CheckOutcome::UpToDate {
             current: "0.4.110".into(),
             latest: "agent-v0.4.110".into(),
         };
-        assert_eq!(recheck_after(&up, &mut streak, four_h), None);
-        assert_eq!(streak, 0);
+        assert_eq!(recheck_after(&up, &mut early, CHECK_INTERVAL), None);
+        assert_eq!(early, EarlyLooks::default());
+    }
+
+    /// #3509 — a fault that stays: three early looks, whatever was drawn, and then the
+    /// interval, without a new row at each check that fails there. All of it is within
+    /// [`RETRY_WITHIN`].
+    #[test]
+    fn the_early_looks_end_and_do_not_begin_again() {
+        for (spread, waits) in [(0.0, [5.0, 15.0, 60.0]), (1.0, [7.5, 22.5, 90.0])] {
+            let mut early = EarlyLooks {
+                pin: Some("agent-v99.0.1".into()),
+                ..Default::default()
+            };
+            let mut one = || early.one_more(mins(0.5), spread, CHECK_INTERVAL);
+            assert_eq!([one(), one(), one()], waits.map(|m| Some(mins(m))));
+            assert_eq!([one(), one(), one(), one()], [None; 4], "the interval");
+            assert_eq!(early.pin, None, "and then for the newest release");
+        }
+        let mut early = EarlyLooks::default();
+        let ten = mins(10.0);
+        assert_eq!(early.one_more(Duration::ZERO, 1.0, ten), Some(mins(7.5)));
+        assert_eq!(
+            early.one_more(Duration::ZERO, 1.0, ten),
+            Some(ten),
+            "never longer than the interval"
+        );
+    }
+
+    /// #3509 — the time is a limit of its own: where each check hangs for as long as it
+    /// can, the third look would end past it and is not taken. A check in which the
+    /// computer slept for a night counts as one that hung (#1755's laptop).
+    #[test]
+    fn checks_that_hang_use_up_the_time_of_the_early_looks() {
+        for took in [CHECK_AT_MOST, mins(9.0 * 60.0)] {
+            let mut early = EarlyLooks::default();
+            let mut one = || early.one_more(took, 1.0, CHECK_INTERVAL);
+            assert_eq!(
+                [one(), one(), one()],
+                [Some(mins(7.5)), Some(mins(22.5)), None],
+                "{took:?}"
+            );
+        }
+        let mut asleep_once = EarlyLooks::default();
+        let mut one = |took| asleep_once.one_more(took, 1.0, CHECK_INTERVAL);
+        let looks = [one(mins(9.0 * 60.0)), one(mins(0.1)), one(mins(0.1))];
+        assert_eq!(looks, [7.5, 22.5, 90.0].map(|m| Some(mins(m))));
+    }
+
+    /// #3509 — two devices that met one fault in the same minute do not come back in the
+    /// same second, and a check's second request is spread too.
+    #[test]
+    fn the_looks_and_the_second_requests_are_spread() {
+        let unreachable = CheckOutcome::Unreachable("a 504".into());
+        let looks: std::collections::HashSet<_> = (0..50)
+            .map(|_| recheck_after(&unreachable, &mut EarlyLooks::default(), CHECK_INTERVAL))
+            .collect();
+        assert!(looks.len() > 40, "{looks:?}");
+        let seconds: Vec<_> = (0..500).map(|_| before_the_second_request()).collect();
+        let (least, most) = (seconds.iter().min().unwrap(), seconds.iter().max().unwrap());
+        assert!(*least >= Duration::from_secs(2) && *most <= Duration::from_secs(6));
+        assert!(
+            *most - *least > Duration::from_secs(3),
+            "{least:?} {most:?}"
+        );
+    }
+
+    /// In place of a status: the connection closes without an answer.
+    const NO_ANSWER: &str = "no answer";
+    /// In place of a status: a 200 whose body is a byte short of what it announced.
+    const CUT: &str = "cut";
+
+    /// A release host on 127.0.0.1: `answer` says for a request's path the status, more
+    /// headers, and the body. What was asked is kept.
+    struct ReleaseHost {
+        origin: String,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl ReleaseHost {
+        async fn start(
+            answer: impl Fn(&str) -> (&'static str, &'static str, Vec<u8>) + Send + 'static,
+        ) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = seen.clone();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = head.split(' ').nth(1).unwrap_or_default().to_string();
+                    let (status, more, body) = answer(&path);
+                    log.lock().unwrap().push(path);
+                    let (status, length) = match status {
+                        NO_ANSWER => continue,
+                        CUT => ("200 OK", body.len() + 1),
+                        status => (status, body.len()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\n{more}content-length: {length}\r\nconnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            Self { origin, seen }
+        }
+
+        fn asked(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+
+        /// The asset at `/file`, with `digest`.
+        fn asset(&self, digest: &str) -> GithubAsset {
+            GithubAsset {
+                name: "roomlerd-0.4.999-x86_64-unknown-linux-gnu.deb".into(),
+                browser_download_url: format!("{}/file", self.origin),
+                size: 0,
+                digest: Some(format!("sha256:{digest}")),
+            }
+        }
+    }
+
+    /// Bytes that are large enough for an installer, and their digest.
+    fn a_file() -> (Vec<u8>, String) {
+        use sha2::{Digest, Sha256};
+        let file = vec![7u8; MIN_INSTALLER_BYTES];
+        let digest = hex::encode(Sha256::digest(&file));
+        (file, digest)
+    }
+
+    /// #3509 — what each status of the release host leads to. A final answer sends no
+    /// second request; a 5xx sends one, at another address, and then the early looks. Where
+    /// no whole answer came, they come without one. A file that arrives goes to its checks,
+    /// and fails at the first of them here: its digest is not the one the release names.
+    #[tokio::test]
+    async fn what_each_answer_of_the_release_host_leads_to() {
+        #[derive(Debug, PartialEq)]
+        enum Leads {
+            ToItsChecks,
+            Nowhere,
+            ToEarlyLooks,
+        }
+        use Leads::*;
+        let table = [
+            ("200 OK", ToItsChecks, 1),
+            // Followed, as before; the second request is the redirect's.
+            ("302 Found", ToItsChecks, 2),
+            ("404 Not Found", Nowhere, 1),
+            ("408 Request Timeout", Nowhere, 1),
+            ("416 Range Not Satisfiable", Nowhere, 1),
+            ("429 Too Many Requests", Nowhere, 1),
+            ("500 Internal Server Error", ToEarlyLooks, 2),
+            ("502 Bad Gateway", ToEarlyLooks, 2),
+            ("503 Service Unavailable", ToEarlyLooks, 2),
+            ("504 Gateway Timeout", ToEarlyLooks, 2),
+            ("599 Unknown", ToEarlyLooks, 2),
+            (NO_ANSWER, ToEarlyLooks, 1),
+            (CUT, ToEarlyLooks, 1),
+        ];
+        futures::future::join_all(table.map(|(status, leads, requests)| async move {
+            let host = ReleaseHost::start(move |path| match (status, path) {
+                ("302 Found", "/file") => ("302 Found", "location: /there\r\n", vec![]),
+                ("200 OK", _) | (_, "/there") => ("200 OK", "", a_file().0),
+                _ => (status, "", b"no".to_vec()),
+            })
+            .await;
+            let e = download_asset(&host.asset(&"ab".repeat(32)), "agent-v0.4.999")
+                .await
+                .expect_err("no file ends well here");
+            let text = format!("{e:#}");
+            let asked = host.asked();
+            assert_eq!(asked.len(), requests, "{status}: {asked:?}");
+            assert_eq!(asked[0], "/file", "{status}");
+            let led = match failed("download", e) {
+                CheckOutcome::Unreachable(_) => ToEarlyLooks,
+                CheckOutcome::Skipped(_) if text.contains("verifying digest") => ToItsChecks,
+                CheckOutcome::Skipped(_) => Nowhere,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(led, leads, "{status}: {text}");
+            if leads == ToEarlyLooks && requests == 2 {
+                assert!(asked[1].starts_with("/file?retry="), "{asked:?}");
+                let words = format!("asset download returned {}", &status[..3]);
+                assert!(text.contains(&words), "{text}");
+            }
+        }))
+        .await;
+    }
+
+    /// #3509 — the fault of the issue: a 504 kept for the exact address. The file comes
+    /// under the other one in the same check, its digest is right, and what follows is
+    /// the signature's check, which refuses these bytes as it refuses any others.
+    #[tokio::test]
+    async fn an_error_kept_for_one_address_does_not_end_the_check() {
+        let host = ReleaseHost::start(|path| {
+            if path.contains('?') {
+                ("200 OK", "", a_file().0)
+            } else {
+                ("504 Gateway Timeout", "", b"no".to_vec())
+            }
+        })
+        .await;
+        let e = download_asset(&host.asset(&a_file().1), "agent-v0.4.999")
+            .await
+            .expect_err("nobody signed these bytes");
+        let text = format!("{e:#}");
+        assert!(text.contains("refusing to install"), "{text}");
+        assert!(matches!(failed("download", e), CheckOutcome::Skipped(_)));
+        let asked = host.asked();
+        assert_eq!(asked[0], "/file");
+        assert!(asked[1].starts_with("/file?retry="), "{asked:?}");
+    }
+
+    /// #3509 — the signature beside a file that arrived. One that cannot be fetched just now
+    /// installs nothing and looks again early; one that is not there is a refusal, as
+    /// before, after one request. The file is gone each time.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_signature_that_cannot_be_fetched_installs_nothing_and_looks_again() {
+        for (status, looks_again, requests) in [
+            ("504 Gateway Timeout", true, 2),
+            ("404 Not Found", false, 1),
+        ] {
+            let host = ReleaseHost::start(move |path| {
+                if path.starts_with("/file.asc") {
+                    (status, "", b"no".to_vec())
+                } else {
+                    ("200 OK", "", a_file().0)
+                }
+            })
+            .await;
+            let e = download_asset(&host.asset(&a_file().1), "agent-v0.4.999")
+                .await
+                .expect_err("no signature");
+            let text = format!("{e:#}");
+            assert!(text.contains("/file.asc"), "{text}");
+            assert_eq!(roomler_fetch::is_passing(&e), looks_again, "{text}");
+            assert_eq!(text.contains("refusing to install"), !looks_again, "{text}");
+            let asked = host.asked();
+            assert_eq!(asked[..2], ["/file", "/file.asc"]);
+            assert_eq!(asked.len(), 1 + requests, "{asked:?}");
+        }
+    }
+
+    /// #3509 — the early look after a push that named a release is for that release: here
+    /// it is installed already and waits for a restart, which only a look for it can
+    /// find. Without a name the look asks the feed, which nobody serves here. A later push
+    /// ends that: while it waits, the early look is not for the earlier one's release.
+    #[tokio::test]
+    async fn the_early_look_after_a_pinned_push_keeps_the_pin() {
+        use crate::held_files::Hold;
+        let _device = OnADevice::with("99.0.1", Hold::Held);
+        let feed = nothing_listens_at(FEED_PATH);
+        FEED_HERE.with(|f| *f.borrow_mut() = Some(feed));
+        let mut early = EarlyLooks::default();
+        assert!(matches!(
+            timers_check(&mut early).await,
+            CheckOutcome::Unreachable(_)
+        ));
+        early.pin = Some("agent-v99.0.1".into());
+        let looked = timers_check(&mut early).await;
+        assert!(
+            matches!(&looked, CheckOutcome::WaitsForRestart { installed, .. } if installed.contains("99.0.1")),
+            "{looked:?}"
+        );
+        let later = Push::from_frame_at(
+            Some("agent-v99.0.2".into()),
+            None,
+            None,
+            PUSH_CLOCK.now_ms(),
+            now_unix(),
+        );
+        take_push(&mut None, &mut early, later);
+        let looked = timers_check(&mut early).await;
+        FEED_HERE.with(|f| *f.borrow_mut() = None);
+        assert!(matches!(looked, CheckOutcome::Unreachable(_)), "{looked:?}");
+    }
+
+    /// #3509 — and it is the push's end that hands the name on: only where an early look
+    /// follows, and only of a release newer than this one. The push was answered `dropped`,
+    /// and the look for a named release does not ask whether it is newer. Not on Linux, where
+    /// the end of a push moves the companion's package.
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn a_push_that_ends_in_passing_hands_its_pin_to_the_early_look() {
+        let (shutdown_tx, _shutdown) = tokio::sync::watch::channel(false);
+        let named = |tag: &str| Some(tag.to_string());
+        let newer = named("agent-v99.0.1");
+        let older = named("agent-v0.0.1");
+        let the_same = named(concat!("agent-v", env!("CARGO_PKG_VERSION")));
+        let in_passing = || CheckOutcome::Unreachable("a 504".into());
+        let mut handed = Vec::new();
+        for (pin, outcome) in [
+            (newer.clone(), in_passing()),
+            (older, in_passing()),
+            (the_same, in_passing()),
+            (None, in_passing()),
+            (newer.clone(), CheckOutcome::Skipped("a 404".into())),
+        ] {
+            let mut early = EarlyLooks::default();
+            let push = Push::from_frame_at(pin, None, None, PUSH_CLOCK.now_ms(), now_unix());
+            let looked = push_ends(
+                &push,
+                "dropped",
+                None,
+                outcome,
+                &shutdown_tx,
+                &mut early,
+                CHECK_INTERVAL,
+            )
+            .await;
+            assert_eq!(
+                matches!(looked, PushLook::RetryAfter(_)),
+                early.failures > 0
+            );
+            handed.push(early.pin);
+        }
+        assert_eq!(
+            handed,
+            [newer, None, None, None, None],
+            "a newer release, an older one, the running one, none named, a 404"
+        );
     }
 
     /// Classified by TYPE: a real `reqwest` connect failure, under `anyhow`
@@ -14395,18 +14862,16 @@ mod tests {
             .await
             .expect_err("nothing listens there");
         let e = anyhow::Error::new(err).context("GET releases");
-        assert!(is_transport_failure(&e), "{e:#}");
         assert!(matches!(failed("fetch", e), CheckOutcome::Unreachable(_)));
 
         let lookalike = anyhow::anyhow!(
             "GET releases: error sending request for url (http://127.0.0.1:{port}/): \
              client error (Connect): dns error"
         );
-        assert!(!is_transport_failure(&lookalike), "text never classifies");
-        assert!(matches!(
-            failed("fetch", lookalike),
-            CheckOutcome::Skipped(_)
-        ));
+        assert!(
+            matches!(failed("fetch", lookalike), CheckOutcome::Skipped(_)),
+            "text never classifies"
+        );
         let rate_limited = anyhow::anyhow!("GitHub API returned 403 Forbidden — rate-limited");
         assert!(matches!(
             failed("fetch", rate_limited),
@@ -14787,7 +15252,7 @@ mod tests {
     /// #3818 — when roomler.ai cannot answer, the own-release lookup is an error
     /// and asks nothing else: the tray refresh logs `desktop companion refresh
     /// skipped` and its retry tries again, as it did when GitHub refused. A 503
-    /// is a verdict; a refused connection is a transport failure.
+    /// passes (#3509), as a refused connection does.
     #[tokio::test]
     async fn an_unavailable_feed_is_an_error_and_the_own_lookup_asks_nothing_else() {
         let down = FakeEndpoint::start(FEED_PATH, "503 Service Unavailable", "{}".into()).await;
@@ -14801,7 +15266,7 @@ mod tests {
             text.contains(&format!("the update feed {} answered 503", down.url)),
             "{text}"
         );
-        assert!(!is_transport_failure(&e), "{text}");
+        assert!(roomler_fetch::is_passing(&e), "{text}");
         assert_eq!(down.requests().len(), 1);
 
         let gone = nothing_listens_at(FEED_PATH);
@@ -14816,7 +15281,6 @@ mod tests {
             text.contains(&format!("GET the update feed {gone}")),
             "{text}"
         );
-        assert!(is_transport_failure(&e), "{text}");
         assert!(matches!(failed("fetch", e), CheckOutcome::Unreachable(_)));
     }
 
@@ -14887,7 +15351,8 @@ mod tests {
             "the update feed: release {old} is not in the update feed {}",
             feed.url
         );
-        let github_part = format!("GitHub by tag: GitHub returned 403 Forbidden for tag {old}");
+        let github_part =
+            format!("GitHub by tag: asked for tag {old}, GitHub returned 403 Forbidden");
         assert!(
             text.contains(&feed_part) && text.contains(&github_part),
             "{text}"
@@ -14955,7 +15420,7 @@ mod tests {
                 text.contains("an asset's name must be a plain file name"),
                 "{name}: {text}"
             );
-            assert!(!is_transport_failure(&e), "not even attempted: {text}");
+            assert!(!roomler_fetch::is_passing(&e), "not even attempted: {text}");
         }
     }
 

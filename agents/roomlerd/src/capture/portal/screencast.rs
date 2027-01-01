@@ -618,6 +618,21 @@ impl TokenStore {
         }
     }
 
+    /// #5345 — whether this account holds a stored permission of any of the four
+    /// kinds, so that a session here may start with no dialog at all. Which kind
+    /// the next open sends depends on what the desktop offers at that moment, so
+    /// one of any kind is a yes. The tokens stay in this module.
+    pub fn any_stored() -> bool {
+        [
+            (SessionKind::WithInput, SourceKind::Monitor),
+            (SessionKind::CaptureOnly, SourceKind::Monitor),
+            (SessionKind::WithInput, SourceKind::Window),
+            (SessionKind::CaptureOnly, SourceKind::Window),
+        ]
+        .into_iter()
+        .any(|(kind, source)| Self::for_current_user(kind, source).load().is_some())
+    }
+
     /// A store at an explicit path. Exists so the behaviour can be tested
     /// without mutating `XDG_STATE_HOME`, which is process-global and would
     /// make the test order-dependent against every other test in the binary.

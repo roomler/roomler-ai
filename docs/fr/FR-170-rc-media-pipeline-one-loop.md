@@ -29,7 +29,7 @@ Each loop has its own copy of the pacing, rate and recovery rules, so a fix has 
 
 **What it also closes.** Six of FR-167's criteria moved here whole. Seven more were cut in two, by the operator's decision: the part that one of these phases brings is an open box here (AC10 to AC16), and the rest closes in FR-167. The two halves together are the whole criterion, so no bar is lower.
 
-**What it waits for (§3.3).** Three of FR-167's paths must be on by default before R8's loop can be. One of them, `dc_sink`, is held for the operator's decision (FR-167's D38).
+**What it waits for (§3.3).** Three of FR-167's paths must be on by default before R8's loop can be. One of them, `dc_sink`, goes on by default once FR-167's reads are no worse than today (its D38, taken 2026-12-30).
 
 **Words used below:**
 
@@ -119,7 +119,7 @@ A phase's kill switch is an entry in `rc_media_legacy`, which sends a session ba
 flowchart TD
   subgraph F167["FR-167: the near work"]
     R4["R4a and R4b:<br/>capture_wait and capture_stage on by default"]
-    R7["R7: dc_sink on by default<br/>(D38: held for the operator)"]
+    R7["R7: dc_sink on by default<br/>(D38: after FR-167's reads)"]
     R12["R12: high_refresh on by default"]
     R13["R13's second PR, #4943"]
     REST["its other paths, each flipped and its old code deleted"]
@@ -145,7 +145,7 @@ flowchart TD
 
 | Here | Waits for | Why |
 |---|---|---|
-| R8's flip | `capture_wait`, `capture_stage` and `dc_sink` on by default, all FR-167's | `encode_stage` stands on all three, and a session with one of them on its old path takes the old loop too (`agents/roomlerd/src/media_paths.rs:154-169`). **FR-167's D38 holds `dc_sink`'s default for the operator, so it holds this flip** |
+| R8's flip | `capture_wait`, `capture_stage` and `dc_sink` on by default, all FR-167's | `encode_stage` stands on all three, and a session with one of them on its old path takes the old loop too (`agents/roomlerd/src/media_paths.rs:154-169`). **By FR-167's D38, `dc_sink` flips once NVENC, VideoToolbox and QSV with motion read no worse than the old path, so this flip waits for those reads too** |
 | R8's first canary | FR-70's owed driven reads: S1, S2, and the two driven moves | D25. B3's own read is taken on that canary, by FR-70's amended AC10 |
 | R8's delete PR | R4b's pair in FR-135 §14, and R7's in FR-167 §9 | The same PR deletes those two phases' old code, and no old code goes before its pair is read (FR-167 AC25, AC26) |
 | R15 | R12 and R13's second PR, and every entry of the two keys | FR-135 §7.3, and AC5 |
@@ -247,7 +247,7 @@ Seven criteria of FR-167 are cut in two between the FRs: AC10 to AC16 in §4. FR
 | D28 | Which short locks R8's stage may take |
 | D32 | What R8's stage does when the capture is held at a reopen |
 | D33 | R10's readers, their order, and what one `open` reports |
-| **D38** | **Held for the operator.** Whether `dc_sink` is on by default. R8's flip waits for a yes |
+| **D38** | **Taken 2026-12-30:** `dc_sink` goes on by default once FR-167's reads are no worse. R8's flip waits for that flip |
 
 **A new decision takes the next number of the same sequence**, so that a Dn names one decision across FR-135, FR-167 and this FR. D38 is the last on master `06c49d20b1`. Read both open specs on master before taking one.
 

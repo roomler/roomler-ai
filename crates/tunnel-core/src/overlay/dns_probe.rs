@@ -392,7 +392,7 @@ async fn pause(wait: Duration, kick: &Notify) -> bool {
 
 /// One lookup of the probe name through the OS.
 async fn lookup(name: String, own: Ipv4Addr) -> Outcome {
-    match crate::os_lookup::one_at_a_time(name, PROBE_TIMEOUT).await {
+    match roomler_os_lookup::one_at_a_time(name, PROBE_TIMEOUT).await {
         Some(addrs) => classify(addrs.into_iter().map(|a| a.ip()), own),
         None => Outcome::Unanswered,
     }
@@ -1045,6 +1045,7 @@ mod tests {
             upstream: "1.1.1.1:53".into(),
             answer_aaaa: true,
             os_steer_bypassed: None,
+            os_steer_lost: None,
             probe: None,
             hosts_fallback: false,
         };

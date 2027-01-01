@@ -18,13 +18,15 @@
 //!   Windows 11 takes both). So [`change_onto`] makes an open of its own for it, and
 //!   hands that to the caller. Where Windows refuses that open, nothing is renamed.
 //! - ⚠️ Nothing is changed while that thread does not run.
-//! - ⚠️ Not for a library that a foreign program unloads (the MSI's custom
-//!   actions): the thread stays for as long as the process.
+//! - ⚠️ The thread stays for as long as the process, and it runs this code. A library
+//!   that a foreign program unloads (the MSI's custom actions) calls
+//!   [`end_the_thread`] before it returns to that program.
 
 use std::fs::File;
 use std::os::windows::io::AsRawHandle as _;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows_sys::Wdk::Storage::FileSystem::{
@@ -368,9 +370,19 @@ fn is_unknown(code: Option<i32>) -> bool {
     unknown.iter().any(|u| code == Some(*u as i32))
 }
 
+/// Ends the thread that the first [`change`] of this process started, and comes back
+/// once it is gone, or at once where there is none. The next change starts it again.
+///
+/// For a library that is unloaded while its process goes on: nothing of this crate
+/// runs on any thread but the caller's then. ⚠️ With every change of the caller's
+/// over: the thread stays for one that is under way.
+pub fn end_the_thread() {
+    CANCELLER.end();
+}
+
 /// The thread that ends the changes of this process at their limits, one for
-/// all of them. It starts with the first change, and is there from then on:
-/// also while no thread can start.
+/// all of them. It starts with the first change, and is there from then on
+/// ([`end_the_thread`] apart): also while no thread can start.
 struct Canceller {
     list: Mutex<List>,
     /// A change is there that is due before all others.
@@ -384,6 +396,10 @@ struct List {
     looks_at: Option<Instant>,
     started: bool,
     up: bool,
+    /// What [`Canceller::end`] waits for.
+    thread: Option<JoinHandle<()>>,
+    /// The thread goes as soon as nothing is under way.
+    goes: bool,
 }
 
 /// One change: the handle it goes through, until it has ended.
@@ -412,6 +428,8 @@ impl Canceller {
                 looks_at: None,
                 started: false,
                 up: false,
+                thread: None,
+                goes: false,
             }),
             sooner: Condvar::new(),
             comes_up: Condvar::new(),
@@ -426,14 +444,11 @@ impl Canceller {
                 .name("no-wait".into())
                 .stack_size(64 * 1024)
                 .spawn(|| self.run())
-                .map(drop)
         };
-        if !self.is_up(start) {
-            return Err(Held);
-        }
+        // One lock from here on: the thread that is up does not go in between.
+        let mut list = self.up(start).ok_or(Held)?;
         let slot = Arc::new(Slot(Mutex::new(Some(file.as_raw_handle() as usize))));
         let due = Instant::now() + limit;
-        let mut list = lock(&self.list);
         list.under_way.push((due, Arc::clone(&slot)));
         if list.looks_at.is_none_or(|at| due < at) {
             self.sooner.notify_one();
@@ -442,21 +457,38 @@ impl Canceller {
         Ok(UnderWay { of: self, slot })
     }
 
-    /// Whether the thread runs, started now if it has not been yet. One that
+    /// The list, where the thread runs, started now if it has not been yet. One that
     /// cannot be started is started by the next change.
-    fn is_up(&self, start: impl FnOnce() -> std::io::Result<()>) -> bool {
+    fn up(
+        &self,
+        start: impl FnOnce() -> std::io::Result<JoinHandle<()>>,
+    ) -> Option<MutexGuard<'_, List>> {
         let mut list = lock(&self.list);
         if list.up {
-            return true;
+            return Some(list);
         }
         if !list.started {
-            list.started = start().is_ok();
-            if !list.started {
-                return false;
-            }
+            list.thread = Some(start().ok()?);
+            list.started = true;
         }
         let waits = self.comes_up.wait_timeout_while(list, COMES_UP, |l| !l.up);
-        waits.unwrap_or_else(PoisonError::into_inner).0.up
+        let list = waits.unwrap_or_else(PoisonError::into_inner).0;
+        list.up.then_some(list)
+    }
+
+    /// [`end_the_thread`]. One that has not come up yet goes as it does.
+    fn end(&self) {
+        let thread = {
+            let mut list = lock(&self.list);
+            let Some(thread) = list.thread.take() else {
+                return;
+            };
+            list.goes = true;
+            self.sooner.notify_one();
+            thread
+        };
+        // Until Windows has ended it: its last steps are this module's code too.
+        let _ = thread.join();
     }
 
     fn run(&self) {
@@ -464,6 +496,10 @@ impl Canceller {
         list.up = true;
         self.comes_up.notify_all();
         loop {
+            if list.goes && list.under_way.is_empty() {
+                (list.goes, list.started, list.up) = (false, false, false);
+                return;
+            }
             let now = Instant::now();
             let mut due = Vec::new();
             for (at, slot) in &mut list.under_way {
@@ -1087,20 +1123,18 @@ mod tests {
         let start = |ok: bool| {
             starts.fetch_add(1, SeqCst);
             if ok {
-                Ok(())
+                Ok(std::thread::spawn(|| ()))
             } else {
                 Err(std::io::ErrorKind::WouldBlock.into())
             }
         };
-        assert!(!ONE.is_up(|| start(false)));
-        assert!(
-            !ONE.is_up(|| start(true)),
-            "started, and it does not come up"
-        );
-        assert!(!ONE.is_up(|| start(true)));
+        let is_up = |ok: bool| ONE.up(|| start(ok)).is_some();
+        assert!(!is_up(false));
+        assert!(!is_up(true), "started, and it does not come up");
+        assert!(!is_up(true));
         assert_eq!(starts.load(SeqCst), 2, "started once");
         std::thread::spawn(|| ONE.run());
-        assert!(ONE.is_up(|| start(true)));
+        assert!(is_up(true));
         assert_eq!(starts.load(SeqCst), 2);
 
         static NONE: Canceller = Canceller::new();
@@ -1108,5 +1142,37 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ours = to_change(&file(&dir, "a"));
         assert!(NONE.watch(&ours, CHANGE_HAS).is_err());
+    }
+
+    /// The thread is gone when [`Canceller::end`] comes back, long before the limit it
+    /// was asleep for, and the next change has one again. One that is still needed stays.
+    #[test]
+    fn the_thread_that_ends_a_change_can_be_ended_itself() {
+        static ONE: Canceller = Canceller::new();
+        const LONG: Duration = Duration::from_secs(600);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ours = to_change(&file(&dir, "a"));
+        let is_there = || lock(&ONE.list).up;
+        let ends = || within(AT_ONCE, || ONE.end()).expect("it waits for the limit");
+        ends();
+        for _ in 0..3 {
+            let under_way = ONE.watch(&ours, LONG).expect("the thread runs");
+            // Asleep until the limit: as after a change that was made at once.
+            while lock(&ONE.list).looks_at.is_none() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(under_way);
+            assert!(is_there());
+            ends();
+            assert!(!is_there());
+        }
+
+        let under_way = ONE.watch(&ours, CHANGE_HAS * 4).expect("the thread runs");
+        let end = std::thread::spawn(|| ONE.end());
+        std::thread::sleep(CHANGE_HAS);
+        assert!(is_there() && !end.is_finished(), "a change is under way");
+        drop(under_way);
+        end.join().expect("it ends");
+        assert!(!is_there());
     }
 }

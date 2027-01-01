@@ -2,6 +2,8 @@
 mod association_internal_test;
 #[cfg(test)]
 mod deadline_test; // roomler (FR-148 P4b-1)
+pub(crate) mod limit; // roomler (#5485)
+mod recovery; // roomler (#5424)
 
 use async_trait::async_trait;
 use portable_atomic::AtomicBool;
@@ -58,6 +60,12 @@ pub struct AssociationInternal {
     cumulative_tsn_ack_point: u32,
     advanced_peer_tsn_ack_point: u32,
     use_forward_tsn: bool,
+    // roomler (#5424): loss recovery by time, inert unless the caller set
+    // `Config::loss_recovery`.
+    recovery: recovery::LossRecovery,
+    // roomler (#5485): the rate limit that loss turns on, inert unless
+    // the caller asked for it (`Association::limit_by_loss`).
+    pub(crate) limit: limit::RateLimit,
     // roomler (FR-148 P4b-1, D55): a stream is marked deadline-limited
     // (`mark_deadline_stream`); never cleared. Unset, every path is today's.
     deadline_marked: bool,
@@ -192,6 +200,8 @@ impl AssociationInternal {
             cumulative_tsn_ack_point: tsn - 1,
             advanced_peer_tsn_ack_point: tsn - 1,
             use_forward_tsn: false,
+            recovery: recovery::LossRecovery::new(config.loss_recovery), // roomler (#5424)
+            limit: limit::RateLimit::new(mtu),                           // roomler (#5485)
             deadline_marked: false,    // roomler (FR-148 P4b-1)
             last_forward_tsn: None,    // roomler (FR-148 P4b-1)
             pacer: Default::default(), // roomler (FR-148 P0, D43)
@@ -230,6 +240,10 @@ impl AssociationInternal {
         ret.pending_queue
             .gauges()
             .set_max_payload(ret.max_payload_size);
+        // roomler (#5424)
+        ret.pending_queue
+            .gauges()
+            .set_loss_recovery(ret.recovery.on());
         ret.store_gauges(); // roomler (FR-148 P0): the initial window
 
         log::trace!(
@@ -259,6 +273,7 @@ impl AssociationInternal {
             };
 
             self.control_queue.push_back(outbound);
+            self.recovery.on_handshake_sent(); // roomler (#5424)
             self.awake_write_loop();
 
             Ok(())
@@ -280,6 +295,7 @@ impl AssociationInternal {
             };
 
             self.control_queue.push_back(outbound);
+            self.recovery.on_handshake_sent(); // roomler (#5424)
             self.awake_write_loop();
             Ok(())
         } else {
@@ -393,6 +409,11 @@ impl AssociationInternal {
         self.pacer.take_wake()
     }
 
+    /// roomler (#5485): when the chunk the rate limit held may leave.
+    pub(crate) fn limit_wake(&self) -> Option<tokio::time::Instant> {
+        self.limit.wake()
+    }
+
     /// roomler (FR-148 P0): the windows and the bytes in flight into the
     /// gauges, where they changed: four relaxed stores, read by nothing here.
     fn store_gauges(&self) {
@@ -456,7 +477,8 @@ impl AssociationInternal {
     ) -> Vec<Packet> {
         // Pop unsent data chunks from the pending queue to send as much as
         // cwnd and rwnd allow.
-        let (chunks, sis_to_reset) = self.pop_pending_data_chunks_to_send().await;
+        let (mut chunks, sis_to_reset) = self.pop_pending_data_chunks_to_send().await;
+        self.ask_for_sacks(&mut chunks); // roomler (#5424)
         if !chunks.is_empty() {
             // Start timer. (noop if already started)
             log::trace!("[{}] T3-rtx timer start (pt1)", self.name);
@@ -671,6 +693,8 @@ impl AssociationInternal {
     /// false means the association should be closed down after the final send.
     pub(crate) async fn gather_outbound(&mut self) -> (Vec<Packet>, bool) {
         let mut raw_packets = Vec::with_capacity(16);
+        self.recovery_due(); // roomler (#5424)
+        self.limit.begin(Instant::now()); // roomler (#5485)
 
         if !self.control_queue.is_empty() {
             for p in self.control_queue.drain(..) {
@@ -679,7 +703,7 @@ impl AssociationInternal {
         }
 
         let state = self.get_state();
-        match state {
+        let gathered = match state {
             AssociationState::Established => {
                 raw_packets = self.gather_data_packets_to_retransmit(raw_packets);
                 raw_packets = self
@@ -702,7 +726,9 @@ impl AssociationInternal {
                 self.gather_outbound_shutdown_packets(raw_packets).await
             }
             _ => (raw_packets, true),
-        }
+        };
+        self.recovery_after_send().await; // roomler (#5424)
+        gathered
     }
 
     /// set_state atomically sets the state of the Association.
@@ -880,6 +906,7 @@ impl AssociationInternal {
             t1init.stop().await;
         }
         self.stored_init = None;
+        self.on_handshake_answered(); // roomler (#5424)
 
         let mut cookie_param = None;
         for param in &i.params {
@@ -1009,6 +1036,7 @@ impl AssociationInternal {
             t1cookie.stop().await;
         }
         self.stored_cookie_echo = None;
+        self.on_handshake_answered(); // roomler (#5424)
 
         self.set_state(AssociationState::Established);
         let _ = self.handshake_completed_ch_tx.send(None).await;
@@ -1059,7 +1087,9 @@ impl AssociationInternal {
             }
         }
 
-        let immediate_sack = d.immediate_sack;
+        // roomler (#5424): a chunk that came before.
+        let twice = !can_push && self.on_received_twice(d.tsn);
+        let immediate_sack = d.immediate_sack || twice;
 
         if stream_handle_data {
             if let Some(s) = self.streams.get_mut(&d.stream_identifier) {
@@ -1310,6 +1340,8 @@ impl AssociationInternal {
                     // One lost with no such evidence still counts: a
                     // cumulative point cannot say which skipped chunks arrived.
                     if !(c.abandoned() && loss_mark.is_some_and(|m| sna32lt(c.tsn, m))) {
+                        // roomler (#5424)
+                        self.recovery.note_acked(&c);
                         delivered += c.user_data.len() as u64;
                     }
 
@@ -1333,6 +1365,10 @@ impl AssociationInternal {
                     //        chunk or for a later instance)
                     if c.nsent == 1 && sna32gte(c.tsn, self.min_tsn2measure_rtt) {
                         self.min_tsn2measure_rtt = self.my_next_tsn;
+                        // roomler (#5424): the handshake's round trip goes.
+                        if self.recovery.forget_handshake() {
+                            self.rto_mgr.reset();
+                        }
                         // roomler (#5211): no measurement ends the association.
                         if let Some(rtt) = c.age() {
                             let srtt = self.rto_mgr.set_new_rtt(rtt.as_millis() as u64);
@@ -1345,6 +1381,12 @@ impl AssociationInternal {
                             );
                         }
                     }
+                }
+                // roomler (#5424): no acknowledgement, a gap block's included,
+                // says that a message given up as a chunk of it went again was
+                // ever there whole. Chunks go again in TSN order: this is first.
+                if c.abandoned() && c.nsent > 1 {
+                    self.recovery.keep_the_cut();
                 }
 
                 if self.in_fast_recovery && c.tsn == self.fast_recover_exit_point {
@@ -1378,6 +1420,8 @@ impl AssociationInternal {
 
                 if let Some(c) = self.inflight_queue.get(tsn) {
                     if !is_acked {
+                        // roomler (#5424)
+                        self.recovery.note_acked(c);
                         // Sum the number of bytes acknowledged per stream
                         if let Some(amount) = bytes_acked_per_stream.get_mut(&c.stream_identifier) {
                             *amount += n_bytes_acked;
@@ -1404,6 +1448,10 @@ impl AssociationInternal {
 
                         if c.nsent == 1 {
                             self.min_tsn2measure_rtt = self.my_next_tsn;
+                            // roomler (#5424): as above.
+                            if self.recovery.forget_handshake() {
+                                self.rto_mgr.reset();
+                            }
                             // roomler (#5211): no measurement ends the association.
                             if let Some(rtt) = c.age() {
                                 let srtt = self.rto_mgr.set_new_rtt(rtt.as_millis() as u64);
@@ -1657,6 +1705,9 @@ impl AssociationInternal {
         // association (`Association::delivery_clock`): the bytes the peer
         // received, which `process_selective_ack` counts beside the sum above.
         self.pending_queue.delivery().on_acked(delivered);
+        // roomler (#5485): what arrives while data waits.
+        let waits = self.pending_queue.len() > 0;
+        self.limit.note_sack(Instant::now(), delivered, waits);
 
         let mut cum_tsn_ack_point_advanced = false;
         if sna32lt(self.cumulative_tsn_ack_point, d.cumulative_tsn_ack) {
@@ -1700,7 +1751,16 @@ impl AssociationInternal {
             self.abandon_deadline_chunks_reported_missing(d);
         }
 
-        self.process_fast_retransmission(d.cumulative_tsn_ack, htna, cum_tsn_ack_point_advanced)?;
+        // roomler (#5424): loss by time stands in for the count of misses.
+        if self.recovery.on() {
+            self.recover_with_sack(d);
+        } else {
+            self.process_fast_retransmission(
+                d.cumulative_tsn_ack,
+                htna,
+                cum_tsn_ack_point_advanced,
+            )?;
+        }
 
         if self.use_forward_tsn {
             // RFC 3758 Sec 3.5 C1
@@ -2123,6 +2183,7 @@ impl AssociationInternal {
             c.tsn = self.generate_next_tsn();
 
             c.since = Instant::now(); // use to calculate RTT and also for maxPacketLifeTime
+            c.sent_at = c.since; // roomler (#5424)
             c.nsent = 1; // being sent for the first time
 
             // roomler (FR-148 P3-3, D95): what was in flight ahead of it at
@@ -2156,11 +2217,21 @@ impl AssociationInternal {
         }
     }
 
+    /// roomler (#5485): the next chunk to send. While the rate is limited,
+    /// a small message of another stream does not wait behind a large one.
+    fn next_pending(&self) -> Option<ChunkPayloadData> {
+        if self.limit.rate().is_some() {
+            self.pending_queue.small_one_first();
+        }
+        self.pending_queue.peek()
+    }
+
     /// pop_pending_data_chunks_to_send pops chunks from the pending queues as many as
     /// the cwnd and rwnd allows to send.
     async fn pop_pending_data_chunks_to_send(&mut self) -> (Vec<ChunkPayloadData>, Vec<u16>) {
         let mut chunks = vec![];
         let mut sis_to_reset = vec![]; // stream identifiers to reset
+        let mut held = false; // roomler (#5485): by the rate limit
 
         // roomler (FR-148 P0, D43): whether the pacer gates this send's new
         // data. Off, false, and nothing below changes.
@@ -2179,7 +2250,7 @@ impl AssociationInternal {
         //      6.2.1).  However, regardless of the value of rwnd (including if it
         //      is 0), the data sender can always have one DATA chunk in flight to
         //      the receiver if allowed by cwnd (see rule B, below).
-        while let Some(c) = self.pending_queue.peek() {
+        while let Some(c) = self.next_pending() {
             let (beginning_fragment, unordered, data_len, stream_identifier) = (
                 c.beginning_fragment,
                 c.unordered,
@@ -2199,12 +2270,22 @@ impl AssociationInternal {
                 continue;
             }
 
-            if self.inflight_queue.get_num_bytes() + data_len > self.cwnd as usize {
+            // roomler (#5424): a probe's one new chunk may pass the window. It
+            // is spent as the chunk leaves: the rate may hold it yet (#5485).
+            let over = self.inflight_queue.get_num_bytes() + data_len > self.cwnd as usize;
+            if over && !self.may_pass_the_window() {
                 break; // would exceed cwnd
             }
 
             if data_len > self.rwnd as usize {
                 break; // no more rwnd
+            }
+
+            // roomler (#5485): what is over the rate waits; the write loop
+            // wakes when it may leave.
+            if !self.limit.lets() {
+                held = true;
+                break;
             }
 
             // roomler (FR-148 P0, D43): new data waits for the pacer's tokens
@@ -2219,7 +2300,11 @@ impl AssociationInternal {
                 break;
             }
 
+            if over {
+                self.passed_the_window();
+            }
             self.rwnd -= data_len as u32;
+            self.limit.pay(data_len); // roomler (#5485)
 
             if let Some(chunk) = self
                 .move_pending_data_chunk_to_inflight_queue(beginning_fragment, unordered)
@@ -2230,7 +2315,8 @@ impl AssociationInternal {
         }
 
         // the data sender can always have one DATA chunk in flight to the receiver
-        if chunks.is_empty() && self.inflight_queue.is_empty() {
+        // roomler (#5485): but one the rate limit holds has its own wake.
+        if chunks.is_empty() && self.inflight_queue.is_empty() && !held {
             // Send zero window probe
             if let Some(c) = self.pending_queue.peek() {
                 let (beginning_fragment, unordered) = (c.beginning_fragment, c.unordered);
@@ -2244,6 +2330,7 @@ impl AssociationInternal {
                     if paced {
                         self.pacer.spend(chunk.user_data.len());
                     }
+                    self.limit.pay(chunk.user_data.len()); // roomler (#5485)
                     chunks.push(chunk);
                 }
             }
@@ -2356,7 +2443,13 @@ impl AssociationInternal {
     /// get_data_packets_to_retransmit is called when T3-rtx is timed out and retransmit outstanding data chunks
     /// that are not acked or abandoned yet.
     fn get_data_packets_to_retransmit(&mut self) -> Vec<Packet> {
-        let awnd = std::cmp::min(self.cwnd, self.rwnd);
+        // roomler (#5485): a repair waits for the rate limit too, ahead of
+        // new data; T3-rtx's own never does.
+        let waits = !self.recovery.t3_sends && self.inflight_queue.n_marked_bytes() > 0;
+        if waits && !self.limit.lets() {
+            return vec![];
+        }
+        let awnd = self.room_to_send_again(); // roomler (#5424): min(cwnd, rwnd) when off
         let mut chunks = vec![];
         let mut bytes_to_send = 0;
         let mut done = false;
@@ -2375,13 +2468,19 @@ impl AssociationInternal {
                 } else if bytes_to_send + c.user_data.len() > awnd as usize {
                     break;
                 }
+                // roomler (#5485)
+                if waits && !self.limit.lets() {
+                    break;
+                }
+                self.limit.pay(c.user_data.len());
 
                 // reset the retransmit flag not to retransmit again before the next
                 // t3-rtx timer fires
-                c.retransmit = false;
                 bytes_to_send += c.user_data.len();
 
                 c.nsent += 1;
+                Self::on_sent_again(&mut self.recovery, c, i == 0); // roomler (#5424)
+                self.inflight_queue.unmark_to_retransmit(tsn);
             } else {
                 break; // end of pending data
             }
@@ -2680,6 +2779,7 @@ impl RtxTimerObserver for AssociationInternal {
                 // roomler (FR-148 P0): the expiry, and the windows it cut.
                 self.pending_queue.gauges().on_t3_expiry();
                 self.store_gauges();
+                self.recovery_on_t3(); // roomler (#5424)
                 log::trace!(
                     "[{}] updated cwnd={} ssthresh={} inflight={} (RTO)",
                     self.name,
@@ -2756,6 +2856,10 @@ impl RtxTimerObserver for AssociationInternal {
                 self.awake_write_loop();
             }
         }
+    }
+
+    fn drops_late_expiry(&self, id: RtxTimerId) -> bool {
+        id == RtxTimerId::T3RTX && self.recovery.on() // roomler (#5424)
     }
 
     async fn on_retransmission_failure(&mut self, id: RtxTimerId) {
@@ -2856,6 +2960,7 @@ impl AssociationInternal {
         self.cwnd = to.cwnd;
         self.ssthresh = to.ssthresh;
         self.partial_bytes_acked = to.partial_bytes_acked;
+        self.recovery.keep_the_cut(); // roomler (#5424)
         self.store_gauges();
         log::trace!(
             "[{}] updated cwnd={} ssthresh={} inflight={} (RST)",
@@ -2869,6 +2974,7 @@ impl AssociationInternal {
     /// Writes the congestion window alone, and stores the gauges.
     pub(crate) fn write_cwnd(&mut self, cwnd: u32) {
         self.cwnd = cwnd;
+        self.recovery.keep_the_cut(); // roomler (#5424)
         self.store_gauges();
         log::trace!(
             "[{}] updated cwnd={} ssthresh={} inflight={} (LOW)",

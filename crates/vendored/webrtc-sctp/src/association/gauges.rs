@@ -33,7 +33,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use portable_atomic::{AtomicU32, AtomicU64};
+use portable_atomic::{AtomicBool, AtomicU32, AtomicU64};
+
+pub use super::association_internal::limit::LetGo;
 
 /// An acknowledgement delay not taken yet, or none since the last take.
 const NONE: u64 = u64::MAX;
@@ -51,6 +53,23 @@ pub(crate) struct GaugeCounters {
     t3_expiries: AtomicU64,
     /// roomler (FR-148 P4b-1, D55).
     forward_tsns: AtomicU64,
+    /// roomler (#5424): whether loss recovery is on, stored once; then its
+    /// counts.
+    loss_recovery: AtomicBool,
+    lost_by_time: AtomicU64,
+    lost_again: AtomicU64,
+    probes: AtomicU64,
+    reported_twice: AtomicU64,
+    cuts_taken_back: AtomicU64,
+    /// roomler (#5485): whether loss may limit the rate; the rate, bytes a
+    /// second, 0 for none; how often it started, at what loss last, in
+    /// thousandths, and why it last let go ([`LetGo`]; 0 for never).
+    loss_limit: AtomicBool,
+    limit_let: AtomicBool,
+    limit: AtomicU64,
+    limit_starts: AtomicU64,
+    limit_start_loss: AtomicU32,
+    limit_let_go: AtomicU32,
     /// Microseconds; [`NONE`] before the first.
     ack_delay_us: AtomicU64,
     /// Microseconds; [`NONE`] when none came since the reader's last take.
@@ -80,6 +99,18 @@ impl Default for GaugeCounters {
             fast_retransmits: AtomicU64::new(0),
             t3_expiries: AtomicU64::new(0),
             forward_tsns: AtomicU64::new(0),
+            loss_recovery: AtomicBool::new(false), // roomler (#5424)
+            lost_by_time: AtomicU64::new(0),
+            lost_again: AtomicU64::new(0),
+            probes: AtomicU64::new(0),
+            reported_twice: AtomicU64::new(0),
+            cuts_taken_back: AtomicU64::new(0),
+            loss_limit: AtomicBool::new(false), // roomler (#5485)
+            limit_let: AtomicBool::new(false),
+            limit: AtomicU64::new(0),
+            limit_starts: AtomicU64::new(0),
+            limit_start_loss: AtomicU32::new(0),
+            limit_let_go: AtomicU32::new(0),
             ack_delay_us: AtomicU64::new(NONE),
             ack_delay_min_us: AtomicU64::new(NONE),
             ack_sample_min: AtomicU64::new(NONE), // roomler (FR-148 P3-3)
@@ -131,6 +162,64 @@ impl GaugeCounters {
         self.forward_tsns.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// roomler (#5424): this association recovers losses by time.
+    pub(crate) fn set_loss_recovery(&self, on: bool) {
+        self.loss_recovery.store(on, Ordering::Relaxed);
+    }
+
+    /// roomler (#5424): `lost` chunks found lost by time, `again` of them sent
+    /// more than once. They are fast retransmissions too.
+    pub(crate) fn on_lost_by_time(&self, lost: u64, again: u64) {
+        self.fast_retransmits.fetch_add(lost, Ordering::Relaxed);
+        self.lost_by_time.fetch_add(lost, Ordering::Relaxed);
+        self.lost_again.fetch_add(again, Ordering::Relaxed);
+    }
+
+    /// roomler (#5424): one probe.
+    pub(crate) fn on_probe(&self) {
+        self.probes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// roomler (#5424): `n` chunks the peer reports it received twice.
+    pub(crate) fn on_reported_twice(&self, n: u64) {
+        self.reported_twice.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// roomler (#5424): a cut of the window taken back, because the `lost`
+    /// chunks behind it were only late. They count as lost no longer.
+    pub(crate) fn on_cut_taken_back(&self, lost: u64) {
+        self.fast_retransmits.fetch_sub(lost, Ordering::Relaxed);
+        self.cuts_taken_back.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// roomler (#5485): loss may limit this association's rate.
+    pub(crate) fn set_loss_limit(&self) {
+        self.loss_limit.store(true, Ordering::Relaxed);
+    }
+
+    /// roomler (#5485): whether the caller lets loss limit the rate
+    /// ([`GaugeReader::let_limit`]).
+    pub(crate) fn limit_let(&self) -> bool {
+        self.limit_let.load(Ordering::Relaxed)
+    }
+
+    /// roomler (#5485): the rate now, bytes a second; 0 for none.
+    pub(crate) fn store_limit(&self, rate: u64) {
+        self.limit.store(rate, Ordering::Relaxed);
+    }
+
+    /// roomler (#5485): the limit started at this share lost.
+    pub(crate) fn on_limit_started(&self, loss: f64) {
+        self.limit_starts.fetch_add(1, Ordering::Relaxed);
+        self.limit_start_loss
+            .store((loss * 1e3) as u32, Ordering::Relaxed);
+    }
+
+    /// roomler (#5485): it let go.
+    pub(crate) fn on_limit_let_go(&self, why: LetGo) {
+        self.limit_let_go.store(why as u32, Ordering::Relaxed);
+    }
+
     /// How long the newest chunk one SACK newly acknowledged, of those sent
     /// once, took from its send to that SACK.
     pub(crate) fn on_ack_delay(&self, delay: Duration) {
@@ -155,6 +244,16 @@ impl GaugeCounters {
     /// taken: the span's word alone ([`GaugeReader::take_span`]).
     pub(crate) fn take_span(&self) -> Option<AckSample> {
         unpack(self.span_sample_min.swap(NONE, Ordering::Relaxed))
+    }
+
+    /// roomler (#5485)
+    fn read_limit(&self) -> LossLimit {
+        LossLimit {
+            bps: self.limit.load(Ordering::Relaxed).saturating_mul(8),
+            starts: self.limit_starts.load(Ordering::Relaxed),
+            start_loss: self.limit_start_loss.load(Ordering::Relaxed),
+            let_go: LetGo::of(self.limit_let_go.load(Ordering::Relaxed)),
+        }
     }
 
     /// The gauges now; `take` resets the least acknowledgement delay, and
@@ -182,6 +281,16 @@ impl GaugeCounters {
             fast_retransmits: self.fast_retransmits.load(Ordering::Relaxed),
             t3_expiries: self.t3_expiries.load(Ordering::Relaxed),
             forward_tsns: self.forward_tsns.load(Ordering::Relaxed),
+            loss_recovery: self.loss_recovery.load(Ordering::Relaxed), // roomler (#5424)
+            lost_by_time: self.lost_by_time.load(Ordering::Relaxed),
+            lost_again: self.lost_again.load(Ordering::Relaxed),
+            probes: self.probes.load(Ordering::Relaxed),
+            reported_twice: self.reported_twice.load(Ordering::Relaxed),
+            cuts_taken_back: self.cuts_taken_back.load(Ordering::Relaxed),
+            limit: self
+                .loss_limit
+                .load(Ordering::Relaxed)
+                .then(|| self.read_limit()),
             ack_delay: us(self.ack_delay_us.load(Ordering::Relaxed)),
             ack_delay_min: us(min),
             ack_sample_min: unpack(sample), // roomler (FR-148 P3-3)
@@ -225,6 +334,20 @@ pub struct AckSample {
     pub inflight: u64,
 }
 
+/// roomler (#5485): what the rate limit that loss turns on does
+/// (`association_internal::limit`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LossLimit {
+    /// The rate now, bits a second; 0 while nothing is limited.
+    pub bps: u64,
+    /// How often it started, and the share lost when it last did, in
+    /// thousandths.
+    pub starts: u64,
+    pub start_loss: u32,
+    /// Why it last let go; `None` while it never did.
+    pub let_go: Option<LetGo>,
+}
+
 /// One reading of an association's gauges. Each field is what the association
 /// last stored; the fields are not one consistent snapshot.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -252,6 +375,24 @@ pub struct Gauges {
     /// roomler (FR-148 P4b-1, D55): FORWARD TSN packets sent since the
     /// association began.
     pub forward_tsns: u64,
+    /// roomler (#5424): whether the association recovers losses by time
+    /// (`Config::loss_recovery`). Off, the five counts below stay 0.
+    pub loss_recovery: bool,
+    /// roomler (#5424): chunks found lost by time since the association began.
+    /// `fast_retransmits` counts them too, until the loss proves false.
+    pub lost_by_time: u64,
+    /// roomler (#5424): those of them that had been sent more than once.
+    pub lost_again: u64,
+    /// roomler (#5424): probes sent.
+    pub probes: u64,
+    /// roomler (#5424): chunks the peer reported it received twice.
+    pub reported_twice: u64,
+    /// roomler (#5424): cuts of the window taken back, because every chunk
+    /// behind them was only late.
+    pub cuts_taken_back: u64,
+    /// roomler (#5485): the rate limit that loss turns on; `None` where
+    /// the caller did not ask for it.
+    pub limit: Option<LossLimit>,
     /// The latest acknowledgement delay: from the send of the newest chunk a
     /// SACK newly acknowledged, among the chunks it acknowledged that were
     /// sent once (Karn), to that SACK. A browser's delayed acknowledgement is
@@ -306,6 +447,18 @@ impl GaugeReader {
     /// SACK gave one since.
     pub fn take_span(&self) -> Option<AckSample> {
         self.0.take_span()
+    }
+
+    /// roomler (#5485): whether loss may limit the rate now; until the first
+    /// call it may not. The caller lets it where what it sends follows the
+    /// limit. Elsewhere, what waits for the rate would only wait here.
+    pub fn let_limit(&self, may: bool) {
+        self.0.limit_let.store(may, Ordering::Relaxed);
+    }
+
+    /// roomler (#5485): what [`GaugeReader::let_limit`] last said.
+    pub fn limit_let(&self) -> bool {
+        self.0.limit_let()
     }
 
     /// Whether `self` and `other` read the same association.

@@ -2516,7 +2516,7 @@ impl UpdateWaitWord {
     pub const UP_TO_DATE: &'static str = "up_to_date";
     /// The device installed the release the push named.
     pub const DONE: &'static str = "done";
-    /// The device will not act on the push: auto-update is off on it, or the check, download or install start the push asked for failed.
+    /// The push ended without an install: auto-update is off on the device, or the check, download or install start it asked for failed. The device's own looks go on.
     pub const DROPPED: &'static str = "dropped";
     /// #5125 — the push named no release, and the newest one is the one this
     /// device leaves alone ([`Self::version`], [`AgentCaps::held_release`]).

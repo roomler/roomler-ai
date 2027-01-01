@@ -259,6 +259,58 @@ static CURRENT: std::sync::OnceLock<Supervision> = std::sync::OnceLock::new();
 /// Remember this process's supervisor. Only the first call counts.
 pub fn set_current(supervision: Supervision) {
     let _ = CURRENT.set(supervision);
+    // Here, at the start: a parent that goes is replaced by the service manager.
+    #[cfg(target_os = "linux")]
+    let _ = UNIT_ENDS_THE_REST.set({
+        let cgroup_of = |who: &str| std::fs::read_to_string(format!("/proc/{who}/cgroup")).ok();
+        systemd_ends_the_rest(
+            cgroup_of("self").as_deref(),
+            std::env::var(SYSTEMD_EXEC_PID_ENV).ok().as_deref(),
+            std::process::id(),
+            cgroup_of(&std::os::unix::process::parent_id().to_string()).as_deref(),
+        )
+    });
+}
+
+/// The pid of the process that systemd itself started for the unit (systemd 248 and
+/// later). What that process starts inherits the variable, and has another pid.
+#[cfg(target_os = "linux")]
+const SYSTEMD_EXEC_PID_ENV: &str = "SYSTEMD_EXEC_PID";
+
+/// What [`set_current`] found for [`unit_ends_the_rest`].
+#[cfg(target_os = "linux")]
+static UNIT_ENDS_THE_REST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// #5457 — whether systemd ends what this process leaves running, as the main process of
+/// one of [`SYSTEMD_UNITS`]: the unit ends with it, and with the unit every process of
+/// its cgroup, in the time that the unit gives. `false` where that is not certain.
+pub fn unit_ends_the_rest() -> bool {
+    #[cfg(target_os = "linux")]
+    return UNIT_ENDS_THE_REST.get().copied().unwrap_or(false);
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// [`unit_ends_the_rest`], from its evidence: the content of `/proc/<pid>/cgroup` for this
+/// process and its parent, and `SYSTEMD_EXEC_PID`.
+///
+/// The cgroup alone is not enough, nor is [`SYSTEMD_INVOCATION_ENV`]: a daemon started from
+/// a shell of the unit has both, and the unit goes on without it.
+pub fn systemd_ends_the_rest(
+    cgroup: Option<&str>,
+    exec_pid: Option<&str>,
+    pid: u32,
+    parents_cgroup: Option<&str>,
+) -> bool {
+    if cgroup.and_then(systemd_unit_in_cgroup).is_none() {
+        return false;
+    }
+    match exec_pid {
+        Some(exec_pid) => exec_pid.trim().parse() == Ok(pid),
+        // An older systemd. The manager itself, of the system or of a user, is alone in
+        // its `init.scope`.
+        None => parents_cgroup.is_some_and(|c| c.lines().any(|l| l.ends_with("/init.scope"))),
+    }
 }
 
 /// This process's supervisor, once `run` has decided it; `None` before, and
@@ -1034,6 +1086,46 @@ mod tests {
             "0::/system.slice/roomlerd.service/child.scope\n",
         ] {
             assert_eq!(systemd_unit_in_cgroup(not_ours), None, "{not_ours:?}");
+        }
+    }
+
+    /// #5457 — systemd ends the rest for the main process of a unit of ours alone. Who
+    /// cannot tell is told no, and the daemon ends its sessions' programs itself.
+    #[test]
+    fn only_a_units_main_process_leaves_the_rest_to_systemd() {
+        const INIT: Option<&str> = Some("0::/init.scope\n");
+        const USERS_INIT: Option<&str> =
+            Some("0::/user.slice/user-1000.slice/user@1000.service/init.scope\n");
+        const SHELL: Option<&str> = Some("0::/system.slice/roomlerd.service\n");
+        let system = Some(SYSTEM_UNIT_CGROUP);
+        let user = Some(USER_UNIT_CGROUP);
+        for (what, cgroup, exec_pid, parent, ends) in [
+            ("the unit's main process", system, Some("40"), INIT, true),
+            ("a user unit's", user, Some("40"), USERS_INIT, true),
+            ("one under an older systemd", system, None, INIT, true),
+            ("a user's, there", user, None, USERS_INIT, true),
+            ("cgroups as they were", Some(V1_CGROUP), None, INIT, true),
+            // Started from a shell of the unit: it has the cgroup and the environment.
+            ("an orphan", system, Some("39"), SHELL, false),
+            ("one whose shell has gone", system, Some("39"), INIT, false),
+            ("one under an older systemd", system, None, SHELL, false),
+            ("one that cannot tell", system, None, None, false),
+            ("one that reads no pid", system, Some("?"), INIT, false),
+            // By hand, in a container, under somebody else's unit.
+            (
+                "no unit of ours",
+                Some(TRANSIENT_CGROUP),
+                Some("40"),
+                INIT,
+                false,
+            ),
+            ("no cgroup", None, Some("40"), INIT, false),
+        ] {
+            assert_eq!(
+                systemd_ends_the_rest(cgroup, exec_pid, 40, parent),
+                ends,
+                "{what}"
+            );
         }
     }
 

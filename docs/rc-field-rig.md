@@ -69,7 +69,9 @@ printed.
 
 #4943 deletes the legacy codec rank, its switch `roomler-rc-rank-legacy`, the RTP transform worker and
 `roomler-rc-render-path`. Its first gate is one field session per browser class in FR-135 §12, with the
-switch unset (FR-167 §3.3). The spec runs the classes an automated browser can honestly stand for.
+switch unset (FR-167 §3.3). The spec runs the classes an automated browser can honestly stand for. A web
+build with #4943 in it ignores both keys; the spec still clears them, because it also runs against a build
+from before it.
 
 ### 2.1 Which classes an automated browser stands for
 
@@ -118,7 +120,7 @@ sequenceDiagram
 
 | Step | Where | Why it is done this way |
 |---|---|---|
-| The two switches are removed before the app's code runs, then asserted absent | `UNSET_KEYS`, `ui/e2e/rc-browser-class.spec.ts:131`; init script `:339` | gate 1 is a session with the switch unset; a stored switch would read the old rank |
+| The two switches are removed before the app's code runs, then asserted absent | `UNSET_KEYS`, `ui/e2e/rc-browser-class.spec.ts:131`; init script `:339` | gate 1 is a session with the switch unset; on a build from before #4943 a stored switch would read the old rank |
 | Sign-in from inside the page | `signIn`, `:257` | the browser keeps the HttpOnly cookie the same way on every engine |
 | The device must be online, its build recorded | `deviceRow`, `:280` | a session to an offline device reads nothing |
 | A headless Chromium sends the headed user agent | `:328-334` | a headless UA says `HeadlessChrome/`, which `uaFamily` files as `webkit`: the record would name the wrong class |
@@ -238,7 +240,7 @@ It measures. It decides nothing: a phase's flip and its delete stay with their F
 | One window | `FROM..TO` in UTC with a date; nothing outside it is read | `fold` |
 | One load | invisible in the logs: `--load TEXT` is printed with the result | — |
 | Off and on, alternating, two rounds or more of each | a round is a **run** of consecutive sessions on one arm, so a drop and a reconnect inside a round stay one round; runs alternate by construction | `runsOf`, `:496` |
-| The arm: off by `rc_media_legacy`, on by `rc_media_canary` | the heartbeat's own field (`capture_wait`, `capture_stage`; R8's `encode_stage`, absent = off, `ABSENT_OFF`), or the per-session paths line (`media_paths.rs:345`): a canary entry not refused is on; a legacy entry, listed or implied, is off; no line is the build's default, off for every path not flipped (`new_by_default`, `media_paths.rs:204`) | `fold`; `FIELD_ARMS`, `:691` |
+| The arm: off by `rc_media_legacy`, on by `rc_media_canary` | the heartbeat's own field (`capture_wait`, `capture_stage`; R8's `encode_stage`, absent = off, `ABSENT_OFF`), or the per-session paths line (`media_paths.rs:385`): a canary entry not refused is on; a legacy entry, listed or implied, is off; no line is the build's default, off for every path not flipped (`new_by_default`, `media_paths.rs:225`) | `fold`; `FIELD_ARMS`, `:731` |
 | The statistic | p50 and p90 for a time; p50 and p5 for a delivered rate; the mean for a rate; freezes per 10 min of moving windows direct and per 5 min relayed; every reading when an arm has fewer than ten | `METRICS`, `:86` |
 | The change | after minus before, and that over before in %; no ratio when before is 0; each metric says which direction is better | `readPair` |
 | The spread | each round's own statistic; a change no larger than the larger arm's round-to-round range is "inside spread: no gain" | `readPair` |

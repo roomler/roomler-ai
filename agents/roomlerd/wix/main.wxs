@@ -557,10 +557,13 @@
 
         <!--
           #3292: what a rollback puts back. The old product's UnregisterAutostart
-          has no rollback of its own, so an upgrade that fails after
-          RemoveExistingProducts restores the old files and leaves no task, or this
+          has no rollback of its own, so an upgrade that failed after
+          RemoveExistingProducts restored the old files and left no task, or this
           product's task naming a launcher the rollback just removed, and past
-          StopOldDaemon no daemon either: offline, even at the next sign-in.
+          StopOldDaemon no daemon either: offline, even at the next sign-in. Since
+          #5367 that step does not run in an upgrade, whose MoveFilesAside has taken
+          its program from its path, so the old task stays until RegisterAutostart
+          writes the new one. The new task and the missing daemon are as they were.
           These run the RESTORED roomlerd.exe, the one file every release has, so the
           task is the one that release writes, and each flashes a terminal, on a failed
           upgrade only. `service start` is here because a release before the one-shot
@@ -630,7 +633,180 @@
             Impersonate='yes'
             Return='ignore' />
 
+        <!--
+          #5494: a program that has the old roomlerd.exe open as it is removed (a virus
+          scanner, a backup) leaves Windows Installer one way out, where the run has
+          administrator rights: the next start of Windows deletes the file. The new
+          roomlerd.exe comes to that same path moments later, so the delete would hit the
+          new one, and the run asks for a restart. A run without those rights cannot write
+          the list and leaves nothing there. The two steps the per-Machine package has for
+          it (its main.wxs tells more), from the same DLL:
+
+          - SpareInstalledFiles, once the new files are there, takes every waiting delete of
+            a file of this package out of the list, and touches no other entry.
+            ListInstalledFiles names it the files.
+          - DropNeedlessRestart, at the end, takes the restart back where nothing waits.
+
+          Impersonate="yes", unlike there: the step has the rights of the person who started
+          the run, and no others. Never "no": a per-User package is started by anybody, and
+          a step of its own must not run as the system for them. Without administrator
+          rights Windows refuses the step the list (error 5); it says so in the log and
+          the run goes on. Every step ends well whatever it met, and Return="ignore".
+          Not in an uninstall, whose deletes are wanted.
+        -->
+        <Binary Id='RoomlerMsiCa' SourceFile='target\release\roomler_msi_ca.dll' />
+        <Property Id='RoomlerBootListBefore' Hidden='yes' />
+        <CustomAction
+            Id='ListInstalledFiles'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='ListInstalledFiles'
+            Execute='immediate'
+            Return='ignore' />
+        <CustomAction
+            Id='SpareInstalledFiles'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='SpareInstalledFiles'
+            Execute='deferred'
+            Impersonate='yes'
+            Return='ignore' />
+        <CustomAction
+            Id='DropNeedlessRestart'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='DropNeedlessRestart'
+            Execute='immediate'
+            Return='ignore' />
+
+        <!--
+          #5355: no program is closed that is not ours. With Restart Manager on, Windows
+          closed whatever program had one of our files open, asking nobody in a silent run.
+          What it was good for, a file in use, is LookFirst's and MoveFilesAside's below.
+
+          "DisableShutdown": Restart Manager says who has a file open, in no time, and closes
+          nobody. In a run with windows that would be a question over our own daemon, so there
+          it is "Disable", as in the per-Machine package (#5122). Not in every run: under
+          "Disable" Windows Installer goes through every library of every process itself,
+          which takes minutes on a PC with many programs open (#5196), and the updater gives a
+          whole run ten.
+
+          Windows Installer reads the property as its session begins, so an action in the
+          execute sequence is too late (measured). The UI sequence runs before that session,
+          only with full windows, and hands it over. An upgrade has a second session, for the
+          old version's removal, which goes by the old package's value alone. MoveFilesAside
+          has the files out of its way. One that somebody else keeps from it, in a run with
+          administrator rights, is what Windows Installer then asks about, with windows.
+        -->
+        <Property Id='MSIRESTARTMANAGERCONTROL' Value='DisableShutdown' Secure='yes' />
+        <CustomAction Id='WindowsAskOnlyOurQuestion' Property='MSIRESTARTMANAGERCONTROL' Value='Disable' />
+
+        <!--
+          #5367: an update of an account without administrator rights that met a file in
+          use ended 1310, exit 1603, and Windows then had no Roomler for that person: a
+          rollback brings the old files back and cannot bring back the registration (error 5).
+          Nearly always the file in use is our own daemon's. It runs until StopOldDaemon,
+          so that a question on the screen can still be answered from afar. From the same DLL
+          (aside.rs and look.rs tell more):
+
+          - LookFirst asks, before anything is changed, whether ANOTHER program holds a file
+            that the copy replaces. It waits 10 s, asks the person where there are windows,
+            and then has StopOverAHeldFile end the run as cancelled (1602): the old version
+            stays, registered. Only where the run could leave nothing to the next start of
+            Windows. It also notes our program without a registration, what a failed update
+            left, so that this run stops its daemon as an update does.
+          - MoveFilesAside renames what is still at our files' paths, which works for a
+            program that runs. PutFilesBackOnRollback is its rollback, SettleFilesAside puts
+            back what the copy left alone, and ClearFilesAside deletes the rest at the end.
+
+          StopOverAHeldFile alone can end a run, and only over what LookFirst found.
+        -->
+        <CustomAction
+            Id='LookFirst'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='LookFirst'
+            Execute='immediate'
+            Return='ignore' />
+        <CustomAction
+            Id='StopOverAHeldFile'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='StopOverAHeldFile'
+            Execute='immediate'
+            Return='check' />
+        <CustomAction
+            Id='PutFilesBackOnRollback'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='PutFilesBackOnRollback'
+            Execute='rollback'
+            Impersonate='yes'
+            Return='ignore' />
+        <CustomAction
+            Id='MoveFilesAside'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='MoveFilesAside'
+            Execute='deferred'
+            Impersonate='yes'
+            Return='ignore' />
+        <CustomAction
+            Id='SettleFilesAside'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='SettleFilesAside'
+            Execute='deferred'
+            Impersonate='yes'
+            Return='ignore' />
+        <CustomAction
+            Id='ClearFilesAside'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='ClearFilesAside'
+            Execute='commit'
+            Impersonate='yes'
+            Return='ignore' />
+
+        <InstallUISequence>
+            <!-- #5355: handed to the installer's own session, which begins after this. -->
+            <Custom Action='WindowsAskOnlyOurQuestion' Before='FindRelatedProducts' />
+        </InstallUISequence>
+
         <InstallExecuteSequence>
+            <!-- #5367: the look before the old version is touched, and before Windows
+                 Installer's own. Not in a repair, whose files are the ones it has. -->
+            <Custom Action='LookFirst' Before='StopOverAHeldFile'>
+                NOT Installed
+            </Custom>
+            <Custom Action='StopOverAHeldFile' Before='InstallValidate'>
+                RoomlerHeldFiles AND NOT Installed
+            </Custom>
+            <!-- #5367: before the old version is removed, so that its removal meets no file in
+                 use either, and before the copy. A rollback plays the script backwards: the new
+                 files out, the old version's own undo, then the old files back, and after them
+                 the task and the start, which need them. Each step names the one before it,
+                 because WiX puts actions sharing a parent in name order.
+
+                 In the runs of InstallExecute below, and in no other: a step ahead of the old
+                 version's removal that is not flushed ends the run with Error 2613, also where
+                 no old version is there. -->
+            <Custom Action='PutFilesBackOnRollback' After='AutostartBackOnRollback'>
+                WIX_UPGRADE_DETECTED OR RoomlerUnlisted
+            </Custom>
+            <Custom Action='MoveFilesAside' After='PutFilesBackOnRollback'>
+                WIX_UPGRADE_DETECTED OR RoomlerUnlisted
+            </Custom>
+            <Custom Action='SettleFilesAside' After='InstallFiles'>
+                WIX_UPGRADE_DETECTED OR RoomlerUnlisted
+            </Custom>
+            <!-- In every install: an earlier run can have left files aside. -->
+            <Custom Action='ClearFilesAside' After='StopOldDaemon'>
+                NOT Installed
+            </Custom>
+            <!-- #5494: the list once Windows Installer knows what stays, before anything is
+                 left to the next start; the deletes after the last copy; the restart after
+                 everything. -->
+            <Custom Action='ListInstalledFiles' After='InstallValidate'>
+                NOT (REMOVE="ALL")
+            </Custom>
+            <Custom Action='SpareInstalledFiles' After='SettleFilesAside'>
+                NOT (REMOVE="ALL")
+            </Custom>
+            <Custom Action='DropNeedlessRestart' After='InstallFinalize'>
+                NOT (REMOVE="ALL")
+            </Custom>
             <!--
               #3292: ahead of RemoveExistingProducts, because a rollback plays the
               script backwards: the old product's files must be back when these run.
@@ -638,18 +814,18 @@
               InstallExecute sits between them and RemoveExistingProducts because
               Windows Installer refuses that action with anything spooled ahead of it:
               Error 2613, exit 1603, on every upgrade, and ICE63 only warns. It flushes
-              these two and nothing else, so the old product's removal still runs before
+              these two and #5367's two, so the old product's removal still runs before
               any file of this one. installer-smoke holds this order against the built
               MSI, because WiX puts actions sharing a parent in name order.
             -->
             <Custom Action='DaemonBackOnRollback' After='InstallInitialize'>
-                WIX_UPGRADE_DETECTED OR (REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE)
+                WIX_UPGRADE_DETECTED OR RoomlerUnlisted OR (REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE)
             </Custom>
             <Custom Action='AutostartBackOnRollback' After='DaemonBackOnRollback'>
-                WIX_UPGRADE_DETECTED OR (REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE)
+                WIX_UPGRADE_DETECTED OR RoomlerUnlisted OR (REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE)
             </Custom>
-            <!-- #5348: only in an update. -->
-            <InstallExecute After='AutostartBackOnRollback'>WIX_UPGRADE_DETECTED</InstallExecute>
+            <!-- #5348: only in an update. #5367: and over files that a failed one left. -->
+            <InstallExecute After='MoveFilesAside'>WIX_UPGRADE_DETECTED OR RoomlerUnlisted</InstallExecute>
             <!--
               Run RegisterAutostart on every fresh install, repair,
               and MajorUpgrade. Skip during full uninstall — there's
@@ -685,18 +861,19 @@
               never reached from the CA (same-flavour fast path; see
               install_cleanup.rs module docs). Skip during uninstall.
             -->
-            <Custom Action='CleanupLegacyPerMachine' After='InstallFiles'>
+            <Custom Action='CleanupLegacyPerMachine' After='SpareInstalledFiles'>
                 NOT (REMOVE="ALL")
             </Custom>
             <!--
               #3292: after InstallFiles, because it runs the new launcher. The
-              updater's daemon has already left, so there it finds no event, and no
-              task to end either, the old one being gone and the new one not yet
-              written. A repair or a fresh install has no WIX_UPGRADE_DETECTED and
-              leaves a running daemon alone.
+              updater's daemon has already left, so there it finds no event, and ends
+              the old task, which does not run. A repair or a fresh install has no
+              WIX_UPGRADE_DETECTED and
+              leaves a running daemon alone. #5367: RoomlerUnlisted is an update too, over
+              a version that Windows Installer lost.
             -->
             <Custom Action='StopOldDaemon' After='CleanupLegacyPerMachine'>
-                WIX_UPGRADE_DETECTED
+                WIX_UPGRADE_DETECTED OR RoomlerUnlisted
             </Custom>
             <!--
               Run UnregisterAutostart only during full uninstall,

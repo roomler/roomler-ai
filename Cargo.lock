@@ -2419,7 +2419,7 @@ dependencies = [
 
 [[package]]
 name = "derp-relay"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2870,11 +2870,11 @@ dependencies = [
 
 [[package]]
 name = "email-encoding"
-version = "0.4.1"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9298e6504d9b9e780ed3f7dfd43a61be8cd0e09eb07f7706a945b0072b6670b6"
+checksum = "3a39e1f97267413d1585683852a5abb1dd99046e53ad175512f193565a1edc2b"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "memchr",
 ]
 
@@ -4080,9 +4080,9 @@ checksum = "e712f64ec3850b98572bffac52e2c6f282b29fe6c5fa6d42334b30be438d95c1"
 
 [[package]]
 name = "hickory-net"
-version = "0.26.1"
+version = "0.26.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2295ed2f9c31e471e1428a8f88a3f0e1f4b27c15049592138d1eebe9c35b183"
+checksum = "c480823ed7c2c5d0f09c41020cb6b7c28029ce60ec42dc942158dcf22f8e0a4d"
 dependencies = [
  "async-trait",
  "cfg-if 1.0.4",
@@ -4104,9 +4104,9 @@ dependencies = [
 
 [[package]]
 name = "hickory-proto"
-version = "0.26.1"
+version = "0.26.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bab31817bfb44672a252e97fe81cd0c18d1b2cf892108922f6818820df8c643"
+checksum = "12b92608f679a6fa515dd1d15c1ff89443026e391200a2c840c7afcba482893d"
 dependencies = [
  "data-encoding",
  "idna 1.1.0",
@@ -4124,9 +4124,9 @@ dependencies = [
 
 [[package]]
 name = "hickory-resolver"
-version = "0.26.1"
+version = "0.26.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0d58d28879ceecde6607729660c2667a081ccdc082e082675042793960f178c"
+checksum = "3f3da5255c95d5a716857d54b5b8f4e8d67c3484d3beaaaae2ce25063b3ba981"
 dependencies = [
  "cfg-if 1.0.4",
  "futures-util",
@@ -5174,12 +5174,12 @@ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 
 [[package]]
 name = "lettre"
-version = "0.11.22"
+version = "0.11.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0da65617f6cb926332d039cb578aad56178da86e128db6a1b09f4c94fa5b3349"
+checksum = "35263186e88019728d6587ceb8f70b0ce8fd1b9eb53de5b0707fbf9aecff237e"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "email-encoding",
  "email_address",
  "fastrand 2.4.1",
@@ -5293,9 +5293,9 @@ dependencies = [
 
 [[package]]
 name = "libz-sys"
-version = "1.1.28"
+version = "1.1.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc3a226e576f50782b3305c5ccf458698f92798987f551c6a02efe8276721e22"
+checksum = "fee3f59f4321dab0c78d828942e7aa09d0bd8ad6e78a501977e6bf3d02938045"
 dependencies = [
  "cc",
  "libc",
@@ -5768,7 +5768,7 @@ dependencies = [
  "tokio-util",
  "typed-builder",
  "uuid",
- "webpki-roots 1.0.7",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -7598,9 +7598,9 @@ dependencies = [
 
 [[package]]
 name = "pulldown-cmark"
-version = "0.13.4"
+version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9f068eba8e7071c5f9511831b44f32c740d5adf574e990f946ddb53db2f314e"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
 dependencies = [
  "bitflags 2.13.1",
  "memchr",
@@ -8226,7 +8226,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-api"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8281,7 +8281,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-config"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "config",
  "serde",
@@ -8291,7 +8291,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-db"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "bson",
  "chrono",
@@ -8306,7 +8306,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-mod-chat"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8327,7 +8327,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-mod-conference"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8357,7 +8357,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-mod-fleet"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8378,6 +8378,7 @@ dependencies = [
  "roomler-ai-remote-control",
  "roomler-ai-services",
  "roomler-core",
+ "roomler-fetch",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -8389,7 +8390,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-mod-network"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8419,7 +8420,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-mod-remote"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8441,7 +8442,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-mod-saas"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "anyhow",
  "axum",
@@ -8464,7 +8465,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-remote-control"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.1",
@@ -8488,7 +8489,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-services"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "anyhow",
  "argon2 0.5.3",
@@ -8531,7 +8532,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-tests"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8580,7 +8581,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-tunnel-core"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8604,6 +8605,7 @@ dependencies = [
  "roomler-localapi",
  "roomler-log-capture",
  "roomler-no-wait",
+ "roomler-os-lookup",
  "rustls",
  "serde",
  "serde_json",
@@ -8629,14 +8631,14 @@ dependencies = [
 
 [[package]]
 name = "roomler-boot-ops"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "roomler-cli"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8654,6 +8656,7 @@ dependencies = [
  "reqwest 0.12.28",
  "roomler-ai-remote-control",
  "roomler-ai-tunnel-core",
+ "roomler-fetch",
  "roomler-log-capture",
  "roomler-node-core",
  "rpassword",
@@ -8677,7 +8680,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-cli-shim"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "embed-resource",
  "libc",
@@ -8686,7 +8689,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-core"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8717,7 +8720,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-desktop"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "anyhow",
  "gethostname 0.5.0",
@@ -8746,8 +8749,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "roomler-fetch"
+version = "0.4.272"
+dependencies = [
+ "anyhow",
+ "rand 0.9.4",
+ "reqwest 0.12.28",
+ "tokio",
+]
+
+[[package]]
 name = "roomler-localapi"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "async-trait",
  "libc",
@@ -8761,7 +8774,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-log-capture"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "tracing",
  "tracing-subscriber",
@@ -8769,7 +8782,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-msi-ca"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "embed-resource",
  "roomler-boot-ops",
@@ -8779,7 +8792,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-no-wait"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "anyhow",
  "tempfile",
@@ -8789,7 +8802,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-node-core"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "anyhow",
  "bson",
@@ -8803,6 +8816,7 @@ dependencies = [
  "roomler-localapi",
  "roomler-log-capture",
  "roomler-no-wait",
+ "roomler-os-lookup",
  "serde",
  "serde_ignored",
  "serde_json",
@@ -8819,8 +8833,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "roomler-os-lookup"
+version = "0.4.272"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "roomler-setup"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -8833,6 +8854,7 @@ dependencies = [
  "reqwest 0.12.28",
  "roomler-ai-remote-control",
  "roomler-cli",
+ "roomler-fetch",
  "roomler-localapi",
  "roomler-log-capture",
  "roomler-node-core",
@@ -8859,7 +8881,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-setup-core"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -8868,6 +8890,7 @@ dependencies = [
  "futures",
  "hex",
  "reqwest 0.12.28",
+ "roomler-fetch",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -8882,7 +8905,7 @@ dependencies = [
 
 [[package]]
 name = "roomlerd"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "anyhow",
  "arboard",
@@ -8936,8 +8959,10 @@ dependencies = [
  "roomler-ai-tunnel-core",
  "roomler-boot-ops",
  "roomler-cli",
+ "roomler-fetch",
  "roomler-log-capture",
  "roomler-node-core",
+ "roomler-os-lookup",
  "russh",
  "scrap",
  "serde",
@@ -8968,7 +8993,7 @@ dependencies = [
 
 [[package]]
 name = "roomlerdw"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "embed-resource",
  "roomler-no-wait",
@@ -9273,9 +9298,9 @@ dependencies = [
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.13"
+version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61c429a8649f110dddef65e2a5ad240f747e85f7758a6bccc7e5777bd33f756e"
+checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
  "ring",
  "rustls-pki-types",
@@ -11071,7 +11096,7 @@ dependencies = [
 
 [[package]]
 name = "tcp-turn-conn"
-version = "0.4.266"
+version = "0.4.272"
 dependencies = [
  "async-trait",
  "log",
@@ -12453,14 +12478,14 @@ version = "0.26.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
 dependencies = [
- "webpki-roots 1.0.7",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
 name = "webpki-roots"
-version = "1.0.7"
+version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52f5ee44c96cf55f1b349600768e3ece3a8f26010c05265ab73f945bb1a2eb9d"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]

@@ -68,6 +68,7 @@ fn main() -> Result<(), Error> {
                     max_receive_buffer_size: 0,
                     max_message_size: 0,
                     max_packet_size: 0,
+                    loss_recovery: false,
                     name: "recver".to_owned(),
                 };
                 let a = Association::server(config).await?;
@@ -115,6 +116,7 @@ fn main() -> Result<(), Error> {
                     max_receive_buffer_size: 0,
                     max_message_size: 0,
                     max_packet_size: 0,
+                    loss_recovery: false,
                     name: "sender".to_owned(),
                 };
                 let a = Association::client(config).await.unwrap();

@@ -101,6 +101,12 @@ pub const STALE_REVISION: &str = "stale_revision";
 /// route's read and its write. Answered 404, as a removed device is.
 pub const DEVICE_REMOVED: &str = "device_removed";
 
+/// #4991 (P5) — the audit word of an allowed request whose store failed with a
+/// database error. Answered 500, as before the word. Whether it was stored is
+/// not known: a write whose answer was lost can have landed, and the device's
+/// stored revision says so.
+pub const STORE_FAILED: &str = "store_failed";
+
 /// The 409's words. The dialog shows them and reloads the device's row.
 pub const STALE_REVISION_MESSAGE: &str = "Another change to this device's configuration was \
      stored while yours was on its way, so yours was not stored. Look at the device's \
@@ -517,25 +523,28 @@ pub async fn set_desired_config(
     // FR-167 D23 — an allowed request is WRITTEN before it is audited, as a
     // compare-and-swap on the revision the verdict was decided on, so the
     // audit row says what happened to it: stored (no word), lost to a write
-    // that landed between the read and this one (`stale_revision`, 409), or
-    // aimed at a device removed meanwhile (`device_removed`, 404). Without the
-    // swap, two requests that read one revision both landed: a device admin's
-    // re-statement of a canary entry could be stored over an ADMINISTRATOR's
-    // `none`, and the kill's nudge was skipped as a revision already sent.
+    // that landed between the read and this one (`stale_revision`, 409), aimed
+    // at a device removed meanwhile (`device_removed`, 404), or failed in the
+    // database (`store_failed`, 500): that error is answered after the audit
+    // call, never before it (#4991, P5). Without the swap, two requests that
+    // read one revision both landed: a device admin's re-statement of a canary
+    // entry could be stored over an ADMINISTRATOR's `none`, and the kill's
+    // nudge was skipped as a revision already sent.
     let write = match verdict {
         Ok(()) => Some(
             state
                 .agents
                 .set_desired_config(tid, aid, agent.desired_config.revision, &requested)
-                .await?,
+                .await,
         ),
         Err(_) => None,
     };
-    let audit_word = match (&verdict, write) {
+    let audit_word = match (&verdict, &write) {
         (Err(reason), _) => Some(reason.wire()),
-        (Ok(()), Some(DesiredConfigWrite::Stale)) => Some(STALE_REVISION),
-        (Ok(()), Some(DesiredConfigWrite::Gone)) => Some(DEVICE_REMOVED),
-        (Ok(()), Some(DesiredConfigWrite::Stored) | None) => None,
+        (Ok(()), Some(Err(_))) => Some(STORE_FAILED),
+        (Ok(()), Some(Ok(DesiredConfigWrite::Stale))) => Some(STALE_REVISION),
+        (Ok(()), Some(Ok(DesiredConfigWrite::Gone))) => Some(DEVICE_REMOVED),
+        (Ok(()), Some(Ok(DesiredConfigWrite::Stored)) | None) => None,
     };
     if let Err(e) = state
         .config_audit
@@ -564,7 +573,7 @@ pub async fn set_desired_config(
         return Err(ApiError::Forbidden(reason.message().to_string()));
     }
 
-    match write {
+    match write.transpose()? {
         Some(DesiredConfigWrite::Stored) => {}
         Some(DesiredConfigWrite::Stale) => {
             tracing::info!(

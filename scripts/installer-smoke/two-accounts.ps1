@@ -129,7 +129,7 @@ try {
     Uninstall $a 'stuck-5-out' $new
   }
 
-  Invoke-Cell 'the same with that account''s daemon running, which has to be stopped first' {
+  Invoke-Cell 'the same with that account''s daemon running' {
     $a, $b = New-Pair
     Install-First $a 'runs-1-a' $p262 $sums[$p262]
     Install-First $b 'runs-1-b' $p262 $sums[$p262]
@@ -144,12 +144,14 @@ Start-Sleep 30
     Uninstall $b 'runs-3-b-out' $p262
     $state = Invoke-TheirMsi $a 'runs-4-a-stuck' '/x' $p262 ''
     if ($state.Exit -ne 1603 -or $state.Records.Versions) { throw "runs-4-a-stuck: exited $($state.Exit), registered '$($state.Records.Versions)': this cell proves nothing" }
-    # What docs/installation.md says of it, "The way out of the 1603".
-    if (@(Get-Daemon).Count -ne 1) { throw 'runs-4-a-stuck: the daemon does not run on: docs/installation.md says something else' }
-    $state = Invoke-TheirMsi $a 'runs-5-too-early' '/i' $new ''
-    if ($state.Exit -ne 1603 -or $state.Sum -ne $sums[$p262]) { throw "runs-5-too-early: exited $($state.Exit), roomlerd.exe $($state.Sum): docs/installation.md says something else" }
-    $null = Invoke-Person $a 'runs-6-stop' '& "$env:LOCALAPPDATA\Programs\Roomler\roomlerd.exe" service stop'
-    $null = Update $a 'runs-7-this-build' $new $sums[$new]
+    $was = @(Get-Daemon)
+    if ($was.Count -ne 1) { throw 'runs-4-a-stuck: the daemon does not run on: docs/installation.md says something else' }
+    # #5367 - over the files that Windows Installer has no record of, with the daemon that
+    # runs from them: nobody has to stop it first.
+    $state = Update $a 'runs-5-this-build' $new $sums[$new]
+    Test-NothingAside 'runs-5-this-build' $state
+    if ("$($state.Records.Versions)" -ne '0.4.9501') { Add-Wrong "runs-5-this-build: registered '$($state.Records.Versions -join ', ')', want 0.4.9501 alone" }
+    if (@(Get-Daemon | Where-Object ProcessId -eq $was[0].ProcessId)) { Add-Wrong 'runs-5-this-build: the old daemon runs on' }
     # The daemon had fetched the desktop app, which is not the package's and stays today (#5356).
     $state = Invoke-TheirMsi $a 'runs-8-out' '/x' $new ''
     if ($state.Names -and -not @($state.Names | Where-Object { $_ -notin 'roomler-desktop.exe', 'roomler-desktop.exe.version' })) { $state.Folder = $false }

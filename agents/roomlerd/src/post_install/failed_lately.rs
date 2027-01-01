@@ -39,7 +39,7 @@
 //! ## Beside an install that is not ours (#5362)
 //!
 //! A per-user daemon that starts while an install runs asks the same record whether
-//! our update is over ([`last_update_failed`]), and stays where it is. Its first check
+//! our update is over ([`last_update`]), and stays where it is. Its first check
 //! is held as any other's here: the marker and the record are from the update that
 //! failed moments ago.
 
@@ -114,38 +114,96 @@ pub(super) fn holds(
     }
 }
 
-/// #5362 — whether the update that the `update-attempt` marker speaks of is over and
-/// did not go through, so that an install which runs now is another one. Asked by a
-/// per-user daemon (`daemon_error::leaves_for_an_install`), whose log folder is its
-/// account's own: no other account's record is read.
-#[cfg(target_os = "windows")]
-pub(crate) fn last_update_failed() -> bool {
-    crate::updater::update_attempt_marker_path()
-        .is_some_and(|marker| last_update_failed_by(&marker, &outcome_paths(), unix_now()))
+/// What the last update's record says of the update that the `update-attempt` marker
+/// speaks of. Both answers are of one read: the watcher can write its verdict into the
+/// record in the very second a daemon asks.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug)]
+pub(crate) struct LastUpdate {
+    /// #5362 — it is over and did not go through, so that an install which runs now is
+    /// another one.
+    pub(crate) failed: bool,
+    /// #5378 — what the record held, for the log.
+    pub(crate) held: String,
 }
 
-/// [`last_update_failed`] over a given marker and given record files, at a given time.
-/// No record, or one that does not read, says nothing: `false`.
+/// [`LastUpdate`], asked by a per-user daemon (`daemon_error::leaves_for_an_install`),
+/// whose log folder is its account's own: no other account's record is read.
+#[cfg(target_os = "windows")]
+pub(crate) fn last_update() -> LastUpdate {
+    match crate::updater::update_attempt_marker_path() {
+        Some(marker) => last_update_by(&marker, &outcome_paths(), unix_now()),
+        None => LastUpdate {
+            failed: false,
+            held: "not looked for, there is no log folder".into(),
+        },
+    }
+}
+
+/// [`last_update`] over a given marker and given record files, at a given time.
+/// No record, or one that does not read, says nothing: it did not fail.
 #[cfg(any(target_os = "windows", test))]
-fn last_update_failed_by(marker: &Path, records: &[PathBuf], now_unix: u64) -> bool {
+fn last_update_by(marker: &Path, records: &[PathBuf], now_unix: u64) -> LastUpdate {
     let Some(record) = newest_record_path(records) else {
-        return false;
+        return LastUpdate {
+            failed: false,
+            held: "none".into(),
+        };
     };
-    last_written(marker)
-        .and_then(|marked| {
-            Ok(marked_and_failed(
-                &read_outcome_at(&record)?,
-                marked,
-                now_unix,
-            ))
-        })
-        .unwrap_or_else(|e| {
+    let read = last_written(marker).and_then(|marked| Ok((read_outcome_at(&record)?, marked)));
+    match read {
+        Ok((outcome, marked)) => LastUpdate {
+            failed: marked_and_failed(&outcome, marked, now_unix),
+            held: held(&outcome, marked),
+        },
+        Err(e) => {
             tracing::warn!(
                 error = %format!("{e:#}"),
                 "could not read how the last update ended; taking it as still at work"
             );
-            false
-        })
+            LastUpdate {
+                failed: false,
+                held: format!("not read ({e:#})"),
+            }
+        }
+    }
+}
+
+/// #5378 — `outcome` in words, with its times: of which release, how it stands, and
+/// whether an update was attempted (`marked_unix`) that it does not know of. That is
+/// certain only past the installer's end. Before it the package's own stop step can
+/// have written the marker again (`updater::record_update_attempt`), as it does in
+/// each per-user update that gets to that step, and the words say so.
+#[cfg(any(target_os = "windows", test))]
+fn held(outcome: &InstallOutcome, marked_unix: u64) -> String {
+    let at = |unix: u64| {
+        i64::try_from(unix)
+            .ok()
+            .and_then(|unix| chrono::DateTime::from_timestamp(unix, 0))
+            .map_or_else(|| format!("second {unix}"), crate::daemon_error::log_time)
+    };
+    let mut said = format!(
+        "{:?} for {}, begun {}",
+        outcome.status,
+        outcome.expected_version,
+        at(outcome.started_unix)
+    );
+    if let Some(finished) = outcome.finished_unix {
+        said += &format!(", ended {}", at(finished));
+    }
+    if let Some(code) = outcome.installer_exit_code {
+        said += &format!(" with exit code {code}");
+    }
+    let marked = at(marked_unix);
+    if outcome.finished_unix.is_some_and(|end| marked_unix > end) {
+        said += &format!("; an update attempt of {marked} is newer than it");
+    } else if marked_unix > outcome.started_unix {
+        said += &format!(
+            "; an update attempt was marked at {marked}, after it began: by its package's own \
+             stop step, or by another update"
+        );
+    }
+    said
 }
 
 /// Whether `outcome` is of the update marked at `marked_unix` and says that it ended
@@ -171,12 +229,18 @@ fn marked_and_failed(outcome: &InstallOutcome, marked_unix: u64, now_unix: u64) 
     let Some(finished_unix) = outcome.finished_unix else {
         return false;
     };
-    let last_mark = match outcome.installer_exit_code {
-        Some(crate::held_release::MSI_ROLLED_BACK) => finished_unix,
-        _ => outcome.started_unix,
-    };
     outcome.status == InstallStatus::InstallerFailed
-        && [marked_unix, last_mark, finished_unix, now_unix].is_sorted()
+        && [marked_unix, last_mark(outcome), finished_unix, now_unix].is_sorted()
+}
+
+/// The last second in which the marker can have been written for the update in
+/// `outcome` ([`marked_and_failed`]).
+#[cfg(any(target_os = "windows", test))]
+fn last_mark(outcome: &InstallOutcome) -> u64 {
+    match (outcome.installer_exit_code, outcome.finished_unix) {
+        (Some(crate::held_release::MSI_ROLLED_BACK), Some(finished_unix)) => finished_unix,
+        _ => outcome.started_unix,
+    }
 }
 
 /// When `path` was last written, in unix seconds.

@@ -34,6 +34,57 @@ use std::time::{Duration, Instant};
 /// teardown before it, and long enough for the drops that revert host state.
 pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(3);
 
+/// #5369 — how long the other organisations' loops have to end by themselves
+/// once the primary's has, all of them together. Without it they were cut off
+/// right there, and a connected one with a session open said no goodbye.
+///
+/// Only at a stop from inside: an update, a requested restart, a rollback. A
+/// stop by the system waits for no loop, as before, because the system ends the
+/// process soon after it asks: the service host after 8 s, a Windows session's
+/// end after 5 s, launchd after 5 s on macOS 15. What follows the loops can
+/// take that long already: the clean stop's mark, [`SHUTDOWN_BUDGET`] and the
+/// purges of the routes.
+///
+/// ⚠️ An update's installer stops the service too, and that stop can come while
+/// this waits. It ends the wait: what follows is then on the system's clock. On a
+/// Mac with a viewer open and a second organisation that did not answer, the whole
+/// 2 s took a daemon to 4.97 s of launchd's 5.
+///
+/// ⚠️ A loop's own end may need longer: up to 5 s for a session that does not
+/// close (`signaling::PEER_CLOSE_BUDGET`), and 2 s for a goodbye nobody answers.
+/// Such a loop is cut off, as every loop was before.
+pub const OTHER_LOOPS_BUDGET: Duration = Duration::from_secs(2);
+
+/// Waits until each of `loops` has ended: [`OTHER_LOOPS_BUDGET`] at most for all
+/// of them, and no longer than until `stop`, a stop from outside, is there. The
+/// caller aborts what is left. Returns how many that is.
+///
+/// ⚠️ `stop` has to listen since before this wait. A listener made for it would
+/// miss a SIGTERM that came a moment earlier.
+pub async fn other_loops_end<T>(
+    loops: &mut [tokio::task::JoinHandle<T>],
+    stop: impl Future<Output = ()>,
+) -> usize {
+    let begun = tokio::time::Instant::now();
+    let ended = futures::future::join_all(loops.iter_mut());
+    let cut_by = tokio::select! {
+        biased;
+        _ = ended => return 0,
+        _ = stop => "a stop from outside",
+        _ = tokio::time::sleep(OTHER_LOOPS_BUDGET) => "the time is over",
+    };
+    let left = loops.iter().filter(|l| !l.is_finished()).count();
+    if left > 0 {
+        tracing::warn!(
+            left,
+            cut_by,
+            waited_ms = begun.elapsed().as_millis() as u64,
+            "shutdown: an organization's loop has not ended in time and is cut off (#5369)"
+        );
+    }
+    left
+}
+
 /// Shut `rt` down, waiting at most `budget` for its tasks and blocking work.
 /// Returns how long it took; a result at the budget means something blocked
 /// was left behind.
@@ -43,7 +94,15 @@ pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(3);
 /// orgs took 3.5 s for its DNS reverts alone, and the Windows router's revert
 /// behind them came too late. That one starts with the stop now
 /// (`tunnel_core::overlay::nat::note_stopping`).
+///
+/// #5457 — first the end of what the open SSH sessions run, while their tasks are here
+/// to collect it. Outside the budget, and with one of its own (`session_stop`).
 pub fn shut_down(rt: tokio::runtime::Runtime, budget: Duration) -> Duration {
+    #[cfg(unix)]
+    {
+        crate::session_stop::finish();
+        ended("the SSH sessions' programs");
+    }
     let started = Instant::now();
     rt.shutdown_timeout(budget);
     ended("the runtime");
@@ -143,6 +202,58 @@ impl Clock {
 mod tests {
     use super::*;
 
+    /// #5369 — one limit for all the loops, not one for each, and none of it is
+    /// spent where every loop has ended.
+    #[tokio::test(start_paused = true)]
+    async fn loops_that_do_not_end_are_cut_at_one_limit() {
+        let logs = crate::session_setup_cells::Logged::start();
+        let no_stop = std::future::pending::<()>;
+        let stuck = || tokio::spawn(std::future::pending::<()>());
+        let mut loops = [tokio::spawn(async {}), stuck(), stuck()];
+        let asked = tokio::time::Instant::now();
+        let left = other_loops_end(&mut loops, no_stop()).await;
+        assert_eq!(left, 2, "how many are left");
+        assert_eq!(asked.elapsed().as_secs(), OTHER_LOOPS_BUDGET.as_secs());
+        assert_eq!(logs.lines_with("the time is over").len(), 1);
+        for left in &loops {
+            left.abort();
+        }
+        let [_, one, two] = loops;
+        assert!(one.await.unwrap_err().is_cancelled());
+        assert!(two.await.unwrap_err().is_cancelled());
+
+        let asked = tokio::time::Instant::now();
+        let mut ended = [tokio::spawn(async {}), tokio::spawn(async {})];
+        assert_eq!(other_loops_end(&mut ended, no_stop()).await, 0);
+        assert_eq!(asked.elapsed(), Duration::ZERO, "nothing to wait for");
+    }
+
+    /// #5369 — a stop from outside ends the wait when it comes, and the line in
+    /// the log says that it did. Loops that have all ended are not called cut off.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_from_outside_ends_the_wait_for_the_loops() {
+        let logs = crate::session_setup_cells::Logged::start();
+        let stuck = || tokio::spawn(std::future::pending::<()>());
+        for comes in [Duration::from_millis(300), Duration::ZERO] {
+            let mut loops = [tokio::spawn(async {}), stuck(), stuck()];
+            tokio::task::yield_now().await;
+            let asked = tokio::time::Instant::now();
+            let left = other_loops_end(&mut loops, tokio::time::sleep(comes)).await;
+            assert_eq!(left, 2, "how many are left");
+            assert!(asked.elapsed() <= comes + Duration::from_millis(1));
+            for left in &loops {
+                left.abort();
+            }
+        }
+        assert_eq!(logs.lines_with("a stop from outside").len(), 2);
+        assert_eq!(logs.lines_with("the time is over").len(), 0);
+
+        let mut ended = [tokio::spawn(async {})];
+        tokio::task::yield_now().await;
+        assert_eq!(other_loops_end(&mut ended, async {}).await, 0);
+        assert_eq!(logs.lines_with("is cut off").len(), 2, "none of these");
+    }
+
     /// A DNS purge is handed over only where the next start waits for it.
     #[test]
     fn only_the_daemons_own_graceful_exit_has_a_replacement_behind_it() {
@@ -222,5 +333,14 @@ mod tests {
         // The SCM host gives a worker 8 s from the stop to exit, and the
         // teardown before the runtime takes its share of that.
         assert!(SHUTDOWN_BUDGET <= Duration::from_secs(4));
+    }
+
+    /// #5457 — launchd kills a job 5 s after it asked it to stop (macOS 15), and its
+    /// sessions' programs get their time out of those.
+    #[cfg(unix)]
+    #[test]
+    fn the_budget_and_the_sessions_time_fit_inside_launchds() {
+        use crate::session_stop::{GRACE, KILLED_WITHIN};
+        assert!(GRACE + KILLED_WITHIN + SHUTDOWN_BUDGET < Duration::from_millis(4_500));
     }
 }
