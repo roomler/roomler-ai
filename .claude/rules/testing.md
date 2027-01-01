@@ -26,7 +26,7 @@ Suites, harnesses and the nightly lane: `docs/testing.md`. The counts below were
 - Run with `RUST_MIN_STACK=8388608`: several tests build seven servers in one body and overflow the harness's default 2 MiB thread otherwise. A `SIGABRT` with `has overflowed its stack` is what a perfectly green suite looks like.
 - Set `RUST_LOG` and `--nocapture`: without a subscriber every `info!`/`warn!` explaining a refusal is discarded.
 
-**CI runs this lane**: `.github/workflows/integration-tests.yml`, on master pushes touching `crates/**` or `agents/roomlerd/**`, on PRs touching its `pull_request.paths`, and on dispatch (optional `filter`).
+**CI runs this lane**: `.github/workflows/integration-tests.yml`, on master pushes touching `crates/**`, `agents/roomlerd/**`, `Cargo.lock` or the root `Cargo.toml`, on PRs touching its `pull_request.paths`, and on dispatch (optional `filter`).
 - Deliberately not on every PR: a job of 11 to 21 minutes (twelve green runs read on 2026-12-12, most about 12) on every push trains people to ignore it.
 - ⚠️ The lane asserts a minimum test count and a leaked-database ceiling, because a job that silently runs nothing is indistinguishable from a passing one: `cargo test` reports success for a filter matching no test.
   - The number of databases to expect at a shard's end is 0. The step names each one left, with its test (#5238): find who left it, never raise the ceiling.

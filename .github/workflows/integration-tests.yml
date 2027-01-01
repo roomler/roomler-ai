@@ -25,6 +25,9 @@ on:
     paths:
       - 'crates/**'
       - 'agents/roomlerd/**'
+      # The versions of the libraries that the suite is built with, see below.
+      - 'Cargo.lock'
+      - 'Cargo.toml'
       - '.github/workflows/integration-tests.yml'
   # ⚠️ On PRs this used to fire ONLY for `crates/tests/**` — i.e. when someone
   # edited the tests, not when they edited what the tests cover. A change to a
@@ -79,6 +82,14 @@ on:
       # or two more PRs a week.
       - 'crates/modules/**'
       - 'crates/core/**'
+      # Added 2027-01-01 (#5589): an update of the libraries changes these two
+      # files and nothing else, so it got no run of this lane, neither on its
+      # PR nor after its merge (#5464, #5477 and #5478 went in that way). Of
+      # master's 3,265 commits since 2026-09-01 (no merges), the rest of this
+      # list carries 750 (23.0%); these two add 270, and 212 of those are the
+      # version bump of a release, which is then read with the suite as well.
+      - 'Cargo.lock'
+      - 'Cargo.toml'
       - '.github/workflows/integration-tests.yml'
   workflow_dispatch:
     inputs:

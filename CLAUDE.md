@@ -101,7 +101,7 @@ These bind with no code open, fleet debugging included ([in full](docs/developme
   - `docker compose up -d` (MongoDB `:27019`, Redis `:6379`);
   - `RUST_MIN_STACK=8388608` (some tests build seven servers);
   - `RUST_LOG` with `--nocapture`, or refusals are silent.
-  - CI runs that lane only on the paths it watches (master pushes touching `crates/**` or `agents/roomlerd/**`, PRs touching its `pull_request.paths`, dispatch), not on every PR.
+  - CI runs that lane only on the paths it watches (master pushes touching `crates/**`, `agents/roomlerd/**` or the root `Cargo.lock`/`Cargo.toml`, PRs touching its `pull_request.paths`, dispatch), not on every PR.
 - Every other command, the daemon's builds (one with no features is signalling-only, not usable in production) and its encoder order: [Commands](docs/development.md#commands).
 
 ## Before you start, read
