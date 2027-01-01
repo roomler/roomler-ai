@@ -1,16 +1,16 @@
 # FR-139: A daemon restart never splits a pair — every carrier transition is make-before-break on both ends
 
-**Issue:** [#3618](https://github.com/gjovanov/roomler-ai/issues/3618) · **Status:** claimed 2026-11-10; P0 read on 0.4.207 (the RED, §9); D1–D5 ruled 2026-12-23 (§7); P1 and P2 built (§3.12, §3.13), first shipped in 0.4.260; the lab matrix (§5) read on 0.4.271 on 2026-12-31 (§9): no pair splits, and the first echo comes late on a TURN and on a public-direct pair, which is mended after it (§3.14); the Windows pair (AC6) and the fleet (AC10) not read yet · **Owner:** the overlay's carrier state machine (`crates/tunnel-core/src/overlay`) · **Anchors:** master `0d0f55d55`, a doc-level pin: every `file:line` below is at that commit, and a later PR does not shift them · **Opened by:** [#3541](https://github.com/gjovanov/roomler-ai/issues/3541), found by #3528's lab and re-specced by its triage on 2026-11-08 · **Builds on:** [FR-9](FR-9-lan-pairs-converge-direct.md) (the promote grace), the demote-follow and its holdoff (#27, #31 and #34 in the code's notes), the DERP stamp probe (#2820), the shadow `Tunn` (#3602) · **Related:** #3528, [FR-140](FR-140-one-pause-signal.md) (#3619, from #3539)
+**Issue:** [#3618](https://github.com/gjovanov/roomler-ai/issues/3618) · **Status:** claimed 2026-11-10; P0 read on 0.4.207 (the RED, §9); D1–D5 ruled 2026-12-23 (§7); P1 and P2 built (§3.12, §3.13), first shipped in 0.4.260; the lab matrix (§5) read on 0.4.271 on 2026-12-31 (§9): no pair splits, and the first echo came late on a TURN and on a public-direct pair; the mend of that (§3.14) is in 0.4.273, which answers within 1 s on every way that was read again (§9); AC1 to AC5, AC9 and AC11 are met, the Windows pair (AC6) and the fleet (AC10) not read yet · **Owner:** the overlay's carrier state machine (`crates/tunnel-core/src/overlay`) · **Anchors:** master `0d0f55d55`, a doc-level pin: every `file:line` below is at that commit, and a later PR does not shift them · **Opened by:** [#3541](https://github.com/gjovanov/roomler-ai/issues/3541), found by #3528's lab and re-specced by its triage on 2026-11-08 · **Builds on:** [FR-9](FR-9-lan-pairs-converge-direct.md) (the promote grace), the demote-follow and its holdoff (#27, #31 and #34 in the code's notes), the DERP stamp probe (#2820), the shadow `Tunn` (#3602) · **Related:** #3528, [FR-140](FR-140-one-pause-signal.md) (#3619, from #3539)
 
 ## Summary, for the operator
 
-**Today** a daemon restart can split a pair that holds each other on a direct carrier. An update, a
+**Up to 0.4.259** a daemon restart could split a pair that held each other on a direct carrier. An update, a
 `roomler restart`, a crash and a reboot are all restarts. In the lab, 7 of 7 LAN restarts left the
 restarted side's traffic going nowhere for **15.7 s**, while the peer had nothing of its own to send. On a
 Windows LAN pair the same restart then held the pair on `/derp` for **about 3 minutes**, at 81–167 ms
 instead of 6 ms. P0 reproduced both on 0.4.207 (§9): the split in 9 of 10 restarts of a pair with traffic,
-and the 3 minutes when the restarted end had nothing to send. An idle pair waits out the whole holdoff,
-and the holdoff grows to 15 min when restarts repeat. A fleet roll restarts every daemon, so every roll can
+and the 3 minutes when the restarted end had nothing to send. An idle pair waited out the whole holdoff,
+and the holdoff grew to 15 min when restarts repeated. A fleet roll restarts every daemon, so every roll could
 pay this on every direct pair.
 
 **Why.** Each end guesses the other's carrier from where the peer's frames arrive. A `/derp` frame from a
@@ -18,7 +18,7 @@ peer held on a direct carrier reads as "the peer has moved to the relay". The en
 once and break-before-make, and books a 3-minute holdoff on the direct tier. A restarting peer sends one
 such frame about 50 ms after it re-handshakes on the LAN, without having moved.
 
-**After.** Before a follow leaves a direct carrier, it first asks that carrier whether the peer is still
+**Since 0.4.260**, before a follow leaves a direct carrier, it first asks that carrier whether the peer is still
 there: a forced rekey, answered in one round trip. A `/derp` probe waits ready beside it. The pair moves
 only if the rekey goes unanswered and the probe has latched. The holdoff is booked only when the peer
 really moved. The restarted side stops sending the stray frame, which also protects a peer still on an
@@ -800,34 +800,45 @@ Both ends read the pair direct on the cell's tier at +60 s. `roomler why` shows 
 
 ## 6. Acceptance criteria
 
-- [ ] **AC1, a restart does not split a LAN pair, in either key order, busy or idle.** §5's LAN cell:
+- [x] **AC1, a restart does not split a LAN pair, in either key order, busy or idle.** §5's LAN cell:
   `first_reply` ≤ 1 s in 10 of 10 runs, and B logs no `UNREGISTERED receiver index` drop and no
   `demote-follow`. The reversed cell meets the same in 3 of 3 runs. The idle cell, in both key orders and
   3 of 3 runs each, reads both ends on `lan` at the idle's end, with no `demote-follow` and no strike on
   either end, and its first echo is answered within 1 s. Each is shown RED first on the current release
-  (§5, §2.7).
-- [ ] **AC2, and leaves no holdoff.** In the same runs, `roomler peers` on both ends reads the pair direct on
+  (§5, §2.7). *Read on 0.4.271 (§9): 20 of 20, 10 in each key order, and idle 6 of 6.
+  0.4.259 split in 10 of 10, and idle in 2 of 2.*
+- [x] **AC2, and leaves no holdoff.** In the same runs, `roomler peers` on both ends reads the pair direct on
   LAN within one make-before-break cycle, and `roomler why` shows no relayed-instead holdoff booked.
-- [ ] **AC3, a real move is still followed.** In §5's real-move cell, B follows A to `/derp`, and the pair
+  *Read in the same runs.*
+- [x] **AC3, a real move is still followed.** In §5's real-move cell, B follows A to `/derp`, and the pair
   carries traffic again within 2 s plus one DERP round trip. The verdict is `moved`, and a strike is booked.
-- [ ] **AC4, old meets new.** Both mixed cells of §5 read as §3.6 says: no split when the old end restarts
+  *Read on 0.4.271 (§9): 12 of 12.*
+- [x] **AC4, old meets new.** Both mixed cells of §5 read as §3.6 says: no split when the old end restarts
   and the new end is silent, and no split when the new end restarts and the old end is silent.
-- [ ] **AC5, every tier.** The restart cell on a public-direct pair and on an srflx pair meets AC1 and AC2,
+  *Read on 0.4.271 beside 0.4.259 (§9): 20 of 20. §3.13 has the order of events in which an old silent end
+  still books a strike.*
+- [x] **AC5, every tier.** The restart cell on a public-direct pair and on an srflx pair meets AC1 and AC2,
   each RED first. A TURN pair and an org-relay pair show no split and no strike. The stamp-probe cell still
-  commits (#2820).
+  commits (#2820). *Read on 0.4.273 (§9): srflx 20 of 20, public-direct 20 of 20, TURN 10 of 10, an org relay
+  10 of 10, the stamp probe 10 of 10. The RED on 0.4.259: srflx 10 of 10, public-direct 8 of 10.*
 - [ ] **AC6, Windows.** The restart cell on a Windows ↔ Windows LAN pair, on per-machine installs, meets AC1
   and AC2.
 - ~~**AC7, the drain** (P3). At a promotion, the far end's frames on the old carrier are delivered, against
   P0's measured loss window.~~ Dropped by D1 = A, 2026-12-23.
 - ~~**AC8, the regrade** (P4). A DERP→TURN regrade leaves no gap without a carrier, read in the lab.~~ Dropped
   by D1 = A, 2026-12-23.
-- [ ] **AC9, the switches.** Each phase's switch set to `0` restores today's behaviour: a unit test per
-  switch, and one lab run of the LAN cell with P1's and P2's switches off reproducing the RED.
+- [x] **AC9, the switches.** Each phase's switch set to `0` restores today's behaviour: a unit test per
+  switch, and one lab run of the LAN cell with P1's and P2's switches off reproducing the RED. *The lab run:
+  both at `0` on 0.4.271, split in 6 of 6
+  ([run 52892269562](https://github.com/roomler/roomler-ai/actions/runs/52892269562)). It also shows
+  that the daemon reads both names. The unit tests: P1's run the follow with its flag off (`runtime.rs`,
+  `runtime/follow.rs`); P2's is `with_derp_quiet_off_a_replaced_carriers_queued_frames_go_out`
+  (`agents/roomlerd/src/derp.rs`, #5547), which is red when the daemon does not read the switch.*
 - [ ] **AC10, the fleet.** After the release that carries P1 and P2 rolls, a read-only sweep of the
   standing-consent devices finds no direct pair split by a peer's restart. That means no
   `UNREGISTERED receiver index` drop and no strike within 30 s of a peer's daemon start, and verdict
   counters with `stay` at restarts and no `moved` without a move. The denominator comes from the server.
-- [ ] **AC11, docs.** `docs/overlay-nat-traversal.md`'s follow section (`:404-418`) and its stamp-probe
+- [x] **AC11, docs.** `docs/overlay-nat-traversal.md`'s follow section (`:404-418`) and its stamp-probe
   section say what the follow does now, with §3.3's state diagram and sequence diagram and §3.6's matrix.
   `docs/overlay-communication.md`'s clock-step table (`:998`) is updated where it names the follow. The
   switches are in the node-env table, and any page added gets its row in `docs/README.md`.
@@ -871,3 +882,5 @@ the follow only, P1 and P2, and P3, P4, AC7 and AC8 fall away.
 | 2026-12-31 | 0.4.271 against 0.4.259 (the last release without P1), two Linux root daemons in the lab, half of the runs in each key order, bars printed first ([#3618](https://github.com/roomler/roomler-ai/issues/3618), the comment of that day) | **The matrix of §5.** On 0.4.259 the LAN pair split in 10 of 10, srflx in 10 of 10, public-direct in 8 of 10. **On 0.4.271 no pair split, on any tier.** LAN 20 of 20 and srflx 20 of 20 with the first echo in 0.02 s or less; a real move followed in 12 of 12; old and new without a split in 20 of 20, and in the order that §3.13 leaves open an old silent end follows and books a strike in 10 of 10, still without a split; the stamp probe commits in 4 of 4; both switches at `0` bring the split back in 6 of 6. **Over the 1 s:** public-direct in 3 of 20 (1.2 s), TURN in 5 of 10 (5.0 s, the smaller key at the restarted end), an org relay in 1 of 10 (1.24 s). Not read: Windows (AC6), the fleet (AC10) |
 | 2026-12-31 | a test build of §3.14 in the package of 0.4.271, the same lab and bars, and 0.4.271 beside it | **The first echo within 1 s in every run, no split.** TURN 10 of 10 (0.03 to 0.20 s; 0.4.271 beside it 5.04 and 5.05 s), and 10 of 10 with 0.4.271 at one end, either way round (0.54 s or less). Public-direct 20 of 20 (0.04 s or less). With 60 ms for each UDP datagram 10 of 10 (0.26 s or less), where 0.4.271 takes 1.33 s in 7 of 10. An org relay 10 of 10, LAN 10 of 10, srflx 10 of 10, a real move followed in 10 of 10. A build without the pin's part was late in 3 of 20 on public-direct, each time with the pin between the echo and the promotion |
 | 2026-12-31 | the change of §3.14 whole, 0.4.271's overlay beside it: two whole runtimes (`OverlayRuntime::run`), a process each, on hosted Windows and Linux runners, over real sockets, with a TURN server and `/derp` over TCP between them; bars printed first | **A pair on TURN, one end restarts: the first echo within 1 s in 140 of 140 runs on Windows (0.21 to 0.79 s) and 140 of 140 on Linux (0.16 to 0.75 s)**: either key order, the silent end new or of 0.4.271, 15 or 60 ms from one end to the other over `/derp`. A second restart 1 s after the first echo: 40 of 40 on each (0.25 s or less). Both ends start at once, 60 ms each way: 0.47 to 0.73 s in 30 of 30 on each; before the last two mends of §3.14 it was 1.0 to 1.35 s in 58 of 60, and new beside 0.4.271 1.1 s in 6 of 10 on Windows. With 0.4.271 at both ends the end with the smaller key took 5 to 10 s in each run. The two daemons of the row above again, each cell as there: the same, and a TURN pair with 60 ms from one end to the other in place of 15, 12 of 12 (0.38 to 0.77 s; 0.4.271 at both ends 10.2 and 10.5 s). Not read: two daemons on Windows (AC6), the fleet (AC10) |
+| 2027-01-01 | the published 0.4.273, which has §3.14, and 0.4.272 beside it: two installed daemons on hosted Linux runners, each behind a router of its own, bars printed first ([run 53090870523](https://github.com/roomler/roomler-ai/actions/runs/53090870523)) | **The first echo within 1 s in 30 of 30 on 0.4.273, and no split, strike or holdoff.** TURN 10 of 10, 5 in each key order (0.03 to 0.16 s; 0.4.272 with the smaller key 5.04 to 5.14 s in 5 of 5). Public-direct 20 of 20 (0.04 s or less; 0.4.272 19 of 20, one at 1.22 s). A TURN pair still goes over to `/derp` at the restart, and is there 60 s later |
+| 2027-01-01 | the published 0.4.273, and 0.4.259 and 0.4.260 beside it, the same kind of lab ([run 53100410118](https://github.com/roomler/roomler-ai/actions/runs/53100410118), [run 53097206462](https://github.com/roomler/roomler-ai/actions/runs/53097206462)) | srflx 20 of 20 (0.01 to 0.02 s), where 0.4.259 split in 10 of 10 and 0.4.260 in 0 of 5. An org relay 10 of 10 (0.03 to 0.17 s); in 4 of them the pair goes over to `/derp`. The stamp probe commits in 10 of 10 with no echo gap of 0.35 s. No strike and no holdoff on 0.4.273. **AC5 is met.** Not read yet: Windows (AC6), the fleet (AC10) |

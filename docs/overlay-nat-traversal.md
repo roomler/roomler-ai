@@ -1273,12 +1273,16 @@ the floor. Which direction pays depends on who probes:
   ⚠️ That holds for a follower before FR-139. Since then it keeps TURN and answers from
   a `/derp` probe of its own ([verify, then
   follow](#verify-then-follow-the-demote-follow-is-make-before-break-fr-139)), so both
-  ends move on a latch and this case reads as the one above. Not measured yet.
+  ends move on a latch and this case reads as the one above. It follows at once only
+  while a direct probe has the slot. Either way it asks for the handshake itself, so the
+  prober's probe latches on that and does not wait out its own 500 ms.
 - **One end on 0.4.175–0.4.177**, which still promotes on its tick: both probe,
   and the gap is however far that end's tick falls behind the latch, up to 5 s.
 
 Field, on two nodes holding a live TURN pair, with a ping across the move (every 200 ms
-on 2026-10-26, every 50 ms on 2026-10-27):
+on 2026-10-26, every 50 ms on 2026-10-27). The rows of 0.4.273 are 10 moves of two daemons in
+a lab, with a ping every 100 ms from each end. "No gap" there is no 0.35 s without an echo,
+at either end:
 
 | Build | Case | Promotions | Lost |
 |---|---|---|---|
@@ -1287,6 +1291,9 @@ on 2026-10-26, every 50 ms on 2026-10-27):
 | a tick-promoting prober (#2820 case C, 2026-10-26) | the peer follows | the prober's next tick (`probe_ms` 5002) | ≈ 5 s, from the logs (no ping that run) |
 | #2952 (2026-10-27) | both probe, at the latch (`via="latch"`) | 1.4 ms apart (503, 503) | **nothing** |
 | #2952 (2026-10-27) | one end's nudge won the race; the peer follows | the prober at its latch (504) | **0.57 s** |
+| published 0.4.273 (2027-01-01) | both probe, 3 moves | 15 ms apart (532, 213 to 216) | no gap |
+| published 0.4.273 (2027-01-01) | the peer follows on a probe of its own, 4 moves | the prober at its latch (61 to 63) | no gap |
+| published 0.4.273 (2027-01-01) | the peer follows at once, beside a direct probe, 3 moves | the prober at its latch (117) | no gap |
 
 Sending the initiation sooner (or again, early) would shrink the follower case
 toward a round trip as well. The 500 ms exists so a follower's DERP carrier is up
