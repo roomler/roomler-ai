@@ -4157,7 +4157,7 @@ sequenceDiagram
 {"t":"mouse_press","btn":"left","edge":1,"counts":[[1,5,0],[2,7,1]]}            // the second one
 ```
 
-The door injects the named counts that did not come, as one `mouse_rel` right ahead of the press (`Door::at_the_edge`). It knows the last 128 numbers, so none moves the pointer twice. What it cannot know, it leaves out. A press that names nothing is injected as it is.
+The door injects the named counts that did not come, as one `mouse_rel` right ahead of the press (`Door::at_the_edge`). It knows the last 512 numbers (`KNOWN`, `agents/roomlerd/src/input/door.rs:244`), so none moves the pointer twice. What it cannot know, it leaves out. 512 covers a press that motion still waits for: the 100 ms of counts it names and the 400 ms of moves behind it are 250 numbers at a move every 2 ms. It was 128 before #4958, and at 3 ms a press 300 ms late could land short. Once motion went on without the press, only what is among the last 128 goes in (`KNOWN_LATE`), about a second at a move every 8 ms: what was lost longer ago the person has made up for by hand. A press that names nothing is injected as it is.
 
 ⚠️ Only the last 100 ms (`COUNTS_NAMED_MS`, `ui/src/composables/inputChannels.ts:28`), and never everything since the last click. In relative mode the person steers by the picture, so what a poor link lost a second ago they have already made up for by hand. Put in at the press, it would throw the pointer off what they aim at. So a count that is lost for longer stays lost, as it does on one channel. So does one that waited longer than that in a link that stood still, when a press overtakes it.
 
