@@ -2764,6 +2764,10 @@ fn print_status(s: &NodeStatus, half: SystemHalf) {
             last_install_line(li, &s.version, unix_now())
         );
     }
+    // #5554 — only where the run before this one crashed or ended without a word.
+    if let Some(line) = s.last_run.as_ref().and_then(last_run_line) {
+        println!("  last run    {line}");
+    }
     // #3781 — a Windows tray too old to connect to this daemon. Printed only
     // when the daemon reports one, so every other device's output is
     // byte-stable.
@@ -3268,6 +3272,43 @@ fn last_install_line(
     }
 }
 
+/// #5554 — the `last run` line of `roomler status`, for a run that crashed or ended
+/// without a word. It says what is known and names no cause: the last command is the
+/// last one, not the reason, and an exit that only the service saw can be a crash or a
+/// kill from outside. Every account of the device may read it, so who asked for
+/// the command stands in the audit alone.
+fn last_run_line(end: &tunnel_core::localapi::LastRunEnd) -> Option<String> {
+    use roomler_node_core::logging::utc_second;
+    use tunnel_core::localapi::LastRunEnd as E;
+    let what = match (end.how.as_str(), end.record.as_deref()) {
+        (E::NO_WORD, _) => {
+            "ENDED WITHOUT A WORD: nobody had asked it to stop, and it left no crash record"
+        }
+        (E::CRASH_RECORD, Some(E::STALL)) => {
+            "CRASHED: it stood still, ended itself and left a crash record"
+        }
+        (E::CRASH_RECORD, Some(E::SERVICE)) => {
+            "ENDED UNEXPECTEDLY: nobody had asked it to stop, and the service wrote a crash record"
+        }
+        (E::CRASH_RECORD, _) => "CRASHED, and left a crash record",
+        _ => return None,
+    };
+    let when = match (end.from_unix, end.to_unix) {
+        (Some(from), Some(to)) => {
+            format!(" (between {} and {})", utc_second(from), utc_second(to))
+        }
+        _ => String::new(),
+    };
+    let exec = end.exec.as_ref().map_or_else(String::new, |e| {
+        format!(
+            ". The last roomler exec command: {} at {} (the audit says what it was)",
+            e.request_id,
+            utc_second(e.at_unix)
+        )
+    });
+    Some(format!("{what}{when}{exec}"))
+}
+
 /// `agent-v0.4.172` names the running `0.4.172`. Prefix-tolerant, so a tag
 /// spelled `v0.4.172` or bare matches too; never a semver compare — the line
 /// says "other than", not "older than".
@@ -3291,6 +3332,60 @@ fn ago(secs: i64) -> String {
         format!("{}h ago", secs / 3_600)
     } else {
         format!("{}d ago", secs / 86_400)
+    }
+}
+
+#[cfg(test)]
+mod last_run_tests {
+    use super::last_run_line;
+    use tunnel_core::localapi::{LastExec, LastRunEnd as E};
+
+    fn end(how: &str, record: Option<&str>, exec: bool) -> E {
+        E {
+            from_unix: Some(1_798_703_447),
+            to_unix: Some(1_798_703_455),
+            exec: exec.then(|| LastExec {
+                request_id: "request-7".into(),
+                at_unix: 1_798_703_446,
+            }),
+            record: record.map(Into::into),
+            ..E::of(how)
+        }
+    }
+
+    #[test]
+    fn a_run_that_ended_without_a_word_is_a_line_with_its_last_command() {
+        assert_eq!(
+            last_run_line(&end(E::NO_WORD, None, true)).unwrap(),
+            "ENDED WITHOUT A WORD: nobody had asked it to stop, and it left no crash record \
+             (between 2026-12-31 07:50:47Z and 2026-12-31 07:50:55Z). The last roomler exec \
+             command: request-7 at 2026-12-31 07:50:46Z (the audit says what it \
+             was)"
+        );
+        let none = last_run_line(&end(E::NO_WORD, None, false)).unwrap();
+        assert!(!none.contains("roomler exec"), "{none}");
+    }
+
+    #[test]
+    fn a_crash_record_is_named_by_what_wrote_it() {
+        for (record, says) in [
+            (Some(E::STALL), "CRASHED: it stood still"),
+            (Some(E::SERVICE), "ENDED UNEXPECTEDLY: nobody"),
+            (Some(E::PANIC), "CRASHED, and left a crash record"),
+            (Some("a newer daemon's"), "CRASHED, and left"),
+            (None, "CRASHED, and left a crash record"),
+        ] {
+            let line = last_run_line(&end(E::CRASH_RECORD, record, true)).unwrap();
+            assert!(line.starts_with(says), "{line}");
+        }
+    }
+
+    /// Every other device's status stays as it was, a newer daemon's word included.
+    #[test]
+    fn nothing_is_said_of_any_other_end() {
+        for how in [E::UNKNOWN, E::IN_ORDER, E::WITH_THE_OS, "a newer word"] {
+            assert_eq!(last_run_line(&end(how, None, true)), None, "{how}");
+        }
     }
 }
 

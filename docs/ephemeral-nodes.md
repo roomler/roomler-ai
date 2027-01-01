@@ -169,10 +169,10 @@ exec roomlerd run
   ([`wix-perMachine/main.wxs:985-998`](../agents/roomlerd/wix-perMachine/main.wxs#L985-L998),
   [`win_service/lifecycle.rs:299`](../agents/roomlerd/src/win_service/lifecycle.rs#L299)).
   The worker takes either stop as an OS-initiated stop
-  ([`app.rs:6421-6429`](../agents/roomlerd/src/app.rs#L6421-L6429)), finds no
+  ([`app.rs:6436-6444`](../agents/roomlerd/src/app.rs#L6436-L6444)), finds no
   update in flight, and an ephemeral device deletes its own row, the one its
   run started as
-  ([`app.rs:6433-6442`](../agents/roomlerd/src/app.rs#L6433-L6442)).
+  ([`app.rs:6448-6457`](../agents/roomlerd/src/app.rs#L6448-L6457)).
 - `roomler status` on an ephemeral device says so
   (`ephemeral   yes — removes itself after inactivity, or on clean stop`).
 
@@ -276,7 +276,7 @@ nature is fixed when the row is made:
 | A standard token, and the machine id's row is live and **ephemeral** | none: **409**, decided before the single-use token is spent, as the plan cap is (#4352: `refuse_live_ephemeral`, `crates/modules/fleet/src/agent.rs:642-656`, at `:408-410`, and again in every later round of `enroll_row`, `:568`) | nothing; the file is not written |
 
 A re-enrollment keeps the config's machine id
-(`agents/roomlerd/src/app.rs:3312-3320`), so the live row is the one it finds.
+(`agents/roomlerd/src/app.rs:3314-3322`), so the live row is the one it finds.
 An ephemeral device that enrolls again with a standard token while its row
 lives is therefore refused, and the token stays unused. Refreshed, the row
 would stay ephemeral, and the device, which records the row's kind, would
@@ -289,7 +289,7 @@ which stayed ephemeral; before #4331 the server also answered permanent for it,
 the token's kind rather than the row's.
 
 `--ephemeral` beside an existing config is still refused
-(`agents/roomlerd/src/app.rs:3303-3311`): the flag mints a random machine id,
+(`agents/roomlerd/src/app.rs:3305-3313`): the flag mints a random machine id,
 and a fold would put it on a real device's row.
 
 ### A second organization is never ephemeral (#4352)
@@ -328,11 +328,11 @@ that swap would put an ephemeral row beside another org.
 
 The daemon keeps the row it started as: its primary's server, org, `agent_id`
 and `ephemeral` (`updater::RunRow`, taken at
-`agents/roomlerd/src/app.rs:5253`). On an OS stop the gate
+`agents/roomlerd/src/app.rs:5268`). On an OS stop the gate
 (`updater::should_self_unenroll`, `agents/roomlerd/src/updater.rs:604-610`,
 unchanged) reads the run's own `ephemeral`, and the removal targets the run's
 own row (`updater::stop_removal`, `:7827-7856`, at
-`agents/roomlerd/src/app.rs:6433-6461`):
+`agents/roomlerd/src/app.rs:6448-6476`):
 
 | The file at the stop | The stop removes |
 |---|---|

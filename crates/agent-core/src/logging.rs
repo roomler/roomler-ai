@@ -141,6 +141,36 @@ const DAEMON_LOG: &str = "roomlerd.log";
 
 static SERVICE_ROLE: OnceLock<ServiceLogRole> = OnceLock::new();
 
+/// #5554 — when this process's rolling log was last written before it opened it, unix
+/// seconds. `None` in a process with no file log, or with none before it.
+static WRITTEN_BEFORE: OnceLock<Option<u64>> = OnceLock::new();
+
+/// #5554 — the last write to this process's rolling log by any process before it
+/// (unix seconds): the daemon that wrote it may not have lived longer.
+pub fn written_before_this_process() -> Option<u64> {
+    WRITTEN_BEFORE.get().copied().flatten()
+}
+
+/// The last write to a rolling log named `base` in `dir`. An empty file is not one: the
+/// day's file is made when it is opened.
+fn last_written(dir: &Path, base: &str) -> Option<u64> {
+    let daily = format!("{base}.");
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name == base || name.starts_with(&daily)
+        })
+        // Asked of the file itself: Windows is late with a folder's own copy.
+        .filter_map(|e| std::fs::metadata(e.path()).ok())
+        .filter(|md| md.is_file() && md.len() > 0)
+        .filter_map(|md| md.modified().ok()?.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .max()
+}
+
 /// Route this process's file logs into the machine-global
 /// `service-logs` dir. Call BEFORE [`init`]; later calls are no-ops.
 pub fn set_service_logging(role: ServiceLogRole) {
@@ -262,6 +292,7 @@ pub fn init() {
 
     if let Some((dir, appender)) = opened {
         let d = dir.as_path();
+        let _ = WRITTEN_BEFORE.set(last_written(d, log_basename())); // #5554: before a line of ours
         prune_old_logs(d, KEEP_DAYS);
         let (nb, guard) = tracing_appender::non_blocking(appender);
         let _ = GUARD.set(Mutex::new(Some(guard)));
@@ -1011,6 +1042,18 @@ fn format_utc_date(unix_secs: u64) -> String {
     let days = unix_secs / 86_400;
     let (y, m, d) = civil_from_days(days as i64);
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// #5554 — `2026-12-31 07:50:47Z` for a unix time, as the audit and the log say one.
+pub fn utc_second(unix_secs: u64) -> String {
+    let second = unix_secs % 86_400;
+    format!(
+        "{} {:02}:{:02}:{:02}Z",
+        format_utc_date(unix_secs),
+        second / 3_600,
+        second / 60 % 60,
+        second % 60
+    )
 }
 
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
@@ -1950,6 +1993,38 @@ mod tests {
         assert_eq!(tail, "third line\n");
         // Unknown tail source resolves to nothing (→ clean verb error).
         assert!(tail_source_path("nope").is_none());
+    }
+
+    /// #5554 — the daemon's own log alone, its newest day, and never the empty file
+    /// that this process's own open has just made.
+    #[test]
+    fn the_last_write_before_us_is_the_daemon_s_own_log_s() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(last_written(dir.path(), DAEMON_LOG), None);
+        let now = SystemTime::now();
+        let file = |name: &str, text: &str, ago: u64| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            let f = std::fs::File::options().append(true).open(&path).unwrap();
+            f.set_modified(now - Duration::from_secs(ago)).unwrap();
+        };
+        file("roomlerd.log.2026-12-30", "a line", 90_000);
+        file("roomlerd.log.2026-12-31", "a line", 600);
+        file("roomlerd.log.2027-01-01", "", 0);
+        file("roomlerd-service.log.2026-12-31", "the host's", 5);
+        file("roomlerd.logger", "another program's", 5);
+        let want = (now - Duration::from_secs(600))
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(last_written(dir.path(), DAEMON_LOG), Some(want));
+        assert_eq!(last_written(&dir.path().join("missing"), DAEMON_LOG), None);
+    }
+
+    #[test]
+    fn utc_second_says_a_time_as_the_audit_does() {
+        assert_eq!(utc_second(0), "1970-01-01 00:00:00Z");
+        assert_eq!(utc_second(1_798_703_447), "2026-12-31 07:50:47Z");
     }
 
     #[test]

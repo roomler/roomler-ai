@@ -860,9 +860,9 @@ would write.
 **`zero_copy` when the diagnostic runs by hand.** Set `ROOMLERD_ZERO_COPY=1` in the
 diagnostic's own environment to prove a `cross_adapter` form, even on a device whose config
 turns `zero_copy` on. The diagnostic loads no config (its dispatch,
-`agents/roomlerd/src/app.rs:2472-2482`), unlike `encoder-smoke`, `capture-smoke` and
+`agents/roomlerd/src/app.rs:2474-2484`), unlike `encoder-smoke`, `capture-smoke` and
 `input-smoke`, which publish the device's config-backed knobs first (`publish_config_for_smoke`,
-`agents/roomlerd/src/app.rs:7750`). A child gets the config's switches only from the fallbacks
+`agents/roomlerd/src/app.rs:7765`). A child gets the config's switches only from the fallbacks
 its parent registered (`config_fallbacks_for_child`, `crates/tunnel-core/src/env.rs:70-77`), so
 this child gets none and reads only the environment it inherits from the diagnostic. Without the
 variable, `zero_copy` reads as unset and no cell is listed (`zero_copy_admits`,
@@ -871,7 +871,7 @@ variable, `zero_copy` reads as unset and no cell is listed (`zero_copy_admits`,
 
 The service's own runs are not affected. Its SYSTEM worker starts as `run`
 (`agents/roomlerd/src/win_service/mod.rs:719-725`), which registers its config's fallbacks at
-start (`agents/roomlerd/src/app.rs:4658-4666`), and the session-start trigger spawns its child
+start (`agents/roomlerd/src/app.rs:4660-4668`), and the session-start trigger spawns its child
 through the same `child_command`, which hands them on as `ROOMLERD_*` variables, an operator's
 variable still winning (`agents/roomlerd/src/encode/caps.rs:1525`). Read on neo16 on 0.4.244:
 without the variable the diagnostic refused all three `cross_adapter` forms as `default_off` and
@@ -1009,7 +1009,7 @@ and keeps nothing.
 
 | Flag | Default | What |
 |---|---|---|
-| `--cells` | `h264_qsv,hevc_qsv,av1_qsv` | the cells to prove, or `none`: then the child makes the devices and the slots, tries no cell, and tears down. A cell takes GPU frames only where `zero_copy` admits it. The diagnostic loads no config (`agents/roomlerd/src/app.rs:2483-2485`), so without `ROOMLERD_ZERO_COPY=1` in its environment each cell opens on CPU frames and is refused (`open: it opened on CPU frames (default_off)`), as `gpu-cross-smoke`'s cells are (above) |
+| `--cells` | `h264_qsv,hevc_qsv,av1_qsv` | the cells to prove, or `none`: then the child makes the devices and the slots, tries no cell, and tears down. A cell takes GPU frames only where `zero_copy` admits it. The diagnostic loads no config (`agents/roomlerd/src/app.rs:2485-2487`), so without `ROOMLERD_ZERO_COPY=1` in its environment each cell opens on CPU frames and is refused (`open: it opened on CPU frames (default_off)`), as `gpu-cross-smoke`'s cells are (above) |
 | `--fault <step>` | none | the child aborts as it announces that step: `0xC0000409`, a fault by `is_fault`'s list. One of `devices`, `slots`, `open:<cell>`, `handoff:<cell>` and `teardown`, with a cell of the run; any other name is refused before the spawn, because it would never fire (`fault_names_a_step`, `agents/roomlerd/src/encode/caps/shared.rs:749`). The child's inputs travel as ONE variable, `ROOMLERD_CAPS_GPU_SHARED_INPUT` (JSON: the cells, the fault), and every spawn removes it unless its caller names it (`agents/roomlerd/src/encode/caps.rs:1532`), so a service whose environment carries one plants nothing |
 
 **S13 on Intel.** FR-135 §8.2's S13 asks whether two devices cost at most 1 ms p50 a frame on an
@@ -1559,10 +1559,10 @@ in.
 
 **How it reaches the server and the viewer.** The hello and the heartbeat announce one snapshot
 (#3992). One function reads every word a connection announces, the answer's generation first
-([`Announcer::now`](../agents/roomlerd/src/signaling.rs#L9333)), and one builds the caps from it
-([`Announcer::caps`](../agents/roomlerd/src/signaling.rs#L9403)). The hello carries the first
+([`Announcer::now`](../agents/roomlerd/src/signaling.rs#L9335)), and one builds the caps from it
+([`Announcer::caps`](../agents/roomlerd/src/signaling.rs#L9405)). The hello carries the first
 snapshot, and that is what the connection has announced until a beat reads one that differs
-([`Announcer::beat`](../agents/roomlerd/src/signaling.rs#L9505)) and re-announces (FR-43 P2c);
+([`Announcer::beat`](../agents/roomlerd/src/signaling.rs#L9507)) and re-announces (FR-43 P2c);
 the server replaces the row's blob. Only the hello makes that first value, so the comparison
 starts from nothing else. The generation is part of that comparison, per connection, with no
 wire change, and since #3439 a watch on it wakes every connection, so every organization's row
@@ -1570,7 +1570,7 @@ gets it at once rather than within a beat. A supervised Mac's screen worker wake
 that hold its delegation host the same way: its caps, the person's floor or its leaving, once
 stored, move a second watch ([`DelegateHost::news`](../agents/roomlerd/src/delegate.rs#L1751)).
 The hello subscribes to it before it reads its words
-([`Announcer::hello_with`](../agents/roomlerd/src/signaling.rs#L9482)), so a word said in between
+([`Announcer::hello_with`](../agents/roomlerd/src/signaling.rs#L9484)), so a word said in between
 is in the hello or wakes the loop. The beat still decides what is sent, and a word that changes
 nothing the row says costs no caps. A reconnect's hello reads the answer in force. A
 viewer sees the new matrix at its next page load or 5-minute status read. A session
@@ -2500,7 +2500,7 @@ encoder runs at the maxrate it opened with, and after that at the rung, never at
 | `chain_withheld` | the frames the chain rule withheld from the owner's send queue since the pump started, cumulative as `frames_dropped_backpressure` is: after a shed, every delta until a key frame ([rate-control.md](rate-control.md#the-chain-rule-fr-148-p4b-6-step-6f--after-a-shed-no-frame-until-a-key-frame)). A shed is counted there, never here |
 | `reconfig_forces_idr` | whether the pump rations a move as an IDR: `false` on patched NVENC, `true` for QSV-CBR and every rebuild. `ROOMLERD_ENCODER_NVENC_ASSUME_IDR=1` flips NVENC back |
 
-**The read for any host** — the FR-62 A0 sweep (`app.rs:7295`):
+**The read for any host** — the FR-62 A0 sweep (`app.rs:7310`):
 
 ```
 roomlerd encoder-smoke --reconfigure-sweep --codec hevc --encoder hardware [--constrained] [--json]
@@ -2514,11 +2514,11 @@ bytes-per-frame `ratio` against `target ÷ fps ÷ 8`, `first3_max` and
 reads taught it:
 
 - **The rate change is charged with the keyframe on the rung's first output frame**
-  (`sweep_attribute_idrs`, `app.rs:7556`), not on frame 0. AMF answers the frame that
+  (`sweep_attribute_idrs`, `app.rs:7571`), not on frame 0. AMF answers the frame that
   fed the rebuilt encoder one call later, so the frame-0 rule filed its rebuild IDR as
   "periodic" on all 20 rungs of the Radeon 610M read and reported `total_rate_idr: 0`
   for a backend that rebuilds on every move.
-- **The verdict's basis is per backend** (`sweep_verdict`, `app.rs:7585`). Every
+- **The verdict's basis is per backend** (`sweep_verdict`, `app.rs:7600`). Every
   backend must show no rate-caused IDR and an apply under 5 ms. Only QSV, which runs
   CBR (`select_rc_mode` takes the CBR branch because the session opens with
   `rc_max_rate == bit_rate`), is also gated on the ratio (±25 %) and the burst

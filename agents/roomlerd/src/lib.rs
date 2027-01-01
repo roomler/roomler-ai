@@ -157,6 +157,9 @@ pub mod key_order;
 pub mod key_rotation;
 /// FR-171 — the address a server last answered at, kept beside the config.
 pub mod last_address;
+/// #5554 — the note each run keeps of itself, so that the next start can say that it
+/// ended without a word, and which `roomler exec` command was its last.
+pub mod last_run;
 /// #3695 — the line reader with a limit, for the channels to the helpers the
 /// daemon starts in a person's session. Ungated, as the delegation channel
 /// that reads with it is.
@@ -689,6 +692,7 @@ pub fn note_stopping() {
     runtime_exit::begin();
     #[cfg(unix)]
     session_stop::begin();
+    last_run::leaving();
     lock_on_end::note_stopping();
     #[cfg(feature = "overlay-l3")]
     say_late_dns_changes(&tunnel_core::overlay::dns::note_stopping());

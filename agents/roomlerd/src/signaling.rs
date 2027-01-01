@@ -7574,6 +7574,7 @@ async fn handle_server_msg(
                     // it nothing more is said from here. If it has not, the
                     // reason is this command's answer, and the server
                     // withdraws the command so a late claim cannot run it.
+                    crate::last_run::exec_given(&request_id).await; // #5554
                     match crate::exec_service::ring(&request_id).await {
                         Ok(()) => {
                             info!(%request_id, ?caller, "rc:rpc.exec handed to the SYSTEM service");
@@ -7588,6 +7589,7 @@ async fn handle_server_msg(
                         }
                     }
                 } else {
+                    crate::last_run::exec_given(&request_id).await; // #5554
                     crate::exec::shared()
                         .run(req, &crate::exec::redactor())
                         .await
