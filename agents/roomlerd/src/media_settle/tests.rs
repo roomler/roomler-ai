@@ -102,6 +102,7 @@ impl Session {
             packet: 1_160,
             window: self.window as u64,
             ssthresh: 4_700_000,
+            limit: 0,
         }
     }
 
@@ -553,6 +554,7 @@ fn only_a_window_that_opens_for_the_first_time_is_not_the_paths_doing() {
             packet: 1_160,
             window,
             ssthresh,
+            limit: 0,
         };
         // Another pair before the key frame leaves the window as it was.
         for moved in [false, true] {
@@ -864,6 +866,35 @@ fn a_key_frame_behind_another_does_not_start_the_watch_over() {
         fit.key();
     }
     assert!(fit.withholds(t + Duration::from_millis(300)));
+}
+
+/// A session limited by loss (#5485) is judged by its rate before a key frame
+/// goes: 600 KB at 2.5 Mbit/s take 1.9 s, and at 40 Mbit/s 120 ms. It is asked
+/// while the limit runs and no longer, and moves no hold.
+#[test]
+fn a_limit_withholds_what_its_rate_does_not_carry() {
+    let t = Instant::now();
+    let look = |acked, limit| Look {
+        acked,
+        out: KEY - acked,
+        latest: Some(Duration::from_millis(12)),
+        packet: 1_160,
+        window: 100_000,
+        limit,
+        ..Look::default()
+    };
+    let mut fit = SettleFit::default();
+    assert_eq!(fit.look(t, look(0, 2_500_000)), None);
+    assert!(!fit.withholds(t), "no key frame has gone");
+    fit.handed(t, KEY, look(0, 0));
+    fit.key();
+    let at = t + Duration::from_millis(100);
+    fit.look(at, look(KEY, 0));
+    for (limit, holds) in [(0, false), (2_500_000, true), (40_000_000, false)] {
+        assert_eq!(fit.look(at, look(KEY, limit)), None, "nothing turned");
+        assert_eq!(fit.withholds(at), holds, "{limit}");
+        assert!(fit.slow.is_none());
+    }
 }
 
 /// No delay was ever measured: nothing to judge by, however long it takes.

@@ -950,7 +950,7 @@ flowchart LR
 
 | Question | Answer |
 |---|---|
-| What is timed | One load at a time, by SCTP's acknowledged count (`SettleFit`, `media_settle.rs:165`). It starts with the frame's hand-off, so the send channel, SCTP's 128 KiB pending queue and the wire are all in it. The session's opening key frame is the first load, so the first settle key frame is judged already. A key frame is timed whatever it weighs, so one of 150 KB behind an opener of 600 is judged too; one under half of the heaviest can say "slow", never "fast" |
+| What is timed | One load at a time, by SCTP's acknowledged count (`SettleFit`, `media_settle.rs:168`). It starts with the frame's hand-off, so the send channel, SCTP's 128 KiB pending queue and the wire are all in it. The session's opening key frame is the first load, so the first settle key frame is judged already. A key frame is timed whatever it weighs, so one of 150 KB behind an opener of 600 is judged too; one under half of the heaviest can say "slow", never "fast" |
 | Why not the send wait | It ends when SCTP takes the last byte in. A key frame of 200 KB on a path that carries 4 Mbit/s reads 0 there |
 | Why not the bytes over the goodput | FR-79's gate rejects the windows that hold such a key frame, so in the worst ones there is no goodput to divide by |
 | What is the path's own | The least acknowledgement delay of the last one to two minutes, and one more for each doubling by which slow start opens the window beyond the largest the association has had. A window that comes back after a loss is not the path's own: each key frame after a loss waits for it. Nor is one that creeps by a packet a round trip, as after the peer's COOKIE ECHO opened the association, where slow start never runs |
@@ -958,6 +958,7 @@ flowchart LR
 | What it weighs | The largest of the last four key frames, so a lock screen's small one does not pass for the desktop's |
 | A frame that never arrives | The send task drops a frame an encoder was rebuilt under. It says nothing once two looks in a row miss more than 16 KiB of it. One look alone can miss a window's bytes that are there: SCTP takes a burst off its pending count chunk by chunk, and adds it to the count in flight when the last chunk has gone |
 | When it lets go | At a load that shows a whole key frame fits, a scroll's heavy frame or a key frame that was needed, and the next slow load speaks for 20 s again; at another candidate pair or association; and when the last slow load's time is up: one settle key frame goes then and is timed itself |
+| While the limit by loss runs | What a settle key frame costs is known before it goes: its weight over the limit's rate ([below](#the-limit-by-loss-5485--a-direct-path-that-drops-what-comes-too-fast), `SettleFit::withholds`). Over 150 ms none goes: 600 KB take 1.9 s at 2.5 Mbit/s. It comes beside the rule's own hold, moves none and turns no verdict in the log, and ends with the limit. A session that is not limited is judged as before |
 | What it never holds | Any other key frame. The four frame loops ask it (`DeliverySampler::holds_settle`, `media_delivery.rs:856`) where a motion burst ended and nowhere else |
 | Followers | The owner's path decides for all of a shared pipeline, as FR-10's switch does. A follower on a thinner path than the owner's is not read |
 
@@ -982,6 +983,13 @@ took 1.31 s to be acknowledged, and takes 47 to 276 ms now, over nine runs: the 
 packet's acknowledgement for 200 ms (`media_settle/pump_tests.rs`). Over the ten minutes of
 2026-12-29 that #5465 reports, the rule withholds at least 49 of 64 settle key frames, and with them 21 of
 the 27 waits over 300 ms that had one (`media_settle/tests.rs`; a replay of the send waits, not a session).
+Beside the limit by loss (#5485), on a path of 2.5 Mbit/s for four minutes in the model, key frames of 600 KB: of
+the letters behind them 139 and 152 wait over 500 ms where every settle key frame goes, 24 and 28 with the loads'
+word alone, and 4 and 8 with the limit's rate asked, where none goes
+(`a_settle_key_frame_does_not_go_into_a_limit`, `media_delivery/shaped_link/loss_recovery/limited.rs`). What it
+costs: `av1_nvenc` opens with 350 to 600 KB and then makes key frames of 50 KB at 2.5 Mbit/s. While none goes the
+opener stays among the last four, so the lighter ones wait for the limit's end as well.
+
 On a link of 100 Mbit/s and 20 ms, how SCTP was opened decides:
 
 | Opened by | The opening key frame | The next one | Settle key frames of three that went |
@@ -992,7 +1000,8 @@ On a link of 100 Mbit/s and 20 ms, how SCTP was opened decides:
 **In a log.** `whether the path carries a settle key frame unnoticed` says each turn: `carries`, the load's
 bytes, what it took over the path's own delay, what a key frame weighs, and for how long none goes
 (`hold_s`). It is said on a relay too, where nothing acts on it. The heartbeat counts the withheld ones in
-`settle_kf_suppressed`; with `constrained=false` they are this rule's. **The way back** is
+`settle_kf_suppressed`; with `constrained=false` they are this rule's. One that the limit's rate withholds turns no
+verdict: then `path delivery` carries the rate, `limit=`. **The way back** is
 `rc_media_legacy=settle_fit`, from the next session on; `ROOMLERD_PATH_MODEL=off` turns it off as well.
 
 ## Software encoders at 60 fps (FR-112)

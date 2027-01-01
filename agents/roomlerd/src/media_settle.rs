@@ -84,6 +84,9 @@ pub struct Look {
     /// The congestion window, and where slow start ends, bytes.
     pub window: u64,
     pub ssthresh: u64,
+    /// The rate the limit by loss holds the session to (#5485), bits a second;
+    /// 0 while none does.
+    pub limit: u64,
 }
 
 impl Look {
@@ -174,6 +177,8 @@ pub struct SettleFit {
     seen: [Option<Duration>; 2],
     /// The largest window this association has had.
     peak: u64,
+    /// The limit by loss at the last look, bits a second; 0 for none.
+    limit: u64,
     /// The last slow load since a fast one, and how long it speaks.
     slow: Option<(Instant, Duration)>,
 }
@@ -232,6 +237,7 @@ impl SettleFit {
     /// says nothing new. After a change of pair it is the other pair's.
     fn note(&mut self, now: Instant, look: &Look) {
         self.peak = self.peak.max(look.window);
+        self.limit = look.limit;
         let delays = [look.latest, look.least];
         for (delay, seen) in delays.into_iter().zip(self.seen) {
             if let Some(d) = delay
@@ -270,7 +276,7 @@ impl SettleFit {
             .saturating_duration_since(load.at)
             .saturating_sub(least * (1 + doubled));
         let weight = self.weight();
-        let withheld = self.withholds(now);
+        let withheld = self.held(now);
         if look.acked >= load.until {
             self.timed = None;
             // Not a light one: a tiny key frame's end, two packets short of it,
@@ -298,7 +304,7 @@ impl SettleFit {
             };
             self.slow = Some((now, hold));
         }
-        (self.withholds(now) != withheld).then_some(Turned {
+        (self.held(now) != withheld).then_some(Turned {
             withheld: !withheld,
             load_bytes: load.bytes,
             took,
@@ -307,11 +313,19 @@ impl SettleFit {
         })
     }
 
-    /// Whether the path does not carry a key frame unnoticed, as far as its
-    /// loads have said.
-    pub fn withholds(&self, now: Instant) -> bool {
+    /// Whether the last slow load still speaks.
+    fn held(&self, now: Instant) -> bool {
         self.slow
             .is_some_and(|(at, hold)| now.saturating_duration_since(at) < hold)
+    }
+
+    /// Whether the path does not carry a key frame unnoticed: as far as its
+    /// loads have said, or by the rate it is limited to (#5485), which says so
+    /// before one goes. Once that limit goes, only the loads speak.
+    pub fn withholds(&self, now: Instant) -> bool {
+        self.held(now)
+            || self.limit > 0
+                && u128::from(self.weight()) * 8_000 > u128::from(self.limit) * NOTICED.as_millis()
     }
 
     /// Another pair carries the session: what was timed on the old one says
@@ -412,6 +426,7 @@ impl SettleWatch {
             packet: u64::from(g.max_payload),
             window: u64::from(g.cwnd),
             ssthresh: u64::from(g.ssthresh),
+            limit: g.limit.map_or(0, |l| l.bps),
         })
     }
 
