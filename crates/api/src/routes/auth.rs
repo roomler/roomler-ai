@@ -809,6 +809,7 @@ mod tests {
                 refresh_token: None,
                 expires_in: None,
                 user: Some(UserResponse::of(row, false)),
+                invite_refused: true,
             })
             .unwrap(),
         ];
