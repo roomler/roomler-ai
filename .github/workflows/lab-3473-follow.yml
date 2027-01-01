@@ -1,0 +1,39 @@
+# Throwaway (#5584): the thread that makes the firewall rule hears a new caller, and says everything. Stand-ins alone. Not for master.
+name: lab-3473-follow
+on:
+  push:
+    branches: [lab/3473-follow]
+permissions: { contents: read }
+env: { CARGO_TERM_COLOR: never }
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with: { components: "clippy, rustfmt" }
+      - run: cargo fmt --all -- --check
+      - run: cargo test --locked -p roomler-node-core --lib gate 2>&1 | grep -v -E 'Compiling|Download' | tail -40; exit ${PIPESTATUS[0]}
+      - run: cargo clippy --locked -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --all-targets -- -D warnings 2>&1 | grep -v -E 'Compiling|Checking|Downloaded' | tail -40; exit ${PIPESTATUS[0]}
+      - run: cargo test --locked -p roomler-ai-tunnel-core --lib --features overlay-l3,overlay-netstack 2>&1 | grep -v -E 'Compiling|Download|^test .*ok$' | tail -60; exit ${PIPESTATUS[0]}
+  cells:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env: { MUTATIONS: "no-ceiling no-wake second-thread kept-in-channel not-written" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with: { components: clippy }
+      - shell: bash
+        run: |
+          bash lab3473/cells.sh roomler-ai-tunnel-core crates/tunnel-core overlay-l3,overlay-netstack 20 winfw::
+      - name: the whole crate, three times
+        if: always()
+        shell: bash
+        run: |
+          bad=0; for i in 1 2 3; do cargo test --locked -p roomler-ai-tunnel-core --lib --features overlay-l3,overlay-netstack > all.txt 2>&1 || bad=1; grep '^test result' all.txt; grep -E '^test .*FAILED|panicked at' all.txt | head -20; done; exit $bad
+      - if: always()
+        shell: bash
+        run: |
+          for f in "" "--features overlay-l3,overlay-netstack"; do cargo clippy --locked -p roomler-ai-tunnel-core $f --all-targets -- -D warnings 2>&1 | grep -v -E 'Compiling|Checking|Downloaded' | tail -40; [ ${PIPESTATUS[0]} = 0 ] || bad=1; done; exit ${bad:-0}
