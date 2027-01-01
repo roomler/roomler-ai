@@ -65,6 +65,8 @@ struct Did {
     /// The letters that waited over 500 ms for the picture that shows them.
     late: usize,
     letters: usize,
+    /// The share of the pump's passes with the limit by loss on.
+    limited: f64,
 }
 
 async fn at_work(way: &Way, seed: u64, secs: u64, runs: Runs) -> Did {
@@ -102,7 +104,9 @@ async fn at_work(way: &Way, seed: u64, secs: u64, runs: Runs) -> Did {
     for (k, &(at, new)) in ticks.iter().enumerate() {
         tokio::time::sleep_until(tokio::time::Instant::from_std(start + at)).await;
         let now = link_now();
-        takes.note(crate::media_delivery::limit_by_loss(&gauges, false), now);
+        let limit = crate::media_delivery::limit_by_loss(&gauges, false);
+        did.limited += f64::from(u8::from(limit > 0)) / ticks.len() as f64;
+        takes.note(limit, now);
         watch.pass(now, || Some(clock.clone()), || Some(gauges.clone()));
         owed = owed.max(new.len);
         if tx.capacity() == 0 {
@@ -257,4 +261,35 @@ async fn each_of_the_four_does_its_own_beside_the_others() {
             "{late}, {name}"
         );
     }
+}
+
+/// What the limit and the settle rule do together that neither does alone, on
+/// a path that loses by itself and has no limit, in the weather #5424 captured.
+/// The limit climbs while more is asked of it, and on a light screen the settle
+/// key frame is what asks. Without it the limit stays on, so a scroll is given
+/// about half the bytes, and a letter waits less often than without either.
+/// It is a price and not a goal: a change that moves it moves this cell.
+#[tokio::test(start_paused = true)]
+async fn what_the_four_cost_where_the_path_itself_loses() {
+    let way = open(Some(Weather::CLUSTERED));
+    let mut sums = Vec::new();
+    for legacy in [None, Some("sctp_pace"), Some("settle_fit")] {
+        let (mut scrolls, mut late, mut limited) = (0, 0, 0.0);
+        for seed in 1..=3 {
+            let did = at_work(&way, seed, 240, Runs::with(legacy)).await;
+            scrolls += did.scrolls;
+            late += did.late;
+            limited += did.limited / 3.0;
+        }
+        println!("without {legacy:?}: {scrolls} B, {late} late, limited {limited:.2}");
+        sums.push((scrolls as f64, late, limited));
+    }
+    let (all, no_pace, no_settle) = (sums[0], sums[1], sums[2]);
+    let given = all.0 / no_pace.0;
+    assert!((0.25..0.75).contains(&given), "{given} of a scroll's bytes");
+    assert!(
+        all.2 > 0.5 && all.2 > 1.5 * no_settle.2,
+        "the limit stays on"
+    );
+    assert!(all.1 < no_pace.1 && all.1 * 2 < no_settle.1, "late letters");
 }

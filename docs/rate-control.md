@@ -9710,7 +9710,8 @@ two minutes an arm, on the paused clock, #5424's recovery on in both arms.
   minutes.
 - **A path that loses 7 % whatever is sent** pays 5 % of a busy screen's rate and 20 % of a light one's until three cuts have
   shown that they cure nothing, and a busy screen's letters behind a scroll wait longer for it at p99, 1.3 s for 1.0. At 3 %
-  it pays 2 %.
+  it pays 2 %. That was measured with no settle key frame in the model, so without `settle_fit` (#5465) beside it; with the
+  four together the price is higher ([below](#the-four-together-on-a-path-that-loses-by-itself)).
 - **Three bad seconds on a clean path start it too**, and it goes again within the minute. On a busy screen the
   letters of that time wait longer for it: 1.8 s for 1.2 at p99.
 
@@ -9799,6 +9800,40 @@ fours, and never more. The path lost 4.6 % over the whole run, its start include
   more for the rate, no cut halves the loss, and the limit goes.
 - **It does not prove what the field session met.** A path of 1.5 Mbit/s gives the session's numbers in a model; the
   path itself was not seen from inside.
+
+### The four together, on a path that loses by itself
+
+`sctp_recovery`, this limit, `settle_fit` ([§](#the-settle-key-frame-goes-only-where-the-path-carries-it-5465)) and
+`frame_share` ([§](#a-frames-share-of-the-target-5484-fr-148--the-encoder-spends-what-it-is-allowed-at-the-frame-rate-the-session-has))
+run in one session by default, and the limit and the settle rule do something together that neither does alone. The limit
+climbs only while data waits for it, and to a multiple of what was asked. On a light screen the settle key frame is what
+asks. The settle rule withholds it, by the loads' word and by the limit's own rate, so the limit stays low, and the low
+limit is a reason to withhold the next one.
+
+The pump over the model's link, light screen, ten seeds of four minutes, no rate controller (the ceiling is 8 Mbit/s, or
+85 % of the limit). Bytes are the scrolls' pictures, mean, least and most; a late letter waits over 500 ms:
+
+| | 7 % lost whatever is sent | 15 % for 3 s, 1 % for 5 (#5424's weather) | drops what is over 2.5 Mbit/s |
+|---|---|---|---|
+| all four off | 7.6 MB (6.8 to 8.9), 73 % late | 11.3 MB (9.8 to 13.9), 28 % late | 11.3 MB (10.7 to 12.4), 50 % late |
+| **all four on** | **9.9 MB (2.7 to 17.6), 1.0 % late** | **8.4 MB (3.3 to 15.9), 1.9 % late** | **11.3 MB (10.8 to 12.7), 0.6 % late** |
+| `settle_fit` off | 16.6 MB (12.7 to 19.7), 14 % late | 16.8 MB (12.0 to 20.5), 9.5 % late | 10.2 MB (9.6 to 11.4), 14 % late |
+| `sctp_pace` off | 18.8 MB (17.4 to 21.1), 3.0 % late | 18.0 MB (16.6 to 20.5), 4.2 % late | 16.2 MB (15.3 to 17.6), 14 % late |
+| both off | 18.7 MB (17.6 to 21.0), 13 % late | 18.0 MB (17.0 to 20.5), 8.1 % late | 16.3 MB (15.3 to 17.6), 29 % late |
+
+- **The letters wait least with all four**, in each of the three. Against all four off the scrolls get a third more bytes
+  on the first in the mean, a quarter fewer on the second, and as many on the third.
+- **On the first two a run goes one of two ways.** In 9 of the 20 the limit goes for half of the time and more, or climbs, and
+  the scrolls get 12 to 18 MB. In the other 11 it is on for 87 to 98 % of the time, for half of that at 0.5 to 0.9 Mbit/s,
+  and they get 3 to 6. So a mean says little of one session.
+- **The cause, tried by itself**: 600 KB on another stream wherever a settle key frame was withheld. The limit was then
+  on for 43 % of the time for 74, and for 38 for 70, and the scrolls got 16.3 MB for 9.9 and 15.6 for 8.4. On the third
+  path it does not climb, as it must not. Whether it is the asking, or that more packets are judged, was not told apart.
+- **Not proven**: no session has shown it, and with the rate controller in the loop it was not run.
+
+`…::limited::together::what_the_four_cost_where_the_path_itself_loses` holds this as it is, in loose bounds: a change of
+either rule that moves it moves the cell. `each_of_the_four_does_its_own_beside_the_others` and
+`each_of_the_four_goes_back_alone` hold that each keeps its own beside the other three.
 
 ### The limit's cells
 
