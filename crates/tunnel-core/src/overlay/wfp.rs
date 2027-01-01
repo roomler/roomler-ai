@@ -66,13 +66,33 @@ use windows_sys::core::GUID;
 /// Mixing the LUID in gives each adapter its own provider + sublayer, so one
 /// session's teardown can never reap another's filters. Single-org hosts are
 /// unaffected either way (one session, one owner).
-fn provider_guid(luid: u64) -> GUID {
-    GUID::from_u128(0x524f4f4d_4c45_5200_0000_000000000000 | u128::from(luid))
+///
+/// **AND PER GUARD** (#3473): `mark`, a number each guard draws for itself, is in
+/// the key too. An adapter comes back after a restart with the LUID it had, and
+/// Windows' filter service can hold the ended daemon's session for seconds on a
+/// busy computer. With the LUID alone a guard made in that time meets the
+/// session's provider and sublayer, and Windows refuses its filters
+/// (`FWP_E_WRONG_SESSION`): the adapter stays without permits until it is made
+/// anew.
+fn provider_guid(luid: u64, mark: u32) -> GUID {
+    GUID::from_u128(0x524f4f4d_4c45_5200_0000_000000000000 | adapter_and_mark(luid, mark))
 }
 
-fn sublayer_guid(luid: u64) -> GUID {
-    GUID::from_u128(0x524f4f4d_4c45_5201_0000_000000000000 | u128::from(luid))
+fn sublayer_guid(luid: u64, mark: u32) -> GUID {
+    GUID::from_u128(0x524f4f4d_4c45_5201_0000_000000000000 | adapter_and_mark(luid, mark))
 }
+
+/// The low 24 bits of a `NET_LUID` are reserved and zero: `mark` goes there, so
+/// the adapter can still be read from the key.
+const MARK: u32 = 0x00ff_ffff;
+
+fn adapter_and_mark(luid: u64, mark: u32) -> u128 {
+    u128::from(luid & !u64::from(MARK) | u64::from(mark & MARK))
+}
+
+/// How many marks a guard draws before it gives up. One is enough, unless an
+/// earlier session of the same adapter that still stands drew the same.
+const DRAWS: usize = 4;
 
 const PROVIDER_NAME: &str = "Roomler Overlay";
 const SUBLAYER_NAME: &str = "Roomler Overlay Permit (LUID-scoped)";
@@ -182,14 +202,34 @@ impl WfpGuard {
     /// Install the LUID-scoped hard-permit filters for the `roomler`
     /// adapter. `luid` comes from `tun::AbstractDeviceExt::tun_luid()`.
     pub fn install(luid: u64) -> Result<Self, WfpError> {
+        Self::install_with(luid, rand::random::<u32>)
+    }
+
+    /// [`Self::install`] with the marks `draw` gives. A mark whose provider or
+    /// sublayer stands already is another session's: the next one is drawn, for
+    /// filters in another session's sublayer are refused.
+    fn install_with(luid: u64, mut draw: impl FnMut() -> u32) -> Result<Self, WfpError> {
+        let mut tried = Self::install_marked(luid, draw());
+        for _ in 1..DRAWS {
+            match tried {
+                Err(WfpError::Commit(rc)) if rc == FWP_E_ALREADY_EXISTS as u32 => {
+                    tried = Self::install_marked(luid, draw());
+                }
+                _ => break,
+            }
+        }
+        tried
+    }
+
+    fn install_marked(luid: u64, mark: u32) -> Result<Self, WfpError> {
         // Backing storage that must outlive the FFI calls below.
         let provider_name = wide(PROVIDER_NAME);
         let sublayer_name = wide(SUBLAYER_NAME);
         let filter_name = wide(FILTER_NAME);
-        // Per-adapter identity — see `provider_guid`. Two adapters must never
-        // share a session-owned object.
-        let mut provider_key = provider_guid(luid);
-        let sublayer_key = sublayer_guid(luid);
+        // This guard's own identity — see `provider_guid`. Two sessions must
+        // never share an object.
+        let mut provider_key = provider_guid(luid, mark);
+        let sublayer_key = sublayer_guid(luid, mark);
         let mut luid_val: u64 = luid;
 
         // SAFETY: every pointer handed to the WFP API below points at a
@@ -229,7 +269,7 @@ impl WfpGuard {
             provider.providerKey = provider_key;
             provider.displayData.name = provider_name.as_ptr() as *mut u16;
             let rc = FwpmProviderAdd0(engine, &provider, std::ptr::null_mut());
-            if rc != 0 && rc != FWP_E_ALREADY_EXISTS as u32 {
+            if rc != 0 {
                 return Err(fail(engine, rc));
             }
 
@@ -240,7 +280,7 @@ impl WfpGuard {
             sublayer.providerKey = &mut provider_key;
             sublayer.weight = SUBLAYER_WEIGHT;
             let rc = FwpmSubLayerAdd0(engine, &sublayer, std::ptr::null_mut());
-            if rc != 0 && rc != FWP_E_ALREADY_EXISTS as u32 {
+            if rc != 0 {
                 return Err(fail(engine, rc));
             }
 
@@ -322,12 +362,13 @@ mod tests {
 
     const LUID_A: u64 = 0x0035_0080_0000_0000;
     const LUID_B: u64 = 0x0035_0080_0100_0000;
+    const MARK_1: u32 = 0x00ab_cdef;
 
     #[test]
     fn provider_and_sublayer_guids_are_distinct() {
         assert_ne!(
-            guid_u128(provider_guid(LUID_A)),
-            guid_u128(sublayer_guid(LUID_A)),
+            guid_u128(provider_guid(LUID_A, MARK_1)),
+            guid_u128(sublayer_guid(LUID_A, MARK_1)),
             "provider and sublayer GUIDs must differ"
         );
     }
@@ -344,38 +385,129 @@ mod tests {
     #[test]
     fn each_adapter_gets_its_own_provider_and_sublayer() {
         assert_ne!(
-            guid_u128(provider_guid(LUID_A)),
-            guid_u128(provider_guid(LUID_B)),
+            guid_u128(provider_guid(LUID_A, MARK_1)),
+            guid_u128(provider_guid(LUID_B, MARK_1)),
             "two adapters must not share a provider"
         );
         assert_ne!(
-            guid_u128(sublayer_guid(LUID_A)),
-            guid_u128(sublayer_guid(LUID_B)),
+            guid_u128(sublayer_guid(LUID_A, MARK_1)),
+            guid_u128(sublayer_guid(LUID_B, MARK_1)),
             "two adapters must not share a sublayer — the reaping bug"
         );
         // And no cross-collision between the two namespaces.
         assert_ne!(
-            guid_u128(provider_guid(LUID_A)),
-            guid_u128(sublayer_guid(LUID_B))
+            guid_u128(provider_guid(LUID_A, MARK_1)),
+            guid_u128(sublayer_guid(LUID_B, MARK_1))
         );
     }
 
     #[test]
-    fn guids_are_stable_for_a_given_luid() {
+    fn guids_carry_the_prefix_the_adapter_and_the_mark() {
         // Operators grep these in `netsh wfp show filters`; the "ROOMLER"
-        // prefix stays fixed and only the low bits carry the LUID.
+        // prefix stays fixed, the adapter follows, and the last three bytes are
+        // the guard's own.
         assert_eq!(
-            guid_u128(provider_guid(LUID_A)),
-            guid_u128(provider_guid(LUID_A))
+            guid_u128(provider_guid(LUID_A, MARK_1)),
+            0x524f4f4d_4c45_5200_0035_008000abcdef
         );
         assert_eq!(
-            guid_u128(provider_guid(LUID_A)),
-            0x524f4f4d_4c45_5200_0000_000000000000 | u128::from(LUID_A)
+            guid_u128(sublayer_guid(LUID_B, 0xff00_0001)),
+            0x524f4f4d_4c45_5201_0035_008001000001,
+            "a mark never reaches the adapter's bits"
         );
-        assert_eq!(
-            guid_u128(sublayer_guid(LUID_A)),
-            0x524f4f4d_4c45_5201_0000_000000000000 | u128::from(LUID_A)
-        );
+    }
+
+    /// The filters of ours that stand in Windows for the adapter `luid`.
+    fn standing(luid: u64) -> std::collections::BTreeSet<u64> {
+        let ours = |f: &FWPM_FILTER0| guid_u128(f.subLayerKey) >> 72 == 0x0052_4f4f_4d4c_4552;
+        let mut found = std::collections::BTreeSet::new();
+        // SAFETY: every out-pointer is a local; the entries are read before
+        // they are freed, and a filter of ours has the one condition we gave it.
+        unsafe {
+            let (mut engine, mut all): (HANDLE, HANDLE) =
+                (std::ptr::null_mut(), std::ptr::null_mut());
+            let (mut entries, mut n) = (std::ptr::null_mut(), 0u32);
+            let opened = FwpmEngineOpen0(
+                std::ptr::null(),
+                RPC_C_AUTHN_WINNT,
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut engine,
+            );
+            assert_eq!(opened, 0);
+            assert_eq!(
+                FwpmFilterCreateEnumHandle0(engine, std::ptr::null(), &mut all),
+                0
+            );
+            assert_eq!(
+                FwpmFilterEnum0(engine, all, u32::MAX, &mut entries, &mut n),
+                0
+            );
+            for i in 0..n as usize {
+                let f = &**entries.add(i);
+                if ours(f) && *(*f.filterCondition).conditionValue.Anonymous.uint64 == luid {
+                    found.insert(f.filterId);
+                }
+            }
+            FwpmFreeMemory0((&raw mut entries).cast());
+            FwpmFilterDestroyEnumHandle0(engine, all);
+            FwpmEngineClose0(engine);
+        }
+        found
+    }
+
+    /// A guard on an adapter that no computer has, or `None` where this process
+    /// may not write filters: a person's own test run. CI's Windows runner may.
+    fn guard(luid: u64, mark: u32) -> Option<WfpGuard> {
+        match WfpGuard::install_with(luid, || mark) {
+            Ok(guard) => Some(guard),
+            Err(e) if std::env::var_os("CI").is_none() => {
+                eprintln!("SKIP: no filter can be written here: {e}");
+                None
+            }
+            Err(e) => panic!("the guard is refused: {e}"),
+        }
+    }
+
+    /// #3473 — a daemon that starts while Windows still holds the session of the
+    /// one before it, on the same adapter: its filters are installed, and they
+    /// stay when that session goes.
+    #[test]
+    fn a_guard_beside_the_one_before_it_has_filters_that_stay() {
+        const LUID: u64 = 0x0035_0055_0000_0000;
+        let Some(before) = guard(LUID, 1) else {
+            return;
+        };
+        let old = standing(LUID);
+        assert_eq!(old.len(), FILTERS_PER_ADAPTER, "the first guard's");
+        let after = guard(LUID, 2).expect("the second guard");
+        let new: std::collections::BTreeSet<u64> = &standing(LUID) - &old;
+        assert_eq!(new.len(), FILTERS_PER_ADAPTER, "the second guard's");
+        drop(before);
+        assert_eq!(standing(LUID), new, "only the first guard's have gone");
+        drop(after);
+        assert!(standing(LUID).is_empty(), "a guard leaves nothing behind");
+    }
+
+    /// #3473 — a mark that an earlier session of the adapter has is not used: the
+    /// next one is drawn, and after [`DRAWS`] of them the install fails aloud.
+    #[test]
+    fn a_mark_that_is_taken_is_drawn_again() {
+        const LUID: u64 = 0x0035_0056_0000_0000;
+        let Some(_before) = guard(LUID, 7) else {
+            return;
+        };
+        let mut marks = [7, 7, 8].into_iter();
+        let after = WfpGuard::install_with(LUID, || marks.next().expect("three draws"));
+        assert!(after.is_ok(), "{:?}", after.err());
+        assert_eq!(standing(LUID).len(), 2 * FILTERS_PER_ADAPTER);
+        let mut draws = 0;
+        let taken = WfpGuard::install_with(LUID, || {
+            draws += 1;
+            7
+        });
+        assert!(matches!(taken, Err(WfpError::Commit(rc)) if rc == FWP_E_ALREADY_EXISTS as u32));
+        assert_eq!(draws, DRAWS);
     }
 
     #[test]
@@ -412,7 +544,7 @@ mod tests {
 
     #[test]
     fn build_filter_locks_hard_permit_semantics() {
-        let mut provider_key = provider_guid(LUID_A);
+        let mut provider_key = provider_guid(LUID_A, MARK_1);
         let mut luid_val: u64 = 0x0123_4567_89ab_cdef;
         let mut condition: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
         condition.fieldKey = FWPM_CONDITION_IP_LOCAL_INTERFACE;
@@ -424,7 +556,7 @@ mod tests {
         let f = build_filter(
             FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
             &mut provider_key,
-            sublayer_guid(LUID_A),
+            sublayer_guid(LUID_A, MARK_1),
             &mut condition,
             name.as_mut_ptr(),
         );
@@ -435,7 +567,10 @@ mod tests {
             0,
             "must be a HARD permit (clears action-write right) to beat a GPO block"
         );
-        assert_eq!(guid_u128(f.subLayerKey), guid_u128(sublayer_guid(LUID_A)));
+        assert_eq!(
+            guid_u128(f.subLayerKey),
+            guid_u128(sublayer_guid(LUID_A, MARK_1))
+        );
         assert_eq!(f.numFilterConditions, 1, "exactly one condition");
         assert_eq!(
             guid_u128(f.layerKey),

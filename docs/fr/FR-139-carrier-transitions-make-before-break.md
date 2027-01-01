@@ -1,6 +1,6 @@
 # FR-139: A daemon restart never splits a pair — every carrier transition is make-before-break on both ends
 
-**Issue:** [#3618](https://github.com/gjovanov/roomler-ai/issues/3618) · **Status:** claimed 2026-11-10; P0 read on 0.4.207 (the RED, §9); D1–D5 ruled 2026-12-23 (§7); P1 and P2 built (§3.12, §3.13), the lab matrix (§5) not run yet · **Owner:** the overlay's carrier state machine (`crates/tunnel-core/src/overlay`) · **Anchors:** master `0d0f55d55`, a doc-level pin: every `file:line` below is at that commit, and a later PR does not shift them · **Opened by:** [#3541](https://github.com/gjovanov/roomler-ai/issues/3541), found by #3528's lab and re-specced by its triage on 2026-11-08 · **Builds on:** [FR-9](FR-9-lan-pairs-converge-direct.md) (the promote grace), the demote-follow and its holdoff (#27, #31 and #34 in the code's notes), the DERP stamp probe (#2820), the shadow `Tunn` (#3602) · **Related:** #3528, [FR-140](FR-140-one-pause-signal.md) (#3619, from #3539)
+**Issue:** [#3618](https://github.com/gjovanov/roomler-ai/issues/3618) · **Status:** claimed 2026-11-10; P0 read on 0.4.207 (the RED, §9); D1–D5 ruled 2026-12-23 (§7); P1 and P2 built (§3.12, §3.13), first shipped in 0.4.260; the lab matrix (§5) read on 0.4.271 on 2026-12-31 (§9): no pair splits, and the first echo comes late on a TURN and on a public-direct pair, which is mended after it (§3.14); the Windows pair (AC6) and the fleet (AC10) not read yet · **Owner:** the overlay's carrier state machine (`crates/tunnel-core/src/overlay`) · **Anchors:** master `0d0f55d55`, a doc-level pin: every `file:line` below is at that commit, and a later PR does not shift them · **Opened by:** [#3541](https://github.com/gjovanov/roomler-ai/issues/3541), found by #3528's lab and re-specced by its triage on 2026-11-08 · **Builds on:** [FR-9](FR-9-lan-pairs-converge-direct.md) (the promote grace), the demote-follow and its holdoff (#27, #31 and #34 in the code's notes), the DERP stamp probe (#2820), the shadow `Tunn` (#3602) · **Related:** #3528, [FR-140](FR-140-one-pause-signal.md) (#3619, from #3539)
 
 ## Summary, for the operator
 
@@ -644,6 +644,58 @@ dropped, `overlay derp: dropped what was queued before /derp registered`, with t
 default log levels write it. Not every restart without a split has one: a socket that needs more than 100 ms to
 register finds the frames past FR-18's age bound, and they are shed and counted as `dropped_stale`.
 
+### 3.14 The first echo after a restart (2026-12-31)
+
+The lab matrix on 0.4.271 (§9) splits no pair, and misses the 1 s of AC1 in two places. Neither is the
+follow's own fault, and neither came with P1 or P2: the code of both is older. Names, not lines, since they
+are not at this spec's pin.
+
+**A pair on TURN: 5.0 s, in 5 of 5 restarts of the end with the smaller key.** The silent end has a direct probe
+out at the restarted end's join, so it follows the first `/derp` frame at once (§3.4 covers a follow that finds
+the slot free). That frame was the restarted end's handshake question. The silent end had no session for it, and
+WireGuard repeats a question after 5 s. The silent end does not ask either, because its key is the larger one.
+Two small things, one for each way in which the *other* end can be an older one:
+
+| Which end | What it does now | Enough by itself against |
+|---|---|---|
+| the one that follows at once | asks for the handshake itself, whichever key is the smaller (`demote_follow`) | a restarted end of any release |
+| the one that starts, on a `/derp` carrier | repeats its unanswered first question after 0.5, 1 and 1.5 s (`WgDevice::ask_again`) | a silent end of any release, which is the order of a fleet roll (§3.6) |
+
+To ask the relay first, as a direct carrier is asked (§3.3), would not have helped: its far end went with the
+old daemon, and the pair is late, not split. The cost is at most three more initiations of 148 bytes at a start,
+for each peer that does not answer.
+⚠️ The repeat is a `/derp` frame too. A silent end from before P1 follows it, as it follows the one at 5 s. So
+where the direct way needs more than 0.5 s, the case that §3.13 leaves open is met more often, against such an
+end only.
+
+The first question is queued before `/derp` is up. The queue sheds a frame that waited for 100 ms (FR-18), and so
+the first question was lost wherever the connection took longer. A silent end of 0.4.271 then followed at the first
+repeat and answered the second, after 1.0 s. A question may wait for 0.5 s there now, until its asker repeats it
+(`waited_too_long`).
+The same holds for it against an end from before P1: it follows this one too, where the direct way comes later than
+`/derp`.
+
+**A public-direct pair: 1.2 s, in 3 of 20.** The daemon is up, and takes packets, about 35 ms before its direct
+way is promoted. A packet of that moment waited for a session inside the `/derp` floor's WireGuard session and
+went with it at the promotion. What waits is now the peer's and not the carrier's
+([overlay-communication.md §8](../overlay-communication.md#8-failure-handling)). The floor could go before the
+promotion too. A server that has counted a pair's restarts as TURN churn pins it to `/derp`, and the pin's arm
+took the installed relay out, the floor also, to build the same `/derp` link again. It goes in in one step now
+(`pin_to_derp`).
+
+**Both ends asking at once: 1.0 to 1.35 s, with 60 ms each way to `/derp`.** Two daemons that start together, each
+with something to say, both ask. Each answered the other's question and then asked anew for the packet that still
+waited. boringtun keeps an end's own question only until the next one after an answer, so each refused the answer
+that was on its way, again and again. An end that has answered asks nothing for 0.5 s now, and looks once more then,
+for the answer can be lost (`SendPeer::question`, `WgSender::wake_waiting`). It is the same on Windows and on Linux.
+
+⚠️ **Open: a restart within 5 s after the pair went from `/derp` to a relay.** A last `/derp` frame of the link
+before can have armed the follow's cooldown (`DERP_FOLLOW_COOLDOWN`). The silent end then follows only when that is
+over, and the first echo takes 5 to 7 s. The runtime cells of this section stood in that state by mistake, and
+depended on whether the machine was fast enough to have no such frame: red in 0 of 40 rounds on Linux, in 15 of 20
+on Windows. They let the cooldown run out with the link's age now. A pair seldom goes from `/derp` to a relay, so
+this is left as it is.
+
 ## 4. Phases
 
 **D1 = A drops P3 and P4** (2026-12-23), and AC7 and AC8 with them. §3.8 stays as the record of what they
@@ -816,3 +868,6 @@ the follow only, P1 and P2, and P3, P4, AC7 and AC8 fall away.
 | 2026-11-10 | 0.4.207, the same pair, A's UDP to B's LAN blocked inside guest A until both ends read `/derp`, then lifted | **Promotion cells, P3's baseline.** 3 of 3: the far end promoted 10–15 ms after the near end and lost at most one 0.1 s ping (§2.6). The pair returned to `lan` 31.8, 28.1 and 135.2 s after the lift. Cell 3 waited out a 3 min holdoff that A booked by following B 48.7 s into the hold, when its LAN path really was blocked. In cell 3, B also ran a DERP→TURN regrade that A's next `/derp` frame undid 10 ms later (§2.6) |
 | 2026-11-10 | 0.4.207, the same pair, the restarted end holding the larger key | **Reverse cells.** 3 of 3 split, `first_reply` 15.69, 15.68 and 15.69 s. The silent end followed with `initiate=true` and booked a strike in each run. The restarted end's grace ignored the silent end's four `/derp` frames, and its WireGuard retry went out on LAN 1.3 ms before, 0.02 ms after and 0.5 ms before that grace ended. The silent end promoted on the retry, before its next `/derp` initiation was due (§2.7). On #3618 |
 | 2026-11-10 | 0.4.207, the reverse cells' pair, the restarted end silent for 30 s (the idle variant) | **Idle cells.** 2 of 2: the silent end's `/derp` initiation landed 55 ms and 552 ms after the restarted end's grace ended, and the restarted end followed it, with a strike and a 3 min holdoff. Both ends held the pair on `/derp` from +14.9 and +15.4 s to +199.9 s after `daemon_up`, when that holdoff ended and the silent end answered the restarted end's LAN probe. The first echo, at +30 s, was answered over the relay. This is the Windows read's shape, and it makes the RED's 15 s the best case (§2.7, §5). On #3618 |
+| 2026-12-31 | 0.4.271 against 0.4.259 (the last release without P1), two Linux root daemons in the lab, half of the runs in each key order, bars printed first ([#3618](https://github.com/roomler/roomler-ai/issues/3618), the comment of that day) | **The matrix of §5.** On 0.4.259 the LAN pair split in 10 of 10, srflx in 10 of 10, public-direct in 8 of 10. **On 0.4.271 no pair split, on any tier.** LAN 20 of 20 and srflx 20 of 20 with the first echo in 0.02 s or less; a real move followed in 12 of 12; old and new without a split in 20 of 20, and in the order that §3.13 leaves open an old silent end follows and books a strike in 10 of 10, still without a split; the stamp probe commits in 4 of 4; both switches at `0` bring the split back in 6 of 6. **Over the 1 s:** public-direct in 3 of 20 (1.2 s), TURN in 5 of 10 (5.0 s, the smaller key at the restarted end), an org relay in 1 of 10 (1.24 s). Not read: Windows (AC6), the fleet (AC10) |
+| 2026-12-31 | a test build of §3.14 in the package of 0.4.271, the same lab and bars, and 0.4.271 beside it | **The first echo within 1 s in every run, no split.** TURN 10 of 10 (0.03 to 0.20 s; 0.4.271 beside it 5.04 and 5.05 s), and 10 of 10 with 0.4.271 at one end, either way round (0.54 s or less). Public-direct 20 of 20 (0.04 s or less). With 60 ms for each UDP datagram 10 of 10 (0.26 s or less), where 0.4.271 takes 1.33 s in 7 of 10. An org relay 10 of 10, LAN 10 of 10, srflx 10 of 10, a real move followed in 10 of 10. A build without the pin's part was late in 3 of 20 on public-direct, each time with the pin between the echo and the promotion |
+| 2026-12-31 | the change of §3.14 whole, 0.4.271's overlay beside it: two whole runtimes (`OverlayRuntime::run`), a process each, on hosted Windows and Linux runners, over real sockets, with a TURN server and `/derp` over TCP between them; bars printed first | **A pair on TURN, one end restarts: the first echo within 1 s in 140 of 140 runs on Windows (0.21 to 0.79 s) and 140 of 140 on Linux (0.16 to 0.75 s)**: either key order, the silent end new or of 0.4.271, 15 or 60 ms from one end to the other over `/derp`. A second restart 1 s after the first echo: 40 of 40 on each (0.25 s or less). Both ends start at once, 60 ms each way: 0.47 to 0.73 s in 30 of 30 on each; before the last two mends of §3.14 it was 1.0 to 1.35 s in 58 of 60, and new beside 0.4.271 1.1 s in 6 of 10 on Windows. With 0.4.271 at both ends the end with the smaller key took 5 to 10 s in each run. The two daemons of the row above again, each cell as there: the same, and a TURN pair with 60 ms from one end to the other in place of 15, 12 of 12 (0.38 to 0.77 s; 0.4.271 at both ends 10.2 and 10.5 s). Not read: two daemons on Windows (AC6), the fleet (AC10) |

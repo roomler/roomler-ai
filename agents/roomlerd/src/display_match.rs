@@ -477,6 +477,14 @@ mod x11 {
         }
     }
 
+    /// See [`super::let_own_switch_go`].
+    pub fn let_own_switch_go(now: u32) {
+        let held = OWN_SWITCH.load(Ordering::Acquire);
+        if super::switch_is_long_ago(held as u32, now) {
+            let _ = OWN_SWITCH.compare_exchange(held, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+
     fn xrandr(args: &[&str]) -> Result<String, String> {
         let out = Command::new("xrandr")
             .args(args)
@@ -650,6 +658,20 @@ pub fn recover_after_restart() {
 #[cfg(target_os = "linux")]
 pub fn own_switch_explains(input: u32, slack: u32) -> bool {
     x11::own_switch().is_some_and(|(start, end)| switch_window_holds(input, start, end, slack))
+}
+
+/// #5512 — a mode set of more than a day ago is let go of, at every reading of
+/// presence's: one round of the 32-bit clock later (49.7 days) it would explain
+/// a person's input.
+#[cfg(target_os = "linux")]
+pub fn let_own_switch_go(now: u32) {
+    x11::let_own_switch_go(now);
+}
+
+/// Pure: a mode set that ended at `end` is long ago at `now`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn switch_is_long_ago(end: u32, now: u32) -> bool {
+    crate::presence::ms_since(now, end) > crate::presence::LONG_AGO_MS
 }
 
 /// Pure: `input` lies within `[start - slack, end + slack]` on the wrapping
@@ -2273,6 +2295,20 @@ mod ownership_tests {
 #[cfg(test)]
 mod tests {
     use super::pick_display_mode;
+
+    /// #5512 — a switch of the round before explains no person's input: it is
+    /// let go of after a day, and one of today is not.
+    #[test]
+    fn a_switch_of_more_than_a_day_ago_is_let_go_of() {
+        use super::switch_is_long_ago as long_ago;
+        let day = crate::presence::LONG_AGO_MS;
+        for end in [10_006u32, u32::MAX - 700] {
+            assert!(!long_ago(end, end));
+            assert!(!long_ago(end, end.wrapping_add(day)));
+            assert!(long_ago(end, end.wrapping_add(day + 1)));
+            assert!(long_ago(end, end.wrapping_add(day * 40)));
+        }
+    }
 
     /// FR-97 P3e-2 — an idle-clock move inside our own mode switch, give or
     /// take the slack, is the switch's (the X server's pointer clamp).

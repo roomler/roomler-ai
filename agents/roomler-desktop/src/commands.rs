@@ -1698,6 +1698,40 @@ fn daemon_message(message: &str) -> String {
         .to_string()
 }
 
+// ─── #2092 (FR-100) — the browsers this device has met ─────────────────
+
+/// One of the three asks, to the daemon. It keeps the lists, decides who may
+/// ask and, on a Mac with two services, asks the other one itself: there is
+/// no file this app would write in its place.
+async fn browsers(ask: localapi::BrowsersAsk<'_>) -> Result<localapi::TrustedBrowsersInfo, String> {
+    let mut client = connect_service().await.map_err(daemon_unreachable)?;
+    client.trusted_browsers(ask).await.map_err(|e| {
+        let message = e.to_string();
+        if older_than_the_verb(&message) {
+            return "The device service is older than this list. Update it, then try again."
+                .to_string();
+        }
+        daemon_message(&message)
+    })
+}
+
+#[tauri::command]
+pub async fn cmd_browsers() -> Result<localapi::TrustedBrowsersInfo, String> {
+    browsers(localapi::BrowsersAsk::List).await
+}
+
+/// Take the browser with this whole key off the list.
+#[tauri::command]
+pub async fn cmd_browser_remove(key: String) -> Result<localapi::TrustedBrowsersInfo, String> {
+    browsers(localapi::BrowsersAsk::Remove { key: &key }).await
+}
+
+/// Empty the list.
+#[tauri::command]
+pub async fn cmd_browsers_reset() -> Result<localapi::TrustedBrowsersInfo, String> {
+    browsers(localapi::BrowsersAsk::Reset).await
+}
+
 // ─── FR-84 D4 — the Overview: encoder matrix, incoming-files folder ────
 
 /// What the "Hardware video encoding" card renders. Never rejects: a

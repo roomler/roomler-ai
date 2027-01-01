@@ -41,6 +41,10 @@ const SAMPLES: usize = 3;
 /// Per-sample wait — a PoP farther than this is never the right home anyway.
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
 const SAMPLE_SPACING: Duration = Duration::from_millis(80);
+/// #5385 — how long a region's name is waited for: longer than a resolver that is only
+/// silent takes to give up. A lookup that never ends would keep the connection from ever
+/// reporting again.
+const LOOKUP_WITHIN: Duration = Duration::from_secs(30);
 /// Re-probe cadence (±20 % jitter so a fleet never probes in lockstep).
 const REPROBE_BASE: Duration = Duration::from_secs(20 * 60);
 
@@ -82,9 +86,12 @@ pub async fn probe_regions(regions: &[RelayRegionInfo]) -> Vec<RelayRegionRtt> {
 /// the home unset and this node rides the default region, which is correct:
 /// its traffic goes over TURNS-443/DERP anyway).
 async fn probe_one(target: &str) -> Option<u32> {
-    let addr = tokio::net::lookup_host(target)
+    let lookup = roomler_os_lookup::lookup_own(target.to_string());
+    let addr = tokio::time::timeout(LOOKUP_WITHIN, lookup)
         .await
         .ok()?
+        .ok()?
+        .into_iter()
         .find(|a| a.is_ipv4())?;
     // #4500 — 0.0.0.0, and loopback in this crate's tests.
     let sock = tokio::net::UdpSocket::bind((crate::test_net::any_v4(), 0))

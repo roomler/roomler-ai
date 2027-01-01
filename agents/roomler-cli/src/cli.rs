@@ -22,7 +22,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
-use crate::{config, forward, localclient, mesh, update};
+use crate::{config, forward, localclient, mesh, rc_browsers, update};
 
 /// CLI transport shim — the parsed `--transport` value. The real preference
 /// enum (`tunnel_core::driver::TransportPref`) is clap-free (so the driver
@@ -712,6 +712,34 @@ enum RcAction {
         #[command(subcommand)]
         action: RcPasswordAction,
     },
+    /// The browsers this device has met, and starting that list over. For the
+    /// person at its screen, an administrator, root or SYSTEM. With no
+    /// subcommand, the list.
+    Browsers {
+        #[command(subcommand)]
+        action: Option<RcBrowsersAction>,
+    },
+}
+
+/// `roomler rc browsers …` — the list behind `peer_auth` (#2092).
+#[derive(Debug, Subcommand)]
+enum RcBrowsersAction {
+    /// List them: whose each one is, what it says it is, when it last
+    /// connected, and its key.
+    List {
+        #[command(flatten)]
+        fmt: OutputFmt,
+    },
+    /// Take one browser off the list. The device meets it anew at its next
+    /// session.
+    Remove {
+        /// The browser's whole key, as the list prints it. A part of one is
+        /// not taken: another browser can be made to share it.
+        key: String,
+    },
+    /// Empty the list. The device then meets every browser anew. It is the
+    /// way back in when none of the browsers on the list is at hand.
+    Reset,
 }
 
 /// `roomler rc password …` — set, clear or inspect the device-held password.
@@ -1019,6 +1047,15 @@ impl Command {
                             RcPasswordAction::Set { .. }
                             | RcPasswordAction::Clear
                             | RcPasswordAction::Status { .. },
+                    }
+                    | RcAction::Browsers {
+                        action:
+                            None
+                            | Some(
+                                RcBrowsersAction::List { .. }
+                                | RcBrowsersAction::Remove { .. }
+                                | RcBrowsersAction::Reset,
+                            ),
                     },
             }
             | Command::Ping { .. }
@@ -1407,6 +1444,12 @@ where
                 RcPasswordAction::Set { stdin } => localclient::rc_password_set(stdin).await,
                 RcPasswordAction::Clear => localclient::rc_password_clear().await,
                 RcPasswordAction::Status { fmt } => localclient::rc_password_status(fmt.json).await,
+            },
+            RcAction::Browsers { action } => match action {
+                None => rc_browsers::list(false).await,
+                Some(RcBrowsersAction::List { fmt }) => rc_browsers::list(fmt.json).await,
+                Some(RcBrowsersAction::Remove { key }) => rc_browsers::remove(&key).await,
+                Some(RcBrowsersAction::Reset) => rc_browsers::reset().await,
             },
         },
         Command::Ping {
@@ -2356,6 +2399,10 @@ mod tests {
             (&["rc", "password", "set"], EndQuietly),
             (&["rc", "password", "clear"], EndQuietly),
             (&["rc", "password", "status"], EndQuietly),
+            (&["rc", "browsers"], EndQuietly),
+            (&["rc", "browsers", "list"], EndQuietly),
+            (&["rc", "browsers", "remove", "k"], EndQuietly),
+            (&["rc", "browsers", "reset"], EndQuietly),
             (&["ping", "p"], EndQuietly),
             (&["exec", "d", "--", "uptime"], EndQuietly),
             (&["update", "push", "d"], EndQuietly),
@@ -3122,7 +3169,8 @@ done"#;
         /// #4707 — `roomler self-update --check | head -0`: a check whose
         /// stdout reader has gone reads the release feed and says by its
         /// status whether it did, with no panic. Its lines are dropped. A feed
-        /// that offers a newer release: 0. A feed that fails: 1.
+        /// that offers a newer release: 0. A feed that fails each of the three times
+        /// it is asked (#3509): 1.
         #[test]
         fn self_update_check_whose_stdout_reader_goes_exits_0_and_1_when_the_feed_fails() {
             const CELL: &str =
@@ -3175,7 +3223,8 @@ done"#;
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(!stderr.contains("panicked"), "{seen}");
             assert!(stderr.contains("latest-release HTTP status"), "{seen}");
-            assert_eq!(requests.load(Ordering::SeqCst), 1, "{seen}");
+            assert!(stderr.contains("asked 3 times"), "{seen}");
+            assert_eq!(requests.load(Ordering::SeqCst), 3, "{seen}");
         }
 
         /// #4707 — `roomler self-update 2>&1 | head -0` where dpkg owns the

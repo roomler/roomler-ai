@@ -939,9 +939,13 @@ fn only_a_stop_from_inside_waits_for_the_other_loops() {
     assert_eq!(made.count(), 1, "one listener for both");
     let (heard, waited) = inside.split_once("if*shutdown_rx.borrow(){").unwrap();
     assert!(waited.contains(WAITS), "the inside arm waits for them");
+    // #5343 — for a loop that began later as for one of the start's.
+    const TAKES: &str = "org_tasks=org_loops.close();";
+    let taken = waited.split_once(TAKES).expect("the owner hands them out");
+    assert!(taken.1.contains(WAITS), "before the wait");
     assert!(!heard.contains(WAITS), "and only where they heard a stop");
     assert!(
-        rest.contains("fortinorg_tasks{t.abort();}"),
+        rest.contains("org_tasks.extend(org_loops.close());fortinorg_tasks{t.abort();}"),
         "then the abort"
     );
     assert_eq!(app.matches(WAITS).count(), 1, "no other stop waits");

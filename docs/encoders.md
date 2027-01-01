@@ -45,7 +45,6 @@ flowchart LR
     CAP --> CVT --> ENC --> RTP & DC
     RCTL -.-> ENC
     RTP --> VID
-    RTP -->|RTCRtpScriptTransform| WCK
     DC --> WCK
     WCK -.->|"rc:decodestat feedback"| RCTL
 ```
@@ -372,12 +371,12 @@ read the same functions.
 
 ⚠️ **Since FR-135 R13** the picker's verdicts and connect's pick come from one rank
 over these cells and one table of what the browser decodes (`rankRows`,
-`ui/src/composables/videoCells.ts:909`), described in
+`ui/src/composables/videoCells.ts:785`), described in
 [remote-control.md §11.23](remote-control.md#1123-one-codec-rank-over-the-devices-cells-fr-135-r13).
 The diagram and the auto-rank below are the rank before it (`cellAvailability` and its
-probes, `pickAutoTransport`), which `roomler-rc-rank-legacy=1` brings back for one
-browser until R13's second PR deletes them. The stored choice (#3651) below is read
-by both.
+probes, `pickAutoTransport`), which R13's second PR deleted with its switch; they stay
+as the record of what R13 replaced. The stored choice (#3651) below is what the one
+rank reads.
 
 A stored pick is held to the device again at connect, because the picker only greys
 what a person is about to choose. A choice also becomes this browser's default for
@@ -385,10 +384,11 @@ every other device, and a per-device override outlives an agent losing a cell. T
 agent answers a `preferred_transport` it does not offer by dropping to the RTP track
 and telling nobody (`agents/roomlerd/src/signaling.rs:5337`), and the viewer ignores
 that track while it holds a DataChannel transport
-(`ui/src/composables/useRemoteControl.ts:11023`). The session reads connected, with a
+(`ui/src/views/remote/RemoteControl.vue:1408`). The session reads connected, with a
 hidden `<video>` playing and a black canvas, and a healthy track keeps the stall
-watchdog quiet. So `transportForSession` (`ui/src/composables/videoCells.ts:474`)
-runs the auto rank for that session and leaves the pick stored (#3167). H.264 keeps
+watchdog quiet. So the rank holds the pick to the device's cells (`pickRow`,
+`ui/src/composables/videoCells.ts:895`): a pick the device lacks runs the Auto order for
+that session and leaves the pick stored (#3167). H.264 keeps
 its own fallback to the RTP track, which is safe only because that pick also forces
 `preferredCodec: 'h264'`. HEVC, AV1 and VP9 carry no codec, so their RTP track would
 take the best codec both ends list, whether or not the host can open it there.
@@ -434,7 +434,7 @@ mistaken for the cell that was asked for.
 ### The stored choice: one value per pair (#3651)
 
 The two dropdowns are two axes, and the page stores one flat value for them, from
-one list: `RC_CODEC_CHOICES` (`ui/src/composables/useRemoteControl.ts:2497`). The
+one list: `RC_CODEC_CHOICES` (`ui/src/composables/useRemoteControl.ts:2565`). The
 type `RcCodecChoice` and the per-device allow-list both derive from it. Every pair the
 picker offers has a value of its own there, so a pair keeps its chroma through
 storage and a reload, except on AV1, which has one chroma in a session.
@@ -447,7 +447,7 @@ property over `PICKER_CODECS` × `PICKER_CHROMAS`
 
 ⚠️ Until #3651, HEVC and H.264 had no 4:2:0 value. "Standard (4:2:0)" was stored as
 plain `hevc` / `h264`, which follows the Priority dial: the dropdown snapped back to
-"Auto (follows Priority)", and on Sharper, the default dial (`useRemoteControl.ts:3921`), a pair that can
+"Auto (follows Priority)", and on Sharper, the default dial (`useRemoteControl.ts:3322`), a pair that can
 do 4:4:4 opened in 4:4:4. A plain `hevc` / `h264` stored before still means chroma
 Auto and still follows the dial.
 
@@ -455,14 +455,14 @@ Auto and still follows the dial.
 flowchart LR
     PK["the two dropdowns<br/>codec × colour detail"] -->|choiceFromPicker| CH["one stored value<br/>from RC_CODEC_CHOICES"]
     CH -->|"at connect"| PD["per device<br/>roomler-rc-codec.v1:agent-id"]
-    CH -->|codecChoiceToSettings| ST["four refs, also the per-browser default<br/>transport · chroma · preferred codec · render path"]
+    CH -->|codecChoiceToSettings| ST["three refs, also the per-browser default<br/>transport · chroma · preferred codec"]
     PD -->|"the next connect"| ST
     ST -->|settingsToCodecChoice| SH["the value shown"]
     SH -->|pickerFromChoice| PK
     ST -->|"connect: resolveChroma(chroma, dial, pairCan444)"| RQ["rc:session.request<br/>preferred_transport · chroma_pref"]
 ```
 
-| Codec × colour detail | Stored value | Settings: transport · chroma (`codecChoiceToSettings`, `useRemoteControl.ts:3990`) | What the request carries |
+| Codec × colour detail | Stored value | Settings: transport · chroma (`codecChoiceToSettings`, `useRemoteControl.ts:3387`) | What the request carries |
 |---|---|---|---|
 | HEVC × Auto | `hevc` | `data-channel-hevc` · `auto` | `chroma_pref: yuv444` on Sharper when both ends do HEVC 4:4:4, else none (4:2:0) |
 | HEVC × Standard (4:2:0) | `hevc-420` | `data-channel-hevc` · `yuv420` | no `chroma_pref` (4:2:0), whatever the dial: the request HEVC × Auto sends on Balanced |
@@ -471,29 +471,30 @@ flowchart LR
 | H.264 × Standard (4:2:0) | `h264-420` | `data-channel-h264` · `yuv420` | no `chroma_pref`: the 4:2:0 cell, which the browser decodes in hardware |
 | H.264 × Crisp text (4:4:4) | `h264-444` | `data-channel-h264` · `yuv444` | `chroma_pref: yuv444` when both ends do it |
 | VP9 × Auto / 4:2:0 / 4:4:4 | `vp9` / `vp9-420` / `vp9-444` | `data-channel-vp9-444` · `auto` / `yuv420` / `yuv444` | Auto follows the dial; an explicit chroma is sent as `chroma_pref` |
-| Auto × Auto / 4:2:0 / 4:4:4 | `auto` / `auto-420` / `auto-444` | `auto` · `auto` / `yuv420` / `yuv444` | the auto rank; an explicit chroma pins it (`pickAutoTransport`, `useRemoteControl.ts:3796`) |
+| Auto × Auto / 4:2:0 / 4:4:4 | `auto` / `auto-420` / `auto-444` | `auto` · `auto` / `yuv420` / `yuv444` | the Auto order; an explicit chroma pins it (`autoOrder`, `ui/src/composables/videoCells.ts:840`) |
 | AV1 × any | `av1` | `data-channel-av1` · `auto` | none: AV1 has one chroma in a session |
 
-With the legacy H.264 mapping (`roomler-rc-h264-rtp=1`, `useRemoteControl.ts:3065`), `h264` and
+With the legacy H.264 mapping (`roomler-rc-h264-rtp=1`, `useRemoteControl.ts:3101`), `h264` and
 `h264-420` take the RTP track and `<video>` (`webrtc` · `auto` / `yuv420`). That track
 is 4:2:0 only, so both send the same request. `h264-444` ignores the flag, because the
 RTP track cannot carry 4:4:4.
 
 A choice that cannot run on the device keeps its chroma through the fallback:
-`hevc-420` on a device without HEVC runs the auto rank pinned to 4:2:0
-(`transportForSession`, `ui/src/composables/videoCells.ts:474`), software HEVC decode
-falls back to VP9 4:2:0, and H.264 without its data channel takes the RTP track.
+`hevc-420` on a device without HEVC runs the Auto order at 4:2:0 (`pickRow`,
+`ui/src/composables/videoCells.ts:895`), and so does HEVC that this browser cannot
+decode smoothly in hardware, with a caption that says why; H.264 without its data
+channel takes the RTP track.
 
 Two stores hold the choice:
 
 | Store | What it holds | Written | Read |
 |---|---|---|---|
-| per device | `roomler-rc-codec.v1:<agent id>` = the value | at connect, for a pick made on this page (`codecConnectAction`, `useRemoteControl.ts:2544`; `persistCodecChoice`, `:2528`) | at connect, through the persist-free apply path (`readStoredCodecChoice`, `:2516`; `applyCodecChoiceSettings`, `:8769`); a value not in the list reads as no override |
-| per browser, the default of a device with no override of its own | the settings, in four keys: `roomler-rc-video-transport.v2`, `roomler-rc-vp9-chroma`, `roomler-rc-preferred-codec`, `roomler-rc-render-path` | by the picker's setter (`codecChoice`, `useRemoteControl.ts:8741`) | at page load: the dropdowns show `settingsToCodecChoice(transport, chroma)` (`:4071`), which reads an explicit chroma back on every transport that can carry it |
+| per device | `roomler-rc-codec.v1:<agent id>` = the value | at connect, for a pick made on this page (`codecConnectAction`, `useRemoteControl.ts:2612`; `persistCodecChoice`, `:2596`) | at connect, through the persist-free apply path (`readStoredCodecChoice`, `:2584`; `applyCodecChoiceSettings`, `:7960`); a value not in the list reads as no override |
+| per browser, the default of a device with no override of its own | the settings, in three keys: `roomler-rc-video-transport.v2`, `roomler-rc-vp9-chroma`, `roomler-rc-preferred-codec` (a fourth, `roomler-rc-render-path`, went with FR-135 R13's second PR) | by the picker's setter (`codecChoice`, `useRemoteControl.ts:7933`) | at page load: the dropdowns show `settingsToCodecChoice(transport, chroma)` (`:3463`), which reads an explicit chroma back on every transport that can carry it |
 
 The transport key's reader, `readStoredVideoTransport`
-(`ui/src/composables/useRemoteControl.ts:3176`), checks the stored value against the one
-list of transports, `RC_VIDEO_TRANSPORTS` (`ui/src/composables/useRemoteControl.ts:3133`).
+(`ui/src/composables/useRemoteControl.ts:3199`), checks the stored value against the one
+list of transports, `RC_VIDEO_TRANSPORTS` (`ui/src/composables/useRemoteControl.ts:3156`).
 The type `RcVideoTransport` derives from that list, as `RcCodecChoice` derives from
 `RC_CODEC_CHOICES`, so a transport added to the list is read back after a reload with
 no second edit. A value not in the list, or a page whose storage the browser refuses,
@@ -507,15 +508,16 @@ as transport `auto` on a device with no override of its own: the chroma, a key o
 own, survived, and the codec did not. #4101 stores nothing new. A stored
 `data-channel-h264` is the value every H.264 pick has written, and it now reads as
 itself, so after the upgrade such a device opens on H.264 instead of the auto rank. The
-key stays `roomler-rc-video-transport.v2` (`ui/src/composables/useRemoteControl.ts:3147`),
+key stays `roomler-rc-video-transport.v2` (`ui/src/composables/useRemoteControl.ts:3170`),
 because a new key would reset every stored pick.
 
 A page from before #3651 that reads what a newer page stored (a tab in a session does
 not reload, and a roll can go back) stays safe. The per-device `hevc-420` / `h264-420`
 read as no override there and stay stored. The per-browser keys hold only values that
-page knows: `hevc-420` shows as HEVC × Auto and still asks for 4:2:0, because connect
-reads the chroma key directly (`resolveChroma`, `useRemoteControl.ts:12351` for HEVC, `:12247` for H.264),
-and `h264-420` shows as Auto × Standard (4:2:0) and runs the auto rank at 4:2:0. A page
+page knows: `hevc-420` shows as HEVC × Auto and still asks for 4:2:0, because that
+page's connect reads the chroma key directly, as connect's explicit HEVC and H.264 arms
+did until FR-135 R13's second PR deleted them, and `h264-420` shows as Auto × Standard
+(4:2:0) and runs the auto rank at 4:2:0. A page
 from before #4101 still reads a stored `data-channel-h264` as `auto`, as it always did.
 
 ## The probe lifecycle
@@ -860,7 +862,7 @@ diagnostic's own environment to prove a `cross_adapter` form, even on a device w
 turns `zero_copy` on. The diagnostic loads no config (its dispatch,
 `agents/roomlerd/src/app.rs:2469-2479`), unlike `encoder-smoke`, `capture-smoke` and
 `input-smoke`, which publish the device's config-backed knobs first (`publish_config_for_smoke`,
-`agents/roomlerd/src/app.rs:7894`). A child gets the config's switches only from the fallbacks
+`agents/roomlerd/src/app.rs:7730`). A child gets the config's switches only from the fallbacks
 its parent registered (`config_fallbacks_for_child`, `crates/tunnel-core/src/env.rs:70-77`), so
 this child gets none and reads only the environment it inherits from the diagnostic. Without the
 variable, `zero_copy` reads as unset and no cell is listed (`zero_copy_admits`,
@@ -869,7 +871,7 @@ variable, `zero_copy` reads as unset and no cell is listed (`zero_copy_admits`,
 
 The service's own runs are not affected. Its SYSTEM worker starts as `run`
 (`agents/roomlerd/src/win_service/mod.rs:719-725`), which registers its config's fallbacks at
-start (`agents/roomlerd/src/app.rs:4667-4675`), and the session-start trigger spawns its child
+start (`agents/roomlerd/src/app.rs:4655-4663`), and the session-start trigger spawns its child
 through the same `child_command`, which hands them on as `ROOMLERD_*` variables, an operator's
 variable still winning (`agents/roomlerd/src/encode/caps.rs:1525`). Read on neo16 on 0.4.244:
 without the variable the diagnostic refused all three `cross_adapter` forms as `default_off` and
@@ -880,7 +882,7 @@ proved `copy_readback`; with it, every form proved, as the service's own run had
 A QSV cell's GPU input is a frame pool derived from the capture's own D3D11 device
 (`QsvGpuInput::open`, `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs:334`). A capture rebuild
 (a lock edge, a desktop switch, `ACCESS_LOST`) makes a new device, and the encoder reopens on it
-(`follow_capture_device`, `agents/roomlerd/src/encode/ffmpeg/encoder.rs:2995`), which blocks for
+(`follow_capture_device`, `agents/roomlerd/src/encode/ffmpeg/encoder.rs:3001`), which blocks for
 0.6-0.9 s on Iris Xe. R5 gives the encoder a device of its own
 ([FR-135 §6.3](fr/FR-135-one-rc-media-pipeline.md#63-zero-copy-on-each-os-and-backend),
 [FR-167 §3.1](fr/FR-167-rc-media-pipeline-finished.md#31-the-phases-fr-135-did-not-build)). The capture writes on its device A, the encoder reads on a device B made by A's adapter
@@ -1557,10 +1559,10 @@ in.
 
 **How it reaches the server and the viewer.** The hello and the heartbeat announce one snapshot
 (#3992). One function reads every word a connection announces, the answer's generation first
-([`Announcer::now`](../agents/roomlerd/src/signaling.rs#L9314)), and one builds the caps from it
-([`Announcer::caps`](../agents/roomlerd/src/signaling.rs#L9384)). The hello carries the first
+([`Announcer::now`](../agents/roomlerd/src/signaling.rs#L9316)), and one builds the caps from it
+([`Announcer::caps`](../agents/roomlerd/src/signaling.rs#L9386)). The hello carries the first
 snapshot, and that is what the connection has announced until a beat reads one that differs
-([`Announcer::beat`](../agents/roomlerd/src/signaling.rs#L9486)) and re-announces (FR-43 P2c);
+([`Announcer::beat`](../agents/roomlerd/src/signaling.rs#L9488)) and re-announces (FR-43 P2c);
 the server replaces the row's blob. Only the hello makes that first value, so the comparison
 starts from nothing else. The generation is part of that comparison, per connection, with no
 wire change, and since #3439 a watch on it wakes every connection, so every organization's row
@@ -1568,7 +1570,7 @@ gets it at once rather than within a beat. A supervised Mac's screen worker wake
 that hold its delegation host the same way: its caps, the person's floor or its leaving, once
 stored, move a second watch ([`DelegateHost::news`](../agents/roomlerd/src/delegate.rs#L1751)).
 The hello subscribes to it before it reads its words
-([`Announcer::hello_with`](../agents/roomlerd/src/signaling.rs#L9463)), so a word said in between
+([`Announcer::hello_with`](../agents/roomlerd/src/signaling.rs#L9465)), so a word said in between
 is in the hello or wakes the loop. The beat still decides what is sent, and a word that changes
 nothing the row says costs no caps. A reconnect's hello reads the answer in force. A
 viewer sees the new matrix at its next page load or 5-minute status read. A session
@@ -1959,6 +1961,32 @@ as a remote desktop cannot carry reordering delay — and the Vulkan tuning hint
 (`tune=ull`, `usage=stream`) ride the tier-protected option group so a driver
 that rejects them costs the knob, never the open.
 
+### Who writes the padding (#4678)
+
+An encoder codes whole blocks, so it reads more rows and columns than the picture
+has. The stream's header hides them, and a viewer can still show a trace of them:
+where its GPU makes the colour of the last visible row from that chroma row and the
+next, hidden one, three parts to one. Zero is green in YUV, so padding that nobody
+wrote drew a dark green line (0, 38, 0) under a black desktop, with a header that was
+right. A viewer that cuts the picture out before it makes the colours shows nothing,
+so a clean browser is no proof: read the hidden rows (`ffmpeg -flags2 +ignorecrop`).
+
+| Encoder | The frame it is handed | Its padding is written by |
+|---|---|---|
+| `hevc_vaapi` | whole blocks, 64x16 | **us**, `padding::extend_edges`. FFmpeg 9.0.1 aligns to 8 rows and states 4 of the 12 for 900 rows, none for 1080, and Mesa's `radeonsi` reads what is not stated from the surface (`radeon_vcn_enc_hevc_get_session_param`) |
+| `h264_vaapi` | the picture | the chip: FFmpeg states all of it, and `radeonsi` repeats the last row for as much as is stated. Read in a stream of that chip: its hidden rows are the last row |
+| `av1_vaapi`, `vp9_vaapi` | the picture | the driver; no host with one was read |
+| `*_qsv` from memory | the picture | FFmpeg, which repeats the edge in a copy of its own (`qsvenc_fill_padding_area`) |
+| `*_qsv` on GPU frames (`zero_copy`, off by default) | a 16-aligned texture | ⚠️ nobody: `gpu_input.rs`'s converter writes the picture's rectangle and leaves the rest of the texture. By the source `h264_qsv` and `hevc_qsv` read those rows at 1080 lines; it was not read on a chip and is open |
+| `*_nvenc`, `*_amf`, `*_videotoolbox`, `*_mf` | the picture, in memory or on the GPU | the vendor's runtime |
+| `*_d3d12va`, `*_vulkan` | the picture | the driver: both are told the picture's size with the frame |
+| openh264, libvpx | the picture | the library |
+
+⚠️ Do not make every pool whole blocks. A D3D12 encoder takes its resolution from
+the pool's size (`d3d12va_encode.c`, `ctx->resolution`) and a Vulkan one the coded
+extent (`vulkan_encode.c`, `srcPictureResource`), so there it would change what is
+coded, not what is hidden.
+
 ### VAAPI on Linux (FR-77 P4)
 
 | Piece | Where | Note |
@@ -1969,6 +1997,7 @@ that rejects them costs the knob, never the open.
 | the device | `vaapi::device()` — a `OnceLock` | pinned `vaapi_device` → `/dev/dri/renderD128`…`135` that exist; every encoder, probe and rebuild in the process uses the same node |
 | options | `rc_mode=VBR` on `b:v` = the cap, HRD window, `profile=rext` for HEVC 4:4:4, `async_depth=1` (tier-protected) | no `qp`/`quality` on top of the driver's VBR; a forced I picture is an IDR in `vaapi_encode`. ⚠️ Measured on `h264_vaapi` (Raphael iGPU, 2026-11-02): one scroll delivered 10.7 Mbps under a cap of 2.55, 3.0 and 5.84 M alike, so that cap did not bound the bytes in this range ([FR-35](fr/FR-35-relay-ceiling-learns-the-pair.md#the-kill-switch-ab-2026-11-02)) |
 | the visible picture (#4678) | `hevc_window::exact`, called by `drain_packets` for every packet of `hevc_vaapi` and of no other encoder (`agents/roomlerd/src/encode/ffmpeg/hevc_window.rs`) | an encoder codes whole blocks and its header says how much to hide. FFmpeg 9.0.1 hides what IT added (900 rows → 904). Mesa's `radeonsi` codes 64x16 (→ 912), writes 912 into the header and keeps FFmpeg's window, so 908 rows were shown, 8 of them green, and a click near the bottom landed up to 8 rows too high. A 1080-row desktop got no window at all. Mesa reports its alignment only when it was built against libva 2.21 or newer, and Ubuntu 24.04 has 2.20. The window is therefore written again from the coded size and the size asked for; a header that is right leaves byte for byte as it came. `hevc_vulkan` needs none of it: RADV widens the window itself |
+| the padding (#4678) | `padding::input_size` and `padding::extend_edges` (`agents/roomlerd/src/encode/ffmpeg/padding.rs`) | hidden rows are still read: a viewer's GPU can make the last visible row's colour from that chroma row and the next one. `hevc_vaapi`'s frame pool is therefore whole blocks (64x16), and the frame it uploads repeats the picture's last column and row to its edges: [who writes the padding](#who-writes-the-padding-4678) |
 | cells | `*_vaapi` after the vendor names, `hw: true` by construction | `hevc_vaapi:yuv444` and `vp9_vaapi:yuv444` on the built-in denylist until a driver proves the packed 4:4:4 open |
 
 **The positive cell is AMD.** jupiter and zeus (Raphael iGPU, VCN 3.1, Mesa's
@@ -2407,7 +2436,7 @@ What a rate move costs decided the shape of the rate-control code: nine of its
 heuristics exist only to ration that cost
 ([FR-62](fr/FR-62-encoder-rate-changes-without-an-idr.md)). The pump hands every
 AIMD target to `FfmpegEncoder::set_bitrate`
-(`agents/roomlerd/src/encode/ffmpeg/encoder.rs:3161`), which snaps it to the
+(`agents/roomlerd/src/encode/ffmpeg/encoder.rs:3167`), which snaps it to the
 session's ladder first and returns when the rung is the one already running: today's,
 100 k … 25 M (`encode/aimd.rs:510`, `coarsen_bitrate` at `:530`), or on a session whose
 `high_refresh` path is on, the same rungs and eight more up to 160 M (`Ladder`,
@@ -2471,7 +2500,7 @@ encoder runs at the maxrate it opened with, and after that at the rung, never at
 | `chain_withheld` | the frames the chain rule withheld from the owner's send queue since the pump started, cumulative as `frames_dropped_backpressure` is: after a shed, every delta until a key frame ([rate-control.md](rate-control.md#the-chain-rule-fr-148-p4b-6-step-6f--after-a-shed-no-frame-until-a-key-frame)). A shed is counted there, never here |
 | `reconfig_forces_idr` | whether the pump rations a move as an IDR: `false` on patched NVENC, `true` for QSV-CBR and every rebuild. `ROOMLERD_ENCODER_NVENC_ASSUME_IDR=1` flips NVENC back |
 
-**The read for any host** — the FR-62 A0 sweep (`app.rs:7439`):
+**The read for any host** — the FR-62 A0 sweep (`app.rs:7275`):
 
 ```
 roomlerd encoder-smoke --reconfigure-sweep --codec hevc --encoder hardware [--constrained] [--json]
@@ -2485,11 +2514,11 @@ bytes-per-frame `ratio` against `target ÷ fps ÷ 8`, `first3_max` and
 reads taught it:
 
 - **The rate change is charged with the keyframe on the rung's first output frame**
-  (`sweep_attribute_idrs`, `app.rs:7700`), not on frame 0. AMF answers the frame that
+  (`sweep_attribute_idrs`, `app.rs:7536`), not on frame 0. AMF answers the frame that
   fed the rebuilt encoder one call later, so the frame-0 rule filed its rebuild IDR as
   "periodic" on all 20 rungs of the Radeon 610M read and reported `total_rate_idr: 0`
   for a backend that rebuilds on every move.
-- **The verdict's basis is per backend** (`sweep_verdict`, `app.rs:7729`). Every
+- **The verdict's basis is per backend** (`sweep_verdict`, `app.rs:7565`). Every
   backend must show no rate-caused IDR and an apply under 5 ms. Only QSV, which runs
   CBR (`select_rc_mode` takes the CBR branch because the session opens with
   `rc_max_rate == bit_rate`), is also gated on the ratio (±25 %) and the burst
@@ -2516,7 +2545,7 @@ FFmpeg it links cannot disagree. The macOS builder carries no patch today.
 | `encoder_inplace_rate` / `ROOMLERD_ENCODER_INPLACE_RATE` (`encode/mod.rs:391`) | off | ON: QSV applies in place (measured broken on Iris Xe) and NVENC sizes its buffer to the open's window (`inplace_rate_bufsize`, `:404`). OFF is the pre-A1 behaviour, pinned by `encode::tests::inplace_rate_off_writes_the_pre_a1_one_times_window` and `encoder::tests::rate_mode_resolves_per_backend_and_flag` | QSV has an in-place path (patch 0004) or the arm is dropped |
 | `ROOMLERD_ENCODER_NVENC_ASSUME_IDR` (`:371`) | off | reverts NVENC to the IDR-rationing pump path | a release of constrained NVENC heartbeats with `idr_count` flat across `rate_moves` |
 | `bg_rebuild_constrained` (`:515`) | on | a constrained session's rebuild runs off-thread (#1254), adopted at quiet | never while a rebuild backend exists |
-| `qsv_rate_mode` / `ROOMLERD_QSV_RATE_MODE` (`encode/ffmpeg/encoder.rs:3642`) | `cbr` | `qvbr`: an HEVC or H.264 QSV open leaves constant bitrate for QVBR, its target at 0.9 × the cap, and every rebuild follows ([below](#qsv-off-constant-bitrate-fr-148-p2)). `cbr` is today's open, byte for byte | FR-148 P5 deletes the constant-bitrate path, and the switch with it |
+| `qsv_rate_mode` / `ROOMLERD_QSV_RATE_MODE` (`encode/ffmpeg/encoder.rs:3648`) | `cbr` | `qvbr`: an HEVC or H.264 QSV open leaves constant bitrate for QVBR, its target at 0.9 × the cap, and every rebuild follows ([below](#qsv-off-constant-bitrate-fr-148-p2)). `cbr` is today's open, byte for byte | FR-148 P5 deletes the constant-bitrate path, and the switch with it |
 
 **Open**: QSV's `mfxExtEncoderResetOption` (patch 0004, an FFmpeg-level change),
 VideoToolbox's A0 on a Mac, and A4's per-backend retirements — NVENC can shed its
@@ -2539,11 +2568,11 @@ is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:104
 a rebuild-bound rate apply that waits for quiet waits for good: 0 rate moves in 16,719 s.
 
 `qsv_rate_mode = qvbr` (`ROOMLERD_QSV_RATE_MODE`) opens HEVC and H.264 QSV off that
-equality. `QsvRateOpen` (`encoder.rs:3615`) decides it once per open inside
+equality. `QsvRateOpen` (`encoder.rs:3621`) decides it once per open inside
 `build_encoder`, so every open that function makes is decided the same way: a session's
 first open (`new_with_dispatch_opts`, `encoder.rs:1768`), the probe's, the
-make-before-break rebuild (`open_rebuilt`, `:2735`), the rate, resolution and GPU-device
-reopens (`reopen`, `:2779`), the `vp9_qsv` probe (`:1518`) and a recording's.
+make-before-break rebuild (`open_rebuilt`, `:2740`), the rate, resolution and GPU-device
+reopens (`reopen`, `:2784`), the `vp9_qsv` probe (`:1518`) and a recording's.
 
 ```mermaid
 flowchart TD
@@ -2629,7 +2658,7 @@ Under `inflight_budget = on` the in-flight budget holds frames on a relayed sess
 ([FR-148](fr/FR-148-path-measured-plan-follows.md) D51, B4). Both data-channel pumps run
 that gate before they capture: the FFmpeg pump re-polls it every 2 ms
 (`agents/roomlerd/src/peer.rs:8760-8850`) and captures after it (`:8899`), and its
-encoder stamps each frame with the capture's time (`encoder.rs:96-99`, `:2455-2460`), so
+encoder stamps each frame with the capture's time (`encoder.rs:96-99`, `:2460-2465`), so
 a hold of H ms reaches the encoder as a pts gap of one interval plus H. libvpx, the
 VP9-444 pump's encoder, grants that gap: after a 500 ms hold its next three seconds
 carried 826, 500 and 411 kB against 389 kB for a second on time. That is why that pump
@@ -2640,7 +2669,7 @@ That charge does not reach the FFmpeg pump, so O18 asked what its encoders do wi
 same gap.
 
 **Every NVENC and AMF encoder holds, to the byte.** `o18_spend_after_a_hold`
-(`encoder.rs:5172-5584`) opens each encoder as a relayed session does (`new_preferred`
+(`encoder.rs:5178-5590`) opens each encoder as a relayed session does (`new_preferred`
 with `constrained`, as `FfmpegDcCodec::open` does at
 `agents/roomlerd/src/peer.rs:5733-5736`; `hevc_nvenc`
 4:4:4 through `new_hevc_adaptive`) and feeds it two arms, a fresh encoder each: three
@@ -3057,9 +3086,10 @@ run `cargo clippy … --all-targets -- -D warnings` under WSL before pushing it.
 
 The browser probes per-codec **software and hardware** decode support and exposes
 the render paths documented in [ui.md](ui.md#the-remote-desktop-viewer-useremotecontrolts):
-classic `<video>`, WebCodecs-over-RTP (`RTCRtpScriptTransform`, decoded in
-`rc-webcodecs-worker`), and the data-channel path, one worker for every codec there
-(`rc-dc-worker`; `rc-hevc-worker` and `rc-vp9-444-worker` until FR-135 R3). Per-hop
+`<video>` for the RTP track, and the data-channel path, one worker for every codec there
+(`rc-dc-worker`; `rc-hevc-worker` and `rc-vp9-444-worker` until FR-135 R3). A third,
+WebCodecs over RTP (`RTCRtpScriptTransform`, decoded in `rc-webcodecs-worker`), went
+with FR-135 R13's second PR. Per-hop
 timings (forward / decode / paint) are instrumented by `rc-hop-stats` and shown in
 the opt-in diagnostics HUD. Decoder stats flow back to the agent and close the
 rate-control loop.

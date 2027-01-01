@@ -79,10 +79,12 @@ pub mod live_flows;
 /// flow was last heard, on a clock that counts the host's sleep, and the
 /// lists the update gate counts from.
 pub mod liveness;
+/// #3471 — a question to the operating system, asked where no thread of a runtime
+/// waits for the answer.
+pub mod look;
 pub mod mux;
-/// #5364 — a name asked of the OS resolver on a thread of its own, so that no
-/// stop waits for a resolver that says nothing.
-mod os_lookup;
+/// #5459 — how long a `webrtc-dc-v1` session waits for its channels.
+pub mod open_limit;
 /// Overlay L3 data plane (userspace WireGuard mesh) — feature `overlay`.
 #[cfg(feature = "overlay")]
 pub mod overlay;

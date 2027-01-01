@@ -88,7 +88,8 @@ pub enum Marked {
     /// The file already says the run was clean: nothing was written.
     AlreadyClean,
     /// No run to mark: this process is not the daemon, its start has not
-    /// marked a run yet, or it runs on a view it never writes.
+    /// marked a run yet or could not save its mark, or it runs on a view it
+    /// never writes.
     NoRun,
     /// No config could be read at the path: nothing was written.
     NoConfig,
@@ -110,12 +111,19 @@ struct Book {
     lock: OnceLock<WriteLock>,
     /// FR-155 P3b — the run's one-row gate, taken before `lock`.
     gate: OnceLock<Gate>,
-    /// FR-167 D23 — the run's crash guard of `rc_media_canary`: a deliberate
-    /// end is a clean stop for it too.
-    canary: OnceLock<crate::canary_guard::CanaryGuard>,
 }
 
 static BOOK: OnceLock<Book> = OnceLock::new();
+
+/// FR-167 D23 — the run's crash guard of `rc_media_canary`: a deliberate end
+/// and a stop through the graceful door are clean stops for it too.
+///
+/// #4991 (P4) — beside the [`Book`], not in it. A start whose crash mark could
+/// not be saved opens no book, and its guard writes its sessions' records all
+/// the same: kept in the book, it was never shared, no end cleared a record,
+/// and the next start held the entries of a run that had ended as it should.
+/// What clears a record asks nothing of the run's marks.
+static CANARY: OnceLock<crate::canary_guard::CanaryGuard> = OnceLock::new();
 
 /// `run_cmd` calls this once the start's mark is saved, or kept for the
 /// start's settle while another run holds the one-row lock (FR-155 P3b): from
@@ -126,17 +134,15 @@ pub fn open(config_path: &Path) {
         path: config_path.to_path_buf(),
         lock: OnceLock::new(),
         gate: OnceLock::new(),
-        canary: OnceLock::new(),
     });
 }
 
 /// FR-167 D23 — the run's crash guard, whose sessions' records a deliberate
 /// end clears as a clean stop does: an end of the daemon's own choosing is
-/// no crash under a canary entry.
+/// no crash under a canary entry. Whether or not the start's crash mark was
+/// saved ([`CANARY`]). Once a process; a later call changes nothing.
 pub fn share_canary_guard(guard: &crate::canary_guard::CanaryGuard) {
-    if let Some(book) = BOOK.get() {
-        let _ = book.canary.set(guard.clone());
-    }
+    let _ = CANARY.set(guard.clone());
 }
 
 /// The daemon-wide write lock, so that a mark never lands between another
@@ -166,9 +172,22 @@ pub async fn stop_take(gate: &Gate) -> Option<WritePermit> {
 /// Before a deliberate end: mark this run clean, at most [`MARK_BUDGET`],
 /// and say in the log what came of it. `why` names the end.
 pub fn mark_deliberate_end(why: &str) -> Marked {
-    let Some(book) = BOOK.get() else {
-        return Marked::NoRun;
-    };
+    let marked = BOOK
+        .get()
+        .map_or(Marked::NoRun, |book| mark_the_run(book, why));
+    // FR-167 D23 (review F5) — last, just before the exit: the sessions'
+    // media code runs on through the mark, and a crash in it until here is a
+    // crash under their entries. Its own small file, so it waits on none of
+    // the marks' locks: the end is deliberate whatever the mark came to, and
+    // with no run to mark as well (#4991, P4).
+    if let Some(guard) = CANARY.get() {
+        guard.clean_stop();
+    }
+    marked
+}
+
+/// [`mark_deliberate_end`]'s mark, for the run `book` holds.
+fn mark_the_run(book: &Book, why: &str) -> Marked {
     ENDING.store(true, std::sync::atomic::Ordering::SeqCst);
     let gate = book.gate.get().cloned().unwrap_or_default();
     let marked = mark_within(
@@ -178,13 +197,6 @@ pub fn mark_deliberate_end(why: &str) -> Marked {
         MARK_BUDGET,
     );
     say(&marked, why);
-    // FR-167 D23 (review F5) — last, just before the exit: the sessions'
-    // media code runs on through the mark, and a crash in it until here is a
-    // crash under their entries. Its own small file, so it waits on none of
-    // the marks' locks: the end is deliberate whatever the mark came to.
-    if let Some(guard) = book.canary.get() {
-        guard.clean_stop();
-    }
     marked
 }
 
@@ -194,7 +206,7 @@ pub fn mark_deliberate_end(why: &str) -> Marked {
 /// keeps them when a blocking task was left behind
 /// ([`crate::canary_guard::CanaryGuard::finish_clean_stop`]).
 pub fn finish_clean_stop(runtime_ended: bool) {
-    let Some(guard) = BOOK.get().and_then(|b| b.canary.get()) else {
+    let Some(guard) = CANARY.get() else {
         return;
     };
     match guard.finish_clean_stop(runtime_ended) {
@@ -674,18 +686,54 @@ mod tests {
     /// The test that plays it.
     const STAND_IN: &str = "run_end::tests::the_stand_in";
 
+    /// Set in a copy whose run has a live session on a canary entry: `saved`,
+    /// or `unsaved` for a start that could not save its crash mark.
+    const CANARY_RUN: &str = "ROOMLERD_TEST_RUN_END_CANARY";
+    /// The canary entry that session runs.
+    const ENTRY: &str = "capture_wait";
+
     /// In a copy of this test binary, with [`ROLE`] and [`DIR`] set: the
     /// daemon's side of a deliberate end, as `run_cmd` and the end's own code
     /// make it. Open the book, share the lock, then end the way [`ROLE`]
-    /// names. Without the variables, nothing.
+    /// names. With [`CANARY_RUN`] set, the run's crash guard is started and
+    /// shared too, and a session is open on [`ENTRY`]. Without the variables,
+    /// nothing.
     #[test]
     fn the_stand_in() {
         let (Some(role), Some(dir)) = (std::env::var_os(ROLE), std::env::var_os(DIR)) else {
             return;
         };
-        open(&PathBuf::from(dir).join("config.toml"));
+        let config = PathBuf::from(dir).join("config.toml");
+        let canary = std::env::var_os(CANARY_RUN);
+        // `run_cmd` opens the book only once the start's crash mark is saved.
+        if canary.as_deref() != Some("unsaved".as_ref()) {
+            open(&config);
+        }
+        let guard = canary.map(|_| {
+            use crate::canary_guard::CanaryGuard;
+            let guard = CanaryGuard::start(&config, Some(ENTRY));
+            share_canary_guard(&guard);
+            let session = guard
+                .open(
+                    bson::oid::ObjectId::new(),
+                    &[crate::media_paths::MediaPath::CaptureWait],
+                )
+                .expect("the session's record is written");
+            // Live to the end of the process, as a session's media code is.
+            std::mem::forget(session);
+            guard
+        });
         share_write_lock(&write_lock());
         match role.to_str() {
+            // The graceful door, and then `main` once the runtime is gone:
+            // within its budget, or with a blocking task left behind.
+            Some(stop @ ("stopped" | "left behind")) => {
+                guard.expect("a canary run").ask_clean_stop();
+                finish_clean_stop(stop == "stopped");
+                std::process::exit(0)
+            }
+            // No end of the daemon's own: what a crash leaves.
+            Some("died") => std::process::exit(101),
             Some("removed") => exit_removed(),
             Some("duel") => exit_duel_lost(),
             Some("macos") => {
@@ -700,17 +748,81 @@ mod tests {
     /// Play `role` in a copy of this test binary, on the config in `dir`:
     /// how the copy exited, and what it wrote to stderr.
     fn ended_in_a_copy(role: &str, dir: &Path) -> (Option<i32>, String) {
-        let out = Command::new(std::env::current_exe().expect("this test binary"))
-            .args([STAND_IN, "--exact", "--nocapture", "--test-threads=1"])
+        played(&mut a_copy(role, dir))
+    }
+
+    fn a_copy(role: &str, dir: &Path) -> Command {
+        let mut copy = Command::new(std::env::current_exe().expect("this test binary"));
+        copy.args([STAND_IN, "--exact", "--nocapture", "--test-threads=1"])
             .env(ROLE, role)
             .env(DIR, dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .expect("a copy of this test binary");
+            .stderr(Stdio::piped());
+        copy
+    }
+
+    fn played(copy: &mut Command) -> (Option<i32>, String) {
+        let out = copy.output().expect("a copy of this test binary");
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         (out.status.code(), stderr)
+    }
+
+    /// A run that ends as `role` with a session live on [`ENTRY`]: how it
+    /// exited, and what the next start's crash guard holds. `mark` is
+    /// [`CANARY_RUN`]'s word: with `unsaved` the start could not save its
+    /// crash mark, so the mark in the file is the run's before it, and this
+    /// run's end must leave it there.
+    fn held_after(role: &str, mark: &str) -> (Option<i32>, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = enrolled(dir.path());
+        start_a_run(&path, NOW);
+        let before = std::fs::read(&path).unwrap();
+        let (code, stderr) = played(a_copy(role, dir.path()).env(CANARY_RUN, mark));
+        println!("{role}, its crash mark {mark}: exit {code:?}\n{stderr}");
+        if mark == "unsaved" {
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                before,
+                "the file's mark is not its"
+            );
+        }
+        let next = crate::canary_guard::CanaryGuard::start(&path, Some(ENTRY));
+        (code, next.held_named(Some(ENTRY)))
+    }
+
+    fn held() -> Vec<String> {
+        vec![format!("{ENTRY}:crashed")]
+    }
+
+    /// FR-167 D23 (review F10) — the wiring `run_cmd` and `main` use: the
+    /// guard is shared with this module, and the ends that call it clear the
+    /// session's record, so the next start holds nothing. A run that died
+    /// holds its entry, and so does a stop that left a blocking task behind.
+    #[test]
+    fn a_run_s_own_end_clears_its_canary_session_and_a_crash_holds_it() {
+        let removed = Some(crate::watchdog::AGENT_DELETED_EXIT_CODE);
+        assert_eq!(held_after("died", "saved"), (Some(101), held()));
+        assert_eq!(held_after("removed", "saved"), (removed, vec![]));
+        assert_eq!(held_after("stopped", "saved"), (Some(0), vec![]));
+        assert_eq!(held_after("left behind", "saved"), (Some(0), held()));
+    }
+
+    /// #4991 (P4) — a start that could not save its crash mark opens no book,
+    /// and its crash guard runs all the same. Its own end clears the session's
+    /// record as any other run's does, and marks no run. Before, the guard was
+    /// kept in the book: neither end reached it, and the next start held the
+    /// entry of a run that had ended as it should. A crash still holds it.
+    #[test]
+    fn a_run_whose_crash_mark_was_not_saved_clears_its_canary_session_too() {
+        let removed = Some(crate::watchdog::AGENT_DELETED_EXIT_CODE);
+        assert_eq!(held_after("died", "unsaved"), (Some(101), held()));
+        assert_eq!(held_after("left behind", "unsaved"), (Some(0), held()));
+        let ends = [
+            held_after("removed", "unsaved"),
+            held_after("stopped", "unsaved"),
+        ];
+        assert_eq!(ends, [(removed, vec![]), (Some(0), vec![])]);
     }
 
     /// A process that never opened a run (not the daemon, or before its

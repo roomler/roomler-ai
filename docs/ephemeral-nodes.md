@@ -156,7 +156,7 @@ exec roomlerd run
   ([#4322](https://github.com/gjovanov/roomler-ai/issues/4322)). Run by hand
   (`msiexec`), by `install.ps1`, by the setup wizard or by an RMM push, it writes
   no marker: the updater writes one right before it spawns the installer
-  ([`updater.rs:2044`](../agents/roomlerd/src/updater.rs#L2044)). Every run that
+  ([`updater.rs:2164`](../agents/roomlerd/src/updater.rs#L2164)). Every run that
   is not a full removal restarts the service through the SCM
   (`EnableSystemContext`, `DisableSystemContext` or `KeepSystemContext`,
   [`wix-perMachine/main.wxs:951-959`](../agents/roomlerd/wix-perMachine/main.wxs#L951-L959)),
@@ -169,10 +169,10 @@ exec roomlerd run
   ([`wix-perMachine/main.wxs:960-973`](../agents/roomlerd/wix-perMachine/main.wxs#L960-L973),
   [`win_service/lifecycle.rs:299`](../agents/roomlerd/src/win_service/lifecycle.rs#L299)).
   The worker takes either stop as an OS-initiated stop
-  ([`app.rs:6567-6574`](../agents/roomlerd/src/app.rs#L6567-L6574)), finds no
+  ([`app.rs:6401-6409`](../agents/roomlerd/src/app.rs#L6401-L6409)), finds no
   update in flight, and an ephemeral device deletes its own row, the one its
   run started as
-  ([`app.rs:6578-6587`](../agents/roomlerd/src/app.rs#L6578-L6587)).
+  ([`app.rs:6413-6422`](../agents/roomlerd/src/app.rs#L6413-L6422)).
 - `roomler status` on an ephemeral device says so
   (`ephemeral   yes — removes itself after inactivity, or on clean stop`).
 
@@ -228,15 +228,15 @@ flowchart LR
   row ([above](#the-ci--container-recipe),
   [#4322](https://github.com/gjovanov/roomler-ai/issues/4322)). The
   auto-updater's own exit is the internal arm, which never unenrolls
-  ([`updater.rs:3559`](../agents/roomlerd/src/updater.rs#L3559)). A stop its
+  ([`updater.rs:3679`](../agents/roomlerd/src/updater.rs#L3679)). A stop its
   installer issues after that takes the OS-initiated arm, and the
   `update-attempt` marker written before the spawn is what keeps the row
-  ([`updater.rs:2044`](../agents/roomlerd/src/updater.rs#L2044)).
+  ([`updater.rs:2164`](../agents/roomlerd/src/updater.rs#L2164)).
 - **`service uninstall` does not stop the daemon, on purpose.** On a major
-  upgrade, Windows Installer runs the old product's uninstall, which runs
+  upgrade, Windows Installer runs the old product's uninstall, which ran
   `service uninstall` from the outgoing binary (`UnregisterAutostart` in
-  `wix/main.wxs`). A stop there would unenroll an ephemeral device on every
-  manual upgrade.
+  `wix/main.wxs`) in every upgrade to a release before #5367. A stop there would
+  unenroll an ephemeral device on every manual upgrade.
 - **The MSI's own stops tell an upgrade from an uninstall (#3292).** Since neither
   of the above stops a running daemon, the per-user MSI does. An upgrade's
   `StopOldDaemon` runs `service stop --for-upgrade`, which records an update attempt
@@ -328,11 +328,11 @@ that swap would put an ephemeral row beside another org.
 
 The daemon keeps the row it started as: its primary's server, org, `agent_id`
 and `ephemeral` (`updater::RunRow`, taken at
-`agents/roomlerd/src/app.rs:5249`). On an OS stop the gate
-(`updater::should_self_unenroll`, `agents/roomlerd/src/updater.rs:481-487`,
+`agents/roomlerd/src/app.rs:5237`). On an OS stop the gate
+(`updater::should_self_unenroll`, `agents/roomlerd/src/updater.rs:604-610`,
 unchanged) reads the run's own `ephemeral`, and the removal targets the run's
-own row (`updater::stop_removal`, `:6270-6299`, at
-`agents/roomlerd/src/app.rs:6578-6606`):
+own row (`updater::stop_removal`, `:7810-7839`, at
+`agents/roomlerd/src/app.rs:6413-6441`):
 
 | The file at the stop | The stop removes |
 |---|---|

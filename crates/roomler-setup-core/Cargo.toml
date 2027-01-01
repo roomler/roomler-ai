@@ -39,6 +39,9 @@ tokio = { workspace = true }
 
 # HTTP: the asset-resolver download path + the tunnel-enroll POST.
 reqwest = { workspace = true }
+# #3509 — whether a request that failed is asked again. A leaf crate, shared with the
+# daemon, the CLI and the server.
+roomler-fetch = { path = "../fetch" }
 # `futures::StreamExt::next` for the reqwest bytes_stream loop.
 futures = { workspace = true }
 
