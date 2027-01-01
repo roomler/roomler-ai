@@ -39,7 +39,7 @@ flowchart LR
 The org relay is a **third kind of relay, not a new tier**. The ladder is still LAN
 → public → srflx hole-punch → relay. A relay carrier is now one of three `RelayKind`s,
 `Turn`, `Derp` or `Org`
-([`relay_link.rs:206`](../crates/tunnel-core/src/overlay/relay_link.rs#L206)), and
+([`relay_link.rs:222`](../crates/tunnel-core/src/overlay/relay_link.rs#L222)), and
 DERP over TLS :443 stays the floor under all of them. The org relay shows in the CONN
 column as `relay:org/udp`.
 
@@ -52,7 +52,7 @@ behaviour too. Adding a transport behind the existing `RelayConn` seam (`OrgRela
 changed none of the send path, the router or the carrier plane.
 
 Which relay a pair uses is decided in this order
-([`relay_link.rs:1708`](../crates/tunnel-core/src/overlay/relay_link.rs#L1708)):
+([`relay_link.rs:1778`](../crates/tunnel-core/src/overlay/relay_link.rs#L1778)):
 
 | priority | source | why it sits there |
 |---|---|---|
@@ -88,7 +88,7 @@ the relay node for the member.
 
 ⚠️ **An unreadable policy set is a refusal, never a grant.** The mint reads policies
 through `try_load_acl`
-([`overlay.rs:2814`](../crates/modules/network/src/overlay.rs#L2814)), which returns
+([`overlay.rs:2817`](../crates/modules/network/src/overlay.rs#L2817)), which returns
 `Result`. The older `load_acl` fails open, byte-identical to "no ACL configured", and a
 gate written against it would have granted on a Mongo blip. `PolicyUnreadable` is its
 own deny reason, so a blip is never mistaken for a policy decision.
@@ -394,7 +394,7 @@ the capacity gained: the relay was in France and the members in Austria and Germ
 | the relay's session table (pure) | [`orgrelay/session.rs`](../crates/tunnel-core/src/overlay/orgrelay/session.rs) |
 | the relay server + counters | [`orgrelay/server.rs`](../crates/tunnel-core/src/overlay/orgrelay/server.rs), [`agents/roomlerd/src/relay_server.rs`](../agents/roomlerd/src/relay_server.rs) |
 | the member: bind + `OrgRelayConn` | [`orgrelay/client.rs`](../crates/tunnel-core/src/overlay/orgrelay/client.rs) |
-| the member's coordinator | [`relay_link.rs`](../crates/tunnel-core/src/overlay/relay_link.rs) — `relay_strategy` `:1708`, `org_request_bind` `:2818`, `commit_org_bind` `:2844` |
+| the member's coordinator | [`relay_link.rs`](../crates/tunnel-core/src/overlay/relay_link.rs) — `relay_strategy` `:1778`, `org_request_bind` `:2958`, `commit_org_bind` `:2984` |
 | pod-offload metric | `derp_bytes_relayed_total`, [`crates/api/src/cluster/metrics.rs:66`](../crates/api/src/cluster/metrics.rs#L66) |
 
 ## Not built

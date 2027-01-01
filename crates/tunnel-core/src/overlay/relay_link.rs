@@ -121,7 +121,7 @@ const REGRADE_EVIDENCE_CEILING: Duration = Duration::from_secs(7_200);
 /// reconnect backoff ceiling (10 s) with margin, so an ordinary blip never
 /// clears a server force-DERP pin; a genuine sustained outage (corp
 /// middlebox eating wss:/derp while TURNS works) reports within a minute.
-const DERP_WS_DOWN_EVIDENCE: Duration = Duration::from_secs(60);
+pub(super) const DERP_WS_DOWN_EVIDENCE: Duration = Duration::from_secs(60);
 
 /// #2820 — how long after the peer did not answer a `/derp` probe the server's
 /// DERP stamp is no reason to probe again. Such a peer has no live `/derp`
@@ -171,6 +171,22 @@ struct Dial {
     /// ([`relay_death_backoff`]).
     times: u32,
     next: Instant,
+}
+
+/// #5321 — how long the server's answer to what [`Told`] says is waited for. Then its verdict
+/// on the pair is taken as it stands.
+const TOLD_WAITS: Duration = Duration::from_secs(30);
+
+/// #5321 — this end told the server that a peer which it holds on `/derp` by a pin does not
+/// answer there ([`RelayCoordinator::tell_unanswered`]).
+struct Told {
+    /// How often, and when it may be told again: after 60, 120, 240 and then 300 s, as an
+    /// address is dialled again ([`Dial`]).
+    times: u32,
+    next: Instant,
+    /// Until then no DERP verdict binds this end to that peer: the server's next word on the
+    /// pair is on its way.
+    free_until: Instant,
 }
 
 /// The relay deaths of a peer in a row (`RelayCoordinator::death_streaks`).
@@ -552,6 +568,11 @@ pub struct RelayCoordinator {
     /// answer: a relay that passes the handshake and loses the data must not be dialled
     /// every minute.
     dialled: HashMap<ObjectId, Vec<Dial>>,
+    /// #5321 — whether this organisation's server takes the word `derp_unanswered`, by its
+    /// last netmap ([`set_takes_unanswered`](Self::set_takes_unanswered)).
+    takes_unanswered: bool,
+    /// #5321 — what this end told it of a pinned pair ([`Told`]).
+    told: HashMap<ObjectId, Told>,
     /// U1 — STICKY: a `/derp` mux open was ATTEMPTED and failed (the
     /// [`force_derp`](Self::force_derp) veto fired with no mux to bind).
     /// Reported on every relay request so the server stops choosing/holding
@@ -703,6 +724,8 @@ impl RelayCoordinator {
                 && super::direct::relay_mbb_enabled(),
             derp_mute: HashSet::new(),
             dialled: HashMap::new(),
+            takes_unanswered: false,
+            told: HashMap::new(),
             derp_mux_failed: false,
             derp_opener: None,
             derp_wait_log: HashMap::new(),
@@ -840,7 +863,8 @@ impl RelayCoordinator {
     }
 
     /// #5321 — nobody answers the peer's `/derp` link: it stood for 15 s without a
-    /// handshake (`RelayTry::derp_mute`), or one that had carried went silent. Ends with the
+    /// handshake (`RelayTry::derp_mute`), or one that had carried went silent, or the other
+    /// end said so first ([`force_derp`](Self::force_derp)). Ends with the
     /// peer's handshake on whatever carrier ([`note_answered`](Self::note_answered)), or
     /// with a change of the network.
     pub fn note_derp_mute(&mut self, node_id: ObjectId) {
@@ -860,6 +884,17 @@ impl RelayCoordinator {
     /// #5321 — the peer shook hands on the carrier it has.
     pub fn note_answered(&mut self, node_id: &ObjectId) {
         self.derp_mute.remove(node_id);
+        self.told.remove(node_id);
+    }
+
+    /// #5321 — whether this organisation's server takes the word `derp_unanswered`. Every
+    /// full netmap says so anew. Under a server that does not (an older one, or one that was
+    /// rolled back) this end sends none, and none that it sent counts any more.
+    pub fn set_takes_unanswered(&mut self, takes: bool) {
+        self.takes_unanswered = takes;
+        if !takes {
+            self.told.clear();
+        }
     }
 
     /// #5321 — this node is on another network now, or its sockets are new: what was
@@ -867,12 +902,14 @@ impl RelayCoordinator {
     pub fn forget_dials(&mut self) {
         self.derp_mute.clear();
         self.dialled.clear();
+        self.told.clear();
     }
 
     /// #5321 — the peer left the netmap: when it is back it begins anew.
     pub fn forget_dials_to(&mut self, node_id: &ObjectId) {
         self.derp_mute.remove(node_id);
         self.dialled.remove(node_id);
+        self.told.remove(node_id);
     }
 
     /// #5321 — the running dial ended before its time: with the `/derp` link it stood
@@ -1024,7 +1061,13 @@ impl RelayCoordinator {
     /// keeps the pin through a regional outage, as before #2992, because
     /// falling through without the evidence would only have the server push
     /// the pin again on the pair's next request.
+    ///
+    /// #5321 — nor for a peer that does not answer there, from when this end told the server
+    /// so until the server's answer ([`Told`]).
     fn derp_servable(&self, node_id: &ObjectId) -> bool {
+        if self.awaits_word(node_id) {
+            return false;
+        }
         match self.mux_for(node_id) {
             Some(m) if self.derp_mux.as_ref().is_some_and(|c| Arc::ptr_eq(c, m)) => {
                 m.down_for().is_none_or(|d| d < DERP_WS_DOWN_EVIDENCE)
@@ -1032,6 +1075,13 @@ impl RelayCoordinator {
             Some(_) => true,
             None => self.derp_opener.is_some(),
         }
+    }
+
+    /// #5321 — has this end just told the server that `node_id` does not answer over `/derp`?
+    fn awaits_word(&self, node_id: &ObjectId) -> bool {
+        self.told
+            .get(node_id)
+            .is_some_and(|t| Instant::now() < t.free_until)
     }
 
     /// #2992 — does a verdict ask this pair for DERP, whatever the mux's
@@ -1241,10 +1291,18 @@ impl RelayCoordinator {
     }
 
     /// P7 — is `node_id` currently force-pinned to DERP (unexpired pin)?
-    fn forced_derp_active(&self, node_id: &ObjectId) -> bool {
+    pub(super) fn forced_derp_active(&self, node_id: &ObjectId) -> bool {
         self.forced_derp_until
             .get(node_id)
             .is_some_and(|until| Instant::now() < *until)
+    }
+
+    /// #5321 — is this push the end of a pin that this end gave up itself
+    /// ([`tell_unanswered`](Self::tell_unanswered))? Both ends of a silent pair say so at
+    /// about the same time, and the server tells each of the other's word. Taken as a pin of
+    /// no length it would undo the relay that is being asked for.
+    pub(super) fn ends_nothing(&self, node_id: &ObjectId, ttl: Duration) -> bool {
+        self.takes_unanswered && ttl.is_zero() && !self.forced_derp_active(node_id)
     }
 
     /// P7 — apply a server `OverlayForceDerp` push: pin the pair to DERP for
@@ -1299,11 +1357,23 @@ impl RelayCoordinator {
             warn!(peer = %node_id, "overlay relay: force-derp push but no /derp mux — ignoring (reporting derp_mux_failed on future requests)");
             return None;
         }
+        // #5321 — the server ends a pin before its time when the other end has no use of
+        // `/derp` for this pair. Nobody will answer there, so this end does not wait for that
+        // to show before it goes to the relay as well. An end that was away hears of it at
+        // its next join, when it may be over: then the peer answers over `/derp`, and the
+        // note goes with that. One request has said the word for nothing.
+        if ttl.is_zero() && self.takes_unanswered && self.forced_derp_active(&node_id) {
+            self.note_derp_mute(node_id);
+        }
         // Lazy hygiene: drop expired pins so the map tracks only live ones
         // (URL pins go with them — a re-pin re-supplies its URL).
         self.forced_derp_until
             .retain(|_, until| Instant::now() < *until);
         self.forced_derp_until.insert(node_id, Instant::now() + ttl);
+        // #5321 — the server's answer: it holds the pair where it is.
+        if let Some(t) = self.told.get_mut(&node_id) {
+            t.free_until = Instant::now();
+        }
         let live = &self.forced_derp_until;
         self.forced_urls.retain(|n, _| live.contains_key(n));
         info!(
@@ -2079,7 +2149,13 @@ impl RelayCoordinator {
         // see `roles`.
         let strat = self.relay_strategy(&node_id, &peer);
         let unservable_derp = asks_derp && strat != RelayStrategy::Derp;
-        if unservable_derp {
+        if unservable_derp && self.awaits_word(&node_id) {
+            self.note_derp_wait(
+                node_id,
+                6,
+                "nobody answers there — asking for a relay instead, and the request says so",
+            );
+        } else if unservable_derp {
             self.note_derp_wait(
                 node_id,
                 3,
@@ -2121,15 +2197,7 @@ impl RelayCoordinator {
                 // path (PR-B2): one fire-and-forget request, whose grant
                 // `grant_accept` drops, since this peer is not in `pending`.
                 if unservable_derp {
-                    let _ = self
-                        .outbound
-                        .send(ClientMsg::OverlayRelayRequest {
-                            peer_node_id: node_id,
-                            current_kind,
-                            reason,
-                            derp_mux_failed: self.derp_evidence_failed(),
-                        })
-                        .await;
+                    self.ask(node_id, current_kind, reason).await;
                 }
                 self.roles.insert(node_id, strat);
                 self.dialing.insert(node_id, peer);
@@ -2144,6 +2212,10 @@ impl RelayCoordinator {
             RelayStrategy::OrgRelay => {
                 debug!(peer = %node_id,
                     "overlay relay: org-relay session minted — binding at the tenant relay (no alloc, no creds)");
+                if self.awaits_word(&node_id) {
+                    // #5321 — the bind tells the server nothing, and it holds the pair.
+                    self.ask(node_id, current_kind, reason).await;
+                }
                 self.org_request_bind(node_id, peer);
                 return;
             }
@@ -2173,15 +2245,7 @@ impl RelayCoordinator {
             // and is dropped by `grant_accept` harmlessly. A failed send
             // (detached WS — the VPN-capture case) changes nothing: the leg
             // works without the server.
-            let _ = self
-                .outbound
-                .send(ClientMsg::OverlayRelayRequest {
-                    peer_node_id: node_id,
-                    current_kind,
-                    reason,
-                    derp_mux_failed: self.derp_evidence_failed(),
-                })
-                .await;
+            self.ask(node_id, current_kind, reason).await;
             self.roles.insert(node_id, strat);
             if let Ok(own) = conn.local_addr() {
                 info!(peer = %node_id, %own,
@@ -2197,17 +2261,7 @@ impl RelayCoordinator {
             self.warm_committed = Some(node_id);
             return;
         }
-        if self
-            .outbound
-            .send(ClientMsg::OverlayRelayRequest {
-                peer_node_id: node_id,
-                current_kind,
-                reason,
-                derp_mux_failed: self.derp_evidence_failed(),
-            })
-            .await
-            .is_err()
-        {
+        if !self.ask(node_id, current_kind, reason).await {
             // rc.307 (B): while DETACHED (session died, reattach pending)
             // the 5 s sweep hits this for every relay peer every tick — log
             // the transition once, not thousands of lines per outage.
@@ -2228,6 +2282,34 @@ impl RelayCoordinator {
             },
         );
         debug!(peer = %node_id, "overlay relay: requested coturn creds");
+    }
+
+    /// Send the relay request for `node_id`, with what this end knows of `/derp`: that its own
+    /// is down, or else (#5321) that this peer does not answer there, to a server that takes
+    /// that word. On that word the server ends its pin of the pair, so this end's copy goes
+    /// with it. `false`: the control channel is closed, and nothing was sent.
+    async fn ask(
+        &mut self,
+        node_id: ObjectId,
+        current_kind: Option<String>,
+        reason: Option<String>,
+    ) -> bool {
+        let derp_mux_failed = self.derp_evidence_failed();
+        let derp_unanswered =
+            self.takes_unanswered && !derp_mux_failed && self.is_derp_mute(&node_id);
+        let ask = ClientMsg::OverlayRelayRequest {
+            peer_node_id: node_id,
+            current_kind,
+            reason,
+            derp_mux_failed,
+            derp_unanswered,
+        };
+        let sent = self.outbound.send(ask).await.is_ok();
+        if sent && derp_unanswered {
+            self.forced_derp_until.remove(&node_id);
+            self.forced_urls.remove(&node_id);
+        }
+        sent
     }
 
     /// Got coturn creds + `pair_key` — the SYNC half of the old `on_grant`
@@ -2524,8 +2606,9 @@ impl RelayCoordinator {
     ///   later. When it asks for a relay again is not decided here
     ///   ([`note_refresh_context`](Self::note_refresh_context)).
     ///
-    /// Nothing for a pair that belongs on `/derp`: a pin, the server's stamp, a path too
-    /// small for TURN.
+    /// Nothing for a pair that belongs on `/derp`: the server's stamp, a path too small for
+    /// TURN, or a pin that the server was told of in vain
+    /// ([`tell_unanswered`](Self::tell_unanswered)).
     pub async fn link_of_a_mute(
         &mut self,
         node_id: ObjectId,
@@ -2536,6 +2619,7 @@ impl RelayCoordinator {
         if self.is_regrading(&node_id) {
             return None; // it has a look of its own
         }
+        self.tell_unanswered(node_id, peer, now).await;
         match self.relay_strategy(&node_id, peer) {
             RelayStrategy::Derp => None,
             RelayStrategy::SingleRelay(false) => {
@@ -2575,6 +2659,62 @@ impl RelayCoordinator {
                 link
             }
         }
+    }
+
+    /// #5321 — the server holds the pair on `/derp` by a pin, and the peer does not answer
+    /// there. This end asks for a relay as it does for a pair without a pin, and the request
+    /// says why: the server ends the pin, and tells the other end.
+    ///
+    /// - Either end's word will do, and both notice. The end whose own `/derp` died without a
+    ///   word hears nobody there either, long before its socket reads as down.
+    /// - Not to a server that does not take the word, which would push the pin once more on
+    ///   every such request. Nor for a pair that belongs on `/derp` without the pin as well.
+    /// - Where the server holds the pair all the same, it is told again after a minute, and
+    ///   then ever later ([`Told`]).
+    async fn tell_unanswered(&mut self, node_id: ObjectId, peer: &PeerConfig, now: Instant) {
+        let times = match self.told.get(&node_id) {
+            Some(t) if now < t.next => return,
+            Some(t) => t.times + 1,
+            None => 1,
+        };
+        if !self.takes_unanswered
+            || !self.forced_derp_active(&node_id)
+            || self.derp_evidence_failed()
+            || self.too_small_for_turn(&node_id)
+            || self.asks_later(&node_id)
+        {
+            return;
+        }
+        let wait = relay_death_backoff(times.saturating_add(2)).unwrap_or_default();
+        let told = Told {
+            times,
+            next: now + wait,
+            free_until: Instant::now() + TOLD_WAITS,
+        };
+        let before = self.told.insert(node_id, told);
+        if !self.strategy_is_derp(&node_id, peer) {
+            self.forget(&node_id);
+            self.request(node_id, peer.clone()).await;
+            if !self.forced_derp_active(&node_id) {
+                info!(
+                    peer = %node_id, times,
+                    "overlay relay: nobody answers over /derp, where the server holds the pair — told the server, and asked for a relay"
+                );
+                return;
+            }
+            self.forget(&node_id); // the control channel is closed
+        }
+        match before {
+            Some(t) => self.told.insert(node_id, t),
+            None => self.told.remove(&node_id),
+        };
+    }
+
+    /// Is a relay request to this peer held back ([`DeathStreak`])?
+    fn asks_later(&self, node_id: &ObjectId) -> bool {
+        let held =
+            |s: &DeathStreak| relay_death_backoff(s.deaths).is_some() && s.until > Instant::now();
+        self.death_streaks.get(node_id).is_some_and(held)
     }
 
     /// #5321 — which of the anchor's relay addresses is dialled now, if any is. `tries`: a
@@ -6411,6 +6551,213 @@ mod tests {
         y.coord.forget(&peer);
         assert!(y.coord.build_floor(peer, &row).is_none());
         assert!(y.coord.follow_peer_to_derp(peer, row).is_some());
+    }
+
+    impl End {
+        /// Pinned, and the peer does not answer over `/derp`. Does the server take the word
+        /// for that?
+        fn mute(takes: bool) -> Self {
+            let mut end = End::new(0x01, 0x02);
+            end.coord.leaves_mute_derp = true;
+            end.coord.set_takes_unanswered(takes);
+            assert!(end.pinned(Duration::from_secs(1800)).is_none());
+            end.coord.note_derp_mute(end.peer);
+            end
+        }
+
+        /// The runtime's look at it, one a tick.
+        async fn looks(&mut self, now: Instant) -> Option<ReadyLink> {
+            let (peer, row) = (self.peer, self.row.clone());
+            self.coord.link_of_a_mute(peer, &row, false, now).await
+        }
+
+        /// The relay requests since the last look, as they go over the wire.
+        fn requests(&mut self) -> Vec<String> {
+            std::iter::from_fn(|| self.asked.try_recv().ok())
+                .filter(|m| matches!(m, ClientMsg::OverlayRelayRequest { .. }))
+                .map(|m| serde_json::to_string(&m).unwrap())
+                .collect()
+        }
+
+        fn is_pinned(&self) -> bool {
+            self.coord.forced_derp_active(&self.peer)
+        }
+    }
+
+    const UNANSWERED: &str = r#""derp_unanswered":true"#;
+
+    /// #5321 — a computer in two organisations, one of them on a server that does not take
+    /// the word. That one hears nothing of it, and its pin stays: it is as with a release
+    /// before this one, to the byte. The other one is told, and the pin goes with the word.
+    #[tokio::test]
+    async fn only_a_server_that_takes_the_word_is_told_of_a_mute_peer() {
+        let (mut new, mut old) = (End::mute(true), End::mute(false));
+        for end in [&mut new, &mut old] {
+            assert!(end.looks(Instant::now()).await.is_none());
+        }
+        let said = new.requests();
+        assert!(said.len() == 1 && said[0].contains(UNANSWERED), "{said:?}");
+        assert!(!said[0].contains("derp_mux_failed"));
+        assert!(!new.is_pinned() && new.coord.pending.contains_key(&new.peer));
+        assert_eq!(new.tier(), RelayStrategy::SingleRelay(true));
+
+        assert_eq!(old.requests(), [""; 0]);
+        assert!(old.is_pinned() && !old.coord.is_tracking(&old.peer));
+        assert_eq!(old.tier(), RelayStrategy::Derp);
+        // The pin runs out, and the peer is as mute as before.
+        old.coord.forced_derp_until.clear();
+        old.stamped(RelayStrategyWire::SingleRelayAnchor);
+        old.walk().await;
+        let peer = old.peer.to_hex();
+        let as_before = format!(r#"{{"t":"rc:overlay.relay_request","peer_node_id":"{peer}"}}"#);
+        assert_eq!(old.requests(), [as_before]);
+    }
+
+    /// #5321 — the server holds the pair all the same. Then the pair is on `/derp` again, and
+    /// the server is told once more after 1, 2, 4 and then 5 minutes each time. Once the
+    /// peer has answered, it begins anew.
+    #[tokio::test]
+    async fn a_server_that_holds_the_pair_is_told_again_ever_later() {
+        let mut end = End::mute(true);
+        let t0 = Instant::now();
+        let mut told = Vec::new();
+        for secs in (0..1_400).step_by(5) {
+            end.looks(t0 + Duration::from_secs(secs)).await;
+            if end.requests().iter().any(|m| m.contains(UNANSWERED)) {
+                told.push(secs);
+                let link = end.pinned(Duration::from_secs(1700)).expect("on /derp");
+                assert_eq!(link.relay_kind, RelayKind::Derp);
+                assert_eq!(end.tier(), RelayStrategy::Derp);
+            }
+        }
+        assert_eq!(told, [0, 60, 180, 420, 720, 1_020, 1_320]);
+        end.coord.note_answered(&end.peer);
+        end.coord.note_derp_mute(end.peer);
+        end.looks(t0 + Duration::from_secs(1_400)).await;
+        assert_eq!(end.requests().len(), 1);
+    }
+
+    /// #5321 — the word goes nowhere while there is no connection to the server. The pin
+    /// stays, nothing waits for an answer, and the next connection carries it.
+    #[tokio::test]
+    async fn a_word_that_was_not_sent_leaves_the_pin() {
+        let mut end = End::mute(true);
+        let (tx, asked) = mpsc::channel(8);
+        end.asked = asked;
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            assert!(end.looks(t0).await.is_none());
+            assert!(end.is_pinned() && !end.coord.is_tracking(&end.peer));
+            assert_eq!(end.tier(), RelayStrategy::Derp);
+        }
+        end.coord.outbound.swap(tx);
+        end.looks(t0).await;
+        assert!(!end.is_pinned());
+        assert_eq!(end.requests().len(), 1);
+    }
+
+    /// #5321 — the server is rolled back while a pair is pinned, just after this end gave its
+    /// pin up. Nothing of that is left: the end is on the tier of one that never had the
+    /// pin, whatever the older server says of the pair, and tells it nothing.
+    #[tokio::test]
+    async fn a_server_that_is_rolled_back_finds_nothing_left_of_it() {
+        for verdict in [
+            RelayStrategyWire::Derp,
+            RelayStrategyWire::SingleRelayAnchor,
+            RelayStrategyWire::SingleRelayDialer,
+            RelayStrategyWire::BothAllocate,
+        ] {
+            let (mut end, mut never) = (End::mute(true), End::new(0x01, 0x02));
+            let url = "wss://derp.example.com/derp";
+            end.coord.set_regional_mux(url, DerpMux::new([0x01; 32]).0);
+            let (peer, half_hour) = (end.peer, Duration::from_secs(1800));
+            end.coord.force_derp(peer, half_hour, Some(url));
+            end.looks(Instant::now()).await;
+            assert_eq!(end.requests().len(), 1);
+
+            end.coord.set_takes_unanswered(false);
+            end.stamped(verdict);
+            never.stamped(verdict);
+            assert_eq!(end.tier(), never.tier(), "{verdict:?}");
+            let c = &end.coord;
+            assert!(c.told.is_empty() && c.forced_urls.is_empty() && !end.is_pinned());
+            end.coord.forget(&peer);
+            end.pinned(half_hour);
+            assert!(end.looks(Instant::now()).await.is_none());
+            assert_eq!(end.requests(), [""; 0], "{verdict:?}");
+            assert_eq!(end.tier(), RelayStrategy::Derp);
+        }
+    }
+
+    /// #5321 — a relay of the organisation's own asks the server for nothing. Of a pin that
+    /// stands in its way the server is told all the same.
+    #[tokio::test]
+    async fn a_relay_of_the_organisations_own_takes_over_from_a_pin() {
+        let mut end = End::mute(true);
+        end.coord.org_relay = true;
+        end.coord.org_session_accept(end.peer, org_session(7, 600));
+        assert_eq!(end.tier(), RelayStrategy::Derp);
+        end.looks(Instant::now()).await;
+        let said = end.requests();
+        assert!(said.len() == 1 && said[0].contains(UNANSWERED), "{said:?}");
+        assert!(!end.is_pinned());
+        assert_eq!(end.tier(), RelayStrategy::OrgRelay);
+    }
+
+    /// #5321 — an end whose own `/derp` is down says that, as before, and says nothing of the
+    /// peer, which it cannot know. Its copy of the pin stays too.
+    #[tokio::test]
+    async fn an_end_without_derp_of_its_own_says_that_instead() {
+        let mut end = End::mute(true);
+        end.mux.mark_down();
+        end.mux
+            .backdate_down_since(DERP_WS_DOWN_EVIDENCE + Duration::from_secs(1));
+        end.looks(Instant::now()).await;
+        assert_eq!(end.requests(), [""; 0]);
+        end.walk().await;
+        let said = end.requests();
+        assert!(said.len() == 1 && said[0].contains(r#""derp_mux_failed":true"#));
+        assert!(!said[0].contains("derp_unanswered"), "{said:?}");
+        assert!(end.is_pinned());
+    }
+
+    /// #5321 — both ends tell the server at about the same time, and it tells each that the
+    /// pin has ended. To an end that gave it up itself that is no news. To one that has it
+    /// still it is, and so is every pin of some length, and every one of an older server.
+    #[tokio::test]
+    async fn the_end_of_a_pin_is_no_news_to_an_end_that_gave_it_up() {
+        let length = [Duration::ZERO, Duration::from_secs(60)];
+        let mut end = End::mute(true);
+        let of = |end: &End| length.map(|ttl| end.coord.ends_nothing(&end.peer, ttl));
+        assert_eq!(of(&end), [false, false], "it has the pin");
+        end.looks(Instant::now()).await;
+        assert_eq!(of(&end), [true, false]);
+        end.coord.set_takes_unanswered(false);
+        assert_eq!(of(&end), [false, false], "as before");
+    }
+
+    /// #5321 — an end that has its pin still learns from the end of it that nobody will answer
+    /// over `/derp`. A pin of some length does not say that, nor one that this end does not
+    /// have. An older server's push is taken as before.
+    #[tokio::test]
+    async fn an_end_that_hears_of_the_end_of_its_pin_knows_why() {
+        let (none, minute) = (Duration::ZERO, Duration::from_secs(60));
+        for (takes, held, ttl, knows) in [
+            (true, true, none, true),
+            (true, true, minute, false),
+            (true, false, none, false),
+            (false, true, none, false),
+        ] {
+            let mut end = End::new(0x01, 0x02);
+            end.coord.leaves_mute_derp = true;
+            end.coord.set_takes_unanswered(takes);
+            if held {
+                end.pinned(minute * 30);
+            }
+            end.pinned(ttl);
+            let row = format!("takes {takes}, held {held}, {ttl:?}");
+            assert_eq!(end.coord.is_derp_mute(&end.peer), knows, "{row}");
+        }
     }
 
     /// P7 — `force_derp` reconciles every coordination slot into `derping`
