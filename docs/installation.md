@@ -2386,17 +2386,17 @@ ends with another error.
 that is switched off; a program that is missing.
 
 **What was read**, on hosted Windows Server runners with the real package, and with the published 0.4.274 beside it
-([run 53151961060](https://github.com/roomler/roomler-ai/actions/runs/53151961060), 0.4.274 under load in
-[run 53142805083](https://github.com/roomler/roomler-ai/actions/runs/53142805083)):
+(runs [53151961060](https://github.com/roomler/roomler-ai/actions/runs/53151961060) and [53207098740](https://github.com/roomler/roomler-ai/actions/runs/53207098740),
+0.4.274 under load in [53142805083](https://github.com/roomler/roomler-ai/actions/runs/53142805083)):
 
 | A start that ended with error 1053 | 0.4.274 | With the task |
 |---|---|---|
-| No load; the service's program is for a moment one that ends at once | still stopped after 2 minutes, 3 of 3 | runs 61 to 62 s after the event, 3 of 3 |
-| Eight busy programs at High priority, for 90 s and more after the event | still stopped 5 minutes after the load, 3 of 3 | runs 61 s after the load, 2 of 2 |
+| No load; the service's program is for a moment one that ends at once | still stopped after 2 minutes, 6 of 6 | runs 61 to 62 s after the event, 6 of 6 |
+| No load; for a moment it is one that never reports in | still stopped after 2 minutes, 3 of 3 | runs 62 s after the event, 3 of 3 |
+| Eight busy programs at High priority, for 90 s and more after the event | still stopped 5 minutes after the load, 3 of 3 | runs 11 to 61 s after the load, 3 of 3 |
 
-Under that load other starts went through late: 3 of 6 with 0.4.274 and 4 of 6 with the task. A stop that the
-service did not answer in time was still a stop 4 minutes later, and a service that was switched off or whose
-program was missing got no second start in 100 s, each read once.
+Under that load 3 of 6 starts with 0.4.274 and 5 of 8 with the task went through late. Nothing started the service
+after a stop that it did not answer in time (4 of 4, 4 minutes each), or when it was off or had no program (2 of 2).
 
 **What an install does when the task cannot be made.** It goes on, and the step's log has the reason (`the task
 that tries a start again was not made`). The next update tries again. Each `schtasks` may take 20 s and is then ended.
