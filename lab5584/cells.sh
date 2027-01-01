@@ -15,7 +15,7 @@ ok=0; for i in $(seq 1 "$rounds"); do t=$SECONDS; o=$(once "$@"); rc=$?; r=$(ech
 echo "GREEN $ok of $rounds rounds"
 [ -z "${SHOW:-}" ] || { echo "== what they print"; once --nocapture "$@" | grep -E "$SHOW" | cut -c1-260; }
 for v in ${MUTATIONS:-}; do echo "== mutation $v"
-  git checkout -q -- . ; node labkit/lab3473/mut.mjs "$v" || { echo "VOID $v: not applied"; continue; }
+  git checkout -q -- . ; node lab5584/mut.mjs "$v" || { echo "VOID $v: not applied"; continue; }
   git diff -U0 | grep '^[+-]' | cut -c1-200
   build || { echo "VOID $v: no build"; continue; }
   o=$(once "$@"); rc=$?; echo "mutation $v exit $rc: $([ $rc = 0 ] && echo 'STAYS GREEN' || echo red)"; echo "$o" | grep -E '^test .*(FAILED|failed)|panicked at|^  *(left|right)|^test result' | cut -c1-260
