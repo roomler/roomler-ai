@@ -189,6 +189,16 @@ impl HttpStatus {
     }
 }
 
+/// #3509 — whether a request that failed is worth asking again: the shared rule
+/// (`roomler_fetch`), which reads the status of this crate's own type of an answer too.
+pub fn is_passing(e: &anyhow::Error) -> bool {
+    let answered = e.chain().find_map(|c| c.downcast_ref::<HttpStatus>());
+    match answered.map(|a| reqwest::StatusCode::from_u16(a.status)) {
+        Some(status) => status.is_ok_and(roomler_fetch::passes),
+        None => roomler_fetch::is_passing(e),
+    }
+}
+
 /// The first `SAID_MAX` characters of `body`, whitespace folded: what of a
 /// server's refusal is kept, wherever it is read.
 pub fn said_of(body: &str) -> String {

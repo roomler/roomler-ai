@@ -441,13 +441,24 @@ impl AgentInternal {
                 .as_ref()
                 .is_none_or(|o| !(o.local.equal(&*p.local) && o.remote.equal(&*p.remote)));
             if changed {
+                // Roomler patch (#5480): the controlling agent's line also says
+                // what a peer-reflexive remote was signalled as, which is what
+                // the pair was chosen as.
+                let signalled = if self.is_controlling.load(Ordering::SeqCst) {
+                    self.signalled_at(&p.remote).await
+                } else {
+                    None
+                };
                 log::warn!(
-                    "[{}]: selected pair changed: {} -> {}",
+                    "[{}]: selected pair changed: {} -> {}{}",
                     self.get_name(),
                     prev.as_ref()
                         .map(|o| o.to_string())
                         .unwrap_or_else(|| "(none)".to_owned()),
-                    p
+                    p,
+                    signalled
+                        .map(|c| format!(", signalled as {}", c.candidate_type()))
+                        .unwrap_or_default()
                 );
             }
             p.nominated.store(true, Ordering::SeqCst);

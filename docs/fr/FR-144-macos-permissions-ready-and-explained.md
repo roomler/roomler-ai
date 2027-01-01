@@ -129,7 +129,7 @@ per permission `roomlerd` needs:
 
 | Row, as the person reads it | Without it | Live state from | Button |
 |---|---|---|---|
-| **See the screen** — Screen & System Audio Recording | "The remote screen is blank." | a fresh `roomlerd` child probe, because the running process's read stays false until a restart (`crates/localapi/src/lib.rs:588-600`); that macOS attributes the child to `roomlerd.app` is to verify in the field | "Open Screen & System Audio Recording" |
+| **See the screen** — Screen & System Audio Recording | "The remote screen is blank." | a fresh `roomlerd` child probe, because the running process's read stays false until a restart (`crates/localapi/src/lib.rs:604-616`); that macOS attributes the child to `roomlerd.app` is to verify in the field | "Open Screen & System Audio Recording" |
 | **Control the mouse and keyboard** — Device Control and Data Access (macOS 27), Accessibility (earlier) | "Clicks and keys from the controller do nothing." | `AXIsProcessTrusted`, live (`tcc.rs:69-71`) | "Open Device Control and Data Access" |
 | **Reach this network** — Local Network | "A controller on the same network connects through the internet or a relay instead of directly." | the agent's own sends: the last result of a multicast or local-address send | "Ask now", then "Open Local Network" once answered |
 | **Show the screen without a monthly question** — the screen-capture reminder | "macOS asks again about every 30 days, and the question covers the screen until someone answers it." | the agent's own record of when it last saw the reminder answered (replayd's own record, if a process of ours may read it: to verify in the field) | "Ask now" (one capture) |
@@ -149,7 +149,7 @@ what is missing.
   stay up (which process the verb restarts on a one-row Mac is to verify in P1). "Live" counts everything the
   restarted process serves: a remote-control session, an SSH session, a tunnel forward. The step's text before the
   switch: "macOS will offer Quit & Reopen: choose Later. Roomler restarts roomlerd for you." For a person who chooses
-  Quit & Reopen anyway, the process LaunchServices starts (`app.rs:4371`) takes LaunchServices' open event before it
+  Quit & Reopen anyway, the process LaunchServices starts (`app.rs:4359`) takes LaunchServices' open event before it
   leaves, so Finder has nothing to report (#3240 row 9 was triaged "Discard" as owned by the OS; the operator's
   decision takes it back; that the open event is what Finder waits for is to verify in the field).
 - **Where it lives.** The companion's banner (`index.html:102-130`) becomes this section; its "or choose Quit &
@@ -164,12 +164,12 @@ what is missing.
   that finds a grant it held before now refused, with the version or the macOS build changed, reads as stale.
 - **What the row says:** "On in System Settings, but macOS no longer accepts it. This can happen after an update."
   **One action, Repair:** `tccutil reset <service> com.roomler.agent` (through the root half as the uninstall does,
-  `install.sh:2057`, or as the person where there is no root half: to verify in the field), then `roomlerd` asks
+  `install.sh:2343`, or as the person where there is no root half: to verify in the field), then `roomlerd` asks
   again, which lists it in the pane, the person turns it on, and Roomler restarts it. Repair is never offered to a
   controller: a reset only removes, and the grant needs a person. The root half's reset takes one thing from its
   caller, which row: the bundle id and the service names are fixed in the root half, so the verb reaches no other
   app's grants.
-- **When it is checked:** at every start of the person's half (where the preflight runs, `app.rs:4659`), so after
+- **When it is checked:** at every start of the person's half (where the preflight runs, `app.rs:4647`), so after
   our own update and after a macOS update without a separate trigger; and when a session's capture fails with
   `permission`.
 

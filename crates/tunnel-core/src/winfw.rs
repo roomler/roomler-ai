@@ -584,6 +584,29 @@ mod win {
         made
     }
 
+    /// [`ensure_udp_in_allow`], but only where the store does not already hold exactly
+    /// our rule. `None`: it does, and nothing ran.
+    ///
+    /// #3473 — a rule that stands is not taken out to be made again. A `netsh` that
+    /// was not heard of in its time goes on by itself, so on a loaded computer its
+    /// delete took effect long after the add had been left out: 30 starts of 30 began
+    /// with the right rule and ended without it.
+    pub fn ensure_udp_in_allow_where_missing(
+        rule: &UdpInAllowRule,
+        per_call_timeout: Duration,
+    ) -> Option<EnsureOutcome> {
+        let present = current_rule_present(rule);
+        where_missing(present, || ensure_udp_in_allow(rule, per_call_timeout))
+    }
+
+    /// A store that could not be read says nothing about the rule, so it is written.
+    fn where_missing(
+        present: Option<bool>,
+        ensure: impl FnOnce() -> EnsureOutcome,
+    ) -> Option<EnsureOutcome> {
+        (present != Some(true)).then(ensure)
+    }
+
     /// Try [`make_the_rule`] until the rule stands, less often each time
     /// ([`crate::start::Again`]), on a thread of its own. One of them a process: its
     /// rule is the only one.
@@ -752,6 +775,34 @@ mod win {
                 assert_eq!(left.borrow_mut().next(), None, "{timed_out} {starts:?}");
                 let all = starts.iter().filter(|s| **s).count();
                 assert_eq!(ran.lock().unwrap().len(), all);
+            }
+        }
+
+        /// #3473 — a start takes no rule out that stands as it should: a delete that is
+        /// late is a computer without the rule. Every other answer of the store is
+        /// written as before.
+        #[test]
+        fn a_start_never_deletes_a_rule_that_stands() {
+            let rule = UdpInAllowRule::for_exe(Path::new(r"C:\x\roomlerd.exe"));
+            for (present, starts) in [
+                (Some(true), vec![]),
+                (Some(false), vec![true, true]),
+                (None, vec![true, true]),
+            ] {
+                let (stand_in, ran) = netsh(&starts);
+                let made = STAND_IN.sync_scope(stand_in, || {
+                    where_missing(present, || {
+                        ensure_udp_in_allow(&rule, Duration::from_secs(1))
+                    })
+                });
+                let ran = ran.lock().unwrap().clone();
+                if starts.is_empty() {
+                    assert!(made.is_none() && ran.is_empty(), "{present:?} {ran:?}");
+                } else {
+                    let installed = matches!(made, Some(EnsureOutcome::Installed));
+                    assert!(installed, "{present:?} {made:?}");
+                    assert_eq!(ran, ["delete", "add"], "{present:?}");
+                }
             }
         }
 

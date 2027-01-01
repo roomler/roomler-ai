@@ -577,6 +577,36 @@ jobs:
             if ($at[$name].On -ne 'NOT (REMOVE="ALL")') { throw "$name runs on $($at[$name].On)" }
             if ($at[$name].Seq -le $at[$after].Seq -or ($before -and $at[$name].Seq -ge $at[$before].Seq)) { throw "$name ($($at[$name].Seq)) is not between $after ($($at[$after].Seq)) and '$before'" }
           }
+          # #5367: our files out of the way of the copy. Rollback is 0x500, commit 0x600; one
+          # step alone can end a run (no 0x40).
+          $update = 'WIX_UPGRADE_DETECTED OR RoomlerUnlisted'
+          foreach ($want in @('LookFirst', 0x41, 'NOT Installed'), @('StopOverAHeldFile', 0x1, 'RoomlerHeldFiles AND NOT Installed'), @('PutFilesBackOnRollback', 0x541, $update), @('MoveFilesAside', 0x441, $update), @('SettleFilesAside', 0x441, $update), @('ClearFilesAside', 0x641, 'NOT Installed')) {
+            $name, $type, $on = $want
+            $is = @($actions | Where-Object { $_[0] -eq $name })[0]
+            if (-not $is -or -not $at[$name]) { throw "$name is not in the per-User MSI" }
+            Write-Host "$name=$($at[$name].Seq) Type $($is[1]) from $($is[2]) on $($at[$name].On)"
+            if ([int]$is[1] -ne $type -or $is[2] -ne 'RoomlerMsiCa' -or $is[3] -ne $name -or $at[$name].On -ne $on) { throw "$name is Type $($is[1]) from $($is[2]), $($is[3]) on $($at[$name].On); want Type $type on $on" }
+          }
+          $order = 'LookFirst', 'StopOverAHeldFile', 'InstallValidate', 'InstallInitialize', 'AutostartBackOnRollback', 'PutFilesBackOnRollback', 'MoveFilesAside', 'InstallExecute', 'RemoveExistingProducts', 'InstallFiles', 'SettleFilesAside', 'CleanupLegacyPerMachine', 'StopOldDaemon', 'ClearFilesAside', 'InstallFinalize'
+          foreach ($i in 1..($order.Count - 1)) {
+            if ($at[$order[$i - 1]].Seq -ge $at[$order[$i]].Seq) { throw "$($order[$i - 1]) ($($at[$order[$i - 1]].Seq)) is not before $($order[$i]) ($($at[$order[$i]].Seq))" }
+          }
+          Write-Host "OK: in order: $($order -join ', ')"
+          # What writes into the script ahead of RemoveExistingProducts has to be flushed by an
+          # InstallExecute of the same run, or that action ends it with Error 2613: every first
+          # install, for a step on NOT Installed. An uninstall does not run that action.
+          if ($at['InstallExecute'].On -ne $update) { throw "InstallExecute runs on $($at['InstallExecute'].On), want $update" }
+          foreach ($a in $actions) {
+            $name = $a[0]
+            if (-not ([int]$a[1] -band 0x400) -or -not $at[$name] -or $at[$name].Seq -le $at['InstallInitialize'].Seq -or $at[$name].Seq -ge $at['InstallExecute'].Seq) { continue }
+            $on = $at[$name].On -replace ' OR \(REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE\)$', ''
+            Write-Host "$name is flushed by InstallExecute: both on $on"
+            if ($on -ne $update) { throw "$name writes ahead of RemoveExistingProducts on $($at[$name].On), InstallExecute runs on $update" }
+          }
+          # #5355: Restart Manager closes nobody, and a run with windows asks nothing of its own.
+          $manager = @(Get-Rows "SELECT Value FROM Property WHERE Property='MSIRESTARTMANAGERCONTROL'" 1 | ForEach-Object { $_[0] })
+          $windows = @(Get-Rows "SELECT Action FROM InstallUISequence WHERE Action='WindowsAskOnlyOurQuestion'" 1)
+          if ("$manager" -ne 'DisableShutdown' -or $windows.Count -ne 1) { throw "MSIRESTARTMANAGERCONTROL is '$manager', with $($windows.Count) steps for a run with windows" }
           $system = @($actions | Where-Object { [int]$_[1] -band 0x800 } | ForEach-Object { $_[0] })
           if ($system) { throw "the per-User MSI runs as the system: $($system -join ', ')" }
           Write-Host "OK: none of its $($actions.Count) actions runs as the system"
@@ -3292,6 +3322,13 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+      # A step of ours that crashes Windows Installer's helper process need not fail its run.
+      - name: "Windows Installer lost no helper process of its own (#5367)"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        shell: pwsh
+        run: ./scripts/installer-smoke/no-lost-helper.ps1
+
       # #3754 — what a failure leaves for its reader, taken before the runner
       # cleans up: every process with its image path, and the service's and the
       # per-User daemon's logs. A failed installer run has saved its own already.
@@ -3384,6 +3421,11 @@ jobs:
         timeout-minutes: 25
         shell: pwsh
         run: ./scripts/installer-smoke/old-folder.ps1
+      - name: "Windows Installer lost no helper process of its own (#5367)"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        shell: pwsh
+        run: ./scripts/installer-smoke/no-lost-helper.ps1
       - name: Upload the old-folder logs
         if: failure() || cancelled()
         uses: actions/upload-artifact@v4
@@ -3459,6 +3501,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/installer-smoke/next-update.ps1
+      - name: "Windows Installer lost no helper process of its own (#5367)"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        shell: pwsh
+        run: ./scripts/installer-smoke/no-lost-helper.ps1
       - name: Upload the held-file logs
         if: failure() || cancelled()
         uses: actions/upload-artifact@v4
@@ -3501,6 +3548,19 @@ jobs:
         timeout-minutes: 10
         shell: pwsh
         run: ./scripts/installer-smoke/restart-question-user.ps1
+      # Restart Manager as Windows has it, which this script counts on: after the two above,
+      # which switch it off by the policy.
+      - name: "The per-User package: an update meets no file in use, and closes nobody's program (#5367, #5355)"
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          Remove-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Installer' -Name DisableAutomaticApplicationShutdown -ErrorAction SilentlyContinue
+          ./scripts/installer-smoke/user-update.ps1
+      - name: "Windows Installer lost no helper process of its own (#5367)"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        shell: pwsh
+        run: ./scripts/installer-smoke/no-lost-helper.ps1
       - name: Upload the two-accounts evidence
         if: failure() || cancelled()
         uses: actions/upload-artifact@v4

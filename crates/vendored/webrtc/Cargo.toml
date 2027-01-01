@@ -176,6 +176,11 @@
 #     src/ice_transport/ice_transport_test.rs's
 #     `test_dtls_starts_while_the_offerers_ice_state_is_late` and
 #     `..._answerers_...` hold it.
+#   - src/data_channel/mod.rs (#5426): `send_text_bytes`, a text message of any
+#     bytes, which `send_text` now goes through. `send_text` takes a `String`,
+#     so nothing but UTF-8, and the tunnel sends one frame of its own as text
+#     to tell it from its end marker, which has the same bytes. tunnel-core's
+#     `forward::lone_ff_tests` hold it, on a pair of channels.
 #
 # Default behaviour is unchanged — sctp_max_receive_buffer_size
 # defaults to 0, which preserves the upstream 1 MB fallback. Only

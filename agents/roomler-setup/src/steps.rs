@@ -590,6 +590,21 @@ fn seen(event: &ProgressEvent) -> Option<Seen> {
             version_of(tag),
             *size_bytes as f64 / 1_000_000.0
         )),
+        // Why the last try failed is in the wizard's log, and in the failure's words where
+        // the last one fails too.
+        E::AskingAgain {
+            next,
+            of,
+            wait_secs: 0,
+        } => detail(format!("Try {next} of {of}")),
+        E::AskingAgain {
+            next,
+            of,
+            wait_secs,
+        } => detail(format!(
+            "Try {} failed. Try {next} of {of} in {wait_secs} s",
+            next.saturating_sub(1)
+        )),
         E::DownloadVerified { sha256_match: true } => detail("The checksum matches".into()),
         E::DownloadVerified {
             sha256_match: false,
@@ -946,6 +961,42 @@ pub(crate) mod tests {
             rows[..rows.len() - 1].iter().all(|(_, s)| s == "done"),
             "{rows:?}"
         );
+    }
+
+    /// #3509 — the row of a step that waits says so: which try failed, which one comes, of
+    /// how many, and in how many seconds.
+    #[test]
+    fn a_step_that_is_asked_again_says_which_try_and_when() {
+        let (steps, _) = tracker();
+        steps.started(PLAN, None);
+        steps.begin(StepId::Preflight);
+        steps.begin(StepId::Resolve);
+        let mut said = Vec::new();
+        for (next, wait_secs) in [(2, 2), (2, 0), (3, 5), (3, 0)] {
+            steps.saw(&ProgressEvent::AskingAgain {
+                next,
+                of: 3,
+                wait_secs,
+            });
+            let row = steps.rows().into_iter().find(|r| r.step == "resolve");
+            let row = row.unwrap();
+            assert_eq!(row.state, "running");
+            said.push(row.detail.unwrap_or_default());
+        }
+        assert_eq!(
+            said,
+            [
+                "Try 1 failed. Try 2 of 3 in 2 s",
+                "Try 2 of 3",
+                "Try 2 failed. Try 3 of 3 in 5 s",
+                "Try 3 of 3",
+            ]
+        );
+        // The answer's own words take their place.
+        steps.saw(&resolved("agent-v0.4.300", 1_000_000));
+        let row = steps.rows().into_iter().find(|r| r.step == "resolve");
+        let detail = row.unwrap().detail.unwrap();
+        assert!(!detail.contains("Try"), "{detail}");
     }
 
     #[test]

@@ -154,12 +154,14 @@ impl std::fmt::Debug for OrgHttp {
 /// Shared registry of [`OrgHttp`] rows (primary first).
 pub type OrgHttpRegistry = Arc<Mutex<Vec<OrgHttp>>>;
 
-/// Replace the row for `row.label` (or add it) — the live join path, where
-/// a re-spawned org must not leave its old token behind.
+/// Replace the row for `row.label` in its place (or add it) — at each start of
+/// an org's loop, where a re-spawned org must not leave its old token behind.
 pub fn upsert(registry: &OrgHttpRegistry, row: OrgHttp) {
     let mut rows = registry.lock().unwrap_or_else(|p| p.into_inner());
-    rows.retain(|r| r.label != row.label);
-    rows.push(row);
+    match rows.iter_mut().find(|r| r.label == row.label) {
+        Some(old) => *old = row,
+        None => rows.push(row),
+    }
 }
 
 /// How long answers stay fresh — a struct so tests can shrink it.
@@ -245,7 +247,7 @@ fn build_client() -> Result<reqwest::Client, String> {
 /// [`build_client`]'s builder, with `pool_idle` as the pool's idle timeout:
 /// [`POOL_IDLE_TIMEOUT`] in production, a short one in a test.
 fn client_builder(pool_idle: Duration) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+    crate::http_client::builder()
         .user_agent(concat!("roomlerd-localapi/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)

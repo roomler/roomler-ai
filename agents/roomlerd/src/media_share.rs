@@ -311,6 +311,10 @@ struct PipelineInner {
     /// it. Weak: the pipeline never keeps a peer alive, and the owner's pump
     /// holds its own for as long as the pipeline is open.
     owner_peer: Option<std::sync::Weak<RTCPeerConnection>>,
+    /// #5337 — whether the owner's capture stage opens its capture again now
+    /// ([`Pipeline::on_a_stage`]). `None` where the pump opens its capture
+    /// itself, as with `capture_stage` off.
+    stage_reopens: Option<crate::capture::stage::Reopening>,
 }
 
 impl PipelineInner {
@@ -384,18 +388,19 @@ impl PipelineInner {
     /// device answers for a desktop that nobody sees. Where the pump has said
     /// that there is no picture (FR-80), at once.
     ///
-    /// ⚠️ On the capture stage and the encode stage (both off by default) the pump
-    /// sends the last picture again while the stage opens the capture again.
-    /// Before either is on by default, such a picture must not count as a joiner's
-    /// first one.
+    /// ⚠️ On a capture stage, with the encode stage or without it, the pump sends
+    /// the last picture again while the stage opens the capture again. Such a
+    /// picture is nobody's first one ([`Self::the_stage_opens_again`]): they stay
+    /// due, and are asked for at the next picture after it.
     fn whom_to_ask_for(&mut self) -> Vec<(bson::oid::ObjectId, bool)> {
         if !self.reach_told || !self.followers.iter().any(|f| f.reach_due) {
             return Vec::new();
         }
         let no_picture = matches!(self.notice, Some(OwnerNotice::Unavailable(_)));
+        let sent_again = self.the_stage_opens_again();
         let mut due = Vec::new();
         for f in &mut self.followers {
-            if f.reach_due && (f.synced || no_picture) {
+            if f.reach_due && ((f.synced && !sent_again) || no_picture) {
                 f.reach_due = false;
                 due.push(f.sink.session_id);
             }
@@ -405,6 +410,15 @@ impl PipelineInner {
             .collect()
     }
 
+    /// #5337 — what goes out now is the last picture, sent again: the owner's
+    /// stage opens its capture again. `false` with no stage, whose pump sends
+    /// nothing while it opens its capture itself.
+    fn the_stage_opens_again(&self) -> bool {
+        self.stage_reopens
+            .as_ref()
+            .is_some_and(crate::capture::stage::Reopening::now)
+    }
+
     /// #5337 — whether `session` still shares this pipeline's picture; if so,
     /// whether the device can be asked for it as a second window now: the owner's
     /// own viewer is there to see the picture too, and a picture goes out, or the
@@ -412,7 +426,8 @@ impl PipelineInner {
     fn shares_with_a_viewer(&self, session: bson::oid::ObjectId) -> Option<bool> {
         let shares = self.followers.iter().any(|f| f.sink.session_id == session);
         let quiet_ms = now_ms().saturating_sub(self.last_fan_out_ms);
-        let shown = quiet_ms < OWNER_WATCH_EVERY.as_millis() as u64
+        let shown = (quiet_ms < OWNER_WATCH_EVERY.as_millis() as u64
+            && !self.the_stage_opens_again())
             || matches!(self.notice, Some(OwnerNotice::Unavailable(_)));
         shares.then(|| shown && a_notice_keeps_the_followers(self.owner_peer_state()))
     }
@@ -1415,6 +1430,23 @@ impl Pipeline {
     #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
     pub fn opens(&self) -> PipelineOpens {
         PipelineOpens(self.wait_teller())
+    }
+
+    /// #5337 — what `capture::stage::start` hands a pump back, unchanged. Where
+    /// a stage runs, this pipeline knows from now on when that opens the capture
+    /// again ([`PipelineInner::the_stage_opens_again`]). Every pump that puts its
+    /// capture on a stage goes through here.
+    #[cfg_attr(
+        not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
+        allow(dead_code)
+    )]
+    pub fn on_a_stage<C>(
+        &self,
+        started: (C, Option<crate::capture::stage::Stage>),
+    ) -> (C, Option<crate::capture::stage::Stage>) {
+        let reopens = started.1.as_ref().map(|stage| stage.reopening());
+        self.inner.lock().unwrap().stage_reopens = reopens;
+        started
     }
 }
 

@@ -5650,8 +5650,8 @@ async fn media_pump_vp9_444_dc(
                 shadow_state = governor.shadow_state(),
                 shadow_measured_bps = ?governor.shadow_measured_bps(),
                 shadow_disagree_pct = ?governor.shadow_disagree_pct(),
-                shadow_pauses = governor.shadow_pauses(),
-                shadow_reason = governor.shadow_reason(),
+                shadow_pauses = governor.shadow_pauses(), shadow_reason = governor.shadow_reason(),
+                viewer_freezes = ?crate::session_telemetry::heartbeat_freezes(session_id, media_window.is_some()), // #4958
                 // FR-135 R4a (#3275), appended: with `frames_captured`, how
                 // often the pump asked its capture, and whether this session
                 // waits in the capture (`capture_wait`) or sleeps here.
@@ -7201,7 +7201,7 @@ async fn media_pump_ffmpeg_dc(
     let mut stage = None;
     if staged && capturer.unavailable().is_none() {
         let (opens, cdc, paths) = (pipeline.opens(), control_dc.clone(), media_paths.clone());
-        (capturer, stage) = capture::stage::start(
+        (capturer, stage) = pipeline.on_a_stage(capture::stage::start(
             capturer,
             target_fps,
             &session_id.to_hex()[18..],
@@ -7223,7 +7223,7 @@ async fn media_pump_ffmpeg_dc(
             Box::new(move |from, to, why| {
                 crate::media_plan::capture_rung(session_id, from, to, why)
             }),
-        );
+        ));
     }
     // P3 — bounded reopen backoff for the capture-error arm (500 ms → 10 s
     // on consecutive failures; quiet spell resets). See `ReopenBackoff`.
@@ -11634,7 +11634,7 @@ pub(crate) fn viewer_counts_decode_errors(val: &serde_json::Value) -> bool {
 
 /// FR-135 R0 (N9-N12, N16) — keep a `rc:decodestat`'s viewer numbers
 /// ([`crate::media_window::ViewerReport`]) in the session's counters, for the
-/// FFmpeg heartbeat's `viewer_*` fields and `rc:session.stats`. With `stats` on
+/// heartbeats' `viewer_*` fields and `rc:session.stats`. With `stats` on
 /// the session's old path (`rc_media_legacy=stats`) nothing is kept, so the
 /// heartbeat and the reading are what they were before R0.
 pub(crate) fn note_viewer_decodestat(

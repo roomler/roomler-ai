@@ -510,6 +510,31 @@ fn legacy_use_is_new(prefix: &str, suffix: &str) -> bool {
     set.insert(format!("{prefix}{suffix}"))
 }
 
+/// Switches of the process, as one cell has them. Dropped, they are what they were, and
+/// another cell can have its own.
+#[cfg(test)]
+pub(crate) struct Switched {
+    _restore: Vec<test_env::Saved>,
+    _one_at_a_time: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Sets each switch to its value for a cell whose tasks read them all the while. Such
+/// cells wait for each other, whatever they set.
+#[cfg(test)]
+pub(crate) fn switched(to: &[(&str, &str)]) -> Switched {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let set = |&(switch, value): &(&str, &str)| {
+        let restore = test_env::Saved::cleared(switch);
+        unsafe { test_env::set(switch, value) };
+        restore
+    };
+    Switched {
+        _restore: to.iter().map(set).collect(),
+        _one_at_a_time: one,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// The one registration this test binary makes. The registry is a

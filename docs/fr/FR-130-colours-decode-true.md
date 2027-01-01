@@ -241,7 +241,7 @@ An FFmpeg-encoded recording carries lever 1's description in its SPS. The openh2
     switch off as no description (§8).
   - **QSV:** its AV1 and H.264 were read by Chrome's decoder in the field. Told nothing, the decoder reports S from
     the bitstream (§8).
-  - **Not read:** VAAPI (no host opens it), and NVIDIA's and AMD's MF encoders (they did not open on neo16).
+  - **Not read:** VAAPI (no host opened it then; the lab's Linux guest opened `h264_vaapi` in the read of 2026-12-22), and NVIDIA's and AMD's MF encoders (they did not open on neo16).
 - [x] **AC3 (green, the field):** on a release carrying P1, per backend family (QSV, NVENC, VideoToolbox, MF or
   openh264, libvpx), the pattern's saturated bars decode within ±2 code values of the pixels as captured, in every
   channel, on the data-channel paths (blit and FSR) and on `<video>`. The greys stay exact, and there is no new

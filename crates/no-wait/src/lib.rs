@@ -24,6 +24,9 @@
 //! ⚠️ One [`Deadline`] covers one pass, not one call, so that ten held files
 //! cost what one does.
 //!
+//! ⚠️ The first change starts a thread, which stays. A library that is unloaded while its
+//! process goes on ends it first ([`end_the_thread`]).
+//!
 //! ⚠️ A file that stays open here is open TWICE, each an open of its own to
 //! read, append or execute, never one handle duplicated: [`keep`] for a call of
 //! Windows, [`Twice`] for a read, an append and a flush of ours.
@@ -69,7 +72,8 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 mod change;
 pub use change::{
-    Answer, CHANGE_HAS, CHANGES_HAVE, change, change_onto, change_while, others_have, to_be_ended,
+    Answer, CHANGE_HAS, CHANGES_HAVE, change, change_onto, change_while, end_the_thread,
+    others_have, to_be_ended,
 };
 mod files;
 pub use files::{

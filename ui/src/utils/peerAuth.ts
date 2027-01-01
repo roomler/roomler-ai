@@ -502,6 +502,10 @@ export async function controllerPublicKey(pair: CryptoKeyPair): Promise<string> 
  * fingerprint (none exists yet). Without a key, or when signing fails, the
  * nonce alone, which the device reads as `absent`: the offer still asks the
  * device to sign its answer either way.
+ *
+ * `label` (#2092) is what this browser calls itself in the device's list of
+ * browsers (`browserLabel`). It goes with the key only, and the signature does
+ * not cover it: the device shows it and decides nothing by it.
  */
 export async function offerAsk(args: {
   nonce: string
@@ -510,7 +514,8 @@ export async function offerAsk(args: {
   userId: string
   offerFingerprint: string
   pair: CryptoKeyPair | null
-}): Promise<{ nonce: string; key?: string; sig?: string }> {
+  label?: string
+}): Promise<{ nonce: string; key?: string; sig?: string; label?: string }> {
   const ask = { nonce: args.nonce }
   if (!args.pair) return ask
   const transcript = peerAuthTranscript(
@@ -527,13 +532,94 @@ export async function offerAsk(args: {
     const sig = new Uint8Array(
       await subtle().sign({ name: 'ECDSA', hash: 'SHA-256' }, args.pair.privateKey, transcript),
     )
-    return { nonce: args.nonce, key: await controllerPublicKey(args.pair), sig: toBase64Url(sig) }
+    return {
+      nonce: args.nonce,
+      key: await controllerPublicKey(args.pair),
+      sig: toBase64Url(sig),
+      ...(args.label ? { label: args.label } : {}),
+    }
   } catch {
     return ask
   }
 }
 
+/**
+ * This browser in a person's words (`Chrome on Windows`), for a list they read
+ * at the device. The order matters: Edge and Opera also say Chrome, and
+ * everything on Chromium also says Safari. iPadOS Safari sends a Mac's user
+ * agent, and no Mac has a touch screen. Pure.
+ */
+export function browserLabel(ua: string, maxTouchPoints = 0): string {
+  const browser = /\b(?:Edg|EdgA|EdgiOS)\//.test(ua)
+    ? 'Edge'
+    : /\bOPR\//.test(ua)
+      ? 'Opera'
+      : /\b(?:Firefox|FxiOS)\//.test(ua)
+        ? 'Firefox'
+        : /\b(?:Chrome|CriOS)\//.test(ua)
+          ? 'Chrome'
+          : /\bSafari\//.test(ua)
+            ? 'Safari'
+            : 'A browser'
+  const system = /\biPhone\b/.test(ua)
+    ? 'iPhone'
+    : /\biPad\b/.test(ua) || (/\bMacintosh\b/.test(ua) && maxTouchPoints > 1)
+      ? 'iPad'
+      : /\bAndroid\b/.test(ua)
+        ? 'Android'
+        : /\bWindows\b/.test(ua)
+          ? 'Windows'
+          : /\bMacintosh\b/.test(ua)
+            ? 'macOS'
+            : /\bCrOS\b/.test(ua)
+              ? 'ChromeOS'
+              : /\bLinux\b/.test(ua)
+                ? 'Linux'
+                : ''
+  return system ? `${browser} on ${system}` : browser
+}
+
 /** `p`, or `null` once `ms` have passed: a key store that hangs must not hold an offer back. */
 export function withinMs<T>(p: Promise<T | null>, ms: number): Promise<T | null> {
   return Promise.race([p, new Promise<null>((resolve) => setTimeout(() => resolve(null), ms))])
+}
+
+/**
+ * How long an offer may wait for this browser's key, from the moment its
+ * reading began. Until #2092 it was 1.5 s from when the peer was ready, with a
+ * new reading at each connect: in a series of 40 connects from one Chrome
+ * on 2026-12-30 that limit ran out five times, and five offers went unsigned.
+ */
+export const BROWSER_KEY_WAIT_MS = 6000
+
+/**
+ * This page's keys: each user's is read once and kept while the page is open,
+ * so only the first connect can meet a slow key store. The answer comes after
+ * `waitMs` at the latest, counted from the start of the reading and not from
+ * the call: a store that never answers holds up one offer and none after it. A
+ * key that comes after that is there for the next call. A reading that found
+ * no key is made again at the next call.
+ */
+export function browserKeys(
+  load: (userId: string) => Promise<CryptoKeyPair | null>,
+  waitMs = BROWSER_KEY_WAIT_MS,
+): (userId: string) => Promise<CryptoKeyPair | null> {
+  const kept = new Map<string, CryptoKeyPair>()
+  const waits = new Map<string, Promise<CryptoKeyPair | null>>()
+  return (userId) => {
+    const pair = kept.get(userId)
+    if (pair) return Promise.resolve(pair)
+    const waiting = waits.get(userId)
+    if (waiting) return waiting
+    const reading = load(userId)
+      .catch(() => null)
+      .then((found) => {
+        if (found) kept.set(userId, found)
+        waits.delete(userId)
+        return found
+      })
+    const wait = withinMs(reading, waitMs)
+    waits.set(userId, wait)
+    return wait
+  }
 }
