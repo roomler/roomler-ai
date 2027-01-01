@@ -7,11 +7,29 @@ permissions: { contents: read }
 env: { GH_TOKEN: "${{ github.token }}" }
 jobs:
   probe:
-    name: probe ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy: { fail-fast: false, matrix: { os: [windows-2025] } }
-    steps:
+    name: probe windows-2025
+    runs-on: windows-2025
+    timeout-minutes: 80
+    steps: &probe
       - uses: actions/checkout@v4
       - shell: powershell
         run: .lab/trigger.ps1
+  own:
+    name: our package
+    needs: probe
+    if: ${{ !cancelled() }}
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        run: for v in 0.4.272 0.4.273; do gh release download agent-v$v -R roomler/roomler-ai -p "roomlerd-$v-perMachine-x86_64-pc-windows-msvc.msi" -D pk; done; sha256sum pk/*
+      - shell: powershell
+        run: .lab/own.ps1
+  before:
+    name: probe windows-2022
+    needs: own
+    if: ${{ !cancelled() }}
+    runs-on: windows-2022
+    timeout-minutes: 80
+    steps: *probe
