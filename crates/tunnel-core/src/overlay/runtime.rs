@@ -63,6 +63,8 @@ use roomler_ai_remote_control::signaling::{ClientMsg, IceServer, NetmapPeer, Ove
 mod begin;
 #[cfg(test)]
 mod begin_tests;
+#[cfg(test)]
+mod derp_word_tests;
 mod establish;
 #[cfg(test)]
 mod exit_servers_tests;
@@ -2992,6 +2994,7 @@ impl OverlayRuntime {
                 // and dialing one was the rx=0 QUIC rendezvous bug. One
                 // resolve at startup; empty (DNS failure) = legacy pick.
                 r.set_coturn_ips(direct::resolve_stun_worker_ips(&network.stun_urls).await);
+                r.set_takes_unanswered(network.takes_derp_unanswered);
                 Some(r)
             }
             CarrierMode::Direct(_) => None,
@@ -3032,6 +3035,8 @@ impl OverlayRuntime {
             super::direct::netcheck_enabled() && matches!(self.mode, CarrierMode::Relay);
         let mut netcheck_next = Instant::now() + super::netcheck::NETCHECK_STARTUP_DELAY;
         let mut netcheck_pending = false;
+        // #5321 — the first measurement reads `/derp` before its time to connect is over.
+        let mut derp_look = super::netcheck::DerpLook::after_start(Instant::now());
         // The measurement clock — deliberately NOT the warm tick (see the
         // netcheck select arm): 15 s granularity against the minutes-scale
         // `netcheck_next` schedule.
@@ -4334,6 +4339,11 @@ impl OverlayRuntime {
                         info!("netcheck: dialer-role conviction — immediate re-measure scheduled");
                         netcheck_next = now;
                     }
+                    let derp_ws_ok = relay.as_ref().is_some_and(|r| r.derp_ws_alive());
+                    if derp_look.is_due(now, derp_ws_ok) {
+                        info!(derp_ws_ok, "netcheck: /derp is not as the first measurement read it — measuring once more");
+                        netcheck_next = now;
+                    }
                     if !netcheck_pending && now >= netcheck_next {
                         netcheck_pending = true;
                         netcheck_next = now + super::netcheck::NETCHECK_INTERVAL;
@@ -4556,6 +4566,10 @@ impl OverlayRuntime {
                         }
                         // #3359 — a block the org has grown since is recorded too.
                         crate::overlay_footprint::note_v4_nets(&org_blocks(&new_network));
+                        // #5321 — the server this joined may be another release than before.
+                        if let Some(r) = relay.as_mut() {
+                            r.set_takes_unanswered(new_network.takes_derp_unanswered);
+                        }
                         #[cfg(test)]
                         {
                             let stall = self.test_netmap_stall_ms.load(std::sync::atomic::Ordering::Relaxed);
@@ -4720,6 +4734,7 @@ impl OverlayRuntime {
                                 .as_ref()
                                 .map(|r| r.derp_ws_alive())
                                 .unwrap_or(false);
+                            derp_look.measured(derp_ws_ok);
                             let own_ips: Vec<std::net::IpAddr> = srflx_advertised
                                 .iter()
                                 .filter_map(|e| e.parse::<SocketAddr>().ok())
@@ -4874,8 +4889,9 @@ impl OverlayRuntime {
                         // P3 PR-A — annotate the pinned window in the monitor
                         // (relay-Q resets; direct decisions unaffected — the
                         // pin stays a server-side OVERRIDE, never scored).
-                        self.shadow(|s| s.mon.on_forced_derp(&peer_node_id, Duration::from_millis(ttl_ms), Instant::now()));
-                        if let Some(r) = relay.as_mut() {
+                        let pin = Duration::from_millis(ttl_ms);
+                        self.shadow(|s| s.mon.on_forced_derp(&peer_node_id, pin, Instant::now()));
+                        if let Some(r) = relay.as_mut().filter(|r| !r.ends_nothing(&peer_node_id, pin)) {
                             // P7 — a UDP-capable node skipped the startup
                             // `/derp` open; open it now, through the
                             // coordinator's opener (at-most-once, #2992),
@@ -4902,7 +4918,6 @@ impl OverlayRuntime {
                                 &peer_node_id, &mut wg, &mut by_node, r,
                                 &mut upgrade_probes, &mut relay_bq,
                             ).await;
-                            let pin = Duration::from_millis(ttl_ms);
                             let link = self.pin_to_derp(
                                 &mut wg, &mut by_node, &tun, r, &current_peers,
                                 peer_node_id, pin, derp_url.as_deref(),
@@ -9708,6 +9723,7 @@ mod tests {
             nameservers: vec![],
             self_name: None,
             stun_urls: vec![],
+            takes_derp_unanswered: false,
         }
     }
     pub(super) fn peer(kp: &WgKeypair, ip: &str) -> NetmapPeer {
