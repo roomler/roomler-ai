@@ -27,9 +27,9 @@ twice (2026-08-07 and 2026-08-09); the verb existed both times.
 
 **What reaches that log.** The daemon keeps lines by `RUST_LOG` when its environment
 sets one, and otherwise by its default: `roomlerd` and `tunnel_core` at INFO,
-everything else at WARN (`crates/agent-core/src/logging.rs:472`). Either way it then
+everything else at WARN (`crates/agent-core/src/logging.rs:503`). Either way it then
 keeps INFO from two targets that no shipped unit names
-(`crates/agent-core/src/logging.rs:567`, #1928):
+(`crates/agent-core/src/logging.rs:598`, #1928):
 
 | Target | Its INFO lines |
 |---|---|
@@ -42,9 +42,9 @@ directive for the target, for a module under it or for any prefix of its name
 `RUST_LOG=debug` still logs both at DEBUG, and `roomler_localapi=off` keeps the crate
 silent. An empty or wholly invalid `RUST_LOG` is left alone too: `EnvFilter` then
 logs ERROR from every target. Three directives are added whatever the spec says:
-`turn::client::relay_conn=error` (`crates/agent-core/src/logging.rs:510`),
-`tunnel_core::overlay::sockbuf=info` (`crates/agent-core/src/logging.rs:521`) and
-`tunnel_core::overlay::route_guard=info` (`crates/agent-core/src/logging.rs:533`), the
+`turn::client::relay_conn=error` (`crates/agent-core/src/logging.rs:541`),
+`tunnel_core::overlay::sockbuf=info` (`crates/agent-core/src/logging.rs:552`) and
+`tunnel_core::overlay::route_guard=info` (`crates/agent-core/src/logging.rs:564`), the
 target of the overlay route guard's INFO lines (#4380, #5318,
 [overlay-communication.md §8](overlay-communication.md#8-failure-handling)).
 
@@ -118,7 +118,7 @@ answers `rc:rpc.cancel` with an `rc:rpc.result` carrying `error`
 the command has reached. On an agent from the release that carries this change
 (FR-163 P2), a question still waiting on the device's person is withdrawn and
 its panel taken down, and a command approved and not started does not start
-(`withdraw_exec`, [`signaling.rs:10441`](../agents/roomlerd/src/signaling.rs#L10441)).
+(`withdraw_exec`, [`signaling.rs:10443`](../agents/roomlerd/src/signaling.rs#L10443)).
 Its SYSTEM service keeps each cancel for as long as a request may run, the last
 256 of them, so a command it claims after its cancel does not start either, and
 its result says the caller cancelled it (`cancelled_first`,
@@ -911,7 +911,7 @@ flowchart TD
   bundle. What ran in an SSH session is not.
 - **A command's id is on the disk before the command starts**, so a command that ends
   its daemon is named too. It waits for that at most half a second
-  (`EXEC_WAIT`, `agents/roomlerd/src/last_run.rs:69`): on a disk that does not answer,
+  (`EXEC_WAIT`, `agents/roomlerd/src/last_run.rs:511`): on a disk that does not answer,
   each command starts that much later and may be missing from the line.
 - **The first start of a release that keeps the note says nothing**, and neither does
   one after an older release ran in between.
@@ -971,7 +971,7 @@ sequenceDiagram
 
 A server older than FR-168 drops the request it does not know, and the daemon's
 call ends after 60 s with "it may predate `roomler update push`"
-(`agents/roomlerd/src/localapi_state.rs:2496`). The leg needs no capability gate
+(`agents/roomlerd/src/localapi_state.rs:2498`). The leg needs no capability gate
 in the other direction: the origin asks, and only a daemon that knows the verb
 sends it.
 
@@ -983,7 +983,7 @@ spawned from the origin's read loop (`crates/modules/fleet/src/socket.rs:853`).
 
 | # | Gate | Refusal | Rows written | Anchor |
 |---|---|---|---|---|
-| 0 | The LocalAPI caller: `person_may` answers false, as for `ExecRemote`, so only the system socket (root, SYSTEM, the daemon's administrators) reaches the verb | an `Error` on the pipe | none (the server never hears it) | `crates/localapi/src/lib.rs:4108` |
+| 0 | The LocalAPI caller: `person_may` answers false, as for `ExecRemote`, so only the system socket (root, SYSTEM, the daemon's administrators) reaches the verb | an `Error` on the pipe | none (the server never hears it) | `crates/localapi/src/lib.rs:4179` |
 | 1 | `rc.update_request` (`ROOMLER__RC__UPDATE_REQUEST`), **off** by default | `disabled` | none | `update_push.rs:946` |
 | 2 | One request per origin per 60 s (`REQUEST_WINDOW`, `:98`), charged before anything in the request is read, keyed by the socket's own origin | `rate_limited` | one per origin per window, however many frames (`RequestLimiter`, `:117`) | `:964` |
 | 3a | At most 1,000 named targets as sent (`MAX_TARGETS`, `:101`), the bulk route's page | `too_many_targets` | one | `:980` |
@@ -1093,7 +1093,7 @@ only to a flagged origin (`crates/api/src/routes/agent_self.rs:235`): the word
 names a peer's live work, which only a push's origin needs. The rows are the
 ones the origin's netmap carries, and always its own. The daemon serves the
 words on its system socket only: the person socket's `person_view` drops them
-from every row (`crates/localapi/src/lib.rs:4164`), so `roomler devices` run
+from every row (`crates/localapi/src/lib.rs:4235`), so `roomler devices` run
 by the person at a flagged device lists no peer's live work.
 
 ### Using it

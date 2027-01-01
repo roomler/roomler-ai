@@ -372,7 +372,7 @@ each socket's `rb`. Linux reports twice the request, so a carrier socket shows
 daemon logs the granted sizes once per socket (*"overlay: carrier socket
 buffers"*) whatever `RUST_LOG` says. The packaged Linux units set
 `RUST_LOG=roomlerd=info,warn`, which drops `tunnel_core` INFO, so the logger
-appends this one target on its own (`crates/agent-core/src/logging.rs:521`). On
+appends this one target on its own (`crates/agent-core/src/logging.rs:552`). On
 Windows that line is the only evidence of the size.
 
 ⚠️ **A per-user Linux install gains nothing until the host allows it.** It runs
@@ -750,7 +750,7 @@ does instead:
   `firewall-cmd --info-zone` ([`hostfw.rs:45`](../crates/tunnel-core/src/overlay/hostfw.rs#L45))
   or `ufw status verbose` ([`hostfw.rs:130`](../crates/tunnel-core/src/overlay/hostfw.rs#L130)).
 - `roomler status` prints it only when the firewall limits what a mesh peer
-  reaches ([`localclient.rs:3272`](../agents/roomler-cli/src/localclient.rs#L3272)):
+  reaches ([`localclient.rs:3313`](../agents/roomler-cli/src/localclient.rs#L3313)):
 
   ```text
     host fw     firewalld has roomler0 in no zone, so the default zone public applies: mesh peers reach only dhcpv6-client, ssh here
@@ -1834,7 +1834,7 @@ match this node`), and an org-relay grant that needs them is refused.
     are said on a target of their own, `tunnel_core::overlay::route_guard`
     (`ROUTE_GUARD_LOG`, `crates/tunnel-core/src/overlay/mod.rs:137`), which
     the daemon's log filter keeps at INFO whatever `RUST_LOG` says
-    (`crates/agent-core/src/logging.rs:533`), as FR-110 does for `sockbuf`
+    (`crates/agent-core/src/logging.rs:564`), as FR-110 does for `sockbuf`
     ([fleet-rpc.md](fleet-rpc.md)). The Linux package's units and the macOS
     package's LaunchAgent set `RUST_LOG=roomlerd=info,warn`, which drops every
     other `tunnel_core` INFO and, until #4380, dropped these two as well; the
@@ -2038,8 +2038,8 @@ match this node`), and an org-relay grant that needs them is refused.
   So the child usually exits before the daemon's run loop has heard the stop,
   and #1867's WARN used to go out on every restart. The daemon now marks its
   stop as the first thing each arm of `run`'s shutdown `select!` does
-  (`roomlerd::note_stopping`, `agents/roomlerd/src/app.rs:6372`, `:6410`,
-  `:6422`). After the child exits, the supervisor waits out the first part of
+  (`roomlerd::note_stopping`, `agents/roomlerd/src/app.rs:6387`, `:6425`,
+  `:6437`). After the child exits, the supervisor waits out the first part of
   the backoff, at most 1 s (`STOP_GRACE`,
   `crates/tunnel-core/src/overlay/netstate.rs:1780`), before it says anything:
 
@@ -2628,7 +2628,7 @@ to a third, with a live SSH session on it, while `roomler peers` on each printed
 control socket was down, under a rule written before the runtime outlived it.
 
 Each org's list is now decided by that org's own control socket and runtime (`fn peers`,
-`agents/roomlerd/src/localapi_state.rs:1390`, through `Listing`, `:2908`):
+`agents/roomlerd/src/localapi_state.rs:1392`, through `Listing`, `:2910`):
 
 | That org's control socket | Its overlay runtime | Listed |
 |---|---|---|
@@ -2642,9 +2642,9 @@ Each org's list is now decided by that org's own control socket and runtime (`fn
   `overlay::runtime_alive` (`agents/roomlerd/src/overlay.rs:124`): the tenant's
   runtime slot exists and its event channel is open. The daemon builds its
   LocalAPI state only with that probe (`DaemonState::for_daemon`,
-  `localapi_state.rs:615`, from `agents/roomlerd/src/app.rs:5729`); the
+  `localapi_state.rs:615`, from `agents/roomlerd/src/app.rs:5744`); the
   constructor without one is test-only.
-- **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1113`) is
+- **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1184`) is
   additive. Its `since_ms` is when this device lost that socket, stamped by the
   connection's guard before its flag drops
   (`agents/roomlerd/src/signaling.rs:1152`); the server's last frame came at most
@@ -2664,7 +2664,7 @@ Each org's list is now decided by that org's own control socket and runtime (`fn
   so by its label the next org to take it was shown the left org's peers.
 - **What reads it.** `roomler peers` prints the rows as it always did, then one
   line per org whose socket is down and which columns are live
-  (`control_down_lines`, `agents/roomler-cli/src/localclient.rs:3446`):
+  (`control_down_lines`, `agents/roomler-cli/src/localclient.rs:3541`):
 
   ```
     control plane unreachable (lost 12m ago): peers listed from what this device's mesh still holds.

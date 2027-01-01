@@ -245,7 +245,7 @@ A start dials the address at which its server answered last, when the lookup of 
   of before. That does no harm.
 - **Every system has it.** The fault was read on Windows, but a silent DNS server at a start does the same everywhere.
 - **What it does not reach.** A start that stands before it dials. In one of ten starts with steps 1 to 3 and this one,
-  the registration for Windows' sleep notices (`app.rs:5977`), a call on the start's path, came back after 65 s, with
+  the registration for Windows' sleep notices (`app.rs:5992`), a call on the start's path, came back after 65 s, with
   the load's end; in the other nine within 1 ms. Step 9 has it since.
 
 ### Old and new versions together

@@ -242,7 +242,7 @@ flowchart TB
 | Unit | What it holds | What to know |
 |---|---|---|
 | `src/bin/roomlerd.rs` | `one_row_home::answer_if_asked()`, then `roomlerd::app::main()` | It must never poll a library future. The code of an async tree is emitted where it is polled, so a runtime here would compile the whole daemon a second time |
-| `src/app.rs` | the CLI's parse, `main` for each system (`app.rs:1593`, `:1684`), the runtime and `daemon_main` (`:1850`) | It was `src/main.rs`. `extern crate self as roomlerd;` (`lib.rs:23`) keeps its `roomlerd::` paths valid. Its tests run under `cargo test --lib`; as a binary's they ran in no lane |
+| `src/app.rs` | the CLI's parse, `main` for each system (`app.rs:1593`, `:1686`), the runtime and `daemon_main` (`:1852`) | It was `src/main.rs`. `extern crate self as roomlerd;` (`lib.rs:23`) keeps its `roomlerd::` paths valid. Its tests run under `cargo test --lib`; as a binary's they ran in no lane |
 | `src/lib.rs` and its modules | everything else | It re-exports `roomler-node-core` under the old `crate::` paths (`lib.rs:35`) |
 | `roomler-node-core` | the parts the companion needs too | A new part that both need goes here, never into a second copy |
 
@@ -269,7 +269,7 @@ critical path would reopen it.
 6. **It joins every table with its first commit:** `CLIENT_PATHS` and `CLIENT_CRATES`
    (`scripts/licence-classes.sh:48`, `:110`), the MPL-2.0 header, and a CI step that names its tests.
 7. **Its name decides whether it logs.** The default filter shows INFO for `roomlerd` and for the few other
-   prefixes it names (`crates/agent-core/src/logging.rs:496`), and warnings for the rest. A crate whose
+   prefixes it names (`crates/agent-core/src/logging.rs:527`), and warnings for the rest. A crate whose
    name does not start with one of them loses its INFO lines on every device, without an error.
 
 ## The native stack on an enrolled machine
