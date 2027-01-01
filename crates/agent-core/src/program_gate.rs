@@ -74,6 +74,7 @@ const HAND_ON: &[(&str, &str)] = &[
         "keep_named_in",
     ),
     ("crates/tunnel-core/src/overlay/dns.rs", "run_change"),
+    ("crates/tunnel-core/src/start.rs", "output_ended_within"),
     ("crates/tunnel-core/src/start.rs", "output_kept_within"),
 ];
 

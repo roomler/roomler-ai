@@ -99,6 +99,7 @@ pub(crate) struct Again {
 impl Again {
     const FIRST: Duration = Duration::from_secs(5);
     /// The most between two tries.
+    #[cfg(any(feature = "overlay", test))]
     pub(crate) const MOST: Duration = Duration::from_secs(5 * 60);
 
     #[cfg(any(feature = "overlay", test))]
@@ -212,6 +213,56 @@ pub(crate) fn output_kept_within(command: &mut Command, asks: Duration) -> Resul
         return answer;
     }
     roomler_no_wait::output_kept(command, roomler_no_wait::Deadline::after(asks))
+}
+
+/// [`output_kept_within`] of a program that may never end. At `most` it is ended, its
+/// end is waited for, and that is an error of the kind `TimedOut`.
+#[cfg(windows)]
+pub(crate) fn output_ended_within(
+    command: &mut Command,
+    asks: Duration,
+    most: Duration,
+) -> Result<Output> {
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+    use std::process::Stdio;
+    use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+    use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+    #[cfg(test)]
+    if let Some(answer) = stand_in(command) {
+        return answer;
+    }
+    let command = command.stdin(Stdio::null());
+    let mut child = roomler_no_wait::spawn_kept(
+        command.stdout(Stdio::piped()).stderr(Stdio::piped()),
+        roomler_no_wait::Deadline::after(asks),
+    )?;
+    // What it writes is read while it runs, so its end is another thread's to see to.
+    let most = u32::try_from(most.as_millis()).unwrap_or(u32::MAX - 1);
+    let ends = child.as_handle().try_clone_to_owned().and_then(|program| {
+        std::thread::Builder::new()
+            .name("roomler-program-end".into())
+            .spawn(move || {
+                let program = program.as_raw_handle();
+                // SAFETY: a handle of this thread's own, open until it ends.
+                unsafe {
+                    let late = WaitForSingleObject(program, most) == WAIT_TIMEOUT;
+                    late && TerminateProcess(program, 1) != 0
+                }
+            })
+    });
+    let ends = match ends {
+        Ok(ends) => ends,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
+    let ended = child.wait_with_output();
+    if ends.join().unwrap_or(false) {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    ended
 }
 
 /// `Command::spawn` of a [`system_command`].
@@ -407,6 +458,37 @@ mod tests {
         let out = output_kept(&mut Command::new(&copy)).expect("it is free");
         assert!(out.status.success() && !out.stdout.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A program that never ends is ended at the bound, and is gone when the call comes
+    /// back. One that ends by itself says what it says, more than a pipe holds too.
+    #[test]
+    fn a_program_that_never_ends_is_ended() {
+        let asks = Duration::from_secs(20);
+        let run = |name: &str, args: &[&str], most: Duration| {
+            let mut command = Command::new(roomler_no_wait::windows_tool(name));
+            output_ended_within(command.args(args), asks, most)
+        };
+        let from = Instant::now();
+        let never = run(
+            "ping.exe",
+            &["-t", "-w", "50", "127.0.0.1"],
+            Duration::from_millis(500),
+        );
+        assert_eq!(never.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(from.elapsed() >= Duration::from_millis(500));
+        assert!(from.elapsed() < Duration::from_secs(20), "{from:?}");
+
+        let most = Duration::from_secs(60);
+        let much = run(
+            "cmd.exe",
+            &["/c", "for /l %i in (1,1,2000) do @echo %i"],
+            most,
+        );
+        let much = much.expect("it ended by itself");
+        assert!(much.status.success() && much.stdout.len() > 8 * 1024);
+        let refused = run("cmd.exe", &["/c", "exit 7"], most);
+        assert_eq!(refused.expect("it ran").status.code(), Some(7));
     }
 
     /// A call with a limit of its own asks for that long, not for the start's own time.

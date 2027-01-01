@@ -96,10 +96,9 @@ impl UdpInAllowRule {
         std::env::current_exe().ok().map(|p| Self::for_exe(&p))
     }
 
-    /// `netsh advfirewall firewall delete rule name=<name>` — by display
-    /// name, which is what netsh offers. Run BEFORE the add: netsh dedupes
-    /// nothing, so the delete is what makes the pair idempotent, and it is
-    /// also what refreshes a stale program path after a moved install.
+    /// `netsh advfirewall firewall delete rule name=<name>`: every rule of our
+    /// name goes, the right one too. Only for what
+    /// [`Self::netsh_delete_other_args`] cannot tell from ours ([`calls_due`]).
     pub fn netsh_delete_args(&self) -> Vec<String> {
         vec![
             "advfirewall".into(),
@@ -108,6 +107,14 @@ impl UdpInAllowRule {
             "rule".into(),
             format!("name={}", self.name),
         ]
+    }
+
+    /// [`Self::netsh_delete_args`] with `program=<program>`: a rule of our name for
+    /// another program, as a moved install leaves one.
+    pub fn netsh_delete_other_args(&self, program: &str) -> Vec<String> {
+        let mut args = self.netsh_delete_args();
+        args.push(format!("program={program}"));
+        args
     }
 
     /// `netsh advfirewall firewall add rule name=<name> dir=in action=allow
@@ -348,26 +355,78 @@ pub fn prompt_block_rules_for_program_with<'a>(
         .collect()
 }
 
-/// Is the store's copy of `rule` exactly what [`UdpInAllowRule::netsh_add_args`]
-/// writes — present once, Allow, In, UDP, our program, Active, all profiles,
-/// no clause netsh did not write? The per-bring-up self-heal skips its
-/// delete+add when this holds: that pair is not atomic, and in the gap between
-/// the two an attended worker's next off-loopback bind has no rule for its
-/// path — the #1698 prompt again. Anything unexpected reads as NOT current
-/// (→ delete+add, the pre-#1698 behaviour), so a wrong answer here can only
-/// cost a netsh spawn, never a rule.
-pub fn rule_is_current(store: &[StoredRule], rule: &UdpInAllowRule) -> bool {
-    rule_is_current_with(store, rule, |k| {
+/// One `netsh` of [`calls_due`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Call {
+    /// Our rule is added.
+    Add,
+    /// The rules of our name for this other program go. Whenever it takes effect, ours
+    /// stays.
+    DeleteOther(String),
+    /// Every rule of our name goes, the right one too. So an [`Call::Add`] follows, and
+    /// only once this one has ended.
+    DeleteAll,
+}
+
+/// What is left to do until exactly `rule` stands, in this order. Nothing where it does:
+/// present, Allow, In, UDP, our program, Active, all profiles, no clause `netsh` did not
+/// write ([`UdpInAllowRule::netsh_add_args`]), and no other rule of its name.
+///
+/// #5584 — a `netsh` that nobody waits for any more goes on by itself, and on a busy
+/// computer it takes effect a minute later. So a missing rule is added with no delete
+/// before it, and one for another program is taken out by that program: neither can take
+/// out a rule that was made meanwhile. That holds beside a second writer too, which is
+/// another process (the service, and its worker's overlay).
+///
+/// The same rule twice is no fault: two writers that each found none leave it so, and it
+/// lets in what it lets in once.
+///
+/// `store`: `None` where it cannot be read. That says nothing of the rule, so it is
+/// written anew.
+pub fn calls_due(store: Option<&[StoredRule]>, rule: &UdpInAllowRule) -> Vec<Call> {
+    calls_due_with(store, rule, |k| {
         std::env::var_os(k).map(|v| v.to_string_lossy().into_owned())
     })
 }
 
-/// [`rule_is_current`] with an injected `%VAR%` lookup.
-pub fn rule_is_current_with(
-    store: &[StoredRule],
+/// [`calls_due`] with an injected `%VAR%` lookup.
+pub fn calls_due_with(
+    store: Option<&[StoredRule]>,
     rule: &UdpInAllowRule,
     lookup: impl Fn(&str) -> Option<String>,
-) -> bool {
+) -> Vec<Call> {
+    let anew = vec![Call::DeleteAll, Call::Add];
+    let Some(store) = store else {
+        return anew;
+    };
+    let program = |p: &str| normalize_program_path_with(p, &lookup);
+    let ours = program(&rule.program);
+    let (mut stands, mut others) = (false, Vec::new());
+    for r in store {
+        if r.display_name.as_deref() != Some(rule.name.as_str()) {
+            continue;
+        }
+        match r.program.as_deref() {
+            Some(theirs) if program(theirs) != ours => {
+                let other = Call::DeleteOther(theirs.to_string());
+                if !others.contains(&other) {
+                    others.push(other);
+                }
+            }
+            Some(_) if is_as_added(r) => stands = true,
+            // Ours, and somebody changed it, or a rule for every program.
+            _ => return anew,
+        }
+    }
+    if !stands {
+        others.insert(0, Call::Add);
+    }
+    others
+}
+
+/// Whether a stored rule is, but for its name and its program, what
+/// [`UdpInAllowRule::netsh_add_args`] writes.
+fn is_as_added(r: &StoredRule) -> bool {
     // The keys `netsh … add rule` writes for our argument list, plus the
     // optional ones a harmless edit adds. A key outside this set is a
     // clause (port, address, interface, security) that narrows the rule.
@@ -382,34 +441,19 @@ pub fn rule_is_current_with(
         "embedctxt",
         "profile",
     ];
-    let named: Vec<&StoredRule> = store
-        .iter()
-        .filter(|r| r.display_name.as_deref() == Some(rule.name.as_str()))
-        .collect();
-    let [r] = named.as_slice() else {
-        return false;
-    };
-    if r.keys
-        .iter()
-        .any(|k| !EXPECTED_KEYS.contains(&k.to_ascii_lowercase().as_str()))
-    {
-        return false;
-    }
+    let narrowed = |k: &String| !EXPECTED_KEYS.contains(&k.to_ascii_lowercase().as_str());
     let all_profiles = r.profiles.is_empty() || {
         let mut p: Vec<String> = r.profiles.iter().map(|s| s.to_ascii_lowercase()).collect();
         p.sort();
         p.dedup();
         p == ["domain", "private", "public"]
     };
-    r.action == Some(Action::Allow)
+    !r.keys.iter().any(narrowed)
+        && r.action == Some(Action::Allow)
         && r.direction == Some(Direction::In)
         && r.protocol == Some(17)
         && r.active == Some(true)
         && all_profiles
-        && r.program.as_deref().is_some_and(|p| {
-            normalize_program_path_with(p, &lookup)
-                == normalize_program_path_with(&rule.program, &lookup)
-        })
 }
 
 /// `Remove-NetFirewallRule -PolicyStore PersistentStore -Name @(<ids…>)
@@ -464,7 +508,10 @@ pub use win::*;
 mod win {
     use super::*;
     use std::process::Output;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
+
+    use crate::start::Again;
 
     use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
@@ -483,9 +530,8 @@ mod win {
     pub enum RunError {
         /// The program could not be started (or the helper thread could not).
         Spawn(std::io::Error),
-        /// The deadline passed. The child is left to finish on its own —
-        /// netsh and PowerShell always do — so its effect still lands, late;
-        /// callers log it as such.
+        /// Nobody waits any longer. The child is not ended, so its effect still
+        /// lands, late; callers log it as such.
         TimedOut,
     }
 
@@ -513,13 +559,6 @@ mod win {
     ) -> Result<Output, RunError> {
         let mut cmd = crate::start::system_command(program);
         cmd.args(args);
-        #[cfg(test)]
-        if let Some(answer) = crate::start::stand_in(&cmd) {
-            return answer.map_err(|e| match e.kind() {
-                std::io::ErrorKind::TimedOut => RunError::TimedOut,
-                _ => RunError::Spawn(e),
-            });
-        }
         let asks = timeout.saturating_sub(NOT_STARTED_IS_HEARD);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
@@ -554,309 +593,578 @@ mod win {
         format!("{}…", &s[..cut])
     }
 
-    /// What [`ensure_udp_in_allow`] achieved.
+    /// What [`ensure_udp_in_allow_where_missing`] achieved while its caller waited.
     #[derive(Debug)]
     pub enum EnsureOutcome {
         /// `netsh add` returned success — the rule exists with our path.
         Installed,
-        /// `netsh add` ran and refused (unelevated, or a firewall service
+        /// `netsh` ran and refused (unelevated, or a firewall service
         /// that will not take local rules).
-        AddFailed { status: Option<i32>, stderr: String },
-        /// netsh could not be run, or did not answer within the deadline.
+        Refused { status: Option<i32>, stderr: String },
+        /// `netsh` could not be run, or has not answered yet. The rule is made as soon
+        /// as it can be.
         Failed(RunError),
+        /// This process is at it already, for another caller.
+        UnderWay,
     }
 
-    /// delete + add, each `netsh` call bounded by `per_call_timeout`. A
-    /// delete that fails is the normal first-run case (no such rule) and is
-    /// ignored; a delete that TIMES OUT skips the add — netsh is unhealthy
-    /// and a second wait buys nothing. So does one that was not started: the rule
-    /// that stands stays alone.
-    ///
-    /// Where a call was not started, or not heard of in its time
-    /// ([`EnsureOutcome::Failed`]), the rule can be missing, so a thread makes it as
-    /// soon as it can ([`make_the_rule_later`]).
-    pub fn ensure_udp_in_allow(rule: &UdpInAllowRule, per_call_timeout: Duration) -> EnsureOutcome {
-        let made = make_the_rule(rule, per_call_timeout);
-        if let EnsureOutcome::Failed(e) = &made {
-            let timed_out = matches!(e, RunError::TimedOut);
-            make_the_rule_later(rule.clone(), per_call_timeout, timed_out);
-        }
-        made
+    /// Who asks for the rule, and so how far [`until_it_stands`] goes for it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum AskedBy {
+        /// The service, once a start. It is SYSTEM and has every right, so a refusal is a
+        /// firewall service that is not there yet, and it is tried again. It also looks
+        /// [twice more](LOOKS_AGAIN) whether the rule still stands.
+        Service,
+        /// A worker or a client, for each adapter that comes up. It may have no rights,
+        /// and then the next answer is the same one.
+        Overlay,
     }
 
-    /// [`ensure_udp_in_allow`], but only where the store does not already hold exactly
-    /// our rule. `None`: it does, and nothing ran.
+    /// How long a `netsh` may take before it is ended. Far above any load that was
+    /// measured: a late one is progress, and this is for one that never comes back and
+    /// would be the last for the life of this process.
+    const NETSH_ENDS: Duration = Duration::from_secs(10 * 60);
+
+    /// The waits before the later looks, so about 1 and 10 minutes after the rule stood.
+    /// A delete that nobody waits for can still take it out: of a service that ended
+    /// between its delete and its add, or of a version before #5584 at the update.
+    const LOOKS_AGAIN: [Duration; 2] = [Duration::from_secs(60), Duration::from_secs(9 * 60)];
+
+    /// Whether the one thread of [`ensure_udp_in_allow_where_missing`] is there.
+    static AT_WORK: AtomicBool = AtomicBool::new(false);
+
+    /// See to it that exactly our rule stands ([`calls_due`]), and wait `waits` for it at
+    /// most. `None`: it stands, and nobody has to wait.
     ///
-    /// #3473 — a rule that stands is not taken out to be made again. A `netsh` that
-    /// was not heard of in its time goes on by itself, so on a loaded computer its
-    /// delete took effect long after the add had been left out: 30 starts of 30 began
-    /// with the right rule and ended without it.
+    /// What is to do is done on a thread of its own, one a process: our rule is the only
+    /// one. It runs one `netsh` at a time and waits for the end of each, however long a
+    /// busy computer takes (#5584). Two beside each other could land in any order, and
+    /// the delete of one try took out the rule of the next. Only the caller stops
+    /// waiting.
     pub fn ensure_udp_in_allow_where_missing(
         rule: &UdpInAllowRule,
-        per_call_timeout: Duration,
+        waits: Duration,
+        by: AskedBy,
     ) -> Option<EnsureOutcome> {
-        let present = current_rule_present(rule);
-        where_missing(present, || ensure_udp_in_allow(rule, per_call_timeout))
-    }
-
-    /// A store that could not be read says nothing about the rule, so it is written.
-    fn where_missing(
-        present: Option<bool>,
-        ensure: impl FnOnce() -> EnsureOutcome,
-    ) -> Option<EnsureOutcome> {
-        (present != Some(true)).then(ensure)
-    }
-
-    /// Try [`make_the_rule`] until the rule stands, less often each time
-    /// ([`crate::start::Again`]), on a thread of its own. One of them a process: its
-    /// rule is the only one.
-    fn make_the_rule_later(rule: UdpInAllowRule, per_call_timeout: Duration, timed_out: bool) {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static AT_WORK: AtomicBool = AtomicBool::new(false);
-        if AT_WORK.swap(true, Ordering::SeqCst) {
-            return;
+        let due = calls_due(read_local_store().ok().as_deref(), rule);
+        // A rule of ours that stands beside an old one is as good as alone.
+        let missing = due.contains(&Call::Add);
+        if due.is_empty() && by == AskedBy::Overlay {
+            return None;
         }
-        let begun = crate::start::later("roomler-winfw-later", move |waits| {
-            let stands = || current_rule_present(&rule) == Some(true);
-            match until_it_stands(&rule, per_call_timeout, timed_out, stands, waits) {
-                None => tracing::info!(rule = %rule.name, "firewall: the inbound-UDP rule stands"),
-                Some(made) => {
-                    tracing::info!(rule = %rule.name, ?made, "firewall: the inbound-UDP rule was tried again");
+        if AT_WORK.swap(true, Ordering::SeqCst) {
+            return missing.then_some(EnsureOutcome::UnderWay);
+        }
+        let (says, heard) = std::sync::mpsc::channel();
+        let (ours, asks) = (rule.clone(), waits.saturating_sub(NOT_STARTED_IS_HEARD));
+        let begun = crate::start::later("roomler-winfw", move |waits| {
+            until_it_stands(&ours, asks, by, waits, |made| {
+                // Where nobody waits any more, this is who says it.
+                if let Err(unheard) = says.send(made) {
+                    let (rule, made) = (&ours.name, unheard.0);
+                    tracing::info!(%rule, ?made, "firewall: the inbound-UDP rule, behind the start");
                 }
-            }
+            });
             AT_WORK.store(false, Ordering::SeqCst);
         });
         if !begun {
             AT_WORK.store(false, Ordering::SeqCst);
+            let no_thread = std::io::Error::other("no thread for it");
+            return missing.then_some(EnsureOutcome::Failed(RunError::Spawn(no_thread)));
         }
+        if !missing {
+            return None;
+        }
+        let made = heard.recv_timeout(waits);
+        Some(made.unwrap_or(EnsureOutcome::Failed(RunError::TimedOut)))
     }
 
-    /// How many calls in a row may go unheard before no more are made: each leaves a
-    /// child behind, and `netsh` does not answer on this host.
-    const UNHEARD: u32 = 3;
-
-    /// `None` where the rule stands with nothing done. Each try looks first.
-    /// `timed_out` says it of the try before the first of these.
+    /// [`make`] until exactly our rule stands. The next try comes after twice as long each
+    /// time ([`Again`]), with no end to that: soon where a busy computer had its `netsh`
+    /// in use, and once in some days where it never runs. `says` hears of each add that
+    /// worked and of each try that did not.
     fn until_it_stands(
         rule: &UdpInAllowRule,
-        per_call_timeout: Duration,
-        timed_out: bool,
-        stands: impl Fn() -> bool,
+        asks: Duration,
+        by: AskedBy,
         waits: impl Fn(Duration),
-    ) -> Option<EnsureOutcome> {
-        let mut again = crate::start::Again::default();
-        let mut unheard = u32::from(timed_out);
-        // A delete that timed out can still take effect, so the first look behind one
-        // does not count.
-        let mut late = timed_out;
+        says: impl Fn(EnsureOutcome),
+    ) {
+        let mut again = Again::default();
+        let mut looks = match by {
+            AskedBy::Service => LOOKS_AGAIN.iter(),
+            AskedBy::Overlay => [].iter(),
+        };
         loop {
-            waits(again.not_started(std::time::Instant::now(), crate::start::Again::MOST));
-            if stands() {
-                if !std::mem::take(&mut late) {
-                    return None;
+            let wait = match make(rule, asks, &says) {
+                // No reset of either wait: where something takes the rule out each time,
+                // it is made three times a start and not for ever.
+                Ok(Stands::AsRead) => looks.next().copied(),
+                Ok(Stands::Unread) => None,
+                Err(EnsureOutcome::Refused { status, stderr }) if by == AskedBy::Overlay => {
+                    return says(EnsureOutcome::Refused { status, stderr });
                 }
-                continue;
-            }
-            let made = make_the_rule(rule, per_call_timeout);
-            late = matches!(made, EnsureOutcome::Failed(RunError::TimedOut));
-            unheard = if late { unheard + 1 } else { 0 };
-            if !matches!(made, EnsureOutcome::Failed(_)) || unheard == UNHEARD {
-                return Some(made);
-            }
+                Err(not_made) => {
+                    says(not_made);
+                    Some(again.not_started(std::time::Instant::now(), Duration::MAX))
+                }
+            };
+            let Some(wait) = wait else {
+                return;
+            };
+            waits(wait);
         }
     }
 
-    /// [`ensure_udp_in_allow`], once.
-    fn make_the_rule(rule: &UdpInAllowRule, per_call_timeout: Duration) -> EnsureOutcome {
-        if let Err(e) = run_bounded("netsh", &rule.netsh_delete_args(), per_call_timeout) {
-            return EnsureOutcome::Failed(e);
-        }
-        match run_bounded("netsh", &rule.netsh_add_args(), per_call_timeout) {
-            Ok(o) if o.status.success() => EnsureOutcome::Installed,
-            Ok(o) => EnsureOutcome::AddFailed {
-                status: o.status.code(),
-                stderr: output_text(&o),
-            },
-            Err(e) => EnsureOutcome::Failed(e),
-        }
+    /// How [`make`] knows that the rule stands.
+    enum Stands {
+        /// The store was read, and what was due in it is done.
+        AsRead,
+        /// The store cannot be read: `netsh` said so, and a later look would say nothing.
+        Unread,
     }
 
-    /// Stand-ins alone: `netsh` never runs, and no rule of this machine changes.
+    /// One look at the store, and each call that it asks for ([`calls_due`]), the next one
+    /// when the one before has ended. What was not done is an error and the end of this
+    /// try: the next one reads what is still due, so a delete that was refused is tried
+    /// again alone, and never with a second add.
+    fn make(
+        rule: &UdpInAllowRule,
+        asks: Duration,
+        says: &impl Fn(EnsureOutcome),
+    ) -> Result<Stands, EnsureOutcome> {
+        let store = read_local_store().ok();
+        for call in calls_due(store.as_deref(), rule) {
+            let mut netsh = crate::start::system_command("netsh");
+            netsh.args(match &call {
+                Call::Add => rule.netsh_add_args(),
+                Call::DeleteOther(program) => rule.netsh_delete_other_args(program),
+                Call::DeleteAll => rule.netsh_delete_args(),
+            });
+            let ended = crate::start::output_ended_within(&mut netsh, asks, NETSH_ENDS).map_err(
+                |e| match e.kind() {
+                    std::io::ErrorKind::TimedOut => EnsureOutcome::Failed(RunError::TimedOut),
+                    _ => EnsureOutcome::Failed(RunError::Spawn(e)),
+                },
+            )?;
+            // `netsh` also refuses a delete that finds nothing. Nobody knows whether there
+            // was something where the store cannot be read.
+            let finds_nothing = store.is_none() && call == Call::DeleteAll;
+            if !ended.status.success() && !finds_nothing {
+                return Err(EnsureOutcome::Refused {
+                    status: ended.status.code(),
+                    stderr: output_text(&ended),
+                });
+            }
+            if call == Call::Add {
+                says(EnsureOutcome::Installed);
+            }
+        }
+        Ok(match store {
+            Some(_) => Stands::AsRead,
+            None => Stands::Unread,
+        })
+    }
+
+    /// What a stand-in for the firewall is asked for its rules by, instead of `netsh`.
     #[cfg(test)]
-    mod started_or_not {
+    const THE_STORE: &str = "the store of the firewall";
+
+    /// The rules of such a stand-in: on each line an id, a tab and the stored text.
+    #[cfg(test)]
+    fn rules_of(store: &str) -> Vec<StoredRule> {
+        let lines = store.lines().filter_map(|line| line.split_once('\t'));
+        lines
+            .filter_map(|(id, value)| parse_stored_rule(id, value))
+            .collect()
+    }
+
+    /// Stand-ins alone: `netsh` never runs, and no rule of this machine changes. The
+    /// firewall is the test's own, and its `netsh` takes effect on it as the real one
+    /// does: when it gets to it, and not when its caller stops waiting.
+    #[cfg(test)]
+    mod the_rule_stands {
         use super::*;
-        use crate::start::{STAND_IN, StandIn};
+        use crate::start::{STAND_IN, StandIn, WAITS};
         use std::cell::RefCell;
         use std::collections::VecDeque;
         use std::process::Command;
-        use std::sync::{Arc, Mutex};
+        use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-        type Ran = Arc<Mutex<Vec<&'static str>>>;
+        const OURS: &str = r"C:\x\roomlerd.exe";
+        const OLD: &str = r"D:\before\roomlerd.exe";
+        /// What a start waits, here.
+        const BOUND: Duration = Duration::from_millis(50);
 
-        /// One of these tests at a time lets a thread of [`make_the_rule_later`] run.
+        /// One of these tests at a time lets the thread of the process run.
         static ONE: Mutex<()> = Mutex::new(());
 
-        /// `netsh`, where each entry says whether the next call starts, and what ran.
-        fn netsh(starts: &[bool]) -> (StandIn, Ran) {
-            let (ran, starts) = (Ran::default(), Mutex::new(VecDeque::from(starts.to_vec())));
-            let theirs = ran.clone();
-            let stand_in: StandIn = Arc::new(move |command: &Command| {
-                let starts = starts.lock().unwrap().pop_front();
-                if !starts.expect("a call too many") {
-                    return Err(roomler_no_wait::Held.into());
-                }
-                let deletes = command.get_args().any(|a| a == "delete");
-                theirs
-                    .lock()
-                    .unwrap()
-                    .push(if deletes { "delete" } else { "add" });
-                Ok(Output {
-                    status: Default::default(),
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
-                })
-            });
-            (stand_in, ran)
+        fn one() -> MutexGuard<'static, ()> {
+            let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            at_rest();
+            one
         }
 
-        #[test]
-        fn a_rule_that_was_deleted_and_not_added_is_made_again() {
-            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-            let rule = UdpInAllowRule::for_exe(Path::new(r"C:\x\roomlerd.exe"));
-            let bound = Duration::from_secs(1);
-            let made = |starts: &[bool]| {
-                let (stand_in, ran) = netsh(starts);
-                let made = STAND_IN.sync_scope(stand_in, || ensure_udp_in_allow(&rule, bound));
-                (made, ran.lock().unwrap().clone())
-            };
-            let (made_at_once, ran) = made(&[true, true]);
-            assert!(matches!(made_at_once, EnsureOutcome::Installed));
-            assert_eq!(ran, ["delete", "add"]);
-            let not_started = |m| matches!(m, EnsureOutcome::Failed(RunError::Spawn(_)));
-            let (half, ran) = made(&[true, false]);
-            assert!(not_started(half), "it says so");
-            assert_eq!(ran, ["delete"]);
-            // The rule that stands is not doubled.
-            let (none, ran) = made(&[false]);
-            assert!(not_started(none) && ran.is_empty(), "{ran:?}");
-
-            let (stand_in, ran) = netsh(&[false, true, false, true, true]);
-            let waits = RefCell::new(Vec::new());
-            let later = STAND_IN.sync_scope(stand_in, || {
-                let waits = |w: Duration| waits.borrow_mut().push(w.as_secs());
-                until_it_stands(&rule, bound, false, || false, waits)
-            });
-            assert!(matches!(later, Some(EnsureOutcome::Installed)));
-            assert_eq!(*ran.lock().unwrap(), ["delete", "delete", "add"]);
-            assert_eq!(*waits.borrow(), [5, 10, 20]);
-        }
-
-        /// A rule that stands is not taken out for one that is the same. Behind a
-        /// call that was not heard of it has to stand at two looks: its delete can
-        /// still take effect.
-        #[test]
-        fn a_later_try_leaves_a_rule_that_stands() {
-            let rule = UdpInAllowRule::for_exe(Path::new(r"C:\x\roomlerd.exe"));
-            let bound = Duration::from_secs(1);
-            for (timed_out, looks, starts, ends) in [
-                (false, vec![true], vec![], None),
-                (true, vec![true, true], vec![], None),
-                // Gone at the second look: it is made.
-                (true, vec![true, false], vec![true, true], Some(())),
-                (false, vec![false, true], vec![false], None),
-            ] {
-                let (stand_in, ran) = netsh(&starts);
-                let left = RefCell::new(looks.into_iter());
-                let later = STAND_IN.sync_scope(stand_in, || {
-                    let stands = || left.borrow_mut().next().expect("a look too many");
-                    until_it_stands(&rule, bound, timed_out, stands, |_| {})
-                });
-                assert_eq!(later.map(drop), ends, "{timed_out} {starts:?}");
-                assert_eq!(left.borrow_mut().next(), None, "{timed_out} {starts:?}");
-                let all = starts.iter().filter(|s| **s).count();
-                assert_eq!(ran.lock().unwrap().len(), all);
-            }
-        }
-
-        /// #3473 — a start takes no rule out that stands as it should: a delete that is
-        /// late is a computer without the rule. Every other answer of the store is
-        /// written as before.
-        #[test]
-        fn a_start_never_deletes_a_rule_that_stands() {
-            let rule = UdpInAllowRule::for_exe(Path::new(r"C:\x\roomlerd.exe"));
-            for (present, starts) in [
-                (Some(true), vec![]),
-                (Some(false), vec![true, true]),
-                (None, vec![true, true]),
-            ] {
-                let (stand_in, ran) = netsh(&starts);
-                let made = STAND_IN.sync_scope(stand_in, || {
-                    where_missing(present, || {
-                        ensure_udp_in_allow(&rule, Duration::from_secs(1))
-                    })
-                });
-                let ran = ran.lock().unwrap().clone();
-                if starts.is_empty() {
-                    assert!(made.is_none() && ran.is_empty(), "{present:?} {ran:?}");
-                } else {
-                    let installed = matches!(made, Some(EnsureOutcome::Installed));
-                    assert!(installed, "{present:?} {made:?}");
-                    assert_eq!(ran, ["delete", "add"], "{present:?}");
-                }
-            }
-        }
-
-        /// A call that was not heard of in its time is made again, and not for ever.
-        #[test]
-        fn a_call_that_timed_out_is_due_again() {
-            let rule = UdpInAllowRule::for_exe(Path::new(r"C:\x\roomlerd.exe"));
-            let bound = Duration::from_secs(1);
-            let timed_out = || Err(std::io::ErrorKind::TimedOut.into());
-            let made = |answers: [bool; 4]| {
-                let (next, asked) = (Mutex::new(answers.into_iter()), Ran::default());
-                let theirs = asked.clone();
-                let stand_in: StandIn = Arc::new(move |_: &Command| {
-                    theirs.lock().unwrap().push("asked");
-                    if !next.lock().unwrap().next().expect("a call too many") {
-                        return timed_out();
-                    }
-                    Ok(Output {
-                        status: Default::default(),
-                        stdout: Vec::new(),
-                        stderr: Vec::new(),
-                    })
-                });
-                let later = STAND_IN.sync_scope(stand_in, || {
-                    until_it_stands(&rule, bound, true, || false, |_| {})
-                });
-                (later, asked.lock().unwrap().len())
-            };
-            let (later, asked) = made([false, true, true, true]);
-            assert!(matches!(later, Some(EnsureOutcome::Installed)));
-            assert_eq!(asked, 3);
-            let (later, asked) = made([false, false, true, true]);
-            let gave_up = matches!(later, Some(EnsureOutcome::Failed(RunError::TimedOut)));
-            assert!(gave_up && asked == 2, "{asked}");
-        }
-
-        /// The thread itself, from the call that was not started to the rule.
-        #[test]
-        fn a_rule_that_was_not_made_is_made_by_a_thread() {
-            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-            let rule = UdpInAllowRule::for_exe(Path::new(r"C:\x\no-such-roomlerd.exe"));
-            let (stand_in, ran) = netsh(&[false, false, true, true]);
-            let made = crate::start::WAITS.sync_scope(Duration::from_millis(1), || {
-                STAND_IN.sync_scope(stand_in, || {
-                    ensure_udp_in_allow(&rule, Duration::from_secs(1))
-                })
-            });
-            assert!(matches!(made, EnsureOutcome::Failed(RunError::Spawn(_))));
+        fn at_rest() {
             let from = std::time::Instant::now();
-            while ran.lock().unwrap().len() < 2 {
-                assert!(from.elapsed() < Duration::from_secs(10), "{ran:?}");
-                std::thread::sleep(Duration::from_millis(5));
+            while AT_WORK.load(Ordering::SeqCst) {
+                assert!(from.elapsed() < Duration::from_secs(10), "still at work");
+                std::thread::sleep(Duration::from_millis(1));
             }
-            assert_eq!(*ran.lock().unwrap(), ["delete", "add"]);
+        }
+
+        /// What comes of a `netsh`. One that nothing is said of runs.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Goes {
+            /// It never ends, and was ended at the bound.
+            NeverEnds,
+            /// Another program has its file.
+            NotStarted,
+            /// It takes effect only when the load has ended.
+            Late,
+            Refused,
+            Runs,
+        }
+
+        #[derive(Default)]
+        struct Rules {
+            /// The text of each, as the registry has it.
+            stored: Vec<String>,
+            unreadable: bool,
+            goes: VecDeque<Goes>,
+            load_is_over: bool,
+            /// How many have begun, and what has taken effect, in that order.
+            begun: usize,
+            ran: Vec<&'static str>,
+        }
+
+        #[derive(Clone, Default)]
+        struct Firewall(Arc<(Mutex<Rules>, Condvar)>);
+
+        fn output(code: u32, text: String) -> Output {
+            use std::os::windows::process::ExitStatusExt as _;
+            Output {
+                status: std::process::ExitStatus::from_raw(code),
+                stdout: text.into_bytes(),
+                stderr: Vec::new(),
+            }
+        }
+
+        fn rule() -> UdpInAllowRule {
+            UdpInAllowRule::for_exe(Path::new(OURS))
+        }
+
+        /// A rule of our name as the store holds it, `with` a clause of somebody else's.
+        fn stored(program: &str, with: &str) -> String {
+            let name = rule().name;
+            format!(
+                "v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=17|{with}App={program}|Name={name}|"
+            )
+        }
+
+        impl Firewall {
+            fn with(stored: &[String], goes: &[Goes]) -> Self {
+                let firewall = Self::default();
+                let mut now = firewall.now();
+                now.stored = stored.to_vec();
+                now.goes = goes.iter().copied().collect();
+                drop(now);
+                firewall
+            }
+
+            fn now(&self) -> MutexGuard<'_, Rules> {
+                self.0.0.lock().unwrap()
+            }
+
+            /// Until `is` says so, for `at_most`. Returns whether it did.
+            fn comes(&self, at_most: Duration, is: impl Fn(&Rules) -> bool) -> bool {
+                let (now, changed) = (self.now(), &self.0.1);
+                let waited = changed.wait_timeout_while(now, at_most, |now| !is(now));
+                !waited.unwrap().1.timed_out()
+            }
+
+            fn load_ends(&self) {
+                self.now().load_is_over = true;
+                self.0.1.notify_all();
+                at_rest();
+            }
+
+            fn netsh(&self) -> StandIn {
+                let firewall = self.clone();
+                Arc::new(move |command: &Command| {
+                    let mut now = firewall.now();
+                    if command.get_program() == THE_STORE {
+                        if now.unreadable {
+                            return Err(std::io::ErrorKind::PermissionDenied.into());
+                        }
+                        let lines = now.stored.iter().map(|rule| format!("{{id}}\t{rule}\n"));
+                        return Ok(output(0, lines.collect()));
+                    }
+                    now.begun += 1;
+                    firewall.0.1.notify_all();
+                    match now.goes.pop_front().unwrap_or(Goes::Runs) {
+                        Goes::NeverEnds => return Err(std::io::ErrorKind::TimedOut.into()),
+                        Goes::NotStarted => return Err(roomler_no_wait::Held.into()),
+                        Goes::Refused => return Ok(output(1, "no rights".into())),
+                        Goes::Late => {
+                            let busy = |now: &mut Rules| !now.load_is_over;
+                            now = firewall.0.1.wait_while(now, busy).unwrap();
+                        }
+                        Goes::Runs => {}
+                    }
+                    let args = command.get_args().map(|a| a.to_string_lossy().into_owned());
+                    let args: Vec<String> = args.collect();
+                    let value = |key: &str| args.iter().find_map(|a| a.strip_prefix(key));
+                    assert_eq!(value("name="), Some(rule().name.as_str()));
+                    let (program, before) = (value("program="), now.stored.len());
+                    let code = if args.iter().any(|a| a == "add") {
+                        now.stored.push(stored(program.expect("a program"), ""));
+                        now.ran.push("add");
+                        0
+                    } else {
+                        let of = program.map(|p| format!("|App={p}|"));
+                        now.stored
+                            .retain(|rule| of.as_ref().is_some_and(|of| !rule.contains(of)));
+                        now.ran.push("delete");
+                        u32::from(now.stored.len() == before)
+                    };
+                    firewall.0.1.notify_all();
+                    Ok(output(code, String::new()))
+                })
+            }
+
+            /// A start, and how long it waited.
+            fn start(&self) -> (Option<EnsureOutcome>, Duration) {
+                let from = std::time::Instant::now();
+                let made = WAITS.sync_scope(Duration::from_millis(1), || {
+                    STAND_IN.sync_scope(self.netsh(), || {
+                        ensure_udp_in_allow_where_missing(&rule(), BOUND, AskedBy::Service)
+                    })
+                });
+                (made, from.elapsed())
+            }
+
+            /// The thread's own work on this thread: how long it waited each time, in
+            /// seconds, and whether what it said was that the rule is made. `meanwhile`
+            /// happens in each wait, which it is given.
+            fn tries(
+                &self,
+                by: AskedBy,
+                meanwhile: impl Fn(&mut Rules, u64),
+            ) -> (Vec<u64>, Vec<bool>) {
+                let (waits, said) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+                let waited = |wait: Duration| {
+                    waits.borrow_mut().push(wait.as_secs());
+                    meanwhile(&mut self.now(), wait.as_secs());
+                };
+                let says = |made| {
+                    let installed = matches!(made, EnsureOutcome::Installed);
+                    said.borrow_mut().push(installed);
+                };
+                STAND_IN.sync_scope(self.netsh(), || {
+                    until_it_stands(&rule(), BOUND, by, waited, says)
+                });
+                (waits.into_inner(), said.into_inner())
+            }
+        }
+
+        /// #5584 — the first `netsh` of a start takes effect only when the load ends. The
+        /// start goes on without it, nothing runs beside it, and at the end exactly our
+        /// rule stands.
+        #[test]
+        fn a_netsh_that_comes_late_takes_no_rule_out() {
+            let _one = one();
+            for (before, in_all) in [
+                (vec![], vec!["add"]),
+                (vec![stored(OLD, "")], vec!["add", "delete"]),
+                (vec![stored(OURS, "LPort=7|")], vec!["delete", "add"]),
+            ] {
+                let firewall = Firewall::with(&before, &[Goes::Late]);
+                let (made, waited) = firewall.start();
+                let timed_out = matches!(made, Some(EnsureOutcome::Failed(RunError::TimedOut)));
+                assert!(timed_out, "{before:?}: {made:?}");
+                assert!(waited < Duration::from_secs(5), "{before:?}: {waited:?}");
+                let beside = firewall.comes(Duration::from_millis(200), |now| now.begun > 1);
+                assert!(!beside, "{before:?}: another one runs beside it");
+                firewall.load_ends();
+                let now = firewall.now();
+                assert_eq!(now.stored, [stored(OURS, "")], "{before:?}");
+                assert_eq!(now.ran, in_all, "{before:?}");
+            }
+        }
+
+        /// The service and its worker's overlay are two processes, and each can find no
+        /// rule. Then there are two that are the same, and that is no fault to mend: a
+        /// delete for it would be the one that comes late.
+        #[test]
+        fn a_second_writer_beside_a_late_one_does_no_harm() {
+            let _one = one();
+            let firewall = Firewall::with(&[], &[Goes::Late]);
+            firewall.start();
+            firewall.now().stored.push(stored(OURS, ""));
+            firewall.load_ends();
+            assert_eq!(firewall.now().stored.len(), 2);
+            assert!(firewall.start().0.is_none());
+            assert_eq!(firewall.now().begun, 1, "nothing ran for it");
+        }
+
+        /// #3473 — a start takes no rule out that stands as it should, and waits for
+        /// nothing where it stands. An old one beside it goes meanwhile.
+        #[test]
+        fn a_start_waits_for_no_rule_that_stands() {
+            let _one = one();
+            for (beside, runs) in [(None, 0), (Some(OURS), 0), (Some(OLD), 1)] {
+                let beside = beside.map(|program| stored(program, ""));
+                let mut rules = vec![stored(OURS, "")];
+                rules.extend(beside);
+                let firewall = Firewall::with(&rules, &[Goes::Late]);
+                assert!(firewall.start().0.is_none(), "{rules:?}");
+                let all_ours = |now: &Rules| now.stored.iter().all(|r| *r == stored(OURS, ""));
+                assert_eq!(all_ours(&firewall.now()), runs == 0, "it was waited for");
+                firewall.load_ends();
+                assert!(all_ours(&firewall.now()) && !firewall.now().stored.is_empty());
+                assert_eq!(firewall.now().begun, runs, "{rules:?}");
+            }
+        }
+
+        /// Two adapters that come up at once are two callers in one process.
+        #[test]
+        fn a_process_has_one_netsh_at_a_time() {
+            let _one = one();
+            let firewall = Firewall::with(&[], &[Goes::Late]);
+            firewall.start();
+            let (second, _) = firewall.start();
+            assert!(
+                matches!(second, Some(EnsureOutcome::UnderWay)),
+                "{second:?}"
+            );
+            assert_eq!(firewall.now().begun, 1);
+            firewall.load_ends();
+            assert!(firewall.start().0.is_none());
+            // The thread has ended, so the next fault is mended.
+            firewall.now().stored.clear();
+            firewall.start();
+            firewall.load_ends();
+            assert_eq!(firewall.now().stored, [stored(OURS, "")]);
+        }
+
+        /// The waits of `tries` that failed: never a fixed beat.
+        fn pace(tries: u32) -> Vec<u64> {
+            (0..tries).map(|n| 5 << n).collect()
+        }
+
+        /// The later looks of the service.
+        const LATER: [u64; 2] = [60, 540];
+
+        /// What was not made is tried again, less often each time. That is so behind a
+        /// `netsh` that never ends too.
+        #[test]
+        fn a_rule_that_was_not_made_is_tried_again_less_often_each_time() {
+            use Goes::{NeverEnds, NotStarted, Refused, Runs};
+            let (add, both) = (vec!["add"], vec!["delete", "add"]);
+            let narrowed = || vec![stored(OURS, "LPort=7|")];
+            for (before, goes, failed, ran) in [
+                (vec![], vec![Runs], 0, &add),
+                (vec![], vec![NotStarted; 3], 3, &add),
+                (vec![], vec![Refused; 12], 12, &add),
+                (vec![], vec![NeverEnds; 4], 4, &add),
+                // The delete ran, and the add behind it did not: it alone is made then.
+                (narrowed(), vec![Runs, NotStarted], 1, &both),
+                // No second rule beside one whose delete was not made.
+                (narrowed(), vec![NotStarted], 1, &both),
+                (narrowed(), vec![Refused; 3], 3, &both),
+            ] {
+                let firewall = Firewall::with(&before, &goes);
+                let (waited, said) = firewall.tries(AskedBy::Service, |_, _| {});
+                assert_eq!(
+                    waited,
+                    [pace(failed), LATER.to_vec()].concat(),
+                    "{before:?}"
+                );
+                assert_eq!(said, [vec![false; failed as usize], vec![true]].concat());
+                assert_eq!(firewall.now().ran, *ran, "{before:?}");
+                assert_eq!(firewall.now().stored, [stored(OURS, "")], "{before:?}");
+            }
+            // Somebody else made it meanwhile.
+            let firewall = Firewall::with(&[], &[NotStarted]);
+            firewall.tries(AskedBy::Service, |now, wait| {
+                if wait == 5 {
+                    now.stored.push(stored(OURS, ""));
+                }
+            });
+            assert!(firewall.now().ran.is_empty());
+        }
+
+        /// A worker may have no rights, and it asks again at its next adapter.
+        #[test]
+        fn a_refusal_ends_it_where_the_rights_may_be_missing() {
+            let goes = [Goes::NotStarted, Goes::Refused];
+            let firewall = Firewall::with(&[], &goes);
+            let (waited, said) = firewall.tries(AskedBy::Overlay, |_, _| {});
+            assert_eq!((waited, said), (pace(1), vec![false, false]));
+            assert_eq!(firewall.now().begun, 2);
+        }
+
+        /// That ours stands and that the old one is gone are two questions: while the old
+        /// one stays, its delete is tried again, and there is no second add.
+        #[test]
+        fn an_old_rule_that_stays_brings_no_second_add() {
+            let goes = [vec![Goes::Runs], vec![Goes::Refused; 10]].concat();
+            let firewall = Firewall::with(&[stored(OLD, "")], &goes);
+            let (waited, said) = firewall.tries(AskedBy::Service, |now, _| {
+                let ours = now.stored.iter().filter(|r| **r == stored(OURS, ""));
+                assert_eq!(ours.count(), 1);
+            });
+            assert_eq!(waited, [pace(10), LATER.to_vec()].concat());
+            assert_eq!(said, [vec![true], vec![false; 10]].concat());
+            assert_eq!(firewall.now().ran, ["add", "delete"]);
+            assert_eq!(firewall.now().stored, [stored(OURS, "")]);
+        }
+
+        /// A delete that nobody waits for takes the rule out after it stood: of a service
+        /// that ended between its two calls, or of the version before an update.
+        #[test]
+        fn a_rule_that_goes_after_it_stood_is_made_again() {
+            let took_out = |at: &'static [u64]| {
+                move |now: &mut Rules, wait: u64| {
+                    if at.contains(&wait) {
+                        now.stored.clear();
+                    }
+                }
+            };
+            let right = [stored(OURS, "")];
+            for (at, ran) in [
+                // Right at each look: nothing runs and nothing is written.
+                (&[][..], 0),
+                (&[60][..], 1),
+                (&[540][..], 1),
+                // Something takes it out each time: that is not fought for ever.
+                (&[60, 540][..], 2),
+            ] {
+                let firewall = Firewall::with(&right, &[]);
+                let (waited, _) = firewall.tries(AskedBy::Service, took_out(at));
+                assert_eq!(waited, LATER, "{at:?}");
+                assert_eq!(firewall.now().ran, vec!["add"; ran], "{at:?}");
+                assert_eq!(firewall.now().begun, ran, "{at:?}");
+                assert_eq!(firewall.now().stored, right, "{at:?}");
+            }
+        }
+
+        /// A store that cannot be read says nothing of the rule, so it is written anew,
+        /// once: a later look would only take it out again.
+        #[test]
+        fn a_store_that_cannot_be_read_is_written_once() {
+            let firewall = Firewall::with(&[stored(OURS, "")], &[]);
+            firewall.now().unreadable = true;
+            let (waited, said) = firewall.tries(AskedBy::Service, |_, _| {});
+            assert_eq!((waited, said), (vec![], vec![true]));
+            assert_eq!(firewall.now().ran, ["delete", "add"]);
+            assert_eq!(firewall.now().stored, [stored(OURS, "")]);
+            // Nor does a delete that found nothing keep the add back.
+            let firewall = Firewall::with(&[], &[]);
+            firewall.now().unreadable = true;
+            firewall.tries(AskedBy::Service, |_, _| {});
+            assert_eq!(firewall.now().stored, [stored(OURS, "")]);
         }
     }
 
@@ -874,6 +1182,10 @@ mod win {
     /// Read every rule in the local persistent store. Read-only; values
     /// that are not rule strings are skipped.
     pub fn read_local_store() -> std::io::Result<Vec<StoredRule>> {
+        #[cfg(test)]
+        if let Some(store) = crate::start::stand_in(&std::process::Command::new(THE_STORE)) {
+            return store.map(|o| rules_of(&String::from_utf8_lossy(&o.stdout)));
+        }
         let wpath: Vec<u16> = FIREWALL_RULES_SUBKEY
             .encode_utf16()
             .chain(std::iter::once(0))
@@ -946,13 +1258,6 @@ mod win {
             }
         }
         Ok(out)
-    }
-
-    /// The self-heal's question: does the store already hold exactly our
-    /// rule ([`rule_is_current`])? `None` when the store cannot be read, in
-    /// which case the caller heals unconditionally.
-    pub fn current_rule_present(rule: &UdpInAllowRule) -> Option<bool> {
-        read_local_store().ok().map(|s| rule_is_current(&s, rule))
     }
 
     /// What [`remove_prompt_block_rules_for`] achieved.
@@ -1392,10 +1697,10 @@ mod tests {
         );
         // The self-heal: our Allow is present once, unrestricted, current.
         let rule = UdpInAllowRule::for_exe(Path::new(OUR_EXE));
-        assert!(rule_is_current_with(&store, &rule, no_env));
+        assert_eq!(calls_due_with(Some(&store), &rule, no_env), []);
         // And after the cleanup has run (the two Blocks gone), still current,
         // and nothing left to remove.
-        assert!(rule_is_current_with(&store[2..], &rule, no_env));
+        assert_eq!(calls_due_with(Some(&store[2..]), &rule, no_env), []);
         assert!(prompt_block_rules_for_program_with(&store[2..], OUR_EXE, no_env).is_empty());
     }
 
@@ -1426,64 +1731,63 @@ mod tests {
         );
     }
 
-    // ── the self-heal's "already current" check ──────────────────────────
+    // ── what is left to do ──────────────────────────────────────────────
 
+    /// Each store and the calls it asks for. Only what no other call can take out costs a
+    /// delete of every rule of our name (#5584).
     #[test]
-    fn rule_is_current_only_for_exactly_what_netsh_wrote() {
+    fn what_is_due_is_read_from_the_store() {
+        use Call::{Add, DeleteAll, DeleteOther};
         let rule = UdpInAllowRule::for_exe(Path::new(OUR_EXE));
-        let ok = |store: &[StoredRule]| rule_is_current_with(store, &rule, no_env);
+        let stored = |fields: &str| {
+            let text = format!("v2.33|{fields}|Name=Roomler UDP-In (roomlerd)|");
+            parse_stored_rule("{a}", &text).expect("fixture parses")
+        };
+        // As `netsh` wrote it, with `from` changed to `to`.
+        let edited = |from: &str, to: &str| {
+            let ours = format!("Action=Allow|Active=TRUE|Dir=In|Protocol=17|App={OUR_EXE}");
+            assert!(ours.contains(from), "{from}");
+            stored(&ours.replace(from, to))
+        };
+        let (old, older) = (r"D:\old\roomlerd.exe", r"%ProgramFiles%\Older\roomlerd.exe");
+        let at = |program: &str| edited(OUR_EXE, program);
+        let other = |program: &str| DeleteOther(program.to_string());
+        let anew = [DeleteAll, Add];
+        let env = |k: &str| {
+            k.eq_ignore_ascii_case("ProgramFiles")
+                .then(|| r"C:\Program Files".to_string())
+        };
+        let due = |store: &[StoredRule]| calls_due_with(Some(store), &rule, env);
 
-        // Exactly ours, present once → current (the self-heal may skip).
-        assert!(ok(&[our_allow(), prompt_block(6)]));
-        // All-three-profiles spelling is "all profiles" too.
-        let all_profiles = parse_stored_rule(
-            "{a}",
-            &format!(
-                "v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=17|Profile=Domain|Profile=Private|Profile=Public|App={OUR_EXE}|Name=Roomler UDP-In (roomlerd)|"
-            ),
-        )
-        .unwrap();
-        assert!(ok(&[all_profiles]));
+        // It stands: once, for every profile by name, in another spelling, and twice.
+        let profiles = "Protocol=17|Profile=Domain|Profile=Private|Profile=Public";
+        assert_eq!(due(&[our_allow(), prompt_block(6)]), []);
+        assert_eq!(due(&[edited("Protocol=17", profiles)]), []);
+        assert_eq!(due(&[at(r"%ProgramFiles%\roomler\ROOMLERD.exe")]), []);
+        assert_eq!(due(&[our_allow(), our_allow()]), []);
 
-        // Absent → heal.
-        assert!(!ok(&[prompt_block(6)]));
-        // Stale program path (a moved install) → heal.
-        let stale = parse_stored_rule(
-            "{b}",
-            "v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=17|App=D:\\old\\roomlerd.exe|Name=Roomler UDP-In (roomlerd)|",
-        )
-        .unwrap();
-        assert!(!ok(&[stale]));
-        // Disabled → heal.
-        let disabled = parse_stored_rule(
-            "{c}",
-            &format!("v2.33|Action=Allow|Active=FALSE|Dir=In|Protocol=17|App={OUR_EXE}|Name=Roomler UDP-In (roomlerd)|"),
-        )
-        .unwrap();
-        assert!(!ok(&[disabled]));
-        // Restricted to one profile → heal.
-        let one_profile = parse_stored_rule(
-            "{d}",
-            &format!("v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=17|Profile=Private|App={OUR_EXE}|Name=Roomler UDP-In (roomlerd)|"),
-        )
-        .unwrap();
-        assert!(!ok(&[one_profile]));
-        // An extra clause someone edited in (a port, an address) → heal.
-        let narrowed = parse_stored_rule(
-            "{e}",
-            &format!("v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=17|LPort=41641|App={OUR_EXE}|Name=Roomler UDP-In (roomlerd)|"),
-        )
-        .unwrap();
-        assert!(!ok(&[narrowed]));
-        // Duplicates → heal (delete+add collapses them into one).
-        assert!(!ok(&[our_allow(), our_allow()]));
-        // Same display name, wrong action/protocol → heal.
-        let tcp = parse_stored_rule(
-            "{f}",
-            &format!("v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|App={OUR_EXE}|Name=Roomler UDP-In (roomlerd)|"),
-        )
-        .unwrap();
-        assert!(!ok(&[tcp]));
+        // There is none, so there is nothing to delete.
+        assert_eq!(due(&[]), [Add]);
+        assert_eq!(due(&[prompt_block(6), prompt_block(17)]), [Add]);
+
+        // One for a former folder goes by that folder, as the store spells it.
+        assert_eq!(due(&[at(old)]), [Add, other(old)]);
+        assert_eq!(due(&[our_allow(), at(old)]), [other(old)]);
+        let both = [Add, other(old), other(older)];
+        assert_eq!(due(&[at(old), at(older), at(old)]), both);
+
+        // Ours, and no longer as it was written.
+        for changed in [
+            edited("Active=TRUE", "Active=FALSE"),
+            edited("Protocol=17", "Protocol=17|Profile=Private"),
+            edited("Protocol=17", "Protocol=17|LPort=41641"),
+            edited("Protocol=17", "Protocol=6"),
+            stored("Action=Allow|Active=TRUE|Dir=In|Protocol=17"),
+        ] {
+            assert_eq!(due(std::slice::from_ref(&changed)), anew, "{changed:?}");
+            assert_eq!(due(&[our_allow(), at(old), changed]), anew);
+        }
+        assert_eq!(calls_due_with(None, &rule, env), anew);
     }
 
     /// Read-only smoke against the LIVE store of the Windows box running the
@@ -1519,11 +1823,11 @@ mod tests {
                 .filter(|r| r.display_name.as_deref() == Some(rule.name.as_str()))
                 .collect();
             println!(
-                "{}: {} rule(s) named {:?}; current={}; prompt-written inbound Block rules for this path: {:?}",
+                "{}: {} rule(s) named {:?}; due={:?}; prompt-written inbound Block rules for this path: {:?}",
                 exe,
                 named.len(),
                 rule.name,
-                rule_is_current(&store, &rule),
+                calls_due(Some(&store), &rule),
                 prompt_block_rules_for_program(&store, exe)
                     .iter()
                     .map(|r| (&r.id, &r.display_name, r.protocol))
