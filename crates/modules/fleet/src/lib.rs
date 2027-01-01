@@ -113,6 +113,8 @@ pub mod rotation_work;
 pub mod setup_diagnostics;
 pub mod setup_release;
 pub mod socket;
+/// #5600 — what a device has said and the socket's loop has not handled yet.
+mod socket_ahead;
 /// #3517 — how an agent socket ended, for its disconnect line.
 pub(crate) mod socket_end;
 pub mod tenant_hooks;

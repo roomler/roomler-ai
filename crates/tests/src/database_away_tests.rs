@@ -10,6 +10,7 @@
 
 use crate::agent_presence_tests::{connect_agent, enroll};
 use crate::fixtures::{mongo_stall::MongoStall, test_app::TestApp};
+use crate::overlay_reading_tests::{brings, join, says_an_address};
 use bson::{Document, doc, oid::ObjectId};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -357,4 +358,49 @@ async fn a_connected_device_is_not_called_away_after_an_outage() {
     assert_eq!(row.get_str("last_presence"), Ok("online"));
     assert_eq!(row.get_str("status"), Ok("online"));
     cell.goes_on().await;
+}
+
+/// Nor do its peers hear it, on whichever server they are: who is told that a device is
+/// away stops dialing it, and hears of its next heartbeat from nobody.
+#[tokio::test]
+async fn a_peer_on_the_other_server_is_not_told_that_a_connected_device_is_away() {
+    let (app, other) = TestApp::spawn_pair(|_| {}).await;
+    let org = app.seed_tenant("away-peer").await;
+    let mut sockets = Vec::new();
+    for (server, seed) in [(&app, 0x31), (&other, 0x32)] {
+        let (agent, token) = enroll(server, &org, &format!("mach-away-peer-{seed}")).await;
+        let mut ws = connect_agent(server, &token).await;
+        join(&mut ws, seed).await;
+        assert!(!brings(&mut ws).await.is_empty(), "a list answers the join");
+        sockets.push((ObjectId::parse_str(&agent).unwrap(), ws));
+    }
+    let told = |about: Vec<Value>| -> Vec<bool> {
+        let rows = about
+            .into_iter()
+            .flat_map(|m| m["upserts"].as_array().cloned());
+        let rows = rows.flatten();
+        rows.map(|row| row["reachable"] == true).collect()
+    };
+
+    // The first device's row is as old as an outage makes it; its server holds it.
+    let old = bson::DateTime::from_millis(bson::DateTime::now().timestamp_millis() - 130_000);
+    let agents = app.db.collection::<Document>("agents");
+    let aged = doc! { "$set": { "last_seen_at": old } };
+    let row = doc! { "_id": sockets[0].0 };
+    agents.update_one(row, aged).await.unwrap();
+    let (_, peer) = &mut sockets[1];
+    says_an_address(peer, "198.51.100.2:41641").await;
+    assert_eq!(told(brings(peer).await), [true], "it is connected");
+
+    // Once nobody holds it, the row decides.
+    let redis = app.state.redis_pubsub.clone().unwrap();
+    let (id, ws) = sockets.remove(0);
+    let hex = [id.to_hex()];
+    drop(ws);
+    while redis.agent_presence_get_many(&hex).await.unwrap()[0].is_some() {
+        sleep(Duration::from_millis(20)).await;
+    }
+    let (_, peer) = &mut sockets[0];
+    says_an_address(peer, "198.51.100.3:41641").await;
+    assert_eq!(told(brings(peer).await), [false], "it has left");
 }
