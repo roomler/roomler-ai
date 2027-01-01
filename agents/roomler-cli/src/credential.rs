@@ -139,10 +139,7 @@ pub async fn renew_if_due(cfg: &mut TunnelConfig, path: Option<&Path>) -> Renewa
     if config::from_environment() {
         return Renewal::FromEnvironment;
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let now = unix_now();
     match unverified_times(&cfg.tunnel_client_token) {
         Some((exp, iat)) if now >= renew_at(exp, iat, None) => {}
         _ => return Renewal::NotDue,
@@ -226,6 +223,64 @@ async fn request(server_url: &str, token: &str) -> Result<Option<String>, Reques
     }
 }
 
+/// [`renew_if_due`], before `forward` and `socks5` dial. #3834 — on a Mac, a
+/// root command whose config is in another account's home renews nothing and
+/// writes nothing there: the token in the file is used as long as it works
+/// ([`not_renewed`]), and the person's next run without sudo renews it.
+pub async fn renew_before_dialling(
+    cfg: &mut TunnelConfig,
+    path: Option<&Path>,
+) -> anyhow::Result<()> {
+    let file = match path {
+        _ if config::from_environment() => None,
+        Some(path) => Some(path.to_path_buf()),
+        None => config::settled_config_path().ok(),
+    };
+    if let Some(file) = file
+        && let Err(theirs) = roomler_node_core::others_home::refuse(&file, "")
+    {
+        if let Some(line) = not_renewed(&cfg.tunnel_client_token, unix_now(), &theirs.account)? {
+            tracing::warn!("{line}");
+        }
+        return Ok(());
+    }
+    renew_if_due(cfg, path).await;
+    Ok(())
+}
+
+/// What a run that must not renew says of `token` at `now`: nothing while it
+/// is not due, how long it still works once it is, and an error when it has
+/// run out. `account` is whose home the config is in.
+fn not_renewed(token: &str, now: i64, account: &str) -> anyhow::Result<Option<String>> {
+    let Some((exp, iat)) = unverified_times(token) else {
+        return Ok(None);
+    };
+    if now >= exp {
+        anyhow::bail!(
+            "this tunnel client's enrollment has run out. Run this command once without sudo: that \
+             renews it. A run with sudo writes nothing in the home folder of {account}."
+        );
+    }
+    if now < renew_at(exp, iat, None) {
+        return Ok(None);
+    }
+    let left = match (exp - now) / 86_400 {
+        0 | 1 => "less than two days".to_string(),
+        days => format!("another {days} days"),
+    };
+    Ok(Some(format!(
+        "this tunnel client's enrollment works for {left}. A run without sudo renews \
+         it: a run with sudo writes nothing in the home folder of {account}."
+    )))
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,6 +294,26 @@ mod tests {
             enc(br#"{"alg":"HS256"}"#),
             enc(claims.to_string().as_bytes())
         )
+    }
+
+    /// #3834 — a root run on a Mac, in the home of another account.
+    #[test]
+    fn a_run_that_must_not_renew_says_how_long_the_token_works() {
+        let year = token(serde_json::json!({"exp": 365 * DAY, "iat": 0}));
+        let said = |now| not_renewed(&year, now, "anna");
+        assert_eq!(said(184 * DAY).unwrap(), None, "not due: nothing to say");
+        let due = said(185 * DAY).unwrap().expect("due");
+        assert!(due.contains("another 180 days"), "{due}");
+        assert!(
+            due.contains("without sudo") && due.contains("anna"),
+            "{due}"
+        );
+        let last = said(365 * DAY - 1).unwrap().expect("it still works");
+        assert!(last.contains("less than two days"), "{last}");
+        let out = said(365 * DAY).unwrap_err().to_string();
+        assert!(out.contains("has run out"), "{out}");
+        assert!(out.contains("once without sudo"), "{out}");
+        assert_eq!(not_renewed("not-a-jwt", 0, "anna").unwrap(), None);
     }
 
     #[test]

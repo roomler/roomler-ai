@@ -560,8 +560,7 @@ pub fn load(path: Option<PathBuf>) -> Result<TunnelConfig> {
             resolved.display()
         );
     }
-    let s = std::fs::read_to_string(&resolved)
-        .with_context(|| format!("reading tunnel config {}", resolved.display()))?;
+    let s = std::fs::read_to_string(&resolved).map_err(|e| unreadable(e, &resolved))?;
     let mut cfg = parse(&s, &resolved)?;
     cfg.secure_server_url();
     if cfg.tunnel_client_token.is_empty() {
@@ -673,6 +672,73 @@ pub fn derive_ws_url(server_url: &str) -> Result<String> {
         bail!("server_url must be http(s):// or ws(s)://, got {server_url}");
     };
     Ok(format!("{ws}/ws"))
+}
+
+/// The config at `path` could not be read. #3834: on a Mac, a run with sudo
+/// could leave a config that only root can read, so the words say what helps:
+/// an enrollment replaces it, or, where the folder is root's too, the words of
+/// [`InTheWay`](roomler_node_core::others_home::InTheWay).
+fn unreadable(e: std::io::Error, path: &Path) -> anyhow::Error {
+    let denied = cfg!(target_os = "macos") && e.kind() == std::io::ErrorKind::PermissionDenied;
+    let said = format!("reading tunnel config {}", path.display());
+    let error = anyhow::Error::new(e);
+    if !denied {
+        return error.context(said);
+    }
+    error.context(match roomler_node_core::others_home::in_the_way(folder_of(path)) {
+        Some(way) => format!("{said}: your account cannot use it. {}", in_the_way(&way)),
+        None => format!(
+            "{said}: your account cannot read it, probably because an earlier run with sudo made \
+             it. Enroll again with `roomler enroll`, without sudo: the new config replaces it."
+        ),
+    })
+}
+
+/// The folder a config at `path` is in: the current one for a bare file name.
+fn folder_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// #3834 — whose folder is in the way, and who can do what about it. The
+/// folder holds the enrollment and the client's own id, so the words keep it:
+/// without it the machine comes back as a second tunnel client.
+fn in_the_way(way: &roomler_node_core::others_home::InTheWay) -> String {
+    let since = if way.owner == "root" {
+        ", probably from an earlier run with sudo"
+    } else {
+        ""
+    };
+    format!(
+        "The folder {} belongs to {}{since}. An administrator of this Mac has to make it yours, \
+         with everything in it. Do not delete it: without what is in it this Mac comes back as a \
+         second tunnel client, beside the old one.",
+        way.folder.display(),
+        way.owner
+    )
+}
+
+/// #3834 — whether an enrollment can keep its config at `path`, or at the
+/// default place, asked before the token goes out. On a Mac it refuses as root in another account's home
+/// (`others_home::refuse`), and as a person where the folder is not theirs to
+/// write in. It changes nothing.
+pub fn can_be_enrolled_at(path: Option<&Path>) -> Result<()> {
+    use roomler_node_core::others_home;
+    let path = path.map_or_else(default_config_path, |path| Ok(path.to_path_buf()))?;
+    let folder = folder_of(&path);
+    others_home::refuse(
+        folder,
+        "The enrollment token is not used. Run it again without sudo: the tunnel client belongs \
+         to the person who uses it.",
+    )?;
+    if let Some(way) = others_home::in_the_way(folder) {
+        bail!(
+            "not enrolled. Nothing was changed, and the enrollment token is not used. {}",
+            in_the_way(&way)
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1324,5 +1390,78 @@ mod tests {
         assert_eq!(token_at(&new), "tok");
         assert!(says_not_used(&next, &old), "{next:?}");
         assert!(!copy_marker(&new).exists(), "the mark stayed");
+    }
+
+    /// #3834 — where an enrollment may keep its config, on a Mac.
+    #[cfg(target_os = "macos")]
+    mod on_a_mac {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn mode(path: &Path, mode: u32) {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("mine");
+        }
+
+        fn is_root() -> bool {
+            // SAFETY: `geteuid` reads the caller's own credentials.
+            unsafe { libc::geteuid() == 0 }
+        }
+
+        #[test]
+        fn a_folder_that_is_not_the_persons_to_write_in_stops_the_enrollment() {
+            if is_root() {
+                return; // root writes everywhere
+            }
+            let dir = tempfile::tempdir().expect("a folder");
+            let path = dir.path().join("config.toml");
+            can_be_enrolled_at(Some(&path)).expect("it is theirs");
+            mode(dir.path(), 0o555);
+            let said = can_be_enrolled_at(Some(&path)).unwrap_err().to_string();
+            mode(dir.path(), 0o755);
+            assert!(said.contains("the enrollment token is not used"), "{said}");
+            assert!(said.contains(&dir.path().display().to_string()), "{said}");
+            assert!(said.contains("An administrator of this Mac"), "{said}");
+            assert!(!said.contains("sudo r"), "no root command: {said}");
+        }
+
+        #[test]
+        fn a_config_the_person_cannot_read_says_what_replaces_it() {
+            if is_root() || from_environment() {
+                return;
+            }
+            let dir = tempfile::tempdir().expect("a folder");
+            let path = dir.path().join("config.toml");
+            std::fs::write(&path, "").expect("a file");
+            mode(&path, 0o000);
+            let said = format!("{:#}", load(Some(path.clone())).unwrap_err());
+            assert!(
+                said.contains("Enroll again with `roomler enroll`"),
+                "{said}"
+            );
+            mode(dir.path(), 0o555);
+            let said = format!("{:#}", load(Some(path)).unwrap_err());
+            mode(dir.path(), 0o755);
+            assert!(said.contains("An administrator of this Mac"), "{said}");
+        }
+
+        /// CI's macOS lane runs it by its name under sudo, which leaves `HOME`
+        /// on the person's home, with `ROOMLERD_TEST_REQUIRE_ROOT` set;
+        /// without that there is nothing to run.
+        #[test]
+        fn as_root_no_enrollment_goes_into_a_persons_home() {
+            if std::env::var_os("ROOMLERD_TEST_REQUIRE_ROOT").is_none() {
+                return;
+            }
+            assert!(is_root(), "not running as root");
+            let named = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("t.toml");
+            for path in [None, Some(named.as_path())] {
+                let said = can_be_enrolled_at(path).unwrap_err().to_string();
+                assert!(said.contains("token is not used"), "{said}");
+                assert!(said.contains("without sudo"), "{said}");
+            }
+            for own in ["/var/root/Library/x/config.toml", "/etc/roomler/t.toml"] {
+                can_be_enrolled_at(Some(Path::new(own))).expect(own);
+            }
+        }
     }
 }

@@ -1228,7 +1228,7 @@ where
                 }
                 let mut cfg = config::load(cli.config.clone()).context("loading tunnel config")?;
                 // FR-103 — renew a token that is due before dialling with it.
-                crate::credential::renew_if_due(&mut cfg, cli.config.as_deref()).await;
+                crate::credential::renew_before_dialling(&mut cfg, cli.config.as_deref()).await?;
                 forward::run(cfg, &agent, local, &remote, transport.into()).await
             }
         }
@@ -1246,7 +1246,7 @@ where
             } else {
                 let mut cfg = config::load(cli.config.clone()).context("loading tunnel config")?;
                 // FR-103 — renew a token that is due before dialling with it.
-                crate::credential::renew_if_due(&mut cfg, cli.config.as_deref()).await;
+                crate::credential::renew_before_dialling(&mut cfg, cli.config.as_deref()).await?;
                 let transport = transport.into();
                 match agent {
                     Some(agent) => forward::run_socks5(cfg, &agent, local, transport).await,
@@ -1519,6 +1519,7 @@ async fn enroll_cmd_within(
     machine_name: String,
     bound: roomler_node_core::http::Bound,
 ) -> Result<()> {
+    config::can_be_enrolled_at(cfg_path.as_deref())?; // #3834: before anything is made or sent
     // FR-101 P1b — the enrollment token travels over TLS, as the agent's does:
     // a remote `http://` URL is posted to, and saved, as `https://`.
     let server_url = config::enrollment_server_url(&server_url);
