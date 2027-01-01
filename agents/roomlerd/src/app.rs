@@ -6862,7 +6862,7 @@ fn enable_system_context_cmd(no_restart: bool) -> Result<()> {
     if let Err(e) = environment::set_service_env_var(SYSTEM_CONTEXT_ENV_VAR, "1") {
         let hint = "Re-run from an elevated shell. If the failure persists, the SCM \
                     service may not exist yet — install the perMachine MSI first.";
-        let _ = attempt::record(&attempt::Attempt::failure(
+        attempt::record(&attempt::Attempt::failure(
             COMMAND,
             attempt::Stage::EnvVarWrite,
             &e.to_string(),
@@ -6877,7 +6877,7 @@ fn enable_system_context_cmd(no_restart: bool) -> Result<()> {
     ));
 
     if no_restart {
-        let _ = attempt::record(&attempt::Attempt::ok(COMMAND));
+        attempt::record(&attempt::Attempt::ok(COMMAND));
         logging::answer(
             "--no-restart: skipping service restart. Run `roomlerd restart-service` to apply.",
         );
@@ -6891,7 +6891,7 @@ fn enable_system_context_cmd(no_restart: bool) -> Result<()> {
                     `services.msc` window holds a handle on Roomler. Close \
                     any open services consoles and run `roomlerd restart-service` \
                     again.";
-        let _ = attempt::record(&attempt::Attempt::failure(
+        attempt::record(&attempt::Attempt::failure(
             COMMAND,
             attempt::Stage::ServiceRestart,
             &e.to_string(),
@@ -6899,7 +6899,7 @@ fn enable_system_context_cmd(no_restart: bool) -> Result<()> {
         ));
         return Err(e).context("restarting Roomler");
     }
-    let _ = attempt::record(&attempt::Attempt::ok(COMMAND));
+    attempt::record(&attempt::Attempt::ok(COMMAND));
     logging::answer("Roomler restarted. SystemContext mode is active.");
     Ok(())
 }
@@ -6918,7 +6918,7 @@ fn disable_system_context_cmd(no_restart: bool) -> Result<()> {
 
     if let Err(e) = environment::unset_service_env_var(SYSTEM_CONTEXT_ENV_VAR) {
         let hint = "Re-run from an elevated shell.";
-        let _ = attempt::record(&attempt::Attempt::failure(
+        attempt::record(&attempt::Attempt::failure(
             COMMAND,
             attempt::Stage::EnvVarWrite,
             &e.to_string(),
@@ -6933,7 +6933,7 @@ fn disable_system_context_cmd(no_restart: bool) -> Result<()> {
     ));
 
     if no_restart {
-        let _ = attempt::record(&attempt::Attempt::ok(COMMAND));
+        attempt::record(&attempt::Attempt::ok(COMMAND));
         logging::answer(
             "--no-restart: skipping service restart. Run `roomlerd restart-service` to apply.",
         );
@@ -6944,7 +6944,7 @@ fn disable_system_context_cmd(no_restart: bool) -> Result<()> {
     {
         let hint = "Env-var unset succeeded; service restart failed. Close any open \
                     `services.msc` consoles and run `roomlerd restart-service` again.";
-        let _ = attempt::record(&attempt::Attempt::failure(
+        attempt::record(&attempt::Attempt::failure(
             COMMAND,
             attempt::Stage::ServiceRestart,
             &e.to_string(),
@@ -6952,7 +6952,7 @@ fn disable_system_context_cmd(no_restart: bool) -> Result<()> {
         ));
         return Err(e).context("restarting Roomler");
     }
-    let _ = attempt::record(&attempt::Attempt::ok(COMMAND));
+    attempt::record(&attempt::Attempt::ok(COMMAND));
     logging::answer("Roomler restarted. SystemContext mode is disabled.");
     Ok(())
 }
