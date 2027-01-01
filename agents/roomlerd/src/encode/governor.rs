@@ -43,7 +43,7 @@ use super::encode_pressure::{DownscaleTier, EncodePressure};
 use super::goodput::{GoodputEstimator, GoodputSink};
 use super::pipe::{Basis, MeasuredBy, PathNumber, PathView};
 use super::viewer_pace::ViewerPace;
-use super::viewer_rate::{self, ViewerRateController};
+use super::viewer_rate::{self, ViewerFeedback, ViewerRateController};
 
 /// A bitrate target the pump must apply to the live encoder
 /// (`enc.set_bitrate(bps)`). Emitted at most once per underlying
@@ -713,27 +713,33 @@ impl RateGovernor {
     ) -> Self {
         if paths.is_new(crate::media_paths::MediaPath::ViewerPace) {
             self.viewer_pace = ViewerPace::of(session_id);
-            self.viewer_rate.rest_at_the_limit();
         }
         self
     }
 
-    /// A viewer window closed (after [`Self::tick_viewer_window`]): the lowest
-    /// of this viewer's cap and the followers' (`Pipeline::pace_viewers`, which
-    /// is read on the path only) paces the capture, through its stage where it
-    /// has one, else through [`Self::ask_at`].
+    /// Each pass that took a frame, after [`Self::tick_viewer_window`]: the lowest of
+    /// this viewer's cap, the link's and the followers' (`Pipeline::pace_viewers`,
+    /// which is read on the path only) paces the capture, through its stage where it
+    /// has one, else through [`Self::ask_at`]. A viewer's cap moves as its report
+    /// arrives (`viewer_pace::Pace`); the link's once a window, by the divisor.
     pub fn follow_viewers(
         &mut self,
-        followers: impl FnOnce() -> Option<u32>,
+        viewer: &ViewerFeedback,
+        followers: impl FnOnce(u32) -> Option<u32>,
         capture_fps: u32,
         stage: Option<&crate::capture::stage::Stage>,
     ) {
         if !self.viewer_pace.on() {
             return;
         }
-        let own = self.viewer_rate.cap_fps();
+        let floor = self.viewer_rate.floor();
+        let decoder = floor.map_or(capture_fps, |floor| viewer.cap(capture_fps, floor));
+        let caps = (decoder, capture_fps / self.viewer_rate.divisor());
+        let followers = || followers(capture_fps);
         let staged = stage.is_some();
-        let rate = self.viewer_pace.follow(own, followers, capture_fps, staged);
+        let rate = self
+            .viewer_pace
+            .follow(caps, followers, capture_fps, staged);
         if let Some(stage) = stage {
             stage.viewer_cap(rate);
         }
@@ -2014,20 +2020,23 @@ impl RateGovernor {
         // as FR-15's age excess does: an instant, re-open-free byte cut
         // through machinery that already exists.
         let link_over = link_acts && verdict.congested && offered;
-        let cap_was = self.viewer_rate.cap_fps();
-        let own_div = self.viewer_rate.observe_by(
+        // FR-167 D35a — on `viewer_pace` the viewer's decoder has a cap of its own,
+        // which its report has stepped by now (`viewer_pace::Pace`).
+        let by_decoder = struggling && !self.viewer_pace.on();
+        let own_div = self.viewer_rate.observe(
             reported_fps,
-            struggling || age_over || link_over,
-            struggling,
+            by_decoder || age_over || link_over,
             target_fps,
         );
+        let paced = self.viewer_pace.window(target_fps / own_div);
+        let own_div = paced.map_or(own_div, |(cap, _)| target_fps.div_ceil(cap));
         let mut new_div = own_div.max(fold_followers(own_div));
         let mut changed = new_div != self.skip_divisor;
-        // FR-167 D35a — the cap paces the capture (`follow_viewers`): nothing is
-        // left to skip behind it, and what moved is the cap.
-        if self.viewer_pace.on() {
+        // The cap paces the capture (`follow_viewers`): nothing is left to skip behind
+        // it, and what moved is the cap.
+        if let Some((_, moved)) = paced {
             new_div = 1;
-            changed = self.viewer_rate.cap_fps() != cap_was;
+            changed = moved;
         }
         self.skip_divisor = new_div;
         // Feed the AIMD a congestion sample and STOP — deliberately no
@@ -2158,7 +2167,7 @@ impl RateGovernor {
         Some(ViewerWindow {
             reported_fps,
             struggling,
-            cap_fps: self.viewer_rate.cap_fps(),
+            cap_fps: paced.map_or(self.viewer_rate.cap_fps(), |(cap, _)| cap),
             skip_divisor: new_div,
             changed,
             age_ms,

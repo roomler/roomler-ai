@@ -3596,12 +3596,13 @@ mod tests {
             )
             .with_viewer_pace(&paths, session)
         };
+        let viewer = crate::encode::viewer_rate::ViewerFeedback::new();
         let mut off = governor("");
-        off.follow_viewers(|| panic!("a follower read"), 60, Some(&stage));
-        off.follow_viewers(|| panic!("a follower read"), 60, None);
+        off.follow_viewers(&viewer, |_| panic!("a follower read"), 60, Some(&stage));
+        off.follow_viewers(&viewer, |_| panic!("a follower read"), 60, None);
         assert_eq!(stage.shared.viewer.load(Ordering::Acquire), 0);
         // The control: on the path, a follower's cap reaches it.
-        governor("viewer_pace").follow_viewers(|| Some(50), 60, Some(&stage));
+        governor("viewer_pace").follow_viewers(&viewer, |_| Some(50), 60, Some(&stage));
         assert_eq!(stage.shared.viewer.load(Ordering::Acquire), 50);
         drop((capture, stage));
     }
@@ -4438,7 +4439,7 @@ mod tests {
             "if let Some(s) = stage.as_ref() { s.due(pace_grid.due()); }",
             // FR-167 D35a: off `viewer_pace` the call returns before it looks at
             // the stage (`off_viewer_pace_the_stage_is_told_nothing`).
-            "governor.follow_viewers(|| pipeline.pace_viewers(), target_fps, stage.as_ref());",
+            "governor.follow_viewers(&viewer_report, viewers, target_fps, stage.as_ref());",
             "if let Some(took) = stage.as_ref().and_then(|s| s.took()) {",
             "if stage.is_some() {",
             "if let Some(s) = stage.as_ref() && let Some(w) = media_window.as_mut() \

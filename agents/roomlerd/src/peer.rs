@@ -5176,9 +5176,9 @@ async fn media_pump_vp9_444_dc(
             |own_div| pipeline.step_viewer_windows(own_div, target_fps),
             bytes_written.load(std::sync::atomic::Ordering::Relaxed),
         );
-        if viewer_window.is_some() {
-            governor.follow_viewers(|| pipeline.pace_viewers(), target_fps, None);
-        }
+        // FR-167 D35a — on `viewer_pace` the lowest cap paces the capture, each pass.
+        let viewers = |fps| pipeline.pace_viewers(fps);
+        governor.follow_viewers(&viewer_report, viewers, target_fps, None);
         if let Some(vw) = viewer_window
             && (vw.changed
                 || vw.struggling
@@ -10023,11 +10023,10 @@ async fn media_pump_ffmpeg_dc(
             encoder_dims = None;
         }
 
-        // rc.188 — the viewer-rate fps cap, once a second, from the browser's own
-        // decode report: (divisor-1) of every `divisor` delta frames are dropped,
-        // or, on `viewer_pace` (FR-167 D35a), the cap paces the capture. P5 —
-        // the shared stream runs at its SLOWEST viewer's (the fold closure, which
-        // steps the spill gate too).
+        // rc.188 — the viewer-rate fps cap, once a second, from the browser's decode
+        // report: (divisor-1) of every `divisor` delta frames are dropped, or the cap
+        // paces the capture, each pass (`follow_viewers`). P5 — the shared stream runs
+        // at its SLOWEST viewer's (the fold closure, which steps the spill gate too).
         // FR-71 T1a — hand the governor this PASS's sender-side facts, every
         // pass, before it folds the viewer's report; it adds the passes up into
         // the window (FR-119 P2b-8), so the plane verdict reads both sides of
@@ -10104,8 +10103,9 @@ async fn media_pump_ffmpeg_dc(
                 );
             }
             pair_memory.window(&governor, constrained);
-            governor.follow_viewers(|| pipeline.pace_viewers(), target_fps, stage.as_ref());
         }
+        let viewers = |fps| pipeline.pace_viewers(fps);
+        governor.follow_viewers(&viewer_report, viewers, target_fps, stage.as_ref());
         if let Some(vw) = viewer_window
             && (vw.changed
                 || vw.struggling

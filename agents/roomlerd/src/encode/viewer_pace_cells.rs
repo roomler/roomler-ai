@@ -16,7 +16,8 @@ use bson::oid::ObjectId;
 
 use super::frame_rate::{TrialMeter, Verdict};
 use super::governor::RateGovernor;
-use super::viewer_rate::{ViewerRateController, pack_report};
+use super::viewer_pace::Pace;
+use super::viewer_rate::{ViewerFeedback, ViewerRateController, pack_link, pack_report};
 use crate::capture::gate::{SlotFirst, legacy_period, pull_gate};
 use crate::media_paths::{self, MediaPaths};
 
@@ -45,6 +46,9 @@ enum Says {
     Script(Vec<(u32, bool)>),
     /// A decoder that takes this many frames a second and no more.
     Limit(Decoder),
+    /// It keeps up. Another viewer of the stream is held to these, a window each, over
+    /// and over.
+    Follower(Vec<u32>),
 }
 
 /// A viewer whose decoder takes a fixed time a frame. Its rule is the web's:
@@ -150,9 +154,23 @@ struct Window {
     cap: u32,
 }
 
+/// The rate the viewers' caps hold the capture to now: the keepalive waits for two of
+/// its frames.
+pub(crate) fn rate_now(gov: &RateGovernor, fps: u32) -> u32 {
+    let two = gov.viewer_keepalive(Duration::from_millis(1)).as_secs_f64();
+    if gov.viewer_paced() {
+        (2.0 / two).round() as u32
+    } else {
+        fps
+    }
+}
+
 /// One old pump, with no capture stage, over a screen in motion.
 struct Rig {
     gov: RateGovernor,
+    viewer: ViewerFeedback,
+    /// The other viewer's cap ([`Says::Follower`]).
+    follower: Option<u32>,
     fps: u32,
     /// How often the screen is drawn: `fps`, unless the cell says faster.
     source: u32,
@@ -184,6 +202,8 @@ impl Rig {
             .with_viewer_pace(paths, ObjectId::new());
         Self {
             gov,
+            viewer: ViewerFeedback::new(),
+            follower: None,
             fps,
             source: fps,
             own,
@@ -248,6 +268,7 @@ impl Rig {
         }
         // The viewer's window, with the frames sent since the last one.
         let (says, frames, now) = (&mut self.says, &self.sent[self.told..], self.now);
+        let (viewer, follower) = (&self.viewer, &mut self.follower);
         let mut struggling = false;
         let closed = self.gov.tick_viewer_window(
             now,
@@ -257,9 +278,15 @@ impl Rig {
                     Says::Script(s) if s.len() > 1 => s.remove(0),
                     Says::Script(s) => s[0],
                     Says::Limit(d) => d.window(frames, now),
+                    Says::Follower(caps) => {
+                        *follower = Some(caps[0]);
+                        caps.rotate_left(1);
+                        (frames.len() as u32, false)
+                    }
                 };
                 struggling = bad;
-                pack_report(fps, bad)
+                viewer.store_report(pack_report(fps, bad));
+                viewer.take_report()
             },
             || 0,
             || 0,
@@ -267,16 +294,18 @@ impl Rig {
             |own| own,
             0,
         );
-        if let Some(w) = closed {
+        if self.wired {
+            let others = |_| self.follower;
+            self.gov
+                .follow_viewers(&self.viewer, others, self.fps, None);
+        }
+        if closed.is_some() {
             self.told = self.sent.len();
             self.windows.push(Window {
                 at: now,
                 struggling,
-                cap: w.cap_fps,
+                cap: rate_now(&self.gov, self.fps),
             });
-        }
-        if self.wired {
-            self.gov.follow_viewers(|| None, self.fps, None);
         }
         if self.gov.should_skip_delta_frame(false) {
             self.trial.0.pause();
@@ -325,13 +354,12 @@ fn arms(fps: u32) -> Vec<(&'static str, Own)> {
 fn with_no_stage_a_capture_delivers_the_viewer_s_cap() {
     let on = paths("viewer_pace");
     let mut wrong = Vec::new();
-    for (fps, reported, cap) in [(60, 60, 50usize), (120, 106, 96)] {
+    for (fps, cap) in [(60, 50usize), (120, 96)] {
         for (arm, own) in arms(fps) {
-            let says = Says::Script(vec![(reported, true), (cap as u32, false)]);
+            let says = Says::Follower(vec![cap as u32]);
             let mut rig = Rig::new(fps, own, says, &on);
             rig.run(4);
-            // The cap stands from the first window's close to the climb, three
-            // clean windows later: two whole seconds inside that.
+            // The cap stands from the first window's close on.
             let from = rig.windows[0].at + SECOND / 10;
             let sent = Rig::count(&rig.sent, from, from + SECOND * 2);
             let taken = Rig::count(&rig.captured, from, from + SECOND * 2);
@@ -416,28 +444,39 @@ fn the_climb_as_it_was_hunts_once_each_step_reaches_the_picture() {
 /// end, to what the viewer decoded and whether it struggled.
 type Viewer<'a> = Box<dyn FnMut(u32, &[Instant], Instant) -> (u32, bool) + 'a>;
 
-/// What a controller's cap sends a second: with `paced`, `viewer_pace`, the cap
-/// itself, and without it today's whole-number share of the frames.
+/// The lowest cap as it ships (`VIEWER_RATE_MIN_FPS`).
+const FLOOR: u32 = 12;
+
+/// What a cap sends a second: with `paced`, `viewer_pace`, the viewer's own cap, and
+/// without it today's whole-number share of the frames.
 struct Loop {
     ctl: ViewerRateController,
+    pace: Option<Pace>,
     fps: u32,
-    paced: bool,
 }
 
 impl Loop {
     fn new(fps: u32, paced: bool) -> Self {
-        let mut ctl = ViewerRateController::new(fps);
-        if paced {
-            ctl.rest_at_the_limit();
+        Self {
+            ctl: ViewerRateController::new(fps),
+            pace: paced.then(|| Pace::new(fps, FLOOR)),
+            fps,
         }
-        Self { ctl, fps, paced }
     }
 
-    fn rate(&self) -> u32 {
-        if self.paced {
-            self.ctl.cap_fps()
-        } else {
-            self.fps / self.ctl.divisor()
+    fn rate(&mut self) -> u32 {
+        match self.pace.as_mut() {
+            Some(pace) => pace.at(self.fps, FLOOR),
+            None => self.fps / self.ctl.divisor(),
+        }
+    }
+
+    fn says(&mut self, decoded: u32, struggling: bool) {
+        match self.pace.as_mut() {
+            Some(pace) => pace.report(decoded, struggling),
+            None => {
+                self.ctl.observe(decoded, struggling, self.fps);
+            }
         }
     }
 }
@@ -452,7 +491,7 @@ fn over(fps: u32, paced: bool, secs: u32, mut viewer: Viewer<'_>) -> Vec<u32> {
             let (from, rate) = (start + SECOND * s, run.rate());
             let frames: Vec<_> = (0..rate).map(|i| from + SECOND * i / rate).collect();
             let (decoded, struggling) = viewer(s, &frames, from + SECOND);
-            run.ctl.observe(decoded, struggling, fps);
+            run.says(decoded, struggling);
             rate
         })
         .collect()
@@ -523,7 +562,7 @@ fn in_bursts(
         };
         let frames: Vec<_> = (0..sent).map(|i| from + SECOND * i / sent).collect();
         let (decoded, struggling) = viewer(s, &frames, from + SECOND);
-        run.ctl.observe(decoded, struggling, fps);
+        run.says(decoded, struggling);
         if moves {
             moved.push((sent, decoded, struggling));
         }
@@ -630,20 +669,23 @@ fn opens_at(moved: &[Moved]) -> Vec<u32> {
 }
 
 /// Once the starts are good again, movement goes back to opening at the full rate:
-/// within forty windows of motion of the last slow one, eight bursts here.
+/// within forty windows of motion of the last slow one. The bursts are of three
+/// seconds: in longer ones the viewer shows at the end of each that it takes the full
+/// rate, and no movement opens lower.
 #[test]
 fn a_rest_at_the_start_ends_with_the_slow_starts() {
     for fps in [60, 120] {
         let mut bad = 0;
         let slow_for_ten: Viewer<'_> = Box::new(|s, frames, _| {
             let n = frames.len() as u32;
-            let behind = s < 600 && s % 60 < 2 && n > 25;
+            let behind = s < 600 && s % 20 < 2 && n > 25;
             bad = if behind { bad + 1 } else { 0 };
             (if behind { 25 } else { n }, bad >= 2)
         });
-        let opens = opens_at(&in_bursts(fps, true, (5, 60), slow_for_ten));
-        assert!(opens[..10].iter().any(|&at| at < 25), "{opens:?}");
-        assert!(opens[18..].iter().all(|&at| at == fps), "{opens:?}");
+        let moved = in_bursts(fps, true, (3, 20), slow_for_ten);
+        let opens: Vec<u32> = moved.iter().step_by(3).map(|m| m.0).collect();
+        assert!(opens[..30].iter().any(|&at| at < fps), "{opens:?}");
+        assert!(opens[43..].iter().all(|&at| at == fps), "{opens:?}");
     }
 }
 
@@ -777,19 +819,40 @@ fn a_limit_that_ends_gives_the_full_rate_back_within_seventy_windows() {
 }
 
 /// A cut for the link goes as deep as today's, since the queue on the path has to
-/// drain, and no deeper or longer: with one congested window now and then the
-/// path sends no fewer frames than today.
+/// drain, and no deeper or longer: with two congested windows now and then the
+/// path sends the frames it sends today, window for window.
 #[test]
 fn a_cut_for_the_link_is_today_s() {
     let mut wrong = Vec::new();
     for fps in [60, 120] {
         for every in [8, 15, 30, 60] {
-            let [today, paced] = [false, true].map(|on| {
-                let mut run = Loop::new(fps, on);
-                (0..600)
+            let [today, paced] = ["none", "viewer_pace"].map(|canary| {
+                let start = Instant::now();
+                let mut gov = RateGovernor::new(fps, 6, Default::default(), 0, None, start)
+                    .with_viewer_pace(&paths(canary), ObjectId::new());
+                let viewer = ViewerFeedback::new();
+                let mut rate = fps;
+                (1..=600u32)
                     .map(|w| {
-                        let rate = run.rate();
-                        run.ctl.observe_by(rate, w % every == every - 1, false, fps);
+                        viewer.store_report(pack_report(rate, false));
+                        // A queue that grows in the last two of them, at 400 kbit/s
+                        // that arrive of 1 Mbit/s that leave.
+                        let queue = if w % every < 2 { 250 } else { -250 };
+                        let (report, link) =
+                            (|| viewer.take_report(), || pack_link(400_000, queue));
+                        let (now, bytes) = (start + SECOND * w, u64::from(w) * 125_000);
+                        gov.tick_viewer_window(
+                            now,
+                            fps,
+                            report,
+                            || 0,
+                            link,
+                            true,
+                            |own| own,
+                            bytes,
+                        );
+                        gov.follow_viewers(&viewer, |_| None, fps, None);
+                        rate = rate_now(&gov, fps) / gov.skip_divisor();
                         rate
                     })
                     .collect::<Vec<_>>()
@@ -799,6 +862,7 @@ fn a_cut_for_the_link_is_today_s() {
                 mean(&today),
                 mean(&paced)
             );
+            assert!(today.iter().any(|&r| r < fps), "the cell needs a cut");
             if today != paced {
                 let (today, paced) = (mean(&today), mean(&paced));
                 wrong.push(format!(
@@ -841,15 +905,8 @@ fn a_cap_that_moves_every_window_makes_no_burst_and_loses_no_frame() {
         (60, Own::Period(legacy_period(60))),
         (120, Own::Bucket(pull_gate(120).unwrap())),
     ] {
-        // Two windows that struggle, then four clean ones: down twice, and up.
-        let script: Vec<_> = (0..60)
-            .map(|i| match i % 6 {
-                0 => (fps, true),
-                1 => (fps * 4 / 5, true),
-                _ => (fps, false),
-            })
-            .collect();
-        let mut rig = Rig::new(fps, own, Says::Script(script), &on);
+        let caps = [50, 40, 20, 60, 34, 12].map(|cap| cap * fps / 60);
+        let mut rig = Rig::new(fps, own, Says::Follower(caps.to_vec()), &on);
         rig.source = 240;
         rig.run(60);
         for w in rig.windows.windows(2).filter(|w| w[0].cap < fps) {
@@ -892,15 +949,15 @@ fn a_viewer_s_cap_is_no_evidence_about_the_host_s_rate() {
 #[test]
 fn a_keepalive_waits_for_the_paced_capture() {
     const BASE: Duration = Duration::from_millis(60);
-    let at = |reported: u32| {
-        let says = Says::Script(vec![(reported, true), (60, false)]);
+    let at = |cap: u32| {
+        let says = Says::Follower(vec![cap]);
         let mut rig = Rig::new(60, Own::None, says, &paths("viewer_pace"));
         assert_eq!(rig.gov.viewer_keepalive(BASE), BASE, "no cap yet");
         rig.run(2);
         rig.gov.viewer_keepalive(BASE)
     };
-    assert_eq!(at(60), BASE, "a cap of 50: two frames are 40 ms");
-    assert_eq!(at(22), SECOND * 2 / 12, "a cap of 12");
+    assert_eq!(at(50), BASE, "a cap of 50: two frames are 40 ms");
+    assert_eq!(at(12), SECOND * 2 / 12, "a cap of 12");
 }
 
 /// The pump's own pace for a slow encoder (`FpsPace`, FR-112's) keeps its grid
@@ -908,13 +965,266 @@ fn a_keepalive_waits_for_the_paced_capture() {
 /// while that is.
 #[test]
 fn the_lower_of_the_encoder_s_pace_and_the_viewer_s_cap_holds_the_clock() {
-    let says = Says::Script(vec![(60, true), (60, false)]);
+    let says = Says::Follower(vec![50]);
     let mut rig = Rig::new(60, Own::None, says, &paths("viewer_pace"));
     assert_eq!(rig.gov.grid(Some(55)), Some(55), "no cap yet");
     rig.run(2);
     assert_eq!(rig.gov.grid(Some(40)), Some(40), "the encoder's, under 50");
     assert_eq!(rig.gov.grid(Some(55)), None, "the viewer's 50 is lower");
     assert_eq!(rig.gov.grid(None), None);
+}
+
+/// The cap after each of these reports, `(decoded, struggling)`, of a capture at 60.
+fn caps_after(says: &[(u32, bool)]) -> Vec<u32> {
+    let mut pace = Pace::new(60, FLOOR);
+    let after = |&(decoded, struggling): &(u32, bool)| {
+        pace.report(decoded, struggling);
+        pace.at(60, FLOOR)
+    };
+    says.iter().map(after).collect()
+}
+
+/// `n` times these reports.
+fn times(n: usize, says: &[(u32, bool)]) -> Vec<(u32, bool)> {
+    says.repeat(n)
+}
+
+/// Behind, the cap halves; behind at half too, it goes just under what the viewer
+/// managed. The report after each of the two says nothing bad. A clean one that did not
+/// take the cap ends nothing, and the first that did brings the rate back.
+#[test]
+fn a_cut_halves_and_ends_with_the_first_report_that_took_it() {
+    let says = [
+        (33, true),
+        (30, true),
+        (20, true),
+        (19, true),
+        (10, false),
+        (19, false),
+    ];
+    assert_eq!(caps_after(&says), [30, 30, 19, 19, 19, 60]);
+    // Under it is a sixteenth less, and one frame where that is none.
+    assert_eq!(caps_after(&[(33, true), (30, true), (15, true)])[2], 14);
+}
+
+/// A still screen ends a cut as well: the next movement does not open at half.
+#[test]
+fn a_still_screen_ends_a_cut() {
+    let says = [(33, true), (15, false), (15, false)];
+    assert_eq!(caps_after(&says), [30, 30, 60]);
+}
+
+/// Two spells with one report between them: the rate is over a limit. The cap rests at
+/// half, and as soon as that has held it tries the whole gap.
+const A_LIMIT: [(u32, bool); 7] = [
+    (50, true),
+    (30, false),
+    (50, false),
+    (45, true),
+    (30, false),
+    (30, false),
+    (30, false),
+];
+
+/// The tries: one that fails doubles the wait and takes a sixteenth off the rest, here
+/// 30 to 29 and 44 to 42; one that holds for three reports is the new rest, and the
+/// next step is twice as large. What is left at the end is a rest at 42 and a wait of 4.
+const TRIES: [(u32, bool); 10] = [
+    (50, false),
+    (45, true),
+    (15, false),
+    (28, false),
+    (44, false),
+    (44, false),
+    (44, false),
+    (50, false),
+    (45, true),
+    (22, false),
+];
+
+#[test]
+fn a_rate_that_fails_at_once_is_a_limit_and_is_tried_from_below() {
+    assert_eq!(caps_after(&A_LIMIT), [30, 60, 60, 30, 30, 30, 60]);
+    let caps = caps_after(&[&A_LIMIT[..], &TRIES].concat());
+    assert_eq!(caps[7..], [60, 15, 29, 44, 44, 44, 60, 60, 22, 42]);
+    // The longer the wait, the smaller the step: with one of 4, a fourth of the gap.
+    // The rest had held for three reports before the try, so the next is the fourth.
+    let more = [&A_LIMIT[..], &TRIES, &times(2, &[(42, false)])].concat();
+    assert_eq!(caps_after(&more)[17..], [46, 46]);
+}
+
+/// However often the tries fail, the next one comes: after 48 reports that took the
+/// rest, and the three it had held for before the last try count.
+#[test]
+fn the_wait_before_a_try_stops_growing() {
+    let mut pace = Pace::new(60, FLOOR);
+    for (decoded, struggling) in &A_LIMIT[..4] {
+        pace.report(*decoded, *struggling);
+    }
+    let mut waits = Vec::new();
+    for _ in 0..9 {
+        let rest = pace.at(60, FLOOR);
+        let waited = (1..200).find(|_| {
+            pace.report(rest, false);
+            pace.at(60, FLOOR) > rest
+        });
+        waits.push(waited.expect("a try"));
+        // The time before it, then the try, which fails, and the way back to the rest.
+        pace.report(rest, true);
+        pace.report(rest, true);
+        pace.report(rest / 2, false);
+    }
+    assert_eq!(waits, [3, 1, 1, 5, 13, 29, 45, 45, 45]);
+}
+
+/// A spell at a rate that had held is a stutter. At the full rate it leaves no limit,
+/// however often it comes; at a rest the rest stays, and of the wait a quarter.
+#[test]
+fn a_rate_that_had_held_keeps_its_place() {
+    let stutter = [
+        (60, false),
+        (60, false),
+        (60, false),
+        (20, true),
+        (30, false),
+    ];
+    let caps = caps_after(&times(3, &stutter));
+    assert_eq!(caps, [60, 60, 60, 30, 60].repeat(3));
+    let at_the_rest = [
+        (10, true),
+        (10, true),
+        (21, false),
+        (42, false),
+        (42, false),
+        (42, false),
+    ];
+    let caps = caps_after(&[&A_LIMIT[..], &TRIES, &at_the_rest].concat());
+    assert_eq!(caps[17..], [42, 21, 42, 42, 42, 60]);
+}
+
+/// A movement on a still screen that opens with a spell. The first of a session comes
+/// at a rate that counts as held, so a row of four ends with the fifth.
+const SLOW_OPENING: [(u32, bool); 4] = [(15, false), (15, false), (20, false), (20, true)];
+
+/// Where the next movement opens.
+fn opens_after(says: &[(u32, bool)]) -> u32 {
+    let still = [(15, false), (15, false)];
+    *caps_after(&[says, &still].concat()).last().unwrap()
+}
+
+/// Four movements in a row that open with a spell are a limit: the next opens at half.
+/// A report between them that the viewer got every frame ends the row, and one of 50
+/// frames of 60 does not.
+#[test]
+fn a_row_of_slow_openings_is_a_limit() {
+    for (row, opens) in [(3, 60), (4, 60), (5, 30)] {
+        assert_eq!(opens_after(&times(row, &SLOW_OPENING)), opens, "{row}");
+    }
+    for (decoded, opens) in [(50, 30), (57, 60)] {
+        let between = [(15, false), (15, false), (decoded, false)];
+        let says = [&times(4, &SLOW_OPENING)[..], &between, &SLOW_OPENING].concat();
+        assert_eq!(opens_after(&says), opens, "{decoded} between");
+    }
+}
+
+/// And where the viewer is slow at half the rate too, it was no limit.
+#[test]
+fn a_slow_opening_at_the_rest_gives_the_limit_up() {
+    let says = [&times(5, &SLOW_OPENING)[..], &SLOW_OPENING].concat();
+    assert_eq!(opens_after(&says), 60);
+}
+
+/// A viewer that decoded nothing at all in a bad window told no rate, and no row of
+/// those is a limit.
+#[test]
+fn a_row_of_windows_with_no_number_is_no_limit() {
+    let none = [(0, false), (0, false), (0, false), (0, true)];
+    for row in 1..12 {
+        assert_eq!(opens_after(&times(row, &none)), 60, "{row}");
+    }
+}
+
+/// The capture's rate moves under the cap: no cap stays no cap, a cut and a rest stand
+/// while they are under the new rate, and one over it is no limit any more.
+#[test]
+fn a_cap_follows_the_capture_s_rate() {
+    let after = |says: &[(u32, bool)]| {
+        let mut pace = Pace::new(60, FLOOR);
+        says.iter().for_each(|&(fps, bad)| pace.report(fps, bad));
+        pace
+    };
+    let mut none = after(&[]);
+    assert_eq!(none.at(120, FLOOR), 120, "no cap");
+    none.report(55, true);
+    assert_eq!(none.at(120, FLOOR), 120, "a report of the time before");
+    let mut cut = after(&[(33, true)]);
+    assert_eq!(cut.at(120, FLOOR), 30, "a cut");
+    cut.report(30, false);
+    assert_eq!(cut.at(120, FLOOR), 120, "and its end");
+    let mut rest = after(&A_LIMIT[..4]);
+    assert_eq!(rest.at(120, FLOOR), 30, "a rest");
+    rest.report(30, false);
+    assert_eq!(rest.at(120, FLOOR), 30, "which a clean report does not end");
+    assert_eq!(rest.at(24, FLOOR), 24, "over the new rate");
+    assert_eq!(rest.at(60, FLOOR), 60, "it is forgotten");
+    let as_the_first = [&[(60, false); 3][..], &A_LIMIT].concat();
+    for (decoded, struggling) in as_the_first {
+        rest.report(decoded, struggling);
+    }
+    assert_eq!(
+        rest.at(60, FLOOR),
+        60,
+        "and the next is tried as soon as the first"
+    );
+}
+
+/// The pump's line for a window, and the record the heartbeat reads, say the cap the
+/// viewer has and that it moved, and no divisor.
+#[test]
+fn a_window_says_the_cap_and_that_it_moved() {
+    let start = Instant::now();
+    let mut gov = RateGovernor::new(60, 6, Default::default(), 0, None, start)
+        .with_viewer_pace(&paths("viewer_pace"), ObjectId::new());
+    let viewer = ViewerFeedback::new();
+    gov.follow_viewers(&viewer, |_| None, 60, None);
+    let says = [(60, false), (33, true), (30, true), (20, true), (19, false)];
+    let windows = (1u32..).zip(says).map(|(s, (fps, bad))| {
+        viewer.store_report(pack_report(fps, bad));
+        gov.follow_viewers(&viewer, |_| None, 60, None);
+        let (now, report) = (start + SECOND * s, || viewer.take_report());
+        let closed = gov.tick_viewer_window(now, 60, report, || 0, || 0, false, |own| own, 0);
+        let w = closed.expect("a window");
+        (w.cap_fps, w.changed, w.skip_divisor)
+    });
+    let windows: Vec<_> = windows.collect();
+    let expected = [
+        (60, false, 1),
+        (30, true, 1),
+        (30, false, 1),
+        (19, true, 1),
+        (60, true, 1),
+    ];
+    assert_eq!(windows, expected);
+}
+
+/// The lowest cap is what the divisor sends at its lowest: 12 of 60 and of 144, and 10
+/// of 30 and of 20, where a divisor of 2 or 3 is the last that `VIEWER_RATE_MIN_FPS`
+/// leaves.
+#[test]
+fn the_lowest_cap_is_the_divisor_s() {
+    for (fps, floor, lowest) in [(60, 12, 12), (144, 12, 12), (30, 12, 10), (20, 12, 10)]
+        .into_iter()
+        .chain([(60, 24, 20), (60, 60, 60), (60, 90, 60), (1, 12, 1)])
+    {
+        let mut pace = Pace::new(fps, floor);
+        (0..9).for_each(|_| pace.report(1, true));
+        assert_eq!(pace.at(fps, floor), lowest, "{fps}, {floor}");
+        let mut today = ViewerRateController::new(fps);
+        if floor == 12 {
+            let divisor = (0..9).map(|_| today.observe(1, true, fps)).last();
+            assert_eq!(divisor, Some(fps / lowest), "{fps} today");
+        }
+    }
 }
 
 /// The controller as it stood before `viewer_pace`, copied: what the switch
@@ -1064,9 +1374,9 @@ fn in_order(text: &str, needles: &[&str]) -> Vec<String> {
 }
 
 /// Both old loops ask at the cap's rate, before the capture; note the frame at
-/// its take; and follow the viewers' caps before the skip, which then has none
-/// to make. The FFmpeg loop has FR-119's trial, and feeds it no frame the cap
-/// spaced.
+/// its take; and follow the viewers' caps on every pass, since those move as a
+/// report arrives, before the skip, which then has none to make. The FFmpeg loop
+/// has FR-119's trial, and feeds it no frame the cap spaced.
 #[test]
 fn each_loop_runs_the_cap_before_its_capture() {
     let src = include_str!("../peer.rs");
@@ -1081,7 +1391,9 @@ fn each_loop_runs_the_cap_before_its_capture() {
             "let next = capturer.next_frame().await;",
             "governor.took_frame(last_capture_at);",
             "last_capture_at.elapsed() >= governor.viewer_keepalive(IDLE_KEEPALIVE)",
-            "governor.follow_viewers(|| pipeline.pace_viewers(), target_fps, stage.as_ref());",
+            "pair_memory.window(&governor, constrained); } \
+             let viewers = |fps| pipeline.pace_viewers(fps); \
+             governor.follow_viewers(&viewer_report, viewers, target_fps, stage.as_ref());",
             "governor.should_skip_frame(",
             "if is_real_frame && !governor.viewer_paced() && let Some(state) = fps_state.as_mut()",
         ],
@@ -1099,7 +1411,10 @@ fn each_loop_runs_the_cap_before_its_capture() {
                 "let next_frame = capturer.next_frame().await;",
                 "governor.took_frame(last_capture_at);",
                 "last_capture_at.elapsed() >= governor.viewer_keepalive(IDLE_KEEPALIVE)",
-                "governor.follow_viewers(|| pipeline.pace_viewers(), target_fps, None);",
+                "bytes_written.load(std::sync::atomic::Ordering::Relaxed), ); \
+                 // FR-167 D35a — on `viewer_pace` the lowest cap paces the capture, each pass. \
+                 let viewers = |fps| pipeline.pace_viewers(fps); \
+                 governor.follow_viewers(&viewer_report, viewers, target_fps, None);",
                 "governor.should_skip_frame(",
             ],
         )
@@ -1110,8 +1425,8 @@ fn each_loop_runs_the_cap_before_its_capture() {
 }
 
 /// The encode stage's session, which runs FFmpeg's loop and VP9's, hands the cap
-/// to its capture stage at each viewer window, and its trial sees no frame the
-/// cap spaced. The VP9 session makes a governor of its own.
+/// to its capture stage on every pass that took a frame, and its trial sees no frame
+/// the cap spaced. The VP9 session makes a governor of its own.
 #[test]
 fn the_encode_stage_hands_the_cap_to_its_capture_stage() {
     let mut wrong = in_order(
@@ -1121,7 +1436,9 @@ fn the_encode_stage_hands_the_cap_to_its_capture_stage() {
         ),
         &[
             "governor.tick_viewer_window(",
-            "governor.follow_viewers(|| pipeline.pace_viewers(), target_fps, Some(&self.capture));",
+            "let (viewers, stage) = (|fps| pipeline.pace_viewers(fps), Some(&self.capture));",
+            "governor.follow_viewers(report, viewers, target_fps, stage);",
+            "let Some(vw) = viewer_window else {",
         ],
     );
     wrong.extend(in_order(

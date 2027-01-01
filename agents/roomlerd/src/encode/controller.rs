@@ -1313,12 +1313,18 @@ mod tests {
                 ..session()
             };
             let at = t0 + Duration::from_secs(1);
-            let says = || crate::encode::viewer_rate::pack_report(22, true);
+            // A viewer that falls behind until no cap is lower.
+            let viewer = crate::encode::viewer_rate::ViewerFeedback::new();
+            for decoded in [22, 20, 5] {
+                c.governor.follow_viewers(&viewer, |_| None, 60, None);
+                viewer.store_report(crate::encode::viewer_rate::pack_report(decoded, true));
+            }
+            c.governor.follow_viewers(&viewer, |_| None, 60, None);
+            let says = || viewer.take_report();
             let window =
                 c.governor
                     .tick_viewer_window(at, 60, says, || 0, || 0, false, |own| own, 0);
             assert_eq!(window.map(|w| w.cap_fps), Some(12));
-            c.governor.follow_viewers(|| None, 60, None);
             let plan = c.produce(&s, dims(TargetResolution::Native), false, at);
             (plan.stage.skip_divisor, plan.stage.keepalive)
         };

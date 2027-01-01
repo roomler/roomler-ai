@@ -170,6 +170,9 @@ struct Follower {
     reach_due: bool,
     viewer_rate: ViewerRateController,
     divisor: u32,
+    /// FR-167 D35a — on the owner's `viewer_pace`, this viewer's cap as the owner's
+    /// last pass read it ([`Pipeline::pace_viewers`]); `None` off it.
+    cap: Option<u32>,
     /// Consecutive spill-qualifying windows (see [`SPILL_AFTER_WINDOWS`]).
     spill_strikes: u32,
     detach: Arc<DetachState>,
@@ -870,6 +873,10 @@ impl Pipeline {
             let raw = f.sink.viewer_report.take_report();
             let (fps, struggling) = crate::encode::viewer_rate::unpack_report(raw);
             f.divisor = f.viewer_rate.observe(fps, struggling, capture_fps);
+            // FR-167 D35a — on `viewer_pace` its own cap says how slow it is.
+            if let Some(cap) = f.cap {
+                f.divisor = capture_fps.div_ceil(cap.max(1)).max(1);
+            }
             max_div = max_div.max(f.divisor);
         }
         // Spill gate — only meaningful with ≥2 viewers total and only when
@@ -925,15 +932,16 @@ impl Pipeline {
 
     /// FR-167 D35a (`viewer_pace`) — the lowest cap of the followers, for the
     /// owner's capture to run at (`RateGovernor::follow_viewers`); `None` while
-    /// each takes every frame. Read after [`Self::step_viewer_windows`], which
-    /// keeps each one's divisor for the spill gate. The owner's path decides for
-    /// the stream, so from here on each follower's cap rests at its viewer's
-    /// limit as the owner's does.
-    pub fn pace_viewers(&self) -> Option<u32> {
+    /// each takes every frame. The owner's path decides for the stream. Each
+    /// follower's cap is stepped by that viewer's own reports as they arrive
+    /// (`ViewerFeedback::cap`), and [`Self::step_viewer_windows`] reads it for the
+    /// spill gate.
+    pub fn pace_viewers(&self, capture_fps: u32) -> Option<u32> {
         let mut inner = self.inner.lock().unwrap();
         let caps = inner.followers.iter_mut().filter_map(|f| {
-            f.viewer_rate.rest_at_the_limit();
-            f.viewer_rate.capped()
+            let floor = f.viewer_rate.floor()?;
+            f.cap = Some(f.sink.viewer_report.cap(capture_fps, floor));
+            f.cap.filter(|&cap| cap < capture_fps)
         });
         caps.min()
     }
@@ -2209,6 +2217,7 @@ pub fn try_join(
         reach_due: true,
         viewer_rate: ViewerRateController::new(capture_fps_hint.max(1)),
         divisor: 1,
+        cap: None,
         spill_strikes: 0,
         detach: detach.clone(),
     });
@@ -5314,17 +5323,21 @@ mod tests {
         let _s = serial();
         let key = PipelineKey::FfmpegDc("TEST-D35A");
         let owner = Pipeline::register(key, ObjectId::new());
-        assert_eq!(owner.pace_viewers(), None, "alone");
+        assert_eq!(owner.pace_viewers(60), None, "alone");
         let (a, b) = (sink(ObjectId::new()), sink(ObjectId::new()));
         let (says_a, says_b) = (a.viewer_report.clone(), b.viewer_report.clone());
         let _a = try_join(key, a, 60).expect("join");
         let _b = try_join(key, b, 60).expect("join");
         owner.step_viewer_windows(1, 60);
-        assert_eq!(owner.pace_viewers(), None, "nobody struggles");
-        says_a.store_report(crate::encode::viewer_rate::pack_report(60, true));
-        says_b.store_report(crate::encode::viewer_rate::pack_report(55, true));
-        owner.step_viewer_windows(1, 60);
-        assert_eq!(owner.pace_viewers(), Some(45), "of 50 and 45");
+        assert_eq!(owner.pace_viewers(60), None, "nobody struggles");
+        // One that halves, and one for which half is too much.
+        says_a.store_report(crate::encode::viewer_rate::pack_report(50, true));
+        for decoded in [40, 30, 20] {
+            says_b.store_report(crate::encode::viewer_rate::pack_report(decoded, true));
+        }
+        assert_eq!(owner.pace_viewers(60), Some(19), "of 30 and 19");
+        // The spill gate reads the same cap, as the divisor that would send it.
+        assert_eq!(owner.step_viewer_windows(1, 60), 4);
     }
 
     /// FR-167 D35a — a follower's cap moves on that viewer's own reports. The owner's
@@ -5339,14 +5352,14 @@ mod tests {
         let says = s.viewer_report.clone();
         let _follower = try_join(key, s, 60).expect("join");
         owner.step_viewer_windows(1, 60);
-        assert_eq!(owner.pace_viewers(), None, "nobody struggles");
+        assert_eq!(owner.pace_viewers(60), None, "nobody struggles");
         says.store_report(crate::encode::viewer_rate::pack_report(33, true));
         owner.step_viewer_windows(1, 60);
-        let cut = owner.pace_viewers();
+        let cut = owner.pace_viewers(60);
         assert!(cut.is_some(), "the viewer struggles");
         for window in 0..10 {
             owner.step_viewer_windows(1, 60);
-            assert_eq!(owner.pace_viewers(), cut, "window {window} with no word");
+            assert_eq!(owner.pace_viewers(60), cut, "window {window} with no word");
         }
     }
 

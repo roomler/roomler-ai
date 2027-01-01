@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use bson::oid::ObjectId;
 
 use super::governor::RateGovernor;
-use super::viewer_pace_cells::paths;
+use super::viewer_pace_cells::{paths, rate_now};
 use super::viewer_rate::{ViewerFeedback, pack_report};
 
 /// The keepalive of both old pumps (`IDLE_KEEPALIVE`).
@@ -158,8 +158,8 @@ impl Seen {
 }
 
 /// The cap on the path: the viewers' caps are read, and the capture follows.
-fn follow(gov: &mut RateGovernor, _viewer: &ViewerFeedback, fps: u32) {
-    gov.follow_viewers(|| None, fps, None);
+fn follow(gov: &mut RateGovernor, viewer: &ViewerFeedback, fps: u32) {
+    gov.follow_viewers(viewer, |_| None, fps, None);
 }
 
 /// The old pump's pass with no capture stage, over and over: the ask, the picture or
@@ -373,6 +373,8 @@ fn caps(says: &[Option<(u32, bool)>]) -> Vec<u32> {
         .with_viewer_pace(&paths("viewer_pace"), ObjectId::new());
     let viewer = ViewerFeedback::new();
     let second = |s: usize| start + Duration::from_secs(s as u64 + 1);
+    // The pump's first pass, a second before the first report.
+    follow(&mut gov, &viewer, 60);
     says.iter()
         .enumerate()
         .map(|(s, say)| {
@@ -382,13 +384,7 @@ fn caps(says: &[Option<(u32, bool)>]) -> Vec<u32> {
             let report = || viewer.take_report();
             gov.tick_viewer_window(second(s), 60, report, || 0, || 0, false, |own| own, 0);
             follow(&mut gov, &viewer, 60);
-            // The keepalive waits for two frames at the cap.
-            let two = gov.viewer_keepalive(Duration::from_millis(1)).as_secs_f64();
-            if gov.viewer_paced() {
-                (2.0 / two).round() as u32
-            } else {
-                60
-            }
+            rate_now(&gov, 60)
         })
         .collect()
 }
