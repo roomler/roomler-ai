@@ -27,7 +27,9 @@
 //! and never answers holds it. So callers join the lookup that is out, but not for
 //! ever: after [`fresh_after`] a new one is asked beside it, and the old one is left
 //! its thread. The newest answer counts. An older lookup that ends late never
-//! replaces it, and helps where nothing newer has answered.
+//! replaces it, and helps where nothing newer has answered. After hours of that the
+//! next question can be minutes away, and a sign that the resolver answers again makes
+//! it due at once ([`due_by_sign`]).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -37,6 +39,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use roomler_os_lookup::due_by_sign;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{debug, info};
@@ -46,7 +49,9 @@ pub const TTL: Duration = Duration::from_secs(300);
 /// The longest a caller waits for a name with nothing remembered.
 pub const FIRST_LOOKUP_BOUND: Duration = Duration::from_secs(5);
 /// After a refresh fails, how long the last good answer is trusted before the
-/// next refresh, so an outage costs one lookup a minute per name.
+/// next refresh. Only the newest lookup's failure counts. So an outage costs one
+/// lookup a minute for a name that is asked for less often than a lookup lasts, and
+/// one each [`JOINED`] for one that is asked for more often.
 pub const RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// A lookup younger than this is always joined.
@@ -75,7 +80,8 @@ enum Who {
 ///
 /// A silent resolver never gets far here, for its lookups end by themselves. With
 /// lookups that never end, a quarter leaves about 32 threads a name after a day and
-/// 60 after a year.
+/// 60 after a year. Signs add at most 14 a name to a day of that, and 22 to a year
+/// ([`due_by_sign`]).
 fn fresh_after(who: Who, out: usize, span: Duration) -> Duration {
     let at_most = DIAL_AT_MOST
         .iter()
@@ -86,6 +92,8 @@ fn fresh_after(who: Who, out: usize, span: Duration) -> Duration {
 
 type LookupFuture = Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>>;
 type LookupFn = Arc<dyn Fn(String) -> LookupFuture + Send + Sync>;
+/// When there was last a sign that the resolver answers.
+type SignFn = Arc<dyn Fn() -> Option<Instant> + Send + Sync>;
 /// What a lookup's callers get: at least one address, or why there is none.
 type Answer = Result<Vec<SocketAddr>, Arc<io::Error>>;
 /// `None` while nothing has answered.
@@ -102,6 +110,8 @@ struct Asked {
     /// Its place in the order in which the name's lookups were started.
     turn: u64,
     since: Instant,
+    /// A sign had it asked, and not the rule, which does not count it.
+    by_sign: bool,
     outcome: watch::Sender<Option<Answer>>,
 }
 
@@ -118,6 +128,10 @@ struct Name {
 }
 
 impl Name {
+    fn out_by_sign(&self) -> usize {
+        self.out.iter().filter(|a| a.by_sign).count()
+    }
+
     /// Keeps the answer of the lookup `turn`, and gives it to everybody who waits for
     /// one that is still out: nothing newer has answered them.
     fn learn(&mut self, turn: u64, addrs: Vec<SocketAddr>) {
@@ -138,21 +152,23 @@ type Names = HashMap<String, Name>;
 /// ([`resolve`]).
 pub struct CtlDns {
     lookup: LookupFn,
+    sign: SignFn,
     names: Mutex<Names>,
 }
 
 impl CtlDns {
-    fn new(lookup: LookupFn) -> Arc<Self> {
+    fn new(lookup: LookupFn, sign: SignFn) -> Arc<Self> {
         Arc::new(Self {
             lookup,
+            sign,
             names: Mutex::new(Names::new()),
         })
     }
 
     fn system() -> Arc<Self> {
-        Self::new(Arc::new(|hostport: String| {
-            Box::pin(roomler_os_lookup::lookup(hostport))
-        }))
+        let lookup =
+            |hostport: String| -> LookupFuture { Box::pin(roomler_os_lookup::lookup(hostport)) };
+        Self::new(Arc::new(lookup), Arc::new(roomler_os_lookup::last_sign))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Names> {
@@ -215,16 +231,20 @@ impl CtlDns {
     }
 
     /// Joins the newest lookup of `hostport` that is out, or starts one beside it
-    /// ([`fresh_after`]).
+    /// ([`fresh_after`], [`due_by_sign`]).
     fn ask(self: &Arc<Self>, names: &mut Names, hostport: &str, who: Who) -> Outcome {
         names.entry(hostport.to_string()).or_default().dialled |= who == Who::Dial;
         let dialled = names.values().filter(|n| n.dialled);
-        let of_dialled: usize = dialled.map(|n| n.out.len()).sum();
+        let of_dialled: usize = dialled.map(|n| n.out.len() - n.out_by_sign()).sum();
         let name = names.entry(hostport.to_string()).or_default();
+        let mut by_sign = false;
         if let (Some(oldest), Some(newest)) = (name.out.first(), name.out.last()) {
             let span = newest.since.duration_since(oldest.since);
             if newest.since.elapsed() < fresh_after(who, of_dialled, span) {
-                return newest.outcome.subscribe();
+                by_sign = due_by_sign(newest.since, name.out_by_sign(), (self.sign)());
+                if !by_sign {
+                    return newest.outcome.subscribe();
+                }
             }
             let (out, oldest_s) = (name.out.len(), oldest.since.elapsed().as_secs());
             // Longer than a resolver that says nothing at all holds one.
@@ -238,6 +258,7 @@ impl CtlDns {
         name.out.push(Asked {
             turn,
             since: Instant::now(),
+            by_sign,
             outcome,
         });
         let this = Arc::clone(self);
@@ -387,7 +408,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&calls);
         let answer = Arc::new(answer.map_err(|e| e.kind()));
-        let dns = CtlDns::new(Arc::new(move |_hostport: String| {
+        let lookup = move |_hostport: String| -> LookupFuture {
             counter.fetch_add(1, Ordering::SeqCst);
             let answer = Arc::clone(&answer);
             Box::pin(async move {
@@ -397,8 +418,8 @@ mod tests {
                 }
                 answer.as_ref().clone().map_err(std::io::Error::from)
             })
-        }));
-        (dns, calls)
+        };
+        (CtlDns::new(Arc::new(lookup), Arc::new(|| None)), calls)
     }
 
     fn remember(dns: &Arc<CtlDns>, hostport: &str, addrs: &[SocketAddr], until: Instant) {
@@ -531,19 +552,26 @@ mod tests {
     /// A resolver by hand: each lookup lasts until the test ends it by its number, or
     /// for ever.
     #[derive(Default)]
-    struct ByHand(Mutex<Vec<Option<End>>>);
+    struct ByHand(Mutex<Vec<Option<End>>>, Mutex<Option<Instant>>);
     type End = oneshot::Sender<io::Result<Vec<SocketAddr>>>;
 
     impl ByHand {
         fn dns() -> (Arc<CtlDns>, Arc<Self>) {
             let hand = Arc::new(Self::default());
             let asked = Arc::clone(&hand);
-            let dns = CtlDns::new(Arc::new(move |_| {
+            let lookup = move |_: String| -> LookupFuture {
                 let (end, ended) = oneshot::channel();
                 asked.0.lock().unwrap().push(Some(end));
                 Box::pin(async move { ended.await.unwrap() })
-            }));
-            (dns, hand)
+            };
+            let signs = Arc::clone(&hand);
+            let sign = move || *signs.1.lock().unwrap();
+            (CtlDns::new(Arc::new(lookup), Arc::new(sign)), hand)
+        }
+
+        /// The network changes, or another name has an answer.
+        fn sign(&self) {
+            *self.1.lock().unwrap() = Some(Instant::now());
         }
 
         fn asked(&self) -> usize {
@@ -708,6 +736,90 @@ mod tests {
         assert!((96..160).contains(&asked), "{asked} for the dial");
         assert!(relay < 48, "{relay} for the relay");
         assert!(longest <= Duration::from_secs(31 * 60), "{longest:?}");
+    }
+
+    /// #5522 — hours of lookups that never end, and then DNS is well. The rule would
+    /// have the next dial wait for minutes: a sign that the resolver answers has it ask
+    /// at once, one lookup a sign.
+    #[tokio::test(start_paused = true)]
+    async fn a_sign_that_the_resolver_answers_makes_the_next_dial_ask_at_once() {
+        let (dns, hand) = ByHand::dns();
+        let (old, new) = (server_at(1), server_at(2));
+        remember(&dns, SERVER, &[old], Instant::now());
+        // Until the rule has just asked one more, after 20 hours.
+        let mut asked = 0;
+        for tick in 0.. {
+            dns.distrust(SERVER);
+            if tick > 20 * 3600 / 5 && hand.asked() > asked {
+                break;
+            }
+            asked = hand.asked();
+            later(5).await;
+        }
+        asked = hand.asked();
+        later(60).await;
+        dns.distrust(SERVER);
+        assert_eq!(hand.asked(), asked, "the rule waits for minutes");
+        hand.sign();
+        dns.distrust(SERVER);
+        assert_eq!(hand.asked(), asked + 1, "a sign");
+        later(60).await;
+        dns.distrust(SERVER);
+        assert_eq!(hand.asked(), asked + 1, "one lookup a sign");
+        hand.end(asked + 1, Ok(vec![new])).await;
+        assert_eq!(dns.resolve(SERVER, Who::Dial).await, [new]);
+    }
+
+    /// #5522 — the daemon's own cache is told of the sign that `os-lookup` noted last,
+    /// also of one that came after the cache was made.
+    #[test]
+    fn the_daemons_cache_hears_the_last_sign() {
+        use roomler_os_lookup::{last_sign, network_changed};
+        let dns = CtlDns::system();
+        network_changed();
+        std::thread::sleep(Duration::from_millis(5));
+        // Another test can note one between two readings.
+        let (heard, last) = loop {
+            let (before, heard, after) = (last_sign(), (dns.sign)(), last_sign());
+            if before == after {
+                break (heard, after);
+            }
+        };
+        assert!(last.is_some());
+        assert_eq!(heard, last);
+    }
+
+    /// #5522 — a network that comes and goes every second for a day, a dial and another
+    /// caller every second, and lookups that never end: the questions stay as far apart
+    /// as ever, and the signs add few to those the rule leaves behind.
+    #[tokio::test(start_paused = true)]
+    async fn a_network_that_flaps_all_day_adds_few_lookups() {
+        const RELAY: &str = "relay.example:3478";
+        let (dns, hand) = ByHand::dns();
+        let (calm, _calm) = ByHand::dns();
+        for dns in [&dns, &calm] {
+            remember(dns, SERVER, &[server_at(1)], Instant::now());
+            remember(dns, RELAY, &[server_at(1)], Instant::now());
+        }
+        for _ in 0..86_400 {
+            hand.sign();
+            for dns in [&dns, &calm] {
+                dns.distrust(SERVER);
+                dns.resolve(RELAY, Who::Other).await;
+            }
+            later(1).await;
+        }
+        for name in [SERVER, RELAY] {
+            let names = dns.lock();
+            let out = &names[name].out;
+            let (all, by_sign) = (out.len(), names[name].out_by_sign());
+            let nearest = out.windows(2).map(|w| w[1].since - w[0].since).min();
+            let quiet = calm.lock()[name].out.len();
+            eprintln!("a day of {name}: {all}, {by_sign} by a sign; {quiet} without signs");
+            assert!((1..=14).contains(&by_sign), "{by_sign} by a sign");
+            assert!(all <= quiet + 14, "{all}, and {quiet} without signs");
+            assert!(nearest >= Some(JOINED), "{nearest:?}");
+        }
     }
 
     /// #5385 — a resolver that says nothing at all, whose lookups end by themselves

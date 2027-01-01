@@ -1231,7 +1231,7 @@ client of it would have black-holed.
   |---|---|
   | resolved within its TTL (5 min) | the answer; no lookup at all (FR-48's socket growth stays fixed) |
   | resolved before, TTL past | the last good answer **at once**, and one refresh behind the caller |
-  | refresh failed | the last good answer, re-tried a minute later |
+  | refresh failed | the last good answer; the next lookup a minute later, where the newest one failed |
   | never resolved | waits for its first lookup, at most 5 s. A dial then asks anew, for as long as the dial itself lasts, and what it hears is remembered |
 
   The control WS and DERP dial the remembered address with the URL itself
@@ -1259,6 +1259,13 @@ client of it would have black-holed.
 
   - It never waits longer than that quarter, and never less than 5 s. The names that
     nothing dials (STUN, TURN) have the quarter alone.
+  - **A sign that the resolver answers makes the next question due at once** (#5522),
+    also where the table would have it wait for minutes. A sign is another network, or
+    an answer to any other name (`due_by_sign` in `crates/os-lookup`). It has one new
+    lookup of a name asked, never within 5 s of the last one, and each such lookup that
+    does not end either doubles that time. So a network that comes and goes all day
+    leaves at most 14 more lookups of a name behind, and 22 in a year. The table does
+    not count them.
   - The table is for lookups that never end. A resolver that is only silent ends each
     one after its own 10 to 30 s, and a name has at most six out.
   - The newest answer counts. An older lookup that ends late never replaces it, and it
@@ -1285,7 +1292,7 @@ client of it would have black-holed.
 
   | The name | Asked with | What is left behind at most |
   |---|---|---|
-  | the daemon's own: its HTTP requests, the check before the first dial, a relay over UDP or TLS, the probe of a region | `lookup_own` | the first eight of a name at once, then a new one beside the others after a quarter of the time without an answer: about 70 a name in a year |
+  | the daemon's own: its HTTP requests, the check before the first dial, a relay over UDP or TLS, the probe of a region | `lookup_own` | the first eight of a name at once, then a new one beside the others after a quarter of the time without an answer: about 70 a name in a year, and at most 22 more by signs |
   | somebody else's: the target of a forward, a browser's `.local` name | `lookup_given` | 512 for all such names together, as many as the runtime's pool has threads |
   | the target of an SSH forward | `on_its_own_thread` | the ceiling on forwards |
 
