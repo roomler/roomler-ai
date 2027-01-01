@@ -1144,6 +1144,107 @@ fn a_row_of_windows_with_no_number_is_no_limit() {
     }
 }
 
+/// A second of a still screen, whose keepalives are all the viewer decodes.
+const A_STILL_SECOND: (u32, bool) = (15, false);
+
+/// The caps over the next `secs` of motion at a viewer good for `limit` a second. Its
+/// second bad window in a row is the one that says so.
+fn in_motion(pace: &mut Pace, limit: u32, secs: usize) -> Vec<u32> {
+    let mut over = 0;
+    let second = |_| {
+        let cap = pace.at(60, FLOOR);
+        over = if cap > limit { over + 1 } else { 0 };
+        pace.report(if over > 0 { limit / 2 } else { cap }, over >= 2);
+        pace.at(60, FLOOR)
+    };
+    (0..secs).map(second).collect()
+}
+
+/// A cap over these reports, and what came of it.
+fn paced(says: &[(u32, bool)]) -> Pace {
+    let mut pace = Pace::new(60, FLOOR);
+    says.iter().for_each(|&(fps, bad)| pace.report(fps, bad));
+    pace
+}
+
+/// A wait counts seconds of motion, so ten still minutes do not shorten it. After 300
+/// reports of a still screen the cap tries the full rate at once, and three reports
+/// that took it end the limit: the next one is judged as a first.
+#[test]
+fn a_limit_from_before_a_long_still_screen_is_tried_at_the_full_rate() {
+    let still = |n| [&A_LIMIT[..5], &times(n, &[A_STILL_SECOND])].concat();
+    assert_eq!(caps_after(&still(299)).last(), Some(&30), "not old yet");
+    assert_eq!(caps_after(&still(300)).last(), Some(&60));
+    let after = |took| {
+        let says = [&still(301)[..], &times(took, &[(60, false)]), &A_LIMIT].concat();
+        caps_after(&says)[306 + took..].to_vec()
+    };
+    assert_eq!(after(3), [30, 60, 60, 30, 30, 30, 60], "no limit is left");
+    assert_eq!(after(2)[..2], [15, 30], "two reports do not end it");
+}
+
+/// Where the limit still stands, the trial costs one spell and nothing else: the rest,
+/// the wait and what of it had passed are as they were.
+#[test]
+fn a_limit_that_stands_is_as_it_was_after_its_trial() {
+    let fails = [
+        (42, false),
+        (42, false),
+        (40, true),
+        (40, true),
+        (21, false),
+    ];
+    let sure = [&A_LIMIT[..], &TRIES, &fails].concat();
+    let trial = [
+        &times(301, &[A_STILL_SECOND])[..],
+        &[(20, true), (20, false)],
+    ]
+    .concat();
+    let mut without = paced(&sure);
+    let mut with = paced(&[&sure[..], &trial].concat());
+    let moves = in_motion(&mut without, 41, 300);
+    assert!(moves.iter().any(|&cap| cap > 41), "it tries: {moves:?}");
+    assert_eq!(in_motion(&mut with, 41, 300), moves);
+}
+
+/// A pause may fall into a try. The trial takes its place, and if that fails the try
+/// starts anew with the first report that took the rest.
+#[test]
+fn a_try_that_a_long_still_screen_met_starts_anew() {
+    let trying = [&A_LIMIT[..], &TRIES, &[(42, false)]].concat();
+    assert_eq!(caps_after(&trying).last(), Some(&46));
+    let back = [(20, true), (20, false), (42, false)];
+    let says = [&trying[..], &times(301, &[A_STILL_SECOND]), &back].concat();
+    assert_eq!(caps_after(&says)[trying.len() + 300..], [60, 21, 42, 46]);
+}
+
+/// With no limit there is nothing to try: a movement that opens with a spell after a
+/// long still screen counts as any other.
+#[test]
+fn a_long_still_screen_says_nothing_where_there_is_no_limit() {
+    let row = times(4, &SLOW_OPENING);
+    let says = [&row[..], &times(301, &[A_STILL_SECOND]), &SLOW_OPENING].concat();
+    assert_eq!(opens_after(&says), 30);
+}
+
+/// Forty pauses of five minutes with six seconds of work between them: a spell a pause,
+/// those of the tries the work itself comes to, and the rest under a limit that stands
+/// does not sink from one pause to the next.
+#[test]
+fn many_long_pauses_do_not_wear_the_rest_down() {
+    let mut pace = paced(&A_LIMIT);
+    in_motion(&mut pace, 44, 300);
+    let (mut spells, mut rests) = (0, Vec::new());
+    for _ in 0..40 {
+        (0..301).for_each(|_| pace.report(A_STILL_SECOND.0, A_STILL_SECOND.1));
+        let moves = in_motion(&mut pace, 44, 6);
+        spells += moves.iter().filter(|&&cap| cap < 30).count();
+        rests.push(moves[5]);
+    }
+    assert!(spells <= 44, "{spells} spells");
+    assert!(rests.iter().all(|&rest| rest >= 40), "{rests:?}");
+}
+
 /// The capture's rate moves under the cap: no cap stays no cap, a cut and a rest stand
 /// while they are under the new rate, and one over it is no limit any more.
 #[test]

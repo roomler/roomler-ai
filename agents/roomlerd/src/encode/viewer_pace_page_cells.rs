@@ -365,6 +365,65 @@ fn a_movement_on_a_screen_that_is_never_still_loses_none_either() {
     no_fewer_in_movement(27.0);
 }
 
+/// A viewer that was slow for a while in motion; then ten minutes of a still screen; then
+/// nothing is slow any more, and the work is two seconds of scrolling in every ten. Today
+/// is at the full rate from its first frame. The path is within a twentieth of that, in
+/// the first movement as in each of three minutes: a limit does not outlive the pause.
+#[test]
+fn a_limit_from_before_a_long_pause_does_not_hold_the_work_after_it() {
+    let mut wrong = Vec::new();
+    for (fps, limit, slow) in [(60, 20.0, 60.0), (60, 40.0, 60.0), (120, 50.0, 60.0)]
+        .into_iter()
+        .chain([(60, 20.0, 20.0), (60, 20.0, 34.0)])
+    {
+        let (ends, work) = (20_000.0 + slow * 1000.0, 620_000.0 + slow * 1000.0);
+        let scrolls = |ms: f64| ms >= work && (ms - work) % 10_000.0 < 2000.0;
+        for phase in 0..PHASES {
+            let [today, paced] = [false, true].map(|on| {
+                let seen = session(
+                    &Scene {
+                        fps,
+                        secs: (work / 1000.0) as u32 + 180,
+                        moving: &|ms| if ms < ends || scrolls(ms) { 240.0 } else { 0.0 },
+                        decode: &|ms| {
+                            if (20_000.0..ends).contains(&ms) {
+                                1000.0 / limit
+                            } else {
+                                0.5
+                            }
+                        },
+                        late: 0.0,
+                        phase,
+                    },
+                    on,
+                );
+                // Frames a second of scrolling: the first movement, and each minute.
+                let sent = |from: f64, to: f64, secs: f64| {
+                    let (from, to) = (work + from, work + to);
+                    let in_it = |t: &&f64| scrolls(**t) && (from..to).contains(*t);
+                    seen.sent.iter().filter(in_it).count() as f64 / secs
+                };
+                let minute = |n: f64| sent(n * 60_000.0, (n + 1.0) * 60_000.0, 12.0);
+                [
+                    sent(0.0, 2000.0, 2.0),
+                    minute(0.0),
+                    minute(1.0),
+                    minute(2.0),
+                ]
+            });
+            let read = format!(
+                "{fps}, {limit} a second for {slow} s, phase {phase}: today {today:.1?}, on the \
+                 path {paced:.1?}"
+            );
+            println!("{read}");
+            if (0..4).any(|i| paced[i] < 0.95 * today[i]) {
+                wrong.push(read);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A governor on the path at 60, and the viewer's reports one by one: each is there when
 /// its second of the host's closes, `None` where none came. The rate after each.
 fn caps(says: &[Option<(u32, bool)>]) -> Vec<u32> {
