@@ -174,7 +174,7 @@ The overlay ACL is compiled into each node's netmap, the DERP allow table and th
 org-relay grants, so a change of who holds which role reaches the nodes when they
 are recompiled. Every write that changes it (assign, unassign, delete, adding a
 member, an invite's redemption, registration with an invite) calls
-`HookRegistry::org_roles_changed` (`crates/core/src/hooks.rs:438`) after its write,
+`HookRegistry::org_roles_changed` (`crates/core/src/hooks.rs:434`) after its write,
 as do an edit of a role's permissions (`crates/api/src/routes/role.rs:261`) and of a
 device's allow-list or owner (`crates/modules/fleet/src/agent.rs:2157`, `:2207`), which change
 what a role or a device admits (FR-163). A removal from the org re-fans it too

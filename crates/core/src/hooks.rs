@@ -178,15 +178,11 @@ pub trait FleetLifecycle: Send + Sync {
         None
     }
 
-    /// #5600 — what would end with the agent's connection, as [`Self::agent_busy`], but
-    /// without what its next connection claims back where `kept` says that it may.
-    async fn ends_with_the_connection(
-        &self,
-        agent_id: ObjectId,
-        kept: bool,
-    ) -> Option<&'static str> {
+    /// #5600 — whether a tunnel would end with the agent's connection, without those its
+    /// next connection claims back where `kept` says that it may.
+    async fn a_tunnel_ends_with(&self, agent_id: ObjectId, kept: bool) -> bool {
         let _ = (agent_id, kept);
-        None
+        false
     }
 
     /// FR-128 — can both ends reach the far TURN over UDP, by their last
@@ -576,18 +572,14 @@ impl HookRegistry {
         None
     }
 
-    /// The first holder's answer to [`FleetLifecycle::ends_with_the_connection`].
-    pub async fn ends_with_the_connection(
-        &self,
-        agent_id: ObjectId,
-        kept: bool,
-    ) -> Option<&'static str> {
+    /// Whether any holder says so ([`FleetLifecycle::a_tunnel_ends_with`]).
+    pub async fn a_tunnel_ends_with(&self, agent_id: ObjectId, kept: bool) -> bool {
         for (_, hook) in self.fleet_lifecycles() {
-            if let Some(what) = hook.ends_with_the_connection(agent_id, kept).await {
-                return Some(what);
+            if hook.a_tunnel_ends_with(agent_id, kept).await {
+                return true;
             }
         }
-        None
+        false
     }
 
     /// FR-128 — the first holder's answer to [`FleetLifecycle::far_turn_udp`];

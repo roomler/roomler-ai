@@ -219,7 +219,7 @@ together:
   the first release's lease. A tunnel client's removal tombstones its row
   before it releases (`end_tunnel_client`), and an archive sets the org's flag
   before it releases the org's nodes (`tenant_archived`,
-  `crates/modules/network/src/hooks.rs:377`). Both read the nodes they release
+  `crates/modules/network/src/hooks.rs:372`). Both read the nodes they release
   on the primary, so for those two the join's check and their one release are
   enough.
 - **The rehydrate updates a node only while that node is live**, and only while

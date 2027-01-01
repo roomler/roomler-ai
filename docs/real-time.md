@@ -765,7 +765,7 @@ seat they hold in a call of that org or room goes at once, on whichever pod serv
 When no word of it reaches that pod, the pod finds it by its own seat check, within 40 s
 ([below](#the-pod-serving-a-call-checks-its-own-seats)).
 The membership's owner tells `conference` through core's `MembershipLifecycle` hook
-(`crates/core/src/hooks.rs:264`), once the membership row is gone, so nothing can be
+(`crates/core/src/hooks.rs:260`), once the membership row is gone, so nothing can be
 admitted on it again while the seats are withdrawn. A room deleted mid-call ends every
 membership of it at once, and so its whole call
 ([below](#a-room-deleted-mid-call-ends-its-call)).
@@ -1085,7 +1085,7 @@ every membership of it at once: `cascade_delete` (`dao/room.rs:348`) removes the
 document and its `room_members` rows, and the call sessions those rows held go with them.
 The call running in the room ends with them, for everyone in it, on whichever pod serves
 it. `chat` tells `conference` through `MembershipLifecycle::room_removed`
-(`crates/core/src/hooks.rs:299`) once the room is gone
+(`crates/core/src/hooks.rs:295`) once the room is gone
 (`crates/modules/chat/src/room.rs:393`).
 
 ```mermaid
@@ -1155,7 +1155,7 @@ sequenceDiagram
   answered late, and nothing failed (`RoomClose::Owner` with no seats); a claim that still
   names it, as a crashed pod's does until its record runs out, is pruned and stays a
   failure. Every holder of `room_removed` runs even when one before it fails
-  (`crates/core/src/hooks.rs:466`), and the error names each failure. A stats record that
+  (`crates/core/src/hooks.rs:462`), and the error names each failure. A stats record that
   does not close behind the reconcile or a guard of a join or a start is closed by the stats
   rollup's orphan sweep as `stale_reset` within 15 minutes (`maintenance.rs`
   `close_orphaned_call_state`, each cycle at `crates/api/src/stats_rollup.rs:633`).
@@ -1676,15 +1676,19 @@ first Ping one period in, and say why in their own two lines
   - Nothing is ended while something lives on the connection that would end with it: a
     remote session, a command, a tunnel. One that the server keeps for the next connection
     (`rc.session_resume_secs`, `rc.tunnel_resume_secs`) does not count. It is looked at
-    every 5 s.
+    every 5 s. A tunnel has one limit: where the join or the hello is lost, the device is
+    out of its network, and the end goes before a tunnel 5 min after it was due
+    (`TUNNEL_WAITS`). A forward dials again by itself; one that is always open would keep
+    the device out for days.
   - After an end the device is left alone for 5 min, after the next ones for 10, 20, 40 and
     then 60 min, on this pod (`LEFT_ALONE`). Two hours without one start it over.
   - `rc.said_in_vain_secs` is the least wait, 16 by default, and 0 ends none
     ([deployment.md](deployment.md)). The disconnect line says `cause=said_in_vain`.
   - Limits. The server does not see an SSH session over the mesh, nor a recording the
-    device makes for itself; neither runs over this socket. A forward that is always open
-    puts the end off for as long as it is open, unless tunnels are kept. Rows of the audits
-    (SSH, recording, the privacy screen) that the outage took are not written later.
+    device makes for itself; neither runs over this socket. Where only an address or
+    another smaller thing is lost, a forward that is always open puts the end off for as
+    long as it is open, unless tunnels are kept. Rows of the audits (SSH, recording, the
+    privacy screen) that the outage took are not written later.
 - Each pod ends the control socket of a device whose row reads removed or quarantined
   within one period of `rc.presence_sweep_secs` (30 s by default, never under 5 s) and
   5 s more, whatever the token rotation says (#4704). Once a period the pod reads the

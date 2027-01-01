@@ -215,11 +215,7 @@ impl FleetLifecycle for NetworkHooks {
 
     /// #5600 — a tunnel session to the agent or from it, but one that is kept
     /// ([`crate::tunnel_resume`]) where the connection holds a window.
-    async fn ends_with_the_connection(
-        &self,
-        agent_id: ObjectId,
-        kept: bool,
-    ) -> Option<&'static str> {
+    async fn a_tunnel_ends_with(&self, agent_id: ObjectId, kept: bool) -> bool {
         let ends =
             |sid: &ObjectId| !(kept && self.state.tunnel_kept.get(sid).is_some_and(|k| k.live));
         let of = [
@@ -228,7 +224,6 @@ impl FleetLifecycle for NetworkHooks {
         ];
         of.iter()
             .any(|of| of.get(&agent_id).is_some_and(|ids| ids.iter().any(ends)))
-            .then_some("tunnel")
     }
 
     /// FR-128 — the far-TURN reach of the session's two ends: the target, and

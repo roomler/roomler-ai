@@ -89,6 +89,10 @@ const UNHURRIED_LATER: Duration = Duration::from_secs(59);
 /// How often a connection that waits for the end of what it carries is looked at.
 const LOOK_AGAIN: Duration = Duration::from_secs(5);
 
+/// How long a tunnel puts off the end where the device is out of its network: a forward
+/// that is always open would keep it out for days, and dials again by itself.
+const TUNNEL_WAITS: Duration = Duration::from_secs(5 * 60);
+
 /// What one connection lost, and when it is ended for it.
 pub(crate) struct InVain {
     /// `rc.said_in_vain_secs`: the least wait. Zero: nothing is ended.
@@ -146,7 +150,8 @@ impl InVain {
         self.state().not_before = Some(Instant::now() + wait);
     }
 
-    fn at(&self) -> Option<Instant> {
+    /// When the end is due, whatever puts it off.
+    fn due_at(&self) -> Option<Instant> {
         let state = self.state();
         if state.lost.is_empty() || self.least.is_zero() {
             return None;
@@ -156,7 +161,21 @@ impl InVain {
         if state.lost.iter().all(|lost| UNHURRIED.contains(lost)) {
             wait += UNHURRIED_LATER;
         }
-        Some((state.back? + wait).max(state.not_before.unwrap_or(state.back?)))
+        Some(state.back? + wait)
+    }
+
+    fn at(&self) -> Option<Instant> {
+        let due = self.due_at()?;
+        Some(self.state().not_before.map_or(due, |not| not.max(due)))
+    }
+
+    /// Whether the end goes before a tunnel: the join or the hello is lost, and the end
+    /// has been due for [`TUNNEL_WAITS`] (less where the least wait is under 15 s, so
+    /// that a test can wait for it).
+    pub(crate) fn goes_before_a_tunnel(&self) -> bool {
+        let out = |lost: &Said| matches!(lost, Said::Hello | Said::Join);
+        let waits = TUNNEL_WAITS.min(20 * self.least);
+        self.lost().iter().any(out) && self.due_at().is_some_and(|due| due.elapsed() >= waits)
     }
 
     /// Ends when the connection is due to be ended, and never while it is not.
@@ -219,14 +238,15 @@ impl Ends {
 
 /// Whether the connection that is due is ended now. Not while something lives on it that
 /// would end with it, as far as this server sees it: a remote session (with its files and
-/// its recording), a command, a tunnel. What the server keeps for the device's next
-/// connection does not count (`rc.session_resume_secs`, `rc.tunnel_resume_secs`).
+/// its recording), a command, a tunnel ([`InVain::goes_before_a_tunnel`] is the one
+/// limit). What the server keeps for the device's next connection does not count
+/// (`rc.session_resume_secs`, `rc.tunnel_resume_secs`).
 pub(crate) async fn ends_now(state: &FleetState, ctx: &AgentCtx, in_vain: &InVain) -> bool {
     let (agent, tunnels_kept) = (ctx.agent_id, ctx.tunnel.window.get() > 0);
     let mut lives = state.rc_hub.ends_with_the_connection(agent);
-    if lives.is_none() {
-        let others = &state.hooks;
-        lives = others.ends_with_the_connection(agent, tunnels_kept).await;
+    if lives.is_none() && !in_vain.goes_before_a_tunnel() {
+        let tunnel = state.hooks.a_tunnel_ends_with(agent, tunnels_kept).await;
+        lives = tunnel.then_some("tunnel");
     }
     let lost = in_vain.lost();
     if let Some(what) = lives {

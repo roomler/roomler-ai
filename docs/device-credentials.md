@@ -333,14 +333,14 @@ A pod that ends between a commit and the end of its work leaves the rest of that
 | A connection admitted below G+1 | On the pod that commits | On every other pod | A late one |
 |---|---|---|---|
 | the control socket | it leaves the hub and its cancel fires `by=rotated`, with no goodbye, since `AgentDeleted` would stop the daemon (`Hub::end_below_generation`, `crates/modules/fleet/src/hub/rotation.rs:184`) | the control event `end_below_generation` carries the agent and G+1, and each pod ends the same (`crates/modules/fleet/src/ctrl.rs:284`) | each pod keeps a floor for 600 s that refuses a registration below it (`ROTATION_FLOOR_SECS`, `crates/modules/fleet/src/hub/rotation.rs:88`); the registration reads the row and each pod's round ends an entry below its row's generation ([§4](#4-a-removal-ends-every-earlier-token)) |
-| a DERP registration on an app pod | the hook's second step (`DerpGenerations::end_below_generation`, `crates/modules/network/src/derp_rotation.rs:243`) | the same control event (`apply_rc_ctrl_on`, `crates/modules/fleet/src/ctrl.rs:324`), through the sync hook `end_below_generation` (`crates/core/src/hooks.rs:236`) | a floor, the registration's read ([§4](#4-a-removal-ends-every-earlier-token)) and each pod's check (`spawn_check`, `crates/modules/network/src/derp_rotation.rs:365`) |
+| a DERP registration on an app pod | the hook's second step (`DerpGenerations::end_below_generation`, `crates/modules/network/src/derp_rotation.rs:243`) | the same control event (`apply_rc_ctrl_on`, `crates/modules/fleet/src/ctrl.rs:324`), through the sync hook `end_below_generation` (`crates/core/src/hooks.rs:232`) | a floor, the registration's read ([§4](#4-a-removal-ends-every-earlier-token)) and each pod's check (`spawn_check`, `crates/modules/network/src/derp_rotation.rs:365`) |
 | a registration on a regional DERP relay | the hook's third step: a floor at G+1 for each key a ticket below it can name, stored where every pod reads it and pushed to every relay that takes floors, 3 s at most, before the route answers (`FLOOR_PUSH_SECS`, `crates/core/src/relay_floors.rs:48`) | — | every poll pushes the live floors again; a relay refuses a ticket below its key's floor, ends a connection below one that arrives, and keeps its floors in a file across a restart |
 
 All of it runs only while `rc.agent_token_rotation` is on ([§6](#6-kill-switches-and-knobs)).
 
 ### The hook and the overlay key order
 
-Fleet calls the core hook `agent_credentials_rotated` once, on the pod that commits (`crates/core/src/hooks.rs:219`). The network module answers it in four steps (`run`, `crates/modules/network/src/credential_rotation.rs:95`):
+Fleet calls the core hook `agent_credentials_rotated` once, on the pod that commits (`crates/core/src/hooks.rs:215`). The network module answers it in four steps (`run`, `crates/modules/network/src/credential_rotation.rs:95`):
 
 1. the overlay node goes Offline, as at a leave, and its peers drop it;
 2. its DERP registrations below G+1 end on this pod;

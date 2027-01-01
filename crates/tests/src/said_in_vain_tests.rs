@@ -14,6 +14,7 @@ use crate::rc_resume_claim_tests::{
     RESUME, WINDOW, WITHIN, Ws, answer_for, enroll, hello, next_of, registered, scope_all,
 };
 use crate::rc_resume_rejoin_tests::{live_session, send};
+use crate::tunnel_resume_tests::open_live;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use bson::{Document, doc, oid::ObjectId};
 use futures::StreamExt;
@@ -132,6 +133,20 @@ impl Cell {
             }
         }
         None
+    }
+
+    /// Another device of the org, with a tunnel to this one, as a standing forward has.
+    async fn has_a_forward(&mut self) -> Ws {
+        let (from, token) = enroll(&self.app, &self.org, "mach-forward").await;
+        let mut client = hello(&self.app, &token, &[], &[]).await;
+        registered(&self.app, from).await;
+        self.forwards(&mut client).await;
+        client
+    }
+
+    async fn forwards(&mut self, client: &mut Ws) {
+        let to = self.agent.to_hex();
+        open_live(client, &mut self.ws, &to, &["quic-v1"]).await;
     }
 
     async fn connects_again(&mut self, kept: &[ObjectId]) {
@@ -253,4 +268,40 @@ async fn a_session_that_is_kept_is_claimed_back_after_the_end() {
     let answer = answer_for(&mut cell.ws, sid, WITHIN).await;
     assert_eq!(answer.expect("an answer")["t"], "rc:session.resumed");
     assert_eq!(cell.joins().await, Ok(()));
+}
+
+/// A forward that is always open does not keep a device out of its network: 5 min after
+/// the end was due it ends with the connection (20 s here), and is dialled again.
+#[tokio::test]
+async fn a_standing_forward_puts_the_end_off_for_a_while_where_the_join_is_lost() {
+    let mut cell = Cell::joined("vain-forward-join", 0).await;
+    let mut client = cell.has_a_forward().await;
+    cell.stall.go_away();
+    assert_eq!(cell.joins().await, Err("store_unavailable".to_string()));
+    cell.stall.come_back();
+    let early = cell.ends_within(Duration::from_secs(18)).await;
+    assert_eq!(early, None, "the forward has its while");
+    let ended = cell.ends_within(Duration::from_secs(15)).await;
+    assert!(ended.is_some(), "the device is still out of its network");
+    let told = next_of(&mut client, "rc:tunnel.terminate", WITHIN).await;
+    told.expect("the forward's end is told, so that it dials again");
+    cell.connects_again(&[]).await;
+    assert_eq!(cell.joins().await, Ok(()));
+    cell.forwards(&mut client).await;
+}
+
+#[tokio::test]
+async fn a_standing_forward_is_not_ended_for_a_lost_address() {
+    let mut cell = Cell::joined("vain-forward-address", 0).await;
+    let _client = cell.has_a_forward().await;
+    cell.stall.go_away();
+    cell.says_its_relayed_address().await;
+    assert_eq!(cell.ends_within(Duration::from_secs(2)).await, None);
+    cell.stall.come_back();
+    assert_eq!(cell.ends_within(Duration::from_secs(40)).await, None);
+    let node = cell.node().await;
+    assert!(
+        !node.to_string().contains("198.51.100.7"),
+        "it was lost: {node}"
+    );
 }

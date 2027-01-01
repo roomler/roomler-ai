@@ -112,6 +112,32 @@ async fn the_wait_is_heard_by_whoever_waits_already() {
     assert_eq!(from.elapsed().as_secs(), 35);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_lost_join_goes_before_a_tunnel_that_has_had_its_five_minutes() {
+    for (said, goes) in [
+        (Said::Join, true),
+        (Said::Hello, true),
+        (Said::Addresses, false),
+        (Said::Relay, false),
+    ] {
+        let it = at(0.0);
+        lost(&it, said);
+        advance(600 * SECOND).await;
+        assert!(!it.goes_before_a_tunnel(), "the database is still away");
+        beat(&it, false);
+        it.due().await;
+        // Looked at again and again, which does not count anew.
+        for _ in 0..59 {
+            it.not_for(LOOK_AGAIN);
+            it.due().await;
+            assert!(!it.goes_before_a_tunnel(), "{said:?}");
+        }
+        it.not_for(LOOK_AGAIN);
+        it.due().await;
+        assert_eq!(it.goes_before_a_tunnel(), goes, "{said:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_device_is_left_alone_longer_each_time_and_others_are_not() {
     pause();
