@@ -4184,6 +4184,11 @@ to a running `roomlerd` without any token:
   its own account). Any other is refused by name, and on Unix the client goes
   on to the system socket. The pipe client opens with read and write data
   only, at identification level. Detail: [security-baseline.md](security-baseline.md).
+- **While another process holds the pipe** (#3473): on Windows an old daemon
+  that is still leaving can hold it for minutes. A new daemon that runs as
+  SYSTEM then answers `Status`, and only that, on a second pipe, and `roomler
+  status` and `roomler restart` find it there. Every other command works once
+  the old one is gone. Detail: [desktop-companion.md](desktop-companion.md) §3.5.
 - **Protocol**: newline-delimited JSON, `{"t": "<verb>", "d": {…}}`.
 
 | Verbs | Purpose |

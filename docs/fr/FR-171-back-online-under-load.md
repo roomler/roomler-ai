@@ -248,12 +248,43 @@ A start dials the address at which its server answered last, when the lookup of 
   the registration for Windows' sleep notices (`app.rs:5977`), a call on the start's path, came back after 65 s, with
   the load's end; in the other nine within 1 ms. Step 9 has it since.
 
+### The new daemon's status beside a held pipe
+
+The local pipe is free only with the old worker's signal. Until then Windows refuses its name to the next worker, and lets a
+command open the old pipe, where nobody answers any more: `roomler status` waited there until the old worker was gone.
+
+So a worker that runs as SYSTEM answers one question on a second pipe while the local one is refused to it: its status.
+
+| | |
+|---|---|
+| **Name** | `\\.\pipe\ProtectedPrefix\Administrators\Roomler\status-1`, and `status-2` where the first is taken: with two old workers leaving, the younger one may still hold `status-1` |
+| **When** | from 2 s after the local pipe's first refusal until it is this worker's, as the service's own bound. A restart without a load never gets there |
+| **What it takes** | `Status`. Everything else is refused, and no other request reaches the daemon. One question a connection, 4 KB, four at a time. A client has 5 s to ask and 5 s to take the answer; what the worker needs between the two does not count, up to 60 s |
+| **Who makes it** | below this prefix Windows lets only administrators and SYSTEM create a pipe. Microsoft does not document it, so cells hold it. Where the worker cannot create it there is none, with one line in the log |
+| **Who believes it** | `roomler status`, and only where its owner is SYSTEM |
+
+`roomler status` asks the local pipe first, alone for a second. An answer there ends it, as ever. Without one it asks the
+second pipe too, and the first answer wins. A line on stderr then says that another process holds the local pipe, and after
+five minutes that a restart of Windows helps; `--json` prints the status alone.
+
+On the computer this is for, a worker can need 8 s and more for each answer. So neither pipe's open question is ended for the
+other, and a pipe that is there is waited for: the local one also when all its ends are taken, the second one whatever the
+local one does. Without an answer that is an error after 60 s, where the command had no end before. Where neither pipe is
+there, the command ends at once, as before.
+
+`roomler restart` counts such a daemon as back and says what has to wait. The companion and the setup wizard go on over the
+local pipe, so they wait for it, to their end as before, and then say who holds it. Every other command is as it was: it works
+once the old worker is gone. More in [desktop-companion.md](../desktop-companion.md#35-while-another-process-holds-the-pipe-3473)
+and [security-baseline.md](../security-baseline.md#4--the-device-plane).
+
 ### Old and new versions together
 
 | Service | Worker | What happens |
 |---|---|---|
 | old | new | the worker is told of nobody, and starts its mesh at once, as today |
 | new | old | the worker ignores what it is told. Its adapter tries fail and are repeated, as today; control is back early |
+| | a `roomler` from before the second pipe | it knows the local pipe alone, as today |
+| | a worker from before it, and a newer `roomler` | no second pipe. `roomler status` has its end after 60 s |
 | both change in an update | | the installer stops the service first, and a stop waits for the signal, as today |
 
 ### If something goes wrong
@@ -268,7 +299,7 @@ A start dials the address at which its server answered last, when the lookup of 
 | a VPN, a middlebox or split DNS gives the name another address here | that lookup answers, and its address is dialled. A lookup slower than 2 s meets the address of the network before: it stands only if the server is really there |
 | a person changes `server_url` | what is kept is by host and port, so the new server has nothing kept until it was reached once |
 | the file is lost, damaged, too large or from a later version | the start has the lookup alone, as today |
-| the old worker never leaves | control works. After five minutes the mesh tries as it does today: it comes up beside the old worker if that one has closed its adapter; if not, `roomler status` says why and that a restart of Windows helps, and the mesh is back by itself once the old worker goes. Today the whole device is offline |
+| the old worker never leaves | control works. After five minutes the mesh tries as it does today: it comes up beside the old worker if that one has closed its adapter; if not, `roomler status` says why and that a restart of Windows helps, and the mesh is back by itself once the old worker goes. Today the whole device is offline. `roomler status` answers all the time; the other commands and the app need the local pipe, so they need that restart |
 | no exit code comes | nobody told the worker to end. That is the watchdog's case, and it is unchanged |
 | the early start itself makes trouble | `early_start_after_secs = 0` in the machine's config is today's behaviour. The service reads it at each decision, as it reads `overlay_netd` (`supervisor.rs:1615-1640`) |
 
@@ -295,7 +326,7 @@ merges before 2027-01-04.
 | 3 | the local pipe is tried every 0.5 s for a minute, then every 30 s as today, and says so once | the first instance held for 3 s | none | with the release |
 | 4 | the control part above Normal | the lab's rows under a Normal load, with threads and not whole processes; the capture and encoder threads and the children stay at Normal | the setting itself; it ships off | canary, then the default |
 | 5 | the mesh waits for the process that is leaving; the adapter is made off the runtime's threads | a stand-in process that leaves late | without the word from the service it starts at once, as today | with the release |
-| 6 | the exit code is the word, the 2 s, the list of those leaving. Before it, in a pull request of its own on top of step 3: the new daemon's status can be read while the old worker still has the local pipe, also when that one never leaves | a table of `ended()`; stand-in workers: not before 2 s, never a person's worker, never a third; `roomler status` beside a pipe that stays held | `early_start_after_secs = 0` | canary, last |
+| 6 | the exit code is the word, the 2 s, the list of those leaving. Before it, in a pull request of its own on top of step 3: the new daemon's status can be read while the old worker still has the local pipe, also when that one never leaves ([the second pipe](#the-new-daemons-status-beside-a-held-pipe)) | a table of `ended()`; stand-in workers: not before 2 s, never a person's worker, never a third; `roomler status` beside a pipe that stays held | `early_start_after_secs = 0` | canary, last |
 | 9 | the start asks no other Windows service for what the dial does not need, and leaves a firewall rule that stands | a registration that is never answered; a rule that stands; a check over the functions a start runs through | none: no answer is given up that the dial needs | with the release |
 | 10 | the service asks the security service for no access list at its start: one function in `agent-core` builds each from a constant list, and the text stays its definition | each list built equals the one Windows makes of its text, entry by entry; then the lab's rows, to show that the wait is gone and has not moved | none | with the release, after 9 |
 | 7 | docs | — | — | — |
@@ -347,6 +378,12 @@ Each is read on a real Windows computer with a system install, and each red read
 - [ ] **AC11 (step 9), the firewall rule stays.** On AC6's computer, with the load, the service is stopped and started five
   times. After each start and again a minute after the load's end, exactly one `Roomler UDP-In (roomlerd)` rule stands, and
   the service's log says `is already current; netsh did not run`. On the release before, the rule is gone when the load ends.
+- [ ] **AC12 (before step 6), the status beside a held pipe.** With the packaged program, another process holds
+  `\\.\pipe\roomler` and answers nobody, and the service is started. `roomler status`, run by a person who is signed in and is
+  no administrator, gives the new daemon's status within 5 s and says that another process holds the local pipe. With
+  `--json` it prints the same status and no such line. Once that process is gone, `roomler status` and `roomler config ls`
+  answer over the local pipe, and the second pipe is closed. On the release before, `roomler status` has no answer for as
+  long as the pipe is held.
 - [ ] **AC9 (step 7). Docs.** Updated in house style with diagrams, and linked from `docs/README.md`: how a worker ends
   and the next one starts, and what a person can set, in `docs/installation.md`.
 - [ ] **AC10 (step 8), the server by its name.** Eight busy programs at AboveNormal priority on a test computer whose

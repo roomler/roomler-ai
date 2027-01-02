@@ -118,11 +118,12 @@ sequenceDiagram
    flow id (`routeRows`, `:55`) so a button never moves under the cursor. Refresh failures
    are also written to the companion's own log (`src/desktop_log.rs`, capped at 2 MiB,
    one rolled generation; its stderr is coloured only on a terminal: [installation.md](installation.md#console-lines-colour-only-on-a-terminal-3938)).
-2. **The pipe always has a spare.** `serve_windows_at` (`crates/localapi/src/lib.rs:5159`)
+2. **The pipe always has a spare.** `serve_windows_with` (`crates/localapi/src/lib.rs:5159`)
    binds the first instance, then runs a pool of accept tasks (`accept_pipe`, `:5285`), each
    owning one listening instance and re-creating it before handing a connected one off. While
    another process holds the name it asks again every 0.5 s for a minute, with one warning in
-   the log, and then every 30 s with a warning each time (`pipe_bind_pause`, #3473). Default 4
+   the log, and then every 30 s with a warning each time (`pipe_bind_pause`, #3473; what can be
+   read meanwhile: §3.5). Default 4
    (`DEFAULT_PIPE_POOL`, `:4992`); config `localapi_pipe_pool` (1–16) — **`1` is the kill
    switch** and reproduces the old single-instance behaviour.
 3. **The client backs off instead of giving up.** `pipe_busy_backoff` (`:6375`) retries a
@@ -374,6 +375,54 @@ already uses. That endpoint is kept only when the system or the person's own acc
   `node_status_attention_keeps_cannot_say_nothing_and_a_note_apart` (the wire),
   `a_refused_token_is_written_where_the_other_reasons_are` (the daemon) and, elevated,
   `the_machine_attention_file_is_told_only_when_it_is_the_machines`.
+
+### 3.5 While another process holds the pipe (#3473)
+
+After a restart on a busy Windows computer an old daemon that is still leaving can hold the pipe
+for minutes. Windows refuses the name to the new daemon, and lets a client open the old pipe,
+where nobody answers any more. So the new daemon, where it runs as SYSTEM, answers `Status` on a
+second pipe (`crates/localapi/src/held_pipe.rs`) from 2 s after the first refusal until the local
+pipe is its own. Who may create and read that pipe: [security-baseline.md](security-baseline.md#4--the-device-plane).
+
+```mermaid
+sequenceDiagram
+    participant S as roomler status
+    participant L as the local pipe
+    participant B as the second pipe
+    participant N as new daemon
+    N-xL: the name is taken: asked again every 0.5 s
+    Note over N,B: 2 s later
+    N->>B: opens it
+    S->>L: Status
+    Note over S,L: a second without an answer, or a refusal. It stays asked beside the second one
+    S->>B: Status (owner SYSTEM? else not asked)
+    B-->>S: the new daemon's status
+    Note over S: says that another process holds the local pipe
+    L-->>N: free
+    N->>L: takes it
+    N-xB: closes it
+```
+
+| Client | While the pipe is held |
+|---|---|
+| `roomler status` | the new daemon's status and a line on stderr that says so, never with `--json`. After five minutes the line names a restart of Windows. Where a pipe is there and nobody answers it says after 5 s that it waits, and ends after 60 s. Where there is none it ends at once, as before (`find_status`) |
+| `roomler restart` | "back" as soon as the new daemon's status can be read, with what has to wait |
+| **Apply now** (§7), the setup wizard's restart | go on over the local pipe, so they wait for it, to their end as before. The end then says that the new daemon runs and who holds its pipe (`RestartStep::Beside`) |
+| every other command, this app's pages and prompts, the tray | no answer, as before. They work once the other process is gone |
+
+- **The daemon takes the local pipe before it closes the second.** So a client that finds the
+  second one gone asks the local one again, and has its answer there.
+- **Neither pipe's open question is ended for the other** (`look`). On such a computer a daemon can
+  need 8 s and more for each answer, and a question that is ended has to begin anew. So a local
+  pipe with all its ends taken is waited for like a silent one, and a second pipe that is there is
+  waited for whatever the local one does.
+- **The daemon's own time does not count against a client** (`answer_one`). On the second pipe a
+  client has 5 s to ask and 5 s to take the answer, so one that does nothing does not keep its
+  place. Between the two the daemon has 60 s, the length of the longest look.
+- **On Linux and macOS there is none of this.** A new daemon replaces the socket file, so the name
+  leads to it at once.
+- **A daemon that runs as the person has no second pipe**, and an older daemon has none either.
+  There `roomler status` has its end after 60 s.
 
 ## 4. Polling rules every page follows
 
@@ -807,7 +856,10 @@ sequenceDiagram
   processes), and on the macOS supervisor a worker younger than 30 s.
 - **"Back" means a new process.** The companion waits for a different pid **and** start time
   (`cmd_restart_wait`, `src/commands.rs:2697`) — the leaving process keeps answering for a
-  moment, and Windows can hand the relaunched daemon the old pid.
+  moment, and Windows can hand the relaunched daemon the old pid. On Windows a look at it ends
+  with this wait, so a pipe where nobody answers never makes it one without an end, and no
+  sooner, so a daemon that needs long for its answer on a busy computer still counts as back
+  (§3.5).
 - ⚠️ **This is local only.** Remote configuration never restarts a daemon: a server push is
   persisted and reported as *applied-pending-restart*, and there is no server message that
   restarts anything (`docs/remote-config.md` §7b).

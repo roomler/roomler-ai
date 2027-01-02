@@ -1505,6 +1505,22 @@ each check runs on the connected endpoint, before the client sends anything:
 | Linux, macOS | the server's uid, read from the kernel (`SO_PEERCRED`, `getpeereid`), is the caller's own or root's ([`lib.rs:5274`](../crates/localapi/src/lib.rs#L5274) `server_uid_trusted`) | refused with `PermissionDenied`, naming the path and the uid, and the client goes on to the next candidate, the system socket ([`lib.rs:6018`](../crates/localapi/src/lib.rs#L6018) `connect_first_trusted`) |
 | Windows | the pipe's owner, read through the client's own handle, is SYSTEM, the Administrators group or the caller's own account ([`lib.rs:6267`](../crates/localapi/src/lib.rs#L6267) `pipe_owner_trusted`). Not the server process's token: a person may not open a SYSTEM process's token, so that check would refuse the real daemon | refused with `PermissionDenied`, naming the pipe and its owner, and what to run instead ([`lib.rs:6299`](../crates/localapi/src/lib.rs#L6299) `connect_windows_checked`) |
 
+- **The second pipe carries the status alone (#3473).** While another process holds the
+  local pipe, a daemon that runs as SYSTEM answers `Status` on a pipe of its own
+  (`crates/localapi/src/held_pipe.rs`), and nothing else: every other request gets one
+  refusal, and no other handler can be reached from there. So the most that an answer
+  there can do is to show a person a wrong status.
+
+  | | |
+  |---|---|
+  | Its name | `\\.\pipe\ProtectedPrefix\Administrators\Roomler\status-1` or `status-2`. Windows lets only administrators and SYSTEM create a pipe below that prefix. It is not documented, so a cell in the crate holds it, and neither of the next two rests on it |
+  | Its owner | SYSTEM, set by the daemon (`second_pipe_sddl`). A client reads it through its own handle and keeps the pipe only where the owner is SYSTEM, before it sends anything (`ask_second`) |
+  | Its first end | made only where no pipe has the name. A daemon never adds itself to a pipe that is there: it takes the other name or none |
+  | Who may open it | SYSTEM in full; administrators and the signed-in people read and write data only, at medium integrity, from this computer only |
+  | Its bounds | one question a connection, 4 KB, four connections at a time. A client has 5 s to ask and 5 s to take the answer, and the daemon 60 s between the two (`answer_one`) |
+  | Who reads it | `roomler status`, for a person. One program takes something from it: the wait after a restart, which learns that a new daemon runs (`RestartProbe::Beside`) |
+
+  ⚠️ Never give it a second verb: a request that acts belongs on the local pipe.
 - **Where a per-user endpoint lives.** Only in a directory private to its account: a
   real directory, not a link, owned by that account and writable by neither its group nor
   anyone else ([`lib.rs:5248`](../crates/localapi/src/lib.rs#L5248)
