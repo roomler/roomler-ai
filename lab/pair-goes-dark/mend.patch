@@ -370,17 +370,19 @@ index eb1b0c24e2..c0b5128621 100644
 +                    self.remember_if_dark(wg, &nid, e, now);
                      self.book_follow(&nid, e.tier, super::follow::carrier_was_silent(wg, e, now))
 diff --git a/crates/tunnel-core/src/overlay/runtime/follow.rs b/crates/tunnel-core/src/overlay/runtime/follow.rs
-index 60b657a74a..7146e01860 100644
+index 60b657a74a..ef679a73aa 100644
 --- a/crates/tunnel-core/src/overlay/runtime/follow.rs
 +++ b/crates/tunnel-core/src/overlay/runtime/follow.rs
-@@ -153,2 +153,6 @@ pub(super) fn only_handshakes_pass(wg: &WgDevice, e: &Installed) -> bool {
+@@ -153,2 +153,8 @@ pub(super) fn only_handshakes_pass(wg: &WgDevice, e: &Installed) -> bool {
  
-+/// #5648 — a direct carrier that brought nothing later than 10 s after it went in never
-+/// carried the pair. The sweep notes a packet up to one tick after it came: 5 s more.
-+const DARK_AT_ONCE: Duration = Duration::from_secs(15);
++/// #5648 — a direct carrier that brought nothing later than this after it went in never
++/// carried the pair. No longer: WireGuard answers data by itself after 10 s, and a path that
++/// brought that has carried. The sweep notes a packet up to 5 s after it came. So a path that
++/// goes dark 5 to 10 s after the move may take the pair once more before it is remembered.
++const DARK_AT_ONCE: Duration = Duration::from_secs(10);
 +
  /// A follow in flight: what [`UpgradeProbe`] needs beyond a probe's own fields.
-@@ -312,2 +316,30 @@ impl OverlayRuntime {
+@@ -312,2 +318,30 @@ impl OverlayRuntime {
  
 +    /// #5648 — the pair leaves the direct carrier `e`, given up or followed off. Did its path
 +    /// go dark right behind the handshake ([`DARK_AT_ONCE`])? Then the address it went to is
@@ -411,19 +413,19 @@ index 60b657a74a..7146e01860 100644
 +    }
 +
      /// Start a follow for a peer held on an established carrier: ask a direct
-@@ -547,2 +579,6 @@ impl OverlayRuntime {
+@@ -547,2 +581,6 @@ impl OverlayRuntime {
                  FollowVerdict::Moved => {
 +                    // Before the promotion, which puts `/derp` in the place of that carrier.
 +                    if let Some(e) = by_node.get(&nid) {
 +                        self.remember_if_dark(wg, &nid, e, now);
 +                    }
                      if wg.promote_direct_probe(&pk) {
-@@ -597,3 +633,3 @@ mod tests {
+@@ -597,3 +635,3 @@ mod tests {
      use crate::overlay::router::Cidr;
 -    use crate::overlay::wg::test_genuine_init;
 +    use crate::overlay::wg::{SECOND_QUESTION_AFTER, test_genuine_init};
      use crate::transport::derp::OutboundFrame;
-@@ -639,2 +675,7 @@ mod tests {
+@@ -639,2 +677,7 @@ mod tests {
          theirs: bool,
 +        /// B dials as its walk does from `/derp`: twice, where the address lost data (#5648).
 +        /// Else it asks once, as on a release before that.
@@ -431,7 +433,7 @@ index 60b657a74a..7146e01860 100644
 +        /// Did the last dial of [`walks`](Self::walks) wait for a second answer?
 +        twice: bool,
          /// The control socket: a relay request needs one to be sent on.
-@@ -776,2 +817,32 @@ mod tests {
+@@ -776,2 +819,32 @@ mod tests {
  
 +    /// What ends a direct carrier on which nothing comes back.
 +    #[derive(Clone, Copy, PartialEq, Debug)]
@@ -464,12 +466,12 @@ index 60b657a74a..7146e01860 100644
 +    }
 +
      async fn hop(a: SocketAddr) -> Hop {
-@@ -891,2 +962,4 @@ mod tests {
+@@ -891,2 +964,4 @@ mod tests {
                  theirs: false,
 +                as_the_walk: false,
 +                twice: false,
                  _to_server: to_server,
-@@ -1348,11 +1421,3 @@ mod tests {
+@@ -1348,11 +1423,3 @@ mod tests {
  
 -        /// B dials a path that passes handshakes and loses `lost`, and the runtime's own
 -        /// sweep takes it into use on the latch. A goes where its runtime would: onto the
@@ -482,7 +484,7 @@ index 60b657a74a..7146e01860 100644
 -            while self.b_got.try_recv().is_ok() || self.a_got.try_recv().is_ok() {}
 +        async fn with_a_hop(&mut self) {
              if self.hop.is_none() {
-@@ -1360,3 +1425,7 @@ mod tests {
+@@ -1360,3 +1427,7 @@ mod tests {
              }
 -            self.filter((!used).then_some(lost));
 +        }
@@ -491,7 +493,7 @@ index 60b657a74a..7146e01860 100644
 +        /// own sweep takes the path into use on the latch.
 +        async fn latch(&mut self, tier: DirectTier) {
              self.cooldown.clear();
-@@ -1367,18 +1436,26 @@ mod tests {
+@@ -1367,18 +1438,26 @@ mod tests {
              self.a_relays_and_answers().await;
 -            let via = self.hop.as_ref().unwrap().addr;
 -            self.b
@@ -534,7 +536,7 @@ index 60b657a74a..7146e01860 100644
 +                self.probes.insert(self.nid, probe);
 +            }
              let t0 = Instant::now();
-@@ -1387,15 +1464,256 @@ mod tests {
+@@ -1387,15 +1466,256 @@ mod tests {
                  tokio::time::sleep(Duration::from_millis(10)).await;
 -                self.rt
 -                    .sweep_upgrade_probes(
@@ -802,14 +804,14 @@ index 60b657a74a..7146e01860 100644
 +            self.filter((!used).then_some(lost));
 +            self.latch(tier).await;
              // B's keepalive takes A onto the path, where it passes.
-@@ -1585,2 +1903,3 @@ mod tests {
+@@ -1585,2 +1905,3 @@ mod tests {
              let dial = self.probes.remove(&self.nid)?;
 +            self.twice = self.b.test_waits(&self.pk_a);
              self.b.drop_direct_probe(&self.pk_a).await;
-@@ -2025,2 +2344,400 @@ mod tests {
+@@ -2025,2 +2346,400 @@ mod tests {
  
-+    /// #5648 — a path that passes a handshake and the first packets behind it, and from 8 to 10 s
-+    /// on nothing at all, the next handshake included. Each dial latched, so the strikes of the
++    /// #5648 — a path that passes a handshake and the first packets behind it, and some seconds
++    /// later nothing at all, the next handshake included. Each dial latched, so the strikes of the
 +    /// one before were gone, and the pair went onto it every two minutes and was dark for 20 to
 +    /// 55 s each time. Now only the first dial takes the pair there. The later ones are asked
 +    /// twice and miss, `/derp` carries the pair all along, and the waits grow as for any address
@@ -844,8 +846,8 @@ index 60b657a74a..7146e01860 100644
 +    async fn a_path_that_went_dark_is_remembered_by_the_end_that_follows() {
 +        for (heard_s, now_too, hs_done, dark) in [
 +            (0, false, true, true),
-+            (14, false, true, true),
-+            (17, false, true, false),
++            (9, false, true, true),
++            (12, false, true, false),
 +            (0, true, true, false),
 +            (0, false, false, false),
 +        ] {
@@ -1208,14 +1210,14 @@ index 60b657a74a..7146e01860 100644
 +
      /// The same where only the data of the end that dials is lost.
 diff --git a/crates/tunnel-core/src/overlay/wg.rs b/crates/tunnel-core/src/overlay/wg.rs
-index ea0683d515..d09572c990 100644
+index ea0683d515..ec2a39614c 100644
 --- a/crates/tunnel-core/src/overlay/wg.rs
 +++ b/crates/tunnel-core/src/overlay/wg.rs
 @@ -67,2 +67,7 @@ const KEEPALIVE_SECS: u16 = 25;
  const TIMER_TICK_MS: u64 = 250;
 +/// #5648 — how long after the first answer a probe that has to be answered twice asks again
-+/// ([`WgDevice::ask_twice`]). In the field such a path was dark 8 to 10 s after the pair had
-+/// moved onto it. And by then the other end has let its own probe of the first question go,
++/// ([`WgDevice::ask_twice`]). In the field such a path was dark 10 s after the pair had moved
++/// onto it, at the latest. And by then the other end has let its own probe of the first question go,
 +/// on every release (8 s, looked at each 5), so it takes the second one for a new dial.
 +pub(crate) const SECOND_QUESTION_AFTER: Duration = Duration::from_secs(15);
  
@@ -1353,7 +1355,7 @@ index e06bd3887f..80b7080861 100644
 +| `…_DATA_PROOF` | **on** (#3618) | a direct carrier that never brought a data packet is asked before the one-way count gives it up, and the address of one that answers is passed by for 15 minutes: from its tier's second loss in an hour on, and in place of a direct path that works from the first ([a path that passes handshakes and loses data](overlay-nat-traversal.md#a-path-that-passes-handshakes-and-loses-data)); off = 60 s each time. Since #5648 also the address of a path that went dark right behind its handshake, and the next dial to a remembered address from a relay has to be answered twice ([why](overlay-nat-traversal.md#a-path-that-goes-dark-right-behind-its-handshake)). It acts on its own node only |
  | `…_DERP_QUIET` | **on** (FR-139) | the `/derp` writer drops a carrier frame that was queued before its socket registered, for a carrier a direct one has replaced since: a restart's stray frame, which an older peer follows ([verify, then follow](overlay-nat-traversal.md#verify-then-follow-the-demote-follow-is-make-before-break-fr-139)); off = it goes out |
 diff --git a/docs/overlay-nat-traversal.md b/docs/overlay-nat-traversal.md
-index 51ea17f277..dc89105850 100644
+index 51ea17f277..8ed2918e1f 100644
 --- a/docs/overlay-nat-traversal.md
 +++ b/docs/overlay-nat-traversal.md
 @@ -1003,3 +1003,4 @@ up and the question was answered, the give-up is remembered for the **address**
@@ -1367,26 +1369,29 @@ index 51ea17f277..dc89105850 100644
 -| the data, but only after some came through at each dial | given up after three sweeps, and never asked: the carrier did bring data | 60 s each time, as before |
 +| the data, but only after some came through at each dial | given up after three sweeps, and never asked: the carrier did bring data | the address is remembered if nothing came later than 10 s after the move. Else 60 s each time, as before |
  | the data of one end, on a pair that was direct already | ⚠️ nobody gives it up. The peer's own ping arrives every 15 s and starts the count again, and the peer sends too little to count | nothing, and both ends are dark for as long as it lasts: 180 of 180 s in the lab. Only a better address ends it, and one that is held is not dialled for what is left of its 15 minutes |
-@@ -1045,4 +1046,4 @@ after the dial at the earliest. A peer that comes late costs what it cost before
+@@ -1045,4 +1046,5 @@ after the dial at the earliest. A peer that comes late costs what it cost before
    answer from before it says nothing of the path that is there now.
 -- `ROOMLERD_OVERLAY_DATA_PROOF=0` turns this section off on its own node: 60 s each time, no
 -  address is remembered, and a question outlives a Major change. It does not bring
 +- `ROOMLERD_OVERLAY_DATA_PROOF=0` turns this section and the next one off on its own node: 60 s
-+  each time, no address is remembered, one answer moves the pair, and a question outlives a Major change. It does not bring
++  each time, no address is remembered, one answer moves the pair, and a question outlives a
++  Major change. It does not bring
    `supports_overlay_echo` back into the join, which no release after rc.347 reads. With
-@@ -1050,2 +1051,59 @@ after the dial at the earliest. A peer that comes late costs what it cost before
+@@ -1050,2 +1052,61 @@ after the dial at the earliest. A peer that comes late costs what it cost before
  
 +#### A path that goes dark right behind its handshake
 +
 +Some paths pass a handshake and the first packets, and then nothing for minutes, the next
-+handshake included. In the field that was 8 to 10 s after the pair had moved there (#5648).
++handshake included. In the field that was 10 s after the pair had moved there, at the latest (#5648).
 +Each dial latched, and a latch clears the strikes. So the pair went back to the same path every
 +two minutes, and was dark for 20 to 55 s each time. Two rules end that:
 +
 +- **It is remembered.** A direct carrier that is given up, or left by following the peer, and
 +  that brought nothing later than 10 s after it went in, puts its address on the list of those
 +  that lost data (`remember_if_dark`, `follow.rs`). Not one that a Major net change on this host
-+  had put in question: that says something about the network that is gone.
++  had put in question: that says something about the network that is gone. The sweep notes a
++  packet up to 5 s late, so a path that goes dark 5 to 10 s after the move may take the pair once
++  or twice more before it is on the list. Those in the field brought nothing behind the handshake.
 +- **The next dial has to be answered twice** (`WgDevice::ask_twice`), if this end dials it from
 +  a relay that works:
 +
@@ -1429,24 +1434,24 @@ index 51ea17f277..dc89105850 100644
 +  time, as before. This end answers, and the peer's first data packet moves it. That ends when
 +  the peer updates.
 +- ⚠️ **The open probe takes the pair's only place** for about 50 s on a public address and 32 s
-+  elsewhere, if nobody answers the second question. A dial of the peer's from the same address is answered in that time, one from
-+  another address is not. And a relay that dies in those 15 s is replaced as ever, but the
-+  direct path is not taken any earlier.
++  elsewhere, if nobody answers the second question. A dial of the peer's from the same address
++  is answered in that time, one from another address is not. And a relay that dies in those
++  15 s is replaced as ever, but the direct path is not taken any earlier.
 +
  ##### What is held against an address
-@@ -1053,4 +1111,4 @@ after the dial at the earliest. A peer that comes late costs what it cost before
+@@ -1053,4 +1114,4 @@ after the dial at the earliest. A peer that comes late costs what it cost before
  Per peer and tier the monitor keeps the addresses that lost data, each for an hour after it
 -last did (`LostData`, `path.rs`). The walk passes a held one by and takes the next in the
 -same order, on every direct tier (`resolve_open_candidates`).
 +last did, or after the end of its hold (`LostData`, `path.rs`). The walk passes a held one by
 +and takes the next in the same order, on every direct tier (`resolve_open_candidates`).
  
-@@ -1058,3 +1116,3 @@ same order, on every direct tier (`resolve_open_candidates`).
+@@ -1058,3 +1119,3 @@ same order, on every direct tier (`resolve_open_candidates`).
  |---|---|---|
 -| a relay | the 60 s of any failure, then the address is dialled once more | that address is held for 15 minutes |
 +| a relay | the 60 s of any failure, then the address is dialled again and has to answer twice | that address is held for 15 minutes. If this end's dial after the hold loses data again, for 30, and then for 60 each time (#5648) |
  | a direct path of a lower tier that works | the address waits 15 minutes, for a dial of ours and of the peer's | the same |
-@@ -1070,7 +1128,9 @@ same order, on every direct tier (`resolve_open_candidates`).
+@@ -1070,7 +1131,9 @@ same order, on every direct tier (`resolve_open_candidates`).
    answers costs the plain 60 s, never the 15 minutes of repeated failures: it may be the miss
 -  of the address that was dialled in the other's place.
 -- **From a relay the peer is always answered**, held or not. The relay stays until the path
@@ -1461,7 +1466,7 @@ index 51ea17f277..dc89105850 100644
 +  prolong a hold, or a peer on an older release, which dials every 90 s, would keep this end
 +  away from a path that has healed.
  - **A Major net change, a resume, or a rebuild of this end's own sockets lifts everything
-@@ -1090,8 +1150,10 @@ same order, on every direct tier (`resolve_open_candidates`).
+@@ -1090,8 +1153,10 @@ same order, on every direct tier (`resolve_open_candidates`).
  
 -- **It is found on the first walk after the 15 minutes**, on a relay and in place of a direct
 -  path that works. Where the LAN heals once in 92 minutes and no network changes, that is 272 s
@@ -1478,7 +1483,7 @@ index 51ea17f277..dc89105850 100644
 +- **A LAN that never heals, beside a srflx path that works, costs three dials in the first
 +  hour**, 60 s dark, and then about one an hour. Between two ends without this rule it is 712 s.
  - **The next address can wait for a quarter of an hour.** A give-up that a frame of the
-@@ -1117,10 +1179,12 @@ real `PathMonitor` asked at its own times, and not a measurement
+@@ -1117,10 +1182,12 @@ real `PathMonitor` asked at its own times, and not a measurement
  |---|---|---|---|---|---|---|
 -| one on the LAN, which loses data | 40 | 5 | 800 | 100 | 0 | 0 |
 -| one on srflx, which loses data | 40 | 5 | 800 | 100 | 0 | 0 |
@@ -1496,7 +1501,7 @@ index 51ea17f277..dc89105850 100644
 +the price above, but for the LAN that never heals, are from before #5648: 15 minutes at each hold,
 +and one answer a dial:
  
-@@ -1136,3 +1200,7 @@ net changes on both sides and unanswered dials, in seconds an hour:
+@@ -1136,3 +1203,7 @@ net changes on both sides and unanswered dials, in seconds an hour:
  |---|---|
 -| the line of the give-up, `direct carrier didn't establish` | `booked="address-remembered"`: 60 s, and the hour has begun. `booked="address-held"`: 15 minutes on a relay too. `dst` is the address |
 +| the line of the give-up, `direct carrier didn't establish` | `booked="address-remembered"`: 60 s, and the hour has begun. `booked="address-held"`: 15 minutes and more on a relay too. `dst` is the address |

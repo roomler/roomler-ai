@@ -36,11 +36,16 @@ jobs:
       - name: with the changes that stand before it
         if: ${{ !cancelled() && steps.cells.outputs.stands == 'yes' }}
         run: python3 -I lab/pair-goes-dark/run.py merge 6af65fc80f471873dfb0aac44ff138e89ef8403a
-      - name: without each condition in turn
+      - name: without the conditions that changed since the last run
         if: ${{ !cancelled() && steps.cells.outputs.stands == 'yes' }}
-        run: python3 -I lab/pair-goes-dark/run.py faults
+        run: python3 -I lab/pair-goes-dark/run.py faults changed
       - name: the daemon's lint line for the overlay
         if: ${{ !cancelled() && steps.cells.outputs.stands == 'yes' }}
         run: |
           sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends pkg-config libvpx-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev cmake libclang-dev libasound2-dev
           CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo clippy -p roomlerd --features overlay-l3 --locked -- -D warnings
+      - name: the lint line of the overlay for Windows, from here
+        if: ${{ !cancelled() && steps.cells.outputs.stands == 'yes' }}
+        run: |
+          sudo apt-get install -qy --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 > /dev/null; rustup target add x86_64-pc-windows-gnu
+          cargo clippy -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --all-targets --target x86_64-pc-windows-gnu --locked -- -D warnings

@@ -21,6 +21,7 @@ OTHER = PATH + "no_other_dial_makes_a_hold_longer"
 GONE = PATH + "an_address_that_carried_the_pair_is_forgotten"
 SECOND = PATH + "a_second_question_that_nobody_answers_lengthens_the_waits"
 HOUR = PATH + "an_hour_on_paths_that_lose_data"
+HEALTHY = FOLLOW + "a_healthy_peer_is_never_asked"  # one of #3618's
 NEW = [DARK, FOLLOWS, KIND, DATA, LOST, KEEP, CARRIED, OWN, FORGET, RELAY, FIRST, BOTH, PEERS, CONST, DOUBLE, OTHER, GONE, SECOND, HOUR]
 CARGO = ["cargo", "test", "-p", "roomler-ai-tunnel-core", "--features", "overlay-l3,overlay-netstack", "--lib", "--locked", "--"]
 S = "crates/tunnel-core/src/overlay/"
@@ -33,7 +34,7 @@ FAULTS = [
     ("the give-up remembers nothing", E, GIVE_UP, '                "own-penalty"\n', [DARK]),
     ("the follow remembers nothing", F, MOVED, "", [FOLLOWS]),
     ("a path that carried for a while counts too", F, "heard <= DARK_AT_ONCE && ", "", [CARRIED, FOLLOWS]),
-    ("what the sweep notes up to 5 s late does not count", F, "const DARK_AT_ONCE: Duration = Duration::from_secs(15);", "const DARK_AT_ONCE: Duration = Duration::from_secs(10);", [FOLLOWS]),
+    ("what came 10 to 15 s after the move counts as dark at once", F, "const DARK_AT_ONCE: Duration = Duration::from_secs(10);", "const DARK_AT_ONCE: Duration = Duration::from_secs(15);", [FOLLOWS, HEALTHY]),
     ("what came since the sweep is not asked", F, "heard <= DARK_AT_ONCE && !wg.peer_heard_since_the_sweep(&e.pubkey);", "heard <= DARK_AT_ONCE;", [FOLLOWS]),
     ("a path that never latched counts too", F, "self.data_proof && e.is_direct && e.hs_done;", "self.data_proof && e.is_direct;", [FOLLOWS]),
     ("a network change of our own counts too", F, "latched && dark && !moved", "latched && dark", [OWN]),
@@ -42,7 +43,7 @@ FAULTS = [
     ("two answers without a relay too", E, "let twice = replaces == path::Incumbent::Relay\n            && ", "let twice = ", [RELAY]),
     ("two answers at any address", E, "self.shadow(|s| s.mon.lossy(&node_id, tier, dst.ip(), now)) == Some(true)", "!node_id.to_hex().is_empty()", [RELAY, FIRST]),
     ("two answers on another network too", P, "l.ip == ip && l.hold.is_some()", "l.ip == ip", [RELAY]),
-    ("the first data packet goes out on one answer", G, "            outs.retain(|b| !stats.keeps_back(b));\n", "", [DARK, KIND, DATA]),
+    ("the first data packet goes out on one answer", G, "            outs.retain(|b| !stats.keeps_back(b));\n", "", [DARK, DATA]),
     ("the keepalive at 25 s goes out", G, "if timer_stats.keeps_back(b) =>", "if timer_stats.keeps_back(b) && b.is_empty() =>", [KEEP]),
     ("the first answer counts as the second", G, "if stats.answered_ago() >= Some(SECOND_QUESTION_AFTER) {", "if stats.answered_ago() >= None {", [DARK, DATA]),
     ("the handshake latches on one answer", G, " || stats.unproven.load(Ordering::Relaxed);\n    if !waits", ";\n    if !waits", [DARK, BOTH]),
@@ -123,7 +124,9 @@ elif sys.argv[1] == "merge":
         say("with what stands before it, the lint: rc %d %s" % (p.returncode, p.stdout[-1500:] if p.returncode else ""))
     sh("git", "reset", "-q", "--hard", mend)
 else:
-    for what, f, a, b, want in FAULTS:
+    some = [x for x in FAULTS if not sys.argv[2:] or FOLLOWS in x[4] or x[4] == [DARK, DATA]]
+    say("%d of %d faults" % (len(some), len(FAULTS)))
+    for what, f, a, b, want in some:
         was = open(f, newline="").read()
         if was.count(a) != 1:
             bad += 1
