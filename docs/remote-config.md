@@ -724,7 +724,7 @@ part:
   tunnel policies and SSH's gates read nothing of it.
 - **It cannot cut the device off.** The control socket is TCP and TLS, with no ICE
   in it (`agents/roomlerd/src/ws_connect.rs:416`), and DERP dials the same way.
-  Fleet RPC rides that socket (`agents/roomlerd/src/signaling.rs:7290`), and a
+  Fleet RPC rides that socket (`agents/roomlerd/src/signaling.rs:7296`), and a
   SYSTEM exec claims its command over HTTPS
   (`agents/roomlerd/src/exec_service.rs:2118`). Roomler SSH rides the overlay,
   whose WireGuard carriers gather LAN endpoints on IPv4 only

@@ -266,11 +266,11 @@ shows on the admin row and in `roomler status`, where the probe's reason does.
 | A macOS exit | `true` only when an unscoped v6 default exists, the IPv6 forwarding sysctl took, the loaded anchor carries an `inet6` translation, and IPv4 came up | `served_v6` `pf.rs:167` |
 | Any node with `ROOMLERD_EXIT_V6_STATEMENT=0` | absent | |
 
-The field rides `rc:overlay.join` (`crates/remote_control/src/signaling.rs:1770`),
+The field rides `rc:overlay.join` (`crates/remote_control/src/signaling.rs:1771`),
 is stored on the node's row as sent (`crates/remote_control/src/models.rs:8034`;
 the rehydrate `$unset`s it for a join that states nothing,
 `crates/services/src/dao/overlay_node.rs:394`), and reaches every client in its
-netmap peer (`crates/remote_control/src/signaling.rs:4302`, `to_netmap_peer`
+netmap peer (`crates/remote_control/src/signaling.rs:4311`, `to_netmap_peer`
 `crates/modules/network/src/overlay.rs:3476`). Absent stays absent on every
 hop: never `null`, never read as `false`.
 
@@ -1380,7 +1380,9 @@ client of it would have black-holed.
   - **WebRTC asks for its STUN and TURN names on the pool still**: that call is in a
     crate of others. It holds a stop for 3 s, and only in the first 10 s or so of a
     session whose resolver is silent. With lookups that never end a session leaves up to
-    17 of the pool's threads, so about 30 such sessions fill it.
+    17 of the pool's threads, so about 30 such sessions fill it. A `webrtc-dc-v1` tunnel
+    asks at both of its ends
+    ([tunnels.md](tunnels.md#an-exit-gathers-with-its-sessions-ice-servers-5578)).
   - `lookup_gate` in `crates/agent-core` reads the daemon's source and fails on a new
     lookup on the pool.
 - **Consent** is currently auto-granted on the agent (see the remote-control
