@@ -175,6 +175,8 @@ mod tests {
     use crate::capture::WaitFor::{self, DisplayOld, DisplayWake};
     use crate::media_share::{Pipeline, PipelineKey, tests as share, try_join};
     use crate::peer::CaptureWait;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
 
     /// A viewer whose page listens on the control channel.
     struct Page {
@@ -235,8 +237,8 @@ mod tests {
     /// the display came on, and nothing moved. Not at a dark display's own
     /// picture, and not as a capture has just opened and looked at nothing yet.
     ///
-    /// Red: `says_live` not asked what the capture waits for, without the
-    /// pipeline, or left out of `hold`; `LIVE_AFTER` zero; `is_live` for a
+    /// Red: `took` not asked what the capture waits for, `says_live` without the
+    /// pipeline, or left out of `hold_while`; `LIVE_AFTER` zero; `is_live` for a
     /// viewer that is not `old`.
     // The pipeline registry's test guard is held across an await on purpose,
     // as in `media_share`'s own tests: it serializes whole tests.
@@ -249,14 +251,15 @@ mod tests {
         let pipeline = Pipeline::register(key, own.session);
         let follows = shares.joins(key);
         let (session, channel) = (own.session, own.channel.clone());
+        let opens = || CaptureWait::of(session, &channel, &Arc::default());
         let empty = |pump: &mut CaptureWait, waits: Option<WaitFor>| {
-            pump.hold(waits, false, session, &channel, Some(&pipeline))
+            pump.hold_while(waits, false, Some(&pipeline))
         };
-        let frame = |waits| CaptureWait::says_live(waits, session, &channel, Some(&pipeline));
+        let frame = |pump: &mut CaptureWait, waits| pump.took(waits, Some(&pipeline));
 
         // A pump that never waited says nothing.
-        let mut pump = CaptureWait::default();
-        frame(None);
+        let mut pump = opens();
+        frame(&mut pump, None);
         assert!(!empty(&mut pump, None));
         assert_eq!(own.hears().await, NOTHING);
 
@@ -264,11 +267,11 @@ mod tests {
         assert_eq!(own.hears().await, ["may be old"]);
         assert_eq!(shares.hears().await, ["may be old"]);
         // Another picture of the same dark.
-        frame(Some(DisplayOld));
+        frame(&mut pump, Some(DisplayOld));
         assert_eq!(own.hears().await, NOTHING, "the display is still dark");
 
         // A codec is switched: another pump, whose capture has just opened.
-        let mut pump = CaptureWait::default();
+        let mut pump = opens();
         assert!(!empty(&mut pump, None));
         assert_eq!(own.hears().await, NOTHING, "nobody looked yet");
         assert!(empty(&mut pump, Some(DisplayOld)));
@@ -282,7 +285,7 @@ mod tests {
         assert_eq!(own.hears().await, ["live"]);
         assert_eq!(shares.hears().await, ["live"]);
         assert!(!empty(&mut pump, None));
-        frame(None);
+        frame(&mut pump, None);
         assert_eq!(own.hears().await, NOTHING, "said once");
 
         // No frame came, so the pipeline still tells who joins of the wait.
@@ -295,12 +298,102 @@ mod tests {
         // Dark again, and then a frame of a display that is on.
         assert!(empty(&mut pump, Some(DisplayOld)));
         assert_eq!(own.hears().await, ["may be old"]);
-        frame(None);
+        frame(&mut pump, None);
         assert_eq!(own.hears().await, ["live"]);
         drop((follows, follows_late));
         for page in [own, shares, late] {
             page.leaves().await;
         }
+    }
+
+    /// A viewer that asks for a key frame every second, because its path loses
+    /// frames or its page drops them, has the picture sent again each time, so it
+    /// is never out. The word over it comes all the same, within 4 s and once, and
+    /// the keepalives go on beside it. After the last ask the sending ends, and
+    /// the word comes once more, as it always does then.
+    ///
+    /// Red: `owes_the_word` not asked at an empty under which the picture is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_picture_that_is_asked_for_again_and_again_gets_its_word() {
+        let mut page = Page::listens().await;
+        let asked = Arc::new(AtomicBool::new(false));
+        let mut pump = CaptureWait::of(page.session, &page.channel, &asked);
+        let empty = |pump: &mut CaptureWait| pump.hold(Some(DisplayOld), None);
+        let pass = Duration::from_millis(50);
+        let (from, mut asks, mut told) = (Instant::now(), 0, Vec::new());
+        while from.elapsed() < Duration::from_secs(30) {
+            if from.elapsed().as_secs() >= asks {
+                asks += 1;
+                asked.store(true, Ordering::SeqCst);
+            }
+            let waits = empty(&mut pump);
+            assert!(!waits, "no keepalive goes out at {:?}", from.elapsed());
+            // The encoder takes the ask with the next of them.
+            asked.store(false, Ordering::SeqCst);
+            tokio::time::sleep(pass).await;
+            while let Ok(said) = page.heard.try_recv() {
+                told.push((from.elapsed(), said));
+            }
+        }
+        assert_eq!(told.len(), 1, "after {asks} asks: {told:?}");
+        assert!(told[0].1.contains(r#""shown":true"#), "{told:?}");
+        assert!(told[0].0 <= Duration::from_secs(4), "{told:?}");
+
+        let last = Instant::now();
+        while !empty(&mut pump) {
+            assert!(last.elapsed() < Duration::from_secs(4), "sent for ever");
+            tokio::time::sleep(pass).await;
+        }
+        assert_eq!(page.hears().await, ["may be old"]);
+        page.leaves().await;
+    }
+
+    /// A gate that stays shut ends each pass before it asks the capture. The
+    /// picture that went out before it is shown all the same, so the word comes
+    /// from there, to those who share the picture too, and once.
+    ///
+    /// Red: `at_gate` telling nobody, or telling at each pass.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_gate_that_stays_shut_does_not_put_the_word_off() {
+        let _serial = crate::media_share::test_serial();
+        let key = PipelineKey::FfmpegDc("TEST-5632-GATE");
+        let (mut own, mut shares) = (Page::listens().await, Page::listens().await);
+        let pipeline = Pipeline::register(key, own.session);
+        let follows = shares.joins(key);
+        let mut pump = CaptureWait::of(own.session, &own.channel, &Arc::default());
+        pump.took(Some(DisplayOld), Some(&pipeline));
+        let mut shut = async |time: Duration| {
+            let from = Instant::now();
+            while from.elapsed() < time {
+                pump.at_gate(Some(&pipeline));
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        shut(Duration::from_secs(2)).await;
+        assert_eq!(own.hears().await, NOTHING, "it may still be over soon");
+        shut(Duration::from_secs(2)).await;
+        assert_eq!(own.hears().await, ["may be old"]);
+        assert_eq!(shares.hears().await, ["may be old"]);
+        drop(follows);
+        for page in [own, shares] {
+            page.leaves().await;
+        }
+    }
+
+    /// Both data-channel pumps end a pass at their gate and nowhere else before
+    /// they ask the capture, so each asks for the word there. Proved on the
+    /// pumps' text, which no cell runs.
+    ///
+    /// Red: the call left out of either.
+    #[test]
+    fn each_shut_gate_asks_for_the_word() {
+        const GATE: &str = "\n        if send_tx.capacity() == 0 \
+            || pipeline.followers_congested() || delivery.shuts() {\n";
+        let pumps = include_str!("../peer.rs").replace("\r\n", "\n");
+        let asks = format!("{GATE}            capture_wait.at_gate(Some(&pipeline));");
+        assert_eq!(pumps.matches(GATE).count(), 2, "the two pumps' gates");
+        assert_eq!(pumps.matches(&asks).count(), 2, "each asks first");
     }
 
     /// A notice that waits for the control channel does not come after the word

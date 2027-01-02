@@ -1133,8 +1133,20 @@ a session's capture on Windows opens with that
   any picture that stands still (`capture::Showing`, 2 s of its own keepalives): an
   encoder holds a frame back, and a picture sent smaller than the screen is sent in
   full once it has settled. The time counts only while frames can really leave, and a
-  viewer that joins later begins it anew with its key frame. The notice follows at
-  once.
+  key frame that is asked for, by a viewer that joins for example, begins it anew. The
+  notice follows at once.
+- **The notice does not wait for the end of that.** On a path that loses frames, or
+  for a page that drops them, a key frame may be asked for more often than every 2 s,
+  and the picture is sent on and on. So the word goes out 3 s after the capture first
+  waited over that picture, sent still or not (`CaptureWait::WORD_WITHIN`, `peer.rs`),
+  and with a slow pass within 4 s. It is said once, the sending goes on beside it, and
+  another picture of the same dark does not begin it anew. A pass that ends at the shut
+  gate asks for it too (`at_gate`). Only what holds a whole pass holds the word with
+  it: an encoder that opens, or `dc_sink`'s wait for the frame on the wire (off by
+  default).
+- **A viewer that joins while the notice stands hears it at once**, before its first
+  picture. In that moment the band stands over an empty stage, and the picture then
+  comes under it.
 - **No frame ends that notice.** On a slow path one from before it comes at any time
   after it, and would pass for live. So the page keeps it until the daemon says
   `rc:media-live`, or the session ends (`mediaWaitingAfterTick`,
@@ -1152,8 +1164,9 @@ a session's capture on Windows opens with that
   picture was sent. An older page knows neither `shown` nor `rc:media-live`. It lays the
   overlay over the picture too, half transparent, with the daemon's sentence, which says
   the same, and a frame ends it there. The daemon says the notice once more 2 s after
-  the first for that page; a frame that comes later still takes it away. So the page
-  goes out before the daemon.
+  the picture's last frame for that page; a frame that comes later still takes it away,
+  and so does each one of a picture that is sent on and on. So the page goes out before
+  the daemon.
 - **A recording** opens its own capture, without the gate: it holds what Windows hands
   out, as before, and nothing in it says that the display was off.
 - **The proof belongs to that "off" and to the lock it was made under.** Locked in

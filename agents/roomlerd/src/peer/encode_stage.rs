@@ -286,6 +286,8 @@ pub(crate) struct ShellParts {
 impl ShellState {
     pub(crate) fn new(p: ShellParts) -> Self {
         let readings = p.lock_state_rx.borrow().readings();
+        let capture_wait =
+            super::CaptureWait::of(p.session_id, &p.control_dc, &p.keyframe_requested);
         ShellState {
             session_id: p.session_id,
             codec_label: p.codec_label,
@@ -331,7 +333,7 @@ impl ShellState {
             first_frame_noted: false,
             frames_encoded: 0,
             events_lost: 0,
-            capture_wait: super::CaptureWait::default(),
+            capture_wait,
             passed_at: Instant::now(),
             win_send_wait: crate::media_inflight::SendWaitSince::default(),
             published_epoch: None,
@@ -942,12 +944,11 @@ impl ShellState {
         // (`Taken::Empty` with `waiting`), so the viewers are told here, as the
         // old pumps tell them at an empty (FR-93 P3e). In a wait over a picture
         // the stage first sends that one, and its silence is the sign that it
-        // is out (`STAGE_SENDS`).
-        self.capture_wait.hold(
+        // is out (`STAGE_SENDS`). A stage that never falls silent puts the word
+        // off no longer than `CaptureWait::WORD_WITHIN`.
+        self.capture_wait.hold_while(
             self.capturer.waits_for(),
             self.passed_at.elapsed() < STAGE_SENDS,
-            session_id,
-            &self.control_dc,
             Some(&*self.pipeline),
         );
         self.transport_recheck(hooks).await;

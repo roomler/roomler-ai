@@ -2890,7 +2890,7 @@ async fn media_pump(
     let mut transport_up = false;
     let mut last_capture_at = std::time::Instant::now();
     // FR-93 P3e — a capture waiting on its host (a display switched off).
-    let mut capture_wait = CaptureWait::default();
+    let mut capture_wait = CaptureWait::of(session_id, &control_dc, &keyframe_requested);
 
     // Observability: count frames in/out and bytes written, log every 30
     // encoded frames (~once per second at 30fps). Without this a silent
@@ -2988,8 +2988,7 @@ async fn media_pump(
                     capture_time_us.saturating_add(capture_started.elapsed().as_micros() as u64);
                 frames_captured += 1;
                 last_capture_at = std::time::Instant::now();
-                capture_wait.on_frame();
-                CaptureWait::says_live(capturer.waits_for(), session_id, &control_dc, None);
+                capture_wait.took(capturer.waits_for(), None);
                 empty_guard.on_frame();
                 let arc = std::sync::Arc::new(f);
                 last_good_frame = Some(arc.clone());
@@ -3005,8 +3004,7 @@ async fn media_pump(
                 // in the background): the controller is told, and no keepalive
                 // re-encodes the last frame (a decoded frame would clear the
                 // viewer's notice).
-                let shows = capture_wait.shows(&keyframe_requested, None);
-                if capture_wait.hold(capturer.waits_for(), shows, session_id, &control_dc, None) {
+                if capture_wait.hold(capturer.waits_for(), None) {
                     // P5f — and the pump stays abortable. Mutter's frame wait
                     // blocks in place and never yields, so without this the
                     // loop never reached an await that yields: a viewer that
@@ -4229,7 +4227,7 @@ async fn media_pump_vp9_444_dc(
     let mut last_capture_at = std::time::Instant::now();
     let mut last_good_frame: Option<std::sync::Arc<crate::capture::Frame>> = None;
     // FR-93 P3e — a capture waiting on its host (a display switched off).
-    let mut capture_wait = CaptureWait::default();
+    let mut capture_wait = CaptureWait::of(session_id, &control_dc, &keyframe_requested);
     // rc.187 stale-frame fix, burst-gated 2026-07-27 (see
     // rate_profile::SettleKeyframeGate): the first idle keepalive after a
     // MOTION BURST settles forces a keyframe so a viewer that dropped frames
@@ -4740,6 +4738,7 @@ async fn media_pump_vp9_444_dc(
         }
         delivery.gate(&pc, &mut governor, session_id, constrained_transport, false); // FR-148 D46
         if send_tx.capacity() == 0 || pipeline.followers_congested() || delivery.shuts() {
+            capture_wait.at_gate(Some(&pipeline)); // #5632
             frames_skipped_backpressure += 1;
             gate_clock.skipped(std::time::Instant::now()); // FR-148 D51 B4g
             delivery.note_gate(send_tx.capacity() == 0, false); // FR-148 D46
@@ -4790,13 +4789,7 @@ async fn media_pump_vp9_444_dc(
                     w.on_real_frame();
                 }
                 last_capture_at = std::time::Instant::now();
-                capture_wait.on_frame();
-                CaptureWait::says_live(
-                    capturer.waits_for(),
-                    session_id,
-                    &control_dc,
-                    Some(&pipeline),
-                );
+                capture_wait.took(capturer.waits_for(), Some(&pipeline));
                 empty_guard.on_frame();
                 // #3423 — and a viewer that joins from now on hears no stale notice.
                 pipeline.on_frame();
@@ -4815,14 +4808,7 @@ async fn media_pump_vp9_444_dc(
                 // in the background): the controller is told, and no keepalive
                 // re-encodes the last frame (a decoded frame would clear the
                 // viewer's notice).
-                let shows = capture_wait.shows(&keyframe_requested, Some(&pipeline));
-                if capture_wait.hold(
-                    capturer.waits_for(),
-                    shows,
-                    session_id,
-                    &control_dc,
-                    Some(&pipeline),
-                ) {
+                if capture_wait.hold(capturer.waits_for(), Some(&pipeline)) {
                     // P5f — and the pump stays abortable. Mutter's frame wait
                     // blocks in place and never yields, so without this the
                     // loop never reached an await that yields: a viewer that
@@ -6362,7 +6348,7 @@ pub(crate) fn host_sleep_notice() -> Option<String> {
     allow(dead_code)
 )]
 fn media_waiting_enabled() -> bool {
-    tunnel_core::env::flag("MEDIA_WAITING", true)
+    crate::capture::waits_are_told()
 }
 
 /// FR-93 P3e — a running capture that waits on its host (a display switched
@@ -6372,21 +6358,38 @@ fn media_waiting_enabled() -> bool {
 /// because the viewer clears its notice at the first decoded frame and a
 /// keepalive would be one. #5632 — in a wait over a picture
 /// ([`crate::capture::WaitFor::DisplayOld`]) it first sends that picture as any
-/// that stands still, until it is out ([`crate::capture::Showing`]).
+/// that stands still, until it is out ([`crate::capture::Showing`]). However long
+/// that takes, the controller is told after [`CaptureWait::WORD_WITHIN`].
 #[cfg_attr(
     not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
     allow(dead_code)
 )]
 #[derive(Default)]
 struct CaptureWait {
+    /// The pump's own viewer: its session, its control channel, and whether it
+    /// asks for a key frame.
+    session_id: bson::oid::ObjectId,
+    control_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
+    asked: Arc<std::sync::atomic::AtomicBool>,
     told: Option<(crate::capture::WaitFor, std::time::Instant)>,
     /// FR-93 P5f — a wait not told yet: what for, and since when the pump
     /// has held, sending nothing.
     quiet: Option<(crate::capture::WaitFor, std::time::Instant)>,
     /// #5632 — the picture that a wait lies over, as this pump sends it.
     showing: crate::capture::Showing,
+    /// #5632 — the wait that lies over a picture, sent still or not.
+    over: Option<Over>,
     /// #5632 — since when the capture waits for nothing, as the empties read.
     free: Option<std::time::Instant>,
+}
+
+/// #5632 — a wait that lies over a picture.
+struct Over {
+    why: crate::capture::WaitFor,
+    /// When its first picture, or the first empty under it, was read.
+    since: std::time::Instant,
+    /// When the viewers were last told that the picture may be old.
+    said: Option<std::time::Instant>,
 }
 
 impl CaptureWait {
@@ -6408,6 +6411,25 @@ impl CaptureWait {
     /// its picture is said to be live again. One that was just opened has not
     /// looked at its display yet.
     const LIVE_AFTER: Duration = Duration::from_secs(1);
+    /// #5632 — how long a picture that may be old is shown without its word,
+    /// sent still or not. The word comes once it is out, and that may take for
+    /// ever: each key frame that is asked for begins it anew. With the second
+    /// that a pass may take, it is out within 4 s.
+    const WORD_WITHIN: Duration = Duration::from_secs(3);
+
+    /// The wait of a pump's capture, for the viewer the pump is for.
+    fn of(
+        session_id: bson::oid::ObjectId,
+        control_dc: &Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
+        asked: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            session_id,
+            control_dc: control_dc.clone(),
+            asked: asked.clone(),
+            ..Self::default()
+        }
+    }
 
     /// After a "no frame": `None` when the capture waits for nothing (the
     /// pump goes on as before, keepalive and all); else what it waits for,
@@ -6464,31 +6486,98 @@ impl CaptureWait {
     /// a wait lies over. A key frame that is asked for, by a viewer that joins
     /// or by a pump whose channel is not open yet, is a viewer that has not
     /// got it.
-    fn shows(
-        &mut self,
-        key_frame: &std::sync::atomic::AtomicBool,
-        share: Option<&crate::media_share::Pipeline>,
-    ) -> bool {
-        let owed = key_frame.load(std::sync::atomic::Ordering::Acquire)
+    fn shows(&mut self, share: Option<&crate::media_share::Pipeline>) -> bool {
+        let owed = self.asked.load(std::sync::atomic::Ordering::Acquire)
             || share.is_some_and(crate::media_share::Pipeline::key_frame_asked);
         self.showing.goes_on(owed, std::time::Instant::now())
     }
 
-    /// #5632 — at a frame, and where nothing is waited for: the picture is live.
-    /// The viewers that were told it may be old hear it, and nobody else. A
-    /// frame of a display that is still dark ends nothing: `waits` names it.
-    fn says_live(
+    /// The pumps' half of a frame: what the capture waited for is over. #5632 —
+    /// a frame of a display that is still dark ends no notice: `waits` names it.
+    fn took(
+        &mut self,
         waits: Option<crate::capture::WaitFor>,
-        session_id: bson::oid::ObjectId,
-        control_dc: &Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
         share: Option<&crate::media_share::Pipeline>,
     ) {
-        if waits.is_some() || !old_picture::any() {
+        self.on_frame();
+        self.lies_over(waits, std::time::Instant::now());
+        if waits.is_none() {
+            self.says_live(share);
+        }
+    }
+
+    /// #5632 — at a frame, and where nothing is waited for: the picture is live.
+    /// The viewers that were told it may be old hear it, and nobody else.
+    fn says_live(&self, share: Option<&crate::media_share::Pipeline>) {
+        if !old_picture::any() {
             return;
         }
-        old_picture::is_live(session_id, control_dc);
+        old_picture::is_live(self.session_id, &self.control_dc);
         if let Some(pipeline) = share {
             pipeline.says_live();
+        }
+    }
+
+    /// #5632 — keeps since when the capture waits over a picture. Another
+    /// picture of the same dark does not begin it anew.
+    fn lies_over(&mut self, waits: Option<crate::capture::WaitFor>, now: std::time::Instant) {
+        match waits.filter(|why| why.over_a_picture()) {
+            Some(why) => {
+                self.over.get_or_insert(Over {
+                    why,
+                    since: now,
+                    said: None,
+                });
+            }
+            None => self.over = None,
+        }
+    }
+
+    /// #5632 — the word over a picture, where its time has come and nobody said
+    /// it: [`Self::WORD_WITHIN`] after the picture began to be shown, and before
+    /// the last telling runs out. Once, whatever is asked for meanwhile.
+    fn owes_the_word(&self, now: std::time::Instant) -> Option<crate::capture::WaitFor> {
+        let over = self.over.as_ref()?;
+        let (from, within) = match over.said {
+            Some(said) => (said, Self::RETELL),
+            None => (over.since, Self::WORD_WITHIN),
+        };
+        (now.saturating_duration_since(from) >= within).then_some(over.why)
+    }
+
+    /// The pump's own viewer hears what is waited for, and so do those that
+    /// share its pipeline (#3423).
+    fn tell(
+        &mut self,
+        why: crate::capture::WaitFor,
+        share: Option<&crate::media_share::Pipeline>,
+        now: std::time::Instant,
+    ) {
+        if let Some(over) = self.over.as_mut() {
+            over.said = Some(now);
+        }
+        let wait = crate::capture::OpenWait {
+            gives_up_in: Self::TOLD_FOR,
+            why,
+        };
+        media_waiting_hook(self.session_id, self.control_dc.clone())(wait);
+        if let Some(pipeline) = share {
+            pipeline.tell_waiting(wait);
+        }
+    }
+
+    /// #5632 — on a pass that ends at the shut gate, before it asks the
+    /// capture: the picture sent last is shown all the same.
+    #[cfg_attr(
+        not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
+        allow(dead_code)
+    )]
+    fn at_gate(&mut self, share: Option<&crate::media_share::Pipeline>) {
+        let now = std::time::Instant::now();
+        if let Some(why) = self.owes_the_word(now)
+            && media_waiting_enabled()
+        {
+            self.tell(why, share, now);
         }
     }
 
@@ -6496,40 +6585,43 @@ impl CaptureWait {
     /// host (told now, earlier, or once the pump has been quiet for
     /// [`Self::QUIET_BEFORE_TELL`]), so no keepalive goes out. #3423 — `share`
     /// is the pump's shared pipeline, whose followers are told with its owner.
-    /// #5632 — `shows`: the picture that a wait lies over still goes out, so
-    /// there is no wait yet, and a notice from before it is gone with it.
     fn hold(
         &mut self,
         waits: Option<crate::capture::WaitFor>,
+        share: Option<&crate::media_share::Pipeline>,
+    ) -> bool {
+        let shows = self.shows(share);
+        self.hold_while(waits, shows, share)
+    }
+
+    /// [`Self::hold`], for the encode stage's shell, which reads at the stage
+    /// whether the picture still goes out. #5632 — `shows`: it does, so the
+    /// keepalives go on, and the word over it comes beside them once it is due.
+    fn hold_while(
+        &mut self,
+        waits: Option<crate::capture::WaitFor>,
         shows: bool,
-        session_id: bson::oid::ObjectId,
-        control_dc: &Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
         share: Option<&crate::media_share::Pipeline>,
     ) -> bool {
         if !media_waiting_enabled() {
             return false;
         }
         let now = std::time::Instant::now();
+        self.lies_over(waits, now);
         if waits.is_some() {
             self.free = None;
         } else if now.saturating_duration_since(*self.free.get_or_insert(now)) >= Self::LIVE_AFTER {
-            Self::says_live(None, session_id, control_dc, share);
+            self.says_live(share);
         }
-        let waits = waits.filter(|why| !(shows && why.over_a_picture()));
-        let Some((why, tell)) = self.on_empty(waits, now) else {
-            return false;
+        let held = self.on_empty(waits.filter(|why| !(shows && why.over_a_picture())), now);
+        let word = match held {
+            Some((why, tell)) => tell.then_some(why),
+            None => self.owes_the_word(now),
         };
-        if tell {
-            let wait = crate::capture::OpenWait {
-                gives_up_in: Self::TOLD_FOR,
-                why,
-            };
-            media_waiting_hook(session_id, control_dc.clone())(wait);
-            if let Some(pipeline) = share {
-                pipeline.tell_waiting(wait);
-            }
+        if let Some(why) = word {
+            self.tell(why, share, now);
         }
-        true
+        held.is_some()
     }
 }
 
@@ -7428,7 +7520,7 @@ async fn media_pump_ffmpeg_dc(
     let mut last_capture_at = std::time::Instant::now();
     let mut last_good_frame: Option<std::sync::Arc<crate::capture::Frame>> = None;
     // FR-93 P3e — a capture waiting on its host (a display switched off).
-    let mut capture_wait = CaptureWait::default();
+    let mut capture_wait = CaptureWait::of(session_id, &control_dc, &keyframe_requested);
     // rc.187 stale-frame fix, burst-gated 2026-07-27 (see
     // rate_profile::SettleKeyframeGate): the FIRST idle keepalive after a
     // MOTION BURST settles forces a keyframe so a viewer that dropped frames
@@ -8928,6 +9020,7 @@ async fn media_pump_ffmpeg_dc(
         let gate_start = watch.start();
         delivery.gate(&pc, &mut governor, session_id, constrained, byte_gate); // FR-148 D46
         if send_tx.capacity() == 0 || pipeline.followers_congested() || delivery.shuts() {
+            capture_wait.at_gate(Some(&pipeline)); // #5632
             if byte_gate && !constrained && !direct_gate_logged {
                 direct_gate_logged = true;
                 info!(
@@ -9111,13 +9204,7 @@ async fn media_pump_ffmpeg_dc(
                 crate::session_idle::note_frame(&arc);
                 last_capture_at = std::time::Instant::now();
                 frame_captured_at = Some(last_capture_at);
-                capture_wait.on_frame();
-                CaptureWait::says_live(
-                    capturer.waits_for(),
-                    session_id,
-                    &control_dc,
-                    Some(&pipeline),
-                );
+                capture_wait.took(capturer.waits_for(), Some(&pipeline));
                 empty_guard.on_frame();
                 // #3423 — and a viewer that joins from now on hears no stale notice.
                 pipeline.on_frame();
@@ -9187,14 +9274,7 @@ async fn media_pump_ffmpeg_dc(
                 // in the background): the controller is told, and no keepalive
                 // re-encodes the last frame (a decoded frame would clear the
                 // viewer's notice).
-                let shows = capture_wait.shows(&keyframe_requested, Some(&pipeline));
-                if capture_wait.hold(
-                    capturer.waits_for(),
-                    shows,
-                    session_id,
-                    &control_dc,
-                    Some(&pipeline),
-                ) {
+                if capture_wait.hold(capturer.waits_for(), Some(&pipeline)) {
                     // P5f — and the pump stays abortable. Mutter's frame wait
                     // blocks in place and never yields, so without this the
                     // loop never reached an await that yields: a viewer that
@@ -16400,6 +16480,46 @@ mod codec_cap_tests {
         assert_eq!(said, Some((DisplayWake, true)));
     }
 
+    /// #5632 — the time in which the word over a picture comes, sent still or not,
+    /// runs from that dark's first picture. Another picture of the same dark does
+    /// not begin it anew, and neither does a word that was said; a screen that is
+    /// live does, and a wait of another kind has no such word.
+    ///
+    /// Red: `lies_over` beginning anew at each picture, or `owes_the_word` not
+    /// asking when it was said.
+    #[test]
+    fn the_word_over_a_picture_is_put_off_by_nothing() {
+        use super::CaptureWait;
+        use crate::capture::WaitFor::{DisplayOld, DisplayWake};
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let (within, tick) = (CaptureWait::WORD_WITHIN, Duration::from_millis(50));
+        assert!(within + Duration::from_secs(1) <= Duration::from_secs(4));
+        let mut w = CaptureWait::default();
+        assert_eq!(w.owes_the_word(t0), None, "nothing waits");
+        w.lies_over(Some(DisplayOld), t0);
+        assert_eq!(w.owes_the_word(t0 + within - tick), None);
+        w.on_frame();
+        w.lies_over(Some(DisplayOld), t0 + within - tick);
+        assert_eq!(w.owes_the_word(t0 + within), Some(DisplayOld));
+
+        let said = t0 + within;
+        w.over.as_mut().expect("it waits").said = Some(said);
+        for after in [tick, within * 2, CaptureWait::RETELL - tick] {
+            w.lies_over(Some(DisplayOld), said + after);
+            assert_eq!(w.owes_the_word(said + after), None, "said, {after:?}");
+        }
+        let again = said + CaptureWait::RETELL;
+        assert_eq!(w.owes_the_word(again), Some(DisplayOld), "it runs out");
+
+        w.lies_over(None, again);
+        assert_eq!(w.owes_the_word(again + within), None, "the screen is live");
+        w.lies_over(Some(DisplayOld), again + within);
+        assert_eq!(w.owes_the_word(again + within + tick), None, "anew");
+        w.lies_over(Some(DisplayWake), again + within * 2);
+        assert_eq!(w.owes_the_word(again + within * 4), None, "no picture");
+    }
+
     /// #5632 — the picture goes out as any that stands still, for as long as it
     /// takes to be out, and then nothing does. A key frame that a viewer of the
     /// session, or one that shares it, still waits for begins that anew, and
@@ -16464,22 +16584,15 @@ mod codec_cap_tests {
         let key = crate::media_share::PipelineKey::FfmpegDc("TEST-3423-HOLD");
         let owner = bson::oid::ObjectId::new();
         let pipeline = crate::media_share::Pipeline::register(key, owner);
-        let control_dc = std::sync::Arc::new(tokio::sync::Mutex::new(None));
         let mut w = CaptureWait::default();
         assert!(
-            w.hold(
-                Some(DisplayWake),
-                false,
-                owner,
-                &control_dc,
-                Some(&pipeline)
-            ),
+            w.hold_while(Some(DisplayWake), false, Some(&pipeline)),
             "held at once"
         );
         assert_eq!(pipeline.kept_wait(), None, "not told yet: the quiet spell");
         tokio::time::sleep(CaptureWait::QUIET_BEFORE_TELL + Duration::from_millis(100)).await;
         // Whether a picture still goes out is asked only where one is shown.
-        assert!(w.hold(Some(DisplayWake), true, owner, &control_dc, Some(&pipeline)));
+        assert!(w.hold_while(Some(DisplayWake), true, Some(&pipeline)));
         let (why, left) = pipeline
             .kept_wait()
             .expect("the pipeline was told with the owner's own viewer");
@@ -16506,9 +16619,9 @@ mod codec_cap_tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};
         /// Asked as a pump does, until the picture is out.
-        async fn is_out(w: &mut CaptureWait, asked: &AtomicBool, pipeline: &Pipeline) {
+        async fn is_out(w: &mut CaptureWait, pipeline: &Pipeline) {
             let from = Instant::now();
-            while w.shows(asked, Some(pipeline)) {
+            while w.shows(Some(pipeline)) {
                 assert!(from.elapsed() < Showing::FOR * 3, "it never ends");
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -16517,16 +16630,16 @@ mod codec_cap_tests {
         let key = PipelineKey::FfmpegDc("TEST-5632-SHOWS");
         let pipeline = Pipeline::register(key, bson::oid::ObjectId::new());
         pipeline.take_keyframe_requested();
-        let asked = AtomicBool::new(false);
         let mut w = CaptureWait::default();
-        is_out(&mut w, &asked, &pipeline).await;
+        let asked: std::sync::Arc<AtomicBool> = w.asked.clone();
+        is_out(&mut w, &pipeline).await;
         asked.store(true, Ordering::SeqCst);
-        assert!(w.shows(&asked, Some(&pipeline)), "its own viewer");
+        assert!(w.shows(Some(&pipeline)), "its own viewer");
         assert!(asked.swap(false, Ordering::SeqCst), "its ask still stands");
-        is_out(&mut w, &asked, &pipeline).await;
+        is_out(&mut w, &pipeline).await;
         let joins = try_join(key, sink(bson::oid::ObjectId::new()), 60);
         assert!(joins.is_some());
-        assert!(w.shows(&asked, Some(&pipeline)), "one that joins");
+        assert!(w.shows(Some(&pipeline)), "one that joins");
         assert!(pipeline.take_keyframe_requested(), "its ask still stands");
     }
 

@@ -959,6 +959,56 @@ async fn over_a_picture_the_viewers_are_told_as_soon_as_it_is_out() {
     close(pc).await;
 }
 
+/// #5632 — a stage that is asked for a key frame again and again never falls
+/// silent, as its own cell shows
+/// (`the_picture_a_wait_lies_over_is_sent_until_it_is_out_and_no_longer`). The
+/// viewers are told within 4 s all the same, and once: a second word would begin
+/// the notice's hour anew.
+///
+/// Red: `owes_the_word` not asked at a tick at which the stage still sends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picture_that_is_sent_on_and_on_gets_its_word() {
+    let _serial = crate::media_share::test_serial();
+    let mut r = rig("M6-CAPTURE-WAITS-ON").await;
+    let waits = Arc::new(AtomicBool::new(true));
+    r.st.capturer = Box::new(Parked(waits, WaitFor::DisplayOld));
+    let (pc, pipeline) = (r.pc.clone(), r.pipeline.clone());
+    let seen = Arc::new(Seen::default());
+    let (tx, rx) = mpsc::channel(8);
+    let shell = tokio::spawn(run(r.st, Fake::new(&seen), rx));
+    let (from, mut real) = (Instant::now(), true);
+    let mut told: Option<(Duration, Duration)> = None;
+    while from.elapsed() < Duration::from_secs(30) {
+        tx.send(StageEvent::Dropped {
+            at: Instant::now(),
+            why: DropWhy::ViewerSkip,
+            real: std::mem::take(&mut real),
+            motion: Vec::new(),
+            damage_pm: None,
+            stalled: false,
+            stalls_total: 0,
+        })
+        .await
+        .expect("the shell listens");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let Some((why, left)) = pipeline.kept_wait() else {
+            continue;
+        };
+        assert_eq!(why, WaitFor::DisplayOld);
+        let (at, until) = (from.elapsed(), from.elapsed() + left);
+        let (_, first) = *told.get_or_insert((at, until));
+        assert!(
+            until.abs_diff(first) < Duration::from_millis(500),
+            "told again at {at:?}"
+        );
+    }
+    let (at, _) = told.expect("the picture passes for live");
+    assert!(at <= Duration::from_secs(4), "told at {at:?}");
+    tx.send(stopped()).await.expect("the shell listens");
+    assert!(matches!(ended(shell).await, ExitWhy::Stopped));
+    close(pc).await;
+}
+
 /// The pump's end of a stage whose capture waits for `1` while `0` is set.
 struct Parked(Arc<AtomicBool>, WaitFor);
 
@@ -983,7 +1033,7 @@ impl ScreenCapture for Parked {
 /// cell (`a_wait_that_nobody_is_told_of_keeps_the_keepalives`). In a child of
 /// this test program, whose switch is off.
 ///
-/// Red: the switch not asked in `CaptureWait::hold`.
+/// Red: the switch not asked in `CaptureWait::hold_while`.
 #[test]
 fn with_the_notice_switched_off_nobody_is_told() {
     const CHILD: &str = "ROOMLERD_TEST_SHELL_WAITS";

@@ -3763,8 +3763,10 @@ pub(crate) struct Showing {
 )]
 impl Showing {
     /// As long as a pump was quiet before it told of a wait, so the picture
-    /// stands without its word no longer than before. The track pump, whose
-    /// keepalive comes once a second, sends one in it.
+    /// stands without its word no longer than before. Where it is asked for
+    /// again and again, the word does not wait for the end of it
+    /// (`peer::CaptureWait::WORD_WITHIN`). The track pump, whose keepalive
+    /// comes once a second, sends one in it.
     pub(crate) const FOR: std::time::Duration = std::time::Duration::from_secs(2);
     /// What the time between two asks counts at most.
     const STEP: std::time::Duration = std::time::Duration::from_millis(250);

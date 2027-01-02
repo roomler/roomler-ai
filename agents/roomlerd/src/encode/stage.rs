@@ -3201,6 +3201,21 @@ mod tests {
         assert!(frames >= 5 && out(last), "{frames} until {last:?}");
         assert!(r.log.lock().unwrap().encodes[before], "a key frame first");
 
+        // One is asked for every second: the picture is sent on and on. That
+        // its word does not wait for the end of it is the shell's own cell
+        // (`a_picture_that_is_sent_on_and_on_gets_its_word`).
+        let second = Duration::from_secs(1);
+        for ask in 1..=5 {
+            r.publish(|p| p.stage.idr_epoch += 1);
+            let (frames, last) = encodes_in(&mut r, second);
+            assert!(
+                frames >= 5 && last >= second / 2,
+                "{ask}: {frames}, {last:?}"
+            );
+        }
+        let (_, last) = encodes_in(&mut r, over);
+        assert!(last <= Showing::FOR, "and then no longer: {last:?}");
+
         // Locked under it: no picture goes with that wait.
         *r.source.waits.lock().unwrap() = Some(WaitFor::DisplayWake);
         r.source.empty.store(false, Ordering::Relaxed);
@@ -3214,8 +3229,8 @@ mod tests {
     /// viewer clears its notice at the first decoded frame. Under
     /// `ROOMLERD_MEDIA_WAITING=0` there is no notice, and the keepalives go on,
     /// as in the pumps' own loops: a viewer with neither would make its
-    /// session anew every ~10 s. On the real capture stage, in a child of this
-    /// test program for each way of the switch.
+    /// session anew every ~10 s. On the real capture stage: here as the switch
+    /// stands, and with it off in a child of this test program.
     ///
     /// No clock decides it: the stage passes only once the wait stands in the
     /// capture's facts, so a thread that stalls between the frame and the wait
@@ -3247,32 +3262,26 @@ mod tests {
             }
         }
 
-        const CHILD: &str = "ROOMLERD_TEST_STAGE_WAITS";
         const KEPT: &str = "keepalives in the wait:";
-        if std::env::var_os(CHILD).is_none() {
+        let told = crate::capture::waits_are_told();
+        // The child's switch is off, so it starts none of its own.
+        if told {
             let module = module_path!().split_once("::").unwrap().1;
-            for (switch, goes_on) in [("1", false), ("0", true)] {
-                let out = std::process::Command::new(std::env::current_exe().unwrap())
-                    .arg(format!(
-                        "{module}::a_wait_that_nobody_is_told_of_keeps_the_keepalives"
-                    ))
-                    .args(["--exact", "--nocapture", "--test-threads=1"])
-                    .env(CHILD, "1")
-                    .env("ROOMLERD_MEDIA_WAITING", switch)
-                    .output()
-                    .unwrap();
-                let said = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                assert!(out.status.success(), "{said}");
-                assert!(
-                    said.contains(&format!("{KEPT} {goes_on}")),
-                    "MEDIA_WAITING={switch}: {said}"
-                );
-            }
-            return;
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg(format!(
+                    "{module}::a_wait_that_nobody_is_told_of_keeps_the_keepalives"
+                ))
+                .args(["--exact", "--nocapture", "--test-threads=1"])
+                .env("ROOMLERD_MEDIA_WAITING", "0")
+                .output()
+                .unwrap();
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "{said}");
+            assert!(said.contains(&format!("{KEPT} true")), "{said}");
         }
 
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -3323,14 +3332,15 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         // Where none may come, five keepalives' time; else until the first.
-        let told = crate::capture::waits_are_told();
         let within = Duration::from_millis(if told { 1500 } else { 60_000 });
         let from = Instant::now();
         while from.elapsed() < within && stage.window.frames_keepalive == 0 {
             assert!(matches!(stage.pass(), Pass::Next));
         }
         assert_eq!(stage.window.frames_captured, 1, "the one frame");
-        println!("{KEPT} {}", stage.window.frames_keepalive > 0);
+        let kept = stage.window.frames_keepalive > 0;
+        println!("{KEPT} {kept}");
+        assert_eq!(kept, !told, "told of the wait: {told}");
     }
 
     /// FR-167 D28 — the capture stage's reader, as the pass calls it, takes
