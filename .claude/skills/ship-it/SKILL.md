@@ -97,12 +97,14 @@ The updater runs what it downloads as the daemon identity: root under systemd; o
 - **Nothing after payload signing may `cargo build`**: a relink strips signatures.
 - **VERSIONINFO comes from `build.rs` + `embed_resource::compile_for`. Never winres/winresource**: its link-lib leaks a second `RT_VERSION` into the Tauri EXEs.
 - **Rehearse with `signing_mode=off` dispatches, never with throwaway `agent-v*` tags.** `local` fails: no local cert is set (run 43676947954, #3901).
+- **A test build of `release-agent.yml` (any branch but `master` and `bump-*`) signs only what its dispatch names**: `signing_mode=azure` for Windows, `sign_macos=true` for the Mac. Tags, `master` and `bump-*` sign as ever.
+  - `scripts/signing/signing-decision.sh` decides it; a new signing step reads `validate-version`'s `windows_signing` or `macos_signing`, never the input, or CI's `signing-decision` job fails (`docs/code-signing.md` §5).
 - macOS is all-or-nothing on six `APPLE_*` secrets.
 - ⚠️ **Signing a `.app` re-signs its main executable**: with `--force` that replaces the binary's own signature, entitlements and all.
   - **The bundle `codesign` must pass `--entitlements` too.** Without it every release shipped NONE, unnoticed while every key was `false`, until FR-97 P2f needed `device.audio-input` (a hardened-runtime microphone without it is refused).
   - The lane asserts the key on the final binary.
 - ⚠️ **There is no canary channel.** The updater (`pick_latest_release`) and `/api/agent/latest-release` skip drafts only; a PRE-release is accepted. So publishing ANY `agent-v*` release, even one marked pre-release, reaches the whole fleet.
-  - A canary is a `workflow_dispatch` with `publish_release=false` from a branch that changes the feature line. Its signed artifact is installed by hand, with auto-update off on that host.
+  - A canary is a `workflow_dispatch` with `publish_release=false` from a branch that changes the feature line, with `signing_mode=azure` (for a Mac `sign_macos=true`) when it must be signed. Its artifact is installed by hand, with auto-update off on that host.
   - ⚠️ **By hand on a SystemContext host** (every corporate laptop in the fleet), an MSI built before #1727 needs `ENABLE_SYSTEM_CONTEXT=1` on the command line.
     - Without it, the install switches SystemContext off and the device goes offline; CORPLAP-2 did on 2026-09-26.
     - To rescue it, run `roomlerd enable-system-context`.

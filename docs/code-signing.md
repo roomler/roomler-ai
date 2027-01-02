@@ -258,6 +258,26 @@ fails a workflow that calls a timestamped `codesign` by itself. `stapler` has a 
 (`stapler-retry.sh`). `productbuild`'s timestamp, `notarytool submit` and the Windows signer still
 ask once.
 
+### Which run of `release-agent.yml` signs
+
+A test build signs only what its dispatch names. Releases and their rehearsals sign as ever:
+
+| Started from | Windows | Mac |
+|---|---|---|
+| a tag | `signing_mode`, `auto` when nobody says; unsigned fails a release | Developer ID and Apple's notary |
+| `master` (the weekly run and the seed rehearsal too) or `bump-*` | `signing_mode`, `auto` when nobody says | Developer ID and Apple's notary |
+| any other branch: a test build | nothing; `signing_mode=azure` (or `local`) signs | no key and no request to Apple; `sign_macos=true` signs and notarises |
+| any other kind of ref | nothing, whatever the inputs say | nothing |
+
+[`scripts/signing/signing-decision.sh`](../scripts/signing/signing-decision.sh) decides it, the
+`validate-version` job hands the answer on, and the build jobs only read it. Without its keys the
+Mac job signs ad hoc, which an arm64 program needs to start and which names nobody. A test build
+also compiles its programs itself instead of taking over those of a run on the same tree, because
+signing is done in place and such a file could carry that run's signature.
+`require_signing=true` still fails a run whose Windows artifacts end up unsigned. CI's
+`signing-decision` job runs the table, and fails when a signing step or a Mac key in the workflow
+does not read the decision. `release-setup.yml` and `release-tunnel.yml` do not read it.
+
 ## 6. Rehearsal — prove everything without spending a cent
 
 ```powershell
