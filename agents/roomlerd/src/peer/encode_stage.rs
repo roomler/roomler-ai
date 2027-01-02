@@ -58,6 +58,9 @@ use super::TargetResolution;
 /// cadence, and the longest a key-frame ask or a viewer's report waits when no
 /// event wakes the task.
 pub(crate) const SHELL_TICK: Duration = Duration::from_millis(50);
+/// #5632 — a stage that passed a picture on this lately still sends the one a
+/// wait lies over: several of its keepalives, which come every 60 ms.
+const STAGE_SENDS: Duration = Duration::from_millis(500);
 /// Review m1 — the words a viewer's plan reads when the stage's thread ended
 /// with no `Exited` (it unwound).
 pub(crate) const STAGE_UNWOUND: &str = "the encode stage's thread ended without a word";
@@ -237,6 +240,8 @@ pub(crate) struct ShellState {
     pub events_lost: u64,
     /// FR-93 P3e — a capture waiting on its host (a display switched off).
     capture_wait: super::CaptureWait,
+    /// #5632 — when the stage last passed a picture on, a live one or not.
+    passed_at: Instant,
     win_send_wait: crate::media_inflight::SendWaitSince,
     published_epoch: Option<u64>,
 }
@@ -327,6 +332,7 @@ impl ShellState {
             frames_encoded: 0,
             events_lost: 0,
             capture_wait: super::CaptureWait::default(),
+            passed_at: Instant::now(),
             win_send_wait: crate::media_inflight::SendWaitSince::default(),
             published_epoch: None,
         }
@@ -345,6 +351,7 @@ impl ShellState {
         damage_pm: Option<u32>,
         hooks: &mut impl ShellHooks,
     ) {
+        self.passed_at = Instant::now();
         if let Some(w) = self.media_window.as_mut() {
             if real {
                 w.on_real_frame();
@@ -933,9 +940,12 @@ impl ShellState {
         }
         // #5632 — the stage encodes nothing while its capture waits on the host
         // (`Taken::Empty` with `waiting`), so the viewers are told here, as the
-        // old pumps tell them at an empty (FR-93 P3e).
+        // old pumps tell them at an empty (FR-93 P3e). In a wait over a picture
+        // the stage first sends that one, and its silence is the sign that it
+        // is out (`STAGE_SENDS`).
         self.capture_wait.hold(
             self.capturer.waits_for(),
+            self.passed_at.elapsed() < STAGE_SENDS,
             session_id,
             &self.control_dc,
             Some(&*self.pipeline),

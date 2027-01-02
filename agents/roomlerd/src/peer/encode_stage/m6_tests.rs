@@ -861,7 +861,7 @@ async fn a_capture_that_waits_on_its_host_is_told_until_the_next_real_frame() {
     let _serial = crate::media_share::test_serial();
     let mut r = rig("M6-CAPTURE-WAITS").await;
     let parked = Arc::new(AtomicBool::new(true));
-    r.st.capturer = Box::new(Parked(parked.clone()));
+    r.st.capturer = Box::new(Parked(parked.clone(), WaitFor::DisplayWake));
     let (pc, pipeline) = (r.pc.clone(), r.pipeline.clone());
     let seen = Arc::new(Seen::default());
     let (tx, rx) = mpsc::channel(8);
@@ -899,8 +899,68 @@ async fn a_capture_that_waits_on_its_host_is_told_until_the_next_real_frame() {
     close(pc).await;
 }
 
-/// The pump's end of a stage whose capture waits while `0` is set.
-struct Parked(Arc<AtomicBool>);
+/// #5632 — in a wait over a picture the stage first sends that picture. While
+/// it does, the viewers are told nothing, because a frame would take the notice
+/// away, and once the stage is silent they are told at once, without the quiet
+/// spell of the other waits: the picture would pass for live meanwhile. A
+/// viewer that joins later has the stage send it again, and is told after it.
+///
+/// Red: `hold` not asked whether the stage still sends (told among the
+/// frames), or the word only after the quiet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn over_a_picture_the_viewers_are_told_as_soon_as_it_is_out() {
+    let quiet = super::super::CaptureWait::QUIET_BEFORE_TELL;
+    let _serial = crate::media_share::test_serial();
+    let mut r = rig("M6-CAPTURE-WAITS-OVER").await;
+    let waits = Arc::new(AtomicBool::new(true));
+    r.st.capturer = Box::new(Parked(waits, WaitFor::DisplayOld));
+    let (pc, pipeline) = (r.pc.clone(), r.pipeline.clone());
+    let seen = Arc::new(Seen::default());
+    let (tx, rx) = mpsc::channel(8);
+    let shell = tokio::spawn(run(r.st, Fake::new(&seen), rx));
+    // The picture, and then its keepalives, for longer than the quiet.
+    let sends = async |mut real: bool| {
+        let from = Instant::now();
+        while from.elapsed() < quiet + Duration::from_millis(500) {
+            tx.send(StageEvent::Dropped {
+                at: Instant::now(),
+                why: DropWhy::ViewerSkip,
+                real: std::mem::take(&mut real),
+                motion: Vec::new(),
+                damage_pm: None,
+                stalled: false,
+                stalls_total: 0,
+            })
+            .await
+            .expect("the shell listens");
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    };
+    sends(true).await;
+    assert_eq!(pipeline.kept_wait(), None, "the picture still goes out");
+    tokio::time::sleep(quiet / 2).await;
+    let (why, first) = pipeline.kept_wait().expect("told before the quiet is over");
+    assert_eq!(why, WaitFor::DisplayOld);
+    // Once more after the quiet. The time left grew, so it was told again.
+    tokio::time::sleep(quiet).await;
+    let (_, second) = pipeline.kept_wait().expect("it stands");
+    assert!(second + quiet / 2 > first, "{first:?}, {second:?}");
+
+    sends(false).await;
+    tokio::time::sleep(quiet * 2).await;
+    let (_, third) = pipeline.kept_wait().expect("it stands");
+    assert!(
+        third + quiet > second,
+        "told after it: {second:?}, {third:?}"
+    );
+
+    tx.send(stopped()).await.expect("the shell listens");
+    assert!(matches!(ended(shell).await, ExitWhy::Stopped));
+    close(pc).await;
+}
+
+/// The pump's end of a stage whose capture waits for `1` while `0` is set.
+struct Parked(Arc<AtomicBool>, WaitFor);
 
 #[async_trait::async_trait]
 impl ScreenCapture for Parked {
@@ -914,9 +974,7 @@ impl ScreenCapture for Parked {
         None
     }
     fn waits_for(&self) -> Option<WaitFor> {
-        self.0
-            .load(Ordering::SeqCst)
-            .then_some(WaitFor::DisplayWake)
+        self.0.load(Ordering::SeqCst).then_some(self.1)
     }
 }
 
@@ -953,7 +1011,10 @@ fn with_the_notice_switched_off_nobody_is_told() {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let _serial = crate::media_share::test_serial();
         let mut r = rig("M6-CAPTURE-WAITS-OFF").await;
-        r.st.capturer = Box::new(Parked(Arc::new(AtomicBool::new(true))));
+        r.st.capturer = Box::new(Parked(
+            Arc::new(AtomicBool::new(true)),
+            WaitFor::DisplayWake,
+        ));
         let (pc, pipeline) = (r.pc.clone(), r.pipeline.clone());
         let seen = Arc::new(Seen::default());
         let (tx, rx) = mpsc::channel(8);

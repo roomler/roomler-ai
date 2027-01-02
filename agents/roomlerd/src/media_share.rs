@@ -689,6 +689,34 @@ impl Pipeline {
         (wanted, inner.followers.len())
     }
 
+    /// #5632 — the picture is live: each viewer that shares it and was told
+    /// that it may be old hears so (`peer::old_picture`).
+    pub(crate) fn says_live(&self) {
+        let sharing: Vec<_> = self
+            .inner
+            .lock()
+            .unwrap()
+            .followers
+            .iter()
+            .map(|f| (f.sink.session_id, f.sink.control_dc.clone()))
+            .collect();
+        for (session, cdc) in sharing {
+            crate::peer::old_picture::is_live(session, &cdc);
+        }
+    }
+
+    /// #5632 — whether a viewer that shares the picture waits for a key frame,
+    /// without taking the ask.
+    pub fn key_frame_asked(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.kf_needed
+            || inner.followers.iter().any(|f| {
+                f.sink
+                    .keyframe_requested
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            })
+    }
+
     /// Floor-merge of the resolution dial: the smallest requested area wins
     /// (`Native` requests no constraint). Composes BEFORE the relay/auto
     /// caps exactly like the owner's own dial.
@@ -2648,13 +2676,13 @@ pub(crate) fn takes_joiners(key: PipelineKey) -> bool {
 // tests against the process-global registry, and every await inside is a
 // local Notify (no cross-test lock dependency → no deadlock).
 #[allow(clippy::await_holding_lock)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use bson::oid::ObjectId;
 
     use super::test_serial as serial;
 
-    pub(super) fn sink(session: ObjectId) -> FollowerSink {
+    pub(crate) fn sink(session: ObjectId) -> FollowerSink {
         FollowerSink {
             session_id: session,
             video_bytes_dc: Arc::new(tokio::sync::Mutex::new(None)),

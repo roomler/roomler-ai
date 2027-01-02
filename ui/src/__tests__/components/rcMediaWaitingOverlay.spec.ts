@@ -41,7 +41,17 @@ const DARK: RcMediaWaiting = {
     'viewer when it controls the computer, or at the computer itself; the picture comes back by itself.',
 }
 
-function render(waiting: RcMediaWaiting, inputGranted: boolean): string {
+/** The same over a picture (`MEDIA_WAITING_HINT_OLD`, with `shown`). */
+const OLD: RcMediaWaiting = {
+  for: 'display_wake',
+  deadlineMs: 60_000,
+  shown: true,
+  hint:
+    "This computer's display is off, so the picture may be old. Moving the mouse or pressing a key wakes it, from " +
+    'this viewer when it controls the computer, or at the computer itself. A change on its screen shows by itself.',
+}
+
+function mounted(waiting: RcMediaWaiting, inputGranted: boolean) {
   const Overlay = defineComponent({
     template: overlay.loc.source.replace('v-else-if=', 'v-if='),
     setup: () => ({
@@ -51,7 +61,11 @@ function render(waiting: RcMediaWaiting, inputGranted: boolean): string {
       mediaWaitingEnds: '12:00',
     }),
   })
-  const wrapper = mount(Overlay, { global: { stubs: { VIcon: true } } })
+  return mount(Overlay, { global: { stubs: { VIcon: true } } })
+}
+
+function render(waiting: RcMediaWaiting, inputGranted: boolean): string {
+  const wrapper = mounted(waiting, inputGranted)
   const text = wrapper.text().replace(/\s+/g, ' ').trim()
   wrapper.unmount()
   return text
@@ -69,6 +83,50 @@ describe('#5632: the notice over a display that is off', () => {
     expect(text).toContain("This computer's display is asleep.")
     expect(text).toContain('comes back by itself')
     expect(text).not.toMatch(/mouse|key/i)
+  })
+
+  // The picture of an unlocked computer stays on the stage. It may be the live
+  // one or not, so the notice says just that, first, and covers little of it.
+  it('over a picture says first that it may be old, in two short sentences', () => {
+    for (const [granted, then] of [
+      [true, 'Move the mouse or press a key to wake it.'],
+      [false, 'This session only views the computer. A change on its screen shows by itself.'],
+    ] as const) {
+      const wrapper = mounted(OLD, granted)
+      const said = wrapper.findAll('p').map((p) => p.text())
+      wrapper.unmount()
+      expect(said).toEqual(['This picture may be old: the display is asleep.', then])
+      // A phone shows some 45 letters in a line: four lines at most.
+      expect(said.join(' ').length).toBeLessThan(45 * 4)
+    }
+    expect(render(OLD, false)).not.toMatch(/mouse|key/i)
+    expect(mediaWaitingCopy('display_wake', true).status).toMatch(/may be old/)
+    expect(mediaWaitingCopy('display_wake').title).not.toMatch(/picture/)
+  })
+
+  it('over a picture is a band at its top, and covers the stage only where there is none', () => {
+    const rule = (name: string) => {
+      const css = descriptor.styles.map((s) => s.content).join('\n')
+      const at = css.indexOf(`\n${name} {`)
+      expect(at, name).toBeGreaterThan(-1)
+      return css.slice(at, css.indexOf('}', at))
+    }
+    for (const [waiting, band] of [
+      [OLD, true],
+      [DARK, false],
+      [{ ...DARK, shown: false }, false],
+    ] as const) {
+      const wrapper = mounted(waiting, true)
+      expect(wrapper.classes()).toContain('no-media-overlay')
+      expect(wrapper.classes('no-media-band')).toBe(band)
+      expect(wrapper.find('v-icon-stub').exists()).toBe(!band)
+      wrapper.unmount()
+    }
+    expect(rule('.no-media-overlay')).toMatch(/inset: 0;/)
+    // Later in the sheet, so it wins; no bottom edge, no width and no height.
+    expect(source.indexOf('.no-media-band {')).toBeGreaterThan(source.indexOf('.no-media-overlay {'))
+    expect(rule('.no-media-band')).toMatch(/inset: 0 0 auto 0;/)
+    expect(rule('.no-media-band')).not.toMatch(/width|height/)
   })
 
   it("leaves every other wait's sentence to the device, whoever reads it", () => {

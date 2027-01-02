@@ -1227,6 +1227,13 @@ export interface RcMediaWaiting {
   deadlineMs: number
   /** The operator-facing sentence, composed by the agent. May be empty. */
   hint: string
+  /** #5632 — the picture on the stage is the last one the agent had: an
+   *  unlocked Windows computer whose display is off. It may be old, or not. So
+   *  the notice says that, and lies over it as a band that leaves it readable.
+   *  No frame ends it, because one from before it may come late on a slow
+   *  link: only the agent's `rc:media-live` does, or the session's end.
+   *  An older agent never says it. */
+  shown?: boolean
 }
 
 /** FR-93 P2d-2 — slack past the dialog's deadline before the watchdog counts
@@ -1290,6 +1297,19 @@ export function advanceEndsWait(
   return advanced && intervalFromMs >= waitingSinceMs + RC_MEDIA_WAITING_SETTLE_MS
 }
 
+/** #5632 — the wait through one watchdog tick. A frame ends it, except the one
+ *  that lies over a picture (`shown`): that picture is a frame too, and on a
+ *  slow link it may come long after its notice. */
+export function mediaWaitingAfterTick(
+  waiting: RcMediaWaiting | null,
+  advanced: boolean,
+  intervalFromMs: number,
+  waitingSinceMs: number,
+): RcMediaWaiting | null {
+  if (waiting === null || waiting.shown) return waiting
+  return advanceEndsWait(advanced, intervalFromMs, waitingSinceMs) ? null : waiting
+}
+
 /** FR-135 R2 — the device's stop through one watchdog tick. The race of
  *  `advanceEndsWait`: `encoder_fault` only ever follows frames, and they ride
  *  another channel, so one sent before the stop can be counted after it. Erased by
@@ -1319,7 +1339,7 @@ export interface RcMediaWaitingCopy {
  *  unlock, and no request ends, so there is no "if nobody answers". Anything
  *  else, a `for` from a newer agent included, reads as the person at the
  *  screen being asked (P2d-2); the agent's hint says the rest. */
-export function mediaWaitingCopy(waitingFor: string): RcMediaWaitingCopy {
+export function mediaWaitingCopy(waitingFor: string, shown = false): RcMediaWaitingCopy {
   if (waitingFor === 'screen_unlock') {
     return {
       title: "Waiting for this computer's screen to be unlocked.",
@@ -1329,6 +1349,14 @@ export function mediaWaitingCopy(waitingFor: string): RcMediaWaitingCopy {
   }
   // FR-93 P3e — the display went to sleep. Input wakes it, this viewer's
   // too when it controls the computer, and nothing ends on its own.
+  if (waitingFor === 'display_wake' && shown) {
+    // #5632 — first what it means for the picture under it.
+    return {
+      title: 'This picture may be old: the display is asleep.',
+      status: 'the picture may be old, the display is asleep',
+      showsDeadline: false,
+    }
+  }
   if (waitingFor === 'display_wake') {
     return {
       title: "This computer's display is asleep.",
@@ -1364,8 +1392,17 @@ export function mediaWaitingCopy(waitingFor: string): RcMediaWaitingCopy {
 /** #5632 — the sentence under that headline: the agent's own, which says that
  *  moving the mouse wakes a display. A viewer whose session may send no input
  *  is not told to do what does nothing. The agent sends one notice to every
- *  viewer of the picture, so the page words this by its own grant. */
-export function mediaWaitingHint(waiting: Pick<RcMediaWaiting, 'for' | 'hint'>, inputGranted: boolean): string {
+ *  viewer of the picture, so the page words this by its own grant. Over a
+ *  picture it is short, so the band stays small on a phone too. */
+export function mediaWaitingHint(
+  waiting: Pick<RcMediaWaiting, 'for' | 'hint' | 'shown'>,
+  inputGranted: boolean,
+): string {
+  if (waiting.for === 'display_wake' && waiting.shown) {
+    return inputGranted
+      ? 'Move the mouse or press a key to wake it.'
+      : 'This session only views the computer. A change on its screen shows by itself.'
+  }
   if (waiting.for === 'display_wake' && !inputGranted) {
     return (
       'This session only views the computer, so it cannot wake the display. ' +
@@ -1781,7 +1818,8 @@ export type RcControlInbound =
   | { kind: 'media_unavailable'; reason: RcMediaUnavailable }
   /** FR-97 P3c-1 — the session's audio track carries no sound, and why. */
   | { kind: 'audio_unavailable'; reason: RcAudioUnavailable }
-  | { kind: 'media_waiting'; for: string; waitsMs: number; hint: string }
+  | { kind: 'media_waiting'; for: string; waitsMs: number; hint: string; shown: boolean }
+  | { kind: 'media_live' }
   | { kind: 'input_reach'; reach: RcInputReach }
   /** FR-101 P4b-2b — the device's idle limit: the session ends in `endsInMs`
    *  unless someone acts; `null` withdraws the warning. */
@@ -1935,8 +1973,11 @@ export function parseControlInbound(data: unknown): RcControlInbound {
       for: obj.for,
       waitsMs: obj.waits_ms,
       hint: typeof obj.hint === 'string' ? obj.hint : '',
+      shown: obj.shown === true,
     }
   }
+  // #5632 — the picture that may have been old is live again.
+  if (obj.t === 'rc:media-live') return { kind: 'media_live' }
   // FR-101 P4b-2b — the device's idle limit is about to end the session:
   // `ends_in_ms` is a duration, turned into a deadline by the caller at
   // receipt on this browser's clock (as `rc:media-waiting` is). `null`
@@ -5326,10 +5367,8 @@ export function useRemoteControl(
       }
       // FR-93 P2d-2 — the first frame ends any wait the agent announced. P5f —
       // the first frame after the notice: one counted with it may predate it.
-      if (
-        mediaWaiting.value !== null
-        && advanceEndsWait(advanced, intervalFromMs, mediaWaitingSinceMs)
-      ) mediaWaiting.value = null
+      // #5632 — but not the notice over a picture that may be old.
+      mediaWaiting.value = mediaWaitingAfterTick(mediaWaiting.value, advanced, intervalFromMs, mediaWaitingSinceMs)
       // FR-93 — an agent that said it cannot capture is believed: no probe,
       // no re-create, the reason stays on the screen. P2d-2 — and so is one
       // that said it waits for the person at the screen, until the dialog's
@@ -10930,6 +10969,7 @@ export function useRemoteControl(
           for: parsed.for,
           deadlineMs: Date.now() + parsed.waitsMs,
           hint: parsed.hint,
+          shown: parsed.shown,
         }
         mediaWaitingSinceMs = Date.now()
         // FR-135 R0c — the pumps send nothing while capture waits, so the
@@ -10944,6 +10984,13 @@ export function useRemoteControl(
         deadAirStreak.value = 0
         reconnectAttempt.value = 0
         notice.value = null
+      } else if (parsed?.kind === 'media_live') {
+        // #5632 — the only word that ends the notice over a picture, and it ends
+        // no other: a wait without one ends with its first frame.
+        if (mediaWaiting.value?.shown) {
+          mediaWaiting.value = null
+          console.info('[rc] the picture is live again')
+        }
       } else if (parsed?.kind === 'ended') {
         // FR-138 — the session ended while the server could not tell this
         // page, and the device said so peer to peer, on this peer's channel.

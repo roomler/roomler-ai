@@ -1008,9 +1008,9 @@ impl StageReader {
         self.shared.command(|c| c.cap = Some(target));
     }
 
-    /// The capture waits for something ([`ScreenCapture::waits_for`]).
-    pub fn waiting(&self) -> bool {
-        self.shared.facts().waits_for.is_some()
+    /// What the capture waits for ([`ScreenCapture::waits_for`]).
+    pub fn waits_for(&self) -> Option<WaitFor> {
+        self.shared.facts().waits_for
     }
 
     /// [`Stage::hold`].
@@ -1621,8 +1621,15 @@ impl Run {
                     // A capture that says "unchanged" at once (scrap's acquire
                     // of 0) never says Idle: a frame withheld at the gate is
                     // the screen now once a cadence interval has passed with no
-                    // fresh one. A parked capture keeps it until it wakes.
-                    if why == WaitWhy::AtOnce
+                    // fresh one. A parked capture keeps it until it wakes,
+                    // except one whose viewer is to have its last picture
+                    // (#5632).
+                    let goes_out = match why {
+                        WaitWhy::AtOnce => true,
+                        WaitWhy::Parked(why) => why.over_a_picture(),
+                        WaitWhy::NoFirstFrame => false,
+                    };
+                    if goes_out
                         && self
                             .released_at
                             .is_some_and(|at| at.elapsed() >= self.cadence.interval())
@@ -2917,6 +2924,8 @@ mod tests {
         asked_at: Mutex<Vec<Instant>>,
         /// `monitor_count` calls: scrap and WGC enumerate the displays for it.
         monitor_counts: AtomicUsize,
+        /// What every fake waits for.
+        waits: Mutex<Option<WaitFor>>,
         /// What every fake answers from now on, in place of its script.
         next: Mutex<Option<Ask>>,
         /// The thread each ask ran on.
@@ -3052,6 +3061,9 @@ mod tests {
         fn paced_by_stage(&self) -> bool {
             self.paced
         }
+        fn waits_for(&self) -> Option<WaitFor> {
+            *lock(&self.seen.waits)
+        }
     }
 
     /// #5632 — the frame that ends a wait is handed over after the wait's end
@@ -3118,7 +3130,7 @@ mod tests {
             let end = Instant::now() + Duration::from_secs(5);
             while Instant::now() < end {
                 if let Ok(Some(_)) = reader.take_blocking(Instant::now() + ms(100)) {
-                    return Some(reader.waiting());
+                    return Some(reader.waits_for().is_some());
                 }
             }
             None
@@ -3751,6 +3763,38 @@ mod tests {
             "stamped once the interval had passed"
         );
         drop((capture, stage));
+    }
+
+    /// #5632 — the last picture of an unlocked computer whose display is off,
+    /// kept through the hold while the capture says that it waits: no fresh one
+    /// will come, and the viewer is to have that one, so it goes to the pump. In
+    /// every other wait it stays until the capture wakes.
+    ///
+    /// Red: in `run`, a parked capture's frame never handed over, or always.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_kept_frame_goes_over_in_a_wait_that_lies_over_a_picture_alone() {
+        for (why, goes) in [(WaitFor::DisplayOld, true), (WaitFor::DisplayWake, false)] {
+            let seen = Arc::new(Seen::default());
+            let first = Fake::new("fake", &[], Ask::Frame, &seen);
+            let (mut capture, stage) = start(
+                first,
+                20,
+                "test14c",
+                opener(&seen, |s| Fake::new("fake", &[], Ask::Frame, s)),
+                ladder(&seen),
+            );
+            let stage = stage.expect("a stage");
+            let _ = ask_until(&mut capture, ms(2000), is_frame).await;
+            tokio::time::sleep(ms(120)).await;
+            stage.hold();
+            *lock(&seen.next) = Some(Ask::Empty);
+            *lock(&seen.waits) = Some(why);
+            tokio::time::sleep(ms(100)).await;
+            stage.pace(None);
+            let got = ask_until(&mut capture, ms(700), is_frame).await;
+            assert_eq!(matches!(got, Ok(Some(_))), goes, "{why:?}");
+            drop((capture, stage));
+        }
     }
 
     /// #3272 (§6.9) — a capture that falls back inside itself, as the

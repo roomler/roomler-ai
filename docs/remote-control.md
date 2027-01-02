@@ -1111,21 +1111,54 @@ a session's capture on Windows opens with that
 | off, when a session's first capture opens | locked, or at its sign-in screen | turned on, once: `SetThreadExecutionState(ES_DISPLAY_REQUIRED)`, 13 to 66 ms in the lab. No input is made and nothing is unlocked |
 | on | locked, or at its sign-in screen | kept on while a session's capture runs: one `PowerRequestDisplayRequired` a process, which Windows drops itself when the process dies |
 | off | unlocked, or its lock cannot be read | neither. An unlocked computer is not woken and not held |
-| off, whatever the reason | any | no frame goes out. The viewer is told after 2 s (`rc:media-waiting`, `display_wake`), and the first live frame takes the notice away |
+| off | locked, at its sign-in screen, or its lock cannot be read | no frame goes out. The viewer is told after 2 s (`rc:media-waiting`, `display_wake`), and the first live frame takes the notice away |
+| off | unlocked | its picture goes out once, and the viewer is told over it that it may be old (the same message, with `shown`), until it hears `rc:media-live` |
 | off, and the picture goes on all the same | any | the frames go on: that picture is live |
 | Windows does not say | any | as before #5632 |
 
 - **"Off" is a hint that the picture may be old; a picture that goes on is the
-  proof that it is not.** Windows Server 2022 and 2025 went on drawing an unlocked
-  desktop in the dark, as GDI read it (hosted computers, 2027-01-02); a host with no
-  monitor may too. So the capture behind a dark display is looked at once a second,
-  and no frame of it goes out. A picture that changes between two looks
+  proof that it is not.** Windows Server 2022 and 2025 and Windows 11 went on drawing
+  an unlocked desktop in the dark, as GDI read it (hosted computers, each with a
+  virtual display, 2027-01-02). No other hardware was read. So the capture behind a
+  dark display is looked at once a second. A picture that changes between two looks
   (`session_idle::signatures`, 9216 points, the same capture arm and size) is live:
   the frames go on, for every capture that runs beside it, and one log line says so.
   The first 3 s prove nothing, and neither does a look that fails; its error stays in
   the gate, so a dark display starts no reopens.
+- **A still desktop of an unlocked computer may be the right picture or an old one**,
+  and nothing tells them apart without a change. So the viewer gets it, and the notice
+  lies over it: nobody has less than without this module, and nothing old passes for
+  live. Each different picture of a dark goes out once, because the last one that
+  Windows drew can come a look after the first. Its sender then goes on with it as with
+  any picture that stands still (`capture::Showing`, 2 s of its own keepalives): an
+  encoder holds a frame back, and a picture sent smaller than the screen is sent in
+  full once it has settled. The time counts only while frames can really leave, and a
+  viewer that joins later begins it anew with its key frame. The notice follows at
+  once.
+- **No frame ends that notice.** On a slow path one from before it comes at any time
+  after it, and would pass for live. So the page keeps it until the daemon says
+  `rc:media-live`, or the session ends (`mediaWaitingAfterTick`,
+  `useRemoteControl.ts`). The daemon says that at the first frame of a display that is
+  not dark, or whose picture goes on, and without a frame once the capture has waited
+  for nothing for 1 s: the display is on, and nothing moved. Who was told is kept by
+  session (`peer/old_picture.rs`), because a codec that is switched in the dark brings
+  another pump, and a viewer that shares the picture has none of its own. A notice that
+  still waits for the control channel is dropped there once a later word is due.
+- **What no rule here can tell:** Windows never says "on", the screen is lit all the
+  same, and nothing on it changes. Then the picture is right and the notice stays over
+  it, until something changes.
+- **The page** shows that notice as a band at the top of the picture, *This picture
+  may be old: the display is asleep*, and as an overlay over the whole stage where no
+  picture was sent. An older page knows neither `shown` nor `rc:media-live`. It lays the
+  overlay over the picture too, half transparent, with the daemon's sentence, which says
+  the same, and a frame ends it there. The daemon says the notice once more 2 s after
+  the first for that page; a frame that comes later still takes it away. So the page
+  goes out before the daemon.
+- **A recording** opens its own capture, without the gate: it holds what Windows hands
+  out, as before, and nothing in it says that the display was off.
 - **The proof belongs to that "off" and to the lock it was made under.** Locked in
-  the dark, the same computer may draw nothing more, and its last picture would go
+  the dark, Windows Server drew nothing more: its picture was black from the lock on
+  (the same computers). Locked while lit, the old lock screen stayed, and would go
   out as live. So another word of Windows ends the proof, and so does another reading
   of the lock or of the desktop that input is on (a lock, a UAC prompt, a screen
   saver with a desktop of its own). Then the dark is looked at anew. While nothing
@@ -1162,10 +1195,13 @@ a session's capture on Windows opens with that
 The lines that show it: `capture: the display was off and the computer locked, or
 at its sign-in screen; turned on for a viewer` (`on=true`), `power: a viewer is
 watching a locked computer`, where it does not read as locked `it is not woken,
-and the viewer is told`, where the picture goes on in the dark `the display is
-off, but its picture goes on, so it is live`, and where the last look's picture
-went out `nothing has changed since the last look at the dark display`.
-The rules are tested in `capture::display::tests`, on every OS. No cell reaches the
+and the viewer is told`, where its picture is sent `the computer is unlocked and its
+display is off; its picture goes out once`, where the picture goes on in the dark
+`the display is off, but its picture goes on, so it is live`, and where the last
+look's picture went out `nothing has changed since the last look at the dark display`.
+As the notice over a picture ends: `the picture is live again; telling the viewer`.
+The rules are tested in `capture::display::tests` and `peer::old_picture::tests`, on
+every OS. No cell reaches the
 Windows calls.
 
 ⚠️ **A `CGDisplayStream` is released only after it reports `Stopped`.**

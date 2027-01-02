@@ -2040,18 +2040,24 @@ describe('parseControlInbound', () => {
       parseControlInbound(
         '{"t":"rc:media-waiting","for":"person_at_screen","waits_ms":117250,"hint":"asked to share"}',
       ),
-    ).toEqual({ kind: 'media_waiting', for: 'person_at_screen', waitsMs: 117250, hint: 'asked to share' })
+    ).toEqual({ kind: 'media_waiting', for: 'person_at_screen', waitsMs: 117250, hint: 'asked to share', shown: false })
+    // #5632 — over a picture, which an older agent never says.
+    expect(
+      parseControlInbound('{"t":"rc:media-waiting","for":"display_wake","waits_ms":1,"shown":true,"hint":"off"}'),
+    ).toEqual({ kind: 'media_waiting', for: 'display_wake', waitsMs: 1, hint: 'off', shown: true })
     expect(parseControlInbound('{"t":"rc:media-waiting","for":"some_future_wait","waits_ms":0}')).toEqual({
       kind: 'media_waiting',
       for: 'some_future_wait',
       waitsMs: 0,
       hint: '',
+      shown: false,
     })
     // No duration, or a nonsense one, is not a wait the watchdog can honour.
     expect(parseControlInbound('{"t":"rc:media-waiting","for":"person_at_screen"}')).toBeNull()
     expect(parseControlInbound('{"t":"rc:media-waiting","for":"person_at_screen","waits_ms":-5}')).toBeNull()
     expect(parseControlInbound('{"t":"rc:media-waiting","for":"person_at_screen","waits_ms":"120000"}')).toBeNull()
     expect(parseControlInbound('{"t":"rc:media-waiting","waits_ms":1000}')).toBeNull()
+    expect(parseControlInbound('{"t":"rc:media-live"}')).toEqual({ kind: 'media_live' })
   })
 
   it('returns null for non-string input', () => {

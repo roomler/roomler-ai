@@ -3696,6 +3696,12 @@ pub enum WaitFor {
     /// viewer's too where it reaches the host. #5632 — and a Windows display
     /// that is off (`capture::display`).
     DisplayWake,
+    /// #5632 — the same, over a picture: the display of an unlocked Windows
+    /// computer is off, the viewer has the last picture there was of it, and
+    /// is told that it may be old. The sender goes on with that picture until
+    /// it is out ([`Showing`]), then it is silent, as in every wait.
+    /// `display_wake` on the wire, with `shown`.
+    DisplayOld,
     /// FR-93 P5f — bring this user's session back on screen: the seat shows
     /// the login screen or another user's session (a user switch), and a
     /// per-user install captures only its own user's session, which its
@@ -3721,6 +3727,65 @@ pub enum WaitFor {
     /// for a moment after it. `display_wake` on the wire, with words that say
     /// so.
     GuardDark,
+}
+
+impl WaitFor {
+    /// #5632 — whether the viewer has the picture that the wait lies over.
+    pub(crate) fn over_a_picture(self) -> bool {
+        self == Self::DisplayOld
+    }
+}
+
+/// #5632 — how long a sender goes on with the picture that a wait lies over
+/// ([`WaitFor::DisplayOld`]) before it falls silent. Its keepalives do for
+/// that picture what they do for every screen that stands still: the encoder
+/// hands out the frame it holds back, a viewer that lost one gets a key frame,
+/// and a picture sent smaller than the screen is sent once more in full (0.5 s
+/// after the last motion, 1.2 s on a slow path). After it none goes out: an
+/// older page takes its notice away at the next decoded frame, and nothing in
+/// one would be new.
+///
+/// Only time in which the sender really asks for frames counts: while a gate
+/// is shut or an encoder opens, nothing of the picture leaves.
+#[cfg_attr(
+    not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
+    allow(dead_code)
+)]
+#[derive(Default)]
+pub(crate) struct Showing {
+    spent: std::time::Duration,
+    asked_at: Option<std::time::Instant>,
+}
+
+#[cfg_attr(
+    not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
+    allow(dead_code)
+)]
+impl Showing {
+    /// As long as a pump was quiet before it told of a wait, so the picture
+    /// stands without its word no longer than before. The track pump, whose
+    /// keepalive comes once a second, sends one in it.
+    pub(crate) const FOR: std::time::Duration = std::time::Duration::from_secs(2);
+    /// What the time between two asks counts at most.
+    const STEP: std::time::Duration = std::time::Duration::from_millis(250);
+
+    /// A new picture.
+    pub(crate) fn anew(&mut self) {
+        *self = Self::default();
+    }
+
+    /// On a "no frame": whether the sender still sends the picture. `owed`:
+    /// somebody has not got it yet. A viewer that joins asks for a key frame,
+    /// and so does a sender whose channel is not open.
+    pub(crate) fn goes_on(&mut self, owed: bool, now: std::time::Instant) -> bool {
+        if owed {
+            self.anew();
+        }
+        if let Some(before) = self.asked_at.replace(now) {
+            self.spent += now.saturating_duration_since(before).min(Self::STEP);
+        }
+        self.spent < Self::FOR
+    }
 }
 
 /// FR-93 P6c — a capture error that means the person at the screen stopped

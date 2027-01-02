@@ -1472,11 +1472,18 @@
              it. Before this the canvas stayed blank and the viewer re-created
              the session every 10 s, so the session the person answered for was
              rarely the one on screen. -->
-        <div v-else-if="rc.mediaWaiting.value" class="no-media-overlay" data-testid="rc-media-waiting">
-          <v-icon size="72" color="info">mdi-timer-sand</v-icon>
+        <div
+          v-else-if="rc.mediaWaiting.value"
+          class="no-media-overlay"
+          :class="{ 'no-media-band': rc.mediaWaiting.value.shown }"
+          data-testid="rc-media-waiting"
+        >
+          <v-icon v-if="!rc.mediaWaiting.value.shown" size="72" color="info">mdi-timer-sand</v-icon>
           <!-- FR-93 P5b — worded by what the host waits for: a dialog, or
                (screen_unlock) GNOME's lock screen, where no request ends. -->
-          <p class="text-body-1 mt-3">{{ mediaWaitingCopy(rc.mediaWaiting.value.for).title }}</p>
+          <p class="text-body-1 no-media-title">
+            {{ mediaWaitingCopy(rc.mediaWaiting.value.for, rc.mediaWaiting.value.shown).title }}
+          </p>
           <!-- #5632 — the overlay takes no input: the stage's own listeners
                get the mouse through it, and that wakes a display. -->
           <p v-if="rc.mediaWaiting.value.hint" class="text-body-2 text-medium-emphasis mt-2 mx-auto no-media-hint">
@@ -5251,7 +5258,7 @@ const degradedLabel = computed(() => {
   if (rc.mediaUnavailable.value) return 'connected · no screen capture'
   // FR-93 P2d-2 — not "video stalled": the host said why there is no video yet
   // (P5b: in its own words, a dialog or a locked screen).
-  if (rc.mediaWaiting.value) return `connected · ${mediaWaitingCopy(rc.mediaWaiting.value.for).status}`
+  if (rc.mediaWaiting.value) return `connected · ${mediaWaitingCopy(rc.mediaWaiting.value.for, rc.mediaWaiting.value.shown).status}`
   switch (rc.degraded.value) {
     case 'transport_unstable': return 'connected · unstable link'
     case 'media_stalled': return 'connected · video stalled'
@@ -6247,6 +6254,24 @@ onBeforeUnmount(() => {
   color: #fff;
   text-align: center;
   padding: 24px;
+}
+.no-media-title {
+  margin-top: 12px;
+}
+/* #5632 — over a picture that may be old: a band at its top, so the picture
+   stays readable and its state is said on it. It holds no fixed width or
+   height, so its two short sentences wrap on a phone. */
+.no-media-band {
+  inset: 0 0 auto 0;
+  padding: 8px 16px;
+  background: rgba(0, 0, 0, 0.86);
+}
+.no-media-band .no-media-title,
+.no-media-band .no-media-hint {
+  margin-top: 0 !important;
+}
+.no-media-band .no-media-hint {
+  color: rgba(255, 255, 255, 0.9) !important;
 }
 /* FR-80 — the capture-failure hint is a sentence, not a label: hold it to a
    readable measure instead of letting it span a 4K canvas. */

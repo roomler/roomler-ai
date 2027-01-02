@@ -274,6 +274,83 @@ describe('FR-138 P1c — hold', () => {
   })
 })
 
+// #5632 — an unlocked computer whose display is off: its last picture is on the
+// stage, and the notice over it is the only thing that tells it from a live one.
+describe('#5632 — the notice over a picture that may be old', () => {
+  const say = (r: Rig, m: Msg) => r.control().onmessage?.({ data: JSON.stringify(m) })
+  const dark = (r: Rig, more: Msg = { shown: true }) =>
+    say(r, { t: 'rc:media-waiting', for: 'display_wake', waits_ms: 3_600_000, hint: 'off', ...more })
+  /** From now on a frame comes only when the cell sends one. */
+  const still = () =>
+    vi.spyOn(FakePc.prototype, 'getStats').mockImplementation(async function (this: FakePc) {
+      return new Map([['in', { type: 'inbound-rtp', kind: 'video', bytesReceived: this.bytes, timestamp: Date.now() }]])
+    })
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('no frame takes it away, however late; "live again" does, with no frame after it', async () => {
+    const r = makeRig()
+    await live(r)
+    still()
+    dark(r)
+    await flush(2_000)
+    dark(r)
+    await flush(10_000)
+    expect(r.rc.mediaWaiting.value?.shown).toBe(true)
+    // Ten seconds after the second word, a slow link brings a frame from before it.
+    r.pc().bytes += 10_000
+    await flush(3_000)
+    expect(r.rc.mediaWaiting.value?.shown, 'an old frame passes for live').toBe(true)
+    expect(FakePc.all, 'and the silence is no stall').toHaveLength(1)
+    say(r, { t: 'rc:media-live' })
+    expect(r.rc.mediaWaiting.value).toBeNull()
+  })
+
+  it('a picture that goes on does not take it away either', async () => {
+    const r = makeRig()
+    await live(r)
+    dark(r)
+    await flush(15_000)
+    expect(r.rc.mediaWaiting.value?.shown).toBe(true)
+    r.rc.disconnect()
+  })
+
+  it('a wait with no picture ends with its first frame, as before, and not with "live again"', async () => {
+    const r = makeRig()
+    await live(r)
+    still()
+    dark(r, {})
+    await flush(2_000)
+    say(r, { t: 'rc:media-live' })
+    expect(r.rc.mediaWaiting.value?.for).toBe('display_wake')
+    r.pc().bytes += 10_000
+    await flush(2_000)
+    expect(r.rc.mediaWaiting.value).toBeNull()
+    r.rc.disconnect()
+  })
+
+  it('it ends with the session, and the next one says it again', async () => {
+    const r = makeRig()
+    await live(r)
+    dark(r)
+    r.deliver({ t: 'rc:terminate', session_id: S1, reason: 'agent_disconnect' })
+    await nextRequest(r)
+    expect(r.rc.mediaWaiting.value).toBeNull()
+    r.deliver({ t: 'rc:session.created', session_id: S2, agent_id: AGENT })
+    r.deliver({ t: 'rc:ready', session_id: S2 })
+    await flush()
+    r.deliver({ t: 'rc:sdp.answer', session_id: S2, sdp: 'v=0\r\n' })
+    await flush()
+    r.pc().setState('connected')
+    r.control().open()
+    dark(r)
+    await flush(5_000)
+    expect(r.rc.mediaWaiting.value?.shown).toBe(true)
+    r.rc.disconnect()
+  })
+})
+
 describe('#5012 — a candidate never overtakes the offer', () => {
   const candidate = (n: number) => ({ candidate: { toJSON: () => ({ candidate: `candidate:${n}` }) } })
   const order = (r: Rig) =>

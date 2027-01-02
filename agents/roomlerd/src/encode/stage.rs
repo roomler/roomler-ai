@@ -366,8 +366,10 @@ pub(crate) trait FrameSource: Send + 'static {
     fn take(&mut self, deadline: Instant) -> Taken;
     /// The capture's output cap (FR-70 M2's pin); called only when it moves.
     fn set_output_cap(&mut self, cap: Option<(u32, u32)>);
-    /// The capture waits for something (a desktop, a grant): no keepalive.
-    fn waiting(&self) -> bool;
+    /// The capture waits for something (a desktop, a grant): no keepalive,
+    /// unless the viewer has the picture that the wait lies over and it is not
+    /// out yet (#5632, [`crate::capture::Showing`]).
+    fn waits_for(&self) -> Option<crate::capture::WaitFor>;
     /// R4b's gate hold: the capture asks nothing while the gate is shut.
     fn hold(&self);
     /// R4b's release and pace, at the gate's opening.
@@ -878,6 +880,8 @@ pub(crate) struct EncodeStage<O: StageOpener, S, F, L> {
     last_output_cap: Option<Option<(u32, u32)>>,
     resampler: Resampler,
     last_good: Option<Arc<Frame>>,
+    /// #5632 — the last picture, as long as a wait over it still sends it.
+    showing: crate::capture::Showing,
     last_capture_at: Instant,
     pace: crate::capture::pace::PaceGrid,
     skip_counter: u32,
@@ -951,6 +955,7 @@ where
             last_output_cap: None,
             resampler: Resampler::new(),
             last_good: None,
+            showing: crate::capture::Showing::default(),
             last_capture_at: now,
             pace: crate::capture::pace::PaceGrid::default(),
             skip_counter: 0,
@@ -1253,6 +1258,7 @@ where
             Taken::Frame(frame, captured_at, motion) => {
                 let frame = Arc::new(frame);
                 self.last_good = Some(frame.clone());
+                self.showing.anew();
                 self.last_capture_at = Instant::now();
                 self.window.frames_captured += 1;
                 // FR-101 P4b-2 — a real capture, never a keepalive: the idle
@@ -1262,8 +1268,17 @@ where
             }
             Taken::Empty => {
                 self.window.frames_empty += 1;
-                if self.p.source.waiting() {
-                    return Pass::Next;
+                if let Some(why) = self.p.source.waits_for() {
+                    // #5632 — owed: a key frame is asked for, or what sends
+                    // the picture is not there yet: an encoder, or the next.
+                    let owed = plan.stage.idr_epoch > self.seen_idr_epoch
+                        || self.resync
+                        || self.encoder.is_none()
+                        || self.dims_open.is_some();
+                    let shows = self.showing.goes_on(owed, Instant::now());
+                    if !(why.over_a_picture() && shows) {
+                        return Pass::Next;
+                    }
                 }
                 match self.last_good.clone() {
                     Some(f) if self.last_capture_at.elapsed() >= plan.stage.keepalive => {
@@ -1993,8 +2008,8 @@ impl FrameSource for crate::capture::stage::StageReader {
     fn set_output_cap(&mut self, cap: Option<(u32, u32)>) {
         crate::capture::stage::StageReader::set_output_cap(self, cap);
     }
-    fn waiting(&self) -> bool {
-        crate::capture::stage::StageReader::waiting(self)
+    fn waits_for(&self) -> Option<crate::capture::WaitFor> {
+        crate::capture::stage::StageReader::waits_for(self)
     }
     fn hold(&self) {
         crate::capture::stage::StageReader::hold(self);
@@ -2240,6 +2255,9 @@ mod tests {
         dims: Arc<AtomicU64>,
         takes: Arc<AtomicUsize>,
         holds: Arc<AtomicUsize>,
+        /// Nothing new, until it is unset.
+        empty: Arc<AtomicBool>,
+        waits: Arc<std::sync::Mutex<Option<crate::capture::WaitFor>>>,
     }
 
     fn frame_of(w: u32, h: u32) -> Frame {
@@ -2259,14 +2277,18 @@ mod tests {
     impl FrameSource for FakeSource {
         fn take(&mut self, _: Instant) -> Taken {
             self.takes.fetch_add(1, Ordering::Relaxed);
+            if self.empty.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(2));
+                return Taken::Empty;
+            }
             let d = self.dims.load(Ordering::Relaxed);
             let w = u32::try_from(d >> 32).unwrap();
             let h = u32::try_from(d & 0xffff_ffff).unwrap();
             Taken::Frame(frame_of(w, h), Some(Instant::now()), Vec::new())
         }
         fn set_output_cap(&mut self, _: Option<(u32, u32)>) {}
-        fn waiting(&self) -> bool {
-            false
+        fn waits_for(&self) -> Option<crate::capture::WaitFor> {
+            *self.waits.lock().unwrap()
         }
         fn hold(&self) {
             self.holds.fetch_add(1, Ordering::Relaxed);
@@ -3119,6 +3141,75 @@ mod tests {
         assert!(!run.contains(".lock()") && !run.contains("governor"));
     }
 
+    /// #5632 — the picture that a wait lies over (an unlocked computer whose
+    /// display is off) comes once, and nothing follows it from the capture. The
+    /// stage sends it as any picture that stands still until it is out, and
+    /// then nothing. Its first frame only asks for the encoder, so it is out
+    /// no sooner than an encoder is there; and a viewer that asks for a key
+    /// frame later gets the picture too. A wait over no picture sends nothing
+    /// from its start.
+    ///
+    /// Red: in `pass`, every wait silent (the encoder never opens), none
+    /// (it never ends), the missing encoder or the asked key frame not owed.
+    #[test]
+    fn the_picture_a_wait_lies_over_is_sent_until_it_is_out_and_no_longer() {
+        use crate::capture::{Showing, WaitFor};
+        /// Passes for `time`: how many frames were encoded, and when the last.
+        fn encodes_in(r: &mut Rig, time: Duration) -> (usize, Duration) {
+            let (from, before) = (Instant::now(), r.log.lock().unwrap().encodes.len());
+            let (mut seen, mut last) = (before, Duration::ZERO);
+            while from.elapsed() < time {
+                r.pass();
+                r.events();
+                let now = r.log.lock().unwrap().encodes.len();
+                if now != seen {
+                    (seen, last) = (now, from.elapsed());
+                }
+            }
+            (seen - before, last)
+        }
+        let spell = Duration::from_millis(500);
+        let over = Showing::FOR + spell * 2;
+        let out = |last: Duration| last + spell >= Showing::FOR && last <= Showing::FOR + spell;
+
+        let mut r = Rig::new(true);
+        r.publish(|p| p.stage.keepalive = Duration::from_millis(20));
+        *r.source.waits.lock().unwrap() = Some(WaitFor::DisplayOld);
+        r.pass();
+        let ev = r.events();
+        let [StageEvent::OpenAsked(ask)] = ev.as_slice() else {
+            panic!("no ask: {ev:?}");
+        };
+        let (n, dims) = (ask.ask, ask.dims);
+        r.source.empty.store(true, Ordering::Relaxed);
+        // The answer is longer in coming than the picture is sent for.
+        assert_eq!(encodes_in(&mut r, over).0, 0, "no encoder yet");
+        r.publish(|p| {
+            p.stage.open_ask = n;
+            p.stage.open_for = dims;
+            p.stage.open_bps = 3_000_000;
+        });
+        let (frames, last) = encodes_in(&mut r, over);
+        assert!(frames >= 5, "the picture and its keepalives: {frames}");
+        assert!(out(last), "the last one after {last:?}");
+        assert_eq!(encodes_in(&mut r, spell).0, 0, "and then nothing");
+
+        // A viewer that joined asks for its key frame.
+        let before = r.log.lock().unwrap().encodes.len();
+        r.publish(|p| p.stage.idr_epoch += 1);
+        let (frames, last) = encodes_in(&mut r, over);
+        assert!(frames >= 5 && out(last), "{frames} until {last:?}");
+        assert!(r.log.lock().unwrap().encodes[before], "a key frame first");
+
+        // Locked under it: no picture goes with that wait.
+        *r.source.waits.lock().unwrap() = Some(WaitFor::DisplayWake);
+        r.source.empty.store(false, Ordering::Relaxed);
+        r.pass();
+        r.source.empty.store(true, Ordering::Relaxed);
+        r.events();
+        assert_eq!(encodes_in(&mut r, spell).0, 0);
+    }
+
     /// #5632 — a capture that waits on its host gets no keepalive, because the
     /// viewer clears its notice at the first decoded frame. Under
     /// `ROOMLERD_MEDIA_WAITING=0` there is no notice, and the keepalives go on,
@@ -3255,7 +3346,7 @@ mod tests {
             ("impl StageReader {", "take_blocking"),
             ("impl StageReader {", "stopped"),
             ("impl StageReader {", "set_output_cap"),
-            ("impl StageReader {", "waiting"),
+            ("impl StageReader {", "waits_for"),
             ("impl StageReader {", "hold"),
             ("impl StageReader {", "pace"),
             ("impl StageReader {", "due"),
