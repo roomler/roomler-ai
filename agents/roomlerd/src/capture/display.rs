@@ -622,7 +622,7 @@ mod win {
                     lock
                 }
             };
-            let tells = tunnel_core::env::flag("MEDIA_WAITING", true);
+            let tells = crate::capture::waits_are_told();
             (Opening { lock, tells }, began.fresh)
         };
         static WAITED: AtomicBool = AtomicBool::new(false);

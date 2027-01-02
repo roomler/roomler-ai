@@ -730,9 +730,12 @@ impl Facts {
         facts
     }
 
-    /// What moves, after an ask.
+    /// What moves, after an ask. A wait that nobody is told of is none here
+    /// (#5632): the encode stage sends no keepalive while its capture waits,
+    /// and the pumps' own loops go on with theirs there
+    /// (`peer::CaptureWait::hold`).
     fn moved(&mut self, capture: &dyn ScreenCapture) {
-        self.waits_for = capture.waits_for();
+        self.waits_for = capture.waits_for().filter(|_| super::waits_are_told());
         self.readback_totals = capture.readback_totals();
         self.frames_unchanged = capture.frames_unchanged();
     }
@@ -3049,6 +3052,84 @@ mod tests {
         fn paced_by_stage(&self) -> bool {
             self.paced
         }
+    }
+
+    /// #5632 — the frame that ends a wait is handed over after the wait's end
+    /// is known: the encode stage's shell reads the wait on its own tick,
+    /// which can fall between the frame's take and the word of it, and would
+    /// tell the viewers of a wait that is over.
+    ///
+    /// Red: in `run`, the facts read and published after the frame.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_frame_that_ends_a_wait_comes_after_the_wait_s_end() {
+        /// Waits until it is woken, and then has one frame. Its answer to
+        /// `waits_for` takes its time once it waits no more, so a frame handed
+        /// over before that answer is taken before it.
+        struct Waking {
+            woken: Arc<AtomicBool>,
+            frame: Option<Frame>,
+            waits: bool,
+        }
+        #[async_trait::async_trait]
+        impl ScreenCapture for Waking {
+            async fn next_frame(&mut self) -> Result<Option<Frame>> {
+                tokio::time::sleep(ms(2)).await;
+                if !self.woken.load(Ordering::SeqCst) {
+                    self.waits = true;
+                    return Ok(None);
+                }
+                self.waits = false;
+                Ok(self.frame.take())
+            }
+            fn monitor_count(&self) -> u8 {
+                1
+            }
+            fn refresh_hz(&self) -> Option<u16> {
+                None
+            }
+            fn waits_for(&self) -> Option<WaitFor> {
+                if self.waits {
+                    return Some(WaitFor::DisplayWake);
+                }
+                std::thread::sleep(ms(50));
+                None
+            }
+        }
+
+        let woken = Arc::new(AtomicBool::new(false));
+        let capture = Waking {
+            woken: woken.clone(),
+            frame: Some(frame_moving(10)),
+            waits: false,
+        };
+        let seen = Arc::new(Seen::default());
+        let again = opener(&seen, |_| Box::new(NoopCapture::new()));
+        let (_pump, stage) = start(Box::new(capture), 60, "wake", again, Box::new(|_, _, _| {}));
+        // Held to the end: dropped, it ends the stage.
+        let stage = stage.expect("a stage");
+        let mut reader = stage.reader();
+        let read = reader.shared.clone();
+        assert!(
+            until(Duration::from_secs(5), || read.facts().waits_for.is_some()).await,
+            "the capture waits"
+        );
+        woken.store(true, Ordering::SeqCst);
+        let waiting = tokio::task::spawn_blocking(move || {
+            let end = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < end {
+                if let Ok(Some(_)) = reader.take_blocking(Instant::now() + ms(100)) {
+                    return Some(reader.waiting());
+                }
+            }
+            None
+        })
+        .await
+        .expect("the take");
+        assert_eq!(
+            waiting,
+            Some(false),
+            "the wait is over when its frame is there"
+        );
     }
 
     /// An opener that records how many fakes were live when it ran, and opens

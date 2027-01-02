@@ -3119,6 +3119,114 @@ mod tests {
         assert!(!run.contains(".lock()") && !run.contains("governor"));
     }
 
+    /// #5632 — a capture that waits on its host gets no keepalive, because the
+    /// viewer clears its notice at the first decoded frame. Under
+    /// `ROOMLERD_MEDIA_WAITING=0` there is no notice, and the keepalives go on,
+    /// as in the pumps' own loops: a viewer with neither would make its
+    /// session anew every ~10 s. On the real capture stage, in a child of this
+    /// test program for each way of the switch.
+    ///
+    /// Red: in `capture::stage::Facts::moved`, the switch not asked (`0`
+    /// sends nothing), or every wait left out (`1` sends keepalives).
+    #[test]
+    fn a_wait_that_nobody_is_told_of_keeps_the_keepalives() {
+        /// One frame, and then a display that is off.
+        struct Dark(Option<Frame>, bool);
+        #[async_trait::async_trait]
+        impl crate::capture::ScreenCapture for Dark {
+            async fn next_frame(&mut self) -> anyhow::Result<Option<Frame>> {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                let frame = self.0.take();
+                self.1 = frame.is_none();
+                Ok(frame)
+            }
+            fn monitor_count(&self) -> u8 {
+                1
+            }
+            fn refresh_hz(&self) -> Option<u16> {
+                None
+            }
+            fn waits_for(&self) -> Option<crate::capture::WaitFor> {
+                self.1.then_some(crate::capture::WaitFor::DisplayWake)
+            }
+        }
+
+        const CHILD: &str = "ROOMLERD_TEST_STAGE_WAITS";
+        const KEPT: &str = "keepalives in the wait:";
+        if std::env::var_os(CHILD).is_none() {
+            let module = module_path!().split_once("::").unwrap().1;
+            for (switch, goes_on) in [("1", false), ("0", true)] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg(format!(
+                        "{module}::a_wait_that_nobody_is_told_of_keeps_the_keepalives"
+                    ))
+                    .args(["--exact", "--nocapture", "--test-threads=1"])
+                    .env(CHILD, "1")
+                    .env("ROOMLERD_MEDIA_WAITING", switch)
+                    .output()
+                    .unwrap();
+                let said = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(out.status.success(), "{said}");
+                assert!(
+                    said.contains(&format!("{KEPT} {goes_on}")),
+                    "MEDIA_WAITING={switch}: {said}"
+                );
+            }
+            return;
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in = rt.enter();
+        let (_pump, capture) = crate::capture::stage::start(
+            Box::new(Dark(Some(frame_of(FHD.0, FHD.1)), false)),
+            30,
+            "waits",
+            Box::new(|_| {
+                Box::pin(async {
+                    Box::new(crate::capture::NoopCapture::new())
+                        as Box<dyn crate::capture::ScreenCapture>
+                })
+            }),
+            Box::new(|_, _, _| {}),
+        );
+        // Held to the end: dropped, it ends the capture.
+        let capture = capture.expect("a capture stage");
+        let mut plan = plan0();
+        plan.stage.keepalive = Duration::from_millis(300);
+        let (events, _rx) = tokio::sync::mpsc::channel(EVENT_DEPTH);
+        let sink = FakeSink::default();
+        sink.capacity.store(8, Ordering::Relaxed);
+        let mut stage = EncodeStage::new(Parts {
+            session: "t".into(),
+            cell: Arc::new(PlanCell::new(plan)),
+            events,
+            opener: FakeOpener {
+                log: SharedLog::default(),
+                dynamic: true,
+            },
+            sink,
+            source: capture.reader(),
+            followers: Alone,
+            stop: Arc::new(AtomicBool::new(false)),
+            native_dims: Arc::new(AtomicU64::new(0)),
+            encoded_dims: Arc::new(AtomicU64::new(0)),
+            send_epoch: Arc::new(AtomicU64::new(0)),
+            kf_gate: KeyframeGate::new(false),
+            stall_watch: (false, Duration::from_secs(1)),
+            capture_backend: "fake",
+        });
+        let until = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < until {
+            assert!(matches!(stage.pass(), Pass::Next));
+        }
+        assert_eq!(stage.window.frames_captured, 1, "the one frame");
+        println!("{KEPT} {}", stage.window.frames_keepalive > 0);
+    }
+
     /// FR-167 D28 — the capture stage's reader, as the pass calls it, takes
     /// only R4b's named short locks, none held across a wait (each holder is
     /// listed in `docs/rc-media-pipeline.md` § R8): `value` (the slot),

@@ -3653,6 +3653,14 @@ pub struct OpenWait {
     pub why: WaitFor,
 }
 
+/// Whether a viewer is told what a running capture waits for (FR-93 P2d-2's
+/// switch, `ROOMLERD_MEDIA_WAITING`). Where nobody is told, no pump may stop
+/// its keepalives for a wait: a viewer with neither a notice nor a picture
+/// makes its session anew every ~10 s.
+pub(crate) fn waits_are_told() -> bool {
+    tunnel_core::env::flag("MEDIA_WAITING", true)
+}
+
 /// FR-93 P5b — what an open (or, P3e, a running capture) waits for someone
 /// to do at the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
