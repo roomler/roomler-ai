@@ -7,6 +7,11 @@ use std::os::windows::process::CommandExt as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use windows_sys::Win32::Foundation::{GetLastError, HANDLE, LocalFree};
+use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows_sys::Win32::Security::{
+    GetTokenInformation, ImpersonateLoggedOnUser, RevertToSelf, TOKEN_USER, TokenUser,
+};
 use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows_sys::Win32::System::ApplicationInstallationAndServicing::{
     INSTALLSTATE_DEFAULT, MsiEnumRelatedProductsW, MsiGetProductInfoW, MsiQueryProductStateW,
@@ -15,8 +20,13 @@ use windows_sys::Win32::System::Registry::{
     HKEY_USERS, REG_EXPAND_SZ, REG_SZ, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW,
     RegOpenCurrentUser, RegQueryValueExW,
 };
+use windows_sys::Win32::System::RemoteDesktop::{
+    WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSEnumerateSessionsW, WTSFreeMemory,
+    WTSQueryUserToken,
+};
 
 use super::*;
+use crate::service::Owned;
 use crate::sweep::{self, Other, Place, Plan};
 
 /// What the whole sweep has for files that another program has open, from the first one on:
@@ -24,6 +34,8 @@ use crate::sweep::{self, Other, Place, Plan};
 const REMOVE_BOUND: Duration = Duration::from_secs(10);
 /// How long the firewall may take over its rule.
 const RULE_BOUND: Duration = Duration::from_secs(15);
+/// How long one question may take that is put as another person.
+const ASK_BOUND: Duration = Duration::from_secs(5);
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// `WINDOWS_RUN_VALUE_NAME`, `crates/agent-core/src/companion_autostart.rs`.
 const RUN_VALUE: &str = "Roomler Desktop";
@@ -131,6 +143,80 @@ fn run_key(hive: &str, access: u32) -> Option<Reg> {
     }
 }
 
+/// Whether `path` is on a fixed disk, by the drive that it begins with.
+fn is_fixed(path: &str) -> bool {
+    const DRIVE_FIXED: u32 = 3;
+    sweep::drive(path).is_some_and(|drive| {
+        let drive = wide(drive);
+        // SAFETY: a null-terminated text that outlives the call.
+        unsafe { GetDriveTypeW(drive.as_ptr()) == DRIVE_FIXED }
+    })
+}
+
+/// Whose token it is, as the name of that person's hive.
+fn sid_of(token: &Owned) -> Option<String> {
+    // The struct and the SID behind it, 68 bytes at most; u64 for its alignment.
+    let mut buf = [0u64; 32];
+    let mut needed = 0;
+    // SAFETY: a buffer with its length, aligned for the struct at its start; the text that
+    // Windows makes of the SID is read to its null and freed.
+    unsafe {
+        let (into, size) = (buf.as_mut_ptr().cast(), size_of_val(&buf) as u32);
+        if GetTokenInformation(token.0, TokenUser, into, size, &mut needed) == 0 {
+            return None;
+        }
+        let user = &*buf.as_ptr().cast::<TOKEN_USER>();
+        let mut text: *mut u16 = ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 {
+            return None;
+        }
+        let len = (0..).take_while(|at| *text.add(*at) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text.cast());
+        Some(sid)
+    }
+}
+
+/// The token of the person with this SID, from the session that person is signed in to.
+fn token_of(sid: &str) -> Option<Owned> {
+    let mut sessions: *mut WTS_SESSION_INFOW = ptr::null_mut();
+    let mut count = 0;
+    // SAFETY: the list is read as long as Windows says it is, and freed. Each token is
+    // closed by its guard.
+    unsafe {
+        if WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut sessions, &mut count) == 0 {
+            return None;
+        }
+        let list = std::slice::from_raw_parts(sessions, count as usize);
+        let ids: Vec<u32> = list.iter().map(|session| session.SessionId).collect();
+        WTSFreeMemory(sessions.cast());
+        ids.into_iter().find_map(|id| {
+            let mut token: HANDLE = ptr::null_mut();
+            if WTSQueryUserToken(id, &mut token) == 0 {
+                return None;
+            }
+            let token = Owned(token);
+            let it_is = sid_of(&token).is_some_and(|of| of.eq_ignore_ascii_case(sid));
+            it_is.then_some(token)
+        })
+    }
+}
+
+/// `ask` with the rights of the person with this SID, and never with the system's.
+/// ⚠️ Only on a thread that ends with it: from here on the thread is that person's.
+fn as_the_person<T>(sid: &str, ask: impl FnOnce() -> T) -> Result<T, String> {
+    let token = token_of(sid).ok_or("that person is not signed in")?;
+    // SAFETY: a token that its guard holds open.
+    if unsafe { ImpersonateLoggedOnUser(token.0) } == 0 {
+        // SAFETY: no arguments.
+        return Err(format!("error {}", unsafe { GetLastError() }));
+    }
+    let answer = ask();
+    // SAFETY: no arguments.
+    unsafe { RevertToSelf() };
+    Ok(answer)
+}
+
 struct Pc {
     install: MSIHANDLE,
     whole: bool,
@@ -163,10 +249,24 @@ impl Place for Pc {
         std::fs::symlink_metadata(path).is_ok()
     }
     fn is_fixed(&self, drive: &str) -> bool {
-        const DRIVE_FIXED: u32 = 3;
-        let drive = wide(drive);
-        // SAFETY: a null-terminated text that outlives the call.
-        unsafe { GetDriveTypeW(drive.as_ptr()) == DRIVE_FIXED }
+        is_fixed(drive)
+    }
+    fn are_gone(&self, hive: &str, paths: [String; 2]) -> bool {
+        let sid = hive.to_string();
+        let gone = move || {
+            let mut paths = paths.iter();
+            paths.all(|path| is_fixed(path) && pending_ops::is_gone(path))
+        };
+        let asked = service::within(ASK_BOUND, move || Ok(as_the_person(&sid, gone)), || ());
+        let why = match asked {
+            Ok(Ok(gone)) => return gone,
+            Ok(Err(why)) => why,
+            Err(_) => "Windows gave no answer".to_string(),
+        };
+        self.log(&format!(
+            "sweep: the sign-in entry in {hive} names another folder and stays: {why}"
+        ));
+        false
     }
     fn end_the_app(&self, folder: &str) -> Vec<String> {
         let folder = folder.to_lowercase();

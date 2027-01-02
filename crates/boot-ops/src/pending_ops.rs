@@ -1676,7 +1676,8 @@ mod tests {
         assert!(declared(wxs, SPARE_ACTION).contains("Impersonate='yes'"));
         assert!(!wxs.contains("Impersonate='no'"));
         for (id, after) in [
-            (LIST_ACTION, "InstallValidate"),
+            // Itself right behind InstallValidate (#5633).
+            (LIST_ACTION, "ShowFilesAfterLook"),
             // Itself right behind InstallFiles (#5367).
             (SPARE_ACTION, "SettleFilesAside"),
         ] {
