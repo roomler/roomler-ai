@@ -863,6 +863,21 @@ pub(crate) async fn relay_request_reporting(ws: &mut Ws, peer: ObjectId, derp_mu
         .expect("send relay_request");
 }
 
+/// #5321 — a relay request that says that the peer does not answer over `/derp`, as an agent
+/// sends it to a server that takes the word.
+pub(crate) async fn relay_request_unanswered(ws: &mut Ws, peer: ObjectId) {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let req = serde_json::json!({
+        "t": "rc:overlay.relay_request",
+        "peer_node_id": peer.to_hex(),
+        "derp_unanswered": true,
+    });
+    ws.send(Message::Text(req.to_string().into()))
+        .await
+        .expect("send relay_request");
+}
+
 /// #2992 — the P4c-1 pin respects a node's report that it cannot hold
 /// `/derp`. Over the allowance the pair is stamped DERP and granted no TURN.
 /// Once one end's relay request reports `derp_mux_failed`, that end is
@@ -927,6 +942,15 @@ async fn the_allowance_pin_lets_go_of_a_pair_whose_end_cannot_hold_derp() {
             .await
             .is_none(),
         "with /derp up, no TURN grant"
+    );
+    // #5321 — nor for a peer that does not answer there: that is a word on a pin, and the
+    // allowance is none.
+    relay_request_unanswered(a, b_id).await;
+    assert!(
+        recv_t(a, "rc:overlay.relay_grant", Duration::from_secs(2))
+            .await
+            .is_none(),
+        "the org is over its allowance all the same"
     );
 
     // A reports that it cannot hold /derp.
