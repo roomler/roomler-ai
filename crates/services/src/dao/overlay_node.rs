@@ -9,7 +9,33 @@ use roomler_ai_remote_control::models::{
 
 use roomler_ai_remote_control::signaling::RelayFor;
 
-use super::base::{BaseDao, DaoResult};
+use super::base::{BaseDao, DaoResult, duplicate_key_index, write_error};
+
+/// What another live node holds, where a node could not be written: the unique index
+/// that refused the write says it (#5580).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Taken {
+    /// This machine has a live node already.
+    Machine,
+    /// The overlay address.
+    Address,
+    /// The name.
+    Name,
+}
+
+impl Taken {
+    /// Read from the text of a [`DuplicateKey`](super::base::DaoError::DuplicateKey) on
+    /// this collection. `None`: the text names none of its three unique indexes, so it
+    /// can have been any of them.
+    pub fn read(refusal: &str) -> Option<Self> {
+        match duplicate_key_index(refusal)? {
+            "tenant_id_1_machine_id_1" => Some(Self::Machine),
+            "tenant_id_1_network_id_1_overlay_ip_1" => Some(Self::Address),
+            "tenant_id_1_network_id_1_name_1" => Some(Self::Name),
+            _ => None,
+        }
+    }
+}
 
 /// Overlay membership rows — one per host (agent or tunnel-client) that
 /// has joined a tenant's virtual LAN. Keyed for rehydrate by
@@ -282,6 +308,12 @@ impl OverlayNodeDao {
     /// for no live node. The `deleted_at: Null` in the `$set` writes what the
     /// matched row already holds.
     ///
+    /// #5580 — and only while the node is `was`'s, the device the caller's lookup
+    /// found it to be of: an agent and a tunnel client of one machine have one node
+    /// between them, and each of their joins makes it its own. So a caller whose
+    /// device is `was` knows that this write gave the device nothing it did not
+    /// have. A node that has gone to the other one since is `Ok(None)` as well.
+    ///
     /// FR-40 P2 — `retire` is the key this join replaces (the caller passes it
     /// only when the presented key differs from the row's). It is appended to
     /// `retired_keys` in the SAME write that installs the new key, and only if
@@ -289,10 +321,14 @@ impl OverlayNodeDao {
     /// that moved the row first, or a key already in the ledger, falls back to
     /// the plain refresh, so an entry is never written twice nor for a key the
     /// row no longer held.
+    ///
+    /// `DuplicateKey`: another live node has `name`. Only a name the row did not
+    /// have before can be refused.
     #[allow(clippy::too_many_arguments)]
     pub async fn rehydrate(
         &self,
         node_id: ObjectId,
+        was: &NodeRef,
         node_ref: &NodeRef,
         name: &str,
         wg_public_key: &str,
@@ -312,6 +348,16 @@ impl OverlayNodeDao {
         retire: Option<&RetiredKey>,
     ) -> DaoResult<Option<OverlayNode>> {
         let node_ref_bson = bson::to_bson(node_ref).unwrap_or(bson::Bson::Null);
+        let (kind, device) = match was {
+            NodeRef::Agent { agent_id } => ("agent", *agent_id),
+            NodeRef::TunnelClient { tunnel_client_id } => ("tunnel_client", *tunnel_client_id),
+        };
+        let as_found = doc! {
+            "_id": node_id,
+            "deleted_at": null,
+            "node_ref.kind": kind,
+            "node_ref.id": device,
+        };
         let mut set = doc! {
             "node_ref": node_ref_bson,
             // Phase 0 — the join handler passes the stable name
@@ -406,20 +452,16 @@ impl OverlayNodeDao {
             if !unset.is_empty() {
                 update.insert("$unset", unset.clone());
             }
+            let mut under_that_key = as_found.clone();
+            under_that_key.insert("wg_public_key", &entry.public_key);
+            under_that_key.insert("retired_keys.public_key", doc! { "$ne": &entry.public_key });
             let retired = self
                 .base
                 .collection()
-                .find_one_and_update(
-                    doc! {
-                        "_id": node_id,
-                        "deleted_at": null,
-                        "wg_public_key": &entry.public_key,
-                        "retired_keys.public_key": { "$ne": &entry.public_key },
-                    },
-                    update,
-                )
+                .find_one_and_update(under_that_key, update)
                 .return_document(ReturnDocument::After)
-                .await?;
+                .await
+                .map_err(write_error)?;
             if retired.is_some() {
                 return Ok(retired);
             }
@@ -430,13 +472,13 @@ impl OverlayNodeDao {
         }
         // Matched, not modified, decides: `find_one_and_update` answers the row
         // it matched (after the write) or nothing, so `None` is exactly "not
-        // live".
-        Ok(self
-            .base
+        // live, or not `was`'s".
+        self.base
             .collection()
-            .find_one_and_update(doc! { "_id": node_id, "deleted_at": null }, update)
+            .find_one_and_update(as_found, update)
             .return_document(ReturnDocument::After)
-            .await?)
+            .await
+            .map_err(write_error)
     }
 
     /// Compare-and-swap tombstone: mark the node released ONLY if it is still
@@ -734,7 +776,8 @@ impl OverlayNodeDao {
                     "updated_at": DateTime::now(),
                 } },
             )
-            .await?;
+            .await
+            .map_err(write_error)?;
         self.base.find_by_id(node_id).await
     }
 
@@ -839,6 +882,33 @@ mod tests {
     };
 
     use super::*;
+
+    /// The texts are MongoDB's own; `overlay_tests` asks a real one.
+    #[test]
+    fn a_refused_write_says_what_another_node_has() {
+        let refused = |index: &str, key: &str| {
+            Taken::read(&format!(
+                "E11000 duplicate key error collection: db.overlay_nodes index: {index} dup key: {{ {key} }}"
+            ))
+        };
+        // A machine id is the device's own text.
+        let machine = r#"machine_id: "m index: x""#;
+        assert_eq!(
+            refused("tenant_id_1_machine_id_1", machine),
+            Some(Taken::Machine)
+        );
+        assert_eq!(
+            refused("tenant_id_1_network_id_1_overlay_ip_1", "overlay_ip: null"),
+            Some(Taken::Address)
+        );
+        assert_eq!(
+            refused("tenant_id_1_network_id_1_name_1", r#"name: "pc""#),
+            Some(Taken::Name)
+        );
+        // One it does not know, and a text without any.
+        assert_eq!(refused("name_1", r#"name: "pc""#), None);
+        assert_eq!(Taken::read("E11000 duplicate key error"), None);
+    }
 
     /// A release by machine and an org's archive read the nodes they release
     /// on the primary whatever the connection string prefers (#4674), while

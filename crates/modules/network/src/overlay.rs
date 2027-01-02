@@ -49,7 +49,7 @@ use roomler_ai_remote_control::{
     turn_creds,
     worker_pick::pick_worker_fnv1a,
 };
-use roomler_ai_services::dao::base::DaoError;
+use roomler_ai_services::dao::base::{DaoError, DaoResult};
 use roomler_ai_services::dao::overlay_node::NewOverlayNode;
 use tokio::net::lookup_host;
 use tracing::{debug, warn};
@@ -66,6 +66,8 @@ use crate::{
     teller,
     tunnel::Pushed,
 };
+
+mod lease;
 
 /// Which underlying host an overlay message arrived from, captured at
 /// the WS handler so the broker can resolve the node + route replies.
@@ -328,15 +330,25 @@ async fn handle_overlay_join(
             }
         }
     };
-    let Some(NodeOrigin {
+    // #5580 — the ends that come from the database. What it said stays in this
+    // server's log, never in the words for the device.
+    let refuse_unread = |what: &str| refuse(OverlayJoinRefusal::StoreUnavailable, what.to_string());
+    let NodeOrigin {
         tenant_id,
         machine_id,
         display_name,
         removed,
-    }) = resolve_tenant_and_machine(state, ident).await
-    else {
-        warn!(?ident, "overlay.join from an unknown node; ignoring");
-        return false;
+    } = match resolve_tenant_and_machine(state, ident).await {
+        Ok(origin) => origin,
+        Err(DaoError::NotFound) => {
+            warn!(?ident, "overlay.join from an unknown node; ignoring");
+            return false;
+        }
+        Err(e) => {
+            warn!(?ident, %e, "overlay.join: the row of the device that asks could not be read");
+            refuse_unread("this device's record could not be read").await;
+            return false;
+        }
     };
     // #1829, #1821 — a removed device or tunnel client takes no lease. Its socket
     // can outlive its row by the kick's trip or the 60 s revocation poll, and a
@@ -368,7 +380,13 @@ async fn handle_overlay_join(
     let network = match state.overlay_networks.get_or_create(tenant_id).await {
         Ok(n) => n,
         Err(e) => {
-            refuse(OverlayJoinRefusal::NetworkUnavailable, format!("{e}")).await;
+            warn!(%tenant_id, %e, "overlay.join: the network's row could not be read or created");
+            if e.is_undecodable() {
+                let what = "this network's record is broken and has to be repaired";
+                refuse(OverlayJoinRefusal::NetworkUnavailable, what.to_string()).await;
+            } else {
+                refuse_unread("this network's record could not be read or created").await;
+            }
             return false;
         }
     };
@@ -403,6 +421,7 @@ async fn handle_overlay_join(
             // Fail CLOSED: this check exists to stop one node hijacking
             // another's identity, so an unverifiable claim must not proceed.
             warn!(%tenant_id, %e, "overlay.join: wg key uniqueness check failed");
+            refuse_unread("the check of this device's key failed").await;
             return false;
         }
     }
@@ -438,11 +457,8 @@ async fn handle_overlay_join(
             // Fail CLOSED under `enforce`, like the uniqueness check above;
             // `warn` never refuses.
             Err(e) if enforce => {
-                refuse(
-                    OverlayJoinRefusal::StoreUnavailable,
-                    format!("the retired-key check failed: {e}"),
-                )
-                .await;
+                warn!(%tenant_id, %e, "overlay.join: retired-key check failed (enforce; refused)");
+                refuse_unread("the check for a retired key failed").await;
                 return false;
             }
             Err(e) => {
@@ -451,26 +467,40 @@ async fn handle_overlay_join(
         }
     }
 
-    let live = match state
-        .overlay_nodes
-        .find_live_by_tenant_and_machine(tenant_id, &machine_id)
-        .await
-    {
-        Ok(live) => live,
-        Err(e) => {
-            warn!(%tenant_id, %e, "overlay.join: node lookup failed");
-            return false;
-        }
-    };
-    // #4674 — the rehydrate writes only while the node is live. A node released
-    // since the lookup answers `None`: nothing was written, and the join takes a
-    // fresh lease below, as for no live node.
-    let rehydrated = match live {
-        Some(existing) => {
+    // #5580 — a device whose other join wrote its node in between is found by the
+    // next round, on the primary: the write that was refused saw that node there.
+    const ROUNDS: usize = 3;
+    let mut round = 1;
+    // Beside the node: whether it was this device's before the join wrote it.
+    let (self_node, had_it) = loop {
+        let nodes = &state.overlay_nodes;
+        let live = if round == 1 {
+            nodes
+                .find_live_by_tenant_and_machine(tenant_id, &machine_id)
+                .await
+        } else {
+            nodes
+                .find_live_by_tenant_and_machine_on_the_primary(tenant_id, &machine_id)
+                .await
+        };
+        let live = match live {
+            Ok(live) => live,
+            Err(e) => {
+                warn!(%tenant_id, %e, "overlay.join: node lookup failed");
+                refuse_unread("the lookup of this device's node failed").await;
+                return false;
+            }
+        };
+        // #4674 — the rehydrate writes only while the node is live. A node released
+        // since the lookup answers `None`: nothing was written, and the join takes a
+        // fresh lease below, as for no live node. So does one that has gone to the
+        // other device of this machine since; the lease meets it there, and the next
+        // round finds it.
+        if let Some(existing) = live {
             let Some(id) = existing.id else { return false };
             // Keep the existing stable name (DNS mustn't churn on rejoin);
             // backfill a freshly-deduped one for a pre-Phase-0 empty row.
-            let name = if existing.name.is_empty() {
+            let mut name = if existing.name.is_empty() {
                 unique_node_name(state, tenant_id, network_id, &base_name, Some(id)).await
             } else {
                 existing.name.clone()
@@ -491,132 +521,17 @@ async fn handle_overlay_join(
                 } else {
                     None
                 };
-            match state
-                .overlay_nodes
-                .rehydrate(
-                    id,
-                    &node_ref,
-                    &name,
-                    &wg_public_key,
-                    key_epoch,
-                    &endpoints,
-                    supports_quic,
-                    supports_relay_single,
-                    supports_derp,
-                    supports_forced_derp,
-                    supports_server_relay_strategy,
-                    supports_derp_floor,
-                    supports_overlay_echo,
-                    supports_org_relay,
-                    &advertised_routes,
-                    route_offer_withheld.as_deref(),
-                    exit_serves_v6,
-                    retire.as_ref(),
-                )
-                .await
-            {
-                Ok(Some(n)) => Some(n),
-                Ok(None) => {
-                    debug!(%tenant_id, %machine_id, node = %id,
-                        "overlay.join: the live node it found is released; taking a fresh lease");
-                    None
-                }
-                Err(e) => {
-                    warn!(%tenant_id, %e, "overlay.join: rehydrate failed");
-                    return false;
-                }
-            }
-        }
-        None => None,
-    };
-    let self_node = match rehydrated {
-        Some(n) => n,
-        None => {
-            // Fresh node — a per-network-unique name from the base label.
-            let name = unique_node_name(state, tenant_id, network_id, &base_name, None).await;
-            // Bounded retry: a `DuplicateKey` here means the address we were
-            // handed is somehow already held by a live row (a poisoned free
-            // pool). Before the retry this logged and returned, silently
-            // locking the device out of the overlay for the daemon's lifetime;
-            // now the bad entry is already consumed off the pool and the next
-            // allocate gets a clean one.
-            // FR-47 P5c — the network's address space. One block for every
-            // network that has not grown, which is byte-for-byte the old
-            // `network.max_host()` / `overlay_ip(network.cidr, …)` pair.
-            let blocks = state.overlay_networks.block_list(&network).await;
-            const CREATE_ATTEMPTS: usize = 3;
-            let mut created = None;
-            for attempt in 1..=CREATE_ATTEMPTS {
-                // Multi-org P2a: the allocation is bounded by the network's
-                // OWN block ceiling — exhaustion refuses the join loudly
-                // instead of leasing into a neighbor tenant's block.
-                //
-                // FR-47 P5c: with multi-block on, a full space GROWS instead
-                // of refusing — a block is appended at the tail, which adds
-                // ordinals above everything already leased and moves no
-                // existing device. Off (the default), this is exactly the
-                // P2a call it replaces.
-                let alloc = if state.settings.overlay.multi_block_enabled {
-                    state
-                        .overlay_networks
-                        .allocate_host_or_grow(&network, state.settings.overlay.block_prefix)
-                        .await
-                } else {
-                    state
-                        .overlay_networks
-                        .allocate_host(network_id, blocks.capacity())
-                        .await
-                };
-                let host = match alloc {
-                    Ok(h) => h,
-                    Err(e) => {
-                        // Exhaustion vs a store fault are different problems
-                        // with different fixes: one needs a bigger block, the
-                        // other needs a retry. `allocate_host` reports
-                        // exhaustion as `Validation`, everything else as a
-                        // driver error.
-                        let reason = match e {
-                            DaoError::Validation(_) => OverlayJoinRefusal::AddressSpaceExhausted,
-                            _ => OverlayJoinRefusal::StoreUnavailable,
-                        };
-                        refuse(reason, format!("{e}")).await;
-                        return false;
-                    }
-                };
-                // FR-47 P5c — resolve through the BLOCK LIST, not the
-                // network's single cidr: past the first block, ordinal N does
-                // not live in `network.cidr` at all. A single-block list is
-                // byte-for-byte `overlay_ip`, so this is unchanged for every
-                // network that has not grown.
-                //
-                // Re-read after a possible grow — `blocks` above was captured
-                // before the allocation, so it would not know about a block
-                // this very call appended.
-                let blocks = state.overlay_networks.block_list(&network).await;
-                let Some(ip) = blocks.ip_for_ordinal(host) else {
-                    refuse(
-                        OverlayJoinRefusal::NetworkUnavailable,
-                        format!(
-                            "the network's address space {:?} cannot express host \
-                             ordinal {host}",
-                            blocks.cidrs()
-                        ),
-                    )
-                    .await;
-                    return false;
-                };
-                match state
-                    .overlay_nodes
-                    .create(NewOverlayNode {
-                        tenant_id,
-                        node_ref: node_ref.clone(),
-                        network_id,
-                        machine_id: machine_id.clone(),
-                        name: name.clone(),
-                        overlay_ip: ip.clone(),
-                        wg_public_key: wg_public_key.clone(),
+            let mut names_lost = 0;
+            let rehydrated = loop {
+                let written = nodes
+                    .rehydrate(
+                        id,
+                        &existing.node_ref,
+                        &node_ref,
+                        &name,
+                        &wg_public_key,
                         key_epoch,
-                        endpoints: endpoints.clone(),
+                        &endpoints,
                         supports_quic,
                         supports_relay_single,
                         supports_derp,
@@ -625,38 +540,98 @@ async fn handle_overlay_join(
                         supports_derp_floor,
                         supports_overlay_echo,
                         supports_org_relay,
-                        advertised_routes: advertised_routes.clone(),
-                        route_offer_withheld: route_offer_withheld.clone(),
+                        &advertised_routes,
+                        route_offer_withheld.as_deref(),
                         exit_serves_v6,
-                    })
-                    .await
-                {
-                    Ok(n) => {
-                        created = Some(n);
-                        break;
+                        retire.as_ref(),
+                    )
+                    .await;
+                match written {
+                    // #5580 — another node took the backfilled name in between.
+                    Err(DaoError::DuplicateKey(_)) if names_lost < lease::NAMES_OF_ITS_OWN => {
+                        names_lost += 1;
+                        let blocks = state.overlay_networks.block_list(&network).await;
+                        let ordinal = blocks.ordinal_for_ip(&existing.overlay_ip);
+                        name = lease::name_of_its_own(&base_name, names_lost, ordinal);
                     }
-                    Err(DaoError::DuplicateKey(e)) if attempt < CREATE_ATTEMPTS => {
-                        warn!(%tenant_id, overlay_ip = %ip, attempt, %e,
-                            "overlay.join: allocated address is already taken; re-allocating");
-                    }
-                    Err(e) => {
-                        warn!(%tenant_id, %e, "overlay.join: node create failed");
-                        return false;
-                    }
+                    written => break written,
+                }
+            };
+            match rehydrated {
+                Ok(Some(n)) => break (n, existing.node_ref == node_ref),
+                Ok(None) => {
+                    debug!(%tenant_id, %machine_id, node = %id,
+                        "overlay.join: the live node it found is released, or another device's by now; taking a fresh lease");
+                }
+                Err(e) => {
+                    warn!(%tenant_id, %e, "overlay.join: rehydrate failed");
+                    refuse_unread("this device's node could not be written").await;
+                    return false;
                 }
             }
-            match created {
-                Some(n) => n,
-                None => return false,
+        }
+        // Fresh node — an address and a name of its own.
+        let node = |name, overlay_ip| NewOverlayNode {
+            tenant_id,
+            node_ref: node_ref.clone(),
+            network_id,
+            machine_id: machine_id.clone(),
+            name,
+            overlay_ip,
+            wg_public_key: wg_public_key.clone(),
+            key_epoch,
+            endpoints: endpoints.clone(),
+            supports_quic,
+            supports_relay_single,
+            supports_derp,
+            supports_forced_derp,
+            supports_server_relay_strategy,
+            supports_derp_floor,
+            supports_overlay_echo,
+            supports_org_relay,
+            advertised_routes: advertised_routes.clone(),
+            route_offer_withheld: route_offer_withheld.clone(),
+            exit_serves_v6,
+        };
+        match lease::take(state, &network, network_id, &base_name, node).await {
+            Ok(n) => break (n, false),
+            Err(lease::NotTaken::HasNode) if round < ROUNDS => {
+                debug!(%tenant_id, %machine_id, round,
+                    "overlay.join: another join of this device wrote its node; taking that one");
+                round += 1;
+            }
+            Err(lease::NotTaken::HasNode) => {
+                refuse_unread("this device's node came and went while it joined").await;
+                return false;
+            }
+            Err(lease::NotTaken::Refused(reason, detail)) => {
+                refuse(reason, detail).await;
+                return false;
             }
         }
     };
     // #4674 — the owner's row and its org once more, on the primary, now that
     // the node is written: the start's two gates again. A refusal releases the
     // node through the one release, and the join sends nothing, as the start
-    // sends nothing for a removed row.
-    if settle_join_against_owner(state, ident, &self_node).await == JoinSettlement::Released {
-        return false;
+    // sends nothing for a removed row. A row that could not be read is said, as
+    // at the start.
+    //
+    // ⚠️ After such a read the node stays only if the device had it before this
+    // join. Then the join gave the device nothing, and a removal that ran beside
+    // it finds the node as it would have without it. A node that this join gave
+    // the device may have come behind the last look of the device's removal, and
+    // nobody would look for it again: it is released. That costs the device
+    // nothing, since nobody was told of its address yet.
+    match settle_join_against_owner(state, ident, &self_node).await {
+        JoinSettlement::Admitted => {}
+        JoinSettlement::Released => return false,
+        JoinSettlement::Unread => {
+            if !had_it {
+                release_overlay_node(state, &self_node, JOIN_OWNER_UNREAD).await;
+            }
+            refuse_unread("this device's record could not be read").await;
+            return false;
+        }
     }
     // FR-19 P3c — what the join said beyond the row, for the mint: whether
     // this is the device's PRIMARY org and which port its relay server
@@ -1806,7 +1781,7 @@ pub async fn propagate_node_rename(
         Err(DaoError::DuplicateKey(_)) => {
             // Lost the in-flight race the best-effort de-dup couldn't see —
             // an epoch suffix is unique by construction.
-            let fallback = format!("{base}-{}", next_epoch());
+            let fallback = suffixed(&base, next_epoch());
             match state.overlay_nodes.set_name(node_id, &fallback).await {
                 Ok(n) => n,
                 Err(e) => {
@@ -2168,7 +2143,7 @@ struct NodeOrigin {
 async fn resolve_tenant_and_machine(
     state: &NetworkState,
     ident: NodeIdentity,
-) -> Option<NodeOrigin> {
+) -> DaoResult<NodeOrigin> {
     match ident {
         NodeIdentity::Agent(id) => {
             state
@@ -2177,7 +2152,6 @@ async fn resolve_tenant_and_machine(
                 .base
                 .find_by_id(id)
                 .await
-                .ok()
                 .map(|a| NodeOrigin {
                     tenant_id: a.tenant_id,
                     machine_id: a.machine_id,
@@ -2191,7 +2165,6 @@ async fn resolve_tenant_and_machine(
                 .base
                 .find_by_id(id)
                 .await
-                .ok()
                 .map(|c| NodeOrigin {
                     tenant_id: c.tenant_id,
                     machine_id: c.machine_id,
@@ -2216,7 +2189,7 @@ pub async fn current_node(state: &NetworkState, ident: NodeIdentity) -> Option<O
         tenant_id,
         machine_id,
         ..
-    } = resolve_tenant_and_machine(state, ident).await?;
+    } = resolve_tenant_and_machine(state, ident).await.ok()?;
     state
         .overlay_nodes
         .find_live_by_tenant_and_machine(tenant_id, &machine_id)
@@ -2260,9 +2233,19 @@ fn dns_label(display: &str, fallback: &str) -> String {
     "node".to_string()
 }
 
+/// `base` with `-suffix` behind it, still one DNS label: where both together are
+/// longer than 63 characters, `base` gives way.
+fn suffixed(base: &str, suffix: impl std::fmt::Display) -> String {
+    let suffix = format!("-{suffix}");
+    let room = 63usize.saturating_sub(suffix.len());
+    let kept: String = base.chars().take(room).collect();
+    format!("{}{suffix}", kept.trim_end_matches('-'))
+}
+
 /// Make `base` unique among the network's node names (append `-2`, `-3`, …),
 /// ignoring `exclude` (self, when backfilling). Best-effort — a lost race is
-/// still caught by the unique `(tenant,network,name)` index.
+/// still caught by the unique `(tenant,network,name)` index: devices that ask at
+/// the same moment are given the same name (#5580, [`lease`]).
 async fn unique_node_name(
     state: &NetworkState,
     tenant_id: ObjectId,
@@ -2284,12 +2267,12 @@ async fn unique_node_name(
         return base.to_string();
     }
     for i in 2..1000 {
-        let candidate = format!("{base}-{i}");
+        let candidate = suffixed(base, i);
         if !taken.contains(&candidate) {
             return candidate;
         }
     }
-    format!("{base}-{}", next_epoch())
+    suffixed(base, next_epoch())
 }
 
 /// P9 — how stale a backing agent's heartbeat may be before its overlay row
@@ -2408,6 +2391,11 @@ pub enum PolicyLoad {
 /// while its author believed it refused (FR-19 §4). The relay mint uses this
 /// and answers `PolicyUnreadable`; a relay request keeps its open posture via
 /// the wrapper below.
+///
+/// One rule that is not in a form this server knows is no such failure. Both
+/// places that read the rules, this one and a reading of the network
+/// ([`NetworkView::read`]), treat it the same way: it grants nothing, and the
+/// others stand. The teller's alert names it where the rules bind.
 pub async fn try_load_acl(
     state: &NetworkState,
     tenant_id: ObjectId,
@@ -2421,11 +2409,19 @@ pub async fn try_load_acl(
     if load == PolicyLoad::WhenGating && matches!(mode, OverlayAclMode::Off) {
         return Ok(AclCtx::off());
     }
-    let policies = state
+    let rules = state
         .overlay_policies
         .list_active_for_tenant(tenant_id)
         .await?;
-    Ok(AclCtx { mode, policies })
+    if let Some(odd) = rules.odd.first() {
+        let (row, count) = (odd.row.map(tracing::field::display), rules.odd.len());
+        warn!(%tenant_id, row, count, why = %odd.why,
+            "overlay acl: an access rule is not in a form this server knows; it grants nothing");
+    }
+    Ok(AclCtx {
+        mode,
+        policies: rules.known,
+    })
 }
 
 /// Load the tenant's ACL posture and rules for a relay request.
@@ -3377,15 +3373,19 @@ pub enum JoinSettlement {
     /// The owner's row is live and its org is not archived: the join goes on
     /// to the netmap and the fan.
     Admitted,
-    /// The owner's row is removed or gone or could not be read, or its org is
-    /// archived: the node the join wrote is released, and the join sends
-    /// nothing.
+    /// The owner's row is removed or gone, or its org is archived: the node the
+    /// join wrote is released, and the join sends nothing.
     Released,
+    /// The owner's row could not be read, so nothing is known, and nothing was
+    /// done: the join, which knows whose the node was before it, decides about
+    /// the node, and the device is told that the join failed (#5580).
+    Unread,
 }
 
 /// The release reason when the owner's row is removed or gone at the check.
 const JOIN_OWNER_REMOVED: &str = "join_owner_removed";
-/// The release reason when the owner's row could not be read at the check.
+/// The release reason when the owner's row could not be read at the check, for a
+/// node that the join gave the device.
 const JOIN_OWNER_UNREAD: &str = "join_owner_unread";
 /// The release reason when the owner's org is archived at the check.
 const JOIN_ORG_ARCHIVED: &str = "join_org_archived";
@@ -3400,7 +3400,8 @@ const JOIN_ORG_ARCHIVED: &str = "join_org_archived";
 /// [`release_overlay_node`] (the tombstone, then the pool, then the peers'
 /// `removes`) and the answer is [`JoinSettlement::Released`]: the join
 /// returns and sends nothing else, no netmap, no fan and no refusal frame, as
-/// the start sends nothing for a removed row.
+/// the start sends nothing for a removed row. Only after a read that failed
+/// ([`JoinSettlement::Unread`]) is there a refusal frame, as at the start.
 ///
 /// A removal releases the machine's node again after its row
 /// (`agent_row_removed`), a tunnel client's removal tombstones its row before
@@ -3410,7 +3411,9 @@ const JOIN_ORG_ARCHIVED: &str = "join_org_archived";
 ///
 /// A failed read does what the start's does. An owner row that cannot be read
 /// refuses, as the start admits no join whose owner it could not read; an org
-/// that cannot be read admits, as the start's archive read goes on.
+/// that cannot be read admits, as the start's archive read goes on. A refusal for
+/// an unread owner releases nothing here: a node that the device had before the
+/// join is not the join's to take, and only the join knows (`had_it`).
 pub async fn settle_join_against_owner(
     state: &NetworkState,
     ident: NodeIdentity,
@@ -3436,7 +3439,7 @@ pub async fn settle_join_against_owner(
         Err(e) => {
             warn!(?ident, %tenant_id, %e,
                 "overlay.join: the owner's row could not be read at the check after the write");
-            Some(JOIN_OWNER_UNREAD)
+            return JoinSettlement::Unread;
         }
     };
     let refusal = match refusal {

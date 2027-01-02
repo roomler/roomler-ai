@@ -21,6 +21,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::agent_presence_tests::{connect_agent, enroll};
 use crate::fixtures::{mongo_stall::MongoStall, seed::SeededTenant, test_app::TestApp};
+use crate::overlay_join_order_tests::heartbeats_were_three_minutes_ago;
 use crate::peer_relay_mint_tests::Rig;
 use crate::relay_allowance_tests::{
     Ws, join_derp, join_derp_saying, live_node, net, oid, recv_t, relay_request_reporting,
@@ -243,6 +244,35 @@ async fn a_pin_ends_on_both_ends_when_one_cannot_hold_derp() {
     relay_request_reporting(&mut ws[0], b_id, false).await;
     assert!(pin(&mut ws[0], FIVE_S).await.is_some());
     assert!(pin(&mut ws[1], FIVE_S).await.is_some());
+}
+
+/// The end that asks for a relay has just spoken, so its peer is not told that it is away,
+/// however old its last heartbeat is: that peer is to meet it on the relay.
+#[tokio::test]
+async fn an_end_that_asks_for_a_relay_is_told_as_there() {
+    let app = TestApp::spawn().await;
+    let (mut ws, a_id, b_id) = a_pair(&app, "i5585asks").await;
+    let mut agents = Vec::new();
+    for id in [a_id, b_id] {
+        let node = net(&app).overlay_nodes.base.find_by_id(id).await.unwrap();
+        let NodeRef::Agent { agent_id } = node.node_ref else {
+            panic!("a device")
+        };
+        agents.push(agent_id);
+    }
+    heartbeats_were_three_minutes_ago(&app, &agents).await;
+
+    after_dead_links(&app, a_id, b_id, 2);
+    relay_request_reporting(&mut ws[0], b_id, false).await;
+    for (at, peer) in [(1, a_id), (0, b_id)] {
+        let delta = recv_t(&mut ws[at], "rc:overlay.netmap_delta", FIVE_S).await;
+        let delta = delta.expect("the pair's new verdict");
+        let rows = delta["upserts"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{delta}");
+        assert_eq!(rows[0]["node_id"], peer.to_hex(), "{delta}");
+        assert_eq!(rows[0]["relay_strategy"], "derp", "{delta}");
+        assert_eq!(rows[0]["reachable"], true, "{delta}");
+    }
 }
 
 /// A report ends when the node's `/derp` is back, without a word from the node: one that

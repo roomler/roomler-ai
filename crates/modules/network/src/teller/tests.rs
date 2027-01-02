@@ -48,8 +48,12 @@ struct Shared {
     telling: Plan,
     /// The devices that every reading finds.
     devices: Mutex<HashMap<ObjectId, NodeRef>>,
+    /// The access rules that no reading can read.
+    odd_rules: Mutex<Vec<OddRow>>,
     /// Whose queue is full, for so many passes.
     full: Mutex<HashMap<ObjectId, u32>>,
+    /// Every socket is gone.
+    away: AtomicBool,
     /// The copy of the probe that panics, counted down.
     panics_at_copy: AtomicIsize,
     at_once: AtomicUsize,
@@ -157,9 +161,11 @@ impl Work for Probe {
     async fn tell(&self, is: u64, job: &Job) -> Told {
         let failed = does(&self.shared.telling, job.net).await;
         assert_eq!(failed, None, "telling does not fail, it panics or hangs");
+        let away = self.shared.away.load(Ordering::SeqCst);
         let mut told = Told {
-            here: self.here,
+            here: if away { 0 } else { self.here },
             devices: held(&self.shared.devices).clone(),
+            odd_rules: held(&self.shared.odd_rules).clone(),
             ..Told::default()
         };
         let mut full = held(&self.shared.full);
@@ -641,6 +647,74 @@ async fn after_missed_events_each_network_with_devices_here_is_told() {
     assert_eq!(probe.told(not_here).len(), 1);
 }
 
+/// Who misses events again and again, ten times a second here, has every network
+/// told everything once in ten seconds, and once more behind the last.
+#[tokio::test(start_paused = true)]
+async fn events_missed_again_and_again_are_read_every_ten_seconds() {
+    let teller = teller();
+    let probe = Probe::new(MS);
+    let nets = [net(), net()];
+    for net in nets {
+        probe.change(&teller, net);
+    }
+    let secs = Duration::from_secs;
+    sleep(secs(1)).await;
+    let began = Instant::now();
+    for _ in 0..250 {
+        teller.tell_all(&probe);
+        sleep(100 * MS).await;
+    }
+    sleep(secs(60)).await;
+    for net in nets {
+        let told = probe.told(net).into_iter();
+        let everything = told.filter(|(_, _, news)| news.everything);
+        let at: Vec<Duration> = everything.map(|(at, ..)| at - began).collect();
+        assert_eq!(at, [0, 10, 20, 30].map(|s| secs(s) + MS));
+    }
+}
+
+/// What is missed in the ten seconds is read as they end, also in a network that
+/// has come meanwhile. After a quiet time a miss is read at once.
+#[tokio::test(start_paused = true)]
+async fn an_event_missed_in_the_pause_is_read_at_its_end() {
+    let teller = teller();
+    let probe = Probe::new(MS);
+    let (one, later) = (net(), net());
+    let secs = Duration::from_secs;
+    let told_everything = |net: Net| -> Vec<(Instant, u64)> {
+        let told = probe.told(net).into_iter();
+        told.filter(|(_, _, news)| news.everything)
+            .map(|(at, is, _)| (at, is))
+            .collect()
+    };
+    // Another server's change, whose event does not come.
+    let changes_elsewhere = |net: Net| held(&probe.shared.nets).get_mut(&net).unwrap().is += 1;
+    probe.change(&teller, one);
+    sleep(secs(1)).await;
+    let began = Instant::now();
+    teller.tell_all(&probe);
+    sleep(secs(3)).await;
+    probe.change(&teller, later);
+    sleep(secs(1)).await;
+    changes_elsewhere(one);
+    changes_elsewhere(later);
+    teller.tell_all(&probe);
+    sleep(secs(5)).await;
+    assert_eq!(told_everything(one), [(began + MS, 1)], "not yet");
+    assert!(told_everything(later).is_empty());
+    sleep(secs(2)).await;
+    let end = began + secs(10) + MS;
+    assert_eq!(told_everything(one), [(began + MS, 1), (end, 2)]);
+    assert_eq!(told_everything(later), [(end, 2)]);
+
+    sleep(secs(20)).await;
+    let began = Instant::now();
+    teller.tell_all(&probe);
+    sleep(secs(1)).await;
+    assert_eq!(told_everything(one).last(), Some(&(began + MS, 2)));
+    assert_eq!(told_everything(one).len(), 3);
+}
+
 /// The lines with an alert that `captured` has, by the alert's name.
 fn alerts(captured: &roomler_log_capture::Captured) -> Vec<(String, String)> {
     let text = captured.text();
@@ -653,16 +727,20 @@ fn alerts(captured: &roomler_log_capture::Captured) -> Vec<(String, String)> {
     text.lines().filter_map(named).collect()
 }
 
+fn capture() -> (roomler_log_capture::Captured, roomler_log_capture::Scope) {
+    let captured = roomler_log_capture::Captured::default();
+    let to = roomler_log_capture::fmt(captured.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG);
+    (captured, roomler_log_capture::set_default(to.finish()))
+}
+
 /// A row that this server does not know keeps its network waiting for as long
 /// as it is there. That is an alert as it begins, one every ten minutes, and one
 /// as it is over, and the ones between them name the row.
 #[tokio::test(start_paused = true)]
 async fn a_network_that_waits_long_is_an_alert_every_ten_minutes() {
-    let captured = roomler_log_capture::Captured::default();
-    let to = roomler_log_capture::fmt(captured.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::DEBUG);
-    let _scope = roomler_log_capture::set_default(to.finish());
+    let (captured, _scope) = capture();
     let (teller, net) = (teller(), net());
     let probe = Probe::new(MS);
     // 1, 2, 4, 8, 16 and then every 30 seconds: 25 minutes and a little.
@@ -681,4 +759,153 @@ async fn a_network_that_waits_long_is_an_alert_every_ten_minutes() {
     }
     let each = captured.text().matches("are still not told").count();
     assert_eq!(each, 51, "every other try is a line without an alert");
+}
+
+const SKIPPED: &str = "overlay_rule_skipped";
+const SKIP_ENDED: &str = "overlay_rule_skip_ended";
+
+fn odd_rule(n: u64) -> OddRow {
+    OddRow {
+        row: Some(node(n)),
+        why: format!("as the test has {n}"),
+    }
+}
+
+/// The alerts about access rules, each with the number of its row.
+fn rule_alerts(captured: &roomler_log_capture::Captured) -> Vec<(String, u64)> {
+    let of = |line: &str| (1..10).find(|n| line.contains(&format!("row={}", node(*n).to_hex())));
+    let about_rules = alerts(captured).into_iter();
+    about_rules
+        .filter(|(name, _)| name.starts_with("overlay_rule"))
+        .map(|(name, line)| (name, of(&line).expect("the alert names its row")))
+        .collect()
+}
+
+/// An access rule that cannot be read is an alert as that begins, one every ten
+/// minutes however often its network is told, and one as it is over. Each rule
+/// has its own, and everything that changes is told meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_skipped_rule_is_an_alert_every_ten_minutes_in_a_busy_network() {
+    let (captured, _scope) = capture();
+    let (teller, net) = (teller(), net());
+    let probe = Probe::new(MS);
+    let set = |rules: &[u64]| {
+        *held(&probe.shared.odd_rules) = rules.iter().map(|n| odd_rule(*n)).collect();
+    };
+    let busy = async |seconds: u64| {
+        let mut is = 0;
+        for _ in 0..seconds {
+            is = probe.change(&teller, net);
+            sleep(Duration::from_secs(1)).await;
+        }
+        assert_eq!(probe.numbers(net).last(), Some(&is), "all of it is told");
+    };
+    busy(3).await;
+    assert!(alerts(&captured).is_empty());
+    set(&[5]);
+    busy(1_500).await;
+    let five = (SKIPPED.to_string(), 5);
+    assert_eq!(rule_alerts(&captured), vec![five.clone(); 3]);
+    assert!(alerts(&captured)[0].1.contains("as the test has 5"));
+    // Another one beside it, with a time of its own.
+    set(&[5, 6]);
+    busy(1).await;
+    assert_eq!(rule_alerts(&captured)[3..], [(SKIPPED.to_string(), 6)]);
+    set(&[6]);
+    busy(2).await;
+    assert_eq!(rule_alerts(&captured)[4..], [(SKIP_ENDED.to_string(), 5)]);
+    set(&[]);
+    busy(1_500).await;
+    assert_eq!(rule_alerts(&captured)[5..], [(SKIP_ENDED.to_string(), 6)]);
+    assert_eq!(alerts(&captured).len(), 6, "and no other alert");
+}
+
+/// Nobody hands in that such a rule was repaired. So a quiet network is read
+/// again every ten minutes while it is there, which is when its alert comes
+/// again and its end is seen, and not once more after that. A caller does not
+/// wait for the next look.
+#[tokio::test(start_paused = true)]
+async fn a_quiet_network_is_read_again_for_a_skipped_rule() {
+    let (captured, _scope) = capture();
+    let (teller, net) = (teller(), net());
+    let probe = Probe::new(MS);
+    let minutes = |n: u64| Duration::from_secs(60 * n);
+    *held(&probe.shared.odd_rules) = vec![odd_rule(5)];
+    let began = Instant::now();
+    probe.change(&teller, net);
+    sleep(minutes(5)).await;
+    let asked = Instant::now();
+    assert!(teller.settled(&probe, net).await);
+    assert_eq!(asked.elapsed(), Duration::ZERO);
+    sleep(minutes(20)).await;
+    let told = probe.told(net);
+    let at: Vec<u64> = told.iter().map(|t| (t.0 - began).as_secs() / 60).collect();
+    assert_eq!(at, [0, 10, 20]);
+    assert!(told[1].2.is_empty() && told[2].2.is_empty(), "{told:?}");
+    let five = (SKIPPED.to_string(), 5);
+    assert_eq!(rule_alerts(&captured), vec![five; 3]);
+
+    held(&probe.shared.odd_rules).clear();
+    sleep(minutes(6)).await;
+    assert_eq!(rule_alerts(&captured)[3..], [(SKIP_ENDED.to_string(), 5)]);
+    sleep(minutes(60)).await;
+    assert_eq!(probe.told(net).len(), 4);
+    assert!(!teller.desks()[&net].busy);
+}
+
+/// A look that fails is made again like every other reading, a second later and
+/// then up to half a minute apart, and not at once.
+#[tokio::test(start_paused = true)]
+async fn a_look_at_a_skipped_rule_that_fails_is_made_again() {
+    let (captured, _scope) = capture();
+    let (teller, net) = (teller(), net());
+    let probe = Probe::new(MS);
+    *held(&probe.shared.odd_rules) = vec![odd_rule(5)];
+    let began = Instant::now();
+    probe.change(&teller, net);
+    sleep(Duration::from_secs(1)).await;
+    probe.will(reading, net, &[Does::Fail; 3]);
+    sleep(Duration::from_secs(620)).await;
+    let told = probe.told(net);
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert_eq!(told[1].0 - began, Duration::from_secs(607) + 5 * MS);
+    let names: Vec<String> = alerts(&captured)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    let (not, again) = ("overlay_not_told", "overlay_told_again");
+    assert_eq!(names, [SKIPPED, not, SKIPPED, again]);
+}
+
+/// A pod with no device of the network neither says it nor looks again. A
+/// device that comes and goes does not repeat the alert, and the pod still
+/// knows when it is over.
+#[tokio::test(start_paused = true)]
+async fn a_skipped_rule_is_said_where_a_device_is() {
+    let (captured, _scope) = capture();
+    let (teller, net) = (teller(), net());
+    let probe = Probe::new(MS);
+    let away = |away: bool| probe.shared.away.store(away, Ordering::SeqCst);
+    let minutes = |n: u64| sleep(Duration::from_secs(60 * n));
+    *held(&probe.shared.odd_rules) = vec![odd_rule(5)];
+    away(true);
+    probe.change(&teller, net);
+    minutes(30).await;
+    assert_eq!(probe.told(net).len(), 1);
+    assert!(alerts(&captured).is_empty());
+    for _ in 0..3 {
+        away(false);
+        probe.change(&teller, net);
+        minutes(1).await;
+        away(true);
+        probe.change(&teller, net);
+        minutes(1).await;
+    }
+    assert_eq!(rule_alerts(&captured), [(SKIPPED.to_string(), 5)]);
+    assert_eq!(probe.told(net).len(), 7);
+    held(&probe.shared.odd_rules).clear();
+    probe.change(&teller, net);
+    minutes(1).await;
+    assert_eq!(rule_alerts(&captured)[1..], [(SKIP_ENDED.to_string(), 5)]);
+    assert!(teller.desks().is_empty(), "nobody here and nothing to note");
 }

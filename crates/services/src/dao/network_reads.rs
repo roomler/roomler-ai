@@ -13,13 +13,14 @@
 //! What stands behind a node is read by the fields that are used, and a field
 //! that one row has in a form this server does not know (a newer server wrote
 //! it, say) is that one device's affair: it counts as not there, with a
-//! warning, and the others are read. A query that fails is an error for all,
-//! and so is a network, a node or a policy that is not in such a form: without
-//! it, what is read would say something else ([`Unread`]).
+//! warning, and the others are read. An access rule that is not in such a form
+//! grants nothing, and the other rules stand ([`AccessRules`]). A query that
+//! fails is an error for all, and so is a network or a node that is not in such
+//! a form: without it, what is read would say something else ([`Unread`]).
 
 use std::collections::HashMap;
 
-use bson::{Bson, DateTime, Document, RawDocumentBuf, doc, oid::ObjectId};
+use bson::{Bson, DateTime, Document, doc, oid::ObjectId};
 use futures::TryStreamExt;
 use mongodb::Database;
 use roomler_ai_db::models::{Role, Tenant, TenantMember};
@@ -30,6 +31,7 @@ use roomler_ai_remote_control::models::{
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::base::{BaseDao, DaoError, DaoResult};
+use super::overlay_policy::AccessRules;
 use super::tenant::keep_listed;
 
 /// What a network's messages take from the row of a node's agent. `None`: the
@@ -103,14 +105,9 @@ impl NetworkReads {
         .await
     }
 
-    /// The tenant's live policies, newest first.
-    pub async fn policies(&self, tenant_id: ObjectId) -> Result<Vec<OverlayPolicy>, Unread> {
-        whole_rows(
-            &self.policies,
-            doc! { "tenant_id": tenant_id, "deleted_at": null },
-            doc! { "created_at": -1 },
-        )
-        .await
+    /// The tenant's live access rules.
+    pub async fn policies(&self, tenant_id: ObjectId) -> DaoResult<AccessRules> {
+        AccessRules::of(&self.policies, tenant_id).await
     }
 
     /// The network's assigned ranges in the order of its address space
@@ -260,19 +257,15 @@ async fn whole_rows<T>(
 where
     T: Serialize + DeserializeOwned + Unpin + Send + Sync,
 {
-    let rows = dao.collection().clone_with_type::<RawDocumentBuf>();
-    let found = rows.find(matching).sort(sort).await;
-    let mut found = found.map_err(DaoError::from)?;
-    let mut all = Vec::new();
-    while let Some(row) = found.try_next().await.map_err(DaoError::from)? {
-        let whole = bson::from_slice(row.as_bytes()).map_err(|e| Unread::OddRow {
-            collection: rows.name().to_string(),
-            row: row.get_object_id("_id").ok(),
-            why: e.to_string(),
-        })?;
-        all.push(whole);
-    }
-    Ok(all)
+    let rows = dao.find_each(matching, sort).await?.into_iter();
+    rows.map(|row| {
+        row.map_err(|odd| Unread::OddRow {
+            collection: dao.collection().name().to_string(),
+            row: odd.row,
+            why: odd.why,
+        })
+    })
+    .collect()
 }
 
 /// A whole number, however the row stores it.
