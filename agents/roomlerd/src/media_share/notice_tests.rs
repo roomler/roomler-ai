@@ -32,6 +32,13 @@ const DIALOG: OpenWait = OpenWait {
     why: WaitFor::Dialog { control: true },
 };
 
+/// #5632 — an open that waits for a dark display, as one tells it whose session had
+/// a picture (`capture::display::opens_in_the_dark`).
+const DARK: OpenWait = OpenWait {
+    gives_up_in: Duration::from_secs(60 * 60),
+    why: WaitFor::DisplayWake,
+};
+
 const NOBODY: [&str; 0] = [];
 const NOTHING: [&str; 0] = [];
 
@@ -1366,6 +1373,135 @@ async fn only_an_open_dialog_with_its_viewer_there_holds_off_the_eviction() {
         owner.force_stale();
         let second = device.connects("second");
         assert!(try_join(key, sink(second.id), 60).is_none(), "{how}");
+    }
+}
+
+/// #5632 — on Windows an open waits for a dark display, for longer than the 10 s
+/// after which a silent owner reads as dead. It holds the pump, a session's first
+/// one and one after a lost capture. A second viewer who comes in that time joins,
+/// hears what the first one hears, and waits with them: a pump of their own would
+/// wait for the same display. Nobody is `asking`, for nobody is asked.
+///
+/// The open comes back with no capture: both hear why, at once.
+///
+/// Red: a dialog alone held off the eviction, as before this cell.
+#[tokio::test]
+async fn a_viewer_who_comes_while_an_open_waits_in_the_dark_joins_it() {
+    let _s = test_serial();
+    let _input = Input::is(answer(Reach::Full, "uinput"));
+    let key = PipelineKey::FfmpegDc("TEST-5632-LATE");
+    for again in [false, true] {
+        let device = Device::new();
+        let (mut first, mut second) = (device.connects("first"), device.connects("second"));
+        first.listens().await;
+        second.listens().await;
+        let owner = Pipeline::register(key, first.id);
+        if again {
+            owner.opened(None);
+            owner.on_frame(None);
+            shows(&owner);
+        }
+        let open = first.opens(&owner);
+        open(DARK);
+        assert!(first.hears("rc:media-waiting").await, "again: {again}");
+        owner.force_stale();
+        let joined = try_join(
+            key,
+            FollowerSink {
+                control_dc: second.control_dc.clone(),
+                ..sink(second.id)
+            },
+            60,
+        );
+        assert!(
+            joined.is_some(),
+            "again: {again}: its open waits, no corpse"
+        );
+        assert!(second.hears("rc:media-waiting").await, "again: {again}");
+        assert_eq!(device.asking(), NOBODY);
+
+        // As the pump does it, after its open.
+        drop(open);
+        let refused = crate::capture::CaptureUnavailable::new(
+            crate::capture::CaptureUnavailableCode::BackendError,
+            "the display is on and refuses",
+        );
+        let own = first.control_dc.clone();
+        crate::peer::spawn_capture_unavailable_notice(first.id, own, refused.clone());
+        owner.tell_unavailable(&refused);
+        for viewer in [&mut first, &mut second] {
+            assert!(viewer.hears("rc:media-unavailable").await, "again: {again}");
+            viewer.hangs_up().await;
+        }
+        drop((joined, owner));
+    }
+}
+
+/// #5632 — a dark display holds off the eviction for as long as the owner's own
+/// open waits for it, and no longer. A pump that hangs is a corpse after 10 s:
+/// under what its own capture waits for, whose pump beats; while its capture stage
+/// opens, for that is another thread; once the open is back, counted from there;
+/// past the open's own deadline; and with its viewer gone. So with an open that
+/// waits for anything else.
+///
+/// Red: every wait for the display taken for an open's, or the open's wait left
+/// standing after it.
+#[tokio::test]
+async fn a_pump_that_hangs_over_a_dark_display_is_a_corpse_as_before() {
+    let _s = test_serial();
+    let key = PipelineKey::FfmpegDc("TEST-5632-HANGS");
+    let device = Device::new();
+    let gone = tests::lone_peer().await;
+    for how in [
+        "its own capture waits",
+        "its stage's open waits",
+        "the open is back",
+        "past the deadline",
+        "its viewer is gone",
+        "an unlock is waited for",
+    ] {
+        let first = device.connects("first");
+        let owner = Pipeline::register(key, first.id);
+        let open = first.opens(&owner);
+        match how {
+            "its own capture waits" => owner.tell_waiting(DARK),
+            "its stage's open waits" => {
+                owner.inner.lock().unwrap().stage_reopens = Some(Default::default());
+                open(DARK);
+            }
+            "past the deadline" => {
+                open(OpenWait {
+                    gives_up_in: Duration::from_millis(50),
+                    ..DARK
+                });
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            "an unlock is waited for" => open(OpenWait {
+                why: WaitFor::Unlock,
+                ..DARK
+            }),
+            _ => open(DARK),
+        }
+        let mut open = Some(open);
+        if how == "the open is back" {
+            owner.force_stale();
+            open = None;
+            let (_, left) = owner.kept_wait().expect("until the next frame");
+            assert_eq!(left, Duration::ZERO, "nobody is told to wait");
+            let second = device.connects("second");
+            assert!(
+                try_join(key, sink(second.id), 60).is_some(),
+                "the open's return is a beat"
+            );
+        }
+        if how == "its viewer is gone" {
+            owner.watch_owner_peer(&gone);
+            let _ = gone.close().await;
+        }
+        owner.force_stale();
+        let third = device.connects("third");
+        assert!(try_join(key, sink(third.id), 60).is_none(), "{how}");
+        drop((open, owner));
     }
 }
 

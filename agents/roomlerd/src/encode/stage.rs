@@ -367,8 +367,8 @@ pub(crate) trait FrameSource: Send + 'static {
     /// The capture's output cap (FR-70 M2's pin); called only when it moves.
     fn set_output_cap(&mut self, cap: Option<(u32, u32)>);
     /// The capture waits for something (a desktop, a grant): no keepalive,
-    /// unless the viewer has the picture that the wait lies over and it is not
-    /// out yet (#5632, [`crate::capture::Showing`]).
+    /// unless the viewer has a picture all the same (#5632,
+    /// [`crate::capture::WaitFor::over_a_picture`]).
     fn waits_for(&self) -> Option<crate::capture::WaitFor>;
     /// R4b's gate hold: the capture asks nothing while the gate is shut.
     fn hold(&self);
@@ -880,8 +880,8 @@ pub(crate) struct EncodeStage<O: StageOpener, S, F, L> {
     last_output_cap: Option<Option<(u32, u32)>>,
     resampler: Resampler,
     last_good: Option<Arc<Frame>>,
-    /// #5632 — the last picture, as long as a wait over it still sends it.
-    showing: crate::capture::Showing,
+    /// #5632 — [`crate::lock_overlay::cover`]'s.
+    covered: bool,
     last_capture_at: Instant,
     pace: crate::capture::pace::PaceGrid,
     skip_counter: u32,
@@ -955,7 +955,7 @@ where
             last_output_cap: None,
             resampler: Resampler::new(),
             last_good: None,
-            showing: crate::capture::Showing::default(),
+            covered: false,
             last_capture_at: now,
             pace: crate::capture::pace::PaceGrid::default(),
             skip_counter: 0,
@@ -1257,8 +1257,7 @@ where
         let (frame, real, captured_at, mut motion) = match taken {
             Taken::Frame(frame, captured_at, motion) => {
                 let frame = Arc::new(frame);
-                self.last_good = Some(frame.clone());
-                self.showing.anew();
+                (self.last_good, self.covered) = (Some(frame.clone()), false);
                 self.last_capture_at = Instant::now();
                 self.window.frames_captured += 1;
                 // FR-101 P4b-2 — a real capture, never a keepalive: the idle
@@ -1268,17 +1267,13 @@ where
             }
             Taken::Empty => {
                 self.window.frames_empty += 1;
-                if let Some(why) = self.p.source.waits_for() {
-                    // #5632 — owed: a key frame is asked for, or what sends
-                    // the picture is not there yet: an encoder, or the next.
-                    let owed = plan.stage.idr_epoch > self.seen_idr_epoch
-                        || self.resync
-                        || self.encoder.is_none()
-                        || self.dims_open.is_some();
-                    let shows = self.showing.goes_on(owed, Instant::now());
-                    if !(why.over_a_picture() && shows) {
-                        return Pass::Next;
-                    }
+                let waits = self.p.source.waits_for();
+                crate::lock_overlay::cover(&mut self.last_good, &mut self.covered, waits);
+                if self.covered && self.encoder.is_some() {
+                    self.drop_encoder(); // A fresh one comes with the display.
+                }
+                if waits.is_some_and(|why| !why.over_a_picture()) {
+                    return Pass::Next;
                 }
                 match self.last_good.clone() {
                     Some(f) if self.last_capture_at.elapsed() >= plan.stage.keepalive => {
@@ -3141,91 +3136,65 @@ mod tests {
         assert!(!run.contains(".lock()") && !run.contains("governor"));
     }
 
-    /// #5632 — the picture that a wait lies over (an unlocked computer whose
-    /// display is off) comes once, and nothing follows it from the capture. The
-    /// stage sends it as any picture that stands still until it is out, and
-    /// then nothing. Its first frame only asks for the encoder, so it is out
-    /// no sooner than an encoder is there; and a viewer that asks for a key
-    /// frame later gets the picture too. A wait over no picture sends nothing
-    /// from its start.
+    /// #5632 — a wait over a picture (an unlocked computer whose display is off) is
+    /// a word beside it, and the stage goes on as with any: with the picture that
+    /// opens its encoder, with its keepalives all along, and with a key frame for a
+    /// viewer that asks. Then the computer is locked in the dark. From then on
+    /// nothing goes out, also for a key frame that is asked for: the stage's own
+    /// picture is the lock frame, and its encoder is let go. The display comes on and the
+    /// capture is silent: the lock frame goes out, as a key frame.
     ///
-    /// Red: in `pass`, every wait silent (the encoder never opens), none
-    /// (it never ends), the missing encoder or the asked key frame not owed.
+    /// Red: in `pass`, every wait silent, or none; `cover` left out; the encoder
+    /// kept.
     #[test]
-    fn the_picture_a_wait_lies_over_is_sent_until_it_is_out_and_no_longer() {
-        use crate::capture::{Showing, WaitFor};
-        /// Passes for `time`: how many frames were encoded, and when the last.
-        fn encodes_in(r: &mut Rig, time: Duration) -> (usize, Duration) {
+    fn a_wait_over_a_picture_sends_on_and_a_lock_in_the_dark_sends_nothing() {
+        use crate::capture::WaitFor;
+        /// Passes for `time`: how many frames were encoded.
+        fn encodes_in(r: &mut Rig, time: Duration) -> usize {
             let (from, before) = (Instant::now(), r.log.lock().unwrap().encodes.len());
-            let (mut seen, mut last) = (before, Duration::ZERO);
             while from.elapsed() < time {
                 r.pass();
                 r.events();
-                let now = r.log.lock().unwrap().encodes.len();
-                if now != seen {
-                    (seen, last) = (now, from.elapsed());
-                }
             }
-            (seen - before, last)
+            r.log.lock().unwrap().encodes.len() - before
         }
+        let waits = |r: &Rig, why| *r.source.waits.lock().unwrap() = why;
         let spell = Duration::from_millis(500);
-        // A busy machine may be late by as much. One that never ends is seen all
-        // the same: it still encodes at the end of `over`.
-        let late = Duration::from_secs(2);
-        let over = Showing::FOR + late + spell * 2;
-        let out = |last: Duration| last + spell >= Showing::FOR && last <= Showing::FOR + late;
-
         let mut r = Rig::new(true);
         r.publish(|p| p.stage.keepalive = Duration::from_millis(20));
-        *r.source.waits.lock().unwrap() = Some(WaitFor::DisplayOld);
-        r.pass();
-        let ev = r.events();
-        let [StageEvent::OpenAsked(ask)] = ev.as_slice() else {
-            panic!("no ask: {ev:?}");
-        };
-        let (n, dims) = (ask.ask, ask.dims);
+        waits(&r, Some(WaitFor::DisplayOld));
+        r.open_at(3_000_000);
         r.source.empty.store(true, Ordering::Relaxed);
-        // The answer is longer in coming than the picture is sent for.
-        assert_eq!(encodes_in(&mut r, over).0, 0, "no encoder yet");
-        r.publish(|p| {
-            p.stage.open_ask = n;
-            p.stage.open_for = dims;
-            p.stage.open_bps = 3_000_000;
-        });
-        let (frames, last) = encodes_in(&mut r, over);
-        assert!(frames >= 5, "the picture and its keepalives: {frames}");
-        assert!(out(last), "the last one after {last:?}");
-        assert_eq!(encodes_in(&mut r, spell).0, 0, "and then nothing");
-
-        // A viewer that joined asks for its key frame.
+        for _ in 0..6 {
+            assert!(encodes_in(&mut r, spell) >= 5, "the keepalives go on");
+        }
         let before = r.log.lock().unwrap().encodes.len();
         r.publish(|p| p.stage.idr_epoch += 1);
-        let (frames, last) = encodes_in(&mut r, over);
-        assert!(frames >= 5 && out(last), "{frames} until {last:?}");
+        assert!(encodes_in(&mut r, spell) >= 5);
         assert!(r.log.lock().unwrap().encodes[before], "a key frame first");
+        let picture = r.stage.last_good.clone().expect("the picture");
 
-        // One is asked for every second: the picture is sent on and on. That
-        // its word does not wait for the end of it is the shell's own cell
-        // (`a_picture_that_is_sent_on_and_on_gets_its_word`).
-        let second = Duration::from_secs(1);
-        for ask in 1..=5 {
-            r.publish(|p| p.stage.idr_epoch += 1);
-            let (frames, last) = encodes_in(&mut r, second);
-            assert!(
-                frames >= 5 && last >= second / 2,
-                "{ask}: {frames}, {last:?}"
-            );
-        }
-        let (_, last) = encodes_in(&mut r, over);
-        assert!(last <= Showing::FOR, "and then no longer: {last:?}");
+        waits(&r, Some(WaitFor::DisplayWake));
+        r.publish(|p| p.stage.idr_epoch += 1);
+        assert_eq!(encodes_in(&mut r, spell), 0);
+        assert!(r.stage.encoder.is_none());
+        let covered = r.stage.last_good.clone().expect("a size to go on with");
+        assert!(!Arc::ptr_eq(&covered, &picture) && !covered.cpu().is_empty());
+        assert_eq!((covered.width, covered.height), FHD);
 
-        // Locked under it: no picture goes with that wait.
-        *r.source.waits.lock().unwrap() = Some(WaitFor::DisplayWake);
-        r.source.empty.store(false, Ordering::Relaxed);
-        r.pass();
-        r.source.empty.store(true, Ordering::Relaxed);
-        r.events();
-        assert_eq!(encodes_in(&mut r, spell).0, 0);
+        waits(&r, None);
+        let (opens, before) = {
+            let log = r.log.lock().unwrap();
+            (log.opens.len(), log.encodes.len())
+        };
+        r.publish(|p| p.stage.open_ask += 1);
+        assert!(encodes_in(&mut r, spell) >= 5);
+        let log = r.log.lock().unwrap();
+        assert_eq!(log.opens.len(), opens + 1, "a fresh encoder");
+        assert!(log.encodes[before], "asked for, and not given before");
+        drop(log);
+        let sent = r.stage.last_good.clone().expect("the lock frame");
+        assert!(Arc::ptr_eq(&covered, &sent));
     }
 
     /// #5632 — a capture that waits on its host gets no keepalive, because the
@@ -3243,7 +3212,7 @@ mod tests {
     /// sends nothing), or every wait left out (`1` sends keepalives).
     #[test]
     fn a_wait_that_nobody_is_told_of_keeps_the_keepalives() {
-        /// One frame, and then a display that is off. It counts its asks.
+        /// One frame, and then a session in the background. It counts its asks.
         struct Dark(Option<Frame>, bool, Arc<AtomicU64>);
         #[async_trait::async_trait]
         impl crate::capture::ScreenCapture for Dark {
@@ -3261,7 +3230,7 @@ mod tests {
                 None
             }
             fn waits_for(&self) -> Option<crate::capture::WaitFor> {
-                self.1.then_some(crate::capture::WaitFor::DisplayWake)
+                self.1.then_some(crate::capture::WaitFor::SessionAway)
             }
         }
 
@@ -3365,6 +3334,7 @@ mod tests {
             ("impl StageReader {", "due"),
             ("impl Shared {", "command"),
             ("impl Shared {", "facts"),
+            ("impl Shared {", "waits_for"),
             ("impl<T> LatestSlot<T> {", "take_blocking"),
             ("impl<T> LatestSlot<T> {", "withhold"),
             ("impl<T> LatestSlot<T> {", "is_closed"),

@@ -1227,12 +1227,11 @@ export interface RcMediaWaiting {
   deadlineMs: number
   /** The operator-facing sentence, composed by the agent. May be empty. */
   hint: string
-  /** #5632 — the picture on the stage is the last one the agent had: an
-   *  unlocked Windows computer whose display is off. It may be old, or not. So
-   *  the notice says that, and lies over it as a band that leaves it readable.
-   *  No frame ends it, because one from before it may come late on a slow
-   *  link: only the agent's `rc:media-live` does, or the session's end.
-   *  An older agent never says it. */
+  /** #5632 — there is a picture all the same: an unlocked Windows computer
+   *  whose display is off. Its frames go on, and some of what they show stands
+   *  still. So the notice says that the picture may be old, and lies over it as a
+   *  band that leaves it readable. No frame ends it: only the agent's
+   *  `rc:media-live` does, or the session's end. An older agent never says it. */
   shown?: boolean
 }
 
@@ -1249,16 +1248,10 @@ export function agentIsWaiting(waiting: RcMediaWaiting | null, nowMs: number): b
 
 /** #5632 — does what the agent waits for hold the watchdog back? A wait with no
  *  picture does, until its deadline: silence is what it means. The notice over a
- *  picture (`shown`) does only once this session has shown one. Without it the
- *  picture was lost, or could not be decoded, and nothing but the watchdog's key
- *  frame, or a new session, brings it: the band would lie over an empty stage for
- *  the notice's whole hour. */
-export function waitRestsTheWatch(
-  waiting: RcMediaWaiting | null,
-  sessionPainted: boolean,
-  nowMs: number,
-): boolean {
-  return agentIsWaiting(waiting, nowMs) && (sessionPainted || waiting?.shown !== true)
+ *  picture (`shown`) does not: under it the agent sends as ever, a still screen's
+ *  keepalives too, so a silence is a stall. */
+export function waitRestsTheWatch(waiting: RcMediaWaiting | null, nowMs: number): boolean {
+  return agentIsWaiting(waiting, nowMs) && waiting?.shown !== true
 }
 
 /** FR-93 P5j — the wait a redial keeps on screen. A computer that said it was
@@ -1415,7 +1408,7 @@ export function mediaWaitingHint(
   if (waiting.for === 'display_wake' && waiting.shown) {
     return inputGranted
       ? 'Move the mouse or press a key to wake it.'
-      : 'This session only views the computer. A change on its screen shows by itself.'
+      : 'This session only views the computer, so it cannot wake it.'
   }
   if (waiting.for === 'display_wake' && !inputGranted) {
     return (
@@ -5389,7 +5382,7 @@ export function useRemoteControl(
       // deadline: a re-created session would only hand the person's answer to
       // a session this viewer no longer shows.
       const agentSaidNoPixels =
-        mediaUnavailable.value !== null || waitRestsTheWatch(mediaWaiting.value, sessionPainted, Date.now())
+        mediaUnavailable.value !== null || waitRestsTheWatch(mediaWaiting.value, Date.now())
       stallTicks = nextStallTicks(stallTicks, advanced, agentSaidNoPixels)
       // FR-135 R2 — the first picture ends what the page said about having none.
       mediaSilent.value = nextMediaSilent(mediaSilent.value, advanced, sessionPainted, mediaPlan.value !== null, stallTicks)

@@ -47,8 +47,8 @@ const OLD: RcMediaWaiting = {
   deadlineMs: 60_000,
   shown: true,
   hint:
-    "This computer's display is off, so the picture may be old. Moving the mouse or pressing a key wakes it, from " +
-    'this viewer when it controls the computer, or at the computer itself. A change on its screen shows by itself.',
+    "This computer's display is off, so the picture, or a part of it, may be old. Moving the mouse or pressing a " +
+    'key wakes it, from this viewer when it controls the computer, or at the computer itself.',
 }
 
 function mounted(waiting: RcMediaWaiting, inputGranted: boolean) {
@@ -90,7 +90,7 @@ describe('#5632: the notice over a display that is off', () => {
   it('over a picture says first that it may be old, in two short sentences', () => {
     for (const [granted, then] of [
       [true, 'Move the mouse or press a key to wake it.'],
-      [false, 'This session only views the computer. A change on its screen shows by itself.'],
+      [false, 'This session only views the computer, so it cannot wake it.'],
     ] as const) {
       const wrapper = mounted(OLD, granted)
       const said = wrapper.findAll('p').map((p) => p.text())

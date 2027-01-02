@@ -198,9 +198,22 @@ fn bake_cursor(request: PointerRequest, env_escape_hatch: bool) -> bool {
     request == PointerRequest::InFrame || env_escape_hatch
 }
 
-/// The worker of the last open that gave it up.
-fn late() -> std::sync::MutexGuard<'static, Option<thread::JoinHandle<()>>> {
-    static LATE: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
+/// The workers that an open gave up, of every session.
+struct Late(Vec<thread::JoinHandle<()>>);
+
+impl Late {
+    fn add(&mut self, worker: thread::JoinHandle<()>) {
+        self.0.retain(|worker| !worker.is_finished());
+        self.0.push(worker);
+    }
+
+    fn any(&self) -> bool {
+        self.0.iter().any(|worker| !worker.is_finished())
+    }
+}
+
+fn late() -> std::sync::MutexGuard<'static, Late> {
+    static LATE: Mutex<Late> = Mutex::new(Late(Vec::new()));
     LATE.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -209,7 +222,7 @@ fn late() -> std::sync::MutexGuard<'static, Option<thread::JoinHandle<()>>> {
 /// again and again in the dark (`display::opens_in_the_dark`) starts none beside
 /// it.
 pub(super) fn a_worker_is_late() -> bool {
-    late().as_ref().is_some_and(|worker| !worker.is_finished())
+    late().any()
 }
 
 /// The worker gave no ready-ack within the open's 2 s: it may still be setting
@@ -349,7 +362,7 @@ impl WgcCapture {
                 // #5632 — nobody takes its frames any more: once it is set up,
                 // its loop ends at the first look.
                 shutdown.store(true, std::sync::atomic::Ordering::Release);
-                *late() = Some(worker);
+                late().add(worker);
                 return Err(AckTimeout.into());
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -1291,6 +1304,40 @@ fn pin_mta() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5632 — two sessions, and WGC hangs for both. The worker of the second open
+    /// ends, the first one's does not: it is still late.
+    ///
+    /// Red: the last one alone kept.
+    #[test]
+    fn a_late_worker_is_not_forgotten_for_a_later_one() {
+        let hangs = || {
+            let (go, goes) = std::sync::mpsc::channel::<()>();
+            (go, thread::spawn(move || _ = goes.recv()))
+        };
+        let ends = |late: &Late, left: usize| {
+            let from = Instant::now();
+            while late.0.iter().filter(|w| !w.is_finished()).count() > left {
+                assert!(from.elapsed() < Duration::from_secs(20), "it never ends");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let mut late = Late(Vec::new());
+        assert!(!late.any());
+        let ((first, one), (second, two)) = (hangs(), hangs());
+        late.add(one);
+        late.add(two);
+        drop(second);
+        ends(&late, 1);
+        assert!(late.any(), "the first one's");
+        drop(first);
+        ends(&late, 0);
+        assert!(!late.any());
+        let (third, three) = hangs();
+        late.add(three);
+        assert_eq!(late.0.len(), 1, "the ones that ended are let go");
+        drop(third);
+    }
 
     /// FR-135 R12 (FR-167 #4996) — off the stage's path the worker keeps its
     /// literal 100 ms sleep between shutdown checks; the wake exists only on

@@ -1097,163 +1097,96 @@ an `exec` must not light the screen. The two log lines that show it working:
 (`was_asleep=true`), then `capture: the first frame after waking the display`.
 A locked Mac wakes to its lock screen, which is what the viewer sees.
 
-⚠️ **A Windows display that is off may hand out its last picture, and says
-nothing** (#5632). Windows may draw nothing more for it. Desktop Duplication is
-refused or silent, and GDI goes on answering each ask with the whole frame it last
-had, so a viewer saw a lock screen whose clock stood still, sent as live video. Windows
-says whether the display of a session is on (`GUID_SESSION_DISPLAY_STATUS`), and
-a session's capture on Windows opens with that
-(`agents/roomlerd/src/capture/display.rs`, `opening`) and runs behind a
-`DisplayGate`:
+⚠️ **With a Windows display off, some of its picture goes on and some stands still**
+(#5632). On Windows 11 one picture held two programs' windows that were right to the
+second, a browser's page as it stood when the display went off, and the taskbar's clock
+at that minute. So a change proves nothing for the rest of the picture, and no rule here
+tries to tell an old picture from a live one. Windows does say whether the display of a
+session is on (`GUID_SESSION_DISPLAY_STATUS`), and that word alone counts. A session's
+capture on Windows opens with it (`agents/roomlerd/src/capture/display.rs`, `opening`)
+and runs behind a `DisplayGate`:
 
 | the display | the computer | what happens |
 |---|---|---|
 | off, when a session's first capture opens | locked, or at its sign-in screen | turned on, once: `SetThreadExecutionState(ES_DISPLAY_REQUIRED)`, 13 to 66 ms in the lab. No input is made and nothing is unlocked |
 | on | locked, or at its sign-in screen | kept on while a session's capture runs: one `PowerRequestDisplayRequired` a process, which Windows drops itself when the process dies |
-| off | unlocked, or its lock cannot be read | neither. An unlocked computer is not woken and not held |
-| off | locked, at its sign-in screen, or its lock cannot be read | no frame goes out. The viewer is told after 2 s (`rc:media-waiting`, `display_wake`), and the first live frame takes the notice away |
-| off | unlocked | its picture goes out once, and the viewer is told over it that it may be old (the same message, with `shown`), until it hears `rc:media-live` |
-| off, and the picture goes on all the same | any | the frames go on: that picture is live |
+| off | unlocked | the session goes on as with the display on, frames and keepalives at their own rate, and the viewer is told over the picture that it, or a part of it, may be old (`rc:media-waiting`, `display_wake`, with `shown`), until it hears `rc:media-live` |
+| off | locked, at its sign-in screen, or its lock not known | the viewer gets no picture, and after 2 s is told what wakes the computer (the same message without `shown`). The first live frame takes the notice away |
 | Windows does not say | any | as before #5632 |
 
-- **"Off" is a hint that the picture may be old; a picture that goes on is the
-  proof that it is not.** Windows Server 2022 and 2025 and Windows 11 went on drawing
-  an unlocked desktop in the dark, as GDI read it (hosted computers, each with a
-  virtual display, 2027-01-02). No other hardware was read. So the capture behind a
-  dark display is looked at once a second. A picture that changes between two looks,
-  on the same capture arm and at the same size, is live: the frames go on, for every
-  capture that runs beside it, and one log line says so. Every pixel counts
-  (`every_pixel`, 5 to 7 ms a look at 3840x2160 on hosted computers), because one
-  typed letter may be all there is to see. The first 3 s prove nothing. And a capture
-  that draws the pointer into its frames proves nothing at all, for the pointer may
-  have moved over an old picture: that is WGC
-  under `ROOMLERD_WGC_CURSOR=1`, or on a Windows before 2004, which has no switch for
-  it. Each of its pictures goes out, and the notice stays. Desktop Duplication and GDI
-  draw none.
-- **A look that fails proves nothing either**, and its error stays in the gate: a
-  display that is going off would start a reopen after the other. After ten in a row
-  (`FAILED_LOOKS`) the error goes to the pump, which opens the capture again at its own
-  pace: a duplication that died in the dark, at a change of the resolution for example,
-  answers no look any more. The viewer's notice stands through that, and a reopen wakes
-  nothing. Where the looks of the new capture fail too, there is no new picture to be
-  had, and after 2 s the viewer is told so, as on a locked computer.
-- **A still desktop of an unlocked computer may be the right picture or an old one**,
-  and nothing tells them apart without a change. So the viewer gets it, and the notice
-  lies over it: nobody has less than without this module, and nothing old passes for
-  live. Each different picture of a dark goes out once, because the last one that
-  Windows drew can come a look after the first. Its sender then goes on with it as with
-  any picture that stands still (`capture::Showing`, 2 s of its own keepalives): an
-  encoder holds a frame back, and a picture sent smaller than the screen is sent in
-  full once it has settled. The time counts only while frames can really leave, and a
-  key frame that is asked for, by a viewer that joins for example, begins it anew. The
-  notice follows at once.
-- **The notice does not wait for the end of that.** On a path that loses frames, or
-  for a page that drops them, a key frame may be asked for more often than every 2 s,
-  and the picture is sent on and on. So the word goes out 3 s after the capture first
-  waited over that picture, sent still or not (`CaptureWait::WORD_WITHIN`, `peer.rs`),
-  and with a slow pass within 4 s. It is said once, the sending goes on beside it, and
-  another picture of the same dark does not begin it anew. A pass that ends at the shut
-  gate asks for it too (`at_gate`). Only what holds a whole pass holds the word with
-  it: an encoder that opens, or `dc_sink`'s wait for the frame on the wire (off by
-  default).
-- **A viewer that joins while the notice stands hears it at once**, before its first
-  picture, also where another picture of the same dark went out since it was said
-  (`media_share::Pipeline::on_frame` asks what the capture still waits for). In that moment the band stands over an empty stage, and the picture then
-  comes under it. If none comes, lost on the way or not decoded, the page does what it
-  does for any silence: a key frame asked for after 6 s, a new session after 10. Under
-  this notice its watchdog rests only once the session has shown a picture
-  (`waitRestsTheWatch`, `useRemoteControl.ts`). The notice does not start the ladder of
-  the redials again, so session after session without a picture waits longer, up to
-  8 s. It is no dead air: the word came over the control channel, so no network is
-  blamed.
-- **No frame ends that notice.** On a slow path one from before it comes at any time
-  after it, and would pass for live. So the page keeps it until the daemon says
-  `rc:media-live`, or the session ends (`mediaWaitingAfterTick`,
-  `useRemoteControl.ts`). The daemon says that at the first frame of a display that is
-  not dark, or whose picture goes on, and without a frame once the capture has waited
-  for nothing for 1 s: the display is on, and nothing moved. A capture that was asked
-  nothing yet waits for nothing either, and a shut gate can put its first ask off for
-  long. So a pump says it only once its own capture gave a frame or waited
-  (`CaptureWait::spoke`), and a capture stage that opened its capture again keeps the
-  old one's wait until the new one has answered (`capture/stage.rs`, `reopen`). Who was told is kept by
-  session (`peer/old_picture.rs`), because a codec that is switched in the dark brings
-  another pump, and a viewer that shares the picture has none of its own. A notice that
-  still waits for the control channel is dropped there once a later word is due.
-- **What no rule here can tell:** Windows never says "on", the screen is lit all the
-  same, and nothing on it changes. Then the picture is right and the notice stays over
-  it, until something changes.
-- **The page** shows that notice as a band at the top of the picture, *This picture
-  may be old: the display is asleep*, and as an overlay over the whole stage where no
-  picture was sent. An older page knows neither `shown` nor `rc:media-live`. It lays the
-  overlay over the picture too, half transparent, with the daemon's sentence, which says
-  the same, and a frame ends it there. The daemon says the notice once more 2 s after
-  the picture's last frame for that page; a frame that comes later still takes it away,
-  and so does each one of a picture that is sent on and on. So the page goes out before
-  the daemon.
+- **One place decides** what goes out of a dark display (`Now::dark`). Nothing but
+  Windows' "on" ends the notice over a picture. Where Windows never says it although
+  the screen is lit, the notice stays for the whole session.
+- **A wholly black picture of the dark is none.** Desktop Duplication hands one out as
+  the display goes off, and on Windows Server 2025 and Windows 11 nothing after it,
+  while GDI reads the screen all the time. So the viewer keeps the picture it has, or
+  hears that there is none yet. And the SYSTEM worker does not count that picture as a
+  delivery, so GDI comes within 2 s, as where the duplication is silent, and it stays
+  until the display is on (`system_context/capture_pump.rs`). The same counts for the
+  first picture of a duplication that opens within 5 s after the "on". Otherwise a
+  black window of a lit display is a picture, and so is what GDI says is black.
+- **The notice over a picture** is said at the first frame or empty that reads the dark
+  display, once, and again before its hour runs out (`CaptureWait::says_old`,
+  `peer.rs`). A viewer that joins hears it at once. No frame ends it on the page
+  (`mediaWaitingAfterTick`, `useRemoteControl.ts`): the daemon says `rc:media-live` at
+  the first frame of a display that is on, or without one after the capture has waited
+  for nothing for 1 s. Who was told is kept by session (`peer/old_picture.rs`), because
+  a codec that is switched in the dark brings another pump, and a viewer that shares the
+  picture has none of its own.
+- **Under it everything else is as with the display on.** The page's watchdog runs, and
+  a silent owner's followers go to a pump of their own. A still screen costs the same
+  keepalives all night.
+- **On a locked computer whose display is off the viewer gets no picture and is told
+  what wakes it**, also where it is locked in the dark (`lock_overlay::cover`). After the
+  "on" the capture is asked half a second later, when the screen is drawn, and the
+  encoders open anew. Of an unlocked computer the first frame after the "on" can still be
+  partly old, for about 0.3 s.
 - **An open that finds no capture in the dark waits** (`opens_in_the_dark`). Where the
   per-user worker has Desktop Duplication alone, a dark display can refuse it until it
-  is on. Such an open gave up for good: the session stayed without a picture after the
-  display was on. Now it tries again, one try at a time and every 5 s, off the runtime's
-  threads, and the viewer is told what it waits for. It ends with the capture that opens,
-  with the session, in the middle of a try too, or 5 s after the display is on, with the
-  open's own reason as before. It wakes nothing and holds nothing, and the log has one
-  line at its beginning and one at its end. A session that had a picture waits as long as
-  the dark lasts. A session's first open waits 60 s at most, and says at once that there is
-  no picture where there is no output at all (scrap's `NotFound`, `capture::NO_OUTPUT`).
-  The track pump's opens name no session, so they count as one. The SYSTEM worker does not
-  wait: GDI gives it a picture in the dark.
-- **A recording** opens its own capture, without the gate: it holds what Windows hands
-  out, as before, and nothing in it says that the display was off.
-- **The proof belongs to that "off" and to the lock it was made under.** Locked in
-  the dark, Windows Server drew nothing more: its picture was black from the lock on
-  (the same computers). Locked while lit, the old lock screen stayed, and would go
-  out as live. So another word of Windows ends the proof, and so does another reading
-  of the lock or of the desktop that input is on (a lock, a UAC prompt, a screen
-  saver with a desktop of its own). Then the dark is looked at anew. While nothing
-  reads the lock, no change is a proof. A computer that locks in the middle of a
-  session is not woken for it: the viewer gets the notice.
-- **A look may take the only new picture.** Desktop Duplication hands out changes
-  alone. Silent in the dark, it can have one as Windows composes again, before the
-  word "on" has arrived, and a look takes it. So the last look's picture is kept, one
-  frame, in memory of its own. Where no live frame follows the "on" within 3 s, the
-  screen stands still since that look, and its picture goes out whole instead of the
-  pump's own last one from before the dark. A live frame drops it, and so do another
-  capture arm and the next dark.
-- **Every pump tells.** The track pump, both data-channel pumps and the encode
-  stage's shell (`peer/encode_stage.rs`, `on_tick`), each with the viewers that
-  share its pipeline.
-- **Who wakes.** Only the SYSTEM worker, for a session's first capture. A capture
-  that opens beside another, or within 15 s of the last one's end, is a second
-  viewer or a reopen. An `exec`, an SSH session, a tunnel and a recording's own
-  capture open nothing here.
-- **Off in the middle of a session**, switched off by a person for example, stays
-  off. The viewer's own mouse or a key wakes it, as at the computer. The notice stops
-  neither, and it tells a viewer who may not send input only that the picture
-  comes back by itself (`mediaWaitingHint`, `useRemoteControl.ts`).
-- **The hold follows the lock**, read every 500 ms by FR-164's monitor: a lock in
-  the middle of a session takes it, an unlock lets go of it, the next lock takes
-  it again. That reading has no word for the sign-in screen with nobody signed
-  in, so there the session's account is asked beside it.
-- **A per-user install** neither wakes nor holds. Its padlock (§5.1d) stands while
-  the computer is locked, and the notice where it is unlocked and dark.
+  is on. It tries again, one try at a time and every 5 s, off the runtime's threads, and
+  the viewer is told what it waits for. It ends with the capture that opens, with its
+  session, or 5 s after the display is on, with the open's own reason. A session that had
+  a picture waits as long as the dark lasts, and a viewer who comes meanwhile joins it
+  (`docs/multi-org.md`). A session's first open waits 60 s at most, and not at all where
+  there is no output (`capture::NO_OUTPUT`). The SYSTEM worker does not wait: GDI gives
+  it a picture. Where a pump's own reopen ends without a capture, its viewers hear why,
+  as at a first open (`says_why_none`).
+- **A reopen lets go of the old capture first** (`capture::pace::dc_let_go`), or the old
+  one would hold the duplication that the new one asks for. And the hold of the display
+  and the watch of the lock outlive a capture by 15 s, so a reopen finds both as they
+  were (`Shared::end`).
+- **Who wakes.** Only the SYSTEM worker, for a session's first capture. A capture that
+  opens beside another, or within 15 s of the last one's end, is a second viewer or a
+  reopen. An `exec`, an SSH session, a tunnel and a recording's own capture open nothing
+  here. A recording holds what Windows hands out, and nothing in it says that the display
+  was off.
+- **Off in the middle of a session**, the display stays off. The viewer's own mouse or a
+  key wakes it, as at the computer. The notice stops neither, and it does not ask for
+  them where the viewer may send no input (`mediaWaitingHint`, `useRemoteControl.ts`).
+- **The hold follows the lock**: a lock in the middle of a session takes it, an unlock
+  lets go of it, the next lock takes it again. The lock's reading has no word for the
+  sign-in screen with nobody signed in, so there the session's account is asked beside
+  it. A per-user install neither wakes nor holds; its padlock (§5.1d) comes with the
+  display.
+- **The page** shows the notice over a picture as a band at its top, *This picture may be
+  old: the display is asleep*, and the other one as an overlay over the whole stage. An
+  older page knows neither `shown` nor `rc:media-live`, and its notice ends with the next
+  frame. So the page goes out before the daemon.
+- **A capture that fails in the dark** at every ask is opened again at the pump's own
+  pace, 10 s at the slowest, with one warning each time.
 - **Kill switch:** `ROOMLERD_WIN_DISPLAY_WAKE=0` is all of it off. With
-  `ROOMLERD_MEDIA_WAITING=0` no viewer could be told, so the frames go on as
-  before; the wake and the hold stay.
+  `ROOMLERD_MEDIA_WAITING=0` no viewer could be told, so the frames go on as before; the
+  wake and the hold stay.
 
-The lines that show it: `capture: the display was off and the computer locked, or
-at its sign-in screen; turned on for a viewer` (`on=true`), `power: a viewer is
-watching a locked computer`, where it does not read as locked `it is not woken,
-and the viewer is told`, where its picture is sent `the computer is unlocked and its
-display is off; its picture goes out once`, where the picture goes on in the dark
-`the display is off, but its picture goes on, so it is live`, and where the last
-look's picture went out `nothing has changed since the last look at the dark display`.
-As the notice over a picture ends: `the picture is live again; telling the viewer`.
-Where the capture only fails: `no look at it succeeds; the pump opens the capture
-again`. An open that waits: `the display is off and no capture opens`, and at its end
-`the open no longer waits for the dark display`, with `end`, the seconds and the tries.
-The rules are tested in `capture::display::tests` and `peer::old_picture::tests`, on
-every OS. No cell reaches the
-Windows calls.
+The lines that show it: `capture: the display was off and the computer locked, or at its
+sign-in screen; turned on for a viewer` (`on=true`), `power: a viewer is watching a locked
+computer`, `it is not woken, and the viewer is told`, `the display is off and the computer
+unlocked; its frames go on`, `the computer does not read as unlocked; no frame goes out`,
+and at the end `the display is no longer dark`. As the notice over a picture ends: `the
+picture is live again; telling the viewer`. An open that waits: `the display is off and no
+capture opens`, and `the open no longer waits for the dark display`, with `end`, the
+seconds and the tries. The rules are tested in `capture::display::tests` and
+`peer::old_picture::tests`, on every OS. No cell reaches the Windows calls.
 
 ⚠️ **A `CGDisplayStream` is released only after it reports `Stopped`.**
 `CGDisplayStreamStop` is asynchronous, and upstream scrap released the stream

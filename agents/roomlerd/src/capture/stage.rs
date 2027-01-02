@@ -796,6 +796,15 @@ impl Shared {
         *lock(&self.facts)
     }
 
+    /// What the capture waits for, for who reads the stage. #5632 — the facts are of
+    /// the last ask, so on Windows the lock of now counts beside them.
+    fn waits_for(&self) -> Option<WaitFor> {
+        let waits = self.facts().waits_for;
+        #[cfg(any(target_os = "windows", test))]
+        let waits = super::display::by_now(waits);
+        waits
+    }
+
     fn wait_ended(&self, within: Duration) -> bool {
         let deadline = Instant::now() + within;
         let mut ended = lock(&self.ended);
@@ -1010,7 +1019,7 @@ impl StageReader {
 
     /// What the capture waits for ([`ScreenCapture::waits_for`]).
     pub fn waits_for(&self) -> Option<WaitFor> {
-        self.shared.facts().waits_for
+        self.shared.waits_for()
     }
 
     /// [`Stage::hold`].
@@ -1128,7 +1137,10 @@ impl ScreenCapture for StagedCapture {
     }
 
     fn waits_for(&self) -> Option<WaitFor> {
-        self.shared.facts().waits_for
+        if self.unavailable.is_some() {
+            return None;
+        }
+        self.shared.waits_for()
     }
 
     fn unavailable(&self) -> Option<&CaptureUnavailable> {
@@ -1441,6 +1453,14 @@ impl Run {
         (self.ladder)(from, to, why);
     }
 
+    /// What the slot holds goes to nobody.
+    fn drain(&mut self) {
+        self.released_at = None;
+        let drained = self.shared.slot.drain();
+        let lost = drained.map_or(0, |s| s.replaced.saturating_add(1));
+        self.shared.drained.fetch_add(lost, Ordering::Relaxed);
+    }
+
     /// The capture says the screen is as it was: a frame withheld when the
     /// gate opened is the screen now, and goes to the pump stamped now.
     fn hand_over_withheld(&mut self) {
@@ -1624,6 +1644,12 @@ impl Run {
                     // fresh one. A parked capture keeps it until it wakes,
                     // except one whose viewer is to have its last picture
                     // (#5632).
+                    if cfg!(any(target_os = "windows", test))
+                        && why == WaitWhy::Parked(WaitFor::DisplayWake)
+                    {
+                        // #5632 — a dark display of a locked Windows computer.
+                        self.drain();
+                    }
                     let goes_out = match why {
                         WaitWhy::AtOnce => true,
                         WaitWhy::Parked(why) => why.over_a_picture(),
@@ -1741,10 +1767,7 @@ impl Run {
         // reopen comes here: a lost capture, again after a reopen too, and
         // the transport flip's `reopen_at`. FR-167 #5036 — what it drops is
         // counted for the pump's heartbeat: the frame and those it replaced.
-        self.released_at = None;
-        let drained = self.shared.slot.drain();
-        let lost = drained.map_or(0, |s| s.replaced.saturating_add(1));
-        self.shared.drained.fetch_add(lost, Ordering::Relaxed);
+        self.drain();
         drop(old);
         let stop = self.shared.stop.clone();
         if let Some(backoff) = backoff {
@@ -3376,6 +3399,10 @@ mod tests {
             capture.unavailable().map(|r| r.code),
             Some(CaptureUnavailableCode::Permission)
         );
+        // #5632 — and it waits for no display.
+        let words = crate::capture::display::words_are_mine();
+        words.locked_in_the_dark();
+        assert_eq!(capture.waits_for(), None);
         assert_eq!(
             *lock(&seen.ladder),
             vec![("fake".to_string(), "none".to_string())]
@@ -3780,12 +3807,13 @@ mod tests {
         drop((capture, stage));
     }
 
-    /// #5632 — the last picture of an unlocked computer whose display is off,
-    /// kept through the hold while the capture says that it waits: no fresh one
-    /// will come, and the viewer is to have that one, so it goes to the pump. In
-    /// every other wait it stays until the capture wakes.
+    /// #5632 — a frame kept through the hold, and the display is off. Where the
+    /// computer is unlocked it goes to the pump, as with the display on. Where it
+    /// does not read as unlocked it goes to nobody, not once the display is on
+    /// either.
     ///
-    /// Red: in `run`, a parked capture's frame never handed over, or always.
+    /// Red: in `run`, a parked capture's frame never handed over, always, or left
+    /// in the slot.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_kept_frame_goes_over_in_a_wait_that_lies_over_a_picture_alone() {
         for (why, goes) in [(WaitFor::DisplayOld, true), (WaitFor::DisplayWake, false)] {
@@ -3808,6 +3836,44 @@ mod tests {
             stage.pace(None);
             let got = ask_until(&mut capture, ms(700), is_frame).await;
             assert_eq!(matches!(got, Ok(Some(_))), goes, "{why:?}");
+            *lock(&seen.waits) = None;
+            let got = ask_until(&mut capture, ms(700), is_frame).await;
+            assert!(!matches!(got, Ok(Some(_))), "{why:?}: and no more of it");
+            drop((capture, stage));
+        }
+    }
+
+    /// #5632 — a stage asks nothing while its gate is shut, so what its capture
+    /// waits for is as it was at the last ask: of an unlocked dark display, or of one
+    /// that was on. The computer is locked in the dark meanwhile: who reads the
+    /// stage hears of that.
+    ///
+    /// Red: `waits_for` from the facts alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lock_in_the_dark_reaches_who_reads_a_stage_whose_gate_is_shut() {
+        for waits in [Some(WaitFor::DisplayOld), None] {
+            let words = crate::capture::display::words_are_mine();
+            let seen = Arc::new(Seen::default());
+            let first = Fake::new("fake", &[], Ask::Frame, &seen);
+            let (mut capture, stage) = start(
+                first,
+                20,
+                "test14d",
+                opener(&seen, |s| Fake::new("fake", &[], Ask::Frame, s)),
+                ladder(&seen),
+            );
+            let stage = stage.expect("a stage");
+            let _ = ask_until(&mut capture, ms(2000), is_frame).await;
+            *lock(&seen.next) = Some(Ask::Empty);
+            *lock(&seen.waits) = waits;
+            tokio::time::sleep(ms(200)).await;
+            stage.hold();
+            tokio::time::sleep(ms(100)).await;
+            let asks = seen.asks.load(Ordering::SeqCst);
+            assert_eq!(capture.waits_for(), waits);
+            words.locked_in_the_dark();
+            assert_eq!(capture.waits_for(), Some(WaitFor::DisplayWake), "{waits:?}");
+            assert_eq!(seen.asks.load(Ordering::SeqCst), asks, "nothing is asked");
             drop((capture, stage));
         }
     }
@@ -4503,7 +4569,7 @@ mod tests {
             // #5011 M1: the reopen with no stage states it. FR-167 D32 (#5025):
             // the old capture held aside, the hold read again, and the open made
             // on that hold (no `unstaged` kept from the pump's first read).
-            "else { let mut old = Some(capturer); if pace_capture { drop(old.take()); } \
+            "else { let mut old = capture::pace::dc_let_go(pace_capture, capturer, None).await; \
              pace_capture = capture::pace::dc_reopen(pace_capture, &media_paths, true); \
              if pace_capture { drop(old.take()); } empty_guard.arm(pace_capture); \
              capturer = capture::open_async(target_fps, downscale, \

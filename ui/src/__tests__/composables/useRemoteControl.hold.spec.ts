@@ -274,8 +274,8 @@ describe('FR-138 P1c — hold', () => {
   })
 })
 
-// #5632 — an unlocked computer whose display is off: its last picture is on the
-// stage, and the notice over it is the only thing that tells it from a live one.
+// #5632 — an unlocked computer whose display is off: its frames go on, some of what
+// they show stands still, and the notice over them is the only thing that says so.
 describe('#5632 — the notice over a picture that may be old', () => {
   const say = (r: Rig, m: Msg) => r.control().onmessage?.({ data: JSON.stringify(m) })
   const dark = (r: Rig, more: Msg = { shown: true }) =>
@@ -289,31 +289,16 @@ describe('#5632 — the notice over a picture that may be old', () => {
     vi.restoreAllMocks()
   })
 
-  it('no frame takes it away, however late; "live again" does, with no frame after it', async () => {
-    const r = makeRig()
-    await live(r)
-    still()
-    dark(r)
-    await flush(2_000)
-    dark(r)
-    await flush(10_000)
-    expect(r.rc.mediaWaiting.value?.shown).toBe(true)
-    // Ten seconds after the second word, a slow link brings a frame from before it.
-    r.pc().bytes += 10_000
-    await flush(3_000)
-    expect(r.rc.mediaWaiting.value?.shown, 'an old frame passes for live').toBe(true)
-    expect(FakePc.all, 'and the silence is no stall').toHaveLength(1)
-    say(r, { t: 'rc:media-live' })
-    expect(r.rc.mediaWaiting.value).toBeNull()
-  })
-
-  it('a picture that goes on does not take it away either', async () => {
+  it('no frame takes it away, however many come; "live again" does, with no frame after it', async () => {
     const r = makeRig()
     await live(r)
     dark(r)
     await flush(15_000)
-    expect(r.rc.mediaWaiting.value?.shown).toBe(true)
-    r.rc.disconnect()
+    expect(r.rc.mediaWaiting.value?.shown, 'an old picture passes for live').toBe(true)
+    expect(FakePc.all).toHaveLength(1)
+    still()
+    say(r, { t: 'rc:media-live' })
+    expect(r.rc.mediaWaiting.value).toBeNull()
   })
 
   it('a wait with no picture ends with its first frame, as before, and not with "live again"', async () => {
@@ -341,40 +326,31 @@ describe('#5632 — the notice over a picture that may be old', () => {
     expect(r.rc.sessionId.value).toBe(sid)
   }
 
-  it('once this session has shown a picture, the watch rests under it', async () => {
-    const r = makeRig()
-    await live(r)
-    await flush(2_000)
-    still()
-    dark(r)
-    await flush(60_000)
-    expect(asks(r), 'nothing is wrong').toBe(0)
-    expect(FakePc.all).toHaveLength(1)
-    expect(r.rc.mediaWaiting.value?.shown).toBe(true)
-    r.rc.disconnect()
-  })
-
-  it('with no picture at all a key frame is asked for, and then a new session', async () => {
-    const r = makeRig()
-    still()
-    await live(r)
-    dark(r)
-    await flush(6_500)
-    expect(asks(r), 'the picture is asked for').toBe(1)
-    expect(FakePc.all).toHaveLength(1)
-    await flush(6_000)
-    expect(r.sentOf('rc:session.request'), 'and then the session is made anew').toHaveLength(2)
-    r.rc.disconnect()
-  })
+  for (const pictures of ['no picture at all', 'pictures that stop']) {
+    it(`with ${pictures} a key frame is asked for, and then a new session`, async () => {
+      const r = makeRig()
+      if (pictures === 'no picture at all') still()
+      await live(r)
+      if (pictures !== 'no picture at all') await flush(2_000)
+      still()
+      dark(r)
+      await flush(6_500)
+      expect(asks(r), 'the picture is asked for').toBe(1)
+      expect(FakePc.all).toHaveLength(1)
+      await flush(6_000)
+      expect(r.sentOf('rc:session.request'), 'and then the session is made anew').toHaveLength(2)
+      r.rc.disconnect()
+    })
+  }
 
   it('a picture that the key frame brings ends it: nothing is made anew', async () => {
     const r = makeRig()
-    still()
+    const silence = still()
     await live(r)
     dark(r)
     await flush(6_500)
     expect(asks(r)).toBe(1)
-    r.pc().bytes += 10_000
+    silence.mockRestore()
     await flush(60_000)
     expect(asks(r)).toBe(1)
     expect(FakePc.all).toHaveLength(1)

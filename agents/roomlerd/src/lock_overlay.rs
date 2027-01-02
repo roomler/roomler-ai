@@ -74,6 +74,22 @@ pub fn gate(
     over(frame, seen.holds())
 }
 
+/// #5632 — `kept`, a sender's own last picture, under a wait for a dark display on
+/// Windows: the lock frame in its place, which its keepalives and key frames
+/// are made of from then on. `covered`: done for this wait.
+pub fn cover(
+    kept: &mut Option<Arc<Frame>>,
+    covered: &mut bool,
+    waits: Option<crate::capture::WaitFor>,
+) {
+    let covers = cfg!(any(target_os = "windows", test))
+        && waits == Some(crate::capture::WaitFor::DisplayWake);
+    if covers && !*covered {
+        *kept = kept.take().map(|frame| over(frame, true));
+    }
+    *covered = covers;
+}
+
 /// Produce a BGRA `Frame` of the requested dimensions painted with
 /// the lock overlay. `monotonic_us` should be the encoder-pump
 /// monotonic clock so timestamps stay coherent with surrounding
