@@ -28,7 +28,7 @@ def say(s):
     print(s, flush=True)
 
 
-def run(what, cells, want, least):
+def run(what, cells, want, least, says=None):
     global bad
     t = time.time()
     p = subprocess.run(CARGO + cells + ["--test-threads=1", "--nocapture"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
@@ -36,7 +36,7 @@ def run(what, cells, want, least):
     failed = sorted({f.rsplit("::", 1)[-1] for f in re.findall(r"^    (\S+::tests::\S+)$", p.stdout, re.M)})
     m = re.search(r"^test result: \w+\. (\d+) passed; (\d+) failed", p.stdout, re.M)
     ran = int(m[1]) + int(m[2]) if m else 0
-    good = ran >= least and failed == sorted(want) and (p.returncode != 0) == bool(want)
+    good = ran >= least and failed == sorted(want) and (p.returncode != 0) == bool(want) and (not says or says in p.stdout)
     bad += not good
     say("%s %s: %d ran, failed: %s, %.0f s" % ("AS PLANNED" if good else "NOT AS PLANNED", what, ran, ", ".join(failed) or "none", time.time() - t))
     for x in re.findall(r"^.*(?:B may dial (?:again|by itself) after: .*|panicked at .*)$|^(?:dial \d.*|once: .*|  (?: left|right): .*)$", p.stdout, re.M):
@@ -45,7 +45,9 @@ def run(what, cells, want, least):
         print(p.stdout[-9000:], flush=True)
 
 
-run("master's code, the cells alone", [CELL + c for c in FIVE], [DARK], 5)
+run("master's code, the cells alone", [CELL + c for c in FIVE], [DARK], 5, "B may dial again after: [0, 0, 0, 60, 60, 60, 60, 60, 60]")
+if bad:
+    sys.exit("RESULT: red for another cause, the rest is not run")
 subprocess.run(["git", "apply", "lab/pair-goes-dark/mend.patch"], check=True)
 run("with the mend", [CELL + c for c in FIVE], [], 5)
 run("with the mend, every cell of the overlay", ["overlay::"], [], 600)

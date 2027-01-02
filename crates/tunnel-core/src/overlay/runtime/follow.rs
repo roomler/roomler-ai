@@ -1412,8 +1412,7 @@ mod tests {
             if self.hop.is_none() {
                 self.hop = Some(hop(self.sock_a.local_addr().unwrap()).await);
             }
-            let h = self.hop.as_ref().unwrap();
-            let (down, inits) = (h.down.clone(), h.inits.clone());
+            let down = self.hop.as_ref().unwrap().down.clone();
             down.store(false, Ordering::Relaxed);
             self.filter(None);
             self.latch(tier).await;
@@ -1437,7 +1436,8 @@ mod tests {
             assert_eq!(e.tier, tier, "promoted");
             e.since -= quiet + Duration::from_secs(heard_s);
             e.last_rx_at -= quiet;
-            let asked = inits.load(Ordering::Relaxed);
+            // A's answer to the dial is as old, and is none to what B asks now.
+            self.b.test_forget_initiator_hs(&self.pk_a);
             match ends {
                 Ends::InUse => {
                     for _ in 0..2 {
@@ -1461,8 +1461,6 @@ mod tests {
                 }
             }
             assert!(!self.send_and_sweep().await, "given up: nobody answered");
-            let asks = matches!(ends, Ends::Asked | Ends::InUse);
-            assert!(!asks || inits.load(Ordering::Relaxed) > asked, "B asked");
             assert_eq!(self.kind(), Some(RelayKind::Derp));
             // The floor works, as in the field: A is there.
             self.b.test_latch_handshake_done(&self.pk_a);

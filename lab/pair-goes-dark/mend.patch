@@ -45,7 +45,7 @@ index eb1b0c24e2..4e56c37937 100644
                          ),
                      }
 diff --git a/crates/tunnel-core/src/overlay/runtime/follow.rs b/crates/tunnel-core/src/overlay/runtime/follow.rs
-index 7c9178b028..485bbb8205 100644
+index 27e2f5532b..4c40bad79d 100644
 --- a/crates/tunnel-core/src/overlay/runtime/follow.rs
 +++ b/crates/tunnel-core/src/overlay/runtime/follow.rs
 @@ -151,6 +151,21 @@ pub(super) fn only_handshakes_pass(wg: &WgDevice, e: &Installed) -> bool {
