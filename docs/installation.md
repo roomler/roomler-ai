@@ -4232,7 +4232,7 @@ and with `set -o pipefail` (bash, zsh) the pipeline's status is curl's.
 
 The daemon's `.deb` has to start on a host with nothing on it: a bare server, a
 container, a cluster node. FFmpeg, libvpx and libva ride in the package, so
-`depends` is short (`agents/roomlerd/Cargo.toml:977`), and every name in it backs
+`depends` is short (`agents/roomlerd/Cargo.toml:979`), and every name in it backs
 a library the binary links directly:
 
 | `Depends` | Why it reads this way |
@@ -4877,8 +4877,8 @@ the stricter of the person's and its own.
 Each org's row says what the worker has told the daemon from the connection's first
 message on (#3992). The hello and the heartbeat announce one snapshot: the worker's
 permissions, what it can record, its Remote Apps words and its audio, and the stricter
-`rc_*` floor ([`signaling.rs:9333`](../agents/roomlerd/src/signaling.rs#L9333)), built
-into the caps by one function ([`:9403`](../agents/roomlerd/src/signaling.rs#L9403)).
+`rc_*` floor ([`signaling.rs:9339`](../agents/roomlerd/src/signaling.rs#L9339)), built
+into the caps by one function ([`:9409`](../agents/roomlerd/src/signaling.rs#L9409)).
 So a worker that has spoken before the hello, as it had 0.1 to 0.4 s before it on both
 restarts of the daemon measured in #3992, is on the row at once, rather than the root's
 own `no-gui-session` for the 30 s until the first heartbeat. A word the worker says after
@@ -6253,7 +6253,7 @@ The device's word for the push (`UpdateWaitWord`,
 |---|---|
 | the routes | `trigger_agent_update`, `crates/modules/fleet/src/agent.rs:2536`; `trigger_agents_update`, `:2644` |
 | one push: the pin, the deadline and its id, the same for every target | `Push`, `crates/modules/fleet/src/agent.rs:2469` |
-| the frame | `ServerMsg::UpdateNow`, `crates/remote_control/src/signaling.rs:2900` |
+| the frame | `ServerMsg::UpdateNow`, `crates/remote_control/src/signaling.rs:2901` |
 | the verb | `RpcCap::UpdateWait`, `update-wait`, `crates/remote_control/src/models.rs:1291`, matched by equality (`has_rpc`, `:1512`) |
 | the switch | `RcSettings::update_wait`, `crates/config/src/settings.rs:1242` |
 | what the page reads before it offers a deadline | `features.update_wait`, `crates/api/src/routes/capabilities.rs:46` |
@@ -6375,14 +6375,14 @@ what `Busy` reads at that look:
 
 | What | Where |
 |---|---|
-| the frame read into a push | the `UpdateNow` arm, `agents/roomlerd/src/signaling.rs:7135`; `Push`, `agents/roomlerd/src/updater.rs:4627`, `from_frame_at`, `:4657` |
+| the frame read into a push | the `UpdateNow` arm, `agents/roomlerd/src/signaling.rs:7141`; `Push`, `agents/roomlerd/src/updater.rs:4627`, `from_frame_at`, `:4657` |
 | the push's arm, chosen per cycle | `cycle_arm_with`, `agents/roomlerd/src/updater.rs:4531` |
 | one look, the download, the gate again, the install | `look_at_push`, `:4004`; `push_ends`, `:4144`; `keep_waiting`, `:4168` |
 | the periodic gate and its cap | `periodic_gate_with`, `:4258`; `decide_defer`, `:187` |
 | D6's backstop | `WedgeClock::due`, `:4724`; the quiet control path, `moved_within`, `:6347` |
-| the report | `report`, `:4753`; `update_wait_word`, `:4760`; on the caps, `agents/roomlerd/src/signaling.rs:9557` |
+| the report | `report`, `:4753`; `update_wait_word`, `:4760`; on the caps, `agents/roomlerd/src/signaling.rs:9563` |
 | the record behind `done` | `record_push`, `agents/roomlerd/src/updater.rs:4987`; `done_word`, `:5043` |
-| the verb | `update_wait_verb`, `:4952`; `advertises_update_wait`, `:4975`; on the caps, `agents/roomlerd/src/signaling.rs:9543` |
+| the verb | `update_wait_verb`, `:4952`; `advertises_update_wait`, `:4975`; on the caps, `agents/roomlerd/src/signaling.rs:9549` |
 | the switch | `UPDATE_DEADLINE`, `crates/tunnel-core/src/env.rs:305`; handed on with `LIVE_WORK_SWITCHES`, `:341` |
 
 - **The push.** A frame with no number reads as 900 s (Decision 12:

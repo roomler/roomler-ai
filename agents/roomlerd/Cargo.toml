@@ -915,6 +915,8 @@ roomler-ai-tunnel-core = { path = "../../crates/tunnel-core", features = ["test-
 zip = { version = "2", default-features = false, features = ["deflate"] }
 # #3403 — the one way a test reads its own log lines.
 roomler-log-capture = { path = "../../crates/log-capture" }
+# #5578 — what the WebRTC library logs, through `log`, for the cell that reads it.
+log = "0.4"
 # FR-171 — a server that proves its name, for the dial's cells. Both are in the graph
 # already, with `ring` alone (tunnel-core's Cargo.toml says why).
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }

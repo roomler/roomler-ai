@@ -396,9 +396,9 @@ either case: its signalling loop reconnects on its own ladder, and a retry at th
 refusal would race it.
 
 - **The wire.** `rc:overlay.join_refused { reason, detail }`
-  ([`signaling.rs:3621-3627`](../crates/remote_control/src/signaling.rs#L3621-L3627)) goes only to a
+  ([`signaling.rs:3630-3636`](../crates/remote_control/src/signaling.rs#L3630-L3636)) goes only to a
   node whose join set `supports_join_refusal`
-  ([`signaling.rs:1735`](../crates/remote_control/src/signaling.rs#L1735)). An older node keeps the
+  ([`signaling.rs:1736`](../crates/remote_control/src/signaling.rs#L1736)). An older node keeps the
   old silence, and the server's ERROR line, `alert = "overlay_join_refused"`
   ([`overlay.rs:310-327`](../crates/modules/network/src/overlay.rs#L310-L327)), is then the only
   trace. The frame is a new top-level variant, which an old agent drops as an unknown
@@ -996,8 +996,8 @@ side now lets go of the other within seconds:
     (`crates/vendored/webrtc-sctp/src/queue/pending_queue.rs:26`), so the
     spill comes 4 to 5 s after it. ICE reads `Disconnected` 5 s after the last
     packet it received, on a check loop that ticks every 200 ms, connected
-    too (`crates/vendored/webrtc-ice/src/agent/agent_internal.rs:354`,
-    `:807-810`): 5 to 5.2 s after the viewer's end, up to 1.2 s after the
+    too (`crates/vendored/webrtc-ice/src/agent/agent_internal.rs:360`,
+    `:835-838`): 5 to 5.2 s after the viewer's end, up to 1.2 s after the
     spill. A peer that falls inside the grace holds the session as above. One
     that stays `Connected` through it is on a path slow but alive, and gets the
     pump of its own that a spill is for, 2 s later than before.

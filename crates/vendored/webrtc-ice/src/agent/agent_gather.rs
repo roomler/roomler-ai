@@ -779,6 +779,11 @@ impl Agent {
             agent_internal,
         } = params;
 
+        // Roomler patch (#5578): `ServerWaits::stun`.
+        if !urls.is_empty() && !agent_internal.needs_a_server(|w| w.stun).await {
+            return;
+        }
+
         let wg = WaitGroup::new();
         for network_type in network_types {
             if network_type.is_tcp() {
@@ -935,6 +940,12 @@ impl Agent {
         // Roomler patch (FR-148 P4 step 2): however this gather ends, the
         // route rank's hold learns that no relay is still coming from it.
         let _settled = RelaysSettled(Arc::clone(&agent_internal));
+        // Roomler patch (#5578): `ServerWaits::turn`. A list without a relay has
+        // nothing to wait for.
+        let relay = |url: &Url| matches!(url.scheme, SchemeType::Turn | SchemeType::Turns);
+        if urls.iter().any(relay) && !agent_internal.needs_a_server(|w| w.turn).await {
+            return;
+        }
         let wg = WaitGroup::new();
 
         for url in urls {

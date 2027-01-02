@@ -354,7 +354,7 @@ admitted ends with it, on every pod.** The spec is
 |---|---|---|
 | a remote-control request, and a resume (the device's claim, the viewer's rejoin) | the owner is admitted only while a member of the device's org; an owner who is not one is answered as any non-member is | `owner_admitted`, `crates/modules/remote/src/access.rs:67`; the request, `crates/modules/remote/src/controller.rs:927`; the resume, `:1250` |
 | the owner's consent (`email`, `push`, the email of `prompt_then_email`) | the owner is asked only while a member; otherwise the device's on-host prompt asks. Nothing is sent to an owner who is not a member, and their link answers 404 whatever its state and decides nothing | `consent_route`, `crates/modules/remote/src/access.rs:79`; `crates/modules/fleet/src/consent_consumer.rs:127`; `crates/modules/fleet/src/consent.rs:52` |
-| a tunnel grant that names a person (`UserId`) | the originator's owner matches only while a member of the org whose policies decide, read on each forward | `forward_subject`, `crates/modules/network/src/tunnel.rs:1591` |
+| a tunnel grant that names a person (`UserId`) | the originator's owner matches only while a member of the org whose policies decide, read on each forward | `forward_subject`, `crates/modules/network/src/tunnel.rs:1611` |
 | an overlay rule that names a person (`UserId`) | a node matches through its owner only while the owner is a member of the compile's org | `counted`, `crates/modules/network/src/overlay.rs:4097` |
 | a tunnel client, on every path that asks | admitted only while its owner is a member of its org, read at each call | `tunnel_admission::admission`, `crates/modules/network/src/tunnel_admission.rs:91` ([below](#a-tunnel-client-ends-with-its-owners-membership)) |
 
@@ -468,7 +468,7 @@ roles do not.
   The rest of the network module's gated writes followed in #4218, and a guard now
   holds the order in every module ([below](#a-gated-write-decides-its-gate-before-it-reads-its-body)).
 - ⚠️ **The forward itself reads no permission bit, and must not.**
-  `handle_forward_request` (`crates/modules/network/src/tunnel.rs:1649`) asks only
+  `handle_forward_request` (`crates/modules/network/src/tunnel.rs:1688`) asks only
   the policies: default deny, first match. The policy IS the grant. It exists to let
   people who hold no management bit reach what a holder named them for, so a bit on
   the forward would either defeat it or repeat it. When a policy names a role, the
@@ -477,6 +477,10 @@ roles do not.
   ([tunnels.md](tunnels.md#who-a-forward-is-matched-as-3635)). What keeps the
   chain sound is who may write the policy, and the exit device's own `forward_acl`
   stays its last word ([tunnels.md](tunnels.md#policy--two-independent-gates)).
+- **The same policies decide whether a session's exit gets its ICE servers** (#5578): only where one of them
+  admits the opener toward that exit for at least one destination. Where none does, or they cannot be read, the
+  session's SDP offer goes out without them (`opener_admitted`, `crates/modules/network/src/tunnel.rs:1637`;
+  [tunnels.md](tunnels.md#an-exit-gathers-with-its-sessions-ice-servers-5578)).
 - **The web app asks the mask first** (`canManageTunnelPolicies`,
   `ui/src/utils/permissions.ts:375`). The store sends nothing for a caller without
   the bit, a server 403 lands in the same state, and the Tunnel ACL tab then says who

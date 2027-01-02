@@ -108,6 +108,12 @@
 #     gone. The controlling agent's "selected pair changed" line ends with
 #     `, signalled as <kind>` for such a remote. Cells:
 #     src/agent/agent_learnt_remote_test.rs.
+#   - src/agent/agent_config.rs, with agent_internal.rs and agent_gather.rs
+#     (#5578): `AgentConfig::server_waits`. Set, the server-reflexive and the
+#     relay gather wait first, each as long as `ServerWaits` says, and ask no
+#     server once a check of this agent's was answered or the agent is closed
+#     (`AgentInternal::needs_a_server`). `None`, the default, asks at once.
+#     Cells: the exit's, in roomlerd's src/tunnel/peer/ice_tests.rs.
 #   - this Cargo.toml: the `tcp-turn-conn` path dependency below, and the
 #     dev-dependencies rcgen and tokio-rustls, which make the inspected TLS
 #     stream of #2781's cell.

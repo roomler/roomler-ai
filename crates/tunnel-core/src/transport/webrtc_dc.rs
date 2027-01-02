@@ -18,6 +18,7 @@
 //! setter is caught by `compile_with_sctp_rwnd_setter` below.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::sync::{oneshot, watch};
@@ -26,7 +27,7 @@ use webrtc::api::APIBuilder;
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
-use webrtc::ice::agent::agent_config::{IpFilterFn, ServerSocketBind};
+use webrtc::ice::agent::agent_config::{IpFilterFn, ServerSocketBind, ServerWaits};
 use webrtc::ice::mdns::MulticastDnsMode;
 use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
 use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
@@ -53,6 +54,16 @@ pub const POOL_BASE_STREAM_ID: u16 = 100;
 /// Mbps over 100 ms RTT. Locked here, enforced via the vendored
 /// fork's SettingEngine setter.
 pub const SCTP_RECV_BUFFER_BYTES: u32 = 8 * 1024 * 1024;
+
+/// #5578 — how long the exit waits for a path before it asks its STUN servers and
+/// its relays. It asks none where the client has answered one of its checks by
+/// then. So a session that needs no server of the exit's opens as it does for an
+/// exit without one, and the exit holds a place only where nothing else may carry
+/// the session.
+pub const EXIT_SERVER_WAITS: ServerWaits = ServerWaits {
+    stun: Duration::from_secs(1),
+    turn: Duration::from_secs(2),
+};
 
 /// #5063 — the largest SCTP packet a tunnel peer sends: 1,188 B, the whole
 /// 4-byte words within what a 1,280 B IPv6 path carries through TURN, less the
@@ -162,6 +173,22 @@ impl TunnelPeer {
         gather: Gather,
     ) -> Result<Self, PeerError> {
         Self::over(Self::setting_engine(gather).await, ice_servers).await
+    }
+
+    /// The exit's peer: [`Self::new_with`], and it asks `ice_servers` only after
+    /// [`EXIT_SERVER_WAITS`] (#5578).
+    pub async fn new_exit(
+        ice_servers: Vec<RTCIceServer>,
+        gather: Gather,
+    ) -> Result<Self, PeerError> {
+        Self::over(Self::exit_engine(gather).await, ice_servers).await
+    }
+
+    /// [`Self::setting_engine`] for the exit.
+    async fn exit_engine(gather: Gather) -> SettingEngine {
+        let mut setting_engine = Self::setting_engine(gather).await;
+        setting_engine.set_ice_server_waits(Some(EXIT_SERVER_WAITS));
+        setting_engine
     }
 
     /// The engine of a tunnel peer. Apart from [`Self::over`], so that a cell

@@ -1978,9 +1978,9 @@ async fn devices_live(state: &NetworkState, row: &TunnelSessionRecord) -> Option
 }
 
 /// O3 — the exit's org still admits the opener toward the exit: some active
-/// policy names the subject, built as each forward builds it
-/// ([`crate::tunnel::forward_subject`]), and the exit, and allows a
-/// destination. A policy read that fails admits nothing.
+/// policy names the subject, built as each forward builds it, and the exit,
+/// and allows a destination ([`crate::tunnel::opener_admitted`]). A policy
+/// read that fails admits nothing.
 async fn admitted(state: &NetworkState, row: &TunnelSessionRecord, owner: ObjectId) -> bool {
     let policies = match state
         .tunnel_policies
@@ -1993,22 +1993,22 @@ async fn admitted(state: &NetworkState, row: &TunnelSessionRecord, owner: Object
             return false;
         }
     };
-    let subject = match crate::tunnel::forward_subject(
+    match crate::tunnel::opener_admitted(
         &mut crate::tunnel::GateReads(state),
         &policies,
         row.tenant_id,
         owner,
         Principal::Agent(row.client.id),
+        row.exit.agent_id,
     )
     .await
     {
-        Ok(subject) => subject,
+        Ok(admitted) => admitted,
         Err(e) => {
             warn!(session = %row.id, %e, "tunnel claim: the owner's membership could not be read; refused");
-            return false;
+            false
         }
-    };
-    tunnel_core::policy::admits_any(&policies, &subject, row.exit.agent_id)
+    }
 }
 
 /// A refused claim that ends the record at the number read (`claim`): the

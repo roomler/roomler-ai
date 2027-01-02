@@ -586,6 +586,10 @@ each asks the relay for one allocation for every TURN URL that answers. On this 
 answer: 3478 over UDP and 3478 over TCP. Media rides a UDP allocation, and the TCP one is
 held unused.
 
+A port forward on `webrtc-dc-v1` holds two for as long as its session lives, one at each end and
+over UDP alone, also where its direct path works
+([tunnels.md](tunnels.md#an-exit-gathers-with-its-sessions-ice-servers-5578)).
+
 Every number from here to the end of this chapter was measured in November 2026 on a fresh
 install of this file, done as the [Quickstart](#quickstart) says, on a Linux VM: Ubuntu
 24.04, 4 vCPUs, 4 GiB, Docker 29.1.3, Compose 2.40.3 and coturn 4.18.0. The browsers ran on a

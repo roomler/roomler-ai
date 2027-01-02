@@ -6914,12 +6914,18 @@ async fn handle_server_msg(
 
         // rc:tunnel.sdp.offer — controller's offer for the WebRTC peer. Build an AgentTunnelPeer,
         // which accepts the offer and ships the answer back as `rc:tunnel.sdp.answer`, its own ICE
-        // behind it, via the outbound channel. It gathers where the loop's sessions do (#4631).
-        ServerMsg::TunnelSdpOffer { session_id, sdp } => {
+        // behind it, via the outbound channel. It gathers where the loop's sessions do (#4631), with
+        // the session's ICE servers where the offer carries them (#5578).
+        ServerMsg::TunnelSdpOffer {
+            session_id,
+            sdp,
+            ice_servers,
+        } => {
+            let listed = ice_servers.len();
             match crate::tunnel::peer::AgentTunnelPeer::accept_offer(
                 session_id,
                 &sdp,
-                Vec::new(),
+                ice_servers,
                 outbound_tx.clone(),
                 tunnel_reap_tx.clone(),
                 ctx.rc_gather,
@@ -6928,7 +6934,7 @@ async fn handle_server_msg(
             {
                 Ok((peer, _answer)) => {
                     tunnel_peers.insert(session_id, Arc::new(peer));
-                    info!(%session_id, "agent tunnel peer constructed; SDP answer sent");
+                    info!(%session_id, ice_servers = listed, "agent tunnel peer constructed; SDP answer sent");
                 }
                 Err(e) => {
                     warn!(%session_id, %e, "tunnel accept_offer failed");

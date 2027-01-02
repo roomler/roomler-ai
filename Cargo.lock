@@ -8947,6 +8947,7 @@ dependencies = [
  "ipnet",
  "libc",
  "libloading 0.8.9",
+ "log",
  "mp4-atom",
  "objc2",
  "objc2-app-kit",

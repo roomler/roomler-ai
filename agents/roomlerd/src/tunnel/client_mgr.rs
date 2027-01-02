@@ -3049,6 +3049,7 @@ mod tests {
         let offer = ServerMsg::TunnelSdpOffer {
             session_id: sid,
             sdp: "x".into(),
+            ice_servers: vec![],
         };
         assert!(hub.intercept(offer).is_some(), "target-only passes through");
     }

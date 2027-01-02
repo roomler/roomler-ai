@@ -1649,8 +1649,9 @@ pub enum ClientMsg {
     /// Tunnel-client → server → agent: SDP offer for the WebRTC peer
     /// negotiation. Distinct discriminator from the remote-control
     /// `rc:sdp.offer` so the server's session_id namespaces don't
-    /// have to overlap. Carries no `ice_servers` (already delivered
-    /// in `TunnelOpened`).
+    /// have to overlap. Carries no `ice_servers`: the sender has its own
+    /// from `TunnelOpened`, and the exit takes its own from the server
+    /// alone ([`ServerMsg::TunnelSdpOffer`], #5578).
     #[serde(rename = "rc:tunnel.sdp.offer")]
     TunnelSdpOffer {
         #[serde(with = "oid_hex")]
@@ -3520,6 +3521,14 @@ pub enum ServerMsg {
         #[serde(with = "oid_hex")]
         session_id: ObjectId,
         sdp: String,
+        /// #5578 — the ICE servers the exit's own peer gathers with, the list
+        /// the session's opener got in [`Self::TunnelOpened`]. It comes with
+        /// the session's first offer, where the org's tunnel policies admit
+        /// the opener toward this exit. Absent (an older server, a repeated
+        /// offer, no such policy), the exit offers the addresses of its own
+        /// interfaces. An older exit does not read it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ice_servers: Vec<IceServer>,
     },
 
     /// Server → tunnel-client: relays the agent's SDP answer.
@@ -7585,6 +7594,125 @@ mod tests {
         assert!(!s.contains(r#""t":"rc:sdp.offer""#));
         let back: ClientMsg = serde_json::from_str(&s).unwrap();
         assert!(matches!(back, ClientMsg::TunnelSdpOffer { .. }));
+    }
+
+    /// #5578 — the session's ICE servers as an `rc:tunnel.sdp.offer` carries
+    /// them: a STUN server with no name, and a relay with both halves.
+    fn two_ice_servers() -> Vec<IceServer> {
+        vec![
+            IceServer {
+                urls: vec!["stun:stun.example:3478".into()],
+                username: None,
+                credential: None,
+            },
+            IceServer {
+                urls: vec![
+                    "turn:relay.example:3478?transport=udp".into(),
+                    "turns:relay.example:443?transport=tcp".into(),
+                ],
+                username: Some("1700000600:session:org-o".into()),
+                credential: Some("a-password".into()),
+            },
+        ]
+    }
+
+    /// #5578 — the offer the exit gets carries the session's ICE servers, and
+    /// one without them has no such field: the frame an exit got before.
+    #[test]
+    fn a_tunnel_offer_carries_the_exits_ice_servers_and_without_them_is_the_frame_of_before() {
+        let sid = ObjectId::new();
+        let offer = |ice_servers| {
+            serde_json::to_value(ServerMsg::TunnelSdpOffer {
+                session_id: sid,
+                sdp: "v=0\r\n".into(),
+                ice_servers,
+            })
+            .unwrap()
+        };
+        let with = offer(two_ice_servers());
+        assert_eq!(
+            with["ice_servers"],
+            serde_json::json!([
+                { "urls": ["stun:stun.example:3478"] },
+                {
+                    "urls": [
+                        "turn:relay.example:3478?transport=udp",
+                        "turns:relay.example:443?transport=tcp",
+                    ],
+                    "username": "1700000600:session:org-o",
+                    "credential": "a-password",
+                },
+            ])
+        );
+        let ServerMsg::TunnelSdpOffer { ice_servers, .. } = serde_json::from_value(with).unwrap()
+        else {
+            panic!("an offer");
+        };
+        assert_eq!(ice_servers.len(), 2, "the exit reads both");
+        assert_eq!(ice_servers[1].credential.as_deref(), Some("a-password"));
+        assert_eq!(
+            offer(Vec::new()),
+            serde_json::json!({
+                "t": "rc:tunnel.sdp.offer",
+                "session_id": sid.to_hex(),
+                "sdp": "v=0\r\n",
+            }),
+            "without them, the frame has no field for them"
+        );
+    }
+
+    /// #5578 — an offer of a server that does not send the list decodes with
+    /// an empty one.
+    #[test]
+    fn a_tunnel_offer_without_ice_servers_decodes_with_none() {
+        let sid = ObjectId::new();
+        let frame = format!(
+            r#"{{"t":"rc:tunnel.sdp.offer","session_id":"{}","sdp":"v=0"}}"#,
+            sid.to_hex()
+        );
+        match serde_json::from_str::<ServerMsg>(&frame).expect("the frame decodes") {
+            ServerMsg::TunnelSdpOffer {
+                session_id,
+                sdp,
+                ice_servers,
+            } => {
+                assert_eq!((session_id, sdp.as_str()), (sid, "v=0"));
+                assert!(ice_servers.is_empty(), "{ice_servers:?}");
+            }
+            other => panic!("expected an offer, got {other:?}"),
+        }
+    }
+
+    /// #5578 — the offer with its list, as this build writes it, decodes on an
+    /// exit whose decoder has no such field (the frozen copy below), with its
+    /// session and its SDP intact.
+    #[test]
+    fn a_tunnel_offer_with_ice_servers_decodes_on_an_exit_without_the_field() {
+        // Spelled `rename(deserialize = …)`: the composition baseline counts
+        // every plain serde rename in this file as a wire name, and this copy
+        // is not one.
+        #[derive(Deserialize)]
+        #[serde(tag = "t")]
+        enum PinnedServerMsg {
+            #[serde(rename(deserialize = "rc:tunnel.sdp.offer"))]
+            TunnelSdpOffer {
+                #[serde(with = "oid_hex")]
+                session_id: ObjectId,
+                sdp: String,
+            },
+        }
+
+        let sid = ObjectId::new();
+        let wire = serde_json::to_string(&ServerMsg::TunnelSdpOffer {
+            session_id: sid,
+            sdp: "v=0".into(),
+            ice_servers: two_ice_servers(),
+        })
+        .unwrap();
+        assert!(wire.contains("turns:relay.example:443"), "{wire}");
+        let PinnedServerMsg::TunnelSdpOffer { session_id, sdp } =
+            serde_json::from_str(&wire).expect("an exit without the field decodes the frame");
+        assert_eq!((session_id, sdp.as_str()), (sid, "v=0"));
     }
 
     #[test]

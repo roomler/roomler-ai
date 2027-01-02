@@ -645,7 +645,7 @@ device offers ICE host candidates on its IPv6 addresses. One read decides that
 (`HostV6::now`, `crates/tunnel-core/src/transport/host_v6/mod.rs:522`), and two
 filters apply it: each remote-desktop session's (`RcOverlay::local_ip_filter`,
 `agents/roomlerd/src/rc_overlay.rs:866`) and each tunnel data-channel peer's
-(`host_ip_filter`, `crates/tunnel-core/src/transport/webrtc_dc.rs:431`). It is on
+(`host_ip_filter`, `crates/tunnel-core/src/transport/webrtc_dc.rs:458`). It is on
 by default, and the daemon never turns it off by itself, so on a device where
 nobody can run `roomler config set`, such as a GPO-locked desktop, a push is an
 admin's only lever. It rides the same document on `color_description`'s terms. It
@@ -691,8 +691,8 @@ part:
   candidates and to nothing else (`gather_candidates_local`,
   `crates/vendored/webrtc-ice/src/agent/agent_gather.rs:391`, and its UDP-mux twin,
   `:566`). Server-reflexive candidates bind the unspecified address of each family
-  (`:836`), the UDP relay binds IPv4 (`:995`), the TURNS relay connects over TCP to
-  the TURN server's name (`:1017`), and none of them reads the filter. On
+  (`:841`), the UDP relay binds IPv4 (`:1006`), the TURNS relay connects over TCP to
+  the TURN server's name (`:1028`), and none of them reads the filter. On
   Windows, `off` is what every agent before #4949 offered: code the device already
   ran. Linux and macOS agents offered IPv6 host candidates before #4949 as well, so
   on them `off` removes candidates the device would otherwise offer. That is the
@@ -724,7 +724,7 @@ part:
   tunnel policies and SSH's gates read nothing of it.
 - **It cannot cut the device off.** The control socket is TCP and TLS, with no ICE
   in it (`agents/roomlerd/src/ws_connect.rs:416`), and DERP dials the same way.
-  Fleet RPC rides that socket (`agents/roomlerd/src/signaling.rs:7290`), and a
+  Fleet RPC rides that socket (`agents/roomlerd/src/signaling.rs:7296`), and a
   SYSTEM exec claims its command over HTTPS
   (`agents/roomlerd/src/exec_service.rs:2118`). Roomler SSH rides the overlay,
   whose WireGuard carriers gather LAN endpoints on IPv4 only
@@ -734,7 +734,7 @@ part:
   a session or a data-channel tunnel with no path. All that is left there is a
   server-reflexive candidate on IPv6, where a STUN server answers on IPv6, and a
   relay over TURNS on TCP: its connect resolves the TURN server's name through the
-  OS (`crates/vendored/webrtc-ice/src/agent/agent_gather.rs:977`, `:1017`), so it
+  OS (`crates/vendored/webrtc-ice/src/agent/agent_gather.rs:988`, `:1028`), so it
   reaches the server over IPv6 or through NAT64, while the UDP relay binds IPv4
   (`:995`). Where neither answers, nothing is left. The operator accepted this
   for an IPv6-only host, and `off` is pushable to a device on every OS (#4947's

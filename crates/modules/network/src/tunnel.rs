@@ -66,7 +66,9 @@ use roomler_core::ws::writer::SendDeadline;
 
 /// #4662 — a tunnel client's queue, as the server's other parts reach it.
 mod budget;
+mod exit_ice;
 mod queue;
+use exit_ice::ExitIce;
 pub use queue::OriginQueue;
 pub(crate) use queue::{Pushed, QueuedBytes};
 
@@ -750,6 +752,9 @@ pub struct TunnelSession {
     agent_tenant_id: ObjectId,
     #[allow(dead_code)] // T2.6 will plumb this into the agent-WS relay
     transport: String,
+    /// #5578 — the session's ICE servers, for its exit: a `webrtc-dc-v1`
+    /// session's, until its first SDP offer takes them.
+    exit_ice: ExitIce,
 }
 
 impl TunnelSession {
@@ -767,6 +772,9 @@ impl TunnelSession {
             agent_id,
             agent_tenant_id,
             transport,
+            // Only a quic-v1 session is kept, and its exit got the list with
+            // its setup.
+            exit_ice: ExitIce::default(),
         }
     }
 }
@@ -1233,11 +1241,12 @@ async fn handle_tunnel_open(
     // relay path serves it unchanged. The caller stores the returned
     // session (in its `Option` or its per-agent session map).
     let tunnel_session_id = ObjectId::new();
-    let new_session = TunnelSession {
+    let mut new_session = TunnelSession {
         tunnel_session_id,
         agent_id,
         agent_tenant_id: agent.tenant_id,
         transport: negotiated_transport.clone(),
+        exit_ice: ExitIce::default(),
     };
     // FR-162 P3 — the step that turns a tunnel client's socket to carrying
     // work, with nothing awaited between it and this write: a socket the
@@ -1328,15 +1337,26 @@ async fn handle_tunnel_open(
     // host/srflx candidates. `user_id` for the HMAC is the session id so
     // both peers derive identical, session-scoped creds.
     // FR-115 P4b — charged to the tunnel's org, so coturn's statistics name it.
-    let quic_ice_servers = roomler_ai_remote_control::turn_creds::ice_servers_for(
-        &roomler_ai_remote_control::turn_creds::charged(
-            &tunnel_session_id.to_hex(),
-            &orig.tenant_id.to_hex(),
-        ),
-        // Region-keyed map; `None` = default region until the agent's
-        // relay_home is threaded through (probe reports, PR3).
-        state.turn_map.cfg_for(None),
-    );
+    //
+    let ice_servers_under = |account: ObjectId| {
+        roomler_ai_remote_control::turn_creds::ice_servers_for(
+            &roomler_ai_remote_control::turn_creds::charged(
+                &account.to_hex(),
+                &orig.tenant_id.to_hex(),
+            ),
+            // Region-keyed map; `None` = default region until the agent's
+            // relay_home is threaded through (probe reports, PR3).
+            state.turn_map.cfg_for(None),
+        )
+    };
+    // The opener gets this in the `TunnelOpened` below, and the exit of a
+    // quic-v1 session in its setup.
+    let ice_servers = ice_servers_under(tunnel_session_id);
+    // #5578 — the exit of a webrtc-dc-v1 session gets the same servers with the
+    // first SDP offer, with an account of its own.
+    if quic_auth_token.is_none() {
+        new_session.exit_ice = ExitIce::new(ice_servers_under(ObjectId::new()));
+    }
 
     // For quic-v1, tell the agent to stand up its endpoint + authorize
     // this token NOW. The client is already registered in
@@ -1349,7 +1369,7 @@ async fn handle_tunnel_open(
             ServerMsg::TunnelQuicSetup {
                 session_id: tunnel_session_id,
                 quic_auth_token: token,
-                ice_servers: quic_ice_servers.clone(),
+                ice_servers: ice_servers.clone(),
                 transport: (negotiated_transport == tunnel_core::transport::TRANSPORT_QUIC_DERP_V1)
                     .then(|| negotiated_transport.clone()),
                 client_derp_pubkey: if negotiated_transport
@@ -1375,7 +1395,7 @@ async fn handle_tunnel_open(
         transport: negotiated_transport,
         dc_pool_size: 8,
         sctp_rwnd_bytes: 8 * 1024 * 1024,
-        ice_servers: quic_ice_servers,
+        ice_servers,
         quic_auth_token,
         open_nonce,
     })
@@ -1605,6 +1625,25 @@ pub(crate) async fn forward_subject<R: SubjectReader>(
         // discriminates the id-specific subjects on the principal kind.
         principal,
     })
+}
+
+/// Whether `policies`, the live ones of the exit's org `policy_tenant`, admit
+/// the originator toward `exit` for at least one destination: the subject and
+/// the matching a forward is decided with, with the destination left open.
+/// FR-158 P2b's claim asks it before it resumes a kept session, and #5578's
+/// relay of an SDP offer before the exit gets the session's ICE servers. One
+/// question, here, so that neither says yes where every forward is refused.
+/// `Err` as [`forward_subject`]'s: the caller takes it as a no.
+pub(crate) async fn opener_admitted<R: SubjectReader>(
+    reads: &mut R,
+    policies: &[TunnelPolicy],
+    policy_tenant: ObjectId,
+    owner: ObjectId,
+    principal: Principal,
+    exit: ObjectId,
+) -> Result<bool, R::Error> {
+    let subject = forward_subject(reads, policies, policy_tenant, owner, principal).await?;
+    Ok(tunnel_core::policy::admits_any(policies, &subject, exit))
 }
 
 /// FR-158 P2b — a forward request a kept session held while its exit was
@@ -2372,6 +2411,11 @@ async fn relay_udp_closed_to_agent(
 /// already fired on TunnelOpen, so reaching here means the session
 /// is sound. #4749 — nothing is relayed once the server has ended the
 /// originator's connection ([`relay_exit`]).
+///
+/// #5578 — the session's first offer carries its ICE servers to the exit, where
+/// the org's policies admit the originator toward it ([`ExitIce::for_offer`]).
+/// The policies are read here, once a session and within a bound, and in line:
+/// the originator's candidates stay behind its offer.
 async fn relay_sdp_offer_to_agent(
     state: &NetworkState,
     orig: &Originator,
@@ -2379,6 +2423,17 @@ async fn relay_sdp_offer_to_agent(
     request_session_id: ObjectId,
     sdp: String,
 ) {
+    let mut ice_servers = Vec::new();
+    if let Some(s) = session
+        && relay_exit(orig, session, request_session_id).is_some()
+    {
+        ice_servers = s
+            .exit_ice
+            .for_offer(request_session_id, offer_admitted(state, orig, s))
+            .await;
+    }
+    // Asked after that read: the server may have ended the originator's
+    // connection meanwhile, and its exit has then been told.
     let Some(exit) = relay_exit(orig, session, request_session_id) else {
         debug!(%request_session_id, "SDP offer relays nothing: no such session, or its origin was ended");
         return;
@@ -2388,10 +2443,33 @@ async fn relay_sdp_offer_to_agent(
         ServerMsg::TunnelSdpOffer {
             session_id: request_session_id,
             sdp,
+            ice_servers,
         },
     ) {
         warn!(%request_session_id, %e, "SDP offer relay to agent failed");
     }
+}
+
+/// #5578 — [`opener_admitted`] for the originator of `s`, with the live
+/// policies of the exit's org read now, as a forward on `s` reads them.
+async fn offer_admitted(
+    state: &NetworkState,
+    orig: &Originator,
+    s: &TunnelSession,
+) -> DaoResult<bool> {
+    let policies = state
+        .tunnel_policies
+        .list_active_for_tenant(s.agent_tenant_id)
+        .await?;
+    opener_admitted(
+        &mut GateReads(state),
+        &policies,
+        s.agent_tenant_id,
+        orig.owner_user_id,
+        orig.principal,
+        s.agent_id,
+    )
+    .await
 }
 
 /// Relay a tunnel ICE candidate to the agent. Symmetric to
@@ -3624,6 +3702,7 @@ mod tests {
             agent_id: exit,
             agent_tenant_id: ObjectId::new(),
             transport: TRANSPORT_QUIC_V1.into(),
+            exit_ice: ExitIce::default(),
         }
     }
 
