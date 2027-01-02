@@ -2637,6 +2637,11 @@ mod tests {
                 "media_share.rs",
                 "mod notice_tests;",
             ),
+            (
+                "peer/overlay_cells/real_encoder.rs",
+                "peer/overlay_cells.rs",
+                "mod real_encoder;",
+            ),
         ];
         // The override, at whatever indent its impl stands.
         const OVERRIDE: &str = "fn paced_by_stage(&self) -> bool {";

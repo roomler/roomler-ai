@@ -16,6 +16,7 @@
 //! | The settle key frame and idle refine's keepalive tick | `on_captured`, a keepalive |
 //! | Idle refine's bytes leg and its quiet tick | `on_encoded`, a real frame |
 //! | The QP fold (P8 Phase 5) | `on_encoded` |
+//! | The lock overlay | `on_encoded` and `on_tick` store the lock for `LockOverlay`, the stage's source |
 //! | FR-35's pair memory step | `on_viewer_window` |
 //! | FR-35 P3's opener grace line and its measure | `on_grace_ended` |
 //! | The heartbeat: the governor's encode-pressure step (rc.186), the line, FR-148's plan and heartbeat | `heartbeat`, on the stage's 2 s window |
@@ -29,7 +30,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bson::oid::ObjectId;
@@ -101,6 +102,8 @@ pub(super) struct FfmpegHooks {
     pub(super) send_errors: Arc<AtomicU64>,
     /// R7's sink, read lock-free (the data channel's `ordered()`).
     pub(super) sink_facts: crate::media_sink::SinkFacts,
+    /// Whether the lock holds, for the stage's overlay (`encode_stage::LockOverlay`).
+    pub(super) overlay: Arc<AtomicBool>,
     pub(super) pace_capture: bool,
     pub(super) counts: Counts,
 }
@@ -141,6 +144,13 @@ impl FfmpegHooks {
                 .pipeline
                 .merged_refine_eligible(st.priority.load(Ordering::Relaxed), st.constrained)
             && st.slow_link_cap.is_none()
+    }
+
+    /// The lock watch, read on the shell's side for the stage's overlay, at each
+    /// encoded frame and each tick, as VP9's hooks read it.
+    fn overlay(&self, st: &ShellState) {
+        let holds = st.lock_state_rx.borrow().holds();
+        self.overlay.store(holds, Ordering::Relaxed);
     }
 
     /// rc.187 and P7 on a keepalive re-feed (the old pump's keepalive arm).
@@ -402,6 +412,7 @@ impl ShellHooks for FfmpegHooks {
 
     fn on_encoded(&mut self, ev: &Encoded, stepped: &Stepped, st: &mut ShellState) {
         let _ = stepped;
+        self.overlay(st);
         let (session_id, codec_label) = (self.session_id, self.codec_label);
         if ev.shed > 0 {
             self.counts.frames_dropped_backpressure += u64::from(ev.shed);
@@ -602,6 +613,7 @@ impl ShellHooks for FfmpegHooks {
     }
 
     fn on_tick(&mut self, st: &mut ShellState) {
+        self.overlay(st);
         // FR-119 P1 — a new answer re-sends `rc:video-info`, which carries it;
         // R2 — asked to granted, for the plan.
         if let Some(state) = self.fps_state.as_ref() {

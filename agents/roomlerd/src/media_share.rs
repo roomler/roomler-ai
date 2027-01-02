@@ -2629,6 +2629,10 @@ pub(crate) fn who_shares(
 ))]
 pub(crate) use tests::{lone_peer, viewer_channel};
 
+/// The channel between two in-process peers, for `peer/overlay_cells`.
+#[cfg(all(test, feature = "ffmpeg-encoder", feature = "recording"))]
+pub(crate) use tests::connected_channel;
+
 /// #3671, #3918 — whether a new viewer joins `key`'s pipeline now, for a
 /// test of the desktop's hooks outside this module: [`try_join`] itself, for
 /// a viewer of its own that leaves at once, on a runtime of its own (a join
@@ -4391,7 +4395,7 @@ mod tests {
     /// (the viewer's, then the device's), the device's end and the viewer's
     /// end. The viewer opens it, as a browser does, and every candidate
     /// travels in the SDP (no trickle), as `tests/privacy_dc.rs` does.
-    async fn connected_channel(
+    pub(crate) async fn connected_channel(
         label: &str,
     ) -> (
         [Arc<RTCPeerConnection>; 2],

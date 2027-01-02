@@ -48,8 +48,8 @@ use crate::encode::governor::{AppliedBitrate, RateGovernor};
 use crate::encode::plan::PlanCell;
 use crate::encode::policy::{self, DimsInputs, RungReason};
 use crate::encode::stage::{
-    BackendFacts, Built, DropWhy, Encoded, ExitWhy, GateSkip, OpenAsked, Replaced, StageEvent,
-    StageFault, StageNote, StageWindow,
+    BackendFacts, Built, DropWhy, Encoded, ExitWhy, FrameSource, GateSkip, OpenAsked, Replaced,
+    StageEvent, StageFault, StageNote, StageWindow, Taken,
 };
 
 use super::TargetResolution;
@@ -1106,6 +1106,94 @@ impl Path for DeliveryPath<'_> {
     fn send_wait_ms(&mut self) -> (f64, Option<f64>) {
         let wait = self.d.send_wait();
         (wait.max_ms(), self.since.avg_ms(wait))
+    }
+}
+
+/// The lock overlay as a stage's frame source, for every codec's session: while
+/// the lock holds, what the stage encodes is the overlay (`lock_overlay::over`,
+/// the pumps' one gate), at a take and at a keepalive alike. `holds` is the
+/// shell's: an atomic store from the lock watch at every event and tick, so the
+/// stage's pass takes no lock. The key frame at an edge is the shell's ask
+/// (`ShellState::key_frame_sources`), never this source's.
+pub(super) struct LockOverlay<F> {
+    pub(super) inner: F,
+    pub(super) holds: Arc<AtomicBool>,
+    /// The capture the overlay stands in for, while the overlay is what this
+    /// source last handed: an unlock onto a still screen re-feeds it. `None`
+    /// once a capture is handed as it is. Moved here, never copied.
+    pub(super) beneath: Option<Arc<crate::capture::Frame>>,
+}
+
+/// `inner` under the lock overlay, as `lock` reads now, and the store the
+/// session's hooks keep. The overlay's bench switch is read here, before the
+/// stage's thread starts (`lock_overlay::warm`).
+pub(super) fn under_lock<F: FrameSource>(
+    inner: F,
+    lock: &tokio::sync::watch::Receiver<crate::lock_state::Observed>,
+) -> (LockOverlay<F>, Arc<AtomicBool>) {
+    crate::lock_overlay::warm();
+    let holds = Arc::new(AtomicBool::new(lock.borrow().holds()));
+    let source = LockOverlay {
+        inner,
+        holds: Arc::clone(&holds),
+        beneath: None,
+    };
+    (source, holds)
+}
+
+impl<F: FrameSource> FrameSource for LockOverlay<F> {
+    fn take(&mut self, deadline: Instant) -> Taken {
+        match self.inner.take(deadline) {
+            Taken::Frame(frame, at, motion) => {
+                let holds = self.holds.load(Ordering::Relaxed);
+                let frame = Arc::new(frame);
+                self.beneath = holds.then(|| Arc::clone(&frame));
+                // CPY-16 (#5011): the one overlay gate. `over` hands back the
+                // same `Arc` when the lock does not hold and a fresh one when
+                // it does, this source's only reference either way, so the
+                // unwrap never copies.
+                let frame = crate::lock_overlay::over(frame, holds);
+                let frame = Arc::try_unwrap(frame).unwrap_or_else(|a| (*a).clone());
+                Taken::Frame(frame, at, motion)
+            }
+            other => other,
+        }
+    }
+    /// The lock decides the keepalive too. `kept` is the overlay while
+    /// `beneath` holds the capture under it, else the capture itself.
+    fn keepalive(&mut self, kept: Arc<crate::capture::Frame>) -> Arc<crate::capture::Frame> {
+        let holds = self.holds.load(Ordering::Relaxed);
+        match (holds, self.beneath.take()) {
+            // Locked, the overlay already up: the same overlay again.
+            (true, Some(beneath)) => {
+                self.beneath = Some(beneath);
+                kept
+            }
+            // A lock with no new frame: the overlay, at the kept frame's dims.
+            (true, None) => {
+                let overlay = crate::lock_overlay::over(Arc::clone(&kept), true);
+                self.beneath = Some(kept);
+                overlay
+            }
+            // An unlock onto a still screen: the capture under the overlay.
+            (false, Some(beneath)) => beneath,
+            (false, None) => kept,
+        }
+    }
+    fn set_output_cap(&mut self, cap: Option<(u32, u32)>) {
+        self.inner.set_output_cap(cap);
+    }
+    fn waiting(&self) -> bool {
+        self.inner.waiting()
+    }
+    fn hold(&self) {
+        self.inner.hold();
+    }
+    fn pace(&self, paced: Option<u32>) {
+        self.inner.pace(paced);
+    }
+    fn due(&self, due: Option<Instant>) {
+        self.inner.due(due);
     }
 }
 

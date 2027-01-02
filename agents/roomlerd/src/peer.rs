@@ -7932,7 +7932,7 @@ async fn media_pump_ffmpeg_dc(
             let high_refresh = plan_knobs.high_refresh;
             let capture_backend = capturer.backend();
             let sink_facts = sink.facts().clone();
-            let source = capture.reader();
+            let (source, overlay) = encode_stage::under_lock(capture.reader(), &lock_state_rx);
             let controller = crate::encode::controller::SessionController::new(
                 governor,
                 plan_knobs,
@@ -8012,6 +8012,7 @@ async fn media_pump_ffmpeg_dc(
                 stats_now,
                 send_errors,
                 sink_facts,
+                overlay,
                 pace_capture,
                 counts: Default::default(),
             };
@@ -9269,24 +9270,26 @@ async fn media_pump_ffmpeg_dc(
             }
         };
 
-        // rc.96 — apply the controller-chosen resolution (`rc:resolution`),
-        // bringing the FFmpeg pump to parity with `media_pump_vp9_444_dc`
-        // (which already does this). `Native` is a passthrough; `Fixed`
-        // downscales (CPU box filter) before encode, so the encoder rebuilds
-        // for the smaller dims via the dim-change check below. This shrinks
-        // the encode + the wire bytes + the browser-side decode load.
+        // The lock overlay (`lock_overlay::over`, the one gate), on a captured
+        // frame and a keepalive alike, before the plan reads the frame. `seen`
+        // serves the key frame at the lock's edge below too: one reading a pass.
+        let seen = *lock_state_rx.borrow();
+        let frame = lock_overlay::over(frame, seen.holds());
+
+        // rc.96 — apply the controller-chosen resolution (`rc:resolution`):
+        // `Native` is a passthrough; `Fixed` downscales (CPU box filter) before
+        // encode, so the encoder rebuilds for the smaller dims via the
+        // dim-change check below. This shrinks the encode, the wire bytes and
+        // the browser-side decode load.
         //
         // NOTE: this runs AFTER the full-resolution capture, so on a host
         // whose bottleneck is the capture/duplication rate (e.g. a 4K panel
         // on a weak iGPU — frames_empty ≫ frames_encoded) it does NOT raise
         // fps; it's a bandwidth/quality lever, not a capture-fps fix. Hosts
         // that are genuinely encode-bound do gain fps from the smaller encode.
-        // Publish the native (pre-downscale) dims so the cursor pump can
-        // map the OS cursor into the encoded frame's pixel space (rc.183).
-        // `frame` here is still native — apply_target_resolution is what
-        // downscales it. On HW paths (DownscalePolicy::Never) this is the
-        // true monitor resolution; that's every host that hits the DC
-        // video pumps in the field.
+        // Publish the native dims so the cursor pump can map the OS cursor into
+        // the encoded frame's pixel space (rc.183): `frame` is resampled below,
+        // and under DownscalePolicy::Never this is the monitor's resolution.
         let (cap_native_w, cap_native_h) = frame.native_dims();
         let native_dims_packed = pack_dims(cap_native_w, cap_native_h);
         capture_native_dims.store(native_dims_packed, std::sync::atomic::Ordering::Relaxed);
@@ -9930,15 +9933,12 @@ async fn media_pump_ffmpeg_dc(
         // browser needs the IDR to resync). Tracked here, read by the skip gate.
         let mut force_keyframe_this_iter = false;
 
-        // Lock-state transitions force a keyframe so the browser sees
-        // a clean refresh when the operator's lock overlay paints or
-        // clears. (Gate semantics: the edge is consumed even when no
-        // encoder exists this iteration — pre-extraction behaviour.)
-        // FR-164 D1 — an edge of either of the monitor's readings.
-        let readings = lock_state_rx.borrow().readings();
+        // An edge of either lock reading (FR-164 D1) forces a keyframe, so the
+        // browser sees a clean refresh as the overlay paints or clears. The
+        // edge is consumed even when no encoder exists this iteration.
         // FR-65 — each keyframe request below is a round trip to the encoder
         // thread (FR-70 M1): `enc_cmd`.
-        if kf_gate.lock_edge(readings)
+        if kf_gate.lock_edge(seen.readings())
             && let Some(enc) = encoder.as_mut()
         {
             let t = watch.start();
@@ -16403,6 +16403,10 @@ mod no_path;
 // #5220 — what the control channel is told once, with its opening held back.
 #[cfg(test)]
 mod control_open_tests;
+
+// FR-135 SPC-42 — the lock overlay on every picture path, by the one gate.
+#[cfg(test)]
+mod overlay_cells;
 
 // #5099 — the pumps' two reads of the constrained flag, on a relay learnt as
 // peer-reflexive, through real peers.

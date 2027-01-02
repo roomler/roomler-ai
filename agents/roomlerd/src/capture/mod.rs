@@ -3573,6 +3573,22 @@ pub async fn open_default_async(
     open_async(target_fps, downscale, false, on_wait).await
 }
 
+#[cfg(all(test, feature = "ffmpeg-encoder", feature = "recording"))]
+tokio::task_local! {
+    /// A test's own capture, for the session that runs in its scope.
+    static TEST_CAPTURE: std::cell::RefCell<Option<Box<dyn ScreenCapture>>>;
+}
+
+/// Run `session` with `capture` as what its first capture open gives it.
+#[cfg(all(test, feature = "ffmpeg-encoder", feature = "recording"))]
+pub(crate) async fn with_capture<F: Future>(
+    capture: Box<dyn ScreenCapture>,
+    session: F,
+) -> F::Output {
+    let capture = std::cell::RefCell::new(Some(capture));
+    TEST_CAPTURE.scope(capture, session).await
+}
+
 /// #3272 — [`open_default_async`], for a pump that may ask for
 /// [`ScreenCapture::next_frame`]'s contract. `paced` matters to the SYSTEM-context
 /// capture alone, because every other backend already keeps the contract. There
@@ -3592,6 +3608,10 @@ pub async fn open_async(
     open: impl Into<pace::Open>,
     on_wait: OnOpenWait,
 ) -> Box<dyn ScreenCapture> {
+    #[cfg(all(test, feature = "ffmpeg-encoder", feature = "recording"))]
+    if let Ok(Some(capture)) = TEST_CAPTURE.try_with(|c| c.borrow_mut().take()) {
+        return capture;
+    }
     let open = open.into();
     let pointer = pointer::PointerRequest::Separate;
     #[cfg(target_os = "linux")]
