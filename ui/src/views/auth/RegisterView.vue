@@ -279,7 +279,13 @@ async function handleRegister() {
     // recorded on the page the visitor signed up from.
     trackGoal('signup')
     ws.connect()
-    sessionStorage.removeItem('pending_invite_code')
+    // A refused invite is kept: the sign-in that follows leads to its page,
+    // which says why (the organization is full, the invite has ended).
+    if (result?.invite_refused && inviteCode.value) {
+      sessionStorage.setItem('pending_invite_code', inviteCode.value)
+    } else {
+      sessionStorage.removeItem('pending_invite_code')
+    }
     if (result?.invite_tenant) {
       router.push(`/tenant/${result.invite_tenant.tenant_id}`)
     } else if (!result?.user && forPairing.value) {
