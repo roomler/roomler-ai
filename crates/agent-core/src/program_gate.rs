@@ -74,6 +74,7 @@ const HAND_ON: &[(&str, &str)] = &[
         "keep_named_in",
     ),
     ("crates/tunnel-core/src/overlay/dns.rs", "run_change"),
+    ("crates/tunnel-core/src/start.rs", "output_ended_within"),
     ("crates/tunnel-core/src/start.rs", "output_kept_within"),
 ];
 
@@ -352,8 +353,11 @@ fn a_program_is_started_with_its_file_kept_open() {
         ("agents/roomlerd/src/pty/windows.rs", "spawn_attached"),
         ("agents/roomlerd/src/service.rs", "windows::schtasks"),
         ("crates/tunnel-core/src/overlay/dns.rs", "run_blocking"),
-        ("crates/tunnel-core/src/overlay/nat.rs", "hidden_powershell"),
         ("crates/tunnel-core/src/overlay/nat/stop.rs", "revert"),
+        (
+            "crates/tunnel-core/src/overlay/nat/undo.rs",
+            "run::powershell",
+        ),
         ("crates/tunnel-core/src/winfw.rs", "win::run_bounded"),
     ] {
         assert!(

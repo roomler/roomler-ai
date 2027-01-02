@@ -180,8 +180,41 @@ its **upstream licence, unmodified**, and is excluded from our SPDX header sweep
 | Wintun | third-party binary | redistributed unmodified, original signature preserved |
 | Microsoft VC++ runtime | Microsoft redistributable | shipped per redistribution terms, original signatures preserved |
 | libva + libdrm | MIT | bundled in the Linux `.deb` and tarball next to the vendored FFmpeg (FR-77 P4; aarch64 too from 0.4.170, FR-97 P7a): the VA-API dispatcher the `*_vaapi` encoders need at load time; the VA driver itself is the host's and never redistributed |
-| Intel oneVPL dispatcher (libvpl) | MIT | bundled in the x86_64 Linux `.deb` (the QSV encoders' dispatcher; the runtime is the host's). Not in aarch64's, which has no QSV |
+| Intel oneVPL dispatcher (libvpl) | MIT | the QSV encoders' dispatcher; the runtime is the host's. Linked into the Windows `roomlerd.exe`, bundled in the x86_64 Linux `.deb`. Not in aarch64's, which has no QSV. Its licence is [below](#intel-onevpl-dispatcher-libvpl--mit) |
 | libvpx | BSD-3-Clause | the VP9 4:4:4 software encoder; bundled in the Linux `.deb`, dynamically linked elsewhere |
+
+---
+
+## Intel oneVPL dispatcher (libvpl) — MIT
+
+The dispatcher finds Intel's own media runtime on the host and passes calls on
+to it. It is used unmodified. The Linux package carries it as a library beside
+FFmpeg's. On Windows it is part of `roomlerd.exe`.
+[`vendor-libvpl-windows.yml`](.github/workflows/vendor-libvpl-windows.yml)
+builds it from Intel's source at a pinned commit for a `roomlerd.exe` that has
+the Visual C++ runtime linked in, and that bundle carries this text too.
+
+> MIT License
+>
+> Copyright (c) 2020 Intel Corporation
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy
+> of this software and associated documentation files (the "Software"), to deal
+> in the Software without restriction, including without limitation the rights
+> to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+> copies of the Software, and to permit persons to whom the Software is
+> furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all
+> copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+> IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+> FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+> AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+> LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+> SOFTWARE.
 
 ---
 

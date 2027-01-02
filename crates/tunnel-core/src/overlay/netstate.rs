@@ -522,6 +522,9 @@ struct Stamps {
     /// FR-156 D6 — the last delta that moved the control path
     /// ([`NetDelta::control_path_moved`]).
     control_path: std::sync::atomic::AtomicU64,
+    /// #5346 — how often the IPv4 default route moved, or the uplink beneath it.
+    /// A count and no time: [`v4_route_moves`]'s reader compares two of them.
+    v4_route_moves: std::sync::atomic::AtomicU64,
 }
 
 static STAMPS: Stamps = Stamps::new();
@@ -531,6 +534,7 @@ impl Stamps {
         Self {
             major: std::sync::atomic::AtomicU64::new(0),
             control_path: std::sync::atomic::AtomicU64::new(0),
+            v4_route_moves: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -582,6 +586,15 @@ pub fn last_major_within(window: Duration) -> bool {
 /// `false` when netstate is off or the control path never moved.
 pub fn last_control_path_move_within(window: Duration) -> bool {
     STAMPS.control_path_within(window)
+}
+
+/// #5346 — how often the IPv4 default route has moved since the process began, as far as
+/// netstate knows. `None` where it is off, could not start or has ended, and so cannot
+/// tell.
+pub(crate) fn v4_route_moves() -> Option<u64> {
+    let listens = handle()?.listens();
+    let moves = &STAMPS.v4_route_moves;
+    listens.then(|| moves.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 // ── FR-156 P2b1b: the route to the server ────────────────────────────────
@@ -711,12 +724,24 @@ fn with_baselines(prev: &NetSnapshot, looked_up: ServerRoutes) -> NetSnapshot {
 pub struct NetstateHandle {
     /// Set once the monitor is up.
     snap_rx: Arc<OnceLock<watch::Receiver<Arc<NetSnapshot>>>>,
-    /// `None` once the monitor could not start: every subscription is closed,
-    /// and its owner goes back to its timers.
+    /// `None` once the monitor could not start, or has ended: every subscription is
+    /// closed, and its owner goes back to its timers.
     deltas: Arc<Mutex<Option<broadcast::Sender<NetDelta>>>>,
 }
 
 impl NetstateHandle {
+    /// Whether the monitor runs, or is still to come up.
+    fn listens(&self) -> bool {
+        let deltas = self.deltas.lock().unwrap_or_else(|e| e.into_inner());
+        deltas.is_some()
+    }
+
+    /// It does not any more.
+    fn ends(&self) {
+        let mut deltas = self.deltas.lock().unwrap_or_else(|e| e.into_inner());
+        deltas.take();
+    }
+
     /// The deltas from here on. A subscription taken before the monitor is up
     /// hears its first one.
     pub fn subscribe(&self) -> broadcast::Receiver<NetDelta> {
@@ -843,11 +868,7 @@ fn start<G: Send + 'static>(
             warn!("netstate: the monitor's start panicked; timers cover it");
         }
         let Ok(Some((_guard, initial))) = up else {
-            started
-                .deltas
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
+            started.ends();
             return;
         };
         let initial = Arc::new(initial);
@@ -862,7 +883,14 @@ fn start<G: Send + 'static>(
                 .unwrap_or("-"),
             "netstate: network monitor up (one OS registration, process-wide)"
         );
-        run_monitor(raw_rx, snap_tx, delta_tx, initial, sampler).await
+        // A task of its own, so that a panic in it ends here too.
+        let monitor = run_monitor(raw_rx, snap_tx, delta_tx, initial, sampler);
+        let _ = tokio::spawn(monitor).await;
+        // #5346 — a count that nobody writes any more would say that no route has moved.
+        // The process's stop ends the monitor first, and there it is no news.
+        if !*stop_mark().borrow() {
+            started.ends();
+        }
     });
     handle
 }
@@ -1075,6 +1103,12 @@ async fn run_monitor_until(
                 if delta.control_path_moved {
                     Stamps::stamp(&stamps.control_path);
                 }
+                if prev.default_v4 != next.default_v4 || prev.uplink_v4 != next.uplink_v4 {
+                    let moves = &stamps.v4_route_moves;
+                    moves.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                // #5522 — a resolver that did not answer may answer on this one.
+                roomler_os_lookup::network_changed();
                 let _ = snap_tx.send(next.clone());
                 let _ = delta_tx.send(delta); // no receivers = fine
             }
@@ -1590,6 +1624,9 @@ mod backend {
             if caller_context.is_null() {
                 return;
             }
+            // #3471 — here and not behind the monitor: a sample that waits for
+            // Windows holds the monitor, and the next change with it.
+            super::super::super::adapters::HERE.changed();
             let ctx = unsafe { &*(caller_context as *const Ctx) };
             let _ = ctx
                 .tx
@@ -1604,6 +1641,7 @@ mod backend {
             if caller_context.is_null() {
                 return;
             }
+            super::super::super::adapters::HERE.changed();
             let ctx = unsafe { &*(caller_context as *const Ctx) };
             let _ = ctx
                 .tx
@@ -3195,6 +3233,38 @@ Deleted 3: br-test    inet 172.18.0.1/16 scope global br-test\       valid_lft f
         assert!(handle.snapshot().is_none());
     }
 
+    /// #5346 — nor is a monitor that ends later one that sees no route move: its
+    /// subscriptions close, and nobody can tell from then on ([`v4_route_moves`]).
+    #[tokio::test]
+    async fn a_monitor_that_ends_closes_its_subscriptions() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::broadcast::error::RecvError;
+        static PANICS: AtomicBool = AtomicBool::new(false);
+        fn sampler() -> NetSnapshot {
+            assert!(!PANICS.load(Ordering::SeqCst), "a test's sample");
+            NetSnapshot::default()
+        }
+        for how in ["its feed closes", "its sample panics"] {
+            PANICS.store(false, Ordering::SeqCst);
+            let (raw_tx, raw_rx) = mpsc::unbounded_channel();
+            let handle = start(raw_rx, || Some(()), sampler);
+            let mut deltas = handle.subscribe();
+            first_snapshot(&handle).await;
+            assert!(handle.listens(), "{how}: it runs");
+            if how == "its sample panics" {
+                PANICS.store(true, Ordering::SeqCst);
+                raw_tx.send((RawSignal::Addr, String::new())).unwrap();
+            } else {
+                drop(raw_tx);
+            }
+            let read = tokio::time::timeout(Duration::from_secs(10), deltas.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{how}: a subscription stays open"));
+            assert_eq!(read.unwrap_err(), RecvError::Closed, "{how}");
+            assert!(!handle.listens(), "{how}: nobody can tell any more");
+        }
+    }
+
     // ── FR-156 D6: the move the update gate waits out ────────────────────────
 
     /// Stamps of a test's own: the process's are the update gate's.
@@ -3281,6 +3351,50 @@ Deleted 3: br-test    inet 172.18.0.1/16 scope global br-test\       valid_lft f
                 })
             })
             .collect()
+    }
+
+    /// #5346 — the count behind [`v4_route_moves`]: a move of the IPv4 default route or
+    /// of the uplink beneath it, and nothing else that changes.
+    #[tokio::test(start_paused = true)]
+    async fn a_move_of_the_ipv4_route_is_counted() {
+        static NEXT: Mutex<Option<NetSnapshot>> = Mutex::new(None);
+        let nics: &[Nic] = &[("eth0", 2, &["192.0.2.10"], 1)];
+        let two: &[Nic] = &[nics[0], ("wlan0", 3, &["198.51.100.10"], 1)];
+        let (on_eth0, on_wlan0) = (host(two, ("eth0", 2)), host(two, ("wlan0", 3)));
+        let uplink = NetSnapshot {
+            uplink_v4: on_eth0.uplink_v4.clone(),
+            ..on_wlan0.clone()
+        };
+        let stamps = own_stamps();
+        let (raw, raw_rx) = mpsc::unbounded_channel();
+        let first = Arc::new(host(nics, ("eth0", 2)));
+        let (snap_tx, _snap) = watch::channel(first.clone());
+        let (delta_tx, mut deltas) = broadcast::channel(16);
+        let (_stop, stop) = watch::channel(false);
+        tokio::spawn(run_monitor_until(
+            raw_rx,
+            snap_tx,
+            delta_tx,
+            first,
+            || NEXT.lock().unwrap().clone().unwrap(),
+            ServerRoutes::new,
+            path_cooldown_on,
+            stop,
+            stamps,
+        ));
+        for (what, next, moves) in [
+            ("one more address", on_eth0, 0),
+            ("the route", on_wlan0, 1),
+            ("the uplink beneath it", uplink, 2),
+        ] {
+            *NEXT.lock().unwrap() = Some(next);
+            raw.send((RawSignal::Addr, String::new())).unwrap();
+            let seen = tokio::time::timeout(Duration::from_secs(60), deltas.recv()).await;
+            assert!(matches!(seen, Ok(Ok(_))), "{what}: a delta");
+            let count = &stamps.v4_route_moves;
+            let count = count.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(count, moves, "{what}");
+        }
     }
 
     /// FR-156 D6 — an interface the lookup does not leave by ending is still a
@@ -3516,6 +3630,46 @@ Deleted 3: br-test    inet 172.18.0.1/16 scope global br-test\       valid_lft f
             other => wrong.push(format!("next_major after a lag: {other:?}")),
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #5522 — each change of the network that the monitor publishes, a small one too,
+    /// is a sign that the OS resolver may answer again, for the daemon's own names.
+    #[tokio::test]
+    async fn a_change_of_the_network_is_a_sign_for_the_daemons_own_names() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static VETHS: AtomicUsize = AtomicUsize::new(0);
+        fn sampled() -> NetSnapshot {
+            let veths = [("veth1a2b", 9, &[][..], 1), ("veth3c4d", 10, &[], 1)];
+            let mut nics: Vec<Nic> = vec![("eth0", 2, &["192.0.2.10"], 1)];
+            nics.extend(&veths[..VETHS.load(Ordering::SeqCst)]);
+            host(&nics, ("eth0", 2))
+        }
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let (raw_tx, raw_rx) = mpsc::unbounded_channel();
+        let (snap_tx, _snap_rx) = watch::channel(Arc::new(sampled()));
+        let (delta_tx, mut deltas) = broadcast::channel(16);
+        let _monitor = crate::driver::AbortOnDrop::new(tokio::spawn(run_monitor_until(
+            raw_rx,
+            snap_tx,
+            delta_tx,
+            Arc::new(sampled()),
+            sampled,
+            ServerRoutes::new,
+            path_cooldown_on,
+            stop_rx,
+            own_stamps(),
+        )));
+        for veths in [1, 2, 0] {
+            let before = tokio::time::Instant::now();
+            VETHS.store(veths, Ordering::SeqCst);
+            raw_tx.send((RawSignal::Iface, String::new())).unwrap();
+            let d = tokio::time::timeout(Duration::from_secs(10), deltas.recv())
+                .await
+                .expect("published within 10 s")
+                .expect("a delta");
+            let sign = roomler_os_lookup::last_sign();
+            assert!(sign > Some(before), "no sign: {}", d.summary);
+        }
     }
 
     /// FR-156 D6 — the flap cooldown does not hide a move of the control path

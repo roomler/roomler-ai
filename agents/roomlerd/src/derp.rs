@@ -27,7 +27,7 @@ use tracing::{debug, info, warn};
 
 use crate::relay_probe::DerpTicketSlot;
 use crate::ws_connect::{Credential, Dial};
-use tunnel_core::transport::derp::{DerpDrops, DerpMux, DerpPubKey, pubkey_hex};
+use tunnel_core::transport::derp::{DerpDrops, DerpMux, DerpPubKey, pubkey_hex, waited_too_long};
 
 /// Hard upper bound on a single `/derp` connect attempt (mirrors the control
 /// WS's `WS_CONNECT_TIMEOUT`): a hung TLS handshake must not stall the backoff.
@@ -437,6 +437,8 @@ async fn run(
                 // committed latency. The BDP of these paths is tens of KB
                 // (3 Mbps × 200 ms ≈ 75 KB), so this cap costs no throughput.
                 cap_send_buffer(&ws, &relay);
+                // FR-171 — an exit can be carried by this very connection.
+                let _stands = crate::ws_connect::stands(&ws);
                 let (mut tx, mut rx) = ws.split();
                 // Register our pubkey as the first frame.
                 if tx
@@ -556,8 +558,11 @@ async fn run(
                                 // costs a retransmit at worst; the alternative
                                 // costs seconds of latency (measured: a single
                                 // frame blocked 10.2 s inside the DC send).
+                                //
+                                // #3618 — but a WireGuard question is good for
+                                // as long as its asker waits for the answer.
                                 if let Some(max_age) = max_queue_age
-                                    && queued_at.elapsed() > max_age
+                                    && waited_too_long(queued_at, &frame, max_age)
                                 {
                                     if let Some(m) = mux.upgrade() {
                                         m.note_stale_drop();
@@ -1007,10 +1012,10 @@ mod tests {
     }
 
     /// One restart against a loopback `/derp`: frames for three peers are
-    /// queued before the socket registers, and the first peer's carrier is
-    /// dropped, as the LAN promote drops the floor. Returns the payloads that
-    /// reached the relay, by the peer's first key byte.
-    async fn frames_sent_at_registration() -> Vec<(u8, Vec<u8>)> {
+    /// queued before the socket registers, `later` after that, and the first
+    /// peer's carrier is dropped, as the LAN promote drops the floor. Returns the
+    /// payloads that reached the relay, by the peer's first key byte.
+    async fn frames_sent_at_registration(later: Duration) -> Vec<(u8, Vec<u8>)> {
         use tunnel_core::transport::relay::RelayConn;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("ws://{}/ws", listener.local_addr().unwrap());
@@ -1026,6 +1031,7 @@ mod tests {
         }
         tunnel.send_to(b"quic", tunnel.synth_peer()).await.unwrap();
         drop((gone, tunnel));
+        tokio::time::sleep(later).await;
         let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
         let mut got = Vec::new();
         while let Ok(Some(Ok(m))) =
@@ -1041,21 +1047,72 @@ mod tests {
         got
     }
 
-    /// FR-139 AC4 — a restarted node says nothing on `/derp` for the floor its
-    /// LAN carrier has replaced, and still sends what a live carrier and a
-    /// tunnel queued. The writer also sheds a frame older than 100 ms, so a
-    /// machine that took longer to register proves nothing: ask it again.
-    #[tokio::test]
-    async fn a_replaced_carriers_queued_frames_never_reach_the_relay() {
+    /// How many of the replaced carrier's two frames went out, in a restart that
+    /// sent what a live carrier and a tunnel queued. The writer also sheds a
+    /// frame older than 100 ms, so a machine that took longer to register proves
+    /// nothing: ask it again.
+    async fn strays_sent() -> usize {
         for _ in 0..10 {
-            let got = frames_sent_at_registration().await;
+            let got = frames_sent_at_registration(Duration::ZERO).await;
             let to = |pk: u8| got.iter().filter(|(p, _)| *p == pk).count();
             if (to(2), to(3)) == (2, 1) {
-                assert_eq!(to(1), 0, "the stray frame went out: {got:?}");
-                return;
+                return to(1);
             }
         }
         panic!("never registered within 100 ms");
+    }
+
+    /// FR-139 AC4 — a restarted node says nothing on `/derp` for the floor its
+    /// LAN carrier has replaced, and still sends what a live carrier and a
+    /// tunnel queued.
+    #[tokio::test]
+    async fn a_replaced_carriers_queued_frames_never_reach_the_relay() {
+        assert_eq!(strays_sent().await, 0, "a stray frame went out");
+    }
+
+    /// #3618 — `/derp` registers later than a frame may wait, as over a longer way
+    /// it does at every start. What a live carrier asked goes out all the same, and
+    /// nothing else does. A machine that took 500 ms proves nothing: ask it again.
+    #[tokio::test]
+    async fn a_question_that_waited_for_the_registration_goes_out() {
+        for _ in 0..10 {
+            let got = frames_sent_at_registration(Duration::from_millis(200)).await;
+            if !got.is_empty() {
+                let what: Vec<_> = got.iter().map(|(pk, p)| (*pk, p[0], p.len())).collect();
+                assert_eq!(what, [(2, 1, 148)]);
+                return;
+            }
+        }
+        panic!("the question never went out");
+    }
+
+    /// FR-139 AC9 — `ROOMLERD_OVERLAY_DERP_QUIET=0` sends them as before FR-139,
+    /// both of them. This test binary once more, because the environment is one
+    /// for all the cells of a process.
+    #[test]
+    fn with_derp_quiet_off_a_replaced_carriers_queued_frames_go_out() {
+        const VALUE: &str = "DERP_QUIET_CELL_EXPECTS";
+        if let Ok(strays) = std::env::var(VALUE) {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            assert_eq!(rt.block_on(strays_sent()).to_string(), strays);
+            return;
+        }
+        for (value, strays) in [("0", "2"), ("1", "0")] {
+            let name = "with_derp_quiet_off_a_replaced_carriers_queued_frames_go_out";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("{}::{name}", module())])
+                .env(VALUE, strays)
+                .env("ROOMLERD_OVERLAY_DERP_QUIET", value)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        }
+    }
+
+    /// This module, as the test runner names it: without the crate.
+    fn module() -> &'static str {
+        module_path!().split_once("::").unwrap().1
     }
 
     /// The window: a frame queued once the socket is up is data the peer still

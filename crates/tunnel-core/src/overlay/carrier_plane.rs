@@ -51,6 +51,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use super::adapters::{self, Adapters};
 use super::direct;
 use super::disco::DiscoInbound;
 use super::lan_follow;
@@ -58,6 +59,8 @@ use super::wg::{
     Carrier, DirectInbound, Ingress, UNKNOWN_INIT_MAX_SOURCES, UNKNOWN_INIT_MIN_INTERVAL, WgSender,
     authenticate_init_with, is_wg_shaped, process_inbound,
 };
+use crate::driver::AbortOnDrop;
+use crate::look::{Answer, Look};
 use crate::transport::stun::StunInbound;
 
 /// Receiver-index space: boringtun shifts the `Tunn::new` index left by 8, so
@@ -132,25 +135,35 @@ pub struct PlaneView {
     /// The advertised `ip:port` per LAN socket.
     pub endpoints: Vec<String>,
     pub my_ips: Vec<Ipv4Addr>,
+    /// #3471 — what the sockets were bound from.
+    pub adapters: Arc<Adapters>,
+}
+
+/// One bound socket of the plane. The loop that reads it ends with it.
+struct PlaneSock {
+    /// The LAN address it is bound to, `0.0.0.0` for the public dialer.
+    ip: Ipv4Addr,
+    /// The interface its egress was pinned to as it was bound.
+    ifindex: Option<u32>,
+    local: SocketAddr,
+    sock: Arc<UdpSocket>,
+    /// PR-B1 — receive liveness, snapshotted into `NodeStatus.direct_socks` so a
+    /// reader-less socket is visible.
+    stat: Arc<direct::SockStat>,
+    reads: AbortOnDrop<()>,
 }
 
 struct PlaneBinds {
-    socks: Vec<(Ipv4Addr, Arc<UdpSocket>)>,
-    public_sock: Option<Arc<UdpSocket>>,
-    endpoints: Vec<String>,
+    lan: Vec<PlaneSock>,
+    public: Option<PlaneSock>,
     my_ips: Vec<Ipv4Addr>,
-    tasks: Vec<JoinHandle<()>>,
-    /// PR-B1 — per-socket receive liveness, in lockstep with the recv loops
-    /// (`socks` order first, then the public dialer). Snapshotted into
-    /// `NodeStatus.direct_socks` so a reader-less socket is visible.
-    stats: Vec<Arc<direct::SockStat>>,
+    adapters: Arc<Adapters>,
 }
 
-impl Drop for PlaneBinds {
-    fn drop(&mut self) {
-        for t in &self.tasks {
-            t.abort();
-        }
+impl PlaneBinds {
+    /// Every socket, the public dialer last.
+    fn all(&self) -> impl Iterator<Item = &PlaneSock> {
+        self.lan.iter().chain(&self.public)
     }
 }
 
@@ -173,9 +186,21 @@ struct PlaneState {
     /// decap error — the dual-org direct lockout ran silent for weeks.
     last_foreign_init_log: Option<Instant>,
     binds: Option<PlaneBinds>,
+    /// #5346 — the sockets that stay open while the others are bound anew. The next
+    /// bind takes them.
+    staying: Vec<PlaneSock>,
+    /// #5346 — how often the default route had moved when every socket was bound anew
+    /// last ([`CarrierPlane::route_moves`]).
+    route_moves: Option<u64>,
+    /// #5346 — every socket has to be bound anew, for this reason. It came in while a
+    /// rebuild ran.
+    anew: Option<&'static str>,
     /// #3471 — the LAN addresses the last bind read, `None` before the first.
     /// Kept beside `binds`, which a computer without a LAN address has not.
     bound_to: Option<Vec<Ipv4Addr>>,
+    /// #3471 — the first bind is still to come, behind an answer that took too long to
+    /// wait for ([`CarrierPlane::bind_when_known`]).
+    late: bool,
     next_engine_id: u64,
     /// Demux-routed STUN Binding responses (the plane twin of the device's
     /// channel — the srflx keepalive's query rides plane sockets whose
@@ -194,8 +219,20 @@ struct PlaneState {
     /// the per-runtime `pending_rebuild`/`last_rebuild` pair).
     rebuilding: bool,
     last_rebuild: Option<tokio::time::Instant>,
+    /// #3471 — what a look at the LAN found while a rebuild ran.
+    found_meanwhile: Option<Vec<Ipv4Addr>>,
+    /// #5346 — what the monitor would say in [`CarrierPlane::route_moves`].
+    #[cfg(test)]
+    test_route_moves: Option<Option<u64>>,
     /// #5336 — Linux: the changed LAN addresses the sockets follow.
     follow: Follow,
+    /// #5346 — elsewhere: how soon a changed address may move the sockets again, and
+    /// whether a look for it is due already.
+    pace: lan_follow::Pace,
+    looks: bool,
+    /// #5346 — the computer could not list its addresses, and is asked again
+    /// ([`CarrierPlane::ask_until_it_lists`]).
+    asks: bool,
 }
 
 /// #5336 — what [`CarrierPlane::follow_change`] keeps between two looks.
@@ -215,6 +252,9 @@ struct Follow {
 /// The shared direct-carrier plane. See the module docs.
 pub struct CarrierPlane {
     state: Mutex<PlaneState>,
+    /// #3471 — where the plane, and the runtimes on it, ask for this computer's
+    /// addresses.
+    adapters: &'static Look<Arc<Adapters>>,
     /// Session-index allocator, unique across every attached engine for the
     /// process lifetime (monotonic, wrapped into 24 bits, 0 skipped). At one
     /// install per second it takes ~194 days to wrap, and a wrapped index
@@ -257,9 +297,15 @@ pub struct CarrierPlane {
 
 impl CarrierPlane {
     pub fn new() -> Arc<Self> {
+        Self::asking(&adapters::HERE)
+    }
+
+    /// A plane on the computer that `adapters` asks about.
+    pub(crate) fn asking(adapters: &'static Look<Arc<Adapters>>) -> Arc<Self> {
         let (stun_tx, stun_rx) = mpsc::channel(16);
         let (srflx_watch, _) = tokio::sync::watch::channel(SrflxShared::default());
         Arc::new(Self {
+            adapters,
             state: Mutex::new(PlaneState {
                 engines: Vec::new(),
                 routes: HashMap::new(),
@@ -267,7 +313,11 @@ impl CarrierPlane {
                 last_unknown_idx_log: None,
                 last_foreign_init_log: None,
                 binds: None,
+                staying: Vec::new(),
+                route_moves: None,
+                anew: None,
                 bound_to: None,
+                late: false,
                 next_engine_id: 1,
                 stun_tx,
                 stun_rx: Some(stun_rx),
@@ -276,7 +326,13 @@ impl CarrierPlane {
                 subscribers: Vec::new(),
                 rebuilding: false,
                 last_rebuild: None,
+                found_meanwhile: None,
+                #[cfg(test)]
+                test_route_moves: None,
                 follow: Follow::default(),
+                pace: lan_follow::Pace::told_by_the_system(),
+                looks: false,
+                asks: false,
             }),
             index_alloc: AtomicU32::new(0),
             srflx_gate: tokio::sync::Mutex::new(false),
@@ -298,6 +354,11 @@ impl CarrierPlane {
     #[cfg(test)]
     pub(crate) fn set_init_auth_first(&self, on: bool) {
         self.init_auth_first.store(on, Ordering::Relaxed);
+    }
+
+    /// See the field.
+    pub(crate) fn adapters(&self) -> &'static Look<Arc<Adapters>> {
+        self.adapters
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, PlaneState> {
@@ -338,7 +399,76 @@ impl CarrierPlane {
     /// `setup_direct` performs today, moved to process scope so the band is
     /// walked once instead of raced per org. `None` when no LAN interface is
     /// usable (the caller stays relay-only, as today).
+    ///
+    /// #3471 — it waits for the list of the addresses, [`adapters::WAITS`] at most.
+    /// `None` after that: the caller goes on without LAN addresses, and is told
+    /// [`PlaneEvent::Ready`] once there are sockets. For the start of a runtime; its
+    /// loop waits for nothing here, and brings the list ([`Self::ensure_bound_to`]).
     pub async fn ensure_bound(self: &Arc<Self>) -> Option<PlaneView> {
+        {
+            // One that binds just now is waited for.
+            let _gate = self.bind_gate.lock().await;
+            if let Some(v) = self.view() {
+                return Some(v);
+            }
+        }
+        if self.lock().late {
+            return None;
+        }
+        match tokio::time::timeout(adapters::WAITS, self.adapters.settled()).await {
+            Ok(listed) => self.bind_first(listed).await,
+            Err(_) => {
+                self.bind_when_known();
+                None
+            }
+        }
+    }
+
+    /// #3471 — the first bind, once Windows says what there is to bind to. Nothing
+    /// waits for it: no runtime has a direct socket until then.
+    fn bind_when_known(self: &Arc<Self>) {
+        if std::mem::replace(&mut self.lock().late, true) {
+            return;
+        }
+        info!(
+            "carrier plane: this computer has not said its addresses — the overlay starts \
+             without a direct path, which follows the answer"
+        );
+        let (plane, adapters) = (Arc::downgrade(self), self.adapters);
+        tokio::spawn(async move {
+            let listed = adapters.settled().await;
+            let Some(plane) = plane.upgrade() else {
+                return;
+            };
+            let bound = plane.bind_first(listed).await.is_some();
+            let mut st = plane.lock();
+            st.late = false;
+            if bound {
+                // #5346 — it looked for a public address at the start, found no socket to
+                // ask through, and is asleep.
+                plane.notify_regather();
+                st.tell_ready();
+            }
+        });
+    }
+
+    async fn bind_first(
+        self: &Arc<Self>,
+        listed: Option<Answer<Arc<Adapters>>>,
+    ) -> Option<PlaneView> {
+        let bound = self.ensure_bound_to(listed.as_deref()).await;
+        if listed.is_some_and(|listed| self.adapters.outdated(&listed)) {
+            self.look_again(lan_follow::Pace::SOON);
+        }
+        bound
+    }
+
+    /// [`Self::ensure_bound`], to what `listed` says: `None` where the computer could
+    /// not list its addresses. It is asked again then.
+    pub(crate) async fn ensure_bound_to(
+        self: &Arc<Self>,
+        listed: Option<&Arc<Adapters>>,
+    ) -> Option<PlaneView> {
         // PR-B1 — hold the gate across the WHOLE bind (see `bind_gate`): the
         // first caller binds, every later caller parks here and reuses its
         // view. Without this, concurrent org attaches raced the empty-view
@@ -347,107 +477,121 @@ impl CarrierPlane {
         if let Some(v) = self.view() {
             return Some(v);
         }
-        let ifaces = direct::gather_lan_interfaces();
-        let my_ips: Vec<Ipv4Addr> = ifaces.iter().map(|(ip, _)| *ip).collect();
-        self.lock().bound_to = Some(my_ips.clone());
+        if listed.is_none() {
+            self.ask_until_it_lists();
+        }
+        let adapters = listed.cloned().unwrap_or_default();
+        let my_ips = adapters.lan_ips();
+        let route_moves = self.route_moves();
+        let staying = {
+            let mut st = self.lock();
+            st.bound_to = Some(my_ips.clone());
+            let staying = std::mem::take(&mut st.staying);
+            if staying.is_empty() {
+                st.route_moves = route_moves;
+            }
+            staying
+        };
+        let mut staying = that_still_fit(staying, &adapters.lan);
+        let stayed = staying.len();
         if my_ips.is_empty() {
             info!("carrier plane: no usable LAN interface; direct path off (relay only)");
             return None;
         }
+        let mut open = async |ip: Ipv4Addr, port: u16, pin: Option<u32>| {
+            let stays = staying.iter().position(|s| s.ip == ip);
+            match stays {
+                Some(i) => Some(staying.swap_remove(i)),
+                None => self.open(ip, port, pin).await,
+            }
+        };
         let stable_port = direct::direct_port();
-        let mut socks: Vec<(Ipv4Addr, Arc<UdpSocket>)> = Vec::new();
-        let mut endpoints: Vec<String> = Vec::new();
-        for (ip, ifindex) in &ifaces {
-            let Some(s) = direct::bind_direct_socket(*ip, stable_port, "lan").await else {
-                continue;
-            };
-            if let Some(idx) = ifindex {
-                direct::force_egress_interface(&s, *idx);
-            }
-            match s.local_addr() {
-                Ok(local) => {
-                    endpoints.push(format!("{ip}:{}", local.port()));
-                    socks.push((*ip, Arc::new(s)));
-                }
-                Err(e) => warn!(%ip, %e, "carrier plane: socket local_addr failed; skipping"),
-            }
+        let mut lan = Vec::new();
+        for (ip, ifindex) in &adapters.lan {
+            lan.extend(open(*ip, stable_port, *ifindex).await);
         }
-        if socks.is_empty() {
+        if lan.is_empty() {
             info!("carrier plane: no bindable LAN interface; direct path off (relay only)");
             return None;
         }
-        let public_sock = if direct::public_direct_enabled() || direct::srflx_enabled() {
-            let public_port = if stable_port != 0 {
-                stable_port + direct::PUBLIC_DIAL_PORT_OFFSET
-            } else {
-                0
-            };
-            match direct::bind_direct_socket(Ipv4Addr::UNSPECIFIED, public_port, "public-dial")
-                .await
-            {
-                Some(s) => {
-                    if let Some(ix) = direct::vpn_bypass_ifindex() {
-                        direct::force_egress_interface(&s, ix);
-                    }
-                    Some(Arc::new(s))
-                }
-                None => {
-                    warn!("carrier plane: public-dial socket bind failed; public/srflx tiers off");
-                    None
-                }
+        let public = if direct::public_direct_enabled() || direct::srflx_enabled() {
+            let (port, pin) = (public_port(stable_port), direct::vpn_bypass_ifindex());
+            let public = open(Ipv4Addr::UNSPECIFIED, port, pin).await;
+            if public.is_none() {
+                warn!("carrier plane: public-dial socket bind failed; public/srflx tiers off");
             }
+            public
         } else {
             None
         };
+        let binds = PlaneBinds {
+            lan,
+            public,
+            my_ips,
+            adapters,
+        };
         info!(
-            endpoints = ?endpoints,
-            public_dial = public_sock.is_some(),
+            endpoints = ?binds.lan.iter().map(|s| s.local).collect::<Vec<_>>(),
+            public_dial = binds.public.is_some(),
+            stayed,
             "carrier plane: direct sockets bound ONCE for every attached engine"
         );
         self.binds_performed.fetch_add(1, Ordering::Relaxed);
-        let mut tasks = Vec::new();
-        let mut stats: Vec<Arc<direct::SockStat>> = Vec::new();
-        for ((_, s), ep) in socks.iter().zip(&endpoints) {
-            let stat = direct::SockStat::new(ep.clone());
-            tasks.push(self.adopt_socket_with(s.clone(), Some(stat.clone())));
-            stats.push(stat);
-        }
-        if let Some(p) = &public_sock {
-            let local = p
-                .local_addr()
-                .map(|a| format!("{a} (public-dial)"))
-                .unwrap_or_else(|_| "public-dial".into());
-            let stat = direct::SockStat::new(local);
-            tasks.push(self.adopt_socket_with(p.clone(), Some(stat.clone())));
-            stats.push(stat);
-        }
         let mut st = self.lock();
         if st.binds.is_some() {
             // Tripwire — structurally unreachable under `bind_gate`; if it
             // ever fires the race guard regressed. Keep the EXISTING set (its
-            // sockets are already advertised/held) and discard ours cleanly:
-            // aborting our tasks drops the loops, and our socket Arcs die
-            // with the locals below, closing the fds.
+            // sockets are already advertised/held). Ours go with their loops.
             warn!(
                 "carrier plane: bind completed against an already-bound plane — keeping the \
                  existing set (tripwire: ensure_bound race guard failed?)"
             );
-            for t in &tasks {
-                t.abort();
-            }
-            drop(st);
-            return self.view();
+        } else {
+            st.binds = Some(binds);
         }
-        st.binds = Some(PlaneBinds {
-            socks,
-            public_sock,
-            endpoints,
-            my_ips,
-            tasks,
-            stats,
-        });
         drop(st);
         self.view()
+    }
+
+    /// One socket on `ip`, at `port` or in the band behind it, its egress pinned to the
+    /// interface `pin`, and the loop that reads it.
+    async fn open(
+        self: &Arc<Self>,
+        ip: Ipv4Addr,
+        port: u16,
+        pin: Option<u32>,
+    ) -> Option<PlaneSock> {
+        let (what, says) = match ip.is_unspecified() {
+            true => ("public-dial", " (public-dial)"),
+            false => ("lan", ""),
+        };
+        // A test binds loopback only (docs/testing.md, "How tests bind").
+        let on = match cfg!(test) && ip.is_unspecified() {
+            true => Ipv4Addr::LOCALHOST,
+            false => ip,
+        };
+        let sock = direct::bind_direct_socket(on, port, what).await?;
+        if let Some(index) = pin {
+            direct::force_egress_interface(&sock, index);
+        }
+        let local = match sock.local_addr() {
+            Ok(local) => local,
+            Err(e) => {
+                warn!(%ip, %e, "carrier plane: socket local_addr failed; skipping");
+                return None;
+            }
+        };
+        let sock = Arc::new(sock);
+        let stat = direct::SockStat::new(format!("{local}{says}"));
+        let reads = self.adopt_socket_with(sock.clone(), Some(stat.clone()));
+        Some(PlaneSock {
+            ip,
+            ifindex: pin,
+            local,
+            sock,
+            stat,
+            reads: AbortOnDrop::new(reads),
+        })
     }
 
     /// PR-B1 — per-socket receive liveness for `NodeStatus.direct_socks`:
@@ -457,18 +601,29 @@ impl CarrierPlane {
         let st = self.lock();
         st.binds
             .as_ref()
-            .map(|b| b.stats.iter().map(|s| s.status()).collect())
+            .map(|b| b.all().map(|s| s.stat.status()).collect())
             .unwrap_or_default()
+    }
+
+    /// The LAN addresses the last bind read.
+    pub(crate) fn bound_to(&self) -> Option<Vec<Ipv4Addr>> {
+        self.lock().bound_to.clone()
+    }
+
+    /// Whether there is a [`Self::view`].
+    pub(crate) fn is_bound(&self) -> bool {
+        self.lock().binds.is_some()
     }
 
     /// The current bound view, if [`ensure_bound`](Self::ensure_bound) ran.
     pub fn view(&self) -> Option<PlaneView> {
         let st = self.lock();
         st.binds.as_ref().map(|b| PlaneView {
-            socks: b.socks.clone(),
-            public_sock: b.public_sock.clone(),
-            endpoints: b.endpoints.clone(),
+            socks: b.lan.iter().map(|s| (s.ip, s.sock.clone())).collect(),
+            public_sock: b.public.as_ref().map(|s| s.sock.clone()),
+            endpoints: b.lan.iter().map(|s| s.local.to_string()).collect(),
             my_ips: b.my_ips.clone(),
+            adapters: b.adapters.clone(),
         })
     }
 
@@ -1221,7 +1376,7 @@ impl CarrierPlane {
             // "sink already taken" (the W5 review's landmine).
             return self.lock().srflx_watch.borrow().clone();
         };
-        let shared = self.gather_via_sink(stun_urls, rx, false).await;
+        let shared = self.gather_via_sink(stun_urls, rx, false, false).await;
         // send_replace, NOT send: the plane keeps no persistent receiver
         // (the channel's initial one is dropped at construction), and
         // `send` DROPS the value when there are zero receivers — which is
@@ -1249,11 +1404,16 @@ impl CarrierPlane {
     /// wrote the same 4 lines per walk forever — field 2026-08-14: 40k srflx
     /// lines in one day's log on winhost-a. The task keeps its own low-rate
     /// heartbeat instead.
+    ///
+    /// #3471 — `waits`: the caller is that task, and can wait for the computer to say
+    /// which addresses are its own by now. A runtime's loop cannot, and goes by those
+    /// the sockets were bound from.
     async fn gather_via_sink(
         &self,
         stun_urls: &[String],
         rx: &mut mpsc::Receiver<StunInbound>,
         quiet: bool,
+        waits: bool,
     ) -> SrflxShared {
         let mut out = SrflxShared {
             generation: 1,
@@ -1426,7 +1586,14 @@ impl CarrierPlane {
         // (kernel-hairpin mappings fake "symmetric" on NAT-less cluster
         // nodes). The GATHER above keeps the full list — only the CLASSIFIER
         // input is filtered.
-        let typing_targets = direct::exclude_self_vantages(&targets);
+        let now = if waits {
+            let now = tokio::time::timeout(adapters::WAITS, self.adapters.settled());
+            now.await.ok().flatten()
+        } else {
+            self.adapters.at_hand(adapters::YOUNG)
+        };
+        let own = now.as_deref().unwrap_or(&v.adapters);
+        let typing_targets = direct::exclude_vantages_in(&targets, &own.own);
         let my_nat = if typing_targets.len() >= 2 {
             let punch_sock = pairs[0].1.clone();
             let mut mappings: Vec<SocketAddr> = Vec::with_capacity(typing_targets.len());
@@ -1535,7 +1702,9 @@ impl CarrierPlane {
                             tokio::time::sleep(wait).await;
                         }
                     }
-                    let fresh = plane.gather_via_sink(&stun_urls, &mut rx, walks > 0).await;
+                    let fresh = plane
+                        .gather_via_sink(&stun_urls, &mut rx, walks > 0, true)
+                        .await;
                     last_walk = Some(std::time::Instant::now());
                     walks += 1;
                     if fresh.punch.is_some() {
@@ -1710,7 +1879,13 @@ pub enum PlaneEvent {
     /// runtime's `DirectCtx` view), then ack — the plane re-binds only when
     /// every engine has released (or the 3 s straggler timeout fires; the
     /// band walk absorbs a lingering port).
-    Teardown { ack: mpsc::Sender<()> },
+    ///
+    /// #5346 — but for the sockets on the addresses `stay`: they stay open, and with
+    /// them the carriers and probes on them.
+    Teardown {
+        ack: mpsc::Sender<()>,
+        stay: Arc<[SocketAddr]>,
+    },
     /// The plane re-bound its socket set: re-join from the new endpoints,
     /// re-gather (the plane's srflx cache was reset), re-install.
     Ready,
@@ -1735,12 +1910,20 @@ impl CarrierPlane {
     /// has to be none. The look may be a minute old, and the net-change arm may
     /// have followed the move meanwhile.
     pub fn follow_lan(self: &Arc<Self>, lan_ips: &[Ipv4Addr]) {
-        let bound_to = self.lock().bound_to.clone();
+        let bound_to = {
+            let mut st = self.lock();
+            if st.rebuilding {
+                // It may have asked for its list before this look did.
+                st.found_meanwhile = Some(lan_ips.to_vec());
+                return;
+            }
+            st.bound_to.clone()
+        };
         if let Some(bound_to) = bound_to
             && !direct::same_lan(&bound_to, lan_ips)
         {
             info!(?bound_to, now = ?lan_ips, "carrier plane: the LAN addresses changed");
-            self.request_rebuild("lan-look", true);
+            self.rebuild_on("lan-look", true, None);
         }
     }
 
@@ -1771,7 +1954,7 @@ impl CarrierPlane {
         let has_socket: Vec<Ipv4Addr> = st
             .binds
             .as_ref()
-            .map_or_else(Vec::new, |b| b.socks.iter().map(|(ip, _)| *ip).collect());
+            .map_or_else(Vec::new, |b| b.lan.iter().map(|s| s.ip).collect());
         let rebuilding = st.rebuilding && !lan.worth.is_empty();
         let bound = self.binds_performed.load(Ordering::Relaxed);
         let wait = if rebuilding {
@@ -1817,7 +2000,7 @@ impl CarrierPlane {
                 ?has_socket,
                 "carrier plane: LAN address set changed — binding the direct sockets anew"
             );
-            self.request_rebuild("net-change", true);
+            self.rebuild_on("net-change", true, None);
             return;
         }
         let due = now + wait;
@@ -1862,35 +2045,147 @@ impl CarrierPlane {
     /// [`PlaneEvent::Ready`] for it.
     pub(crate) fn holds(&self, socks: &[(Ipv4Addr, Arc<UdpSocket>)]) -> bool {
         let st = self.lock();
-        let now = st.binds.as_ref().map_or(&[][..], |b| &b.socks);
-        let ids = |socks: &[(Ipv4Addr, Arc<UdpSocket>)]| -> Vec<_> {
-            socks.iter().map(|(_, s)| Arc::as_ptr(s)).collect()
-        };
-        st.rebuilding || ids(now) == ids(socks)
+        let now = st.binds.iter().flat_map(|b| &b.lan);
+        let now = now.map(|s| Arc::as_ptr(&s.sock));
+        st.rebuilding || now.eq(socks.iter().map(|(_, s)| Arc::as_ptr(s)))
+    }
+
+    /// #5346 — those of `stay` that the plane still reads. An address with its port
+    /// names one socket: while a carrier holds it, no other one is bound there.
+    pub(crate) fn still_reads(&self, stay: &[SocketAddr]) -> Vec<SocketAddr> {
+        let st = self.lock();
+        let now = st.binds.iter().flat_map(|b| b.all());
+        let now = now.map(|s| s.local);
+        now.filter(|local| stay.contains(local)).collect()
+    }
+
+    /// #5346 — how often the default route has moved, as far as the network monitor
+    /// knows. A move is no reason for a rebuild by itself, but none keeps a socket from
+    /// before one: the public address that a router gave it, and the pairs that use it,
+    /// are the old network's.
+    fn route_moves(&self) -> Option<u64> {
+        #[cfg(test)]
+        if let Some(moves) = self.lock().test_route_moves {
+            return moves;
+        }
+        super::netstate::v4_route_moves()
     }
 
     /// P1-d — request a plane-wide rebuild. Debounced: an in-flight rebuild
     /// swallows the request, and a non-authoritative one (net-change storms)
-    /// also respects [`REBUILD_COOLDOWN`](super::runtime::REBUILD_COOLDOWN);
+    /// also keeps a [`Pace`](lan_follow::Pace);
     /// authoritative triggers (resume, the embedder's look at the LAN)
     /// bypass the cooldown, matching the per-runtime R3 semantics. Sync —
     /// the executor runs on its own task, so any select arm can call this.
+    ///
+    /// This one closes every socket: they may be tied to a network from before a
+    /// sleep, or read nothing any more.
     pub fn request_rebuild(self: &Arc<Self>, reason: &'static str, authoritative: bool) {
+        self.start_rebuild(reason, authoritative, false, None);
+    }
+
+    /// #5346 — the same because the LAN ADDRESSES changed: the sockets that still fit
+    /// stay open ([`Self::what_stays`]).
+    ///
+    /// `listed`: from one who has just heard what the addresses are (#3471). It is used
+    /// unless they changed since.
+    pub(crate) fn rebuild_on(
+        self: &Arc<Self>,
+        reason: &'static str,
+        authoritative: bool,
+        listed: Option<Answer<Arc<Adapters>>>,
+    ) {
+        self.start_rebuild(reason, authoritative, true, listed);
+    }
+
+    fn start_rebuild(
+        self: &Arc<Self>,
+        reason: &'static str,
+        authoritative: bool,
+        keeps: bool,
+        listed: Option<Answer<Arc<Adapters>>>,
+    ) {
         {
             let mut st = self.lock();
-            if st.rebuilding {
+            if st.rebuilding && !keeps {
+                st.anew = Some(reason);
+            }
+            // A bind that is still to come reads the list itself.
+            if st.rebuilding || st.late {
                 return;
             }
-            if !authoritative
-                && let Some(t) = st.last_rebuild
-                && t.elapsed() < super::runtime::REBUILD_COOLDOWN
-            {
+            let now = tokio::time::Instant::now();
+            let wait = st.pace.wait(st.last_rebuild, now);
+            if !authoritative && !wait.is_zero() {
+                if keeps && !std::mem::replace(&mut st.looks, true) {
+                    self.look_again(wait);
+                }
                 return;
+            }
+            if keeps {
+                st.pace.began(now);
             }
             st.rebuilding = true;
         }
         let plane = self.clone();
-        tokio::spawn(async move { plane.run_rebuild(reason).await });
+        tokio::spawn(async move {
+            if let Some(reason) = plane.run_rebuild(reason, keeps, listed).await {
+                plane.run_rebuild(reason, false, None).await;
+            }
+        });
+    }
+
+    /// #5346 — which sockets a bind to `listed` would open again just as they are now.
+    /// They stay open, and the set after a rebuild is the one it always was. A LAN
+    /// socket stays if
+    ///
+    /// * its address is still there. An address that went and came back is no reason
+    ///   against it: on Linux and on Windows the old socket is as good as a new one then;
+    /// * it is on the same interface index: on Windows its egress is pinned to that one;
+    /// * it has the band's first port. One that had to take another is let go, so that
+    ///   it can have the first again;
+    /// * its loop still reads it.
+    ///
+    /// The public dialer has every address, so a pair on it may be on one that went: it
+    /// stays only if none did. Nothing stays once the default route has moved, or where
+    /// nobody can tell.
+    fn what_stays(&self, listed: &Adapters) -> Vec<SocketAddr> {
+        let port = direct::direct_port();
+        let route_moves = self.route_moves();
+        let first = |s: &PlaneSock, port: u16| {
+            (port == 0 || s.local.port() == port) && !s.reads.is_finished()
+        };
+        let (mut lan, public, all) = {
+            let st = self.lock();
+            let route_held = route_moves.is_some() && route_moves == st.route_moves;
+            let Some(binds) = st.binds.as_ref().filter(|_| route_held) else {
+                return Vec::new();
+            };
+            let fits = |s: &&PlaneSock| listed.lan.contains(&(s.ip, s.ifindex)) && first(s, port);
+            let lan: Vec<_> = binds.lan.iter().filter(fits).map(|s| s.local).collect();
+            let public = binds.public.as_ref().filter(|s| {
+                s.ifindex == direct::vpn_bypass_ifindex() && first(s, public_port(port))
+            });
+            (lan, public.map(|s| s.local), binds.lan.len())
+        };
+        // The list may be from before the last change (#3471), and a bind says no then.
+        lan.retain(|local| std::net::UdpSocket::bind((local.ip(), 0)).is_ok());
+        if lan.len() == all {
+            lan.extend(public);
+        }
+        lan
+    }
+
+    /// `listed`, or another list if the addresses changed since. Where a list waits for
+    /// nobody it is always another.
+    async fn list_to_bind(
+        &self,
+        listed: Option<Answer<Arc<Adapters>>>,
+    ) -> Option<Answer<Arc<Adapters>>> {
+        match listed.filter(|listed| self.adapters.stands(listed)) {
+            Some(listed) => Some(listed),
+            None => self.adapters.settled().await,
+        }
     }
 
     /// The rebuild executor: Teardown to every runtime → await acks (3 s
@@ -1899,9 +2194,30 @@ impl CarrierPlane {
     /// reset → re-bind → Ready to every runtime. Ordering is load-bearing
     /// exactly as in the per-runtime R3 it replaces: the ports only free
     /// once every carrier/probe/view Arc is gone.
-    async fn run_rebuild(self: Arc<Self>, reason: &'static str) {
+    ///
+    /// #3471 — the list of the addresses is asked for BEFORE the teardown. On a
+    /// Windows PC under full load the answer takes seconds, and until it is there the
+    /// old sockets carry what they still can. A change that comes meanwhile makes it
+    /// another question, so that no address from before the change is bound.
+    ///
+    /// #5346 — `keeps`: the sockets that still fit stay open through all of it. If the
+    /// answer is a reason, one came in meanwhile for which none may stay: the caller runs
+    /// that rebuild at once, and no runtime has been told Ready.
+    async fn run_rebuild(
+        self: &Arc<Self>,
+        reason: &'static str,
+        keeps: bool,
+        listed: Option<Answer<Arc<Adapters>>>,
+    ) -> Option<&'static str> {
+        let listed = self.list_to_bind(listed).await;
+        let keeps = self.lock().anew.take().is_none() && keeps && direct::keep_sockets_enabled();
+        let stay: Arc<[SocketAddr]> = match &listed {
+            Some(listed) if keeps => self.what_stays(listed).into(),
+            _ => Arc::default(),
+        };
         warn!(
             reason,
+            ?stay,
             "carrier plane: rebuilding the shared socket set for every org"
         );
         let subs: Vec<mpsc::Sender<PlaneEvent>> = {
@@ -1914,6 +2230,7 @@ impl CarrierPlane {
         for s in &subs {
             if s.try_send(PlaneEvent::Teardown {
                 ack: ack_tx.clone(),
+                stay: stay.clone(),
             })
             .is_ok()
             {
@@ -1949,33 +2266,120 @@ impl CarrierPlane {
             let (tx, rx) = mpsc::channel(16);
             st.stun_tx = tx;
             st.stun_rx = Some(rx);
+            // #5346 — nor does the last gather hold its socket: the next bind wants the
+            // same port, and found it taken.
+            st.srflx_watch.send_if_modified(|shared| {
+                shared.punch = None;
+                false
+            });
             // Dropping the binds aborts the recv loops and releases the
             // plane's own socket Arcs.
-            st.binds.take().is_some()
+            let binds = st.binds.take();
+            let had_binds = binds.is_some();
+            st.staying = binds.map_or_else(Vec::new, |b| {
+                let socks = b.lan.into_iter().chain(b.public);
+                socks.filter(|s| stay.contains(&s.local)).collect()
+            });
+            had_binds
         };
         // The srflx result was measured through sockets that no longer
         // exist — the next `ensure_srflx` re-gathers on the new binds.
         *self.srflx_gate.lock().await = false;
-        if had_binds && self.ensure_bound().await.is_none() {
-            warn!("carrier plane: re-bind found no usable LAN interface — direct path off");
+        let mut outdated = false;
+        if had_binds {
+            let listed = self.list_to_bind(listed).await;
+            if self.ensure_bound_to(listed.as_deref()).await.is_none() {
+                warn!("carrier plane: re-bind found no usable LAN interface — direct path off");
+            }
+            outdated = listed.is_some_and(|listed| self.adapters.outdated(&listed));
         }
-        {
-            let mut st = self.lock();
-            st.rebuilding = false;
-            st.last_rebuild = Some(tokio::time::Instant::now());
-            for s in &st.subscribers {
-                // A dropped Ready means that org NEVER re-establishes after
-                // this plane-wide rebuild — Teardown has an ack + straggler
-                // timeout, but Ready was fire-and-forget-and-silent. WARN,
-                // don't upgrade to a retry loop here: the subscriber channel
-                // going unserviced is a runtime-loop failure the org's own
-                // watchdogs surface; the missing piece was the breadcrumb.
-                if s.try_send(PlaneEvent::Ready).is_err() {
-                    warn!(
-                        "carrier plane: PlaneEvent::Ready DROPPED (subscriber channel \
-                         full/closed) — that org will not re-establish after this rebuild"
-                    );
+        let route_moves = self.route_moves();
+        let mut st = self.lock();
+        if st.route_moves != route_moves {
+            st.anew = st.anew.or(Some("default-route"));
+        }
+        if let Some(reason) = st.anew.take().filter(|_| !stay.is_empty()) {
+            return Some(reason);
+        }
+        st.rebuilding = false;
+        let now = tokio::time::Instant::now();
+        st.last_rebuild = Some(now);
+        let bound_to = st.bound_to.as_deref().unwrap_or_default();
+        let missed = st.found_meanwhile.as_deref();
+        outdated |= missed.is_some_and(|found| !direct::same_lan(found, bound_to));
+        st.found_meanwhile = None;
+        st.tell_ready();
+        if outdated && !std::mem::replace(&mut st.looks, true) {
+            self.look_again(st.pace.wait(st.last_rebuild, now));
+        }
+        None
+    }
+
+    /// #3471 — the sockets may be bound to addresses from before the last change: they
+    /// kept changing while the computer was asked. It is asked once more when the next
+    /// rebuild would be due. #5346 — so it is behind a change that came too soon after the
+    /// last rebuild.
+    fn look_again(self: &Arc<Self>, wait: std::time::Duration) {
+        let (plane, adapters) = (Arc::downgrade(self), self.adapters);
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            if let Some(plane) = plane.upgrade() {
+                plane.lock().looks = false; // a change from here on asks for another
+            }
+            let listed = adapters.settled().await;
+            let Some(plane) = plane.upgrade() else {
+                return;
+            };
+            match listed {
+                Some(listed) => plane.follow_lan(&listed.lan_ips()),
+                None => plane.ask_until_it_lists(),
+            }
+        });
+    }
+
+    /// #5346 — the computer could not list its addresses. That is not "it has none", and
+    /// nobody else asks before its network changes. So it is asked until it answers: once
+    /// at a time, however many wait for it, and each time after twice the pause.
+    fn ask_until_it_lists(self: &Arc<Self>) {
+        if std::mem::replace(&mut self.lock().asks, true) {
+            return;
+        }
+        info!("carrier plane: this computer could not list its addresses — it is asked again");
+        let (plane, adapters) = (Arc::downgrade(self), self.adapters);
+        tokio::spawn(async move {
+            let mut pause = lan_follow::Pace::SOON;
+            let listed = loop {
+                tokio::time::sleep(pause).await;
+                if plane.strong_count() == 0 {
+                    return;
                 }
+                if let Some(listed) = adapters.settled().await {
+                    break listed;
+                }
+                pause = (pause * 2).min(lan_follow::Pace::SLOWEST);
+            };
+            if let Some(plane) = plane.upgrade() {
+                plane.lock().asks = false;
+                plane.follow_lan(&listed.lan_ips());
+            }
+        });
+    }
+}
+
+impl PlaneState {
+    fn tell_ready(&self) {
+        for s in &self.subscribers {
+            // A dropped Ready means that org NEVER re-establishes after
+            // this plane-wide rebuild — Teardown has an ack + straggler
+            // timeout, but Ready was fire-and-forget-and-silent. WARN,
+            // don't upgrade to a retry loop here: the subscriber channel
+            // going unserviced is a runtime-loop failure the org's own
+            // watchdogs surface; the missing piece was the breadcrumb.
+            if s.try_send(PlaneEvent::Ready).is_err() {
+                warn!(
+                    "carrier plane: PlaneEvent::Ready DROPPED (subscriber channel \
+                     full/closed) — that org will not re-establish after this rebuild"
+                );
             }
         }
     }
@@ -1987,12 +2391,54 @@ impl CarrierPlane {
 /// otherwise drive back-to-back multi-vantage STUN walks indefinitely.
 const SEEK_POKE_FLOOR: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// #5346 — which of the sockets that stayed open fit `lan`, the list of the bind. It may
+/// be a newer one than they were chosen by. The public dialer has every address, and goes
+/// with the first that does.
+fn that_still_fit(mut staying: Vec<PlaneSock>, lan: &[(Ipv4Addr, Option<u32>)]) -> Vec<PlaneSock> {
+    let chosen = staying.len();
+    staying.retain(|s| s.ip.is_unspecified() || lan.contains(&(s.ip, s.ifindex)));
+    if staying.len() < chosen {
+        staying.retain(|s| !s.ip.is_unspecified());
+    }
+    staying
+}
+
+/// The first port of the public dialer's band: a wildcard bind on a LAN socket's own port
+/// would fail. `0`, any port, where the LAN sockets have none of their own.
+fn public_port(stable: u16) -> u16 {
+    match stable {
+        0 => 0,
+        stable => stable + direct::PUBLIC_DIAL_PORT_OFFSET,
+    }
+}
+
 /// How long a POKED walk must still wait to honour [`SEEK_POKE_FLOOR`].
 /// `None` (no walk yet) waits nothing — the first poke is always immediate.
 fn poke_floor_wait(since_last_walk: Option<std::time::Duration>) -> std::time::Duration {
     match since_last_walk {
         Some(s) => SEEK_POKE_FLOOR.saturating_sub(s),
         None => std::time::Duration::ZERO,
+    }
+}
+
+/// #5346 — what a cell with whole runtimes sets and reads.
+#[cfg(test)]
+impl CarrierPlane {
+    /// The network monitor has seen the default route move so many times.
+    pub(crate) fn test_route_moves(&self, moves: u64) {
+        self.lock().test_route_moves = Some(Some(moves));
+    }
+
+    pub(crate) fn test_rebuilding(&self) -> bool {
+        self.lock().rebuilding
+    }
+
+    /// Every carrier of every organisation: its receiver index, which it keeps for life,
+    /// and the peer's address.
+    pub(crate) fn test_carriers(&self) -> Vec<(u32, SocketAddr)> {
+        let st = self.lock();
+        let all = st.routes.iter();
+        all.map(|(index, r)| (*index, r.expected_src)).collect()
     }
 }
 
@@ -2004,11 +2450,25 @@ mod tests {
     //! demux cannot express (its insert is last-write-wins).
 
     use super::*;
+    use crate::env;
     use crate::overlay::WgKeypair;
     use crate::overlay::wg::{DirectInbound, WgDevice, test_genuine_init};
     use std::time::Duration;
     use tokio::sync::mpsc::Receiver;
     use tokio::time::timeout;
+
+    /// One of the plane's sockets, made by the test.
+    fn read_by(reads: JoinHandle<()>, ip: Ipv4Addr, sock: &Arc<UdpSocket>) -> PlaneSock {
+        let local = sock.local_addr().unwrap();
+        PlaneSock {
+            ip,
+            ifindex: None,
+            local,
+            sock: sock.clone(),
+            stat: direct::SockStat::new(local.to_string()),
+            reads: AbortOnDrop::new(reads),
+        }
+    }
 
     /// W6 — a poke storm cannot walk faster than the floor: only the FIRST
     /// poke is immediate; later ones wait out the remainder, and a poke
@@ -2078,22 +2538,20 @@ mod tests {
                 let _ = server.send_to(&resp, from).await;
             }
         });
-        let t_lan = plane.adopt_socket(lan.clone());
-        let t_pub = plane.adopt_socket(public.clone());
-        {
-            let mut st = plane.lock();
-            st.binds = Some(PlaneBinds {
-                socks: vec![(Ipv4Addr::new(127, 0, 0, 1), lan)],
-                public_sock: Some(public.clone()),
-                endpoints: vec!["127.0.0.1:0".into()],
-                my_ips: Vec::new(),
-                tasks: vec![t_lan, t_pub],
-                stats: Vec::new(),
-            });
-        }
+        let of = |ip, sock: &Arc<UdpSocket>| read_by(plane.adopt_socket(sock.clone()), ip, sock);
+        let (lan, public) = (
+            of(Ipv4Addr::LOCALHOST, &lan),
+            of(Ipv4Addr::UNSPECIFIED, &public),
+        );
+        plane.lock().binds = Some(PlaneBinds {
+            lan: vec![lan],
+            public: Some(public),
+            my_ips: Vec::new(),
+            adapters: Arc::default(),
+        });
         let mut rx = plane.take_stun_events().unwrap();
         let shared = plane
-            .gather_via_sink(&[format!("stun:{server_addr}")], &mut rx, false)
+            .gather_via_sink(&[format!("stun:{server_addr}")], &mut rx, false, false)
             .await;
         assert!(shared.via_public_dial, "the rescue must be attributed");
         assert_eq!(shared.candidates, vec!["203.0.113.7:4242".to_string()]);
@@ -2712,7 +3170,7 @@ mod tests {
     /// rebuild coverage.
     #[tokio::test(start_paused = true)]
     async fn rebuild_delivers_teardown_then_ready_to_every_subscriber() {
-        let plane = CarrierPlane::new();
+        let plane = CarrierPlane::asking(&adapters::IN_PLACE);
         let mut r1 = plane.subscribe_events();
         let mut r2 = plane.subscribe_events();
 
@@ -2720,11 +3178,11 @@ mod tests {
         plane.request_rebuild("test-dup", true); // swallowed: in flight
 
         let a1 = match r1.recv().await {
-            Some(PlaneEvent::Teardown { ack }) => ack,
+            Some(PlaneEvent::Teardown { ack, .. }) => ack,
             _ => panic!("subscriber 1 expected Teardown"),
         };
         let a2 = match r2.recv().await {
-            Some(PlaneEvent::Teardown { ack }) => ack,
+            Some(PlaneEvent::Teardown { ack, .. }) => ack,
             _ => panic!("subscriber 2 expected Teardown"),
         };
         a1.send(()).await.unwrap();
@@ -2742,6 +3200,477 @@ mod tests {
         assert!(matches!(r2.recv().await, Some(PlaneEvent::Teardown { .. })));
         assert!(matches!(r1.recv().await, Some(PlaneEvent::Ready)));
         assert!(matches!(r2.recv().await, Some(PlaneEvent::Ready)));
+    }
+
+    /// #5346 — which sockets stay, on a computer that has A and B: those that a bind now
+    /// would open again just as they are.
+    #[tokio::test]
+    async fn a_socket_stays_only_where_a_bind_would_open_it_again() {
+        const A: Ipv4Addr = Ipv4Addr::new(127, 54, 0, 1);
+        const B: Ipv4Addr = Ipv4Addr::new(127, 54, 0, 2);
+        const NOT_HERE: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 9);
+        type Change = fn(&mut Adapters, &mut PlaneState);
+        fn b(st: &mut PlaneState) -> &mut PlaneSock {
+            &mut st.binds.as_mut().unwrap().lan[1]
+        }
+        fn public(st: &mut PlaneState) -> &mut PlaneSock {
+            st.binds.as_mut().unwrap().public.as_mut().unwrap()
+        }
+        fn next_port(s: &mut PlaneSock) {
+            s.local.set_port(s.local.port() + 1);
+        }
+        fn unread(s: &mut PlaneSock) {
+            s.reads = AbortOnDrop::new(tokio::spawn(async {}));
+        }
+        let cells: [(&str, Change, &[&str]); 14] = [
+            ("nothing changed", |_, _| {}, &["A", "B", "public"]),
+            (
+                "one more address",
+                |has, _| has.lan.push((Ipv4Addr::new(127, 54, 0, 3), None)),
+                &["A", "B", "public"],
+            ),
+            ("B is gone", |has, _| has.lan.truncate(1), &["A"]),
+            (
+                "B is on another interface",
+                |has, _| has.lan[1].1 = Some(7),
+                &["A"],
+            ),
+            ("B is on another port", |_, st| next_port(b(st)), &["A"]),
+            ("nobody reads B", |_, st| unread(b(st)), &["A"]),
+            (
+                "B is listed, and is gone since",
+                |has, st| {
+                    has.lan[1].0 = NOT_HERE;
+                    b(st).ip = NOT_HERE;
+                    b(st).local.set_ip(NOT_HERE.into());
+                },
+                &["A"],
+            ),
+            (
+                "the public dialer is pinned elsewhere",
+                |_, st| public(st).ifindex = Some(7),
+                &["A", "B"],
+            ),
+            (
+                "the public dialer is on another port",
+                |_, st| next_port(public(st)),
+                &["A", "B"],
+            ),
+            (
+                "nobody reads the public dialer",
+                |_, st| unread(public(st)),
+                &["A", "B"],
+            ),
+            (
+                "the default route moved",
+                |_, st| st.test_route_moves = Some(Some(1)),
+                &[],
+            ),
+            (
+                "nobody knows whether it moved",
+                |_, st| st.test_route_moves = Some(None),
+                &[],
+            ),
+            (
+                "nor whether it did since the bind",
+                |_, st| (st.route_moves, st.test_route_moves) = (None, Some(None)),
+                &[],
+            ),
+            ("nothing is bound", |_, st| st.binds = None, &[]),
+        ];
+        let port = direct::direct_port();
+        let sock = async |ip: Ipv4Addr, port: u16| {
+            let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let mut sock = read_by(tokio::spawn(std::future::pending()), ip, &sock);
+            sock.local = SocketAddr::from((ip, port));
+            sock
+        };
+        let mut wrong = Vec::new();
+        for (what, change, stays) in cells {
+            let plane = CarrierPlane::asking(&adapters::IN_PLACE);
+            let mut has = Adapters {
+                lan: vec![(A, None), (B, None)],
+                ..Adapters::default()
+            };
+            let lan = vec![sock(A, port).await, sock(B, port).await];
+            let public = sock(Ipv4Addr::UNSPECIFIED, public_port(port)).await;
+            let names: Vec<_> = {
+                let mut st = plane.lock();
+                (st.route_moves, st.test_route_moves) = (Some(0), Some(Some(0)));
+                st.binds = Some(PlaneBinds {
+                    lan,
+                    public: Some(public),
+                    my_ips: vec![],
+                    adapters: Arc::default(),
+                });
+                change(&mut has, &mut st);
+                let all = st.binds.iter().flat_map(|b| b.all());
+                all.map(|s| s.local).zip(["A", "B", "public"]).collect()
+            };
+            tokio::time::sleep(Duration::from_millis(20)).await; // a reader ends
+            let kept = plane.what_stays(&has);
+            let kept = kept.iter().map(|at| names.iter().find(|(s, _)| s == at));
+            let kept: Vec<_> = kept.map(|name| name.expect("one of them").1).collect();
+            if kept != stays {
+                wrong.push(format!("{what}: {kept:?}, not {stays:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #5346 — the bind has a list of its own, which may be newer: the sockets that stayed
+    /// open so far, by the interface each is pinned to.
+    #[tokio::test]
+    async fn what_stayed_open_has_to_fit_the_list_of_the_bind() {
+        let [a, b, c] = [1, 2, 3].map(|n| Ipv4Addr::new(127, 59, 0, n));
+        let any = Ipv4Addr::UNSPECIFIED;
+        type On = (Ipv4Addr, Option<u32>);
+        let cells: [(&str, Vec<On>, &[Ipv4Addr]); 4] = [
+            ("the same", vec![(a, Some(1)), (b, Some(2))], &[a, b, any]),
+            (
+                "one more address",
+                vec![(c, Some(3)), (a, Some(1)), (b, Some(2))],
+                &[a, b, any],
+            ),
+            ("B is gone", vec![(a, Some(1))], &[a]),
+            (
+                "B is on another interface",
+                vec![(a, Some(1)), (b, Some(3))],
+                &[a],
+            ),
+        ];
+        for (what, lan, fit) in cells {
+            let mut staying = Vec::new();
+            for (ip, ifindex) in [(a, Some(1)), (b, Some(2)), (any, None)] {
+                let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                let reads = tokio::spawn(std::future::pending());
+                staying.push(PlaneSock {
+                    ifindex,
+                    ..read_by(reads, ip, &sock)
+                });
+            }
+            let still = that_still_fit(staying, &lan);
+            let still: Vec<_> = still.iter().map(|s| s.ip).collect();
+            assert_eq!(still, fit, "{what}");
+        }
+    }
+
+    /// #5346 — a computer of its own for one of the cells below, whose addresses it sets.
+    macro_rules! computer {
+        ($has:ident, $look:ident) => {
+            static $has: Mutex<Vec<Ipv4Addr>> = Mutex::new(Vec::new());
+            static $look: Look<Arc<Adapters>> = Look::new("the network adapters", || {
+                let lan = $has.lock().unwrap().clone();
+                Some(Arc::new(Adapters {
+                    lan: lan.into_iter().map(|ip| (ip, None)).collect(),
+                    ..Adapters::default()
+                }))
+            });
+        };
+    }
+
+    /// The same for a cell whose clock is paused, so it is asked in place. The next `$fails`
+    /// questions fail, and `$asked` counts them all.
+    macro_rules! computer_in_place {
+        ($has:ident, $look:ident, $fails:ident, $asked:ident) => {
+            static $has: Mutex<Vec<Ipv4Addr>> = Mutex::new(Vec::new());
+            static $fails: AtomicU32 = AtomicU32::new(0);
+            static $asked: AtomicU32 = AtomicU32::new(0);
+            static $look: Look<Arc<Adapters>> = Look::new("the network adapters", || {
+                $asked.fetch_add(1, Ordering::Relaxed);
+                let less = |n: u32| n.checked_sub(1);
+                if $fails
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, less)
+                    .is_ok()
+                {
+                    return None;
+                }
+                let lan = $has.lock().unwrap().clone();
+                Some(Arc::new(Adapters {
+                    lan: lan.into_iter().map(|ip| (ip, None)).collect(),
+                    ..Adapters::default()
+                }))
+            })
+            .on_a_thread(false);
+        };
+    }
+
+    /// The sockets that every interface has are off, until the end of the cell.
+    fn on_loopback() -> env::Switched {
+        env::switched(&[("OVERLAY_PUBLIC_DIRECT", "0"), ("OVERLAY_SRFLX", "0")])
+    }
+
+    /// Lets go for every rebuild, as the runtimes do, and says when it began and what it
+    /// was to keep.
+    type Cuts = Arc<Mutex<Vec<(u64, Vec<SocketAddr>)>>>;
+    fn cuts(plane: &Arc<CarrierPlane>) -> (Cuts, crate::driver::AbortOnDrop<()>) {
+        let (cuts, mut rx) = (Cuts::default(), plane.subscribe_events());
+        let (writes, start) = (cuts.clone(), tokio::time::Instant::now());
+        let lets_go = tokio::spawn(async move {
+            while let Some(step) = rx.recv().await {
+                if let PlaneEvent::Teardown { ack, stay } = step {
+                    let at = start.elapsed().as_secs();
+                    writes.lock().unwrap().push((at, stay.to_vec()));
+                    let _ = ack.send(()).await;
+                }
+            }
+        });
+        (cuts, crate::driver::AbortOnDrop::new(lets_go))
+    }
+
+    /// A plane on `has`, bound.
+    async fn bound_to(
+        look: &'static Look<Arc<Adapters>>,
+        has: &Mutex<Vec<Ipv4Addr>>,
+        lan: &[Ipv4Addr],
+    ) -> Arc<CarrierPlane> {
+        *has.lock().unwrap() = lan.to_vec();
+        let plane = CarrierPlane::asking(look);
+        plane.test_route_moves(0);
+        plane.ensure_bound().await.expect("sockets");
+        plane
+    }
+
+    type Socks = Vec<(Ipv4Addr, std::sync::Weak<UdpSocket>)>;
+    fn socks(plane: &CarrierPlane) -> Socks {
+        let now = plane.view().expect("bound").socks;
+        now.iter().map(|(ip, s)| (*ip, Arc::downgrade(s))).collect()
+    }
+
+    async fn teardown(rx: &mut Receiver<PlaneEvent>) -> (mpsc::Sender<()>, Vec<SocketAddr>) {
+        match timeout(Duration::from_secs(20), rx.recv()).await {
+            Ok(Some(PlaneEvent::Teardown { ack, stay })) => (ack, stay.to_vec()),
+            Ok(Some(PlaneEvent::Ready)) => panic!("Ready, where a teardown was due"),
+            _ => panic!("no teardown"),
+        }
+    }
+
+    async fn ready(rx: &mut Receiver<PlaneEvent>) {
+        let next = timeout(Duration::from_secs(20), rx.recv()).await;
+        assert!(matches!(next, Ok(Some(PlaneEvent::Ready))), "Ready");
+    }
+
+    /// #5346 — the computer loses another address while the runtimes let go: the sockets
+    /// follow the newer list, and one that was to stay is closed after all. The runtimes
+    /// see that by what the plane still reads.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_list_that_is_newer_by_the_bind_decides() {
+        let _switches = on_loopback();
+        computer!(HAS, LOOK);
+        let [a, b, c] = [1, 2, 3].map(|n| Ipv4Addr::new(127, 55, 0, n));
+        let plane = bound_to(&LOOK, &HAS, &[a, b]).await;
+        let (was, mut rx) = (socks(&plane), plane.subscribe_events());
+        *HAS.lock().unwrap() = vec![a, b, c];
+        LOOK.changed();
+        plane.rebuild_on("net-change", true, None);
+        let (ack, stay) = teardown(&mut rx).await;
+        let port = direct::direct_port();
+        assert_eq!(stay, [a, b].map(|ip| SocketAddr::from((ip, port))));
+        *HAS.lock().unwrap() = vec![b, c];
+        LOOK.changed();
+        ack.send(()).await.unwrap();
+        ready(&mut rx).await;
+        let now = socks(&plane);
+        assert_eq!(now.iter().map(|(ip, _)| *ip).collect::<Vec<_>>(), [b, c]);
+        assert!(was[1].1.ptr_eq(&now[0].1), "B is the socket it was");
+        let closed = async {
+            while was[0].1.strong_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), closed)
+            .await
+            .expect("A is closed");
+        assert_eq!(plane.still_reads(&stay), [SocketAddr::from((b, port))]);
+    }
+
+    /// #5346 — while a rebuild runs that keeps a socket, the computer wakes from sleep, or
+    /// its default route moves: another one follows at once that keeps none, and the
+    /// runtimes hear Ready after that one. A changed address meanwhile is none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_needs_new_sockets_during_a_rebuild_gets_them() {
+        let _switches = on_loopback();
+        computer!(HAS, LOOK);
+        let [a, b] = [1, 2].map(|n| Ipv4Addr::new(127, 56, 0, n));
+        let plane = bound_to(&LOOK, &HAS, &[a]).await;
+        let mut rx = plane.subscribe_events();
+        type Happens = fn(&Arc<CarrierPlane>);
+        let meanwhile: [(&str, Happens, bool); 3] = [
+            ("woke", |p| p.request_rebuild("resume", true), true),
+            ("another route", |p| p.test_route_moves(1), true),
+            (
+                "an address",
+                |p| p.rebuild_on("net-change", true, None),
+                false,
+            ),
+        ];
+        for (n, (what, happens, anew)) in meanwhile.into_iter().enumerate() {
+            let was = socks(&plane);
+            *HAS.lock().unwrap() = if n % 2 == 0 { vec![a, b] } else { vec![a] };
+            LOOK.changed();
+            plane.rebuild_on("net-change", true, None);
+            let (ack, stay) = teardown(&mut rx).await;
+            assert!(!stay.is_empty(), "{what}: A stays at first");
+            happens(&plane);
+            ack.send(()).await.unwrap();
+            if anew {
+                let (ack, stay) = teardown(&mut rx).await;
+                assert_eq!(stay, [], "{what}");
+                ack.send(()).await.unwrap();
+            }
+            ready(&mut rx).await;
+            let same = was[0].1.ptr_eq(&socks(&plane)[0].1);
+            assert_eq!(same, !anew, "{what}: A is the socket it was");
+        }
+    }
+
+    /// #5346 — Windows says a change of an address in two, the old one gone and the new
+    /// one there a moment later. The second one came into the pause behind the first's
+    /// rebuild and was forgotten: the new address had no socket until the control
+    /// connection was back. Both organisations hear of it, and it is one rebuild. A third
+    /// change waits twice as long.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_right_behind_a_rebuild_is_followed_within_seconds() {
+        let _switches = on_loopback();
+        computer!(HAS, LOOK);
+        let [a, b, c] = [1, 2, 3].map(|n| Ipv4Addr::new(127, 58, 0, n));
+        let plane = bound_to(&LOOK, &HAS, &[a, b]).await;
+        let mut rx = plane.subscribe_events();
+        let was = socks(&plane);
+        for (lan, wait) in [(vec![a], 0), (vec![a, c], 4), (vec![a, b], 9)] {
+            *HAS.lock().unwrap() = lan.clone();
+            LOOK.changed();
+            let began = Instant::now();
+            for _organisation in 0..2 {
+                plane.rebuild_on("net-change", false, None);
+            }
+            teardown(&mut rx).await.0.send(()).await.unwrap();
+            let waited = began.elapsed().as_secs();
+            ready(&mut rx).await;
+            assert!((wait..wait + 3).contains(&waited), "{lan:?}: {waited} s");
+            let now = socks(&plane);
+            assert_eq!(now.iter().map(|(ip, _)| *ip).collect::<Vec<_>>(), lan);
+            assert!(was[0].1.ptr_eq(&now[0].1), "A is the socket it was");
+        }
+        let another = timeout(Duration::from_secs(6), rx.recv()).await;
+        assert!(another.is_err(), "one rebuild a change");
+    }
+
+    /// #5346 — the same change in two where every rebuild closes every socket
+    /// (`ROOMLERD_OVERLAY_KEEP_SOCKETS=0`), so each one cuts every pair. It keeps the
+    /// spacing there was before: one cut within 30 s, not two. The second half is
+    /// followed then, and is not forgotten.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_in_two_cuts_once_in_thirty_seconds_with_the_switch_off() {
+        let _switches = env::switched(&[
+            ("OVERLAY_PUBLIC_DIRECT", "0"),
+            ("OVERLAY_SRFLX", "0"),
+            ("OVERLAY_KEEP_SOCKETS", "0"),
+        ]);
+        computer_in_place!(HAS, LOOK, FAILS, ASKED);
+        let [a, b, c] = [1, 2, 3].map(|n| Ipv4Addr::new(127, 60, 0, n));
+        let plane = bound_to(&LOOK, &HAS, &[a, b]).await;
+        let (cuts, _lets_go) = cuts(&plane);
+        let mut was = socks(&plane);
+        for lan in [vec![a], vec![a, c]] {
+            *HAS.lock().unwrap() = lan;
+            LOOK.changed();
+            for _organisation in 0..2 {
+                plane.rebuild_on("net-change", false, None);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert_eq!(*cuts.lock().unwrap(), [(0, vec![])], "one cut in 22 s");
+        was.extend(socks(&plane));
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        let cuts = cuts.lock().unwrap().clone();
+        assert_eq!(cuts.len(), 2, "and one for the second half: {cuts:?}");
+        assert!((30..33).contains(&cuts[1].0), "{cuts:?}");
+        assert_eq!(cuts[1].1, [], "it keeps none either");
+        let open = was.iter().filter(|(_, s)| s.strong_count() > 0).count();
+        assert_eq!(open, 0, "every socket from before is closed");
+        let first = [a, c].map(|ip| format!("{ip}:{}", direct::direct_port()));
+        assert_eq!(plane.view().unwrap().endpoints, first);
+    }
+
+    /// #5346 — a computer that cannot list its addresses is asked again, and never in a
+    /// loop: once at a time however many organisations start, and ever more rarely. Once it
+    /// answers the sockets follow, and nobody asks any more.
+    #[tokio::test(start_paused = true)]
+    async fn a_list_that_always_fails_is_asked_for_ever_more_rarely() {
+        let _switches = on_loopback();
+        computer_in_place!(HAS, LOOK, FAILS, ASKED);
+        let hours = |n: u64| tokio::time::sleep(Duration::from_secs(3600 * n));
+        *HAS.lock().unwrap() = vec![Ipv4Addr::new(127, 61, 0, 1)];
+        FAILS.store(u32::MAX, Ordering::Relaxed);
+        let plane = CarrierPlane::asking(&LOOK);
+        let (cuts, _lets_go) = cuts(&plane);
+        for _organisation in 0..3 {
+            assert!(plane.ensure_bound().await.is_none());
+        }
+        // After 5, 15, 35, 75, 155 and 315 s, and then every 300 s.
+        hours(1).await;
+        assert_eq!(ASKED.load(Ordering::Relaxed), 3 + 16, "in the first hour");
+        hours(1).await;
+        assert_eq!(ASKED.load(Ordering::Relaxed), 3 + 16 + 12, "in the second");
+        assert_eq!(cuts.lock().unwrap().len(), 0);
+
+        FAILS.store(0, Ordering::Relaxed);
+        hours(1).await;
+        assert_eq!(
+            cuts.lock().unwrap().len(),
+            1,
+            "a rebuild follows the answer"
+        );
+        let asked = ASKED.load(Ordering::Relaxed);
+        hours(1).await;
+        assert_eq!(ASKED.load(Ordering::Relaxed), asked, "nobody asks any more");
+    }
+
+    /// #5346 — the look behind a change that came too soon fails: the change is not
+    /// forgotten for that.
+    #[tokio::test(start_paused = true)]
+    async fn a_look_that_fails_is_taken_again() {
+        let _switches = on_loopback();
+        computer_in_place!(HAS, LOOK, FAILS, ASKED);
+        let [a, b, c] = [1, 2, 3].map(|n| Ipv4Addr::new(127, 62, 0, n));
+        let plane = bound_to(&LOOK, &HAS, &[a, b]).await;
+        let (cuts, _lets_go) = cuts(&plane);
+        for lan in [vec![a], vec![a, c]] {
+            *HAS.lock().unwrap() = lan;
+            LOOK.changed();
+            plane.rebuild_on("net-change", false, None);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert_eq!(cuts.lock().unwrap().len(), 1, "the second one waits");
+        FAILS.store(1, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(cuts.lock().unwrap().len(), 2);
+        let first = [a, c].map(|ip| format!("{ip}:{}", direct::direct_port()));
+        assert_eq!(plane.view().unwrap().endpoints, first);
+    }
+
+    /// #5346 — the last gather's result holds the socket it was made through. A rebuild
+    /// let go of the others only, and that address went to the next port of the band.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rebuild_finds_the_port_of_the_punch_socket_free() {
+        let _switches = on_loopback();
+        computer!(HAS, LOOK);
+        let a = Ipv4Addr::new(127, 57, 0, 1);
+        let plane = bound_to(&LOOK, &HAS, &[a]).await;
+        let mut rx = plane.subscribe_events();
+        let punch = plane.view().unwrap().socks.remove(0).1;
+        let shared = SrflxShared {
+            punch: Some(("203.0.113.7:4242".into(), punch)),
+            ..Default::default()
+        };
+        plane.lock().srflx_watch.send_replace(shared);
+        plane.request_rebuild("resume", true);
+        teardown(&mut rx).await.0.send(()).await.unwrap();
+        ready(&mut rx).await;
+        let first = format!("{a}:{}", direct::direct_port());
+        assert_eq!(plane.view().unwrap().endpoints, [first]);
     }
 
     /// #3471 — what an embedder's look found moves the plane only off other
@@ -2784,7 +3713,7 @@ mod tests {
 
     impl LanHost {
         fn on(first: &[u8]) -> Self {
-            let plane = CarrierPlane::new();
+            let plane = CarrierPlane::asking(&adapters::IN_PLACE);
             let has = Arc::new(Mutex::new(Self::addresses(first)));
             Self::bind(&plane, &has.lock().unwrap());
             let rebuilds = Arc::new(Mutex::new(Vec::new()));
@@ -2798,7 +3727,7 @@ mod tests {
                     let mut read = Vec::new();
                     while let Some(step) = steps.recv().await {
                         match step {
-                            PlaneEvent::Teardown { ack } => {
+                            PlaneEvent::Teardown { ack, .. } => {
                                 rebuilds.lock().unwrap().push(start.elapsed().as_secs());
                                 read = has.lock().unwrap().clone();
                                 if refuses.load(Ordering::Relaxed) {
@@ -2832,10 +3761,11 @@ mod tests {
 
         /// The plane as it is behind a bind that read `lan`: a socket for each.
         fn bind(plane: &CarrierPlane, lan: &[Ipv4Addr]) {
-            let socket = || {
+            let socket = |ip: &Ipv4Addr| {
                 let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
                 s.set_nonblocking(true).unwrap();
-                Arc::new(UdpSocket::from_std(s).unwrap())
+                let nobody = tokio::spawn(async {});
+                read_by(nobody, *ip, &Arc::new(UdpSocket::from_std(s).unwrap()))
             };
             if !lan.is_empty() {
                 plane.binds_performed.fetch_add(1, Ordering::Relaxed);
@@ -2843,12 +3773,10 @@ mod tests {
             let mut st = plane.lock();
             st.bound_to = Some(lan.to_vec());
             st.binds = (!lan.is_empty()).then(|| PlaneBinds {
-                socks: lan.iter().map(|ip| (*ip, socket())).collect(),
-                public_sock: None,
-                endpoints: vec![],
+                lan: lan.iter().map(socket).collect(),
+                public: None,
                 my_ips: lan.to_vec(),
-                tasks: vec![],
-                stats: vec![],
+                adapters: Arc::default(),
             });
         }
 
@@ -3318,6 +4246,7 @@ mod tests {
     /// Binds REAL host ports (band-walking if a local daemon holds the base);
     /// on a host with no usable LAN interface both callers get `None`, and
     /// the ≤1 assertion still locks the invariant.
+    #[cfg_attr(windows, ignore = "binds this computer's LAN addresses")]
     #[tokio::test]
     async fn ensure_bound_binds_once_under_concurrent_attach() {
         let plane = CarrierPlane::new();

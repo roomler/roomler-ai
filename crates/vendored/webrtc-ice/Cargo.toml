@@ -94,6 +94,20 @@
 #     and when its stream closed. `None`, the default, changes nothing but
 #     those lines. Cells: the same file, and `relay_report_tests` in
 #     agent_gather.rs.
+#   - src/agent/agent_selector.rs, with agent_internal.rs and
+#     agent_transport.rs (#5480): the controlling agent counts a remote it
+#     learnt from a packet as the candidate signalled at the same address, for
+#     the pair's wait and its rank (`signalled_at`, `best_pair_as_signalled`).
+#     Upstream read `p.remote`'s own type and priority in `contact_candidates`
+#     and `handle_binding_request`, so an address whose packet overtook its
+#     signalling waited the peer-reflexive second for good, and a relay learnt
+#     so was taken at 1 s, above a server-reflexive path. The candidates, the
+#     pairs and the controlled agent are as upstream has them (libwebrtc and
+#     pion replace the learnt candidate; remote desktop reads it).
+#     `AgentConn::get_best_valid_candidate_pair` lost its one caller and is
+#     gone. The controlling agent's "selected pair changed" line ends with
+#     `, signalled as <kind>` for such a remote. Cells:
+#     src/agent/agent_learnt_remote_test.rs.
 #   - this Cargo.toml: the `tcp-turn-conn` path dependency below, and the
 #     dev-dependencies rcgen and tokio-rustls, which make the inspected TLS
 #     stream of #2781's cell.

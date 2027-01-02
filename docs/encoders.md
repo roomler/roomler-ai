@@ -382,7 +382,7 @@ A stored pick is held to the device again at connect, because the picker only gr
 what a person is about to choose. A choice also becomes this browser's default for
 every other device, and a per-device override outlives an agent losing a cell. The
 agent answers a `preferred_transport` it does not offer by dropping to the RTP track
-and telling nobody (`agents/roomlerd/src/signaling.rs:5337`), and the viewer ignores
+and telling nobody (`agents/roomlerd/src/signaling.rs:5354`), and the viewer ignores
 that track while it holds a DataChannel transport
 (`ui/src/views/remote/RemoteControl.vue:1408`). The session reads connected, with a
 hidden `<video>` playing and a black canvas, and a healthy track keeps the stall
@@ -434,7 +434,7 @@ mistaken for the cell that was asked for.
 ### The stored choice: one value per pair (#3651)
 
 The two dropdowns are two axes, and the page stores one flat value for them, from
-one list: `RC_CODEC_CHOICES` (`ui/src/composables/useRemoteControl.ts:2564`). The
+one list: `RC_CODEC_CHOICES` (`ui/src/composables/useRemoteControl.ts:2565`). The
 type `RcCodecChoice` and the per-device allow-list both derive from it. Every pair the
 picker offers has a value of its own there, so a pair keeps its chroma through
 storage and a reload, except on AV1, which has one chroma in a session.
@@ -447,7 +447,7 @@ property over `PICKER_CODECS` × `PICKER_CHROMAS`
 
 ⚠️ Until #3651, HEVC and H.264 had no 4:2:0 value. "Standard (4:2:0)" was stored as
 plain `hevc` / `h264`, which follows the Priority dial: the dropdown snapped back to
-"Auto (follows Priority)", and on Sharper, the default dial (`useRemoteControl.ts:3321`), a pair that can
+"Auto (follows Priority)", and on Sharper, the default dial (`useRemoteControl.ts:3322`), a pair that can
 do 4:4:4 opened in 4:4:4. A plain `hevc` / `h264` stored before still means chroma
 Auto and still follows the dial.
 
@@ -462,7 +462,7 @@ flowchart LR
     ST -->|"connect: resolveChroma(chroma, dial, pairCan444)"| RQ["rc:session.request<br/>preferred_transport · chroma_pref"]
 ```
 
-| Codec × colour detail | Stored value | Settings: transport · chroma (`codecChoiceToSettings`, `useRemoteControl.ts:3386`) | What the request carries |
+| Codec × colour detail | Stored value | Settings: transport · chroma (`codecChoiceToSettings`, `useRemoteControl.ts:3387`) | What the request carries |
 |---|---|---|---|
 | HEVC × Auto | `hevc` | `data-channel-hevc` · `auto` | `chroma_pref: yuv444` on Sharper when both ends do HEVC 4:4:4, else none (4:2:0) |
 | HEVC × Standard (4:2:0) | `hevc-420` | `data-channel-hevc` · `yuv420` | no `chroma_pref` (4:2:0), whatever the dial: the request HEVC × Auto sends on Balanced |
@@ -474,7 +474,7 @@ flowchart LR
 | Auto × Auto / 4:2:0 / 4:4:4 | `auto` / `auto-420` / `auto-444` | `auto` · `auto` / `yuv420` / `yuv444` | the Auto order; an explicit chroma pins it (`autoOrder`, `ui/src/composables/videoCells.ts:840`) |
 | AV1 × any | `av1` | `data-channel-av1` · `auto` | none: AV1 has one chroma in a session |
 
-With the legacy H.264 mapping (`roomler-rc-h264-rtp=1`, `useRemoteControl.ts:3100`), `h264` and
+With the legacy H.264 mapping (`roomler-rc-h264-rtp=1`, `useRemoteControl.ts:3101`), `h264` and
 `h264-420` take the RTP track and `<video>` (`webrtc` · `auto` / `yuv420`). That track
 is 4:2:0 only, so both send the same request. `h264-444` ignores the flag, because the
 RTP track cannot carry 4:4:4.
@@ -489,12 +489,12 @@ Two stores hold the choice:
 
 | Store | What it holds | Written | Read |
 |---|---|---|---|
-| per device | `roomler-rc-codec.v1:<agent id>` = the value | at connect, for a pick made on this page (`codecConnectAction`, `useRemoteControl.ts:2611`; `persistCodecChoice`, `:2595`) | at connect, through the persist-free apply path (`readStoredCodecChoice`, `:2583`; `applyCodecChoiceSettings`, `:7959`); a value not in the list reads as no override |
-| per browser, the default of a device with no override of its own | the settings, in three keys: `roomler-rc-video-transport.v2`, `roomler-rc-vp9-chroma`, `roomler-rc-preferred-codec` (a fourth, `roomler-rc-render-path`, went with FR-135 R13's second PR) | by the picker's setter (`codecChoice`, `useRemoteControl.ts:7932`) | at page load: the dropdowns show `settingsToCodecChoice(transport, chroma)` (`:3462`), which reads an explicit chroma back on every transport that can carry it |
+| per device | `roomler-rc-codec.v1:<agent id>` = the value | at connect, for a pick made on this page (`codecConnectAction`, `useRemoteControl.ts:2612`; `persistCodecChoice`, `:2596`) | at connect, through the persist-free apply path (`readStoredCodecChoice`, `:2584`; `applyCodecChoiceSettings`, `:7960`); a value not in the list reads as no override |
+| per browser, the default of a device with no override of its own | the settings, in three keys: `roomler-rc-video-transport.v2`, `roomler-rc-vp9-chroma`, `roomler-rc-preferred-codec` (a fourth, `roomler-rc-render-path`, went with FR-135 R13's second PR) | by the picker's setter (`codecChoice`, `useRemoteControl.ts:7933`) | at page load: the dropdowns show `settingsToCodecChoice(transport, chroma)` (`:3463`), which reads an explicit chroma back on every transport that can carry it |
 
 The transport key's reader, `readStoredVideoTransport`
-(`ui/src/composables/useRemoteControl.ts:3198`), checks the stored value against the one
-list of transports, `RC_VIDEO_TRANSPORTS` (`ui/src/composables/useRemoteControl.ts:3155`).
+(`ui/src/composables/useRemoteControl.ts:3199`), checks the stored value against the one
+list of transports, `RC_VIDEO_TRANSPORTS` (`ui/src/composables/useRemoteControl.ts:3156`).
 The type `RcVideoTransport` derives from that list, as `RcCodecChoice` derives from
 `RC_CODEC_CHOICES`, so a transport added to the list is read back after a reload with
 no second edit. A value not in the list, or a page whose storage the browser refuses,
@@ -508,7 +508,7 @@ as transport `auto` on a device with no override of its own: the chroma, a key o
 own, survived, and the codec did not. #4101 stores nothing new. A stored
 `data-channel-h264` is the value every H.264 pick has written, and it now reads as
 itself, so after the upgrade such a device opens on H.264 instead of the auto rank. The
-key stays `roomler-rc-video-transport.v2` (`ui/src/composables/useRemoteControl.ts:3169`),
+key stays `roomler-rc-video-transport.v2` (`ui/src/composables/useRemoteControl.ts:3170`),
 because a new key would reset every stored pick.
 
 A page from before #3651 that reads what a newer page stored (a tab in a session does
@@ -803,7 +803,7 @@ would start a child at every consented session, the pattern such products escala
 
 **When it runs** (D19 = C, `trigger::run`, `agents/roomlerd/src/encode/gpu_cross/trigger.rs:134`).
 In the SYSTEM worker, at a consented session's start
-(`agents/roomlerd/src/peer.rs:1705`, right after the session's
+(`agents/roomlerd/src/peer.rs:1709`, right after the session's
 `rc:media-plan` starts), and only:
 
 - when the session's `cross_adapter` or `copy_readback` is on, from the device's
@@ -860,9 +860,9 @@ would write.
 **`zero_copy` when the diagnostic runs by hand.** Set `ROOMLERD_ZERO_COPY=1` in the
 diagnostic's own environment to prove a `cross_adapter` form, even on a device whose config
 turns `zero_copy` on. The diagnostic loads no config (its dispatch,
-`agents/roomlerd/src/app.rs:2469-2479`), unlike `encoder-smoke`, `capture-smoke` and
+`agents/roomlerd/src/app.rs:2472-2482`), unlike `encoder-smoke`, `capture-smoke` and
 `input-smoke`, which publish the device's config-backed knobs first (`publish_config_for_smoke`,
-`agents/roomlerd/src/app.rs:7894`). A child gets the config's switches only from the fallbacks
+`agents/roomlerd/src/app.rs:7750`). A child gets the config's switches only from the fallbacks
 its parent registered (`config_fallbacks_for_child`, `crates/tunnel-core/src/env.rs:70-77`), so
 this child gets none and reads only the environment it inherits from the diagnostic. Without the
 variable, `zero_copy` reads as unset and no cell is listed (`zero_copy_admits`,
@@ -871,7 +871,7 @@ variable, `zero_copy` reads as unset and no cell is listed (`zero_copy_admits`,
 
 The service's own runs are not affected. Its SYSTEM worker starts as `run`
 (`agents/roomlerd/src/win_service/mod.rs:719-725`), which registers its config's fallbacks at
-start (`agents/roomlerd/src/app.rs:4667-4675`), and the session-start trigger spawns its child
+start (`agents/roomlerd/src/app.rs:4658-4666`), and the session-start trigger spawns its child
 through the same `child_command`, which hands them on as `ROOMLERD_*` variables, an operator's
 variable still winning (`agents/roomlerd/src/encode/caps.rs:1525`). Read on neo16 on 0.4.244:
 without the variable the diagnostic refused all three `cross_adapter` forms as `default_off` and
@@ -1009,7 +1009,7 @@ and keeps nothing.
 
 | Flag | Default | What |
 |---|---|---|
-| `--cells` | `h264_qsv,hevc_qsv,av1_qsv` | the cells to prove, or `none`: then the child makes the devices and the slots, tries no cell, and tears down. A cell takes GPU frames only where `zero_copy` admits it. The diagnostic loads no config (`agents/roomlerd/src/app.rs:2480-2482`), so without `ROOMLERD_ZERO_COPY=1` in its environment each cell opens on CPU frames and is refused (`open: it opened on CPU frames (default_off)`), as `gpu-cross-smoke`'s cells are (above) |
+| `--cells` | `h264_qsv,hevc_qsv,av1_qsv` | the cells to prove, or `none`: then the child makes the devices and the slots, tries no cell, and tears down. A cell takes GPU frames only where `zero_copy` admits it. The diagnostic loads no config (`agents/roomlerd/src/app.rs:2483-2485`), so without `ROOMLERD_ZERO_COPY=1` in its environment each cell opens on CPU frames and is refused (`open: it opened on CPU frames (default_off)`), as `gpu-cross-smoke`'s cells are (above) |
 | `--fault <step>` | none | the child aborts as it announces that step: `0xC0000409`, a fault by `is_fault`'s list. One of `devices`, `slots`, `open:<cell>`, `handoff:<cell>` and `teardown`, with a cell of the run; any other name is refused before the spawn, because it would never fire (`fault_names_a_step`, `agents/roomlerd/src/encode/caps/shared.rs:749`). The child's inputs travel as ONE variable, `ROOMLERD_CAPS_GPU_SHARED_INPUT` (JSON: the cells, the fault), and every spawn removes it unless its caller names it (`agents/roomlerd/src/encode/caps.rs:1532`), so a service whose environment carries one plants nothing |
 
 **S13 on Intel.** FR-135 §8.2's S13 asks whether two devices cost at most 1 ms p50 a frame on an
@@ -1559,10 +1559,10 @@ in.
 
 **How it reaches the server and the viewer.** The hello and the heartbeat announce one snapshot
 (#3992). One function reads every word a connection announces, the answer's generation first
-([`Announcer::now`](../agents/roomlerd/src/signaling.rs#L9314)), and one builds the caps from it
-([`Announcer::caps`](../agents/roomlerd/src/signaling.rs#L9384)). The hello carries the first
+([`Announcer::now`](../agents/roomlerd/src/signaling.rs#L9333)), and one builds the caps from it
+([`Announcer::caps`](../agents/roomlerd/src/signaling.rs#L9403)). The hello carries the first
 snapshot, and that is what the connection has announced until a beat reads one that differs
-([`Announcer::beat`](../agents/roomlerd/src/signaling.rs#L9486)) and re-announces (FR-43 P2c);
+([`Announcer::beat`](../agents/roomlerd/src/signaling.rs#L9505)) and re-announces (FR-43 P2c);
 the server replaces the row's blob. Only the hello makes that first value, so the comparison
 starts from nothing else. The generation is part of that comparison, per connection, with no
 wire change, and since #3439 a watch on it wakes every connection, so every organization's row
@@ -1570,7 +1570,7 @@ gets it at once rather than within a beat. A supervised Mac's screen worker wake
 that hold its delegation host the same way: its caps, the person's floor or its leaving, once
 stored, move a second watch ([`DelegateHost::news`](../agents/roomlerd/src/delegate.rs#L1751)).
 The hello subscribes to it before it reads its words
-([`Announcer::hello_with`](../agents/roomlerd/src/signaling.rs#L9463)), so a word said in between
+([`Announcer::hello_with`](../agents/roomlerd/src/signaling.rs#L9482)), so a word said in between
 is in the hello or wakes the loop. The beat still decides what is sent, and a word that changes
 nothing the row says costs no caps. A reconnect's hello reads the answer in force. A
 viewer sees the new matrix at its next page load or 5-minute status read. A session
@@ -2487,7 +2487,7 @@ direct `av1_nvenc` session at 144 fps on the dev box (0.4.186, 2026-10-29) climb
 coarsened to the top rung and `set_bitrate` returned. Until its first rung crossing the
 encoder runs at the maxrate it opened with, and after that at the rung, never at the target.
 
-**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:11003-11036`):
+**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:11007-11040`):
 
 | Field | Meaning |
 |---|---|
@@ -2496,11 +2496,11 @@ encoder runs at the maxrate it opened with, and after that at the rung, never at
 | `rebuilds` | synchronous reopens, the inline arm |
 | `swaps` | background-rebuilt encoders adopted. Read it beside the two above: on a direct QSV session every rate move lands here and only here (FR-65) |
 | `dims_swaps` | reopens for a resolution change (FR-70 M2) |
-| `idr_count` | every keyframe the encoder emitted, including one per frame while the DC is not open yet (`dc_unopen_drops`; a relayed session on 2026-10-31 started at 18), so baseline it at the first heartbeat. To isolate the rate-caused ones, read it per window against `dims_swaps`, the session's `keyframe_requests` (on `rc:session.stats`; `PLI/FIR → forcing keyframe`, `peer.rs:883`, is the RTP path's line) and `frames_dropped_backpressure`, because each shed asks a key frame of its own, at the shed (the chain rule, FR-148 P4b-6 step 6f; FR-62 AC3's read) |
+| `idr_count` | every keyframe the encoder emitted, including one per frame while the DC is not open yet (`dc_unopen_drops`; a relayed session on 2026-10-31 started at 18), so baseline it at the first heartbeat. To isolate the rate-caused ones, read it per window against `dims_swaps`, the session's `keyframe_requests` (on `rc:session.stats`; `PLI/FIR → forcing keyframe`, `peer.rs:887`, is the RTP path's line) and `frames_dropped_backpressure`, because each shed asks a key frame of its own, at the shed (the chain rule, FR-148 P4b-6 step 6f; FR-62 AC3's read) |
 | `chain_withheld` | the frames the chain rule withheld from the owner's send queue since the pump started, cumulative as `frames_dropped_backpressure` is: after a shed, every delta until a key frame ([rate-control.md](rate-control.md#the-chain-rule-fr-148-p4b-6-step-6f--after-a-shed-no-frame-until-a-key-frame)). A shed is counted there, never here |
 | `reconfig_forces_idr` | whether the pump rations a move as an IDR: `false` on patched NVENC, `true` for QSV-CBR and every rebuild. `ROOMLERD_ENCODER_NVENC_ASSUME_IDR=1` flips NVENC back |
 
-**The read for any host** — the FR-62 A0 sweep (`app.rs:7439`):
+**The read for any host** — the FR-62 A0 sweep (`app.rs:7295`):
 
 ```
 roomlerd encoder-smoke --reconfigure-sweep --codec hevc --encoder hardware [--constrained] [--json]
@@ -2514,11 +2514,11 @@ bytes-per-frame `ratio` against `target ÷ fps ÷ 8`, `first3_max` and
 reads taught it:
 
 - **The rate change is charged with the keyframe on the rung's first output frame**
-  (`sweep_attribute_idrs`, `app.rs:7700`), not on frame 0. AMF answers the frame that
+  (`sweep_attribute_idrs`, `app.rs:7556`), not on frame 0. AMF answers the frame that
   fed the rebuilt encoder one call later, so the frame-0 rule filed its rebuild IDR as
   "periodic" on all 20 rungs of the Radeon 610M read and reported `total_rate_idr: 0`
   for a backend that rebuilds on every move.
-- **The verdict's basis is per backend** (`sweep_verdict`, `app.rs:7729`). Every
+- **The verdict's basis is per backend** (`sweep_verdict`, `app.rs:7585`). Every
   backend must show no rate-caused IDR and an apply under 5 ms. Only QSV, which runs
   CBR (`select_rc_mode` takes the CBR branch because the session opens with
   `rc_max_rate == bit_rate`), is also gated on the ratio (±25 %) and the burst
@@ -2564,7 +2564,7 @@ constant bitrate (`libavcodec/qsvenc.c:628-631`). The runtime then pads every fr
 and `global_quality` is never read. [FR-148](fr/FR-148-path-measured-plan-follows.md)
 measured what follows on CORPLAP-1: a still screen spends the cap (about 0.9 Mbit/s of
 keepalive filler in a 1.64 Mbit/s session), and every real frame, a caret blink's too,
-is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:10467`), so
+is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:10471`), so
 a rebuild-bound rate apply that waits for quiet waits for good: 0 rate moves in 16,719 s.
 
 `qsv_rate_mode = qvbr` (`ROOMLERD_QSV_RATE_MODE`) opens HEVC and H.264 QSV off that
@@ -2657,7 +2657,7 @@ read on silicon.
 Under `inflight_budget = on` the in-flight budget holds frames on a relayed session
 ([FR-148](fr/FR-148-path-measured-plan-follows.md) D51, B4). Both data-channel pumps run
 that gate before they capture: the FFmpeg pump re-polls it every 2 ms
-(`agents/roomlerd/src/peer.rs:8769-8859`) and captures after it (`:8908`), and its
+(`agents/roomlerd/src/peer.rs:8773-8863`) and captures after it (`:8912`), and its
 encoder stamps each frame with the capture's time (`encoder.rs:96-99`, `:2460-2465`), so
 a hold of H ms reaches the encoder as a pts gap of one interval plus H. libvpx, the
 VP9-444 pump's encoder, grants that gap: after a 500 ms hold its next three seconds
@@ -2671,7 +2671,7 @@ same gap.
 **Every NVENC and AMF encoder holds, to the byte.** `o18_spend_after_a_hold`
 (`encoder.rs:5178-5590`) opens each encoder as a relayed session does (`new_preferred`
 with `constrained`, as `FfmpegDcCodec::open` does at
-`agents/roomlerd/src/peer.rs:5741-5744`; `hevc_nvenc`
+`agents/roomlerd/src/peer.rs:5745-5748`; `hevc_nvenc`
 4:4:4 through `new_hevc_adaptive`) and feeds it two arms, a fresh encoder each: three
 seconds at the frame interval, a 500 ms jump in the pts, three more seconds (`hold`);
 and the same frames with no jump (`interval`). The content is the libvpx cell's, a grey
@@ -3134,7 +3134,7 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
 - **#3472 — a frame fed again carries its own time.** libvpx's one-pass CBR
   reads its frame rate off the gaps between timestamps and grants each encode
   `target ÷ that rate`. The VP9 4:4:4 data-channel pump's idle keepalive
-  re-encodes its last frame 60 ms after it (`IDLE_KEEPALIVE`, `peer.rs:4240`): the same
+  re-encodes its last frame 60 ms after it (`IDLE_KEEPALIVE`, `peer.rs:4244`): the same
   `Arc<Frame>`, so the same `monotonic_us`. That repeated pts added no time
   and still took a grant, so a damage-gated screen spent about twice its
   target: 2.0–2.4× in the field, 1.76× at 800×600 and 2.05× at 1920×1080
@@ -3151,7 +3151,7 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
   made; `media_deadline::Pump::layering`,
   `agents/roomlerd/src/media_deadline.rs:1276`), and the pump hands it to every
   encoder it builds (`Vp9Encoder::with_layering`,
-  `agents/roomlerd/src/encode/libvpx.rs:409`, at `peer.rs:5055`), so a rebuilt
+  `agents/roomlerd/src/encode/libvpx.rs:409`, at `peer.rs:5059`), so a rebuilt
   encoder keeps it. While it is on, frames alternate TL0 and TL1 from a key
   frame. A TL1 frame is asked with `VP8_EFLAG_NO_UPD_LAST`, `_GF`, `_ARF` and
   `_ENTROPY` (`TL1_FLAGS`, `libvpx.rs:947`): it refreshes no reference slot and
@@ -3169,9 +3169,9 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
   every TL0 frame decodes byte for byte the same with TL1 dropped, in both
   chroma forms (`tl0_decodes_the_same_without_tl1`, `libvpx.rs:2802`). The
   pump's `video-bytes` record sets bit 1 on a discardable packet
-  (`encode::layering::record_bytes`, `layering.rs:263`, at `peer.rs:5500`), and
+  (`encode::layering::record_bytes`, `layering.rs:263`, at `peer.rs:5504`), and
   its four shed arms ask a key frame only when a frame they shed is referenced
-  (`layering.rs:274`; `peer.rs:5445`, `:5451`, `:5480`, `:5533`). The layers
+  (`layering.rs:274`; `peer.rs:5449`, `:5455`, `:5484`, `:5537`). The layers
   cost bytes: at equal quantizer the layered stream spends 1.72–2.46× the
   unlayered stream's bytes per frame on the clip's scroll, 1.41–1.47× on the
   dragged window alone and up to 4.33× on a full-frame pan; error resilience

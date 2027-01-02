@@ -72,6 +72,9 @@ pub mod frozen;
 /// compiling this crate's data plane — webrtc, quinn, turn and rustls are
 /// non-optional here, 285 crates in the default graph.
 pub use roomler_localapi as localapi;
+/// #3473 — the daemon before this one, while Windows has not finished ending it, and
+/// what waits until it is gone.
+pub mod leaving;
 /// FR-163 P2 — the tunnel flows this process carries, each with its own end,
 /// so the server can end one flow while its session goes on.
 pub mod live_flows;
@@ -79,7 +82,12 @@ pub mod live_flows;
 /// flow was last heard, on a clock that counts the host's sleep, and the
 /// lists the update gate counts from.
 pub mod liveness;
+/// #3471 — a question to the operating system, asked where no thread of a runtime
+/// waits for the answer.
+pub mod look;
 pub mod mux;
+/// #5459 — how long a `webrtc-dc-v1` session waits for its channels.
+pub mod open_limit;
 /// Overlay L3 data plane (userspace WireGuard mesh) — feature `overlay`.
 #[cfg(feature = "overlay")]
 pub mod overlay;

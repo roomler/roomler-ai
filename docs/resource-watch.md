@@ -14,11 +14,11 @@ half: a Windows peer probe that starts no process.
 
 | | |
 |---|---|
-| The watch | `agents/roomlerd/src/resource_watch.rs`, started in `run_cmd` (`agents/roomlerd/src/app.rs:5276`) |
+| The watch | `agents/roomlerd/src/resource_watch.rs`, started in `run_cmd` (`agents/roomlerd/src/app.rs:5274`) |
 | Kill switch | `ROOMLERD_RESOURCE_WATCH=0` |
 | The bar | 2,000 handles on Windows, 200 descriptors on Linux and macOS (`resource_watch.rs:38`, `:40`) |
 | A lower bar, for a field test | `ROOMLERD_RESOURCE_WATCH_MIN_RISE=<n>` |
-| The Windows prober | `agents/roomlerd/src/icmp_win.rs`, called by `OsPinger` (`agents/roomlerd/src/localapi_state.rs:61`) |
+| The Windows prober | `agents/roomlerd/src/icmp_win.rs`, called by `OsPinger` (`agents/roomlerd/src/localapi_state.rs:64`) |
 | Its kill switch | `ROOMLERD_PING_SUBPROCESS=1` goes back to `ping.exe` |
 | The fleet read | `scripts/resource-watch-read.cjs` (§3) |
 
@@ -135,7 +135,7 @@ AMD's `amdkmdag.sys`, in another address space entirely.
 ## 5. A Windows peer probe starts no process
 
 The RTT column of `roomler peers` comes from a prober that pings each live peer
-every 15 s (`RTT_PROBE_INTERVAL`, `localapi_state.rs:28`). Shelling `ping` meant a
+every 15 s (`RTT_PROBE_INTERVAL`, `localapi_state.rs:31`). Shelling `ping` meant a
 process per probe, each with a `conhost.exe`: on a host with 17 peers, 194
 `PING.EXE` starts in 291 s, one to two process exits a second at idle. That is more
 than wasted CPU where a display driver leaks by the process exit, as the measured

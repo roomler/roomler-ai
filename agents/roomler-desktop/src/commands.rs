@@ -668,6 +668,9 @@ pub struct DeviceView {
     /// words `roomler status` prints, so the two can never disagree. `None`
     /// when the daemon publishes no DNS status.
     pub dns_health: Option<String>,
+    /// #3473 — what the mesh waits for, in `roomler status`'s words
+    /// (`MeshWaitStatus::line`). `None` when it does not wait.
+    pub mesh_wait: Option<String>,
 }
 
 impl DeviceView {
@@ -678,6 +681,7 @@ impl DeviceView {
             status: None,
             peers: Vec::new(),
             dns_health: None,
+            mesh_wait: None,
         }
     }
 }
@@ -742,6 +746,7 @@ async fn device_view(connected: std::io::Result<localapi::Client>) -> DeviceView
         available: true,
         reason: None,
         dns_health: dns_health_line(&status),
+        mesh_wait: status.mesh_wait.as_ref().map(|w| w.line()),
         status: Some(status),
         peers,
     }
@@ -1696,6 +1701,40 @@ fn daemon_message(message: &str) -> String {
         .strip_prefix("localapi error: ")
         .unwrap_or(message)
         .to_string()
+}
+
+// ─── #2092 (FR-100) — the browsers this device has met ─────────────────
+
+/// One of the three asks, to the daemon. It keeps the lists, decides who may
+/// ask and, on a Mac with two services, asks the other one itself: there is
+/// no file this app would write in its place.
+async fn browsers(ask: localapi::BrowsersAsk<'_>) -> Result<localapi::TrustedBrowsersInfo, String> {
+    let mut client = connect_service().await.map_err(daemon_unreachable)?;
+    client.trusted_browsers(ask).await.map_err(|e| {
+        let message = e.to_string();
+        if older_than_the_verb(&message) {
+            return "The device service is older than this list. Update it, then try again."
+                .to_string();
+        }
+        daemon_message(&message)
+    })
+}
+
+#[tauri::command]
+pub async fn cmd_browsers() -> Result<localapi::TrustedBrowsersInfo, String> {
+    browsers(localapi::BrowsersAsk::List).await
+}
+
+/// Take the browser with this whole key off the list.
+#[tauri::command]
+pub async fn cmd_browser_remove(key: String) -> Result<localapi::TrustedBrowsersInfo, String> {
+    browsers(localapi::BrowsersAsk::Remove { key: &key }).await
+}
+
+/// Empty the list.
+#[tauri::command]
+pub async fn cmd_browsers_reset() -> Result<localapi::TrustedBrowsersInfo, String> {
+    browsers(localapi::BrowsersAsk::Reset).await
 }
 
 // ─── FR-84 D4 — the Overview: encoder matrix, incoming-files folder ────
@@ -7003,6 +7042,10 @@ mod tests {
         // The page paints the app's words and has none of its own left.
         let js = include_str!("front/overview.js");
         assert!(js.contains("paintDns(st.dns, dv.dns_health);"), "{js}");
+        // #3473 — as it does for what the mesh waits for, in place of the address.
+        assert!(js.contains("dv.mesh_wait || '(no overlay IP)'"), "{js}");
+        let welcome = include_str!("front/welcome.js");
+        assert!(welcome.contains("'The private network is ' + dv.mesh_wait"));
         for own in ["resolver DOWN", "OS steer failed", "steered but bypassed"] {
             assert!(!js.contains(own), "{own}");
         }

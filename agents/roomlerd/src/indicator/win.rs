@@ -220,6 +220,10 @@ pub(super) struct Inner {
     state: Arc<Mutex<State>>,
     hwnd: Arc<Mutex<Option<isize>>>, // border HWND as isize for Send+Sync
     tx: std_mpsc::Sender<Cmd>,
+    /// #5343 — one share a handle and none for the pump, so that the last handle
+    /// to go can tell that it is the last (the `Drop` below). `None` on a handle
+    /// that has no pump ([`Inner::disabled`]).
+    share: Option<Arc<()>>,
 }
 
 enum Cmd {
@@ -286,20 +290,25 @@ impl Inner {
             })
             .context("spawning viewer-indicator thread")?;
 
+        // Built before the wait: a pump that is late with its window is told to
+        // end when this handle goes with the error below.
+        let inner = Inner {
+            state,
+            hwnd: hwnd_cell,
+            tx,
+            share: Some(Arc::new(())),
+        };
+
         // The pump writes the border HWND into `hwnd_for_thread` before
         // it enters its GetMessage loop; spin briefly (up to 500 ms) for
         // it rather than blocking on ready_rx (which only fires on exit).
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
         loop {
-            if hwnd_cell.lock().unwrap().is_some() {
+            if inner.hwnd.lock().unwrap().is_some() {
                 break;
             }
             if let Ok(res) = ready_rx.try_recv() {
-                return res.map(|_| Inner {
-                    state,
-                    hwnd: hwnd_cell,
-                    tx,
-                });
+                return res.map(|_| inner);
             }
             if std::time::Instant::now() >= deadline {
                 return Err(anyhow!("viewer-indicator thread did not create window"));
@@ -307,11 +316,7 @@ impl Inner {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
 
-        Ok(Inner {
-            state,
-            hwnd: hwnd_cell,
-            tx,
-        })
+        Ok(inner)
     }
 
     /// Construct a no-op inner — same public surface, drops show/hide.
@@ -320,6 +325,7 @@ impl Inner {
             state: Arc::new(Mutex::new(State::default())),
             hwnd: Arc::new(Mutex::new(None)),
             tx: std_mpsc::channel::<Cmd>().0,
+            share: None,
         }
     }
 
@@ -449,9 +455,15 @@ impl Inner {
     }
 }
 
+/// #5343 — the last handle ends the pump. The pump's thread holds `state` too,
+/// so a count of `state` never came down to one here, and the thread and its
+/// windows stayed for each loop that was replaced. `Arc::into_inner` answers
+/// `Some` to exactly one handle, also when the last two go at the same moment.
 impl Drop for Inner {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.state) == 1 {
+        if self.share.take().and_then(Arc::into_inner).is_some() {
+            // First the channel, then the window: a pump that has no window yet
+            // reads the channel once it has one (`run_pump`).
             let _ = self.tx.send(Cmd::Shutdown);
             let hwnd_isize = *self.hwnd.lock().unwrap();
             if let Some(h) = hwnd_isize {
@@ -470,7 +482,7 @@ impl Drop for Inner {
 fn run_pump(
     state: Arc<Mutex<State>>,
     hwnd_out: Arc<Mutex<Option<isize>>>,
-    _rx: std_mpsc::Receiver<Cmd>,
+    rx: std_mpsc::Receiver<Cmd>,
     kill_tx: KillSender,
     consent_tx: super::ConsentSender,
 ) -> Result<()> {
@@ -492,8 +504,11 @@ fn run_pump(
         };
         if RegisterClassExW(&wc) == 0 {
             let err = windows::Win32::Foundation::GetLastError();
+            // #5343 — no class took this brush, so it is ours to delete. The one
+            // that a class took is the class's as long as the process lives, and
+            // the borders of all later pumps have it: nobody deletes it.
+            let _ = DeleteObject(HGDIOBJ(magenta_brush.0));
             if err.0 != 1410 {
-                let _ = DeleteObject(HGDIOBJ(magenta_brush.0));
                 return Err(anyhow!("RegisterClassExW(border) failed: {:?}", err));
             }
         }
@@ -513,7 +528,6 @@ fn run_pump(
         if RegisterClassExW(&badge_wc) == 0 {
             let err = windows::Win32::Foundation::GetLastError();
             if err.0 != 1410 {
-                let _ = DeleteObject(HGDIOBJ(magenta_brush.0));
                 return Err(anyhow!("RegisterClassExW(badge) failed: {:?}", err));
             }
         }
@@ -535,7 +549,6 @@ fn run_pump(
         if RegisterClassExW(&consent_wc) == 0 {
             let err = windows::Win32::Foundation::GetLastError();
             if err.0 != 1410 {
-                let _ = DeleteObject(HGDIOBJ(magenta_brush.0));
                 return Err(anyhow!("RegisterClassExW(consent) failed: {:?}", err));
             }
         }
@@ -661,6 +674,11 @@ fn run_pump(
         SetWindowLongPtrW(consent_hwnd, GWLP_USERDATA, pump_ptr_val);
 
         *hwnd_out.lock().unwrap() = Some(border_hwnd.0 as isize);
+        // #5343 — the last handle went before there was a window to post to: it
+        // has said so on the channel, and the loop below ends at once.
+        if rx.try_iter().any(|cmd| matches!(cmd, Cmd::Shutdown)) {
+            PostQuitMessage(0);
+        }
 
         let _ = ShowWindow(border_hwnd, SW_HIDE);
 
@@ -680,7 +698,6 @@ fn run_pump(
         let _ = DestroyWindow(consent_hwnd);
         let _ = DestroyWindow(badge_hwnd);
         let _ = DestroyWindow(border_hwnd);
-        let _ = DeleteObject(HGDIOBJ(magenta_brush.0));
         if pump_ptr_val != 0 {
             drop(Box::from_raw(pump_ptr_val as *mut PumpState));
         }
@@ -1349,6 +1366,9 @@ unsafe extern "system" fn border_wnd_proc(
                 // it may have changed.
                 sync_curtain(p, hwnd, true);
                 if has_session(p) {
+                    // Never activated: nobody types into it, and the active window
+                    // of a thread gets Windows' text input, which can hold the
+                    // thread for two seconds and outlives it.
                     let _ = SetWindowPos(
                         hwnd,
                         HWND_TOPMOST,
@@ -1356,7 +1376,7 @@ unsafe extern "system" fn border_wnd_proc(
                         0,
                         0,
                         0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
                     );
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                     let _ = InvalidateRect(hwnd, None, true);
@@ -1826,6 +1846,280 @@ mod tests {
         assert!(
             never.state.lock().unwrap().prompt.is_none(),
             "a panel with no pump took the question"
+        );
+    }
+
+    /// The thread that a window belongs to, held so that its end can be waited
+    /// for: the system says it, not a count of ours.
+    struct Thread(windows_sys::Win32::Foundation::HANDLE);
+
+    impl Thread {
+        fn of(window: isize) -> Self {
+            use windows_sys::Win32::System::Threading::{OpenThread, THREAD_SYNCHRONIZE};
+            use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+            // SAFETY: reads which thread made the window, and opens that thread
+            // for a wait alone; no process id is asked for.
+            let thread = unsafe {
+                let id = GetWindowThreadProcessId(window as _, std::ptr::null_mut());
+                OpenThread(THREAD_SYNCHRONIZE, 0, id)
+            };
+            assert!(!thread.is_null(), "the pump's thread cannot be opened");
+            Self(thread)
+        }
+
+        fn ends_within(&self, ms: u32) -> bool {
+            use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            // SAFETY: a wait on the handle opened above, which is still open.
+            unsafe { WaitForSingleObject(self.0, ms) == WAIT_OBJECT_0 }
+        }
+    }
+
+    impl Drop for Thread {
+        fn drop(&mut self) {
+            // SAFETY: opened in `of`, closed here alone.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+
+    fn indicator() -> super::Inner {
+        use tokio::sync::mpsc::channel;
+        // A busy machine can take longer than `new` waits for the window.
+        (0..20)
+            .find_map(|_| super::Inner::new(channel(4).0, channel(4).0).ok())
+            .expect("the pump comes up")
+    }
+
+    fn window(of: &super::Inner) -> isize {
+        of.hwnd.lock().unwrap().expect("the pump has a window")
+    }
+
+    /// The border says that somebody is watching. It is raised, and it is never the
+    /// active window of its thread: one that is gets Windows' text input.
+    ///
+    /// On a desktop of the test's own, so that nothing comes up on the screen.
+    ///
+    /// Red before: the border was the thread's active window.
+    #[test]
+    fn a_session_raises_the_border_and_activates_nothing() {
+        use super::{Inner, State, WM_APP_REDRAW, run_pump};
+        use std::sync::{Arc, Mutex, mpsc};
+        use tokio::sync::mpsc::channel;
+        use windows_sys::Win32::System::StationsAndDesktops::{CreateDesktopW, SetThreadDesktop};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId, IsWindowVisible,
+            SendMessageW,
+        };
+        const GENERIC_ALL: u32 = 0x1000_0000;
+        let state = Arc::new(Mutex::new(State::default()));
+        let hwnd = Arc::new(Mutex::new(None));
+        let (tx, rx) = mpsc::channel();
+        let own = Inner {
+            state: state.clone(),
+            hwnd: hwnd.clone(),
+            tx,
+            share: Some(Arc::new(())),
+        };
+        let name = format!("roomler-test-border-{}\0", std::process::id());
+        let name: Vec<u16> = name.encode_utf16().collect();
+        let none = std::ptr::null();
+        // SAFETY: a name that ends, and nothing else is handed over.
+        let desktop =
+            unsafe { CreateDesktopW(name.as_ptr(), none, none as _, 0, GENERIC_ALL, none as _) };
+        assert!(!desktop.is_null(), "no desktop of the test's own");
+        let desktop = desktop as isize;
+        let move_there = move || {
+            // SAFETY: a desktop that stays open, and a thread that has no window yet.
+            let moved = unsafe { SetThreadDesktop(desktop as _) };
+            assert_ne!(moved, 0, "not on the test's desktop");
+        };
+        // This thread too: nothing is said of a thread on another desktop.
+        move_there();
+        std::thread::spawn(move || {
+            move_there();
+            run_pump(state, hwnd, rx, channel(4).0, channel(4).0)
+        });
+        let from = std::time::Instant::now();
+        while own.hwnd.lock().unwrap().is_none() {
+            assert!(from.elapsed().as_secs() < 20, "the pump comes up");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        own.show("s".into(), "Alice".into());
+        let border = window(&own) as _;
+        // SAFETY: a message of the border's own, answered once the border is up; then
+        // what the system says of that window and of its thread.
+        let (visible, active) = unsafe {
+            SendMessageW(border, WM_APP_REDRAW, 0, 0);
+            let mut thread: GUITHREADINFO = std::mem::zeroed();
+            thread.cbSize = size_of::<GUITHREADINFO>() as u32;
+            let id = GetWindowThreadProcessId(border, std::ptr::null_mut());
+            assert_ne!(
+                GetGUIThreadInfo(id, &mut thread),
+                0,
+                "nothing is said of it"
+            );
+            (IsWindowVisible(border) != 0, thread.hwndActive)
+        };
+        assert!(visible, "no border for the session");
+        assert!(
+            active.is_null(),
+            "{active:?} is active, the border is {border:?}"
+        );
+        drop(own);
+    }
+
+    /// #5343 — each org loop makes an indicator, and a change of an org's
+    /// network mode replaces the loop. The thread and its windows go with the
+    /// last handle, not before (every session holds a copy), and also when the
+    /// last two go at the same moment.
+    ///
+    /// Red before: the handle asked whether `state` had one owner left, and the
+    /// pump's thread is one itself, so no thread ever ended.
+    #[test]
+    fn the_indicators_thread_ends_with_its_last_handle() {
+        for round in 0..20 {
+            let first = indicator();
+            let thread = Thread::of(window(&first));
+            let (second, third) = (first.clone(), first.clone());
+
+            drop(first);
+            assert!(
+                !thread.ends_within(50),
+                "round {round}: the thread ended while a session still held a handle"
+            );
+
+            let together = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                for handle in [second, third] {
+                    let together = &together;
+                    s.spawn(move || {
+                        together.wait();
+                        drop(handle);
+                    });
+                }
+            });
+            assert!(
+                thread.ends_within(5000),
+                "round {round}: the thread outlived the last handle"
+            );
+        }
+    }
+
+    /// #5343 — the last handle can go while the pump still makes its windows
+    /// (`new` gives up after 500 ms and drops its own). There is no window to
+    /// post to then, so the pump reads on the channel that it is to end.
+    ///
+    /// Red before: the pump did not read the channel, and ran on with no owner.
+    #[test]
+    fn a_handle_that_goes_before_the_window_still_ends_the_pump() {
+        use super::{Inner, State, run_pump};
+        use std::sync::{Arc, Mutex, mpsc};
+        use tokio::sync::mpsc::channel;
+        let state = Arc::new(Mutex::new(State::default()));
+        let hwnd = Arc::new(Mutex::new(None));
+        let (tx, rx) = mpsc::channel();
+        let last = Inner {
+            state: state.clone(),
+            hwnd: hwnd.clone(),
+            tx,
+            share: Some(Arc::new(())),
+        };
+        // Something to redraw before it, as a session that came and went leaves.
+        last.show("s".into(), "Alice".into());
+        last.hide("s".into());
+        drop(last);
+
+        let (ended, end) = mpsc::channel();
+        let shown = hwnd.clone();
+        std::thread::spawn(move || {
+            let _ = ended.send(run_pump(state, shown, rx, channel(4).0, channel(4).0));
+        });
+        end.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the pump runs on although its last handle is gone")
+            .expect("the pump makes its windows");
+        assert!(hwnd.lock().unwrap().is_none(), "its window is still named");
+    }
+
+    /// #5343 — the first pump of the process registers the border's window class
+    /// with its own brush as the background, and the class outlives that pump.
+    /// The next one's border has its background all the same: the brush is there,
+    /// and Windows paints the colour key with it, which is what makes the middle
+    /// of the border see-through.
+    ///
+    /// Red before: the pump deleted the brush at its end.
+    #[test]
+    fn a_border_keeps_its_background_when_the_first_pump_is_gone() {
+        use windows_sys::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+            GetObjectType, GetPixel, OBJ_BRUSH, ReleaseDC, SelectObject,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GCLP_HBRBACKGROUND, GetClassLongPtrW, SendMessageW, WM_ERASEBKGND,
+        };
+        for round in 0..20 {
+            let (gone, next) = (indicator(), indicator());
+            let thread = Thread::of(window(&gone));
+            drop(gone);
+            assert!(thread.ends_within(5000));
+
+            let border = window(&next) as _;
+            // SAFETY: reads the class of a window of this process, and what kind
+            // of object its background is.
+            let kind = unsafe { GetObjectType(GetClassLongPtrW(border, GCLP_HBRBACKGROUND) as _) };
+            // SAFETY: the pump paints the background into a small picture of our
+            // own (black until then) while this thread waits for it; everything
+            // made here is given back here.
+            let painted = unsafe {
+                let screen = GetDC(std::ptr::null_mut());
+                let dc = CreateCompatibleDC(screen);
+                let picture = CreateCompatibleBitmap(screen, 8, 8);
+                let was = SelectObject(dc, picture);
+                SendMessageW(border, WM_ERASEBKGND, dc as usize, 0);
+                let colour = GetPixel(dc, 4, 4);
+                SelectObject(dc, was);
+                DeleteObject(picture);
+                DeleteDC(dc);
+                ReleaseDC(std::ptr::null_mut(), screen);
+                colour
+            };
+            assert_eq!(
+                (kind, format!("{painted:06x}")),
+                (OBJ_BRUSH as u32, format!("{:06x}", super::COLORKEY_RGB)),
+                "round {round}: the background's kind and what is painted with it"
+            );
+        }
+    }
+
+    /// #5343 — a pump leaves no GDI object behind: the brush that no class took
+    /// is deleted by the pump that made it.
+    #[test]
+    fn a_pump_that_ends_leaves_no_gdi_object() {
+        use windows_sys::Win32::System::Threading::{
+            GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources,
+        };
+        // SAFETY: a count that the system keeps of this process.
+        let objects = || unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
+        drop(indicator()); // the class is registered from here on
+        let before = objects();
+        for _ in 0..20 {
+            let one = indicator();
+            let thread = Thread::of(window(&one));
+            drop(one);
+            assert!(thread.ends_within(5000));
+        }
+        // Other cells of this process have pumps of their own for a moment, so
+        // fewer than one for each two pumps, and within a while.
+        assert!(
+            (0..50).any(|_| {
+                let left = objects() < before + 10;
+                if !left {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                left
+            }),
+            "{before} objects before twenty pumps, {} after",
+            objects()
         );
     }
 }

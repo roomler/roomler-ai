@@ -2398,6 +2398,20 @@ pub(crate) mod stand_in {
         locked_or_secure(lock, || false)
     }
 
+    /// Only the input desktop's name answered, as under the kill switch.
+    pub(crate) fn desktop_name(state: LockState) -> LockedOrSecure {
+        let lock = answer(
+            Reading::DesktopName,
+            LockSource::Wts,
+            |_| unreachable!("the session's own state is not asked"),
+            || NameSays {
+                fallback: Some(state),
+                before: state,
+            },
+        );
+        locked_or_secure(lock, || unreachable!("the name has answered"))
+    }
+
     /// Nothing answered (D3). `no_console`: WTS said no session is on the
     /// console.
     pub(crate) fn nothing(no_console: bool) -> LockedOrSecure {
@@ -2413,6 +2427,24 @@ pub(crate) mod stand_in {
             || Desktop::ProbeError.says(|| true),
         );
         locked_or_secure(lock, || true)
+    }
+
+    /// #3473 — presence's look at the lock gets no answer in this process: a
+    /// read of its kind is in flight that never comes back, and every other
+    /// one joins it. Only in a child of the test binary that runs nothing else.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn presence_never_answers() {
+        let never = || {
+            loop {
+                std::thread::park();
+            }
+        };
+        let slot = &LOCKED_OR_SECURE[Caller::Presence.kind()];
+        assert!(
+            slot.join_or_start(SHARING, Caller::Presence, READ_BOUND, never)
+                .is_some(),
+            "the read is in flight"
+        );
     }
 
     /// How long a stand-in probe waits at a [`Gate`].

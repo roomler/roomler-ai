@@ -225,7 +225,10 @@ async fn run_forward(
         "roomler forward starting"
     );
 
-    Err(reconnect(|| run_one_session(&cfg, agent_id, local, &target, transport)).await)
+    Err(
+        reconnect(|failures| run_one_session(&cfg, agent_id, local, &target, transport, failures))
+            .await,
+    )
 }
 
 /// The auto-reconnect loop, apart from what one attempt is (the seam its tests
@@ -234,19 +237,23 @@ async fn run_forward(
 /// reconnect), then re-establishes with backoff. Ctrl-C kills the process,
 /// which ends the loop. #4639: a refusal that cannot heal
 /// ([`tunnel_core::refusal::refused_for_good`]) ends it too, and is returned.
+/// #5459: each attempt is told how many before it failed in a row, 0 after a
+/// session that ran.
 async fn reconnect<F, Fut>(mut attempt: F) -> anyhow::Error
 where
-    F: FnMut() -> Fut,
+    F: FnMut(u32) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
     let mut backoff = RECONNECT_BACKOFF_MIN;
+    let mut failures = 0u32;
     loop {
-        match attempt().await {
+        match attempt(failures).await {
             // A session that established then dropped resets the backoff so the
             // reconnect is near-instant; a repeated setup failure grows it.
             Ok(()) => {
                 info!("tunnel session ended; reconnecting");
                 backoff = RECONNECT_BACKOFF_MIN;
+                failures = 0;
             }
             // #4639 — the server said no for good: the next dial would hear
             // the same answer, every backoff tick, forever.
@@ -257,6 +264,7 @@ where
             }
             Err(e) => {
                 warn!(%e, backoff_s = backoff.as_secs(), "tunnel session failed; retrying");
+                failures = failures.saturating_add(1);
             }
         }
         tokio::time::sleep(backoff).await;
@@ -315,12 +323,14 @@ fn refused_line(e: &anyhow::Error, refused: tunnel_core::refusal::Refused) -> St
 /// WebRTC-DC fallback) and serve local TCP connections until the control
 /// channel drops. Returns `Ok(())` when a session ran and ended (→ reconnect),
 /// `Err` on a setup failure (→ backoff + retry) or a refusal that cannot heal (→ end, #4639).
+/// `failures` is how many attempts before this one failed in a row (#5459).
 async fn run_one_session(
     cfg: &TunnelConfig,
     agent_id: ObjectId,
     local: u16,
     target: &Target,
     transport: TransportPref,
+    failures: u32,
 ) -> Result<()> {
     let outcome = run_session(
         cfg,
@@ -329,6 +339,7 @@ async fn run_one_session(
         target,
         transport.supported_transports(),
         transport.request_transport(),
+        failures,
     )
     .await?;
     if matches!(outcome, SessionOutcome::QuicSetupFailed) {
@@ -341,6 +352,7 @@ async fn run_one_session(
                 target,
                 vec![TRANSPORT_WEBRTC_DC_V1.to_string()],
                 TRANSPORT_WEBRTC_DC_V1,
+                failures,
             )
             .await?;
             if matches!(fallback, SessionOutcome::QuicSetupFailed) {
@@ -363,6 +375,7 @@ async fn run_session(
     target: &Target,
     supported_transports: Vec<String>,
     request_transport: &str,
+    failures: u32,
 ) -> Result<SessionOutcome> {
     // ────────────── WS connect ─────────────────────────────────────
     let ws_base = derive_ws_url(&cfg.server_url)?;
@@ -445,8 +458,15 @@ async fn run_session(
             // publish — the daemon's route reconciler is the consumer.
             on_listening: None,
             // #4631: the CLI is production, and its peer gathers on every
-            // interface. Written out, so no default can change it.
-            gather: tunnel_core::transport::webrtc_dc::Gather::AllInterfaces,
+            // interface. Written out, so no default can change it. This crate's
+            // own tests bind on loopback alone (#4500).
+            gather: if cfg!(test) {
+                tunnel_core::transport::webrtc_dc::Gather::LoopbackOnly
+            } else {
+                tunnel_core::transport::webrtc_dc::Gather::AllInterfaces
+            },
+            // #5459: a `webrtc-dc-v1` session's channels, once ICE is connected.
+            after_ice: tunnel_core::open_limit::after_failures(failures),
         },
         supported_transports,
         request_transport,
@@ -779,6 +799,7 @@ mod tests {
             &target,
             vec![TRANSPORT_WEBRTC_DC_V1.to_string()],
             TRANSPORT_WEBRTC_DC_V1,
+            0,
         )
         .await;
         assert!(refused.is_err(), "a refused upgrade ends the session");
@@ -892,7 +913,7 @@ mod tests {
             let mut attempts = 0u32;
             let ended = tokio::time::timeout(
                 Duration::from_secs(3600),
-                reconnect(|| {
+                reconnect(|_| {
                     attempts += 1;
                     let refusal = refusal.clone();
                     async move { Err(refusal.into()) }
@@ -940,18 +961,129 @@ mod tests {
         ]
         .into_iter();
         let mut attempts = 0u32;
+        // #5459 — what each attempt is told: how many before it failed in a row.
+        let mut told = Vec::new();
         let started = tokio::time::Instant::now();
-        let ended = reconnect(|| {
+        let ended = reconnect(|failures| {
             attempts += 1;
+            told.push(failures);
             let next = script.next().expect("the loop dialled past its script");
             async move { next }
         })
         .await;
         assert_eq!(attempts, 6);
+        assert_eq!(told, [0, 1, 2, 3, 4, 0], "0 again after a session that ran");
         assert_eq!(refused_for_good(&ended), Some(Refused::Origin));
         // The ladder slept 1, 2, 4 and 8 s after the four failures, then 1 s
         // after the session that ran: today's backoff, step for step.
         assert_eq!(started.elapsed(), Duration::from_secs(16));
+    }
+
+    /// #5459 — a server and an exit in one, for the dials of a client. An open
+    /// that asks for QUIC gets a session that cannot begin, so `auto` opens again
+    /// for `webrtc-dc-v1`. The exit of that one is a real peer, over a link that
+    /// loses the last packet of the handshake: ICE connects, and no channel opens.
+    async fn an_exit_that_misses_the_last_packet() -> String {
+        use tunnel_core::transport::lossy_link::{Link, Lose};
+        use tunnel_core::transport::webrtc_dc::{Gather, TunnelPeer};
+        async fn one(stream: TcpStream) {
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let link = Link::new(Duration::ZERO, Lose::LastFlight).await.unwrap();
+            let exit = TunnelPeer::new_with(vec![], Gather::LoopbackOnly)
+                .await
+                .unwrap();
+            let (found, mut candidates) = mpsc::unbounded_channel();
+            exit.on_local_ice_candidate(move |c| {
+                if let Some(init) = c.and_then(|c| c.to_json().ok()) {
+                    let _ = found.send(serde_json::to_value(init).unwrap());
+                }
+                Box::pin(async {})
+            });
+            let session_id = ObjectId::new();
+            loop {
+                let say = tokio::select! {
+                    // The exit gathers from its answer on, so each of these
+                    // leaves behind it.
+                    Some(found) = candidates.recv() => match link.for_client(&found) {
+                        Some(candidate) => ServerMsg::TunnelIce { session_id, candidate },
+                        None => continue,
+                    },
+                    heard = ws.next() => {
+                        let Some(Ok(heard)) = heard else { break };
+                        let Message::Text(text) = heard else { continue };
+                        match serde_json::from_str(&text).unwrap() {
+                            ClientMsg::TunnelOpen { transport, .. } => ServerMsg::TunnelOpened {
+                                session_id,
+                                transport,
+                                dc_pool_size: 8,
+                                sctp_rwnd_bytes: 8 * 1024 * 1024,
+                                ice_servers: vec![],
+                                quic_auth_token: None,
+                                open_nonce: None,
+                            },
+                            ClientMsg::TunnelSdpOffer { sdp, .. } => ServerMsg::TunnelSdpAnswer {
+                                session_id,
+                                sdp: exit.accept_offer(&sdp).await.unwrap().sdp,
+                            },
+                            ClientMsg::TunnelIce { candidate, .. } => {
+                                if let Some(candidate) = link.for_exit(&candidate) {
+                                    let init = serde_json::from_value(candidate).unwrap();
+                                    exit.add_remote_ice_candidate(init).await.unwrap();
+                                }
+                                continue;
+                            }
+                            _ => continue,
+                        }
+                    }
+                };
+                let say = serde_json::to_string(&say).unwrap();
+                if ws.send(Message::text(say)).await.is_err() {
+                    break;
+                }
+            }
+            exit.close().await;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(one(stream));
+            }
+        });
+        server
+    }
+
+    /// #5459 — the count of failed attempts reaches the session's own wait: a
+    /// first dial gives up 12 s after ICE connects, and one after a failed dial
+    /// waits on. So for the transport that is asked for, and for the
+    /// `webrtc-dc-v1` that `auto` falls back to.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_dial_gives_up_12_s_after_ice_and_a_later_one_waits_on() {
+        let server = an_exit_that_misses_the_last_packet().await;
+        let dial = |transport, failures| {
+            let cfg = tunnel_cfg(&server, "token");
+            async move {
+                let target = Target::Static {
+                    host: "db".into(),
+                    port: 5432,
+                };
+                let one = run_one_session(&cfg, ObjectId::new(), 0, &target, transport, failures);
+                match tokio::time::timeout(Duration::from_secs(17), one).await {
+                    Ok(Ok(())) => "a session that ran".to_string(),
+                    Ok(Err(e)) => format!("{e:#}"),
+                    Err(_) => "waits on".to_string(),
+                }
+            }
+        };
+        let ends = tokio::join!(
+            dial(TransportPref::Webrtc, 0),
+            dial(TransportPref::Auto, 0),
+            dial(TransportPref::Webrtc, 1),
+            dial(TransportPref::Auto, 1),
+        );
+        let gave_up = "waiting for DC pool to open: not open 12s after ICE connected";
+        let ends = [ends.0, ends.1, ends.2, ends.3];
+        assert_eq!(ends, [gave_up, gave_up, "waits on", "waits on"]);
     }
 
     /// #4639 — the last line names the refusal and the way back, for what

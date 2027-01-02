@@ -31,6 +31,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use tunnel_core::leaving::{self, Gate};
 use tunnel_core::overlay::orgrelay;
 use tunnel_core::overlay::orgrelay::bind::CookieKey;
 use tunnel_core::overlay::orgrelay::responder::ResponderCounts;
@@ -97,7 +98,7 @@ pub fn maybe_start() {
         return;
     }
     tokio::spawn(async move {
-        let sock = match tokio::net::UdpSocket::bind(("0.0.0.0", port)).await {
+        let sock = match bind_after(&leaving::gate(), port).await {
             Ok(s) => Arc::new(s),
             Err(e) => {
                 // Loud and specific. A relay that cannot bind must not look
@@ -136,6 +137,30 @@ pub fn maybe_start() {
         tokio::spawn(report_loop(stats));
         server.serve(sock).await;
     });
+}
+
+/// The relay's socket. It is asked for once in this process's life, so not while the
+/// daemon before this one still has the port (#3473). Where that one is still there after
+/// the wait and the port is refused, it is asked for once more when that one is gone:
+/// there is no other port to take, so until then this device is no relay.
+async fn bind_after(gate: &Gate, port: u16) -> std::io::Result<tokio::net::UdpSocket> {
+    let bind = || tokio::net::UdpSocket::bind((crate::test_net::any_v4(), port));
+    gate.opened().await;
+    // Before the ask: it may go in between.
+    let still_there = gate.waiting().is_some();
+    match bind().await {
+        Err(e) if still_there => {
+            tracing::warn!(
+                port,
+                error = %e,
+                "org-relay server not started yet: udp/{port} is taken, and the previous \
+                 Roomler process is still there. It is asked for again when that one is gone"
+            );
+            gate.gone().await;
+            bind().await
+        }
+        bound => bound,
+    }
 }
 
 /// Summarise the counters whenever they change. Silent while nothing happens,
@@ -254,6 +279,45 @@ pub fn revoke_from_wire(vni: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3473 — the daemon before this one has the relay's port. The port is asked for
+    /// once it is free, not once in vain and never again.
+    #[tokio::test]
+    async fn the_port_is_asked_for_once_the_last_daemon_is_gone() {
+        let old = std::net::UdpSocket::bind((crate::test_net::any_v4(), 0)).unwrap();
+        let port = old.local_addr().unwrap().port();
+        let (holder, gate) = Gate::held(vec![4711]);
+        let asks = tokio::spawn(async move { bind_after(&gate, port).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!asks.is_finished(), "it asked beside the old daemon");
+        drop(old);
+        holder.still_there(Vec::new());
+        let socket = asks.await.unwrap().expect("the port is free");
+        assert_eq!(socket.local_addr().unwrap().port(), port);
+    }
+
+    /// #3473 — it is not gone after the wait either, and has the port. This device is no
+    /// relay for so long, and one as soon as that daemon is gone. A port that somebody else
+    /// has is refused at once, as ever.
+    #[tokio::test]
+    async fn a_port_the_last_daemon_keeps_is_asked_for_again_when_it_is_gone() {
+        let soon = std::time::Duration::from_millis(300);
+        let old = std::net::UdpSocket::bind((crate::test_net::any_v4(), 0)).unwrap();
+        let port = old.local_addr().unwrap().port();
+        assert!(bind_after(&Gate::open(), port).await.is_err());
+        let (holder, gate) = Gate::held_for(vec![4711], soon);
+        let asks = tokio::spawn({
+            let gate = gate.clone();
+            async move { bind_after(&gate, port).await }
+        });
+        gate.opened().await;
+        tokio::time::sleep(soon).await;
+        assert!(!asks.is_finished(), "it gave up beside the old daemon");
+        drop(old);
+        holder.still_there(Vec::new());
+        let socket = asks.await.unwrap().expect("the port is free");
+        assert_eq!(socket.local_addr().unwrap().port(), port);
+    }
 
     /// The default is off, and "off" must mean nothing was created — not a
     /// relay sitting on a socket with zeroed counters. `stats()` returning

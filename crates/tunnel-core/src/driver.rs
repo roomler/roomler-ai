@@ -48,6 +48,7 @@ use crate::forward::{
     FlowCancel, FlowCanceller, FlowDemux, HalfCloseSink, SessionThroughput, run_flow,
     run_flow_quic_stoppable,
 };
+use crate::open_limit;
 use crate::signaling_link::{TunnelSignalingSink, TunnelSignalingSource};
 use crate::transport::quic::{self, QuicConnection, QuicPeer};
 use crate::transport::relay;
@@ -274,7 +275,7 @@ const TUNNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 /// Cap on the SDP / ICE / DC-pool handshake. Includes ICE gathering
 /// plus relay candidate establishment which can take a few seconds
 /// on TURN paths.
-const PEER_READY_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const PEER_READY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Cap on waiting for `rc:tunnel.quic.ready` after `rc:tunnel.opened`
 /// negotiated `quic-v1`. The agent may walk several TURN-relay candidates
@@ -410,6 +411,10 @@ pub struct SessionParams {
     /// peer gathers on loopback whatever is passed, as [`TunnelPeer::new`]'s
     /// does. The QUIC flavors bind no peer of this kind and never read it.
     pub gather: Gather,
+    /// #5459 — how long a `webrtc-dc-v1` session's channels may take once ICE
+    /// is connected: [`crate::open_limit::after_failures`] of the attempts of
+    /// this flow that failed in a row. The QUIC flavors never read it.
+    pub after_ice: Duration,
 }
 
 /// Bind the session's loopback listener and, once it is bound, tell the owner
@@ -1151,6 +1156,7 @@ pub async fn establish_tunnel_session(
         session,
         terminate_guard,
         params.gather,
+        params.after_ice,
     )
     .await?;
     Ok(Establishment::Established(Box::new(carrier)))
@@ -1171,6 +1177,7 @@ async fn establish_webrtc(
     session: Arc<SessionThroughput>,
     terminate: TerminateOnDrop,
     gather: Gather,
+    after_ice: Duration,
 ) -> Result<Carrier> {
     // ────────────── Build TunnelPeer + SDP/ICE handshake ───────────
     let rtc_ice_servers: Vec<RTCIceServer> = ice_servers
@@ -1193,6 +1200,7 @@ async fn establish_webrtc(
         .await
         .context("constructing TunnelPeer")?;
     let ended = peer.watch_end();
+    let ice = peer.watch_ice();
 
     // Trickle ICE upstream.
     // #5224 — a candidate waits until the offer has gone: ahead of it, it finds
@@ -1284,10 +1292,7 @@ async fn establish_webrtc(
     });
 
     // ────────────── Wait for pool open ─────────────────────────────
-    tokio::time::timeout(PEER_READY_TIMEOUT, peer_for_dispatch.wait_pool_open())
-        .await
-        .context("waiting for DC pool to open")?
-        .context("DC pool open failed")?;
+    open_limit::wait(&peer_for_dispatch, ice, session_id, after_ice).await?;
     info!(
         "DC pool fully open ({} channels)",
         peer_for_dispatch.pool_size()
@@ -2662,6 +2667,7 @@ mod tests {
             Arc::new(SessionThroughput::default()),
             TerminateOnDrop::new(sink, session_id),
             Gather::LoopbackOnly,
+            open_limit::after_failures(0),
         ));
         let ended = tokio::time::timeout(Duration::from_secs(2), &mut client).await;
         client.abort();
@@ -3793,7 +3799,7 @@ mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    crate::transport::webrtc_dc::hand_over(&pc, init).await;
                 }
             })
         });
@@ -3804,7 +3810,7 @@ mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    crate::transport::webrtc_dc::hand_over(&pc, init).await;
                 }
             })
         });
@@ -4136,6 +4142,7 @@ mod tests {
                     derp: None,
                     on_listening: None,
                     gather: Gather::LoopbackOnly,
+                    after_ice: open_limit::after_failures(0),
                 },
                 vec![TRANSPORT_WEBRTC_DC_V1.to_string()],
                 TRANSPORT_WEBRTC_DC_V1,

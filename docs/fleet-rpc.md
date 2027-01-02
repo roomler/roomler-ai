@@ -118,7 +118,7 @@ answers `rc:rpc.cancel` with an `rc:rpc.result` carrying `error`
 the command has reached. On an agent from the release that carries this change
 (FR-163 P2), a question still waiting on the device's person is withdrawn and
 its panel taken down, and a command approved and not started does not start
-(`withdraw_exec`, [`signaling.rs:10422`](../agents/roomlerd/src/signaling.rs#L10422)).
+(`withdraw_exec`, [`signaling.rs:10441`](../agents/roomlerd/src/signaling.rs#L10441)).
 Its SYSTEM service keeps each cancel for as long as a request may run, the last
 256 of them, so a command it claims after its cancel does not start either, and
 its result says the caller cancelled it (`cancelled_first`,
@@ -694,7 +694,7 @@ run the command as root:
 | The policy `PUT` | `console_user` off Windows needs the agent's stored `console-user` word | [`agent_exec.rs:1108`](../crates/modules/fleet/src/agent_exec.rs#L1108) |
 | Every command (`authorize`) | the connection on this pod advertises `console-user`, else `run_as_unavailable` | [`agent_exec.rs:407`](../crates/modules/fleet/src/agent_exec.rs#L407) |
 | The push itself | the hub refuses a frame carrying `run_as` to a connection without the word, whoever the caller | [`hub.rs:3439`](../crates/modules/fleet/src/hub.rs#L3439) |
-| The device | `run_as` is honoured through `exec_service::run_as_of`; an unknown word is refused before the consent prompt | [`signaling.rs:7316`](../agents/roomlerd/src/signaling.rs#L7316) |
+| The device | `run_as` is honoured through `exec_service::run_as_of`; an unknown word is refused before the consent prompt | [`signaling.rs:7335`](../agents/roomlerd/src/signaling.rs#L7335) |
 
 The word is kept per connection, never read from the stored row, for the reason
 `ssh-grant-ack` is: after a rollback the row still promises what the running
@@ -907,12 +907,12 @@ sequenceDiagram
 
 | Tag | Direction | Purpose |
 |-----|-----------|---------|
-| `rc:update.request` | agent → server | the `roomler update push` leg (`ClientMsg::UpdateRequest`, `crates/remote_control/src/signaling.rs:881`) |
+| `rc:update.request` | agent → server | the `roomler update push` leg (`ClientMsg::UpdateRequest`, `crates/remote_control/src/signaling.rs:889`) |
 | `rc:update.response` | server → agent | its answer: a request's refusal, or one row a target (`ServerMsg::UpdateResponse`, `:3246`) |
 
 A server older than FR-168 drops the request it does not know, and the daemon's
 call ends after 60 s with "it may predate `roomler update push`"
-(`agents/roomlerd/src/localapi_state.rs:2352`). The leg needs no capability gate
+(`agents/roomlerd/src/localapi_state.rs:2496`). The leg needs no capability gate
 in the other direction: the origin asks, and only a daemon that knows the verb
 sends it.
 
@@ -924,7 +924,7 @@ spawned from the origin's read loop (`crates/modules/fleet/src/socket.rs:853`).
 
 | # | Gate | Refusal | Rows written | Anchor |
 |---|---|---|---|---|
-| 0 | The LocalAPI caller: `person_may` answers false, as for `ExecRemote`, so only the system socket (root, SYSTEM, the daemon's administrators) reaches the verb | an `Error` on the pipe | none (the server never hears it) | `crates/localapi/src/lib.rs:4070` |
+| 0 | The LocalAPI caller: `person_may` answers false, as for `ExecRemote`, so only the system socket (root, SYSTEM, the daemon's administrators) reaches the verb | an `Error` on the pipe | none (the server never hears it) | `crates/localapi/src/lib.rs:4108` |
 | 1 | `rc.update_request` (`ROOMLER__RC__UPDATE_REQUEST`), **off** by default | `disabled` | none | `update_push.rs:946` |
 | 2 | One request per origin per 60 s (`REQUEST_WINDOW`, `:98`), charged before anything in the request is read, keyed by the socket's own origin | `rate_limited` | one per origin per window, however many frames (`RequestLimiter`, `:117`) | `:964` |
 | 3a | At most 1,000 named targets as sent (`MAX_TARGETS`, `:101`), the bulk route's page | `too_many_targets` | one | `:980` |
@@ -1034,7 +1034,7 @@ only to a flagged origin (`crates/api/src/routes/agent_self.rs:235`): the word
 names a peer's live work, which only a push's origin needs. The rows are the
 ones the origin's netmap carries, and always its own. The daemon serves the
 words on its system socket only: the person socket's `person_view` drops them
-from every row (`crates/localapi/src/lib.rs:4126`), so `roomler devices` run
+from every row (`crates/localapi/src/lib.rs:4164`), so `roomler devices` run
 by the person at a flagged device lists no peer's live work.
 
 ### Using it
@@ -1051,7 +1051,7 @@ the pin reads `refused (up_to_date): this device already runs …` (7d), and was
 sent nothing. The exit status is 1 unless every target was pushed, so a release
 script that pins the fleet reads `--json` and takes `up_to_date` as current, not
 as a failure. Targets go to the server as typed; a
-dashboard display name is not translated (`agents/roomler-cli/src/localclient.rs:1089`).
+dashboard display name is not translated (`agents/roomler-cli/src/localclient.rs:1093`).
 
 Turning it on:
 

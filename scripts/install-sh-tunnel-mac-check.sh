@@ -151,11 +151,13 @@ fresh() {
 # as_person COMMAND: a login of the account's, in its home, as its Terminal is.
 as_person() { sudo -H -u "$WHO" /bin/sh -c "cd && $1"; }
 GO="--role tunnel --server $URL --name check"
+OWN=""
 check() { # NAME, then the case's own tests have set WHY
     TOTAL=$((TOTAL + 1))
-    if [ -z "$WHY" ]; then echo "PASS $1"; return; fi
+    set -- "$1" "$OWN"; OWN=""
+    if [ -z "$WHY" ]; then echo "PASS $1$2"; return; fi
     FAILED=$((FAILED + 1))
-    echo "FAIL $1:$WHY"
+    echo "FAIL $1:$2$WHY"
     sed 's/^/    | /' "$W/out"
 }
 is() { [ "$2" = "$3" ] || WHY="$WHY"$'\n'"    $1: $2, want $3"; }
@@ -168,6 +170,23 @@ run() {
     RC=$?
     home >"$W/after"
     NEW_ROOTS=$(diff "$W/before" "$W/after" | grep -c '^> 0 ')
+}
+# The home as it was. What changed is named, its owner first: "<" is gone, ">" is new.
+# Not counted, but said: what is new, the person's own and in their Library/Keychains.
+# macOS's secd makes that folder in a new account's home whenever it likes, also while
+# a case runs. Root's entries count there too, and whatever names roomler.
+unchanged() {
+    diff "$W/before" "$W/after" | grep '^[<>]' >"$W/differs" || return 0
+    local n; : >"$W/changed"
+    n=$(awk -v who="$UID_OF" -v keys="$H/Library/Keychains" -v changed="$W/changed" '
+        { path = $0; sub(/^[<>] [0-9]+ [^ ]+ /, "", path) }
+        $1 == ">" && $2 == who && (path == keys || index(path, keys "/") == 1) &&
+            tolower(path) !~ /roomler/ { n++; next }
+        { print >changed }
+        END { print n + 0 }' "$W/differs")
+    [ "$n" = 0 ] || OWN=" (macOS's own, not counted: $n)"
+    [ -s "$W/changed" ] || return 0
+    WHY="$WHY"$'\n'"    changes in the home: $(grep -c . "$W/changed"), want 0"$'\n'"$(head -20 "$W/changed" | sed 's/^/      /')"
 }
 
 echo "The account: uid $UID_OF. Each case wants, besides its own words: no new entry of root's in"
@@ -237,7 +256,7 @@ done
 stopped() { # what every stop before the download has in common
     is "exit code" "$RC" 1; is "the server's enrollments" "$(cat "$W/asked")" "${1:-}"
     says "error: not enrolled"; is "the CLI" "$(owner "$BINS/roomler")" "${2:-none}"
-    is "changes in the home" "$(diff "$W/before" "$W/after" | grep -c '^[<>]')" 0
+    unchanged
 }
 fresh
 run "sudo sh install.sh --role tunnel --server $URL --no-enroll"
@@ -302,7 +321,7 @@ fresh
 run "$NOBODY sh install.sh --role daemon --server $URL --name check --token a-made-up-token"
 is "exit code" "$RC" 1; says "error: no GUI session is logged in (console user is 'root')."
 is "the server's enrollments" "$(cat "$W/asked")" ""
-is "changes in the home" "$(diff "$W/before" "$W/after" | grep -c '^[<>]')" 0
+unchanged
 check "nobody at the console: the daemon role stops there, as before"
 
 # The PATH of a single command over SSH and of a device-management script does not

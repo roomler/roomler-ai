@@ -107,7 +107,7 @@ pub(super) struct DirectCtx {
 
 impl DirectCtx {
     /// The context of sockets just bound, on the shared plane or by this runtime.
-    /// `addrs`: [`direct::interface_prefixes`].
+    /// `addrs`: [`Adapters::prefixes`] of the reading they were bound from.
     fn bound(
         socks: Vec<(Ipv4Addr, Arc<UdpSocket>)>,
         my_ips: Vec<Ipv4Addr>,
@@ -127,6 +127,12 @@ impl DirectCtx {
             punch: None,
             my_nat: None,
         }
+    }
+
+    /// A view of the shared plane's sockets.
+    pub(super) fn on_the_plane(v: PlaneView) -> Self {
+        let addrs = &v.adapters.prefixes;
+        Self::bound(v.socks, v.my_ips, v.endpoints, v.public_sock, addrs)
     }
 }
 
@@ -339,10 +345,10 @@ pub(super) async fn lan_egress_socket(
         direct::Egress::Unknown => local_ip,
     };
     let sock = pick(chosen_ip).or(same_subnet)?;
-    // Re-pin egress to the CURRENT ifindex of the chosen interface (freshly
-    // read — the pin computed at `setup_direct` can go stale after a VPN
-    // connect). No-op off Windows / when `if-addrs` supplies no index.
-    if let Some(ix) = direct::ifindex_for(chosen_ip) {
+    // Re-pin egress to the CURRENT ifindex of the chosen interface (as the
+    // computer says it now — the pin computed at `setup_direct` can go stale
+    // after a VPN connect). No-op off Windows / when there is no index to say.
+    if let Some(ix) = adapters::index_at_hand(&adapters::HERE, chosen_ip) {
         direct::force_egress_interface(&sock, ix);
     }
     Some(sock)
@@ -1118,27 +1124,12 @@ impl OverlayRuntime {
     /// path) and when `ROOMLERD_OVERLAY_DIRECT` isn't disabled. `None` if
     /// disabled, not relay mode, the bind fails, or there's no usable LAN IP
     /// (offline / CGNAT-only) — the node then stays relay-only as before.
-    pub(super) async fn setup_direct(&self) -> Option<DirectCtx> {
-        if !matches!(self.mode, CarrierMode::Relay) || !direct::direct_enabled() {
-            return None;
-        }
-        // Multi-org v2 — plane mode: the process-wide socket set is bound
-        // ONCE by the plane; this runtime consumes a view of it instead of
-        // binding its own (the per-runtime band race this replaces). The
-        // punch socket + NAT class are stamped by the plane-side gather.
-        if let Some(plane) = &self.carrier_plane {
-            let v = plane.ensure_bound().await?;
-            let addrs = direct::interface_prefixes();
-            return Some(DirectCtx::bound(
-                v.socks,
-                v.my_ips,
-                v.endpoints,
-                v.public_sock,
-                &addrs,
-            ));
-        }
-        let ifaces = direct::gather_lan_interfaces();
-        let my_ips: Vec<Ipv4Addr> = ifaces.iter().map(|(ip, _)| *ip).collect();
+    ///
+    /// Without the shared plane. `listed`: this computer's addresses (#3471).
+    pub(super) async fn bind_direct(&self, listed: Option<&Arc<Adapters>>) -> Option<DirectCtx> {
+        let adapters = listed.cloned().unwrap_or_default();
+        let ifaces = &adapters.lan;
+        let my_ips = adapters.lan_ips();
         if my_ips.is_empty() {
             info!("overlay: no usable LAN interface; direct path off (relay only)");
             return None;
@@ -1159,7 +1150,7 @@ impl OverlayRuntime {
         let stable_port = direct::direct_port();
         let mut socks: Vec<(Ipv4Addr, Arc<UdpSocket>)> = Vec::new();
         let mut endpoints: Vec<String> = Vec::new();
-        for (ip, ifindex) in &ifaces {
+        for (ip, ifindex) in ifaces {
             let Some(s) = bind_direct_socket(*ip, stable_port, "lan").await else {
                 continue;
             };
@@ -1227,13 +1218,12 @@ impl OverlayRuntime {
         } else {
             None
         };
-        let addrs = direct::interface_prefixes();
         Some(DirectCtx::bound(
             socks,
             my_ips,
             endpoints,
             public_sock,
-            &addrs,
+            &adapters.prefixes,
         ))
     }
 
@@ -2980,8 +2970,57 @@ impl OverlayRuntime {
         // `install_ready` for a link that never goes over QUIC.
         self.open_relay_link(&link).await;
         self.install_built(wg, by_node, tun, link, None).await;
+        self.asks_again(wg, &cfg.public_key);
         warn_if_slow("install_ready(floor)", t0);
         true
+    }
+
+    /// #3618 — the peer's new `/derp` carrier repeats a question that nobody answers
+    /// ([`WgDevice::ask_again`]). Whose turn it is to ask is `install_built`'s rule.
+    fn asks_again(&self, wg: &mut WgDevice, pk: &[u8; 32]) {
+        wg.ask_again(pk, self.keypair.public.to_bytes() < *pk);
+    }
+
+    /// P7 — the server pins the pair to `/derp`. The link to install for it, if there is
+    /// one now.
+    ///
+    /// rc.222 — stamp-only + an INSTALLED relay for the pair: rebuild it NOW under the
+    /// pin. The server just certified the pair's TURN broken, and a half-dead (one-way)
+    /// relay keeps rx alive, so the liveness sweep would never cycle it (the
+    /// field-observed ZOMBIE wedge). Direct carriers are left alone — the escalation is
+    /// about the TURN tier.
+    ///
+    /// #3618 — the old carrier stays in until the new one takes its place, and goes at once
+    /// only when there is none. A pair that the server holds on `/derp` is on its floor
+    /// when the pin comes, a moment after the start, and a packet can wait there already.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn pin_to_derp(
+        &self,
+        wg: &mut WgDevice,
+        by_node: &mut HashMap<ObjectId, Installed>,
+        tun: &Arc<dyn TunIo>,
+        coord: &mut RelayCoordinator,
+        peers: &HashMap<ObjectId, NetmapPeer>,
+        node_id: ObjectId,
+        ttl: Duration,
+        derp_url: Option<&str>,
+    ) -> Option<ReadyLink> {
+        let mut link = coord.force_derp(node_id, ttl, derp_url);
+        if link.is_some() || by_node.get(&node_id).is_none_or(|e| e.is_direct) {
+            return link;
+        }
+        coord.forget(&node_id);
+        if let Some(cfg) = peers.get(&node_id).and_then(peer_config_from_netmap) {
+            coord.request(node_id, cfg.clone()).await;
+            link = coord.maybe_complete(node_id, &cfg);
+        }
+        if link.is_none()
+            && let Some(e) = by_node.remove(&node_id)
+        {
+            wg.remove_peer(&e.pubkey).await;
+            del_peer_route_if_unowned(tun, by_node, e.overlay_ip).await;
+        }
+        link
     }
 
     /// The first half of every relay install: the monitor's switch, and the
@@ -3127,7 +3166,8 @@ impl OverlayRuntime {
             } else if raw_first {
                 self.install_built(wg, by_node, tun, link, None).await;
             }
-            tokio::spawn(async move {
+            let node_id = bg_link.node_id;
+            let build = tokio::spawn(async move {
                 let link = bg_link;
                 // W6 phase-2 — the ANCHOR permits EVERY distinct public srflx
                 // IP the dialer advertises (permissions are IP-scoped): a
@@ -3243,6 +3283,7 @@ impl OverlayRuntime {
                     })
                     .await;
             });
+            relay_bq.runs(node_id, build.abort_handle());
             return;
         }
         if beside {
@@ -3258,7 +3299,11 @@ impl OverlayRuntime {
             report_after(Duration::ZERO, raw, &relay_bq.tx);
             return;
         }
+        let derp = (link.relay_kind == RelayKind::Derp).then_some(link.public_key);
         self.install_built(wg, by_node, tun, link, None).await;
+        if let Some(pk) = derp {
+            self.asks_again(wg, &pk);
+        }
     }
 
     /// #27 — act on one unroutable inbound `/derp` frame: FOLLOW that peer onto
@@ -3407,6 +3452,10 @@ impl OverlayRuntime {
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 self.install_ready(wg, by_node, tun, link, relay_bq).await;
+                // #3618: this end asks for the handshake, whichever key is the smaller.
+                // The frame that it follows was mostly the peer's own question. There was
+                // no session here to answer it, and the peer repeats it after 5 s.
+                wg.repeat_poke(&pk);
                 true
             }
             None => {
@@ -3493,6 +3542,9 @@ impl OverlayRuntime {
     /// step (P1-d): every direct carrier and in-flight upgrade probe dies —
     /// their `Carrier`/pump/timer-task Arcs pin the old sockets, and the
     /// plane may only re-bind once every engine has released them.
+    ///
+    /// #5346 — but for those whose socket is one of `stay`. The answer: the peers whose
+    /// carrier stays.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn teardown_direct_carriers(
         &self,
@@ -3503,15 +3555,18 @@ impl OverlayRuntime {
         relay_bq: &mut RelayBuildQueue,
         alloc_q: &mut RelayAllocQueue,
         tun: &Arc<dyn TunIo>,
-    ) {
+        stay: &[std::net::SocketAddr],
+    ) -> Vec<ObjectId> {
+        let stays = |on: Option<std::net::SocketAddr>| on.is_some_and(|on| stay.contains(&on));
         // 1. Direct carriers die first — the shared teardown also drops each
         //    peer's in-flight probe.
-        let direct_nids: Vec<ObjectId> = by_node
+        let (stayed, gone): (Vec<_>, Vec<_>) = by_node
             .iter()
             .filter(|(_, e)| e.is_direct)
-            .map(|(n, _)| *n)
-            .collect();
-        for nid in direct_nids {
+            .partition(|(_, e)| stays(e.carrier_local));
+        let stayed = stayed.into_iter().map(|(n, _)| *n).collect();
+        let gone: Vec<ObjectId> = gone.into_iter().map(|(n, _)| *n).collect();
+        for nid in gone {
             self.remove_peer_state(
                 nid,
                 wg,
@@ -3531,7 +3586,7 @@ impl OverlayRuntime {
         //    `/derp` has a socket of its own, and stays.
         let probe_nids: Vec<ObjectId> = upgrade_probes
             .iter()
-            .filter(|(_, p)| p.beside.is_none())
+            .filter(|(_, p)| p.beside.is_none() && !stays(p.local))
             .map(|(nid, _)| *nid)
             .collect();
         for nid in probe_nids {
@@ -3540,6 +3595,7 @@ impl OverlayRuntime {
                 self.shadow(|s| s.mon.on_probe_aborted(&nid));
             }
         }
+        stayed
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3553,10 +3609,23 @@ impl OverlayRuntime {
         alloc_q: &mut RelayAllocQueue,
         tun: &Arc<dyn TunIo>,
         direct_ctx: &mut Option<DirectCtx>,
+        own: &mut OwnAddresses,
+        stay: &[std::net::SocketAddr],
     ) -> Option<mpsc::Receiver<crate::transport::stun::StunInbound>> {
         // 1+2 — every direct carrier and in-flight probe dies first (their
-        //    Arcs pin the old sockets).
-        self.teardown_direct_carriers(wg, by_node, upgrade_probes, relay, relay_bq, alloc_q, tun)
+        //    Arcs pin the old sockets). #5346 — but for those on the shared plane's
+        //    sockets that `stay`.
+        let stayed = self
+            .teardown_direct_carriers(
+                wg,
+                by_node,
+                upgrade_probes,
+                relay,
+                relay_bq,
+                alloc_q,
+                tun,
+                stay,
+            )
             .await;
         // 3. Retire the old demux slots (aborts their recv loops) and drop
         //    the plane's own Arcs — with 1+2 done, the ports actually free.
@@ -3579,7 +3648,7 @@ impl OverlayRuntime {
         // 5. Bind the new plane (the stable-port binder tolerates the old
         //    binds' lingering close with its ~900 ms retry window) and wire
         //    its demux loops eagerly, exactly like startup.
-        *direct_ctx = self.setup_direct().await;
+        *direct_ctx = self.setup_direct_anew(own).await;
         if let Some(ctx) = direct_ctx.as_ref()
             && (direct::public_direct_enabled() || direct::srflx_enabled())
         {
@@ -3592,7 +3661,7 @@ impl OverlayRuntime {
         }
         // 6. Every direct-tier measurement was made through sockets that no
         //    longer exist — reset that evidence (relay evidence survives).
-        self.shadow(|s| s.mon.on_local_rebuild());
+        self.shadow(|s| s.mon.on_local_rebuild(&stayed));
         if let Some(r) = relay.as_mut() {
             r.forget_too_small();
             r.forget_dials();
@@ -3723,6 +3792,14 @@ impl OverlayRuntime {
                     // (unknown) stays optimistic.
                     let my_nat = if let Some((_, ps)) = &punch {
                         let targets = direct::resolve_stun_targets(stun_urls, &own_ips).await;
+                        // W5(b) — self-hosted vantages produce hairpin mappings that fake
+                        // "symmetric" on NAT-less hosts; typing must never consult them.
+                        let here = self.adapters.at_hand(adapters::YOUNG);
+                        let targets = match &here {
+                            Some(here) => direct::exclude_vantages_in(&targets, &here.own),
+                            // Windows only, and not those of the sockets (`own_ips`).
+                            None => targets,
+                        };
                         direct::probe_nat_type(ps, &targets, SRFLX_ATTEMPT_TIMEOUT)
                             .await
                             .map(str::to_string)
@@ -3991,13 +4068,12 @@ mod tests {
     }
 
     /// #5150 — the context that the sockets are bound into knows the wide LANs, from
-    /// the prefixes this host reports.
+    /// the prefixes of the reading they were bound from.
     #[test]
     fn the_bound_sockets_know_the_wide_lans() {
         let (me, lo) = (Ipv4Addr::new(10, 1, 4, 10), Ipv4Addr::LOCALHOST);
         let c = DirectCtx::bound(vec![], vec![me], vec![], None, &[(me, 22), (lo, 8)]);
         assert_eq!(c.wide_lans, [(me, 22)]);
-        assert!(direct::interface_prefixes().contains(&(lo, 8)));
     }
 
     /// #5150 — a candidate found by our own wider prefix is dialed, and holds no

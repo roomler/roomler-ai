@@ -15,6 +15,15 @@
 //! clicked Allow. A rule that exists before the first bind means no prompt,
 //! and so no Block rules.
 //!
+//! #3473 — a rule that already stands exactly as it should is left alone. The
+//! host used to delete it and add it again at every start. On a loaded computer
+//! `netsh` did not answer, so the worker waited the whole bound for it, and the
+//! delete, which nobody ends, took the rule away later.
+//!
+//! #5584 — and where the rule is missing, no delete comes before the add, and no
+//! `netsh` runs beside one that has not ended. The bound here is what the START waits:
+//! the rule is made behind it, however long the computer is busy.
+//!
 //! Everything here is best-effort and bounded: a failure is logged and the
 //! worker spawns anyway. Where a GPO forbids local rules
 //! (`AllowLocalFirewallRules=False`, `docs/overlay-wfp.md`) the rule is
@@ -30,12 +39,11 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use tunnel_core::winfw::{self, CleanupOutcome, EnsureOutcome, UdpInAllowRule};
+use tunnel_core::winfw::{self, AskedBy, CleanupOutcome, EnsureOutcome, UdpInAllowRule};
 
-/// Per `netsh` call. netsh answers in well under a second; the bound is for
-/// a wedged firewall service, and it is per call so a wedged delete costs
-/// ~10 s, not 20 (a delete that times out skips the add).
-pub(crate) const NETSH_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// What a start waits for its rule in all. netsh answers in well under a second;
+/// the bound is for a busy computer and a wedged firewall service.
+pub(crate) const WAITS_FOR_THE_RULE: Duration = Duration::from_secs(10);
 
 /// The PowerShell removal. A cold `powershell` plus the NetSecurity module
 /// import is 3–8 s on a slow guest; this spawn happens only when the store
@@ -50,16 +58,20 @@ pub(crate) struct FirewallPrep {
     pub skipped: bool,
     /// `netsh add` returned success for the worker's rule.
     pub rule_installed: bool,
+    /// The store already held exactly the worker's rule, so `netsh` did not run.
+    pub rule_already_current: bool,
     /// Inbound Block rules for the worker's path that PowerShell removed.
     pub blocks_removed: usize,
 }
 
 /// Ensure the inbound-UDP allow rule for `worker_exe` exists, then remove
 /// any inbound Block rule whose program is exactly that path. Synchronous
-/// and bounded (≤ 2 × [`NETSH_CALL_TIMEOUT`] + [`REMOVE_TIMEOUT`] in the
-/// worst case; ~0.5 s typically, and no PowerShell at all when there is
-/// nothing to remove). Call it once per service start, BEFORE the supervisor
-/// spawns anything — the ordering is the fix.
+/// and bounded (≤ [`WAITS_FOR_THE_RULE`] + [`REMOVE_TIMEOUT`] in the
+/// worst case). Where the rule stands and there is nothing to remove, which is
+/// every start but the first, it is two reads of the registry and no program, and
+/// a thread reads it twice more, 1 and 10 minutes later.
+/// Call it once per service start, BEFORE the supervisor spawns anything — the
+/// ordering is the fix.
 pub(crate) fn prepare_before_first_spawn(worker_exe: &Path) -> FirewallPrep {
     if winfw::hygiene_disabled(tunnel_core::env::node_env("TUN_HYGIENE").as_deref()) {
         tracing::info!(
@@ -73,8 +85,21 @@ pub(crate) fn prepare_before_first_spawn(worker_exe: &Path) -> FirewallPrep {
 
     let rule = UdpInAllowRule::for_exe(worker_exe);
     let started = Instant::now();
-    let rule_installed = match winfw::ensure_udp_in_allow(&rule, NETSH_CALL_TIMEOUT) {
-        EnsureOutcome::Installed => {
+    let ensured =
+        winfw::ensure_udp_in_allow_where_missing(&rule, WAITS_FOR_THE_RULE, AskedBy::Service);
+    let rule_already_current = ensured.is_none();
+    let rule_installed = match ensured {
+        None => {
+            tracing::info!(
+                rule = %rule.name,
+                program = %rule.program,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "service: the firewall inbound-UDP allow for the worker is already current; \
+                 netsh did not run (#3473)"
+            );
+            false
+        }
+        Some(EnsureOutcome::Installed) => {
             tracing::info!(
                 rule = %rule.name,
                 program = %rule.program,
@@ -83,24 +108,28 @@ pub(crate) fn prepare_before_first_spawn(worker_exe: &Path) -> FirewallPrep {
             );
             true
         }
-        EnsureOutcome::AddFailed { status, stderr } => {
+        Some(EnsureOutcome::Refused { status, stderr }) => {
             tracing::warn!(
                 rule = %rule.name,
                 ?status,
                 %stderr,
-                "service: firewall rule add refused; the worker starts anyway (a GPO that \
-                 forbids local rules makes the rule inert, not this path fatal)"
+                "service: firewall rule add refused; the worker starts anyway, and it is tried \
+                 again, less often each time (a GPO that forbids local rules makes the rule \
+                 inert, not this path fatal)"
             );
             false
         }
-        EnsureOutcome::Failed(e) => {
+        Some(EnsureOutcome::Failed(e)) => {
             tracing::warn!(
                 rule = %rule.name,
                 error = %e,
-                "service: netsh did not answer; the worker starts anyway"
+                "service: netsh has not made the firewall rule yet; the worker starts anyway, \
+                 and the rule is made as soon as netsh gets to it (#5584)"
             );
             false
         }
+        // One start a process, so nobody is before it.
+        Some(EnsureOutcome::UnderWay) => false,
     };
 
     let started = Instant::now();
@@ -159,6 +188,7 @@ pub(crate) fn prepare_before_first_spawn(worker_exe: &Path) -> FirewallPrep {
     FirewallPrep {
         skipped: false,
         rule_installed,
+        rule_already_current,
         blocks_removed,
     }
 }

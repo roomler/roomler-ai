@@ -32,6 +32,8 @@ tracing = { workspace = true }
 # #3403 — the one way a test reads its own log lines. A dev-dependency only, so
 # the crate stays a leaf for everything that links it.
 roomler-log-capture = { path = "../log-capture" }
+# #3473 — a paused clock, for the pipe's retry.
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dependencies]
 # FR-85 — `geteuid`, for the console-user check on the recording verbs (the

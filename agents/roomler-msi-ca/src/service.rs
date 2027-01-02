@@ -14,7 +14,7 @@ use windows_sys::Wdk::Storage::FileSystem::{
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GetLastError,
-    HANDLE, HMODULE, INVALID_HANDLE_VALUE, STATUS_INFO_LENGTH_MISMATCH,
+    HANDLE, HMODULE, INVALID_HANDLE_VALUE, STATUS_INFO_LENGTH_MISMATCH, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -37,7 +37,8 @@ use windows_sys::Win32::System::Services::{
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcessId, OpenEventW, OpenProcess, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SYNCHRONIZATION_SYNCHRONIZE,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, SYNCHRONIZATION_SYNCHRONIZE, TerminateProcess, WaitForSingleObject,
 };
 
 use crate::stop_first::{Machine, State, User};
@@ -345,13 +346,18 @@ fn processes() -> Result<HashMap<u32, Process>, String> {
 }
 
 fn image(pid: u32) -> Option<String> {
-    // SAFETY: a handle closed by its guard, and a buffer with its length.
+    // SAFETY: a handle closed by its guard.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return None;
+    }
+    image_of(&Owned(process))
+}
+
+/// The file that an open process runs.
+fn image_of(process: &Owned) -> Option<String> {
+    // SAFETY: a handle that its guard holds open, and a buffer with its length.
     unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return None;
-        }
-        let process = Owned(process);
         let mut buf = vec![0u16; 32768];
         let mut len = buf.len() as u32;
         if QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
@@ -361,6 +367,50 @@ fn image(pid: u32) -> Option<String> {
         }
         Some(String::from_utf16_lossy(&buf[..len as usize]))
     }
+}
+
+/// Ends every program whose file is `is_it`, and waits for each a moment; the ones that
+/// stay, in words. By the path of its file: a program of the same name elsewhere is
+/// another install's.
+pub(crate) fn end_programs(is_it: impl Fn(&str) -> bool) -> Vec<String> {
+    const LEAVES: u32 = 5_000;
+    let all = match processes() {
+        Ok(all) => all,
+        Err(why) => return vec![why],
+    };
+    let ours = |file: Option<String>| file.is_some_and(|file| is_it(&file));
+    const RIGHTS: u32 = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
+    let mut stay = Vec::new();
+    for (pid, process) in &all {
+        if !ours(image(*pid)) {
+            continue;
+        }
+        // SAFETY: a handle closed by its guard.
+        let ended = unsafe {
+            let handle = OpenProcess(RIGHTS, 0, *pid);
+            if handle.is_null() {
+                Err(last_error())
+            } else {
+                let handle = Owned(handle);
+                // Asked again on the handle that ends it: Windows can have given the number
+                // of one that has left to another program.
+                if !ours(image_of(&handle)) {
+                    continue;
+                }
+                match TerminateProcess(handle.0, 0) {
+                    0 => Err(last_error()),
+                    _ => match WaitForSingleObject(handle.0, LEAVES) {
+                        WAIT_OBJECT_0 => Ok(()),
+                        other => Err(other),
+                    },
+                }
+            }
+        };
+        if let Err(code) = ended {
+            stay.push(format!("{} ({pid}, error {code})", process.name));
+        }
+    }
+    stay
 }
 
 fn is_app(process: &Process) -> bool {

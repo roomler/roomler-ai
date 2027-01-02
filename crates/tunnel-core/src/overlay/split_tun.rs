@@ -349,6 +349,10 @@ impl TunIo for SplitTun {
         self.inner.defend_subnet_route(cidr).await
     }
 
+    fn own_networks(&self, here: &super::adapters::Adapters) -> Vec<super::router::Cidr> {
+        self.inner.own_networks(here)
+    }
+
     async fn defend_block_floor(&self) {
         self.inner.defend_block_floor().await
     }
@@ -506,6 +510,13 @@ mod tests {
         async fn defend_subnet_route(&self, cidr: &str) -> std::io::Result<()> {
             Err(std::io::Error::other(format!("os device defended {cidr}")))
         }
+        fn own_networks(
+            &self,
+            _here: &super::super::adapters::Adapters,
+        ) -> Vec<super::super::router::Cidr> {
+            let own = super::super::router::Cidr::parse("10.77.0.0/24");
+            own.into_iter().collect()
+        }
     }
 
     /// FR-97 P1a — the stale-exemption check reaches the real device. Keeping
@@ -543,6 +554,8 @@ mod tests {
             .await
             .expect_err("the OS device's own answer");
         assert_eq!(err.to_string(), "os device defended 10.66.0.0/16");
+        // The computer's own networks as well: with the default none is spared.
+        assert_eq!(split.own_networks(&Default::default()).len(), 1);
     }
 
     fn mock_os_tun() -> (Arc<MockOsTun>, mpsc::UnboundedReceiver<Vec<u8>>) {

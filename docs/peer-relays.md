@@ -39,7 +39,7 @@ flowchart LR
 The org relay is a **third kind of relay, not a new tier**. The ladder is still LAN
 → public → srflx hole-punch → relay. A relay carrier is now one of three `RelayKind`s,
 `Turn`, `Derp` or `Org`
-([`relay_link.rs:205`](../crates/tunnel-core/src/overlay/relay_link.rs#L205)), and
+([`relay_link.rs:222`](../crates/tunnel-core/src/overlay/relay_link.rs#L222)), and
 DERP over TLS :443 stays the floor under all of them. The org relay shows in the CONN
 column as `relay:org/udp`.
 
@@ -52,7 +52,7 @@ behaviour too. Adding a transport behind the existing `RelayConn` seam (`OrgRela
 changed none of the send path, the router or the carrier plane.
 
 Which relay a pair uses is decided in this order
-([`relay_link.rs:1706`](../crates/tunnel-core/src/overlay/relay_link.rs#L1706)):
+([`relay_link.rs:1778`](../crates/tunnel-core/src/overlay/relay_link.rs#L1778)):
 
 | priority | source | why it sits there |
 |---|---|---|
@@ -78,7 +78,7 @@ actor can turn one device into the org's traffic chokepoint.
 | 2 | overlay ACL grants **each** member the relay node | the policy author | no grant | [`org_relay.rs:377`](../crates/modules/network/src/org_relay.rs#L377) |
 | 3 | per-device approval `peer_relay_policy.serve` | the fleet admin (`MANAGE_AGENTS` **and** `EXEC_DEVICE`) | `false` | [`routes/peer_relay.rs:53`](../crates/modules/network/src/routes/peer_relay.rs#L53) |
 | 4 | the relay device's own `relay_server_enabled` | the relay host's owner, **locally** | off | [`orgrelay/mod.rs:36`](../crates/tunnel-core/src/overlay/orgrelay/mod.rs#L36) |
-| 5 | each member's own `overlay_org_relay` | each member's owner | off | [`direct.rs:959`](../crates/tunnel-core/src/overlay/direct.rs#L959) |
+| 5 | each member's own `overlay_org_relay` | each member's owner | off | [`direct.rs:1024`](../crates/tunnel-core/src/overlay/direct.rs#L1024) |
 
 ⚠️ **Gate 2 is evaluated regardless of `acl_mode`.** The overlay ACL's own default is
 `off`, which permits everything, and nothing has yet run under `enforce` in the field.
@@ -88,7 +88,7 @@ the relay node for the member.
 
 ⚠️ **An unreadable policy set is a refusal, never a grant.** The mint reads policies
 through `try_load_acl`
-([`overlay.rs:2814`](../crates/modules/network/src/overlay.rs#L2814)), which returns
+([`overlay.rs:2817`](../crates/modules/network/src/overlay.rs#L2817)), which returns
 `Result`. The older `load_acl` fails open, byte-identical to "no ACL configured", and a
 gate written against it would have granted on a Mongo blip. `PolicyUnreadable` is its
 own deny reason, so a blip is never mistaken for a policy decision.
@@ -108,7 +108,7 @@ survives a compromised server. Someone with local access sets it.
 secondary org's admin must not be able to mint sessions onto the device owner's
 listener. The server refuses (`SecondaryOrg`), and the device independently drops all
 three relay frames when they arrive on a secondary org's socket
-([`agents/roomlerd/src/overlay.rs:1080`](../agents/roomlerd/src/overlay.rs#L1080)).
+([`agents/roomlerd/src/overlay.rs:1165`](../agents/roomlerd/src/overlay.rs#L1165)).
 
 ## The mint — what the server decides
 
@@ -266,7 +266,7 @@ socket or a clock:
 ⚠️ **`roomler status` shows the relay's address and its PROBE counters only.** The
 forwarding and drop counters (`forwarded`, `bound`, and one per refusal reason, such as
 `drop_unbound_source` or `drop_bad_cookie`) are summarised into the daemon log every
-300 s ([`relay_server.rs:143`](../agents/roomlerd/src/relay_server.rs#L143)). A relay
+300 s ([`relay_server.rs:168`](../agents/roomlerd/src/relay_server.rs#L168)). A relay
 forwarding perfectly well reads `probes_answered=0`, and the first field run
 misread that. A nonzero `drop_unbound_source` means someone is *trying*.
 
@@ -394,7 +394,7 @@ the capacity gained: the relay was in France and the members in Austria and Germ
 | the relay's session table (pure) | [`orgrelay/session.rs`](../crates/tunnel-core/src/overlay/orgrelay/session.rs) |
 | the relay server + counters | [`orgrelay/server.rs`](../crates/tunnel-core/src/overlay/orgrelay/server.rs), [`agents/roomlerd/src/relay_server.rs`](../agents/roomlerd/src/relay_server.rs) |
 | the member: bind + `OrgRelayConn` | [`orgrelay/client.rs`](../crates/tunnel-core/src/overlay/orgrelay/client.rs) |
-| the member's coordinator | [`relay_link.rs`](../crates/tunnel-core/src/overlay/relay_link.rs) — `relay_strategy` `:1706`, `org_request_bind` `:2814`, `commit_org_bind` `:2840` |
+| the member's coordinator | [`relay_link.rs`](../crates/tunnel-core/src/overlay/relay_link.rs) — `relay_strategy` `:1778`, `org_request_bind` `:2958`, `commit_org_bind` `:2984` |
 | pod-offload metric | `derp_bytes_relayed_total`, [`crates/api/src/cluster/metrics.rs:66`](../crates/api/src/cluster/metrics.rs#L66) |
 
 ## Not built

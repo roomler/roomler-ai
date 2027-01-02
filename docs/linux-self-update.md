@@ -132,8 +132,8 @@ its own updater's next check installed the release a second time.
 
 Since #2724, on Linux, the command restarts the daemon running beside it once its
 install has completed, the way `roomler restart` does
-(`restart_daemon_beside_self_update`, `agents/roomlerd/src/app.rs:7339`, called
-at `app.rs:7316`):
+(`restart_daemon_beside_self_update`, `agents/roomlerd/src/app.rs:7195`, called
+at `app.rs:7172`):
 
 ```mermaid
 sequenceDiagram
@@ -158,7 +158,7 @@ sequenceDiagram
   (`beside_daemon_after_install`, `agents/roomlerd/src/post_install.rs:2226`).
   Otherwise the service keeps its image: P2b's rule for the same question.
 - **The daemon's refusals stand** (FR-84 D3, `roomler restart`'s client,
-  `agents/roomler-cli/src/localclient.rs:1657`): `local_restart_enabled = false`,
+  `agents/roomler-cli/src/localclient.rs:1661`): `local_restart_enabled = false`,
   a recording, a restart in the last 30 s, no supervisor it can prove. A refusal,
   a daemon older than the verb, or a binary that did not answer each end in one
   line: what still runs, and `sudo systemctl restart roomlerd` (a per-user install:
@@ -558,7 +558,7 @@ FR-117 P1 gives it the daemon's version through the same owner, trust path and c
 | Host | Who moves the companion | When |
 |---|---|---|
 | system install | the root daemon, inside `run_periodic` (`agents/roomlerd/src/updater.rs:4078`) | after every check that installs nothing; at the start after an update (`:3842`, the cooldown would otherwise make it wait the full interval); after an operator's push (`:3995`) |
-| per-user install, helper enabled | `roomlerd update-helper` (`updater.rs:5743`) | every run, BEFORE the install cooldown: the run the daemon's restart wakes right after an update is exactly the one that must move it |
+| per-user install, helper enabled | `roomlerd update-helper` (`updater.rs:5760`) | every run, BEFORE the install cooldown: the run the daemon's restart wakes right after an update is exactly the one that must move it |
 | per-user daemon itself | nobody: it cannot install | at its start, a skew it can see wakes the helper (`updater.rs:3746`, `package_needs_sync`) |
 | non-root daemon, no helper | nobody | one INFO line, never a password prompt |
 

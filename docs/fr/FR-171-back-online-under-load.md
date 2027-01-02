@@ -7,7 +7,7 @@ read on a real device yet. Every `file:line` is at master `6a0dfd5d0a`; the agen
 Paths: `app.rs`, `preflight.rs`, `presence.rs`, `signaling.rs`, `machine_guard.rs` and `win32_monitors.rs` are under
 `agents/roomlerd/src/`; `supervisor.rs` and `orphan.rs` under its `win_service/`; `winlogon_token.rs` under its
 `system_context/`; `caps.rs` under its `encode/`. `hub.rs` is `crates/modules/fleet/src/hub.rs`, `direct.rs` and
-`tun.rs` are under `crates/tunnel-core/src/overlay/`.
+`tun.rs` are under `crates/tunnel-core/src/overlay/`. `last_address.rs` is step 8's, beside `app.rs`.
 
 ## Goal
 
@@ -76,19 +76,25 @@ flowchart LR
 2. **Between the exit time and the signal.** Wintun's driver waits for its own receive thread, which runs at normal
    priority: 11 to 75 s. The pipe, the sockets, the ports and the open files are free only after it. The driver cannot
    be hurried from outside: raising that thread was refused in every try, on Windows Server 2022 and 2025.
-3. **The next worker's own start.** Each of these is a wait of its own:
+3. **The next worker's own start.** Each of these is a wait of its own (anchors at `6a0dfd5d0a`,
+   before any of the steps):
 
 | Where | What it waits for | How long |
 |---|---|---|
 | before the first line of our code | the worker's console host, a second process at Normal priority that nobody reads ([installation.md](../installation.md#what-the-system-workers-console-carries-3438)); the flags are at `winlogon_token.rs:446` | to the load's end |
 | `app.rs:2060` | the list of monitors, for a few lines in the log (`win32_monitors.rs:295`) | 24 to 38 s in three rows, to the load's end in others |
-| `app.rs:5003` | the preflight checks (name, port, clock), which only write log lines | 5 s (`preflight.rs:27`) |
-| `app.rs:5945` | the first look at whether the screen is locked, taken before the sampler's own thread starts (`presence.rs:540`) | 5 s |
+| `app.rs:4991` | the preflight checks (name, port, clock), which only write log lines | 5 s (`preflight.rs:27`) |
+| `app.rs:5915` | the first look at whether the screen is locked, taken before the sampler's own thread starts (`presence.rs:540`) | 5 s |
 | `signaling.rs:1407` | the first answer of the encoder probe, where none is cached | 10 s (`caps.rs:264`) |
-| the local pipe | a second try to open it, `crates/localapi/src/lib.rs:5121` | 30 s, beside the dial |
+| the local pipe | a second try to open it, `crates/localapi/src/lib.rs:5175` | 30 s, beside the dial |
 
 With the console host and the monitor lines out of the way, a starved start still took 20 s, and 20 s is exactly the
 three fixed waits one after the other.
+
+**And one more, behind the start's own.** "Connecting" in the log is not yet a connection. With steps 1 to 3 the daemon
+said it 10 s after its start under a load above ours (20 s with step 1 alone), and in 9 of 10 such starts nothing reached
+the server before the load ended. What stood between was the lookup of the server's name: Windows' DNS client answers it,
+a process at Normal priority. With the server named by its address the same starts dialled at once, 10 of 10. That is step 8.
 
 ### What the signal frees, and what is free before it
 
@@ -166,6 +172,45 @@ sequenceDiagram
   the person, unless it is started with `CREATE_NO_WINDOW`. So every start of a program is checked for it, by a test.
 - **The monitor lines are written beside the start.**
 
+### What a start asked other Windows services
+
+The three waits above were found one at a time. Step 9 read the whole way, from the service's birth to its worker's first
+dial, with the time of every statement and the stack of every wait. A call to another Windows service is answered within a
+millisecond on a computer that is not busy. Under a load above ours it stands until that service gets the processor. Read
+in 45 loaded starts, with steps 1, 2, 3 and 8 in the program:
+
+| Who | What it asks | Longest | Rows of 500 ms or more | Does the dial need it? | Step 9 |
+|---|---|---|---|---|---|
+| the service | `netsh`: delete the daemon's firewall rule and add it again | 10.0 s, its bound | 45 | the rule yes, before the worker's first bind (#1698); a new one only where none stands | it reads the store first and runs `netsh` only where exactly this rule is missing |
+| the worker | the power service: tell me before the computer sleeps | 65 s | 0, and 1 of 30 in the rows of step 8 | no | on a thread of its own, as on Linux and macOS |
+| the worker | the service manager: does the service run? | 9.4 s | 17 | no, only who launches the desktop app | inside the task that launches it |
+| the service | the service manager: I am running | 6.3 s | 36 | no | stays, see below |
+| the service | the security service, to read the text of its log folder's access list | 7.1 s | 19 | the list yes, the question no | stays, see below |
+| the worker | the encoder probe, a program of our own | 10.0 s, its bound | 45 | its first answer, as ruled | stays |
+
+⚠️ **The firewall rule was the worse half.** A `netsh` that is given up is not ended, it goes on by itself. Under load the
+delete took effect when the load ended, long after the add had been left out: in 30 loaded starts of 30 the computer had
+the right rule before the start and none after it. The worker makes it again when its mesh adapter comes up, 1 to 46 s
+later. With the mesh switched off it was still missing a minute after the load in two rows of three. Whoever binds a port
+in that gap from a person's session can meet Windows' own question about it, whose answer leaves Block rules (#1698); that
+is possible by the code and was not read.
+
+With step 9 the worker is born 7.2 s after the service instead of 17.1 s, at the median of the loaded starts, and the slowest
+start reaches its first dial after 28 s instead of 47 s. The longest that is left is the probe's 10 s and what Windows
+itself needs to begin the service.
+
+What a start loses by not waiting: a computer that goes to sleep while the power service has not answered yet does not
+announce that one sleep. Nothing else waits for these answers.
+
+Two waits of the service itself stay. "I am running" comes before the worker on purpose, because a stop is only sent to a
+service that runs. The access list still took 2.3 to 4.7 s in 15 of 32 loaded starts with step 9. Windows asks at the first
+such text of a process, whatever it says, so the texts that the service reads at its start change together, in step 10.
+Neither is the whole of what comes before the service's first line: Windows takes up to 7 s to begin the program, and up to
+22 s until the service manager hands the start over.
+
+A cell keeps it so (`start_path_tests.rs`): it reads the functions a start runs through and fails on a call to another
+service that is not given to a thread or a task. It does not see a call one function deeper, or one inside a library.
+
 ### Our control part runs above the load
 
 The threads that hold the connection, not the whole daemon, run at AboveNormal: the main thread and the runtime's. Capture,
@@ -177,9 +222,31 @@ default: it could take the processor away from the person at the computer.
 
 The next worker is told which process is leaving. It starts everything except the mesh, and starts the mesh when that
 process is gone. Without that it would ask Windows for an adapter that is not free, up to 23 s a try on a thread of the
-runtime (`tun.rs:6167`). It would also take another UDP port than the one that every firewall between knows
-(`direct.rs:1754`), and keep it for its whole life. `roomler status` says what the mesh is waiting for. This is read from
+runtime (`tun.rs:6174`). It would also take another UDP port than the one that every firewall between knows
+(`direct.rs:1741`), and keep it for its whole life. `roomler status` says what the mesh is waiting for. This is read from
 the code, not measured.
+
+### The server's address outlives the restart
+
+A start dials the address at which its server answered last, when the lookup of the name has not come back within 2 s.
+
+- **What is kept.** The address on which a control connection stood: TLS by the server's name, then the websocket. The
+  last four of a server, in `server-addresses.json` beside `config.toml`, written as the restart record there is.
+- **The lookup goes on beside it**, and the connection that stands first is taken. When the lookup answers first, its
+  address is dialled as ever.
+- **The name is checked as ever.** Whatever address is dialled, TLS asks for the server's name. A server without TLS, or
+  one named by an address, gets none of this.
+- **One source.** The daemon's memory of names learns the address the connection stands on, as old as can be: `/derp`
+  goes there too, and any lookup's answer replaces it. What an exit node's default route leaves out begins with it and
+  [follows the name from there](../overlay-exit-nodes.md#the-servers-addresses-follow-its-name-fr-171).
+- **The 2 s.** In 1200 lookups of public names on four hosted systems, each after the cache was emptied, none took 2 s
+  and four took over 1 s. Windows and macOS ask again 1 s after a question that was lost, and had their answer after
+  1.0 s, 40 of 40. Linux' systemd-resolved asks again after 5 s, so there one lost question is enough to dial the address
+  of before. That does no harm.
+- **Every system has it.** The fault was read on Windows, but a silent DNS server at a start does the same everywhere.
+- **What it does not reach.** A start that stands before it dials. In one of ten starts with steps 1 to 3 and this one,
+  the registration for Windows' sleep notices (`app.rs:5977`), a call on the start's path, came back after 65 s, with
+  the load's end; in the other nine within 1 ms. Step 9 has it since.
 
 ### Old and new versions together
 
@@ -193,7 +260,15 @@ the code, not measured.
 
 | What | Then |
 |---|---|
-| the old worker never leaves | control works, the mesh stays down and `roomler status` says why; a restart of Windows helps. Today the whole device is offline |
+| the server has moved since (step 8) | the dial to the old address fails or hangs, and the lookup's address is dialled as soon as it is known, as today |
+| the server is there and restarts at that moment | that dial fails, the loop pauses as after any other, and the next dial goes there again |
+| the lookup fails, and an address of before takes the connection without a word | that dial lasts to its end at 30 s, and the next lookup is asked only then: the device can be back up to about 15 s later than without this step. It is so for each such dial, and never for good |
+| the server has moved, and the old one still answers with its name proven | the device connects there and stays until that connection ends. What is kept has no age. A server that is given up has to be stopped, as for every device that was connected to it at the move |
+| another machine is at the old address now, or the laptop is in a network with the same private address | it cannot prove the server's name, so it is told nothing; an answer of its own is not taken for the server's |
+| a VPN, a middlebox or split DNS gives the name another address here | that lookup answers, and its address is dialled. A lookup slower than 2 s meets the address of the network before: it stands only if the server is really there |
+| a person changes `server_url` | what is kept is by host and port, so the new server has nothing kept until it was reached once |
+| the file is lost, damaged, too large or from a later version | the start has the lookup alone, as today |
+| the old worker never leaves | control works. After five minutes the mesh tries as it does today: it comes up beside the old worker if that one has closed its adapter; if not, `roomler status` says why and that a restart of Windows helps, and the mesh is back by itself once the old worker goes. Today the whole device is offline |
 | no exit code comes | nobody told the worker to end. That is the watchdog's case, and it is unchanged |
 | the early start itself makes trouble | `early_start_after_secs = 0` in the machine's config is today's behaviour. The service reads it at each decision, as it reads `overlay_netd` (`supervisor.rs:1615-1640`) |
 
@@ -209,7 +284,8 @@ the code, not measured.
 
 ## Phases
 
-One pull request each. Steps 1 to 4 do not depend on each other; step 6 needs 1, 4 and 5. Nothing that changes the agent
+One pull request each. Steps 1 to 4 do not depend on each other; step 6 needs 1, 4 and 5. Step 8 needs
+[#5522](https://github.com/roomler/roomler-ai/pull/5522), the memory of names it adds to. Nothing that changes the agent
 merges before 2027-01-04.
 
 | Step | What | Tests, failing on master first | Way back | Fleet |
@@ -219,8 +295,14 @@ merges before 2027-01-04.
 | 3 | the local pipe is tried every 0.5 s for a minute, then every 30 s as today, and says so once | the first instance held for 3 s | none | with the release |
 | 4 | the control part above Normal | the lab's rows under a Normal load, with threads and not whole processes; the capture and encoder threads and the children stay at Normal | the setting itself; it ships off | canary, then the default |
 | 5 | the mesh waits for the process that is leaving; the adapter is made off the runtime's threads | a stand-in process that leaves late | without the word from the service it starts at once, as today | with the release |
-| 6 | the exit code is the word, the 2 s, the list of those leaving | a table of `ended()`; stand-in workers: not before 2 s, never a person's worker, never a third | `early_start_after_secs = 0` | canary, last |
+| 6 | the exit code is the word, the 2 s, the list of those leaving. Before it, in a pull request of its own on top of step 3: the new daemon's status can be read while the old worker still has the local pipe, also when that one never leaves | a table of `ended()`; stand-in workers: not before 2 s, never a person's worker, never a third; `roomler status` beside a pipe that stays held | `early_start_after_secs = 0` | canary, last |
+| 9 | the start asks no other Windows service for what the dial does not need, and leaves a firewall rule that stands | a registration that is never answered; a rule that stands; a check over the functions a start runs through | none: no answer is given up that the dial needs | with the release |
+| 10 | the service asks the security service for no access list at its start: one function in `agent-core` builds each from a constant list, and the text stays its definition | each list built equals the one Windows makes of its text, entry by entry; then the lab's rows, to show that the wait is gone and has not moved | none | with the release, after 9 |
 | 7 | docs | — | — | — |
+| 8 | a start dials the address its server answered at before, beside a lookup that takes over 2 s | a silent DNS server in a network namespace, with a server that proves its name; another machine and a refusal at the old address; an exit node set | the file can be deleted; it is written again at the next connection | with the release |
+
+**Step 9** came out of the reading for step 8: three questions to other Windows services leave the way to the dial. It was
+read with the drafts of steps 1, 2, 3 and 8 in the program, before and after.
 
 What each step is worth, read in the lab, from the worker's birth to its first dial:
 
@@ -231,6 +313,7 @@ What each step is worth, read in the lab, from the worker's birth to its first d
 | 3 | — | `roomler status` answers at once and not up to 30 s later |
 | 4 | 4.5 s becomes 1.8 s; after step 1, 2.0 s becomes 1.2 s. Read with whole processes raised, not threads | without it step 6 does nothing: 0 of 6 rows |
 | 6 | — | the fault itself: 20 to 31 s, not the length of the load |
+| 8 | — | the server by its name: from "connecting" to the hello 42 to 64 s, with the load's end, becomes 4.0 to 4.1 s |
 
 ## Acceptance criteria
 
@@ -248,8 +331,10 @@ Each is read on a real Windows computer with a system install, and each red read
 - [ ] **AC4 (step 4).** On the canary devices the control part's threads run at AboveNormal, and capture, encoders and
   child programs at Normal. With eight busy programs at Normal priority, birth to first dial is shorter than on the same
   device with the setting off, five starts each.
-- [ ] **AC5 (step 5).** While an old worker is leaving, `roomler status` says that the mesh waits for it. The mesh is up
-  within 10 s of its end, on the same UDP port as before.
+- [ ] **AC5 (step 5).** While an old worker is leaving, the server has the device online, its address in the private
+  network shows as offline to its peers, and the log says what the mesh waits for. `roomler status` and the app say it
+  too, as soon as the local pipe is the new daemon's. The mesh is up within 10 s of the old worker's end, on the same
+  UDP port as before.
 - [ ] **AC6 (step 6), the fault itself.** Eight busy programs at AboveNormal priority on a test computer, the server
   elsewhere. The daemon is ended three times and restarted three times. Each time the server has the next worker's hello
   within 40 s of the old one's exit code, while the load still runs, and the device's row says online. On the release
@@ -259,8 +344,16 @@ Each is read on a real Windows computer with a system install, and each red read
   files as before.
 - [ ] **AC8 (step 6), one connection.** In AC6's six rows the server never holds two control connections of the device
   that both answer.
+- [ ] **AC11 (step 9), the firewall rule stays.** On AC6's computer, with the load, the service is stopped and started five
+  times. After each start and again a minute after the load's end, exactly one `Roomler UDP-In (roomlerd)` rule stands, and
+  the service's log says `is already current; netsh did not run`. On the release before, the rule is gone when the load ends.
 - [ ] **AC9 (step 7). Docs.** Updated in house style with diagrams, and linked from `docs/README.md`: how a worker ends
   and the next one starts, and what a person can set, in `docs/installation.md`.
+- [ ] **AC10 (step 8), the server by its name.** Eight busy programs at AboveNormal priority on a test computer whose
+  server is elsewhere and is named by a name. The service is stopped and started five times. Each time the log says
+  `connected at the address of before` and the server has the hello within 15 s of `agent starting`, while the load
+  still runs. On the release before, the hello comes with the load's end. Without a load the log never says
+  `dialling the address it was reached at before`, five starts.
 
 ## What it does not solve
 
@@ -308,4 +401,6 @@ the probe; at most two leaving; O1 stays open.
 |---|---|---|
 | 2026-11-04 | a Windows 11 guest, 4 processors, eight programs at High | the issue: the signal came 80.6 s after the exit code, and the next worker started at the load's end |
 | 2026-12-31 | hosted runners, `windows-2025` | 0.4.271 red in 36 of 36 rows under load. The prototype (exit code as the word, no console host, no monitor lines, our priority not below the load) dialled 20 to 31 s after the exit code in 18 of 18. No product code was changed |
+| 2026-12-31 | hosted runners, `windows-2025` | Step 9, every statement of a start timed. Before, 45 loaded starts: from the start asked for to the first dial 20.7 / 34.1 / 47.5 s (least, median, most), and the firewall rule gone in 6 of 6 looks after the load. With it, 32 loaded starts: 15.5 / 23.7 / 28.0 s, `netsh` in none of 50 starts, and the rule there in every look of 6 starts. Without load the median went from 376 to 221 ms |
 | 2026-12-31 | — | Claimed. The design is ruled on; the steps start as drafts |
+| 2026-12-31 | hosted runners, `windows-2025`, the server by a name and over TLS, its front not under the load | Step 8, with steps 1 to 3 in both builds, eight programs at AboveNormal. Without it the hello came 42.5 to 63.8 s after "connecting", 10 of 10, nine of them with the load's end. With it 4.0 to 4.1 s in 9 of 9 by the address of before; the tenth stood before it dialled, at the registration for sleep notices. The front answered a client outside the load within 12 ms in every row. Not read: what follows the hello, because the test server behind that front stood under the load and mostly answered with its end |

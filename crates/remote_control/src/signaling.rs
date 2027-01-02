@@ -251,6 +251,14 @@ pub struct PeerAuthOffer {
     /// base64url without padding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sig: Option<String>,
+    /// #2092 — what the browser says it is (`Chrome on Windows`), for the list
+    /// of browsers a person reads at the device.
+    ///
+    /// ⚠️ Nothing signs it and nothing may decide by it: it is what the other
+    /// side says, shown as that. The device cuts it and takes out what a
+    /// terminal would act on before it keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// FR-100 P1c — what the device concluded about the browser that offered a
@@ -1953,6 +1961,14 @@ pub enum ClientMsg {
         /// first use, so a healthy client that never needed DERP has none.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         derp_mux_failed: bool,
+        /// #5321 — THIS peer does not answer over `/derp`. Says nothing of the client's other
+        /// pairs, unlike `derp_mux_failed`, and is never set beside it. On it the server ends
+        /// a forced-DERP pin of the pair, on both ends, and does not count the request as a
+        /// relay link that died. Sent only to a server that says it takes the word
+        /// ([`OverlayNetworkInfo::takes_derp_unanswered`]): an older one would push the pin
+        /// once more on every such request.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        derp_unanswered: bool,
     },
 
     /// C4 stage 1 — pair-less coturn credentials for the node's standing
@@ -4574,6 +4590,11 @@ pub struct OverlayNetworkInfo {
     /// or STUN disabled). `#[serde(default)]` for back-compat.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stun_urls: Vec<String>,
+    /// #5321 — this server takes the word `derp_unanswered` on a relay request. Each netmap
+    /// says it anew, so a node that joins an older server sends the word no more.
+    /// `#[serde(default)]`: a server that says nothing does not know it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takes_derp_unanswered: bool,
 }
 
 #[cfg(test)]
@@ -5453,10 +5474,22 @@ mod tests {
                 nonce: nonce_0_to_15(),
                 key: None,
                 sig: None,
+                label: None,
             }),
         };
         let v = serde_json::to_value(&offer).unwrap();
         assert_eq!(v["peer_auth"]["nonce"], nonce_0_to_15());
+        // #2092 — a browser that names itself, and one that does not.
+        assert!(v["peer_auth"].get("label").is_none(), "{v}");
+        let mut named = v.clone();
+        named["peer_auth"]["label"] = "Chrome on Windows".into();
+        match serde_json::from_value::<ClientMsg>(named).unwrap() {
+            ClientMsg::SdpOffer { peer_auth, .. } => assert_eq!(
+                peer_auth.and_then(|a| a.label).as_deref(),
+                Some("Chrome on Windows")
+            ),
+            other => panic!("wrong variant: {other:?}"),
+        }
         let mut old = v.clone();
         old.as_object_mut().unwrap().remove("peer_auth");
         match serde_json::from_value::<ClientMsg>(old).unwrap() {
@@ -7672,6 +7705,7 @@ mod tests {
             nameservers: vec![],
             self_name: None,
             stun_urls: vec![],
+            takes_derp_unanswered: false,
         };
         let s = serde_json::to_string(&net).unwrap();
         let back: OverlayNetworkInfo = serde_json::from_str(&s).unwrap();
@@ -7729,6 +7763,8 @@ mod tests {
                 nameservers: vec![],
                 self_name: None,
                 stun_urls: vec![],
+                // #5321 — a later word of the server's, which that agent skips as well.
+                takes_derp_unanswered: true,
             },
             peers: vec![],
             epoch: 7,
@@ -8818,6 +8854,7 @@ mod tests {
             current_kind: None,
             reason: None,
             derp_mux_failed: false,
+            derp_unanswered: false,
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains(r#""t":"rc:overlay.relay_request""#));
@@ -8827,6 +8864,7 @@ mod tests {
         assert!(!s.contains("current_kind"));
         assert!(!s.contains("reason"));
         assert!(!s.contains("derp_mux_failed"));
+        assert!(!s.contains("derp_unanswered"));
         match serde_json::from_str::<ClientMsg>(&s).unwrap() {
             ClientMsg::OverlayRelayRequest { peer_node_id, .. } => assert_eq!(peer_node_id, peer),
             other => panic!("expected OverlayRelayRequest, got {other:?}"),
@@ -8857,6 +8895,7 @@ mod tests {
             current_kind: Some("turn".into()),
             reason: Some("rekey-unanswered".into()),
             derp_mux_failed: true,
+            derp_unanswered: false,
         };
         let s = serde_json::to_string(&m).unwrap();
         match serde_json::from_str::<ClientMsg>(&s).unwrap() {
@@ -8872,6 +8911,59 @@ mod tests {
             }
             other => panic!("expected OverlayRelayRequest, got {other:?}"),
         }
+    }
+
+    /// #5321 — the two words about a `/derp` that nobody answers on, toward an older other
+    /// side: what a node sends to a server that knows nothing of them is what 0.4.273 sent,
+    /// byte for byte, an older server skips the word, and its netmap says that it lacks it.
+    /// The older sides below are written out and frozen.
+    #[test]
+    fn the_words_of_an_unanswered_derp_toward_an_older_side() {
+        let ask = |derp_unanswered| {
+            serde_json::to_string(&ClientMsg::OverlayRelayRequest {
+                peer_node_id: ObjectId::parse_str("507f1f77bcf86cd799439014").unwrap(),
+                current_kind: Some("derp".into()),
+                reason: Some("one-way".into()),
+                derp_mux_failed: false,
+                derp_unanswered,
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            ask(false),
+            r#"{"t":"rc:overlay.relay_request","peer_node_id":"507f1f77bcf86cd799439014","current_kind":"derp","reason":"one-way"}"#
+        );
+        #[derive(Deserialize)]
+        struct AskOfOlderServer {
+            peer_node_id: String,
+            #[serde(default)]
+            derp_mux_failed: bool,
+        }
+        let older: AskOfOlderServer =
+            serde_json::from_str(&ask(true)).expect("an older server reads the request");
+        assert_eq!(older.peer_node_id, "507f1f77bcf86cd799439014");
+        assert!(
+            !older.derp_mux_failed,
+            "and is told nothing of the node's /derp"
+        );
+        match serde_json::from_str::<ClientMsg>(&ask(true)).unwrap() {
+            ClientMsg::OverlayRelayRequest {
+                derp_unanswered, ..
+            } => assert!(derp_unanswered),
+            other => panic!("expected OverlayRelayRequest, got {other:?}"),
+        }
+
+        let takes = |network: &str| {
+            serde_json::from_str::<OverlayNetworkInfo>(network)
+                .unwrap()
+                .takes_derp_unanswered
+        };
+        assert!(
+            !takes(r#"{"cidr":"198.51.100.0/24","mtu":1280}"#),
+            "0.4.273"
+        );
+        let says = r#"{"cidr":"198.51.100.0/24","mtu":1280,"takes_derp_unanswered":true}"#;
+        assert!(takes(says));
     }
 
     #[test]
@@ -8890,6 +8982,7 @@ mod tests {
                 nameservers: vec!["1.1.1.1".into()],
                 self_name: None,
                 stun_urls: vec!["stun:5.9.157.221:3478".into()],
+                takes_derp_unanswered: false,
             },
             peers: vec![NetmapPeer {
                 node_id,

@@ -81,6 +81,12 @@ pub trait RelayConn: Send + Sync + 'static {
     fn relay_server(&self) -> Option<String> {
         None
     }
+    /// The one reader of a connection that a raw WireGuard carrier and a QUIC handshake
+    /// share ([`one_reader`](super::one_reader)). `None`: whoever calls
+    /// [`recv_from`](Self::recv_from) is alone on it.
+    fn one_reader(&self) -> Option<&super::one_reader::OneReader> {
+        None
+    }
 }
 
 /// How a relay leg is reached. Load-bearing for latency expectations and for
@@ -104,7 +110,7 @@ impl RelayTransport {
 
 /// Max datagram we'll relay. QUIC keeps datagrams ≤ the path MTU
 /// (~1200–1452); 2 KiB is comfortable headroom and bounds the recv buf.
-const MAX_DATAGRAM: usize = 2048;
+pub(crate) const MAX_DATAGRAM: usize = 2048;
 
 /// W6 — rendezvous instrumentation: what actually ARRIVED on this relay
 /// socket. Read at QUIC accept/connect failure time to discriminate "the
@@ -195,6 +201,10 @@ impl RelayUdpSocket {
                             .last_src
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) = Some(src);
+                        // The permission bootstrap is counted above, and is nobody's packet.
+                        if buf[..n] == *b"\x00" {
+                            continue;
+                        }
                         // Channel closed = the socket was dropped; stop.
                         if recv_tx.send((buf[..n].to_vec(), src)).is_err() {
                             break;
@@ -479,6 +489,14 @@ pub async fn allocate_turn_relay(
     allocate_turn_relay_from(turn_server, username, password, realm, None).await
 }
 
+/// #3471 — what a TURN client is told of this computer's network: nothing. Without it
+/// the client lists every adapter of the computer, on the runtime's thread, and does
+/// not use the list: it only looks its servers' names up by it, which asks the OS
+/// either way. Listing them takes Windows up to 25 s under full load.
+fn no_adapters() -> Arc<webrtc_util::vnet::net::Net> {
+    Arc::new(webrtc_util::vnet::net::Net::Ifs(Vec::new()))
+}
+
 /// [`allocate_turn_relay`] with an explicit underlay egress: `Some((ip,
 /// ifindex))` binds the TURN client socket to that source IP (and pins
 /// `IP_UNICAST_IF` to the interface when the index is known) instead of
@@ -539,7 +557,7 @@ pub async fn allocate_turn_relay_from(
         // The turn fork reads past ICMP-driven errors only on a bare tokio `UdpSocket`
         // (`read_past::is_os_udp_socket`): wrap this socket and its read loop ends on the first.
         conn: underlay,
-        vnet: None,
+        vnet: Some(no_adapters()),
     })
     .await
     .context("TURN client::new")?;
@@ -841,9 +859,15 @@ pub async fn allocate_relay_from_ice_tiered(
             // strong-host stack. Strictly additive: runs only after the
             // unbound attempt already failed, costs ≤ one more
             // UDP_ALLOC_TIMEOUT, and hosts without overlay-l3 (or with an
-            // empty gather, e.g. a WSL-mirrored guest) skip it entirely.
+            // empty gather, e.g. a WSL-mirrored guest) skip it entirely. So
+            // does one that has not said its addresses in the time of an
+            // attempt (#3471): the TLS tier is next.
             #[cfg(feature = "overlay-l3")]
-            if let Some((ip, ifindex)) = crate::overlay::direct::first_non_vpn_uplink() {
+            use crate::overlay::adapters;
+            #[cfg(feature = "overlay-l3")]
+            if let Some((ip, ifindex)) =
+                adapters::first_non_vpn_uplink(&adapters::HERE, UDP_ALLOC_TIMEOUT).await
+            {
                 tracing::info!(
                     %server, %ip, ?ifindex,
                     "UDP TURN allocate: retrying pinned to the physical uplink (corp-VPN rescue)"
@@ -996,10 +1020,10 @@ pub async fn allocate_turn_relay_tls(
         realm,
         software: String::new(),
         rto_in_ms: 0,
-        // Over TCP every byte rides the one TLS connection — no vnet (which
-        // would try to open side sockets for keepalives).
+        // Over TCP every byte rides the one TLS connection — no virtual
+        // network (which would try to open side sockets for keepalives).
         conn,
-        vnet: None,
+        vnet: Some(no_adapters()),
     })
     .await
     .context("TURNS client::new")?;
@@ -1653,7 +1677,7 @@ mod turn_tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc_b.add_ice_candidate(init).await;
+                    crate::transport::webrtc_dc::hand_over(&pc_b, init).await;
                 }
             })
         }));
@@ -1664,7 +1688,7 @@ mod turn_tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc_a.add_ice_candidate(init).await;
+                    crate::transport::webrtc_dc::hand_over(&pc_a, init).await;
                 }
             })
         }));

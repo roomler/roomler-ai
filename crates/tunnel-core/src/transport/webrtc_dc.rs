@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio::sync::{oneshot, watch};
+use tokio::time::Instant;
 use webrtc::api::APIBuilder;
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::data_channel::RTCDataChannel;
@@ -28,6 +29,7 @@ use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::ice::agent::agent_config::{IpFilterFn, ServerSocketBind};
 use webrtc::ice::mdns::MulticastDnsMode;
 use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
+use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
@@ -356,6 +358,30 @@ impl TunnelPeer {
         rx
     }
 
+    /// #5459 — since when ICE is connected, which is when the path to the other
+    /// end is up. `None` before that, and again while ICE has lost the path. Call
+    /// it before the handshake. The handler holds the sender alone, never the
+    /// peer, as [`Self::watch_end`]'s do.
+    pub fn watch_ice(&self) -> watch::Receiver<Option<Instant>> {
+        let (tx, rx) = watch::channel(None);
+        self.pc
+            .on_ice_connection_state_change(Box::new(move |state| {
+                let up = matches!(
+                    state,
+                    RTCIceConnectionState::Connected | RTCIceConnectionState::Completed
+                );
+                tx.send_if_modified(|since| {
+                    let news = up != since.is_some();
+                    if news {
+                        *since = up.then(Instant::now);
+                    }
+                    news
+                });
+                Box::pin(async {})
+            }));
+        rx
+    }
+
     /// Convenience: send a small message on a specific DC. Caller
     /// retains responsibility for backpressure (see `crate::forward`
     /// for the watermark-driven pump that wraps this).
@@ -495,6 +521,21 @@ const _: () = {
 //   * crates/vendored/webrtc/Cargo.toml patch notes
 const _: () = assert!(SCTP_RECV_BUFFER_BYTES == 8 * 1024 * 1024);
 
+/// A candidate of the other peer's, for a test that has no signalling. A peer refuses
+/// one that comes before its remote description. In the daemon none does: each end's go
+/// after its offer or its answer (#5224). Here each waits for the description.
+#[cfg(test)]
+pub(crate) async fn hand_over(to: &RTCPeerConnection, candidate: RTCIceCandidateInit) {
+    while to.remote_description().await.is_none() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    if let Err(e) = to.add_ice_candidate(candidate).await {
+        eprintln!("a candidate was refused: {e}");
+    }
+}
+
+#[cfg(test)]
+mod opening_tests;
 #[cfg(test)]
 mod packet_tests;
 
@@ -525,7 +566,7 @@ mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    hand_over(&pc, init).await;
                 }
             })
         });
@@ -536,7 +577,7 @@ mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    hand_over(&pc, init).await;
                 }
             })
         });
@@ -587,7 +628,7 @@ mod tests {
                 let to = Arc::clone(&to);
                 Box::pin(async move {
                     if let Some(init) = c.and_then(|c| c.to_json().ok()) {
-                        let _ = to.add_ice_candidate(init).await;
+                        hand_over(&to, init).await;
                     }
                 })
             });
@@ -631,7 +672,7 @@ mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    hand_over(&pc, init).await;
                 }
             })
         });
@@ -642,7 +683,7 @@ mod tests {
                 if let Some(c) = c
                     && let Ok(init) = c.to_json()
                 {
-                    let _ = pc.add_ice_candidate(init).await;
+                    hand_over(&pc, init).await;
                 }
             })
         });

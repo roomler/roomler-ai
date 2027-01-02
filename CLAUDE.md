@@ -47,9 +47,9 @@ This file is the always-loaded tier: every session and every subagent pays for i
   - While it is open, each merged PR adds a `## Step log` row to its issue.
   - Tick its boxes in the same breath as the close (`scripts/fr-verification-debt.sh` checks daily). The close comes with `## Result — field-verified on <version>`.
   - A regression reopens it. [The workflow](docs/fr/README.md).
-- **What a bug fix closes on** (the operator, 2026-12-23) depends on where it lives:
+- **What a bug fix closes on** (the operator, 2026-12-23 and 2027-01-01) depends on where it lives:
   - A server, UI, docs or tooling fix whose test failed first closes with its PR.
-  - A capture, encode, input, transport, overlay, tunnel or installer fix still closes on a field read: CI green is not a result there. It follows that a fix that touches both closes on the field read.
+  - A capture, encode, input, transport, overlay, tunnel or installer fix closes on the day its release is out, when the real program failed without the fix and passed with it before the merge. Without that pair of reads it waits for a field read on the release: CI green is not a result there. A fix that touches both goes by this line. If the fault shows again, its issue is reopened.
   - A review finding is fixed in the same PR, or dropped with one line in it. `.claude/rules/fr-workflow.md`.
 - **One daemon per enrolled machine.** `roomlerd` is the remote-desktop target, the tunnel exit and client, the overlay node and the SSH server, so "just add another install" is almost always wrong:
   - its TUN adapter has a fixed name and GUID;
@@ -101,7 +101,7 @@ These bind with no code open, fleet debugging included ([in full](docs/developme
   - `docker compose up -d` (MongoDB `:27019`, Redis `:6379`);
   - `RUST_MIN_STACK=8388608` (some tests build seven servers);
   - `RUST_LOG` with `--nocapture`, or refusals are silent.
-  - CI runs that lane only on the paths it watches (master pushes touching `crates/**` or `agents/roomlerd/**`, PRs touching its `pull_request.paths`, dispatch), not on every PR.
+  - CI runs that lane only on the paths it watches (master pushes touching `crates/**`, `agents/roomlerd/**` or the root `Cargo.lock`/`Cargo.toml`, PRs touching its `pull_request.paths`, dispatch), not on every PR.
 - Every other command, the daemon's builds (one with no features is signalling-only, not usable in production) and its encoder order: [Commands](docs/development.md#commands).
 
 ## Before you start, read
