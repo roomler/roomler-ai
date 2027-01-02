@@ -3632,8 +3632,10 @@ mod tests {
         assert!(gov.ask_at(None, now).is_some(), "with no stage the pump's");
         gov.follow_viewers(&viewer, |_| Some(1), 60, Some(&stage));
         assert_eq!(gov.ask_at(None, now), None, "with one the stage's");
-        // Two asks of one a second: the next tick is a second away.
+        // Two asks of one a second, and the last is over: the stage waits for a tick
+        // most of a second away. In an ask it would read the new cap unwoken.
         assert!(asks_past(&seen, 1).await && asks_past(&seen, 1).await);
+        tokio::time::sleep(ms(100)).await;
         gov.follow_viewers(&viewer, |_| None, 60, Some(&stage));
         let asked = asks_in(&seen, ms(400)).await;
         assert!(asked >= 5, "{asked} asks in 400 ms after the cap");
