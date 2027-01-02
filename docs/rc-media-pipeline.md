@@ -903,6 +903,7 @@ half its limit or less. So no limit is read from such a number; it is found by t
 | as a movement opens after a still screen, at the full rate | a slow start: the decoder wakes, a large key frame comes | the rate stays. The fourth such movement in a row is a limit; a report between them that the viewer got every frame ends the row |
 | as a movement opens, at a rest | a stutter | it was offered no more than it takes |
 | in a try above the rest | the limit it was | the rest goes down a sixteenth and the wait doubles, up to 48 reports |
+| on trial at the full rate, after a long still screen | the old limit; as a movement opens, perhaps a slow start | nothing that was known changes. The slow start gets one more trial |
 | for its link, not its decoder | no limit | rc.188's cut, window for window, since a queue has to drain |
 
 A try comes after as many reports that took the rest as the wait says. It goes up by the gap to the
@@ -911,11 +912,14 @@ A try that holds for three reports is the new rest, and the next step is twice a
 a still screen count for none of this, so over short bursts of movement a wait lasts minutes.
 
 **A limit does not outlive five still minutes.** After 300 reports in a row that did not take the cap, it
-goes to the full rate at once. Three reports that take it end the limit. If it fails, the rest, the wait
-and what of it had passed stand as they were, and a try that was under way starts anew. So a limit that is
-still there costs one short spell after such a pause and sinks no further. It is a count and no clock: a
-still screen has its report each second too, since the last frame is sent again (`IDLE_KEEPALIVE`). While
-the capture waits, as with the display off, no report comes and the count stands.
+goes to the full rate at once, on trial. Three reports that take it end the limit. If it fails, the rest,
+the wait and what of it had passed stand as they were, and a try that was under way starts anew. A trial
+that fails as a movement opens may have met no more than a slow start: the decoder wakes, or a large key
+frame comes. It gets one more, with the still screen after that movement. One that fails later in a movement
+gets none, and two are all until the next long pause. So a limit that is still there costs one or two short
+spells after such a pause and sinks no further. It is a count and no clock: a still screen has its report
+each second too, since the last frame is sent again (`IDLE_KEEPALIVE`). While the capture waits, as with the
+display off, no report comes and the count stands.
 
 The old climb could not stay: it came back to the full rate about every six windows, which behind the
 skip cost 30 frames a second, and with each step in the picture puts a viewer good for 50 of 60 over its
@@ -971,12 +975,21 @@ did not read these.
   only, so in movements of 2 s it can hold for minutes. After a longer pause it does not: a viewer good for 20
   of 60 for a minute, then ten still minutes, then 2 s of scrolling in every 10 with nothing slow any more,
   got 18.5, 19.0 and 36.5 frames a second in the first three minutes of it, and gets 60 now, as off
-  (`a_limit_from_before_a_long_pause_does_not_hold_the_work_after_it`).
-- **A limit that is still there after such a pause** costs one failed try, a spell of 2 to 3 s. Where a
-  single movement of seconds follows each pause, that is 11 of the frames a second it decoded in motion, 33
-  at the worst, and 20 points more windows that struggle, in the mean of seven viewers. With a minute of work
-  after each it is 2 and 4. Both stay better than off in the mean. The worst against off is a viewer good for
-  96 of 120 in single movements of 2 s: 2.6 frames under it.
+  (`a_limit_from_before_a_long_pause_does_not_hold_the_work_after_it`). Where the first of those movements is
+  slow for 1.5 s it gets 59.0 in the first minute, as off, and 60 after it
+  (`a_slow_start_after_a_long_pause_does_not_bring_the_old_limit_back`).
+- **A limit that is still there after such a pause** costs a failed trial, a spell of 2 to 3 s, and one more
+  where the work after the pause has pauses too. In the mean of seven viewers, frames a second decoded in
+  motion and windows that struggle, against no trial at all: a single movement of seconds after each pause,
+  11 fewer, 33 at the worst, and 20 points more; a minute of short movements, 5 fewer and 8 points more, half
+  of it for the second trial; a minute without a pause, 1 fewer and 2 points more. All three stay better than
+  off in the mean. The worst against off is a viewer good for 96 of 120 in single movements of 2 s: 2.6
+  frames under it.
+- **An old limit, and a slow start of every movement after the pause.** In movements of 2 s that are slow for
+  their first second no trial holds, and the limit goes by the ordinary tries alone. Once good for 20 of 60,
+  the viewer sees 18.5 to 20.8 a second in the first three minutes against 28.4 to 30.2 off; once good for 50
+  of 120, 45.1 and 45.7 in the second and third against 60.0 and 57.6, where it was 49.9 and 52.3 without the
+  trials. In movements of 5 s it sees more than off from the second minute on.
 - **A deep limit that comes and goes by the half minute**, in motion without a pause. On the cells' page a
   viewer good for 20 of 60 in 60 s of every 120 sees 25.2 a second against 32.7 off; good for 50 of 120, 54.9
   against 66.8. Fewer of its windows struggle.
