@@ -40,14 +40,25 @@ const DASH: &str = "—";
 /// `roomler status` — the local node's own state (id, version, mode, overlay
 /// IP, server connection). Renders [`NodeStatus`] ONLY: `status --json` is
 /// exactly that struct, never a peers fan-out.
+///
+/// #3473 — on Windows it is found beside a local pipe that another process still
+/// holds too (`localapi::find_status`), with a line on stderr that says so.
 pub async fn status(json: bool) -> Result<()> {
-    let mut client = localapi::connect().await.map_err(daemon_err)?;
-    let status = client.status().await.map_err(daemon_err)?;
+    let waits = || {
+        if !json {
+            eprintln!("still waiting for the daemon's answer");
+        }
+    };
+    let found = localapi::find_status(waits).await.map_err(daemon_err)?;
+    let status = &found.status;
     if json {
-        println!("{}", serde_json::to_string_pretty(&status)?);
+        println!("{}", serde_json::to_string_pretty(status)?);
     } else {
-        print_status(&status, system_half_of(&status).await);
+        print_status(status, system_half_of(status).await);
         print_other_daemon_hint(crate::other_daemon::Hint::Status).await;
+        if let Some(note) = found.note(now_ms()) {
+            eprintln!("note: {note}");
+        }
     }
     Ok(())
 }

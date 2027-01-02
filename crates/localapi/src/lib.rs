@@ -48,6 +48,11 @@ pub use dns_health::{
     DnsProbeStatus, DnsUnreachedReason, LegacyDns,
 };
 
+// #3473 (FR-171) — the new daemon's status while another process still holds
+// the local pipe: the second pipe, and the look that asks it.
+mod held_pipe;
+pub use held_pipe::{StatusFound, find_status, held_words};
+
 /// How this node currently reaches a peer — the Tailscale-style connection
 /// type shown per device in the UI. `Tunnel` is the userspace SOCKS/forward
 /// path (used when a corp full-tunnel VPN captures the overlay's routes);
