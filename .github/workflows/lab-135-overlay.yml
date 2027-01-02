@@ -1,0 +1,333 @@
+# Throwaway (FR-135 SPC-42): compiles the lock overlay's place on the FFmpeg data-channel path and runs the cells of the modules it touches.
+# It signs nothing, publishes nothing and keeps nothing. Not for master.
+name: lab-135-overlay
+on:
+  push:
+    branches: [lab/135-overlay]
+permissions:
+  contents: read
+concurrency:
+  group: lab-135-overlay
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+  RUST_MIN_STACK: "8388608"
+  CELLS: "peer::overlay_cells:: lock_overlay:: peer::vp9_stage:: peer::encode_stage encode::stage:: encode::plan:: encode::kf_policy:: capture::pace:: media_share:: session_idle::"
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        part: [cells, lint]
+    name: windows ${{ matrix.part }}
+    runs-on: windows-latest
+    timeout-minutes: 80
+    env:
+      FEAT: full-hw,vp9-444,system-context,ffmpeg-encoder
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate LLVM (provides libclang for bindgen)
+        shell: pwsh
+        run: |
+          # windows-latest ships LLVM (v20+) pre-installed under
+          # C:\Program Files\LLVM. Just point bindgen at it — don't try to
+          # downgrade via chocolatey (choco refuses without --allow-downgrade).
+          $llvm = "C:\Program Files\LLVM"
+          if (-not (Test-Path $llvm)) {
+            choco install -y llvm; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $llvm = "C:\Program Files\LLVM"
+          }
+          "LIBCLANG_PATH=$llvm\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$llvm\bin"              | Out-File -FilePath $env:GITHUB_PATH -Append
+          & "$llvm\bin\clang.exe" --version; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Restore cached pkgconf
+        id: pkgconf_cache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\vcpkg\installed\x64-windows\tools\pkgconf
+          key: pkgconf-x64-windows-v1
+
+      - name: Install pkg-config (env-libvpx-sys + ffmpeg-sys build scripts need it)
+        id: pkgconf_install
+        shell: pwsh
+        run: |
+          # `env-libvpx-sys` / `ffmpeg-sys-next` build.rs shell out to
+          # `pkg-config`; windows-latest ships none. We install vcpkg's
+          # `pkgconf` from the pre-installed vcpkg at C:\vcpkg (the ONLY
+          # remaining vcpkg use in this job — libvpx + FFmpeg are fetched
+          # prebuilt from the vendored-* releases below), so this pulls
+          # from the vcpkg registry, NOT SourceForge. The old `choco
+          # pkgconfiglite` downloaded its binary from SourceForge, which
+          # timed out and failed the rc.151 MSI build. Kept as a retried
+          # fallback.
+          $tools = 'C:\vcpkg\installed\x64-windows\tools\pkgconf'
+          $got = $false
+          # Cache hit: the tools dir is already on disk (including the
+          # pkg-config.exe alias, which was copied in before the save), so
+          # skip the vcpkg install entirely.
+          if (Test-Path "$tools\pkgconf.exe") {
+            Write-Host "pkgconf restored from cache — skipping vcpkg install"
+            Copy-Item "$tools\pkgconf.exe" "$tools\pkg-config.exe" -Force
+            $tools | Out-File -FilePath $env:GITHUB_PATH -Append
+            $env:PATH = "$tools;$env:PATH"
+            $got = $true
+          }
+          if (-not $got -and (Test-Path 'C:\vcpkg\vcpkg.exe')) {
+            C:\vcpkg\vcpkg.exe install pkgconf:x64-windows
+            if (Test-Path "$tools\pkgconf.exe") {
+              # The *-sys scripts invoke the command `pkg-config`; pkgconf is
+              # a drop-in replacement, so expose it under that name too.
+              Copy-Item "$tools\pkgconf.exe" "$tools\pkg-config.exe" -Force
+              $tools | Out-File -FilePath $env:GITHUB_PATH -Append
+              $env:PATH = "$tools;$env:PATH"
+              $got = $true
+            }
+          }
+          if (-not $got) {
+            Write-Host "vcpkg pkgconf unavailable — falling back to choco pkgconfiglite (SourceForge; retried)"
+            for ($i = 1; $i -le 3; $i++) {
+              choco install -y pkgconfiglite
+              if (Get-Command pkg-config -ErrorAction SilentlyContinue) { break }
+              Write-Host "pkgconfiglite attempt $i failed (likely SourceForge); retrying in 15s"
+              Start-Sleep -Seconds 15
+            }
+          }
+          # Tells the save step below whether there is actually a vcpkg-shaped
+          # tools dir worth caching (the choco fallback leaves it empty).
+          # NB `hashFiles()` can't be used for this: it only globs inside
+          # GITHUB_WORKSPACE, so it would silently return '' for a C:\vcpkg
+          # path and the save would never run.
+          $hasVcpkgPkgconf = if (Test-Path (Join-Path $tools 'pkgconf.exe')) { 'true' } else { 'false' }
+          "vcpkg_pkgconf=$hasVcpkgPkgconf" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          # Fails the step loudly if neither path produced a usable pkg-config.
+          pkg-config --version
+
+      - name: Fetch vendored libvpx 1.12.0 (matches pre-generated bindings)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # We DON'T enable `vp9-444-bindgen` on Windows because bindgen
+          # 0.68.1 + libclang on Windows has a regression that opaques
+          # `vpx_codec_enc_cfg` (forward-declared in vpx_codec.h's union
+          # before its full def in vpx_encoder.h) — every field becomes
+          # `_address: u8` and the build collapses. Local-repro confirms
+          # this on libvpx 1.12 / 1.13 / 1.16 alike, so it's not a
+          # libvpx-version issue, it's a Windows-libclang issue.
+          #
+          # Workaround: skip bindgen entirely. env-libvpx-sys ships
+          # pre-generated FFI for libvpx 1.3.0–1.13.0 and its build.rs
+          # picks the file matching pkg-config's reported version EXACTLY
+          # — hence the 1.12.0 pin. Built once by vendor-libvpx-windows.yml
+          # (same manifest/baseline/triplet the inline vcpkg build used)
+          # and fetched here in seconds instead of ~5 min of vcpkg compile
+          # per tag — same pattern as the vendored FFmpeg below.
+          $dl = "$env:RUNNER_TEMP\vpxdl"
+          gh release download vendored-libvpx-1.12.0 --repo "${{ github.repository }}" `
+            --pattern 'libvpx-1.12.0-win64-msvc.zip*' --dir $dl; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $zip = "$dl\libvpx-1.12.0-win64-msvc.zip"
+          $expected = ((Get-Content "$zip.sha256" -Raw).Trim() -split '\s+')[0].ToLower()
+          $actual = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if ($actual -ne $expected) { Write-Host "::error::vendored libvpx sha256 mismatch (got $actual, want $expected)"; exit 1 }
+          # Extract to the EXACT tree the old inline vcpkg build produced so
+          # the baked .pc paths + the env exports below stay valid.
+          $root = 'C:\vpx-pin\installed\x64-windows'
+          New-Item -ItemType Directory -Path $root -Force | Out-Null
+          tar -xf $zip -C $root; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "$root\lib\pkgconfig\vpx.pc")) { Write-Host "::error::vpx.pc missing after extract"; exit 1 }
+          # Expose the install dir to subsequent steps.
+          "PKG_CONFIG_PATH=C:/vpx-pin/installed/x64-windows/lib/pkgconfig" | Out-File -FilePath $env:GITHUB_ENV -Append
+          # The x64-windows libvpx port yields a static .lib only (no DLL),
+          # so the staging step below no-ops; the env stays for the day the
+          # port grows a bin/ again.
+          "VPX_DLL_DIR=C:/vpx-pin/installed/x64-windows/bin" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Fetch vendored FFmpeg 9.0.1 (win64 static-md, LGPL, minimal)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dl = "$env:RUNNER_TEMP\ffdl"
+          # P3e lever B: the MINIMAL tree — --disable-everything + exactly the
+          # ten HW encoders the agent dispatches (avcodec.lib 139.3 -> 12.1 MB;
+          # vendor-ffmpeg-windows.yml's verify step asserts the symbol set).
+          # Rollback = drop the `-minimal` suffix here; the full zip stays on
+          # the same release untouched. FR-78 P0 added `-d3d12-vulkan` (six
+          # more encoders, both backends dlopen'd by FFmpeg — no new import);
+          # rollback = drop that suffix. FR-85 P4c added `-h264dec-aac` (the
+          # software h264 decoder the recorder's editor needs and the aac
+          # encoder for its sound; no new import); rollback = drop that one.
+          gh release download vendored-ffmpeg-9.0.1 --repo "${{ github.repository }}" `
+            --pattern 'ffmpeg-9.0.1-win64-msvc-static-md-lgpl-minimal-d3d12-vulkan-h264dec-aac.zip*' --dir $dl; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $zip = "$dl\ffmpeg-9.0.1-win64-msvc-static-md-lgpl-minimal-d3d12-vulkan-h264dec-aac.zip"
+          $expected = ((Get-Content "$zip.sha256" -Raw).Trim() -split '\s+')[0].ToLower()
+          $actual = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if ($actual -ne $expected) { Write-Host "::error::vendored FFmpeg sha256 mismatch (got $actual, want $expected)"; exit 1 }
+          # Extract to the EXACT tree the old inline vcpkg build produced so
+          # the baked .pc paths + every downstream step (PKG_CONFIG_PATH
+          # append, static-md no-op DLL staging) stay valid. bsdtar handles
+          # zip and is much faster than Expand-Archive. (If bsdtar ever
+          # chokes on Compress-Archive's backslash entry names, swap to
+          # Expand-Archive — the .pc assert below catches it loudly.)
+          $root = 'C:\ffmpeg-pin\installed\x64-windows-static-md'
+          New-Item -ItemType Directory -Path $root -Force | Out-Null
+          tar -xf $zip -C $root; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($pc in 'libavcodec.pc', 'libavutil.pc') {
+            if (-not (Test-Path "$root\lib\pkgconfig\$pc")) { Write-Host "::error::$pc missing after extract"; exit 1 }
+          }
+          Write-Host "FFmpeg pkg-config files present at $root\lib\pkgconfig\"
+          # ── FR-62 A2 drift gate (Windows twin — see the Linux job): assert
+          #    the vendored libs were built from the committed FFmpeg source
+          #    patches. The vcpkg overlay build wrote ROOMLER-PATCHES.txt
+          #    (sha256 per patch) into the zip root. Fail closed on mismatch or
+          #    an absent manifest while patches exist — a stale vendored asset
+          #    must never ship. Fix = re-run vendor-ffmpeg-windows.yml.
+          $committed = Get-ChildItem "$env:GITHUB_WORKSPACE\.github\ffmpeg-patches\*.patch" -ErrorAction SilentlyContinue
+          if ($committed) {
+            $want = $committed | ForEach-Object {
+              "{0} {1}" -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Name
+            } | Sort-Object
+            $manifestPath = "$root\ROOMLER-PATCHES.txt"
+            if (-not (Test-Path $manifestPath)) {
+              Write-Host "::error::vendored FFmpeg carries no ROOMLER-PATCHES.txt but $($committed.Count) patch(es) are committed — re-vendor before tagging"; exit 1
+            }
+            $got = Get-Content $manifestPath | Where-Object { $_.Trim() -ne '' } | ForEach-Object {
+              $parts = $_ -split '\s+', 2
+              "{0} {1}" -f $parts[0].ToLower(), $parts[1].Trim()
+            } | Sort-Object
+            if (($want -join "`n") -ne ($got -join "`n")) {
+              Write-Host "::error::vendored FFmpeg patch manifest != committed .github/ffmpeg-patches/ — re-run vendor-ffmpeg-windows.yml"
+              Write-Host "--- committed ---"; $want | ForEach-Object { Write-Host $_ }
+              Write-Host "--- in asset ---"; $got | ForEach-Object { Write-Host $_ }
+              exit 1
+            }
+            Write-Host "FR-62 A2 gate OK: vendored FFmpeg built from $($committed.Count) committed patch(es)"
+          }
+
+      - name: Append FFmpeg to PKG_CONFIG_PATH + DLL PATH
+        shell: pwsh
+        run: |
+          # libvpx step already set PKG_CONFIG_PATH=C:/vpx-pin/...; ffmpeg
+          # needs to extend, not replace. Read current value, append ffmpeg
+          # path, write back. Windows pkg-config uses ';' as separator.
+          $existing = [Environment]::GetEnvironmentVariable('PKG_CONFIG_PATH', 'Process')
+          if ([string]::IsNullOrEmpty($existing)) { $existing = "" } else { $existing = "$existing;" }
+          $combined = "${existing}C:/ffmpeg-pin/installed/x64-windows-static-md/lib/pkgconfig"
+          "PKG_CONFIG_PATH=$combined" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "PKG_CONFIG_PATH=$combined"
+          # rc.71 hotfix: vcpkg's x64-windows triplet produces DLLs for
+          # ffmpeg (libavcodec-*.dll etc.), not static libs. The agent test
+          # binary links against them at compile time but Windows can't
+          # find them at runtime (STATUS_DLL_NOT_FOUND, 0xc0000135 — rc.69
+          # CI failure). Add the ffmpeg bin dir to GITHUB_PATH so cargo test
+          # picks it up. Also stash for the MSI staging step below.
+          "C:\ffmpeg-pin\installed\x64-windows-static-md\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          "FFMPEG_DLL_DIR=C:\ffmpeg-pin\installed\x64-windows-static-md\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - name: Restore cargo seed (lockfile-generation keys)
+        continue-on-error: true
+        uses: ./.github/actions/seed-cache-restore
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEED_TARGET_MAX_MB: "4500" # FR-6 wave 32: see build-linux
+        with:
+          shared-key: agent-windows-vp9-444
+
+      - name: The cells
+        if: matrix.part == 'cells'
+        shell: bash
+        run: |
+          cargo test --locked --no-fail-fast -p roomlerd --features "$FEAT" --lib -- $CELLS
+      - name: The cells of the overlay, with what each says
+        if: matrix.part == 'cells' && !cancelled()
+        shell: bash
+        run: |
+          cargo test --locked -p roomlerd --features "$FEAT" --lib -- peer::overlay_cells:: --nocapture --test-threads=1
+      - name: The lint
+        if: matrix.part == 'lint'
+        shell: bash
+        run: |
+          cargo clippy --locked -p roomlerd --features "$FEAT" --all-targets -- -D warnings
+
+  linux:
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - { part: recording, family: recording-ffmpeg, feat: "recording,openh264-encoder,synthetic-frame-source,audio,ffmpeg-encoder,vp9-444,vp9-444-bindgen" }
+          - { part: ffmpeg, family: ffmpeg-encoder, feat: "ffmpeg-encoder" }
+          - { part: vp9, family: ffmpeg-encoder, feat: "vp9-444,vp9-444-bindgen" }
+    name: linux ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      FEAT: ${{ matrix.feat }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+      - name: Restore the cargo cache (release-asset store)
+        continue-on-error: true
+        uses: ./.github/actions/ci-seed-restore
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          family: ${{ matrix.family }}
+          max-target-mb: "5000"
+      - name: Configure apt retries, reach the mirror, refresh the index
+        run: |
+          echo 'Acquire::Retries "3";' | sudo tee /etc/apt/apt.conf.d/80-ci-retries
+          bash .github/actions/ci-linux-system-deps/ci-apt.sh prepare || echo "::warning::ci-apt.sh prepare failed (rc=$?): the install below still probes the mirror itself"
+      - name: Install build deps
+        run: bash .github/actions/ci-linux-system-deps/ci-apt.sh fallback pkg-config libclang-dev libasound2-dev cmake libvpx-dev
+      - name: Point bindgen at the distro's libclang
+        uses: ./.github/actions/bindgen-libclang
+      - name: Fetch the vendored FFmpeg with the AAC encoder + H.264 decoder
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download vendored-ffmpeg-9.0.1 \
+            --repo "${{ github.repository }}" \
+            --pattern 'ffmpeg-9.0.1-linux64-lgpl-shared-minimal-vaapi-vulkan-h264dec-aac.tar.xz' \
+            --dir /tmp/ffdl
+          sudo mkdir -p /opt/roomler-ffmpeg
+          sudo tar xf /tmp/ffdl/ffmpeg-9.0.1-linux64-lgpl-shared-minimal-vaapi-vulkan-h264dec-aac.tar.xz \
+            -C /opt/roomler-ffmpeg --strip-components=1
+          sudo sed -i "s|^prefix=.*|prefix=/opt/roomler-ffmpeg|" \
+            /opt/roomler-ffmpeg/lib/pkgconfig/*.pc
+          {
+            echo "FFMPEG_DIR=/opt/roomler-ffmpeg"
+            echo "PKG_CONFIG_PATH=/opt/roomler-ffmpeg/lib/pkgconfig"
+            echo "LD_LIBRARY_PATH=/opt/roomler-ffmpeg/lib"
+          } >> "$GITHUB_ENV"
+      - name: Prove pkg-config resolved the VENDORED tree
+        run: |
+          set -euo pipefail
+          prefix=$(pkg-config --variable=prefix libavcodec)
+          echo "libavcodec $(pkg-config --modversion libavcodec) from $prefix"
+          if [ "$prefix" != "/opt/roomler-ffmpeg" ]; then
+            echo "::error::pkg-config resolved libavcodec to '$prefix', not the vendored tree — this lane would be testing the wrong library"
+            exit 1
+          fi
+      - name: The cells
+        run: |
+          cargo test --locked --no-fail-fast -p roomlerd --features "$FEAT" --lib -- $CELLS
+      - name: The lint
+        if: matrix.part != 'ffmpeg' && !cancelled()
+        run: |
+          cargo clippy --locked -p roomlerd --features "$FEAT" --all-targets -- -D warnings
