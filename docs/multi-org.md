@@ -405,7 +405,7 @@ no reason above names.
   node whose join set `supports_join_refusal`
   ([`signaling.rs:1735`](../crates/remote_control/src/signaling.rs#L1735)). An older node keeps the
   old silence, and the server's ERROR line, `alert = "overlay_join_refused"`
-  ([`overlay.rs:315-332`](../crates/modules/network/src/overlay.rs#L315-L332)), is then the only
+  ([`overlay.rs:316-333`](../crates/modules/network/src/overlay.rs#L316-L333)), is then the only
   trace. The frame is a new top-level variant, which an old agent drops as an unknown
   frame, so it needed no forward-compatible pre-roll.
 - **The device.** The daemon logs `overlay: the server REFUSED our join` at ERROR and

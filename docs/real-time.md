@@ -2637,7 +2637,7 @@ stateDiagram-v2
   admission of its client's join over it (`after_join`,
   `crates/modules/network/src/tunnel.rs:446`). A join is admitted once its node's row is
   written and kept, past the owner's settlement (`handle_overlay_join` answers `true`,
-  `crates/modules/network/src/overlay.rs:279`, through
+  `crates/modules/network/src/overlay.rs:280`, through
   `relay_overlay_msg_from_node_judged`, `:108`). A join the overlay refuses is no work: the
   socket stays as it was, waiting and held against its number. A socket the budget ended
   first enters no session, and its loop drops it. A join the overlay admits on a socket

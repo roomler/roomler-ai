@@ -195,8 +195,8 @@ together:
   node, and before it builds the netmap or fans the node, a join reads its
   owner's row (the agent's or the tunnel client's) and its org again, on the
   primary, and applies its start's two gates once more
-  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3855`,
-  called at `:655`). A removed or missing owner row or an archived org
+  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3950`,
+  called at `:656`). A removed or missing owner row or an archived org
   releases the node through the one writer above, and the join sends nothing.
   An org that cannot be read admits, as at the start.
 - **An owner row that cannot be read ends the join, and the device keeps the
@@ -214,7 +214,7 @@ together:
   then releases the device's live node on that machine again, through the same
   writer (`crates/modules/network/src/hooks.rs:85`). It reads the node on the
   primary (`release_overlay_node_for`,
-  `crates/modules/network/src/overlay.rs:1858`) and normally finds none. A
+  `crates/modules/network/src/overlay.rs:1953`) and normally finds none. A
   failure there is logged at `warn` and the removal goes on; its answer stays
   the first release's lease. A tunnel client's removal tombstones its row
   before it releases (`end_tunnel_client`), and an archive sets the org's flag
@@ -1348,6 +1348,24 @@ flowchart TD
   so for it the registration is the way out. A report that arrives less than 45 s behind
   the registration was sent before it: it is not kept, and it ends no pin, whose rest
   answers the request it came with.
+- **A pin also ends where nobody answers** (#5321, `derp_unanswered`,
+  `handle_overlay_relay_request`). An end whose `/derp` is up and that gets no answer from
+  this one peer there says so when it asks for a relay
+  ([§8](#8-failure-handling)). The server ends the pin as on a report, and
+  grants the relay. Nothing else of that report applies:
+  - It is a word on one pair. The other pairs of either node stay as they are, and the pair
+    can be pinned again.
+  - The pin does not come back with a `/derp` that registers (below). The end that says it
+    drops its copy, the other one is told, and so nobody is left who would go back to `/derp`
+    by himself.
+  - The request is not counted as a dead relay link. Three of those would put the pair where
+    it is silent.
+  - It is taken 8 times within 10 minutes of the first one, and then not until half an hour
+    after that one (`takes_unanswered`). A device that always says it would be granted relays
+    without an end. Meanwhile its request is one like any other: the third dead link pins the
+    pair, and that pin stands. This is the memory of one pod, as the pin is, and a restart
+    forgets both.
+  - While the org is over its relay allowance it opens no relay, as before.
 - **The pin is back with that end's `/derp`** (#5321, `resume_pins`, `overlay.rs`). The
   end that reported hears nothing of the end of the pin, since a push would take the place
   of the relay it has just asked for. So it keeps its copy, and goes back to `/derp` on it
@@ -1523,7 +1541,7 @@ them when the rule is compiled
 One reading of the network has the roles of all its owners (`NetworkReads::roles_held`,
 `crates/services/src/dao/network_reads.rs`), and the netmaps, the deltas and the DERP allow
 table are made from it. An org-relay decision and a relay request read the org's role ids for
-their two ends (`CompileRoles`, `crates/modules/network/src/overlay.rs:2500`). In both, a role
+their two ends (`CompileRoles`, `crates/modules/network/src/overlay.rs:2595`). In both, a role
 the org has deleted, or one of another org, never matches.
 
 When someone is given a role or loses one, or a role is deleted, the org's nodes are

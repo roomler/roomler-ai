@@ -256,8 +256,9 @@ fn info_for(state: &NetworkState, view: &NetworkView, to: &OverlayNode) -> Overl
         // candidates, from the configured coturn workers (a `turn:host:port`
         // UDP listener answers STUN Binding too). Empty without TURN.
         stun_urls: stun_urls_from_turn(state),
-        // #5321: this server does not act on that word yet, so no agent sends it.
-        takes_derp_unanswered: false,
+        // #5321: the handler of a relay request acts on it
+        // (`handle_overlay_relay_request`).
+        takes_derp_unanswered: true,
     }
 }
 
