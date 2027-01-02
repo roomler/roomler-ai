@@ -302,24 +302,30 @@ impl GpuFrame {
     pub fn cpu(&self) -> &[u8] {
         self.0.cpu.get_or_init(|| {
             let staging = self.0.pool.as_ref().map(Arc::clone);
-            match read_bgra(
+            self.settled(read_bgra(
                 &self.0.device,
                 &self.0.texture,
                 self.0.width,
                 self.0.height,
                 staging.as_deref(),
-            ) {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    self.0.lost.store(true, Ordering::Release);
-                    static WARNED: AtomicBool = AtomicBool::new(false);
-                    if !WARNED.swap(true, Ordering::Relaxed) {
-                        tracing::warn!(error = %e, "FR-118: a GPU frame's readback failed — delivering a black frame");
-                    }
-                    vec![0u8; self.0.width as usize * 4 * self.0.height as usize]
-                }
-            }
+            ))
         })
+    }
+
+    /// What [`Self::cpu`] keeps of a readback: its bytes, or a black frame of
+    /// the right size and the mark that it is one.
+    fn settled(&self, read: Result<Vec<u8>>) -> Vec<u8> {
+        match read {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.0.lost.store(true, Ordering::Release);
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(error = %e, "FR-118: a GPU frame's readback failed — delivering a black frame");
+                }
+                vec![0u8; self.0.width as usize * 4 * self.0.height as usize]
+            }
+        }
     }
 
     /// #5632 — whether [`Self::cpu`] is the picture, not the black frame of a
@@ -813,17 +819,19 @@ mod tests {
     }
 
     /// #5632 — a readback that failed says so, beside its black frame of the
-    /// right size: one wider than D3D11 makes a texture, so that the staging
-    /// copy is refused.
+    /// right size. The failure is handed in: a hosted computer made a staging
+    /// texture a million pixels wide, so a size is no sure way to one.
     #[test]
     fn a_readback_that_failed_is_told_from_a_picture() {
         let pool = TexturePool::new(&warp()).unwrap();
         let (frame, _) = gpu_frame(&pool, 8, 4);
         assert!(frame.read_back());
-        let refused = pool.frame(frame.texture().clone(), 20_000, 4);
+        let refused = pool.frame(frame.texture().clone(), 8, 4);
+        let black = refused.settled(Err(anyhow!("refused")));
+        refused.0.cpu.set(black).expect("nothing was read yet");
         assert!(!refused.read_back());
         assert!(!refused.clone().read_back(), "the clones share the answer");
-        assert_eq!(refused.cpu().len(), 20_000 * 4 * 4);
+        assert_eq!(refused.cpu().len(), 8 * 4 * 4);
         assert!(refused.cpu().iter().all(|b| *b == 0));
     }
 
